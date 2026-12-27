@@ -236,6 +236,19 @@ def synthetic_draft_checkpoint(model_class, profile):
     import torch
     from torch import nn
 
+    from atom.model_loader.weight_dispatch import PackedModule
+
+    class PackedLinear(nn.Module, PackedModule):
+        """A packed linear: declares the shard ids its weight loader takes."""
+
+        def __init__(self, shard_ids):
+            super().__init__()
+            self._shard_ids = frozenset(shard_ids)
+
+        @property
+        def shard_ids(self) -> frozenset:
+            return self._shard_ids
+
     model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.profile = profile
@@ -256,10 +269,13 @@ def synthetic_draft_checkpoint(model_class, profile):
     def direct(name, param):
         checkpoint.append((name, torch.full_like(param, len(checkpoint) + 1)))
 
-    def packed(param, sources):
+    def packed(owner, attribute, shape, sources):
         # `sources`: (checkpoint name, shard id) per shard, in the order the
         # model's weight loader lays them out.
         shard_ids = [shard_id for _name, shard_id in sources]
+        child = PackedLinear(shard_ids)
+        setattr(owner, attribute, child)
+        param = parameter(child, "weight", shape)
         width = param.shape[0] // len(sources)
 
         def load(target, value, shard_id):
@@ -285,16 +301,18 @@ def synthetic_draft_checkpoint(model_class, profile):
         model.layers.append(layer)
         attn = layer.self_attn = nn.Module()
         if profile.mla_geometry is None:
-            qkv = parameter(module(attn, "qkv_proj"), "weight", (6, 2))
             packed(
-                qkv,
+                attn,
+                "qkv_proj",
+                (6, 2),
                 [(f"{prefix}.self_attn.{s}_proj.weight", s) for s in ("q", "k", "v")],
             )
             owned = ("o_proj", "q_norm", "k_norm")
         else:
-            fused = parameter(module(attn, "fused_qkv_a_proj"), "weight", (4, 2))
             packed(
-                fused,
+                attn,
+                "fused_qkv_a_proj",
+                (4, 2),
                 [
                     (f"{prefix}.self_attn.q_a_proj.weight", 0),
                     (f"{prefix}.self_attn.kv_a_proj_with_mqa.weight", 1),
@@ -310,9 +328,10 @@ def synthetic_draft_checkpoint(model_class, profile):
         for name in ("input_layernorm", "post_attention_layernorm"):
             direct(f"{prefix}.{name}.weight", module(layer, name, "weight").weight)
         mlp = layer.mlp = nn.Module()
-        gate_up = parameter(module(mlp, "gate_up_proj"), "weight", (4, 2))
         packed(
-            gate_up,
+            mlp,
+            "gate_up_proj",
+            (4, 2),
             [
                 (f"{prefix}.mlp.gate_proj.weight", 0),
                 (f"{prefix}.mlp.up_proj.weight", 1),

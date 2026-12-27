@@ -73,25 +73,36 @@ class LoadedWeightsRecord(set):
         return record
 
 
+class PackedModule:
+    """A module whose weight a checkpoint can ship shard by shard
+    (`packed_modules_mapping`): the packed linears.
+
+    ``shard_ids`` are the shard ids its weight loader takes. Of a weight the
+    checkpoint writes shard by shard, the loader expects each of them a
+    packed rule routes into it (`WeightDispatcher._expected_shards`) and
+    reports one that never arrives. The weight of a module that is not a
+    `PackedModule` is not tracked by shard."""
+
+    @property
+    def shard_ids(self) -> frozenset:
+        raise NotImplementedError(f"{type(self).__name__} declares no shard_ids")
+
+
 def _shard_ids(shard_id) -> frozenset:
     """The shards one packed write covers: a tuple id covers each of its
     elements (``(0, 1, 2)``, a checkpoint's ``in_proj_qkv``)."""
     return frozenset(shard_id if isinstance(shard_id, tuple) else (shard_id,))
 
 
-def _shard_slots(module: nn.Module | None) -> frozenset | None:
-    """The shard ids `module`'s weight loader has a slot for, where it says:
-    the QKV linears name theirs (`_nvfp4_global_scale_shard_map`: q / k / v,
-    and MiniMax-M3's index_q / index_k only on its indexer layers), a merged
-    linear numbers its `output_sizes` (GLM-5.2's IndexShare layers have two,
-    the indexer-folded ones four). None where it says neither."""
-    shard_map = getattr(module, "_nvfp4_global_scale_shard_map", None)
-    if shard_map is not None:
-        return frozenset(shard_map)
-    output_sizes = getattr(module, "output_sizes", None)
-    if isinstance(output_sizes, (list, tuple)):
-        return frozenset(range(len(output_sizes)))
-    return None
+def _shard_slots(module: nn.Module) -> frozenset:
+    """The shard ids `module`'s weight loader takes (`PackedModule.shard_ids`:
+    q / k / v, MiniMax-M3's index_q / index_k only on its indexer layers, a
+    merged linear's output numbers, GLM-5.2's IndexShare layers two and the
+    indexer-folded ones four). Empty for a module that declares none: its
+    weight is not tracked by shard."""
+    if isinstance(module, PackedModule):
+        return module.shard_ids
+    return frozenset()
 
 
 @dataclass(frozen=True)
@@ -502,12 +513,9 @@ class WeightDispatcher:
             ckpt_name = param_name.replace(target_name, source)
             if (param_name, shard_id) in (self._packed_targets(ckpt_name) or ()):
                 expected |= _shard_ids(shard_id)
-        try:
-            module = self.model.get_submodule(param_name.rpartition(".")[0])
-        except AttributeError:
-            module = None
-        slots = _shard_slots(module)
-        return frozenset(expected if slots is None else expected & slots)
+        # A packed write found its parameter, so the module holding it exists.
+        module = self.model.get_submodule(param_name.rpartition(".")[0])
+        return frozenset(expected & _shard_slots(module))
 
     def _record(self, param_name: str) -> None:
         self.loaded_weights_record.add(self.prefix + param_name)

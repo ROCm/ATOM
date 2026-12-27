@@ -9,7 +9,8 @@ A packed parameter (`packed_modules_mapping`: ``q_proj`` / ``k_proj`` /
 checkpoint without one layer's ``k_proj`` loaded without a word (#4861).
 `unloaded_param_names` now names such a parameter with its missing shards;
 the loader only warns about it. A tensor that writes the parameter whole, a
-module with no slot for a shard, a scale shipped only for the quantized
+module with no slot for a shard, a module that declares no shard ids (not a
+`PackedModule`), a scale shipped only for the quantized
 shards, and routed MoE experts (which an expert-parallel rank loads only some
 of) are never reported.
 
@@ -29,17 +30,29 @@ from atom.model_loader.loading_core import (
     load_weights_into_model,
     unloaded_param_names,
 )
+from atom.model_loader.weight_dispatch import PackedModule
 
 HIDDEN_SIZE = 2
 
 
-def _packed_parameter(owner: nn.Module, name: str, num_shards: int) -> None:
-    """A packed linear's weight whose loader takes a shard id, or none for
-    the whole parameter (as `MergedColumnParallelLinear.weight_loader`)."""
-    module = nn.Module()
-    setattr(owner, name, module)
-    module.weight = nn.Parameter(torch.zeros(num_shards, HIDDEN_SIZE))
-    module.weight.weight_loader = lambda param, tensor, shard_id=None: None
+class _PackedLinear(nn.Module, PackedModule):
+    """A packed linear: its weight's loader takes one of `shard_ids`, or none
+    for the whole parameter (as `MergedColumnParallelLinear.weight_loader`),
+    and it declares them as `QKVParallelLinear` and the merged linears do."""
+
+    def __init__(self, shard_ids):
+        super().__init__()
+        self._shard_ids = frozenset(shard_ids)
+        self.weight = nn.Parameter(torch.zeros(len(shard_ids), HIDDEN_SIZE))
+        self.weight.weight_loader = lambda param, tensor, shard_id=None: None
+
+    @property
+    def shard_ids(self) -> frozenset:
+        return self._shard_ids
+
+
+def _packed_parameter(owner: nn.Module, name: str, shard_ids) -> None:
+    setattr(owner, name, _PackedLinear(shard_ids))
 
 
 def _dense_parameter(owner: nn.Module, name: str) -> None:
@@ -66,9 +79,9 @@ class _QKVModel(nn.Module):
             layer = nn.Module()
             layer.self_attn = nn.Module()
             layer.mlp = nn.Module()
-            _packed_parameter(layer.self_attn, "qkv_proj", 3)
+            _packed_parameter(layer.self_attn, "qkv_proj", ("q", "k", "v"))
             _dense_parameter(layer.self_attn, "o_proj")
-            _packed_parameter(layer.mlp, "gate_up_proj", 2)
+            _packed_parameter(layer.mlp, "gate_up_proj", (0, 1))
             self.layers.append(layer)
 
 
@@ -220,19 +233,6 @@ def test_a_tensor_fused_whole_counts_as_every_shard(
     assert coverage is None
 
 
-class _SlotDeclaringLinear(nn.Module):
-    """A QKV linear that names its shard slots, as `QKVParallelLinear` and
-    MiniMax-M3's indexer variant do."""
-
-    def __init__(self, shard_ids):
-        super().__init__()
-        self._nvfp4_global_scale_shard_map = {
-            shard_id: index for index, shard_id in enumerate(shard_ids)
-        }
-        self.weight = nn.Parameter(torch.zeros(len(shard_ids), HIDDEN_SIZE))
-        self.weight.weight_loader = lambda param, tensor, shard_id=None: None
-
-
 class _IndexerLayersModel(nn.Module):
     """MiniMax-M3's layout: the rules route index_q / index_k into every
     ``qkv_proj``, but only the indexer layers' have a slot for them."""
@@ -254,7 +254,7 @@ class _IndexerLayersModel(nn.Module):
         ):
             layer = nn.Module()
             layer.self_attn = nn.Module()
-            layer.self_attn.qkv_proj = _SlotDeclaringLinear(shard_ids)
+            _packed_parameter(layer.self_attn, "qkv_proj", shard_ids)
             self.layers.append(layer)
 
 
@@ -291,11 +291,38 @@ def test_a_missing_shard_the_module_has_a_slot_for_is_named(monkeypatch):
     ]
 
 
+class _UndeclaredQKVModel(_QKVModel):
+    """A ``qkv_proj`` written shard by shard whose module declares no shard
+    ids (not a `PackedModule`)."""
+
+    def __init__(self):
+        super().__init__(num_layers=1)
+        _dense_parameter(self.layers[0].self_attn, "qkv_proj")
+        weight = self.layers[0].self_attn.qkv_proj.weight
+        weight.weight_loader = lambda param, tensor, shard_id=None: None
+
+
+def test_a_module_declaring_no_shard_ids_is_not_tracked(monkeypatch):
+    model = _UndeclaredQKVModel()
+    checkpoint = [
+        (name, tensor)
+        for name, tensor in _qkv_checkpoint(num_layers=1)
+        if name != "layers.0.self_attn.k_proj.weight"
+    ]
+
+    loaded, coverage = _load(model, checkpoint, monkeypatch)
+
+    assert loaded == set(_param_names(model))
+    assert loaded.missing_shards == {}
+    assert coverage is None
+
+
 class _SharedExpertGateModel(nn.Module):
     """Qwen3.5's router rules: ``shared_expert_gate`` packs into ``gate``, a
     name ``gate_up_proj`` contains too; no rule routes a checkpoint tensor
     from ``shared_expert_gate`` into ``gate_up_proj``. The router's shard ids
-    are named here so that one wrongly expected would show."""
+    are named here, and ``gate_up_proj`` declares ``shared`` too, so that one
+    wrongly expected would show."""
 
     packed_modules_mapping: ClassVar[dict] = {
         "gate_proj": ("gate_up_proj", 0),
@@ -308,8 +335,8 @@ class _SharedExpertGateModel(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList([nn.Module()])
         self.layers[0].mlp = nn.Module()
-        _packed_parameter(self.layers[0].mlp, "gate", 2)
-        _packed_parameter(self.layers[0].mlp, "gate_up_proj", 2)
+        _packed_parameter(self.layers[0].mlp, "gate", ("routed", "shared"))
+        _packed_parameter(self.layers[0].mlp, "gate_up_proj", (0, 1, "shared"))
 
 
 def test_a_rule_routing_into_another_parameter_is_not_expected(monkeypatch):
@@ -346,7 +373,7 @@ class _PartlyQuantizedModel(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList([nn.Module()])
         self.layers[0].indexer = nn.Module()
-        _packed_parameter(self.layers[0].indexer, "wk_weights_proj", 2)
+        _packed_parameter(self.layers[0].indexer, "wk_weights_proj", (0, 1))
         linear = self.layers[0].indexer.wk_weights_proj
         linear.weight_scale = nn.Parameter(torch.zeros(1, HIDDEN_SIZE))
         linear.weight_scale.weight_loader = lambda param, tensor, shard_id=None: None
@@ -420,7 +447,7 @@ class _MoEModel(nn.Module):
         layer.mlp = nn.Module()
         layer.mlp.experts = _Experts(local_experts)
         layer.mlp.shared_experts = nn.Module()
-        _packed_parameter(layer.mlp.shared_experts, "gate_up_proj", 2)
+        _packed_parameter(layer.mlp.shared_experts, "gate_up_proj", (0, 1))
         self.layers.append(layer)
 
     def get_expert_mapping(self):
