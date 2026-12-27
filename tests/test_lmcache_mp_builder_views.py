@@ -442,3 +442,104 @@ def test_mla_builder_publishes_fp4_index_scale_plane_to_lmcache_mp(
         view[1].copy_(saved)
         physical = regions[i][1][1].view(torch.uint8).flatten()
         torch.testing.assert_close(physical, saved.flatten(), rtol=0, atol=0)
+
+
+@pytest.fixture(scope="module")
+def loop_builder_cls(mla_builder_cls):
+    def noop(*args, **kwargs):
+        return None
+
+    package = "atom.model_ops.attentions"
+    replacements = {
+        "aiter": _module(
+            "aiter", get_mla_metadata_info_v1=noop, get_mla_metadata_v1=noop
+        ),
+        "atom.model_ops.attention_mla": _module(
+            "atom.model_ops.attention_mla",
+            _MLA_SPLIT_BUDGET_AUTO=-1,
+            MLAAttention=type("MLAAttention", (), {}),
+        ),
+        f"{package}.sparse_mla_head_groups": _module(
+            f"{package}.sparse_mla_head_groups", sparse_prefill_kv_granularity=noop
+        ),
+        f"{package}.window_append": _module(
+            f"{package}.window_append", append_window_slots=noop
+        ),
+        f"{package}.aiter_mla": _module(
+            f"{package}.aiter_mla",
+            MLA_ROWS="kv",
+            AiterMLABackend=type("AiterMLABackend", (), {}),
+            AiterMLAMetadataBuilder=mla_builder_cls,
+        ),
+        f"{package}.backends": _builder_bases(),
+        "atom.utils": _module("atom.utils", CpuGpuBuffer=type("CpuGpuBuffer", (), {})),
+        "atom.utils.forward_context": _module(
+            "atom.utils.forward_context",
+            AttentionMetaData=type("AttentionMetaData", (), {}),
+            get_forward_context=noop,
+        ),
+    }
+    return _load_source_module(
+        f"{package}._loop_mla_page_view_test",
+        "atom/model_ops/attentions/loop_mla.py",
+        replacements,
+    ).LoopMLAMetadataBuilder
+
+
+def _loop_builder(loop_builder_cls, connector):
+    """Three layers, the second run twice, and one MTP layer: five KV rows."""
+    pool = MlaKvPool(
+        layers=5,
+        block_size=64,
+        entry_dim=7,
+        kv_dtype=torch.float16,
+        index_layers=2,
+        index_rows_per_block=64,
+        index_head_dim=128,
+        index_fp4=True,
+        index_layout="preshuffle",
+    )
+    pool.allocate(2, "cpu")
+    builder = loop_builder_cls.__new__(loop_builder_cls)
+    builder.kv_pool = pool
+    builder._indexer_fp4 = True
+    builder.model_runner = SimpleNamespace(
+        # What the shared exporter numbers one KV row a layer by.
+        index_cache_layer_ids=(0, 1),
+        config=SimpleNamespace(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=1,
+            hf_config=SimpleNamespace(num_hidden_layers=3),
+            kv_transfer_config={"kv_connector": connector, "kv_role": "offload"},
+        ),
+    )
+    return builder
+
+
+def test_loop_builder_publishes_both_cycles_rows_to_lmcache_mp(loop_builder_cls):
+    builder = _loop_builder(loop_builder_cls, "lmcache_mp")
+
+    transfer = builder.get_kv_transfer_tensors()
+    transfer.set_block_count(2)
+
+    roles = [region.semantic_role for region in transfer.block_regions]
+    assert roles.count("mla.kv") == 5
+    assert transfer.block_region_consumer_indices is None
+    # One copy for the TP group.
+    assert transfer.tp_replication_factor == 4
+    _assert_region_view_geometry(transfer)
+    # An index block: 4 x 64 x 16 packed bytes and 4 x 64 e8m0 exponents.
+    cache_views = _build_cache_views(transfer, num_blocks=2)
+    assert cache_views.bytes_per_block == 5 * 64 * 7 * 2 + 2 * (4096 + 256)
+    for row in range(5):
+        transfer.block_tensor_views[row][1].fill_(row + 1)
+    for row in range(5):
+        kv = builder.kv_pool.layer("kv", row)[1].view(torch.uint8)
+        assert torch.all(kv == row + 1)
+
+
+def test_loop_builder_publishes_nothing_to_in_process_offload(loop_builder_cls):
+    """Its dense codec reads `kv_cache_data`, not regions."""
+    builder = _loop_builder(loop_builder_cls, "lmcache_offload")
+
+    assert builder.get_kv_transfer_tensors() is None

@@ -1917,14 +1917,54 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             index_scale=index_scale if runner.has_mla_indexer else None,
         )
 
-    def get_kv_transfer_tensors(self):
+    def _pool_pages(self):
+        """Every row of the pool as a PAGE region, and the index-cache rows
+        among them."""
         from atom.kv_transfer.disaggregation.page_region import page_region
         from atom.kv_transfer.disaggregation.types import (
             INDEX_CACHE_ROLE,
             MLA_KV_ROLE,
+            PageRegion,
+        )
+
+        # A row of each is one scheduler block, so `stride(0)` is already the
+        # bytes a transfer moves per block -- no `block_ratio` after the fact,
+        # and no per-field override to keep in step with the pooling ones.
+        # DCP PD still dispatches on the two collapsed roles (`mla.kv` /
+        # `dsa.index_cache`) rather than the pool's per-layer names.
+        pages: list[PageRegion] = []
+        index_tensors: list[torch.Tensor] = []
+        for role, t in self.kv_pool.region_tensors():
+            if role.startswith("index."):
+                pages.append(page_region(t, semantic_role=INDEX_CACHE_ROLE))
+                index_tensors.append(t)
+                continue
+            pages.append(
+                page_region(
+                    t,
+                    semantic_role=(
+                        MLA_KV_ROLE if role.startswith("kv.") else f"mla.{role}"
+                    ),
+                )
+            )
+        return pages, index_tensors
+
+    def _page_tp_replication(self) -> int:
+        """TP ranks holding the same PAGE bytes.
+
+        MLA's latent projection is replicated across TP. Sparse MLA's index-key
+        projection/cache is replicated as well; only the query heads and
+        absorbed KV-B/output projections are TP-sharded. DCP shards the token
+        axis, so its PAGE bytes must stay per rank."""
+        config = self.model_runner.config
+        if int(getattr(config, "decode_context_parallel_size", 1) or 1) > 1:
+            return 1
+        return int(getattr(config, "tensor_parallel_size", 1) or 1)
+
+    def get_kv_transfer_tensors(self):
+        from atom.kv_transfer.disaggregation.types import (
             KVTransferRegion,
             KVTransferTensors,
-            PageRegion,
         )
 
         runner = self.model_runner
@@ -1980,27 +2020,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # hybrid caches for fewer layers than the model has, and the consumer
         # indices below are positions in the allocated rows.
         num_layers = self.kv_pool.layers
-        index_tensors: list[torch.Tensor] = []
-
-        # A row of each is one scheduler block, so `stride(0)` is already the
-        # bytes a transfer moves per block -- no `block_ratio` after the fact,
-        # and no per-field override to keep in step with the pooling ones.
-        # DCP PD still dispatches on the two collapsed roles (`mla.kv` /
-        # `dsa.index_cache`) rather than the pool's per-layer names.
-        pages: list[PageRegion] = []
-        for role, t in self.kv_pool.region_tensors():
-            if role.startswith("index."):
-                pages.append(page_region(t, semantic_role=INDEX_CACHE_ROLE))
-                index_tensors.append(t)
-                continue
-            pages.append(
-                page_region(
-                    t,
-                    semantic_role=(
-                        MLA_KV_ROLE if role.startswith("kv.") else f"mla.{role}"
-                    ),
-                )
-            )
+        pages, index_tensors = self._pool_pages()
 
         block_region_consumer_indices = None
         index_cache_layer_ids = getattr(runner, "index_cache_layer_ids", ())
@@ -2181,16 +2201,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             index_staging_chunk_pages=index_staging_chunk_pages,
             prepare_sharded_index=prepare_sharded_index,
             gather_sharded_index=gather_sharded_index,
-            # MLA's latent projection is replicated across TP. Sparse MLA's
-            # index-key projection/cache is replicated as well; only the query
-            # heads and absorbed KV-B/output projections are TP-sharded.
-            # DCP shards the token axis, so its PAGE bytes must stay per rank.
-            tp_replication_factor=(
-                1
-                if int(getattr(runner.config, "decode_context_parallel_size", 1) or 1)
-                > 1
-                else int(getattr(runner.config, "tensor_parallel_size", 1) or 1)
-            ),
+            tp_replication_factor=self._page_tp_replication(),
         )
 
     def _build_dcp_indexer_prefill_meta(self, attn_metadata, bs: int, prefix: str):

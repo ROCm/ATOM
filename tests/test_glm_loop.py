@@ -215,7 +215,7 @@ def test_modes_that_split_the_loop_are_refused():
         "prefill context parallel",
         "decode context parallel",
         "TBO",
-        "KV transfer other than lmcache_offload",
+        "KV transfer other than LMCache offload",
     ]
 
 
@@ -234,12 +234,12 @@ def test_modes_that_split_the_loop_are_refused():
             },
             False,
         ),
-        ({"kv_connector": "lmcache_mp", "kv_role": "offload"}, False),
+        ({"kv_connector": "lmcache_mp", "kv_role": "offload"}, True),
         ({"kv_connector": "mooncake_store", "kv_role": "offload"}, False),
         ({"kv_connector": "no-such-connector", "kv_role": "offload"}, False),
     ],
 )
-def test_only_lmcache_offload_carries_the_loops_kv_rows(kv_transfer_config, served):
+def test_only_lmcache_carries_the_loops_kv_rows(kv_transfer_config, served):
     config = SimpleNamespace(
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
@@ -248,7 +248,7 @@ def test_only_lmcache_offload_carries_the_loops_kv_rows(kv_transfer_config, serv
         enable_tbo_decode=False,
         kv_transfer_config=kv_transfer_config,
     )
-    refused = [] if served else ["KV transfer other than lmcache_offload"]
+    refused = [] if served else ["KV transfer other than LMCache offload"]
     assert _looped_decoder_refusals(config) == refused
 
 

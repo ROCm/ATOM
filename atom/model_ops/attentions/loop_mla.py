@@ -391,9 +391,22 @@ class LoopMLAMetadataBuilder(AiterMLAMetadataBuilder):
             )
         return tensor
 
-    def get_kv_transfer_tensors(self) -> None:
-        """No region: the P/D layouts hold one KV row a layer, and `Config`
-        refuses them for a looped decoder. LMCache offload reads none: its
-        dense codec stores a block of every row in `kv_cache_data`, both
-        cycles' among them."""
-        return
+    def get_kv_transfer_tensors(self):
+        """Every row of the pool, for a transport that copies whole blocks of
+        whatever is published (`lmcache_mp`). None for `lmcache_offload`, whose
+        dense codec stores a block of every row in `kv_cache_data`. The P/D
+        layouts number one KV row a layer; `Config` refuses them."""
+        from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+        from atom.kv_transfer.disaggregation.types import KVTransferTensors
+
+        if (
+            self.kv_pool is None
+            or not KVConnectorFactory.topology_region_readers_copy_whole_blocks(
+                self.model_runner.config
+            )
+        ):
+            return None
+        pages, _ = self._pool_pages()
+        return KVTransferTensors(
+            pages=pages, tp_replication_factor=self._page_tp_replication()
+        )
