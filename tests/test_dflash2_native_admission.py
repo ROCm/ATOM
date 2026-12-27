@@ -429,3 +429,20 @@ def test_plugin_mode_gives_a_dflash2_draft_the_dflash2_profile(monkeypatch, tmp_
     assert muse.block_drafter_profile is MUSE_DFLASH2_BLOCK_DRAFTER
     assert is_muse_dflash2_draft(muse)
     assert not spec_uses_dflash2(muse)
+
+
+def test_a_draft_config_naming_no_architecture_is_refused_by_name():
+    """A `PretrainedConfig` without architectures holds None there, read as
+    naming none: --method dflash refuses it for its architecture."""
+    from transformers import PretrainedConfig
+
+    draft = PretrainedConfig()
+    assert draft.architectures is None
+
+    with pytest.raises(ValueError, match=r"requires draft architecture .*, got \(\)"):
+        SpeculativeConfig(
+            method="dflash",
+            model="draft",
+            num_speculative_tokens=3,
+            draft_model_hf_config=draft,
+        )
