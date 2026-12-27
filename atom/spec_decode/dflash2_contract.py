@@ -474,9 +474,10 @@ def validate_dflash2_admission(
     """Validate DFlash2 before framework model weights or caches are allocated:
     the published profile the pair resolves to, on a deployment it serves.
 
-    `target_dtype` is the dtype the target model runs in. A caller that leaves
-    it None checks the profile's `target_dtype` where it arms the taps (the
-    vLLM plugin's target, through `set_aux_hidden_state_layers`)."""
+    `target_dtype` is the dtype the target model runs in. A caller that does
+    not know it (a plugin host, which resolves its own) passes None; the
+    target then refuses a wrong dtype where it arms its taps (GLM-5.3-Flash's
+    `Glm5NextModel.set_aux_hidden_state_layers`)."""
     profile = resolve_dflash2_profile(draft_config, target_config)
     if (
         profile.target_dtype is not None

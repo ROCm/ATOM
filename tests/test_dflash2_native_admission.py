@@ -138,9 +138,15 @@ def _config(speculative_config, hf_config, torch_dtype=torch.bfloat16):
 
 
 @pytest.mark.parametrize("torch_dtype", [torch.bfloat16, torch.float16])
-def test_native_admission_holds_glm53_flash_to_a_bf16_target(torch_dtype):
-    # Config hands admission the dtype the target runs in; GLM-5.3-Flash's
-    # profile reads its taps as bf16, with no per-step check.
+@pytest.mark.parametrize("plugin", [False, True], ids=["native", "plugin"])
+def test_native_admission_holds_glm53_flash_to_a_bf16_target(
+    monkeypatch, torch_dtype, plugin
+):
+    # Native Config hands admission the dtype the target runs in;
+    # GLM-5.3-Flash's profile reads its taps as bf16, with no per-step check.
+    # A plugin host resolves its own dtype, so its target checks the taps
+    # where it arms them instead.
+    monkeypatch.setattr("atom.config.is_plugin_mode", lambda: plugin)
     draft, target = dflash2_profile_configs("glm53_flash")
     spec = SimpleNamespace(
         draft_model_hf_config=draft,
@@ -149,7 +155,7 @@ def test_native_admission_holds_glm53_flash_to_a_bf16_target(torch_dtype):
     )
     config = _config(spec, target, torch_dtype)
     config.tensor_parallel_size = 4
-    if torch_dtype is torch.float16:
+    if torch_dtype is torch.float16 and not plugin:
         with pytest.raises(ValueError, match="requires a torch.bfloat16 target"):
             config._dflash2_admission()
     else:

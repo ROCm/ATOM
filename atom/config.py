@@ -4494,7 +4494,9 @@ class Config:
             decode_context_parallel_size=self.decode_context_parallel_size,
             enable_tbo=self.enable_tbo or self.enable_tbo_decode,
             kv_transfer_config=self.kv_transfer_config,
-            target_dtype=self.torch_dtype,
+            # A plugin host runs the target in its own resolved dtype, not
+            # the checkpoint's; the target checks its taps where it arms them.
+            target_dtype=None if is_plugin_mode() else self.torch_dtype,
             **draft_modality_flags(
                 spec.draft_model_hf_config, is_multimodal=spec.draft_is_multimodal
             ),
