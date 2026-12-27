@@ -641,16 +641,20 @@ def _multi_layer_kv_norm_rope_cache_kernel(
     )
 
 
-def _uniform_layer_step(tensors) -> int | None:
-    """The element distance between consecutive tensors of one dtype and one
-    stride set, views of one storage, if it is the same for all of them (and
-    they are all set); else None. One storage: the plan keeps only the first
-    tensor, so another layer's own allocation could be freed under it (and
-    any two allocations are one uniform distance apart)."""
+def uniform_layer_step(tensors) -> int | None:
+    """The element distance between consecutive tensors of one dtype, shape
+    and stride set, views of one storage, if it is the same for all of them
+    (and they are all set); else None. One storage: the plan keeps only the
+    first tensor, so another layer's own allocation could be freed under it
+    (and any two allocations are one uniform distance apart). One shape: a
+    multi-layer launch takes every layer's extent from the first's."""
     if any(t is None for t in tensors):
         return None
     t0 = tensors[0]
-    if any(t.dtype != t0.dtype or t.stride() != t0.stride() for t in tensors):
+    if any(
+        t.dtype != t0.dtype or t.shape != t0.shape or t.stride() != t0.stride()
+        for t in tensors
+    ):
         return None
     base = t0.untyped_storage().data_ptr()
     if any(t.untyped_storage().data_ptr() != base for t in tensors):
@@ -691,13 +695,13 @@ def multi_layer_kv_write(
     when the pool is bound: it reads the views' addresses."""
     fp8 = kv_cache_dtype == "fp8"
     steps = [
-        _uniform_layer_step([c[0] for c in caches]),
-        _uniform_layer_step([c[1] for c in caches]),
+        uniform_layer_step([c[0] for c in caches]),
+        uniform_layer_step([c[1] for c in caches]),
     ]
     steps += (
         [
-            _uniform_layer_step([c[2] for c in caches]),
-            _uniform_layer_step([c[3] for c in caches]),
+            uniform_layer_step([c[2] for c in caches]),
+            uniform_layer_step([c[3] for c in caches]),
         ]
         if fp8
         else [0, 0]

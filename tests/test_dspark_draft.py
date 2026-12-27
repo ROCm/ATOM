@@ -711,6 +711,27 @@ def test_multi_layer_kv_write_refuses_uneven_or_missing_views():
     assert plan(no_scales, "auto") is not None  # a bf16 cache has no scales
 
 
+def test_uniform_layer_step_needs_one_pool_and_one_fixed_step():
+    """`uniform_layer_step`, the layer stride the MiniMax-M3 and DFlash2
+    multi-layer K/V writes both plan with: one storage, one dtype, shape and
+    stride set, one distance; a single layer is step 0."""
+    import torch
+
+    with atom_without_aiter() as load:
+        step = load("atom.model_ops.triton_fused_qkv_norm_rope_cache")
+    step = step.uniform_layer_step
+    pool = torch.zeros(4, 3, 5)
+    assert step([pool[i] for i in range(4)]) == 15
+    assert step([pool[0]]) == 0
+    assert step([pool[3], pool[2]]) == -15  # the caller refuses a negative step
+    assert step([pool[0], pool[1], pool[3]]) is None  # uneven
+    assert step([pool[0], pool[1, :2]]) is None  # another shape
+    assert step([pool[0], pool[1].view(torch.int32)]) is None  # another dtype
+    assert step([pool[0], pool.view(4, 5, 3).transpose(1, 2)[1]]) is None  # strides
+    assert step([pool[0], torch.zeros(3, 5)]) is None  # another storage
+    assert step([pool[0], None]) is None  # unset
+
+
 def test_m3_fused_ctx_rope_launches_once_planned_or_declines(monkeypatch):
     """`MiniMaxM3DSpark._fused_ctx_rope`: built alike over one pool, the
     layers' K/V go out in one launch whose plan is built once per bound pool;
