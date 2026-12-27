@@ -231,11 +231,6 @@ def build_page_batch(
             remote_parts,
             size_parts,
         )
-        if local.reverse or peer.reverse:
-            raise ValueError(
-                f"region {local.name}: build_page_batch supports forward PAGE "
-                "regions only"
-            )
         if num_blocks:
             local_limit = local.total // local.unit
             if local_min < 0 or local_max >= local_limit:

@@ -1636,11 +1636,12 @@ class ModelRunner:
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
-        # 0. Join any offload connector's copy threads. Its ThreadPoolExecutors
-        #    are non-daemon, so leaving them running wedges interpreter shutdown
-        #    or races an in-flight copy against atexit. Must run BEFORE the KV
-        #    pool it copies out of is dropped and before the dist env goes away.
-        #    Guarded: only offload workers define close() (moriio etc. do not).
+        # 0. Close any connector that owns worker threads or fabric sessions.
+        #    Their ThreadPoolExecutors are non-daemon, so leaving them running
+        #    wedges interpreter shutdown or races an in-flight copy against
+        #    atexit. Must run BEFORE the KV pool is dropped and before the dist
+        #    env goes away. Guarded: connectors without teardown hooks (e.g.
+        #    RDMA moriio, mooncake) do not define close().
         connector = get_kvconnector()
         close = getattr(connector, "close", None) if connector is not None else None
         if callable(close):

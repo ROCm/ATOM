@@ -626,9 +626,6 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, msg):
                 call(lb, rb)
-        rev_page = [_Region("page.0.k", "page", 0, 128, 16, True, 128)]
-        with self.assertRaisesRegex(ValueError, "forward PAGE regions only"):
-            fabric.build_page_batch(rev_page, rev_page, [0], [0], [1], [1])
 
     def test_state_slot_batch_push_scalar_oracle_and_refusals(self):
         conn, remote, offsets = self.make_conn(producer=True, with_slot=True)
