@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import dis
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -45,6 +44,9 @@ class _IterableLayers(nn.Module):
     def __iter__(self):
         return iter(self._layers)
 
+    def __len__(self):
+        return len(self._layers)
+
     def __getitem__(self, _index):
         raise AssertionError("Qwen3Next forward must not index its layer container")
 
@@ -66,39 +68,37 @@ def _model(qwen3_next, aux_layers):
     return model
 
 
-def test_no_capture_forward_keeps_all_capture_work_off_hot_path(monkeypatch):
+def test_aux_taps_run_only_on_the_armed_layers(monkeypatch):
     qwen3_next = _qwen3_next()
     monkeypatch.setattr(
         qwen3_next,
         "get_pp_group",
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
+    tapped = []
+    original = _Layer.aux_hidden_state
+
+    def spy(layer, output):
+        tapped.append(layer.layer_id)
+        return original(layer, output)
+
+    monkeypatch.setattr(_Layer, "aux_hidden_state", spy)
     model = _model(qwen3_next, ())
-    executed = []
-    instructions = {
-        instruction.offset: instruction.opname
-        for instruction in dis.get_instructions(qwen3_next.Qwen3NextModel.forward)
-    }
+    input_ids = torch.zeros(2, dtype=torch.long)
+    positions = torch.arange(2)
 
-    def trace(frame, event, _arg):
-        if frame.f_code is qwen3_next.Qwen3NextModel.forward.__code__:
-            frame.f_trace_opcodes = True
-            if event == "opcode":
-                executed.append(instructions[frame.f_lasti])
-        return trace
+    output = qwen3_next.Qwen3NextModel.forward(model, input_ids, positions)
 
-    sys.settrace(trace)
-    try:
-        output = qwen3_next.Qwen3NextModel.forward(
-            model, torch.zeros(2, dtype=torch.long), torch.arange(2)
-        )
-    finally:
-        sys.settrace(None)
+    assert isinstance(output, torch.Tensor)
+    torch.testing.assert_close(output, torch.full((2, 4), 9.0))
+    assert tapped == []
+
+    model.set_aux_hidden_state_layers((1, 3))
+    output, aux = qwen3_next.Qwen3NextModel.forward(model, input_ids, positions)
 
     torch.testing.assert_close(output, torch.full((2, 4), 9.0))
-    assert "BINARY_SUBSCR" not in executed
-    assert "BUILD_LIST" not in executed
-    assert "CONTAINS_OP" not in executed
+    assert tapped == [1, 3]
+    assert len(aux) == 2
 
 
 def test_capture_forward_accepts_iterable_layers_and_uses_one_based_ids(monkeypatch):
