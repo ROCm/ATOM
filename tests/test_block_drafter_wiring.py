@@ -12,6 +12,7 @@ from aiter_stub import atom_under_stubs
 
 class _Profile:
     proposer_class = "atom.spec_decode.dspark_proposer.DFlash2Proposer"
+    draft_block_has_anchor = False
 
     def __init__(self, query_bonus=1):
         self.query_bonus = query_bonus
@@ -73,14 +74,15 @@ def test_proposer_query_rows_come_from_registered_profile():
     assert profile.calls == [7]
 
 
-# (proposer class, profile, window_size, draft_block_has_anchor, rows past
-# mtp_k): plain DSpark stages main's mtp_k rows, a window caps them, Muse's
-# block adds its anchor row, and native DFlash2 its bonus row.
+# (proposer class, profile, window_size, rows past mtp_k): plain DSpark
+# stages main's mtp_k rows, a window caps them, Muse's block adds its anchor
+# row (its profile's `draft_block_has_anchor`), and native DFlash2 its bonus
+# row.
 _STAGING_WIDTHS = {
-    "plain_dspark": ("DSparkProposer", "DSPARK_BLOCK_DRAFTER", None, False, 0),
-    "windowed_dspark": ("DSparkProposer", "DSPARK_BLOCK_DRAFTER", 3, False, 0),
-    "muse_dflash2": ("DSparkProposer", "DSPARK_BLOCK_DRAFTER", None, True, 1),
-    "native_dflash2": ("DFlash2Proposer", "DFLASH2_BLOCK_DRAFTER", None, False, 1),
+    "plain_dspark": ("DSparkProposer", "DSPARK_BLOCK_DRAFTER", None, 0),
+    "windowed_dspark": ("DSparkProposer", "DSPARK_BLOCK_DRAFTER", 3, 0),
+    "muse_dflash2": ("DSparkProposer", "MUSE_DFLASH2_BLOCK_DRAFTER", None, 1),
+    "native_dflash2": ("DFlash2Proposer", "DFLASH2_BLOCK_DRAFTER", None, 1),
 }
 
 
@@ -90,9 +92,7 @@ def test_pooled_block_tail_stages_each_drafters_width(monkeypatch, flavor, mtp_k
     """`_pooled_block_tail` on CPU tensors (its torch branch, not the Triton
     kernel): each request's context is its anchor, plus one, plus the block
     rows, and the block is exactly as wide as the drafter's own width."""
-    class_name, profile_name, window_size, has_anchor, extra_rows = _STAGING_WIDTHS[
-        flavor
-    ]
+    class_name, profile_name, window_size, extra_rows = _STAGING_WIDTHS[flavor]
     with atom_under_stubs() as load:
         proposer_module = load("atom.spec_decode.dspark_proposer")
         profile = getattr(load("atom.spec_decode.block_drafter"), profile_name)
@@ -120,7 +120,6 @@ def test_pooled_block_tail_stages_each_drafters_width(monkeypatch, flavor, mtp_k
 
     model = SimpleNamespace(
         window_size=window_size,
-        draft_block_has_anchor=has_anchor,
         block_attention_is_mla=False,
         kv_pool_spec=None,
         prepare_paged_block=prepare_paged_block,

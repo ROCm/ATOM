@@ -17,7 +17,12 @@ from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import Pool
 from atom.spec_decode import draft_window as dw
-from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+from atom.spec_decode.block_drafter import (
+    DFLASH2_BLOCK_DRAFTER,
+    DSPARK_BLOCK_DRAFTER,
+    MUSE_DFLASH2_BLOCK_DRAFTER,
+)
+from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE
 from atom.spec_decode.draft_kv import DRAFT_KV_ROWS, DraftKvBuilder
 from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
 
@@ -33,14 +38,23 @@ MUSE = dw.DraftWindow(
 )
 
 
-def _config(*, state=None, block=BLOCK, arch="DFlash2DraftModel", transfer=None):
+def _config(
+    *, state=None, block=BLOCK, arch=DRAFT_ARCHITECTURE, transfer=None, profile=None
+):
+    """Muse Spark's DFlash2 draft by default; another `arch` a DSpark draft."""
     draft = SimpleNamespace(
         architectures=[arch], sliding_window=WINDOW_TOKENS, num_key_value_heads=8
     )
+    if profile is None:
+        profile = (
+            MUSE_DFLASH2_BLOCK_DRAFTER
+            if arch == DRAFT_ARCHITECTURE
+            else DSPARK_BLOCK_DRAFTER
+        )
     spec = SimpleNamespace(
         draft_model_hf_config=draft,
         num_speculative_tokens=SPEC_TOKENS,
-        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+        block_drafter_profile=profile,
     )
     return SimpleNamespace(
         speculative_config=spec,
@@ -94,6 +108,17 @@ def test_each_slot_has_its_own_33_entries_past_the_null_entry():
 def test_the_dflash2_draft_is_a_windowed_draft():
     assert dw.windowed_draft(_config()) is not None
     assert dw.windowed_draft(_config(arch="K3DSparkModel")) is None
+
+
+def test_native_dflash2_shares_the_name_but_reads_no_window():
+    """The window tables key Muse's draft by the verdict `SpeculativeConfig`
+    registered, not the name alone: native DFlash2 (--method dflash) has it
+    too, reads no ring and is refused the window state."""
+    native = _config(profile=DFLASH2_BLOCK_DRAFTER, state=True)
+    assert dw.windowed_draft(native) is None
+    assert dw.draft_window(native) is None
+    assert dw.state_rebuild(native) is None
+    assert "sliding-window DSpark draft" in dw.draft_window_refusal(native)
 
 
 def test_muse_keeps_the_ring_unless_told_not_to():

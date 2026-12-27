@@ -16,21 +16,23 @@ from typing import Any
 import numpy as np
 
 from atom.model_engine.per_request_state import StateRebuild
+from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
 
 # Draft architectures whose block pass reads its window from a known page:
 # the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page, the
 # Kimi-K3.1 draft on a 64-token `unified_attention` page of its ring
 # (`dspark_window_ring`, which a Kimi target keeps in its KDA state slot);
 # Muse Spark's DFlash2 reads from the row itself (0), in the scheduler's blocks.
+# Every table here is read through `_window_architecture`.
 _WINDOW_READ_PAGES = {
     "DSparkMiniMaxDraftModel": 16,
     "K3DSparkGQASWAModel": 64,
-    "DFlash2DraftModel": 0,
+    DFLASH2_ARCHITECTURE: 0,
 }
 
 # Of those, the ones that keep the window as per-request state unless
 # `DSparkConfig.draft_window_state` says otherwise, when nothing refuses it.
-_WINDOW_STATE_DEFAULT = frozenset({"DFlash2DraftModel"})
+_WINDOW_STATE_DEFAULT = frozenset({DFLASH2_ARCHITECTURE})
 
 # Those whose KV connectors (offload tier, P/D) have been taught to move the ring.
 _WINDOW_CONNECTORS = frozenset({"DSparkMiniMaxDraftModel"})
@@ -38,7 +40,7 @@ _WINDOW_CONNECTORS = frozenset({"DSparkMiniMaxDraftModel"})
 # Those whose ring only an offload tier's state tier moves (the Mooncake Store's):
 # P/D transports have not been taught Muse Spark's, and a pipeline's stages have not
 # been run with it.
-_WINDOW_OFFLOAD_ONLY = frozenset({"DFlash2DraftModel"})
+_WINDOW_OFFLOAD_ONLY = frozenset({DFLASH2_ARCHITECTURE})
 
 
 logger = logging.getLogger("atom")
@@ -175,10 +177,23 @@ class DraftWindow:
         return np.where(keep, slots, -1)
 
 
+def _window_architecture(spec: Any) -> str | None:
+    """The architecture the window tables key `spec`'s draft by, or None. The
+    Muse Spark name is native DFlash2's too, which reads no window: it keys a
+    draft only where `SpeculativeConfig` registered Muse's
+    (`is_muse_dflash2_draft`)."""
+    from atom.config import is_muse_dflash2_draft
+
+    architectures = spec.draft_model_hf_config.architectures or ()
+    arch = architectures[0] if architectures else None
+    if arch == DFLASH2_ARCHITECTURE and not is_muse_dflash2_draft(spec):
+        return None
+    return arch
+
+
 def windowed_draft(config: Any) -> DraftWindow | None:
     """`config`'s draft window when its draft reads a sliding window, whether or
     not it is kept as per-request state (`draft_window`); None otherwise."""
-    from atom.config import spec_uses_dflash2
     from atom.plugin import is_plugin_mode
 
     spec = config.speculative_config
@@ -186,14 +201,10 @@ def windowed_draft(config: Any) -> DraftWindow | None:
         return None
     # The draft's architecture is the gate: every one in the table is DSpark.
     draft = spec.draft_model_hf_config
-    architectures = getattr(draft, "architectures", None) or ()
-    arch = architectures[0] if architectures else None
+    arch = _window_architecture(spec)
     page = _WINDOW_READ_PAGES.get(arch)
     window = int(getattr(draft, "sliding_window", None) or 0)
     if page is None or window <= 0:
-        return None
-    if spec_uses_dflash2(spec):
-        # Native DFlash2 shares Muse's architecture name but reads no ring.
         return None
     return DraftWindow(
         window=window,
@@ -254,8 +265,7 @@ def state_rebuild(config: Any) -> StateRebuild | None:
     window = draft_window(config)
     if window is None:
         return None
-    arch = config.speculative_config.draft_model_hf_config.architectures[0]
-    if arch in _WINDOW_OFFLOAD_ONLY:
+    if _window_architecture(config.speculative_config) in _WINDOW_OFFLOAD_ONLY:
         return None
     return StateRebuild(
         tokens=window.ring_tokens,
@@ -309,7 +319,7 @@ def draft_window_refusal(config: Any) -> str | None:
         KVConnectorFactory,
     )
 
-    arch = config.speculative_config.draft_model_hf_config.architectures[0]
+    arch = _window_architecture(config.speculative_config)
     leaves = KVConnectorFactory.leaf_connectors(config)
     if arch in _WINDOW_OFFLOAD_ONLY:
         if leaves is None:

@@ -17,11 +17,13 @@ import torch
 import torch as _torch
 from conftest import MockConfig
 
+from atom.model_engine import mixed_profile
 from atom.model_engine.scheduler import Scheduler
 from atom.spec_decode import dspark_verify
 from atom.spec_decode.block_drafter import (
     DFLASH2_BLOCK_DRAFTER,
     DSPARK_BLOCK_DRAFTER,
+    MUSE_DFLASH2_BLOCK_DRAFTER,
 )
 from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE
 from atom.spec_decode.dspark_scheduler import (
@@ -57,6 +59,20 @@ def test_dspark_block_profile_preserves_existing_geometry():
     assert not profile.text_only
 
 
+def test_muse_dflash2_block_profile_counts_its_anchor_row():
+    """Muse's block stages DSpark's rows, its anchor's among them
+    (`_bind_drafter_widths` drafts `mtp_k + 1`), and reserves one lookahead
+    position more than plain DSpark."""
+    profile = MUSE_DFLASH2_BLOCK_DRAFTER
+
+    assert profile.draft_block_has_anchor
+    assert profile.query_rows(8) == 8
+    assert profile.lookahead(7) == 8
+    assert profile.lookahead(0) == 0
+    assert not profile.text_only
+    assert profile.proposer_class == DSPARK_BLOCK_DRAFTER.proposer_class
+
+
 @pytest.mark.parametrize(
     ("profile", "expected"),
     [(DFLASH2_BLOCK_DRAFTER, 8), (DSPARK_BLOCK_DRAFTER, 7)],
@@ -81,13 +97,18 @@ def test_scheduler_reads_registered_block_drafter_lookahead(profile, expected):
 
 @pytest.mark.parametrize(
     ("profile", "expected"),
-    [(DFLASH2_BLOCK_DRAFTER, 8), (DSPARK_BLOCK_DRAFTER, 8)],
+    [
+        (DFLASH2_BLOCK_DRAFTER, 8),
+        (MUSE_DFLASH2_BLOCK_DRAFTER, 8),
+        (DSPARK_BLOCK_DRAFTER, 7),
+    ],
 )
-def test_scheduler_adds_the_anchor_row_only_for_muse_dflash2(profile, expected):
-    """The DFlash2 architecture name under the DSpark profile is Muse's draft,
-    whose block backbone also writes the anchor (one more lookahead row).
-    Native DFlash2 shares the name; its bonus row is already in its profile's
-    lookahead, so it gets no second one."""
+def test_scheduler_and_mixed_profile_reserve_one_lookahead(profile, expected):
+    """The DFlash2 architecture name is Muse's draft under its registered
+    profile, whose block backbone also writes the anchor (one more lookahead
+    row), and native DFlash2's under its own, whose bonus row is its one extra.
+    The scheduler and the mixed prefill/decode profile read the same
+    `draft_kv_lookahead`, so neither can reserve a row the other does not."""
     spec = SimpleNamespace(
         num_speculative_tokens=7,
         block_drafter_profile=profile,
@@ -95,9 +116,14 @@ def test_scheduler_adds_the_anchor_row_only_for_muse_dflash2(profile, expected):
     )
 
     scheduler = Scheduler(MockConfig(speculative_config=spec, num_kvcache_blocks=64))
+    runner = SimpleNamespace(
+        config=SimpleNamespace(speculative_config=spec),
+        drafter=SimpleNamespace(mtp_k=7),
+    )
 
     assert scheduler.draft_lookahead == expected
     assert scheduler.block_manager.draft_lookahead == expected
+    assert mixed_profile._profile_lookahead(runner) == expected
 
 
 def test_survival_is_cumprod_and_monotone():

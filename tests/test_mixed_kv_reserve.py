@@ -128,7 +128,6 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
             max_model_len=1048576,
             speculative_config=(
                 SimpleNamespace(
-                    use_dspark=lambda: True,
                     block_drafter_profile=DSPARK_BLOCK_DRAFTER,
                 )
                 if speculative
@@ -323,7 +322,6 @@ def test_budget_and_serving_prime_the_same_sequence(
             parallel_config=SimpleNamespace(data_parallel_size=2),
             pipeline_parallel_size=1,
             speculative_config=SimpleNamespace(
-                use_dspark=lambda: True,
                 block_drafter_profile=DSPARK_BLOCK_DRAFTER,
             ),
         ),
@@ -1023,7 +1021,6 @@ def test_mixed_profile_runs_the_pp_agreed_bound_probe_on_every_stage(
             enable_tbo_decode=False,
             speculative_config=SimpleNamespace(
                 num_speculative_tokens=6,
-                use_dspark=lambda: False,
                 block_drafter_profile=None,
             ),
         ),
@@ -1095,7 +1092,6 @@ def test_profile_addresses_include_full_draft_lookahead(
             max_model_len=max_len,
             max_num_seqs=8,
             speculative_config=SimpleNamespace(
-                use_dspark=lambda: block_drafter,
                 block_drafter_profile=(DSPARK_BLOCK_DRAFTER if block_drafter else None),
             ),
         ),
@@ -1129,7 +1125,6 @@ def test_profile_prefill_does_not_claim_verification_output_width(decodes):
             max_model_len=1048576,
             max_num_seqs=512,
             speculative_config=SimpleNamespace(
-                use_dspark=lambda: True,
                 block_drafter_profile=DSPARK_BLOCK_DRAFTER,
             ),
         ),
@@ -1158,7 +1153,6 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
         max_model_len=257,
         max_num_seqs=4,
         speculative_config=SimpleNamespace(
-            use_dspark=lambda: True,
             block_drafter_profile=DSPARK_BLOCK_DRAFTER,
         ),
         parallel_config=SimpleNamespace(data_parallel_size=2),
@@ -1350,7 +1344,6 @@ def test_long_context_work_is_bounded_without_reducing_query_shapes(
             max_model_len=1048576,
             max_num_seqs=max_seqs,
             speculative_config=SimpleNamespace(
-                use_dspark=lambda: True,
                 block_drafter_profile=DSPARK_BLOCK_DRAFTER,
             ),
         ),
@@ -1407,7 +1400,6 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         max_model_len=16384,
         speculative_config=(
             SimpleNamespace(
-                use_dspark=lambda: True,
                 block_drafter_profile=DSPARK_BLOCK_DRAFTER,
             )
             if confidence

@@ -616,7 +616,8 @@ class DSparkProposer(Drafter):
     def _bind_drafter_widths(self, model):
         """Compute the model's immutable block geometry once at construction."""
         window = getattr(model, "window_size", None)
-        if getattr(model, "draft_block_has_anchor", False):
+        profile = self.speculative_config.block_drafter_profile
+        if profile.draft_block_has_anchor:
             # The block's first row is the anchor itself (Muse DFlash2): it
             # drafts mtp_k proposals after it, uncapped by a window.
             draft_tokens = self.mtp_k + 1
@@ -624,7 +625,6 @@ class DSparkProposer(Drafter):
             draft_tokens = (
                 self.mtp_k if window is None else min(self.mtp_k, int(window))
             )
-        profile = self.speculative_config.block_drafter_profile
         self.draft_tokens_per_seq = draft_tokens
         self.query_rows_per_seq = profile.query_rows(draft_tokens)
         return model

@@ -14,7 +14,10 @@ import pytest
 from test_draft_kv_dtype import _config as _real_config
 
 from atom.config import Config, SpeculativeConfig, get_hf_config, spec_uses_dflash2
-from atom.spec_decode.block_drafter import DFLASH2_BLOCK_DRAFTER, DSPARK_BLOCK_DRAFTER
+from atom.spec_decode.block_drafter import (
+    DFLASH2_BLOCK_DRAFTER,
+    MUSE_DFLASH2_BLOCK_DRAFTER,
+)
 from atom.spec_decode.dflash2_contract import (
     DFLASH2_PROFILES,
     dflash2_max_proposals,
@@ -319,7 +322,7 @@ def test_dflash2_architecture_under_dspark_is_muse_spark_draft():
     spec = SpeculativeConfig.__new__(SpeculativeConfig)
     spec.method = "dspark"
     spec.draft_model_hf_config = hf
-    spec.block_drafter_profile = DSPARK_BLOCK_DRAFTER
+    spec.block_drafter_profile = MUSE_DFLASH2_BLOCK_DRAFTER
     assert is_muse_dflash2_draft(spec)
     assert not spec_uses_dflash2(spec)
     muse = SimpleNamespace(model_type="muse_spark_text", architectures=[])
@@ -344,7 +347,7 @@ def test_config_refuses_a_dflash2_draft_under_dspark_beside_a_non_muse_target(
         model=_checkpoint(tmp_path / "draft", _QWEN38_DRAFT),
         num_speculative_tokens=7,
     )
-    assert spec.block_drafter_profile is DSPARK_BLOCK_DRAFTER
+    assert spec.block_drafter_profile is MUSE_DFLASH2_BLOCK_DRAFTER
 
     with pytest.raises(ValueError, match="serve native DFlash2 with --method dflash"):
         _real_config(monkeypatch, hf_config=qwen38_target, speculative_config=spec)
@@ -423,6 +426,6 @@ def test_plugin_mode_gives_a_dflash2_draft_the_dflash2_profile(monkeypatch, tmp_
     muse = SpeculativeConfig(
         method="dspark", model=draft_path, num_speculative_tokens=7
     )
-    assert muse.block_drafter_profile is DSPARK_BLOCK_DRAFTER
+    assert muse.block_drafter_profile is MUSE_DFLASH2_BLOCK_DRAFTER
     assert is_muse_dflash2_draft(muse)
     assert not spec_uses_dflash2(muse)

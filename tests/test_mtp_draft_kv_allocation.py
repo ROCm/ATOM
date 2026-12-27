@@ -39,7 +39,6 @@ from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 def spec(k, dspark=False):
     return SimpleNamespace(
         num_speculative_tokens=k,
-        use_dspark=lambda: dspark,
         block_drafter_profile=DSPARK_BLOCK_DRAFTER if dspark else None,
         draft_model_hf_config=None,
     )

@@ -45,6 +45,7 @@ from atom.quant_spec import (
 from atom.spec_decode.block_drafter import (
     DFLASH2_BLOCK_DRAFTER,
     DSPARK_BLOCK_DRAFTER,
+    MUSE_DFLASH2_BLOCK_DRAFTER,
 )
 from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
 from atom.spec_decode.dflash2_contract import (
@@ -1465,14 +1466,10 @@ def spec_uses_block_drafter(speculative_config: Any) -> bool:
 def is_muse_dflash2_draft(speculative_config: Any) -> bool:
     """Whether the draft is Muse-Spark-Open's DFlash2 (--method dspark), which
     shares its architecture name with the native DFlash2 drafter (--method
-    dflash, `spec_uses_dflash2`). Muse's is a DSpark block drafter, so a
-    drafter without a block profile is never it."""
-    if not spec_uses_block_drafter(speculative_config) or spec_uses_dflash2(
-        speculative_config
-    ):
-        return False
-    draft = speculative_config.draft_model_hf_config
-    return DFLASH2_ARCHITECTURE in (getattr(draft, "architectures", None) or ())
+    dflash, `spec_uses_dflash2`): the verdict `SpeculativeConfig` registered."""
+    return (
+        resolve_block_drafter_profile(speculative_config) is MUSE_DFLASH2_BLOCK_DRAFTER
+    )
 
 
 def muse_dflash2_target_refusal(speculative_config: Any, hf_config: Any) -> str | None:
@@ -1855,7 +1852,8 @@ class SpeculativeConfig:
         # The architecture name is shared: under --method dspark it is the
         # Muse-Spark-Open DFlash2 draft (a standalone DSpark draft), under
         # --method dflash the native DFlash2 drafter. Decided here once; the
-        # rest of ATOM reads the registered profile (`spec_uses_dflash2`).
+        # rest of ATOM reads the registered profile (`spec_uses_dflash2`,
+        # `is_muse_dflash2_draft`).
         is_dflash2 = self.method == "dflash" and architectures == (
             DFLASH2_ARCHITECTURE,
         )
@@ -1872,7 +1870,13 @@ class SpeculativeConfig:
         if is_dflash2:
             self.block_drafter_profile = DFLASH2_BLOCK_DRAFTER
         elif self.use_dspark():
-            self.block_drafter_profile = DSPARK_BLOCK_DRAFTER
+            # Any other draft of the name is Muse-Spark-Open's DFlash2
+            # (`is_muse_dflash2_draft`).
+            self.block_drafter_profile = (
+                MUSE_DFLASH2_BLOCK_DRAFTER
+                if DFLASH2_ARCHITECTURE in architectures
+                else DSPARK_BLOCK_DRAFTER
+            )
 
         if self.method == "eagle3":
             # MLA drafts (kv_lora_rank set) route to Eagle3DeepseekMLAModel

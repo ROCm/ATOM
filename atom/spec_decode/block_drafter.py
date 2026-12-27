@@ -19,19 +19,39 @@ class BlockDrafterProfile:
     query_row_bonus: int
     text_only: bool
     proposer_class: str
+    # The block's first row is the anchor itself (Muse-Spark-Open's DFlash2):
+    # the block drafts every speculative token after it, uncapped by a window.
+    draft_block_has_anchor: bool = False
 
     def query_rows(self, draft_tokens: int) -> int:
         return max(0, int(draft_tokens)) + self.query_row_bonus
 
-    def lookahead(self, draft_tokens: int) -> int:
-        draft_tokens = max(0, int(draft_tokens))
-        return self.query_rows(draft_tokens) if draft_tokens else 0
+    def lookahead(self, num_speculative_tokens: int) -> int:
+        """KV positions past `len(seq)` one forward's block writes
+        (`block_manager.draft_kv_lookahead`): the block's query rows, the
+        anchor row among them where the block has one; none without a
+        speculative token."""
+        num_speculative_tokens = max(0, int(num_speculative_tokens))
+        if not num_speculative_tokens:
+            return 0
+        return self.query_rows(
+            num_speculative_tokens + int(self.draft_block_has_anchor)
+        )
 
 
 DSPARK_BLOCK_DRAFTER = BlockDrafterProfile(
     query_row_bonus=0,
     text_only=False,
     proposer_class="atom.spec_decode.dspark_proposer.DSparkProposer",
+)
+
+# Muse-Spark-Open's DFlash2 draft (--method dspark): a DSpark block drafter whose
+# architecture name is native DFlash2's (`DFLASH2_BLOCK_DRAFTER`).
+MUSE_DFLASH2_BLOCK_DRAFTER = BlockDrafterProfile(
+    query_row_bonus=0,
+    text_only=False,
+    proposer_class="atom.spec_decode.dspark_proposer.DSparkProposer",
+    draft_block_has_anchor=True,
 )
 
 DFLASH2_BLOCK_DRAFTER = BlockDrafterProfile(

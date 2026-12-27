@@ -209,7 +209,11 @@ def draft_kv_lookahead(
     (`DSparkProposer._build_paged_block_metadata`). The anchor is at most
     `C - 1`, so it writes through `C + k - 1` and needs `k` positions past
     `len(seq)` -- one more than the serial count. A block that starts at the
-    bonus token (DFlash2) writes `anchor + 1 .. anchor + 1 + k`, so `k + 1`.
+    bonus token (DFlash2) writes `anchor + 1 .. anchor + 1 + k`, so `k + 1`,
+    as does one whose block carries the anchor's row beside its `k`
+    predictions (Muse-Spark-Open's DFlash2, `k + 1` rows). The profile's
+    `lookahead` is that count, the one every reader (`Scheduler`,
+    `mixed_profile`) takes through here.
 
     A position past the row's allocated blocks resolves to physical block 0
     through the zeroed block-table tail. PAGE-capable pools keep that block

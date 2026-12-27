@@ -35,11 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from atom.config import (
-    Config,
-    is_muse_dflash2_draft,
-    resolve_block_drafter_profile,
-)
+from atom.config import Config, resolve_block_drafter_profile
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
@@ -1314,15 +1310,11 @@ class Scheduler:
         # Positions past `len(seq)` each forward's draft round writes KV to.
         # Allocated before the forward, with the step's own blocks: see
         # `draft_kv_lookahead` for the arithmetic and what an unallocated one
-        # costs.
+        # costs. A P/D producer's `mtp_k` is 0, so it reserves none.
         self.draft_lookahead = draft_kv_lookahead(
             self.mtp_k,
             profile=block_profile,
         )
-        if self.use_spec and is_muse_dflash2_draft(config.speculative_config):
-            # Muse's block backbone writes the anchor as well as K predictions
-            # (native DFlash2's bonus row is in its profile's lookahead).
-            self.draft_lookahead += 1
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)
         # A P/D producer hands each request off after its first token (`add`
