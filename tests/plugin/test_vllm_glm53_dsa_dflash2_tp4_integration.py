@@ -167,7 +167,7 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
 
     target_config = AutoConfig.from_pretrained(_TARGET, trust_remote_code=True)
     draft_config = AutoConfig.from_pretrained(_DRAFT, trust_remote_code=True)
-    geometry = validate_dflash2_admission(
+    admitted = validate_dflash2_admission(
         draft_config,
         target_config,
         _WIDTH,
@@ -175,10 +175,10 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
         enable_expert_parallel=False,
         decode_context_parallel_size=1,
     )
-    assert geometry.profile.profile_id == "glm53"
-    assert geometry.target_layer_ids == (5, 19, 33, 47, 61, 75)
-    assert geometry.tap_width == 6 * 6144
-    assert geometry.num_hidden_layers == 6
+    assert admitted.profile_id == "glm53"
+    assert admitted.target_layer_ids == (5, 19, 33, 47, 61, 75)
+    assert admitted.tap_width == 6 * 6144
+    assert admitted.num_hidden_layers == 6
     assert target_config.kv_lora_rank + target_config.qk_rope_head_dim == 576
     assert target_config.index_head_dim == 128
     assert target_config.index_topk == 2048

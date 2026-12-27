@@ -181,7 +181,7 @@ def test_real_tp4_minimax_capture_verify_commit_relocate_and_restore(tmp_path):
 
     target_config = AutoConfig.from_pretrained(_TARGET, trust_remote_code=True)
     draft_config = AutoConfig.from_pretrained(_DRAFT, trust_remote_code=True)
-    geometry = validate_dflash2_admission(
+    admitted = validate_dflash2_admission(
         draft_config,
         target_config,
         _WIDTH,
@@ -189,10 +189,10 @@ def test_real_tp4_minimax_capture_verify_commit_relocate_and_restore(tmp_path):
         enable_expert_parallel=False,
         decode_context_parallel_size=1,
     )
-    assert geometry.profile.profile_id == "minimax_m31_flash"
-    assert geometry.target_layer_ids == (5, 16, 26, 37, 47, 58)
-    assert geometry.tap_width == 6 * 6144
-    assert geometry.selector_top_k == 32
+    assert admitted.profile_id == "minimax_m31_flash"
+    assert admitted.target_layer_ids == (5, 16, 26, 37, 47, 58)
+    assert admitted.tap_width == 6 * 6144
+    assert admitted.selector_top_k == 32
     text_config = target_config.get_text_config()
     sparse = text_config.sparse_attention_config
     assert sparse["sparse_block_size"] == 128

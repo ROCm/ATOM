@@ -50,7 +50,7 @@ def test_glm53_public_profile_and_near_misses_are_exact():
     assert profile.block_size == 8
     assert profile.tap_width == 20480
 
-    geometry = validate_dflash2_admission(
+    admitted = validate_dflash2_admission(
         draft,
         target,
         7,
@@ -58,7 +58,7 @@ def test_glm53_public_profile_and_near_misses_are_exact():
         enable_expert_parallel=False,
         decode_context_parallel_size=1,
     )
-    assert geometry.profile is profile
+    assert admitted is profile
 
     for field, value, message in (
         ("target_layer_ids", [5, 14, 24, 33, 41], "target_layer_ids"),

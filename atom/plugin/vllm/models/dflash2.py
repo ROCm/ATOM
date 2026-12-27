@@ -98,7 +98,7 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             raise ValueError(f"{DRAFT_ARCHITECTURE} requires draft_model_config")
         draft_config = draft_model_config.hf_config
         parallel_config = vllm_config.parallel_config
-        geometry = validate_dflash2_admission(
+        self._dflash2_profile = validate_dflash2_admission(
             draft_config,
             vllm_config.model_config.hf_config,
             speculative_config.num_speculative_tokens,
@@ -116,7 +116,6 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
                 is_multimodal=draft_model_config.multimodal_config is not None,
             ),
         )
-        self._dflash2_profile = geometry.profile
         self._draft_kv_requested = speculative_config.kv_cache_dtype
         self._draft_kv_contract_logged = False
         super().__init__(vllm_config=vllm_config, prefix=prefix)

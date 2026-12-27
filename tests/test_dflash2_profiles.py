@@ -60,14 +60,14 @@ def test_all_published_profiles_match_exact_configs(profile_id, proposals):
     case = PROFILE_CASES[profile_id]
     draft, target = dflash2_profile_configs(profile_id)
     profile = resolve_dflash2_profile(draft, target)
-    geometry = validate_dflash2_admission(draft, target, proposals)
+    admitted = validate_dflash2_admission(draft, target, proposals)
     assert profile.profile_id == profile_id
-    assert geometry.profile is profile
-    assert geometry.hidden_size == case["hidden_size"]
-    assert geometry.num_hidden_layers == case["draft_depth"]
-    assert geometry.target_layer_ids == case["taps"]
-    assert geometry.selector_top_k == case["top_k"]
-    assert geometry.tap_width == case["hidden_size"] * len(case["taps"])
+    assert admitted is profile
+    assert admitted.hidden_size == case["hidden_size"]
+    assert admitted.num_hidden_layers == case["draft_depth"]
+    assert admitted.target_layer_ids == case["taps"]
+    assert admitted.selector_top_k == case["top_k"]
+    assert admitted.tap_width == case["hidden_size"] * len(case["taps"])
     assert profile.attention_bias is case["attention_bias"]
     assert profile.rms_norm_eps == case["rms_norm_eps"]
     assert profile.hidden_act == case["hidden_act"]

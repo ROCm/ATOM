@@ -152,10 +152,9 @@ def test_native_qwen38_launch_admits_the_published_pair(tmp_path, qwen38_target)
     assert spec.draft_model_hf_config.model_type == "qwen3"
     assert not spec.draft_is_multimodal
 
-    geometry = _config(spec, qwen38_target)._dflash2_admission()
+    admitted = _config(spec, qwen38_target)._dflash2_admission()
 
-    assert geometry.profile.profile_id == "qwen38"
-    assert geometry.proposal_count == 3
+    assert admitted.profile_id == "qwen38"
 
 
 def test_native_admission_refuses_an_mrope_draft(tmp_path, qwen38_target):

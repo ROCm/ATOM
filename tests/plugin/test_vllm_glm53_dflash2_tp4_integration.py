@@ -152,7 +152,7 @@ def test_real_tp4_capture_draft_verify_and_state_settlement(tmp_path):
 
     target_config = AutoConfig.from_pretrained(_TARGET, trust_remote_code=True)
     draft_config = AutoConfig.from_pretrained(_DRAFT, trust_remote_code=True)
-    geometry = validate_dflash2_admission(
+    admitted = validate_dflash2_admission(
         draft_config,
         target_config,
         _WIDTH,
@@ -160,10 +160,10 @@ def test_real_tp4_capture_draft_verify_and_state_settlement(tmp_path):
         enable_expert_parallel=False,
         decode_context_parallel_size=1,
     )
-    assert geometry.profile.profile_id == "glm53_flash"
-    assert geometry.target_layer_ids == (5, 14, 24, 33, 42)
-    assert geometry.tap_width == 5 * 4096
-    assert geometry.num_hidden_layers == 5
+    assert admitted.profile_id == "glm53_flash"
+    assert admitted.target_layer_ids == (5, 14, 24, 33, 42)
+    assert admitted.tap_width == 5 * 4096
+    assert admitted.num_hidden_layers == 5
     assert target_config.get_text_config().hc_mult == 4
     assert target_config.get_text_config().index_kpool == 4
     assert target_config.get_text_config().index_topk == 2048

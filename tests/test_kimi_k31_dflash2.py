@@ -120,7 +120,7 @@ def test_kimi_profile_accepts_every_normalized_target_identity(identity):
 @pytest.mark.parametrize("proposals", range(1, 8))
 def test_kimi_is_trained_at_width_5_and_served_up_to_width_8(proposals):
     draft, target = dflash2_profile_configs("kimi_k31_pro")
-    geometry = validate_dflash2_admission(
+    admitted = validate_dflash2_admission(
         draft,
         target,
         proposals,
@@ -128,8 +128,8 @@ def test_kimi_is_trained_at_width_5_and_served_up_to_width_8(proposals):
         enable_expert_parallel=False,
         decode_context_parallel_size=8,
     )
-    assert geometry.profile.block_size == 5
-    assert dflash2_max_proposals(geometry.profile) == 7
+    assert admitted.block_size == 5
+    assert dflash2_max_proposals(admitted) == 7
 
 
 def test_kimi_refuses_a_block_past_its_published_width():

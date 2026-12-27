@@ -252,31 +252,6 @@ TARGET_ARCHITECTURE = DFLASH2_PROFILES[0].target_architectures[0]
 TARGET_LAYER_IDS = DFLASH2_PROFILES[0].target_layer_ids
 
 
-@dataclass(frozen=True)
-class DFlash2Geometry:
-    profile: DFlash2Profile
-    block_size: int
-    proposal_count: int
-    hidden_size: int
-    conv_kernel_size: int
-    conv_group_size: int
-    selector_rank: int
-    selector_top_k: int
-    target_layer_ids: tuple[int, ...]
-    mask_token_id: int
-    sliding_window: int
-    num_attention_heads: int
-    num_key_value_heads: int
-    head_dim: int
-    intermediate_size: int
-    num_target_layers: int
-    num_hidden_layers: int
-
-    @property
-    def tap_width(self) -> int:
-        return self.profile.tap_width
-
-
 def _only_architecture(config, field: str) -> str:
     architectures = tuple(getattr(config, "architectures", ()) or ())
     if len(architectures) != 1:
@@ -489,10 +464,10 @@ def validate_dflash2_admission(
     kv_transfer_config: object | None = None,
     draft_uses_mrope: bool = False,
     draft_is_multimodal: bool = False,
-) -> DFlash2Geometry:
-    """Validate DFlash2 before framework model weights or caches are allocated."""
+) -> DFlash2Profile:
+    """Validate DFlash2 before framework model weights or caches are allocated:
+    the published profile the pair resolves to, on a deployment it serves."""
     profile = resolve_dflash2_profile(draft_config, target_config)
-    block_size = profile.block_size
     proposal_count = int(num_speculative_tokens)
     if not 1 <= proposal_count <= dflash2_max_proposals(profile):
         raise ValueError(
@@ -556,25 +531,7 @@ def validate_dflash2_admission(
             "DFlash2 is text-only; a multimodal draft configuration is unsupported."
         )
 
-    return DFlash2Geometry(
-        profile=profile,
-        block_size=block_size,
-        proposal_count=proposal_count,
-        hidden_size=profile.hidden_size,
-        conv_kernel_size=profile.conv_kernel_size,
-        conv_group_size=profile.conv_group_size,
-        selector_rank=profile.selector_rank,
-        selector_top_k=profile.selector_top_k,
-        target_layer_ids=profile.target_layer_ids,
-        mask_token_id=profile.mask_token_id,
-        sliding_window=profile.sliding_window,
-        num_attention_heads=profile.num_attention_heads,
-        num_key_value_heads=profile.num_key_value_heads,
-        head_dim=profile.head_dim,
-        intermediate_size=profile.intermediate_size,
-        num_target_layers=profile.num_target_layers,
-        num_hidden_layers=profile.num_hidden_layers,
-    )
+    return profile
 
 
 def validate_text_only_request(

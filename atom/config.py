@@ -49,7 +49,7 @@ from atom.spec_decode.block_drafter import (
 )
 from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
 from atom.spec_decode.dflash2_contract import (
-    DFlash2Geometry,
+    DFlash2Profile,
     draft_modality_flags,
     validate_dflash2_admission,
 )
@@ -3896,7 +3896,7 @@ class Config:
             if refusal is not None:
                 raise ValueError(refusal)
             block_profile = self.speculative_config.block_drafter_profile
-            dflash2_geometry = (
+            dflash2_profile = (
                 self._dflash2_admission()
                 if spec_uses_dflash2(self.speculative_config)
                 else None
@@ -3916,10 +3916,10 @@ class Config:
                 # (inline V4, standalone K3 / Qwen3 / ...) share this path with
                 # no per-model constants.
                 train_block = getattr(draft_cfg, "dspark_block_size", None)
-                if dflash2_geometry is not None:
+                if dflash2_profile is not None:
                     from atom.spec_decode.dflash2_contract import dflash2_max_proposals
 
-                    max_spec = dflash2_max_proposals(dflash2_geometry.profile)
+                    max_spec = dflash2_max_proposals(dflash2_profile)
                 elif self.speculative_config.use_block_drafter_with_draft():
                     # Standalone draft: attends a paged sibling KV holding the
                     # full context, so the hard ceiling is a block cap the
@@ -3941,7 +3941,7 @@ class Config:
                 # `dflash2_max_proposals` (Kimi's trains 5-token blocks and its
                 # model card serves 8), and admission refuses anything wider.
                 if (
-                    dflash2_geometry is None
+                    dflash2_profile is None
                     and train_block
                     and num_spec is not None
                     and num_spec > train_block
@@ -4476,9 +4476,9 @@ class Config:
                 "(prefill only), or drop speculative decode."
             )
 
-    def _dflash2_admission(self) -> DFlash2Geometry:
-        """The DFlash2 pair's geometry, validated before weights, graphs or
-        caches are built: the plugin's admission on this deployment."""
+    def _dflash2_admission(self) -> DFlash2Profile:
+        """The DFlash2 pair's published profile, validated before weights,
+        graphs or caches are built: the plugin's admission on this deployment."""
         spec = self.speculative_config
         return validate_dflash2_admission(
             spec.draft_model_hf_config,

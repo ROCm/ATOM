@@ -204,7 +204,7 @@ def test_minimax_dflash_initial_parallel_constraints_fail_fast():
         enable_expert_parallel=False,
         decode_context_parallel_size=1,
     )
-    assert allowed.profile.profile_id == "minimax_m31_flash"
+    assert allowed.profile_id == "minimax_m31_flash"
 
     for kwargs, message in (
         ({"tensor_parallel_size": 2}, "TP4"),

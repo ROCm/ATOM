@@ -36,7 +36,7 @@ def test_glm53_profile_is_exact_and_tp4_only():
     from atom.spec_decode.dflash2_contract import validate_dflash2_admission
 
     draft, target = dflash2_profile_configs("glm53")
-    geometry = validate_dflash2_admission(
+    admitted = validate_dflash2_admission(
         draft,
         target,
         7,
@@ -45,17 +45,17 @@ def test_glm53_profile_is_exact_and_tp4_only():
         decode_context_parallel_size=1,
     )
 
-    assert geometry.hidden_size == 6144
-    assert geometry.num_target_layers == 78
-    assert geometry.num_hidden_layers == 6
-    assert geometry.num_attention_heads == 64
-    assert geometry.num_key_value_heads == 8
-    assert geometry.head_dim == 128
-    assert geometry.intermediate_size == 12288
-    assert geometry.target_layer_ids == (5, 19, 33, 47, 61, 75)
-    assert geometry.tap_width == 6 * 6144
-    assert geometry.mask_token_id == 154856
-    assert geometry.selector_top_k == 16
+    assert admitted.hidden_size == 6144
+    assert admitted.num_target_layers == 78
+    assert admitted.num_hidden_layers == 6
+    assert admitted.num_attention_heads == 64
+    assert admitted.num_key_value_heads == 8
+    assert admitted.head_dim == 128
+    assert admitted.intermediate_size == 12288
+    assert admitted.target_layer_ids == (5, 19, 33, 47, 61, 75)
+    assert admitted.tap_width == 6 * 6144
+    assert admitted.mask_token_id == 154856
+    assert admitted.selector_top_k == 16
 
     for kwargs, message in (
         ({"tensor_parallel_size": 1}, "TP4"),
@@ -74,7 +74,7 @@ def test_glm53_profile_accepts_every_supported_runtime_width(proposals):
     from atom.spec_decode.dflash2_contract import validate_dflash2_admission
 
     draft, target = dflash2_profile_configs("glm53")
-    geometry = validate_dflash2_admission(
+    admitted = validate_dflash2_admission(
         draft,
         target,
         proposals,
@@ -82,8 +82,7 @@ def test_glm53_profile_accepts_every_supported_runtime_width(proposals):
         enable_expert_parallel=False,
         decode_context_parallel_size=1,
     )
-    assert geometry.proposal_count == proposals
-    assert geometry.block_size == 8
+    assert admitted.block_size == 8
 
 
 @pytest.mark.parametrize("fused", [False, True])

@@ -109,17 +109,16 @@ def _target_config(**overrides):
 @pytest.mark.parametrize("proposals", [1, 3, 7])
 def test_runtime_width_up_to_checkpoint_max_is_accepted(proposals):
     mod = _dflash2()
-    geometry = mod.dflash2_contract.validate_dflash2_admission(
+    admitted = mod.dflash2_contract.validate_dflash2_admission(
         _draft_config(), _target_config(), num_speculative_tokens=proposals
     )
-    assert geometry.block_size == 8
-    assert geometry.proposal_count == proposals
-    assert geometry.hidden_size == 5120
-    assert geometry.conv_kernel_size == 2
-    assert geometry.conv_group_size == 16
-    assert geometry.selector_rank == 256
-    assert geometry.selector_top_k == 16
-    assert geometry.target_layer_ids == (5, 19, 33, 47, 61)
+    assert admitted.block_size == 8
+    assert admitted.hidden_size == 5120
+    assert admitted.conv_kernel_size == 2
+    assert admitted.conv_group_size == 16
+    assert admitted.selector_rank == 256
+    assert admitted.selector_top_k == 16
+    assert admitted.target_layer_ids == (5, 19, 33, 47, 61)
 
 
 def test_public_qwen38_nested_target_config_uses_text_config():
@@ -144,11 +143,11 @@ def test_public_qwen38_nested_target_config_uses_text_config():
         def get_text_config(self):
             return self.text_config
 
-    geometry = mod.dflash2_contract.validate_dflash2_admission(
+    admitted = mod.dflash2_contract.validate_dflash2_admission(
         _draft_config(), _PublicQwen38Config(), 7
     )
-    assert geometry.hidden_size == 5120
-    assert geometry.num_target_layers == 64
+    assert admitted.hidden_size == 5120
+    assert admitted.num_target_layers == 64
 
 
 @pytest.mark.parametrize(
