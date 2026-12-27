@@ -205,3 +205,16 @@ def test_a_factor_alone_changes_the_hash(no_extension_state):
     base = _hash()
     no_extension_state._factors["ext"] = "recipe-a"
     assert _hash() != base
+
+
+def test_hash_changes_with_pp_layer_partition(monkeypatch):
+    # A stage traces only its own layers: another split must not load its graph.
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    tp_only = _hash()
+    default = _hash(pipeline_parallel_size=8)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "11,12,12,12,12,12,12,10")
+    moved = _hash(pipeline_parallel_size=8)
+    assert len({tp_only, default, moved}) == 3
+    assert _hash(pipeline_parallel_size=4) != moved
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "11,12,12,12,12,12,12,10")
+    assert _hash() == tp_only  # PP1 ignores the variable
