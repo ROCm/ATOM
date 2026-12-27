@@ -54,7 +54,9 @@ def apply_vllm_dflash2_input_processor_patch() -> bool:
     The plugin registers before vLLM has a config, so the speculative config
     is read where vLLM builds its input processor: one serving a DFlash2 draft
     gets the guard in front of its ``process_inputs``, any other keeps vLLM's
-    own method, untouched on every request.
+    own method, untouched on every request. The guard is set before vLLM's
+    ``__init__`` runs, because that binds ``self.process_inputs`` into the
+    async path (``process_inputs_async``) AsyncLLM takes for raw prompts.
     """
     from vllm.exceptions import VLLMValidationError
     from vllm.v1.engine.input_processor import InputProcessor
@@ -63,20 +65,20 @@ def apply_vllm_dflash2_input_processor_patch() -> bool:
     if getattr(original_init, _PATCH_MARKER, False):
         return False
 
-    def __init__(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        if not is_dflash2_speculative_config(self.speculative_config):
-            return
-        process_inputs = self.process_inputs
+    def __init__(self, vllm_config, *args, **kwargs):
+        speculative_config = vllm_config.speculative_config
+        if is_dflash2_speculative_config(speculative_config):
+            process_inputs = self.process_inputs
 
-        def guarded_process_inputs(request_id, prompt, *args, **kwargs):
-            try:
-                validate_dflash2_prompt(self.speculative_config, prompt)
-            except ValueError as exc:
-                raise VLLMValidationError(str(exc)) from None
-            return process_inputs(request_id, prompt, *args, **kwargs)
+            def guarded_process_inputs(request_id, prompt, *args, **kwargs):
+                try:
+                    validate_dflash2_prompt(speculative_config, prompt)
+                except ValueError as exc:
+                    raise VLLMValidationError(str(exc)) from None
+                return process_inputs(request_id, prompt, *args, **kwargs)
 
-        self.process_inputs = guarded_process_inputs
+            self.process_inputs = guarded_process_inputs
+        original_init(self, vllm_config, *args, **kwargs)
 
     setattr(__init__, _PATCH_MARKER, True)
     InputProcessor.__init__ = __init__

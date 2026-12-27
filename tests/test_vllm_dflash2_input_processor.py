@@ -24,12 +24,14 @@ class _VLLMValidationError(ValueError):
 
 @pytest.fixture
 def input_processor_cls(monkeypatch):
-    """A stand-in for vLLM's InputProcessor: it keeps the speculative config
-    and returns the request it was given."""
+    """A stand-in for vLLM's InputProcessor: it keeps the speculative config,
+    binds ``self.process_inputs`` into its async path in ``__init__`` as vLLM
+    does (``make_async``), and returns the request it was given."""
 
     class InputProcessor:
         def __init__(self, vllm_config, renderer=None):
             self.speculative_config = vllm_config.speculative_config
+            self.process_inputs_async = self.process_inputs
 
         def process_inputs(self, request_id, prompt, *args, **kwargs):
             return request_id, prompt
@@ -65,8 +67,17 @@ def test_a_dflash2_input_processor_refuses_multimodal_requests(input_processor_c
 
     with pytest.raises(_VLLMValidationError, match="text-only"):
         processor.process_inputs("req-0", _MULTIMODAL_PROMPT)
+    with pytest.raises(_VLLMValidationError, match="text-only"):
+        processor.process_inputs_async("req-0", _MULTIMODAL_PROMPT)
     text_prompt = {"type": "token", "prompt_token_ids": [1]}
     assert processor.process_inputs("req-1", text_prompt) == ("req-1", text_prompt)
+
+    # A caller may pass the config by keyword too.
+    processor = input_processor_cls(
+        vllm_config=_vllm_config("dflash", "DFlash2DraftModel")
+    )
+    with pytest.raises(_VLLMValidationError, match="text-only"):
+        processor.process_inputs_async("req-2", _MULTIMODAL_PROMPT)
 
 
 @pytest.mark.parametrize(
@@ -86,6 +97,10 @@ def test_other_input_processors_keep_vllms_process_inputs(
 
     assert "process_inputs" not in vars(processor)
     assert processor.process_inputs("req-0", _MULTIMODAL_PROMPT) == (
+        "req-0",
+        _MULTIMODAL_PROMPT,
+    )
+    assert processor.process_inputs_async("req-0", _MULTIMODAL_PROMPT) == (
         "req-0",
         _MULTIMODAL_PROMPT,
     )
