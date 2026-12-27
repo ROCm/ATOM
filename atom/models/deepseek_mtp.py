@@ -483,6 +483,33 @@ class DeepSeekMTP(nn.Module):
         )
 
 
+def mirror_mtp_quant_excludes(
+    quant_config: QuantizationConfig, num_hidden_layers: int
+) -> None:
+    """Give the draft layer's quantization exclusions, which name it as the
+    checkpoint does (``model.layers.N.``), the runtime ``mtp_block`` path of
+    the block's modules as well."""
+    layer_prefix = f"model.layers.{num_hidden_layers}."
+    block_prefixes = (
+        "input_layernorm",
+        "post_attention_layernorm",
+        "self_attn",
+        "mlp",
+    )
+    for attr in ("exclude_layers", "online_exclude_layers"):
+        excludes = getattr(quant_config, attr, None)
+        if not excludes:
+            continue
+        additions = []
+        for name in excludes:
+            if not name.startswith(layer_prefix):
+                continue
+            suffix = name[len(layer_prefix) :]
+            if suffix.startswith(block_prefixes):
+                additions.append(f"{layer_prefix}mtp_block.{suffix}")
+        excludes.extend(name for name in additions if name not in excludes)
+
+
 def get_spec_layer_idx_from_weight_name(
     config: DeepseekV2Config | DeepseekV3Config, weight_name: str
 ) -> int | None:

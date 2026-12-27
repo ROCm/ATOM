@@ -24,6 +24,7 @@
 """Inference-only DeepseekV2/DeepseekV3 model."""
 
 import logging
+from collections.abc import Callable
 from typing import ClassVar
 
 import torch
@@ -337,6 +338,24 @@ def _moe_router_dtype(config: PretrainedConfig) -> torch.dtype | None:
     if getattr(config, "moe_router_dtype", None) == "float32":
         return torch.float32
     return None
+
+
+def _fused_qk_norm_output(
+    dtype: torch.dtype, quant_type: QuantType | None
+) -> tuple[torch.dtype, QuantType | None]:
+    """What the fused q/kv norm hands a ``q_b_proj`` of this format.
+
+    Its FP8 output is in groups of 128 under an fp32 scale. A 1x32 FP8
+    projection reads groups of 32 under an E8M0 scale, so it takes the norm's
+    BF16 output and quantizes that itself.
+    """
+    if (
+        dtype == dtypes.fp8
+        and quant_type is not None
+        and quant_type.value == QuantType.per_1x32.value
+    ):
+        return torch.bfloat16, None
+    return dtype, quant_type
 
 
 def _can_fuse_indexer_wk_weights_proj(
@@ -1352,8 +1371,15 @@ def _dequant_fp8_block_to_bf16(
     """Dequantize FP8 wk weights to BF16 for BF16-only fused GEMMs.
 
     DeepSeek-V3.2 stores indexer.wk with block scales, while some PTPC
-    quantized checkpoints store a per-output-channel scale vector.
+    quantized checkpoints store a per-output-channel scale vector. MXFP8 ones
+    (GLM-5.4) store a one-byte E8M0 exponent per 1x32 block.
     """
+    if scale.element_size() == 1:
+        from atom.model_ops.blockscale import dequantize_fp8_weight
+
+        return dequantize_fp8_weight(
+            weight_fp8, scale.view(torch.float8_e8m0fnu), group_rows=1
+        )
     out_dim, in_dim = weight_fp8.shape
     scale = scale.float()
     if scale.dim() == 1:
@@ -2206,6 +2232,7 @@ class DeepseekV2MLAAttention(nn.Module):
             use_mla=True,
             mla_modules=mla_modules,
             prefix=prefix,
+            **self.paged_attention_kwargs(config),
         )
 
         # Enable q/k RMSNorm + q quant fusion for FP8 and FP4. The larger
@@ -2222,6 +2249,7 @@ class DeepseekV2MLAAttention(nn.Module):
             )
             if not should_skip_online_quant(eff_type, eff_dtype, online_cfg):
                 eff_dtype, eff_type = online_cfg.quant_dtype, online_cfg.quant_type
+        eff_dtype, eff_type = _fused_qk_norm_output(eff_dtype, eff_type)
         self.quant_dtype = eff_dtype
         self.qknorm_quant_type = None if eff_type is None else eff_type.value
         self.fuse_qknorm_quant = False
@@ -2244,11 +2272,35 @@ class DeepseekV2MLAAttention(nn.Module):
                 self.fuse_qknorm_quant or self.fuse_qknorm
             ) and eff_dtype in (dtypes.fp8, dtypes.fp4x2)
 
+    def paged_attention_kwargs(self, config: PretrainedConfig) -> dict:
+        """What a subclass's paged attention takes beyond the shared arguments
+        (its own ``impl_cls`` and that one's)."""
+        return {}
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        attn_inputs, indexer_inputs = self.project_qkv(hidden_states)
+        q, q_scale, kv_c_normed, k_pe = attn_inputs
+        if self.is_v32 and self.indexer is not None and not self.skip_topk:
+            indexer_hidden, projected_k_weights = indexer_inputs
+            self.indexer(
+                indexer_hidden,
+                q,
+                q_scale,
+                positions,
+                self.indexer_rope_emb,
+                projected_k_weights=projected_k_weights,
+            )
+
+        return self.mla_attn(q, kv_c_normed, k_pe, positions, q_scale)
+
+    def project_qkv(self, hidden_states: torch.Tensor) -> tuple[tuple, tuple]:
+        """The normed layer input through the low-rank projections and their
+        norms: ``(q, its scale, k_nope, k_rope)`` as the paged attention takes
+        them, and the indexer's ``(bf16 hidden, projected k and weights)``."""
         hidden_states_scale = None
         # When input_layernorm fused AR+RMSNorm+quant, hidden_states is a tuple.
         # A 3-tuple (fp8, scale, bf16) additionally carries the unquantized bf16
@@ -2366,29 +2418,20 @@ class DeepseekV2MLAAttention(nn.Module):
         if not self.fuse_qknorm_quant and not self.fuse_qknorm:
             kv_c_normed = self.kv_a_layernorm(kv_c)
             hidden_states_or_q_c_scale = None
-        if self.is_v32 and self.indexer is not None and not self.skip_topk:
-            # The indexer's wk/weights_proj GEMMs run in BF16. When input_layernorm
-            # fused the quant it emits a bf16 mirror (indexer_hidden); otherwise
-            # hidden_states is already the bf16 normed activation.
-            self.indexer(
-                indexer_hidden if indexer_hidden is not None else hidden_states,
-                hidden_states_or_q_c,
-                hidden_states_or_q_c_scale,
-                positions,
-                self.indexer_rope_emb,
-                projected_k_weights=projected_k_weights,
-            )
-
-        return self.mla_attn(
-            hidden_states_or_q_c,
-            kv_c_normed,
-            k_pe,
-            positions,
-            hidden_states_or_q_c_scale,
+        # The indexer's wk/weights_proj GEMMs run in BF16. When input_layernorm
+        # fused the quant it emits a bf16 mirror (indexer_hidden); otherwise
+        # hidden_states is already the bf16 normed activation.
+        if indexer_hidden is None:
+            indexer_hidden = hidden_states
+        return (
+            (hidden_states_or_q_c, hidden_states_or_q_c_scale, kv_c_normed, k_pe),
+            (indexer_hidden, projected_k_weights),
         )
 
 
 class DeepseekV2DecoderLayer(nn.Module):
+    attention_cls: ClassVar[type[DeepseekV2MLAAttention]] = DeepseekV2MLAAttention
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2400,7 +2443,11 @@ class DeepseekV2DecoderLayer(nn.Module):
         alt_stream: torch.cuda.Stream | None = None,
         use_indexer_wk_weights_proj_fusion: bool | None = None,
         fold_indexer_projection: bool = False,
+        reads_whole_hidden: bool = False,
     ) -> None:
+        """``reads_whole_hidden``: this layer's input is a whole hidden state
+        with no residual beside it, though it is not layer 0, so its input norm
+        has no previous layer's MLP to all-reduce."""
         super().__init__()
         self.hidden_size = config.hidden_size
         max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
@@ -2411,7 +2458,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         self.quant_dtype = None
         self.input_norm_quant_type = None
 
-        self.self_attn = DeepseekV2MLAAttention(
+        self.self_attn = self.attention_cls(
             config=config,
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
@@ -2550,7 +2597,10 @@ class DeepseekV2DecoderLayer(nn.Module):
             in (QuantType.per_1x128.value, QuantType.per_Token.value)
         )
         fused_allreduce = (
-            self.fuse_ar_input_norm and self.layer_idx > 0 and not is_mtp_block
+            self.fuse_ar_input_norm
+            and self.layer_idx > 0
+            and not is_mtp_block
+            and not reads_whole_hidden
         )
         self.input_layernorm = RMSNorm(
             config.hidden_size,
@@ -2575,7 +2625,10 @@ class DeepseekV2DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        attend: Callable | None = None,
     ) -> torch.Tensor:
+        """``attend``: the attention to run on the normed input in
+        ``self_attn``'s place, called as it is."""
         # Self Attention
         if self.fuse_input_norm_quant:
             assert self.quant_dtype is not None
@@ -2652,7 +2705,7 @@ class DeepseekV2DecoderLayer(nn.Module):
             else:
                 hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
-        hidden_states = self.self_attn(
+        hidden_states = (self.self_attn if attend is None else attend)(
             positions=positions,
             hidden_states=hidden_states,
         )
@@ -2718,6 +2771,8 @@ def use_replicated_vocab_embed(config: PretrainedConfig) -> bool:
 @token_graph
 @support_torch_compile
 class DeepseekV2Model(nn.Module):
+    layer_cls: ClassVar[type[DeepseekV2DecoderLayer]] = DeepseekV2DecoderLayer
+
     def __init__(
         self,
         atom_config: Config,
@@ -2763,7 +2818,7 @@ class DeepseekV2Model(nn.Module):
         _alt_stream = self.alt_stream
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
-            lambda prefix, layer_num=None: DeepseekV2DecoderLayer(
+            lambda prefix, layer_num=None: self.layer_cls(
                 config,
                 prefix,
                 cache_config=cache_config,
@@ -2846,6 +2901,8 @@ class DeepseekV2Model(nn.Module):
 
 
 class DeepseekV2ForCausalLM(nn.Module):
+    model_cls: ClassVar[type[DeepseekV2Model]] = DeepseekV2Model
+
     def __init__(
         self,
         atom_config: Config,
@@ -2905,7 +2962,7 @@ class DeepseekV2ForCausalLM(nn.Module):
                 }
             )
 
-        self.model = DeepseekV2Model(
+        self.model = self.model_cls(
             atom_config=atom_config,
             prefix=model_prefix,
             layer_type=layer_type,

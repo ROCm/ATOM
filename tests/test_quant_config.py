@@ -994,6 +994,27 @@ class TestExcludeMatching:
         # "mlp.gate" is a sibling of "mlp.experts", not a child
         assert not qcfg._is_excluded("mtp.layers.60.mlp.experts", check_children=True)
 
+    @pytest.mark.parametrize(
+        "pattern", ["re:.*\\.shared_experts\\..*", "*.shared_experts.*"]
+    )
+    def test_check_children_matches_a_pattern_over_every_child(self, pattern):
+        """GLM-5.4-MXFP4 keeps its shared experts BF16 by a pattern that takes
+        their projections and not their container: fused with the 4-bit routed
+        experts, they would load into the wrong storage."""
+        qcfg = self._make([pattern])
+        shared = "model.layers.3.mlp.shared_experts"
+
+        assert qcfg._is_excluded(f"{shared}.gate_proj")
+        assert not qcfg._is_excluded(shared)
+        assert qcfg._is_excluded(shared, check_children=True)
+        assert not qcfg._is_excluded("model.layers.3.mlp.experts", check_children=True)
+
+    def test_check_children_ignores_a_pattern_over_some_children(self):
+        """A dense layer's projections, by a pattern anchored at the leaf."""
+        qcfg = self._make(["re:.*\\.mlp\\.(gate|up|down)_proj$"])
+
+        assert not qcfg._is_excluded("model.layers.3.mlp.experts", check_children=True)
+
     def test_check_children_propagates_through_get_layer_quant_config(self):
         qcfg = QuantizationConfig(config=None)
         qcfg.torch_dtype = BF16

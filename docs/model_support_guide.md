@@ -20,6 +20,7 @@ support_model_arch_dict = {
     "GlmMoeDsaForCausalLM": "atom.models.deepseek_v2.GlmMoeDsaForCausalLM",
     "Glm4MoeForCausalLM": "atom.models.glm4_moe.Glm4MoeForCausalLM",
     "Glm5NextForConditionalGeneration": "atom.models.glm5_next.Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration": "atom.models.glm_loop.GlmLoopForConditionalGeneration",
     "Qwen3NextForCausalLM": "atom.models.qwen3_next.Qwen3NextForCausalLM",
 }
 ```
@@ -42,6 +43,7 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 | `GlmMoeDsaForCausalLM` | `atom.models.deepseek_v2` | `GlmMoeDsaForCausalLM` | Yes | Yes | Reuses `DeepseekV2ForCausalLM` — GLM-5 is structurally similar to DeepSeek V3.2 |
 | `Glm4MoeForCausalLM` | `atom.models.glm4_moe` | `Glm4MoeForCausalLM` | Yes | No | GQA, partial RoPE (0.5 factor), QK norm, shared+routed experts, sigmoid scoring, grouped top-k |
 | `Glm5NextForConditionalGeneration` | `atom.models.glm5_next` | `Glm5NextForConditionalGeneration` | Yes | Yes | Text-only GLM-5.3-Flash: hybrid KDA + pooled sparse MLA, mHC, NoPE zero padding; PCP/DCP/MTP/TBO not yet supported |
+| `GlmLoopForConditionalGeneration` | `atom.models.glm_loop` | `GlmLoopForConditionalGeneration` | Yes | Yes | Text-only GLM-5.4: DeepSeek V3.2-style layers with the middle 28 run twice, two KV rows per looped layer, native MTP; PP/PCP/DCP/TBO/KV transfer and plugins not supported |
 | `Qwen3NextForCausalLM` | `atom.models.qwen3_next` | `Qwen3NextForCausalLM` | Yes | No | Hybrid architecture: full attention + Gated DeltaNet linear attention, GQA, QK norm, FusedMoE |
 | `MuseSparkForConditionalGeneration` | `atom.models.muse_spark` | `MuseSparkForConditionalGeneration` | Yes | No | Text-only Muse Spark Open: GQA with output gate and weightless q/k/o norm, SWA + NoPE full layers, per-expert post-norm before the top-k sum, fp32 gated residual stream, logit softcap |
 | `KimiK3ForConditionalGeneration` | `atom.models.kimi_k3` | `KimiK3ForConditionalGeneration` | Yes | Yes | Hybrid architecture: MLA full attention + KDA linear attention, SiTU activation, MXFP4 latent MoE, MoonViT3d vision tower |
@@ -129,6 +131,13 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 
 - **Architecture:** Reuses `DeepseekV2ForCausalLM` entirely — GLM-5 is structurally similar to DeepSeek V3.2.
 - **Implementation:** Pass-through subclass with no overrides. All MLA, MoE, and fusion behaviors are inherited from `DeepseekV2ForCausalLM`.
+
+### GLM-5.4 (`GlmLoopForConditionalGeneration`)
+
+- **Architecture:** `DeepseekV2ForCausalLM` with a looped middle: prelude, loop, the same loop layers again, coda (`atom/model_ops/attentions/loop_layout.py`). A per-token sigmoid gate damps each cycle's output back towards its input.
+- **Attention:** A looped layer owns two KV rows, adjacent in the pool. The first cycle is sparse MLA and saves its DSA selection; the second has no indexer and attends to the first cycle's KV at that selection plus the last `loop_swa_window` tokens of its own KV, in one sparse MLA call (`atom/model_ops/attentions/loop_mla.py`).
+- **MTP:** `atom/models/glm_loop_mtp.py`, one layer.
+- **Weights:** MXFP4 experts with BF16 attention, FP8 (128x128 blocks) and MXFP8 (1x32 blocks). See the [recipe](../recipes/GLM-5.4.md) for what each was validated on.
 
 ### GLM4-MoE (`Glm4MoeForCausalLM`)
 

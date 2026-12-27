@@ -740,6 +740,12 @@ class AttentionMetaData:
     # (rows, heads, dtype_q, dtype_kv, fallback work buffers), else None.
     sparse_dcp_decode_plan: tuple | None = None
 
+    # What a looped decoder's second cycle reads of this step, one view a top-k
+    # selection its first cycle makes: this metadata over that selection's
+    # slots with the window's appended, and the longer rows' CSR and work plan
+    # (`attentions.loop_mla`).
+    second_cycle: "tuple[AttentionMetaData, ...] | None" = None
+
     # The model's decode round's share of this step (`RoundService`): set once
     # by the attention builder; the builder, its cache, Engram staging, the
     # DSpark proposer and the model's forward read it.

@@ -569,6 +569,15 @@ class QuantizationConfig:
             # "mtp.layers.60.mlp.experts.0.gate_up_proj").
             if check_children and ignore_str.startswith(prefix):
                 return True
+            # A pattern that takes "<layer_name>." takes every child: Quark's
+            # `re:.*\.shared_experts\..*` names the projections, never the
+            # container.
+            if (
+                check_children
+                and (ignore_str.startswith("re:") or "*" in ignore_str)
+                and self._matches_exclude(prefix, ignore_str)
+            ):
+                return True
         return False
 
     @staticmethod
@@ -628,7 +637,14 @@ class QuantizationConfig:
             packed_modules_mapping if packed_modules_mapping is not None else {}
         )
         # for special models
-        if model_type in ("deepseek_mtp", "deepseek_v3", "kimi_k2", "glm_moe_dsa"):
+        if model_type in (
+            "deepseek_mtp",
+            "deepseek_v3",
+            "kimi_k2",
+            "glm_moe_dsa",
+            "glm_loop_text",
+            "glm_loop_mtp",
+        ):
             if hasattr(hf_config, "q_lora_rank") and hf_config.q_lora_rank is not None:
                 self.packed_modules_mapping = {
                     "q_a_proj": ("fused_qkv_a_proj", 0),
@@ -766,6 +782,20 @@ def _glm5_next_unsupported_features(config: "Config") -> list[str]:
     return unsupported
 
 
+def _looped_decoder_refusals(config: "Config") -> list[str]:
+    """What a looped decoder (GLM-5.4) does not serve with: modes that split
+    its layers, tokens or KV without knowing a layer runs twice, over two KV
+    rows."""
+    modes = {
+        "pipeline parallel": config.pipeline_parallel_size > 1,
+        "prefill context parallel": config.prefill_context_parallel_size > 1,
+        "decode context parallel": config.decode_context_parallel_size > 1,
+        "TBO": config.enable_tbo or config.enable_tbo_decode,
+        "KV transfer (P/D, KV offload)": bool(config.kv_transfer_config),
+    }
+    return [name for name, on in modes.items() if on]
+
+
 _CONFIG_REGISTRY: dict[str, str] = {
     "deepseek_v32": "deepseek_v3",
     "deepseek_v4": "deepseek_v3",  # V4 reuses V3 schema; V4-specific fields
@@ -810,13 +840,20 @@ _MULTIMODAL_MODEL_TYPES: dict[str, str] = {
     "glm5_next": "text_config",  # GLM-5.3-Flash: text-only hybrid KDA/DSA runtime
     "qwen4_exp": "text_config",
     "muse_spark": "text_config",  # Muse Spark Open: served text-only
+    "glm_loop": "text_config",  # GLM-5.4: served text-only
 }
 
 # Text sub-config model_types that this image's transformers has no class for.
 # Loaded as a bare PretrainedConfig; the ATOM model normalizes the aliases it
 # needs at construction time.
 _PLAIN_TEXT_CONFIG_MODEL_TYPES: frozenset[str] = frozenset(
-    {"kimi_linear", "glm5_next_text", "qwen4_exp_text", "muse_spark_text"}
+    {
+        "kimi_linear",
+        "glm5_next_text",
+        "qwen4_exp_text",
+        "muse_spark_text",
+        "glm_loop_text",
+    }
 )
 
 # multimodal models fully supported by plugin mode
@@ -826,6 +863,35 @@ _PLUGIN_SUPPORTED_MULTIMODAL_MODELS: set[str] = {
     "qwen3_5",
     "qwen3_5_moe",
 }
+
+
+def drop_looped_layer_types(text_config: dict) -> None:
+    """Take `layer_types` out of a looped GLM's text config: transformers'
+    base config refuses a label it does not know, and this one says nothing
+    `indexer_types` does not."""
+    kinds = set(text_config.pop("layer_types", None) or ())
+    if kinds - {"indexed_attention"}:
+        raise ValueError(
+            "a looped GLM's layers are all 'indexed_attention' here; layer_types "
+            f"has {sorted(kinds)}"
+        )
+
+
+def normalize_looped_text_config(hf_config) -> None:
+    """What the shared DeepSeek MLA / MoE code reads and a looped GLM's text
+    config leaves out or says for its vision input.
+
+    Every layer past the dense ones is MoE, and `indexer_types` is in force
+    (``skips_index_topk`` reads it under ``use_index_cache``). Text positions
+    are alike on MRoPE's three axes, where it is plain RoPE, so the sections
+    go: with them the runner would lay out ``[3, N]`` positions."""
+    if getattr(hf_config, "model_type", None) != "glm_loop_text":
+        return
+    hf_config.use_index_cache = True
+    hf_config.moe_layer_freq = 1
+    rope = dict(hf_config.rope_parameters)
+    rope.pop("mrope_section", None)
+    hf_config.rope_parameters = rope
 
 
 def flatten_dsa_config(hf_config) -> None:
@@ -969,6 +1035,8 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
         ):
             text_config_dict["quantization_config"] = config_dict["quantization_config"]
         text_model_type = text_config_dict.get("model_type", "deepseek_v3")
+        if text_model_type == "glm_loop_text":
+            drop_looped_layer_types(text_config_dict)
         if text_model_type in _PLAIN_TEXT_CONFIG_MODEL_TYPES:
             # Transformers does not ship a config class for these in this image
             # (KimiLinearConfig, Glm5NextTextConfig). Keep the fields as plain
@@ -985,6 +1053,7 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
         if original_arch:
             hf_config.architectures = original_arch
         flatten_dsa_config(hf_config)
+        normalize_looped_text_config(hf_config)
         # Propagate top-level token IDs if missing in text config
         for token_key in ("bos_token_id", "eos_token_id", "pad_token_id"):
             if getattr(hf_config, token_key, None) is None and token_key in config_dict:
@@ -1555,6 +1624,7 @@ class SpeculativeConfig:
         "mimo_v2_flash": "mimo_v2_mtp",
         "glm5_next": "glm5_next_mtp",
         "glm5_next_text": "glm5_next_mtp",
+        "glm_loop_text": "glm_loop_mtp",
     }
 
     # mtp_model_type → (n_predict_attr, architecture)
@@ -1564,6 +1634,7 @@ class SpeculativeConfig:
         "qwen3_next_mtp": ("num_nextn_predict_layers", "Qwen3NextMTPModel"),
         "qwen3_5_mtp": ("mtp_num_hidden_layers", "Qwen3_5MTPModel"),
         "glm5_next_mtp": ("num_nextn_predict_layers", "Glm5NextMTPModel"),
+        "glm_loop_mtp": ("num_nextn_predict_layers", "GlmLoopMTPModel"),
         "qwen4_exp_mtp": ("mtp_num_hidden_layers", "Qwen4ExpMTPModel"),
     }
 
@@ -3792,6 +3863,13 @@ class Config:
                         gfx,
                     )
                     self.kv_cache_dtype = "bf16"
+
+        if attn_family(get_hf_text_config(self.hf_config)) is Family.LOOP_MLA:
+            refused = _looped_decoder_refusals(self)
+            if refused:
+                raise ValueError(
+                    f"GLM-5.4's looped decoder does not support {', '.join(refused)}"
+                )
 
         # GLM-5.3-Flash's indexer caches one pooled key per `index_kpool`
         # tokens, so a KV block of B tokens needs only B // index_kpool index

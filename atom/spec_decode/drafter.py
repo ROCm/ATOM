@@ -262,6 +262,7 @@ support_draft_model_arch_dict = {
     "MiMoV2FlashMTPModel": "atom.models.mimo_v2_mtp.MiMoV2MTP",
     "Qwen3_5MTPModel": "atom.models.qwen3_5_mtp.Qwen3_5MTP",
     "Glm5NextMTPModel": "atom.models.glm5_next_mtp.Glm5NextMTP",
+    "GlmLoopMTPModel": "atom.models.glm_loop_mtp.GlmLoopMTP",
     "Qwen4ExpMTPModel": "atom.models.qwen4_exp_mtp.Qwen4ExpMTP",
     "Eagle3LlamaModel": "atom.models.eagle3_llama.Eagle3LlamaModel",
     "Eagle3DeepseekMLAModel": "atom.models.eagle3_deepseek_mla.Eagle3DeepseekMLAModel",

@@ -14,6 +14,7 @@ from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 from atom.models.deepseek_mtp import (
     DeepSeekMTP,
     DeepSeekMultiTokenPredictorLayer,
+    mirror_mtp_quant_excludes,
 )
 from atom.models.deepseek_v2 import ENABLE_ALLREDUCE_RMSNORM_FUSION
 from atom.models.glm5_next import (
@@ -22,32 +23,6 @@ from atom.models.glm5_next import (
     Glm5NextMoE,
     _normalize_glm5_next_config,
 )
-
-
-def _add_mtp_quant_excludes(atom_config: Config) -> None:
-    """Mirror layer-45 BF16 exclusions onto the runtime ``mtp_block`` path."""
-    quant_config = atom_config.quant_config
-    if quant_config is None:
-        return
-    layer_prefix = f"model.layers.{atom_config.hf_config.num_hidden_layers}."
-    block_prefixes = (
-        "input_layernorm",
-        "post_attention_layernorm",
-        "self_attn",
-        "mlp",
-    )
-    for attr in ("exclude_layers", "online_exclude_layers"):
-        excludes = getattr(quant_config, attr, None)
-        if not excludes:
-            continue
-        additions = []
-        for name in excludes:
-            if not name.startswith(layer_prefix):
-                continue
-            suffix = name[len(layer_prefix) :]
-            if suffix.startswith(block_prefixes):
-                additions.append(f"{layer_prefix}mtp_block.{suffix}")
-        excludes.extend(name for name in additions if name not in excludes)
 
 
 def _prepare_mtp_config(atom_config: Config) -> Config:
@@ -69,7 +44,10 @@ def _prepare_mtp_config(atom_config: Config) -> Config:
                 setattr(mtp_config.quant_config, attr, list(excludes))
 
     _normalize_glm5_next_config(mtp_config.hf_config)
-    _add_mtp_quant_excludes(mtp_config)
+    if mtp_config.quant_config is not None:
+        mirror_mtp_quant_excludes(
+            mtp_config.quant_config, mtp_config.hf_config.num_hidden_layers
+        )
     return mtp_config
 
 
