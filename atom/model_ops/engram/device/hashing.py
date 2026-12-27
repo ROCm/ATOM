@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from aiter.ops.flydsl.engram_snapshot import engram_snapshot as _flydsl_snapshot
+
 
 @dataclass(frozen=True)
 class EngramBatch:
@@ -415,7 +417,7 @@ def engram_snapshot(
     # tokens a program: fewer where it hashes, its int64 modulos the cost
     block = SNAPSHOT_HASH_BLOCK if layers else SNAPSHOT_BLOCK
     if out.shape[0]:
-        _engram_snapshot_kernel[(triton.cdiv(out.shape[0], block), max(layers, 1))](
+        _flydsl_snapshot(
             batch.compressed,
             input_ids,
             tables.lookup,
