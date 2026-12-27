@@ -44,7 +44,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # native TokenGraph's fixed/live placement does not change the copied math.
 # Audited prefill window fusion and bounded-replay preparation capture:
 # plugin_config disables both, so the plugin's steps keep the BatchStep defaults
-# (`prefill_window_fusion`, `bounded_producer_end`), and its layers the unbound
+# (`prefill_window_fusion`), and its layers the unbound
 # `_prepare_attention` / `_prepare_fused_attention_body` (a recording alone
 # rebinds them).
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"

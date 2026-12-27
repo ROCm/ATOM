@@ -658,10 +658,9 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
 
     def set_graph_layout(step):
         step.prefill_window_fusion = trace_prefill and step.is_prefill
-        step.bounded_producer_end = (
-            builder._bounded_producer_end if step.is_prefill else 0
-        )
-        if step.prefill_window_fusion or step.bounded_producer_end:
+        if step.prefill_window_fusion or (
+            builder._bounded_producer_end and step.is_prefill
+        ):
             step.swa_replay_start, step.swa_cached_until = (
                 builder._stage_prefill_replay_layout(
                     step.request_floors, step.request_cached_until, cache.num_slots
@@ -803,7 +802,6 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
                 assert host_calls == expected_calls
             restore_windows(cache, case.initial)
             # Independent oracle: staged history and a deferred SWA write.
-            step.bounded_producer_end = 0
             step.prefill_window_fusion = False
             expected = forward(fresh)
             if lengths:

@@ -843,7 +843,6 @@ def test_native_token_graph_replays_fused_window_prefill(
             max_q_len=length,
             is_prefill=is_prefill,
             tentative=not is_prefill and length > 1,
-            bounded_producer_end=group_size if graph_layout else 0,
             prefill_window_fusion=(fuse or bool(graph_layout)) and is_prefill,
             request_floors=np.where(cached > 0, start_pos // 2, 0).astype(np.int32),
             request_cached_until=cached,

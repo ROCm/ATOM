@@ -120,7 +120,6 @@ def check_prefill_graph_fixes_only_prefill_request_capacity(
             owner.finish()
         if device == "cuda":
             torch.cuda.synchronize()
-        assert step.bounded_producer_end == (20 if bounded and is_prefill else 0)
         assert step.prefill_window_fusion is is_prefill
         assert step.decode is (not is_prefill)
         assert step.slots.numel() == capacity

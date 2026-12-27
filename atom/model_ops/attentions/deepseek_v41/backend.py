@@ -999,8 +999,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 else None
             ),
         )
-        if bounded_end:
-            step.bounded_producer_end = bounded_end
         step.prefill_window_fusion = self._prefill_window_fusion and is_prefill
         step.request_resumes = resumes
         if not step.decode:

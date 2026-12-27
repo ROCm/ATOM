@@ -387,7 +387,6 @@ def test_bounded_producer_keeps_decoder_request_bucket():
             buffers[name].copy_to_gpu(width)
         meta, _ = builder._prepare(batch, n, 256, is_prefill=True)
         step = meta.step
-        assert step.bounded_producer_end == 20
         assert step.cu_seqlens_q.numel() == 9 and step.swa_cached_until.numel() == 8
         views, current = prefill_window_views(step, 512, 128)
         now = tuple(
@@ -397,5 +396,4 @@ def test_bounded_producer_keeps_decoder_request_bucket():
             assert pointers == now
         pointers = now
         tail = step.decoder.tail
-        assert tail.bounded_producer_end == 0
         assert tail.cu_seqlens_q.numel() == n + 1
