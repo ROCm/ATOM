@@ -41,6 +41,7 @@ from atom.plugin.config import (
     generate_atom_config_for_plugin_mode,
 )
 from atom.plugin.prepare import _set_framework_backbone
+from atom.plugin.vllm.eagle3_aux_layers import resolve_eagle3_aux_hidden_state_layers
 
 logger = logging.getLogger("atom")
 
@@ -1119,17 +1120,12 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         self,
         default_aux_hidden_state_layers: tuple[int, ...] | None = None,
     ) -> tuple[int, ...]:
-        # Following ATOM server mode, perfer the draft's configured IDs that
-        # are already resolved from the possibly nested eagle_config by ATOM's
-        # SpeculativeConfig.__post_init__, and fall back to the target model's
-        # architecture default
-        spec_config = getattr(self.atom_config, "speculative_config", None)
-        aux_ids = list(getattr(spec_config, "eagle3_aux_layer_ids", None) or [])
-        if aux_ids:
-            return tuple(aux_ids)
-        if default_aux_hidden_state_layers is not None:
-            return default_aux_hidden_state_layers
-        return tuple(self.model.get_eagle3_aux_hidden_state_layers())
+        spec_config = self.atom_config.speculative_config
+        return resolve_eagle3_aux_hidden_state_layers(
+            None if spec_config is None else spec_config.eagle3_aux_layer_ids,
+            default_aux_hidden_state_layers,
+            self.model.get_eagle3_aux_hidden_state_layers,
+        )
 
     def _enable_eagle3_draft_interface(self) -> None:
         # Expose vLLM's EAGLE3 draft `combine_hidden_states` by forwarding it to
