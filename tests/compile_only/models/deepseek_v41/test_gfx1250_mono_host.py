@@ -37,6 +37,7 @@ def atom_config(**overrides):
             method="dspark", num_speculative_tokens=5
         ),
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
+        "lora_config": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -236,6 +237,7 @@ def test_the_supported_deployments_are_served_and_others_refused(host):
             {"dspark": spec(confidence_schedule=False, ragged=True)},
             "DSpark ragged verify",
         ),
+        ({"lora_config": spec(rank=16, alpha=32)}, "LoRA adapters"),
     ):
         assert why in config.config_refusal(atom_config(**change), Dims)
 

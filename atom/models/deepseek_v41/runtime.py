@@ -30,6 +30,7 @@ from .bounded_replay import (
 )
 from .config import validate_tbo_parallelism
 from .decoder_graph import DecoderGraph
+from .lora import attach_adapters
 from .model import Block
 from .moe import mark_inplace_expert_readers
 from .multimodal import DeepseekV41MultimodalModel
@@ -275,6 +276,10 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
             eplb_layer_end=self.eplb_layer_end,
         )
         mark_inplace_expert_readers(self.layers)
+        # Before the load, which processes the weights knowing which
+        # projections carry adapters (`Attention.process_weights_after_loading`).
+        if config.lora_config is not None:
+            attach_adapters(self, config.lora_config)
         for i, layer in enumerate(self.layers):
             atom_config.compilation_config.static_forward_context[layer.layer_name] = (
                 layer,
