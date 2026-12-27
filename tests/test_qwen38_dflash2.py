@@ -467,14 +467,15 @@ def test_default_dspark_query_rows_remain_the_emitted_width(num_draft):
 
 
 def test_dflash2_attention_matches_explicit_per_query_sliding_reference():
-    mod = _attention()
+    from dflash2_reference import dflash2_masked_attention_reference
+
     torch.manual_seed(17)
     query = torch.randn(8, 3)
     key = torch.randn(18, 3)
     value = torch.randn(18, 2)
     query_positions = torch.arange(10, 18)
     key_positions = torch.arange(18)
-    actual = mod.dflash2_masked_attention_reference(
+    actual = dflash2_masked_attention_reference(
         query,
         key,
         value,

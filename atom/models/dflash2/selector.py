@@ -74,32 +74,6 @@ class CandidatePath(NamedTuple):
     candidate_slots: torch.Tensor
 
 
-def dflash2_philox_counters(
-    noise_stream_ids: torch.Tensor,
-    draw_counter_positions: torch.Tensor,
-    token_ids: torch.Tensor,
-) -> torch.Tensor:
-    """Philox counters keyed by noise stream id, draw position, and token id."""
-    if (
-        noise_stream_ids.ndim != 1
-        or draw_counter_positions.ndim != 1
-        or token_ids.ndim != 2
-        or draw_counter_positions.shape[0] != noise_stream_ids.shape[0]
-        or token_ids.shape[0] != noise_stream_ids.shape[0]
-    ):
-        raise ValueError(
-            "DFlash2 Philox inputs must be [B], [B], and [B,K], got "
-            f"{tuple(noise_stream_ids.shape)}, {tuple(draw_counter_positions.shape)}, "
-            f"{tuple(token_ids.shape)}"
-        )
-    return (
-        noise_stream_ids.to(torch.int64)[:, None] * _NOISE_STREAM_COUNTER_STRIDE
-        + draw_counter_positions.to(torch.int64)[:, None]
-        * _DRAW_POSITION_COUNTER_STRIDE
-        + token_ids.to(torch.int64)
-    )
-
-
 @triton.jit
 def _dflash2_philox_select_kernel(
     probabilities,

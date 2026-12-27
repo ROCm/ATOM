@@ -4,7 +4,7 @@
 
 """The native DFlash2 draft's attention: its GQA layer with the fused q/k
 norm, RoPE and KV write, and the paged block read over AIter unified
-attention, with a torch reference of the block's visibility."""
+attention."""
 
 from __future__ import annotations
 
@@ -244,46 +244,6 @@ class DFlash2Attention(nn.Module):
             k_weight=norm_weight,
             cache_stride_l=cache_stride_l,
         )
-
-
-def dflash2_block_attention_mask(
-    query_positions: torch.Tensor,
-    key_positions: torch.Tensor,
-    *,
-    block_start: int,
-    block_size: int,
-    sliding_window: int,
-) -> torch.Tensor:
-    """Exact DFlash2 visibility: sliding context plus the whole draft block."""
-    queries = query_positions[:, None]
-    keys = key_positions[None, :]
-    block = (keys >= block_start) & (keys < block_start + block_size)
-    context = (keys < block_start) & (keys >= queries - sliding_window + 1)
-    return block | context
-
-
-def dflash2_masked_attention_reference(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    *,
-    query_positions: torch.Tensor,
-    key_positions: torch.Tensor,
-    block_start: int,
-    block_size: int,
-    sliding_window: int,
-) -> torch.Tensor:
-    """Small PyTorch reference for the per-query DFlash2 attention mask."""
-    mask = dflash2_block_attention_mask(
-        query_positions,
-        key_positions,
-        block_start=block_start,
-        block_size=block_size,
-        sliding_window=sliding_window,
-    )
-    scores = query.float() @ key.float().transpose(-1, -2)
-    scores.masked_fill_(~mask, float("-inf"))
-    return (scores.softmax(-1) @ value.float()).to(query.dtype)
 
 
 class DFlash2SlidingBlockAttention:

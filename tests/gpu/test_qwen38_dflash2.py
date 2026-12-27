@@ -14,6 +14,7 @@ import types
 
 import pytest
 import torch
+from dflash2_reference import dflash2_philox_counters
 from torch import nn
 
 
@@ -315,7 +316,7 @@ def test_gpu_selector_draws_from_shared_philox_exponential_race():
     for step in range(length):
         logits = edges[rows, step, previous].float()
         q = torch.softmax(logits / binding.temperatures[:, None], dim=-1)
-        counters = mod.dflash2_philox_counters(
+        counters = dflash2_philox_counters(
             binding.noise_stream_ids,
             binding.draw_counter_positions[:, step],
             candidate_ids[:, step],
@@ -358,7 +359,7 @@ def test_gpu_rejected_position_redrafts_with_the_same_noise():
     first = binding.sample_and_publish(candidates, edges)
     first_slots = first.candidate_slots.clone()
     first_tokens = first.token_ids.clone()
-    counters = mod.dflash2_philox_counters(
+    counters = dflash2_philox_counters(
         binding.noise_stream_ids, binding.draw_counter_positions[:, 0], candidates[:, 0]
     )
     first_draw = triton_rand(mod.DFLASH2_DRAW_SEED, counters).clone()
@@ -381,7 +382,7 @@ def test_gpu_rejected_position_redrafts_with_the_same_noise():
 
     redraft_draw = triton_rand(
         mod.DFLASH2_DRAW_SEED,
-        mod.dflash2_philox_counters(
+        dflash2_philox_counters(
             binding.noise_stream_ids,
             binding.draw_counter_positions[:, 0],
             candidates[:, 0],
