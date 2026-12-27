@@ -29,6 +29,15 @@ def _profile(contract):
     )
 
 
+class _NormOnlyLayer(nn.Module):
+    """A decoder layer reduced to the norm whose weight carries its dtype."""
+
+    def __init__(self, dtype):
+        super().__init__()
+        self.input_layernorm = nn.Module()
+        self.input_layernorm.weight = nn.Parameter(torch.ones(1, dtype=dtype))
+
+
 def test_glm53_public_profile_and_near_misses_are_exact():
     from atom.spec_decode.dflash2_contract import (
         resolve_dflash2_profile,
@@ -304,15 +313,6 @@ def test_glm53_arming_taps_refuses_a_non_bf16_residual(dtype):
     model.layers[2].input_layernorm.weight.data = torch.ones(1, dtype=torch.bfloat16)
     model.set_aux_hidden_state_layers((6, 15))
     assert model.aux_hidden_state_layers == (6, 15)
-
-
-class _NormOnlyLayer(nn.Module):
-    """A decoder layer reduced to the norm whose weight carries its dtype."""
-
-    def __init__(self, dtype):
-        super().__init__()
-        self.input_layernorm = nn.Module()
-        self.input_layernorm.weight = nn.Parameter(torch.ones(1, dtype=dtype))
 
 
 @pytest.mark.parametrize("proposals", [1, 3, 7])
