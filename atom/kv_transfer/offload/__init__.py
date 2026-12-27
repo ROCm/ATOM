@@ -20,7 +20,8 @@ Defines four backends registered by the shared KV connector factory:
   ``ATOM_KV_OFFLOAD_EXTRA_CONFIG`` naming them (``mooncake_store.master`` and
   ``mooncake_store.metadata``, or ``mooncake_store.pools``). Moves the dense
   KV layout, MiniMax-M3/M3.1 PAGE layout, V4.1's PAGE regions (state is
-  rebuilt by replay), and Kimi-K3's KV with its KDA state images
+  rebuilt by replay), Kimi-K3's KV with its KDA state images, and Muse
+  Spark's PAGEs with its draft ring's image
   (``mooncake_store.state_tier``). Other stateful layouts and DCP greater
   than 1 stay refused.
 * ``umbp_offload`` -- put and get KV chunks to a Mori UMBP standalone server

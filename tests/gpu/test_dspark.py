@@ -22,7 +22,7 @@ import atom.spec_decode.drafter as mod_drafter
 import atom.utils.forward_context as forward_context_mod
 from atom.config import SpeculativeConfig
 from atom.model_ops import layernorm, linear, swiglu_oai
-from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
 from atom.model_ops.v4_kernels.dspark_fp8_indices import DSparkIndexBuffers
 from atom.models.deepseek_v4_dspark import (
     DSparkConfidenceHead,

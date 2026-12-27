@@ -25,13 +25,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from models.deepseek_v41 import ci_deploy
 
 FIXTURE = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures"
 WIDTHS = (6, 12, 24, 30, 48)
-DEPLOYS = {
-    "tp8": {"tp": 8},
-    "dep8": {"tp": 1, "dp": 8, "ep_on": True, "mega": True},
-}
+# the served deployments whose selecting layers it checks
+DEPLOYS = {name: ci_deploy.DEPLOYS[name] for name in ("tp8", "dep8")}
 
 
 @pytest.fixture(scope="module")
@@ -47,30 +46,11 @@ def mods():
         )
 
 
-MAX_MODEL_LEN = 1 << 20
-
-
-def _deploy(m, deploy: dict):
-    """The CI deployment over the fixture."""
-    return m.bp.Deploy(
-        kv_fp8=True, index_fp4=True, index_layout=m.fp4_mfma,
-        max_model_len=MAX_MODEL_LEN,
-        aux_ids=tuple(m.config.dspark_target_layer_ids),
-        num_speculative_tokens=m.config.dspark_block_size, **deploy,
-    )  # fmt: skip
-
-
-def _plan(m, deploy: dict, draft: bool):
-    """The deployment's target (or DSpark draft) plan."""
-    of = m.bp.of_draft_config if draft else m.bp.of_target_config
-    return of(m.config, _deploy(m, deploy)).with_scratch_placed()
-
-
 def _geometry(m, deploy: dict):
     """The pool the engine lays out for the deployment
     (``build_v41_pool_geometry``, the pool's one authority), not the plan's
     view of it."""
-    d = _deploy(m, deploy)
+    d = ci_deploy.deploy(m, deploy)
     return m.bp.build_v41_pool_geometry(
         m.config, d.block_size, kv_dtype="fp8",
         speculative_tokens=d.num_speculative_tokens, index_fp4=True,
@@ -97,7 +77,7 @@ def _selection_args(m, geometry, shape):
         candidate_table=[_tensor(4, m.ip.TOPK_BLOCKS)],
     )  # fmt: skip
     cache = SimpleNamespace(geometry=geometry, index_units=defaultdict(lambda: units))
-    cols = -(-MAX_MODEL_LEN // geometry.block_size)
+    cols = -(-ci_deploy.MAX_MODEL_LEN // geometry.block_size)
     step = SimpleNamespace(block_tables=_tensor(4, cols), batch_ids=_tensor(4))
     kind = shape.index_kind
     spec = SimpleNamespace(
@@ -115,7 +95,7 @@ def _cases(m):
     for name, deploy in DEPLOYS.items():
         geometry = _geometry(m, deploy)
         for draft in (False, True):
-            plan = _plan(m, deploy, draft)
+            plan = ci_deploy.plan(m, deploy, draft)
             for s in WIDTHS:
                 if s > plan.max_rows or (plan.block_rows and s % plan.block_rows):
                     continue

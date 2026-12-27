@@ -225,7 +225,7 @@ class StagedTransfer:
                         launch(dst_tensor)
                     if state.pack_stream is not None:
                         state.pack_stream.synchronize()
-                except Exception:
+                except BaseException:
                     self._drain_device()
                     raise
                 return
@@ -245,10 +245,10 @@ class StagedTransfer:
                 with state.stream_ctx(state.copy_stream):
                     dst_tensor.copy_(
                         device_buf,
-                        non_blocking=dst_tensor.device.type != "cpu",
+                        non_blocking=dst_tensor.is_cuda or dst_tensor.is_pinned(),
                     )
                 self._finish(state, state.copy_stream)
-            except Exception:
+            except BaseException:
                 # The caller must release the source units on this path too --
                 # otherwise a failed store holds a whole image out of the KV
                 # pool. Draining the device first is what makes that safe: the
@@ -298,7 +298,7 @@ class StagedTransfer:
                         )
                     if state.pack_stream is not None:
                         state.pack_stream.synchronize()
-                except Exception:
+                except BaseException:
                     self._drain_device()
                     raise
                 return
@@ -309,13 +309,13 @@ class StagedTransfer:
                     device_buf = self.ensure_buffer(staging_buffer, nbytes)
                     device_buf.copy_(
                         src_tensor,
-                        non_blocking=src_tensor.device.type != "cpu",
+                        non_blocking=src_tensor.is_cuda or src_tensor.is_pinned(),
                     )
                 self._handoff(state, state.copy_stream, state.pack_stream)
                 with state.stream_ctx(state.pack_stream):
                     fused_unpack_chunk_major(device_buf, segments, seg_bytes, [1], [0])
                 self._finish(state, state.pack_stream)
-            except Exception:
+            except BaseException:
                 # Mirror of pack()'s except: the unpack kernel scatters into the
                 # caller's destination segments on pack_stream. Returning while
                 # that kernel is still queued would let the owner reuse the

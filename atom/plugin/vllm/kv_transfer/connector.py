@@ -1233,9 +1233,6 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             self._kda_expect.add(load.req_id)
             tier.submit_load(load, self._worker.producer_fence.record())
 
-    def _stash_kda_stores(self, metadata) -> None:
-        self._pending_kda_stores.extend(metadata.kda_stores)
-
     def _flush_kda_stores(self) -> None:
         """D2H the stashed boundary pages, fenced to the compute stream now.
 
@@ -1349,7 +1346,7 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         # On every step: it also starts the fence the KDA loads wait on.
         self._worker.start_load_kv(metadata.inner)
         self._dispatch_kda_loads(metadata)
-        self._stash_kda_stores(metadata)
+        self._pending_kda_stores.extend(metadata.kda_stores)
         # ``kv_connector_no_forward`` builds a context with no attention
         # metadata and does not call ``wait_for_save``. There is no forward
         # and no mamba postprocess on that step, so flushing from

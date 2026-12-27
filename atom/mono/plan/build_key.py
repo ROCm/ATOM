@@ -25,6 +25,7 @@ import hashlib
 import re
 from dataclasses import fields, is_dataclass
 from pathlib import Path
+from typing import get_args, get_type_hints
 
 from atom.mono import polling
 
@@ -54,8 +55,9 @@ def source_digest(*paths: str) -> str:
 def key_tuple(key, sources: str) -> tuple:
     """``key``'s (field name, value) pairs, every value a scalar, then
     ("sources", ``sources``): the model's ``source_digest``. A field that is
-    itself a dataclass of scalars (a layer's shape) is spread as
-    ``field.name`` pairs."""
+    a tuple of floats (conditional acceptance rates) is indexed by
+    position. A dataclass of scalars (a layer's shape) is spread as
+    ``field.name`` pairs; only fields declared optional may be omitted."""
     return (*_scalar_fields(key, ""), ("sources", sources))
 
 
@@ -64,8 +66,18 @@ def _scalar_fields(key, prefix: str) -> list:
     for f in fields(key):
         value = getattr(key, f.name)
         name = prefix + f.name
+        if value is None:
+            annotation = f.type
+            if isinstance(annotation, str):
+                annotation = get_type_hints(type(key))[f.name]
+            if type(None) in get_args(annotation):
+                continue
         if is_dataclass(value):
             out.extend(_scalar_fields(value, name + "."))
+            continue
+        if isinstance(value, tuple) and all(isinstance(x, float) for x in value):
+            out.append((name + ".length", len(value)))
+            out.extend((f"{name}.{i}", x) for i, x in enumerate(value))
             continue
         if not isinstance(value, _SCALARS):
             raise TypeError(

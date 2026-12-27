@@ -63,6 +63,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 )
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.llm_engine import load_tokenizer
+from atom.model_engine.muse_admission_policy import STREAM_INTERVAL, is_muse_spark
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
 from atom.model_engine.request import RequestOutput, server_abort
@@ -774,14 +775,48 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     return n
 
 
+#: Model types whose generation routes (completions, chat, messages and
+#: responses) run greedy: ``temperature=0.0`` and, on the routes that take ``n``,
+#: one choice, as the outputs would otherwise be identical siblings. Muse's
+#: verify head implements the greedy pick path (its temperature scaling at
+#: ``T > 0`` differs), so the routes pin greedy sampling instead.
+_GREEDY_MODEL_TYPES = frozenset({"muse_spark", "muse_spark_text"})
+_greedy_sampling_logged = False
+
+
+def _serves_greedy_sampling() -> bool:
+    """Whether the served model runs its generation routes greedy."""
+    config = _get_engine_config()
+    hf_config = getattr(config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) in _GREEDY_MODEL_TYPES
+
+
+def _admitted_temperature(requested: float | None) -> float | None:
+    """The temperature a generation route admits a request with: the one it
+    asked for, or 0.0 where the served model runs greedy. Every route that builds
+    SamplingParams takes its temperature through here."""
+    global _greedy_sampling_logged
+    if not _serves_greedy_sampling():
+        return requested
+    if not _greedy_sampling_logged:
+        logger.info(
+            "greedy sampling backend: completions, chat, messages and responses "
+            "run at temperature=0.0"
+        )
+        _greedy_sampling_logged = True
+    return 0.0
+
+
 def request_sampling_params(
     request: ChatCompletionRequest | CompletionRequest, **chat_fields
 ) -> SamplingParams:
     """The SamplingParams the completions and chat routes admit `request` with: its
     sampling fields, with the request model's defaults, and its effective n.
-    `chat_fields` are the ones only the chat route sets."""
+    A model in ``_GREEDY_MODEL_TYPES`` runs greedy (``temperature=0.0`` and one
+    choice). `chat_fields` are the ones only the chat route sets."""
+    temperature = _admitted_temperature(request.temperature)
     return _build_sampling_params(
-        temperature=request.temperature,
+        temperature=temperature,
         # 0 (only /beta/completions takes it) is answered without the engine.
         max_tokens=max(request.get_max_tokens(), 1),
         max_tokens_is_default=not any(
@@ -792,7 +827,7 @@ def request_sampling_params(
         ignore_eos=request.ignore_eos,
         top_k=request.top_k,
         top_p=request.top_p,
-        n=_coerce_n(request.n, request.temperature),
+        n=_coerce_n(request.n, temperature),
         **chat_fields,
     )
 
@@ -1003,11 +1038,11 @@ def _build_stream_chunk(request_output: RequestOutput, request_id: str) -> dict:
         "finish_reason": request_output.finish_reason,
         "finished_at": time.time(),
         "started_at": started_at,
-        "num_cached_tokens": getattr(request_output, "num_cached_tokens", 0),
+        "num_cached_tokens": request_output.num_cached_tokens,
     }
     if request_output.logprobs is not None:
         chunk_data["logprobs"] = request_output.logprobs
-    if getattr(request_output, "kv_transfer_params_output", None):
+    if request_output.kv_transfer_params_output:
         chunk_data["kv_transfer_params"] = request_output.kv_transfer_params_output
     return chunk_data
 
@@ -1453,12 +1488,9 @@ async def generate_async(
 
     def completion_callback(request_output: RequestOutput):
         nonlocal kv_transfer_output_meta_info, num_cached_tokens_seen
-        kv_transfer_output_meta_info = getattr(
-            request_output, "kv_transfer_params_output", None
-        )
-        _ct = getattr(request_output, "num_cached_tokens", 0)
-        if _ct:
-            num_cached_tokens_seen = _ct
+        kv_transfer_output_meta_info = request_output.kv_transfer_params_output
+        if request_output.num_cached_tokens:
+            num_cached_tokens_seen = request_output.num_cached_tokens
         now = time.time()
         call_soon_unless_closed(
             loop,
@@ -1643,10 +1675,13 @@ async def generate_async_multimodal(
     finish_reason: str | None = None
     seq = None
     kv_transfer_output_meta_info = None
+    num_cached_tokens_seen = 0
 
     def completion_callback(request_output: RequestOutput):
-        nonlocal kv_transfer_output_meta_info
+        nonlocal kv_transfer_output_meta_info, num_cached_tokens_seen
         kv_transfer_output_meta_info = request_output.kv_transfer_params_output
+        if request_output.num_cached_tokens:
+            num_cached_tokens_seen = request_output.num_cached_tokens
         now = time.time()
         call_soon_unless_closed(
             loop,
@@ -1718,6 +1753,7 @@ async def generate_async_multimodal(
         ),
         "num_tokens_output": len(all_token_ids),
         **timing.usage(time.time()),
+        "num_cached_tokens": num_cached_tokens_seen,
     }
     if kv_transfer_output_meta_info is not None:
         # Decode has no media: it seeds its prefix cache and positions with these.
@@ -1766,6 +1802,7 @@ async def generate_async_fanout(
     per_logprobs = [[] for _ in range(n)] if sampling_params.logprobs else None
     per_timing = [_TokenTiming(started_at) for _ in range(n)]
     per_finish_reason: list[str | None] = [None] * n
+    per_cached_tokens = [0] * n  # each sibling's latest non-zero count
     finished = [False] * n
 
     def make_callback(idx: int):
@@ -1781,6 +1818,7 @@ async def generate_async_fanout(
                         "logprobs": request_output.logprobs,
                         "finished": request_output.finished,
                         "finish_reason": request_output.finish_reason,
+                        "num_cached_tokens": request_output.num_cached_tokens,
                         "ts": now,
                     },
                 ),
@@ -1829,6 +1867,9 @@ async def generate_async_fanout(
                 per_tokens[idx].extend(tokens)
                 if per_logprobs is not None:
                     per_logprobs[idx].extend(item.get("logprobs") or [])
+            # Before the stop check: the output a stop string ends on counts too.
+            if item.get("num_cached_tokens"):
+                per_cached_tokens[idx] = item["num_cached_tokens"]
             finished_now = item.get("finished", False)
             reason = item.get("finish_reason")
             if reached_stop[idx] is not None and reached_stop[idx](
@@ -1869,6 +1910,7 @@ async def generate_async_fanout(
                 "num_tokens_input": num_tokens_input,
                 "num_tokens_output": len(per_tokens[i]),
                 **per_timing[i].usage(finished_at),
+                "num_cached_tokens": per_cached_tokens[i],
             }
         )
     if return_token_ids and seqs:
@@ -2074,6 +2116,16 @@ def _with_kv_transfer_params(response: dict, final_output: dict) -> dict:
     return response
 
 
+def _stream_interval() -> int:
+    """Token ids a stream's collector buffers before it publishes a delta.
+
+    Muse Spark coalesces (``STREAM_INTERVAL``); every other model, and a server
+    whose engine is not up, publishes each delta as it arrives (0).
+    """
+    hf_config = getattr(getattr(engine, "config", None), "hf_config", None)
+    return STREAM_INTERVAL if is_muse_spark(hf_config) else 0
+
+
 async def setup_streaming_request(
     prompt_or_tokens: str | list[int] | PrefixEncoding,
     sampling_params: SamplingParams,
@@ -2093,7 +2145,9 @@ async def setup_streaming_request(
     response generator does not have to re-tokenize the prompt on the event
     loop. ``decode=False`` leaves the chunks without text: token ids only.
     """
-    stream_collector = StreamOutputCollector(request_id)
+    stream_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()
@@ -2304,7 +2358,9 @@ async def setup_streaming_request_fanout(
     n = int(sampling_params.n)
     assert n >= 1
 
-    shared_collector = StreamOutputCollector(request_id)
+    shared_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()
@@ -2643,7 +2699,7 @@ async def openai_http_error_handler(request: Request, exc: HTTPException):
 
 
 @app.exception_handler(ValueError)
-async def value_error_handler(request: Request, exc: ValueError):
+async def value_error_handler(request: Request, exc: ValueError | TemplateError):
     return JSONResponse(
         status_code=400,
         content={
@@ -3329,7 +3385,9 @@ async def _chat_completions(
         # The same 400 body as any other, but with OpenAI's
         # context_length_exceeded code, which Codex reads.
         return await value_error_handler(raw_request, e)
-    except ValueError as e:
+    except (ValueError, TemplateError) as e:
+        # A chat template that refuses the request (its raise_exception or
+        # Jinja's own errors) is a 400, as on vLLM.
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
     except ServerAborted:
@@ -3759,7 +3817,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             model_top_k = DEFAULT_TOP_K
 
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature
@@ -3789,7 +3847,8 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             # startup probe let through (mid_system_supported), yet refused on
             # this request's shape. Claude Code answers this 400 by resending
             # with them folded into user turns -- so only when they are what
-            # the template refused.
+            # the template refused; otherwise the template's own error, as a
+            # 400 below.
             if await asyncio.to_thread(
                 _renders_without_mid_system,
                 messages,
@@ -4047,7 +4106,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     except _ClientDisconnected:
         # Client hung up; seq already aborted + popped. Nothing to return.
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
-    except ValueError as exc:
+    except (ValueError, TemplateError) as exc:
+        if isinstance(exc, TemplateError):
+            # A broken server template refuses every request: leave a trace.
+            logger.warning("Chat template refused anthropic_messages: %s", exc)
         message = (
             anthropic_context_length_message(
                 exc.prompt_tokens, exc.max_tokens, exc.limit
@@ -4200,7 +4262,7 @@ async def responses_create(raw_request: Request):
             else DEFAULT_MAX_OUTPUT_TOKENS
         )
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature
@@ -4418,7 +4480,9 @@ async def responses_create(raw_request: Request):
 
     except _ClientDisconnected:
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
-    except ValueError as exc:
+    except (ValueError, TemplateError) as exc:
+        if isinstance(exc, TemplateError):
+            logger.warning("Chat template refused responses_create: %s", exc)
         return await value_error_handler(raw_request, exc)
     except ServerAborted as exc:
         return await openai_http_error_handler(raw_request, exc)

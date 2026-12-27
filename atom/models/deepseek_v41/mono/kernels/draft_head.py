@@ -15,8 +15,10 @@ rank x n: the vocab-parallel head's shard, row-major
 [V, r] bf16 Markov tables. The positions are sequential: each one's bias needs
 the previous one's id, the argmax over every rank.
 
-One stage, a task a CTA of ``blocks`` blocks of ``VT`` ids (a block 8 row
-groups of 16, a wave each); every task resident, each waits on all of them:
+One stage, a task a CTA of ``blocks`` blocks of ``row_groups_per_block`` row
+groups of 16 ids, ``k_split`` waves each (``lm_head.dot.task_shape``; a row
+group's first wave scores its positions); every task resident, each waits on all of
+them:
 
 0. ``from_state``: CTA t < rows makes row t of x from the backbone's last
    stage (``tail_row``: the owed post, the collapse and the final norm, each
@@ -48,6 +50,7 @@ GEMM's order: ids agree except where two candidates are within that rounding.
 """
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -70,8 +73,8 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     step_epoch,
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
+from atom.mono.device.hand_off import WITHIN_LAUNCH, load_hand_off, store_hand_off
 from atom.mono.device.ops import (
-    CM_DEV,
     LOG2E,
     bf2_f32,
     bf16_words,
@@ -94,15 +97,17 @@ from atom.mono.lm_head.dot import (
     LDS_BYTES,
     RG,
     UNIT,
-    VT,
     dot_layout,
     dots,
     lds_quad,
+    row_group,
     row_rstd,
     stage_words,
+    task_count,
+    task_shape,
 )
 from atom.mono.plan.build_key import key_tuple, parallel_tag
-from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
+from atom.mono.plan.execution import THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.kernels import builds
@@ -123,6 +128,9 @@ ABI = KernelAbi(
         "rank", "tl",
     )
 )  # fmt: skip
+# The draft GEMM reuses the target head shard while it fits in MALL.
+REUSE_HEAD_WEIGHT = True
+
 # ``timeline`` stamps: the start, the tail rows (``from_state``), the dot, the
 # W2 rows, then per position its W1 rows, its bias and waves' bests, its push,
 # its pick
@@ -139,7 +147,7 @@ class DraftHeadBuild:
     requests: int
     positions: int
     # this rank's vocab rows (a multiple of RG), the hidden width, the Markov rank
-    vocab: int
+    vocab_shard_size: int
     hidden: int
     rank_r: int
     tp: int = 4
@@ -164,15 +172,20 @@ class DraftHeadBuild:
     # layout's, every rank's rows
     ep: int = 1
     moe_tp: int = 1
+    # The target and draft GEMMs share the head shard.
+    reuse_weight: bool = REUSE_HEAD_WEIGHT
+
+    # Every weight unit passes through the LDS tiles in ``stage_unit``.
+    direct: ClassVar[bool] = False
 
     @property
     def peer(self) -> PeerKey:
         """The step's peer layout (``peer_layout``)."""
-        return PeerKey.of(self.rows, self.tp, self.ep, self.moe_tp)
+        return PeerKey.of(self.num_tokens, self.tp, self.ep, self.moe_tp)
 
     def refusal(self) -> str | None:
         """Why the launch is not built for this key (None: it is)."""
-        if self.vocab % RG or self.hidden % (KSTEP * UNIT):
+        if self.vocab_shard_size % RG or self.hidden % (KSTEP * UNIT):
             return "vocab rows a row group, hidden whole weight units"
         if self.prefetch % UNIT or self.rank_r % KSTEP:
             return "prefetch whole units, the Markov rank whole K steps"
@@ -184,7 +197,7 @@ class DraftHeadBuild:
             return "a W1 load a thread"
         if self.lds_words * 4 > LDS_BYTES:
             return "no K slicing fits the LDS"
-        if self.from_state and (self.hidden % 8 or self.rows > self.tasks):
+        if self.from_state and (self.hidden % 8 or self.num_tokens > self.tasks):
             return "a tail_row thread 8 columns a round, a tail row a CTA"
         if self.confidence and not self.from_state:
             return "a row's hidden on its CTA"
@@ -197,7 +210,7 @@ class DraftHeadBuild:
         return None
 
     @property
-    def rows(self) -> int:
+    def num_tokens(self) -> int:
         return self.requests * self.positions
 
     @property
@@ -216,24 +229,44 @@ class DraftHeadBuild:
         return -(-self.own_quads // THREADS)
 
     @property
+    def row_groups_per_block(self) -> int:
+        """The dot's row groups a block (``dot.task_shape``)."""
+        return task_shape(self.vocab_shard_size, self.hidden)[0]
+
+    @property
     def blocks(self) -> int:
-        """VT-id blocks a task: the fewest that keep a task a CTA."""
-        return -(-self.vocab // (VT * BLOCKS))
+        """The dot's blocks a task (``dot.task_shape``)."""
+        return task_shape(self.vocab_shard_size, self.hidden)[1]
+
+    @property
+    def k_split(self) -> int:
+        """The dot's waves a row group, each a K split (``dot.task_shape``)."""
+        return task_shape(self.vocab_shard_size, self.hidden)[2]
+
+    @property
+    def task_rows(self) -> int:
+        """Ids a task (task t: from t ``task_rows``)."""
+        return self.row_groups_per_block * RG * self.blocks
 
     @property
     def tasks(self) -> int:
-        return -(-self.vocab // (VT * self.blocks))
+        return task_count(self.vocab_shard_size, self.hidden)
 
     @property
     def chunks(self) -> int:
-        return -(-self.rows // RG)
+        return -(-self.num_tokens // RG)
 
     @property
     def _layout(self) -> tuple:
         """The dot's (fused, w2_lds, kparts) in the LDS (``dot.dot_layout``):
         the W2 rows in LDS where some K slicing fits them."""
         return dot_layout(
-            self.steps, self.blocks, self.chunks, self._words, options=(True, False)
+            self.steps,
+            self.blocks,
+            self.chunks,
+            self._words,
+            options=(True, False),
+            k_split=self.k_split,
         )
 
     @property
@@ -282,24 +315,24 @@ class DraftHeadBuild:
     # id) a request; each request's x_{j-1}; every row's id; the staging
     # tiles, one a fused block
     def _words(self, kp, fused, w2_lds) -> int:
-        x = self.rows * (self.steps // kp * KSTEP // 2 + 4)
+        x = self.num_tokens * (self.steps // kp * KSTEP // 2 + 4)
         if w2_lds:
-            x = max(x, self.blocks * VT * (self.rw + 4))
-        tail = -(-(x + self.rows * VT * self.blocks + self._tail) // 4) * 4
+            x = max(x, self.task_rows * (self.rw + 4))
+        tail = -(-(x + self.num_tokens * self.task_rows + self._tail) // 4) * 4
         return tail + stage_words(fused)
 
     @property
     def _tail(self) -> int:
-        return self.requests * (self.rw + WAVES * 2 + 1) + self.rows
+        return self.requests * (self.rw + WAVES * 2 + 1) + self.num_tokens
 
     @property
     def a_base(self) -> int:
-        w2 = self.blocks * VT * self.w2pitch if self.w2_lds else 0
-        return max(self.rows * self.pitch, w2)
+        w2 = self.task_rows * self.w2pitch if self.w2_lds else 0
+        return max(self.num_tokens * self.pitch, w2)
 
     @property
     def a_w1(self) -> int:
-        return self.a_base + self.rows * VT * self.blocks
+        return self.a_base + self.num_tokens * self.task_rows
 
     @property
     def a_red(self) -> int:
@@ -352,7 +385,7 @@ def tail_row(c, t):
     rstd = row_rstd(c, hss, lives)
     for k in range_constexpr(p.tail_rounds):
         tail_out(c, t, cols[k], lives[k], hss[k], rstd)
-    publish(c["mb"].put, c["hxr"], t, 1, tid == 0)
+    publish(c["mailbox"].put, c["hxr"], t, 1, tid == 0)
 
 
 def collapsed_row(c, t, cols):
@@ -376,8 +409,8 @@ def push_own_quad(c, t, q):
         w = bf16_words(collapsed_row(c, t, [col])[0])
         at = cg.cg_pair(t, 0, col)
         for dst in c["cg_fan"]:
-            c["mb"].put_words(dst, at, [w[0], w[1]])
-            c["mb"].put_words(dst, at + 2, [w[2], w[3]])
+            c["mailbox"].put_words(dst, at, [w[0], w[1]])
+            c["mailbox"].put_words(dst, at + 2, [w[2], w[3]])
 
 
 def gathered_row(c, t, cols):
@@ -388,7 +421,7 @@ def gathered_row(c, t, cols):
     for col in cols:
         at = cg.cg_pair(t, 0, col)
         specs += [(c["cg"], at, 2), (c["cg"], at + 2, 2)]
-    got = c["mb"].poll(specs)
+    got = c["mailbox"].poll(specs)
     out = []
     for k in range(len(cols)):
         lo, hi = got[2 * k], got[2 * k + 1]
@@ -406,27 +439,31 @@ def tail_out(c, t, col, live, hs, rstd):
         at = (t * c["key"].hidden + col) // 2
         bo.buffer_store(bf16_words(hs), rsrc(c["args"]["hidden"]), at)
         x = rsrc(c["args"]["x"])
-        bo.buffer_store(bf16_words(ys), x, at, cache_modifier=CM_DEV)
+        store_hand_off(WITHIN_LAUNCH, bf16_words(ys), x, at)
 
 
 @traced
 def tail(c):
     """``from_state``: CTA t < rows its row t (``tail_row``)."""
-    if c["t"] < c["key"].rows:
+    if c["t"] < c["key"].num_tokens:
         tail_row(c, c["t"])
 
 
 # ---------------------------------------------------------------- the dot
 @traced
 def base_put(c, blk, ch, vals):
-    """``lm_head.dot``'s logits of a chunk into LDS [row][id of the task]."""
+    """``lm_head.dot``'s logits of a chunk into LDS [row][id of the task]
+    (one writer per chunk and row group)."""
     p, lane = c["key"], c["lane"]
     row = lane % 16 + RG * ch
-    if row < p.rows:
+    if row < p.num_tokens:
         at = (
-            p.a_base + row * (VT * p.blocks) + blk * VT + c["wave"] * RG
+            p.a_base
+            + row * p.task_rows
+            + blk * p.row_groups_per_block * RG
+            + row_group(c) * RG
             + (lane // 16) * 4
-        )  # fmt: skip
+        )
         for e in range_constexpr(4):
             fx.ptr_store(vals[e], c["ldsf"] + (at + e))
 
@@ -475,23 +512,22 @@ def w1_rows(c, j):
         if c["t"] == 0:
             # device scope: the confidence stage reads it on every CTA
             row = b * p.positions + j
-            bo.buffer_store(
-                got, rsrc(c["args"]["embeds"]), row * p.rw + k * 4,
-                cache_modifier=CM_DEV,
-            )  # fmt: skip
+            store_hand_off(
+                WITHIN_LAUNCH, got, rsrc(c["args"]["embeds"]), row * p.rw + k * 4
+            )
 
 
 def w2_quads(c, blk):
     """Lane ``lane``'s 16 B of each Markov K step of ``W2`` row ``lane % 16``
     of its wave's row group in block ``blk`` (the MFMA's A): from LDS
-    (``w2_lds``), else from L2 (a row past ``vocab``: the last one)."""
+    (``w2_lds``), else from L2 (a row past ``vocab_shard_size``: the last one)."""
     p, lane = c["key"], c["lane"]
-    v = blk * VT + c["wave"] * RG + lane % 16
+    v = blk * p.row_groups_per_block * RG + row_group(c) * RG + lane % 16
     kq = (lane // 16) * 4
     steps = range(0, p.rw, KSTEP // 2)
     if const_expr(p.w2_lds):
         return [lds_quad(c, v * p.w2pitch + s + kq) for s in steps]
-    lid = fx.min(c["t"] * (p.blocks * VT) + v, fx.Int32(p.vocab - 1))
+    lid = fx.min(c["t"] * p.task_rows + v, fx.Int32(p.vocab_shard_size - 1))
     at = (c["first"] + lid) * p.rw + kq
     return [
         fx.Vector(bo.buffer_load(c["r_w2"], at + s, vec_width=4, dtype=T.i32))
@@ -501,19 +537,19 @@ def w2_quads(c, blk):
 
 @traced
 def w2_tile(c):
-    """``w2_lds``: the task's W2 rows (a row past ``vocab``: the last one)
+    """``w2_lds``: the task's W2 rows (a row past ``vocab_shard_size``: the last one)
     into LDS over x, 16 B a load, every load of a round issued before its
     stores."""
     p, tid = c["key"], c["tid"]
     per = p.rw // 4
-    total = p.blocks * VT * per
+    total = p.task_rows * per
     for k0 in range_constexpr(0, -(-total // THREADS), 8):
         got = []
         for k in range_constexpr(k0, min(k0 + 8, -(-total // THREADS))):
             i = fx.min(fx.Int32(k * THREADS) + tid, fx.Int32(total - 1))
             v, w4 = i // per, i % per
-            lid = c["t"] * (p.blocks * VT) + v
-            gid = c["first"] + fx.min(lid, fx.Int32(p.vocab - 1))
+            lid = c["t"] * p.task_rows + v
+            gid = c["first"] + fx.min(lid, fx.Int32(p.vocab_shard_size - 1))
             load = bo.buffer_load(
                 c["r_w2"], gid * p.rw + w4 * 4, vec_width=4, dtype=T.i32
             )
@@ -552,7 +588,9 @@ def task_push(c, j):
     enter_stage("dh.task_push")
     p, tid = c["key"], c["tid"]
     if tid < p.requests:
-        kb, ib = va.red_waves(c, p.a_red + tid * WAVES * 2)
+        kb, ib = va.red_waves(
+            c, p.a_red + tid * WAVES * 2, count=p.row_groups_per_block
+        )
         va.task_push(c, tid * p.positions + j, c["t"], p.tasks, kb, ib)
 
 
@@ -565,7 +603,7 @@ def rank_reduce(c, j):
     p = c["key"]
     if c["t"] < p.requests:
         row = c["t"] * p.positions + j
-        va.rank_reduce(c, row, p.tasks, p.rows, p.a_red)
+        va.rank_reduce(c, row, p.tasks, p.num_tokens, p.a_red)
 
 
 @traced
@@ -575,10 +613,40 @@ def pick(c, j):
     on every CTA of every rank."""
     enter_stage("dh.pick")
     p = c["key"]
-    b, ii, lead = va.pick(c, p.requests, p.tp, p.rows, lambda b: b * p.positions + j)
+    b, ii, lead = va.pick(
+        c, p.requests, p.tp, p.num_tokens, lambda b: b * p.positions + j
+    )
     if lead:
         fx.ptr_store(ii, c["lds"] + (p.a_prev + b))
         fx.ptr_store(ii, c["lds"] + (p.a_ids + b * p.positions + j))
+
+
+@traced
+def position_bests(c, j):
+    """One wave per row group scores the position for every request."""
+    p = c["key"]
+    lane = c["lane"]
+    b = fx.min(lane % 16, fx.Int32(p.requests - 1))
+    live = lane % 16 < p.requests
+    kk, ii = None, None
+    for blk in range_constexpr(p.blocks):
+        acc = bias(c, w2_quads(c, blk))
+        v0 = blk * p.row_groups_per_block * RG + row_group(c) * RG + (lane // 16) * 4
+        row = b * p.positions + j
+        base = lds_quad(c, p.a_base + row * p.task_rows + v0).bitcast(fx.Float32)
+        for e in range_constexpr(4):
+            lid = c["t"] * p.task_rows + v0 + e
+            ok = live & (lid < p.vocab_shard_size)
+            ke = ok.select(va.value_key(base[e] + acc[e]), fx.Int32(0))
+            ie = ok.select(lid + c["first"], fx.Int32(va.INT_MAX))
+            if const_expr(kk is None):
+                kk, ii = ke, ie
+            else:
+                kk, ii = va.take(kk, ii, ke, ie)
+    # the lanes of a request: xor 16, 32
+    for off in (16, 32):
+        kk, ii = va.take(kk, ii, xshfl(kk, off), xshfl(ii, off))
+    wave_bests(c, kk, ii)
 
 
 @traced
@@ -590,28 +658,11 @@ def position(c, j):
     w1_rows(c, j)
     gpu.barrier()
     c["stamp"](k0)
-    lane = c["lane"]
-    b = fx.min(lane % 16, fx.Int32(p.requests - 1))
-    live = lane % 16 < p.requests
-    kk, ii = None, None
-    for blk in range_constexpr(p.blocks):
-        acc = bias(c, w2_quads(c, blk))
-        v0 = blk * VT + c["wave"] * RG + (lane // 16) * 4
-        row = b * p.positions + j
-        base = lds_quad(c, p.a_base + row * (VT * p.blocks) + v0).bitcast(fx.Float32)
-        for e in range_constexpr(4):
-            lid = c["t"] * (p.blocks * VT) + v0 + e
-            ok = live & (lid < p.vocab)
-            ke = ok.select(va.value_key(base[e] + acc[e]), fx.Int32(0))
-            ie = ok.select(lid + c["first"], fx.Int32(va.INT_MAX))
-            if const_expr(kk is None):
-                kk, ii = ke, ie
-            else:
-                kk, ii = va.take(kk, ii, ke, ie)
-    # the lanes of a request: xor 16, 32
-    for off in (16, 32):
-        kk, ii = va.take(kk, ii, xshfl(kk, off), xshfl(ii, off))
-    wave_bests(c, kk, ii)
+    if const_expr(p.k_split == 1):
+        position_bests(c, j)
+    else:
+        if c["wave"] < p.row_groups_per_block:
+            position_bests(c, j)
     if const_expr(p.confidence):
         # task 0's ``embeds`` stores drained before its bests are pushed: the
         # confidence stage on every CTA reads them once the picks are in
@@ -643,17 +694,19 @@ def ids_out(c):
     """Task 0: every row's id into ``ids`` (int32), four rows a 16-byte store
     (the words past the buffer: dropped)."""
     p, tid = c["key"], c["tid"]
-    if (c["t"] == 0) & (tid < -(-p.rows // 4)):
+    if (c["t"] == 0) & (tid < -(-p.num_tokens // 4)):
         word = fx.Vector.from_elements(
             [
                 fx.Int32(
-                    fx.ptr_load(c["lds"] + (p.a_ids + fx.min(4 * tid + e, p.rows - 1)))
+                    fx.ptr_load(
+                        c["lds"] + (p.a_ids + fx.min(4 * tid + e, p.num_tokens - 1))
+                    )
                 )
                 for e in range(4)
             ],
             fx.Int32,
         )
-        bo.buffer_store(word, rsrc(c["args"]["ids"], p.rows * 4), tid * 4)
+        bo.buffer_store(word, rsrc(c["args"]["ids"], p.num_tokens * 4), tid * 4)
 
 
 @traced
@@ -678,11 +731,8 @@ def confidence_row(c, t):
     mine = tid < p.rank_r // 8
     ec = fx.min(tid, fx.Int32(p.rank_r // 8 - 1)) * 8
     es = fx.Vector(
-        bo.buffer_load(
-            rsrc(a["embeds"]), (t * p.rank_r + ec) // 2, vec_width=4,
-            dtype=T.i32, cache_modifier=CM_DEV,
-        )
-    )  # fmt: skip
+        load_hand_off(WITHIN_LAUNCH, rsrc(a["embeds"]), (t * p.rank_r + ec) // 2, 4)
+    )
     wes = words4(a["cw"], (p.hidden + ec) // 2)
     for e in range_constexpr(8):
         v, w = bf2_f32(es[e // 2])[e % 2], bf2_f32(wes[e // 2])[e % 2]
@@ -703,7 +753,7 @@ def confidence_row(c, t):
 def confidence(c):
     """``confidence``: CTA t < rows its row t (``confidence_row``), past the
     last position's pick (every row's embedding written)."""
-    if c["t"] < c["key"].rows:
+    if c["t"] < c["key"].num_tokens:
         confidence_row(c, c["t"])
 
 
@@ -722,15 +772,21 @@ def build_draft_head(key: DraftHeadBuild):
         tls: fx.Array[fx.Int64, points if key.timeline else 1, 16]
 
     marks = parallel_tag(key.tp, key.ep, key.moe_tp)
+    marks["reuse"] = int(key.reuse_weight)
     if key.gather_cols:
         marks["gc"] = 1
     if key.layer_pushes:
         marks["lp"] = 1
     name = kernel_symbol(
-        "v41_draft_head", b=key.requests, t=key.positions, n=key.vocab,
-        fs=int(key.from_state), cf=int(key.confidence), tl=int(key.timeline),
+        "v41_draft_head",
+        b=key.requests,
+        t=key.positions,
+        n=key.vocab_shard_size,
+        fs=int(key.from_state),
+        cf=int(key.confidence),
+        tl=int(key.timeline),
         **marks,
-    )  # fmt: skip
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def draft_head(
@@ -744,22 +800,41 @@ def build_draft_head(key: DraftHeadBuild):
         lds, tls = smem.words.ptr, smem.tls.ptr
         bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
         c = {
-            "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
+            "key": key,
+            "tid": tid,
+            "lane": tid % 64,
+            "wave": tid // 64,
             # this rank's vocab shard's first id (the runner's ``_head_refusal``)
-            "t": fx.block_idx.x, "first": rank * key.vocab, "rank": rank,
-            "lds": lds, "ldsf": fx.recast_iter(fx.Float32, lds),
-            "args": {"x": x, "w": w, "w1": w1, "anchor": anchor, "ids": ids,
-                     "embeds": embeds, "res": res, "sub": sub, "post": post,
-                     "comb": comb, "pre": pre, "norm_w": norm_w,
-                     "hidden": hidden, "cw": cw, "conf": conf},
-            "r_w": rsrc(w, key.vocab * key.hidden * 2),
+            "t": fx.block_idx.x,
+            "first": rank * key.vocab_shard_size,
+            "rank": rank,
+            "lds": lds,
+            "ldsf": fx.recast_iter(fx.Float32, lds),
+            "args": {
+                "x": x,
+                "w": w,
+                "w1": w1,
+                "anchor": anchor,
+                "ids": ids,
+                "embeds": embeds,
+                "res": res,
+                "sub": sub,
+                "post": post,
+                "comb": comb,
+                "pre": pre,
+                "norm_w": norm_w,
+                "hidden": hidden,
+                "cw": cw,
+                "conf": conf,
+            },
+            "r_w": rsrc(w, key.vocab_shard_size * key.hidden * 2),
             "r_w2": rsrc(w2),
-            "mb": Mailbox(HEAD_TAG, epoch=step_epoch(sym)),
+            "mailbox": Mailbox(HEAD_TAG, epoch=step_epoch(sym)),
             "mtop": preg(sym, peer, "mtop"),
             "mrank": preg(sym, peer, "mrank"),
             "mrank_fan": [preg(base, peer, "mrank") for base in bases],
             "hxr": preg(sym, peer, "hxr"),
-        }  # fmt: skip
+        }
         if const_expr(key.gather_cols):
             c["cg"] = preg(sym, peer, "cg")
             c["cg_fan"] = [preg(base, peer, "cg") for base in bases]

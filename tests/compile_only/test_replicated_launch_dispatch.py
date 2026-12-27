@@ -5,9 +5,14 @@
 no GPU and no kernel run: ``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` and the
 GPU pick the replicated or the owner build and their peer-buffer regions."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from atom.model_ops.spec_sampling.draft import markov_sample_launch as dms
+from atom.model_ops.spec_sampling.draft import markov_sample_plan as plan
+from atom.model_ops.spec_sampling.draft import sample_peer_buffer as spb
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import plane_ids
 
 
@@ -36,11 +41,6 @@ def test_the_tp_launch_takes_the_build_and_regions_its_switch_says(
     owner regions of the sample peer buffer for a batch past its cap (0: every
     batch), the replicated build and regions up to it; past the buffer's
     `REPLICATED_MAX_TOKENS` the owner launch whatever it says."""
-    from types import SimpleNamespace
-
-    from atom.model_ops.spec_sampling.draft import dspark_markov_sample as dms
-    from atom.model_ops.spec_sampling.draft import sample_peer_buffer as spb
-
     if env is None:
         monkeypatch.delenv("ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", raising=False)
     else:
@@ -54,7 +54,7 @@ def test_the_tp_launch_takes_the_build_and_regions_its_switch_says(
         return "launcher"
 
     monkeypatch.setattr(dms, "build_across_ranks", build)
-    monkeypatch.setattr(dms, "_unit_keys", lambda inputs, plane_shard_bits: 8)
+    monkeypatch.setattr(plan, "unit_keys", lambda inputs, plane_shard_bits: 8)
     monkeypatch.setattr(dms, "_plane_args", lambda inputs: ())
     monkeypatch.setattr(dms, "_token_args", lambda inputs: ())
     monkeypatch.setattr(dms, "resident_ctas", lambda args, device_index: 1 << 20)
@@ -73,7 +73,7 @@ def test_the_tp_launch_takes_the_build_and_regions_its_switch_says(
         args = dms.across_ranks_args(inputs, work, tp_rank=1)
     finally:
         spb.replicated_launch_cap.cache_clear()
-    layout = dms.sample_layout(max_num_tokens, num_plane_ids, tp_size)
+    layout = plan.sample_layout(max_num_tokens, num_plane_ids, tp_size)
     owner = (layout.q_row_flags_offset, layout.q_rows_offset)
     replicated_regions = (layout.replicated_flags_offset, layout.replicated_rows_offset)
     assert owner != replicated_regions

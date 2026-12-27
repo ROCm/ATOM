@@ -76,7 +76,7 @@ A request flows through the system in ten steps:
 7. **`ModelRunner.forward()`** — executes the three-phase forward pass:
    - `prepare_model()` — assembles input IDs (handling deferred output from previous steps), builds attention metadata, and gathers sampling temperatures.
    - `run_model()` — runs the model forward. Prefill and large batches run eagerly; decode batches replay captured CUDA graphs. Returns the hidden states.
-   - `run_lm_head()` — the LM head on the forward's stream: a verify head's ids where they stand for the step, else the logits (`compute_logits()`).
+   - `run_lm_head()` — the LM head on the forward's stream: a verify head's ids where they stand for the step, or its verify by the probability ratio where it verifies a lossless drafter's sampled step itself, else the logits (`compute_logits()`).
    - `postprocess()` — samples tokens from the head's output (or runs rejection sampling for speculative decoding), prepares deferred output via `tokenIDProcessor`, and optionally proposes draft tokens through `EagleProposer`.
 
 8. **`Scheduler.postprocess()`** — appends sampled tokens to each `Sequence`, records `first_token_time`, checks stop conditions (EOS, stop token IDs, stop token sequences, `max_tokens`), and moves finished sequences out of the running queue. The `BlockManager` deallocates blocks for finished sequences.
@@ -127,25 +127,29 @@ is specific to one model, and a model that uses neither runs exactly as before.
   model's own `verify_head`, else for a drafted model whose logits are its
   `ParallelLMHead` the shared mono LM head launch, `atom/mono/lm_head`, in
   front of ATOM's Triton `ArgmaxVerifyHead` on the steps it does not serve)
-  picks each row's id itself and
-  verifies the drafts on them: `sample_token_ids(hidden_states)` gives a
-  speculative verify's output token ids `[requests, num_spec_steps + 1]` and
-  spec status `[3, requests]` (accepted, rejected, anchor row: the rejection
-  sampler's layout; `verify_ids.VerifyOutput`), or None where it serves no
-  such step. `run_lm_head` asks it only where its ids stand for the step
-  (`VerifyHead.samples_step`: nothing reads the logits but each row's pick --
+  handles the scheduled requests in `VerifyHead.verify_step`. It returns
+  `verify_ids.VerifyOutput` with token ids of shape `[requests, num_spec_steps + 1]`
+  and status of shape `[3, requests]` (accepted, rejected, anchor row), or None
+  to request logits. For sample-and-match it calls `sample_token_ids` only
+  when `VerifyHead.samples_step` accepts the step. This requires
   no logprobs, structured output or required channel, exact or forced
-  acceptance -- every request verifies the full draft span, and the rows are
-  all greedy or all sampled the ways the head samples, `samples` /
+  acceptance, a full draft span per request, and rows that are
+  all greedy or all sampled in a supported mode (`samples` /
   `samples_top_p(rows)`: the mono LM head samples a row within its top-p in the
-  launch, `atom/mono/lm_head/top_p*.py`) and
-  no lossless drafter verifies a sampled step by the probability ratio;
-  otherwise, or where it gives None, the logits (`ModelRunner.compute_logits`,
+  launch, `atom/mono/lm_head/top_p*.py`).
+  A sampled step with a lossless draft requires ratio verification.
+  The V4.1 mono head can fuse verification when
+  only the verifier reads the logits, every request has its full draft span,
+  and the draft ids agree across ranks. Both picks and fused verification
+  run on the scheduled requests' rows. A head reading an in-graph result
+  uses the captured width. Both ratio paths use `DSparkLossless.verify_inputs`
+  for the same conditional rates under forced acceptance. When the head does
+  not serve the step or returns None, the logits (`ModelRunner.compute_logits`,
   which an RLHF rollout masks past the true vocabulary, binding no verify head),
   the sampler and the rejection sampler run as before. As on every other step,
   the output ids are broadcast over TP unless the head's agree
   (`VerifyHead.ids_agree`) or the step was verified by the probability ratio
-  with a TP-sharded DSpark draft (`DSparkLossless.ids_agree`; never under
+  with a TP-sharded DSpark draft (`DSparkLossless.ratio_spec.ids_agree`; never under
   PCP/SP), and each request's next id (the next forward's
   ids, the drafter's anchor) is gathered from those ids (rank 0's where
   broadcast).
