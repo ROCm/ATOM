@@ -514,11 +514,12 @@ def unloaded_param_names(
     expected_param_names: Iterable[str], loaded_param_names: set[str]
 ) -> list[str]:
     """The parameters among `expected_param_names` that no checkpoint tensor
-    wrote, sorted: the loader's coverage check (`_report_coverage` warns about
-    them, a DFlash2 draft refuses them). Both sets name a parameter as the
-    model does, so a packed parameter counts as loaded once any of its shards
-    is. Known-OK skips are left out: a parameter derived after the load,
-    anything ending in one of `POST_LOAD_PARAM_SUFFIXES`."""
+    wrote, sorted: the loader's coverage check. `_report_coverage` warns about
+    them; a model that must not serve such a parameter can refuse them
+    instead. Both sets name a parameter as the model does, so a packed
+    parameter counts as loaded once any of its shards is. Known-OK skips are
+    left out: a parameter derived after the load, anything ending in one of
+    `POST_LOAD_PARAM_SUFFIXES`."""
     return sorted(
         name
         for name in set(expected_param_names) - loaded_param_names
