@@ -1139,7 +1139,7 @@ def test_validated_architecture_fields_drive_layer_parameter_construction(monkey
         "KVCacheBinding",
         lambda layer_num: types.SimpleNamespace(layer_num=layer_num),
     )
-    attention.DFlash2Attention(config, 0)
+    built = attention.DFlash2Attention(config, 0)
 
     class _Attention(nn.Module):
         def __init__(self, *_args, **_kwargs):
@@ -1161,6 +1161,10 @@ def test_validated_architecture_fields_drive_layer_parameter_construction(monkey
     layers.DFlash2DecoderLayer(config, 0)
 
     assert observed["attention_bias"] is False
+    # The checkpoint's head_dim (128), not hidden_size // heads (160), and
+    # the plain GQA scale the block reader is built with.
+    assert built.head_dim == 128
+    assert built.softmax_scale == 128**-0.5
     assert observed["mlp"] == (5120, 17408, "silu")
     assert observed["norm_eps"] == [1e-6, 1e-6, 1e-6, 1e-6]
 

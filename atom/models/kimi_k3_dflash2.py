@@ -59,6 +59,15 @@ from atom.models.utils import is_neox_rope_style
 class KimiDFlash2MLAAttention(nn.Module):
     """Absorbed MLA over a one-head latent pool, read by the DFlash2 block."""
 
+    # `DFlash2Attention`'s interface to `DFlash2Model`: the cached latent row
+    # is one KV head of ``head_dim``; ``softmax_scale`` carries the YaRN
+    # mscale.
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    rotary_emb: nn.Module
+    softmax_scale: float
+
     def __init__(self, config, layer_num: int, prefix: str = "") -> None:
         super().__init__()
         mla = config.dflash2_mla

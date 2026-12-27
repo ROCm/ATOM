@@ -83,6 +83,14 @@ def dflash2_paged_block_attention(
 class DFlash2Attention(nn.Module):
     """Qwen3 GQA projection/cache contract used by the DFlash2 block."""
 
+    # What `DFlash2Model` reads off its first layer's attention to build the
+    # block reader; `KimiDFlash2MLAAttention` declares the same.
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    rotary_emb: nn.Module
+    softmax_scale: float
+
     def __init__(
         self, config, layer_num: int, quant_config=None, prefix="", block_size=None
     ):
@@ -91,19 +99,13 @@ class DFlash2Attention(nn.Module):
         self.total_num_heads = int(config.num_attention_heads)
         self.total_num_kv_heads = int(config.num_key_value_heads)
         self.block_size = int(block_size or config.dflash_config["block_size"])
-        self.head_dim = int(
-            getattr(
-                config,
-                "head_dim",
-                self.hidden_size // self.total_num_heads,
-            )
-        )
+        self.head_dim = int(config.head_dim)
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
             self.head_dim,
             self.total_num_heads,
             self.total_num_kv_heads,
-            bias=bool(getattr(config, "attention_bias", False)),
+            bias=bool(config.attention_bias),
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
@@ -111,6 +113,7 @@ class DFlash2Attention(nn.Module):
         self.num_kv_heads = self.qkv_proj.num_kv_heads
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
+        self.softmax_scale = self.head_dim**-0.5
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,

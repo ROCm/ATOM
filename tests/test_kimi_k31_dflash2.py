@@ -268,3 +268,48 @@ def test_post_load_hooks_absorb_kv_b_proj_and_drop_the_context_kv_plan():
     torch.testing.assert_close(attn.w_kc, weight[:, :nope])
     torch.testing.assert_close(attn.w_vc, weight[:, nope:].transpose(1, 2))
     assert model._ctx_kv is None
+
+
+def _stub_kimi_attention_parts(monkeypatch, kimi):
+    """Kimi's MLA attention built on CPU: shapeless linears, norms and rope."""
+
+    class _Module(nn.Module):
+        def __init__(self, *_args, **_kwargs):
+            super().__init__()
+
+    for name in (
+        "MergedReplicatedLinear",
+        "ColumnParallelLinear",
+        "RowParallelLinear",
+        "RMSNorm",
+    ):
+        monkeypatch.setattr(kimi, name, _Module)
+    monkeypatch.setattr(kimi, "get_rope", lambda *_args, **_kwargs: _Module())
+    monkeypatch.setattr(kimi, "get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(kimi, "KVCacheBinding", lambda layer_num: None)
+
+
+@pytest.mark.parametrize("mscale_all_dim", [None, 1.0])
+def test_kimi_attention_softmax_scale_carries_the_yarn_mscale(
+    monkeypatch, mscale_all_dim
+):
+    """The scale `DFlash2Model` builds the block reader with: the MLA
+    query width's, times the YaRN mscale squared (1 where the checkpoint
+    declares no ``mscale_all_dim``)."""
+    with atom_under_stubs() as load:
+        kimi = load("atom.models.kimi_k3_dflash2")
+        deepseek = load("atom.models.deepseek_v2")
+    _stub_kimi_attention_parts(monkeypatch, kimi)
+    draft = _published_config()
+    if mscale_all_dim is not None:
+        draft.rope_parameters["mscale_all_dim"] = mscale_all_dim
+    atom_config._normalize_dflash2_config(draft)
+
+    attn = kimi.KimiDFlash2MLAAttention(draft, 0, prefix="layers.0.self_attn")
+
+    mscale = deepseek.yarn_get_mscale(32.0, mscale_all_dim or 0.0)
+    assert (mscale == 1.0) == (mscale_all_dim is None)
+    assert attn.softmax_scale == pytest.approx((128 + 64) ** -0.5 * mscale**2)
+    # The rest of what `DFlash2Model` reads off it: one latent KV head.
+    assert (attn.num_heads, attn.num_kv_heads, attn.head_dim) == (12, 1, 576)
+    assert isinstance(attn.rotary_emb, nn.Module)

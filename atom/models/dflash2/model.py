@@ -202,7 +202,7 @@ class DFlash2Model(DSparkDraftModel):
             head_size=attn.head_dim,
             block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
             kv_dtype=draft_kv_dtype(atom_config),
-            softmax_scale=getattr(attn, "softmax_scale", attn.head_dim**-0.5),
+            softmax_scale=attn.softmax_scale,
             sliding_window=self.profile.sliding_window,
             causal_block=self.profile.causal_block,
         )
