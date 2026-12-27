@@ -711,6 +711,39 @@ def test_multi_layer_kv_write_refuses_uneven_or_missing_views():
     assert plan(no_scales, "auto") is not None  # a bf16 cache has no scales
 
 
+@pytest.mark.parametrize("fp8", [False, True])
+def test_multi_layer_kv_write_plans_a_bound_m3_draft_pool(fp8):
+    """The MiniMax-M3 draft's caches as its layers bind them (`MhaKvPool`
+    rows, page-16 SHUFFLE as `_bound_cache` views them) still get the
+    one-launch plan under `uniform_layer_step`'s shape check: every layer's
+    views share one shape, and the step is the pool's layer stride."""
+    import torch
+
+    with atom_without_aiter() as load:
+        mod = load("atom.model_ops.triton_fused_qkv_norm_rope_cache")
+        sparse = load("atom.model_ops.minimax_m3.sparse_attn")
+        pools = load("atom.model_ops.attentions.mha_kv_pool")
+    L, H, D = 3, 2, 128
+    dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    pool = pools.MhaKvPool(
+        layers=L, block_size=128, num_kv_heads=H, head_dim=D, kv_dtype=dtype
+    )
+    pool.allocate(2, "cpu")
+    scales = pool.scale_views if fp8 else lambda row: (None, None)
+    caches = [
+        sparse.to_page16_shuffle(*pool.kv_views(row), *scales(row)) for row in range(L)
+    ]
+    kw, cs = torch.zeros(L, D), torch.zeros(64, 32)
+    plan = mod.multi_layer_kv_write(
+        caches, kw, cs, cs, 64, 1e-6, "fp8" if fp8 else "auto"
+    )
+    assert plan is not None and plan.num_layers == L and plan.num_kv_heads == H
+    for field, step in enumerate(plan.caches[4:8] if fp8 else plan.caches[4:6]):
+        views = [c[field] for c in caches]
+        size = views[0].element_size()
+        assert step * size == views[1].data_ptr() - views[0].data_ptr()
+
+
 def test_uniform_layer_step_needs_one_pool_and_one_fixed_step():
     """`uniform_layer_step`, the layer stride the MiniMax-M3 and DFlash2
     multi-layer K/V writes both plan with: one storage, one dtype, shape and
