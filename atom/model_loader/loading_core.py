@@ -245,7 +245,7 @@ def load_weights_into_model(
     online_quant_streamer: "OnlineQuantStreamer | None" = None,
     groups: Iterable[tuple[Callable[[str], bool], Callable[[], None]]] | None = None,
     kept: Callable[[str], bool] | None = None,
-) -> set[str]:
+) -> LoadedWeightsRecord:
     """Copy every checkpoint tensor into the model parameter it belongs to.
 
     ``groups`` loads a group of parameters at a time instead: each item is
@@ -511,15 +511,15 @@ def load_weights_into_model(
 
 
 def unloaded_param_names(
-    expected_param_names: Iterable[str], loaded_param_names: set[str]
+    expected_param_names: Iterable[str], loaded: LoadedWeightsRecord
 ) -> list[str]:
     """The parameters among `expected_param_names` that no checkpoint tensor
     wrote, and the packed ones a checkpoint wrote shard by shard but for a
     shard, sorted: the loader's coverage check. `_report_coverage` warns about
     them; a model that must not serve such a parameter can refuse them
-    instead. Both sets name a parameter as the model does (``qkv_proj``, not
+    instead. Both name a parameter as the model does (``qkv_proj``, not
     ``k_proj``); a missing shard is named after it,
-    ``layers.0.self_attn.qkv_proj.weight (shard k missing)``, from the load's
+    ``layers.0.self_attn.qkv_proj.weight (shard k missing)``, from `loaded`'s
     `LoadedWeightsRecord.missing_shards`. Known-OK skips are left out: a
     parameter derived after the load, anything ending in one of
     `POST_LOAD_PARAM_SUFFIXES`."""
@@ -528,16 +528,11 @@ def unloaded_param_names(
         for name in expected_param_names
         if not name.endswith(POST_LOAD_PARAM_SUFFIXES)
     }
-    missing_shards = (
-        loaded_param_names.missing_shards
-        if isinstance(loaded_param_names, LoadedWeightsRecord)
-        else {}
-    )
     return sorted(
-        list(expected - loaded_param_names)
+        list(expected - loaded)
         + [
             _missing_shards_entry(name, shard_ids)
-            for name, shard_ids in missing_shards.items()
+            for name, shard_ids in loaded.missing_shards.items()
             if name in expected
         ]
     )

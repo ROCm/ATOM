@@ -3,6 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from atom.model_loader.weight_dispatch import LoadedWeightsRecord
 
 PROFILE_CASES = {
     "qwen38": {
@@ -206,9 +210,9 @@ def checkpoint_weight_names(profile) -> tuple[str, ...]:
     return tuple(names)
 
 
-def load_draft_checkpoint(model, checkpoint, load_dummy=None) -> set[str]:
+def load_draft_checkpoint(model, checkpoint, load_dummy=None) -> "LoadedWeightsRecord":
     """Load `checkpoint`, `(name, tensor)` pairs, into the draft `model` the
-    way serving does (`load_weights_into_model`); the parameters written."""
+    way serving does (`load_weights_into_model`); the load's record."""
     from atom.model_loader.loading_core import load_weights_into_model
 
     def weights_iterator(_path, _disable_mmap, wants=None):

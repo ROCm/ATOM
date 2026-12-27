@@ -21,6 +21,7 @@ from atom.distributed.pcp_utils import (
 )
 from atom.model_engine.capabilities import forward_dp_size
 from atom.model_loader.loader import load_model
+from atom.model_loader.weight_dispatch import LoadedWeightsRecord
 from atom.model_ops.fused_moe.config import draft_model_build
 from atom.models.utils import PPMissingLayer
 from atom.spec_decode.aux_capture import aux_hook
@@ -756,7 +757,7 @@ class Drafter(abc.ABC):
         owner: nn.Module,
         attr: str,
         source: nn.Module,
-        loaded: set[str],
+        loaded: LoadedWeightsRecord,
         param_key: str,
         label: str,
     ):
@@ -774,7 +775,7 @@ class Drafter(abc.ABC):
         self.loaded_weight_names = None if self.config.load_dummy else frozenset(loaded)
         self.attach_to_target(target_model, loaded)
 
-    def load_weights(self) -> set[str]:
+    def load_weights(self) -> LoadedWeightsRecord:
         """Load the draft's own weights into ``self.model``; what it loaded."""
         # Three drafter flavors cover three of the four combinations:
         #   eagle3          standalone ckpt, independent embed + lm_head
@@ -793,7 +794,9 @@ class Drafter(abc.ABC):
             not standalone_ckpt,
         )
 
-    def attach_to_target(self, target_model: nn.Module, loaded: set[str]) -> None:
+    def attach_to_target(
+        self, target_model: nn.Module, loaded: LoadedWeightsRecord
+    ) -> None:
         """Share with the loaded target what the draft did not load itself."""
         spec = self.speculative_config
         if spec.method == "eagle3":

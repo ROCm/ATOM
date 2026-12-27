@@ -30,7 +30,7 @@ from atom.model_loader.loading_core import (
     load_weights_into_model,
     unloaded_param_names,
 )
-from atom.model_loader.weight_dispatch import PackedModule
+from atom.model_loader.weight_dispatch import LoadedWeightsRecord, PackedModule
 
 HIDDEN_SIZE = 2
 
@@ -528,5 +528,7 @@ def test_a_prefixed_load_reports_names_without_the_prefix(monkeypatch):
     assert coverage[-1] == ["layers.0.self_attn.qkv_proj.weight (shard v missing)"]
 
 
-def test_a_plain_set_has_no_missing_shards():
-    assert unloaded_param_names(["a.weight", "b.weight"], {"a.weight"}) == ["b.weight"]
+def test_a_record_with_no_missing_shards_names_the_unwritten_parameters():
+    loaded = LoadedWeightsRecord({"a.weight"})
+
+    assert unloaded_param_names(["a.weight", "b.weight"], loaded) == ["b.weight"]

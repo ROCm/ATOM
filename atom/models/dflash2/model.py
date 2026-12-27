@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 from atom.model_loader.loading_core import unloaded_param_names
+from atom.model_loader.weight_dispatch import LoadedWeightsRecord
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.dflash2_kv_write import layer_stride, positions_in_range
 from atom.model_ops.layernorm import RMSNorm
@@ -271,14 +272,14 @@ class DFlash2Model(DSparkDraftModel):
         self._ctx_kv = None
 
     def check_checkpoint_coverage(
-        self, param_names: Iterable[str], loaded: set[str]
+        self, param_names: Iterable[str], loaded: LoadedWeightsRecord
     ) -> None:
         """Refuse a draft checkpoint that loaded no tensor into one of the
         draft's own parameters, or not into every shard of a packed one.
 
         ``param_names`` are the draft's parameters before the load, ``loaded``
-        the ones the load wrote (`Drafter.load_weights`), both as the model
-        names them (``qkv_proj``, not the checkpoint's ``q_proj``). Which of
+        the load's record (`Drafter.load_weights`): the ones it wrote and the
+        shards it left out, both as the model names them (``qkv_proj``, not the checkpoint's ``q_proj``). Which of
         them went unwritten is the loader's coverage check
         (`loading_core.unloaded_param_names`), which elsewhere only warns
         (`_report_coverage`); here the parameter would keep its uninitialized
