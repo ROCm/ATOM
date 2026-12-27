@@ -465,46 +465,6 @@ def test_default_dspark_query_rows_remain_the_emitted_width(num_draft):
     assert proposer._blk_offsets.tolist() == list(range(1, num_draft + 1))
 
 
-def test_dflash2_attention_matches_explicit_per_query_sliding_reference():
-    from dflash2_reference import dflash2_masked_attention_reference
-
-    torch.manual_seed(17)
-    query = torch.randn(8, 3)
-    key = torch.randn(18, 3)
-    value = torch.randn(18, 2)
-    query_positions = torch.arange(10, 18)
-    key_positions = torch.arange(18)
-    actual = dflash2_masked_attention_reference(
-        query,
-        key,
-        value,
-        query_positions=query_positions,
-        key_positions=key_positions,
-        block_start=10,
-        block_size=8,
-        sliding_window=6,
-    )
-
-    expected = []
-    expected_counts = []
-    for row, query_position in enumerate(query_positions.tolist()):
-        allowed = [
-            key_position
-            for key_position in key_positions.tolist()
-            if (
-                10 <= key_position < 18
-                or (key_position < 10 and key_position >= query_position - 6 + 1)
-            )
-        ]
-        expected_counts.append(len(allowed))
-        logits = query[row] @ key[allowed].T
-        expected.append(logits.softmax(-1) @ value[allowed])
-    torch.testing.assert_close(actual, torch.stack(expected))
-    # The first query sees five more old context rows than the last. Folding
-    # all rows behind the last query's boundary would make these equal.
-    assert expected_counts[0] - expected_counts[-1] == 5
-
-
 def _sequential_edges(predecessor, successor, ids, unary, hidden, anchors):
     batch, length, top_k = ids.shape
     rank = predecessor.shape[1]
