@@ -31,6 +31,7 @@ from atom.model_ops.rejection_sampler import (
 )
 from atom.model_ops.verify_ids import IdVerifiers, VerifyOutput
 from atom.sampling_params import is_greedy
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 
@@ -73,6 +74,10 @@ class VerifyHead:
     samples = False
     ids_agree = False
     scheduled_rows_only = False
+    # Opt-in: the pick/verify launch is fixed-shape, has no per-step host
+    # decisions and uses capturable collectives, so a decode graph may record
+    # and replay it. Custom heads keep the eager call.
+    supports_lm_head_graph = False
 
     def sample_token_ids(self, hidden: torch.Tensor):
         raise NotImplementedError
@@ -83,7 +88,13 @@ class VerifyHead:
         return False
 
     def verify_step(
-        self, batch, spec, hidden: torch.Tensor, sampling: StepSampling, lossless
+        self,
+        batch,
+        spec,
+        hidden: torch.Tensor,
+        sampling: StepSampling,
+        lossless,
+        replay=None,
     ) -> VerifyOutput | None:
         """Verify the scheduled requests, or return None to compute logits."""
         if spec is None:
@@ -99,6 +110,10 @@ class VerifyHead:
                 return None
             return self._verify_ratio(hidden, bs, sampling, lossless)
         if self.samples_step(batch, spec, hidden.shape[0]):
+            if replay is not None:
+                replayed = replay(hidden, sampling.all_greedy)
+                if replayed is not None:
+                    return replayed
             return self.sample_token_ids(hidden)
         return None
 
@@ -203,6 +218,7 @@ class ArgmaxVerifyHead(ShardedPicks, VerifyHead):
 
     samples = ids_agree = True
     scheduled_rows_only = True
+    supports_lm_head_graph = False
 
     def __init__(
         self, lm_head: ParallelLMHead, verifiers: IdVerifiers, input_ids,
@@ -211,6 +227,11 @@ class ArgmaxVerifyHead(ShardedPicks, VerifyHead):
         super().__init__(verifiers, input_ids, max_num_tokens, lm_head.weight.device)
         verifiers.prepare(max_num_tokens)
         self.lm_head = lm_head
+        # The TP>1 pick gathers the ranks' packed (value, id) pairs; only the
+        # custom all-gather is capturable in this image.
+        self.supports_lm_head_graph = bool(
+            getattr(lm_head, "tp_size", None) == 1 or envs.ATOM_USE_CUSTOM_ALL_GATHER
+        )
 
     def sample_token_ids(self, hidden: torch.Tensor):
         num_tokens = hidden.shape[0]

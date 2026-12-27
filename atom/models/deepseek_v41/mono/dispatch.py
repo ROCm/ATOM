@@ -48,6 +48,7 @@ from atom.models.deepseek_v41.mono.weight_refresh import (
 )
 from atom.mono.runtime.deployment import _takes_weight_updates, dp_attention_ranks
 from atom.mono.runtime.route import LazyRunner
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
 
 logger = logging.getLogger("atom")
@@ -282,6 +283,14 @@ class MonoDraftModel(nn.Module):
         # the target's mono context write (``MonoDecodeModel.write_context``),
         # set at install; None: the draft's own
         self.context_writer = None
+        # debug (``ATOM_MONO_CHECK``): each eager fused race head against
+        # race_sample's race of the logits it stored (``check.check_race_head``)
+        self._check_race = None
+        if envs.ATOM_MONO_CHECK:
+            # imported to check alone: it loads the original modules' kernels
+            from atom.models.deepseek_v41.mono import check
+
+            self._check_race = check.check_race_head
 
     @property
     def _orig_mod(self) -> nn.Module:
@@ -335,14 +344,30 @@ class MonoDraftModel(nn.Module):
         last stage's state) the tail, the LM head, the greedy Markov sampler
         and the confidence head in one launch (``DraftMonoRunner.head``; a
         confidence head it does not compute, on its collapsed and ``W1``
-        rows); else, and where the block samples (``draft_sampling`` without
-        ``greedy``), the model's own."""
+        rows). A sampled block (``draft_sampling`` without ``greedy``) is
+        raced in that head where its race build takes the block
+        (``DraftMonoRunner.race_head``); else, and without a mono backbone,
+        the model's own head and sampler."""
         if self._served:
             runner = self._mono.runner
-            samples = self.model.draft_sampling is not None and not greedy
-            got = None if samples else runner.head(anchor_ids)
+            sampling = self.model.draft_sampling
+            samples = sampling is not None and not greedy
+            # a sampled block: the race in the head where it takes the block
+            # (``DraftMonoRunner.race_head``), else the model's sampler
+            got = (
+                runner.race_head(anchor_ids, sampling)
+                if samples
+                else runner.head(anchor_ids)
+            )
             if got is not None:
                 ids, embeds, hidden, conf = got
+                if (
+                    samples
+                    and self._check_race is not None
+                    # eager only: nothing of the check recorded into a graph
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    self._check_race(self.model, ids, anchor_ids, sampling)
                 if conf is None:
                     conf = self.model.mtp[-1].confidence_head(hidden, embeds)
                 return ids, conf

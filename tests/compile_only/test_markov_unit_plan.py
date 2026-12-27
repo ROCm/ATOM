@@ -45,16 +45,17 @@ from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
 from atom.model_ops.spec_sampling.verify.layout import logit_format
 from atom.mono.device.ops import wave_of
 
-#: (vocab_size, markov_rank): DeepSeek-V4.1's, Kimi-K3's, Kimi-K3.1's drafters.
-CONFIGS = ((129280, 256), (163840, 256), (163840, 512))
+#: (vocab_size, markov_rank): DeepSeek-V4.1's, Kimi-K3's, Kimi-K3.1's,
+#: MiniMax-M3.1's drafters.
+CONFIGS = ((129280, 256), (163840, 256), (163840, 512), (200064, 256))
 #: The drafters' vocabularies: a token's shards are its plane's alone.
 VOCAB_SIZES = tuple(sorted({vocab_size for vocab_size, _ in CONFIGS}))
 TP_SIZES = (1, 2, 4, 8)
 NUM_TOKENS = (1, 2, 16, 31, 32, 33, 64, 128, 255, 256, 512, 1000, 2000, 4096, 16384)
 #: MI355X's CUs and MI300X's.
 COMPUTE_UNITS = (256, 304)
-#: {num_compute_units: {num_tokens: shard_bits}} of a one-GPU plane of either
-#: vocabulary (16 and 20 head blocks), worked out by hand: 16 units (the most
+#: {num_compute_units: {num_tokens: shard_bits}} of a one-GPU plane
+#: of any vocabulary (16, 20 and 25 head blocks), worked out by hand: 16 units (the most
 #: a token has, no more than its blocks) while every unit takes a CU of its
 #: own, halved as the tokens double; fewer than 4 units leave a unit more
 #: than `MAX_SPLIT_KEYS` keys a thread, so those tokens run fused (0).
@@ -62,6 +63,9 @@ SHARD_BITS = {
     256: {1: 4, 2: 4, 16: 4, 31: 3, 32: 3, 33: 2, 64: 2},
     304: {1: 4, 2: 4, 16: 4, 31: 3, 32: 3, 33: 3, 64: 2},
 }
+#: The vocabularies whose plane needs more than 4 units: 4 of MiniMax-M3.1's
+#: 200064 ids hold 56 keys a thread, so its tokens of 4 units run fused too.
+LEAST_SPLIT_SHARD_BITS = {200064: 3}
 #: The max batch a work's ``survivors`` hand-offs are sized for: past the
 #: fewest tokens the form takes at any rank.
 WORK_MAX_NUM_TOKENS = 4096
@@ -91,6 +95,7 @@ NARROWED = {
     (163840, 256, 8): {64: 2},
     (163840, 512, 1): {num_tokens: 2 for num_tokens in (1, 2, 4, 8, 16)},
     (163840, 512, 2): {num_tokens: 2 for num_tokens in (1, 2, 4, 8, 16)},
+    (200064, 256, 1): {num_tokens: 2 for num_tokens in (1, 2, 4, 8, 16)},
 }
 
 
@@ -159,11 +164,12 @@ def test_shard_bits_is_the_most_shards_within_every_bound(
     a unit past `MAX_SPLIT_KEYS` keys a thread: the shards worked out by
     hand (`SHARD_BITS`)."""
     plane_ids = _plane_ids_of(vocab_size, 1)
-    expected = SHARD_BITS[num_compute_units]
     for num_tokens in NUM_TOKENS:
-        assert shard_bits(num_tokens, plane_ids, num_compute_units) == expected.get(
-            num_tokens, 0
-        ), num_tokens
+        expected = SHARD_BITS[num_compute_units].get(num_tokens, 0)
+        if expected < LEAST_SPLIT_SHARD_BITS.get(vocab_size, 0):
+            expected = 0
+        got = shard_bits(num_tokens, plane_ids, num_compute_units)
+        assert got == expected, num_tokens
 
 
 @pytest.mark.parametrize("vocab_size,markov_rank", CONFIGS)

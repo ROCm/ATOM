@@ -714,6 +714,54 @@ def test_a_later_stage_can_veto_a_reload_or_sleep_before_the_head_runs():
     assert not any(e._is_engine_held() or e._rl_weights_inconsistent for e in engines)
 
 
+def test_checkpoint_ipc_uses_its_own_capability_at_both_gates():
+    runner = _Runners({"weight_reload": "cannot requantize gate.tid2eid"})
+    mgr, (engine,) = _wired([_running(0)[0]], [runner])
+    mgr._record_ready_payload({"weight_syncs_unavailable": runner.unavailable})
+    with mgr.weight_sync_session():
+        for last in (False, True):
+            mgr.broadcast_utility_command_sync(
+                "update_weights_ipc", is_checkpoint_format=True, is_last=last, timeout=5
+            )
+        # A full-precision update asks for the full-precision reload, which
+        # the runners' report refuses: CoreManager refuses it before sending.
+        with pytest.raises(RuntimeError, match="gate.tid2eid"):
+            mgr.broadcast_utility_command_sync("update_weights_ipc", timeout=5)
+    assert [method for method, _ in runner.calls] == ["update_weights_from_ipc"] * 2
+    assert all(payload.kwargs["is_checkpoint_format"] for _, payload in runner.calls)
+    assert not (engine._weight_sync_fenced or engine._rl_weights_inconsistent)
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_checkpoint_refusal_before_writing_at_manager_or_engine(ready):
+    runner = _Runners({"checkpoint_format_weight_update": "unsupported layout"})
+    mgr, (engine,) = _wired([_running(2)[0]], [runner])
+    if ready:
+        mgr._record_ready_payload({"weight_syncs_unavailable": runner.unavailable})
+    with pytest.raises(RuntimeError, match="unsupported layout"):
+        mgr.broadcast_utility_command_sync(
+            "update_weights_ipc", is_checkpoint_format=True, timeout=5
+        )
+    assert [cmd for cmd, _ in runner.calls] == (
+        [] if ready else [DISCARD_WEIGHT_SYNC_CMD]
+    )
+    assert len(engine.scheduler.running) == 2
+    assert not (engine._weight_sync_fenced or engine._rl_weights_inconsistent)
+
+
+@pytest.mark.parametrize("cmd", ["update_weights", "update_weights_shm"])
+def test_a_checkpoint_format_flag_on_another_update_is_not_read(cmd):
+    """Only an IPC bucket carries the checkpoint's own tensors: a direct or
+    SHM update with the flag is checked, and sent, as a full-precision one."""
+    runner = _Runners({"checkpoint_format_weight_update": "pipeline_parallel_size=2"})
+    mgr, (engine,) = _wired([_running(0)[0]], [runner])
+    mgr._record_ready_payload({"weight_syncs_unavailable": runner.unavailable})
+    mgr.broadcast_utility_command_sync(cmd, is_checkpoint_format=True, timeout=5)
+    ((_, payload),) = runner.calls
+    assert "is_checkpoint_format" not in payload.kwargs
+    assert not (engine._weight_sync_fenced or engine._rl_weights_inconsistent)
+
+
 def test_an_engine_says_what_a_prefix_resume_needs_when_ready():
     """DP routing's process builds no BlockManager: the engine sends it."""
     core = object.__new__(EngineCore)
