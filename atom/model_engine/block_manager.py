@@ -3,6 +3,7 @@
 
 import array
 import logging
+import os
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -65,6 +66,7 @@ from atom.model_engine.supersede import attach_supersede_policy
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
+_PD_FAKE_KV = os.environ.get("ATOM_PD_FAKE_KV", "0") == "1"
 
 
 def _make_block_stored(
@@ -2333,6 +2335,12 @@ class BlockManager:
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())
         seq.num_cached_tokens = num_cached_blocks * hbs
+        # PD-Decode benchmark only (ATOM_PD_FAKE_KV=1): treat every whole hash block of a cold prompt as already
+        # computed, so admission fills the KV pool at the real context length but the prefill computes only the
+        # tail block. Output is meaningless; serve with prefix caching off. KDA layers then resume from the slot's
+        # leftover state (has_initial_state = num_cached_tokens > 0).
+        if _PD_FAKE_KV and num_cached_blocks == 0 and seq.num_prompt_tokens > hbs:
+            seq.num_cached_tokens = (seq.num_prompt_tokens - 1) // hbs * hbs
 
         # Per-request cache: claim this seq's slot indices from the
         # pre-allocated state tensor (e.g. GDN mamba_k_cache, the V4 compressor

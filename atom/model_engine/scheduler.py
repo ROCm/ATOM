@@ -40,6 +40,7 @@ from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.block_manager import (
+    _PD_FAKE_KV,
     AdmissionProbe,
     BlockManager,
     draft_kv_lookahead,
@@ -5537,6 +5538,10 @@ class Scheduler:
             seq._counted_as_inflight_load = False
 
     def _adjust_prefill_chunk_after_alloc(self, seq: Sequence, chunk: int) -> int:
+        # ATOM_PD_FAKE_KV (block_manager.allocate): the chunk was sized before
+        # allocate raised num_cached_tokens to the prompt's last block.
+        if _PD_FAKE_KV:
+            chunk = min(chunk, seq.num_prompt_tokens - seq.num_cached_tokens)
         if self.kv_connector is not None and hasattr(
             self.kv_connector, "adjust_prefill_chunk_after_alloc"
         ):
