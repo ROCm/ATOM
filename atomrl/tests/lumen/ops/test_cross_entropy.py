@@ -321,6 +321,38 @@ def test_cross_entropy_non_contiguous():
     assert grad_snr > 15, f"non-contiguous bwd grad SNR: {grad_snr:.1f} dB"
 
 
+@pytest.mark.parametrize("strided", ["labels", "logits"])
+def test_cross_entropy_size_one_axis(strided):
+    """[seq, 1] views whose size-1 axis keeps a stride count as contiguous."""
+    seq_len, vocab = 32, 1000
+
+    # The unused rows keep a wrong row stride inside the allocation.
+    logits = torch.randn(seq_len, 1, vocab, device="cuda") * 4
+    tokens = torch.randint(0, vocab, (seq_len, seq_len + 1), device="cuda")
+    target = tokens[:1, 1:].transpose(0, 1).contiguous()
+    if strided == "logits":
+        target = target.flatten().view(seq_len, 1)
+        logits = torch.randn(seq_len, seq_len, vocab, device="cuda") * 4
+        logits = logits[:1].transpose(0, 1)
+    assert logits.is_contiguous() and target.is_contiguous()
+    assert (logits.stride(-2) != vocab) == (strided == "logits")
+    assert (target.stride(-1) != 1) == (strided == "labels")
+
+    logits_ref = logits.detach().clone().requires_grad_(True)
+    loss_ref = cross_entropy_ref(logits_ref, target).reshape(seq_len, 1)
+    loss_ref.mean().backward()
+
+    logits.requires_grad_(True)
+    loss_lumen = parallel_cross_entropy(logits, target, 0.0, False, None, -100)
+    loss_lumen.mean().backward()
+
+    assert loss_lumen.shape == (seq_len, 1)
+    snr = compute_snr(loss_ref.float(), loss_lumen.float())
+    assert snr > 20, f"size-1 axis fwd SNR: {snr:.1f} dB"
+    grad_snr = compute_snr(logits_ref.grad, logits.grad)
+    assert grad_snr > 15, f"size-1 axis bwd grad SNR: {grad_snr:.1f} dB"
+
+
 # ===================================================================
 # Small batch edge case
 # ===================================================================

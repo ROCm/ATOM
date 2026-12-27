@@ -315,6 +315,11 @@ class _ParallelCrossEntropy(torch.autograd.Function):
         # causes out-of-bounds GPU memory reads.  Ensure full contiguity here.
         if not _input.is_contiguous():
             _input = _input.contiguous()
+        # A size-1 axis keeps its old stride and still counts as contiguous:
+        # [seq, 1] labels cut from a one-row token batch have stride seq + 1.
+        # Flattening the rows gives both tensors the packed row stride.
+        _input = _input.view(-1, _input.size(-1)).view(_input.shape)
+        target = target.reshape(-1)
 
         if use_sdma and dist_process_group is not None:
             loss, grad_input = _cross_entropy_forward_sdma(
