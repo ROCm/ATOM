@@ -537,7 +537,7 @@ def _arm_lossless(monkeypatch, model):
     return lossless, lossless.DFlash2Lossless.arm(proposer)
 
 
-def test_lossless_gate_accepts_generic_minimax_profile_capability(monkeypatch):
+def test_lossless_arms_a_generic_minimax_draft(monkeypatch):
     class GenericMiniMaxDFlash:
         supports_lossless_draft = True
         candidate_selector = SimpleNamespace(top_k=32)
@@ -550,7 +550,7 @@ def test_lossless_gate_accepts_generic_minimax_profile_capability(monkeypatch):
     assert state.binding.candidate_ids.shape == (2, 7, 32)
 
 
-def test_lossless_gate_accepts_selector_submodule(monkeypatch):
+def test_lossless_arms_with_a_selector_submodule(monkeypatch):
     class Selector(torch.nn.Module):
         top_k = 32
 
