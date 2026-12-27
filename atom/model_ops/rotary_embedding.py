@@ -128,6 +128,9 @@ class RotaryEmbedding(nn.Module):
         return query, key
 
 
+_NOPE_TABLES: dict = {}
+
+
 class NoPositionalRotaryEmbedding(RotaryEmbedding):
     """Identity rotary module for NoPE models using shared MLA interfaces."""
 
@@ -141,16 +144,21 @@ class NoPositionalRotaryEmbedding(RotaryEmbedding):
         self.register_buffer("cos_sin_row", row.to(torch.bfloat16), persistent=False)
 
     def _compute_cos_sin_cache(self) -> tuple[torch.Tensor, torch.Tensor]:
+        # One read-only identity table per (length, width, dtype, device), shared by every layer: a 1M-position
+        # model held 24 copies, 3 GiB a rank of KV pool on K3.1. Made in the final dtype so the base's .to() keeps it.
         cache_shape = (
             self.max_position_embeddings,
             1,
             1,
             self.rotary_dim // 2,
         )
-        return (
-            torch.ones(cache_shape, dtype=torch.float32),
-            torch.zeros(cache_shape, dtype=torch.float32),
-        )
+        key = (cache_shape, self.dtype, torch.empty(0).device)
+        if key not in _NOPE_TABLES:
+            _NOPE_TABLES[key] = (
+                torch.ones(cache_shape, dtype=self.dtype),
+                torch.zeros(cache_shape, dtype=self.dtype),
+            )
+        return _NOPE_TABLES[key]
 
     def forward(
         self,
