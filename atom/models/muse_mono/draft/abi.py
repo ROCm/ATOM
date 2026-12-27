@@ -45,14 +45,6 @@ G_QKV = Gemv(80, 256, 8, 16)
 G_O = Gemv(512, 32, 2, 8)
 G_GU = Gemv(448, 256, 4, 8)
 G_DN = Gemv(512, 112, 2, 8)
-GEMVS = {
-    "MD_G_FC": G_FC,
-    "MD_G_KP": G_KP,
-    "MD_G_QKV": G_QKV,
-    "MD_G_O": G_O,
-    "MD_G_GU": G_GU,
-    "MD_G_DN": G_DN,
-}
 CHUNK_BYTES, PART_UNIT_BYTES = 1024, 2048
 
 # tags: ((epoch & 0xFFFFFF) << 8) | id
@@ -215,82 +207,6 @@ class MdArgs(ctypes.Structure):
         ("noise_id", ctypes.c_int32),
         ("tap_ptr", ctypes.c_void_p * 5),
     ]
-
-
-# names exported by the ABI header, header name -> mirror
-MIRRORS = {"MdLayer": MdLayer, "MdArgs": MdArgs}
-CONSTANTS = {
-    "MD_ABI_VERSION": ABI_VERSION,
-    "MD_NCTA": NCTA,
-    "MD_NTHR": NTHR,
-    "MD_NWAVE": NWAVE,
-    "MD_NRANK": NRANK,
-    "MD_T": T,
-    "MD_NCTX": NCTX,
-    "MD_HID": HID,
-    "MD_OWN": OWN,
-    "MD_NTAP": NTAP,
-    "MD_FCK": FCK,
-    "MD_NQ": NQ,
-    "MD_HD": HD,
-    "MD_QROWS": QROWS,
-    "MD_QKV": QKV,
-    "MD_INTER": INTER,
-    "MD_GU": GU,
-    "MD_COEF": COEF,
-    "MD_COEF_R": COEF_R,
-    "MD_GROUP": GROUP,
-    "MD_NGROUP": NGROUP,
-    "MD_NLAYER": NLAYER,
-    "MD_SUB": SUB,
-    "MD_NSUB": NSUB,
-    "MD_NSEG": NSEG,
-    "MD_SEGK": SEGK,
-    "MD_MAXWIN": MAXWIN,
-    "MD_CHUNK_BYTES": CHUNK_BYTES,
-    "MD_PART_UNIT_BYTES": PART_UNIT_BYTES,
-    "MD_RID_R0": RID_R0,
-    "MD_GID_FC": GID_FC,
-    "MD_AGS_SRC": AGS_SRC,
-    "MD_AGC_SRC": AGC_SRC,
-    "MD_RS_SRC": RS_SRC,
-    "MD_AR_R0": AR_R0,
-    "MD_AR_R1": AR_R1,
-    "MD_AR_R2": AR_R2,
-    "MD_AR_R3": AR_R3,
-    "MD_AR_R4": AR_R4,
-    "MD_AR_R5": AR_R5,
-    "MD_AR_R6": AR_R6,
-    "MD_AR_EMB": AR_EMB,
-    "MD_AR_EMB_SLOT": EMB_SLOT_BYTES,
-    "MD_AR_EMB_FLG": AR_EMB_FLG,
-    "MD_ARENA_BYTES": ARENA_BYTES,
-    "MD_SC_BAR": SC_BAR,
-    "MD_SC_PART": SC_PART,
-    "MD_SC_FC": SC_FC,
-    "MD_SC_RA": SC_RA,
-    "MD_SC_RB": SC_RB,
-    "MD_SC_ST_CTX": SC_ST_CTX,
-    "MD_SC_ST_IN": SC_ST_IN,
-    "MD_SC_ST_POST": SC_ST_POST,
-    "MD_SC_COEF_A": SC_COEF_A,
-    "MD_SC_COEF_M": SC_COEF_M,
-    "MD_SC_Q8": SC_Q8,
-    "MD_SC_O": SC_O,
-    "MD_SC_MID": SC_MID,
-    "MD_SC_AML": SC_AML,
-    "MD_SC_AACC": SC_AACC,
-    "MD_SCRATCH_BYTES": SCRATCH_BYTES,
-    "MD_ERR_REC_WORDS": ERR_REC_WORDS,
-    "MD_ERR_STATUS_WORD": ERR_STATUS_WORD,
-    "MD_ERR_BYTES": ERR_BYTES,
-    "MD_ST_DL_PART": ST_DL_PART,
-    "MD_ST_DL_ROUND": ST_DL_ROUND,
-    "MD_ST_DL_BAR": ST_DL_BAR,
-    "MD_ST_BAD": ST_BAD,
-    "MD_ST_DL_EMB": ST_DL_EMB,
-}
-STRINGS = {"MD_KERNEL": KERNEL}
 
 
 def error_records(words) -> list[dict]:

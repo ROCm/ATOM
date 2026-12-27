@@ -981,6 +981,8 @@ class MuseSparkLMHead(ParallelLMHead):
 
     # this forward never takes the DP-sharded head: no bound, no calibration
     dp_sharded_dispatch = False
+    # compute_logits applies output_multiplier and tanh softcap over lm_head
+    logits_are_head = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()

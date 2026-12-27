@@ -1,19 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Zero-copy TP8 all-62-layer resident mono decode runner (3-role split + k_muse_v2
-fallback).
-"""
+"""Zero-copy TP8 all-62-layer resident mono decode runner (3-role split)."""
 
 from __future__ import annotations
 
 import ctypes
 import logging
-from pathlib import Path
 
 import torch
 
-from atom.models.muse_mono import fallback, hipmod
+from atom.models.muse_mono import hipmod
 from atom.models.muse_mono._dispatch import WHAT
 from atom.models.muse_mono.config import FULL_ATTENTION_LAYERS, LAYERS, ROWS
 from atom.models.muse_mono.runner import (
@@ -23,7 +20,8 @@ from atom.models.muse_mono.runner import (
     text_model,
     tp_group,
 )
-from atom.models.muse_mono.v2 import abi as A
+from atom.models.muse_mono.v2 import abi as v2_abi
+from atom.models.muse_spark_math import muse_rms
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.utils.forward_context import get_forward_context
@@ -31,13 +29,20 @@ from atom.utils.forward_context import get_forward_context
 logger = logging.getLogger("atom")
 
 
-CSRC = Path(__file__).resolve().parent / "csrc"
-KERNEL_SOURCE = "muse_v2.hip"
 KERNEL_NAME = "muse_v2"
 KERNEL_L0 = "k_muse_l0_bf16"
 KERNEL_MID = "k_muse_v2_mxfp4"
 KERNEL_L61 = "k_muse_l61_bf16"
 FULL_SET = frozenset(int(x) for x in FULL_ATTENTION_LAYERS)
+
+
+def _embed_into(text, input_ids: torch.Tensor, stream: torch.Tensor) -> torch.Tensor:
+    """The step's embedding and embed_norm, and the fp32 stream they start,
+    written into ``stream`` and returned."""
+    h = text.get_input_embeddings(input_ids)
+    # embed_norm: weightless, in the embedding dtype.
+    h = muse_rms(h, None, text.config.rms_norm_eps).to(h.dtype)
+    return stream.copy_(h)
 
 
 def _pack_rows(w: torch.Tensor) -> torch.Tensor:
@@ -64,21 +69,21 @@ def _embedding_binding(text, rank: int, device):
         return None
     if embed.tp_rank != rank:
         return None
-    if embed.tp_size != A.NRANK:
+    if embed.tp_size != v2_abi.NRANK:
         return None
     vs = int(embed.vocab_start_idx)
     ve = int(embed.vocab_end_idx)
     total = int(embed.num_embeddings)
     shard = ve - vs
-    if shard <= 0 or total != shard * A.NRANK or vs != rank * shard:
+    if shard <= 0 or total != shard * v2_abi.NRANK or vs != rank * shard:
         return None
     if not (0 <= vs <= ve <= total <= 0xFFFFFFFF):
         return None
     if weight.dtype != torch.bfloat16 or weight.device != device:
         return None
-    if not weight.is_contiguous() or tuple(weight.shape) != (shard, A.HID):
+    if not weight.is_contiguous() or tuple(weight.shape) != (shard, v2_abi.HID):
         return None
-    if weight.stride() != (A.HID, 1) or int(weight.data_ptr()) == 0:
+    if weight.stride() != (v2_abi.HID, 1) or int(weight.data_ptr()) == 0:
         return None
     return int(weight.data_ptr()), vs, ve, total
 
@@ -123,14 +128,17 @@ def _outputs_view(candidate, device):
         return None
     if candidate.device != device or candidate.dtype != torch.bfloat16:
         return None
-    if candidate.dim() != 2 or tuple(candidate.shape) != (candidate.shape[0], A.HID):
+    if candidate.dim() != 2 or tuple(candidate.shape) != (
+        candidate.shape[0],
+        v2_abi.HID,
+    ):
         return None
     if candidate.shape[0] < ROWS or int(candidate.data_ptr()) == 0:
         return None
-    if not candidate.is_contiguous() or candidate.stride() != (A.HID, 1):
+    if not candidate.is_contiguous() or candidate.stride() != (v2_abi.HID, 1):
         return None
     view = candidate[:ROWS]
-    if tuple(view.shape) != (ROWS, A.HID) or view.stride() != (A.HID, 1):
+    if tuple(view.shape) != (ROWS, v2_abi.HID) or view.stride() != (v2_abi.HID, 1):
         return None
     if int(view.data_ptr()) != int(candidate.data_ptr()):
         return None
@@ -138,11 +146,11 @@ def _outputs_view(candidate, device):
 
 
 class MuseV2Runner:
-    """All 62 layers (L0 BF16 SWA + L1..60 MXFP4 + L61 BF16 Full): 3 role kernels or single k_muse_v2 fallback."""
+    """All 62 layers (L0 BF16 SWA + L1..60 MXFP4 + L61 BF16 Full) as three role kernels."""
 
     rows = ROWS
 
-    def __init__(self, model, drafter=None, metadata_builder=None, **_ignored) -> None:
+    def __init__(self, model, drafter=None, metadata_builder=None) -> None:
         group = tp_group()
         self.rank = int(group.rank_in_group)
         self.tp = int(group.world_size)
@@ -150,28 +158,34 @@ class MuseV2Runner:
         self._metadata_builder = metadata_builder
         bind_agreed(lambda: self._bind(model), group.cpu_group)
         self.peers, self._finalizer = owned_peer_buffer(
-            self, A.ARENA_BYTES, group.cpu_group, self.rank, A.NRANK, self.device
+            self,
+            v2_abi.ARENA_BYTES,
+            group.cpu_group,
+            self.rank,
+            v2_abi.NRANK,
+            self.device,
         )
         # Initialize the arena [0 .. EPOCH_OFF) to 0xFF (SENT = 0xFFFFFFFF), keeping EPOCH at 0x00.
         # The embedding region [EMB_OFF .. ARENA_BYTES) is zero-sentinel: zeroed, never 0xFF.
         # The 4 KiB epoch region [EPOCH_OFF .. EMB_OFF) sits between them untouched.
-        self.peers.bytes[: A.EPOCH_OFF].fill_(0xFF)
-        self.peers.bytes[A.EMB_OFF : A.EMB_OFF + A.EMB_BYTES].zero_()
+        self.peers.bytes[: v2_abi.EPOCH_OFF].fill_(0xFF)
+        self.peers.bytes[v2_abi.EMB_OFF : v2_abi.EMB_OFF + v2_abi.EMB_BYTES].zero_()
         torch.cuda.synchronize()
         bind_agreed(self._finish, group.cpu_group)
         if self.rank == 0:
             logger.info(
-                "%s v2 runner: %s for ALL %d layers (L0..L%d, zero-copy TP8), arena %#x",
+                "%s v2 runner: 3 split launches for ALL %d layers (L0..L%d, zero-copy TP8), arena %#x",
                 WHAT,
-                "3 split launches" if self._split3 else "1 launch",
                 LAYERS,
                 LAYERS - 1,
                 self.peers.local,
             )
 
     def _bind(self, model) -> None:
-        if self.tp != A.NRANK:
-            raise MonoUnsupported(f"k_muse_v2 requires TP{A.NRANK}, got TP{self.tp}")
+        if self.tp != v2_abi.NRANK:
+            raise MonoUnsupported(
+                f"k_muse_v2 requires TP{v2_abi.NRANK}, got TP{self.tp}"
+            )
         text = text_model(model)
         self.text = text
         self.device = text.norm.weight.device
@@ -185,14 +199,16 @@ class MuseV2Runner:
                 self._emb_ids_ptr = int(ids_buf.data_ptr())
                 self._emb_ids_i64 = 1 if ids_buf.dtype == torch.int64 else 0
         self.stream = torch.empty(
-            (ROWS, A.HID), dtype=torch.float32, device=self.device
+            (ROWS, v2_abi.HID), dtype=torch.float32, device=self.device
         )
         self.taps = torch.zeros(
-            (len(A.TAP_LAYERS), ROWS, A.HID), dtype=torch.bfloat16, device=self.device
+            (len(v2_abi.TAP_LAYERS), ROWS, v2_abi.HID),
+            dtype=torch.bfloat16,
+            device=self.device,
         )
-        self._tap_index = {l: i for i, l in enumerate(A.TAP_LAYERS)}
+        self._tap_index = {l: i for i, l in enumerate(v2_abi.TAP_LAYERS)}
         self.scratch = torch.zeros(
-            A.SCRATCH_BYTES, dtype=torch.uint8, device=self.device
+            v2_abi.SCRATCH_BYTES, dtype=torch.uint8, device=self.device
         )
 
         try:
@@ -205,38 +221,21 @@ class MuseV2Runner:
         )
 
         entry = hipmod.EntryRequirement(
-            threads=A.NTHR, kernarg_size=ctypes.sizeof(A.Mv2Args)
+            threads=v2_abi.NTHR, kernarg_size=ctypes.sizeof(v2_abi.Mv2Args)
         )
-        sources = hipmod.Sources.from_dir(CSRC, KERNEL_SOURCE)
         split_entries = {KERNEL_L0: entry, KERNEL_MID: entry, KERNEL_L61: entry}
-        try:
-            kernels = hipmod.load_kernels(
-                sources,
-                split_entries,
-                name=KERNEL_NAME,
-                rank=self.rank,
-                resident={n: A.NCTA for n in split_entries},
-            )
-        except MonoUnsupported:
-            # Graceful fallback for an older single-entry code object (k_muse_v2 only).
-            kernels = hipmod.load_kernels(
-                sources,
-                {A.KERNEL: entry},
-                name=KERNEL_NAME,
-                rank=self.rank,
-                resident={A.KERNEL: A.NCTA},
-            )
-            self._split3 = False
-            self.kernel = kernels[A.KERNEL]
-        else:
-            self._split3 = True
-            self.kernel_l0 = kernels[KERNEL_L0]
-            self.kernel_mid = kernels[KERNEL_MID]
-            self.kernel_l61 = kernels[KERNEL_L61]
+        kernels = hipmod.load_kernels(
+            KERNEL_NAME,
+            split_entries,
+            resident={n: v2_abi.NCTA for n in split_entries},
+        )
+        self.kernel_l0 = kernels[KERNEL_L0]
+        self.kernel_mid = kernels[KERNEL_MID]
+        self.kernel_l61 = kernels[KERNEL_L61]
 
-        self._host_layers = (A.Mv2Layer * A.NLAYER)()
+        self._host_layers = (v2_abi.Mv2Layer * v2_abi.NLAYER)()
         self._keep_refs = []
-        for l in range(A.NLAYER):
+        for l in range(v2_abi.NLAYER):
             mod = text.layers[l]
             row = self._host_layers[l]
             is_full = l in FULL_SET
@@ -247,7 +246,9 @@ class MuseV2Runner:
             if not is_bf16 and w13.element_size() != 1:
                 raise MonoUnsupported(f"L{l}: unexpected w13 dtype {w13.dtype}")
 
-            flags = (A.LF_FULL if is_full else 0) | (A.LF_BF16_MOE if is_bf16 else 0)
+            flags = (v2_abi.LF_FULL if is_full else 0) | (
+                v2_abi.LF_BF16_MOE if is_bf16 else 0
+            )
             row.flags = flags
             row.w_in_norm = mod.input_layernorm.effective_weight.data_ptr()
             qkvg = mod.self_attn.qkvg_weight
@@ -308,7 +309,7 @@ class MuseV2Runner:
             row.beta2 = mod.post_feedforward_residual_gate.beta.data_ptr()
 
         self.out_bf16 = torch.empty(
-            (ROWS, A.HID), dtype=torch.bfloat16, device=self.device
+            (ROWS, v2_abi.HID), dtype=torch.bfloat16, device=self.device
         )
         # Zero-copy outputs: when forward_vars["outputs"] is the persistent [>=8, 8192] bf16
         # contiguous buffer, write the L61 output straight into outputs[:8] and return its
@@ -318,10 +319,10 @@ class MuseV2Runner:
             view = _outputs_view(fvars.get("outputs"), self.device)
             if view is not None:
                 self._out_ret = view
-        self._host_layers[A.NLAYER - 1].rsv[
+        self._host_layers[v2_abi.NLAYER - 1].rsv[
             0
         ] = self.text.norm.effective_weight.data_ptr()
-        self._host_layers[A.NLAYER - 1].rsv[1] = self._out_ret.data_ptr()
+        self._host_layers[v2_abi.NLAYER - 1].rsv[1] = self._out_ret.data_ptr()
         self._aux_ptrs: tuple[int, ...] = ()
         self.layer_table = torch.empty(
             ctypes.sizeof(self._host_layers), dtype=torch.uint8, device=self.device
@@ -383,14 +384,16 @@ class MuseV2Runner:
 
     def _finish(self) -> None:
         peers = [int(x) for x in self.peers.addresses.tolist()]
-        if len(peers) != A.NRANK:
-            raise MonoUnsupported(f"expected {A.NRANK} peer arenas, got {len(peers)}")
-        a = A.Mv2Args()
-        a.abi = A.ABI_VERSION
+        if len(peers) != v2_abi.NRANK:
+            raise MonoUnsupported(
+                f"expected {v2_abi.NRANK} peer arenas, got {len(peers)}"
+            )
+        a = v2_abi.Mv2Args()
+        a.abi = v2_abi.ABI_VERSION
         a.rank = self.rank
-        a.nrank = A.NRANK
+        a.nrank = v2_abi.NRANK
         a.l0 = 0
-        a.nl = A.NLAYER
+        a.nl = v2_abi.NLAYER
         a.layers = self.layer_table.data_ptr()
         a.stream = self.stream.data_ptr()
         a.taps = self.taps.data_ptr()
@@ -409,16 +412,15 @@ class MuseV2Runner:
         if self._emb_ids_ptr and self._emb_ids_i64 >= 0:
             a.emb_ids = self._emb_ids_ptr
             a.pad0 = self._emb_ids_i64
-        self._args = a
         # Pre-build the three role Mv2Args (shared 176-B ABI): L0 (0,1) / 60L (1,60) / L61 (61,1).
-        self._args_l0 = A.Mv2Args.from_buffer_copy(bytes(a))
+        self._args_l0 = v2_abi.Mv2Args.from_buffer_copy(bytes(a))
         self._args_l0.l0 = 0
         self._args_l0.nl = 1
-        self._args_mid = A.Mv2Args.from_buffer_copy(bytes(a))
+        self._args_mid = v2_abi.Mv2Args.from_buffer_copy(bytes(a))
         self._args_mid.l0 = 1
-        self._args_mid.nl = A.NLAYER - 2
-        self._args_l61 = A.Mv2Args.from_buffer_copy(bytes(a))
-        self._args_l61.l0 = A.NLAYER - 1
+        self._args_mid.nl = v2_abi.NLAYER - 2
+        self._args_l61 = v2_abi.Mv2Args.from_buffer_copy(bytes(a))
+        self._args_l61.l0 = v2_abi.NLAYER - 1
         self._args_l61.nl = 1
 
     def prepare(self, rows: int, *shape) -> bool:
@@ -464,7 +466,7 @@ class MuseV2Runner:
                 self._emb_ids_i64 = i64
             if ptr == self._emb_ids_ptr and i64 == self._emb_ids_i64:
                 fem = True
-        args = self._args_l0 if self._split3 else self._args
+        args = self._args_l0
         if fem:
             # Direct embedding path: skip get_input_embeddings; the owning rank pushes the
             # token rows through the embedding arena inside the L0 kernel entry.
@@ -484,32 +486,27 @@ class MuseV2Runner:
             if (
                 h_emb.dtype == torch.bfloat16
                 and h_emb.is_contiguous()
-                and h_emb.shape == (ROWS, A.HID)
+                and h_emb.shape == (ROWS, v2_abi.HID)
             ):
                 args.pad1 = h_emb.data_ptr()
             else:
                 args.pad1 = 0
-                fallback.embed_into(text, input_ids, self.stream[: input_ids.shape[0]])
+                _embed_into(text, input_ids, self.stream[: input_ids.shape[0]])
         cu_stream = torch.cuda.current_stream().cuda_stream
         do_chk = (not capturing) and (self.steps == 0)
         if do_chk and self.rank == 0:
             e0 = torch.cuda.Event(enable_timing=True)
             e1 = torch.cuda.Event(enable_timing=True)
             e0.record()
-        if self._split3:
-            self.kernel_l0.launch(
-                self._args_l0, (A.NCTA, 1, 1), (A.NTHR, 1, 1), stream=cu_stream
-            )
-            self.kernel_mid.launch(
-                self._args_mid, (A.NCTA, 1, 1), (A.NTHR, 1, 1), stream=cu_stream
-            )
-            self.kernel_l61.launch(
-                self._args_l61, (A.NCTA, 1, 1), (A.NTHR, 1, 1), stream=cu_stream
-            )
-        else:
-            self.kernel.launch(
-                self._args, (A.NCTA, 1, 1), (A.NTHR, 1, 1), stream=cu_stream
-            )
+        self.kernel_l0.launch(
+            self._args_l0, (v2_abi.NCTA, 1, 1), (v2_abi.NTHR, 1, 1), stream=cu_stream
+        )
+        self.kernel_mid.launch(
+            self._args_mid, (v2_abi.NCTA, 1, 1), (v2_abi.NTHR, 1, 1), stream=cu_stream
+        )
+        self.kernel_l61.launch(
+            self._args_l61, (v2_abi.NCTA, 1, 1), (v2_abi.NTHR, 1, 1), stream=cu_stream
+        )
         if do_chk:
             if self.rank == 0:
                 e1.record()
@@ -517,7 +514,9 @@ class MuseV2Runner:
             if self.rank == 0:
                 dt_us = e0.elapsed_time(e1) * 1000.0
                 _buf = (
-                    self.peers.bytes[A.EPOCH_OFF + 64 : A.EPOCH_OFF + 64 + 48 * 8]
+                    self.peers.bytes[
+                        v2_abi.EPOCH_OFF + 64 : v2_abi.EPOCH_OFF + 64 + 48 * 8
+                    ]
                     .cpu()
                     .numpy()
                     .view("<u8")

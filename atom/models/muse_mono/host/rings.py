@@ -13,15 +13,19 @@ back to the GPU source on a timeout).
 
 from __future__ import annotations
 
+import logging
+
 import torch
+
+logger = logging.getLogger("atom")
 
 
 def mapped_host_rings(verify_head):
     """The verify head's active mapped-host rings, or None (D2H path)."""
     if verify_head is None:
         return None
-    rings = verify_head._zero_sdma_rings
-    if rings is None or rings.closed or not verify_head._zero_sdma_enabled:
+    rings = verify_head.mapped_rings
+    if rings is None or rings.closed or not verify_head.mapped_rings_enabled:
         return None
     return rings
 
@@ -86,6 +90,12 @@ class VerifyHostWait:
             return
         res = None if rings.closed else rings.read_verify(self.seq)
         if res is None:
+            logger.warning(
+                "muse_mono: mapped host verify ring read returned None at seq %d "
+                "(%s); falling back to GPU tensor copy",
+                self.seq,
+                "ring closed" if rings.closed else "timeout",
+            )
             sampled, spec = rings._verify_bufs[self.parity]
             if self.token_gpu is not None:
                 sampled[...] = self.token_gpu.detach().cpu().numpy()
@@ -114,6 +124,12 @@ class DraftHostWait:
             return
         res = None if rings.closed else rings.read_draft(self.seq)
         if res is None:
+            logger.warning(
+                "muse_mono: mapped host draft ring read returned None at seq %d "
+                "(%s); falling back to GPU tensor copy",
+                self.seq,
+                "ring closed" if rings.closed else "timeout",
+            )
             buf = rings._draft_bufs[self.parity]
             if self.draft_gpu is not None:
                 buf[...] = self.draft_gpu.detach().cpu().numpy()

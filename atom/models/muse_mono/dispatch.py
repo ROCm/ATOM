@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Which Muse-Spark-Open forwards take the mono path: the prebuilt runtime's entry."""
+"""Which Muse-Spark-Open forwards take the mono path.
+
+The host runtime is plain Python source under ``atom/models/muse_mono/``; only
+its prebuilt GPU code objects (``_muse_mono_rt.abi3.so``) ship as a binary.
+This module gates the install on ``ATOM_MONO_ENABLE`` and the platform, then
+delegates to ``_dispatch``.
+"""
 
 import logging
 import platform
-import sys
 
 from atom.utils import envs
 
@@ -13,14 +18,12 @@ logger = logging.getLogger("atom")
 
 
 def install_mono_decode(model, atom_config, drafter, *, metadata_builder=None):
-    """Install the prebuilt Muse mono host runtime; otherwise return ``model``."""
+    """Install the Muse mono decode wrapper; otherwise return ``model``."""
     if not envs.ATOM_MONO_ENABLE:
         logger.info("Muse mono decode off: ATOM_MONO_ENABLE=0")
         return model
-    if sys.version_info < (3, 10) or platform.machine() != "x86_64":
-        logger.info(
-            "Muse mono decode off: prebuilt runtime requires Python >= 3.10 x86_64"
-        )
+    if platform.machine() != "x86_64":
+        logger.info("Muse mono decode off: prebuilt runtime requires x86_64")
         return model
     from atom.models.muse_mono._dispatch import install_mono_decode as _install
 

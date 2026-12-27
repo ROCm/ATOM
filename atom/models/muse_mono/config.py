@@ -42,7 +42,6 @@ from atom.mono.runtime.deployment import (
     first_refusal,
     resident_grid_refusals,
 )
-from atom.utils import envs
 
 # ---------------------------------------------------------------- model widths
 
@@ -183,9 +182,8 @@ def config_refusal(atom_config, kernel_page: int | None) -> str | None:
 
     ``kernel_page``: the tokens a KV page holds for the attention backend's
     kernels (its metadata builder's ``block_size``), None without a builder.
-    Switched off (``ATOM_MONO_ENABLE=0``) reads nothing else."""
-    if not envs.ATOM_MONO_ENABLE:
-        return "switched off"
+    ``dispatch.install_mono_decode`` gates on ``ATOM_MONO_ENABLE`` before
+    calling here."""
     spec = atom_config.speculative_config
     drafts = spec.num_speculative_tokens if spec is not None else None
     method = spec.method if spec is not None else None

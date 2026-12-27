@@ -2,6 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 import logging
+from dataclasses import dataclass
 from functools import partial
 
 import torch
@@ -112,6 +113,20 @@ def _stage_block_kernel(
         entry = tl.load(block_tables + i * ncols + page)
         slot = entry.to(tl.int64) * entry_tokens + (pos % entry_tokens)
         tl.store(slots_out + base + t, tl.where(in_table, slot, -1))
+
+
+@dataclass(frozen=True)
+class BlockDraftState:
+    """Read-only view of a DSpark block drafter's staging buffers and geometry."""
+
+    slots: torch.Tensor | None
+    positions: torch.Tensor | None
+    context_lens: torch.Tensor | None
+    entry_tokens: int
+    pad_context_len: int
+    has_draft_model: bool
+    is_dcp_sharded: bool
+    uses_window_state: bool
 
 
 class DSparkProposer(Drafter):
@@ -673,6 +688,24 @@ class DSparkProposer(Drafter):
         if self.model.kv_pool_spec is not None:
             return self.runner.draft_kv_builder.kv_pool.entry_tokens
         return self.runner.block_size
+
+    @property
+    def block_draft_state(self) -> BlockDraftState:
+        """Read-only view of this block drafter's staging buffers and configuration."""
+        has_draft = bool(self._with_draft)
+        return BlockDraftState(
+            slots=self._blk_slots if has_draft else None,
+            positions=self._blk_positions if has_draft else None,
+            context_lens=self._blk_ctx_lens if has_draft else None,
+            entry_tokens=int(self._draft_entry_tokens),
+            pad_context_len=int(self._paged_pad_ctx_len),
+            has_draft_model=has_draft,
+            is_dcp_sharded=bool(self._draft_is_dcp_sharded),
+            uses_window_state=(
+                getattr(self, "_write_context", None)
+                == self._write_window_state_context
+            ),
+        )
 
     def _bound_draft_k_cache(self, forward_context) -> "torch.Tensor | None":
         """The draft's own paged K cache, or None while the pool is unallocated.

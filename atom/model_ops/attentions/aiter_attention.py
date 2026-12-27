@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
+from dataclasses import dataclass
 from typing import ClassVar, NamedTuple
 
 import aiter
@@ -277,6 +278,19 @@ class AiterBackend(AttentionBackend):
             kv_dtype=kv_dtype,
             **pool_kwargs,
         )
+
+
+@dataclass(frozen=True)
+class HybridSwaState:
+    """Read-only view of the attention metadata builder's hybrid SWA buffers."""
+
+    is_hybrid: bool
+    has_sparse: bool
+    page_tables: torch.Tensor | None
+    page_tables_swa: torch.Tensor | None
+    swa_map: torch.Tensor | None
+    swa_slots: torch.Tensor | None
+    dense_decode_metadata_read: bool
 
 
 class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
@@ -1394,6 +1408,23 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     num_warps=4,
                 )
             attn_metadata.slot_mapping_swa = buf[:n]
+
+    @property
+    def hybrid_swa_state(self) -> HybridSwaState:
+        """Read-only snapshot of the builder's hybrid SWA and paged-table state."""
+        return HybridSwaState(
+            is_hybrid=bool(self._swa_hybrid),
+            has_sparse=bool(self._has_sparse_attention),
+            page_tables=self._muse_page_tables,
+            page_tables_swa=self._muse_page_tables_swa,
+            swa_map=self._swa_map,
+            swa_slots=self._swa_slots,
+            dense_decode_metadata_read=bool(self._dense_decode_metadata_read),
+        )
+
+    def ensure_swa_slots(self) -> torch.Tensor:
+        """Ensure the persistent SWA slot-mapping buffer is allocated and return it."""
+        return self._swa_slot_buffer(None)
 
     def _swa_slot_buffer(self, like, prefix: str = "") -> torch.Tensor:
         if not prefix:
