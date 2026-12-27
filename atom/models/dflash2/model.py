@@ -274,7 +274,7 @@ class DFlash2Model(DSparkDraftModel):
         self, param_names: Iterable[str], loaded: set[str]
     ) -> None:
         """Refuse a draft checkpoint that loaded no tensor into one of the
-        draft's own parameters.
+        draft's own parameters, or not into every shard of a packed one.
 
         ``param_names`` are the draft's parameters before the load, ``loaded``
         the ones the load wrote (`Drafter.load_weights`), both as the model
@@ -284,9 +284,9 @@ class DFlash2Model(DSparkDraftModel):
         (`_report_coverage`); here the parameter would keep its uninitialized
         storage and the draft would serve proposals from it. Not the
         checkpoint's to supply: what the draft shares with its target
-        (`skip_weight_prefixes`, bound by `share_with_target`). The check is
-        per parameter: a packed parameter one of whose shards loaded passes,
-        even if another shard is missing.
+        (`skip_weight_prefixes`, bound by `share_with_target`). A packed
+        parameter needs every shard: a draft missing only ``k_proj`` is
+        refused, naming ``qkv_proj`` and the shard.
         """
         shared = tuple(self.skip_weight_prefixes)
         unloaded = [
@@ -298,7 +298,8 @@ class DFlash2Model(DSparkDraftModel):
             raise ValueError(
                 f"DFlash2 profile {self.profile.profile_id!r}: no draft "
                 f"checkpoint tensor loaded into {len(unloaded)} of the draft's "
-                f"own parameters; first unloaded: {', '.join(unloaded[:8])}"
+                f"own parameters or their shards; first unloaded: "
+                f"{', '.join(unloaded[:8])}"
             )
 
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
