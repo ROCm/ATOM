@@ -67,6 +67,9 @@ mono_decode_installers = {
     "MiniMaxM3SparseForConditionalGeneration": (
         "atom.models.minimax_m3.mono.dispatch.install_mono_decode"
     ),
+    "MuseSparkForConditionalGeneration": (
+        "atom.models.muse_mono.dispatch.install_mono_decode"
+    ),
 }
 # Snapshot of ATOM's built-in installers before any extension's `load()` runs,
 # so plugin mode only invokes entries an extension registered or replaced.

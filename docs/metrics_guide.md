@@ -232,7 +232,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 | `atom:dp_prefix_index_tokens` | Gauge, tokens | `prefix_spread` and `share_cache` (one shared index). Tokens currently indexed (unique intervals). The budget is `PrefixSpreadRouter.CAP` tokens; eviction only runs when this exceeds it. |
 | `atom:dp_requests_routed` | Counter, requests | Cumulative requests per rank. Label: `rank`. |
 | `atom:dp_inflight_requests` | Gauge, requests | In-flight requests charged to each rank. Label: `rank`. |
-| `atom:dp_queued_prefill_tokens` | Gauge, tokens | Estimated uncached prefill-token debt per rank; sticky follow-up turns charge only positive prompt growth, plus, for a state resumed only at a checkpoint or replayed below the hit, the part of the previous prompt a resume cannot restore. Label: `rank`. |
+| `atom:dp_queued_prefill_tokens` | Gauge, tokens | Estimated uncached prefill-token debt per rank. A later sticky turn on its owner is charged what no longer matches the session's previous prompt (all of a shorter prompt without hash chains); a session moved off a crowded owner, what its new rank neither holds nor loads. For a state resumed only at a checkpoint or replayed below the hit, also what a resume cannot restore. Label: `rank`. |
 | `atom:dp_sessions` | Gauge, sessions | Sticky sessions owned by each rank. Label: `rank`. |
 
 ### LMCache offload

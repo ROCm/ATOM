@@ -506,7 +506,7 @@ RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, inprocess=${LM
     "${VENV_PYTHON}" -m pip install \
         --extra-index-url "${ROCM_INDEX_URL}" \
         -r requirements/common.txt \
-        cupy-rocm-7-0 && \
+        -r requirements/rocm_core.txt && \
     # common.txt pins prometheus_client<=0.24.1, downgrading ATOM's required
     # >=0.25; restore ATOM's pin (lmcache only uses it for optional metrics).
     "${VENV_PYTHON}" -m pip install "prometheus_client==0.25.0" && \
@@ -525,6 +525,7 @@ RUN "${VENV_PYTHON}" -I -c "import torch; \
       from lmcache.inprocess.v1.lookup_client.factory import LookupClientFactory; \
       from lmcache.inprocess.v1.config import LMCacheEngineConfig; \
       from lmcache.inprocess.v1.metadata import LMCacheMetadata; \
+      from lmcache.v1.platform.devices.rocm import vmm_bindings; \
       assert AtomMPSchedulerAdapter.ACCEPTS_CALLER_CHUNK_HASHES; \
       assert 'rocm' in torch.__version__, torch.__version__; \
       assert lmcache.cuda_ops.__file__.endswith('.so'), lmcache.cuda_ops.__file__; \

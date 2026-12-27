@@ -1668,6 +1668,7 @@ def engine_deploy(
         timeline=bool(envs.ATOM_MONO_TIMELINE),
         debug=envs.ATOM_MONO_DEBUG,
         num_speculative_tokens=0 if spec is None else spec.num_speculative_tokens,
+        confidence_schedule=bool(atom_config.dspark.confidence_schedule),
         block_size=atom_config.kv_cache_block_size,
         ratio_spec=ratio_spec,
     )

@@ -124,9 +124,9 @@ def test_online_quant_config_from_additional_config(monkeypatch):
 
 @pytest.mark.parametrize("v41", [False, True])
 def test_v41_transport_is_left_to_the_platform(monkeypatch, v41):
-    """V4.1's model validator knows only ATOM's connector registry, so a vLLM
+    """V4.1's model validator admits only ATOM's own transports, so a vLLM
     connector is gated by `enforce_deepseek_v41_constraints` instead; every
-    other model's validator still sees the transport."""
+    other model's validator still sees that there is a transport."""
     import atom.plugin.vllm.deepseek_v41_bridge as bridge
 
     _patch_atom_config_module(monkeypatch)
@@ -140,7 +140,8 @@ def test_v41_transport_is_left_to_the_platform(monkeypatch, v41):
 
     cfg = plugin_config._generate_atom_config_from_vllm_config(vllm_cfg)
 
-    assert cfg.kv_transfer_config == ({} if v41 else vllm_cfg.kv_transfer_config)
+    carried = {**vllm_cfg.kv_transfer_config, "kv_connector": "host_framework"}
+    assert cfg.kv_transfer_config == ({} if v41 else carried)
 
 
 def test_generate_atom_config_requires_plugin_mode(monkeypatch):

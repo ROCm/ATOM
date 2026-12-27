@@ -982,6 +982,7 @@ def test_target_plan_forwards_the_drafters_acceptance(monkeypatch, block, ids_ag
         enable_expert_parallel=False,
         max_model_len=4096,
         kv_cache_block_size=64,
+        dspark=SimpleNamespace(confidence_schedule=False),
     )
     drafter = (
         None

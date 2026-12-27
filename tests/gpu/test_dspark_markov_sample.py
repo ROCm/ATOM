@@ -1549,6 +1549,7 @@ def test_the_block_sampler_chains_the_op_through_its_bound_buffers():
         q_store=empty_store(3 * steps, num_q_candidates),
         q_row_base=q_row_base,
         seed=seed,
+        position_stride=max_num_tokens * vocab_size,
         work=poisoned_work(
             max_num_tokens,
             vocab_size,
@@ -1606,6 +1607,7 @@ def test_the_greedy_block_ignores_the_bound_sampling():
         q_store=empty_store(3 * steps, num_q_candidates),
         q_row_base=torch.tensor([6, 3, 0, -1], dtype=torch.int32, device=DEV),
         seed=seed,
+        position_stride=max_num_tokens * vocab_size,
         work=poisoned_work(
             max_num_tokens,
             vocab_size,
