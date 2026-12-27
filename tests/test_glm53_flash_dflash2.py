@@ -587,8 +587,9 @@ def test_glm53_flash_full_synthetic_checkpoint_loads_all_five_layers():
 
 
 def test_glm53_flash_full_synthetic_checkpoint_reports_every_missing_weight(caplog):
-    # The loader warns and leaves the parameter out of what it returns; a
-    # packed parameter counts as loaded once any of its shards is.
+    # The loader warns and leaves the parameter out of what it returns. A
+    # dropped shard leaves its packed parameter in it, named among the
+    # missing shards instead (test_dflash2_checkpoint_coverage).
     model, checkpoint = _glm53_flash_full_synthetic_model_and_weights()
     expected = {name for name, _ in model.named_parameters()}
     packed = tuple(model.packed_modules_mapping)
