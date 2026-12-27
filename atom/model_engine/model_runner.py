@@ -2981,6 +2981,10 @@ class ModelRunner:
         # Make the pool visible to wake rollback from the first binding.
         if pool.numel():
             self.kv_cache = pool
+            # PD-Decode benchmark (ATOM_PD_FAKE_KV): the blocks a fake prefill never writes hold whatever the allocator
+            # left there (the profile run's activations); "zero" makes them all-zero KV and index keys instead.
+            if os.environ.get("ATOM_PD_FAKE_KV_INIT") == "zero" and buf is None:
+                pool.zero_()
         for builder, region in zip(builders, regions):
             for name, value in builder.allocate_kv_cache_tensors(
                 blocks=blocks, buf=region
