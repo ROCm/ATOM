@@ -185,6 +185,7 @@ def test_a_restore_cancels_an_unsent_removal():
     index.note_stored(9)
     index.on_release("r1", 4, (9,), _shared())
     index.note_stored(4)  # stored again before the removal was sent
+    assert not policy.has_removes()  # no worker holds a removal to drop either
     assert policy.take_removes() == [] and index.could_serve(4)
 
 
