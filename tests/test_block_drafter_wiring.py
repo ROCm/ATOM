@@ -5,6 +5,8 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
+import torch
 from aiter_stub import atom_under_stubs
 
 
@@ -69,3 +71,107 @@ def test_proposer_query_rows_come_from_registered_profile():
     assert proposer.draft_tokens_per_seq == 7
     assert proposer.query_rows_per_seq == 8
     assert profile.calls == [7]
+
+
+# (proposer class, profile, window_size, draft_block_has_anchor, rows past
+# mtp_k): plain DSpark stages main's mtp_k rows, a window caps them, Muse's
+# block adds its anchor row, and native DFlash2 its bonus row.
+_STAGING_WIDTHS = {
+    "plain_dspark": ("DSparkProposer", "DSPARK_BLOCK_DRAFTER", None, False, 0),
+    "windowed_dspark": ("DSparkProposer", "DSPARK_BLOCK_DRAFTER", 3, False, 0),
+    "muse_dflash2": ("DSparkProposer", "DSPARK_BLOCK_DRAFTER", None, True, 1),
+    "native_dflash2": ("DFlash2Proposer", "DFLASH2_BLOCK_DRAFTER", None, False, 1),
+}
+
+
+@pytest.mark.parametrize("flavor", sorted(_STAGING_WIDTHS))
+@pytest.mark.parametrize("mtp_k", [1, 5])
+def test_pooled_block_tail_stages_each_drafters_width(monkeypatch, flavor, mtp_k):
+    """`_pooled_block_tail` on CPU tensors (its torch branch, not the Triton
+    kernel): each request's context is its anchor, plus one, plus the block
+    rows, and the block is exactly as wide as the drafter's own width."""
+    class_name, profile_name, window_size, has_anchor, extra_rows = _STAGING_WIDTHS[
+        flavor
+    ]
+    with atom_under_stubs() as load:
+        proposer_module = load("atom.spec_decode.dspark_proposer")
+        profile = getattr(load("atom.spec_decode.block_drafter"), profile_name)
+        buffer_type = load("atom.utils").CpuGpuBuffer
+    proposer_type = getattr(proposer_module, class_name)
+
+    num_draft = mtp_k if window_size is None else min(mtp_k, window_size)
+    query_rows = num_draft + extra_rows
+    prepared = {}
+
+    def prepare_paged_block(
+        metadata,
+        block_tables,
+        block_positions,
+        slots,
+        ctx_lens,
+        allocated_pages,
+        scheduled_bs,
+        entry_tokens,
+    ):
+        del metadata, block_tables, allocated_pages, scheduled_bs, entry_tokens
+        prepared["positions"] = block_positions.clone()
+        prepared["slots"] = slots.clone()
+        prepared["ctx_lens"] = ctx_lens.clone()
+
+    model = SimpleNamespace(
+        window_size=window_size,
+        draft_block_has_anchor=has_anchor,
+        block_attention_is_mla=False,
+        kv_pool_spec=None,
+        prepare_paged_block=prepare_paged_block,
+    )
+    proposer = proposer_type.__new__(proposer_type)
+    proposer.device = torch.device("cpu")
+    proposer.model = model
+    proposer.mtp_k = mtp_k
+    proposer.dcp_world_size = 1
+    proposer.dcp_rank = 0
+    proposer.speculative_config = SimpleNamespace(block_drafter_profile=profile)
+    proposer._bind_drafter_widths(model)
+    proposer._fused_meta = False
+    proposer.config = SimpleNamespace(max_num_seqs=4, max_model_len=64)
+    block_size = 4
+    tables = buffer_type(4, 16, dtype=torch.int32, device="cpu", pin_memory=False)
+    tables.gpu.copy_(torch.arange(64, dtype=torch.int32).view(4, 16) + 10)
+    proposer.runner = SimpleNamespace(
+        block_size=block_size, forward_vars={"block_tables": tables}
+    )
+    proposer._init_draft_block_buffers()
+    proposer._blk_dtype_q = torch.bfloat16
+    monkeypatch.setattr(
+        proposer_type, "_bound_draft_k_cache", lambda self, forward_context: 1
+    )
+
+    assert proposer.query_rows_per_seq == query_rows
+    anchors = torch.tensor([5, 9], dtype=torch.int64)
+    metadata = SimpleNamespace()
+    forward_context = SimpleNamespace(
+        context=SimpleNamespace(running_bs=2), attn_metadata=metadata
+    )
+    proposer._build_paged_block_metadata(
+        forward_context,
+        metadata,
+        anchors,
+        scheduled_bs=2,
+        max_seqlen_k=10 + query_rows,
+    )
+
+    # Plain DSpark: anchor + 1 + mtp_k; windowed: anchor + 1 + min(mtp_k,
+    # window); Muse: anchor + 2 + mtp_k; native DFlash2: anchor + 2 + S.
+    expected_ctx = anchors + 1 + query_rows
+    assert metadata.context_lens.tolist() == expected_ctx.tolist()
+    assert prepared["ctx_lens"].tolist() == expected_ctx.tolist()
+    assert metadata.max_seqlen_q == query_rows
+    assert metadata.cu_seqlens_q.tolist() == [0, query_rows, 2 * query_rows]
+    expected_positions = anchors[:, None] + 1 + torch.arange(query_rows)
+    assert prepared["positions"].tolist() == expected_positions.tolist()
+    # Each row's slot is its position's page (the table's column) and offset.
+    pages = torch.gather(tables.gpu[:2].long(), 1, expected_positions // block_size)
+    expected_slots = pages * block_size + expected_positions % block_size
+    assert prepared["slots"].tolist() == expected_slots.tolist()
+    assert metadata.slot_mapping.tolist() == expected_slots.flatten().tolist()
