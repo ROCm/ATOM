@@ -782,16 +782,31 @@ def _glm5_next_unsupported_features(config: "Config") -> list[str]:
     return unsupported
 
 
+def _offloads_whole_blocks(kv_transfer_config: dict | None) -> bool:
+    """Whether the one KV connector configured is LMCache offload, whose dense
+    codec stores a block of every KV row bound, however many a layer has. The
+    P/D connectors and the other tiers describe one row a layer."""
+    if not kv_transfer_config:
+        return False
+    try:
+        name = KVConnectorFactory.canonical_name(kv_transfer_config.get("kv_connector"))
+    except ValueError:
+        return False
+    return name == "lmcache_offload" and kv_transfer_config.get("kv_role") == "offload"
+
+
 def _looped_decoder_refusals(config: "Config") -> list[str]:
     """What a looped decoder (GLM-5.4) does not serve with: modes that split
     its layers, tokens or KV without knowing a layer runs twice, over two KV
     rows."""
+    kv_transfer = config.kv_transfer_config
     modes = {
         "pipeline parallel": config.pipeline_parallel_size > 1,
         "prefill context parallel": config.prefill_context_parallel_size > 1,
         "decode context parallel": config.decode_context_parallel_size > 1,
         "TBO": config.enable_tbo or config.enable_tbo_decode,
-        "KV transfer (P/D, KV offload)": bool(config.kv_transfer_config),
+        "KV transfer other than lmcache_offload": bool(kv_transfer)
+        and not _offloads_whole_blocks(kv_transfer),
     }
     return [name for name, on in modes.items() if on]
 

@@ -78,8 +78,26 @@ FP8 KV, random prompts, MI355X, one run each:
 | TP4 | 8192 / 1024 | 32 | 6,383 | 4,691 ms | 38.4 ms |
 | TP8, MTP 3 | 1024 / 1024 | 64 | 5,207 | 1,075 ms | 21.4 ms |
 
+## KV offload to host memory
+
+LMCache offload stores a block of every KV row, both of a looped layer's
+included:
+
+```bash
+export PYTHONHASHSEED=0 LMCACHE_LOCAL_CPU=True LMCACHE_NUMA_MODE=auto
+export LMCACHE_MAX_LOCAL_CPU_SIZE=256   # GB per rank
+export LMCACHE_CHUNK_SIZE=256 OFFLOAD_MIN_LOAD_TOKENS=8192
+# add to the server command
+--kv-transfer-config '{"kv_connector":"lmcache_offload","kv_role":"offload"}'
+```
+
+A token takes 63 KB a rank with an FP4 index cache and MTP, on every TP rank
+alike, so 256 GB a rank holds about 4 million tokens. On TP4, prompts of 118K
+tokens evicted from the GPU came back in about 0.6 s to the first token, against
+6.7 s to recompute them.
+
 ## Not supported
 
 Refused at startup: pipeline parallel, prefill and decode context parallel,
-TBO, KV transfer (P/D and KV offload), and the vLLM and SGLang plugins. Image
-input is not served.
+TBO, KV transfer other than `lmcache_offload` (P/D among it), and the vLLM and
+SGLang plugins. Image input is not served.

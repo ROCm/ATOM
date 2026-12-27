@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from atom.config import SpeculativeConfig, _looped_decoder_refusals, get_hf_config
+from atom.kv_transfer.offload.config import build_page_namespace
 from atom.model_ops.attentions.loop_layout import LoopLayout, second_cycle_row_lengths
 from atom.utils import selector
 from atom.utils.selector import Family, attn_family, has_mla_indexer
@@ -214,5 +215,56 @@ def test_modes_that_split_the_loop_are_refused():
         "prefill context parallel",
         "decode context parallel",
         "TBO",
-        "KV transfer (P/D, KV offload)",
+        "KV transfer other than lmcache_offload",
     ]
+
+
+@pytest.mark.parametrize(
+    ("kv_transfer_config", "served"),
+    [
+        ({"kv_connector": "lmcache_offload", "kv_role": "offload"}, True),
+        # One connector of a pair still describes one KV row a layer.
+        (
+            {
+                "kv_connector": "multi",
+                "connectors": [
+                    {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                    {"kv_connector": "lmcache_offload", "kv_role": "offload"},
+                ],
+            },
+            False,
+        ),
+        ({"kv_connector": "lmcache_mp", "kv_role": "offload"}, False),
+        ({"kv_connector": "mooncake_store", "kv_role": "offload"}, False),
+        ({"kv_connector": "no-such-connector", "kv_role": "offload"}, False),
+    ],
+)
+def test_only_lmcache_offload_carries_the_loops_kv_rows(kv_transfer_config, served):
+    config = SimpleNamespace(
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_tbo=False,
+        enable_tbo_decode=False,
+        kv_transfer_config=kv_transfer_config,
+    )
+    refused = [] if served else ["KV transfer other than lmcache_offload"]
+    assert _looped_decoder_refusals(config) == refused
+
+
+def test_an_offloaded_block_is_named_by_which_layers_run_twice():
+    """The layer count and indexer types alike, a block's KV rows are not."""
+
+    def namespace(loop, coda):
+        config = SimpleNamespace(
+            model="glm",
+            kv_cache_dtype="fp8",
+            kv_cache_block_size=64,
+            hf_config=SimpleNamespace(
+                **text_config(loop_layers=loop, loop_coda_layers=coda)
+            ),
+        )
+        return build_page_namespace(config, SimpleNamespace(chunk_size=256), 4)
+
+    assert namespace(28, 24) == namespace(28, 24)
+    assert namespace(28, 24) != namespace(24, 28)

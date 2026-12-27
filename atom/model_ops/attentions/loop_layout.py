@@ -111,3 +111,10 @@ def second_cycle_row_lengths(
     cycle's selection, then the window."""
     row_ends = np.maximum(np.asarray(row_ends, dtype=np.int64), 0)
     return np.minimum(row_ends, topk) + np.minimum(row_ends, window)
+
+
+def loop_page_rows(hf_config) -> dict[str, list[int]]:
+    """What an offloaded block's bytes depend on beyond the layer count: which
+    layers have two KV rows. For the storage namespace."""
+    layout = LoopLayout.from_config(hf_config)
+    return {"two_row_layers": [layout.prelude, layout.loop_end]}

@@ -392,6 +392,8 @@ class LoopMLAMetadataBuilder(AiterMLAMetadataBuilder):
         return tensor
 
     def get_kv_transfer_tensors(self) -> None:
-        """No region: the P/D and offload layouts hold one KV row a layer, and
-        `Config` refuses KV transfer for a looped decoder."""
+        """No region: the P/D layouts hold one KV row a layer, and `Config`
+        refuses them for a looped decoder. LMCache offload reads none: its
+        dense codec stores a block of every row in `kv_cache_data`, both
+        cycles' among them."""
         return
