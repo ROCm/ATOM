@@ -61,7 +61,6 @@ class KimiDFlash2MLAAttention(nn.Module):
     # `DFlash2Attention`'s interface to `DFlash2Model`: the cached latent row
     # is one KV head of ``head_dim``; ``softmax_scale`` carries the YaRN
     # mscale.
-    num_heads: int
     num_kv_heads: int
     head_dim: int
     rotary_emb: nn.Module

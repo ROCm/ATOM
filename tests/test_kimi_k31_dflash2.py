@@ -311,7 +311,7 @@ def test_kimi_attention_softmax_scale_carries_the_yarn_mscale(
     assert (mscale == 1.0) == (mscale_all_dim is None)
     assert attn.softmax_scale == pytest.approx((128 + 64) ** -0.5 * mscale**2)
     # The rest of what `DFlash2Model` reads off it: one latent KV head.
-    assert (attn.num_heads, attn.num_kv_heads, attn.head_dim) == (12, 1, 576)
+    assert (attn.num_kv_heads, attn.head_dim) == (1, 576)
     assert isinstance(attn.rotary_emb, nn.Module)
 
 

@@ -84,8 +84,8 @@ class DFlash2Attention(nn.Module):
     """Qwen3 GQA projection/cache contract used by the DFlash2 block."""
 
     # What `DFlash2Model` reads off its first layer's attention to build the
-    # block reader; `KimiDFlash2MLAAttention` declares the same.
-    num_heads: int
+    # block reader and bound its RoPE rows; `KimiDFlash2MLAAttention`
+    # declares the same.
     num_kv_heads: int
     head_dim: int
     rotary_emb: nn.Module
