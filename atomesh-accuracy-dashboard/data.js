@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798304132154,
+  "lastUpdate": 1798390170598,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -8298,6 +8298,46 @@ window.BENCHMARK_DATA = {
             "value": 0.8954,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51973113636 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612261457 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1759 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "honglie",
+            "username": "yhl-amd",
+            "email": "hyi@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "98ef826b8b77b60bfc7497d4d612b0507c1143c8",
+          "message": "feat(muse_mono): add prebuilt gfx950 mono decode StepOverrideModel (#4855)\n\nExtend `StepOverrideModel` with runner binding, optional step\npreparation, and optional served draft-id handoff, and register a\nprebuilt `StepOverrideModel` runtime for\n`MuseSparkForConditionalGeneration` under `atom/models/muse_mono/`\n(`gfx950`, `x86_64` Linux, Python 3.12).\n\n- `atom/mono/runtime/step_override.py`,\n`atom/model_engine/model_runner.py`: add model-agnostic\n`bind_runner(runner)`, optional `prepare_step(batch, forward_mode)`\n(bound once at init only when overridden by a subclass), and optional\n`served_draft_ids(bs)` on served step handles.\n- `atom/models/registry.py`, `docs/environment_variables.md`: register\n`MuseSparkForConditionalGeneration` in `mono_decode_installers` and list\nMuse Spark under `ATOM_MONO_ENABLE`.\n- `atom/models/muse_mono/dispatch.py`: check `ATOM_MONO_ENABLE`, Python\n3.12, and `x86_64` before delegating to\n`atom.models.muse_mono._dispatch.install_mono_decode`.\n- `atom/models/muse_mono/`: prebuilt `StepOverrideModel` wrapper,\nmodel-owned `verify_head`, host step runtime, and GPU code-object\nmodules (no runtime method replacement on ATOM objects).\n- `tests/test_step_override.py`,\n`tests/test_muse_mono_dispatch_gate.py`: CPU unit tests for the\n`StepOverrideModel` contract methods and the Muse dispatch gate.",
+          "timestamp": "2026-12-27T02:39:38Z",
+          "url": "https://github.com/ROCm/ATOM/commit/98ef826b8b77b60bfc7497d4d612b0507c1143c8"
+        },
+        "date": 1798390169747,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9462,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52135366530 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612271442 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9431 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8931,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52135366530 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612271442 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1547 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8893,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52135366530 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612271442 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1653 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
