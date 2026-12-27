@@ -8,6 +8,7 @@ checkpoint and the window at one boundary.
 """
 
 # Pytest discovers these imported fixtures by their original names.
+# ruff: noqa: F811
 
 from __future__ import annotations
 
@@ -153,6 +154,20 @@ def test_the_combined_classes_put_the_state_tier_first_then_the_tail_then_the_st
     ):
         mro = combined.__mro__
         assert mro.index(state) < mro.index(tail) < mro.index(store)
+
+
+def test_the_combined_scheduler_sends_the_state_tiers_fields_and_the_tails(cluster):
+    """Each half has a step metadata of its own, and the state tier's comes first."""
+    scheduler = MuseSwaStateScheduler(_muse_hybrid())
+    try:
+        kind = type(scheduler.build_connector_meta())
+    finally:
+        scheduler.close()
+    for field in ("state_removes", "state_keeps", "swa_tail_stores"):
+        meta = kind()
+        assert not meta.has_work()
+        getattr(meta, field).append(object())
+        assert meta.has_work(), field
 
 
 def test_the_ring_and_the_plain_paged_muse_have_namespaces_of_their_own_under_fp8():

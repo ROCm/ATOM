@@ -164,13 +164,14 @@ the connector statistic `state_touches_unrefreshed`.
 
 That paragraph is the LMCache tier's. On the Mooncake Store
 (`mooncake_store/state_tier.py`) a step's touches are one `exists` on a thread of
-their own, which neither reorders the Store's eviction nor blocks the step; its
-verdict arrives at a later `get_finished`, and a confirmed image is trusted for
-the fixed floor `_TIER_VERIFIED_MIN_S`. A state store or load stops at the window
-its KV saves stop at, counted from the scheduler's stamp (`state_dispatched_at`):
-past it the engine may have handed the store's units, or an aborted request's
-load slot, to another request. A joint park waits the Store's
-`save_abandon_timeout_s`, past every load's deadline.
+their own, which does not block the step. The read lease it grants also moves the
+image back in the Store's eviction order (oldest lease first). Its verdict arrives
+at a later `get_finished`, and a confirmed image is trusted for the fixed floor
+`_TIER_VERIFIED_MIN_S`. A state store or load stops at the window its KV saves
+stop at, counted from the scheduler's stamp (`state_dispatched_at`): past it the
+engine may have handed the store's units, or an aborted request's load slot, to
+another request. A joint park waits the Store's `save_abandon_timeout_s`, past
+every load's deadline.
 
 ## LMCache Multiprocess (`lmcache_mp`)
 
@@ -1813,7 +1814,7 @@ Connector-specific tuning (env):
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
 | `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once a newer image of its prompt is fresh in the Store; shared prefixes stay. The removal goes out once, about 11 s after the image is retired, past the 10 s read lease its last reader may hold (`--default_kv_lease_ttl=10000`; under a longer one it is refused). Off with more than one DP rank on the namespace, unless the next switch is on. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
 | `ATOM_STORE_STATE_DROP_SUPERSEDED_DP` | 0 | The above over several DP ranks too, with `ATOM_DP_SESSION_AFFINITY=1`. Affinity keeps a conversation on one rank only if its requests carry `X-Dynamo-Session-ID`, `X-Session-ID` or `X-Correlation-ID` (`dp_session_id` over gRPC); others are balanced as usual and may move between ranks. An image another rank still wants may go; its load then fails and the request recomputes, and never reads wrong bytes. |
-| `ATOM_STORE_STATE_SUCCESSOR_FRESH_S` | 0 | Seconds a landed store or load shows that the newer image is in the Store; 0 is the index's verified window. |
+| `ATOM_STORE_STATE_SUCCESSOR_FRESH_S` | 0 | Seconds a landed store or load shows that the newer image is in the Store. 0 keeps the 5 s window, with which a request that runs longer rarely retires anything at release; set it above a request's duration. The cost: a newer image evicted within that time still counts until its load or a touch misses, so both can be gone. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per

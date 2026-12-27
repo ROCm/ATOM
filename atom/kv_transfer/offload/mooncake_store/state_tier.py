@@ -35,6 +35,7 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
 from atom.kv_transfer.offload.hybrid.kimi_k3.staging import StagedTransfer
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
+from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.async_lookup import DaemonExecutor
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
@@ -89,6 +90,21 @@ def _image_key(key_prefix: str, h: int) -> str:
     return f"{key_prefix}/{int(h) & _HASH_MASK:016x}"
 
 
+class MooncakeStoreStateMetadata(LMCacheOffloadMetadata):
+    """A Store step also carries what became of superseded state images
+    (`ATOM_STORE_STATE_DROP_SUPERSEDED`), as prefix hashes; no report back."""
+
+    WORK_FIELDS = LMCacheOffloadMetadata.WORK_FIELDS + ("state_removes", "state_keeps")
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Superseded images each holding worker removes from the Store.
+        self.state_removes: list[int] = []
+        # Those of earlier steps stored again since: a worker that still holds
+        # the removal back drops it.
+        self.state_keeps: list[int] = []
+
+
 class SupersededImages:
     """``ATOM_STORE_STATE_DROP_SUPERSEDED``: the Store tier's retention policy
     on the engine's `StateOffloadIndex` (`StateOffloadIndex.retention`).
@@ -101,8 +117,11 @@ class SupersededImages:
     every holder -- once a successor is fresh in the Store: its store or a load
     of it landed within `fresh_s` seconds, or with 0 the index's verified window
     (touch verdicts are not evidence: an unanswered touch reads as present).
-    Until then H stays the fallback, so a resume always has one of the two. An
-    image more than one request resumed from -- HBM restores (`restored`) and
+    Until then H stays the fallback, so a resume normally has one of the two.
+    Not always: a successor the Store evicted inside the window is noticed only
+    when its load or a touch misses, and Mooncake evicts by when a read lease
+    runs out while a put grants none, so the newer image can go shortly before H.
+    An image more than one request resumed from -- HBM restores (`restored`) and
     Store loads (`load_landed`) counted together, as they happen -- is a shared
     prefix and stays; that is checked again when a deferred retirement comes
     due. An image stored again is live again: its unsent removal and any pending
@@ -501,7 +520,8 @@ class StoreStateCodec:
         return self.touch_many([h])[0]
 
     def touch_many(self, hashes) -> list[TouchResult]:
-        # `exists` grants a short read lease but does not reorder eviction.
+        # `exists` grants a read lease, which also moves the image back in the
+        # Store's eviction order (oldest lease first).
         # A negative code (`RPC_FAIL`) is unanswered: kept, as a raising touch.
         found = self._client.exists([self.key(h) for h in hashes])
         return [
@@ -834,6 +854,7 @@ class MooncakeStoreStateConnector(
 class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadScheduler):
     """The state tier over the Store's chunked KV scheduling."""
 
+    _step_meta_type = MooncakeStoreStateMetadata
     # `multi` routes the state face to the sub that says it hosts the tier.
     has_state_tier = True
     # Neither has run under a joint KV-and-state load.

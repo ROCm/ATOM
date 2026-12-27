@@ -233,8 +233,6 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         "state_loads",
         "state_stores",
         "state_touches",
-        "state_removes",
-        "state_keeps",
     )
 
     def __init__(self) -> None:
@@ -260,12 +258,6 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         # StateTouchId per voted state image, refreshed and reported by each
         # worker.
         self.state_touches: list[StateTouchId] = []
-        # Prefix hashes of superseded state images each holding worker removes
-        # from the Store (`ATOM_STORE_STATE_DROP_SUPERSEDED`); no report back.
-        self.state_removes: list[int] = []
-        # Those of earlier steps stored again since: a worker that still holds
-        # the removal back drops it.
-        self.state_keeps: list[int] = []
 
     def add_request(self, meta: LMCacheReqMeta) -> None:
         self.requests.append(meta)

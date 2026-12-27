@@ -668,7 +668,7 @@ def test_with_every_lane_retired_nothing_waits_for_one(k3_worker, monkeypatch):
 
 
 def _state_meta(dispatched_at, *, stores=(), loads=()):
-    meta = LMCacheOffloadMetadata()
+    meta = store_k3.MooncakeStoreStateMetadata()
     meta.state_stores, meta.state_loads = list(stores), list(loads)
     meta.state_dispatched_at = dispatched_at
     meta.state_dispatch_clock = store_k3.monotonic_clock_id()
@@ -898,7 +898,7 @@ def test_a_kv_only_load_terminal_is_pushed_to_the_pp_head(cluster, k3_worker):
     worker, _backend, _store = k3_worker()
     load = _load_req("r0", hbm=0, lmc=2 * CHUNK, block_ids=list(range(4)))
     pusher = _pushing_loader(cluster, worker, load)
-    metadata = LMCacheOffloadMetadata()
+    metadata = store_k3.MooncakeStoreStateMetadata()
     metadata.add_request(load)
     worker.start_load_kv(metadata)
     _wait_kv_terminal(worker, pusher, load.load_operation)
@@ -924,7 +924,7 @@ def test_a_joint_loads_kv_terminal_waits_on_the_poll_for_its_state_leg(
         return real_get(h, slot, deadline=deadline) if state_ok else False
 
     codec.get = held_get
-    metadata = LMCacheOffloadMetadata()
+    metadata = store_k3.MooncakeStoreStateMetadata()
     metadata.add_request(load)
     metadata.state_loads = [("r1", 0xABC, 3)]
     worker.start_load_kv(metadata)
@@ -963,7 +963,7 @@ def test_a_park_waits_for_a_state_get_that_outlasts_its_window(
 
     codec.get = held_get
     monkeypatch.setattr(worker, "_joint_park_window_s", lambda: 1e-3)
-    metadata = LMCacheOffloadMetadata()
+    metadata = store_k3.MooncakeStoreStateMetadata()
     metadata.add_request(load)
     metadata.state_loads = [("r1", 0xABC, 3)]
     worker.start_load_kv(metadata)
@@ -1268,6 +1268,20 @@ def test_superseded_images_need_the_switch_and_a_storing_engine(cluster, monkeyp
         scheduler.close()
 
 
+def test_the_stores_metadata_adds_its_fields_as_work(cluster):
+    """On the Store tier's own type: no other tier's step carries them."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        kind = type(scheduler.build_connector_meta())
+    finally:
+        scheduler.close()
+    for field in ("state_removes", "state_keeps"):
+        meta = kind()
+        assert not meta.has_work() and not hasattr(LMCacheOffloadMetadata(), field)
+        getattr(meta, field).append(7)
+        assert meta.has_work(), field
+
+
 def test_retired_images_ride_the_metadata_once_and_leave_discovery(
     cluster, monkeypatch
 ):
@@ -1306,7 +1320,7 @@ def remove_clock(monkeypatch):
 
 def _step(worker, removes=(), stores=()):
     """A step whose metadata carries `removes` and `stores`."""
-    meta = LMCacheOffloadMetadata()
+    meta = store_k3.MooncakeStoreStateMetadata()
     meta.state_removes, meta.state_stores = list(removes), list(stores)
     worker._touch_states(meta)
 

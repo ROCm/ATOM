@@ -1492,7 +1492,7 @@ class TestPagedCopyCheckpoint:
         assert not index.could_serve(h1)
         assert policy.take_removes() == [h1]
 
-    def _resumed_under_retention(self):
+    def _resumed_under_retention(self, prompt_tokens=48):
         """A request that resumed from HBM image `h1`, which the Store has too,
         under the Store's retention policy: `(bm, index, policy, seq, h1)`."""
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
@@ -1509,7 +1509,7 @@ class TestPagedCopyCheckpoint:
         policy = index.retention = SupersededImages()
         index.note_stored(h1)
         bm.state_offload = index
-        seq = stateful_seq(list(range(48)))
+        seq = stateful_seq(list(range(prompt_tokens)))
         bm.allocate(seq, bm.can_allocate(seq))
         bm.take_state_maintenance_ops()
         bm.complete_previous_state_batch()
@@ -1531,11 +1531,20 @@ class TestPagedCopyCheckpoint:
     def test_a_decode_boundary_image_supersedes_nothing(self):
         """It is keyed over sampled tokens. A next turn that carries another
         answer, or the prompt sent again, still resumes from the prompt's own."""
-        bm, index, policy, seq, h1 = self._resumed_under_retention()
-        decode_image = 987654321
+        # The prompt ends inside a block, which two sampled tokens fill.
+        bm, index, policy, seq, h1 = self._resumed_under_retention(prompt_tokens=46)
+        bm.hash_blocks(seq, seq.num_prompt_tokens - seq.num_cached_tokens)
+        assert bm.take_state_maintenance_ops().checkpoint_stores == ()
+        while seq.num_tokens < 48:
+            seq.append_token(500 + seq.num_tokens)
+            bm.may_append(seq)
+        bm.hash_decode_blocks(seq, 48, next_forward_tokens=1, snapshot_step=0)
+        assert len(bm.take_state_maintenance_ops().checkpoint_stores) == 1
+        bm.complete_previous_state_batch()
+        decode_image = bm.kv.block(seq.block_table[48 // BLOCK - 1]).hash
+        assert decode_image in bm.paged_state_checkpoints._stored_by[id(seq)]
         assert decode_image not in bm.full_prompt_chain(seq)
         index.note_stored(decode_image)
-        bm.paged_state_checkpoints._stored_by[id(seq)] = [decode_image]
         bm.deallocate(seq)
         assert index.could_serve(h1) and policy.take_removes() == []
 
