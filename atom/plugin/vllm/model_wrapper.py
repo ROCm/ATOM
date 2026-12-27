@@ -941,22 +941,21 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         the same prefix convention as other attention layers (the prefix
         parameter passed at construction, e.g. 'model.layers.0...k_cache').
         """
+        # A model holding an indexer cache imported its module building it, so
+        # where the module is not loaded there is no cache to register, and a
+        # target without one (Qwen, MiniMax) does not import DeepSeek's code.
         deepseek_module = sys.modules.get("atom.models.deepseek_v2")
         if deepseek_module is None:
             return
-        DeepseekV32IndexerCache = getattr(
-            deepseek_module, "DeepseekV32IndexerCache", None
-        )
-        if DeepseekV32IndexerCache is None:
-            return
+        DeepseekV32IndexerCache = deepseek_module.DeepseekV32IndexerCache
 
         # Find indexer cache instances. module.prefix is the ATOM-internal
         # prefix set during __init__ (e.g. "model.layers.0.self_attn.indexer.k_cache").
-        indexer_caches = [
-            module
-            for _name, module in self.model.named_modules()
-            if isinstance(module, DeepseekV32IndexerCache)
-        ]
+        indexer_caches = []
+        for _name, module in self.model.named_modules():
+            if isinstance(module, DeepseekV32IndexerCache):
+                indexer_caches.append(module)
+
         if not indexer_caches:
             return
 
