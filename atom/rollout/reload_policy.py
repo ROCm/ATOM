@@ -145,10 +145,18 @@ class ReloadPolicyMixin:
                 unreloadable.append(f"{prefix}.{name}" if prefix else name)
         return unreloadable
 
+    def _partial_sync(self):
+        """What a sync of this model writes, where that is only a part of it
+        and the rest stays as loaded, in whatever format it has (``partial_sync``
+        of the model, such as `atom.model_ops.lora.AdapterSync`); else None."""
+        return getattr(self._sync_target_model(), "partial_sync", None)
+
     def _reload_refusal(self) -> str | None:
         """Why this model's weights cannot be reloaded in place, if they cannot.
 
-        Asked before any sync writes, whatever carries it.
+        Asked before any sync writes, whatever carries it. Of a model a sync
+        writes in part, that part writes itself; what the rest holds, or how
+        its experts are placed, is no sync's to change.
         """
         pcp = self.config.prefill_context_parallel_size
         if pcp > 1:
@@ -158,6 +166,8 @@ class ReloadPolicyMixin:
                 f"tensor by it as by a TP rank, so some workers would load "
                 f"another rank's shard"
             )
+        if self._partial_sync() is not None:
+            return None
         model = self._sync_target_model()
         if self.attn_family.is_mla:
             return (
@@ -221,6 +231,12 @@ class ReloadPolicyMixin:
                 f"pipeline_parallel_size={pp}: each stage holds only its own "
                 f"layers, so the checkpoint tensors of the other stages route "
                 f"to parameters this stage does not have"
+            )
+        partial = self._partial_sync()
+        if partial is not None:
+            return (
+                f"a sync writes this model's {partial.writes} alone: a "
+                f"checkpoint-format sync rewrites the rest, which stays as loaded"
             )
         refusal = layout_refusal(self._sync_target_model())
         if refusal is not None:

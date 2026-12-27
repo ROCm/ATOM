@@ -2119,6 +2119,25 @@ class DCPConfig:
         return cls(**cfg)
 
 
+class ModelOption:
+    """A `Config` value only some models take. Past `Config`, which has a field
+    for each, the engine names none of them: it asks each what a compiled graph
+    traces of it, and why the model it built does not carry it."""
+
+    def compile_factor(self):
+        """What of this option the compile hash takes."""
+        raise NotImplementedError
+
+    def refusal(self, model: torch.nn.Module) -> str | None:
+        """Why ``model``, built under this option, does not take it, or None."""
+        raise NotImplementedError
+
+
+def model_options(config) -> list[ModelOption]:
+    """The `ModelOption`s set on ``config``."""
+    return [value for value in vars(config).values() if isinstance(value, ModelOption)]
+
+
 def qrep_unsupported_reason(dcp_size: int, mxfp4_bmm: bool) -> str | None:
     """Why DCP query replication cannot run here, or None if it can.
 
@@ -2691,6 +2710,9 @@ class Config:
     # will not get it back. That is why it is opt-in. No effect under
     # `enforce_eager`, where there are no graphs to keep valid.
     sleep_keeps_memory_resident: bool = False
+    # LoRA adapters on the base weights (`atom.model_ops.lora.LoRAConfig`, or
+    # its fields as a dict); None serves the checkpoint alone.
+    lora_config: ModelOption | dict | None = None
     hf_config: PretrainedConfig = field(init=False)
     generation_config: GenerationConfig = field(init=False)
     parallel_config: ParallelConfig = field(default_factory=ParallelConfig)
@@ -3418,6 +3440,10 @@ class Config:
             self.dcp_config = DCPConfig(**self.dcp_config.__dict__)
         else:
             raise TypeError("dcp_config must be DCPConfig or dict")
+        if self.lora_config is not None:
+            from atom.model_ops.lora import LoRAConfig  # it imports this module
+
+            self.lora_config = LoRAConfig.of(self.lora_config)
         # assert os.path.isdir(self.model)
 
         # The forced-acceptance schedule spends its whole budget on the first
@@ -4601,6 +4627,7 @@ class Config:
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:
             factors.append(("index_cache_layout", self.index_cache_layout))
+        factors.extend(option.compile_factor() for option in model_options(self))
         # Vocab-embedding replication (ATOM_REPLICATE_VOCAB_EMBED) changes both the
         # embed weight shape ([vocab] vs [vocab/tp]) and the embed op (local
         # F.embedding vs masked-embedding + all-reduce), so it alters the compiled

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from atom.config import Config
+from atom.model_ops.lora import LoRAConfig
 
 
 def _hash(**overrides):
@@ -205,3 +206,18 @@ def test_a_factor_alone_changes_the_hash(no_extension_state):
     base = _hash()
     no_extension_state._factors["ext"] = "recipe-a"
     assert _hash() != base
+
+
+def test_hash_changes_with_the_lora_adapters():
+    # An adapter on a linear a compiled region runs is traced: its rank sizes
+    # the graph's inputs and alpha / rank is a constant in the graph.
+    base = _hash(lora_config=LoRAConfig(rank=16, alpha=32))
+    assert base != _hash()
+    assert base != _hash(lora_config=LoRAConfig(rank=32, alpha=32))
+    assert base != _hash(lora_config=LoRAConfig(rank=16, alpha=16))
+    assert base != _hash(
+        lora_config=LoRAConfig(rank=16, alpha=32, targets=("attn.wq_b",))
+    )
+    assert base != _hash(
+        lora_config=LoRAConfig(rank=16, alpha=32, layers=range(20, 40))
+    )

@@ -20,7 +20,11 @@ from atom.model_engine.capabilities import (
     WEIGHT_RELOAD_FEATURE,
 )
 from atom.model_engine.collective_rpc import COLLECTIVE_RPC_METHODS
-from atom.rollout.memory_manager import kv_release_refusal, sleep_keeps_memory_resident
+from atom.rollout.memory_manager import (
+    kv_release_refusal,
+    sleep_keeps_memory_resident,
+    weight_release_refusal,
+)
 
 logger = logging.getLogger("atom")
 
@@ -80,7 +84,10 @@ class CapabilityProviderMixin:
         # sleep that discards weights needs a way to rewrite them on wake.
         if not sleep_keeps_memory_resident(self):
             report(KV_RELEASE_FEATURE, kv_release_refusal(self))
-            report(WEIGHT_RELEASE_FEATURE, reload_refusal)
+            report(
+                WEIGHT_RELEASE_FEATURE,
+                reload_refusal or weight_release_refusal(self),
+            )
 
         config = getattr(self, "config", None)
         parallel = getattr(config, "parallel_config", None)
