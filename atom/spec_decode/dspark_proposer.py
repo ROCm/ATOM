@@ -1811,16 +1811,14 @@ class DFlash2Proposer(DSparkProposer):
         return self.speculative_config.num_speculative_tokens
 
     def _draft_model_kwargs(self) -> dict:
-        return {"target_config": self.config.hf_config}
+        return {"profile": self.speculative_config.dflash2_profile}
 
     def _build_draft_model(self, model_class) -> nn.Module:
-        from atom.spec_decode.dflash2_contract import resolve_dflash2_profile
+        """The model class of the profile `Config` admission resolved
+        (`SpeculativeConfig.dflash2_profile`)."""
         from atom.utils import resolve_obj_by_qualname
 
-        profile = resolve_dflash2_profile(
-            self.speculative_config.draft_model_hf_config,
-            self.config.hf_config,
-        )
+        profile = self.speculative_config.dflash2_profile
         return super()._build_draft_model(resolve_obj_by_qualname(profile.model_class))
 
     def load_weights(self) -> set[str]:

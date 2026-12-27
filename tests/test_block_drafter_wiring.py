@@ -174,3 +174,35 @@ def test_pooled_block_tail_stages_each_drafters_width(monkeypatch, flavor, mtp_k
     expected_slots = pages * block_size + expected_positions % block_size
     assert prepared["slots"].tolist() == expected_slots.tolist()
     assert metadata.slot_mapping.tolist() == expected_slots.flatten().tolist()
+
+
+def test_dflash2_proposer_builds_the_profile_admission_resolved(monkeypatch):
+    """`DFlash2Proposer` builds the model class of the profile `Config`
+    admission stored (`SpeculativeConfig.dflash2_profile`) and hands that
+    profile to the model; nothing resolves it again."""
+    with atom_under_stubs() as load:
+        proposer_module = load("atom.spec_decode.dspark_proposer")
+        contract = load("atom.spec_decode.dflash2_contract")
+        utils = load("atom.utils")
+    (profile,) = (p for p in contract.DFLASH2_PROFILES if p.profile_id == "qwen38")
+
+    def resolve_again(*_args):
+        raise AssertionError("the DFlash2 profile is resolved once, at admission")
+
+    monkeypatch.setattr(contract, "resolve_dflash2_profile", resolve_again)
+    monkeypatch.setattr(utils, "resolve_obj_by_qualname", lambda name: name)
+    built = {}
+
+    def build(self, model_class):
+        built["model_class"] = model_class
+        built["kwargs"] = self._draft_model_kwargs()
+        return "model"
+
+    monkeypatch.setattr(proposer_module.DSparkProposer, "_build_draft_model", build)
+    proposer_type = proposer_module.DFlash2Proposer
+    proposer = proposer_type.__new__(proposer_type)
+    proposer.speculative_config = SimpleNamespace(dflash2_profile=profile)
+
+    assert proposer._build_draft_model(None) == "model"
+    assert built["model_class"] == profile.model_class
+    assert built["kwargs"] == {"profile": profile}

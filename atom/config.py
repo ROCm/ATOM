@@ -1681,6 +1681,10 @@ class SpeculativeConfig:
     # attention, the calibration identity, the compile hash) reads this one.
     draft_kv_dtype: str | None = field(default=None, init=False)
     block_drafter_profile: Any = field(default=None, init=False)
+    # Native DFlash2's published profile (`dflash2_contract.DFlash2Profile`),
+    # resolved once by `Config` admission, which needs the target's config;
+    # the proposer and the draft model read it. None for any other drafter.
+    dflash2_profile: Any = field(default=None, init=False)
     # The draft checkpoint is multimodal: its text sub-config is what
     # `draft_model_hf_config` holds.
     draft_is_multimodal: bool = field(default=False, init=False)
@@ -3896,11 +3900,9 @@ class Config:
             if refusal is not None:
                 raise ValueError(refusal)
             block_profile = self.speculative_config.block_drafter_profile
-            dflash2_profile = (
-                self._dflash2_admission()
-                if spec_uses_dflash2(self.speculative_config)
-                else None
-            )
+            if spec_uses_dflash2(self.speculative_config):
+                self.speculative_config.dflash2_profile = self._dflash2_admission()
+            dflash2_profile = self.speculative_config.dflash2_profile
             num_spec = self.speculative_config.num_speculative_tokens
             is_block = block_profile is not None
             draft_cfg = self.speculative_config.draft_model_hf_config

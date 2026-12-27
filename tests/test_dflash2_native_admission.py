@@ -374,6 +374,8 @@ def test_dflash2_up_to_its_published_ceiling_does_not_warn(
         )
 
     assert spec_uses_dflash2(config.speculative_config)
+    # Admission resolved the profile once, for the proposer and the model.
+    assert config.speculative_config.dflash2_profile is profile
     assert "training block size" not in caplog.text
 
 

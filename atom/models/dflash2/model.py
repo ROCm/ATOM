@@ -142,10 +142,17 @@ class DFlash2Model(DSparkDraftModel):
     skip_weight_prefixes: ClassVar[list[str]] = ["embed_tokens.", "lm_head."]
     decoder_layer_class: ClassVar[type] = DFlash2DecoderLayer
 
-    def __init__(self, atom_config, layer_offset: int = 0, *, target_config) -> None:
+    def __init__(
+        self,
+        atom_config,
+        layer_offset: int = 0,
+        *,
+        profile: dflash2_contract.DFlash2Profile,
+    ) -> None:
         super().__init__()
         config = atom_config.hf_config
-        self.profile = dflash2_contract.resolve_dflash2_profile(config, target_config)
+        # Resolved once, by `Config` admission (`SpeculativeConfig.dflash2_profile`).
+        self.profile = profile
         quant_config = draft_quant_config(
             config, draft=f"{self.profile.profile_id} DFlash2"
         )
