@@ -163,3 +163,16 @@ def test_the_identity_row_is_one_bf16_cos_sin_row():
     assert row.dtype == torch.bfloat16 and row.shape == (1, PE)
     assert torch.equal(row[0, : PE // 2], torch.ones(PE // 2, dtype=torch.bfloat16))
     assert torch.equal(row[0, PE // 2 :], torch.zeros(PE // 2, dtype=torch.bfloat16))
+
+
+def test_every_layer_shares_one_identity_table():
+    a = W.NoPositionalRotaryEmbedding(PE, PE, 16, 10000.0)
+    b = W.NoPositionalRotaryEmbedding(PE, PE, 16, 10000.0)
+    assert a.cos_cache.data_ptr() == b.cos_cache.data_ptr()
+    assert a.sin_cache.data_ptr() == b.sin_cache.data_ptr()
+    assert a.cos_cache.shape == (16, 1, 1, PE // 2)
+    assert torch.equal(a.cos_cache, torch.ones_like(a.cos_cache))
+    assert not a.sin_cache.any()
+    longer = W.NoPositionalRotaryEmbedding(PE, PE, 32, 10000.0)
+    assert longer.cos_cache.shape[0] == 32
+    assert longer.cos_cache.data_ptr() != a.cos_cache.data_ptr()
