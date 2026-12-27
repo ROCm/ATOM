@@ -148,6 +148,7 @@ def replicated_embedding(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 class VocabParallelEmbedding(nn.Module):
+
     def __init__(
         self,
         num_embeddings: int,

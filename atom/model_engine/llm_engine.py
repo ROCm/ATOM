@@ -102,6 +102,7 @@ def prepare_config(model, tokenizer=None, **kwargs):
 
 
 class LLMEngine:
+
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
