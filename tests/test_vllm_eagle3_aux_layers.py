@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from atom.plugin.vllm.eagle3_aux_layers import resolve_eagle3_aux_hidden_state_layers
@@ -15,26 +17,33 @@ def _model_default_unread():
 
 
 @pytest.mark.parametrize(
-    "configured, profile, expected",
+    "spec_config, profile, expected",
     [
-        ([2, 9], (5, 19, 33), (2, 9)),
-        ([], (5, 19, 33), (5, 19, 33)),
+        (SimpleNamespace(eagle3_aux_layer_ids=[2, 9]), (5, 19, 33), (2, 9)),
+        (SimpleNamespace(eagle3_aux_layer_ids=[]), (5, 19, 33), (5, 19, 33)),
+        (SimpleNamespace(eagle3_aux_layer_ids=None), (5, 19, 33), (5, 19, 33)),
         (None, (5, 19, 33), (5, 19, 33)),
     ],
-    ids=["configured-ids-win", "profile-default", "no-speculative-config"],
+    ids=["configured-ids-win", "empty-ids", "unset-ids", "no-speculative-config"],
 )
-def test_configured_ids_then_the_profile_default(configured, profile, expected):
+def test_configured_ids_then_the_profile_default(spec_config, profile, expected):
     assert (
         resolve_eagle3_aux_hidden_state_layers(
-            configured, profile, _model_default_unread
+            spec_config,
+            profile_layer_ids=profile,
+            model_layer_ids=_model_default_unread,
         )
         == expected
     )
 
 
-def test_the_model_default_without_configured_ids_or_profile():
+@pytest.mark.parametrize(
+    "spec_config", [None, SimpleNamespace(eagle3_aux_layer_ids=[])]
+)
+def test_the_model_default_without_configured_ids_or_profile(spec_config):
     def model_layer_ids():
         return [2, 30, 57]
 
-    expected = (2, 30, 57)
-    assert resolve_eagle3_aux_hidden_state_layers([], None, model_layer_ids) == expected
+    assert resolve_eagle3_aux_hidden_state_layers(
+        spec_config, profile_layer_ids=None, model_layer_ids=model_layer_ids
+    ) == (2, 30, 57)

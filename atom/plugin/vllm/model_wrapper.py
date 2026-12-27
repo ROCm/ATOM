@@ -1118,11 +1118,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         self,
         default_aux_hidden_state_layers: tuple[int, ...] | None = None,
     ) -> tuple[int, ...]:
-        spec_config = self.atom_config.speculative_config
         return resolve_eagle3_aux_hidden_state_layers(
-            None if spec_config is None else spec_config.eagle3_aux_layer_ids,
-            default_aux_hidden_state_layers,
-            self.model.get_eagle3_aux_hidden_state_layers,
+            self.atom_config.speculative_config,
+            profile_layer_ids=default_aux_hidden_state_layers,
+            model_layer_ids=self.model.get_eagle3_aux_hidden_state_layers,
         )
 
     def _enable_eagle3_draft_interface(self) -> None:

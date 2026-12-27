@@ -13,18 +13,22 @@ from collections.abc import Callable, Iterable
 
 
 def resolve_eagle3_aux_hidden_state_layers(
-    configured_layer_ids: Iterable[int] | None,
+    spec_config,
+    *,
     profile_layer_ids: tuple[int, ...] | None,
     model_layer_ids: Callable[[], Iterable[int]],
 ) -> tuple[int, ...]:
     """The draft's configured IDs, else the profile's, else the model's.
 
-    Follows ATOM server mode: ``configured_layer_ids`` are the ones ATOM's
-    SpeculativeConfig.__post_init__ resolved from the possibly nested
-    eagle_config. ``model_layer_ids`` -- the target architecture's default --
-    is called only when neither of the others gives layers.
+    Follows ATOM server mode: the configured IDs are the
+    ``eagle3_aux_layer_ids`` ATOM's SpeculativeConfig.__post_init__ resolved
+    from the possibly nested eagle_config (none without a ``spec_config``).
+    ``model_layer_ids`` -- the target architecture's default -- is called only
+    when neither of the others gives layers.
     """
-    configured = tuple(configured_layer_ids or ())
+    configured = tuple(
+        () if spec_config is None else spec_config.eagle3_aux_layer_ids or ()
+    )
     if configured:
         return configured
     if profile_layer_ids is not None:
