@@ -23,15 +23,11 @@ def test_qwen35_layer_materializes_post_layer_hidden_state():
     torch.testing.assert_close(hidden, residual + mlp_output)
 
 
-def test_glm53_flash_layer_uses_configured_mhc_geometry():
+def test_glm53_flash_layer_contracts_any_mhc_width():
     with atom_under_stubs() as load:
         glm = load("atom.models.glm5_next")
 
-    layer = SimpleNamespace(
-        hc=SimpleNamespace(hc_mult=3),
-        config=SimpleNamespace(hidden_size=5),
-        parameters=lambda: iter(()),
-    )
+    layer = SimpleNamespace()
     residual = torch.arange(30, dtype=torch.bfloat16).reshape(2, 3, 5)
 
     hidden = glm.Glm5NextDecoderLayer.aux_hidden_state(layer, residual)

@@ -100,7 +100,6 @@ def test_deepseek_layer_owns_exact_post_layer_materialization(monkeypatch, fused
     monkeypatch.setitem(sys.modules, "aiter.dist.communication_op", communication_op)
     layer = deepseek.DeepseekV2DecoderLayer.__new__(deepseek.DeepseekV2DecoderLayer)
     nn.Module.__init__(layer)
-    layer.hidden_size = 2
     layer.fuse_ar_input_norm = fused
     mlp_output = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
     original_mlp = mlp_output.clone()
@@ -121,34 +120,6 @@ def test_deepseek_layer_owns_exact_post_layer_materialization(monkeypatch, fused
     )
 
 
-@pytest.mark.parametrize(
-    "output",
-    [
-        torch.zeros(2, 6144),
-        (torch.zeros(2, 6144),),
-        (torch.zeros(2, 6144), torch.zeros(2, 6144), torch.zeros(2, 6144)),
-    ],
-)
-def test_deepseek_materializer_rejects_non_layer_output(output):
-    deepseek = _deepseek()
-    layer = deepseek.DeepseekV2DecoderLayer.__new__(deepseek.DeepseekV2DecoderLayer)
-    nn.Module.__init__(layer)
-    layer.hidden_size = 6144
-    layer.fuse_ar_input_norm = False
-    with pytest.raises(TypeError, match="\\(mlp_output, residual\\)"):
-        layer.aux_hidden_state(output)
-
-
-def test_deepseek_materializer_rejects_wrong_hidden_geometry():
-    deepseek = _deepseek()
-    layer = deepseek.DeepseekV2DecoderLayer.__new__(deepseek.DeepseekV2DecoderLayer)
-    nn.Module.__init__(layer)
-    layer.hidden_size = 6144
-    layer.fuse_ar_input_norm = False
-    with pytest.raises(TypeError, match=r"\[T,6144\]"):
-        layer.aux_hidden_state((torch.zeros(2, 4096), torch.zeros(2, 4096)))
-
-
 def test_glm53_native_taps_use_zero_based_ids_and_target_materializer():
     deepseek = _deepseek()
     dflash = _dflash()
@@ -162,7 +133,6 @@ def test_glm53_native_taps_use_zero_based_ids_and_target_materializer():
         layer = deepseek.DeepseekV2DecoderLayer.__new__(deepseek.DeepseekV2DecoderLayer)
         nn.Module.__init__(layer)
         layer.layer_idx = index
-        layer.hidden_size = 6144
         layer.fuse_ar_input_norm = False
         layers.append(layer)
 

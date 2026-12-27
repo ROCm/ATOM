@@ -2685,7 +2685,9 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         return hidden_states, residual
 
-    def aux_hidden_state(self, output) -> torch.Tensor:
+    def aux_hidden_state(
+        self, output: tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
         """Materialize this layer's exact post-FFN residual stream.
 
         With fused all-reduce + input norm, the MLP deliberately returns a
@@ -2693,26 +2695,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         taps leave that deferred path, so they must perform the one pending
         reduction before adding the carried residual.
         """
-        if not isinstance(output, tuple) or len(output) != 2:
-            raise TypeError(
-                "DeepseekV2 target layer must return (mlp_output, residual), "
-                f"got {type(output).__name__}"
-            )
         mlp_output, residual = output
-        expected = self.hidden_size
-        if (
-            not isinstance(mlp_output, torch.Tensor)
-            or not isinstance(residual, torch.Tensor)
-            or mlp_output.ndim != 2
-            or residual.shape != mlp_output.shape
-            or mlp_output.shape[-1] != expected
-        ):
-            raise TypeError(
-                "DeepseekV2 target layer materialization requires "
-                f"(mlp_output, residual) tensors [T,{expected}], got "
-                f"{getattr(mlp_output, 'shape', None)} and "
-                f"{getattr(residual, 'shape', None)}"
-            )
         return materialize_aux_hidden_state(
             mlp_output, residual, reduce_results=self.fuse_ar_input_norm
         )

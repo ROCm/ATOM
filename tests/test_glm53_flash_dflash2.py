@@ -105,47 +105,21 @@ def test_glm53_dflash_is_tp4_only_without_ep_dcp_or_mono():
 
 
 def test_glm53_layer_tap_is_exact_unweighted_mhc_mean():
+    with atom_under_stubs() as load:
+        glm = load("atom.models.glm5_next")
+
     residual = (
         torch.arange(2 * 4 * 4096, dtype=torch.float32).view(2, 4, 4096).bfloat16()
     )
+    layer = glm.Glm5NextDecoderLayer.__new__(glm.Glm5NextDecoderLayer)
+    nn.Module.__init__(layer)
 
-    class Block(nn.Module):
-        def __init__(self, *, hc_mult=4, device="cpu"):
-            super().__init__()
-            self.hc_mult = hc_mult
-            self.probe = nn.Parameter(torch.empty(1, device=device))
+    actual = layer.aux_hidden_state(residual)
 
-        def aux_hidden_state(self, output):
-            if (
-                not isinstance(output, torch.Tensor)
-                or output.ndim != 3
-                or tuple(output.shape[-2:]) != (self.hc_mult, 4096)
-            ):
-                raise TypeError("mHC residual")
-            if output.dtype is not torch.bfloat16:
-                raise TypeError("mHC residual must be bfloat16")
-            if output.device != self.probe.device:
-                raise TypeError("mHC residual device mismatch")
-            return output.mean(dim=-2)
-
-    block = Block()
-    actual = block.aux_hidden_state(residual)
-    expected = residual.mean(dim=-2)
     assert actual.shape == (2, 4096)
     assert actual.dtype is residual.dtype
-    assert actual.device == residual.device
-    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual, residual.mean(dim=-2))
     assert not torch.equal(actual, residual.sum(dim=-2))
-
-    for invalid, invalid_block, message in (
-        (residual.transpose(-1, -2), block, "mHC residual"),
-        (residual[..., :4095], block, "mHC residual"),
-        (residual.float(), block, "bfloat16"),
-        ((residual, residual), block, "mHC residual"),
-        (residual, Block(device="meta"), "device"),
-    ):
-        with pytest.raises(TypeError, match=message):
-            invalid_block.aux_hidden_state(invalid)
 
 
 def test_glm53_native_capture_uses_five_zero_based_post_layer_taps():
@@ -191,29 +165,16 @@ def test_glm53_plugin_one_based_capture_is_exact_and_disabled_is_plain(monkeypat
     with atom_under_stubs() as load:
         glm = load("atom.models.glm5_next")
 
-    class Layer(nn.Module):
-        def __init__(self, index, output_shape=(4, 4096)):
-            super().__init__()
+    class Layer(_NormOnlyLayer):
+        def __init__(self, index):
+            super().__init__(torch.bfloat16)
             self.layer_num = index
-            self.is_linear_attn = index % 4 != 3
-            self.hc_mult = output_shape[-2]
-            self.output_shape = output_shape
-            self.probe = nn.Parameter(torch.empty(1, dtype=torch.float32))
 
         def aux_hidden_state(self, output):
-            if output.ndim != 3 or tuple(output.shape[-2:]) != (self.hc_mult, 4096):
-                raise TypeError("mHC residual")
-            return output.mean(dim=-2)
+            return glm.Glm5NextDecoderLayer.aux_hidden_state(self, output)
 
         def forward(self, residual, positions):
             del positions
-            if tuple(residual.shape[1:]) != self.output_shape:
-                return torch.zeros(
-                    residual.shape[0],
-                    *self.output_shape,
-                    dtype=residual.dtype,
-                    device=residual.device,
-                )
             return residual + float(self.layer_num + 1)
 
     class FinalNorm(nn.Module):
@@ -323,65 +284,35 @@ def test_glm53_forward_accepts_non_indexable_layer_iterable(monkeypatch):
     torch.testing.assert_close(output, torch.full((1, 4), 5.0))
 
 
-@pytest.mark.parametrize(
-    ("bad_shape", "message"),
-    [
-        ((4096, 4), "mHC residual"),
-        ((3, 4096), "mHC residual"),
-        ((4, 4095), "mHC residual"),
-    ],
-)
-def test_glm53_plugin_capture_rejects_wrong_mhc_boundaries(
-    monkeypatch, bad_shape, message
-):
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_glm53_arming_taps_refuses_a_non_bf16_residual(dtype):
     with atom_under_stubs() as load:
         glm = load("atom.models.glm5_next")
 
-    class Layer(nn.Module):
-        def __init__(self, index):
-            super().__init__()
-            self.layer_num = index
-            self.hc_mult = bad_shape[-2]
-            self.probe = nn.Parameter(torch.empty(1))
-
-        def aux_hidden_state(self, output):
-            if output.ndim != 3 or tuple(output.shape[-2:]) != (4, 4096):
-                raise TypeError("mHC residual")
-            return output.mean(dim=-2)
-
-        def forward(self, residual, positions):
-            del positions
-            if self.layer_num == 5:
-                return torch.zeros(
-                    residual.shape[0],
-                    *bad_shape,
-                    dtype=residual.dtype,
-                    device=residual.device,
-                )
-            return residual
-
-    monkeypatch.setattr(
-        glm,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
     model = glm.Glm5NextModel.__new__(glm.Glm5NextModel)
     nn.Module.__init__(model)
-    model.config = SimpleNamespace(hidden_size=4096)
-    model.hc_mult = 4
-    model.start_layer = 0
-    model.end_layer = 45
-    model.layers = nn.ModuleList(Layer(index) for index in range(45))
-    model.norm = nn.Identity()
-    model.embed_input_ids = lambda _ids: torch.zeros(1, 4096, dtype=torch.bfloat16)
-    model.aux_hidden_state_layers = (6,)
+    model.start_layer = 2
+    model.layers = nn.ModuleList(
+        _NormOnlyLayer(torch.bfloat16 if index != 2 else dtype) for index in range(45)
+    )
+    model.aux_hidden_state_layers = ()
 
-    with pytest.raises(TypeError, match=message):
-        glm.Glm5NextModel.forward(
-            model,
-            input_ids=torch.zeros(1, dtype=torch.long),
-            positions=torch.zeros(1, dtype=torch.long),
-        )
+    with pytest.raises(TypeError, match="must be bfloat16"):
+        model.set_aux_hidden_state_layers((6, 15))
+    assert model.aux_hidden_state_layers == ()
+
+    model.layers[2].input_layernorm.weight.data = torch.ones(1, dtype=torch.bfloat16)
+    model.set_aux_hidden_state_layers((6, 15))
+    assert model.aux_hidden_state_layers == (6, 15)
+
+
+class _NormOnlyLayer(nn.Module):
+    """A decoder layer reduced to the norm whose weight carries its dtype."""
+
+    def __init__(self, dtype):
+        super().__init__()
+        self.input_layernorm = nn.Module()
+        self.input_layernorm.weight = nn.Parameter(torch.ones(1, dtype=dtype))
 
 
 @pytest.mark.parametrize("proposals", [1, 3, 7])

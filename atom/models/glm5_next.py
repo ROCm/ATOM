@@ -1062,30 +1062,9 @@ class Glm5NextDecoderLayer(nn.Module):
         return self.hc.post_expand(x, residual, post, comb)
 
     def aux_hidden_state(self, output: torch.Tensor) -> torch.Tensor:
-        """Contract the completed mHC boundary to its HyperHead representation."""
-        expected = (self.hc.hc_mult, self.config.hidden_size)
-        if (
-            not isinstance(output, torch.Tensor)
-            or output.ndim != 3
-            or tuple(output.shape[-2:]) != expected
-        ):
-            raise TypeError(
-                "GLM-5.3-Flash target layer must return a completed mHC residual "
-                f"[T,{expected[0]},{expected[1]}], got "
-                f"{type(output).__name__} with shape "
-                f"{getattr(output, 'shape', None)}"
-            )
-        if output.dtype is not torch.bfloat16:
-            raise TypeError(
-                "GLM-5.3-Flash target mHC residual must be bfloat16, "
-                f"got {output.dtype}"
-            )
-        parameter = next(self.parameters(), None)
-        if parameter is not None and output.device != parameter.device:
-            raise TypeError(
-                "GLM-5.3-Flash target mHC residual device must match the "
-                f"decoder layer: got {output.device}, expected {parameter.device}"
-            )
+        """Contract the completed mHC boundary ``(num_tokens, hc_mult,
+        hidden_size)`` to its HyperHead representation ``(num_tokens,
+        hidden_size)``."""
         return output.mean(dim=-2)
 
 
@@ -1138,6 +1117,17 @@ class Glm5NextModel(nn.Module):
         return self.embed_tokens(input_ids)
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        """Select one-based output-layer IDs for speculative target taps.
+
+        A tap is a layer's mHC residual: its shape and device are fixed by the
+        layer's construction, and its dtype is the model dtype, which every
+        layer's norm weight carries. So the dtype is checked here, once, and
+        the per-step tap is the bare contraction."""
+        dtype = self.layers[self.start_layer].input_layernorm.weight.dtype
+        if dtype is not torch.bfloat16:
+            raise TypeError(
+                f"GLM-5.3-Flash target mHC residual must be bfloat16, got {dtype}"
+            )
         self.aux_hidden_state_layers = validate_aux_hidden_state_layers(
             layers, len(self.layers)
         )
