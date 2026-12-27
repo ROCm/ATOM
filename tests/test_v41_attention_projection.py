@@ -10,6 +10,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
+
+from atom.model_ops.lora import add_grouped_lora, attach_lora, has_adapter
+from atom.models.deepseek_v41.lora import _whole
 
 
 @pytest.mark.parametrize("fused_attention", [False, True])
@@ -47,6 +51,8 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         "inverse_rope_group_quant": inverse,
         "batched_gemm_a8w8_mxscale_bpreshuffle": plain,
         "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant": fused,
+        "add_grouped_lora": add_grouped_lora,
+        "has_adapter": has_adapter,
     }
     exec(  # noqa: S102 - execute production methods without GPU-only imports.
         compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"),
@@ -62,6 +68,7 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
             runs_bf16=False,
             weight=torch.empty(groups * rank, 8 * head_dim),
             weight_scale=torch.empty(groups * rank // 32, 8 * head_dim // 32),
+            output_hook=None,
         ),
         wo_b=Mock(return_value=object()),
     )
@@ -104,3 +111,104 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
     else:
         assert not kwargs
     assert result is model.wo_b.return_value
+
+
+@pytest.fixture
+def attention():
+    with atom_without_aiter() as load:
+        return load("atom.models.deepseek_v41.attention")
+
+
+GROUPS, O_RANK, WIDTH, LORA_RANK = 2, 64, 256, 4
+
+
+def _adapted_woa(**fields):
+    woa = SimpleNamespace(output_hook=None, **fields)
+    attach_lora(woa, _whole(LORA_RANK, WIDTH), _whole(GROUPS * O_RANK, LORA_RANK), 0.5)
+    g = torch.Generator().manual_seed(0)
+    for factor in (woa.lora_A, woa.lora_B):
+        factor.weight.data = torch.randint(
+            -1, 2, factor.weight.shape, generator=g
+        ).bfloat16()
+    return woa
+
+
+def _grouped_delta(woa, x):
+    a, b = woa.lora_A.weight.double(), woa.lora_B.weight.double()
+    b = b.view(GROUPS, O_RANK, LORA_RANK)
+    return 0.5 * torch.einsum("mgk,rk,gnr->mgn", x.double(), a, b)
+
+
+@pytest.mark.parametrize("runs_bf16", [False, True])
+def test_an_adapted_wo_a_adds_its_delta_to_what_wo_b_reads(
+    monkeypatch, attention, runs_bf16
+):
+    """Both of `Attention`'s output paths, the FP8 GEMM's and the BF16 one's;
+    small integers, so every product and sum is exact."""
+    rows, heads = 3, 16
+    g = torch.Generator().manual_seed(1)
+    x = torch.randint(-1, 2, (rows, GROUPS, WIDTH), generator=g).bfloat16()
+    base = torch.arange(rows * GROUPS * O_RANK).reshape(rows, GROUPS, O_RANK) % 7
+    base = base.bfloat16()
+    unit = torch.full((rows, GROUPS, WIDTH // 32), 127, dtype=torch.uint8)
+    monkeypatch.setattr(
+        attention,
+        "inverse_rope_group_quant",
+        lambda *args, **kwargs: (x.to(torch.float8_e4m3fn), unit),
+    )
+    monkeypatch.setattr(
+        attention,
+        "batched_gemm_a8w8_mxscale_bpreshuffle",
+        lambda *args, **kwargs: base.clone(),
+    )
+    methods = attention.Attention
+    woa = _adapted_woa(
+        runs_bf16=runs_bf16,
+        weight=torch.zeros(GROUPS * O_RANK, WIDTH, dtype=torch.bfloat16),
+        weight_scale=torch.empty(GROUPS * O_RANK // 32, WIDTH // 32),
+    )
+    model = SimpleNamespace(
+        heads=heads,
+        head_dim=GROUPS * WIDTH // heads,
+        groups=GROUPS,
+        o_rank=O_RANK,
+        _fuse_woa_quant=False,
+        wo_a=woa,
+        wo_b=Mock(),
+    )
+    model._project_quantized_out = methods._project_quantized_out.__get__(model)
+    rope = Mock(return_value=x.view(1, rows, heads, -1))
+    output = torch.empty(1, rows, heads, model.head_dim, dtype=torch.bfloat16)
+    methods._project_out(model, output, rope, torch.arange(rows).view(1, rows))
+    delta = _grouped_delta(woa, x)
+    assert delta.any()
+    want = delta if runs_bf16 else base.double() + delta
+    got = model.wo_b.call_args.args[0]
+    assert torch.equal(got.double(), want.reshape(1, rows, -1))
+
+
+def test_an_adapted_wo_a_keeps_off_the_epilogue_that_quantizes_its_output(
+    monkeypatch, attention
+):
+    monkeypatch.setattr(attention, "_log_woa_quant_path", Mock())
+    monkeypatch.setattr(
+        attention,
+        "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported",
+        lambda *args: True,
+    )
+    fields = {
+        "weight": torch.empty(GROUPS * O_RANK, WIDTH),
+        "weight_scale": torch.empty(GROUPS * O_RANK // 32, WIDTH // 32),
+    }
+    for woa, fused in (
+        (SimpleNamespace(output_hook=None, **fields), True),
+        (_adapted_woa(**fields), False),
+    ):
+        model = SimpleNamespace(
+            wo_a=woa,
+            wo_b=SimpleNamespace(native_a8_group_rows=1, runs_bf16=False),
+            groups=GROUPS,
+            o_rank=O_RANK,
+        )
+        attention.Attention.process_weights_after_loading(model)
+        assert model._fuse_woa_quant is fused

@@ -1316,6 +1316,7 @@ def _deployment(tp=4):
         index_cache_layout="natural",
         tensor_parallel_size=tp,
         dspark=types.SimpleNamespace(confidence_schedule=False, ragged=False),
+        lora_config=None,
     )
 
 
@@ -1340,6 +1341,15 @@ def test_tp_with_objects_is_served(cfg, monkeypatch):
     assert cfg.config_refusal(_deployment(8), None) is None
 
 
+def test_adapters_are_refused(cfg, monkeypatch):
+    """The step computes the adapted projections without them."""
+    monkeypatch.setattr(cfg, "device_refusal", lambda: None)
+    config = _deployment(4)
+    assert cfg.config_refusal(config, None) is None
+    config.lora_config = types.SimpleNamespace(rank=16, alpha=32)
+    assert "LoRA adapters" in cfg.config_refusal(config, None)
+
+
 def test_a_kv_format_without_objects_at_the_tp_is_refused(cfg, monkeypatch):
     """TP8 ships BF16 KV objects only: FP4 KV is refused at load, for the native path, not by the runner at startup."""
     abi = _rr_abi(monkeypatch, 8, os.path.join(GFX_DIR, "prebuilt"))
@@ -1361,6 +1371,7 @@ def test_bf16_kv_is_not_refused_for_max_num_seqs(cfg, monkeypatch, seqs):
             method="dspark", num_speculative_tokens=5
         ),
         dspark=types.SimpleNamespace(confidence_schedule=False, ragged=False),
+        lora_config=None,
         kv_cache_dtype="bf16",
         index_cache_dtype="fp4",
         index_cache_layout="natural",

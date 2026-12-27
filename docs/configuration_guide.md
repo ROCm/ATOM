@@ -57,7 +57,7 @@ Defined in `atom/config.py`. The root dataclass that the engine consumes.
 | `enable_encoder_swa_bounded_replay` | `bool` | `True` | DeepSeek-V4.1 only: a prefix hit resumes without a state checkpoint, rebuilding the sliding-window state from the hash block below the hit; no state checkpoint is kept. See [DeepSeek-V4.1 runtime](deepseek_v41_runtime.md#encoder-swa-bounded-replay) |
 | `min_final_prefill_rows` | `int` | `0` | Set by the model, not a flag: the fewest rows the forward finishing a prompt runs; one resuming closer to the end starts earlier, on the hash-block grid (`BlockManager.replay_start`). DeepSeek-V4.1 with decoder bounded replay: `sliding_window` |
 | `replay_history_tokens` | `int` | `0` | Set by the model, not a flag: the tokens before a forward that starts below where its prefill resumed which the backend reads (`Replay.history_ids`). DeepSeek-V4.1: its Engram n-gram lookback, `engram_max_ngram_size - 1` |
-| `lora_config` | `LoRAConfig \| dict \| None` | `None` | LoRA adapters beside the base weights (`atom.model_ops.lora.LoRAConfig` or a dict of its fields), written by a weight sync, which then takes them alone. No model takes them yet, so a value is refused at startup |
+| `lora_config` | `LoRAConfig \| dict \| None` | `None` | DeepSeek-V4.1 only: LoRA adapters beside the base weights, written by a weight sync; see [LoRA adapters](#lora-adapters-loraconfig) |
 | `state_replay_tokens` | `int` | `0` | Set by the model, not a flag: how far below a prefix hit with no state checkpoint behind it a prefill starts to rebuild that state exactly (`BlockManager.replay_start`); 0 takes no such hit. DeepSeek-V4 under `ATOM_DSV4_STATE_REPLAY`: the window receptive field `W + (L-1)(W-1)`, 7,748 on V4-Pro and 7,875 with MTP or DSpark |
 | `port` | `int` | `8006` | Engine internal communication port |
 | `torch_profiler_dir` | `str \| None` | `envs.ATOM_TORCH_PROFILER_DIR` (unset or empty → `None`) | Directory for saving PyTorch profiler traces; creates the directory if it does not exist. `--torch-profiler-dir` takes precedence over the environment default |
@@ -396,6 +396,27 @@ Defined in `atom/sampling_params.py`. Passed per-request to control generation.
 | `max_tokens` | `int` | `64` | Maximum number of tokens to generate |
 | `ignore_eos` | `bool` | `False` | Continue generating past the EOS token |
 | `stop_strings` | `Optional[list[str]]` | `None` | List of strings that trigger generation to stop |
+
+## LoRA adapters (`LoRAConfig`)
+
+DeepSeek-V4.1 only. `Config.lora_config` (an `atom.model_ops.lora.LoRAConfig` or a dict of its fields; there is no CLI flag) gives an engine one set of adapters beside its base weights. They start at zero and are written by a weight sync, which then takes adapters alone: the base stays as loaded.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `rank` | required | The adapters' rank. A tensor of another rank is refused before anything of its update is written |
+| `alpha` | required | The output gains `alpha / rank * (x Aᵀ) Bᵀ`. It must be the trainer's: a sync does not carry it |
+| `targets` | `None` | Checkpoint names relative to a layer; `None` is every attention and shared-expert projection below |
+| `layers` | `None` | Indices of the decoder layers that carry adapters; `None` is every one |
+
+| Target | Tensors a sync sends for layer `i` |
+|---|---|
+| `attn.wq_a`, `attn.wkv`, `attn.wq_b`, `attn.wo_a`, `attn.wo_b`, `ffn.shared_experts.w1` / `.w2` / `.w3` | `layers.{i}.<target>.lora_A.weight` [rank, in], `.lora_B.weight` [out, rank] |
+
+`attn.wq_a` with `attn.wkv`, and shared `w1` with `w3`, are one GEMM each: name both or neither.
+
+On gfx950, attention and shared-expert adapters run on AITER's low-rank GEMM (`fused_gemm_lowrank_add`) at rank 16, 32, 64 or 128; at any other rank, and on other GPUs, they run through torch, a launch per operation. The two pairs hold both adapters in one factor, so theirs is twice `rank`: with every target, 16, 32 and 64 keep all of them on the kernels. Adapters turn off the monokernel decode paths, and FP4PTPC checkpoints are refused.
+
+On a GPU, any `lora_config` needs an AITER that has `fused_gemm_lowrank_add`, whatever the rank and the targets: the engine asks it at startup which adapters it runs, and stops with an `ImportError` without it.
 
 ## CLI arguments (`EngineArgs`)
 

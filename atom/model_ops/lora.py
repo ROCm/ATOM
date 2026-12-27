@@ -2,19 +2,26 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""LoRA adapters beside a model's base weights: their configuration, the
-factors that hold them, and a weight sync that writes them alone.
+"""Static LoRA adapters beside a linear's base weights.
 
-A model that carries adapters holds two `LoRAFactor`s for each adapted
-projection, ``lora_A`` [rank, in] and ``lora_B`` [out, rank] as this rank holds
-them, and has an `AdapterSync` as its ``partial_sync``. The base weights are
-left as loaded, in whatever format they have.
+A linear that carries an adapter holds two `LoRAFactor` submodules, ``lora_A``
+[rank, in] and ``lora_B`` [out, rank] as this rank holds them, and a float
+``lora_scale``. Its output gains ``lora_scale * (x Aᵀ) Bᵀ`` (`add_lora`), read
+off the input its GEMM is handed: ``x``, or an MXFP8 pair dequantized. ATOM's
+linears add it in their forward (`LinearBase.output_hook`), before a
+row-parallel one's all-reduce; a projection that runs its own GEMM over the
+weight calls `add_grouped_lora` itself. The base weights are left as loaded, in whatever
+format they have.
 
 The factors are BF16, allocated once and zero, so an adapted model computes
 what its checkpoint does until a weight sync writes them, and a captured graph
 keeps their addresses. A trainer sends each factor whole under
 ``<projection>.lora_A.weight`` / ``.lora_B.weight``; the factor writes this
 rank's part of it (`LoRAFactor.sync_weight`), where its `Placement` says.
+
+On a GPU, AITER's low-rank GEMM says which adapters it runs, so any adapter
+there needs an AITER that has it; the rest go through torch. The factors, a sync
+and the arithmetic on a CPU need neither AITER nor Triton.
 """
 
 from dataclasses import dataclass
@@ -36,8 +43,8 @@ class LoRAConfig(ModelOption):
     sync then takes the adapters alone: the base stays as loaded. ``targets``
     are the projections' checkpoint names relative to a layer (``attn.wq_b``);
     None takes the model's defaults. ``layers`` are the decoder layers that
-    carry them, by index; None is every layer. A model that carries none of
-    them refuses the option at startup."""
+    carry them, by index; None is every layer. A layer left out holds no
+    adapter, but any adapter turns the monokernel decode off for all of them."""
 
     rank: int
     alpha: float
@@ -195,6 +202,19 @@ class LoRAFactor(nn.Module):
         return True
 
 
+def attach_lora(linear: nn.Module, lora_a: LoRAFactor, lora_b: LoRAFactor, scale):
+    """Give ``linear`` an adapter: ``lora_A``, ``lora_B`` and ``lora_scale``."""
+    if lora_a.weight.shape[0] != lora_b.weight.shape[1]:
+        raise ValueError(
+            f"adapter factors disagree on the rank: A {tuple(lora_a.weight.shape)}, "
+            f"B {tuple(lora_b.weight.shape)}"
+        )
+    linear.lora_A = lora_a
+    linear.lora_B = lora_b
+    linear.lora_scale = float(scale)
+    linear.output_hook = add_lora
+
+
 def carries_adapters(model: nn.Module) -> bool:
     """Whether any module of ``model`` is an adapter factor."""
     return any(isinstance(m, LoRAFactor) for m in model.modules())
@@ -234,3 +254,114 @@ class AdapterSync:
             if isinstance(module, LoRAFactor)
             for name, param in module.named_parameters(recurse=False)
         }
+
+
+def has_adapter(linear) -> bool:
+    """Whether ``linear`` carries an adapter (`attach_lora`)."""
+    return linear.output_hook is add_lora
+
+
+def dequantize_mxfp8(
+    x: torch.Tensor, scale: torch.Tensor, dtype=torch.bfloat16
+) -> torch.Tensor:
+    """An MXFP8 pair as a ``dtype`` tensor: E4M3 ``x`` [..., K] times its E8M0
+    ``scale`` [..., K / 32] (E8M0 or its bytes as uint8), one per 32 columns,
+    as a group32 GEMM reads it. Exact in BF16: an E4M3 value times a power of
+    two."""
+    if (
+        scale.element_size() != 1
+        or scale.shape[:-1] != x.shape[:-1]
+        or scale.shape[-1] * 32 != x.shape[-1]
+    ):
+        raise ValueError(
+            f"a {scale.dtype} scale {tuple(scale.shape)} is no MXFP8 scale of "
+            f"the values {tuple(x.shape)}: one E8M0 byte per 32 columns"
+        )
+    exponent = scale.view(torch.uint8).to(torch.float32) - 127.0
+    blocks = x.to(torch.float32).unflatten(-1, (-1, 32))
+    return (blocks * torch.exp2(exponent).unsqueeze(-1)).flatten(-2).to(dtype)
+
+
+def torch_path_reasons(model: nn.Module) -> list[str]:
+    """Why AITER's low-rank GEMM does not run some of ``model``'s linears'
+    adapters here, which `add_lora` then computes through torch."""
+    from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import (
+        fused_gemm_lowrank_add_supported,
+    )
+
+    shapes = {
+        tuple(m.lora_A.weight.shape)
+        for m in model.modules()
+        if getattr(m, "output_hook", None) is add_lora
+    }
+    asked = (fused_gemm_lowrank_add_supported(*s, torch.bfloat16) for s in shapes)
+    return sorted({why for ok, why in asked if not ok})
+
+
+def _on_gpu(linear, out, x, x_scale, groups=1) -> bool:
+    """Apply ``linear``'s adapter to ``out`` [rows, N] in place with AITER's
+    `fused_gemm_lowrank_add`. False, writing nothing, for what the op does not
+    take, which `add_lora` then computes through torch."""
+    if not x.is_cuda:
+        return False
+    from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import (
+        fused_gemm_lowrank_add,
+        fused_gemm_lowrank_add_supported,
+    )
+
+    a = linear.lora_A.weight
+    rank, k = a.shape
+    if not fused_gemm_lowrank_add_supported(rank, k, x.dtype)[0]:
+        return False
+    fused_gemm_lowrank_add(
+        x.reshape(-1, k),
+        a,
+        linear.lora_B.weight,
+        out,
+        linear.lora_scale,
+        None if x_scale is None else x_scale.reshape(-1, x_scale.shape[-1]),
+        groups,
+    )
+    return True
+
+
+def _shrink(x, x_scale, a, dtype) -> torch.Tensor:
+    """``x Aᵀ`` [rows of x's leading dims, rank] in ``dtype``, an MXFP8 pair
+    dequantized first."""
+    if x_scale is not None:
+        x = dequantize_mxfp8(x, x_scale, dtype)
+    return x.reshape(-1, x.shape[-1]) @ a.t()
+
+
+def add_lora(linear: nn.Module, out: torch.Tensor, x, x_scale=None) -> torch.Tensor:
+    """``out``, ``linear``'s output for ``x``, plus ``linear``'s adapter
+    ``lora_scale * (x Aᵀ) Bᵀ``: the `LinearBase.output_hook` of an adapted one.
+
+    ``x_scale`` makes ``(x, x_scale)`` the MXFP8 pair the GEMM was handed. A
+    row-parallel ``linear`` holds its rank's columns of ``A``, so this adds
+    the rank's partial product, which the reduction of ``out`` sums.
+    """
+    flat = out.reshape(-1, out.shape[-1])
+    if not _on_gpu(linear, flat, x, x_scale):
+        shrunk = _shrink(x, x_scale, linear.lora_A.weight, out.dtype)
+        flat.addmm_(shrunk, linear.lora_B.weight.t(), alpha=linear.lora_scale)
+    return flat.view(out.shape)
+
+
+def add_grouped_lora(
+    linear: nn.Module, out: torch.Tensor, x, x_scale=None
+) -> torch.Tensor:
+    """`add_lora` for a grouped projection: group g of ``x`` [..., groups, K]
+    goes through rows [g * N, (g + 1) * N) of the weight into ``out``
+    [..., groups, N], so its adapter shares ``A`` and takes those rows of
+    ``B``; ``out`` is added to in place."""
+    if not has_adapter(linear):
+        return out
+    groups, n = out.shape[-2:]
+    if out.is_contiguous() and _on_gpu(linear, out.view(-1, n), x, x_scale, groups):
+        return out
+    shrunk = _shrink(x, x_scale, linear.lora_A.weight, out.dtype)
+    shrunk = shrunk.view(*x.shape[:-1], -1)
+    b = linear.lora_B.weight.view(groups, n, -1)
+    out.add_(torch.einsum("...gr,gnr->...gn", shrunk, b), alpha=linear.lora_scale)
+    return out
