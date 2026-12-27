@@ -668,9 +668,8 @@ class DSparkDraftModel(nn.Module):
     # generic pool, inside the group.
     kv_pool_spec: ClassVar[DraftKvPoolSpec | None] = None
     #: The allocation the default ``prepare_paged_block`` keeps a non-MLA
-    #: block inside, set by a draft that reads ``ctx_lens`` as its block's
-    #: context (Kimi-K3 DSpark GQA, Muse, native DFlash2); None leaves the
-    #: proposer's metadata as it built it.
+    #: block inside. Every draft whose block attention is not MLA sets it in
+    #: its ``__init__`` (``check_alloc_cap``); an MLA draft leaves it None.
     _alloc_cap: AllocationCap | None = None
 
     #: Does this flavor's block sampler hand ``draft_sampling`` to
@@ -746,13 +745,25 @@ class DSparkDraftModel(nn.Module):
         allocation; that table column reads as block 0, another request's
         entry. Such positions are neither written (slot -1) nor read (the
         context is capped at the allocation), as MiniMax-M3.1's draft does.
+        Every non-MLA draft holds one (``check_alloc_cap``).
         """
-        if self._alloc_cap is None:
-            return
         alloc = self._alloc_cap.apply(
             allocated_pages, scheduled_bs, block_positions, slots, entry_tokens
         )
         torch.minimum(ctx_lens, alloc, out=ctx_lens)
+
+    def check_alloc_cap(self) -> None:
+        """Refuse a draft whose block attention is not MLA and that holds no
+        ``_alloc_cap``: the proposer hands such a block to
+        ``prepare_paged_block``, which keeps it inside each request's
+        allocation through it. The proposer calls this once, where it builds
+        the draft's block buffers, not each step."""
+        if not self.block_attention_is_mla and self._alloc_cap is None:
+            raise TypeError(
+                f"{type(self).__name__}'s block attention is not MLA, so it must "
+                "set `_alloc_cap` (an `AllocationCap`) in its __init__: "
+                "`prepare_paged_block` caps the block at the allocation with it."
+            )
 
     def write_context_kv(
         self,

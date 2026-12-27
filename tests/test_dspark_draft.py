@@ -73,32 +73,40 @@ def test_allocation_cap_masks_writes_past_each_rows_allocation(host_staging, uni
 def test_default_prepare_paged_block_caps_the_block_at_the_allocation(
     host_staging,
 ):
-    """With an `_alloc_cap` (Kimi-K3 DSpark GQA, Muse, native DFlash2), the
-    base's `prepare_paged_block` drops the block's writes past each row's
-    allocation and caps `ctx_lens` at it; without one it leaves both alone."""
+    """Over the draft's `_alloc_cap` (Kimi-K3 DSpark GQA, Muse, native
+    DFlash2), the base's `prepare_paged_block` drops the block's writes past
+    each row's allocation and caps `ctx_lens` at it."""
     import torch
 
     from atom.models.dspark_draft import AllocationCap
 
     unit, T = 128, 3
     pos = torch.tensor([[unit - 2, unit - 1, unit], [5, 6, 7], [1, 2, 3]])
+    slots = torch.tensor([[10, 11, 12], [20, 21, 22], [-1, -1, -1]])
+    ctx = torch.tensor([unit + 1, 8, 1 + T], dtype=torch.int32)
+    draft = _stub_draft()
+    draft._alloc_cap = AllocationCap(4, "cpu")
+    draft.prepare_paged_block(None, None, pos, slots, ctx, [1, 2], 2, unit)
+    assert slots.tolist() == [[10, 11, -1], [20, 21, 22], [-1, -1, -1]]
+    assert ctx.tolist() == [unit, 8, 1 + T]
 
-    def run(draft):
-        slots = torch.tensor([[10, 11, 12], [20, 21, 22], [-1, -1, -1]])
-        ctx = torch.tensor([unit + 1, 8, 1 + T], dtype=torch.int32)
-        draft.prepare_paged_block(None, None, pos, slots, ctx, [1, 2], 2, unit)
-        return slots.tolist(), ctx.tolist()
+
+def test_a_non_mla_draft_without_an_allocation_cap_is_refused(host_staging):
+    """`check_alloc_cap`, which the proposer runs once where it builds the
+    draft's block buffers: a draft whose block attention is not MLA must
+    hold an `_alloc_cap`; an MLA draft need not."""
+    from atom.models.dspark_draft import AllocationCap
+
+    mla = _stub_draft()
+    assert mla.block_attention_is_mla
+    mla.check_alloc_cap()
 
     draft = _stub_draft()
-    assert run(draft) == (
-        [[10, 11, 12], [20, 21, 22], [-1, -1, -1]],
-        [unit + 1, 8, 1 + T],
-    )
+    draft.block_attention_is_mla = False
+    with pytest.raises(TypeError, match="StubDraft's block attention is not MLA"):
+        draft.check_alloc_cap()
     draft._alloc_cap = AllocationCap(4, "cpu")
-    assert run(draft) == (
-        [[10, 11, -1], [20, 21, 22], [-1, -1, -1]],
-        [unit, 8, 1 + T],
-    )
+    draft.check_alloc_cap()
 
 
 @pytest.mark.parametrize("heads", [1, 2, 4])

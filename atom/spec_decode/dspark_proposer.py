@@ -175,6 +175,7 @@ class DSparkProposer(Drafter):
         self.dcp_rank = get_dcp_rank()
         if self._with_draft:
             self._init_draft_block_buffers()
+            self.model.check_alloc_cap()
         # A draft that builds its block metadata in one kernel reads each
         # request's allocated pages from the step's batched `sampling` upload
         # (`stage_sampling` fills it), not a copy of its own.
