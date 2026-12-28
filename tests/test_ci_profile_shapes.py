@@ -122,8 +122,8 @@ def test_split_trace_across_files_and_ranks(tmp_path):
     ]
     prefill = [event("user_annotation", "prefill[bs=1 tok=8192/8192]"), *common]
     decode = [
-        event("user_annotation", "decode[bs=1 tok=6 d=1 spec=5]"),
-        event("user_annotation", "propose_dspark[bs=1]"),
+        event("user_annotation", "eager_decode[bs=1 tok=6 ctx=8198]"),
+        event("user_annotation", "propose_dspark[bs=1/1 T=5]"),
         event("user_annotation", "sparse_attn_v41_paged_2src"),
         *common,
     ]
@@ -147,6 +147,8 @@ def test_split_trace_across_files_and_ranks(tmp_path):
         ("kernel", "fused_norm_rope_attn_rope_cast_h16_kernel", "fused_attention"),
         ("user_annotation", "decode[bs=2 tok=12 d=2 spec=5]", "wrong_bs"),
         ("user_annotation", "decode[bs=1 tok=1 d=1]", "wrong_width"),
+        ("user_annotation", "eager_decode[bs=1 tok=1 ctx=8193]", "wrong_width"),
+        ("user_annotation", "propose_dspark[bs=1/1 T=3]", "wrong_width"),
         ("cuda_runtime", "hipGraphLaunch", "graph_replay"),
     ],
 )

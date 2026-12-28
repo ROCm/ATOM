@@ -23,7 +23,7 @@ LINEAR = re.compile(r"(.*)\[M=(\d+),N=(\d+),K=(\d+),a=([^,]+),w=([^,]+),o=([^\]]
 GEMM = re.compile(
     r"gemm|(?:^|::)(?:linear|mm|addmm|bmm|_scaled_mm|matmul)$", re.IGNORECASE
 )
-MARKER = re.compile(r"(prefill|decode|draft_kv|propose_[\w]+)\[")
+MARKER = re.compile(r"(?:eager_)?(prefill|decode|draft_kv|propose_[\w]+)\[")
 RANK = re.compile(r"(?:pp\d+_)?(?:rank_\d+|dp\d+_tp\d+)$")
 KEYS = ["config", "M", "N", "K", "A_dtype", "W_dtype", "O_dtype"]
 
@@ -185,16 +185,22 @@ def check_v41_events(events, stats):
         name = e.get("name", "")
         cat = e.get("cat")
         if cat == "user_annotation":
-            if name.startswith(("prefill[", "decode[")):
-                stats["prefill" if name.startswith("prefill[") else "decode"] += 1
+            phase = MARKER.match(name)
+            if phase and phase[1] in ("prefill", "decode"):
+                stats[phase[1]] += 1
                 if not re.search(r"\bbs=1\b", name):
                     stats["wrong_bs"] += 1
-                if name.startswith("decode[") and not re.search(
-                    r"\btok=6\b.*\bspec=5\b", name
+                # Eager labels include tok and ctx. DSpark reports its
+                # speculative width separately on the proposal marker.
+                if phase[1] == "decode" and (
+                    not re.search(r"\btok=6\b", name)
+                    or ("spec=" in name and not re.search(r"\bspec=5\b", name))
                 ):
                     stats["wrong_width"] += 1
             elif name.startswith("propose_dspark["):
                 stats["draft"] += 1
+                if not re.search(r"\bT=5\b", name):
+                    stats["wrong_width"] += 1
             elif name == "sparse_attn_v41_paged_2src":
                 stats["sparse_attention"] += 1
         elif cat == "kernel":
