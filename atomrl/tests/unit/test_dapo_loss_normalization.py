@@ -430,6 +430,8 @@ def test_dense_megatron_reports_like_the_pipeline(
         _token_logprob_train=lambda logits, ids, **kwargs: (logits, None),
         _optimizer_step=lambda: 0.0,
         _sched_step=lambda: 0.0,
+        _overlaps_grad_reduce=lambda: False,
+        _skip_metrics=dict,
     )
     engine._row_policy_loss = MethodType(MegatronBaseEngine._row_policy_loss, engine)
     batch = DataProto(

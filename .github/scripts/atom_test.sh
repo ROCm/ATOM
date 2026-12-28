@@ -53,6 +53,7 @@ if [ "$TYPE" == "launch" ]; then
   PROFILER_ARGS=""
   if [ "${ENABLE_TORCH_PROFILER:-0}" == "1" ]; then
     PROFILER_ARGS="--torch-profiler-dir /app/trace --mark-trace"
+    export ROCPROFILER_REGISTER_ENABLED=1
     echo "Torch profiler enabled, trace output: /app/trace"
   fi
 

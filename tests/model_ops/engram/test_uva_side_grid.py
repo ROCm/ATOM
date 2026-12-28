@@ -11,6 +11,8 @@ the same rows.
 Against the stand-in AITER/Triton where they cannot run, so Pre Checkin (no
 AITER, no Triton) runs this file."""
 
+import sys
+import types
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -283,3 +285,48 @@ def test_the_vllm_fork_keeps_the_default_grid(streams, monkeypatch):
     overrides._prefetch(s, 4)  # the undecorated fork the plugin installs
     s.stream.wait_stream.assert_called_once_with(streams)
     assert _cap(s) == 0
+
+
+# --- the TP reassembly: side-stream collective or the main stream -----------
+
+
+@pytest.fixture
+def private_collective(monkeypatch):
+    """A stand-in for aiter's ``CustomAllreduce`` (whose construction is the private collective): records that it
+    was built, and reports the VMM transport so the staging declines it after that point.
+    """
+    made = Mock(name="CustomAllreduce")
+    made.return_value = SimpleNamespace(disabled=False, _use_vmm=True)
+    path = "aiter.dist.device_communicators.custom_all_reduce"
+    parts = path.split(".")
+    for i in range(1, len(parts) + 1):
+        name = ".".join(parts[:i])
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setattr(sys.modules[path], "CustomAllreduce", made, raising=False)
+    return made
+
+
+def _tp_staging(side_stream_collective):
+    s = _staging(0)
+    s.host._tp_group = SimpleNamespace(world_size=2, cpu_group=object())
+    s.host.embed_width = 8
+    s.local_width = 4  # 4 x 4 B = a 16-byte pack, 2 ranks x 4 = the embedding
+    s.lookup = torch.zeros(2 * 4 * 4)
+    s.side_stream_collective = side_stream_collective
+    return s
+
+
+def test_a_main_stream_staging_builds_no_private_collective(private_collective):
+    s = _tp_staging(False)
+    s._init_collective()
+    private_collective.assert_not_called()
+    assert s.collective is None
+
+
+def test_a_side_stream_staging_keeps_the_private_collective_default(
+    private_collective,
+):
+    s = _tp_staging(True)
+    s._init_collective()
+    private_collective.assert_called_once()
+    assert staging_mod.EngramStaging.__init__.__defaults__ == (True,)

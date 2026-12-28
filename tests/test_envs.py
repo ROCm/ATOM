@@ -28,6 +28,7 @@ _ATOM_ENV_VARS = [
     "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION",
     "ATOM_ENABLE_GLUON_FUSED_AR",
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST",
+    "ATOM_GDN_FUSED_GATE",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_SILU_MUL_QUANT",
     "ATOM_USE_MODEL_SENSITIVE_RMSNORM",
@@ -198,6 +199,9 @@ class TestEnvsDefaults:
 
     def test_atom_enable_gdn_decode_lossy_fast_default(self):
         assert _get_envs().ATOM_ENABLE_GDN_DECODE_LOSSY_FAST is False
+
+    def test_atom_gdn_fused_gate_default(self):
+        assert _get_envs().ATOM_GDN_FUSED_GATE is True
 
     def test_use_flydsl_gather_kv_b_proj_default(self):
         assert _get_envs().ATOM_USE_FLYDSL_GATHER_KV_B_PROJ is True
@@ -379,6 +383,10 @@ class TestEnvsOverrides:
     def test_atom_enable_gdn_decode_lossy_fast_enabled(self, monkeypatch):
         monkeypatch.setenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "1")
         assert _get_envs().ATOM_ENABLE_GDN_DECODE_LOSSY_FAST is True
+
+    def test_atom_gdn_fused_gate_disabled(self, monkeypatch):
+        monkeypatch.setenv("ATOM_GDN_FUSED_GATE", "0")
+        assert _get_envs().ATOM_GDN_FUSED_GATE is False
 
     def test_use_flydsl_gather_kv_b_proj_disabled(self, monkeypatch):
         # The interesting lever now that the default is on: "1" would pass even

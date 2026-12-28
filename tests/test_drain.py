@@ -676,7 +676,7 @@ def test_held_back_requests_do_not_report_prefill_demand_to_the_delayer():
 
     assert sched._is_admittable_prefill(held) is False
     assert list(sched._waiting_prefills()) == []
-    assert sched._can_admit_head_prefill() is False
+    assert sched._can_admit_head_prefill(sched._prefill_limits()) is False
     assert sched._waiting_new_token_count() == 0
     assert sched._oldest_waiting_prefill_age_ms() == 0.0
 
@@ -706,7 +706,7 @@ def test_held_back_requests_do_not_report_prefill_demand_to_the_delayer():
     preempted.append_token(99)
     sched.waiting.append(preempted)
     assert sched._is_admittable_prefill(preempted) is True
-    assert sched._can_admit_head_prefill() is True
+    assert sched._can_admit_head_prefill(sched._prefill_limits()) is True
     assert sched._waiting_new_token_count() > 0
 
 

@@ -136,6 +136,7 @@ def _updater(model):
         world_size = 1
         config = atom_config_double()
         attn_family = Family.MHA
+        attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
 
         def clear_kv_cache(self):
             pass
@@ -404,10 +405,16 @@ def test_an_mxfp8_full_sync_counts_each_experts_block_of_scale_rows(relaid):
     updater.update_weights(_trainer_tensors(), require_full=True)
 
 
-def test_e8m0_expert_scales_leave_the_model_reloadable():
+def test_e8m0_expert_scales_leave_the_model_reloadable(tmp_path):
     """No sender sends the scales and a one-byte parameter is not written as
     sent: the MoE's requantizer rewrites them, so they do not refuse the sync."""
+    import safetensors.torch
+
     updater = _updater(_model(_MXFP8Experts()))
+    # A checkpoint directory, as a loaded model has: a checkpoint-format sync
+    # checks every tensor against its safetensors.
+    safetensors.torch.save_file({"x": torch.zeros(1)}, tmp_path / "model.safetensors")
+    updater.config = atom_config_double(model=str(tmp_path))
 
     assert updater._unreloadable_params() == []
     report = updater.get_worker_capabilities()

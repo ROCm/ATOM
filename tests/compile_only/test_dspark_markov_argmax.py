@@ -12,7 +12,9 @@ import torch
 from gpu.test_dspark_markov_argmax import _ids, _tables
 
 from atom.model_ops.dspark_markov_argmax import (
+    PREVIOUS_ID_BUFFER_BYTES,
     _torch_dspark_markov_argmax,
+    check_markov_inputs,
     dspark_markov_argmax,
 )
 
@@ -53,3 +55,21 @@ def test_ids_are_rejected_at_both_ends_unless_an_id_block_could_hold_them():
         dspark_markov_argmax(base, prev, w1, w2, _ids(4, "cpu"))
     with pytest.raises(ValueError, match="out"):
         dspark_markov_argmax(base, prev, w1, w2, _ids(5, "cpu", torch.float32))
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_sampled_markov_previous_id_span_boundary(dtype):
+    base = torch.empty((2, 1), dtype=torch.bfloat16, device="meta")
+    weights = torch.empty((1, 1), dtype=torch.bfloat16, device="meta")
+    out = torch.empty(2, dtype=dtype, device="meta")
+    word_limit = PREVIOUS_ID_BUFFER_BYTES // out.element_size()
+    fits = torch.empty_strided((2,), (word_limit - 2,), dtype=dtype, device="meta")
+    too_wide = torch.empty_strided((2,), (word_limit - 1,), dtype=dtype, device="meta")
+
+    check_markov_inputs(
+        "sampled_markov", base, fits, weights, weights, out, sampled=True
+    )
+    with pytest.raises(ValueError, match="prev_ids must span less than 4 GiB"):
+        check_markov_inputs(
+            "sampled_markov", base, too_wide, weights, weights, out, sampled=True
+        )

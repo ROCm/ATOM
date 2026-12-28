@@ -119,6 +119,28 @@ _PLAIN_TYPES = (
 )
 
 
+_CONTAINERS = (dict, list, tuple, set, frozenset)
+
+
+def _container(v: Any) -> type:
+    """The built-in container type ``v`` is an instance of. Its contents are
+    read through that type's own methods (``dict.items(v)``), never a
+    subclass's overrides: a read must not change state, and an override may
+    (atom.plugin.register's lazy model table imports every model from
+    items(), and the models' kernels register as they import)."""
+    return next(t for t in _CONTAINERS if isinstance(v, t))
+
+
+def _elements(v: Any):
+    if type(v) in _CONTAINERS:  # the common case, read as before
+        return v
+    return _container(v).__iter__(v)
+
+
+def _size(v: Any) -> int:
+    return len(v) if type(v) in _CONTAINERS else _container(v).__len__(v)
+
+
 def _is_plain(v: Any, depth: int = 0) -> bool:
     """A value that pickles by value and means the same in another process."""
     if v is None or isinstance(v, _PLAIN_TYPES) or _is_native_enum(v):
@@ -128,10 +150,11 @@ def _is_plain(v: Any, depth: int = 0) -> bool:
     if depth >= 32:
         return False
     if isinstance(v, (list, tuple, set, frozenset)):
-        return all(_is_plain(x, depth + 1) for x in v)
+        return all(_is_plain(x, depth + 1) for x in _elements(v))
     if isinstance(v, dict):
         return all(
-            _is_plain(k, depth + 1) and _is_plain(x, depth + 1) for k, x in v.items()
+            _is_plain(k, depth + 1) and _is_plain(x, depth + 1)
+            for k, x in dict.items(v)
         )
     # An immutable record of plain fields, e.g. a layer's quantization spec.
     state = getattr(v, "__dict__", None)
@@ -168,13 +191,13 @@ def _norm(v: Any, depth: int = 0) -> Any:
     if depth >= 32:
         return f"<{type(v).__qualname__}>"
     if isinstance(v, (list, tuple)):
-        return [_norm(x, depth + 1) for x in v]
+        return [_norm(x, depth + 1) for x in _elements(v)]
     if isinstance(v, (set, frozenset)):
-        return sorted(str(_norm(x, depth + 1)) for x in v)
+        return sorted(str(_norm(x, depth + 1)) for x in _elements(v))
     if isinstance(v, dict):
         return {
             str(k): _norm(x, depth + 1)
-            for k, x in sorted(v.items(), key=lambda kv: str(kv[0]))
+            for k, x in sorted(dict.items(v), key=lambda kv: str(kv[0]))
         }
     # hf_config.to_dict() can hold whatever ATOM set on it.
     compute_hash = getattr(v, "compute_hash", None)
@@ -400,14 +423,15 @@ def _fp(v: Any, depth: int = 0, *, content: bool = True):
         return (
             "C",
             type(v).__name__,
-            tuple(_fp(x, depth + 1, content=content) for x in v),
+            tuple(_fp(x, depth + 1, content=content) for x in _elements(v)),
         )
-    if depth < 8 and isinstance(v, dict) and all(_is_plain(k) for k in v):
+    if depth < 8 and isinstance(v, dict) and all(_is_plain(k) for k in _elements(v)):
         return (
             "D",
             tuple(
                 sorted(
-                    (_json(k), _fp(x, depth + 1, content=content)) for k, x in v.items()
+                    (_json(k), _fp(x, depth + 1, content=content))
+                    for k, x in dict.items(v)
                 )
             ),
         )
@@ -415,7 +439,7 @@ def _fp(v: Any, depth: int = 0, *, content: bool = True):
     if not content:
         return ("O", t)
     if isinstance(v, (dict, set, list, tuple)):  # one changed in place changes size
-        return ("O", id(v), t, len(v))
+        return ("O", id(v), t, _size(v))
     return ("O", id(v), t)
 
 

@@ -19,6 +19,14 @@ class MonoMetadataBuilder:
         self._mono_batch = None
         self._mono_cache_ready = False
 
+    def recapture_block_reason(self) -> str | None:
+        if self._mono_session is not None:
+            return (
+                "V4 Mono session owns private draft graph state; recapture is not "
+                "supported while V4 Mono is active"
+            )
+        return self._native.recapture_block_reason()
+
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "_native"), name)
 

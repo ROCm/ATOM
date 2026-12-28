@@ -1406,29 +1406,13 @@ examples/GRPO/configs/grpo_qwen3_30b_a3b_vllm_ep8_longrun.yaml
 
 ### A.1 支持范围和限制
 
-ATOM 与当前 RDMA backend 不能直接组合：
+Ray 使用 `policy.generation_backend: atom` 和 `policy.generation.atom_cfg.transport: ray_http` 时才创建 `ATOMReplicaManager`。默认的 `fifo` 使用 `AtomEngine`。
 
-- `policy.generation_backend: atom` 会创建 `ATOMReplicaManager`。
-- 当前 ATOM manager 没有初始化 9-rank RCCL weight group，也没有 RDMA receiver。
-- 因此 ATOM 配置不能设置 `weight_sync.backend: rdma`。
-- 两节点 ATOM 必须使用 `shared_folder`；同节点可使用 `auto`。
-
-`weight_sync.backend: auto` 的实际选择规则：
-
-- 同节点、ATOM TP=1、8 replicas 对应 8 actor workers：使用 ZMQ CUDA-IPC。
-- 同节点、ATOM TP=2、4 replicas 少于 8 actor workers：自动回退到 safetensors。
-- ATOM 与 trainer 分布在不同节点：自动回退到 safetensors。
-
-Qwen3-30B-A3B 当前推荐 ATOM TP=2，因此实际稳定路径是：
-
-```text
-Megatron BF16 shard
-  → actor 聚合并转换为 HF 名称
-  → safetensors 导出
-  → ATOM TP=2 × 4 replicas reload
-```
-
-不要把该路径标记为 RDMA，也不要期待日志出现 `NET/IB/.../GDRDMA`。
+- 同卡部署需要副本内部 DP=1，actor 数必须能被 TP 整除，否则启动失败。8 个 actor 可以对应 8 个 TP=1 副本或 4 个 TP=2 副本。`weight_sync.backend: auto` 使用 ZMQ CUDA-IPC。
+- 每个 ATOM 副本只有一个接收端。副本首卡上的 actor 负责发送，其他 actor 仍参与权重收集。副本将每个桶分发到本组的 GPU。
+- 训练和生成分开部署时，显式选择 `shared_folder` 并挂载双方可见的目录，或在支持 RDMA 权重接收的引擎上显式选择 `rdma`。跨节点的 `auto` 回退路径需要 HTTP 重载接口，ATOM 管理器没有该接口。
+- 如需让 Ray ATOM 始终使用初始权重，设 `weight_sync.enabled: false`，并将 `policy.generation.vllm_cfg.sleep_level` 设为 `1` 或关闭 `enable_sleep_mode`。级别 1 只释放 KV 缓存。级别 2 会释放权重，禁用同步时无法恢复，启动检查会拒绝这个组合。
+- ATOM 接收未经训练端 FP8 量化的权重。如需在线量化，请在生成端配置。
 
 ### A.2 部署形态
 
@@ -1450,8 +1434,8 @@ Megatron BF16 shard
 2. 生成 response，并记录 MoE router logits。
 3. ATOM sleep level 2，释放可回收显存。
 4. Megatron 使用 R3 distribution replay 计算 log-prob 并更新参数。
-5. actor 导出 HF safetensors。
-6. ATOM wake weights，reload 新参数，再恢复 KV cache。
+5. ATOM 唤醒权重。actor 按 HF 名称收集参数，通过 IPC 分桶传输。
+6. ATOM 加载各桶，再恢复 KV cache。
 
 单节点同时容纳 ATOM CUDA graph、Megatron 参数和 distributed optimizer，显存压力明显高于正文的
 两节点方案。出现 OOM 时优先降低 response length、batch size、ATOM
@@ -1491,7 +1475,10 @@ PY
 
 期望 `atom.__file__` 位于 `/workspace/ATOM/atom/`，而不是意外导入其他 site-packages 版本。
 
-ATOM TP>1 时保留以下环境：
+当前 Ray 启动器在 ATOM TP>1 时默认禁用自定义 all-reduce。禁用时，若未显式指定
+`ATOM_USE_CUSTOM_ALL_GATHER`，启动器也会为 all-gather 选择 RCCL。
+引擎选项 `disable_custom_all_reduce` 优先于 `ATOMRL_DISABLE_CUSTOM_AR`。
+以下示例显式指定通信选项，便于与较早的启动器共用脚本。
 
 ```bash
 export ATOMRL_DISABLE_CUSTOM_AR=1
@@ -1546,6 +1533,8 @@ policy:
       attention_backend: flash
   generation:
     atom_cfg:
+      transport: ray_http
+      data_parallel_size: 1
       tensor_parallel_size: 2
       expert_parallel_size: 1
       kv_cache_dtype: fp8
@@ -1629,6 +1618,8 @@ export LOG=/runtime/logs/qwen3-30b-a3b-atom-smoke3.log
 export CKPT_DIR=/runtime/ckpts/qwen3-30b-a3b-atom-smoke3
 export WEIGHT_SYNC_BACKEND=auto
 export RESUME_OVERRIDE=false
+# 此 ROCm 环境使用 IPC 时，关闭可扩展内存段，避免导出不兼容的句柄。
+export PYTORCH_ALLOC_CONF="" PYTORCH_CUDA_ALLOC_CONF=""
 
 bash /workspace/ATOM/atomrl/examples/GRPO/run_grpo.sh
 '
@@ -1647,7 +1638,10 @@ Ray ATOM rollout ready: 4 colocated replicas
 R3Manager: router recording ENABLED
 ```
 
-TP=2×4 时权重同步应出现 safetensors export/reload 日志，而不是 RDMA 日志。每步必须确认
+同机 TP=2×4 且选择 `auto` 时，逐步核对实际传输方式。
+CUDA IPC 路径检查 `ATOM online weight reload` 的桶数和权重数。
+共享内存路径检查 `load_weights_via_shm: done` 的参数数量。
+显式选择 `shared_folder` 时，检查 `reloaded weights from`。每步必须确认
 `callbacks: step=N`。
 
 检查：
@@ -1655,7 +1649,7 @@ TP=2×4 时权重同步应出现 safetensors export/reload 日志，而不是 RD
 ```bash
 source "$HOME/qwen3-rdma-node.env"
 LOG="$RUNTIME_HOST_DIR/logs/qwen3-30b-a3b-atom-smoke3.log"
-grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|reloaded weights|callbacks: step=" "$LOG" | tail -30
+grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|ATOM online weight reload|load_weights_via_shm: done|reloaded weights|callbacks: step=" "$LOG" | tail -30
 grep -aiE "Traceback|OutOfMemory|illegal memory access|ca_comm|=nan" "$LOG" | tail
 ```
 

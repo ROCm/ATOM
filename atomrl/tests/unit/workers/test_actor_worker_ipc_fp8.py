@@ -63,6 +63,7 @@ def worker(monkeypatch):
     ]
     w = object.__new__(AtomActorWorker)
     w.rank = 0
+    w.world_size = 1
     w.config = SimpleNamespace()
     # main's double-buffered IPC sender accumulates into this; the real worker sets
     # it in __init__, which this fake bypasses.
@@ -107,12 +108,11 @@ def test_atom_ipc_sends_cpu_offload_weights_after_sizing_bucket(worker, monkeypa
     )
     engine.module = torch.nn.Linear(2, 2, bias=False)
     worker._engine = engine
-    worker.config = {"policy": {"generation_backend": "atom"}}
     monkeypatch.setattr(
         FSDP2Engine, "uses_fsdp2_cpu_offload_policy", property(lambda self: True)
     )
 
-    worker.update_weights_ipc_send()
+    worker.update_weights_ipc_send(is_atom=True)
 
     assert engine.module.weight.device.type == "cpu"
     assert len(_Sender.captured) == 1
