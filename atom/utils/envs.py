@@ -1958,8 +1958,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DCP 1 (index_stream/prefill_topk_fp4.py), a server having one index or the other:
     # a step's rows in one launch whatever its contexts, off the key pages. Its logits
     # are AITER's within 2e-6 of a row's largest, so ids may differ among keys that
-    # close to the cut. The logits workspace is then what one launch works in, about
-    # 0.8 GiB for 16K rows.
+    # close to the cut (further from it only where nearly all of a row's products
+    # cancel: the rounding follows the terms, not their sum). The logits workspace is
+    # then what one launch works in, about 0.8 GiB for 16K rows.
     "ATOM_INDEX_SCORE_TOPK_PREFILL": lambda: (
         os.getenv("ATOM_INDEX_SCORE_TOPK_PREFILL", "0") == "1"
     ),

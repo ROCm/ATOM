@@ -7,7 +7,8 @@
 // With FP4 the products are cheap and a relu and a multiply-add for each head are the limit. relu(x) = (x + |x|) / 2, so these kernels compare
 //   2 logit[r, j] = sum_h w[r, h] |x_h| + Q[r] . key[j],  Q[r] = sum_h w[r, h] q[r, h]
 // where the absolute value costs nothing and the second sum is one more product a row, not 32. Q is held in four vectors of MXFP6 (E2M3, each the nearest to what
-// the ones before leave), which keeps the sum within 2e-6 of the row's largest logit. Hence the ids: an exact top K but for keys that lie that close to the K-th.
+// the ones before leave), which keeps the sum within 2e-6 of the row's largest logit. Hence the ids: an exact top K but for keys that lie that close to the K-th. The rounding follows the terms,
+// not their sum: where nearly all products of a row cancel, sum_h |w x_h| being many times its largest logit, the error is that much larger.
 // Rows are taken in blocks of 8 of one request, the last one short. Five kernels, a launch each:
 //   index_topk4_prepare    the vectors of Q, a sample of every request's keys (one in K / EXPECT), the first row of every block, all counters at zero.
 //   index_topk4_threshold  scores the sample and takes for each row the logit that some more than K of all its keys should reach.

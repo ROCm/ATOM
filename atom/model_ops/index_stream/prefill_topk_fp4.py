@@ -11,8 +11,9 @@ the scan of all keys, which lists the few at or above it, the exact selection of
 among those, and the same from all keys of a row whose threshold failed, mostly none.
 Keys are read from their pages: nothing is gathered. The logits compared lie within
 2e-6 of a row's largest from those of AITER's ``mqa_logits_mxfp4``; the ids are an
-exact top-K of them, in no order. Everything the launches need besides is in storage
-the caller lends."""
+exact top-K of them, in no order. (Not so near where nearly all of a row's products
+cancel: the rounding follows the terms, not their sum.) Everything the launches need
+besides is in storage the caller lends."""
 
 import ctypes
 import functools
