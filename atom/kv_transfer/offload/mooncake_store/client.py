@@ -272,17 +272,26 @@ class MooncakeStoreClient:
             self._count("exists", batch, None, codes, failed=lambda code: code < 0)
         return results
 
-    def probe(self, keys: list[str]) -> list[int]:
+    def probe(
+        self, keys: list[str], policy: str = "none", candidate_size: int = 1
+    ) -> list[int]:
         """:meth:`exists` without the read lease: per key 1, 0 or negative.
 
         ``batch_probe_key(keys, "none")`` asks the master's ``BatchProbeKey``
         with no lease mode: a point-in-time answer that leaves every key's
         lease deadline, and with it its place in the eviction order, as it was.
+
+        ``policy="LastHitOnly"``: the keys are groups of ``candidate_size`` in
+        a row, and the master leases the last group all of whose keys it
+        holds, and no other key (a key it finds gone while leasing moves the
+        lease to the group before). Sent as one call, so one group is leased:
+        the caller bounds the keys.
         """
         results: list[int] = []
-        for start in range(0, len(keys), _LOOKUP_BATCH_KEYS):
-            batch = keys[start : start + _LOOKUP_BATCH_KEYS]
-            codes = list(self._store.batch_probe_key(batch, "none", 1))
+        step = _LOOKUP_BATCH_KEYS if policy == "none" else max(len(keys), 1)
+        for start in range(0, len(keys), step):
+            batch = keys[start : start + step]
+            codes = list(self._store.batch_probe_key(batch, policy, candidate_size))
             require_answer_per_key("Mooncake Store", "batch_probe_key", codes, batch)
             results.extend(int(code) for code in codes)
             self._count("probe", batch, None, codes, failed=lambda code: code < 0)
