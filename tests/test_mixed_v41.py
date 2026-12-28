@@ -15,6 +15,7 @@ from aiter_stub import atom_without_aiter
 
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_engine.sequence import BlockTable
+from atom.model_engine.state_runtime import StateMaintenanceOps
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.utils.h2d import PublicationOwner
 from tests.attentions.deepseek_v41.helpers import (
@@ -150,12 +151,7 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
         total_tokens_num_decode=1,
         total_seqs_num_decode=1,
         is_mixed=True,
-        state_maintenance_ops=SimpleNamespace(
-            relocations=(),
-            checkpoint_stores=(),
-            checkpoint_restores=(),
-            block_copies=(),
-        ),
+        state_maintenance_ops=StateMaintenanceOps(),
     )
     cache.cursor[:, 0] = torch.tensor([5, 111, 32, 5])
     # The runner has already published the one local decode input row.
