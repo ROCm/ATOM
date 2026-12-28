@@ -81,6 +81,7 @@ from atom.models.deepseek_v2 import (
     indexer_projection_fusable,
 )
 from atom.models.kimi_k3.mono.plan import kda_metadata as step_kda_metadata
+from atom.models.pp_mlp_shift import pp_mlp_layers
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
@@ -3149,6 +3150,11 @@ kimi_k3_post_attention_forward_op = direct_register_custom_op(
 
 
 class KimiDecoderLayer(nn.Module):
+    # Both halves, but for a layer that a pipeline stage border cuts in two
+    # (`KimiAttentionHalf`, `KimiMLPHalf`).
+    has_attention = True
+    has_mlp = True
+
     def __init__(
         self,
         atom_config: Config,
@@ -3162,22 +3168,22 @@ class KimiDecoderLayer(nn.Module):
         self.config = config
         self.layer_idx = layer_num
         self.hidden_size = config.hidden_size
-        if layer_num in config.kimi_kda_layers:
+        self.is_linear_attn = layer_num in config.kimi_kda_layers
+        if self.has_attention and self.is_linear_attn:
             self.self_attn = KimiKDAAttention(
                 atom_config, quant_config, prefix=f"{prefix}.self_attn"
             )
-            self.is_linear_attn = True
-        else:
+        elif self.has_attention:
             self.self_attn = KimiFullAttention(
                 atom_config,
                 quant_config,
                 prefix=f"{prefix}.self_attn",
                 alt_stream=alt_stream,
             )
-            self.is_linear_attn = False
 
         if (
-            config.num_experts is not None
+            self.has_mlp
+            and config.num_experts is not None
             and layer_num >= config.first_k_dense_replace
             and layer_num % getattr(config, "moe_layer_freq", 1) == 0
         ):
@@ -3187,7 +3193,7 @@ class KimiDecoderLayer(nn.Module):
                 prefix=f"{prefix}.block_sparse_moe",
                 alt_stream=alt_stream,
             )
-        else:
+        elif self.has_mlp:
             self.mlp = KimiMLP(
                 config, quant_config=quant_config, prefix=f"{prefix}.mlp"
             )
@@ -3202,20 +3208,21 @@ class KimiDecoderLayer(nn.Module):
             self.self_attn.o_proj.reduce_results = False
             cc = get_current_atom_config().compilation_config
             cc.static_forward_context[prefix] = self
-        # Fuse the activation quant into input_layernorm when the attention input
-        # projection(s) run with a fusable quant scheme (self_attn decides and
-        # exposes the flag + representative prefix). The normed output then flows
-        # to the attention as a (fp8, scale) tuple instead of a bf16 tensor + a
-        # standalone quant op.
-        self.input_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            fused_quant=self.self_attn.fuse_input_norm_quant,
-            quant_config=(
-                quant_config if self.self_attn.fuse_input_norm_quant else None
-            ),
-            prefix=self.self_attn.input_quant_prefix,
-        )
+        if self.has_attention:
+            # Fuse the activation quant into input_layernorm when the attention input
+            # projection(s) run with a fusable quant scheme (self_attn decides and
+            # exposes the flag + representative prefix). The normed output then flows
+            # to the attention as a (fp8, scale) tuple instead of a bf16 tensor + a
+            # standalone quant op.
+            self.input_layernorm = RMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+                fused_quant=self.self_attn.fuse_input_norm_quant,
+                quant_config=(
+                    quant_config if self.self_attn.fuse_input_norm_quant else None
+                ),
+                prefix=self.self_attn.input_quant_prefix,
+            )
         # Fuse post_attention_layernorm's quant into the dense-MLP gate_up_proj.
         # MoE layers are skipped: their router gate is unquantized and the routed
         # experts are excluded, so the normed output has mixed-precision consumers.
@@ -3226,65 +3233,62 @@ class KimiDecoderLayer(nn.Module):
             self.fuse_ffn_norm_quant = ffn_type in _RMS_FUSABLE_QUANT_TYPES
         else:
             self.fuse_ffn_norm_quant = False
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            fused_quant=self.fuse_ffn_norm_quant,
-            quant_config=quant_config if self.fuse_ffn_norm_quant else None,
-            prefix=f"{prefix}.mlp.gate_up_proj",
-        )
+        if self.has_mlp:
+            self.post_attention_layernorm = RMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+                fused_quant=self.fuse_ffn_norm_quant,
+                quant_config=quant_config if self.fuse_ffn_norm_quant else None,
+                prefix=f"{prefix}.mlp.gate_up_proj",
+            )
 
         self.use_attn_residuals = (
             getattr(config, "attn_res_block_size", None) is not None
         )
+        halves = (("self_attention", self.has_attention), ("mlp", self.has_mlp))
+        sites = [site for site, built in halves if built]
         if self.use_attn_residuals:
-            self.self_attention_res_norm = RMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                prefix=f"{prefix}.self_attention_res_norm",
-            )
-            self.mlp_res_norm = RMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                prefix=f"{prefix}.mlp_res_norm",
-            )
-            self.self_attention_res_proj = ReplicatedLinear(
-                config.hidden_size,
-                1,
-                bias=False,
-                quant_config=None,
-                prefix=f"{prefix}.self_attention_res_proj",
-            )
-            self.mlp_res_proj = ReplicatedLinear(
-                config.hidden_size,
-                1,
-                bias=False,
-                quant_config=None,
-                prefix=f"{prefix}.mlp_res_proj",
-            )
+            for site in sites:
+                norm = RMSNorm(
+                    config.hidden_size,
+                    eps=config.rms_norm_eps,
+                    prefix=f"{prefix}.{site}_res_norm",
+                )
+                setattr(self, f"{site}_res_norm", norm)
+            for site in sites:
+                proj = ReplicatedLinear(
+                    config.hidden_size,
+                    1,
+                    bias=False,
+                    quant_config=None,
+                    prefix=f"{prefix}.{site}_res_proj",
+                )
+                setattr(self, f"{site}_res_proj", proj)
         # Built in both modes: a disabled AttnRes is the ordinary pre-norm
         # residual step, which is exactly what this layer used to open-code.
         # Both sites feed a rmsnorm, so both fold it into the kernel's store.
         # The projs/norms above stay the parameter owners; these only alias
         # them (see AttnRes).
-        self.self_attention_attn_res = AttnRes(
-            getattr(self, "self_attention_res_proj", None),
-            getattr(self, "self_attention_res_norm", None),
-            out_norm=self.input_layernorm,
-            enabled=self.use_attn_residuals,
-            # Only this site closes blocks to bank the running prefix.
-            block_size=getattr(config, "attn_res_block_size", None),
-            layer_idx=layer_num,
-        )
-        self.mlp_attn_res = AttnRes(
-            getattr(self, "mlp_res_proj", None),
-            getattr(self, "mlp_res_norm", None),
-            out_norm=self.post_attention_layernorm,
-            enabled=self.use_attn_residuals,
-            # Shift the read bound to include this layer's block close.
-            block_size=getattr(config, "attn_res_block_size", None),
-            layer_idx=layer_num + 1,
-        )
+        if self.has_attention:
+            self.self_attention_attn_res = AttnRes(
+                getattr(self, "self_attention_res_proj", None),
+                getattr(self, "self_attention_res_norm", None),
+                out_norm=self.input_layernorm,
+                enabled=self.use_attn_residuals,
+                # Only this site closes blocks to bank the running prefix.
+                block_size=getattr(config, "attn_res_block_size", None),
+                layer_idx=layer_num,
+            )
+        if self.has_mlp:
+            self.mlp_attn_res = AttnRes(
+                getattr(self, "mlp_res_proj", None),
+                getattr(self, "mlp_res_norm", None),
+                out_norm=self.post_attention_layernorm,
+                enabled=self.use_attn_residuals,
+                # Shift the read bound to include this layer's block close.
+                block_size=getattr(config, "attn_res_block_size", None),
+                layer_idx=layer_num + 1,
+            )
 
     def _ffn(
         self, hidden_states: torch.Tensor
@@ -3467,6 +3471,48 @@ class KimiDecoderLayer(nn.Module):
         return mixed
 
 
+class KimiAttentionHalf(KimiDecoderLayer):
+    """A layer up to its attention, in front of a pipeline stage border inside the layer
+    (``ATOM_PP_MLP_SHIFT``). It builds its share of the modules, under the names they
+    have in the whole layer; `KimiMLPHalf` on the next stage builds the rest."""
+
+    has_mlp = False
+
+    def _post_attention(
+        self,
+        attn_out: torch.Tensor,
+        prefix_sum: torch.Tensor | None,
+        block_residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, None]:
+        """What the stage hands on is their sum. A layer that closed a block has no
+        prefix left: its attention's output is all of it."""
+        if prefix_sum is None:
+            return attn_out, None, None
+        return prefix_sum, attn_out, None
+
+
+class KimiMLPHalf(KimiDecoderLayer):
+    """The rest of the layer a `KimiAttentionHalf` began on the stage before."""
+
+    has_attention = False
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        block_residual: torch.Tensor | None = None,
+        pending_add: torch.Tensor | None = None,
+        pending_add2: torch.Tensor | None = None,
+    ):
+        """``hidden_states`` is the attention's output with the prefix added. It starts
+        a prefix here, as the output of a layer that closed a block does. The first
+        layer of a stage has nothing pending."""
+        prefix_sum, hidden_states, shared = self._post_attention(
+            hidden_states, None, block_residual
+        )
+        return prefix_sum, hidden_states, shared, block_residual
+
+
 # Per phase: a prefill recording splits the MLA and KDA layers around their
 # regions, a decode one (TR_HYBRID) runs each as one region, and a decode
 # bucket is recorded first at the shapes a prefill bucket of its rows has.
@@ -3502,9 +3548,19 @@ class KimiLinearModel(nn.Module):
             self.alt_stream = torch.cuda.Stream()
         _alt_stream = self.alt_stream
 
+        # The layers whose MLP half runs here, where ATOM_PP_MLP_SHIFT makes them others
+        # than those whose attention half does: start_layer to end_layer.
+        mlp_layers = (
+            pp_mlp_layers(config.num_hidden_layers) if envs.ATOM_PP_MLP_SHIFT else None
+        )
+
+        def layer_class(layer_num: int) -> type[KimiDecoderLayer]:
+            whole = mlp_layers is None or layer_num in mlp_layers
+            return KimiDecoderLayer if whole else KimiAttentionHalf
+
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
-            lambda prefix, layer_num=None: KimiDecoderLayer(
+            lambda prefix, layer_num=None: layer_class(layer_num)(
                 atom_config,
                 prefix=prefix,
                 layer_num=layer_num or 0,
@@ -3513,6 +3569,16 @@ class KimiLinearModel(nn.Module):
             prefix=f"{prefix}.layers",
             layer_num_offset=0,
         )
+        # The first layer of which at least a half runs here.
+        self.first_layer = self.start_layer
+        if mlp_layers is not None and mlp_layers.start < self.start_layer:
+            self.first_layer = mlp_layers.start
+            self.layers[self.first_layer] = KimiMLPHalf(
+                atom_config,
+                prefix=f"{prefix}.layers.{self.first_layer}",
+                layer_num=self.first_layer,
+                alt_stream=_alt_stream,
+            )
         use_attn_residuals = getattr(config, "attn_res_block_size", None) is not None
         if use_attn_residuals and envs.ATOM_PP_BANK_BLOCK_MAJOR:
             # Only the IPC boundary sends and fills a block-major bank.
@@ -3558,10 +3624,12 @@ class KimiLinearModel(nn.Module):
             res_banks.refuse("ATOM_KIMI_K3_ATTN_RES_HIP=1 is not set")
             return
         sites = []
-        for layer in self.layers[self.start_layer : self.end_layer]:
-            closes = layer.layer_idx % block_size == 0
-            sites.append((layer.self_attention_attn_res, closes))
-            sites.append((layer.mlp_attn_res, False))
+        for layer in self.layers[self.first_layer : self.end_layer]:
+            if layer.has_attention:
+                closes = layer.layer_idx % block_size == 0
+                sites.append((layer.self_attention_attn_res, closes))
+            if layer.has_mlp:
+                sites.append((layer.mlp_attn_res, False))
         if get_pp_group().is_last_rank:
             sites.append((self.output_attn_res, False))
         res_banks.link(sites, self.config.hidden_size)
@@ -3651,7 +3719,7 @@ class KimiLinearModel(nn.Module):
         # layer hands its shared-expert output back separately (pending_add2); the
         # next layer's attn_res kernel folds both into its prefix on-load.
         pending_add = pending_add2 = None
-        for layer in self.layers[self.start_layer : self.end_layer]:
+        for layer in self.layers[self.first_layer : self.end_layer]:
             hidden_states, pending_add, pending_add2, block_residual = layer(
                 positions,
                 hidden_states,

@@ -2276,6 +2276,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`ModelRunner.set_pp_async_out`). Over the IPC boundary below, where a last
     # stage without a drafter always does. Default off.
     "ATOM_PP_LAST_STAGE_AHEAD": lambda: _flag_env("ATOM_PP_LAST_STAGE_AHEAD"),
+    # "0,1,..", one entry for each border between pipeline stages (Kimi-K3, one GPU a
+    # stage): 1 runs the MLP half of the last layer in front of the border on the stage
+    # behind it (`atom/models/pp_mlp_shift.py`). VLLM_PP_LAYER_PARTITION stays the
+    # partition of the attention halves. Empty (default): borders between layers only.
+    "ATOM_PP_MLP_SHIFT": lambda: os.getenv("ATOM_PP_MLP_SHIFT", "").replace(" ", ""),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",

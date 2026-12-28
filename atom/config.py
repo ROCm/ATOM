@@ -3617,6 +3617,7 @@ class Config:
         self._resolve_dynamic_chunking()
         self._resolve_tbo()
         self._check_pp_support()
+        self._check_pp_mlp_shift()
         self._check_tbo_support()
         # After TBO is final: "auto" never picks the mailbox next to decode TBO.
         self._resolve_dcp_comm_backend()
@@ -4221,6 +4222,13 @@ class Config:
                 "supported with pipeline_parallel_size > 1."
             )
 
+    def _check_pp_mlp_shift(self) -> None:
+        """Refuse ``ATOM_PP_MLP_SHIFT`` where no stage border can lie inside a layer."""
+        if envs.ATOM_PP_MLP_SHIFT:
+            from atom.models.pp_mlp_shift import check_pp_mlp_shift
+
+            check_pp_mlp_shift(self)
+
     def _resolve_offload_min_load_tokens(self) -> None:
         # Resolve once before spawning workers, identically for CLI and API.
         self.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(self)
@@ -4616,6 +4624,11 @@ class Config:
         )
         if any(ops):
             factors.append(("k3_ops", ops))
+        # ATOM_PP_MLP_SHIFT puts half layers into a pipeline stage's graph.
+        if envs.ATOM_PP_MLP_SHIFT:
+            from atom.models.pp_mlp_shift import compile_cache_factor
+
+            factors.append(compile_cache_factor())
         # Loaded extensions and the factors they supply (`atom.extensions`); nothing
         # is appended without either, so a run without extensions keeps its key.
         from atom import extensions

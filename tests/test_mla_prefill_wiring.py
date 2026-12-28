@@ -122,6 +122,7 @@ def test_model_passes_its_created_stream_to_decoder_layers(dsa, shared, expected
             "prefix": "model",
             "torch": SimpleNamespace(cuda=SimpleNamespace(Stream=lambda: stream)),
             "make_layers": make_layers,
+            "envs": SimpleNamespace(ATOM_PP_MLP_SHIFT=""),
             "KimiDecoderLayer": lambda *a, **k: received.append(k.get("alt_stream")),
         },
     )
@@ -138,8 +139,7 @@ def test_decoder_passes_the_model_stream_to_full_attention():
     _run(
         [node],
         {
-            "self": SimpleNamespace(),
-            "config": SimpleNamespace(kimi_kda_layers=()),
+            "self": SimpleNamespace(is_linear_attn=False, has_attention=True),
             "layer_num": 3,
             "atom_config": None,
             "quant_config": None,
