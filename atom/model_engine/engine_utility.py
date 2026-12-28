@@ -237,6 +237,7 @@ class EngineUtilityHandler:
         "resume_memory": "_handle_resume_memory",
         "clear_kv_cache": "_handle_clear_kv_cache",
         RECAPTURE_CMD: "_handle_recapture",
+        "forget_prefixes": "_handle_forget_prefixes",
         "configure_hidden_states": "_handle_configure_hidden_states",
         "start_profile": "_handle_start_profile",
         "stop_profile": "_handle_stop_profile",
@@ -1151,6 +1152,20 @@ class EngineUtilityHandler:
             timeout=_remaining_timeout(args, 300.0),
         )
         logger.info(f"{self.label}: KV cache cleared")
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_forget_prefixes(self, args: dict) -> dict:
+        """Forget every cached prefix, in the pool's index and in the index of the
+        state images a tier holds; the KV stays where it is. Prompts are then
+        computed from their start unless the tier's own store still answers for
+        them. For benchmark runs that follow each other on one idle server."""
+        self._forget_cached_prefixes()
+        blocks = getattr(self.scheduler, "block_manager", None)
+        offload = getattr(blocks, "state_offload", None)
+        images = offload.forget_all() if offload is not None else 0
+        reply = {"status": "success", "state_images_forgotten": images}
+        logger.info(f"{self.label}: cached prefixes forgotten, {images} state images")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 

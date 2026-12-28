@@ -319,6 +319,11 @@ class LLMEngine:
             self, timeout=timeout, capture_timeout=capture_timeout
         )
 
+    def forget_prefixes(self):
+        """Forget the cached prefixes of every engine, KV untouched, and with them
+        the state images a tier is believed to hold."""
+        return self.core_mgr.broadcast_utility_command_sync("forget_prefixes")
+
     def reset_prefix_cache(self) -> bool:
         """Drop all rank-local KV/prefix-cache state.
 
@@ -510,6 +515,7 @@ class LLMEngine:
                 "demands_recorded",
                 "demands_declined_no_room",
                 "demands_dropped_at_grid_hit",
+                "demands_below_min",
                 "chunks_cut_for_demand",
                 # Both cut counters or neither: their ratio is what separates a
                 # placement that converges from one that pays per request, and
@@ -637,6 +643,7 @@ class LLMEngine:
             "demands_recorded",
             "demands_declined_no_room",
             "demands_dropped_at_grid_hit",
+            "demands_below_min",
             "chunks_cut_for_demand",
             "chunks_cut_for_end",
         )

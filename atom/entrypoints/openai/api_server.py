@@ -4449,6 +4449,21 @@ async def get_cache_stats():
         ) from e
 
 
+@_engine_route("/debug/forget_prefixes", methods=["POST"])
+async def post_forget_prefixes():
+    """Forget every cached prefix of an idle server, for the next benchmark run.
+    A KV tier's store keeps its objects: empty it as well."""
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Engine is not initialized")
+    try:
+        return await asyncio.to_thread(engine.forget_prefixes)
+    except Exception as e:
+        logger.exception("Failed to forget the cached prefixes")
+        raise HTTPException(
+            status_code=500, detail=f"Failed to forget the cached prefixes: {e}"
+        ) from e
+
+
 _STATE_CHECKSUM_TAG = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -4591,13 +4606,18 @@ async def server_info():
 
 
 def server_info_body() -> dict:
-    """/server_info's body, which gRPC's GetServerInfo also carries."""
+    """/server_info's body, which gRPC's GetServerInfo also carries; a DP rank's
+    slots and KV pool (the smallest rank's) bound atomesh's dp_session placement.
+    Without them that router places a session with no seat bound, no cache model
+    and no context term, and says so once, in a warning."""
     cfg = engine.config
     return {
         "model_id": model_name,
         "served_model_name": model_name,
         "tp_size": cfg.tensor_parallel_size,
         "dp_size": cfg.parallel_config.data_parallel_size,
+        "max_num_seqs": cfg.max_num_seqs,
+        "max_pool_tokens": _get_engine_max_pool_tokens(),
     }
 
 

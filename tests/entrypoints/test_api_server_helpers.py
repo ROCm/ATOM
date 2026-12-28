@@ -983,6 +983,7 @@ def _kv_events_engine(
         index_cache_dtype="fp8",
         quant_config=SimpleNamespace(online_quant_config_raw=None),
         speculative_config=None,
+        max_num_seqs=8,
     )
     config.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(config)
     monkeypatch.setattr(api_server, "model_name", "m")
@@ -1196,6 +1197,7 @@ def test_engine_routes_are_the_management_endpoints():
         "/metrics",
         "/debug/mtp_stats",
         "/debug/cache_stats",
+        "/debug/forget_prefixes",
         "/debug/state_checksum",
         "/kv_transfer_info",
         "/kv_event_sources",

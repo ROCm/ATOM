@@ -1906,6 +1906,34 @@ def test_the_session_admits_sampling_as_generate_does(serve, given):
     assert session_params == generate
 
 
+def test_a_session_request_reaches_the_engine_with_the_rank_the_router_names(serve):
+    # A router placing a DP-attention decode (atomesh dp_session) names the rank.
+    engine = FakeEngine()
+    servicer = serve(engine)
+    request = replace(_submit(), data_parallel_rank=5, dp_session_id="s")
+    asyncio.run(_submitting(servicer, servicer.sessions.open(), request))
+    ((_, _, kwargs),) = engine.preprocessed
+    assert (kwargs["data_parallel_rank"], kwargs["dp_session_id"]) == (5, "s")
+
+
+def test_server_info_reports_a_dp_rank_s_capacity(monkeypatch):
+    # What atomesh dp_session bounds a rank by: its request slots and KV pool.
+    engine = FakeEngine()
+    engine.config = SimpleNamespace(
+        tensor_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=4),
+        max_num_seqs=16,
+    )
+    engine.core_mgr.max_pool_tokens = 1_000_000
+    monkeypatch.setattr(api_server, "engine", engine)
+    info = api_server.server_info_body()
+    assert (info["dp_size"], info["max_num_seqs"], info["max_pool_tokens"]) == (
+        4,
+        16,
+        1_000_000,
+    )
+
+
 def test_the_session_refuses_sampling_with_generate_s_message(serve):
     servicer = serve(FakeEngine())
     request = pb.GenerateRequest(request_id="r", sampling=pb.Sampling(top_p=2.0))

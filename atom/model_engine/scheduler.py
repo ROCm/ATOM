@@ -1175,6 +1175,21 @@ class Scheduler:
             config.speculative_config.use_dspark()
         )
         pp_size = getattr(config, "pipeline_parallel_size", 1)
+        # ATOM_PP_ADAPTIVE_BUDGET=lo,div (PP only): see `_pp_adaptive_tokens`.
+        spec = envs.ATOM_PP_ADAPTIVE_BUDGET
+        self._pp_adapt = (
+            tuple(int(x) for x in spec.split(",")) if spec and pp_size > 1 else None
+        )
+        self._pp_adapt_ema = None
+        # The decaying maximum of the lane count, and its time.
+        self._pp_adapt_ns = self._pp_adapt_t = 0.0
+        self._pp_adapt_hist = Counter()
+        if self._pp_adapt is not None:
+            logger.info(
+                "[pp-adapt] on: lo=%d div=%d cap=%d",
+                *self._pp_adapt,
+                config.max_num_batched_tokens,
+            )
         # Positions past `len(seq)` each forward's draft round writes KV to.
         # Allocated before the forward, with the step's own blocks: see
         # `draft_kv_lookahead` for the arithmetic and what an unallocated one
@@ -1400,6 +1415,10 @@ class Scheduler:
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
 
+    # ATOM_DP_ROBUST (`set_prefill_delayer`): the cross-DP delayer's probe and
+    # Phase 2 treat a P/D receive as no prefill work.
+    _dp_robust = False
+
     def _should_yield_decode_to_group_prefill(self, decision: PrefillDecision) -> bool:
         """Whether a decode-only rank yields to a group prefill this tick.
 
@@ -1418,6 +1437,11 @@ class Scheduler:
     def set_prefill_delayer(self, delayer: PrefillDelayer | None) -> None:
         self.prefill_delayer = delayer
         self._local_prefill_coalescing = delayer is not None and delayer.is_local
+        # Only under a delayer that aligns DP ranks; a local one never holds a
+        # receive (TP / DCP decodes keep their pass unchanged).
+        self._dp_robust = bool(
+            envs.ATOM_DP_ROBUST and delayer is not None and not delayer.is_local
+        )
         self._inflight_prefix_wait = {}
 
     def _wait_for_inflight_prefix(self, seq: Sequence, cached_tokens: int) -> bool:
@@ -1497,6 +1521,35 @@ class Scheduler:
         ):
             return False
         return self._unschedulable_reason(seq) is None
+
+    def _pp_adaptive_tokens(self, cap: int) -> int:
+        """This pass's token budget under ATOM_PP_ADAPTIVE_BUDGET=lo,div: about 1/div
+        of the running and waiting requests (a producer's are all prefill) times their
+        new tokens, rounded up to a power of two and kept within [lo, cap]. A shallow
+        queue then still makes enough passes to keep every pipeline stage busy; a deep
+        one gets full passes. The new tokens are a moving average of those seen at
+        admission, since a waiting request's prefix hit is unknown until then (`cap`
+        each before any admission)."""
+        lo, div = self._pp_adapt
+        n = len(self.running)  # producer: every running request is unfinished prefill
+        n += sum(1 for _ in self._waiting_prefills())
+        now = time.monotonic()
+        n = max(n, self._pp_adapt_ns * math.exp(self._pp_adapt_t - now))  # tau 1 s
+        self._pp_adapt_ns, self._pp_adapt_t = n, now
+        ema = self._pp_adapt_ema
+        pending = int(n * (cap if ema is None else ema))
+        tok = -(-max(pending, 0) // div)
+        # A power of two: the row counts the GEMM tables are tuned at.
+        tok = 1 << max(tok - 1, 0).bit_length()
+        tok = min(cap, max(min(lo, cap), tok))
+        h = self._pp_adapt_hist
+        h[tok] += 1
+        if sum(h.values()) >= 200:
+            logger.info(
+                "[pp-adapt] budgets over 200 passes: %s", dict(sorted(h.items()))
+            )
+            h.clear()
+        return tok
 
     def _waiting_prefills(self):
         for seq in self.waiting:
@@ -2038,6 +2091,11 @@ class Scheduler:
             return True
         if not self.waiting:
             return False
+        if self._dp_robust and len(self.running) >= self.max_num_seqs:
+            # Phase 2 admits nothing past a full running batch: reported
+            # prefillable, a kv-high FIRE then idles every rank for a prefill
+            # that never comes, each tick.
+            return False
         # Same reach as Phase 2: it walks past heads whose tier lookup is in
         # flight (`prefix_waiters`), up to `prefix_bypass_left` of them, and
         # admits what follows. Stopping at the first four entries instead
@@ -2063,6 +2121,10 @@ class Scheduler:
                 examined += 1
                 continue
             if seq.status == SequenceStatus.ABORTED:
+                examined += 1
+                continue
+            if self._dp_robust and self._admits_as_remote_decode(seq):
+                # No prefill forward: Phase 2 admits it whatever the delayer says.
                 examined += 1
                 continue
             if self.block_manager.shared_prefix_pending(seq):
@@ -2098,6 +2160,15 @@ class Scheduler:
             # walk is memoised across ticks.
             return self.block_manager.can_allocate_memoized(seq) >= 0
         return False
+
+    def _admits_as_remote_decode(self, seq: Sequence) -> bool:
+        """Whether Phase 2 admits `seq` as a decode, with no prefill forward:
+        its remote KV is loading or landed, or its connector will load it
+        (`remote_prefill_pending`). ATOM_DP_ROBUST only."""
+        if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+            return True
+        conn = self.kv_connector
+        return conn is not None and conn.remote_prefill_pending(seq)
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads whose tier lookup is in flight Phase 2 walks past; the
@@ -3120,6 +3191,8 @@ class Scheduler:
         # Prefill and its probes share the tick's token and KV reservation.
         # The 1/8 prefill floor can truncate decode; FCFS tails wait until
         # preceding requests finish or the prefill demand falls.
+        if self._pp_adapt is not None and limits.tokens > 0:
+            limits = limits._replace(tokens=self._pp_adaptive_tokens(limits.tokens))
         prefill_budget = limits.tokens
 
         # ---- Phase 1: resume partial prefills from running ----
@@ -3147,12 +3220,14 @@ class Scheduler:
         # in arrival order.
         heads_left = self.prefill_order.phase2_heads
         prefix_waiters: deque[Sequence] = deque()
+        # Those the prefill order leaves for a later step.
+        order_waiters: deque[Sequence] = deque()
         prefix_bypass_left = self._prefix_bypass_limit()
         # Early-loading requests held in `prefix_waiters` (they keep their place
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
         while (
-            delayer_allows
+            (delayer_allows or self._dp_robust)
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
             and self.waiting
             and heads_left > 0
@@ -3195,6 +3270,12 @@ class Scheduler:
                 prefix_waiters.append(seq)  # keeps its place, bounds nothing
                 early_waiting += 1
                 continue
+
+            if not delayer_allows and not self._admits_as_remote_decode(seq):
+                # The delayer holds (ATOM_DP_ROBUST): only admissions that run
+                # no prefill forward go on.
+                self.waiting.appendleft(seq)
+                break
 
             # Drop seqs the static-capacity check at submit-time flagged as
             # permanently unschedulable (oversized prompt, exhausted pool,
@@ -3284,6 +3365,12 @@ class Scheduler:
                 and not needs_remote_load
                 and self._refuse_prefill_without_media(seq)
             ):
+                continue
+
+            if not offload_resume and self.prefill_order.passes_over(
+                self, seq, needs_remote_load
+            ):
+                order_waiters.append(seq)
                 continue
 
             if offload_resume:
@@ -3668,6 +3755,8 @@ class Scheduler:
             # Keep deferred requests in arrival order while bounded lookahead
             # admits independent work without extending their deadlines.
             self.waiting.extendleft(reversed(prefix_waiters))
+        if order_waiters:
+            self.waiting.extendleft(reversed(order_waiters))
 
         if self._num_parked_remote_kv > 0 and self._schedule_tick % 1000 == 0:
             logger.info(
@@ -4482,6 +4571,7 @@ class Scheduler:
         ext_tokens, needs_remote_load = self.kv_connector.get_num_new_matched_tokens(
             seq
         )
+        seq.tier_asked = True
         # Keep the lookup's answer, not just the park flag: `can_allocate` runs
         # next and a hybrid's two legs have to be aimed at one boundary, for
         # which this is the KV leg's ceiling. In tokens, and absolute -- the
@@ -4930,6 +5020,10 @@ class Scheduler:
         self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
+        if self._pp_adapt is not None:  # new tokens at admission, prefix hit known now
+            new = seq.num_tokens - seq.num_cached_tokens
+            e = self._pp_adapt_ema
+            self._pp_adapt_ema = new if e is None else 0.8 * e + 0.2 * new
         seq.status = SequenceStatus.RUNNING
         seq.type = SequenceType.PREFILL
         self.running.append(seq)
@@ -5206,6 +5300,7 @@ class Scheduler:
         offload = getattr(getattr(self, "block_manager", None), "state_offload", None)
         if offload is not None:
             offload.publish_touches(self.kv_connector)
+            offload.publish_drops(self.kv_connector)
         take = getattr(getattr(self, "block_manager", None), "take_state_loads", None)
         if take is None:
             return
@@ -5324,7 +5419,8 @@ class Scheduler:
             does not push it to the tail) -- unless
             `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick,
             which puts a load in flight behind the rest of the first 64 and a
-            settled one in front;
+            settled one in front, or `ATOM_PREFILL_SHORTEST_FIRST_CREDIT`
+            orders it by the prefill each request has left;
           - it is not prefillable while its load is in flight (`_still_loading`),
             and once loaded it prefills only when a FIRE admits it;
           - no collective runs and no step type changes, so DP lockstep holds.
