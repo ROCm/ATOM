@@ -607,12 +607,14 @@ class TrackedBlockTableState(BlockTableState):
                 n_rows = len(rows)
                 if not n_rows:
                     dirty = False  # the destination already holds every row
-                elif limit is not None:
+                else:
                     row_bytes = width << 2
-                    if n_rows * row_bytes <= limit:
+                    if (
+                        n_rows * row_bytes <= limit
+                        if limit is not None
+                        else n_rows <= PLAN_MAX_CHANGED_FRACTION * count
+                    ):
                         plan = RowPlan(rows, row_bytes)
-                elif n_rows <= PLAN_MAX_CHANGED_FRACTION * count:
-                    plan = RowPlan(rows, width << 2)
             if dirty:
                 self._sending(gpu, count, bounds)
 

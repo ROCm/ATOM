@@ -972,10 +972,12 @@ def test_out_of_range_shape_and_arch_keep_legacy_route(
     # Tracked legacy gate: >50% narrow rows rejected, ==50% allowed.
     for n_chg, want in ((count // 2 + 1, False), (count // 2, True)):
         for i in range(n_chg):
-            rows[i][0] += 500
+            rows[i][3] += 500
         state.prepare(rows, pad_to=count).stage(count, group)
-        assert (group.plan is not None) is want and group.publish()
-        assert np.array_equal(dev[:count], table.np[:count])
+        assert (group.plan is not None) is want
+        if want:
+            assert group.plan.row_bytes == 16
+        assert group.publish() and np.array_equal(dev[:count], table.np[:count])
     # Secondary legacy gate in _stage_tracked: after a failed publish leaves all
     # rows unknown, 1 changed row passes stage() yet _row_plan's count > 0.5*count
     # is rejected as a whole-prefix copy.
