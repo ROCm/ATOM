@@ -102,27 +102,59 @@ def test_a_masked_vocabulary_binds_no_verify_head(monkeypatch):
 
 
 def test_the_padding_tail_is_the_only_thing_masked(monkeypatch):
-    logits = torch.arange(10, dtype=torch.float32).reshape(2, 5)
+    logits = torch.arange(10, dtype=torch.float32).reshape(2, 1, 5)
     original = logits.clone()
 
     masked = _postprocess(monkeypatch, 3, logits)
 
-    assert torch.equal(masked[:, :3], original[:, :3])
-    assert torch.isneginf(masked[:, 3:]).all()
+    assert torch.equal(masked[..., :3], original[..., :3])
+    assert torch.isneginf(masked[..., 3:]).all()
+
+
+@pytest.mark.parametrize(
+    "num_vocab_shards, vocab_shard_size, true_vocab_size",
+    [
+        (4, 5, 18),  # the tail inside the last shard
+        (4, 5, 15),  # the tail exactly the last shard
+        (4, 5, 12),  # the tail from inside the third shard over the last
+        (8, 3, 22),  # V = 22 not a multiple of 8: one id of the last shard
+        (8, 3, 1),  # every shard past the first id masked
+    ],
+)
+def test_sharded_logits_mask_the_same_ids_as_contiguous_logits(
+    monkeypatch, num_vocab_shards, vocab_shard_size, true_vocab_size
+):
+    """The DP head's all2all logits (`ParallelLMHead.forward`,
+    ``num_vocab_shards`` vocab shards a token, each a strided view of the
+    receive buffer) mask exactly the ids contiguous logits mask, from the
+    true vocabulary's end on, whichever shard it lies in; the receive
+    buffer's padded tokens are not touched."""
+    num_tokens = 3
+    recv = torch.randn(num_vocab_shards, num_tokens + 2, vocab_shard_size)
+    padded = recv[:, num_tokens:].clone()
+    sharded = recv[:, :num_tokens].permute(1, 0, 2)
+    contiguous = sharded.reshape(num_tokens, -1).clone()
+
+    masked = _postprocess(monkeypatch, true_vocab_size, sharded)
+    contiguous[:, true_vocab_size:] = float("-inf")
+
+    assert masked.data_ptr() == recv.data_ptr()  # masked in place, no copy
+    assert torch.equal(masked.reshape(num_tokens, -1), contiguous)
+    assert torch.equal(recv[:, num_tokens:], padded)
 
 
 def test_greedy_would_have_sampled_a_padding_id(monkeypatch):
     """The counters cannot show this: it is about which id comes back."""
-    logits = torch.tensor([[1.0, 2.0, 9.0]])
-    assert int(logits.argmax(-1)) == 2  # a padding row, unmasked
+    logits = torch.tensor([[[1.0, 2.0, 9.0]]])
+    assert int(logits.flatten(1).argmax(-1)) == 2  # a padding row, unmasked
 
     masked = _postprocess(monkeypatch, 2, logits.clone())
 
-    assert int(masked.argmax(-1)) == 1
+    assert int(masked.flatten(1).argmax(-1)) == 1
 
 
 def test_zero_leaves_the_logits_untouched(monkeypatch):
-    logits = torch.tensor([[1.0, 2.0, 9.0]])
+    logits = torch.tensor([[[1.0, 2.0, 9.0]]])
 
     masked = _postprocess(monkeypatch, 0, logits.clone())
 
@@ -130,9 +162,9 @@ def test_zero_leaves_the_logits_untouched(monkeypatch):
 
 
 def test_a_vocabulary_that_is_not_padded_is_untouched(monkeypatch):
-    """`true_vocab_size == logits.shape[-1]`: nothing to mask, and no slice
+    """`true_vocab_size` the whole vocabulary: nothing to mask, and no slice
     that would silently drop the last real token."""
-    logits = torch.tensor([[1.0, 2.0, 9.0]])
+    logits = torch.tensor([[[1.0, 2.0, 9.0]]])
 
     masked = _postprocess(monkeypatch, 3, logits.clone())
 

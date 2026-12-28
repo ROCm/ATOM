@@ -36,6 +36,9 @@ SWITCHES = {
 
 
 def _sched(monkeypatch, rows=None, long_rows=8, max_skips=None, **overrides):
+    # The other order's switches: startup refuses them beside these.
+    monkeypatch.delenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", raising=False)
+    monkeypatch.delenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", raising=False)
     for name, value in zip(SWITCHES, (rows, long_rows, max_skips)):
         if value is None:
             monkeypatch.delenv(name, raising=False)
@@ -630,7 +633,7 @@ def test_a_request_keeps_its_count_wherever_it_waits(monkeypatch, seq_factory):
         no_room.setattr(
             bm,
             "can_allocate_memoized",
-            lambda seq: -1 if seq is blocked else probe(seq),
+            lambda seq, **kw: -1 if seq is blocked else probe(seq, **kw),
         )
         no_room.setattr(
             bm,
@@ -691,7 +694,7 @@ def test_a_step_without_kv_room_overtakes_nobody(monkeypatch, seq_factory):
     sched.add(long)
     bm = sched.block_manager
     with monkeypatch.context() as no_room:
-        no_room.setattr(bm, "can_allocate_memoized", lambda seq: -1)
+        no_room.setattr(bm, "can_allocate_memoized", lambda seq, **kw: -1)
         no_room.setattr(bm, "can_allocate", lambda *args, **kwargs: -1)
         for _ in range(4):
             _batch, selected = sched.schedule()
@@ -736,7 +739,7 @@ def test_request_that_cannot_be_admitted_is_not_overtaken(monkeypatch, seq_facto
     monkeypatch.setattr(
         bm,
         "can_allocate_memoized",
-        lambda seq: -1 if seq is blocked else probe(seq),
+        lambda seq, **kw: -1 if seq is blocked else probe(seq, **kw),
     )
     monkeypatch.setattr(
         bm,

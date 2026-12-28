@@ -4,7 +4,8 @@
 
 """A per-request state tier on the Mooncake Store: KV chunks plus checkpoint
 images of a copy-checkpointed state (Kimi-K3's KDA state), one image object
-per (PP stage, TP rank) and prefix hash, moved GPUDirect from an HBM lane.
+per (PP stage, TP rank) and prefix hash. TCP transfers use a pinned host
+lane; RDMA transfers use an HBM lane.
 
 The tier's worker and scheduler halves are the ones Kimi-K3 runs over LMCache
 (`hybrid.kimi_k3`), mixed in front of the Store's; only the codec is the
@@ -15,8 +16,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import queue
+import threading
 import time
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 
 import torch
@@ -42,6 +45,7 @@ from atom.kv_transfer.offload.mooncake_store.worker import (
 )
 from atom.model_engine.prefix_hash import chained_block_hashes
 from atom.model_engine.state_offload import state_tier_chunk_tokens
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -50,10 +54,14 @@ STATE_LANES = 2
 #: Seconds a state transfer waits for a free lane before it fails.
 LANE_WAIT_S = 30.0
 _HASH_MASK = (1 << 64) - 1
+# ATOM_STORE_STATE_DROP_SUPERSEDED: requests, successors and retired images
+# remembered at once, and hashes a worker queues while a remove batch is out.
+_RETENTION_CAP = 1 << 14
+_REMOVE_QUEUE_CAP = 4096
 
 
-class _DeviceBlob:
-    """A device tensor where `StagedTransfer` expects a MemoryObj."""
+class _StateBlob:
+    """A registered lane where `StagedTransfer` expects a MemoryObj."""
 
     def __init__(self, tensor: torch.Tensor) -> None:
         self.tensor = tensor
@@ -75,6 +83,159 @@ def _image_key(key_prefix: str, h: int) -> str:
     return f"{key_prefix}/{int(h) & _HASH_MASK:016x}"
 
 
+class SupersededImages:
+    """``ATOM_STORE_STATE_DROP_SUPERSEDED``: the Store tier's retention policy
+    on the engine's `StateOffloadIndex` (`StateOffloadIndex.retention`).
+
+    A request that resumed from image H (an HBM checkpoint, or a Store load
+    that landed for it) and left newer images makes H superseded: the next
+    turn of its conversation resumes from one of those, and H only holds Store
+    capacity the KV chunks could use. H is retired -- dropped from the index,
+    kept out of discovery, and removed (non-force) by every holder -- once a
+    successor is fresh in the Store: its store or a load of it landed within
+    the index's verified window (touch verdicts are not evidence: an
+    unanswered touch reads as present). Until then H stays the fallback, so a
+    resume always has one of the two. An image more than one request resumed
+    from -- HBM restores (`restored`) and Store loads (`load_landed`) counted
+    together, as they happen -- is a shared prefix and stays; that is checked again when a
+    deferred retirement comes due. An image stored again is live again: its
+    unsent removal and any pending retirement of it are dropped.
+    """
+
+    def __init__(self) -> None:
+        self._resumed_from: OrderedDict = OrderedDict()
+        # image -> requests that resumed from it (HBM restores + Store loads).
+        self._uses: OrderedDict[int, int] = OrderedDict()
+        # superseded image -> (successors any of which retires it, is_shared)
+        self._waiting: OrderedDict[int, tuple[set[int], Callable]] = OrderedDict()
+        self._by_successor: dict[int, set[int]] = {}
+        # Store residency evidence of this policy's own: landed stores, loads.
+        self._fresh: OrderedDict[int, float] = OrderedDict()
+        self.retired: OrderedDict[int, None] = OrderedDict()
+        self._pending: dict[int, None] = {}
+        self.images_retired = 0
+
+    # -- index events ------------------------------------------------------
+    def load_landed(self, index, req_id, h: int) -> None:
+        h = int(h)
+        self._resumed_from[req_id] = h
+        # A load that settles after its request was released is never taken.
+        while len(self._resumed_from) > _RETENTION_CAP:
+            self._resumed_from.popitem(last=False)
+        self._count_use(h)
+        self._resident(index, h)
+
+    def restored(self, index, h: int) -> None:
+        self._count_use(h)
+
+    def stored(self, index, h: int) -> None:
+        # Stored again: live, whatever was planned for it.
+        self.retired.pop(h, None)
+        self._pending.pop(h, None)
+        self._drop_waiting(h)
+        self._resident(index, h)
+
+    def released(self, index, req_id, resumed: int, stored, is_shared) -> None:
+        loaded = self._resumed_from.pop(req_id, -1)
+        if resumed == -1:
+            resumed = loaded
+        newer = {int(h) for h in stored if h != resumed}
+        if resumed == -1 or not newer or self._shared(resumed, is_shared):
+            return
+        resumed = int(resumed)
+        if any(self._is_fresh(index, h) for h in newer):
+            self._retire(index, resumed)
+            return
+        successors = self._waiting.pop(resumed, (set(), None))[0] | newer
+        self._waiting[resumed] = (successors, is_shared)
+        for h in newer:
+            self._by_successor.setdefault(h, set()).add(resumed)
+        while len(self._waiting) > _RETENTION_CAP:
+            self._drop_waiting(next(iter(self._waiting)))
+
+    def stats(self) -> dict[str, int]:
+        """Counters for the periodic `state checkpoints:` line."""
+        return {"images_retired": self.images_retired}
+
+    def forgotten(self, h: int) -> None:
+        # Out of the index: earlier residency evidence no longer holds, and a
+        # later discovery (`note_stored(found=True)`) does not restore it.
+        self._fresh.pop(h, None)
+
+    def has_removes(self) -> bool:
+        """Whether retired images wait for the next metadata."""
+        return bool(self._pending)
+
+    def take_removes(self) -> list[int]:
+        removes = list(self._pending)
+        self._pending.clear()
+        return removes
+
+    # -- internals ---------------------------------------------------------
+    def _count_use(self, h: int) -> None:
+        self._uses[h] = self._uses.pop(h, 0) + 1
+        while len(self._uses) > _RETENTION_CAP:
+            self._uses.popitem(last=False)
+
+    def _shared(self, h: int, is_shared) -> bool:
+        """More than one request resumed from `h`: the HBM restores and
+        Store loads this policy counted, or HBM's own record while it holds
+        the image."""
+        return self._uses.get(h, 0) > 1 or is_shared(h)
+
+    def _is_fresh(self, index, h: int) -> bool:
+        # Still indexed too: a failed load or a negative touch since the
+        # evidence has taken it out, and it is no fallback then.
+        at = self._fresh.get(h)
+        window = index.verified_for_s
+        return (
+            at is not None
+            and window > 0
+            and time.monotonic() - at <= window
+            and h in index.hashes
+        )
+
+    def _resident(self, index, h: int) -> None:
+        if h not in index.hashes:
+            # A failed load (or a negative touch) dropped h meanwhile: as at
+            # release (`_is_fresh`), an unindexed image is no fallback.
+            return
+        self._fresh[h] = time.monotonic()
+        self._fresh.move_to_end(h)
+        while len(self._fresh) > _RETENTION_CAP:
+            self._fresh.popitem(last=False)
+        for old in list(self._by_successor.get(h, ())):
+            entry = self._waiting.get(old)
+            if entry is not None and not self._shared(old, entry[1]):
+                self._retire(index, old)
+            else:
+                self._drop_waiting(old)
+
+    def _drop_waiting(self, old: int) -> None:
+        entry = self._waiting.pop(old, None)
+        if entry is None:
+            return
+        for h in entry[0]:
+            olds = self._by_successor.get(h)
+            if olds is not None:
+                olds.discard(old)
+                if not olds:
+                    del self._by_successor[h]
+
+    def _retire(self, index, h: int) -> None:
+        self._drop_waiting(h)
+        # Images waiting on h keep waiting: h leaves the index here, so a load
+        # of it that lands later is no evidence (`_resident`); only h stored
+        # again -- live again -- retires them.
+        index.forget(h)
+        self.retired[h] = None
+        self.retired.move_to_end(h)
+        while len(self.retired) > _RETENTION_CAP:
+            self.retired.popitem(last=False)
+        self._pending[h] = None
+        self.images_retired += 1
+
+
 class StoreImageProbe:
     """The image keys a KV lookup also asks for: every holder's key at each
     chunk boundary a joint load may resume at, so images another process
@@ -94,6 +255,9 @@ class StoreImageProbe:
         ]
         self._hash_block_size = int(hash_block_size)
         self._blocks_per_chunk = int(chunk_tokens) // self._hash_block_size
+        # Retired images (`SupersededImages.retired`): never asked, so a
+        # lookup neither renews their lease nor finds them again.
+        self.skip: Mapping[int, None] = {}
 
     def keys(self, seq) -> tuple[list[int], list[str]]:
         """The candidate boundaries' prefix hashes, and their keys hash by hash."""
@@ -107,7 +271,7 @@ class StoreImageProbe:
         # The engine's chain (`BlockManager._chain_to`), off its caches: this
         # runs on the lookup thread.
         chain = chained_block_hashes(seq.token_ids, hbs, 0, last, seq.cache_seed)
-        hashes = chain[step - 1 :: step]
+        hashes = [h for h in chain[step - 1 :: step] if h not in self.skip]
         return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
 
     def present(self, hashes: list[int], codes: list) -> list[int]:
@@ -122,7 +286,8 @@ class StoreImageProbe:
 
 class StoreStateCodec:
     """`StateByteCodec`'s contract over the Store, which evicts on its own; a
-    lane that RDMA work may still reach is retired, as KV slots are quarantined."""
+    lane that pending transfers may still reach is retired, as KV slots are
+    quarantined."""
 
     _max_entries = None
 
@@ -137,6 +302,7 @@ class StoreStateCodec:
         group_prefix: str,
         device,
         lanes: int = STATE_LANES,
+        host_lanes: bool = False,
         on_unsettled_put: Callable[[str], None] | None = None,
         load_refusal: Callable[[], str | None] | None = None,
     ) -> None:
@@ -150,9 +316,19 @@ class StoreStateCodec:
         self._group_prefix = group_prefix
         self._on_unsettled_put = on_unsettled_put
         self._load_refusal = load_refusal
-        self._lanes = torch.empty(
-            (int(lanes), self.entry_bytes), dtype=torch.uint8, device=device
-        )
+        # TCP reads a device pointer in small synchronous copies on the default
+        # stream. Stage the whole image on the worker's copy stream instead.
+        shape = (int(lanes), self.entry_bytes)
+        if host_lanes and torch.device(device).type == "cuda":
+            try:
+                self._lanes = torch.empty(
+                    shape, dtype=torch.uint8, device="cpu", pin_memory=True
+                )
+            except RuntimeError:
+                logger.warning("Mooncake TCP state: using pageable host lanes")
+                self._lanes = torch.empty(shape, dtype=torch.uint8, device="cpu")
+        else:
+            self._lanes = torch.empty(shape, dtype=torch.uint8, device=device)
         client.register(self._lanes.data_ptr(), self._lanes.numel())
         self._free: queue.SimpleQueue[int] = queue.SimpleQueue()
         for lane in range(int(lanes)):
@@ -197,7 +373,7 @@ class StoreStateCodec:
         self._retire(
             lane,
             f"a transfer gave up after {seconds:.0f}s "
-            f"({store_client.describe(code)}) with RDMA work possibly posted",
+            f"({store_client.describe(code)}) with pending transfers possibly posted",
         )
         return False
 
@@ -237,7 +413,7 @@ class StoreStateCodec:
             # bytes would go out under this key, found by every instance.
             self._free.put(lane)
             return False
-        blob = _DeviceBlob(self._lanes[lane])
+        blob = _StateBlob(self._lanes[lane])
         try:
             self._staged.pack_units(self._backend, unit_ids, blob)
         except BaseException:
@@ -295,7 +471,7 @@ class StoreStateCodec:
             return False
         try:
             self._staged.unpack(
-                _DeviceBlob(self._lanes[lane]), self._backend.state_entry_views(slot)
+                _StateBlob(self._lanes[lane]), self._backend.state_entry_views(slot)
             )
         finally:
             # `unpack` synchronized, or drained the device before raising.
@@ -313,6 +489,12 @@ class StoreStateCodec:
         return [
             TouchResult.GONE if code == 0 else TouchResult.PRESENT for code in found
         ]
+
+    def remove_many(self, hashes) -> list[int]:
+        """Remove this worker's part of each superseded image in one batched
+        call, non-force: a key a reader holds a lease on stays for the Store's
+        own eviction. Per hash 0 (removed) or the Store's negative code."""
+        return self._client.remove_many([self.key(h) for h in hashes], force=False)
 
     def close(self) -> None:
         """Unregister the lanes, unless a retired one may still be reached;
@@ -354,6 +536,9 @@ class NullStateCodec:
     def touch_many(self, hashes) -> list[TouchResult]:
         return [TouchResult.PRESENT] * len(hashes)
 
+    def remove_many(self, hashes) -> list[int]:
+        return [0] * len(hashes)
+
     def close(self) -> None:
         """Nothing to release."""
 
@@ -370,9 +555,31 @@ class MooncakeStoreStateConnector(
         self._touch_executor = DaemonExecutor("state-touch")
         self._touch_queue: list = []
         self._touch_inflight: tuple[list, Future] | None = None
+        # ATOM_STORE_STATE_DROP_SUPERSEDED: one remove batch at a time on its
+        # own thread (touches never wait behind it); hashes asked while one is
+        # out ride the next, up to `_REMOVE_QUEUE_CAP` (the rest are left to
+        # the Store's eviction). One still inside the Store keeps the client
+        # open (`_stop_client_users`).
+        # Started on the first removal: most workers never remove anything.
+        self._remove_executor: DaemonExecutor | None = None
+        self._removes_closed = False
+        # Guards the queue and the batch out: a finished batch sends the next
+        # from the remove thread, so an idle engine still drains the queue.
+        self._remove_lock = threading.Lock()
+        self._remove_queue: dict[int, None] = {}
+        self._remove_inflight: Future | None = None
+        self.state_images_removed = 0
+        self.state_image_removes_refused = 0
+        self.state_image_removes_dropped = 0
+        self._warned_remove_failure = False
 
     def close(self) -> None:
         self._touch_executor.shutdown()
+        with self._remove_lock:
+            self._removes_closed = True
+            executor = self._remove_executor
+        if executor is not None:
+            executor.shutdown()
         super().close()
 
     def _state_transfer_deadline(self, metadata) -> float:
@@ -390,19 +597,42 @@ class MooncakeStoreStateConnector(
         # The engine's window on the Store, past every load's deadline.
         return self._store_cfg.save_abandon_timeout_s
 
-    def _stop_client_users(self) -> bool:
-        # A touch still inside `exists` keeps the client open.
+    def _maybe_log_store_stats(self) -> None:
+        logged_at = self._next_stats_log_at
+        super()._maybe_log_store_stats()
+        removes = (
+            self.state_images_removed,
+            self.state_image_removes_refused,
+            self.state_image_removes_dropped,
+        )
+        # On the base's cadence, as a line of its own, once any is non-zero.
+        if self._next_stats_log_at != logged_at and any(removes):
+            logger.info(
+                "[OFFLOAD-STORE-STATS] rank=%s state_images_removed=%d "
+                "state_image_removes_refused=%d state_image_removes_dropped=%d",
+                self._rank,
+                *removes,
+            )
+
+    def _store_calls_done(self) -> bool:
+        # A touch still inside `exists`, or the remove batch still inside the
+        # Store, keeps the client open.
         inflight = self._touch_inflight
-        return super()._stop_client_users() and (inflight is None or inflight[1].done())
+        remove = self._remove_inflight
+        return (inflight is None or inflight[1].done()) and (
+            remove is None or remove.done()
+        )
+
+    def _stop_client_users(self) -> bool:
+        return super()._stop_client_users() and self._store_calls_done()
 
     def _client_kept_open(self) -> None:
-        inflight = self._touch_inflight
-        if inflight is None or inflight[1].done():
+        if self._store_calls_done():
             super()._client_kept_open()
             return
         logger.warning(
-            "Mooncake Store state tier: a touch is still inside the Store; the "
-            "Store client stays open"
+            "Mooncake Store state tier: a touch or remove is still inside the "
+            "Store; the Store client stays open"
         )
 
     def _pushes_load_terminal(self, completion) -> bool:
@@ -416,6 +646,7 @@ class MooncakeStoreStateConnector(
         LMCache. Touches made while one batch is out ride the next, one per
         hash: another for a queued hash is answered as a failed touch is, kept
         unrefreshed, so a hung master cannot grow the queue."""
+        self._remove_states(metadata)
         touches = getattr(metadata, "state_touches", None)
         if not touches or self._state_tier is None:
             super()._touch_states(metadata)
@@ -428,6 +659,76 @@ class MooncakeStoreStateConnector(
                 queued.add(touch.prefix_hash)
                 self._touch_queue.append(touch)
         self._send_touches()
+
+    def _remove_states(self, metadata) -> None:
+        """The step's superseded images, queued for the remove thread: a Store
+        remove is a master round trip with no timeout. Best effort; a refusal
+        or failure leaves the image to the Store's eviction."""
+        removes = metadata.state_removes
+        stores = metadata.state_stores
+        if self._state_tier is None or not (removes or self._remove_queue):
+            return
+        with self._remove_lock:
+            for h in removes:
+                if len(self._remove_queue) >= _REMOVE_QUEUE_CAP:
+                    self.state_image_removes_dropped += 1
+                else:
+                    self._remove_queue[int(h)] = None
+            # An image this step stores again is live: its queued removal
+            # must not run after the new put.
+            for op, _units in stores:
+                self._remove_queue.pop(op.prefix_hash, None)
+        self._send_removes()
+
+    def _send_removes(self) -> None:
+        with self._remove_lock:
+            inflight = self._remove_inflight
+            if (inflight is not None and not inflight.done()) or not self._remove_queue:
+                return
+            if self._removes_closed:
+                return
+            batch = list(self._remove_queue)
+            self._remove_queue.clear()
+            try:
+                if self._remove_executor is None:
+                    self._remove_executor = DaemonExecutor("state-remove")
+                future = self._remove_executor.submit(
+                    self._state_tier.codec.remove_many, batch
+                )
+            except RuntimeError:
+                # The OS refused the thread (a thread or pids limit). Never
+                # out of the serving step: give removals up for good and
+                # leave superseded images to the Store's eviction.
+                self._removes_closed = True
+                logger.warning(
+                    "Mooncake Store state tier: no thread for state-image "
+                    "removals; superseded images are left to the Store's "
+                    "eviction from now on",
+                    exc_info=True,
+                )
+                return
+            if future is None:
+                return
+            self._remove_inflight = future
+        future.add_done_callback(self._note_removes)
+
+    def _note_removes(self, future) -> None:
+        if future.cancelled():  # the tier closed before the batch ran
+            return
+        failure = future.exception()
+        # What queued behind this batch goes now, even with no further step.
+        self._send_removes()
+        if failure is None:
+            codes = future.result()
+            self.state_images_removed += sum(1 for code in codes if code == 0)
+            self.state_image_removes_refused += sum(1 for code in codes if code != 0)
+        elif not self._warned_remove_failure:
+            self._warned_remove_failure = True
+            logger.warning(
+                "Mooncake Store state tier: removing superseded state images "
+                "failed; they are left to the Store's eviction",
+                exc_info=failure,
+            )
 
     def _send_touches(self) -> None:
         if self._touch_inflight is not None or not self._touch_queue:
@@ -469,7 +770,7 @@ class MooncakeStoreStateConnector(
         key_prefix, group_prefix = state_key_prefixes(
             self._namespace, rank, world, layout_id
         )
-        # Never allocates: the lanes are on its device, so it packs in place.
+        # Pack/unpack still run on the model device for both transports.
         staged = StagedTransfer(device, staging_buffer_bytes=entry_bytes)
         return StoreStateCodec(
             backend,
@@ -479,6 +780,7 @@ class MooncakeStoreStateConnector(
             key_prefix=key_prefix,
             group_prefix=group_prefix,
             device=device,
+            host_lanes=self._store_cfg.protocol == "tcp",
             on_unsettled_put=self._distrust_store,
             load_refusal=lambda: self._load_refusal(self._client),
         )
@@ -497,6 +799,25 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     # When this step's first state transfer was enqueued, just after the engine
     # pinned its units or committed its slot: where their reclaim clocks start.
     _state_dispatched_at: float | None = None
+    # ATOM_STORE_STATE_DROP_SUPERSEDED's policy (`bind_block_manager`).
+    _superseded: SupersededImages | None = None
+
+    def can_partially_deallocate_state(self, seq) -> bool:
+        """A finished request's state slot is not a source of anything queued.
+
+        The Store's state images are read from the checkpoint coordinator's
+        PAGE units, pinned from the hand-out to the worker until its report; the
+        request's own slot is read only by the checkpoint copies the next
+        batches carry, which `BlockManager.deallocate_state` waits for. So the
+        slot can go back while the request's KV blocks wait for their save: a
+        save queue as long as the Store is slow would otherwise hold every slot.
+        """
+        manager = self._block_manager
+        return (
+            bool(getattr(seq, "has_per_req_cache", False))
+            and manager is not None
+            and manager.paged_state_checkpoints is not None
+        )
 
     def _save_stall_s(self) -> float:
         # Under the Store's own abandon window, not LMCache's pin timeout.
@@ -516,8 +837,17 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         self._stamp_state_dispatch(stores)
         return super().enqueue_state_stores(stores)
 
+    def has_pending_work(self) -> bool:
+        policy = self._superseded
+        return super().has_pending_work() or (
+            policy is not None and policy.has_removes()
+        )
+
     def build_connector_meta(self):
         meta = super().build_connector_meta()
+        policy = self._superseded
+        if policy is not None:
+            meta.state_removes = policy.take_removes()
         if meta.state_stores or meta.state_loads:
             meta.state_dispatched_at = self._state_dispatched_at
             meta.state_dispatch_clock = monotonic_clock_id()
@@ -530,6 +860,25 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         super().bind_block_manager(block_manager)
         coordinator = block_manager.paged_state_checkpoints
         index = block_manager.state_offload
+        if (
+            envs.ATOM_STORE_STATE_DROP_SUPERSEDED
+            and index is not None
+            and index.can_store
+        ):
+            dp_size = self._config.parallel_config.data_parallel_size
+            if dp_size > 1:
+                # Every DP rank reads and writes the same image keys, and the
+                # policy sees only this engine's resumes: an image another
+                # rank resumes from would not count as shared.
+                logger.warning(
+                    "Mooncake Store state tier: ATOM_STORE_STATE_DROP_SUPERSEDED "
+                    "is off: %d DP ranks share the Store namespace, and the "
+                    "policy counts only this engine's resumes",
+                    dp_size,
+                )
+            else:
+                # A producer stores without loading: retention needs no probe.
+                self._superseded = index.retention = SupersededImages()
         if coordinator is None or index is None or not index.can_load:
             return
         hbs = block_manager.hash_block_size
@@ -545,13 +894,20 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             for stage in (spec.pipeline_holders or range(stages))
             for rank in range(ranks)
         ]
-        self._lookup_client.backend.image_probe = StoreImageProbe(
+        probe = StoreImageProbe(
             self._namespace, world, holders, spec.layout_id, hbs, chunk
         )
+        self._lookup_client.backend.image_probe = probe
+        if self._superseded is not None:
+            probe.skip = self._superseded.retired
 
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)
         # The lookup's found images, indexed before admission weighs them.
+        policy = self._superseded
         for h in self._lookup_client.backend.take_found_images(str(seq.id)):
-            self._block_manager.state_offload.note_stored(h)
+            if policy is None or h not in policy.retired:
+                # Adopted, not stored: no residency evidence for the
+                # retention policy and no revival of a pending retirement.
+                self._block_manager.state_offload.note_stored(h, found=True)
         return matched

@@ -209,7 +209,7 @@ def _qwen38_config(*, image_input: bool):
     config.hf_config.compress_ratios = None
     config.hf_config.model_type = "qwen4_exp"
     config.hf_config.text_config = SimpleNamespace(
-        model_type="qwen4_exp_text", num_attention_heads=32
+        model_type="qwen4_exp_text", num_attention_heads=32, indexer_compress_ratio=4
     )
     config.multimodal_config = SimpleNamespace() if image_input else None
     return config
@@ -283,6 +283,17 @@ def test_qwen38_page_namespace_separates_the_draft_cache_format(monkeypatch):
     monkeypatch.setenv("ATOM_QSA_DRAFT_KV_BF16", "0")
     target_draft = offcfg.build_page_namespace(config, _lmcache_config(), 1)
     assert bf16_draft != target_draft
+
+
+def test_qwen38_page_namespace_separates_raw_key_windows(monkeypatch):
+    """A window of the raw index keys packs fewer rows into a page; peers
+    with another window must not read its pages as their own."""
+    config = _qwen38_config(image_input=False)
+    namespaces = set()
+    for window in ("0", "16", "32"):
+        monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
+        namespaces.add(offcfg.build_page_namespace(config, _lmcache_config(), 1))
+    assert len(namespaces) == 3
 
 
 @pytest.mark.parametrize("model_type", [None, "qwen3_5_moe_text"])

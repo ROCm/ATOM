@@ -19,7 +19,7 @@ WORKDIR /workspace/ATOM/atomrl/lumen
 # Bootstrap artifacts (ROCm Megatron rocm_dev, TileKernels, mbridge via pip).
 # Replace bootstrap entirely (COPY merges; stale miles files remain from old base layers).
 RUN rm -rf /opt/dsv4-bootstrap
-COPY examples/dsv4/.bootstrap-build/ /opt/dsv4-bootstrap/
+COPY atomrl/lumen/examples/dsv4/.bootstrap-build/ /opt/dsv4-bootstrap/
 RUN test -f /opt/dsv4-bootstrap/.ready
 
 # mooncake + native libs; Megatron fused CE needs libglog on lumen/tests:latest.

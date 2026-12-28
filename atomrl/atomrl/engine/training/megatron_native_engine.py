@@ -50,6 +50,7 @@ from atomrl.engine.training.megatron_base_engine import (
     _ON_POLICY_STATS,
     MegatronBaseEngine,
     _accum_sc,
+    _reported_row_loss,
     check_main_params_match_model,
     force_gloo_dp_zero_gather,
     moe_dispatcher_kwargs,
@@ -68,6 +69,13 @@ from atomrl.engine.training.moe_expert_placement import (
     install_router_hooks,
     read_load_file,
 )
+from atomrl.lumen.patches.builders import apply_model_build, moe
+
+# Preserve the original engine helpers for callers that install a single option.
+_cast_expert_probs = moe.cast_expert_probs
+_freeze_moe_router = moe.freeze_moe_router
+_skip_frozen_router_wgrad = moe.skip_frozen_router_wgrad
+_sort_router_topk = moe.sort_router_topk
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
@@ -86,6 +94,36 @@ def _te_attention_backend(ec) -> str | None:
     return None if name in (None, "auto") else name
 
 
+def _refuse_for_own_config(spec, options: list[str]) -> None:
+    """Refuse ``options`` (engine config keys that were set) for a model family
+    that builds its own TransformerConfig (``spec.build_config``), which would
+    otherwise drop them."""
+    if not options or spec.build_config is None:
+        return
+    them = "it" if len(options) == 1 else "them"
+    raise ValueError(
+        f"{', '.join(options)}: {spec.name} builds its own TransformerConfig "
+        f"and does not take {them}; leave {them} unset."
+    )
+
+
+def _fusion_kwargs(ec, spec) -> dict:
+    """TransformerConfig kwargs for the fused kernels, as NeMo-RL's Megatron
+    defaults set them: TE's fused RoPE and Megatron's fused SwiGLU. Their
+    rounding can differ from the unfused path (on ROCm apex runs fused RoPE on
+    AITER at lower precision). Off unless asked, so a run that does not set them
+    builds the config it did before. A model family that builds its own
+    TransformerConfig (``spec.build_config``) does not take them, so they are
+    refused there rather than dropped."""
+    kwargs = {
+        key: True
+        for key in ("apply_rope_fusion", "bias_activation_fusion")
+        if ec.get(key)
+    }
+    _refuse_for_own_config(spec, list(kwargs))
+    return kwargs
+
+
 def _te_attention_kwargs(ec, spec) -> dict:
     """TransformerConfig kwargs for ``te_attention_backend``. A model family
     that builds its own TransformerConfig (``spec.build_config``) does not
@@ -93,137 +131,10 @@ def _te_attention_kwargs(ec, spec) -> dict:
     name = _te_attention_backend(ec)
     if not name:
         return {}
-    if spec.build_config is not None:
-        raise ValueError(
-            f"te_attention_backend: {spec.name} builds its own TransformerConfig "
-            "and does not take it; leave it unset."
-        )
+    _refuse_for_own_config(spec, ["te_attention_backend"])
     from megatron.core.transformer.enums import AttnBackend
 
     return {"attention_backend": AttnBackend[name]}
-
-
-def _freeze_moe_router(module: torch.nn.Module) -> None:
-    """Keep every MoE router at its initial weights (NeMo-RL's GRPO default).
-
-    Called before the DDP wrap, so a frozen router gets no grad buffer and no
-    optimizer state; the weight export still sends it.
-    """
-    frozen = [p for n, p in module.named_parameters() if ".mlp.router." in n]
-    if not frozen:
-        raise ValueError("freeze_moe_router: the model has no MoE router")
-    for p in frozen:
-        p.requires_grad_(False)
-
-
-def _skip_frozen_router_wgrad() -> None:
-    """Have Megatron's router gating skip the weight gradient of a frozen router.
-
-    ``RouterGatingLinearFunction.backward`` returns a weight gradient whether the
-    weight wants one or not, and autograd discards it for a frozen router. With
-    ``moe_router_dtype: fp64`` it is an fp64 GEMM reducing over every token of the
-    micro batch, the slowest op of the router: 1.9 ms per Qwen3-30B-A3B layer per
-    16k tokens on MI355X, against 0.35 ms for the forward. The input gradient is
-    computed by the same ops as before, so the backward is bit for bit the same.
-    """
-    from megatron.core.transformer.moe import moe_utils
-
-    fn = moe_utils.RouterGatingLinearFunction
-    if getattr(fn, "_atomrl_frozen_wgrad", False):
-        return
-    full = fn.backward
-
-    def backward(ctx, grad_output):
-        if ctx.needs_input_grad[1]:
-            return full(ctx, grad_output)
-        inp, weight, bias = ctx.saved_tensors
-        grad = grad_output.view(-1, grad_output.shape[-1])
-        if moe_utils.te_general_gemm is not None and ctx.router_dtype != torch.float64:
-            grad_input = moe_utils.te_general_gemm(
-                weight.to(ctx.router_dtype),
-                grad,
-                ctx.router_dtype,
-                layout="NN",
-                grad=True,
-            )[0]
-        else:
-            grad_input = torch.mm(grad, weight.to(ctx.router_dtype))
-        grad_bias = None
-        if bias is not None and ctx.needs_input_grad[2]:
-            grad_bias = grad.sum(dim=0).to(ctx.weight_dtype)
-        return grad_input.to(ctx.input_dtype).view(*inp.shape), None, grad_bias, None
-
-    fn.backward = staticmethod(backward)
-    fn._atomrl_full_backward = full
-    fn._atomrl_frozen_wgrad = True
-
-
-def _cast_expert_probs(module: torch.nn.Module, dtype: str) -> None:
-    """Hand the MoE experts fp32 routing probabilities from an fp64 router.
-
-    With ``moe_router_dtype: fp64`` the probabilities reach the experts in fp64, so
-    the probability-weighted activation (``swiglu(y) * probs``) and its backward run
-    in fp64 over the whole permuted activation: 5.5 ms per Qwen3-30B-A3B layer per
-    16k tokens on MI355X, against 3.0 ms with fp32 probabilities. The router's
-    logits, softmax and top-k stay fp64; only the weighting changes, which moves
-    about 4e-6 of the bf16 activations by one ulp.
-    """
-    if dtype != "fp32":
-        raise ValueError(
-            f"moe_expert_probs_dtype: only 'fp32' is supported, got {dtype!r}"
-        )
-    experts = [m for n, m in module.named_modules() if n.endswith(".mlp.experts")]
-    if not experts:
-        raise ValueError("moe_expert_probs_dtype: the model has no MoE experts")
-
-    def cast(_module, args, kwargs):
-        probs = args[2] if len(args) > 2 else kwargs.get("permuted_probs")
-        if probs is None or probs.dtype != torch.float64:
-            return None
-        if len(args) > 2:
-            return (*args[:2], probs.float(), *args[3:]), kwargs
-        return args, {**kwargs, "permuted_probs": probs.float()}
-
-    for m in experts:
-        if not getattr(m, "_atomrl_fp32_probs", False):
-            m.register_forward_pre_hook(cast, with_kwargs=True)
-            m._atomrl_fp32_probs = True
-    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-        # print, not logger: Ray forwards worker stdout, not log records.
-        print(
-            f"[MegatronNativeEngine] {len(experts)} MoE expert modules take fp32 "
-            "routing probabilities (moe_expert_probs_dtype: fp32)",
-            flush=True,
-        )
-
-
-def _sort_router_topk() -> None:
-    """Have Megatron's router sort its top-k in no-grad forwards too.
-
-    ``topk_routing_with_score_function`` asks ``torch.topk`` for sorted output
-    only when grad is enabled. Unsorted, ROCm returns a token's top-k in an
-    order that varies from run to run, and the softmax over them sums in that
-    order, so the routing probabilities of a log-prob or reference forward
-    change in their last bits between two identical calls; MoE amplifies that
-    (Qwen3-30B-A3B: 85% of token log-probs differ, by 0.03 on average). Under
-    ``enable_grad`` nothing here records a graph: the logits of a no-grad
-    forward do not require grad.
-    """
-    from megatron.core.transformer.moe import router
-
-    fn = router.topk_routing_with_score_function
-    if getattr(fn, "_atomrl_sorted_topk", False):
-        return
-
-    def sorted_topk_routing(*args, **kwargs):
-        if torch.is_grad_enabled():
-            return fn(*args, **kwargs)
-        with torch.enable_grad():
-            return fn(*args, **kwargs)
-
-    sorted_topk_routing._atomrl_sorted_topk = True
-    sorted_topk_routing._atomrl_unsorted = fn
-    router.topk_routing_with_score_function = sorted_topk_routing
 
 
 def _allow_rocm_te_recipes() -> None:
@@ -339,6 +250,56 @@ import re
 _LAYER_RE = re.compile(r"(decoder\.layers\.)(\d+)(\.)")
 
 
+# A PP broadcast carries a run of a stage's tensors in one byte buffer, each at
+# an offset aligned for any dtype's view.
+_PP_CHUNK_ALIGN = 16
+
+
+def _pp_chunk_plan(metas, chunk_bytes: int) -> list[list[tuple[int, int, int]]]:
+    """Runs of a stage's ``(name, shape, dtype)`` entries that one PP broadcast
+    carries, as ``[(index, offset, nbytes), ...]``: consecutive, at most
+    ``chunk_bytes`` of aligned payload each; a tensor that does not fit an
+    empty chunk goes alone. Computed from the published metadata alone, so
+    every rank of the PP group cuts the same chunks."""
+    groups: list[list[tuple[int, int, int]]] = []
+    cur: list[tuple[int, int, int]] = []
+    size = 0
+    for i, (_, shape, dtype) in enumerate(metas):
+        nbytes = math.prod(shape) * dtype.itemsize
+        padded = -(-nbytes // _PP_CHUNK_ALIGN) * _PP_CHUNK_ALIGN
+        if cur and size + padded > chunk_bytes:
+            groups.append(cur)
+            cur, size = [], 0
+        cur.append((i, size, nbytes))
+        size += padded
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _pp_chunk_views(flat: torch.Tensor, metas, group):
+    """The tensors of one chunk, as views of its byte buffer."""
+    for i, off, n in group:
+        name, shape, dtype = metas[i]
+        yield name, flat[off : off + n].view(dtype).view(tuple(shape))
+
+
+def _pp_chunk_buffer(group) -> torch.Tensor:
+    """The byte buffer one chunk travels in."""
+    _, off, n = group[-1]
+    return torch.empty(off + n, dtype=torch.uint8, device="cuda")
+
+
+def _pp_chunk_pack(flat: torch.Tensor, metas, group, own_next):
+    """Pack the owner's tensors of one chunk into ``flat``, taking each from
+    ``own_next`` and yielding it once it is copied, before the next is taken."""
+    for i, off, n in group:
+        t = own_next(*metas[i])
+        flat[off : off + n].copy_(t.reshape(-1).view(torch.uint8))
+        yield metas[i][0], t
+        del t
+
+
 def _pp_layer_offset(module) -> int:
     """Local->global layer offset for this pipeline stage, from the layers themselves.
 
@@ -426,6 +387,17 @@ class MegatronNativeEngine(MegatronBaseEngine):
     # answerable before then, with ``_caps`` falling back to the defaults.
     _spec = None
     _dsv4_align = 1
+
+    @staticmethod
+    def _warn_unused_native_options(family, stages):
+        unused = sorted(stages)
+        if unused:
+            logger.warning(
+                "%s builds its own TransformerConfig and ignores these native "
+                "options: %s",
+                family,
+                ", ".join(unused),
+            )
 
     @staticmethod
     def _fp8_kwargs(ec, num_layers: int, pp: int) -> dict:
@@ -666,8 +638,20 @@ class MegatronNativeEngine(MegatronBaseEngine):
             recompute_kwargs["recompute_num_layers"] = int(
                 ec.get("recompute_num_layers") or 1
             )
+        fusion_kwargs = _fusion_kwargs(ec, self._spec)
+        # Uneven pipeline stages, as Megatron splits them: the first and last
+        # stage's layer counts, the layers between shared evenly. The layer
+        # offsets weights are named by come from Megatron (`_pp_layer_offset`).
+        pp_stage_kwargs: dict = {}
+        for key in (
+            "num_layers_in_first_pipeline_stage",
+            "num_layers_in_last_pipeline_stage",
+        ):
+            if ec.get(key) is not None:
+                pp_stage_kwargs[key] = int(ec[key])
 
         if self._spec.build_config is not None:
+            self._warn_unused_native_options(self._spec.name, pp_stage_kwargs)
             det = ec.get("deterministic_mode")
             tfcfg = self._spec.build_config(
                 hf,
@@ -722,6 +706,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 # dispatchers pass the dense-model config validation that rejects
                 # the default allgather dispatcher under variable_seq_lengths.)
                 variable_seq_lengths=(pp > 1),
+                **pp_stage_kwargs,
+                **fusion_kwargs,
                 **moe_dispatcher_kwargs(
                     ec,
                     tp=tp,
@@ -780,10 +766,6 @@ class MegatronNativeEngine(MegatronBaseEngine):
             ec, tfcfg, ep
         )
         self._expert_load_dump = ec.get("moe_expert_load_dump") or None
-        if ec.get("moe_router_sorted_topk"):
-            if not self._is_moe:
-                raise ValueError("moe_router_sorted_topk needs a MoE model")
-            _sort_router_topk()
 
         if not self._caps.supports_hf_bridge:
             # DSv4 weights come from a torch_dist checkpoint converted offline
@@ -902,10 +884,15 @@ class MegatronNativeEngine(MegatronBaseEngine):
         # optimizer. On the 27B DSv4 slice that is the difference between the
         # bf16 weights alone and another ~330 GB of fp32 master + Adam moments,
         # i.e. between fitting on one GPU and not.
-        # The routing probabilities' dtype changes every forward, a forward-only
-        # engine's included.
-        if ec.get("moe_expert_probs_dtype"):
-            _cast_expert_probs(self.module, str(ec["moe_expert_probs_dtype"]))
+        # Reference forwards share routing precision and top-k with training.
+        # Freeze trainable gates before DDP allocates their gradient buffers.
+        apply_model_build(
+            config=tfcfg,
+            args=ec,
+            model=self.module,
+            is_moe=self._is_moe,
+            names={"moe_training"},
+        )
         if not bool(ec.get("build_optimizer", True)):
             self._ddp = None
             self.optimizer = None
@@ -927,26 +914,25 @@ class MegatronNativeEngine(MegatronBaseEngine):
         oc = self.optimizer_config
         self._clip = float(oc.get("clip_grad", 1.0))
         # A single monolithic coalesced all-gather of the whole param set can hit
-        # a pathological RCCL path. A finite ``bucket_size`` splits it into pipelined
-        # gathers, and ``overlap_param_gather`` defers those behind the next
-        # forward. Both default to the previous behaviour and are opt-in via
-        # megatron_cfg. ``overlap_param_gather`` requires ``overlap_grad_reduce``.
+        # a pathological RCCL path. With ``overlap_grad_reduce`` on, a finite
+        # ``bucket_size`` splits it into pipelined gathers (megatron-core drops
+        # ``bucket_size`` when gradient reduction does not overlap), and
+        # ``overlap_param_gather`` defers those behind the next forward. All
+        # default to the previous behaviour and are opt-in via megatron_cfg.
+        # ``overlap_param_gather`` requires ``overlap_grad_reduce``.
         _bucket = ec.get("ddp_bucket_size", None)
         self._overlap_grad_reduce = bool(ec.get("overlap_grad_reduce", False))
         self._overlap_param_gather = bool(ec.get("overlap_param_gather", False))
         if self._overlap_param_gather and not self._overlap_grad_reduce:
             self._overlap_grad_reduce = True
         ddp_cfg = DistributedDataParallelConfig(
-            grad_reduce_in_fp32=True,
+            grad_reduce_in_fp32=bool(ec.get("grad_reduce_in_fp32", True)),
             overlap_grad_reduce=self._overlap_grad_reduce,
             overlap_param_gather=self._overlap_param_gather,
             use_distributed_optimizer=True,
             average_in_collective=True,
             bucket_size=(int(_bucket) if _bucket else None),
         )
-        if bool(ec.get("freeze_moe_router", False)):
-            _freeze_moe_router(self.module)
-            _skip_frozen_router_wgrad()
         self._ddp = DDP(config=tfcfg, ddp_config=ddp_cfg, module=self.module)
 
         opt_kwargs = {}
@@ -990,6 +976,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             **opt_kwargs,
         )
         self.optimizer = get_megatron_optimizer(opt_cfg, model_chunks=[self._ddp])
+        # Before a colocated rollout sizes its KV cache from what is left free.
+        self.release_grad_buffers()
 
         warmup = int(oc.get("lr_warmup_steps", 10))
         base_lr = float(oc.get("lr", 1e-6))
@@ -1535,21 +1523,18 @@ class MegatronNativeEngine(MegatronBaseEngine):
     def _full_named_params(
         self,
         stack_experts: bool = False,
+        *,
+        sink_rank: int | None = None,
+        consumer_ranks: frozenset[int] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
-        """Stream the full model as (global_name, tensor) on every rank.
+        """Stream weights in stage order. All ranks must drain the stream.
 
-        At PP=1 this is the stage gather. At PP>1 each rank publishes metadata
-        (no gather), then stages take turns broadcasting one tensor at a time.
-        A lookahead queue of this stage's gathered tensors, capped by
-        ``ATOMRL_SYNC_PREFETCH_MB`` (default 1024; 0 disables), is filled
-        while receiving earlier stages and topped up before each of this
-        stage's own broadcasts, so gathers are queued on the GPU ahead of the
-        consumer (e.g. while it waits on a bucket ack). Refills depend only on
-        this stage's tensor sizes and the budget, so every rank in the stage
-        issues the same collectives in the same order -- provided the budget is
-        the same on every rank. It is read from each rank's environment, so the
-        ranks agree on the smallest value set anywhere (with a warning if they
-        differ) before the first refill.
+        By default every rank receives the full model. With an RDMA sink,
+        only that rank receives remote stages. With IPC consumers, PP groups
+        without a consumer keep only their own stage. TP/EP gathers still
+        run on all ranks. Prefetch overlaps local gathers with remote stages.
+        ATOMRL_SYNC_PREFETCH_MB defaults to 1024 and ATOMRL_SYNC_PP_CHUNK_MB
+        to 512. Zero disables prefetch or packing respectively.
         """
         from megatron.core import parallel_state as mpu
 
@@ -1565,7 +1550,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
         gathered_meta: list = [None] * pp
         dist.all_gather_object(gathered_meta, meta_local, group=pp_group)
 
-        budget = self._agreed_prefetch_mb() << 20
+        prefetch_mb, chunk_mb = self._agreed_export_limits_mb()
+        budget = prefetch_mb << 20
         own = self._stage_named_params(recipes)
         queue: deque[tuple[str, torch.Tensor]] = deque()
         queued_bytes = 0
@@ -1584,64 +1570,160 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 queue.append(item)
                 queued_bytes += item[1].numel() * item[1].element_size()
 
+        def _own_next(k, shape, dtype) -> torch.Tensor:
+            nonlocal queued_bytes
+            if queue:
+                name, t = queue.popleft()
+                queued_bytes -= t.numel() * t.element_size()
+            else:
+                name, t = next(own)
+            _prefetch()
+            t = t.contiguous()
+            if (name, tuple(t.shape), t.dtype) != (k, tuple(shape), dtype):
+                raise AssertionError(
+                    f"PP owner produced {(name, tuple(t.shape), t.dtype)}, "
+                    f"metadata said {(k, tuple(shape), dtype)}"
+                )
+            return t
+
+        # Group small expert tensors to amortize broadcast latency.
+        chunk_bytes = chunk_mb << 20
+        if sink_rank is not None:
+            yield from self._stream_to_sink(
+                sink_rank,
+                pp_group,
+                pp_rank,
+                gathered_meta,
+                chunk_bytes,
+                _own_next,
+                _prefetch,
+            )
+            return
+        if consumer_ranks is not None and not any(
+            dist.get_global_rank(pp_group, i) in consumer_ranks for i in range(pp)
+        ):
+            # Nobody in this PP group reads the export, so each stage stays
+            # where it is. Its gathers still run: they are TP / EP collectives
+            # that the consuming ranks of the same stage wait on.
+            yield from own
+            return
         for src in range(pp):
             src_global = dist.get_global_rank(pp_group, src)
             if src != pp_rank:
                 _prefetch()
-            for k, shape, dtype in gathered_meta[src]:
-                if src == pp_rank:
-                    if queue:
-                        name, t = queue.popleft()
-                        queued_bytes -= t.numel() * t.element_size()
+            metas = gathered_meta[src]
+            for group in _pp_chunk_plan(metas, chunk_bytes):
+                if len(group) == 1:
+                    k, shape, dtype = metas[group[0][0]]
+                    if src == pp_rank:
+                        t = _own_next(k, shape, dtype)
                     else:
-                        name, t = next(own)
-                    _prefetch()
-                    t = t.contiguous()
-                    if (name, tuple(t.shape), t.dtype) != (k, tuple(shape), dtype):
-                        raise AssertionError(
-                            f"PP owner produced {(name, tuple(t.shape), t.dtype)}, "
-                            f"metadata said {(k, tuple(shape), dtype)}"
-                        )
-                else:
-                    t = torch.empty(shape, dtype=dtype, device="cuda")
-                dist.broadcast(t, src=src_global, group=pp_group)
-                yield k, t
+                        t = torch.empty(shape, dtype=dtype, device="cuda")
+                    dist.broadcast(t, src=src_global, group=pp_group)
+                    yield k, t
+                    del t
+                    continue
+                flat = _pp_chunk_buffer(group)
+                if src == pp_rank:
+                    # The whole chunk is packed before it goes out.
+                    for _, t in _pp_chunk_pack(flat, metas, group, _own_next):
+                        del t
+                dist.broadcast(flat, src=src_global, group=pp_group)
+                yield from _pp_chunk_views(flat, metas, group)
+                # Retained consumer views own their storage. The generator
+                # need not keep this allocation alive across the next chunk.
+                del flat
 
     @staticmethod
-    def _agreed_prefetch_mb() -> int:
-        """``ATOMRL_SYNC_PREFETCH_MB``, made identical on every rank.
+    def _stream_to_sink(
+        sink, pp_group, pp_rank, gathered_meta, chunk_bytes, own_next, prefetch
+    ):
+        """``_full_named_params`` for an export only ``sink`` (a global rank)
+        consumes, such as the RDMA sender: the whole model reaches the sink and
+        nobody else. Each stage still gathers its own tensors in the same order
+        on every rank; the other stages' members of the sink's PP group send
+        them to it point-to-point, in chunks, and every other rank keeps its
+        stage to itself -- no copies of a stage cross nodes for ranks that
+        throw them away."""
+        pp = dist.get_world_size(pp_group)
+        members = [dist.get_global_rank(pp_group, i) for i in range(pp)]
+        carry = sink in members
+        sink_stage = members.index(sink) if carry else None
+        is_sink = dist.get_rank() == sink
+        for src in range(pp):
+            if src != pp_rank:
+                prefetch()
+            metas = gathered_meta[src]
+            if src == pp_rank:
+                if not carry or src == sink_stage:
+                    for key, shape, dtype in metas:
+                        yield key, own_next(key, shape, dtype)
+                    continue
+                for group in _pp_chunk_plan(metas, chunk_bytes):
+                    if len(group) == 1:
+                        key, shape, dtype = metas[group[0][0]]
+                        tensor = own_next(key, shape, dtype)
+                        dist.send(tensor, dst=sink, group=pp_group)
+                        yield key, tensor
+                        del tensor
+                        continue
+                    flat = _pp_chunk_buffer(group)
+                    # Non-sinks drain the stream. Yield each source now so
+                    # the gather queue does not retain another full chunk.
+                    yield from _pp_chunk_pack(flat, metas, group, own_next)
+                    dist.send(flat, dst=sink, group=pp_group)
+                    del flat
+            elif is_sink:
+                src_global = members[src]
+                for group in _pp_chunk_plan(metas, chunk_bytes):
+                    if len(group) == 1:
+                        k, shape, dtype = metas[group[0][0]]
+                        t = torch.empty(shape, dtype=dtype, device="cuda")
+                        dist.recv(t, src=src_global, group=pp_group)
+                        yield k, t
+                        del t
+                        continue
+                    flat = _pp_chunk_buffer(group)
+                    dist.recv(flat, src=src_global, group=pp_group)
+                    yield from _pp_chunk_views(flat, metas, group)
+                    del flat
 
-        The budget sets how many TP/EP gathers a rank issues between PP
-        broadcasts; ranks of one stage with different budgets issue collectives
-        in different orders and hang. Collective over the default group.
+    @staticmethod
+    def _agreed_export_limits_mb() -> tuple[int, int]:
+        """Agree on the lowest prefetch and PP chunk budgets in one collective.
+
+        Prefetch changes the order of TP/EP gathers. Chunking changes the
+        number of PP transfers. Both have to match on every participant.
         """
-        local = int(os.environ.get("ATOMRL_SYNC_PREFETCH_MB", "1024") or 0)
-        bounds = torch.tensor([local, -local], dtype=torch.int64, device="cuda")
+        prefetch = max(0, int(os.environ.get("ATOMRL_SYNC_PREFETCH_MB", "1024") or 0))
+        chunk = max(0, int(os.environ.get("ATOMRL_SYNC_PP_CHUNK_MB", "512") or 0))
+        bounds = torch.tensor(
+            [prefetch, -prefetch, chunk, -chunk], dtype=torch.int64, device="cuda"
+        )
         dist.all_reduce(bounds, op=dist.ReduceOp.MAX)
-        hi, lo = int(bounds[0]), -int(bounds[1])
-        if hi != lo and dist.get_rank() == 0:
-            logger.warning(
-                "ATOMRL_SYNC_PREFETCH_MB differs across ranks (%d..%d MB); "
-                "using %d MB everywhere",
-                lo,
-                hi,
-                lo,
-            )
-        return lo
+        max_prefetch, neg_prefetch, max_chunk, neg_chunk = bounds.tolist()
+        if dist.get_rank() == 0:
+            for key, hi, lo in (
+                ("ATOMRL_SYNC_PREFETCH_MB", max_prefetch, -neg_prefetch),
+                ("ATOMRL_SYNC_PP_CHUNK_MB", max_chunk, -neg_chunk),
+            ):
+                if hi != lo:
+                    logger.warning(
+                        "%s differs across ranks (%d..%d MB), using %d MB everywhere",
+                        key,
+                        lo,
+                        hi,
+                        lo,
+                    )
+        return -neg_prefetch, -neg_chunk
 
-    def _full_megatron_named_params(self):
-        """Reconstruct the COMPLETE model as (global_name, tensor) on every rank.
+    def _full_megatron_named_params(self, **targets):
+        """Drain the dense export with the consumer rules of _full_named_params."""
+        yield from self._full_named_params(**targets)
 
-        Each colocated rollout replica is TP=1/PP=1 and needs the whole model, so
-        a TP/PP>1 actor rank must gather across both axes: first all-gather within
-        the TP group, then broadcast each stage's (disjoint) params across the PP
-        group. Streams one tensor at a time. Must be called concurrently on all
-        actors (collective)."""
-        yield from self._full_named_params()
-
-    def _full_megatron_named_params_moe(self, stack_experts: bool = False):
-        """Reconstruct the COMPLETE MoE model as (global_name, tensor) on every rank."""
-        yield from self._full_named_params(stack_experts)
+    def _full_megatron_named_params_moe(self, stack_experts: bool = False, **targets):
+        """Drain the MoE export with the consumer rules of _full_named_params."""
+        yield from self._full_named_params(stack_experts, **targets)
 
     def _router_bias_buffers(self):
         """The aux-loss-free load-balancing bias, which is a buffer, not a param.
@@ -1692,7 +1774,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         return out
 
     def get_per_tensor_param(self, **kwargs):
-        """Yield the whole model as (rollout_name, tensor), one tensor at a time.
+        """Yield rollout tensors in order for the configured export consumers.
 
         This is Lazy, and every tensor comes out of a collective, so the caller must
         drain the generator on every rank. Consuming it partially deadlocks.
@@ -1705,9 +1787,13 @@ class MegatronNativeEngine(MegatronBaseEngine):
         _mem_diag_note("weight_sync gather begin")
         # Which gather to use and how to rename on the way out are one decision,
         # owned by the family. See ``model_specs`` for the three implementations.
+        targets = {
+            key: kwargs[key]
+            for key in ("sink_rank", "consumer_ranks")
+            if kwargs.get(key) is not None
+        }
         gen = self._spec.export_weights(
-            self,
-            stack_experts=bool(kwargs.get("stack_experts", False)),
+            self, stack_experts=bool(kwargs.get("stack_experts", False)), **targets
         )
         return _mem_diag_stream("weight_sync gather", gen), None
 
@@ -1738,7 +1824,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
     def _pp_setup_config(self) -> None:
         """Wire the schedule's grad hooks onto the transformer config (once).
 
-        Both hooks are backward-only, so a forward-only engine
+        The hooks are backward-only, so a forward-only engine
         (``build_optimizer=False``) leaves them unset rather than dereferencing
         an optimizer it never built.
         """
@@ -1749,6 +1835,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if self.optimizer is not None:
             self._tfcfg.finalize_model_grads_func = finalize_model_grads
             self._tfcfg.grad_scale_func = self.optimizer.scale_loss
+            if self._overlaps_grad_reduce():
+                # Only the last backward should mark buckets ready. Packed
+                # microbatch counts can change from one update to the next.
+                self._tfcfg.no_sync_func = self._ddp.no_sync
         self._tfcfg.timers = None
         self._pp_cfg_ready = True
 
@@ -2298,7 +2388,23 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 f"See _dsv4_check_topology. TP / PP / EP / DP are available."
             )
 
+    def release_runtime_caches(self) -> None:
+        # The actor calls this, with release_grads_between_updates only, to give
+        # memory to a colocated rollout (when the rollout is set up and before
+        # each weight sync to it), not after an update, so a run whose rollout
+        # is on other workers keeps TE's FP8 copies between updates.
+        super().release_runtime_caches()
+        if self._tfcfg.fp8:
+            self.release_fp8_weight_caches()
+
     def engine_update_policy(self, batch):
+        self.restore_grad_buffers()
+        try:
+            return self._update_policy(batch)
+        finally:
+            self.release_grad_buffers()
+
+    def _update_policy(self, batch):
         if self._spec.pre_forward_check is not None:
             self._spec.pre_forward_check(self)
         if self._caps.requires_pipeline_forward:
@@ -2477,9 +2583,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         _mem_diag_end("update")
         self._nan_scan(losses)
-        update_successful, grad_norm, _ = self.optimizer.step()
+        update_successful, grad_norm, _ = self._step_optimizer()
         _mem_diag_end("update+optstep")
-        if not update_successful:
+        if not update_successful and not self._update_skipped:
             logger.warning("PP optimizer.step reported update_successful=False")
         lr = self._sched_step()
         gn = float(grad_norm) if grad_norm is not None else 0.0
@@ -2488,7 +2594,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         # the (global) grad_norm/lr so the controller's metric averaging isn't
         # diluted with zeros from non-last stages.
         if not self._is_last_stage:
-            return {"grad_norm": gn, "lr": lr}
+            return {"grad_norm": gn, "lr": lr, **self._skip_metrics()}
 
         # Aggregate metrics on the last stage (where losses were computed).
         loss_accum = ppo_kl_sum = ppo_kl_tok = rc_kl_sum = rc_kl_tok = 0.0
@@ -2506,9 +2612,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
             for key in _ON_POLICY_STATS:
                 on_policy_sums[key] += agg[key]
         metrics = {
-            "loss": loss_accum / max(1, n_rows),
+            "loss": _reported_row_loss(
+                loss_accum, n_rows, algo_name, bnt, loss_agg_mode
+            ),
             "lr": lr,
             "grad_norm": gn,
+            **self._skip_metrics(),
         }
         if ppo_kl_tok > 0:
             metrics["ppo_kl_sum"] = ppo_kl_sum

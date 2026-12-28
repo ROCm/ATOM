@@ -1403,7 +1403,7 @@ def recur_tokens(c, k, h, stv, lstride, lrows):
         kdot = [d[0] * kv[0] + d[1] * kv[1] + d[2] * kv[2] + d[3] * kv[3] for d in dec]
         if const_expr(nm > 1):
             # a row's sum on a lane, then every lane all of them: same bits
-            p1, _ = lane_reduce_scatter(kdot, ROW_LANES, lane)
+            p1, _ = lane_reduce_scatter(kdot.__getitem__, nm, ROW_LANES, lane)
             ps = lane_all_gather(p1, nm, ROW_LANES, lane)
         else:
             ps = butterflies(kdot, ROW_LANES)
@@ -1415,7 +1415,7 @@ def recur_tokens(c, k, h, stv, lstride, lrows):
         qdot = [s[0] * qv[0] + s[1] * qv[1] + s[2] * qv[2] + s[3] * qv[3] for s in stv]
         if const_expr(nm > 1):
             # only one lane stores a row's output: no gather
-            o1, orow = lane_reduce_scatter(qdot, ROW_LANES, lane)
+            o1, orow = lane_reduce_scatter(qdot.__getitem__, nm, ROW_LANES, lane)
             os_ = [live0.select(bf16r(o1), fx.Float32(0.0))]
         else:
             os_ = butterflies(qdot, ROW_LANES)

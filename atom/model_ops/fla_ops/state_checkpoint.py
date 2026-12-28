@@ -3,7 +3,9 @@
 
 A target at the end of a row reads its settled runtime state. An interior
 target reads ``h``: GDN supplies chunk snapshots, while Kimi KDA supplies the
-final states of head re-runs. The conv half is a window of the step's input.
+final states of head re-runs, or, cutting the recurrence at the target
+(`kda_ckpt_split`), writes it as an end target right after the block that ends
+there. The conv half is a window of the step's input.
 Both halves are copied into the reserved slot before the next step writes it.
 
 The two halves share everything that varies per target — the row, the
@@ -36,7 +38,7 @@ def _copy_checkpoints_kernel(
     rows,  # [T] batch row of each target
     slots,  # [T] absolute destination slot of each target
     offs,  # [T] token offset of the target within its slice of this step
-    is_end,  # [T] 1 if the target sits AT the end of the row's tokens
+    is_end,  # [T] 1 if the runtime slot holds the target's state now
     runtime_slots,  # [T] the row's runtime slot, the source when is_end
     chunk_offsets,  # [N + 1] first chunk index of each sequence in `h`
     h_rows,  # [T] row of `h` holding each interior target, if HAS_H_ROWS
@@ -142,9 +144,10 @@ def write_state_checkpoints(
     which is silently wrong — hence the single entry point.
 
     ``is_end`` picks the SSM source per target: 0 reads an interior snapshot
-    from ``h``, 1 reads ``runtime_slots[i]`` (a
-    position at the end of the row's tokens, which is only ever in the runtime
-    slot). The conv half is the same window slice either way.
+    from ``h``, 1 reads ``runtime_slots[i]``: a position at the end of the
+    row's tokens, or one the recurrence was cut at and has just reached
+    (`kda_ckpt_split`), held only in the runtime slot. The conv half is the same
+    window slice of the step's input either way.
 
     ``conv_state_len`` is ``conv_kernel - 1`` and is passed, not read off
     ``conv_state``: the pool is ``conv_kernel - 1 + num_spec`` wide for the
@@ -165,7 +168,8 @@ def write_state_checkpoints(
     When snapshots are needed, ``interior_state_snapshots`` plans those rows
     and the chunk kernel fills the ``h_snap`` buffer allocated by
     ``GatedDeltaNet``; pass that buffer as ``h`` with the planned ``h_rows``.
-    Kimi KDA instead supplies head re-runs' final states with explicit rows.
+    Kimi KDA instead supplies head re-runs' final states with explicit rows,
+    or writes each target as an end target where it cuts the recurrence.
     Without ``h_rows`` the row is the chunk boundary,
     ``chunk_offsets[row] + off // chunk``.
 

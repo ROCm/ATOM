@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2025-2026 ATOM Project Contributors
 
-"""The lowest-id tile argmax every argmax and race kernel shares: the greedy
-DSpark draft (`dspark_markov_argmax`) and the lossless sampling kernels
-(`spec_sampling`), so their picks agree bit for bit."""
+"""The lowest-id tile argmax the Triton greedy DSpark Markov kernels share
+(`dspark_markov_argmax`, `dspark_markov_persistent`), so their picks of equal
+logits agree bit for bit. The lossless sampling kernels (`spec_sampling`,
+FlyDSL) keep the lowest id at a max too, in their own code."""
 
 import triton
 import triton.language as tl

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """MiniMax-H3 stage wiring for all three tasks, on CPU with stubs:
 t2va end to end, fl2va keyframe conditioning, and the ref2va layout and its
@@ -86,7 +87,7 @@ def tiny_arch() -> MiniMaxH3DiTArchConfig:
 class StubTextEncoder:
     """Deterministic stand-in for Qwen3-VL.
 
-    Seeded on purpose: with unseeded draws the tiny stub DiT downstream
+    Seeded on purpose: with unseeded samples the tiny stub DiT downstream
     occasionally produces non-finite velocities and the whole pipeline test
     fails a few runs in a hundred, which reads as a pipeline bug rather than a
     fixture one.
@@ -146,7 +147,7 @@ class StubAudioVAE(nn.Module):
 
 
 def build_t2va_pipeline(tmp_path, *, duration=0.5, steps=3):
-    # Seed the DiT's random init: an unlucky draw sends the tiny stub model's
+    # Seed the DiT's random init: an unlucky sample sends the tiny stub model's
     # velocities non-finite and the sampler's finiteness assertion fires, which
     # looks like a pipeline bug but is only the fixture.
     torch.manual_seed(20260807)
@@ -776,7 +777,7 @@ class RecordingVideoVAE(nn.Module):
 
 
 class RecordingAudioVAE(nn.Module):
-    """Mimics the reference's mean-encode path: encoder -> mean_proj, no draw."""
+    """Mimics the reference's mean-encode path: encoder -> mean_proj, no sampling."""
 
     def __init__(self):
         super().__init__()

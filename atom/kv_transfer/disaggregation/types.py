@@ -33,9 +33,9 @@ def kv_config_has_producer(kv_config: object) -> bool:
 
     Both the scheduler and the model runner branch on this: a producer
     prefills and hands the request off after one token, so it never
-    speculates. It still defers output unless PP > 1 or its attention keeps
-    recurrent state (`defers_output`; `ATOM_PD_PRODUCER_DEFER_OUTPUT=1` defers
-    that one too): a deferred handoff request (`max_tokens` 1) is held while
+    speculates. It still defers output unless PP > 1, `--enable-dwdp` is on,
+    or its attention keeps recurrent state (`defers_output`;
+    `ATOM_PD_PRODUCER_DEFER_OUTPUT=1` defers that last one too): a deferred handoff request (`max_tokens` 1) is held while
     its T0 is in flight and is not decoded on P
     (`Scheduler._inflight_token_block`).
     """
@@ -455,6 +455,10 @@ class KVTransferTensors:
     # Per slot region, whether every TP rank holds the same unit (ReplaySSM's
     # cursor), so a peer at any TP size takes it whole instead of a shard.
     slot_region_tp_replicated: list[bool] | None = None
+    # Muse Spark's hybrid KV with the window checkpoint: the reader of a window image's PAGE units that the Store offload worker gathers a tail with
+    # (`SwaWindowExport`, bound by the worker to its tail codec). Untyped to keep this module free of model-engine imports; None elsewhere. Appended
+    # for positional compatibility.
+    window_export: object | None = None
     # Scheduler blocks the PAGE regions are addressed in. `init=False` because
     # a backend cannot answer it: `req.block_ids` is the scheduler's id space,
     # and a backend counts in its own page -- a different unit even where it is

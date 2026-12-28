@@ -72,7 +72,7 @@ def hf_init_context(
     return init_empty_weights(include_buffers=False)
 
 
-def validate_model_layout(model: nn.Module) -> None:
+def validate_model_layout(model: nn.Module, *, require_source: bool = True) -> None:
     """Check structure and aliases before entering tensor collectives."""
     aliases: dict[int, str] = {}
     params = []
@@ -85,7 +85,7 @@ def validate_model_layout(model: nn.Module) -> None:
     ]
     layout = (params, buffers)
     invalid_source = []
-    if dist.get_rank() == 0:
+    if require_source and dist.get_rank() == 0:
         invalid_source = [
             name
             for name, value in list(model.named_parameters())

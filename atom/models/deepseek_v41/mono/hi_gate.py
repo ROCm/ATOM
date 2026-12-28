@@ -3,14 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Whether DeepSeek-V4.1's high-interactivity (hi) monokernels serve this deployment (``ATOM_DSV41_MONO_HI``).
 
-- "auto" (the default): on for exactly the deployment they are built for, gfx950 (MI355X, every CU) at TP2, TP4 or
-  TP8 (``SERVED_TPS``) without DP attention, a bf16 KV cache with the FP4 index cache (either gfx950 layout,
+- "0" (the default): never; ATOM's own mono decode.
+- "1": on, for exactly the deployment they are built for, gfx950 (MI355X, every CU) at TP2, TP4 or TP8
+  (``SERVED_TPS``) without DP attention, a bf16 KV cache with the FP4 index cache (either gfx950 layout,
   ``INDEX_LAYOUTS``), ATOM's 128-token V4.1 pages, the DSpark draft with its 5 drafts, ATOM's Engram runtime on its
   UVA lookup with overlap staging, no KV transfer, a context up to ``MAX_CTX`` (the programs' context bucket),
-  DeepSeek-V4.1-Flash's geometry and FlyDSL installed. Any other deployment keeps ATOM's own mono decode, unchanged,
-  with one info line saying why.
-- "1": the same, but a deployment they do not serve is an error (raised, naming why).
-- "0": never.
+  DeepSeek-V4.1-Flash's geometry and FlyDSL installed. Any other deployment is an error (raised, naming why).
 
 Decided once, at ``install_mono_decode`` (after the refusals mono's two paths share, ``config.config_refusal``; ATOM's
 own kernels' refusals, ``config.atom_refusal``, come after it and leave the hi path alone), before anything
@@ -30,7 +28,7 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-MODES = ("auto", "1", "0")
+MODES = ("1", "0")
 # the tensor-parallel sizes the hi programs are built for (MI355X, the validated configurations; at TP8 ATOM's own path
 # starts on gfx950 through the shared expert's in-place K pad, 288 -> 320, ``linear.fp8_group32_k_pad_align``, which
 # goes away with ROCm/aiter#7967)
@@ -175,18 +173,14 @@ def _plain(value):
 
 
 def decide(atom_config, drafter, metadata_builder, dp_ranks: int) -> bool:
-    """True when the hi monokernels serve this deployment; one info line when "auto" leaves it on ATOM's path. Raises
-    under "1" when they cannot serve it."""
-    m = mode()
-    if m == "0":
+    """True under "1" (raises when the hi monokernels cannot serve this deployment); False under "0", with one info
+    line."""
+    if mode() == "0":
         log_once(logging.INFO, "V4.1 mono hi off: ATOM_DSV41_MONO_HI=0")
         return False
     why = refusal(atom_config, drafter, metadata_builder, dp_ranks)
-    if not why:
-        return True
-    if m == "1":
+    if why:
         raise RuntimeError(
             f"ATOM_DSV41_MONO_HI=1, but the hi path does not serve this deployment: {why}"
         )
-    log_once(logging.INFO, "V4.1 mono hi off: %s; ATOM's mono path", why)
-    return False
+    return True

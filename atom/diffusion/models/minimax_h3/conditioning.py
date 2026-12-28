@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """MiniMax-H3 conditioning: turning images, audio and video into packed rows.
 
@@ -51,7 +52,7 @@ def imgvid_cond_noise_aug_rows(
     """Noise-augment packed visual conditioning rows ``[n, 96]``.
 
     ``condition_shapes`` holds ``(latent_t, latent_h, latent_w)`` per condition
-    in packed order. The number of conditions is itself part of the noise draw
+    in packed order. The number of conditions is itself part of the noise sample
     length, so adding a second keyframe changes the first one's noise.
     """
     noise_aug = _check_noise_aug(noise_aug)
@@ -96,17 +97,17 @@ def imgvid_cond_noise_aug_rows(
     out: list[torch.Tensor] = []
     offset = 0
     for latent_t, latent_h, latent_w in shapes:
-        draw_t = target_latent_t + num_conditions
-        if draw_t < latent_t:
+        noise_t = target_latent_t + num_conditions
+        if noise_t < latent_t:
             raise ValueError(
-                f"condition latent_t {latent_t} exceeds the noise draw length "
-                f"{draw_t}"
+                f"condition latent_t {latent_t} exceeds the noise sample length "
+                f"{noise_t}"
             )
         generator = torch.Generator(device="cpu").manual_seed(int(seed))
         noise = torch.randn(
             1,
             LATENT_CHANNELS,
-            draw_t,
+            noise_t,
             latent_h,
             latent_w,
             generator=generator,
@@ -489,7 +490,7 @@ def encode_reference_audio_rows(
     """Audio file -> ``{"rows": [2*T, 32] fp32 cpu, "ref_audio_t", "duration"}``.
 
     Uses the posterior **mean**, not a sample: unlike the video VAE there is no
-    seeded draw here, and calling ``encode`` (which samples) instead would give
+    seeded sample here, and calling ``encode`` (which samples) instead would give
     plausible-but-different conditioning.
     """
     device = next(audio_vae.parameters()).device

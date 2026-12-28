@@ -15,7 +15,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from atomrl.core.config import AtomRLConfig
+from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, AtomRLConfig
+from atomrl.core.types import GenerationBackend
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,46 @@ _BEFORE_THE_FORWARD = (
 )
 
 OPTIONS: dict[str, Option] = {
+    **{
+        f"policy.training.megatron_cfg.{field}": Option(
+            lambda cfg, name=field: bool(
+                getattr(cfg.policy.training.megatron_cfg, name)
+            ),
+            lambda cfg, path: _megatron_native(cfg, path) and path.on_ray,
+            "RLTrainer with Ray and policy.training_backend='megatron_native'",
+        )
+        for field in MEGATRON_NATIVE_ONLY_OPTIONS
+    },
+    "policy.training.megatron_cfg.reference_weights_on_cpu with reference KL": Option(
+        lambda cfg: cfg.policy.training.megatron_cfg.reference_weights_on_cpu
+        and cfg.algorithm.reference_kl_coeff > 0.0,
+        lambda cfg, path: cfg.controller.ray.ref_in_actor,
+        "controller.ray.ref_in_actor=true to hold the actor's reference snapshot on the host",
+    ),
+    "policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs with score centering": Option(
+        lambda cfg: cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs
+        and cfg.algorithm.score_centering.enabled,
+        _never,
+        "algorithm.score_centering.enabled=false: the mask drops a token but keeps "
+        "its sampler head, which score centering still reads",
+    ),
+    "policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs without rollout log-probs": Option(
+        lambda cfg: cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs,
+        lambda cfg, path: path.rollout == "ray_http"
+        and cfg.policy.generation.vllm_cfg.calculate_log_probs,
+        "the rollout log-probs, which only the Ray rollout with "
+        "transport=ray_http returns, and only with "
+        "policy.generation.vllm_cfg.calculate_log_probs=true; without them the "
+        "option would mask nothing",
+    ),
+    "policy.training.megatron_cfg.ddp_bucket_size without overlap_grad_reduce": Option(
+        lambda cfg: bool(cfg.policy.training.megatron_cfg.ddp_bucket_size)
+        and not cfg.policy.training.megatron_cfg.overlap_grad_reduce,
+        _never,
+        "policy.training.megatron_cfg.overlap_grad_reduce=true: megatron-core's "
+        "DistributedDataParallel drops bucket_size when gradient reduction does "
+        "not overlap",
+    ),
     "policy.lr_warmup_init": Option(
         lambda cfg: cfg.policy.lr_warmup_init != 0.0,
         _megatron_native,
@@ -193,6 +234,28 @@ def check_setup(cfg: AtomRLConfig, path: TrainerPath) -> None:
     KL to its loss (``kl_coeff`` above 0), a ``kl_penalty`` that loss cannot
     form."""
     refuse_unhonoured(cfg, path)
+    is_atom_rl = (
+        path.trainer == "rl"
+        and cfg.policy.generation_backend.lower() == GenerationBackend.ATOM.value
+    )
+    # The one check: RLTrainer.setup runs this before any weight sync.
+    if (
+        is_atom_rl
+        and cfg.weight_sync.enabled
+        and cfg.weight_sync.resolve_fp8_quantize()
+    ):
+        raise ValueError(
+            "ATOM weight sync does not support trainer-side FP8 quantization. "
+            "Use inference-side quantization or a supported vLLM FP8 rollout."
+        )
+    if is_atom_rl and path.rollout == "ray_http" and not cfg.weight_sync.enabled:
+        sleep = cfg.policy.generation.vllm_cfg
+        if sleep.enable_sleep_mode and int(sleep.sleep_level) >= 2:
+            raise ValueError(
+                "Ray ATOM cannot discard weights with weight_sync.enabled=false. "
+                "Use policy.generation.vllm_cfg.sleep_level=1 for KV-only sleep "
+                "or disable sleep mode."
+            )
     if cfg.algorithm.reference_kl_coeff > 0.0:
         from atomrl.algorithms.loss_functions import reference_kl_kind
 

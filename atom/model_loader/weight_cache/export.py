@@ -39,6 +39,9 @@ from atom.model_loader.weight_utils import swap_param
 
 _DEEP_DEPTH = 6  # how far below a module the fingerprints of unwalked objects go
 _STATE = ("atom", "aiter")  # the packages whose globals process_snapshot covers
+# The place of a daemon's drafter among the places of its plan (its modules
+# are at DRAFT_PLACE.<their path in the drafter>), which EPLB moves experts at.
+DRAFT_PLACE = "<drafter>"
 
 
 def snapshot(model: nn.Module, config=None) -> dict:

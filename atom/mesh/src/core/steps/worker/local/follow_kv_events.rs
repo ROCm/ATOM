@@ -1,10 +1,10 @@
 //! With `--kv-events`, the KV event stream of each worker registered by rank (and of a
 //! worker of one rank) is followed from its registration to its removal, at the endpoint
-//! the worker reports for the rank: at `/kv_event_sources` (ROCm/ATOM#3275), or, an ATOM
-//! gRPC worker, in its GetServerInfo. The rank reads meanwhile the store it reports
-//! offloading to. A worker of several ranks that is registered as one worker (its pool is
-//! left out of `--dp-aware-pools`, or the router is not DP-aware) has none of them
-//! followed: one worker follows one rank.
+//! the worker reports for the rank: at `/kv_event_sources` (ROCm/ATOM#3275; vLLM serves it
+//! too), or, an ATOM gRPC worker, in its GetServerInfo. The rank reads meanwhile the store
+//! it reports offloading to. A worker of several ranks that is registered as one worker
+//! (its pool is left out of `--dp-aware-pools`, or the router is not DP-aware) has none of
+//! them followed: one worker follows one rank.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -82,7 +82,7 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         if sources.is_empty() {
             warn!(
                 worker = first.base_url(),
-                "The engine has KV events off (ATOM_KV_EVENTS_ENABLE), or its publisher is null"
+                "The engine has KV events off (ATOM_KV_EVENTS_ENABLE, vLLM --kv-events-config), or its publisher is null"
             );
             return Ok(StepResult::Skip);
         }
@@ -143,7 +143,8 @@ pub(super) async fn read_sources(
     match worker.connection_mode() {
         ConnectionMode::Http => {
             let api_key = worker.api_key().as_deref();
-            Some(source::fetch(&app_context.client, worker.base_url(), api_key).await)
+            let profile = app_context.backend_profile;
+            Some(source::fetch(&app_context.client, worker.base_url(), api_key, profile).await)
         }
         ConnectionMode::Grpc { .. } if worker.is_atom() => Some(atom_grpc_sources(worker).await),
         ConnectionMode::Grpc { .. } => None,

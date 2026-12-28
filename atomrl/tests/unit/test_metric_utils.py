@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import torch
@@ -55,3 +56,25 @@ def test_a_response_only_mask_needs_no_budget() -> None:
     metrics = compute_data_metrics(batch, use_critic=False)
 
     assert metrics["response_length/clip_ratio"] == 0.5
+
+
+def test_an_empty_selection_leaves_its_statistics_out() -> None:
+    # Every response was rejected: no token defines an advantage, a return or
+    # a value, so the rank reduction must not receive a NaN for them.
+    batch = DataProto(
+        tensors={
+            "response_mask": torch.zeros(2, 3),
+            "rewards": torch.tensor([1.0, 0.0]),
+            "advantages": torch.tensor([0.5, -0.5]),
+            "returns": torch.ones(2, 3),
+            "values": torch.ones(2, 3),
+        },
+        meta={},
+    )
+
+    metrics = compute_data_metrics(batch, use_critic=True)
+
+    gone = ("critic/advantages/", "critic/returns/", "critic/values/")
+    assert not [k for k in metrics if k.startswith(gone)]
+    assert metrics["critic/score/mean"] == 0.5
+    assert all(math.isfinite(v) for v in metrics.values())

@@ -1294,6 +1294,9 @@ def test_failed_report_for_an_allocated_early_source_aborts_it(
     _ack(p, b)  # D reached B: not aborted, no longer tracked
     assert a.status == SequenceStatus.ABORTED
     assert b.status == SequenceStatus.RUNNING
+    # Recorded for the scheduler: one still waiting on a load leaves the queue
+    # at the next tick's start. The record is taken once.
+    assert p.take_aborted_waiting() == [a] and p.take_aborted_waiting() == []
     _ack(p, a, succeeded=False)  # a repeated report changes nothing more
     assert not p._early_sources and not p._spec_pins
 

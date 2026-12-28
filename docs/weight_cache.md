@@ -57,7 +57,7 @@ later, is its own as without the cache, and a `load` writes none of it (see
 
 A launch goes without the cache, with a warning, and loads from disk:
 
-- with `--fake-eplb`, pipeline parallelism, sequence parallelism
+- with `--fake-eplb`, `--enable-dwdp`, pipeline parallelism, sequence parallelism
   (`--sequence-parallel-size` above 1), streaming online quantization
   (`ATOM_ONLINE_QUANT_STREAMING=1`), multi-node DP or TP, or a custom runner
   (`ATOM_PRELOAD=daemon` fails instead; a daemon already on those GPUs stays
