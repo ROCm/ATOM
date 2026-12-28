@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Column views of the gate and beta give the result of their copies."""
+"""Strided views of the gate and beta give the result of their packed copies."""
 
 import pytest
 import torch
@@ -59,5 +59,53 @@ def test_strided_gate_and_beta_match_contiguous(lens, head_step, is_kda):
 
     out, state = run(gate, beta)
     want_out, want_state = run(gate.contiguous(), beta.contiguous())
+    assert torch.equal(out, want_out)
+    assert torch.equal(state, want_state)
+
+
+@pytest.mark.parametrize("layout", ["rows_of_3", "rows_of_1", "tokens_first"])
+@pytest.mark.parametrize("is_kda", [True, False], ids=["kda", "gdn"])
+def test_batched_gate_and_beta_match_contiguous(layout, is_kda):
+    """No cu_seqlens. The views are cut out of 20 tokens, so that a wrong token
+    stride stays inside the tensor."""
+    torch.manual_seed(0)
+    bf16 = {"device": DEV, "dtype": torch.bfloat16}
+
+    def cut(x):
+        if layout == "tokens_first":
+            return x.view(5, 4, *x.shape[1:])[:1].transpose(0, 1)
+        return x.view(4, 5, *x.shape[1:])[:, : int(layout[-1])]
+
+    gate = cut(torch.randn(20, *((HV, D) if is_kda else (HV,)), **bf16))
+    beta = cut(torch.randn(20, HV, **bf16))
+    N, T = beta.shape[:2]
+    q, k, v = (torch.randn(N, T, HV, D, **bf16) for _ in range(3))
+    A_log = torch.randn(HV, device=DEV)
+    dt_bias = torch.randn(HV * D if is_kda else HV, device=DEV)
+    ckpt = torch.randn(N, HV, D, D, device=DEV) * 0.1
+    slots = torch.arange(N, device=DEV, dtype=torch.int32)
+    slots = slots.view(-1, 1).expand(-1, T).contiguous()
+
+    def run(a, b):
+        return fused_sigmoid_gating_delta_rule_update(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            q,
+            k,
+            v,
+            initial_state=ckpt.clone(),
+            ssm_state_indices=slots,
+            use_qk_l2norm_in_kernel=True,
+            is_kda=is_kda,
+            lower_bound=-5.0 if is_kda else None,
+        )
+
+    out, state = run(gate, beta)
+    # .contiguous() keeps the strides of a one-token batch, so copy by hand.
+    want_out, want_state = run(
+        *(x.flatten(0, 1).clone().view(x.shape) for x in (gate, beta))
+    )
     assert torch.equal(out, want_out)
     assert torch.equal(state, want_state)

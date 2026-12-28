@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""fused_sigmoid_gating reads views of the gate and beta at the right addresses.
+"""What the fused_sigmoid_gating wrapper gives its kernel for views of the gate
+and beta. No GPU: the kernel is replaced by a recorder.
 
-No GPU: the wrapper runs with a stand-in for the kernel, and the kernel's own
-start address lines are evaluated for the tensors and strides it was given.
+The kernel finds token j of all batch rows at j * stride_a_token in `a`, with the
+values of one token dense, and `b` alike. A view that fits is not copied.
 """
 
-import ast
 from collections import defaultdict
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,37 +17,49 @@ import torch
 from aiter_stub import atom_under_stubs
 
 KERNEL = "fused_sigmoid_gating_delta_rule_update_kernel"
-SOURCE = (
-    Path(__file__).resolve().parents[2]
-    / "atom/model_ops/fla_ops/fused_sigmoid_gating.py"
-)
 HV, D = 3, 8
-LENS = [4, 1, 3, 4]
-T = sum(LENS)
-BETA_COL = 4 * HV * D
+N = 4
 TRITON = SimpleNamespace(
     next_power_of_2=lambda n: 1 << (n - 1).bit_length(),
     cdiv=lambda a, b: -(-a // b),
 )
+# Cuts of 24 rows of tokens. Uneven: no single token stride fits all batch rows.
+WITH_CU_SEQLENS = {
+    "varlen": lambda x: x[None, :12],
+    "varlen_2d": lambda x: x[:12],
+}
+EVEN = {
+    "batch": lambda x: x[:12].unflatten(0, (N, 3)),
+    "rows_of_1": lambda x: x[:20].unflatten(0, (N, 5))[:, :1],
+    "tokens_first": lambda x: x[:20].unflatten(0, (5, N))[:1].transpose(0, 1),
+}
+UNEVEN = {
+    "rows_of_3": lambda x: x[:20].unflatten(0, (N, 5))[:, :3],
+    "every_2nd_row": lambda x: x[:24].unflatten(0, (2 * N, 3))[::2],
+}
+CUTS = WITH_CU_SEQLENS | EVEN | UNEVEN
 
 
-def _start_addresses():
-    """The kernel's p_a for GDN, its p_a for KDA, and its p_b."""
-    found = [
-        node
-        for node in ast.walk(ast.parse(SOURCE.read_text(encoding="utf-8")))
-        if isinstance(node, ast.Assign)
-        and getattr(node.targets[0], "id", None) in ("p_a", "p_b")
-    ]
-    found.sort(key=lambda node: node.lineno)
-    assert [node.targets[0].id for node in found] == ["p_a", "p_a", "p_b"]
-    return [compile(ast.Expression(n.value), str(SOURCE), "eval") for n in found]
+def _views(cut, columns, is_kda):
+    """A gate and a beta: packed, columns of a wider tensor, or with gaps."""
+    step = 2 if columns == "gaps" else 1
+    gate_size = HV * D if is_kda else HV
+    if columns == "packed":
+        gate = torch.arange(24 * gate_size).view(24, -1)
+        beta = torch.arange(24 * HV).view(24, -1)
+    else:
+        fused = torch.arange(24 * 4 * HV * D).view(24, -1)
+        gate, beta = fused[:, : step * gate_size], fused[:, -step * HV :]
+    gate, beta = CUTS[cut](gate), CUTS[cut](beta)[..., ::step]
+    if is_kda:
+        return gate.unflatten(-1, (HV, step * D))[..., :D], beta
+    return gate[..., ::step], beta
 
 
-def _launch(a, b, is_kda):
+def _launch(a, b, is_kda, batch, cu_seqlens):
     """The arguments the wrapper gives the kernel."""
     given = {}
-    q, k, v = torch.zeros(3, 1, T, HV, D)
+    q, k, v = torch.zeros(3, *batch, HV, D)
     with atom_under_stubs() as load:
         module = load("atom.model_ops.fla_ops.fused_sigmoid_gating")
         with (
@@ -63,53 +74,38 @@ def _launch(a, b, is_kda):
                 q,
                 k,
                 v,
-                initial_state=torch.zeros(len(LENS), HV, D, D),
-                cu_seqlens=torch.tensor([0] + LENS).cumsum(0),
+                initial_state=torch.zeros(N, HV, D, D),
+                cu_seqlens=cu_seqlens,
                 is_kda=is_kda,
             )
     return given
 
 
-@pytest.mark.parametrize("gap", ["no_gap", "gate_gap", "beta_gap"])
+@pytest.mark.parametrize("columns", ["packed", "columns", "gaps"])
+@pytest.mark.parametrize("cut", CUTS)
 @pytest.mark.parametrize("is_kda", [True, False], ids=["kda", "gdn"])
-def test_views_are_read_at_their_own_addresses(is_kda, gap):
-    gate_step, beta_step = 1 + (gap == "gate_gap"), 1 + (gap == "beta_gap")
-    fused = torch.arange(T * (BETA_COL + 2 * HV)).view(T, -1)
-    if is_kda:
-        a = fused[:, BETA_COL - gate_step * HV * D : BETA_COL]
-        a = a.view(1, T, HV, gate_step * D)[..., :D]
+def test_kernel_gets_every_token_at_its_stride(is_kda, cut, columns):
+    a, b = _views(cut, columns, is_kda)
+    if cut in WITH_CU_SEQLENS:
+        batch, cu_seqlens = (1, 12), torch.tensor([0, 4, 5, 8, 12])
     else:
-        a = fused[:, : gate_step * HV : gate_step].unsqueeze(0)
-    b = fused[:, BETA_COL : BETA_COL + beta_step * HV : beta_step].unsqueeze(0)
+        batch, cu_seqlens = b.shape[:2], None
 
-    given = _launch(a, b, is_kda)
-    if gate_step == 1:
-        assert given["a"] is a, "a gate with dense heads needs no copy"
-    if beta_step == 1:
-        assert given["b"] is b, "a beta with dense heads needs no copy"
+    given = _launch(a, b, is_kda, batch, cu_seqlens)
 
-    gdn_gate, kda_gate, beta = _start_addresses()
-    for name, view, start in (
-        ("a", a, kda_gate if is_kda else gdn_gate),
-        ("b", b, beta),
-    ):
-        memory = given[name].new_empty(0).set_(given[name].untyped_storage())
-        stride = given[f"stride_{name}_token"]
-        bos = 0
-        for length in LENS:
-            for i_hv in range(HV):
-                values = {
-                    name: given[name].storage_offset(),
-                    "bos": bos,
-                    "i_hv": i_hv,
-                    "HV": HV,
-                    "K": D,
-                    "o_k": torch.arange(D),
-                    f"stride_{name}_token": stride,
-                }
-                p = eval(start, values)
-                for i_t in range(length):
-                    want = view[0, bos + i_t, i_hv]
-                    got = memory[p + i_t * stride]
-                    assert torch.equal(got, want), f"token {bos + i_t} of {name}"
-            bos += length
+    assert (given["B"], given["T"], given["N"]) == (*batch, N)
+    for name, view, dense in (("a", a, (D, 1) if is_kda else (1,)), ("b", b, (1,))):
+        passed, stride = given[name], given[f"stride_{name}_token"]
+        tokens = view.reshape(-1, *view.shape[-len(dense) :])
+        read = passed.as_strided(tokens.shape, (stride, *dense))
+        assert torch.equal(read, tokens), f"{name} is not at its token stride"
+        shared = passed.data_ptr() == view.data_ptr()
+        assert shared == (cut not in UNEVEN and columns != "gaps"), f"copy of {name}"
+        if shared and cut in WITH_CU_SEQLENS:
+            assert passed is view, f"{name} needs no new view"
+
+
+def test_cu_seqlens_takes_one_batch_row():
+    a, b = _views("batch", "packed", True)
+    with pytest.raises(ValueError, match="batch size"):
+        _launch(a, b, True, (N, 3), torch.tensor([0, 1, 2, 3]))

@@ -231,7 +231,7 @@ def fused_sigmoid_gating_delta_rule_update(
         `fused_recurrent_kda` USE_LOWER_BOUND branch. Pair with is_kda=True so
         `a`/`dt_bias` are read as per-K-channel vectors (KDA's diagonal decay).
     """
-    B, T, H, K, V = *k.shape, v.shape[-1]
+    B, T, H, K, V = *q.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     # State-bandwidth bound: a 2-byte state wants twice the V per block to keep
@@ -244,9 +244,12 @@ def fused_sigmoid_gating_delta_rule_update(
     num_stages = 3
     num_warps = 4
 
-    if cu_seqlens is not None and q.shape[0] != 1:
+    if cu_seqlens is None:
+        # The kernel reads the batch rows as one run of evenly spaced tokens.
+        a, b = a.flatten(0, -3 if is_kda else -2), b.flatten(0, -2)
+    elif B != 1:
         raise ValueError(
-            f"The batch size is expected to be 1 rather than {q.shape[0]}"
+            f"The batch size is expected to be 1 rather than {B}"
             f" when using `cu_seqlens`. Please flatten variable-length"
             f" inputs before processing."
         )
@@ -285,11 +288,14 @@ def fused_sigmoid_gating_delta_rule_update(
             and ssm_state_indices_in.stride() == ssm_state_indices.stride()
         ), "ssm_state_indices_in must match ssm_state_indices in shape and stride"
 
+    a_stride, b_stride = a.stride(), b.stride()
     # Column views need no copy when each token's head/channel row is dense.
-    if a.stride(-1) != 1 or (is_kda and a.stride(-2) != K):
+    if a_stride[-1] != 1 or (is_kda and a_stride[-2] != K):
         a = a.contiguous()
-    if b.stride(-1) != 1:
+        a_stride = a.stride()
+    if b_stride[-1] != 1:
         b = b.contiguous()
+        b_stride = b.stride()
 
     grid = (NK, NV, N * HV)
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
@@ -320,10 +326,10 @@ def fused_sigmoid_gating_delta_rule_update(
         V=V,
         BK=BK,
         BV=BV,
-        # Per-token stride of `a`: GDN gate is [B, T, HV] (T stride = stride(-2));
-        # KDA gate is per-K-channel [B, T, HV, K], so the token stride is stride(-3).
-        stride_a_token=a.stride(-3) if is_kda else a.stride(-2),
-        stride_b_token=b.stride(-2),
+        # Per-token stride of `a`: a GDN gate is [..., HV], a KDA gate has one value
+        # per K channel, [..., HV, K].
+        stride_a_token=a_stride[-3] if is_kda else a_stride[-2],
+        stride_b_token=b_stride[-2],
         stride_init_state_token=stride_init_state_token,
         stride_final_state_token=stride_final_state_token,
         stride_indices_seq=stride_indices_seq,
