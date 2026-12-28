@@ -19,18 +19,12 @@ from typing import Any
 import torch
 from torch import nn
 
+from atomrl.utils.checkpoint import sha256_file
+
 logger = logging.getLogger(__name__)
 
 DRAFT_CHECKPOINT_VERSION = 4
 DISTRIBUTED_DRAFT_CHECKPOINT_VERSION = 1
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _stable_checkpoint_identity(
@@ -773,7 +767,7 @@ class DraftTrainer:
                     {
                         "filename": item.name,
                         "size": item.stat().st_size,
-                        "sha256": _sha256_file(item),
+                        "sha256": sha256_file(item),
                     }
                     for item in sorted(final_dir.iterdir())
                     if item.is_file()
@@ -844,7 +838,7 @@ class DraftTrainer:
             raise FileNotFoundError(
                 f"missing distributed draft checkpoint manifest: {manifest_path}"
             )
-        manifest_sha256 = _sha256_file(manifest_path)
+        manifest_sha256 = sha256_file(manifest_path)
         if (
             expected_manifest_sha256 is not None
             and manifest_sha256 != expected_manifest_sha256
@@ -891,7 +885,7 @@ class DraftTrainer:
             if not payload.is_file() or payload.stat().st_size != metadata.get("size"):
                 raise ValueError(f"distributed draft payload size mismatch: {filename}")
             expected_digest = metadata.get("sha256")
-            if expected_digest is not None and _sha256_file(payload) != expected_digest:
+            if expected_digest is not None and sha256_file(payload) != expected_digest:
                 raise ValueError(
                     f"distributed draft payload digest mismatch: {filename}"
                 )
@@ -1012,7 +1006,7 @@ class DraftTrainer:
         return {
             "filename": final_path.name,
             "size": path.stat().st_size,
-            "sha256": _sha256_file(path),
+            "sha256": sha256_file(path),
         }
 
     def _verify_payload_integrity(
@@ -1075,7 +1069,7 @@ class DraftTrainer:
                     f"checkpoint={metadata.get('size')!r}, current={actual_size}"
                 )
             expected_digest = metadata.get("sha256")
-            actual_digest = _sha256_file(payload_path)
+            actual_digest = sha256_file(payload_path)
             if expected_digest != actual_digest:
                 raise ValueError(f"draft checkpoint payload digest mismatch for {name}")
         return resolved
@@ -1168,7 +1162,7 @@ class DraftTrainer:
             raise FileNotFoundError(
                 f"missing draft checkpoint manifest: {paths['manifest']}"
             )
-        manifest_sha256 = _sha256_file(paths["manifest"])
+        manifest_sha256 = sha256_file(paths["manifest"])
         if (
             expected_manifest_sha256 is not None
             and manifest_sha256 != expected_manifest_sha256

@@ -1217,6 +1217,9 @@ class CriticConfig:
 class CheckpointConfig:
     checkpoint_dir: str = "results/default"
     save_steps: int = 50
+    # Checkpoints kept. A save prunes down to ``limit - 1`` first (never below
+    # one committed checkpoint), so peak disk is ``limit`` checkpoints, except
+    # at 1, where the previous one stays until the new one has committed: two.
     save_total_limit: int = 3
     resume: bool = True
 

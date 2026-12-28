@@ -49,6 +49,7 @@ from atomrl.utils.checkpoint import (
     checkpoint_rank_phases,
     create_checkpoint_control_group,
     run_checkpoint_phase,
+    sha256_file,
 )
 
 # base_worker must be imported before torch so that HIP_VISIBLE_DEVICES
@@ -1968,8 +1969,6 @@ class AtomActorWorker(BaseWorker):
                 world_size=world,
                 rank=rank,
             )
-        from atomrl.draft_trainer import _sha256_file
-
         policy_paths = [
             path / f"model_world_size_{world}_rank_{rank}.pt",
             path / f"optim_world_size_{world}_rank_{rank}.pt",
@@ -1983,7 +1982,7 @@ class AtomActorWorker(BaseWorker):
             {
                 "filename": item.name,
                 "size": item.stat().st_size,
-                "sha256": _sha256_file(item) if draft_trainer is not None else None,
+                "sha256": sha256_file(item) if draft_trainer is not None else None,
             }
             for item in policy_paths
             if item.is_file()
@@ -1999,7 +1998,7 @@ class AtomActorWorker(BaseWorker):
             draft_manifest = {
                 "filename": draft_manifest_path.name,
                 "size": draft_manifest_path.stat().st_size,
-                "sha256": _sha256_file(draft_manifest_path),
+                "sha256": sha256_file(draft_manifest_path),
             }
         commit = {
             "version": 1,
@@ -2027,8 +2026,19 @@ class AtomActorWorker(BaseWorker):
             raise TypeError(f"actor checkpoint commit must be a mapping: {path}")
         return commit
 
-    def prune_checkpoints(self, checkpoint_root: str, max_to_keep: int) -> list[str]:
-        """Prune actor shards on the node-local filesystem that owns them."""
+    def prune_checkpoints(
+        self,
+        checkpoint_root: str,
+        max_to_keep: int,
+        discard_step: int | None = None,
+    ) -> list[str]:
+        """Prune actor shards on the node-local filesystem that owns them.
+
+        ``discard_step`` names a step whose directory the controller knows is an
+        uncommitted leftover of a crashed save that is about to be written
+        again. It is removed first and not counted, so that step-ordered
+        pruning cannot keep it and delete the last committed checkpoint.
+        """
         if int(self.rank) != 0:
             return []
         root = Path(checkpoint_root)
@@ -2036,12 +2046,17 @@ class AtomActorWorker(BaseWorker):
             return []
         pattern = re.compile(r"global_step_(\d+)$")
         checkpoints: list[tuple[int, Path]] = []
+        removed: list[str] = []
         for child in root.iterdir():
             match = pattern.match(child.name)
             if child.is_dir() and match:
+                if discard_step is not None and int(match.group(1)) == discard_step:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed.append(str(child))
+                    logger.info("Dropped stale actor-node checkpoint: %s", child)
+                    continue
                 checkpoints.append((int(match.group(1)), child))
         checkpoints.sort(key=lambda item: item[0])
-        removed: list[str] = []
         while len(checkpoints) > max(0, int(max_to_keep)):
             _, old = checkpoints.pop(0)
             shutil.rmtree(old)
@@ -2082,8 +2097,6 @@ class AtomActorWorker(BaseWorker):
 
         def _preflight_draft_state() -> None:
             nonlocal committed_global_step, legacy_policy_only, validated_draft
-            from atomrl.draft_trainer import _sha256_file
-
             commit_path = path / f"actor_commit_world_size_{world}_rank_{rank}.pt"
             if commit_path.is_file():
                 commit = torch.load(commit_path, map_location="cpu", weights_only=False)
@@ -2134,19 +2147,27 @@ class AtomActorWorker(BaseWorker):
                     if not isinstance(filename, str) or Path(filename).name != filename:
                         raise ValueError("actor checkpoint filename is unsafe")
                     payload = path / filename
+                    # A save without a draft records no digest (hashing every
+                    # multi-GB shard of a plain run is a cost nothing reads):
+                    # the size alone is checked then.
+                    expected_digest = metadata.get("sha256")
                     if (
                         not payload.is_file()
                         or payload.stat().st_size != metadata.get("size")
-                        or _sha256_file(payload) != metadata.get("sha256")
+                        or (
+                            expected_digest is not None
+                            and sha256_file(payload) != expected_digest
+                        )
                     ):
                         raise ValueError(
                             f"actor checkpoint payload integrity failed: {filename}"
                         )
                 draft_metadata = commit.get("draft_manifest")
-                if not isinstance(draft_metadata, dict):
-                    raise ValueError(
-                        "actor checkpoint commit is missing the draft manifest"
-                    )
+                # ``None``: saved by a run without a draft, so a co-training
+                # resume finds no draft state below and takes the policy-only
+                # (or, distributed, the refusing) branch with its own message.
+                if draft_metadata is not None and not isinstance(draft_metadata, dict):
+                    raise ValueError("actor checkpoint draft manifest is invalid")
             elif distributed_draft:
                 raise FileNotFoundError(
                     "distributed actor checkpoint commit descriptor is missing"
@@ -2162,12 +2183,17 @@ class AtomActorWorker(BaseWorker):
             )
             if any(draft_path.is_file() for draft_path in draft_paths.values()):
                 if commit_path.is_file():
+                    if draft_metadata is None:
+                        raise ValueError(
+                            "actor checkpoint holds draft state its commit "
+                            "descriptor does not list"
+                        )
                     draft_manifest_path = draft_paths["manifest"]
                     if (
                         draft_manifest_path.name != draft_metadata.get("filename")
                         or draft_manifest_path.stat().st_size
                         != draft_metadata.get("size")
-                        or _sha256_file(draft_manifest_path)
+                        or sha256_file(draft_manifest_path)
                         != draft_metadata.get("sha256")
                     ):
                         raise ValueError(

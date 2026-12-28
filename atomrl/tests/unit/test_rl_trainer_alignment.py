@@ -56,7 +56,34 @@ def test_configure_tokenizer_propagates_sampled_logprob_vocab(
 
         assert trainer._tokenizer.pad_token == "<eos>"
         assert trainer._tokenizer.padding_side == "left"
-        assert trainer.config.policy.training.sampled_logprob_vocab_size == 248077
+        # The config field is what every Ray worker arms its mask from, so it
+        # must carry the mask only for the backend whose rollout blanks the tail.
+        assert (
+            trainer.config.policy.training.sampled_logprob_vocab_size == expected_mask
+        )
+        assert packing._consistency_env() == (False, expected_mask)
+        # Worker side: a ``BaseWorker`` built from the serialized config.
+        packing.reset_env_cache()
+        monkeypatch.delenv("ATOMRL_TRAIN_VOCAB_MASK", raising=False)
+        from atomrl.workers.base_worker import BaseWorker
+
+        class _Worker(BaseWorker):
+            def init_model(self):
+                pass
+
+        _Worker(
+            0,
+            1,
+            {
+                "policy": {
+                    "training": {
+                        "sampled_logprob_vocab_size": (
+                            trainer.config.policy.training.sampled_logprob_vocab_size
+                        )
+                    }
+                }
+            },
+        )
         assert packing._consistency_env() == (False, expected_mask)
     finally:
         packing.reset_env_cache()

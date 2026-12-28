@@ -124,7 +124,7 @@ same = load_config("configs/grpo_dense_bf16.yaml", overrides=["seed=123"])
 ### `RewardConfig`, `CheckpointConfig`, `LoggerConfig`, `WandbConfig`
 
 - `RewardConfig`: `scorer` (the `REWARD_REGISTRY` scorer every trainer scores math rollouts with), `num_workers`, `dataset` and `dataset_split`.
-- `CheckpointConfig`: `checkpoint_dir`, `save_steps`, `save_total_limit`.
+- `CheckpointConfig`: `checkpoint_dir`, `save_steps`, `save_total_limit` (a save prunes to `limit - 1` first, so peak disk is `limit` checkpoints; at `1` the previous checkpoint is kept until the new one commits, so two).
 - `LoggerConfig`: `wandb_enabled`, nested `wandb` (`project`, `name`, `entity`), `log_interval`, `num_val_samples_to_print`.
 
 ### Runtime assembly

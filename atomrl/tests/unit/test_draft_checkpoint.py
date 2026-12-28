@@ -29,10 +29,10 @@ except ModuleNotFoundError:
 from atomrl.draft_trainer import (
     DraftTrainer,
     PolicyWeightProvider,
-    _sha256_file,
     _stable_checkpoint_identity,
 )
 from atomrl.models.qwen3_dspark import Qwen3DSparkModel
+from atomrl.utils.checkpoint import sha256_file
 from atomrl.workers.actor_worker import AtomActorWorker
 
 from tests.unit.optimizer_manager_loader import load_optimizer_manager
@@ -253,7 +253,7 @@ def test_structural_optimizer_error_is_preflighted_before_mutation(tmp_path):
     torch.save(state, committed["optimizer"])
     manifest = torch.load(committed["manifest"], weights_only=False)
     manifest["payloads"]["optimizer"]["size"] = committed["optimizer"].stat().st_size
-    manifest["payloads"]["optimizer"]["sha256"] = _sha256_file(committed["optimizer"])
+    manifest["payloads"]["optimizer"]["sha256"] = sha256_file(committed["optimizer"])
     torch.save(manifest, committed["manifest"])
     restored = _trainer()
     before = [parameter.detach().clone() for parameter in restored.model.parameters()]
@@ -743,6 +743,45 @@ def test_legacy_policy_only_checkpoint_warns_and_keeps_fresh_draft(
     torch.save(
         {"global_step": 9, "lr_scheduler": None, "rng": {}},
         tmp_path / "extra_state_world_size_1_rank_0.pt",
+    )
+    monkeypatch.setenv("ATOMRL_CHECKPOINT_FORMAT", "rank_local")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with caplog.at_level(logging.WARNING):
+        assert worker.load_checkpoint(str(tmp_path)) == 9
+
+    assert "legacy policy-only checkpoint" in caplog.text
+    assert worker._draft_trainer.completed_steps == 0
+
+
+def test_plain_run_checkpoint_resumes_into_cotraining_as_policy_only(
+    tmp_path, monkeypatch, caplog
+):
+    # A save without a draft writes the commit descriptor with no digests and no
+    # draft manifest; resuming it with a draft must not fail an integrity check.
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    worker.world_size = 1
+    worker._draft_trainer = _trainer()
+    module = nn.Linear(2, 2)
+    worker._engine = SimpleNamespace(module=module, optimizer=None, lr_scheduler=None)
+    model_path = tmp_path / "model_world_size_1_rank_0.pt"
+    extra_path = tmp_path / "extra_state_world_size_1_rank_0.pt"
+    torch.save(module.state_dict(), model_path)
+    torch.save({"global_step": 9, "lr_scheduler": None, "rng": {}}, extra_path)
+    torch.save(
+        {
+            "version": 1,
+            "global_step": 9,
+            "world_size": 1,
+            "rank": 0,
+            "policy_files": [
+                {"filename": item.name, "size": item.stat().st_size, "sha256": None}
+                for item in (model_path, extra_path)
+            ],
+            "draft_manifest": None,
+        },
+        tmp_path / "actor_commit_world_size_1_rank_0.pt",
     )
     monkeypatch.setenv("ATOMRL_CHECKPOINT_FORMAT", "rank_local")
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)

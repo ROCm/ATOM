@@ -36,7 +36,10 @@ from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName
 from atomrl.engine.training.base_engine import BaseEngine
 from atomrl.engine.training.bridges.gpt import GPTDims
-from atomrl.engine.training.packing import selected_log_probs
+from atomrl.engine.training.packing import (
+    sampled_token_log_softmax,
+    selected_log_probs,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
@@ -589,13 +592,18 @@ class MegatronBaseEngine(BaseEngine):
         cs = max(1, cs)
         lps, ents = [], []
         for s in range(0, logits.shape[0], cs):
-            lg = logits[s : s + cs].float()
-            if temperature != 1.0:
-                lg = lg / temperature
-            lsm = torch.log_softmax(lg, dim=-1)
+            # The same vocabulary the train-step log-probs (``selected_log_probs``)
+            # score over: the padded tail rollout never sampled from is blanked
+            # on every side of the PPO ratio and the KL.
+            lsm = sampled_token_log_softmax(
+                logits[s : s + cs].float(), temperature=temperature
+            )
             lps.append(lsm.gather(-1, targets[s : s + cs].view(-1, 1)).squeeze(-1))
             if want_entropy:
-                ents.append(-(lsm.exp() * lsm).sum(-1))
+                # A blanked column has probability 0: its 0 * -inf term is 0.
+                ents.append(
+                    -(lsm.exp() * lsm.masked_fill(lsm == -math.inf, 0.0)).sum(-1)
+                )
         lp = torch.cat(lps, dim=0)
         ent = torch.cat(ents, dim=0) if want_entropy else None
         return lp, ent

@@ -271,6 +271,58 @@ def test_ray_checkpoint_stale_step_dir_does_not_evict_last_commit_on_actor_node(
     assert (tmp_path / "latest_checkpointed_iteration.txt").read_text() == "4"
 
 
+@pytest.mark.parametrize("limit", [1, 2])
+def test_ray_checkpoint_stale_step_on_actor_node_storage_does_not_evict_last_commit(
+    tmp_path, limit
+) -> None:
+    # Controller and actor node use separate checkpoint roots. Step 3 is
+    # committed on both; a save at step 4 crashed on the actor node only. The
+    # controller has no step-4 dir to drop, so the actor prune has to be told.
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    controller, actor = tmp_path / "controller", tmp_path / "actor"
+    controller.mkdir()
+    actor.mkdir()
+    _committed_ray_checkpoint(controller, 3)
+    (controller / "latest_checkpointed_iteration.txt").write_text("3")
+    _committed_ray_checkpoint(actor, 3)
+    (actor / "global_step_4" / "actor" / "partial").mkdir(parents=True)
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    seen: dict[str, list[int]] = {}
+
+    def execute_all_sync(method, *args, **kwargs):
+        if method == "prune_checkpoints":
+            _root, keep = args
+            # The actor node's own filesystem, not the controller's.
+            return worker.prune_checkpoints(str(actor), keep, **kwargs)
+        seen["actor_on_disk"] = _ray_steps(actor)
+        return [True]
+
+    actor_wg = Mock()
+    actor_wg.execute_all_sync.side_effect = execute_all_sync
+    trainer = _checkpointed_trainer(_use_ray_controller=True, _actor_wg=actor_wg)
+
+    CheckpointCallback(
+        str(controller), save_interval=1, save_total_limit=limit
+    ).save_now(trainer, 4, {})
+
+    assert seen["actor_on_disk"] == [3]
+
+
+def test_actor_prune_without_a_stale_step_counts_every_directory(tmp_path) -> None:
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    for step in (1, 2, 3):
+        _committed_ray_checkpoint(tmp_path, step)
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+
+    worker.prune_checkpoints(str(tmp_path), 2)
+
+    assert _ray_steps(tmp_path) == [2, 3]
+
+
 @pytest.mark.parametrize(
     ("saved_version", "baseline", "pending"),
     [(0, 0, 1), (7, 6, 7)],

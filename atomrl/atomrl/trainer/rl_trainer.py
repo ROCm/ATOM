@@ -709,12 +709,13 @@ class RLTrainer:
                 "policy.training.sampled_logprob_vocab_size="
                 f"{configured} does not match tokenizer vocabulary {vocab_size}"
             )
-        self.config.policy.training.sampled_logprob_vocab_size = vocab_size
         # Only the ATOM rollout engine blanks the padded vocabulary tail
         # (``true_vocab_size``); other backends sample from the full logits, so
-        # masking the trainer would make it disagree with them and would route
-        # packed scoring off the fused kernel for no benefit.
+        # masking the trainer would make it disagree with them. The config
+        # field is what every Ray worker arms its mask from (``BaseWorker``),
+        # so it is written for the ATOM backend only.
         if self._gen_backend == "atom":
+            self.config.policy.training.sampled_logprob_vocab_size = vocab_size
             from atomrl.engine.training.packing import (
                 configure_sampled_logprob_vocab,
             )
@@ -4759,23 +4760,23 @@ class RLTrainer:
     def _fused_token_log_probs(
         logits: torch.Tensor, target_ids: torch.Tensor
     ) -> torch.Tensor:
-        """Per-token log-probs via row-chunked log_softmax to bound peak memory.
+        """Per-token log-probs, one sequence row at a time and each row chunked.
 
-        Uses F.log_softmax per sequence row, which avoids promoting the full
-        [S, V] logit tensor to float32 and is numerically stable for bf16.
-        Matches VERL's ``logprobs_from_logits_v2`` bf16 path.
+        The fp32 workspace is a few thousand rows of the vocabulary at a time,
+        never a whole row or batch. Scores over the vocabulary rollout sampled
+        from (the full one when the rollout did not blank a padded tail).
         """
-        from atomrl.engine.training.packing import sampled_token_log_softmax
+        from atomrl.engine.training.packing import chunked_sampled_token_log_probs
 
         logits_shifted = logits[:, :-1]  # [B, S-1, V]  bf16 view
-        targets = target_ids[:, 1:].unsqueeze(-1)  # [B, S-1, 1]
-        lp_parts = []
-        for i in range(logits_shifted.shape[0]):
-            # Over the vocabulary rollout sampled from (the full one when the
-            # rollout did not blank a padded tail).
-            row_lp = sampled_token_log_softmax(logits_shifted[i])
-            lp_parts.append(row_lp.gather(-1, targets[i]).squeeze(-1))
-        return torch.stack(lp_parts, dim=0).float()  # [B, S-1]
+        targets = target_ids[:, 1:]  # [B, S-1]
+        return torch.stack(
+            [
+                chunked_sampled_token_log_probs(logits_shifted[i], targets[i])
+                for i in range(logits_shifted.shape[0])
+            ],
+            dim=0,
+        ).float()  # [B, S-1]
 
     def _compute_log_probs_for_model(
         self,

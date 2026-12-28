@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from atomrl.core.protocol import DataProto
 from atomrl.engine.training import packing
 from atomrl.engine.training.fsdp_backend import _install_packing_attention
 from atomrl.engine.training.packing import (
@@ -269,14 +270,50 @@ class TestPackedTokenLogProbs:
                 torch.zeros(3, 1, dtype=torch.long),
                 vocab_size=None,
             )
+            chunked = packing.chunked_sampled_token_log_probs(
+                logits[:3], ids[1:], chunk_rows=2
+            )
+            from atomrl.workers.ref_worker import RefPolicyWorker
+
+            ref = object.__new__(RefPolicyWorker)
+            ref._model = lambda input_ids: logits.unsqueeze(0)
+            ref._device = "cpu"
+            ref_lp = RefPolicyWorker.compute_log_probs(
+                ref, DataProto(tensors={"input_ids": ids.unsqueeze(0)}, meta={})
+            ).tensors["ref_log_probs"][0]
             paths = {
                 "packed": packed,
                 "unpacked": unpacked,
                 "trainer": trainer,
                 "score_centering": centered,
+                "chunked": chunked,
+                "ref_worker": ref_lp,
             }
+            from atomrl.engine.training.megatron_base_engine import (
+                MegatronBaseEngine,
+            )
+
+            engine = SimpleNamespace(_logprob_chunk_size=2)
+            paths["megatron_no_grad"], entropy = (
+                MegatronBaseEngine._logprob_entropy_nograd(
+                    engine, logits[:3], ids[1:], True
+                )
+            )
+            assert torch.isfinite(entropy).all()
             for name, got in paths.items():
                 torch.testing.assert_close(got.float(), expected, msg=name)
+        finally:
+            packing.reset_env_cache()
+
+    def test_masked_scoring_never_writes_into_the_callers_logits(self, monkeypatch):
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+        packing.reset_env_cache()
+        try:
+            logits = torch.randn(3, 8)  # fp32: ``.float()`` is the same tensor
+            before = logits.clone()
+            packing.sampled_token_log_softmax(logits)
+            packing.chunked_sampled_token_log_probs(logits, torch.zeros(3).long())
+            assert torch.equal(logits, before)
         finally:
             packing.reset_env_cache()
 
@@ -547,3 +584,28 @@ class TestDynamicMiniBatchesPacking:
             start = end
 
         assert len(batches) == 2, f"Expected 2 mini-batches, got {len(batches)}"
+
+
+def test_packing_context_defers_the_host_copy_of_the_boundaries():
+    reads = []
+
+    class _Boundaries:
+        def detach(self):
+            return self
+
+        def cpu(self):
+            reads.append("cpu")
+            return self
+
+        def tolist(self):
+            return [0, 3, 5]
+
+    try:
+        set_packing_context(_Boundaries(), 3)
+        assert reads == []  # a model that never reads them pays no device sync
+        assert packing._boundaries() == (0, 3, 5)
+        assert packing._boundaries() == (0, 3, 5)
+        assert reads == ["cpu"]
+    finally:
+        packing.clear_packing_context()
+    assert packing._boundaries() == ()

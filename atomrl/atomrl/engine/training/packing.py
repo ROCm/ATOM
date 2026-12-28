@@ -69,7 +69,7 @@ def _warn_if_many_fp32_packed_segments(segment_count: int) -> None:
 
 _cu_seqlens: torch.Tensor | None = None
 _max_seqlen: int = 0
-_sequence_boundaries: tuple[int, ...] = ()
+_sequence_boundaries: tuple[int, ...] | None = None
 
 
 def set_packing_context(cu_seqlens: torch.Tensor, max_seqlen: int) -> None:
@@ -77,9 +77,21 @@ def set_packing_context(cu_seqlens: torch.Tensor, max_seqlen: int) -> None:
     global _cu_seqlens, _max_seqlen, _sequence_boundaries
     _cu_seqlens = cu_seqlens
     _max_seqlen = max_seqlen
-    _sequence_boundaries = tuple(
-        int(value) for value in cu_seqlens.detach().cpu().tolist()
-    )
+    # The host copy is a device sync, and only the Qwen3.5 GDN patch reads it:
+    # taken on first use, not on every packed micro-batch of every model.
+    _sequence_boundaries = None
+
+
+def _boundaries() -> tuple[int, ...]:
+    """The packed sequence boundaries on the host (``cu_seqlens``)."""
+    global _sequence_boundaries
+    if _sequence_boundaries is None:
+        if _cu_seqlens is None:
+            return ()
+        _sequence_boundaries = tuple(
+            int(value) for value in _cu_seqlens.detach().cpu().tolist()
+        )
+    return _sequence_boundaries
 
 
 def get_packing_context() -> tuple[torch.Tensor, int] | None:
@@ -93,7 +105,7 @@ def clear_packing_context() -> None:
     global _cu_seqlens, _max_seqlen, _sequence_boundaries
     _cu_seqlens = None
     _max_seqlen = 0
-    _sequence_boundaries = ()
+    _sequence_boundaries = None
 
 
 class PackingContext:
@@ -149,7 +161,7 @@ def patch_qwen35_gdn_for_packing() -> None:
             )
 
         outputs = []
-        for start, end in itertools.pairwise(_sequence_boundaries):
+        for start, end in itertools.pairwise(_boundaries()):
             segment = hidden_states[:, start:end]
             segment_kwargs = dict(kwargs)
             attention_mask = segment_kwargs.get("attention_mask")
@@ -324,7 +336,8 @@ def sampled_token_log_softmax(
     if temperature != 1.0:
         values = values / temperature
     if use_masked_scoring:
-        values = values.clone()
+        if values is logits:  # fp32 input, no scaling: never blank the caller's logits
+            values = values.clone()
         values[..., vocab_mask:] = float("-inf")
     return F.log_softmax(values, dim=-1)
 
@@ -335,6 +348,29 @@ def sampled_token_log_probs(
     """``log_softmax(logits)[labels]`` over the vocabulary rollout sampled from."""
     log_probs = sampled_token_log_softmax(logits, temperature=temperature)
     return log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+
+
+def chunked_sampled_token_log_probs(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    chunk_rows: int = 4096,
+) -> torch.Tensor:
+    """No-grad ``log_softmax(logits)[labels]`` over the vocabulary rollout sampled from.
+
+    ``logits`` is ``[R, V]`` and ``labels`` ``[R]``. The fp32 workspace is
+    ``chunk_rows x V`` at a time, where :func:`sampled_token_log_probs` upcasts
+    and normalizes all ``R`` rows at once: use this for a whole batch of rows.
+    """
+    with torch.no_grad():
+        return selected_log_probs(
+            logits,
+            labels.unsqueeze(-1),
+            vocab_size=None,
+            temperature=temperature,
+            chunk_rows=chunk_rows,
+        ).squeeze(-1)
 
 
 def packed_token_log_probs(

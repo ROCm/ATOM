@@ -284,14 +284,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         return model
 
     def _normalize_draft_weight_name(self, name: str) -> str:
-        model = self._draft_model_for_update()
-        hook = getattr(model, "normalize_draft_weight_name", None)
-        if callable(hook):
-            return hook(name)
-        for source, target in getattr(model, "draft_weight_name_mapping", {}).items():
-            if name.startswith(source):
-                return target + name[len(source) :]
-        return name
+        # The one way a draft declares its checkpoint-to-runtime rename: the
+        # model's own hook (built on its ``WeightsMapper``).
+        return self._draft_model_for_update().normalize_draft_weight_name(name)
 
     def _normalize_policy_weight_name(self, name: str) -> str:
         """Apply the checkpoint-to-runtime namespace declared by the policy.

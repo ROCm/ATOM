@@ -40,7 +40,10 @@ class _ToyQwen3DSpark(nn.Module):
         "gate_proj": ("gate_up_proj", 0),
         "up_proj": ("gate_up_proj", 1),
     }
-    draft_weight_name_mapping: ClassVar[dict[str, str]] = {"norm.": "final_norm."}
+
+    @staticmethod
+    def normalize_draft_weight_name(name: str) -> str:
+        return "final_" + name if name.startswith("norm.") else name
 
     def __init__(self, shared_embed, shared_head):
         super().__init__()

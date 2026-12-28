@@ -210,7 +210,8 @@ class CheckpointCallback(Callback):
         # same step again). Drop it first so the step-ordered prunes below do
         # not count it and delete the last committed checkpoint instead. On a
         # shared filesystem this also clears it for the actor-node prune.
-        if step_dir.is_dir() and not self._tracker_names_step(tracker, global_step):
+        stale = not self._tracker_names_step(tracker, global_step)
+        if step_dir.is_dir() and stale:
             shutil.rmtree(step_dir, ignore_errors=True)
         keep_before_save = max(1, self.save_total_limit - 1)
         self._prune_old_ray_checkpoints(
@@ -218,8 +219,13 @@ class CheckpointCallback(Callback):
         )
         # Actor shards live on the training node's local filesystem while this
         # callback runs on the controller node, so prune on the owning node too.
+        # The leftover of a crashed save may exist only there (node-local
+        # storage), so the actor drops it by step as well.
         trainer._actor_wg.execute_all_sync(
-            "prune_checkpoints", str(ckpt_root), keep_before_save
+            "prune_checkpoints",
+            str(ckpt_root),
+            keep_before_save,
+            discard_step=global_step if stale else None,
         )
         actor_dir.mkdir(parents=True, exist_ok=True)
         actor_checkpoint_manifest = trainer._actor_wg.execute_all_sync(
