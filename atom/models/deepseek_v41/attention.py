@@ -24,6 +24,7 @@ except ImportError:
 from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
 from torch import nn
 
+from atom.config import get_current_atom_config
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,
     supports_fused_a8w4_attention,
@@ -62,6 +63,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from atom.model_ops.sparse_indexer_chunk import indexer_qsplit_world
 from atom.model_ops.utils import atom_parameter
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 from atom.utils import envs, forward_context
@@ -99,6 +101,60 @@ def _log_woa_quant_path(fused: bool, why: str, *, final: bool = True) -> None:
     logger.info("dsv41 wo_a quant: %s (%s)", "fused" if fused else "unfused", why)
 
 
+def bind_prefill_indexer_tp(layers):
+    """Decide once for the whole TP group, before the KV memory profile."""
+    if not envs.ATOM_DSV41_PREFILL_INDEXER_TP:
+        return
+    tp = get_tp_group()
+    config = get_current_atom_config()
+    if tp.world_size != 4 or config.sequence_parallel_size != 1:
+        return
+
+    from atom.kv_transfer.disaggregation.factory import is_pd_consumer
+
+    world = indexer_qsplit_world(
+        tp.world_size,
+        physical_tp=torch.distributed.get_world_size(tp.device_group),
+        enabled=True,
+        gfx1250_opus=False,
+        dp_attention=config.enable_dp_attention,
+        tbo=config.enable_tbo,
+        pcp=config.prefill_context_parallel_size,
+        dcp=config.decode_context_parallel_size,
+        kv_consumer=is_pd_consumer(config.kv_transfer_config),
+    )
+    if world == 1:
+        return
+
+    # Device properties and the resolved index dtype can differ across peers.
+    # Every rank votes, including unsupported devices. The in-place gather
+    # also warms RCCL on the exact group used by the per-layer ID gathers.
+    device = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device)
+    supported = (
+        config.index_cache_dtype == "fp8"
+        and getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"
+        and props.multi_processor_count == 80
+    )
+    rank = tp.rank_in_group
+    votes = torch.full((world,), int(supported), dtype=torch.int32, device=device)
+    torch.distributed.all_gather_into_tensor(
+        votes, votes[rank : rank + 1], group=tp.device_group
+    )
+    if not all(votes.tolist()):
+        return
+
+    for layer in layers:
+        indexer = layer.attn.indexer
+        if (
+            indexer is not None
+            and indexer.spec.ratio == 2
+            and indexer.spec.candidate_owner is None
+            and (indexer.heads, indexer.head_dim, indexer.topk) == (32, 128, 512)
+        ):
+            indexer.prefill_tp_rank = rank
+
+
 class Indexer(nn.Module):
     def __init__(self, config, spec):
         super().__init__()
@@ -118,6 +174,7 @@ class Indexer(nn.Module):
         # Read the fuse flag once: `project` runs it under `@eager_region`, so
         # an `os.getenv` there would cost ~1.5us every step.
         self.fuse_weights_proj = envs.ATOM_DSV41_FUSE_WEIGHTS_PROJ
+        self.prefill_tp_rank = None
         if spec.mode == AttentionMode.FULL:
             self.wk = ReplicatedLinear(config.head_dim, self.head_dim, bias=False)
             self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
@@ -215,6 +272,14 @@ class Indexer(nn.Module):
                 topk=self.topk,
                 weights_scale=self.weights_scale,
                 workspace=cache.workspace,
+                prefill_tp_rank=(
+                    self.prefill_tp_rank
+                    if self.prefill_tp_rank is not None
+                    and step.is_prefill
+                    and not step.tentative
+                    and step.scheduled_bs == 1
+                    else None
+                ),
                 **self._bounds(cache, step),
             ),
             step,

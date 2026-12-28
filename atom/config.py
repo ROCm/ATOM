@@ -4586,6 +4586,12 @@ class Config:
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)
         factors.append(self.index_cache_dtype)
+
+        from atom.models.deepseek_v41.config import (
+            compile_factors as v41_compile_factors,
+        )
+
+        factors.extend(v41_compile_factors(self))
         # DeepSeek-V4.1 decoder SWA bounded replay compiles the backbone as two
         # graphs (early + late layers) instead of one; both compile under the
         # `backbone` tag, so the flag must key the artifacts.
