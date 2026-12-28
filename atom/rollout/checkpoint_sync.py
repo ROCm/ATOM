@@ -60,6 +60,18 @@ def unsupported_layouts(model: nn.Module) -> list[str]:
     return reasons
 
 
+def layout_refusal(model: nn.Module) -> str | None:
+    """Why *model* cannot take a checkpoint-format sync because of a layer
+    `unsupported_layouts` names, or None when it names none."""
+    reasons = unsupported_layouts(model)
+    if not reasons:
+        return None
+    return (
+        f"{len(reasons)} layer(s) cannot restore their load-time layout "
+        f"after a checkpoint-format sync, {reasons[0]!r} among them"
+    )
+
+
 class CheckpointFormatSync:
     """One checkpoint-format weight sync, across all of its buckets.
 
@@ -100,12 +112,9 @@ class CheckpointFormatSync:
         fence: Callable[[nn.Parameter], None],
         param_to_module: Mapping[str, tuple[nn.Module, str, nn.Parameter]],
     ):
-        reasons = unsupported_layouts(model)
-        if reasons:
-            raise WeightReloadRefused(
-                f"{len(reasons)} layer(s) cannot restore their load-time layout "
-                f"after a checkpoint-format sync, {reasons[0]!r} among them"
-            )
+        refusal = layout_refusal(model)
+        if refusal is not None:
+            raise WeightReloadRefused(refusal)
         # No fused-expert loader: a stacked fused-expert tensor's route names
         # its stacked name, which is no parameter, so it is refused below.
         rewriter, self._dispatcher = make_checkpoint_writer(

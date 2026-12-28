@@ -61,6 +61,9 @@ class _LosslessDraft:
         )
         self.draft_sampling = None
 
+    def lossless_sample_shard(self):
+        return None
+
 
 @pytest.fixture
 def load():
@@ -105,11 +108,20 @@ def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
         draft_tokens_per_seq=k,
         mtp_k=k,
         model=_LosslessDraft(),
+        uses_confidence_schedule=False,
         device=torch.device("cpu"),
         runner=SimpleNamespace(rank=0),
         metadata_buffers={},
     )
-    return lossless, lossless.DSparkLossless.arm(drafter)
+    armed = lossless.DSparkLossless.arm(drafter)
+    if armed is not None:
+        monkeypatch.setattr(lossless, "dspark_markov_sample_work", lambda *args: ())
+        filters = {
+            k: SimpleNamespace(gpu=torch.ones(MAX_BS))
+            for k in ("temperatures", "top_ks", "top_ps")
+        }
+        armed.bind_target(filters, drafter)
+    return lossless, armed
 
 
 # ---- arming -----------------------------------------------------------------
@@ -127,13 +139,15 @@ def test_lossless_sampling_arms_with_an_injected_acceptance_length(
     assert len(spec.synthetic_acceptance_rates) == k
     lossless, armed = arm(load, monkeypatch, spec, k)
     assert isinstance(armed, lossless.DSparkLossless)
-    # What it hands the verify is the ratio verify's input, by the token
-    # rule, without forced acceptance: the rejection sampler adds that.
+    # The bound draft supplies the conditional rates to both verify paths.
     rs = load("atom.model_ops.rejection_sampler")
-    sampling = rs.VerifySampling(torch.ones(1), None, None, False, False, False)
-    ratio = armed.verify_inputs(1, sampling)
+    sampling = rs.StepSampling(torch.ones(1), None, None, False, False, False)
+    ratio = armed.verify_inputs(1, sampling).ratio
     assert ratio.block is False and ratio.q_store is armed.q_store
-    assert ratio.synthetic_rates is None
+    assert ratio.synthetic_rates is armed.ratio_spec.synthetic_rates
+    assert ratio.synthetic_rates == rs.synthetic_cond_rates(
+        spec.synthetic_acceptance_rates
+    )
 
 
 @pytest.mark.parametrize("k", K)
@@ -333,32 +347,35 @@ def _metadata(batch_size, k):
 
 
 class _Lossless:
-    """A drafter's `DSparkLossless` as the verify reads it: its inputs, and
-    a top-n drafter's pass after the verify (none: no race armed)."""
+    """A top-n drafter with no race armed."""
 
-    def __init__(self, load):
+    def __init__(self, load, rates=None):
+        self.step = load("atom.model_ops.spec_sampling.verify.verify_step").VerifyStep
         self.rv = load("atom.model_ops.spec_sampling.verify.ratio_verify")
         self.store = load("atom.model_ops.spec_sampling.sparse_q_store")
+        rs = load("atom.model_ops.rejection_sampler")
+        self.ratio_spec = self.rv.RatioVerifySpec(
+            False, True, rs.synthetic_cond_rates(rates)
+        )
 
     def verify_inputs(self, batch_size, sampling):
-        return self.rv.RatioVerifyInputs(
+        ratio = self.rv.RatioVerifyInputs(
             q_store=self.store.SparseQStore.allocate(batch_size, 8, "cpu"),
             q_row_base=torch.zeros(batch_size, dtype=torch.int32),
             step=3,
+            synthetic_rates=self.ratio_spec.synthetic_rates,
             noise_stream_ids=torch.arange(batch_size, dtype=torch.int64),
             temperatures=sampling.temperatures,
             top_ks=sampling.top_ks,
             top_ps=sampling.top_ps,
         )
-
-    def after_ratio_verify(self, *args):
-        pass
+        return self.step(ratio)
 
 
 def _sampling(rs, temperatures):
     temperatures = torch.tensor(temperatures)
     greedy = temperatures <= 0.0
-    return rs.VerifySampling(
+    return rs.StepSampling(
         temperatures, None, None, bool(greedy.all()), bool(greedy.any()), False
     )
 
@@ -388,13 +405,13 @@ def test_a_lossless_step_stays_the_ratio_verify_under_forced_acceptance(
     rs, seen = verifies
     rates = rs.acceptance_length_to_rates(GOLDEN_AL[k], k) if forced else None
     sampler = rs.RejectionSampler(rates)
-    sampler._ratio_scratch = object()
+    sampler._ratio_scratch = SimpleNamespace(work=SimpleNamespace(renorm=None))
     out, verdict = sampler.verify(
         _metadata(2, k),
         torch.randn(2 * (k + 1), VOCAB_SIZE).to(torch.bfloat16),
         _sampling(rs, temperatures),
         _bonus_sampler(2),
-        _Lossless(load),
+        _Lossless(load, rates),
     )
     assert out.shape == (2, k + 1) and verdict.shape == (3, 2)
     assert not seen["synthetic"].calls and not seen["exact"].calls
@@ -440,7 +457,7 @@ def test_without_a_sampled_row_forced_acceptance_keeps_its_own_kernel(
 
 @pytest.mark.parametrize("forced", [False, True], ids=["real-AL", "forced-AL"])
 def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
-    """`RejectionSampler.arm_ratio` builds the chain at the sampler's forced
+    """`RejectionSampler.arm_ratio` builds the chain at the draft's forced
     acceptance, so no serving step compiles it, and its verifies hand the
     chain the same rates."""
     rs = load("atom.model_ops.rejection_sampler")
@@ -450,8 +467,18 @@ def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
     warmed = []
     monkeypatch.setattr(rs, "warmup_ratio_verify", lambda *args: warmed.append(args))
     # The scratch's layout asks the GPU target: a stand-in on the CPU job.
-    monkeypatch.setattr(rs, "ratio_verify_scratch", lambda *args: object())
-    sampler.arm_ratio(MAX_BS, k, VOCAB_SIZE, torch.bfloat16, "cpu")
+    monkeypatch.setattr(
+        rs,
+        "ratio_verify_scratch",
+        lambda *args: SimpleNamespace(work=SimpleNamespace(renorm=None)),
+    )
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    rates = [0.5, 0.25, 0.0625, 0.0] if forced else None
+    config = SimpleNamespace(synthetic_acceptance_rates=rates)
+    _, draft = arm(load, monkeypatch, config, k)
+    expected = (0.5, 0.5, 0.25, 0.0) if forced else None
+    assert draft.ratio_spec.synthetic_rates == expected
+    sampler.arm_ratio(MAX_BS, k, VOCAB_SIZE, torch.bfloat16, "cpu", draft.ratio_spec)
     ((steps, vocab_size, _, dtype, scratch, block, shards, synthetic),) = warmed
     assert (steps, vocab_size, dtype, block, shards) == (
         k,
@@ -461,6 +488,7 @@ def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
         (1,),
     )
     assert scratch is sampler._ratio_scratch
+    assert synthetic is draft.ratio_spec.synthetic_rates
     launched = []
     monkeypatch.setattr(rs, "ratio_verify", lambda *args: launched.append(args))
     sampler.verify(
@@ -468,11 +496,7 @@ def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
         torch.randn(2 * (k + 1), VOCAB_SIZE).to(torch.bfloat16),
         _sampling(rs, [1.0, 1.0]),
         _bonus_sampler(2),
-        _Lossless(load),
+        draft,
     )
     ((*_, ratio, _steps),) = launched
-    if forced:
-        assert synthetic is not None and ratio.synthetic_rates == synthetic
-        assert synthetic == rs.synthetic_cond_rates(tuple(rates))
-    else:
-        assert synthetic is None and ratio.synthetic_rates is None
+    assert ratio.synthetic_rates is synthetic

@@ -231,7 +231,7 @@ def run_model(self, input_ids):
 ```
 
 A decode graph records the forward alone: the head (a verify head's ids or
-the logits, `ModelRunner.run_lm_head`) runs after it, eagerly, on the forward's
+its ratio verify, or the logits, `ModelRunner.run_lm_head`) runs after it, eagerly, on the forward's
 stream, so a model whose head is not graph-safe (a sampling launch, a head
 with its own peer buffers) still replays its forward from a graph.
 

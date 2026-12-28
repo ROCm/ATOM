@@ -18,6 +18,8 @@ import gc
 import logging
 import time
 import types
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 logger = logging.getLogger("atom")
 
@@ -165,6 +167,25 @@ def unfreeze_gc_heap() -> None:
     if frozen:
         logger.info("[gc] unfroze %d objects", frozen)
     gc.unfreeze()
+
+
+@contextmanager
+def gc_paused() -> Iterator[None]:
+    """No automatic collection inside, for code that records a CUDA graph; the
+    collector is left as it was found, so a pause nests in another.
+
+    A dead `CUDAGraph` synchronizes the device and a dead Triton kernel unloads
+    its module; HIP refuses both during a capture and invalidates it. A dead
+    tensor that another stream used then aborts the process: the allocator
+    throws from its free.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def maybe_attach_gc_debug_callback(context: str) -> None:

@@ -8,9 +8,11 @@ BF16 -> the tensor. ATOM quantizes the target's attention and GDN projections on
 ``aiter.get_hip_quant``; the indexer projection and ``mtp.*`` stay BF16): ``load_layer`` does the same (``_ptpc_fp8``),
 bit for bit. GDN ``in_proj_b`` / ``in_proj_a`` are retained as GDNCore's bf16 b / a (``gdn_ba``): ``bf16(E4M3 x
 scale)`` where ATOM runs them FP8, as stored where it keeps them BF16 (the block-FP8 checkpoint).
-The PLE layer is loaded as a delta layer: its PLE block runs Native. Target experts: ``own_experts`` builds Mono's
-A8W4 copy for the Quark checkpoint (ATOM's TP1 A4W4 tensors keep the intermediate unpadded); for the block-FP8 one
-``fp8_experts_in_place`` binds ATOM's own tensors, plus the shared expert as one more block-FP8 slot.
+The PLE layer is loaded as a delta layer: its PLE block runs Native. Target experts: for the Quark checkpoint
+``native_experts`` binds ATOM's own MXFP4 tensors in place (intermediate unpadded, aiter's ``GateMode.SEPARATED``);
+``own_experts`` builds Mono's padded A8W4 copy (``GateMode.INTERLEAVE``) only when layer 0's tensors are out of that
+layout (a later layer out of it turns Mono off: ``MonoUnsupported``). For the
+block-FP8 one ``fp8_experts_in_place`` binds ATOM's own tensors, plus the shared expert as one more block-FP8 slot.
 """
 
 from functools import lru_cache
@@ -22,6 +24,7 @@ from safetensors import safe_open
 from atom.model_loader.block_fp8 import dequant_block_fp8
 from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 from atom.models.qwen38.mono.kernels.weights import aiter_moe
+from atom.models.qwen38.mono.kernels.weights.aiter_moe import FP4X2
 from atom.models.qwen38.mono.kernels.weights.fp8row import FP8RowWeight
 from atom.models.qwen38.mono.kernels.weights.layer import MXLinear, QuantizedLayer
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -218,8 +221,8 @@ def load_layer(
     shared_expert: bool = True,
 ) -> QuantizedLayer:
     """Layer ``index`` as stored, as a ``kind`` layer ("delta" | "qsa" | "mtp"); ``experts=False`` leaves the routed
-    experts out (the target binds Mono's own copies, ``own_experts``, or ATOM's block-FP8 tensors in place,
-    ``fp8_experts_in_place``). Block-FP8 experts (the drafter's, in the block-FP8 checkpoint) are dequantized to BF16
+    experts out (the target binds ATOM's MXFP4 tensors in place, ``native_experts``, or Mono's own copies,
+    ``own_experts``, or ATOM's block-FP8 tensors in place, ``fp8_experts_in_place``). Block-FP8 experts (the drafter's, in the block-FP8 checkpoint) are dequantized to BF16
     (``dequant_block_fp8``), the drafter's BF16 expert path. ``ba_ptpc`` False keeps BF16 GDN b / a as stored (the
     block-FP8 checkpoint: ATOM keeps them at source precision under online PTPC). ``shared_expert=False`` leaves the
     shared expert's linears out (the block-FP8 target: ``fp8_experts_in_place`` makes it a slot of the experts).
@@ -353,7 +356,7 @@ def own_experts(
     index: int, checkpoint, geo, args, device="cuda"
 ) -> dict[str, torch.Tensor]:
     """Mono's A8W4 expert tensors of target layer ``index`` under the MoE blocks' arg names ``args`` (``MoEArgs``):
-    the intermediate padded to 256, gate / up interleaved, the fused shared expert last. A copy, ~1.5 GB a layer.
+    the intermediate padded to 256, gate / up interleaved, the fused shared expert last. A copy, ~1.6 GB a layer.
     """
     prefix = layer_prefix(index, geo)
     keys = []
@@ -391,3 +394,62 @@ def own_experts(
         args.w2: t["w2"],
         args.s2: t["w2_scale"],
     }
+
+
+def native_experts(
+    layer, index: int, geo, args
+) -> tuple[dict[str, torch.Tensor] | None, str]:
+    """ATOM's own expert tensors of target layer ``index`` (``layer.mlp.experts``), for Mono to read in place (the
+    programs then plan ``GateMode.SEPARATED``) instead of keeping its own ~1.6 GB/layer copy, which the KV pool gets
+    back.
+
+    Read only from ATOM's ``Mxfp4MoEMethod`` itself (not a subclass: ``MegaMxfp4MoEMethod`` releases these tensors)
+    on its FlyDSL fused_moe path: not gfx1250, gate / up not interleaved (``is_guinterleave``), not the Triton layout
+    (``use_triton``), both weights shuffled (``w13_weight`` / ``w2_weight.is_shuffled``). It then holds E + 1 slots
+    (the shared expert fused last), the intermediate unpadded, ``GateMode.SEPARATED`` gate / up rows, aiter
+    ``shuffle_weight(layout=(16, 16))`` weights (each 16-row block the same bytes as in ``GateMode.INTERLEAVE``) and
+    ``shuffle_scale`` codes (K / 32 padded to 8): ``aiter_moe.expert_address``. -> (tensors under ``args`` names, "")
+    or (None, why Mono keeps its own copy).
+    """
+    from atom.model_ops.moe import Mxfp4MoEMethod
+
+    moe = layer.mlp.experts
+    method = moe.quant_method
+    if type(method) is not Mxfp4MoEMethod:
+        return None, f"layer {index}: the experts run {type(method).__name__}"
+    if method.is_gfx1250:
+        return None, f"layer {index}: gfx1250's MXFP4 expert layout (is_gfx1250)"
+    if method.is_guinterleave:
+        return None, f"layer {index}: ATOM interleaves gate / up (is_guinterleave)"
+    if method.use_triton:
+        return None, f"layer {index}: ATOM's Triton MoE layout (use_triton)"
+    w13, s13, w2, s2 = (
+        moe.w13_weight,
+        moe.w13_weight_scale,
+        moe.w2_weight,
+        moe.w2_weight_scale,
+    )
+    if not (getattr(w13, "is_shuffled", False) and getattr(w2, "is_shuffled", False)):
+        return None, f"layer {index}: ATOM's expert weights are not shuffled"
+    slots, inter, hidden = geo.experts + 1, geo.moe_inter, geo.hidden
+    want = {
+        "w13": (slots, 2 * inter, hidden // 2),
+        "w2": (slots, hidden, inter // 2),
+        "s13": (slots * 2 * inter, hidden // 32),
+        "s2": (slots * hidden, aiter_moe.scale_k_stored(inter) // 32),
+    }
+    got = {
+        n: tuple(t.shape)
+        for n, t in (("w13", w13), ("w2", w2), ("s13", s13), ("s2", s2))
+    }
+    if got != want:
+        return None, f"layer {index}: ATOM's experts are {got}, Mono reads {want}"
+    for n, t in (("w13", w13), ("s13", s13), ("w2", w2), ("s2", s2)):
+        if t.element_size() != 1:
+            return None, f"layer {index}: ATOM's {n} is {t.dtype}, not bytes"
+        if not t.is_contiguous():
+            return None, f"layer {index}: ATOM's {n} is not contiguous"
+    w13v, w2v = w13.data.view(FP4X2), w2.data.view(FP4X2)
+    w13v.is_shuffled = w13.is_shuffled
+    w2v.is_shuffled = w2.is_shuffled
+    return {args.w13: w13v, args.s13: s13.data, args.w2: w2v, args.s2: s2.data}, ""

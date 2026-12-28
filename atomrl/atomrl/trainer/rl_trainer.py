@@ -25,7 +25,7 @@ import shutil
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +59,7 @@ from atomrl.insight.api.identity import (
     RESPONSE_ID_COLUMN,
     drop_id_columns,
 )
+from atomrl.insight.api.launch import LaunchPatch, WorkerSpec
 from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
 from atomrl.trainer.option_paths import TrainerPath, check_setup
@@ -1118,34 +1119,46 @@ class RLTrainer:
         )
 
     def _release_actor_cached_memory(
-        self, release_runtime_caches: bool = False
+        self, before: str | None = None, release_runtime_caches: bool = False
     ) -> None:
         """Drop the actors' cached-but-unused device memory before a colocated
         rollout engine wakes; with ``release_runtime_caches``, also the engines'
         rotary tables and FP8 weight copies (``free_cached_memory``).
 
-        Both engines wake into what the driver reports free. ATOM subtracts
-        everything occupied on the device (``non_torch``) from
-        ``gpu_memory_utilization x total`` when it sizes its KV cache, so the
-        post-shard allocator cache of a colocated FSDP2 actor -- 113.6 GiB for
-        Qwen3-30B-A3B -- would drive that budget negative; vLLM on ROCm wakes its
-        KV cache into the same free memory, which a Megatron actor's training
-        peak in the cache (198 GiB reserved, 53 GiB live for Qwen3-30B-A3B at
-        EP=8) leaves too small.
+        Both engines size their allocations from driver-visible free memory.
+        The driver can take time to clear a large release. For ATOM, an early
+        weight wake can overlap that work with synchronization. Wait for the
+        release before waking the KV cache. A vLLM rollout does not wait for
+        the driver, as before these waits were added for ATOM.
         """
         if self._actor_wg is None:
             return
-        stats = self._actor_wg.execute_all_sync(
-            "free_cached_memory", release_runtime_caches=release_runtime_caches
-        )
+        kwargs: dict[str, Any] = {}
+        if not self._ray_use_atom:
+            kwargs["wait"] = False
+        elif before == "kv_cache":
+            kwargs["drain"] = True
+        elif before == "weights":
+            need = self._atom_weight_wake_bytes()
+            if need is not None:
+                kwargs["need_free_bytes"] = need
+        if release_runtime_caches:
+            kwargs["release_runtime_caches"] = True
+        stats = self._actor_wg.execute_all_sync("free_cached_memory", **kwargs)
         freed_gb = sum(
             (s.get("reserved_before_bytes", 0.0) - s.get("reserved_after_bytes", 0.0))
             for s in stats
         ) / (1 << 30)
-        logger.info(
-            "Released actor allocator cache before a wake: %.2f GiB over %d ranks.",
+        timeouts = sum(bool(s.get("free_wait_timed_out")) for s in stats)
+        log = logger.warning if timeouts else logger.info
+        log(
+            "Released actor allocator cache before the %s wake: %.2f GiB over %d "
+            "ranks, waited %.1f s for the driver (%d timed out).",
+            before or "rollout",
             freed_gb,
             len(stats),
+            max((float(s.get("free_wait_s", 0.0)) for s in stats), default=0.0),
+            timeouts,
         )
 
     @property
@@ -1169,6 +1182,50 @@ class RLTrainer:
             self._releases_memory_for_rollout
         ):
             self._release_actor_cached_memory(release_runtime_caches=True)
+
+    def _atom_weight_wake_bytes(self) -> float | None:
+        """What one GPU needs free before ATOM wakes its weights, or None.
+
+        The checkpoint's size over the replica manager's TP, with a quarter on
+        top, plus the IPC buckets and 8 GiB. None for vLLM, whose release does
+        not wait. None (wait for the whole release) when the checkpoint's or the
+        export's size cannot be read; that is memoized and logged once.
+        """
+        if not self._ray_use_atom:
+            return None
+        if hasattr(self, "_atom_wake_bytes"):
+            return self._atom_wake_bytes
+        gen = self.config.policy.generation
+        value = None
+        try:
+            root = Path(self.config.policy.model_name)
+            index = root / "model.safetensors.index.json"
+            if index.exists():
+                total = float(json.loads(index.read_text())["metadata"]["total_size"])
+            else:
+                total = float(sum(p.stat().st_size for p in root.glob("*.safetensors")))
+            if total > 0:
+                tp = int(self._ray_rollout_mgr.tensor_parallel_size)
+                # The sender floors the bucket at its largest export. ATOM
+                # reads it in place and repacks it into whole MiB on GPU 0.
+                # TP also allocates a per-device copy, including on GPU 0 itself.
+                sizes = self._actor_wg.execute_all_sync("atom_export_size")
+                if sizes and all(size is not None and size > 0 for size in sizes):
+                    configured = int(gen.vllm_cfg.update_weights_bucket_megabytes) << 20
+                    bucket = max(configured, max(sizes))
+                    repacked = ((bucket + (1 << 20) - 1) >> 20) << 20
+                    buffers = bucket + (2 if tp > 1 else 1) * repacked
+                    value = 1.25 * total / tp + buffers + 8 * (1 << 30)
+        except (OSError, KeyError, TypeError, ValueError):
+            value = None
+        if value is None:
+            logger.warning(
+                "ATOM weight-wake budget unknown (checkpoint or export size "
+                "unreadable): every weight wake waits for the actors' whole "
+                "release."
+            )
+        self._atom_wake_bytes = value
+        return value
 
     def _setup_ray_atom_rollout(
         self, model_name: str, vcfg: Any, atom_cfg: Any
@@ -1222,6 +1279,15 @@ class RLTrainer:
             engine_kwargs.update(dict(extra))
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
+        # IPC maps actors to replicas by TP alone. Use the same effective
+        # DP value as the replica manager, including engine_kwargs overrides.
+        if (
+            colocation_wg is self._actor_wg
+            and int(engine_kwargs["data_parallel_size"] or 1) != 1
+        ):
+            raise ValueError(
+                "Colocated ATOM requires data_parallel_size=1 within each replica."
+            )
         if colocation_wg is not self._actor_wg:
             logger.info(
                 "ATOM replicas will be placed on rollout workers (separation mode)."
@@ -1232,7 +1298,7 @@ class RLTrainer:
             engine_kwargs,
             max_concurrency=max(8, int(vcfg.max_num_seqs)),
             base_seed=(int(seed) if seed is not None else None),
-            launch_hook=self.launch_hook,
+            launch_hook=self._weight_sync_launch_hook(),
         )
         mgr.create()
         self._ray_rollout_mgr = mgr
@@ -1242,7 +1308,7 @@ class RLTrainer:
             enable_sleep=bool(vcfg.enable_sleep_mode),
         )
         weight_backend = str(getattr(self.config.weight_sync, "backend", "auto"))
-        if weight_backend == "rdma":
+        if self.config.weight_sync.enabled and weight_backend == "rdma":
             # Built once at startup and held for the run: the RCCL group is
             # persistent, so per-step sync is a broadcast rather than a
             # rendezvous. Mirrors _setup_ray_vllm_rollout.
@@ -1671,35 +1737,37 @@ class RLTrainer:
         """Can every actor find an IPC peer sitting on its own GPU?
 
         The sender addresses ``replica rank//TP, tp-rank rank%TP``
-        (``actor_worker.update_weights_ipc_send``), so what matters is whether
-        the rollout side publishes a socket per TP worker:
+        (``actor_worker.update_weights_ipc_send``), so what matters is how the
+        rollout side maps its sockets to TP workers:
 
         * vLLM's ``vLLMColocateWorkerExtension._get_zmq_handle`` keys on
           ``self.local_rank``, so a TP=N replica exposes N endpoints and any
           ``replicas * TP == actors`` layout pairs up one-to-one.
         * ATOM's ``ATOMRayServer._get_zmq_handle`` is hardcoded to ``rank-0``,
-          i.e. one endpoint per replica whatever TP is, so only TP=1 works
-          there. That single-backend limitation used to gate both engines,
-          which silently sent every TP>1 vLLM run down the safetensors path --
-          54.8 GB through /dev/shm per step on the 4-layer DSv4 slice.
+          i.e. one endpoint per replica whatever TP is, and ATOM's weight loader
+          copies every bucket to each GPU of its replica. So the actor on the
+          replica's first GPU sends and the others send nothing
+          (``actor_worker.update_weights_ipc_send``), and the same
+          ``replicas * TP == actors`` layout pairs up.
+
         """
         workers = int(self._actor_wg.num_workers)
         replicas = int(getattr(mgr, "num_replicas", 0) or 0)
         if replicas == workers:
             return True
         tp = int(getattr(mgr, "tensor_parallel_size", 1) or 1)
-        return bool(getattr(self, "_ray_use_vllm", False)) and replicas * tp == workers
+        return replicas * tp == workers
 
     def _sync_weights_ipc(self) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.
 
-        The training actors (senders) and colocated vLLM workers (receivers) run
-        concurrently: each actor all-gathers its full BF16 weights and streams
-        them over CUDA IPC to its own replica's socket.
-
-        When the rollout engine cannot expose one IPC endpoint per actor, falls
-        back to a safetensors-on-disk path: actors export HF weights, the engine
-        reloads. See ``_ipc_endpoints_match_actors`` for when that applies.
+        Auto uses IPC for colocated layouts that match the actors. vLLM
+        exposes one endpoint per TP worker. ATOM uses one per replica, with
+        its first actor sending and the other actors joining the gathers.
+        A colocated layout mismatch falls back to local safetensors.
+        Separate ATOM workers need explicit shared_folder or supported RDMA.
+        The cross-node auto fallback requires an HTTP reload method that
+        only the vLLM manager provides.
         """
         import ray
 
@@ -1707,6 +1775,21 @@ class RLTrainer:
         if mgr is None or self._actor_wg is None:
             return
 
+        # A sleeping or resumed rollout also enters here outside the
+        # post-update sync. With sync disabled, keep ATOM's original weights.
+        if not self.config.weight_sync.enabled and self._ray_use_atom:
+            if self._ray_vllm_engine.is_sleeping:
+                # The KV cache wakes on the actors' GPUs only when colocated.
+                if getattr(self, "_rollout_wg", None) is None:
+                    self._release_actor_cached_memory(
+                        before="kv_cache",
+                        release_runtime_caches=self._releases_memory_for_rollout,
+                    )
+                self._ray_vllm_engine.wake(tags=["kv_cache"])
+            return
+
+        # check_setup has already refused trainer-side FP8 for ATOM.
+        fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
         backend = str(getattr(self.config.weight_sync, "backend", "auto"))
         if backend == "rdma":
             self._sync_weights_rdma(mgr)
@@ -1720,7 +1803,6 @@ class RLTrainer:
                 "expected auto, shared_folder, or rdma"
             )
 
-        fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
         separated = getattr(self, "_rollout_wg", None) is not None
         if separated or not self._ipc_endpoints_match_actors(mgr):
             if fp8_sync:
@@ -1760,8 +1842,8 @@ class RLTrainer:
         # allocate their reload buffers as soon as they start, in their own
         # processes, and cannot reclaim it (204 of 206 GB on MI300X otherwise).
         # The engines' runtime caches go too with release_grads_between_updates.
-        self._actor_wg.execute_all_sync(
-            "free_cached_memory",
+        self._release_actor_cached_memory(
+            before="weights" if sleeping else None,
             release_runtime_caches=self._releases_memory_for_rollout,
         )
         # 1) wake weight memory before loading (only when sleep is in use).
@@ -1787,6 +1869,8 @@ class RLTrainer:
             use_shm=use_shm,
             version=version,
             fp8_quantize=fp8_sync,
+            rollout_tp=int(mgr.tensor_parallel_size),
+            is_atom=self._ray_use_atom,
         )
         # Join as they finish rather than senders-then-receivers. The two sides
         # are a ZMQ REQ/REP pair, so a receiver that raises leaves its socket
@@ -1874,8 +1958,14 @@ class RLTrainer:
                     "\n        ".join(_fmt(r) for r in send_results),
                     "\n        ".join(_fmt(r) for r in recv_results),
                 )
-        # 3) wake KV cache so the next rollout can run.
+        # 3) wake KV cache so the next rollout can run. The export's buckets and
+        # layout conversions went back to the actors' allocator caches after the
+        # release above; ATOM sized its KV cache without them, so they go back to
+        # the driver first. With them held, Qwen3-32B's KV wake overcommitted the
+        # device, KFD evicted the actors' memory, and RCCL deadlocked later.
         if sleeping:
+            if self._ray_use_atom:
+                self._release_actor_cached_memory(before="kv_cache")
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_rdma(self, mgr) -> None:
@@ -1984,7 +2074,7 @@ class RLTrainer:
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_safetensors(self, mgr) -> None:
-        """Weight sync for TP>1 ATOM: export HF weights to /dev/shm, ATOM reloads."""
+        """Export HF weights to the configured shared folder or the local fallback."""
         t0 = time.time()
         rollout_engine = self._ray_vllm_engine
         sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
@@ -2062,29 +2152,49 @@ class RLTrainer:
         if sleeping:
             rollout_engine.wake(tags=["kv_cache"])
 
+    def _rdma_env(self) -> dict[str, str]:
+        if self.config.weight_sync.backend != "rdma":
+            return {}
+        rdma = self.config.weight_sync.rdma
+        env = {
+            "NCCL_IB_DISABLE": "0",
+            "NCCL_SOCKET_IFNAME": str(rdma.interface),
+            "NCCL_IB_HCA": str(rdma.hca),
+            "NCCL_IB_GID_INDEX": str(rdma.gid_index),
+        }
+        gdr_mode = str(rdma.gdr_mode).lower()
+        if gdr_mode == "required":
+            env["NCCL_NET_GDR_LEVEL"] = "PHB"
+        elif gdr_mode == "off":
+            env["NCCL_NET_GDR_LEVEL"] = "LOC"
+        elif gdr_mode != "auto":
+            raise ValueError(
+                f"weight_sync.rdma.gdr_mode must be off, auto, or required; got {rdma.gdr_mode!r}"
+            )
+        if str(rdma.online_staging) not in ("gpu", "cpu"):
+            raise ValueError(
+                f"weight_sync.rdma.online_staging must be gpu or cpu; got {rdma.online_staging!r}"
+            )
+        return env
+
+    def _weight_sync_launch_hook(self) -> LaunchHook:
+        # A prestarted Ray worker inherits the cluster environment, not
+        # changes made in the driver after the cluster started.
+        hook = self.launch_hook
+        env = self._rdma_env()
+        if not env:
+            return hook
+
+        class RDMALaunchHook:
+            def prepare_worker(self, spec: WorkerSpec) -> LaunchPatch:
+                patch = hook.prepare_worker(replace(spec, env={**spec.env, **env}))
+                return replace(patch, env={**patch.env, **env})
+
+        return RDMALaunchHook()
+
     def _setup_ray_controller(self) -> None:
         """Initialize Ray cluster + worker groups for actor/ref orchestration."""
-        if str(getattr(self.config.weight_sync, "backend", "auto")) == "rdma":
-            rdma_cfg = self.config.weight_sync.rdma
-            os.environ["NCCL_IB_DISABLE"] = "0"
-            os.environ["NCCL_SOCKET_IFNAME"] = str(rdma_cfg.interface)
-            os.environ["NCCL_IB_HCA"] = str(rdma_cfg.hca)
-            os.environ["NCCL_IB_GID_INDEX"] = str(rdma_cfg.gid_index)
-            gdr_mode = str(rdma_cfg.gdr_mode).lower()
-            if gdr_mode == "required":
-                os.environ["NCCL_NET_GDR_LEVEL"] = "PHB"
-            elif gdr_mode == "off":
-                os.environ["NCCL_NET_GDR_LEVEL"] = "LOC"
-            elif gdr_mode != "auto":
-                raise ValueError(
-                    f"weight_sync.rdma.gdr_mode must be off, auto, or required; "
-                    f"got {rdma_cfg.gdr_mode!r}"
-                )
-            if str(rdma_cfg.online_staging) not in ("gpu", "cpu"):
-                raise ValueError(
-                    f"weight_sync.rdma.online_staging must be gpu or cpu; "
-                    f"got {rdma_cfg.online_staging!r}"
-                )
+        os.environ.update(self._rdma_env())
         if RayCluster is None or RayWorkerGroup is None:
             raise RuntimeError(
                 "Ray controller modules are unavailable in this environment."
@@ -2192,7 +2302,7 @@ class RLTrainer:
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
                 role="actor+ref",
-                launch_hook=self.launch_hook,
+                launch_hook=self._weight_sync_launch_hook(),
             )
             fused_wg.start()
             self._rendezvous_ray_group(fused_wg)
@@ -2215,7 +2325,7 @@ class RLTrainer:
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
                 role="actor",
-                launch_hook=self.launch_hook,
+                launch_hook=self._weight_sync_launch_hook(),
             )
             self._actor_wg.start()
             self._rendezvous_ray_group(self._actor_wg)
@@ -5566,6 +5676,7 @@ class RLTrainer:
         rollout_log_probs: torch.Tensor,
         response_mask: torch.Tensor,
         *,
+        generation_mask: torch.Tensor | None = None,
         bucket_edges: tuple[int, ...] = (128, 512, 1024, 2048, 4096),
     ) -> dict[str, float]:
         """Measure rollout/train drift in response-relative position buckets."""
@@ -5586,7 +5697,11 @@ class RLTrainer:
         response_mask = response_mask[..., :width]
 
         mask = response_mask.bool()
-        positions = response_mask.long().cumsum(dim=-1) - 1
+        # Loss masking can leave holes. Count positions on the original
+        # response. Compare the finite-filtered mask before rejection sampling.
+        if generation_mask is None:
+            generation_mask = response_mask
+        positions = generation_mask[..., :width].long().cumsum(dim=-1) - 1
         delta = rollout_log_probs.float() - old_log_probs.float()
         metrics: dict[str, float] = {}
         start = 0
@@ -6003,7 +6118,9 @@ class RLTrainer:
             logger.info(
                 "Skipping global steps 1..%d (resuming from checkpoint).", start_step
             )
-            if use_ray_rollout:
+            if use_ray_rollout and (
+                not self._ray_use_atom or self.config.weight_sync.enabled
+            ):
                 logger.info(
                     "Resume: syncing restored actor weights to Ray rollout before first rollout."
                 )
@@ -6195,6 +6312,7 @@ class RLTrainer:
                 for i in range(response_mask.shape[0])
             ]
 
+            generation_mask = response_mask
             (
                 response_mask,
                 old_log_probs,
@@ -6291,6 +6409,7 @@ class RLTrainer:
                     old_log_probs,
                     _rlp_ray,
                     response_mask,
+                    generation_mask=generation_mask,
                 )
             if (
                 _rlp_ray is not None

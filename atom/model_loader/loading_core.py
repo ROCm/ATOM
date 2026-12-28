@@ -95,8 +95,8 @@ def _release_pinned_staging() -> None:
 
     `ExpertStagingPool` stages the batched MoE load in pinned host memory,
     which torch's caching host allocator keeps once the pool drops it, for the
-    life of the process. Pinned host memory is a KFD userptr range the kernel
-    may still migrate or reclaim, and each such event evicts all of this
+    life of the process. GTT-backed blocks consume the system-wide TTM
+    budget. With userptr backing, page migration can evict all of the
     process's GPU queues. Called once the whole load is written.
 
     `torch._C._host_emptyCache()` frees every unused cached pinned block in the

@@ -19,7 +19,9 @@ from dataclasses import dataclass, replace
 
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
-from atom.model_ops.verify_ids import HEAD_SAMPLING_SEED
+from atom.model_ops.spec_sampling.targets import DEFAULT_RACE_ARCHS
+from atom.model_ops.spec_sampling.verify import race_plan
+from atom.model_ops.spec_sampling.verify.ratio_verify import RatioVerifySpec
 from atom.models.deepseek_v41.config import AttentionMode, build_attention_topology
 from atom.models.deepseek_v41.mono import attention_plan as aplan
 from atom.models.deepseek_v41.mono.compress_launch import (
@@ -56,12 +58,16 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
 from atom.models.deepseek_v41.mono.numa_plan import numa_table
 from atom.models.deepseek_v41.pool_geometry import build_v41_pool_geometry
 from atom.mono.dsa_indexer import plan as ip
+from atom.mono.lm_head import common, ratio_launch
 from atom.mono.lm_head import kernel as lk
+from atom.mono.lm_head import plan as head_plan
+from atom.mono.lm_head.ratio_plan import RaceMode, ratio_verify_builds
 from atom.mono.lm_head.serves import SERVED_TPS
 from atom.mono.plan.layout import NUMA_PAGE
 from atom.mono.plan.shard import own_count
 from atom.mono.runtime.debug import DIAG_BYTES
 from atom.sampling_params import SAMPLER_EPS
+from atom.utils import envs
 
 # token parallel from this many rows (and a multiple of the TP size), by TP
 # size: the sublayers' all-reduces become reduce-scatters, the per-token stages
@@ -187,8 +193,10 @@ class Deploy:
     parallel step's row gather has the custom all-gather, the check, timeline
     and debug builds, (the draft) whether its embedding is the peer gather,
     the speculative config's drafted tokens a request (0: no drafter; a
-    verify request is one row more), and the pool's PAGE in tokens
-    (``kv_cache_block_size``: ``Config`` sets V4.1's to 128)."""
+    verify request is one row more), whether the DSpark confidence scheduler
+    runs (``confidence_schedule``: the race draft never arms under it), the
+    pool's PAGE in tokens (``kv_cache_block_size``: ``Config`` sets V4.1's to
+    128), and the bound draft's ratio verification policy (``ratio_spec``)."""
 
     tp: int
     dp: int = 1
@@ -205,7 +213,9 @@ class Deploy:
     debug: bool = False
     embed_peer: bool = False
     num_speculative_tokens: int = 0
+    confidence_schedule: bool = False
     block_size: int = 128
+    ratio_spec: RatioVerifySpec | None = None
 
 
 @dataclass(frozen=True)
@@ -254,19 +264,27 @@ class StepPlan:
     # and the dual area past them from ``numa_start``
     scratch_bytes: int = 0
     numa_area: int = 0
-    # the launches beside the layers, each a step's build where it serves,
-    # from the config and the deployment (``_target_side_keys``,
-    # ``_draft_head_keys``), kept by a runner only where every rank binds the
-    # launch to its loaded modules alike (the runner's ``optional_launches``):
-    # the final norm and LM head's build at each width it picks a verify's ids
-    # at (``kernel.verify_build``), the Engram gate's norm epsilon, the draft
+    # the launches beside the layers, from the config and the deployment
+    # (``_target_side_keys``, ``_draft_head_keys``), kept by a runner only
+    # where every rank binds the launch to its loaded modules alike (the
+    # runner's ``optional_launches``): the final norm and LM head's build at
+    # each width it picks a verify's ids at (``plan.VerifyHeadPlan``) and,
+    # with a lossless drafter, its ratio builds, every filter variant's at
+    # each width it verifies a sampled step at (``VerifyHeadPlan.ratio``),
+    # the head's own builds, which it gates apart from the step's
+    # (``MonoLmHead.prepare``); the Engram gate's norm epsilon, the draft
     # context write's (main_norm, kv_norm) epsilons, the DSpark draft head's
-    # build at each request count it serves (``DraftHeadBuild``); empty / None
-    # where not served
-    lm_head_keys: tuple[lk.LmHeadBuild, ...] = ()
+    # build at each request count it serves (``DraftHeadBuild``), each a
+    # step's build where it serves; empty / None where not served
+    lm_head_keys: tuple[lk.PicksBuild, ...] = ()
+    lm_head_ratio_keys: tuple[ratio_launch.RatioHeadBuild, ...] = ()
     engram_eps: float | None = None
     draft_ctx_eps: tuple[float, float] | None = None
     draft_head_keys: tuple[dh.DraftHeadBuild, ...] = ()
+    # the draft head's lossless race build (``DraftHeadBuild.race``) at each
+    # request count of ``draft_head_keys`` the race draft takes
+    # (``race_sample.race_max_rows``), where the race is armed
+    draft_race_keys: tuple[dh.DraftHeadBuild, ...] = ()
 
     def tag_space_refusal(self) -> str | None:
         """Why this plan's steps do not fit the mailboxes' static tags
@@ -294,8 +312,11 @@ class StepPlan:
 
     def peer_key(self, s: int) -> PeerKey:
         """An s-row step's peer layout (``peer_layout``), every launch's: the
-        runner's buffer and what the step zeroes of it."""
-        return PeerKey.of(s, self.tp, self.ep, self.moe_tp)
+        runner's buffer and what the step zeroes of it; the race records'
+        rest (``PeerKey.has_race_head``) only where the plan holds race builds."""
+        return PeerKey.of(
+            s, self.tp, self.ep, self.moe_tp, has_race_head=bool(self.draft_race_keys)
+        )
 
     def tok_par(self, s: int) -> bool:
         """Whether an s-row step runs token parallel (``tok_par_from``); never
@@ -341,9 +362,10 @@ class StepPlan:
         """Whether an s-row step's last stage pushes its collapsed columns
         (``LayerPostBuild.collapse_out``): where the step's draft head build
         lands them (``draft_head_key``'s ``layer_pushes``). A lossless step
-        whose block samples its ids skips that head
-        (``dispatch.head_and_sample``): its last stage pushes them all the
-        same, and the column gather collapses the step."""
+        whose block samples its ids takes the race build where one serves
+        it (``dispatch.head_and_sample``, ``runner.race_head``), else skips
+        the head: its last stage pushes them all the same, and the column
+        gather collapses the step."""
         key = self.draft_head_key(s)
         return key is not None and key.layer_pushes
 
@@ -463,9 +485,10 @@ class StepPlan:
     def kernels(self, s: int) -> tuple:
         """Every build an s-row step may launch: each layer's own
         (``layer_launches``), the column gathers, the compressor a ratio, and
-        the launches beside the layers that serve the step. A build the step
-        never launches is not one: a layer kernel's K1 and K2 are code of its
-        launch, not builds of their own."""
+        the launches beside the layers that serve the step but the LM head,
+        whose builds the head gates itself (``lm_head_keys``). A build the
+        step never launches is not one: a layer kernel's K1 and K2 are code
+        of its launch, not builds of their own."""
         return _memoized(StepPlan._kernels_at, self, s)
 
     def layer_launches(self, s: int, shape: LayerShape, key, post) -> tuple:
@@ -497,9 +520,12 @@ class StepPlan:
         keys += self.col_gathers(s).values()
         keys += [self.compress_key(s, ratio) for ratio, _ in self.compress_eps]
         keys += [
-            self.lm_head_key(s), self.engram_key(s), self.engram_gate_key(s),
-            self.draft_ctx_key(s), self.draft_head_key(s),
-        ]  # fmt: skip
+            self.engram_key(s),
+            self.engram_gate_key(s),
+            self.draft_ctx_key(s),
+            self.draft_head_key(s),
+            self.draft_head_key(s, race=True),
+        ]
         return tuple(key for key in dict.fromkeys(keys) if key is not None)
 
     def compress_key(self, s: int, ratio: int) -> cp.CompressBuild | None:
@@ -513,11 +539,6 @@ class StepPlan:
             page_rows=self.page_tokens // ratio, ring=self.compress_ring,
             table_cols=self.table_cols,
         )  # fmt: skip
-
-    def lm_head_key(self, s: int) -> lk.LmHeadBuild | None:
-        """The final norm and LM head's build at s rows, None where it does
-        not serve the step (``lm_head_keys``)."""
-        return next((key for key in self.lm_head_keys if key.rows == s), None)
 
     def engram_rows(self, s: int) -> tuple[bool, int] | None:
         """(split, rows) of an s-row step's Engram launch: a sharded step's
@@ -577,16 +598,15 @@ class StepPlan:
             moe_tp=self.moe_tp, taps_from_peers=self.pushes_taps(s),
         )  # fmt: skip
 
-    def draft_head_key(self, s: int) -> dh.DraftHeadBuild | None:
+    def draft_head_key(self, s: int, race: bool = False) -> dh.DraftHeadBuild | None:
         """The DSpark draft head's build at s rows (whole blocks of
         ``block_rows``), None where it does not serve the step
-        (``draft_head_keys``)."""
+        (``draft_head_keys``; ``race``: its race build, ``draft_race_keys``)."""
         if not self.block_rows or s % self.block_rows:
             return None
         requests = s // self.block_rows
-        return next(
-            (key for key in self.draft_head_keys if key.requests == requests), None
-        )
+        keys = self.draft_race_keys if race else self.draft_head_keys
+        return next((key for key in keys if key.requests == requests), None)
 
     def numa(self, s: int) -> str:
         """The s-row step's regions kept in two copies, one on each I/O die
@@ -977,47 +997,89 @@ def _target_side_keys(plan: StepPlan, deploy: Deploy, config) -> StepPlan:
     """``plan`` with the launches beside the layers its text ``config`` and
     ``deploy`` serve, none in check mode (it runs the originals, the
     reference): the final norm and LM head at each width it picks a verify's
-    ids at, with a drafter and without DP attention (``_lm_head_keys``); the
+    ids at and, with a lossless drafter, its ratio builds
+    (``_lm_head_keys``); the
     Engram gate's norm epsilon (the blocks' norms') where a layer has an
     Engram; the draft context write's (main_norm, kv_norm) epsilons with a
     DSpark drafter (its taps, ``aux_ids``)."""
     if deploy.check:
         return plan
     eps = float(config.rms_norm_eps)
-    verifies = deploy.num_speculative_tokens > 0 and plan.dp == 1
+    picks, ratio = _lm_head_keys(plan, config, deploy)
     return replace(
         plan,
-        lm_head_keys=(
-            _lm_head_keys(plan, config, deploy.num_speculative_tokens + 1)
-            if verifies
-            else ()
-        ),
+        lm_head_keys=picks,
+        lm_head_ratio_keys=ratio,
         engram_eps=eps if any(shape.engram for shape in plan.layers) else None,
         draft_ctx_eps=(eps, eps) if deploy.aux_ids else None,
     )
 
 
-def _lm_head_keys(plan: StepPlan, config, num_tokens_per_req: int) -> tuple:
-    """The final norm and LM head's build at each width of whole verify
-    requests of ``num_tokens_per_req`` tokens it takes
-    (``kernel.verify_build``), over this TP size's vocab shard of
-    ``config``'s head; none at a TP size or a head shape it is not built for
-    (``serves.SERVED_TPS``, ``kernel.shape_refusal``)."""
+# The head can verify scheduled rows even when the layers run natively.
+MAX_RATIO_TOKENS = 96
+FLASH_SLOTS_PER_REQ = 6
+# Widest measured batch for the fused TP8 schedule.
+FLASH_MAX_REQUESTS = 41
+FLASH_MAX_RATIO_TOKENS = FLASH_MAX_REQUESTS * FLASH_SLOTS_PER_REQ
+
+
+def _flash_block_tuning(num_tokens: int) -> head_plan.RatioTuning:
+    """Measured TP8 Flash schedule. Direct loads recover LDS for wider x slices."""
+    if num_tokens == 6:
+        return head_plan.RatioTuning(prefetch=20)
+    if 48 < num_tokens <= 156 or num_tokens == FLASH_MAX_RATIO_TOKENS:
+        return head_plan.RatioTuning(direct=True, prefetch=8)
+    if 30 < num_tokens <= 48:
+        return head_plan.RatioTuning(prefetch=8)
+    return head_plan.RatioTuning()
+
+
+def ratio_schedule(
+    builds, vocab_shard_size: int, hidden: int
+) -> head_plan.RatioSchedule:
+    """Only request the wider schedule when its direct loads fit the dot."""
+    if builds:
+        rule = builds[0]
+        if (
+            rule.race is RaceMode.FUSED
+            and rule.block_verification
+            and rule.slots_per_req == FLASH_SLOTS_PER_REQ
+            and common.task_shape(vocab_shard_size, hidden).supports_direct
+        ):
+            return head_plan.RatioSchedule(FLASH_MAX_RATIO_TOKENS, _flash_block_tuning)
+    return head_plan.RatioSchedule(MAX_RATIO_TOKENS)
+
+
+def head_policy(ratio_spec, num_tokens_per_req, vocab_size, tp_size, hidden):
+    """Resolve identical filter variants and tuning for preload and bind."""
+    builds = ratio_verify_builds(ratio_spec, num_tokens_per_req, vocab_size, tp_size)
+    schedule = ratio_schedule(builds, vocab_size // tp_size, hidden)
+    # Target and draft GEMMs read the same head shard. Keep it in MALL.
+    return builds, schedule, dh.REUSE_HEAD_WEIGHT
+
+
+def _lm_head_keys(plan: StepPlan, config, deploy: Deploy) -> tuple[tuple, tuple]:
+    """The planned builds for the same head the runner binds."""
+    if deploy.num_speculative_tokens <= 0 or plan.dp != 1 or plan.tp not in SERVED_TPS:
+        return (), ()
     vocab_shard_size, hidden = config.vocab_size // plan.tp, config.hidden_size
-    if plan.tp not in SERVED_TPS or lk.shape_refusal(vocab_shard_size, hidden, plan.tp):
-        return ()
-    max_num_tokens = lk.max_num_tokens_per_launch(
-        plan.max_rows, plan.tp, vocab_shard_size
+    if common.shape_refusal(vocab_shard_size, hidden, plan.tp):
+        return (), ()
+    num_tokens_per_req = deploy.num_speculative_tokens + 1
+    builds, schedule, reuse_weight = head_policy(
+        deploy.ratio_spec, num_tokens_per_req, config.vocab_size, plan.tp, hidden
     )
-    builds = (
-        lk.verify_build(
-            s, vocab_shard_size, hidden, plan.tp, max_num_tokens,
-            config.rms_norm_eps, num_tokens_per_req, SAMPLER_EPS,
-            HEAD_SAMPLING_SEED,
-        )
-        for s in range(1, plan.max_rows + 1)
-    )  # fmt: skip
-    return tuple(key for key in builds if key is not None)
+    return head_plan.VerifyHeadPlan(
+        vocab_shard_size=vocab_shard_size,
+        hidden=hidden,
+        tp_size=plan.tp,
+        max_num_tokens=plan.max_rows,
+        ratio_schedule=schedule,
+        norm_eps=config.rms_norm_eps,
+        num_tokens_per_req=num_tokens_per_req,
+        ratio_builds=builds,
+        reuse_weight=reuse_weight,
+    ).keys()
 
 
 def _draft_head_keys(plan: StepPlan, config) -> tuple:
@@ -1032,7 +1094,7 @@ def _draft_head_keys(plan: StepPlan, config) -> tuple:
         dh.DraftHeadBuild(
             requests=n,
             positions=plan.block_rows,
-            vocab=config.vocab_size // plan.tp,
+            vocab_shard_size=config.vocab_size // plan.tp,
             hidden=config.hidden_size,
             rank_r=config.dspark_markov_rank,
             tp=plan.tp,
@@ -1057,7 +1119,64 @@ def _draft(shapes, width, experts, topk, deploy: Deploy, config) -> StepPlan:
     (``_draft_head_keys``)."""
     pool = deploy_pool(config, deploy)
     plan = _draft_stages(shapes, width, experts, topk, deploy, pool)
-    return replace(plan, draft_head_keys=_draft_head_keys(plan, config))
+    heads = _draft_head_keys(plan, config)
+    return replace(
+        plan, draft_head_keys=heads, draft_race_keys=_draft_race_keys(heads, deploy)
+    )
+
+
+def _draft_race_keys(heads: tuple, deploy: Deploy) -> tuple:
+    """The race builds of the head builds ``heads`` (``race_head_keys``)
+    wherever the lossless race draft can arm on ``deploy``:
+    ``ATOM_SPEC_LOSSLESS_SAMPLING`` on, the race switch on for
+    the race's default GPU (``DEFAULT_RACE_ARCHS[0]``, the race builds'
+    target; the GPU the draft runs on is the arming's,
+    ``DSparkLossless._arm_race``, and a race build serves only a block the
+    armed race drafts) (``race_sample.race_disabled_reason``), and the
+    deployment terms the arming reads (``race_plan.race_unsupported_reason``:
+    no confidence scheduler, at most ``race_plan.SLOTS - 1`` drafts a
+    request)."""
+    if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
+        return ()
+    # imported here: the race draft's module imports Triton
+    from atom.model_ops.spec_sampling.draft import race_sample
+
+    if race_sample.race_disabled_reason(DEFAULT_RACE_ARCHS[0]) is not None:
+        return ()
+    return race_head_keys(
+        heads, deploy.confidence_schedule, deploy.num_speculative_tokens
+    )
+
+
+def race_head_keys(heads: tuple, confidence_schedule: bool, steps: int) -> tuple:
+    """The race builds of the head builds ``heads`` up to the race draft's
+    batch (``race_sample.race_max_rows``) where
+    ``race_plan.race_unsupported_reason`` lets the race arm on
+    ``DEFAULT_RACE_ARCHS[0]`` (its shard at most ``RACE_REF_SHARD`` ids, so TP8;
+    ``confidence_schedule`` and ``steps`` drafts a request), whatever arms
+    them (``_draft_race_keys``, the served plan's; ``contract.deployed_jobs``
+    checks them in every deployment); a request count its build refuses left
+    out."""
+    # imported here: the race draft's module imports Triton
+    from atom.model_ops.spec_sampling.draft import race_sample
+    from atom.spec_decode.draft_q_staging import race_takes_block
+
+    def arms(key):
+        vocab = key.vocab_shard_size * key.tp
+        reason = race_plan.race_unsupported_reason(
+            key.tp, confidence_schedule, DEFAULT_RACE_ARCHS[0], steps, vocab
+        )
+        return reason is None
+
+    race_rows = race_sample.race_max_rows()
+    builds = (
+        replace(key, race=True, greedy_eps=SAMPLER_EPS)
+        for key in heads
+        # the race work's bound, by the one predicate the staging and the
+        # draft head take (`race_takes_block`)
+        if arms(key) and race_takes_block(key.requests, race_rows)
+    )
+    return tuple(key for key in builds if key.refusal() is None)
 
 
 def _draft_stages(shapes, width, experts, topk, deploy: Deploy, pool) -> StepPlan:

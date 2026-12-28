@@ -5,9 +5,9 @@
 table's values and, when quantized, its block scales) and returns them as
 page-locked tensors -- copied into `hipHostMalloc` memory of exactly their
 size. Whole tables every DP-attention rank of the node holds are copied once
-a node (`_shared_copy`): into one `hipHostMalloc` buffer the node's first
-rank fills and the others attach through ROCr IPC, else into memfd segments
-those ranks share, page-locked in one call (`_PageRuns`).
+a node (`_shared_copy`) into memfd segments those ranks share, page-locked in
+one call (`_PageRuns`). With `ATOM_ENGRAM_DP_IPC=1` the node's first rank can
+fill a single `hipHostMalloc` buffer and export it through ROCr IPC.
 
 A kernel reads a shard from one device address (`shard_device_address`), so
 a shard is always one allocation or one registration: HIP maps each
@@ -51,7 +51,7 @@ import numpy as np
 import torch
 
 from atom.distributed.group_agreement import group_agree
-from atom.utils import hip_runtime
+from atom.utils import envs, hip_runtime
 
 logger = logging.getLogger("atom")
 
@@ -638,12 +638,12 @@ def pin_rows(
     Without `share`: each is page-locked host memory, one HIP allocation.
 
     `share`: these are whole tables every rank of `share` holds alike (DP
-    attention), one copy of them on the node (`_shared_copy`). Shared through
-    ROCr IPC, the node's first rank gets views into the one buffer it fills
-    and the node's other ranks device tensors over the buffer they attach;
-    where it cannot be shared, every rank gets views into the node's memfd
-    segments, page-locked as one range, and a failure there raises
-    `SharedTablesError` on every rank of `share`.
+    attention), one copy of them on the node (`_shared_copy`). By default each
+    rank gets views into the node's memfd segments, page-locked as one range.
+    If all ranks opt in and ROCr IPC succeeds, the first rank gets views into
+    the buffer it fills and the other ranks get device tensors over the buffer
+    they attach. An IPC failure falls back to memfd for the whole group. A
+    failure there raises `SharedTablesError` on every rank of `share`.
 
     Otherwise None, with everything taken released, on any failure -- no HIP
     runtime to allocate with, no memory, no thread to copy on -- so the group
@@ -1032,9 +1032,9 @@ def _shared_ipc(share: NodeShare, sources, offsets, total, owner, owners):
 
 def _shared_copy(share: NodeShare, sources):
     """`sources` copied once a node (a `_proc_domain`'s ranks of `share`),
-    each at a page boundary of one layout: in one buffer the node's first
-    rank fills and the others attach through ROCr where every node's can
-    be shared (`_shared_ipc`), else in memfd segments (`_stitched_copy`).
+    each at a page boundary of one layout, in memfd segments
+    (`_stitched_copy`). If all ranks opt into IPC, each node can share
+    one buffer through ROCr (`_shared_ipc`).
     Every step is collective: a buffer that cannot be shared sends every rank
     to the memfd segments, and a failure there on any rank is raised on every
     rank (`SharedTablesError`)."""
@@ -1044,13 +1044,19 @@ def _shared_copy(share: NodeShare, sources):
         total += max(-(-src.numel() * src.element_size() // _PAGE), 1) * _PAGE
     # one copy a node: its ranks of `share` (a DP group may span nodes), which
     # open each other's descriptors through /proc
-    domains = share.all_gather(_proc_domain())
+    ranks = share.all_gather((_proc_domain(), envs.ATOM_ENGRAM_DP_IPC))
+    domains = [domain for domain, _ in ranks]
     _one_domain_a_node(domains)
     members = [r for r, d in enumerate(domains) if d == domains[share.rank]]
-    owners = sorted({domains.index(d) for d in domains})
-    shared = _shared_ipc(share, sources, offsets, total, members[0], owners)
-    if shared is not None:
-        return shared
+    if all(enabled for _, enabled in ranks):
+        owners = sorted({domains.index(d) for d in domains})
+        shared = _shared_ipc(share, sources, offsets, total, members[0], owners)
+        if shared is not None:
+            return shared
+    else:
+        logger.info(
+            "engram: using memfd for DP tables (ROCr IPC requires opt-in on all ranks)"
+        )
     return _stitched_copy(share, sources, offsets, total, members)
 
 

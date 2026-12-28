@@ -116,6 +116,9 @@ def _release_draft_graphs(runner) -> bool:
     released = False
     for pass_ in getattr(drafter, "draft_graphs", None) or ():
         released |= bool(pass_.release_graphs())
+    release_context_kv = getattr(drafter, "release_context_kv_graphs", None)
+    if release_context_kv is not None:
+        released |= bool(release_context_kv())
     if released:
         logger.info(f"{runner.label}: draft CUDA graphs released for sleep")
     return released
@@ -123,10 +126,15 @@ def _release_draft_graphs(runner) -> bool:
 
 def _release_manual_graphs(runner) -> bool:
     """The whole-forward store a FULL capture fills: its request buckets
-    (`ReqGraph`, which holds the logits it recorded only weakly)."""
+    (`ReqGraph`, which holds the logits it recorded only weakly), and the
+    post-target verify-head graphs reading the same output buffer."""
+    released = False
+    lm_graphs = getattr(runner, "_lm_head_graphs", None)
+    if lm_graphs is not None and lm_graphs.keys():
+        released |= bool(lm_graphs.release_graphs())
     req_graph = runner.req_graph
     if req_graph is None or not req_graph.keys():
-        return False
+        return released
     runner._graphs_backup_keys = list(req_graph.keys())
     req_graph.release_graphs()
     return True
@@ -532,6 +540,16 @@ class MemoryManagerMixin:
             # Fall back to eager mode rather than crashing
             self.enforce_eager = True
             self.req_graph = None
+            # Drop any of the extra graph stores a partial capture published;
+            # `FixedGraph` is also a registered holder, cleared as a backstop.
+            lm_graphs = getattr(self, "_lm_head_graphs", None)
+            if lm_graphs is not None:
+                lm_graphs.release_graphs()
+            self._lm_head_graphs = None
+            drafter = getattr(self, "drafter", None)
+            release_context_kv = getattr(drafter, "release_context_kv_graphs", None)
+            if release_context_kv is not None:
+                release_context_kv()
             self._graphs_released_for_sleep = False
             if hasattr(self, "_graphs_backup_keys"):
                 del self._graphs_backup_keys
