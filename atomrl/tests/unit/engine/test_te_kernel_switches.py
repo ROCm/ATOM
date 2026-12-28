@@ -252,11 +252,13 @@ def test_a_malformed_split_reaches_te_and_never_a_kernel(
     assert given == [((x, splits, ours), {"an_option": 3}), ((x, splits, ours), {})]
 
 
+@pytest.mark.parametrize("backward_only", [True, False])
 @pytest.mark.parametrize("build_optimizer", [True, False])
 def test_initialize_applies_both_switches_around_the_model_build(
-    monkeypatch, tmp_path, build_optimizer
+    monkeypatch, tmp_path, build_optimizer, backward_only
 ):
-    """Also in an engine that only runs forwards, which has neither DDP nor an optimizer."""
+    """Also in an engine that only runs forwards, which has neither DDP nor an optimizer. The
+    standalone norms change only where TE took the backward-only RMSNorm."""
     steps = []
 
     def ddp(**kwargs):
@@ -270,16 +272,19 @@ def test_initialize_applies_both_switches_around_the_model_build(
     build = gpt_model.GPTModel
 
     def step(name, result=None):
-        return lambda *a, **kw: steps.append(name) or result
+        return lambda *a, **kw: (steps.append(name), result)[1]
 
     monkeypatch.setattr(
         gpt_model, "GPTModel", lambda **kw: steps.append("model") or build(**kw)
     )
     monkeypatch.setattr(gq, "install", step("grouped FP8"))
-    monkeypatch.setattr(native, "_triton_rmsnorm_backward_only", step("rmsnorm"))
+    monkeypatch.setattr(
+        native, "_triton_rmsnorm_backward_only", step("rmsnorm", backward_only)
+    )
     monkeypatch.setattr(native, "_keep_te_rmsnorm_modules", step("q / k norms"))
 
     eng.initialize()
 
-    built = ["grouped FP8", "rmsnorm", "model", "q / k norms"]
+    built = ["grouped FP8", "rmsnorm", "model"]
+    built += ["q / k norms"] if backward_only else []
     assert steps == built + (["ddp"] if build_optimizer else [])

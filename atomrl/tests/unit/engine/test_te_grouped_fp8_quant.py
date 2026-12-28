@@ -67,6 +67,13 @@ CASES = [
 ]
 
 
+def _same_values(a, b):
+    """Equal, with NaN in the same places."""
+    return torch.equal(a.isnan(), b.isnan()) and torch.equal(
+        a.nan_to_num(), b.nan_to_num()
+    )
+
+
 def _assert_same_split(ref, out, rows, where, te_zero_inv):
     """`out` is what TE made of the split: type, fields and bytes. TE returns before it writes an
     empty split's scale_inv; here it is `te_zero_inv`, TE's for a split of zeros."""
@@ -82,7 +89,7 @@ def _assert_same_split(ref, out, rows, where, te_zero_inv):
     a, b = ref._scale_inv if rows else te_zero_inv, out._scale_inv
     assert torch.equal(a.view(torch.int32), b.view(torch.int32)), where
     a, b = ref.dequantize(), out.dequantize()
-    assert a.dtype == b.dtype and torch.equal(a, b), where
+    assert a.dtype == b.dtype and _same_values(a, b), where
 
 
 def _te_zero_inv(k, dtype, quantizers):
@@ -116,6 +123,64 @@ def test_matches_te_split_by_split(splits, k, columnwise, fp8, dtype, internal):
             ref_q[i].scale.view(torch.int32), new_q[i].scale.view(torch.int32)
         ), i
         assert torch.equal(ref_q[i].amax, new_q[i].amax), i
+
+
+@pytest.mark.parametrize("fp8", [tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("pow2", [False, True])
+def test_non_finite_and_tiny_splits_match_te(fp8, dtype, pow2):
+    """A gradient that overflowed, and a maximum so small that the scale overflows."""
+    k, splits = 256, [40] * 7
+    x = _input([40] * 7, k, torch.float32)
+    x = x / x.abs().max()
+    for i, value in enumerate((float("inf"), float("-inf"), float("nan"))):
+        x[40 * i + 33, 17] = value
+    x[40 * 3 + 5, 200] = float("inf")
+    x[40 * 3 + 6, 201] = float("nan")
+    x[40 * 4 : 40 * 5] = float("nan")
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    x[40 * 5 : 40 * 6] = 1e-37 * (torch.rand(40, k, device="cuda", generator=gen) - 0.5)
+    x = x.to(dtype)
+    ref_q = _quantizers(7, fp8, True, pow2)
+    new_q = _quantizers(7, fp8, True, pow2)
+    ref = tex.split_quantize(x, splits, ref_q)
+    fused = gq._Fused(gq._TE())
+    out = fused(x, splits, new_q, fused.plan(x, splits, new_q, {}))
+    for i, (a, b) in enumerate(zip(ref, out)):
+        assert _same_values(ref_q[i].amax, new_q[i].amax), i
+        assert _same_values(ref_q[i].scale, new_q[i].scale), i
+        _assert_same_split(a, b, splits[i], f"split {i}", None)
+
+
+def test_a_reused_upload_slot_waits_for_its_last_copy_and_grows():
+    """The GPU is kept busy, so every copy of the first round is still queued when the ring wraps."""
+    k, ring = 64, gq._Fused._RING
+    small = _input([300], k, torch.bfloat16)
+    # more tiles than a slot first holds
+    large = _input([33 * gq._TILE_ROWS] * 130, k, torch.bfloat16)
+    calls = [(small, [i + 1, 299 - i]) for i in range(ring + 4)]
+    calls += [(large, [i, large.shape[0] - i]) for i in (5, 4096)]
+    fp8 = tex.DType.kFloat8E4M3
+    refs = [tex.split_quantize(x, s, _quantizers(2, fp8, True)) for x, s in calls]
+    warm = gq._Fused(gq._TE())
+    q = _quantizers(2, fp8, True)
+    warm(small, [1, 299], q, warm.plan(small, [1, 299], q, {}))
+    quantizers = [_quantizers(2, fp8, True) for _ in calls]
+    busy = torch.randn(16384, 16384, device="cuda", dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+
+    fused = gq._Fused(gq._TE())
+    for _ in range(40):
+        busy @ busy
+    outs = [
+        fused(x, s, q, fused.plan(x, s, q, {})) for (x, s), q in zip(calls, quantizers)
+    ]
+
+    assert len(fused._slots) == ring
+    assert max(host.numel() for host, _ in fused._slots) > 4096
+    for n, (ref, out) in enumerate(zip(refs, outs)):
+        for i, (a, b) in enumerate(zip(ref, out)):
+            _assert_same_split(a, b, 1, f"call {n}, split {i}", None)
 
 
 @pytest.mark.parametrize("pow2,eps", [(True, 0.0), (False, 1e-2), (True, 1e-2)])

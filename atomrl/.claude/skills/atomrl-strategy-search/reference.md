@@ -260,10 +260,10 @@ term, truncating prompts or responses, changing the batch or the staleness,
   NeMo-RL's recipes do the same; compare gradients offline before calling the two
   equivalent elsewhere.
 - NeMo-RL's fp64 router is the main cost of its GRPO settings on the MoE: B1-1N trains
-  in 106.4 s a step with it, 95.2 s with fp32 (reference forward 40 s against 36 s). The
-  router GEMM itself is small, so a slow fp64 GEMM for that shape is the likely cause (not
-  yet profiled); a faster fp64 kernel would be the equivalent fix, an fp32 router is not
-  (near-tied top-k choices differ). The KL term adds about 2%; freezing the router changes
+  in 106.4 s a step with it, 95.2 s with fp32 (reference forward 40 s against 36 s). That
+  was measured before item 7 above (skip the frozen router's weight gradient), whose fp64
+  GEMM was 73% of the extra cost. An fp32 router is not an equivalent fix (near-tied top-k
+  choices differ). The KL term adds about 2%; freezing the router changes
   nothing measurable.
 - `ref_kl` at step 1, when the policy is still the reference, is the difference
   between two forward paths: about -2.4e-9 with the training row order and the
@@ -320,7 +320,7 @@ All four tables: [report.en.md](../../../examples/GRPOPerf/report/report.en.md);
 | ATOM rollout with EP | the weight reload refuses expert-parallel MoE layers |
 | ATOM `data_parallel_size > 1` | exclusive with the RDMA weight sync |
 | Qwen3-30B-A3B one-node colocated, `gpu_memory_utilization=0.75` | ATOM runs out of memory waking its KV cache after step 3; 0.65 works, with little margin once the actors also hold the reference weights (one run with a trainable router ran out at step 4) |
-| Megatron native FP8 training (TE `tensorwise`) | 30B grouped expert GEMMs slower than BF16 (no tuned hipBLASLt kernels); TE has no `blockwise` or `mxfp8` on ROCm. With the per-expert quantization in two launches still 3-7% slower than BF16 training, and no run passes the gate |
+| Megatron native FP8 training (TE `tensorwise`) | 30B grouped expert GEMMs slower than BF16 (no tuned hipBLASLt kernels); TE has no `blockwise` or `mxfp8` on ROCm. With an earlier, two-launch version of the grouped quantizer still 3-7% slower than BF16 training, and no run passes the gate |
 | Expert all-to-all overlapped with compute (`overlap_moe_expert_parallel_comm`) | bit-identical, but two micro batches' activations stay alive: out of memory on the 30B rows |
 | Collective-library tuning for the expert all-to-all (7 settings) | within 1%; the loss was load imbalance, fixed by expert placement |
 | Uneven 1-step-off splits on the rail-only network (14 + 18, 18 + 14) | `status=12`; PXN lets the all-to-all through but not the data-parallel ring |

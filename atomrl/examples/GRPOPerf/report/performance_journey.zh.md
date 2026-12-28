@@ -5,7 +5,7 @@
 
 ## 1. 一览
 
-起点是算法和 NeMo-RL 对齐之后、第一个按 NeMo-RL 配方跑通的配置（30B 的对比用同一软件、同一代码基线、同一种子）；Qwen3-8B 用的是 2026 年 12 月 3 日的测量表，各两次运行。对齐之前的数不放：那时每步做的工作和 NeMo-RL 不一样。
+起点是算法和 NeMo-RL 对齐之后、第一个按 NeMo-RL 配方跑通的配置（30B 的对比用同一软件、同一代码基线、同一种子）；Qwen3-8B 用的是 2026 年 12 月 3 日的测量表，各两次运行。背后的运行：30B 是 [measured/runs.csv](../measured/runs.csv) 里的 `b1-aligned` 和 `b2-aligned`，其余在 [measured/start_runs.csv](../measured/start_runs.csv) 里，带提交号。对齐之前的数不放：那时每步做的工作和 NeMo-RL 不一样。
 
 | 用例（卡数，生成精度） | 起点：tokens/s/GPU | 最终：tokens/s/GPU | 提升 | 主要手段 |
 |---|---|---|---|---|

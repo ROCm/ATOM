@@ -14,11 +14,7 @@ import torch
 from atomrl.engine.training import megatron_native_engine as eng
 
 _BACKWARD_ONLY = "ATOMRL_TE_TRITON_RMSNORM_BACKWARD_ONLY"
-_TUNERS = (
-    "_rmsnorm_fwd_triton",
-    "_rmsnorm_bwd_triton",
-    "_rmsnorm_bwd_dg_reduce_triton",
-)
+_TUNERS = ("_rmsnorm_bwd_triton", "_rmsnorm_bwd_dg_reduce_triton")
 
 
 @pytest.fixture
@@ -48,26 +44,24 @@ def te(monkeypatch):
 def _untouched(te, choose):
     """TE's selector and autotune keys are the ones it came with."""
     assert te.common._get_normalization_func is choose
-    assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_rows", "n_cols"]] * 3
+    assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_rows", "n_cols"]] * 2
 
 
 def test_triton_rmsnorm_runs_backward_only_and_is_tuned_per_width(te, monkeypatch):
     monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
     monkeypatch.setenv(_BACKWARD_ONLY, "1")
-    eng._triton_rmsnorm_backward_only()
-    eng._triton_rmsnorm_backward_only()  # idempotent: one wrapper, not two
+    assert eng._triton_rmsnorm_backward_only() is True
+    assert eng._triton_rmsnorm_backward_only() is True  # one wrapper, not two
 
     # Keyed on n_rows, every new micro-batch token count re-ran the config sweep.
-    assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_cols"]] * 3
+    assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_cols"]] * 2
     choose = te.common._get_normalization_func
     assert choose("RMSNorm", True) == "te rmsnorm fwd"
     assert choose("RMSNorm", False) == "triton RMSNorm bwd"
     assert choose("LayerNorm", True) == "triton LayerNorm fwd"
 
 
-def test_standalone_rmsnorm_modules_stay_on_te(monkeypatch):
-    monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
-    monkeypatch.setenv(_BACKWARD_ONLY, "1")
+def test_standalone_rmsnorm_modules_stay_on_te():
     q_norm = torch.nn.Module()
     q_norm.use_rmsnorm_triton = True
     model = torch.nn.Sequential(torch.nn.Linear(2, 2), q_norm)
@@ -89,21 +83,27 @@ def test_te_keeps_its_own_meaning_unless_both_variables_are_set(
         if value is not None:
             monkeypatch.setenv(name, value)
     choose = te.common._get_normalization_func
-    q_norm = torch.nn.Module()
-    q_norm.use_rmsnorm_triton = True
 
-    eng._triton_rmsnorm_backward_only()
-    eng._keep_te_rmsnorm_modules(q_norm)
+    assert eng._triton_rmsnorm_backward_only() is False
 
     _untouched(te, choose)
-    assert q_norm.use_rmsnorm_triton is True
     # asking for the backward alone does nothing without TE's switch, and says so
     assert [_BACKWARD_ONLY in r.getMessage() for r in caplog.records] == (
         [True] if ours == "1" else []
     )
 
 
-@pytest.mark.parametrize("change", ["no selector", "a third argument", "no C++ kernel"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "no selector",
+        "a third argument",
+        "no C++ kernel",
+        "no backward kernel",
+        "a kernel without an autotune",
+        "an autotune on other keys",
+    ],
+)
 def test_a_te_the_patch_does_not_fit_is_left_untouched_with_a_warning(
     te, monkeypatch, caplog, change
 ):
@@ -113,13 +113,20 @@ def test_a_te_the_patch_does_not_fit_is_left_untouched_with_a_warning(
         del te.common._get_normalization_func
     elif change == "a third argument":
         te.common._get_normalization_func = lambda normalization, forward, dtype: "new"
-    else:
+    elif change == "no C++ kernel":
         del sys.modules["transformer_engine_torch"].rmsnorm_fwd
+    elif change == "no backward kernel":
+        del te.kernels._rmsnorm_bwd_dg_reduce_triton
+    elif change == "a kernel without an autotune":
+        te.kernels._rmsnorm_bwd_dg_reduce_triton = SimpleNamespace()
+    else:
+        te.kernels._rmsnorm_bwd_dg_reduce_triton.keys = ["rows", "width"]
     choose = getattr(te.common, "_get_normalization_func", None)
 
-    eng._triton_rmsnorm_backward_only()
+    # False: the engine then leaves the standalone norms as TE built them, too
+    assert eng._triton_rmsnorm_backward_only() is False
 
     assert getattr(te.common, "_get_normalization_func", None) is choose
-    assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_rows", "n_cols"]] * 3
+    assert te.kernels._rmsnorm_bwd_triton.keys == ["n_rows", "n_cols"]
     (record,) = caplog.records
     assert record.levelname == "WARNING" and _BACKWARD_ONLY in record.getMessage()

@@ -152,8 +152,9 @@ def _triton_rmsnorm_backward_only_on() -> bool:
     )
 
 
-def _triton_rmsnorm_backward_only() -> None:
+def _triton_rmsnorm_backward_only() -> bool:
     """Use TE's Triton RMSNorm in backward only, where both variables ask for it.
+    Returns whether TE runs that way now.
 
     ROCm TE's general RMSNorm kernel has no tuned variant for Qwen3-32B's hidden
     5120: 0.88 ms per 8192 x 5120 backward on MI355X against Triton's 0.05 ms.
@@ -165,7 +166,8 @@ def _triton_rmsnorm_backward_only() -> None:
     reference forward took 58 s); the kernels loop over the rows, so the width
     picks the config and is the key here.
 
-    Everything this relies on is checked before anything of TE's is changed.
+    Everything this relies on, the two backward autotunes included, is checked before
+    anything of TE's is changed.
     """
     if not _triton_rmsnorm_backward_only_on():
         if os.environ.get(_TRITON_RMSNORM_BACKWARD_ONLY, "0") == "1":
@@ -174,7 +176,7 @@ def _triton_rmsnorm_backward_only() -> None:
                 "TransformerEngine's Triton RMSNorm",
                 _TRITON_RMSNORM_BACKWARD_ONLY,
             )
-        return
+        return False
     try:
         import transformer_engine_torch as tex
         from transformer_engine.pytorch.module import _common
@@ -183,10 +185,14 @@ def _triton_rmsnorm_backward_only() -> None:
         te_forward_kernel = tex.rmsnorm_fwd
         choose = _common._get_normalization_func
         if getattr(choose, "_atomrl_te_forward", False):
-            return
+            return True
         parameters = list(inspect.signature(choose).parameters)
         if parameters != ["normalization", "forward"]:
             raise TypeError(f"_get_normalization_func takes {parameters}")
+        backward = (rmsnorm._rmsnorm_bwd_triton, rmsnorm._rmsnorm_bwd_dg_reduce_triton)
+        for tuner in backward:
+            if "n_cols" not in tuner.keys:
+                raise ValueError(f"a Triton RMSNorm autotuned on {tuner.keys}")
     except (ImportError, AttributeError, TypeError, ValueError) as e:
         logger.warning(
             "%s=1, but the installed TransformerEngine does not support it and is left "
@@ -194,7 +200,7 @@ def _triton_rmsnorm_backward_only() -> None:
             _TRITON_RMSNORM_BACKWARD_ONLY,
             e,
         )
-        return
+        return False
 
     def te_forward(normalization, forward):
         if forward and normalization == "RMSNorm":
@@ -202,15 +208,10 @@ def _triton_rmsnorm_backward_only() -> None:
         return choose(normalization, forward)
 
     te_forward._atomrl_te_forward = True
-    for name in (
-        "_rmsnorm_fwd_triton",
-        "_rmsnorm_bwd_triton",
-        "_rmsnorm_bwd_dg_reduce_triton",
-    ):
-        tuner = getattr(rmsnorm, name, None)
-        if tuner is not None and hasattr(tuner, "keys"):
-            tuner.keys = ["n_cols"]
+    for tuner in backward:
+        tuner.keys = ["n_cols"]
     _common._get_normalization_func = te_forward
+    return True
 
 
 def _keep_te_rmsnorm_modules(module: torch.nn.Module) -> None:
@@ -218,10 +219,8 @@ def _keep_te_rmsnorm_modules(module: torch.nn.Module) -> None:
 
     TE has tuned kernels for their width, and these modules pick Triton for both
     directions at construction under ``NVTE_USE_RMSNORM_TRITON=1``. Part of the
-    backward-only mode: without it they stay as TE built them.
+    backward-only mode: call it only where ``_triton_rmsnorm_backward_only`` took.
     """
-    if not _triton_rmsnorm_backward_only_on():
-        return
     for m in module.modules():
         if getattr(m, "use_rmsnorm_triton", False):
             m.use_rmsnorm_triton = False
@@ -720,7 +719,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             if self._r3_enabled:
                 moe_kwargs["moe_enable_routing_replay"] = True
 
-        _triton_rmsnorm_backward_only()
+        rmsnorm_backward_only = _triton_rmsnorm_backward_only()
         attn_kwargs = _te_attention_kwargs(ec, self._spec)
 
         recompute_kwargs: dict = {}
@@ -988,7 +987,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             is_moe=self._is_moe,
             names={"moe_training"},
         )
-        _keep_te_rmsnorm_modules(self.module)
+        if rmsnorm_backward_only:
+            _keep_te_rmsnorm_modules(self.module)
         if not bool(ec.get("build_optimizer", True)):
             self._ddp = None
             self.optimizer = None
