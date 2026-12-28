@@ -2369,6 +2369,9 @@ class MooncakeConnector(KVConnectorBase):
             state = self._unpulled
             for req_id in entries:
                 state.idle_since[req_id] = now
+                # Sequence ids come round again: a save under a retired id is
+                # a later request's, whose write must be served.
+                state.retired.pop(req_id, None)
             if entries:
                 state.oldest = min(state.oldest, now)
             self._completed_prefills_cv.notify_all()

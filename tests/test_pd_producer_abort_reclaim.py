@@ -409,6 +409,24 @@ def test_late_write_request_after_retirement_is_refused(rig, monkeypatch):
     ]
 
 
+def test_a_save_under_a_retired_id_is_served(rig, monkeypatch):
+    """Sequence ids come round again, and the transfer id is the sequence id:
+    the refusal belongs to the retired request, not to the id."""
+    seq = rig.finish_prefill()
+    data = rig.write_request(seq)
+    rig.sched.abort_request(seq.id)
+    rig.dispatch()
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+    rig.worker.cache_saved_prefills({seq.id: {}})
+    served = []
+    monkeypatch.setattr(rig.worker, "_serve_transfer", served.append, raising=False)
+    rig.worker._execute_transfer(data)
+
+    assert served == [data]
+
+
 def test_normal_pull_releases_once_and_never_expires_twice(rig, monkeypatch):
     seq = rig.finish_prefill()
     data = rig.write_request(seq)
