@@ -3,11 +3,30 @@
 
 """The compile cache key must change with every value baked into the graph."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from atom.config import Config
+
+
+@pytest.fixture(autouse=True)
+def _gpu_probes_off(monkeypatch):
+    """The hash asks the installed AITER and the MiniMax-M3 kernels what they
+    serve; here they answer False unless a test sets them. In an image without a
+    GPU, AITER's FP8 dtype does not resolve, and importing those kernels raises
+    in `torch.finfo`."""
+    from atom import config
+
+    monkeypatch.setattr(config, "_aiter_has_tp_small_moe", lambda: False)
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
+    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: False)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_ops.minimax_m3.tp1_prefill",
+        SimpleNamespace(path_enabled=lambda cfg: False),
+    )
 
 
 def _hash(**overrides):
@@ -205,3 +224,16 @@ def test_a_factor_alone_changes_the_hash(no_extension_state):
     base = _hash()
     no_extension_state._factors["ext"] = "recipe-a"
     assert _hash() != base
+
+
+def test_hash_changes_with_pp_layer_partition(monkeypatch):
+    # A stage traces only its own layers: another split must not load its graph.
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    tp_only = _hash()
+    default = _hash(pipeline_parallel_size=8)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "11,12,12,12,12,12,12,10")
+    moved = _hash(pipeline_parallel_size=8)
+    assert len({tp_only, default, moved}) == 3
+    assert _hash(pipeline_parallel_size=4) != moved
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "11,12,12,12,12,12,12,10")
+    assert _hash() == tp_only  # PP1 ignores the variable

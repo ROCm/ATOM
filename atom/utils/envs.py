@@ -2263,6 +2263,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The same boundary for a Kimi-K3 server at PP4 or PP8 with one rank a stage on
     # gfx950. Needs ATOM_PP_IPC, which is on by default. Off by default.
     "ATOM_PP_IPC_K3": lambda: os.getenv("ATOM_PP_IPC_K3", "0") == "1",
+    # Benchmark only: a restored PAGE image keeps its predecessor at its LRU
+    # place, so a prefill benchmark's chained warm-up anchors survive. Off.
+    "ATOM_BENCH_KEEP_PREDECESSOR": lambda: _flag_env("ATOM_BENCH_KEEP_PREDECESSOR"),
+    # Benchmark only: the released Kimi-K3.1 DSpark draft's window ring under PP
+    # without a P/D producer, to measure a stage's draft cost. Off.
+    "ATOM_BENCH_DSPARK_RING_PP": lambda: _flag_env("ATOM_BENCH_DSPARK_RING_PP"),
     # Order the boundary's transfers by flags in uncached device memory instead of
     # HIP interprocess events (`pp_ipc._Flags`).
     "ATOM_PP_IPC_FLAGS": lambda: os.getenv("ATOM_PP_IPC_FLAGS", "0") == "1",
