@@ -66,8 +66,8 @@ def weight_release_refusal(runner) -> str | None:
     if partial is None or sleep_keeps_memory_resident(runner):
         return None
     return (
-        f"a weight sync writes this model's {partial.writes} alone, so the rest of "
-        f"it has to stay as loaded. Keep the weights resident "
+        f"it would free what a weight sync rewrites, this model's {partial.writes} "
+        f"alone, and leave the base in place. Keep the weights resident "
         f"(Config.sleep_keeps_memory_resident, with CUDA graphs)"
     )
 
