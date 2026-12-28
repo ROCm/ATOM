@@ -105,6 +105,8 @@ python3 examples/GRPOPerf/metrics.py <训练日志> --gpus 8   # B1、B2、F1、
 bash examples/run.sh suite --tier long --only B1,B2,B3,B4,F1,F2,F3,F4 --site site.yaml --atom-src ..
 ```
 
+用 `--atom-src ..` 时，镜像里的 AITER 要有 `spec_verify_pick`：从 #3863 起 ATOM 的采样器会导入它。默认的 261125 镜像里没有，ATOM 启动时就会报 `ImportError` 退出。请在本地构建镜像（[发布镜像 8.4.2](../docs/08-release_cn.md)），并给本页的命令加上 `--image release=atomrl:release`。
+
 B2、F2 两行用条目 `B2-12P4`、`F2-12P4` 跑：12 张训练卡（8 + 4），第二台剩下的卡上跑 4 个 ATOM 副本；其余各行就是场景本身。
 `B1-1N` 在一台机器上跑 B1 的共置布局，用来做训练端的实验。
 
@@ -128,7 +130,7 @@ bash examples/run.sh B2-12P4 --site site.yaml --atom-src .. --no-check
 每个场景约 30–55 分钟，四机的 Qwen3-235B-A22B 场景要 70 分钟以上。每次运行和其他例子一样判定（退出码、跑到最后一步、权重同步、吞吐检查），结果在 `atomrl/output/regression/<时间>-<label>/`（`summary.md` 和日志）；`metrics.py` 从训练日志算出表里各列和 NeMo-RL 的门槛。
 要用 NeMo-RL 的布局，例如给 B1 加 `--override policy.training.megatron_cfg.expert_model_parallel_size=16`。
 
-数据是用 `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`（`4ede265ad0f1`）、用 `--atom-src ..` 挂上这个 checkout 测的：F1、F2 要用它的 FP8 专家重新量化，镜像里的 ATOM 还没有。
+数据是用 `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`（`4ede265ad0f1`）、用 `--atom-src ..` 挂上当时的 checkout（在 #3863 之前）测的：F1、F2 要用它的 FP8 专家重新量化，镜像里的 ATOM 还没有。
 共置的场景（B1、F1、B4、F4）把 `PYTORCH_CUDA_ALLOC_CONF` 设为空：这个镜像的 torch 上 `expandable_segments` 会生效，sleep 的共置 ATOM 就不再归还显存。
 
 ## FP8 训练

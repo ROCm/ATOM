@@ -173,6 +173,12 @@ python3 examples/GRPOPerf/metrics.py <trainer log> --gpus 8   # 16 for B1, B2, F
 bash examples/run.sh suite --tier long --only B1,B2,B3,B4,F1,F2,F3,F4 --site site.yaml --atom-src ..
 ```
 
+With `--atom-src ..` the image's AITER must have `spec_verify_pick`, which ATOM's sampler
+imports since #3863. The default 261125 image's AITER does not, and ATOM stops there with
+an `ImportError` as it starts. Build the image locally
+([release image, 8.4.2](../docs/08-release.md#842-get-the-image)) and add
+`--image release=atomrl:release` to the commands on this page.
+
 B2's and F2's rows run as `B2-12P4` and `F2-12P4`, 12 trainers (8 + 4) and four ATOM
 replicas on the second node's other GPUs; the other rows are the cases as they are.
 `B1-1N` runs B1's colocated layout on one node, for training-side experiments.
@@ -217,10 +223,11 @@ computes the table's columns and NeMo-RL's gate from a trainer log. For NeMo-RL'
 for example, `--override policy.training.megatron_cfg.expert_model_parallel_size=16` to B1.
 
 The numbers were measured with `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`
-(`4ede265ad0f1`) and this checkout mounted with `--atom-src ..`: F1 and F2 need its FP8
-expert requantization, which the image's ATOM predates. The colocated cases (B1, F1, B4, F4)
-set `PYTORCH_CUDA_ALLOC_CONF` empty: on this image's torch `expandable_segments` takes
-effect, and a sleeping colocated ATOM then keeps its memory.
+(`4ede265ad0f1`) and the checkout of that time, from before #3863, mounted with
+`--atom-src ..`: F1 and F2 need its FP8 expert requantization, which the image's ATOM
+predates. The colocated cases (B1, F1, B4, F4) set `PYTORCH_CUDA_ALLOC_CONF` empty: on
+this image's torch `expandable_segments` takes effect, and a sleeping colocated ATOM then
+keeps its memory.
 
 ## FP8 training
 
