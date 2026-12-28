@@ -23,6 +23,7 @@ which all-gathers the step's KV rows instead and needs no merge.
 """
 
 import logging
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -998,7 +999,8 @@ _MAILBOX_LAUNCHES: dict = {}
 # (12 x 128) leads through 160 tokens (2.0e6), loses at 192, where the
 # combine's token tile steps from 4 to 8, and leads again from 384. 2^21 is
 # 128 tokens on GLM-5.2 and 170 on Kimi-K3.
-_MAILBOX_MAX_ELEMS = 1 << 21
+# ATOM_DCP_MAILBOX_MAX_ELEMS: PD decode sets 1 << 23, 512 rows of Kimi-K3 DCP8.
+_MAILBOX_MAX_ELEMS = int(os.environ.get("ATOM_DCP_MAILBOX_MAX_ELEMS", str(1 << 21)))
 
 
 def _mailbox_key(cp_group, heads, dim):
