@@ -33,6 +33,7 @@ def _unexpected_aiter_path(*args, **kwargs):
 
 
 @pytest.mark.arch("gfx942", "gfx950")
+@pytest.mark.parametrize("use_binding", [False, True], ids=["standalone", "bound"])
 @pytest.mark.parametrize(
     "heads,head_dim,compress_ratio,page_size,strided_table,expected_flydsl",
     [
@@ -52,6 +53,7 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
     page_size,
     strided_table,
     expected_flydsl,
+    use_binding,
     record_property,
     monkeypatch,
 ):
@@ -77,11 +79,22 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
     contexts = torch.tensor([num_tokens], device="cuda", dtype=torch.int32)
     starts = torch.full((num_tokens,), -17, device="cuda", dtype=torch.int32)
 
-    monkeypatch.setattr(aiter_qsa, "qsa_paged_mqa_logits", _unexpected_aiter_path)
+    if use_binding or not expected_flydsl:
+        monkeypatch.setattr(aiter_qsa, "qsa_paged_mqa_logits", _unexpected_aiter_path)
     monkeypatch.setattr(
         aiter_qsa, "_triton_qsa_paged_mqa_logits", _unexpected_aiter_path
     )
     scorer = None
+    if use_binding:
+        scorer = aiter_qsa.bind_qsa_paged_mqa_logits_flydsl(
+            query[::2], cache, compress_ratio
+        )
+        assert not scorer.supports(query[::2], table)
+        assert scorer.supports(query, table) is expected_flydsl
+    # Neither ordinary dispatch nor a reused binding constructs another object.
+    monkeypatch.setattr(
+        aiter_qsa, "bind_qsa_paged_mqa_logits_flydsl", _unexpected_aiter_path
+    )
 
     def score(allow_flydsl):
         return qsa_paged_mqa_logits(
@@ -102,14 +115,11 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
     native, native_visible = score(False)
     score(True)  # Compile before recording the actual execution path.
     torch.cuda.synchronize()
-    scorer = aiter_qsa.bind_qsa_paged_mqa_logits_flydsl(
-        query[::2], cache, compress_ratio
-    )
-    assert not scorer.supports(query[::2], table)
-    assert scorer.supports(query, table) is expected_flydsl
-    # Binding is the only static probe. The measured operator call below must
-    # launch real kernels even when any repeated geometry query would fail.
-    monkeypatch.setattr(aiter_qsa, "_flydsl_geometry_problem", _unexpected_aiter_path)
+    if use_binding:
+        # A reused layer binding must not probe static geometry again.
+        monkeypatch.setattr(
+            aiter_qsa, "_flydsl_geometry_problem", _unexpected_aiter_path
+        )
     native_mfma = _LaunchRecorder(atom_qsa._scorer_mfma)
     native_scalar = _LaunchRecorder(atom_qsa._qsa_paged_mqa_logits_kernel)
     monkeypatch.setattr(atom_qsa, "_scorer_mfma", native_mfma)
@@ -163,7 +173,7 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
     )
     torch.testing.assert_close(actual.cpu()[mask], expected[mask], rtol=2e-5, atol=1e-5)
 
-    if expected_flydsl:
+    if use_binding and expected_flydsl:
         # A different head geometry cannot reuse the binding. The public
         # operator must execute its own native scorer.
         changed_query = query.repeat(1, 2, 1)

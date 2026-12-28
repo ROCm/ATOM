@@ -2038,15 +2038,28 @@ def qsa_paged_mqa_logits(
         and head_dim >= 16
     )
     use_mfma = q.shape[0] > 256 and contiguous and head_dim >= 16
-    # A layer binding owns static capability; standalone operator calls bind
-    # here. Unsupported calls stay on ATOM's native kernels, not AITER Triton.
+    # Layers retain a bound capability. Standalone calls query the public
+    # dispatcher without constructing a binding; unsupported calls stay native.
     scorer = None
     if not use_stacked and use_mfma and allow_flydsl and key_fmt == _FMT_BF16:
         scorer = flydsl_scorer
         if scorer is None:
-            scorer = aiter_qsa.bind_qsa_paged_mqa_logits_flydsl(
-                q, compressed_k_cache, compress_ratio
-            )
+            if aiter_qsa.qsa_paged_mqa_logits_supports_flydsl(
+                q, compressed_k_cache, page_table, compress_ratio
+            ):
+                return aiter_qsa.qsa_paged_mqa_logits(
+                    q,
+                    compressed_k_cache,
+                    page_table,
+                    token_to_request,
+                    query_positions,
+                    context_lens,
+                    compress_ratio=compress_ratio,
+                    score_divisor=divisor,
+                    max_columns=max_columns,
+                    row_starts=row_starts,
+                    allow_flydsl=True,
+                )
         elif (
             scorer.cache is not compressed_k_cache
             or scorer.compress_ratio != compress_ratio
