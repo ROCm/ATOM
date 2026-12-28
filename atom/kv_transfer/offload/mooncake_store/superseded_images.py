@@ -9,10 +9,18 @@ from __future__ import annotations
 
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+
+from atom.kv_transfer.offload.mooncake_store import client as store_client
 
 # Requests, successors and retired images remembered at once.
 _RETENTION_CAP = 1 << 14
+# Seconds from an image's retirement to its removal. The Store refuses to remove
+# a key under a read lease, and one may be on the image: the releasing request's
+# own if it ran under 10 s, or the next turn's, whose lookup asked for the image
+# too and whose load of the newer one retired it. The margin covers a lookup,
+# touch or load that was already on its way.
+_REMOVE_DELAY_S = store_client.READ_LEASE_S + 1.0
 
 
 class SupersededImages:
@@ -24,7 +32,7 @@ class SupersededImages:
     superseded: the next turn of its conversation resumes from one of those,
     and H only holds Store capacity the KV chunks could use. H is retired --
     dropped from the index, kept out of discovery, and removed (non-force) by
-    every holder -- once a successor is fresh in the Store: its store or a load
+    every holder `_REMOVE_DELAY_S` later -- once a successor is fresh in the Store: its store or a load
     of it landed within `fresh_s` seconds, or with 0 the index's verified window
     (touch verdicts are not evidence: an unanswered touch reads as present).
     Until then H stays the fallback, so a resume normally has one of the two.
@@ -49,10 +57,8 @@ class SupersededImages:
         # Store residency evidence of this policy's own: landed stores, loads.
         self._fresh: OrderedDict[int, float] = OrderedDict()
         self.retired: OrderedDict[int, None] = OrderedDict()
-        self._pending: dict[int, None] = {}
-        # Stored again after their removal went to the workers, which hold it
-        # back for a while (`_REMOVE_DELAY_S`): they are told to drop it.
-        self._kept: dict[int, None] = {}
+        # retired image -> `time.monotonic()` its removal is due, soonest first
+        self._pending: OrderedDict[int, float] = OrderedDict()
         self.images_retired = 0
 
     # -- index events ------------------------------------------------------
@@ -70,8 +76,6 @@ class SupersededImages:
 
     def stored(self, index, h: int) -> None:
         # Stored again: live, whatever was planned for it.
-        if h in self.retired and h not in self._pending:
-            self._kept[h] = None
         self.retired.pop(h, None)
         self._pending.pop(h, None)
         self._drop_waiting(h)
@@ -104,19 +108,26 @@ class SupersededImages:
         # later discovery (`note_stored(found=True)`) does not restore it.
         self._fresh.pop(h, None)
 
+    # -- removals ----------------------------------------------------------
+    def store_enqueued(self, hashes: Iterable[int]) -> None:
+        """Stores of `hashes` go to the workers: a removal held for one of them
+        must not run after its put."""
+        for h in hashes:
+            self._pending.pop(h, None)
+
     def has_removes(self) -> bool:
-        """Whether images retired, or stored again, wait for the next metadata."""
-        return bool(self._pending or self._kept)
+        """Whether a removal is due. One that is not does not count: the idle
+        loop polls while this is true."""
+        return bool(self._pending) and (
+            next(iter(self._pending.values())) <= time.monotonic()
+        )
 
     def take_removes(self) -> list[int]:
-        removes = list(self._pending)
-        self._pending.clear()
+        """The removals that are due, each handed over once."""
+        removes = []
+        while self.has_removes():
+            removes.append(self._pending.popitem(last=False)[0])
         return removes
-
-    def take_kept(self) -> list[int]:
-        kept = list(self._kept)
-        self._kept.clear()
-        return kept
 
     # -- internals ---------------------------------------------------------
     def _count_use(self, h: int) -> None:
@@ -177,7 +188,9 @@ class SupersededImages:
         index.forget(h)
         self.retired[h] = None
         self.retired.move_to_end(h)
+        self._pending[h] = time.monotonic() + _REMOVE_DELAY_S
+        self._pending.move_to_end(h)
         while len(self.retired) > _RETENTION_CAP:
-            self.retired.popitem(last=False)
-        self._pending[h] = None
+            # A lookup may find it again from here on: it is not removed either.
+            self._pending.pop(self.retired.popitem(last=False)[0], None)
         self.images_retired += 1

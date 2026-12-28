@@ -7,8 +7,11 @@ policy (`SupersededImages`) on the engine's `StateOffloadIndex`. CPU only."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store import superseded_images
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.page_unit_checkpoint import (
@@ -16,6 +19,26 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
 )
 from atom.model_engine.state_offload import StateOffloadIndex
+
+REMOVE_DELAY_S = superseded_images._REMOVE_DELAY_S
+
+
+@pytest.fixture(autouse=True)
+def _due_at_once(monkeypatch):
+    """`take_removes` then answers what is retired; how long a removal is held
+    has tests of its own (`held`)."""
+    monkeypatch.setattr(superseded_images, "_REMOVE_DELAY_S", 0.0)
+
+
+@pytest.fixture
+def held(monkeypatch):
+    """The real delay, on a clock advanced by hand."""
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(superseded_images, "_REMOVE_DELAY_S", REMOVE_DELAY_S)
+    monkeypatch.setattr(
+        superseded_images, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    return clock
 
 
 def _shared(*hashes):
@@ -185,8 +208,70 @@ def test_a_restore_cancels_an_unsent_removal():
     index.note_stored(9)
     index.on_release("r1", 4, (9,), _shared())
     index.note_stored(4)  # stored again before the removal was sent
-    assert not policy.has_removes()  # no worker holds a removal to drop either
     assert policy.take_removes() == [] and index.could_serve(4)
+
+
+def _retire(index, *olds, by=9):
+    for old in olds:
+        index.note_stored(old)
+        index.on_release(f"r{old}", old, (by,), _shared())
+    index.note_stored(by)
+
+
+def test_a_removal_is_handed_over_once_and_only_when_it_is_due(held):
+    index, policy = _index()
+    _retire(index, 4)
+    held.now += 1.0
+    _retire(index, 5)
+    assert list(policy.retired) == [4, 5]
+    # The read lease may just be over: not yet, and nothing for a loop to poll.
+    held.now = 1000.0 + store_client.READ_LEASE_S
+    assert not policy.has_removes() and policy.take_removes() == []
+    held.now = 1000.0 + REMOVE_DELAY_S
+    assert policy.has_removes() and policy.take_removes() == [4]
+    assert not policy.has_removes() and policy.take_removes() == []
+    held.now += 1.0
+    assert policy.has_removes() and policy.take_removes() == [5]
+    held.now += 3600.0
+    assert not policy.has_removes() and policy.take_removes() == []
+
+
+@pytest.mark.parametrize("how", ["landed", "enqueued"])
+def test_an_image_stored_again_while_held_is_never_handed_over(held, how):
+    index, policy = _index()
+    _retire(index, 4, 5)
+    held.now += 1.0
+    if how == "landed":
+        index.note_stored(4)
+    else:
+        policy.store_enqueued([4, 7])
+    held.now += REMOVE_DELAY_S
+    assert policy.take_removes() == [5] and not policy.has_removes()
+
+
+def test_an_image_retired_again_is_held_anew(held):
+    index, policy = _index()
+    _retire(index, 4, 5)
+    held.now += 6.0
+    index.note_stored(4)  # stored again, resumed from again, superseded again
+    _retire(index, 4)
+    held.now = 1000.0 + REMOVE_DELAY_S
+    assert policy.take_removes() == [5]
+    held.now += 6.0 - 0.5
+    assert not policy.has_removes()
+    held.now += 0.5
+    assert policy.take_removes() == [4]
+
+
+def test_a_retired_image_no_longer_remembered_is_not_removed(held, monkeypatch):
+    """Past the cap a lookup may find it again; the removals held are bounded."""
+    monkeypatch.setattr(superseded_images, "_RETENTION_CAP", 2)
+    index, policy = _index()
+    for old in (4, 5, 6):
+        _retire(index, old)
+    assert len(policy._pending) == 2
+    held.now += REMOVE_DELAY_S
+    assert policy.take_removes() == list(policy.retired) == [5, 6]
 
 
 def test_a_lookup_finding_images_is_no_store_event():

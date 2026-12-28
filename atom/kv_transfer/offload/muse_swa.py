@@ -59,7 +59,6 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
 )
 from atom.kv_transfer.offload.mooncake_store.state_tier import (
     MooncakeStoreStateConnector,
-    MooncakeStoreStateMetadata,
     MooncakeStoreStateScheduler,
 )
 from atom.kv_transfer.offload.mooncake_store.worker import MooncakeStoreOffloadConnector
@@ -1361,20 +1360,9 @@ class MuseSwaStateConnector(MooncakeStoreStateConnector, MuseSwaMooncakeConnecto
     _supports_early_block_release = True
 
 
-class MuseSwaStateMetadata(MooncakeStoreStateMetadata, MuseSwaOffloadMetadata):
-    """What both halves of `MuseSwaStateScheduler` send in a step."""
-
-    WORK_FIELDS = tuple(
-        dict.fromkeys(
-            MooncakeStoreStateMetadata.WORK_FIELDS + MuseSwaOffloadMetadata.WORK_FIELDS
-        )
-    )
-
-
 class MuseSwaStateScheduler(MooncakeStoreStateScheduler, MuseSwaScheduler):
     """The scheduler of an engine with the hybrid layout and a state tier."""
 
-    _step_meta_type = MuseSwaStateMetadata  # the state tier's alone has no tails
     _supports_early_block_release = True  # as `MuseSwaStateConnector`
 
 

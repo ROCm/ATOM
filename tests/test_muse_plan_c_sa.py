@@ -155,21 +155,6 @@ def test_the_combined_classes_put_the_state_tier_first_then_the_tail_then_the_st
         assert mro.index(state) < mro.index(tail) < mro.index(store)
 
 
-@pytest.mark.usefixtures("cluster")
-def test_the_combined_scheduler_sends_the_state_tiers_fields_and_the_tails():
-    """Each half has a step metadata of its own, and the state tier's comes first."""
-    scheduler = MuseSwaStateScheduler(_muse_hybrid())
-    try:
-        kind = type(scheduler.build_connector_meta())
-    finally:
-        scheduler.close()
-    for field in ("state_removes", "state_keeps", "swa_tail_stores"):
-        meta = kind()
-        assert not meta.has_work()
-        getattr(meta, field).append(object())
-        assert meta.has_work(), field
-
-
 def test_the_ring_and_the_plain_paged_muse_have_namespaces_of_their_own_under_fp8():
     chunk = SimpleNamespace(chunk_size=256)
     ring = offcfg.build_page_namespace(_muse_hybrid(), chunk, 4)

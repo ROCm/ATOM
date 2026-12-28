@@ -20,7 +20,6 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
-from itertools import takewhile
 
 import torch
 
@@ -34,7 +33,6 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
 from atom.kv_transfer.offload.hybrid.kimi_k3.staging import StagedTransfer
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
-from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.async_lookup import DaemonExecutor
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
@@ -56,14 +54,9 @@ STATE_LANES = 2
 #: Seconds a state transfer waits for a free lane before it fails.
 LANE_WAIT_S = 30.0
 _HASH_MASK = (1 << 64) - 1
-# ATOM_STORE_STATE_DROP_SUPERSEDED: hashes a worker queues until their removal
-# is due.
+# ATOM_STORE_STATE_DROP_SUPERSEDED: hashes a worker queues while a remove batch
+# is out.
 _REMOVE_QUEUE_CAP = 4096
-# Seconds a removal waits on the worker. The Store refuses to remove a key under
-# a read lease, and the request that retired the image looked it up or loaded it
-# before it was released: its own lease is over by then. The margin covers a
-# lookup, touch or load that was already on its way.
-_REMOVE_DELAY_S = store_client.READ_LEASE_S + 1.0
 
 
 class _StateBlob:
@@ -87,21 +80,6 @@ def state_key_prefixes(
 
 def _image_key(key_prefix: str, h: int) -> str:
     return f"{key_prefix}/{int(h) & _HASH_MASK:016x}"
-
-
-class MooncakeStoreStateMetadata(LMCacheOffloadMetadata):
-    """A Store step also carries what became of superseded state images
-    (`ATOM_STORE_STATE_DROP_SUPERSEDED`), as prefix hashes; no report back."""
-
-    WORK_FIELDS = LMCacheOffloadMetadata.WORK_FIELDS + ("state_removes", "state_keeps")
-
-    def __init__(self) -> None:
-        super().__init__()
-        # Superseded images each holding worker removes from the Store.
-        self.state_removes: list[int] = []
-        # Those of earlier steps stored again since: a worker that still holds
-        # the removal back drops it.
-        self.state_keeps: list[int] = []
 
 
 class StoreImageProbe:
@@ -361,11 +339,8 @@ class StoreStateCodec:
 
     def remove_many(self, hashes) -> list[int]:
         """Remove this worker's part of each superseded image in one batched
-        call, non-force: a key under a read lease stays for the Store's own
-        eviction. The request that retires the image may have left one on it
-        (`_remove_states`), so the caller sends this once, after that is over
-        (`_REMOVE_DELAY_S`); one refused then is another reader's. Per hash 0
-        (removed) or the Store's negative code."""
+        call, non-force: a key a reader holds a lease on stays for the Store's
+        own eviction. Per hash 0 (removed) or the Store's negative code."""
         return self._client.remove_many([self.key(h) for h in hashes], force=False)
 
     def close(self) -> None:
@@ -428,18 +403,17 @@ class MooncakeStoreStateConnector(
         self._touch_queue: list = []
         self._touch_inflight: tuple[list, Future] | None = None
         # ATOM_STORE_STATE_DROP_SUPERSEDED: one remove batch at a time on its
-        # own thread (touches never wait behind it), each hash once it is due
-        # (`_REMOVE_DELAY_S`); up to `_REMOVE_QUEUE_CAP` wait (the rest are
-        # left to the Store's eviction). A batch still inside the Store keeps
-        # the client open (`_stop_client_users`); `close` drops what waits.
+        # own thread (touches never wait behind it); hashes asked while one is
+        # out ride the next, up to `_REMOVE_QUEUE_CAP` (the rest are left to
+        # the Store's eviction). One still inside the Store keeps the client
+        # open (`_stop_client_users`).
         # Started on the first removal: most workers never remove anything.
         self._remove_executor: DaemonExecutor | None = None
         self._removes_closed = False
-        # Guards the queue and the batch out: a finished batch sends what came
-        # due meanwhile from the remove thread.
+        # Guards the queue and the batch out: a finished batch sends the next
+        # from the remove thread, so an idle engine still drains the queue.
         self._remove_lock = threading.Lock()
-        # hash -> `time.monotonic()` it may be sent at, soonest first.
-        self._remove_queue: dict[int, float] = {}
+        self._remove_queue: dict[int, None] = {}
         self._remove_inflight: Future | None = None
         self.state_images_removed = 0
         self.state_image_removes_refused = 0
@@ -538,28 +512,18 @@ class MooncakeStoreStateConnector(
 
     def _remove_states(self, metadata) -> None:
         """The step's superseded images, queued for the remove thread: a Store
-        remove is a master round trip with no timeout. Each goes out once,
-        `_REMOVE_DELAY_S` from now. Until then the image may be under a read
-        lease, and the Store would refuse: the releasing request's own if it ran
-        under 10 s, or the next turn's, whose lookup asked for the image too and
-        whose load of the newer one retired it. Best effort; a refusal or
-        failure leaves the image to the Store's eviction."""
+        remove is a master round trip with no timeout. Best effort; a refusal
+        or failure leaves the image to the Store's eviction."""
         removes = metadata.state_removes
         stores = metadata.state_stores
         if self._state_tier is None or not (removes or self._remove_queue):
             return
-        due = time.monotonic() + _REMOVE_DELAY_S
         with self._remove_lock:
-            # Before the removals: one of these may have been retired again.
-            for h in metadata.state_keeps:
-                self._remove_queue.pop(h, None)
-            for h in map(int, removes):
-                if h in self._remove_queue:
-                    continue
+            for h in removes:
                 if len(self._remove_queue) >= _REMOVE_QUEUE_CAP:
                     self.state_image_removes_dropped += 1
                 else:
-                    self._remove_queue[h] = due
+                    self._remove_queue[int(h)] = None
             # An image this step stores again is live: its queued removal
             # must not run after the new put.
             for op, _units in stores:
@@ -567,19 +531,14 @@ class MooncakeStoreStateConnector(
         self._send_removes()
 
     def _send_removes(self) -> None:
-        """Send the removals that are due, unless a batch is still out."""
         with self._remove_lock:
             inflight = self._remove_inflight
             if (inflight is not None and not inflight.done()) or not self._remove_queue:
                 return
             if self._removes_closed:
                 return
-            now, waiting = time.monotonic(), self._remove_queue
-            batch = list(takewhile(lambda h: waiting[h] <= now, waiting))
-            if not batch:
-                return
-            for h in batch:
-                del waiting[h]
+            batch = list(self._remove_queue)
+            self._remove_queue.clear()
             try:
                 if self._remove_executor is None:
                     self._remove_executor = DaemonExecutor("state-remove")
@@ -607,7 +566,7 @@ class MooncakeStoreStateConnector(
         if future.cancelled():  # the tier closed before the batch ran
             return
         failure = future.exception()
-        # What came due behind this batch goes now, even with no further step.
+        # What queued behind this batch goes now, even with no further step.
         self._send_removes()
         if failure is None:
             codes = future.result()
@@ -636,12 +595,7 @@ class MooncakeStoreStateConnector(
     def _emit_touch_verdicts(self, out) -> None:
         """Also the verdicts of a touch batch that finished since the last
         call. The engine's admission hold (`OFFLOAD_LOOKUP_DEFER_S`) bounds
-        how long a request waits for one.
-
-        The removals that came due go out here too: the engine polls this every
-        step, and hands over metadata only when a step has connector work."""
-        if self._remove_queue:
-            self._send_removes()
+        how long a request waits for one."""
         inflight = self._touch_inflight
         if inflight is not None and inflight[1].done():
             touches, future = inflight
@@ -688,7 +642,6 @@ class MooncakeStoreStateConnector(
 class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadScheduler):
     """The state tier over the Store's chunked KV scheduling."""
 
-    _step_meta_type = MooncakeStoreStateMetadata
     # `multi` routes the state face to the sub that says it hosts the tier.
     has_state_tier = True
     # Neither has run under a joint KV-and-state load.
@@ -735,6 +688,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def enqueue_state_stores(self, stores) -> bool:
         self._stamp_state_dispatch(stores)
+        if self._superseded is not None:
+            self._superseded.store_enqueued(op.prefix_hash for op, _units in stores)
         return super().enqueue_state_stores(stores)
 
     def has_pending_work(self) -> bool:
@@ -748,7 +703,6 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         policy = self._superseded
         if policy is not None:
             meta.state_removes = policy.take_removes()
-            meta.state_keeps = policy.take_kept()
         if meta.state_stores or meta.state_loads:
             meta.state_dispatched_at = self._state_dispatched_at
             meta.state_dispatch_clock = monotonic_clock_id()

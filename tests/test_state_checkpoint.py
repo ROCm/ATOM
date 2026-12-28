@@ -1487,10 +1487,10 @@ class TestPagedCopyCheckpoint:
         bm.complete_previous_state_batch()
         bm.deallocate(second)
         # h2 is in HBM only: h1 stays the tier's fallback.
-        assert index.could_serve(h1) and policy.take_removes() == []
+        assert index.could_serve(h1) and not policy.retired
         index.note_stored(h2)
         assert not index.could_serve(h1)
-        assert policy.take_removes() == [h1]
+        assert list(policy.retired) == [h1]
 
     def _resumed_under_retention(self, prompt_tokens=48):
         """A request that resumed from HBM image `h1`, which the Store has too,
@@ -1526,7 +1526,7 @@ class TestPagedCopyCheckpoint:
         bm.paged_state_checkpoints.unindex(h2)
         assert not bm.paged_state_checkpoints.contains(h2)
         bm.deallocate(seq)
-        assert policy.take_removes() == [h1] and not index.could_serve(h1)
+        assert list(policy.retired) == [h1] and not index.could_serve(h1)
 
     def test_a_decode_boundary_image_supersedes_nothing(self):
         """It is keyed over sampled tokens. A next turn that carries another
@@ -1546,7 +1546,7 @@ class TestPagedCopyCheckpoint:
         assert decode_image not in bm.full_prompt_chain(seq)
         index.note_stored(decode_image)
         bm.deallocate(seq)
-        assert index.could_serve(h1) and policy.take_removes() == []
+        assert index.could_serve(h1) and not policy.retired
 
     def test_a_release_without_retention_reads_no_prompt_chain(self, monkeypatch):
         """With ATOM_STORE_STATE_DROP_SUPERSEDED off a release does no more
