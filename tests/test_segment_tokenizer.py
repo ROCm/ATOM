@@ -1183,6 +1183,36 @@ def test_a_merge_across_the_cut_without_a_regex_split_is_not_chunked(monkeypatch
             },
             False,
         ),
+        (
+            {
+                "pre_tokenizer": {
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {
+                            "type": "Split",
+                            "pattern": {"Regex": _QWEN_SPLIT},
+                            "behavior": "Isolated",
+                            "invert": False,
+                        },
+                        {"type": "ByteLevel", "add_prefix_space": True},
+                    ],
+                }
+            },
+            False,
+        ),
+        ({"pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": True}}, False),
+        ({"pre_tokenizer": {"type": "Sequence", "pretokenizers": []}}, False),
+        (
+            {
+                "pre_tokenizer": {
+                    "type": "Split",
+                    "pattern": {"Regex": r"\w+ ?|\W"},
+                    "behavior": "Isolated",
+                    "invert": False,
+                }
+            },
+            False,
+        ),
     ],
 )
 def test_chunks_exact_reads_the_description(description, exact):
