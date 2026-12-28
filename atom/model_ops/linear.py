@@ -290,6 +290,14 @@ def _settle_native_group32(layer) -> None:
         needs_preshuffled_weight=getattr(layer, "needs_preshuffled_weight", False),
         native_group_rows=layer.native_a8_group_rows,
     ):
+        if getattr(layer, "_iod_reserved", False):
+            from aiter.ops.flydsl.iod_linear import pack_weight_
+
+            if layer._iod_meta is not None:
+                raise RuntimeError("Reloading packed IOD weights is unsupported")
+            # Packing includes the preshuffle. 32x32 scales stay row-major.
+            layer._iod_meta = pack_weight_(layer.weight)
+            return
         shuffle_weights(layer.weight)
         if layer.native_a8_group_rows == 1:
             layer.weight_scale.data = native_1x32_scale_layout(
@@ -1027,6 +1035,8 @@ class LinearBase(nn.Module):
         self.scale_dtype = _quant_scale_dtype(quant_type, quant_config)
         self.native_a8_group_rows = None
         self.runs_bf16 = False
+        self._iod_reserved = False
+        self._iod_meta: tuple[int, int, int] | None = None
         source_block = layer_quant_config.weight_block_size
         native_fp8 = params_dtype == torch.float8_e4m3fn and source_block in (
             (1, 32),
@@ -1500,6 +1510,41 @@ class LinearBase(nn.Module):
             "quant_dtype": str(online_quant_dtype),
         }
 
+    def reserve_iod_weight(self) -> None:
+        """Reserve aligned storage before checkpoint loading, preserving loader hooks."""
+        if self.native_a8_group_rows != 32 or self.runs_bf16:
+            return
+        if self._iod_reserved:
+            raise RuntimeError("IOD storage already reserved")
+        from aiter.ops.flydsl.iod_linear import allocate_weight
+
+        w = self.weight
+        raw = allocate_weight(tuple(w.shape), w.dtype, w.device)
+        if raw is not None:
+            w.data = raw
+            self._iod_reserved = True
+
+    def _iod_forward(self, x, x_scale, otype):
+        from aiter.ops.flydsl.iod_linear import iod_linear
+
+        from atom.model_ops.blockscale import quantize_fp8
+
+        if otype != torch.bfloat16:
+            raise ValueError("AITER IOD 32x32 only supports BF16 output")
+        n, k = self.weight.shape
+        if x.shape[-1] != k:
+            raise ValueError("Invalid input width for IOD linear")
+        if x_scale is None:
+            x, x_scale = quantize_fp8(x)
+        y = iod_linear(
+            x.reshape(-1, k),
+            self.weight,
+            x_scale.reshape(-1, k // 32),
+            self.weight_scale,
+            *self._iod_meta,
+        )
+        return y.view(*x.shape[:-1], n)
+
     def process_weights_after_loading(self):
         """Settle the layout this weight is stored in, once.
 
@@ -1804,17 +1849,20 @@ class LinearBase(nn.Module):
             assert x_scale is None, "the BF16 fallback takes unquantized input"
             y = tgemm.mm(x, self.weight, self.bias, otype=otype)
         elif self.native_a8_group_rows is not None:
-            from atom.model_ops.blockscale import native_quant_linear
+            if self._iod_meta is not None:
+                y = self._iod_forward(x, x_scale, otype)
+            else:
+                from atom.model_ops.blockscale import native_quant_linear
 
-            y = native_quant_linear(
-                x,
-                self.weight,
-                self.weight_scale,
-                x_scale=x_scale,
-                weight_group_rows=self.native_a8_group_rows,
-                weight_preshuffled=getattr(self.weight, "is_shuffled", False),
-                dtype=otype,
-            )
+                y = native_quant_linear(
+                    x,
+                    self.weight,
+                    self.weight_scale,
+                    x_scale=x_scale,
+                    weight_group_rows=self.native_a8_group_rows,
+                    weight_preshuffled=getattr(self.weight, "is_shuffled", False),
+                    dtype=otype,
+                )
             if self.bias is not None:
                 y += self.bias
         elif self.quant_type.value == QuantType.No.value:
@@ -1975,6 +2023,8 @@ class LinearBase(nn.Module):
         """
         import copy
 
+        if getattr(self, "_iod_reserved", False):
+            raise ValueError("An IOD weight cannot be sliced into row views")
         assert 0 <= start and length > 0 and start + length <= self.weight.shape[0], (
             f"row view [{start}, {start + length}) out of range for "
             f"weight rows {self.weight.shape[0]}"

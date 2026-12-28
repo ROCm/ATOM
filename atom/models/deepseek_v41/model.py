@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Full-layer eager text backbone. Checkpoint I/O and request preparation live outside."""
 
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import ClassVar
@@ -116,6 +117,36 @@ class Block(nn.Module):
                 config.rms_norm_eps,
                 quant_config=converted_linear_config(config),
             )
+        if os.getenv("AITER_FLYDSL_IOD_PLACE") == "1":
+            self._reserve_iod_projections()
+
+    def _reserve_iod_projections(self) -> None:
+        """Opt in only projections whose sole reader is the native linear."""
+        from .mono import gfx1250
+
+        # Placement metadata belongs to the loading process and allocation.
+        cfg = get_current_atom_config()
+        if (
+            envs.ATOM_PRELOAD != "off"
+            or cfg.weight_cache_session is not None
+            or cfg.enable_rapidserve
+            or cfg.weight_sync_runner
+            or cfg.plugin_config is not None
+        ):
+            raise ValueError("GEMM IOD requires static, process-local ATOM weights")
+        if gfx1250.enabled() and gfx1250.refusal(cfg) is None:
+            raise ValueError("Set ATOM_MONO_ENABLE=0: mono reads unplaced weights")
+
+        # Draft context KV uses a shard view, and wo_a has a fused BMM
+        # quant epilogue. Neither can consume a placed dense weight.
+        if self.attention_cls is Attention:
+            self.attn.wqkv_a.reserve_iod_weight()
+        self.attn.wq_b.reserve_iod_weight()
+        self.attn.wo_b.reserve_iod_weight()
+        if self.attn.indexer is not None:
+            self.attn.indexer.wq_b.reserve_iod_weight()
+        if self.engram is not None:
+            self.engram.wkv.reserve_iod_weight()
 
     def process_weights_after_loading(self):
         for sublayer in ("attn", "ffn"):
