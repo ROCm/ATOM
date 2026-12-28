@@ -502,8 +502,8 @@ class MooncakeStoreStateConnector(
             super()._client_kept_open()
             return
         logger.warning(
-            "Mooncake Store state tier: a touch or remove is still inside the "
-            "Store; the Store client stays open"
+            "Mooncake Store state tier: a touch, question or remove is still inside "
+            "the Store; the Store client stays open"
         )
 
     def _pushes_load_terminal(self, completion) -> bool:
@@ -635,8 +635,8 @@ class MooncakeStoreStateConnector(
                 if not self._warned_touch_failure:
                     self._warned_touch_failure = True
                     logger.warning(
-                        "Mooncake Store state tier: a touch failed; failed "
-                        "touches keep the images indexed",
+                        "Mooncake Store state tier: a touch or a question about "
+                        "a newer image failed; the images stay indexed",
                         exc_info=True,
                     )
                 found = [TouchResult.PRESENT] * len(touches)

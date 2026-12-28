@@ -213,6 +213,8 @@ def test_a_successor_found_gone_leaves_the_old_image_in_place(clock, stored_agai
     policy.gone(index, probe)
     assert index.could_serve(9) is stored_again
     assert index.could_serve(4) is not stored_again
+    policy.gone(index, probe)  # a second answer: the image is counted once
+    assert index.touch_misses == (0 if stored_again else 1)
     index.note_stored(9)
     assert policy.take_removes() == [4]
 
