@@ -608,8 +608,9 @@ class MooncakeStoreStateConnector(
     def _send_touches(self) -> None:
         if self._touch_inflight is not None or not self._touch_queue:
             return
-        # One kind a batch, the touches first: an admission may wait for one, and
-        # they neither wait for the policy's questions nor fail with them.
+        # One kind a batch, the touches first: an admission may wait for one. One in
+        # the queue neither waits for a question of the policy nor fails with it;
+        # one that comes while a question is out goes with the next batch.
         probes = [t for t in self._touch_queue if isinstance(t, StateProbeId)]
         batch = [t for t in self._touch_queue if not isinstance(t, StateProbeId)]
         ask = self._state_tier.codec.touch_many
