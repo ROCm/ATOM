@@ -5,13 +5,18 @@ use std::fmt;
 #[derive(Debug)]
 pub enum EngineError {
     Transport(tonic::Status),
-    /// Prefill stream yielded a proto `Error` (PD mode, `WaitingPrefill`).
+    /// A vLLM or SGLang pair's prefill failed: its call did not open for the worker's
+    /// reason, or its stream yielded a proto `Error` (PD mode, `WaitingPrefill`).
     Prefill(String),
-    /// Decode stream yielded a proto `Error` while we were already streaming.
+    /// A vLLM or SGLang pair's decode failed: its call did not open for the worker's
+    /// reason, or its stream yielded a proto `Error` while we were already streaming.
+    /// Also a request the token bridge's engine gave up on.
     DecodeError(String),
     /// Prefill stream closed without `Complete` or `Error`.
     PrefillEarlyClose,
-    /// Decode stream closed without `Complete` or `Error`.
+    /// The stream a request's tokens come on closed without `Complete` or `Error`: a
+    /// pair's decode stream, an ATOM worker's or the token bridge's. Also one vLLM or
+    /// SGLang worker's call that ended with no answer at all.
     DecodeIncomplete,
     ConnectionAcquireFailed(String),
     RequestBuildFailed(String),
@@ -33,6 +38,24 @@ impl fmt::Display for EngineError {
             Self::ConnectionAcquireFailed(r) => write!(f, "connection acquire failed: {}", r),
             Self::RequestBuildFailed(r) => write!(f, "request build failed: {}", r),
             Self::Http { status, message } => write!(f, "engine error ({status}): {message}"),
+        }
+    }
+}
+
+impl EngineError {
+    /// The worker's failure, as the HTTP routers count one: an error every route answers
+    /// with a server error. A request that could not be built, and a worker's own client
+    /// error, are the request's.
+    pub(crate) fn is_server_failure(&self) -> bool {
+        match self {
+            Self::Transport(_)
+            | Self::Prefill(_)
+            | Self::DecodeError(_)
+            | Self::PrefillEarlyClose
+            | Self::DecodeIncomplete
+            | Self::ConnectionAcquireFailed(_) => true,
+            Self::RequestBuildFailed(_) => false,
+            Self::Http { status, .. } => status.is_server_error(),
         }
     }
 }

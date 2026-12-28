@@ -21,6 +21,18 @@ def test_a_model_that_builds_its_own_config_refuses_the_te_backend():
     assert eng._te_attention_kwargs({"te_attention_backend": "auto"}, spec) == {}
 
 
+@pytest.mark.parametrize("key", ["apply_rope_fusion", "bias_activation_fusion"])
+def test_a_model_that_builds_its_own_config_refuses_the_fusions(key):
+    """DeepSeek-V3's and V4's builders do not read the fusion options either;
+    they used to be dropped there with only a warning."""
+    spec = SimpleNamespace(name="deepseek_v3", build_config=lambda *a, **kw: None)
+    with pytest.raises(ValueError, match=f"{key}: deepseek_v3"):
+        eng._fusion_kwargs({key: True}, spec)
+    assert eng._fusion_kwargs({key: False}, spec) == {}
+    generic = SimpleNamespace(name="qwen3", build_config=None)
+    assert eng._fusion_kwargs({key: True}, generic) == {key: True}
+
+
 def test_unset_or_auto_is_tes_own_choice():
     assert eng._te_attention_backend({}) is None
     assert eng._te_attention_backend({"te_attention_backend": None}) is None

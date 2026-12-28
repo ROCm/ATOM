@@ -51,7 +51,7 @@ Mooncake, and LMCache installed. Both nodes need the Kimi-K3 target and DSpark
 draft weights available locally, and RDMA connectivity between them. See the
 [PD guide](../pd_disaggregation_guide.md) for networking setup and the
 [single-node AgentX recipe](../Agentic-Kimi-K3.md#0-container-prerequisites)
-for the Triton and local draft-model prerequisites.
+for the aiter, Triton and local draft-model prerequisites.
 
 ## Common configuration
 

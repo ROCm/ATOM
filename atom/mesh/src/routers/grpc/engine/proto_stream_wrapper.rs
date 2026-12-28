@@ -316,6 +316,16 @@ impl ProtoGenerateError {
             Self::Sglang(e) => &e.message,
         }
     }
+
+    /// The HTTP status the worker names for its error, where it names one.
+    pub fn http_status(&self) -> Option<http::StatusCode> {
+        match self {
+            Self::Sglang(e) => {
+                let code = e.http_status_code.trim().parse::<u16>().ok()?;
+                http::StatusCode::from_u16(code).ok()
+            }
+        }
+    }
 }
 
 pub enum ProtoStream {

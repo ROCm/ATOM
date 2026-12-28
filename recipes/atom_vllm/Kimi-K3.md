@@ -9,6 +9,16 @@ The validated configuration requires eight MI355 (gfx950) GPUs with TP8.
 
 ## Prerequisites
 
+This model needs an aiter that includes
+[ROCm/aiter#8043](https://github.com/ROCm/aiter/pull/8043) (`85f4f667f`,
+December 2026), which also brings ROCm/aiter#3803's tile conv and
+ROCm/aiter#5754's `chunk_kimi_delta_attn` keywords. An aiter from August to
+November 2026 builds the model, then fails at the first prefill with
+`TypeError: chunk_kimi_delta_attn() got an unexpected keyword argument 'out'`
+(or `'cu_seqlens_cpu'`). An older one fails at model construction with
+`ModuleNotFoundError`: there is no tile conv before ROCm/aiter#3803 and no
+`kimi_delta_attn` before ROCm/aiter#4568.
+
 Use the ATOM vLLM OOT image. The KDA recurrence runs on aiter, which the image
 already carries, so no extra package is needed:
 

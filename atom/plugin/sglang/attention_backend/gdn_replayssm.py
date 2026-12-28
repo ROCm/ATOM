@@ -27,6 +27,7 @@ from atom.model_ops.fla_ops.replayssm import (
     replayssm_commit,
     replayssm_flush_wait,
     replayssm_materialize,
+    resolve_replayssm_route,
 )
 from atom.utils import envs
 
@@ -44,6 +45,11 @@ class ReplaySSMRuntime:
             int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
         self.flush_wait: str | None = None
+        # `resolve_replayssm_route`, fixed with the ring like the window, for
+        # the checkpoint dtype it was resolved with ("mm" only when
+        # ATOM_REPLAYSSM_ROUTE asks for it).
+        self.route: str | None = None
+        self.ckpt_dtype: torch.dtype | None = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
@@ -55,6 +61,8 @@ class ReplaySSMRuntime:
         self.write_pos = None
         self.bufs.clear()
         self.flush_wait = None
+        self.route = None
+        self.ckpt_dtype = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
@@ -164,6 +172,20 @@ def prepare_layer(
                     "TARGET_VERIFY warmup, before CUDA graph capture."
                 )
             device, dtype = temporal.device, activation.dtype
+            # Resolved before allocating, so a refused route leaves no ring.
+            route = resolve_replayssm_route(
+                envs.ATOM_REPLAYSSM_ROUTE,
+                max_query_len=max_query_len,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                ckpt_dtype=temporal.dtype,
+                record_dtype=dtype,
+                cache_len=cache_len,
+                # No SGLang serving run has been measured on "mm" yet: `auto`
+                # keeps the per-step choice; ATOM_REPLAYSSM_ROUTE=mm opts in.
+                auto_mm=False,
+            )
             _RUNTIME.write_pos = torch.zeros(slots, dtype=torch.int32, device=device)
             _RUNTIME.layer_major_bufs = (
                 torch.zeros(*shape, head_k_dim, dtype=dtype, device=device),
@@ -174,6 +196,8 @@ def prepare_layer(
                 ),
             )
             _RUNTIME.flush_wait = replayssm_flush_wait()
+            _RUNTIME.route = route
+            _RUNTIME.ckpt_dtype = temporal.dtype
             _RUNTIME.cache_len = cache_len
             _RUNTIME.max_query_len = max_query_len
             _RUNTIME.engaged = True
@@ -181,9 +205,10 @@ def prepare_layer(
                 _LOGGED = True
                 logger.info(
                     "ReplaySSM enabled for SGLang GDN verify: cache_len=%d, "
-                    "route=%s, verify window=%d (1 state slot per request, "
-                    "no per-draft SSM snapshot).",
+                    "route=%s (ATOM_REPLAYSSM_ROUTE=%s), verify window=%d "
+                    "(1 state slot per request, no per-draft SSM snapshot).",
                     cache_len,
+                    _RUNTIME.route,
                     envs.ATOM_REPLAYSSM_ROUTE,
                     max_query_len,
                 )
@@ -192,6 +217,8 @@ def prepare_layer(
             or _RUNTIME.layer_major_bufs[1].shape != (*shape, head_v_dim)
             or _RUNTIME.layer_major_bufs[0].dtype != activation.dtype
             or _RUNTIME.layer_major_bufs[0].device != temporal.device
+            # The route was resolved for this checkpoint dtype.
+            or temporal.dtype != _RUNTIME.ckpt_dtype
         ):
             raise RuntimeError(
                 "ReplaySSM verify window or ring layout changed after allocation."

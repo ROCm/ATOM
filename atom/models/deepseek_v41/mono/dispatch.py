@@ -28,7 +28,9 @@ import logging
 import torch
 from torch import nn
 
+from atom.model_ops.rejection_sampler import StepSampling
 from atom.model_ops.verify_head import VerifyHead
+from atom.model_ops.verify_ids import VerifyOutput
 from atom.models.deepseek_v41.mono import decode_step, hi_gate
 from atom.models.deepseek_v41.mono.config import (
     STANDALONE_DPA,
@@ -46,6 +48,7 @@ from atom.models.deepseek_v41.mono.weight_refresh import (
 )
 from atom.mono.runtime.deployment import _takes_weight_updates, dp_attention_ranks
 from atom.mono.runtime.route import LazyRunner
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
 
 logger = logging.getLogger("atom")
@@ -59,23 +62,42 @@ def step_supported(rows: int, plan, embeds: bool = False) -> bool:
 
 
 class MonoVerifyHead(VerifyHead):
-    """The mono LM head launch as the verify head (``atom.mono.lm_head``)
-    on a step the mono kernels serve (``serves_step(num_tokens)``), by
-    ``runner()``'s launch: temperature and top-p tokens sampled in it, every
-    token's id picked over every rank's vocab shard alike on every rank."""
+    """Verify the final hidden states from either the native or mono layers.
+    The runner prepares picks and ratio widths independently of the layers.
+    No runner or refused head means the step uses logits."""
 
     samples = ids_agree = True
+    scheduled_rows_only = True
 
-    def __init__(self, serves_step, runner) -> None:
-        self.serves_step, self.runner = serves_step, runner
+    def __init__(self, runner) -> None:
+        self.runner = runner
+
+    def _head(self):
+        runner = self.runner()
+        return None if runner is None else runner.lm_head
+
+    def _picks_head(self, num_tokens: int):
+        head = self._head()
+        return head if head is not None and head.serves(num_tokens) else None
 
     def samples_top_p(self, num_tokens: int) -> bool:
-        return self.serves_step(num_tokens)
+        return self._picks_head(num_tokens) is not None
 
     def sample_token_ids(self, hidden: torch.Tensor):
-        if not self.serves_step(hidden.shape[0]):
+        head = self._picks_head(hidden.shape[0])
+        if head is None:
             return None
-        return self.runner().sample_token_ids(hidden)
+        return head.launch(hidden.contiguous())
+
+    def _verify_ratio(
+        self, hidden: torch.Tensor, batch_size: int, sampling: StepSampling, lossless
+    ) -> VerifyOutput | None:
+        head = self._head()
+        if head is None or not head.verifies_ratio(hidden.shape[0]):
+            return None
+        return head.launch_ratio(
+            hidden.contiguous(), lossless.verify_inputs(batch_size, sampling)
+        )
 
 
 class MonoDecodeModel(nn.Module):
@@ -133,7 +155,7 @@ class MonoDecodeModel(nn.Module):
             ),
             "V4.1 mono decode",
         )
-        self.verify_head = MonoVerifyHead(self.serves_step, lambda: self._mono.runner)
+        self.verify_head = MonoVerifyHead(lambda: self._mono.runner)
 
     @property
     def _orig_mod(self) -> nn.Module:
@@ -163,10 +185,9 @@ class MonoDecodeModel(nn.Module):
         )
 
     def serves_step(self, rows: int, embeds: bool = False) -> bool:
-        """Whether the mono kernels serve this forward's ``rows``-row step:
-        the decision ``forward`` takes, which the step's head and the draft's
-        context write take again after it (a replayed graph does not call
-        ``forward``)."""
+        """Whether the mono layers serve this forward's ``rows``-row step.
+        The draft context write repeats this check because a replayed
+        graph skips the forward call."""
         return (
             step_supported(rows, self._plan, embeds)
             and self.layer_rows_supported(rows)
@@ -262,6 +283,14 @@ class MonoDraftModel(nn.Module):
         # the target's mono context write (``MonoDecodeModel.write_context``),
         # set at install; None: the draft's own
         self.context_writer = None
+        # debug (``ATOM_MONO_CHECK``): each eager fused race head against
+        # race_sample's race of the logits it stored (``check.check_race_head``)
+        self._check_race = None
+        if envs.ATOM_MONO_CHECK:
+            # imported to check alone: it loads the original modules' kernels
+            from atom.models.deepseek_v41.mono import check
+
+            self._check_race = check.check_race_head
 
     @property
     def _orig_mod(self) -> nn.Module:
@@ -315,14 +344,30 @@ class MonoDraftModel(nn.Module):
         last stage's state) the tail, the LM head, the greedy Markov sampler
         and the confidence head in one launch (``DraftMonoRunner.head``; a
         confidence head it does not compute, on its collapsed and ``W1``
-        rows); else, and where the block samples (``draft_sampling`` without
-        ``greedy``), the model's own."""
+        rows). A sampled block (``draft_sampling`` without ``greedy``) is
+        raced in that head where its race build takes the block
+        (``DraftMonoRunner.race_head``); else, and without a mono backbone,
+        the model's own head and sampler."""
         if self._served:
             runner = self._mono.runner
-            samples = self.model.draft_sampling is not None and not greedy
-            got = None if samples else runner.head(anchor_ids)
+            sampling = self.model.draft_sampling
+            samples = sampling is not None and not greedy
+            # a sampled block: the race in the head where it takes the block
+            # (``DraftMonoRunner.race_head``), else the model's sampler
+            got = (
+                runner.race_head(anchor_ids, sampling)
+                if samples
+                else runner.head(anchor_ids)
+            )
             if got is not None:
                 ids, embeds, hidden, conf = got
+                if (
+                    samples
+                    and self._check_race is not None
+                    # eager only: nothing of the check recorded into a graph
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    self._check_race(self.model, ids, anchor_ids, sampling)
                 if conf is None:
                     conf = self.model.mtp[-1].confidence_head(hidden, embeds)
                 return ids, conf
@@ -382,11 +427,9 @@ def install_mono_decode(
     from atom.models.deepseek_v41.mono import gfx1250
 
     if gfx1250.enabled():
-        from atom.models.deepseek_v41.mono.gfx1250.dispatch import (
-            install_single_step,
-        )
+        from atom.models.deepseek_v41.mono.gfx1250.dispatch import install_single_step
 
-        return install_single_step(model, atom_config, drafter)
+        return install_single_step(model, atom_config, drafter, metadata_builder)
     dp_ranks = dp_attention_ranks(atom_config)
     standalone = _standalone_indexer(atom_config, dp_ranks)
     # DP attention widths the layers do not serve (DP4): native layers with a

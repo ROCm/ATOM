@@ -36,6 +36,7 @@ from atom.entrypoints.openai.tool_parser.registry import PARSERS_BY_NAME
 from atom.model_engine import prefix_hash
 from atom.model_engine.engine_core_mgr import CoreManager
 from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
+from atom.model_engine.recapture import EngineRecapture
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.sampling_params import RequiredChannel
@@ -57,10 +58,12 @@ class FakeEngine:
             preprocess_fanout=self.preprocess_fanout,
         )
         self.aborted, self.made = [], []
+        self._recapture = EngineRecapture()
         self.core_mgr = SimpleNamespace(
             add_request=self.add_request,
             abort_request=self.abort_request,
             max_pool_tokens=None,
+            latest_metrics={},
         )
         self.running = {}  # submitted seqs no step has ended
         self.grammars = []  # the SamplingParams each structured request prepared
@@ -100,12 +103,16 @@ class FakeEngine:
         for tokens, reason in self.steps:
             self._step(seqs, tokens, reason)
 
-    def step(self, tokens, reason=None):
-        self._step(list(self.running.values()), tokens, reason)
+    def step(self, tokens, reason=None, cached=0):
+        self._step(list(self.running.values()), tokens, reason, cached)
 
-    def _step(self, seqs, tokens, reason):
+    def _step(self, seqs, tokens, reason, cached=0):
+        ended = reason is not None
         for seq in seqs:
-            seq.callback(RequestOutput(seq.id, tokens, reason is not None, reason))
+            output = RequestOutput(
+                seq.id, tokens, ended, reason, num_cached_tokens=cached
+            )
+            seq.callback(output)
             if reason is not None:
                 self.running.pop(seq.id, None)
         self.flush()
@@ -284,6 +291,24 @@ def test_n_above_1_answers_one_complete_per_sibling(serve):
     assert engine.io_processor.requests == {} and engine.aborted == []
 
 
+def test_n_above_1_completes_carry_each_sibling_s_cached_tokens(serve):
+    engine = FakeEngine()
+    add_request = engine.core_mgr.add_request
+
+    def answer(seqs):  # the engine reports a hit of its own with each sibling's output
+        add_request(seqs)
+        for hit, seq in enumerate(seqs, start=3):
+            seq.callback(RequestOutput(seq.id, [5], True, "eos", num_cached_tokens=hit))
+            engine.running.pop(seq.id, None)
+
+    engine.core_mgr.add_request = answer
+    sampling = pb.Sampling(n=2, temperature=1.0)
+    written = _generate(serve(engine), sampling=sampling)
+    assert [r.complete.index for r in written] == [0, 1]
+    assert [r.complete.cached_tokens for r in written] == [3, 4]
+    assert engine.io_processor.requests == {} and engine.aborted == []
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_greedy_n_above_1_is_served_as_1_as_on_http(serve, stream):
     engine = FakeEngine([([5], "eos")])
@@ -406,6 +431,17 @@ def test_an_early_handoff_prefill_answers_its_handoff_then_its_end(early):
     assert (complete.finish_reason, complete.prompt_tokens) == ("length", 3)
     assert not complete.HasField("kv_transfer_params_json")
     assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+def test_an_early_handoff_prefill_ends_with_the_cached_tokens_the_engine_counted(early):
+    servicer, engine = early
+    # The engine says what it reused with the prefill's outputs: after the handoff.
+    written = _early_generate(
+        servicer, engine, lambda call: engine.step([9], "length", cached=2)
+    )
+    handoff, end = written[0].chunk, written[1].complete
+    assert (handoff.prompt_tokens, handoff.cached_tokens) == (3, 0)
+    assert (end.prompt_tokens, end.cached_tokens) == (3, 2)
 
 
 def test_an_early_prefill_that_hands_nothing_off_ends_with_a_502(early):
@@ -2961,6 +2997,19 @@ def test_prepare_refuses_what_the_chat_route_refuses_with_a_400(chat, fields, me
     error = _prepare(chat(engine), structured, **fields).error
     assert error.http_status == 400 and message in error.message
     assert engine.grammars == []
+
+
+def test_a_k3_response_format_is_refused_through_the_mesh(chat, monkeypatch):
+    # The mesh renders the reply text as it is, K3's channel frames included.
+    seen = {}
+
+    async def configure(*args, **kwargs):
+        seen.update(kwargs)
+
+    monkeypatch.setattr(api_server, "_configure_structured_output", configure)
+    structured = pb.StructuredOutput(response_format_json=RESPONSE_FORMAT)
+    _generate(chat(FakeEngine([([5], "eos")])), structured_output=structured)
+    assert "Rust frontend" in seen["framed_refusal"]
 
 
 # What atomesh's relay gives its decode leg while its prefill still runs

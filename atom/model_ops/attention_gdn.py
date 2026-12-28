@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -16,6 +18,7 @@ from atom.model_ops.fla_ops import (
 )
 from atom.model_ops.fla_ops.replayssm import replayssm_gated_delta_rule
 from atom.model_ops.mamba_ops.causal_conv1d import (
+    GDNGating,
     _gdn_gate,
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -106,6 +109,11 @@ def fused_gdn_gating(
 
 
 class GatedDeltaNet(nn.Module):
+    # A fused conv front for the prefill, bound at build time by a plugin layer that
+    # runs one: front(mixed_qkv, conv_weights, conv_state, gdn_metadata) returns the
+    # prefill tokens' 2-D q/k/v with q and k L2-normalized, or None for the Triton conv.
+    prefill_front = None
+
     def __init__(
         self,
         hidden_size: int,
@@ -141,6 +149,8 @@ class GatedDeltaNet(nn.Module):
         # Opt-in is only eligibility. The standalone cache builder resolves the
         # policy once with ReplaySSM, architecture and the actual state tensor.
         self.gdn_flydsl_policy = None
+        # ATOM_GDN_FUSED_GATE, read when the layer is built: see `forward`.
+        self.gdn_fused_gate = envs.ATOM_GDN_FUSED_GATE
 
     def rearrange_mixed_qkv(self, mixed_qkv):
         if mixed_qkv is None:
@@ -168,6 +178,7 @@ class GatedDeltaNet(nn.Module):
         gdn_metadata,
         num_accepted_tokens,
         use_replayssm,
+        gating=None,
     ):
         """Update speculative convolution state using the native cache layout."""
         spec_state_indices_tensor = gdn_metadata.spec_state_indices_tensor
@@ -202,6 +213,7 @@ class GatedDeltaNet(nn.Module):
                 else spec_state_indices_tensor.size(-1)
             ),
             validate_data=False,
+            gating=gating,
         )
 
     def forward(
@@ -289,39 +301,68 @@ class GatedDeltaNet(nn.Module):
         )
 
         # # 1.1: Process the multi-query part
+        # A pure speculative-decode step under ReplaySSM takes its gates from
+        # the conv launch (`causal_conv1d_update(gating=...)`, the SGLang
+        # plugin's fused front): one launch a layer fewer, same values, as
+        # both kernels compute the gates with `_gdn_gate`.
+        fused_gate = (
+            use_replayssm
+            and spec_sequence_masks is not None
+            and gdn_metadata.num_prefills == 0
+            and gdn_metadata.num_decodes == 0
+            and self.gdn_fused_gate
+        )
         if spec_sequence_masks is not None:
-            query_spec, key_spec, value_spec = self._spec_conv1d_update(
+            spec_conv = self._spec_conv1d_update(
                 mixed_qkv_spec,
                 conv_state,
                 conv_weights,
                 gdn_metadata,
                 num_accepted_tokens,
                 use_replayssm,
+                gating=(
+                    GDNGating(self.A_log, a, b, self.dt_bias) if fused_gate else None
+                ),
             )
+            if fused_gate:
+                query_spec, key_spec, value_spec, fused_g, fused_beta = spec_conv
+            else:
+                query_spec, key_spec, value_spec = spec_conv
             num_tokens_spec = query_spec.shape[0]
             query_spec = query_spec.view(1, num_tokens_spec, -1, self.head_k_dim)
             key_spec = key_spec.view(1, num_tokens_spec, -1, self.head_k_dim)
             value_spec = value_spec.view(1, num_tokens_spec, -1, self.head_v_dim)
 
         # 1.2: Process the remaining part
+        prefill_qk_normalized = False
         if gdn_metadata.num_prefills > 0:
-            mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
-            # - "cache_indices" updates the conv_state cache in positions
-            #   pointed to by "state_indices_tensor"
-            query_non_spec, key_non_spec, value_non_spec = causal_conv1d_fn(
-                mixed_qkv_non_spec_T,
-                conv_weights,
-                self.conv1d.bias,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=has_initial_state,
-                cache_indices=non_spec_state_indices_tensor,
-                cache_indices_in=non_spec_state_indices_in_tensor,
-                query_start_loc=non_spec_query_start_loc,
-                k_dim_size=self.num_k_heads * self.head_k_dim // self.tp_size,
-                v_dim_size=self.num_v_heads * self.head_v_dim // self.tp_size,
-                metadata=gdn_metadata,
-            )
+            front = self.prefill_front
+            front_qkv = None
+            if front is not None:
+                front_qkv = front(
+                    mixed_qkv_non_spec, conv_weights, conv_state, gdn_metadata
+                )
+            if front_qkv is not None:
+                query_non_spec, key_non_spec, value_non_spec = front_qkv
+                prefill_qk_normalized = True
+            else:
+                mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
+                # - "cache_indices" updates the conv_state cache in positions
+                #   pointed to by "state_indices_tensor"
+                query_non_spec, key_non_spec, value_non_spec = causal_conv1d_fn(
+                    mixed_qkv_non_spec_T,
+                    conv_weights,
+                    self.conv1d.bias,
+                    activation=self.activation,
+                    conv_states=conv_state,
+                    has_initial_state=has_initial_state,
+                    cache_indices=non_spec_state_indices_tensor,
+                    cache_indices_in=non_spec_state_indices_in_tensor,
+                    query_start_loc=non_spec_query_start_loc,
+                    k_dim_size=self.num_k_heads * self.head_k_dim // self.tp_size,
+                    v_dim_size=self.num_v_heads * self.head_v_dim // self.tp_size,
+                    metadata=gdn_metadata,
+                )
         elif gdn_metadata.num_decodes > 0:
             query_non_spec, key_non_spec, value_non_spec = causal_conv1d_update(
                 mixed_qkv_non_spec,
@@ -377,7 +418,12 @@ class GatedDeltaNet(nn.Module):
                 non_spec_state_indices_tensor,
             )
 
-        if use_lossy_gdn_decode or use_flydsl_decode:
+        if fused_gate:
+            g_spec = fused_g
+            beta_spec = fused_beta
+            g_non_spec = None
+            beta_non_spec = None
+        elif use_lossy_gdn_decode or use_flydsl_decode:
             g_spec = None
             beta_spec = None
             g_non_spec = None
@@ -493,6 +539,10 @@ class GatedDeltaNet(nn.Module):
                     flydsl_metadata,
                 )
             if use_flydsl_prefill:
+                if prefill_qk_normalized:
+                    # RTP-LLM's prefix-checkpoint wrapper replaces `prefill` with a
+                    # fixed signature, so the argument is passed only after the front.
+                    prefill = functools.partial(prefill, use_qk_l2norm_in_kernel=False)
                 core_attn_out_non_spec, last_recurrent_state, flydsl_h = prefill(
                     query_non_spec,
                     key_non_spec,
@@ -538,7 +588,7 @@ class GatedDeltaNet(nn.Module):
                     output_final_state=True,
                     cu_seqlens=non_spec_query_start_loc,
                     head_first=False,
-                    use_qk_l2norm_in_kernel=True,
+                    use_qk_l2norm_in_kernel=not prefill_qk_normalized,
                     o=(
                         core_attn_out[:num_actual_tokens].unsqueeze(0)
                         if wrote_core_attn_out

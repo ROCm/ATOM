@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Callable
 
 import safetensors
 import safetensors.torch
@@ -52,7 +53,7 @@ MOE_PREPARE_FINALIZE = True
 def _weight_identity(param: nn.Parameter) -> str:
     """Name the weight a loader was handed, for failures inside one.
 
-    `WeightDispatcher._parameter` records the runtime and checkpoint names on
+    `WeightDispatcher._prepare` records the runtime and checkpoint names on
     the parameter, since loaders take `(param, tensor)` and would otherwise have
     only shapes to report.
     """
@@ -273,6 +274,38 @@ def initialize_dummy_weights(model: nn.Module, mode: str) -> None:
             data.view(torch.uint8).fill_(_FP4_UNIT_BYTE)
 
 
+def shared_expert_fusion_rule(model: nn.Module) -> Callable[[str, str], bool]:
+    """``(shared_prefix, routed_prefix) -> fuse?`` for `model`'s checkpoint.
+
+    Whether a shared expert's tensors load into the routed MoE's extra slot,
+    asked of the quantization config `model` was built with; a weight sync
+    asks the same question as the load.
+    """
+
+    def _fuse_shared_expert(
+        shared_expert_prefix: str, routed_expert_prefix: str
+    ) -> bool:
+        model_quant_config = getattr(
+            getattr(model, "atom_config", None), "quant_config", None
+        )
+        if model_quant_config is None:
+            model_quant_config = getattr(model, "quant_config", None)
+        if model_quant_config is not None and hasattr(
+            model_quant_config, "get_layer_quant_config"
+        ):
+            return is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
+                model_quant_config,
+                shared_expert_prefix=shared_expert_prefix,
+                routed_expert_prefix=routed_expert_prefix,
+            )
+        return is_rocm_aiter_fusion_shared_expert_enabled(
+            shared_expert_prefix=shared_expert_prefix,
+            routed_expert_prefix=routed_expert_prefix,
+        )
+
+    return _fuse_shared_expert
+
+
 def load_model(
     model: nn.Module,
     model_name_or_path: str,
@@ -305,27 +338,6 @@ def load_model(
 
     `is_plugin_mode` is unused and kept for call-site compatibility.
     """
-
-    def _fuse_shared_expert(
-        shared_expert_prefix: str, routed_expert_prefix: str
-    ) -> bool:
-        model_quant_config = getattr(
-            getattr(model, "atom_config", None), "quant_config", None
-        )
-        if model_quant_config is None:
-            model_quant_config = getattr(model, "quant_config", None)
-        if model_quant_config is not None and hasattr(
-            model_quant_config, "get_layer_quant_config"
-        ):
-            return is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
-                model_quant_config,
-                shared_expert_prefix=shared_expert_prefix,
-                routed_expert_prefix=routed_expert_prefix,
-            )
-        return is_rocm_aiter_fusion_shared_expert_enabled(
-            shared_expert_prefix=shared_expert_prefix,
-            routed_expert_prefix=routed_expert_prefix,
-        )
 
     def _is_rank0() -> bool:
         # Diagnostics must not be the thing that breaks loading, and the TP
@@ -397,7 +409,7 @@ def load_model(
         weights_mapper=weights_mapper,
         load_fused_expert_weights_fn=load_fused_expert_weights_fn,
         default_weight_loader=default_weight_loader,
-        fuse_shared_expert=_fuse_shared_expert,
+        fuse_shared_expert=shared_expert_fusion_rule(model),
         is_rank0=_is_rank0,
         weights_iterator=(
             safetensors_weights_iterator if units is None else units.weights_iterator

@@ -4,15 +4,16 @@
 """Raw pointer access, the counterpart of ``ops``' buffer-resource loads: an
 address's LDS (address space 3) or global (1) pointer, LDS loads and stores of
 4 to 16 bytes, a lane's global loads of an element, a word or a quad at its
-own address,
-the LDS transposing read, a volatile LDS poll of another wave's (tag, value)
-hand-off, the uniform invariant and volatile scalar loads, and
-the pieces such code needs (a vmcnt wait, the row broadcast of a 64-bit
-word)."""
+own address and its global store of a 16-bit half or a quad, its async
+global copy into LDS (gfx9's and gfx1250's), the LDS transposing read, a
+volatile LDS poll of another wave's (tag, value) hand-off, the uniform
+invariant and volatile scalar loads, and the pieces such code needs (a vmcnt
+wait, the row broadcast of a 64-bit word)."""
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir import ir as _ir
+from flydsl._mlir.dialects import arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ods
 from flydsl.expr import rocdl as _rocdl
@@ -20,11 +21,19 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from atom.mono.device import target
-from atom.mono.device.ops import traced
+from atom.mono.device.ops import lds_lane_byte, traced
 
 DPP_ROW_NEWBCAST = 0x150  # + n: lane n of each 16-lane row to the row
 # the s_waitcnt vmcnt field's largest count (gfx9)
 VMCNT_MAX = 63
+#: gfx1250's async global copies into LDS (`global_lds_dma`), by the bytes
+#: a lane.
+_ASYNC_TO_LDS = {
+    1: _rocdl_ods.global_load_async_to_lds_b8,
+    4: _rocdl_ods.global_load_async_to_lds_b32,
+    8: _rocdl_ods.global_load_async_to_lds_b64,
+    16: _rocdl_ods.global_load_async_to_lds_b128,
+}
 
 
 def raw(v):
@@ -54,6 +63,52 @@ def g_ld(addr, dtype, alignment: int):
     """A lane's global load of one ``dtype`` element at its own 64-bit
     ``addr``, ``alignment`` the bytes the caller guarantees."""
     return _llvm.load(dtype, g_ptr(addr), alignment=alignment)
+
+
+def g_st_i16(addr, word):
+    """A lane's global store of the low 16 bits of the i32 ``word`` at its
+    own 64-bit ``addr`` (2-byte aligned)."""
+    half = arith.trunci(T.i16, raw(fx.Int32(word)))
+    _llvm.store(half, g_ptr(addr), alignment=2)
+
+
+def g_st_words(addr, words):
+    """A lane's global store of the i32 ``words`` (a quad) at its own
+    64-bit ``addr`` (16-byte aligned): one ``global_store_dwordx4``."""
+    _llvm.store(
+        raw(Vec.from_elements([fx.Int32(word) for word in words], fx.Int32)),
+        g_ptr(addr),
+        alignment=16,
+    )
+
+
+def global_lds_dma(addr, lds, size: int, offset: int = 0):
+    """An async global load of ``size`` bytes a lane at its own 64-bit
+    ``addr`` into LDS (`target.has_global_lds_dma`): lane l lands at
+    ``lds`` (a wave uniform LDS pointer) + l ``size`` -- gfx9's
+    ``global_load_lds`` (``lds`` its M0), gfx1250's
+    ``global_load_async_to_lds_b*`` (each lane's own LDS address). Waited
+    for by `ops.lds_dma_landed`, the compiler's wait insertion not tracking
+    it. On gfx1250 the instruction's immediate byte offset advances both
+    addresses. Other targets take a zero offset here."""
+    assert target.has_global_lds_dma(size), (target.arch(), size)
+    if target.has_split_counters():
+        lane_lds = lds_lane_byte(lds, size)
+        _ASYNC_TO_LDS[size](
+            g_ptr(addr),
+            _llvm.inttoptr(_ir.Type.parse("!llvm.ptr<3>"), raw(lane_lds)),
+            offset,
+            aux=_ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0),
+        )
+        return
+    assert offset == 0, offset
+    _rocdl_ods.global_load_async_lds(
+        g_ptr(addr),
+        fx.to_llvm_ptr(lds),
+        size,
+        0,
+        aux=_ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0),
+    )
 
 
 def ld128(addr):

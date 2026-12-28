@@ -1510,88 +1510,19 @@ def test_dsv2_moe_keeps_shared_experts_single_stream_when_its_experts_refuse(
     assert ("model.layers.3.mlp" in forward_context) is not refuses
 
 
-def _stub_fused_route_query(monkeypatch, fused):
-    import atom.model_ops.fused_moe.flydsl_mega_experts as mega
-
-    queried = []
-
-    def mega_builds_fused_route(**layout):
-        queried.append(layout)
-        return fused
-
-    monkeypatch.setattr(mega, "mega_builds_fused_route", mega_builds_fused_route)
-    return queried
-
-
-_V4_PRO_MOE = SimpleNamespace(ep_size=8, num_experts=384, experts_per_token=6)
-_V4_PRO_LAYOUT = {
-    "world_size": 8,
-    "model_dim": 7168,
-    "inter_dim": 3072,
-    "experts": 384,
-    "topk": 6,
-    "quant": "a8w4",
-    "swiglu_limit": 10.0,
-    "act": "silu",
-}
-
-
-@pytest.mark.parametrize("fused", [False, True])
-def test_mega_method_refuses_a_concurrent_shared_stream_on_a_fused_route(
-    monkeypatch, atom_modules, fused
-):
-    """Only a layout AITER builds a fused MegaMoEV2 route for refuses; other
-    MoE methods always allow the side stream. The experts ask their method."""
+def test_mega_method_refuses_a_concurrent_shared_stream(atom_modules):
+    """Every MegaMoE call runs a fused kernel, which keeps every CTA resident
+    and waits on the peer ranks: the Mega method refuses the side stream;
+    other MoE methods allow it. The experts ask their method."""
     moe_ops = atom_modules.moe
-    queried = _stub_fused_route_query(monkeypatch, fused)
     method = object.__new__(moe_ops.MegaMxfp4MoEMethod)
-    method.moe = _V4_PRO_MOE
-    method.hidden_size = 7168
-    method.intermediate_size = 3072
     experts = SimpleNamespace(
-        quant_method=method,
-        swiglu_limit=10.0,
-        _online_quant_method_cls=lambda: None,
+        quant_method=method, _online_quant_method_cls=lambda: None
     )
 
-    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is not fused
-    assert queried == [_V4_PRO_LAYOUT]
+    assert not moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts)
     other = object.__new__(moe_ops.Mxfp4MoEMethod)
     assert other.allows_concurrent_shared_stream(experts)
-
-
-def test_mega_route_query_asks_for_the_layers_activation(monkeypatch, atom_modules):
-    """A SwiGLU-OAI layer (M3.1) is queried as such: AITER fuses M3.1's EP4
-    layout only for swigluoai, so a SiLU query would answer for another kernel."""
-    from aiter import ActivationType
-
-    moe_ops = atom_modules.moe
-    queried = _stub_fused_route_query(monkeypatch, True)
-    moe = SimpleNamespace(
-        ep_size=4,
-        num_experts=128,
-        experts_per_token=4,
-        a_quant_dtype=None,
-        checkpoint_a_quant_dtype="fp4",
-    )
-    layer = SimpleNamespace(activation=ActivationType.Swiglu, swiglu_limit=7.0)
-
-    moe_ops.MegaMxfp4MoEMethod.shared_stream_allowed(
-        moe, layer, model_dim=6144, inter_dim=3072
-    )
-
-    assert queried == [
-        {
-            "world_size": 4,
-            "model_dim": 6144,
-            "inter_dim": 3072,
-            "experts": 128,
-            "topk": 4,
-            "quant": "a4w4",
-            "swiglu_limit": 7.0,
-            "act": "swigluoai",
-        }
-    ]
 
 
 @pytest.mark.parametrize(
@@ -1693,26 +1624,96 @@ def test_m31_experts_built_from_the_text_config_take_mega_a4w4(
     assert moe_ops.MegaMxfp4MoEMethod.mega_quant(layer.moe_config) == "a4w4"
 
 
-@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("finish_order", [(0, 2), (2, 0)])
+def test_mega_slots_follow_layer_construction(
+    monkeypatch, atom_modules, streaming, finish_order
+):
+    """Ranks that finish quantizing the same layers in opposite orders agree on slots."""
+    from atom.model_loader.online_quant_streaming import OnlineQuantStreamer
+    from atom.model_ops.fused_moe import flydsl_mega_experts as mega
+
+    moe = atom_modules.moe
+    monkeypatch.setattr(mega, "_MEGA_LAYER_SLOTS", {})
+    monkeypatch.setenv("ATOM_ONLINE_QUANT_STREAMING", str(int(streaming)))
+    parallel = _moe_parallel(monkeypatch, atom_modules, tp=1, dp=2, ep=True)
+    monkeypatch.setattr(moe.FusedMoEParallelConfig, "make", lambda *_: parallel)
+    monkeypatch.setattr(moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(moe, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(
+        moe,
+        "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
+        lambda *args, **kwargs: False,
+    )
+    config = atom_config_double(
+        moe_backend="mega",
+        enable_expert_parallel=True,
+        enable_dp_attention=True,
+        torch_dtype=torch.bfloat16,
+        fake_eplb=False,
+        max_num_batched_tokens=16,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
+    target = moe.LayerQuantConfig(
+        quant_type=QuantType.per_1x32, quant_dtype=moe.dtypes.fp4x2
+    )
+    source = moe.LayerQuantConfig.no_quant()
+
+    def build(layer_id, *, online=False):
+        def spec(name, *, use_online_quant=False, **kwargs):
+            return source if online and not use_online_quant else target
+
+        return moe.FusedMoE(
+            num_experts=8,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=256,
+            tp_size=1,
+            dp_size=2,
+            layer_id=layer_id,
+            prefix=f"model.layers.{layer_id}.experts",
+            quant_config=SimpleNamespace(
+                online_quant=online, get_layer_quant_config=spec
+            ),
+        )
+
+    layers = [build(9, online=True), build(4), build(2, online=True)]
+    assert [layer.mega_slot for layer in layers] == [0, 1, 2]
+
+    streamer = OnlineQuantStreamer.maybe_create(
+        torch.nn.ModuleList(layers), load_dummy=None
+    )
+    assert (streamer is not None) == streaming
+    for index in finish_order:
+        layer = layers[index]
+        monkeypatch.setattr(layer, "_online_quant_row_local_batched", lambda **kw: None)
+        if streaming:
+            # Run the worker's finalizer in a controlled order, without a timing race.
+            assert layer.w13_weight.is_meta
+            streamer._finalize(layer)
+        else:
+            layer.process_weights_after_loading()
+        assert isinstance(layer.quant_method, moe.MegaMxfp4MoEMethod)
+
+    assert [layer.mega_slot for layer in layers] == [0, 1, 2]
+    assert mega._mega_layer_slots() == len(layers)
+
+
 def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
-    monkeypatch, atom_modules, fused
+    atom_modules,
 ):
     """NVFP4 / BF16 experts that `_online_quant` switches to the Mega method
     answer by it at model init, not by the source method they still hold."""
     moe_ops = atom_modules.moe
-    queried = _stub_fused_route_query(monkeypatch, fused)
     source = object.__new__(moe_ops.Nvfp4MoEMethod)
     experts = SimpleNamespace(
         quant_method=source,
-        swiglu_limit=10.0,
-        moe_config=_V4_PRO_MOE,
-        hidden_size=7168,
-        intermediate_size_per_partition=3072,
         _online_quant_method_cls=lambda: moe_ops.MegaMxfp4MoEMethod,
     )
 
-    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is not fused
-    assert queried == [_V4_PRO_LAYOUT]
+    assert source.allows_concurrent_shared_stream(experts)
+    assert not moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts)
 
 
 @pytest.mark.parametrize(

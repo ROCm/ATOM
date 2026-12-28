@@ -4,8 +4,9 @@
 """The shared expert a Mega target layer hands to its routed call (AITER's
 ``shared_in``, ROCm/aiter#8878).
 
-CPU only, through ``atom_under_stubs``: AITER's ``SharedExpertInput`` is stood
-in by its constructor and dense fallback; the GPU kernels are not exercised.
+CPU only, through ``atom_under_stubs``: AITER's ``SharedExpertInput`` and
+``shared_in_limit_violation`` are stood in by their signatures; the GPU kernels
+are not exercised.
 """
 
 import importlib
@@ -31,18 +32,12 @@ def modules():
 
 
 class _SharedExpertInput:
-    """ROCm/aiter#8878's constructor and dense fallback."""
+    """ROCm/aiter#8878's constructor."""
 
-    def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale, dense):
+    def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale):
         self.x_fp8, self.x_scale = x_fp8, x_scale
         self.gate_up, self.gate_up_scale = gate_up, gate_up_scale
         self.down, self.down_scale = down, down_scale
-        self._dense = dense
-        self.used_dense = False
-
-    def dense(self):
-        self.used_dense = True
-        return self._dense()
 
 
 @pytest.fixture
@@ -50,9 +45,36 @@ def env(modules, monkeypatch):
     """AITER's mega_moe weights module with shared_in, a gfx950 whose group32
     weights are preshuffled by default, and a recording stand-in of ATOM's
     MXFP8 quantization."""
-    state = SimpleNamespace(quantized=[], sp=False)
+    state = SimpleNamespace(quantized=[], sp=False, limits=[], weight_violation=None)
     weights = ModuleType("aiter.ops.flydsl.kernels.mega_moe.weights")
     weights.SharedExpertInput = _SharedExpertInput
+
+    def shared_in_limit_violation(
+        *,
+        model_dim,
+        inter_dim,
+        act,
+        swiglu_limit,
+        large_input=False,
+        fp4_rows=False,
+        weights=None,
+        device=None,
+    ):
+        state.limits.append(
+            SimpleNamespace(
+                dims=(model_dim, inter_dim),
+                act=act,
+                swiglu_limit=swiglu_limit,
+                weights=weights,
+                device=device,
+                route=(large_input, fp4_rows),
+            )
+        )
+        if swiglu_limit <= 0:
+            return "shared_in requires a positive clamp"
+        return state.weight_violation if weights is not None and large_input else None
+
+    weights.shared_in_limit_violation = shared_in_limit_violation
     monkeypatch.setitem(sys.modules, weights.__name__, weights)
 
     def quantize_fp8(x):
@@ -69,10 +91,8 @@ def env(modules, monkeypatch):
     monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx950")
     monkeypatch.delenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", raising=False)
     modules.mega._warn_shared_expert_layout.cache_clear()
-    modules.mega._warn_no_shared_in.cache_clear()
     yield state
     modules.mega._warn_shared_expert_layout.cache_clear()
-    modules.mega._warn_no_shared_in.cache_clear()
 
 
 def _proj(modules, **overrides):
@@ -113,9 +133,13 @@ def _layer(modules, **overrides):
     torch.nn.Module.__init__(layer)
     values = {
         "quant_method": object.__new__(modules.moe.MegaMxfp4MoEMethod),
+        "moe_config": SimpleNamespace(a_quant_dtype=None),
         "_comm_fused_moe": None,
         "reduce_results": False,
         "moe_parallel_config": SimpleNamespace(pcp_merge=False, dp_logical_ratio=1),
+        "hidden_size": 64,
+        "intermediate_size_per_partition": 32,
+        "swiglu_limit": 7.0,
     }
     values.update(overrides)
     for name, value in values.items():
@@ -154,10 +178,6 @@ def test_shared_in_carries_x_pair_and_each_weight_in_its_own_argument(modules, e
     assert shared_in.down is down.weight
     assert shared_in.down_scale is down.weight_scale
     assert expert.calls == []
-
-    assert torch.equal(shared_in.dense(), x * 2)
-    assert shared_in.used_dense and expert.calls == [6]
-    assert len(env.quantized) == 1
 
 
 def test_a_target_layer_attaches_without_registering_a_submodule(modules, env):
@@ -204,20 +224,6 @@ def test_other_layers_keep_their_shared_expert(modules, env, case):
     assert layer._shared_in_expert is None
 
 
-def test_an_aiter_without_shared_in_keeps_the_shared_expert_and_warns_once(
-    modules, env, monkeypatch, caplog
-):
-    # An AITER before ROCm/aiter#8878: the weights module has no SharedExpertInput.
-    weights = ModuleType("aiter.ops.flydsl.kernels.mega_moe.weights")
-    monkeypatch.setitem(sys.modules, weights.__name__, weights)
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        for _ in range(2):
-            layer = _layer(modules)
-            assert not _attach(modules, layer, _Expert(modules))
-            assert layer._shared_in_expert is None
-    assert sum("has no shared_in" in r.getMessage() for r in caplog.records) == 1
-
-
 def test_row_major_weights_are_not_attached_and_warn_once(
     modules, env, monkeypatch, caplog
 ):
@@ -255,6 +261,49 @@ def test_weights_aiter_cannot_tell_apart_are_not_attached(modules, env, gate_up,
     )
     assert not _attach(modules, layer, expert)
     assert layer._shared_in_expert is None
+
+
+def test_zero_clamp_prevents_attachment_at_construction(modules, env):
+    layer = _layer(modules, swiglu_limit=0.0)
+    assert not _attach(modules, layer, _Expert(modules))
+    assert layer._shared_in_expert is None
+    (call,) = env.limits
+    assert (call.dims, call.act, call.swiglu_limit, call.weights) == (
+        (64, 32),
+        "silu",
+        0.0,
+        None,
+    )
+
+
+@pytest.mark.parametrize("violation", [None, "down holds 4096 x 1 B"])
+def test_loaded_weights_past_aiters_limits_detach(modules, env, caplog, violation):
+    """Once the weights are loaded, AITER's limits are asked of the shared
+    expert's tensors: past them, the layer keeps its shared expert apart."""
+    layer, expert = _layer(modules), _Expert(modules)
+    assert _attach(modules, layer, expert)
+    env.limits.clear()
+    env.weight_violation = violation
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        modules.mega.check_mega_shared_expert(layer, model_dim=64, inter_dim=32)
+    gate_up, down = expert.gate_up_proj, expert.w2
+    assert len(env.limits) == 2
+    for call in env.limits:
+        assert (call.dims, call.act, call.swiglu_limit) == ((64, 32), "silu", 7.0)
+        assert call.weights == (
+            gate_up.weight,
+            gate_up.weight_scale,
+            down.weight,
+            down.weight_scale,
+        )
+        assert call.device == gate_up.weight.device
+    assert (layer._shared_in_expert is None) == (violation is not None)
+    warned = [r for r in caplog.records if "shared_in" in r.getMessage()]
+    assert len(warned) == (violation is not None)
+    # A layer without an attached shared expert has nothing to check.
+    env.limits.clear()
+    modules.mega.check_mega_shared_expert(_layer(modules), model_dim=64, inter_dim=32)
+    assert env.limits == []
 
 
 def _built_v4_moe(monkeypatch, modules, layer_id, *, alt_stream=None):
@@ -315,21 +364,19 @@ class _PairExpert(_Expert):
 
 def test_the_callers_pair_replaces_the_quantize(modules, env):
     """A pair of x the caller already has (V4.1's FFN seam,
-    ``moe_forward_shared_mxfp8``) is what the kernel and the dense run read:
-    x is not quantized at all."""
+    ``moe_forward_shared_mxfp8``) is what the kernel reads: x is not quantized
+    at all."""
     expert, x = _PairExpert(modules), torch.randn(6, 64)
     pair = (x.to(torch.float8_e4m3fn), torch.zeros(6, 2))
 
     shared_in = modules.mega._shared_expert_input(expert, x, pair)
     assert shared_in.x_fp8 is pair[0] and shared_in.x_scale is pair[1]
-    assert torch.equal(shared_in.dense(), x * 2)
-    assert expert.pairs == [pair] and env.quantized == []
+    assert env.quantized == []
 
     # A pair of other rows is not x's: x is quantized as without one.
     other = modules.mega._shared_expert_input(expert, x, (pair[0][:5], pair[1][:5]))
     assert len(env.quantized) == 1 and other.x_fp8 is env.quantized[0][0]
-    other.dense()
-    assert expert.pairs[-1] == (None, None)
+    assert other.x_scale is env.quantized[0][1] and expert.pairs == []
 
 
 @pytest.mark.parametrize(
@@ -352,28 +399,62 @@ def test_moe_init_hands_every_condition_to_one_attach_call(
     assert kwargs == {"tp_size": 1, **expected}
 
 
-def test_an_attached_layer_never_runs_its_shared_expert_itself(modules):
-    """The routed call returns routed + shared: the forward neither calls the
-    shared expert nor adds a shared output."""
+@pytest.mark.parametrize("quant", ["a8w4", "a4w4"])
+@pytest.mark.parametrize(
+    "violation", [None, "invalid down weight"], ids=["accept", "reject"]
+)
+def test_post_load_check_controls_v4_shared_expert(
+    modules, env, monkeypatch, violation, quant
+):
+    """A violation on just the large route keeps the shared MLP separate."""
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", quant)
+    layer = _layer(
+        modules,
+        w13_weight=torch.zeros(1, dtype=torch.uint8),
+        w2_weight=torch.zeros(1, dtype=torch.uint8),
+        w13_bias=None,
+        w2_bias=None,
+    )
+    expert = _Expert(modules)
+    assert _attach(modules, layer, expert)
+    routes = [(False, quant == "a4w4"), (True, False)]
+    assert [call.route for call in env.limits] == routes
+
+    # Skip GPU packing, but go through the same post-load dispatch as the loader.
+    monkeypatch.setattr(modules.mega, "build_mega_weights", lambda layer: None)
+    method = layer.quant_method
+    method.static_input_scales = False
+    method.hidden_size = layer.hidden_size
+    method.intermediate_size = layer.intermediate_size_per_partition
+    env.limits.clear()
+    env.weight_violation = violation
+    method.process_weights_after_loading(layer)
+    assert [call.dims for call in env.limits] == [(64, 32), (64, 32)]
+    assert [call.route for call in env.limits] == routes
+    assert layer._shared_in_expert is (expert if violation is None else None)
+
     moe = modules.deepseek_v4.MoE.__new__(modules.deepseek_v4.MoE)
     torch.nn.Module.__init__(moe)
-    x, routed, combined = torch.randn(4, 8), torch.randn(4, 8), torch.randn(4, 8)
-    shared_expert = MagicMock(side_effect=AssertionError("ran"))
-    experts = MagicMock()
-    experts._shared_in_expert = shared_expert
-    for name, value in {
-        "prefix": "model.layers.3.ffn",
-        "shared_experts": shared_expert,
-        "experts": experts,
-        "routed_expert_forward": MagicMock(return_value=(routed, False)),
-        "combine_outputs": MagicMock(return_value=combined),
-    }.items():
-        object.__setattr__(moe, name, value)
+    moe.prefix = "model.layers.3.ffn"
+    moe.tp_size = 1
+    moe.experts = layer
+    moe.shared_experts = expert
+    layer.combine_accepts_shared = MagicMock(return_value=False)
+    x = torch.ones(4, layer.hidden_size)
+    routed = torch.full_like(x, 3.0)
+    moe.routed_expert_forward = MagicMock(return_value=(routed, False))
+    moe.combine_outputs = MagicMock(wraps=moe.combine_outputs)
 
-    assert modules.deepseek_v4.MoE.single_stream_moe_forward(moe, x) is combined
-    shared_expert.assert_not_called()
-    moe.routed_expert_forward.assert_called_once_with(x)
-    moe.combine_outputs.assert_called_once_with(
-        routed, None, prefix="model.layers.3.ffn.combine_outputs"
-    )
-    experts.combine_accepts_shared.assert_not_called()
+    output = moe.single_stream_moe_forward(x)
+    if violation is None:
+        assert expert.calls == []
+        moe.routed_expert_forward.assert_called_once_with(x)
+        layer.combine_accepts_shared.assert_not_called()
+        moe.combine_outputs.assert_called_once_with(
+            routed, None, prefix=f"{moe.prefix}.combine_outputs"
+        )
+        torch.testing.assert_close(output, routed)
+    else:
+        assert expert.calls == [x.shape[0]]
+        moe.routed_expert_forward.assert_called_once()
+        torch.testing.assert_close(output, routed + 2 * x)

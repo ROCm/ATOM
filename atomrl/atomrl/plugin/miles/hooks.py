@@ -16,7 +16,7 @@ from atomrl.plugin._sglang_host_rollout import generate_rollout as _generate_rol
 
 def custom_megatron_init(args: Namespace) -> None:
     """Set up Lumen FP8 after Megatron distributed initialization."""
-    _megatron_hooks.megatron_init(args)
+    _megatron_hooks.megatron_init(args, "miles")
 
 
 def custom_model_provider(
@@ -78,12 +78,3 @@ def custom_megatron_before_log_prob_hook(
 ) -> None:
     """Reset Lumen FP8 state before log-prob computation."""
     _megatron_hooks.reset_fp8_state(args, model)
-
-
-def custom_update_weight_post_write(
-    args: Any,
-    version_dir: str,
-    rollout_engines: list,
-) -> None:
-    """Reload ATOM after miles writes an HF checkpoint."""
-    _megatron_hooks.update_weight_post_write(args, version_dir, rollout_engines)

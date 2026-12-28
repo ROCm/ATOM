@@ -209,7 +209,9 @@ residual sample, so the run costs what serving does. Only the accept decision
 changes: the chain build under `RatioVerifyInputs.synthetic_rates`
 (`first_forced_rejection`) keeps a draft while the request's accept uniform at
 that position (`philox_uniform` on the verify's step and the request's noise
-stream id, alike on every TP rank) is below the position's conditional rate,
+stream id, alike on every TP rank; for a sampled request the race drafted,
+the race verify's accept coin, `race_stages._inputs`, under its own
+purpose) is below the position's conditional rate,
 for greedy rows, sampled rows, rows without `q` and block-verified requests
 alike. At the first draft it does not keep, a greedy row emits the target
 argmax and a sampled row the residual draw (`relu(w p_f - q)`, `w` the block
@@ -228,7 +230,8 @@ acceptance on the greedy pair (requests admitted greedy). A P/D producer, which
 verifies nothing, starts as before.
 
 The accept/reject sample has to be bit-identical on every TP rank. `sampled_tokens`
-is broadcast from rank 0 while `num_bonus_tokens` stays local, so a per-rank
+is broadcast from rank 0 (unless the step's verify says every rank holds the
+same ids, `RejectionSampler.ids_agree`) while `num_bonus_tokens` stays local, so a per-rank
 `torch.rand` would desync the two and leave the anchor gather reading a rejected
 column — the draft then embeds an invalid token ID and the run dies on an HSA
 out-of-bounds fault. A dedicated device generator, re-seeded each step from a

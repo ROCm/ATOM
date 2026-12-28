@@ -21,6 +21,7 @@ from torch import nn
 
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.rollout.capabilities import CapabilityProviderMixin
+from atom.rollout.memory_manager import MemoryManagerMixin
 from atom.rollout.weight_sync_record import WeightSyncRecord
 from atom.rollout.weight_updater import WeightUpdaterMixin
 
@@ -55,9 +56,29 @@ class _Runner(WeightUpdaterMixin):
         return self.model
 
 
+class _SleepingRunner(_Runner, MemoryManagerMixin):
+    rank_name = "test"
+    enforce_eager = True
+
+    def __init__(self, model, config=None):
+        super().__init__(model, config)
+        self._init_memory_manager()
+
+
 def _config(**overrides):
-    """A Config of a dense checkpoint, with *overrides*."""
-    return atom_config_double(**{"hf_config": SimpleNamespace(), **overrides})
+    """A Config of a dense checkpoint, with *overrides*. No checkpoint
+    directory unless *model* names one (`_checkpoint_dir`)."""
+    return atom_config_double(
+        **{"hf_config": SimpleNamespace(), "model": "", **overrides}
+    )
+
+
+def _checkpoint_dir(tmp_path):
+    """A directory holding one safetensors file, as a loaded model's does."""
+    import safetensors.torch
+
+    safetensors.torch.save_file({"x": torch.zeros(1)}, tmp_path / "model.safetensors")
+    return str(tmp_path)
 
 
 def _param(*shape, dtype=torch.bfloat16):
@@ -240,21 +261,128 @@ def test_a_partial_sync_cannot_make_the_weights_whole_again(path):
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_a_parameter_no_checkpoint_holds_is_not_owed_by_a_full_sync(path):
+def test_a_parameter_no_checkpoint_holds_is_not_owed_by_a_full_sync(path, monkeypatch):
     """ATOM derives it at init, so no trainer sends it, and after one failed
     sync every recovery reported it left as it was: the engine stayed fenced."""
-    model = _dense_model()
-    model.attn.derived = _param(2)
-    runner = _Runner(model)
-    runner._checkpoint_param_names = frozenset(
-        {"attn.qkv_proj.weight", "attn.o_proj.weight"}
-    )
+    from aiter_stub import atom_without_aiter
 
+    model = _dense_model()
+    model.attn.derived = _param(2).fill_(0.25)
+    model.attn.input_scale = _param(1).fill_(0.5)
+    runner = _SleepingRunner(model)
+    with atom_without_aiter() as load:
+        core = load("atom.model_engine.model_runner")
+        monkeypatch.setattr(
+            core,
+            "load_weights",
+            lambda *_: {
+                "attn.qkv_proj.weight",
+                "attn.o_proj.weight",
+                "attn.input_scale",
+            },
+        )
+        runner.model = core.ModelRunner._build_and_load_model(
+            runner, runner.config, lambda _: model, runner.device
+        )
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    kept = (model.attn.derived, model.attn.input_scale)
+    addresses = [param.data_ptr() for param in kept]
+    runner._release_weights()
+    assert model.attn.qkv_proj.weight.numel() == 0
+    assert model.attn.derived.tolist() == [0.25, 0.25]
+    assert [param.data_ptr() for param in kept] == addresses
+    runner._resume_weights()
+    assert [param.data_ptr() for param in kept] == addresses
     _sync(runner, path, [_dense_checkpoint()], require_full=True)
 
+    assert model.attn.derived.tolist() == [0.25, 0.25]
+    assert model.attn.input_scale.item() == 0.5
+    assert [param.data_ptr() for param in kept] == addresses
     assert runner._sync is None
     with pytest.raises(RuntimeError, match=r"not whole.*'attn\.qkv_proj\.weight'"):
         _sync(runner, path, [_dense_checkpoint(names=["o_proj"])], require_full=True)
+
+
+@pytest.mark.parametrize("inject", [True, False])
+def test_full_sync_reaches_qwen4_fused_rows_after_sleep(monkeypatch, inject):
+    from aiter_stub import atom_without_aiter
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    with atom_without_aiter() as load:
+        module = load("atom.model_ops.qwen4_exp.hyperconnection")
+    monkeypatch.setattr(
+        module, "ReplicatedLinear", lambda k, n, **_: nn.Linear(k, n, bias=False)
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    hc = module.Qwen4ExpHyperConnection(8, 4, 2, has_block_inject=inject).bfloat16()
+    hc.process_weights_after_loading()
+    runner = _SleepingRunner(
+        hc, _config(hf_config=SimpleNamespace(model_type="qwen4_exp_text"))
+    )
+    checkpoint = {
+        name: torch.full_like(param, i)
+        for i, (name, param) in enumerate(hc.named_parameters(), 1)
+    }
+    old = StorageWeakRef(hc.fused_w_cat.untyped_storage())
+    runner.release_memory(["weights"])
+    assert old.expired()
+    with (
+        mock.patch("torch.cat", side_effect=torch.cuda.OutOfMemoryError("fused")),
+        pytest.raises(torch.cuda.OutOfMemoryError, match="fused"),
+    ):
+        runner.resume_memory(["weights"])
+    assert runner._weights_discarded
+    runner.resume_memory(["weights"])
+    fused = hc.fused_w_cat
+    runner.resume_memory(["weights"])
+    assert hc.fused_w_cat is fused
+    _sync(runner, "direct", [checkpoint], require_full=True)
+    assert torch.equal(fused[:2], checkpoint["input_mix_weight_down.weight"])
+    if inject:
+        assert torch.equal(fused[2:], checkpoint["block_inject_weight.weight"])
+
+
+def test_an_interrupted_sleep_rebinds_the_qwen4_fused_rows(monkeypatch):
+    """A release that stops after the module's first parameter never runs its
+    release hook, so the fused matrix survives. Wake gives the detached rows
+    fresh storage, and only the rebind points them back into it."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        module = load("atom.model_ops.qwen4_exp.hyperconnection")
+    monkeypatch.setattr(
+        module, "ReplicatedLinear", lambda k, n, **_: nn.Linear(k, n, bias=False)
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    hc = module.Qwen4ExpHyperConnection(8, 4, 2, has_block_inject=True).bfloat16()
+    hc.process_weights_after_loading()
+    runner = _SleepingRunner(
+        hc, _config(hf_config=SimpleNamespace(model_type="qwen4_exp_text"))
+    )
+    checkpoint = {
+        name: torch.full_like(param, i)
+        for i, (name, param) in enumerate(hc.named_parameters(), 1)
+    }
+    fused, rows = hc.fused_w_cat, hc._fused_parameters()
+    empty = torch.empty
+
+    def stop_after_one_row(*args, **kwargs):
+        if any(p.numel() == 0 for p in rows):
+            raise RuntimeError("release stopped")
+        return empty(*args, **kwargs)
+
+    with (
+        mock.patch("torch.empty", side_effect=stop_after_one_row),
+        pytest.raises(RuntimeError, match="release stopped"),
+    ):
+        runner.release_memory(["weights"])
+    assert [p.numel() == 0 for p in rows].count(True) == 1
+    assert hc.fused_w_cat is fused
+    runner.resume_memory(["weights"])
+    _sync(runner, "direct", [checkpoint], require_full=True)
+    assert torch.equal(fused[:2], checkpoint["input_mix_weight_down.weight"])
+    assert torch.equal(fused[2:], checkpoint["block_inject_weight.weight"])
 
 
 def test_a_tied_parameter_is_owed_under_the_name_it_was_loaded_by():
@@ -691,6 +819,40 @@ def _int8_model():
     return model
 
 
+def test_fp8_wo_a_still_refuses_weight_reload(tmp_path):
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        cls = load("atom.models.deepseek_v4").DeepseekV4Attention
+        attention = cls.__new__(cls)
+        nn.Module.__init__(attention)
+        attention.layer_id = 0
+        attention.n_local_groups = 1
+        attention.o_lora_rank = 128
+        attention._is_gfx950 = True
+        attention._is_gfx1250 = attention._is_preshuffle = False
+        # As the constructor sets it; post-processing sets it only when it
+        # dequantizes wo_a.
+        attention._is_wo_a_dequantized = False
+        attention.wo_a = nn.Module()
+        attention.wo_a.weight = nn.Parameter(
+            torch.ones(128, 128).to(torch.float8_e4m3fn), requires_grad=False
+        )
+        attention.wo_a.weight_scale = nn.Parameter(
+            torch.ones(1, 1), requires_grad=False
+        )
+        attention.process_weights_after_loading()
+        assert attention._wo_a_mxscale
+        report = _ReportingRunner(
+            attention, _config(model=_checkpoint_dir(tmp_path))
+        ).get_worker_capabilities()
+        reason = report["unavailable"]["weight_reload"]
+        assert "wo_a.weight" in reason
+        assert report["unavailable"]["weight_release"] == reason
+        # Written in the checkpoint's own format instead.
+        assert "checkpoint_format_weight_update" in report["features"]
+
+
 def _expert_parallel_moe():
     """Refused at its first expert tensor, after the dense ones ahead of it
     were written."""
@@ -738,6 +900,8 @@ def test_a_model_a_reload_cannot_rewrite_is_refused_on_every_path(
 class _ReportingRunner(CapabilityProviderMixin, _Runner):
     """A runner that also says what it supports, as ModelRunner does."""
 
+    attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
+
     def _rdma_receive_refusal(self):
         # RDMAWeightReceiverMixin's, for an engine without DP or PP.
         return self._reload_refusal()
@@ -750,14 +914,364 @@ def test_a_model_a_reload_cannot_rewrite_reports_why(model, config, reason):
     assert reason in report["unavailable"]["weight_reload"]
 
 
+class _Refuses(nn.Module):
+    def process_weights_after_loading(self):
+        pass
+
+    def checkpoint_sync_refusal(self):
+        return "padded at load"
+
+
+def _model_with_a_refusing_layer():
+    model = _dense_model()
+    model.extra = _Refuses()
+    return model
+
+
+_checkpoint_format_refused = pytest.mark.parametrize(
+    ("model", "config", "reason"),
+    [
+        (_dense_model, _config(prefill_context_parallel_size=2), "prefill_context"),
+        (_dense_model, _config(pipeline_parallel_size=2), "pipeline_parallel"),
+        (_model_with_a_refusing_layer, None, "padded at load"),
+        # `_config()` names no checkpoint directory
+        (_dense_model, None, "no safetensors checkpoint"),
+    ],
+    ids=["pcp", "pp", "layout", "no-checkpoint-directory"],
+)
+
+
+@_checkpoint_format_refused
+def test_a_checkpoint_format_sync_a_runner_cannot_take_reports_why(
+    model, config, reason
+):
+    report = _ReportingRunner(model(), config).get_worker_capabilities()
+    assert "checkpoint_format_weight_update" not in report["features"]
+    assert reason in report["unavailable"]["checkpoint_format_weight_update"]
+
+
+@_checkpoint_format_refused
+def test_a_checkpoint_format_sync_a_runner_cannot_take_is_refused_before_writing(
+    model, config, reason
+):
+    runner = _Runner(model(), config)
+    runner._ipc_buffer, meta = _staged(_dense_checkpoint())
+    with pytest.raises(WeightReloadRefused, match=reason):
+        runner.update_weights_from_ipc(
+            None, meta, is_last=False, is_checkpoint_format=True
+        )
+    assert not any(p.any() for p in runner.model.parameters())
+    assert runner._checkpoint_sync is None and runner._ipc_buffer is None
+
+
+def test_an_int32_hash_table_blocks_a_reload_but_not_a_checkpoint_format_sync(
+    tmp_path,
+):
+    model = _dense_model()
+    model.gate = nn.Module()
+    model.gate.tid2eid = _param(4, 2, dtype=torch.int32)
+    report = _ReportingRunner(
+        model, _config(model=_checkpoint_dir(tmp_path))
+    ).get_worker_capabilities()
+    assert "gate.tid2eid" in report["unavailable"]["weight_reload"]
+    assert "checkpoint_format_weight_update" in report["features"]
+
+
+def _runner_loaded_from(monkeypatch, tmp_path, checkpoint, *, has_safetensors=True):
+    """A runner whose model holds one parameter per tensor of *checkpoint*,
+    saved as safetensors in *tmp_path* if *has_safetensors*.
+
+    Stand-ins: the runner and its config, `atom.model_loader.loader` (it
+    imports AITER; here its default loader copies) and
+    `torch.cuda.ipc_collect`. The checkpoint table, `CheckpointFormatSync`
+    and the buckets are real.
+    """
+    import sys
+
+    import safetensors.torch
+
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_loader.loader",
+        SimpleNamespace(
+            default_weight_loader=lambda p, t: p.data.copy_(t),
+            shared_expert_fusion_rule=lambda model: lambda *_: False,
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+    config = _config(
+        model=str(tmp_path), hf_config=SimpleNamespace(num_hidden_layers=1)
+    )
+    model = nn.Module()
+    for name, tensor in checkpoint.items():
+        setattr(model, name, _param(*tensor.shape))
+    if has_safetensors:
+        safetensors.torch.save_file(checkpoint, tmp_path / "model.safetensors")
+    return _Runner(model, config)
+
+
+def _send_checkpoint_format(runner, checkpoint, names, is_last):
+    flat, meta = _staged(checkpoint)
+    return runner.update_weights_from_ipc(
+        (lambda: flat, ()),
+        {name: meta[name] for name in names},
+        is_last=is_last,
+        is_checkpoint_format=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "last"),
+    [
+        ("checkpoint", "ipc"),
+        ("checkpoint", "direct"),
+        ("checkpoint", "shm"),
+        ("ipc", "checkpoint"),
+        ("shm", "checkpoint"),
+    ],
+)
+def test_mixed_sync_discards_both_writers_before_retry(
+    monkeypatch, tmp_path, first, last
+):
+    """A runner refuses an update in the other format than the sync it is
+    writing; the engine checks no format of its own."""
+    checkpoint = {"a": torch.ones(2, dtype=torch.bfloat16)}
+    checkpoint["b"] = torch.ones(2, dtype=torch.bfloat16)
+    runner = _runner_loaded_from(monkeypatch, tmp_path, checkpoint)
+    model = runner.model
+    flat, meta = _staged(checkpoint)
+
+    def send(writer, name, is_last):
+        if writer == "direct":
+            return runner.update_weights([(name, checkpoint[name])])
+        if writer == "shm":
+            with _shm_segment(flat) as segment:
+                return runner.update_weights_from_shm(
+                    segment, {name: meta[name]}, is_last
+                )
+        return runner.update_weights_from_ipc(
+            (lambda: flat, ()),
+            {name: meta[name]},
+            is_last=is_last,
+            is_checkpoint_format=writer == "checkpoint",
+        )
+
+    assert send(first, "a", False) == 1
+    with pytest.raises(WeightReloadRefused, match="cannot change weight format"):
+        send(last, "b", True)
+    assert not model.b.any() and runner.kv_cleared == 0
+    assert runner._sync is runner._checkpoint_sync is runner._ipc_buffer is None
+    assert send("checkpoint", "a", False) == 1
+    assert send("checkpoint", "b", True) == 1
+    assert model.b.equal(checkpoint["b"]) and runner.kv_cleared == 1
+
+
+def test_whole_buckets_and_a_second_sync_go_through_the_runners_own_writer(
+    monkeypatch, tmp_path
+):
+    """Through `update_weights_from_ipc` itself, no stand-in sync: every
+    tensor of a bucket is written and the runner's fence is asked for its
+    parameter, the layers are told on the last bucket only and after
+    `finish`, the spent sync is dropped, so the next sync opens a new one,
+    and the checkpoint's tensor table is read once across both."""
+    from atom.model_loader import weight_iterator
+
+    checkpoint = {"a": torch.ones(2, dtype=torch.bfloat16)}
+    checkpoint["b"] = torch.ones(2, dtype=torch.bfloat16)
+    runner = _runner_loaded_from(monkeypatch, tmp_path, checkpoint)
+    events = []
+    tables_read = []
+    read_table = weight_iterator.tensor_table
+    monkeypatch.setattr(
+        weight_iterator,
+        "tensor_table",
+        lambda model_dir: tables_read.append(model_dir) or read_table(model_dir),
+    )
+    fenced = []
+    await_readers_of = runner._await_readers_of
+    runner._await_readers_of = lambda param: (
+        fenced.append(param),
+        await_readers_of(param),
+    )
+
+    class _DerivesFromWeights(nn.Module):
+        def after_weight_update(self):
+            events.append("told")
+
+    runner.model.derived = _DerivesFromWeights()
+    # The model owns the written parameters, so finish() calls this on it.
+    runner.model.finish_checkpoint_sync = lambda: events.append("finish")
+    for value, buckets in ((2.0, [["a", "b"]]), (3.0, [["a"], ["b"]])):
+        update = {
+            name: torch.full((2,), value, dtype=torch.bfloat16) for name in checkpoint
+        }
+        for i, names in enumerate(buckets):
+            is_last = i == len(buckets) - 1
+            sent = _send_checkpoint_format(runner, update, names, is_last=is_last)
+            assert sent == len(names)
+        assert runner.model.a.eq(value).all() and runner.model.b.eq(value).all()
+        assert runner._checkpoint_sync is None
+        assert {id(runner.model.a), id(runner.model.b)} <= {id(p) for p in fenced}
+        fenced.clear()
+    assert events == ["finish", "told"] * 2 and runner.kv_cleared == 2
+    assert tables_read == [str(tmp_path)]
+
+
+class _WritesItsOwn(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = nn.Parameter(torch.zeros(2, dtype=torch.bfloat16), requires_grad=False)
+        self.received = []
+
+    def checkpoint_sync_refusal(self):
+        return None
+
+    def sync_weight(self, param_name, tensor, shard_id=None):
+        self.received.append(param_name)
+        self.w.data.copy_(tensor * 2)
+        return True
+
+
+def test_a_layer_that_writes_its_own_weight_is_asked_first(monkeypatch, tmp_path):
+    """The runner hands the sync its parameter-to-module map, so a layer's own
+    `sync_weight` takes its tensor ahead of the checkpoint loader."""
+    import safetensors.torch
+
+    checkpoint = {
+        "a": torch.ones(2, dtype=torch.bfloat16),
+        "sub.w": torch.ones(2, dtype=torch.bfloat16),
+    }
+    runner = _runner_loaded_from(
+        monkeypatch, tmp_path, {"a": checkpoint["a"]}, has_safetensors=False
+    )
+    safetensors.torch.save_file(checkpoint, tmp_path / "model.safetensors")
+    runner.model.sub = _WritesItsOwn()
+    assert _send_checkpoint_format(runner, checkpoint, ["a", "sub.w"], True) == 2
+    assert runner.model.sub.received == ["w"]
+    assert runner.model.sub.w.eq(2).all()
+
+
+def test_a_shared_expert_tensor_asks_the_loads_fusion_rule(monkeypatch, tmp_path):
+    """The runner hands the sync the load's shared-expert fusion rule, built
+    for the model it writes, so a shared expert's tensor lands where the load
+    put it: in its own module here, as the rule keeps it unfused."""
+    import sys
+
+    import safetensors.torch
+
+    checkpoint = {"mlp.shared_experts.w": torch.ones(2, dtype=torch.bfloat16)}
+    runner = _runner_loaded_from(monkeypatch, tmp_path, {}, has_safetensors=False)
+    safetensors.torch.save_file(checkpoint, tmp_path / "model.safetensors")
+    runner.model.mlp = nn.Module()
+    runner.model.mlp.shared_experts = nn.Module()
+    runner.model.mlp.shared_experts.w = _param(2)
+    asked = []
+
+    def fusion_rule(model):
+        def fuse(shared_expert_prefix, routed_expert_prefix):
+            asked.append((model, shared_expert_prefix, routed_expert_prefix))
+            return False
+
+        return fuse
+
+    monkeypatch.setattr(
+        sys.modules["atom.model_loader.loader"],
+        "shared_expert_fusion_rule",
+        fusion_rule,
+    )
+    sent = _send_checkpoint_format(runner, checkpoint, ["mlp.shared_experts.w"], True)
+    assert sent == 1
+    assert asked and {(id(m), s, r) for m, s, r in asked} == {
+        (id(runner.model), "mlp.shared_experts", "mlp.experts")
+    }
+    assert runner.model.mlp.shared_experts.w.eq(1).all()
+
+
+@pytest.mark.parametrize("model_dir", ["", "org/a-model-not-on-this-host"])
+def test_a_path_that_is_not_a_directory_has_no_safetensors_and_is_not_downloaded(
+    monkeypatch, model_dir
+):
+    from atom.model_loader import weight_iterator
+
+    downloads = []
+    monkeypatch.setattr(
+        weight_iterator,
+        "download_weights_from_hf",
+        lambda *args, **kwargs: downloads.append(args) or "/nonexistent",
+    )
+    assert not weight_iterator.has_safetensors(model_dir)
+    assert downloads == []
+
+
+def test_a_model_named_by_hub_id_is_read_from_its_cached_snapshot(
+    monkeypatch, tmp_path
+):
+    """`Config.model` is whatever the user typed. A hub id is resolved to its
+    cached snapshot both where the report checks for safetensors and where a
+    sync reads the checkpoint's tensor table."""
+    checkpoint = {"a": torch.ones(2, dtype=torch.bfloat16)}
+    runner = _runner_loaded_from(monkeypatch, tmp_path, checkpoint)
+    runner.config.model = "org/a-model"
+    resolved = []
+
+    def snapshot_download(model, **kwargs):
+        resolved.append(model)
+        return str(tmp_path)
+
+    monkeypatch.setattr(
+        "atom.model_loader.weight_utils.snapshot_download", snapshot_download
+    )
+    report = _ReportingRunner(runner.model, runner.config).get_worker_capabilities()
+    assert "checkpoint_format_weight_update" in report["features"]
+    update = {"a": torch.full((2,), 2.0, dtype=torch.bfloat16)}
+    assert _send_checkpoint_format(runner, update, ["a"], is_last=True) == 1
+    assert runner.model.a.eq(2).all()
+    assert set(resolved) == {"org/a-model"}
+
+
+def test_a_checkpoint_directory_without_safetensors_is_reported_and_refused(
+    monkeypatch, tmp_path
+):
+    checkpoint = {"a": torch.ones(2, dtype=torch.bfloat16)}
+    runner = _runner_loaded_from(
+        monkeypatch, tmp_path, checkpoint, has_safetensors=False
+    )
+    report = _ReportingRunner(runner.model, runner.config).get_worker_capabilities()
+    assert "checkpoint_format_weight_update" not in report["features"]
+    assert "no safetensors checkpoint" in (
+        report["unavailable"]["checkpoint_format_weight_update"]
+    )
+    with pytest.raises(WeightReloadRefused, match="no safetensors checkpoint"):
+        _send_checkpoint_format(runner, checkpoint, ["a"], is_last=False)
+    assert not runner.model.a.any()
+    assert runner._checkpoint_sync is None and runner._ipc_buffer is None
+
+
+def test_a_sync_missing_a_tensor_ends_refused_and_is_resent_whole(
+    monkeypatch, tmp_path
+):
+    checkpoint = {"a": torch.ones(2, dtype=torch.bfloat16)}
+    checkpoint["b"] = torch.ones(2, dtype=torch.bfloat16)
+    runner = _runner_loaded_from(monkeypatch, tmp_path, checkpoint)
+    with pytest.raises(RuntimeError, match="ended without 1 checkpoint tensor"):
+        _send_checkpoint_format(runner, checkpoint, ["a"], is_last=True)
+    assert runner._checkpoint_sync is None and runner.kv_cleared == 0
+    assert not runner.model.b.any()
+    assert _send_checkpoint_format(runner, checkpoint, ["a"], is_last=False) == 1
+    assert _send_checkpoint_format(runner, checkpoint, ["b"], is_last=True) == 1
+    assert runner.model.b.equal(checkpoint["b"]) and runner.kv_cleared == 1
+
+
 def test_mla_is_what_the_config_declares_not_what_a_module_looks_like():
     """Inferred from module attributes, an MLA layer whose projection is
     named otherwise passed for MHA."""
     assert "MLA" in _Runner(_dense_model(), _MLA_CONFIG)._reload_refusal()
 
 
-def test_a_model_a_reload_can_rewrite_reports_it():
-    report = _ReportingRunner(_dense_model()).get_worker_capabilities()
+def test_a_model_a_reload_can_rewrite_reports_it(tmp_path):
+    report = _ReportingRunner(
+        _dense_model(), _config(model=_checkpoint_dir(tmp_path))
+    ).get_worker_capabilities()
     assert "weight_reload" in report["features"]
     assert report["unavailable"] == {}
 
@@ -839,10 +1353,10 @@ def _engine_with(runner, runners=None):
 
     out = queue.Queue()
     runners = runners or _InProcessRunners(runner)
-    unavailable = None
+    capabilities = None
     if callable(getattr(runner, "get_worker_capabilities", None)):
-        unavailable = ask_what_runners_cannot_take(runners, "test")
-    handler = EngineUtilityHandler(runners, out, unavailable=unavailable)
+        capabilities = ask_what_runners_cannot_take(runners, "test")
+    handler = EngineUtilityHandler(runners, out, runner_capabilities=capabilities)
     engine = _Engine()
 
     def send(cmd, **args):
@@ -1038,3 +1552,84 @@ def test_a_fused_parameter_is_covered_only_once_whole():
     assert record.missing({"qkv": fused}) == ["qkv"]
     record.credit_part(fused, "k", ("q", "k"))
     assert record.missing({"qkv": fused}) == []
+
+
+class _Recorder:
+    def __init__(self):
+        self.applied = []
+        self.finished = 0
+
+    def apply(self, name, tensor):
+        self.applied.append((name, tensor.dtype, tuple(tensor.shape), tensor.clone()))
+
+    def finish(self):
+        self.finished += 1
+        return 1
+
+
+def test_the_runner_hands_each_bucket_tensor_to_the_sync_as_sent():
+    tensors = {
+        "a.weight": torch.randn(4, 4).to(torch.float8_e4m3fn),
+        "a.scale": torch.tensor([[0.5]]),
+    }
+    buffer, meta = _staged(tensors)
+    recorder = _Recorder()
+    runner = _Runner(_dense_model())
+    runner._ipc_buffer, runner._checkpoint_sync = buffer, recorder
+
+    assert (
+        runner.update_weights_from_ipc(
+            None, meta, is_last=False, is_checkpoint_format=True
+        )
+        == 2
+    )
+    assert runner._ipc_buffer is buffer  # kept open across buckets
+    assert recorder.finished == 0 and runner.kv_cleared == 0
+    for (name, dtype, shape, value), (want_name, want) in zip(
+        recorder.applied, tensors.items(), strict=True
+    ):
+        assert (name, dtype, shape) == (want_name, want.dtype, tuple(want.shape))
+        assert torch.equal(value.view(torch.uint8), want.view(torch.uint8))
+
+
+def test_the_last_bucket_finishes_the_sync_and_releases_the_buffer(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+    buffer, meta = _staged({"a.scale": torch.tensor([[0.5]])})
+    recorder = _Recorder()
+    told = []
+
+    class _DerivesFromWeights(nn.Module):
+        def after_weight_update(self):
+            told.append(recorder.finished)
+
+    runner = _Runner(_DerivesFromWeights())
+    runner._ipc_buffer, runner._checkpoint_sync = buffer, recorder
+    runner.update_weights_from_ipc(None, meta, is_last=True, is_checkpoint_format=True)
+    assert recorder.finished == 1
+    assert told == [1]  # after finish restored the layouts
+    assert runner._checkpoint_sync is None
+    assert runner._ipc_buffer is None
+    assert runner.kv_cleared == 1
+
+
+def test_a_failed_bucket_abandons_the_sync():
+    class _Fails(_Recorder):
+        def apply(self, name, tensor):
+            raise KeyError(name)
+
+    buffer, meta = _staged({"a.scale": torch.tensor([[0.5]])})
+    runner = _Runner(_dense_model())
+    runner._ipc_buffer, runner._checkpoint_sync = buffer, _Fails()
+    with pytest.raises(KeyError):
+        runner.update_weights_from_ipc(
+            None, meta, is_last=False, is_checkpoint_format=True
+        )
+    assert runner._checkpoint_sync is None
+    assert runner._ipc_buffer is None
+
+
+def test_the_discard_rpc_drops_a_checkpoint_format_sync():
+    runner = _Runner(_dense_model())
+    runner._checkpoint_sync = _Recorder()
+    assert runner.discard_failed_weight_sync()
+    assert runner._checkpoint_sync is None

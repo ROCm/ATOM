@@ -44,12 +44,17 @@ def store_namespace(config: Any, chunk_tokens: int) -> str:
 
     See :func:`atom.kv_transfer.offload.kv_store.keys.store_namespace`.
     """
-    return _store_keys.store_namespace(
+    namespace = _store_keys.store_namespace(
         config,
         chunk_tokens,
         prefix=_NAMESPACE_PREFIX,
         codec_id=mooncake_codec_id(config),
     )
+    # Muse hybrid KV: the full-pool chunk holds only the full pool's layers;
+    # the SWA window lives in separate tail objects (muse_swa.py).
+    from atom.model_engine.swa_window import swa_hybrid_enabled
+
+    return namespace + "-swah1" if swa_hybrid_enabled(config) else namespace
 
 
 def chunk_group_id(namespace: str, digest: bytes) -> str:

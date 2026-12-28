@@ -13,9 +13,9 @@ import torch
 def _modules():
     from atom.model_ops.deepseek_v41 import mhc
     from atom.models.deepseek_v41 import dspark
-    from atom.spec_decode import drafter
+    from atom.spec_decode import aux_capture
 
-    return mhc, dspark, drafter
+    return mhc, dspark, aux_capture
 
 
 def _owed_state(mhc, tokens, hidden, seed):
@@ -49,7 +49,7 @@ def test_the_tap_returns_the_offered_rows():
 
 
 def test_the_spec_hook_writes_the_buffer_without_a_copy(monkeypatch):
-    mhc, dspark, drafter = _modules()
+    mhc, dspark, aux_capture = _modules()
     model = dspark.DeepseekV41DSpark.__new__(dspark.DeepseekV41DSpark)
     model.config = SimpleNamespace(engram_layer_ids=[])
     spec = model.target_aux_capture_spec((37, 38, 39), 2048)
@@ -61,7 +61,7 @@ def test_the_spec_hook_writes_the_buffer_without_a_copy(monkeypatch):
         is_draft=False, ubatch_token_offset=5, ubatch_token_order=None
     )
     monkeypatch.setattr(
-        drafter, "get_forward_context", lambda: SimpleNamespace(context=ctx)
+        aux_capture, "get_forward_context", lambda: SimpleNamespace(context=ctx)
     )
     returned = []
 
@@ -69,10 +69,7 @@ def test_the_spec_hook_writes_the_buffer_without_a_copy(monkeypatch):
         returned.append(spec.extract(*args, **kwargs))
         return returned[-1]
 
-    owner = SimpleNamespace(_aux_buffers=[buffer])
-    hook = drafter.Drafter._make_aux_hook(
-        owner, 0, extract, writes_into=spec.writes_into
-    )
+    hook = aux_capture.aux_hook(extract, buffer, writes_into=spec.writes_into)
     hook(None, (), (state,))  # what the input pre-hook hands it
     assert returned[0].data_ptr() == buffer[5].data_ptr()
     assert torch.equal(buffer[5:14], expected)

@@ -2700,9 +2700,9 @@ impl PDRouter {
         headers: Option<&HeaderMap>,
     ) -> Result<WorkerResponse, reqwest::Error> {
         let (prefill, decode) = (&placement.prefill, &placement.decode);
-        let follows_decode = self.atom_pd_rank_mapping_policy == AtomPdRankMappingPolicy::Idx2Idx
-            && prefill.dp_rank().is_some()
-            && prefill.dp_rank() == decode.dp_rank();
+        let follows_decode = self
+            .atom_pd_rank_mapping_policy
+            .prefill_follows_decode(prefill.as_ref(), decode.as_ref());
         let response = self.send_worker(request, prefill.clone(), headers).await;
         if follows_decode && dispatch_failed(response.as_ref().ok().map(WorkerResponse::status)) {
             self.policy_registry
