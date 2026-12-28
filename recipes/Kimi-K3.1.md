@@ -14,10 +14,12 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
   unless `ATOM_MLA_ABSORB_BF16=1` keeps them BF16.
 - Pass `--index-cache-dtype fp8` for the DSA index cache. Left unset it follows
   the KV cache dtype (BF16), which the NoPE index writer does not support.
-  `fp4` needs `--index-cache-layout mfma` and `--block-size 64` (the launch
-  below uses 128); otherwise it is rejected while the model is built. It then
-  works only without a cache transfer connector or with `lmcache_mp`. FP8
-  applies to the indexer's Q/K activations for MQA scoring, not to weights.
+  `fp4` needs `--index-cache-layout mfma` and `--block-size 64`, without DCP
+  also a multiple of 64 (the launch below uses 128 with DCP); otherwise it is
+  rejected at startup. It then works only without a cache transfer connector,
+  with `lmcache_mp`, or on a Mooncake decode that converts its prefill's FP8
+  index (`ATOM_PD_INDEX_FP4=1`). FP8 applies to the indexer's Q/K activations
+  for MQA scoring, not to weights.
 
 ## Model wiring
 
@@ -167,8 +169,9 @@ the fused q_a projection, and the PCP indexer projects k itself). At startup,
 TBO is rejected, PP rejects any speculative method but DSpark, and P/D rejects
 a PP decode (a kv_consumer with PP > 1) and a PP prefill over MoRIIO. The
 released DSpark drafter (`Inferact/Kimi-K3.1-Pro-DSpark`, whose window ring
-lives in the KDA state slot) is rejected under PP, PCP or P/D; the P/D launch
-below uses the DSpark-preview drafter. K3.1 P/D needs Mooncake: MoRIIO moves
+lives in the KDA state slot) is rejected under PCP, under P/D over MoRIIO, and
+under PP except on a Mooncake prefill, whose last stage writes the ring; the P/D
+launch below uses the DSpark-preview drafter. K3.1 P/D needs Mooncake: MoRIIO moves
 neither the DSA index cache nor a DCP decode's KV
 shard, so its output is wrong even when it starts. Online quantization of the
 other layers, other PP or Mooncake topologies, expert parallelism, DP

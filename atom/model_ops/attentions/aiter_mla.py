@@ -50,6 +50,7 @@ from atom.kv_transfer.disaggregation.pd_producer import mooncake_pd_producer_con
 from atom.kv_transfer.disaggregation.sharded_transfer import DCPShardPlan
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_ops import dsa_row_parallel
+from atom.model_ops import k31_kern as _k31_kern
 from atom.model_ops.attention_mla import (
     _MLA_SPLIT_BUDGET_AUTO,
     MLAAttention,
@@ -100,6 +101,7 @@ from atom.model_ops.indexer.workspace import (
 )
 from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace, plane_capacity
 from atom.model_ops.sparse_indexer_fp4 import (
+    fp4_index_groups,
     fp4_index_scale_rows,
     sparse_indexer_fp4_enabled,
 )
@@ -380,6 +382,19 @@ def _global_index_cache_layer_ids(
     )
 
 
+def target_index_cache_layers(hf_config) -> int:
+    """Layers of the whole target model that own an index-key cache slice."""
+    return len(
+        _global_index_cache_layer_ids(
+            getattr(hf_config, "indexer_types", None),
+            hf_config.num_hidden_layers,
+            0,
+            getattr(hf_config, "layer_types", None),
+            getattr(hf_config, "dsa_layer_indices", None),
+        )
+    )
+
+
 @dataclass(frozen=True)
 class StagedIndexRows:
     """A prefill's index rows as staged on the host, for the GPU build after
@@ -510,6 +525,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     # True or False once decided; None until the first prefill.
     _dsa_row_parallel: bool | None = False
     _dsa_row_parallel_logged = False
+    # ATOM_K31_TAIL: whether no layer reads the dense work plan (`_skips_dense_plan`,
+    # None until asked), and the sparse verify plan the buffers hold with its inputs
+    # (`_sparse_mtp_plan`).
+    _dense_plan_unread = None
+    _sparse_mtp_held = None
 
     def _global_num_draft_layers(self) -> int:
         """Return draft layers in the target MLA pool across all PP stages."""
@@ -1350,6 +1370,60 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         split = self.decode_head_split if groups > 1 else None
         return (*geometry, self.sparse_dcp_fallback, split)
 
+    def _skips_dense_plan(self) -> bool:
+        """``ATOM_K31_TAIL``: whether no layer reads the dense work plan a verify step
+        builds beside the sparse one, so that its launch (117 us at 9 contexts of
+        8K-157K) can go: every MLA layer of the model and the drafter has an
+        indexer, and there is no DCP. Asked once, when the layers are known."""
+        if not envs.ATOM_K31_TAIL:
+            return False
+        if self._dense_plan_unread is None:
+            sfc = self.model_runner.config.compilation_config.static_forward_context
+            mla = [
+                impl
+                for module in sfc.values()
+                if isinstance(impl := getattr(module, "impl", None), MLAAttention)
+            ]
+            self._dense_plan_unread = (
+                self.dcp_world_size == 1
+                and bool(mla)
+                and all(impl.is_sparse_mla for impl in mla)
+            )
+            logger.info(
+                "ATOM_K31_TAIL: dense MLA work plan %s",
+                "not built" if self._dense_plan_unread else "kept",
+            )
+        return self._dense_plan_unread
+
+    def _unplanned_dense_buffers(self) -> dict:
+        """What `set_mla_persistent_worker_buffers` returns, its launch left out."""
+        var = self.model_runner.forward_vars
+        buffers = {name: var[name] for name in PERSISTENT_WORK_BUFFERS}
+        return {**buffers, "sparse_dcp_decode_plan": None}
+
+    def _sparse_mtp_plan(self, num_tokens: int, graph_tokens: int):
+        """`_set_mla_persistent_worker_buffers_sparse_mtp`; with ``ATOM_K31_TAIL``
+        its launch only when the plan's inputs differ from those of the plan the
+        buffers hold. Those are the row count and each row's number of selected
+        keys: with every context past the top-k they never change."""
+        if not envs.ATOM_K31_TAIL or self.sparse_dcp_metadata_rebuild:
+            return self._set_mla_persistent_worker_buffers_sparse_mtp(
+                num_tokens, graph_tokens
+            )
+        var = self.model_runner.forward_vars
+        counts = var["sparse_kv_indptr"].np[: num_tokens + 1].tobytes()
+        held = self._sparse_mtp_held
+        if (
+            held is None
+            or held[0] is not var["sparse_mtp_work_info_set"]
+            or held[1] != counts
+        ):
+            plan = self._set_mla_persistent_worker_buffers_sparse_mtp(
+                num_tokens, graph_tokens
+            )
+            self._sparse_mtp_held = (var["sparse_mtp_work_info_set"], counts, plan)
+        return self._sparse_mtp_held[2]
+
     def _set_mla_persistent_worker_buffers_sparse_mtp(
         self,
         num_tokens: int,
@@ -1364,6 +1438,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         Uses separate sparse_mtp_* buffers so dense layers can keep
         their own persistent metadata (max_seqlen_qo=2) intact.
         """
+        self._sparse_mtp_held = None  # `_sparse_mtp_plan` sets it after its own build
         var = self.model_runner.forward_vars
         heads = self._sparse_mtp_num_heads()
         plan = self._sparse_dcp_decode_plan(
@@ -2003,8 +2078,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 # `KVCacheTensor.index_scale`). It is the smaller of the two --
                 # one e8m0 byte per 16 packed keys -- but it is not optional.
                 index_scale = self.kv_pool.layer("index_scale", index_cache_layer_id)
-                module.indexer.k_cache.kv_cache[0] = index_cache
-                module.indexer.k_cache.kv_cache_scale = index_scale
+                layout = self.kv_pool.index_layout
+                module.indexer.k_cache.kv_cache[0] = fp4_index_groups(
+                    index_cache, layout
+                )
+                module.indexer.k_cache.kv_cache_scale = fp4_index_groups(
+                    index_scale, layout
+                )
             else:
                 # Use aligned dimension to avoid memory copy in torch inductor
                 module.indexer.k_cache.kv_cache[0] = index_cache.view(
@@ -2044,9 +2124,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # `Nvfp4MlaFormat.check` refuses KV transfer.
             return None
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+        from atom.kv_transfer.disaggregation.index_landing import (
+            index_landing_configured,
+        )
 
+        lands_index = index_landing_configured(runner.config)
         if (
             self._indexer_fp4
+            and not lands_index
             and not KVConnectorFactory.topology_region_readers_copy_whole_blocks(
                 runner.config
             )
@@ -2080,8 +2165,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     "the P/D backends and the hybrid/m3/kimi_k3 offload layouts "
                     "parse one index region per layer and cannot place its "
                     "separate e8m0 scale plane. Pass --index_cache_dtype fp8 to "
-                    "use one; lmcache_mp and dense CPU/NVMe offload "
-                    "(lmcache_offload) carry both planes and need no change."
+                    "use one, or ATOM_PD_INDEX_FP4=1 on a Mooncake decode, which "
+                    "converts its producer's FP8 index; lmcache_mp and dense "
+                    "CPU/NVMe offload (lmcache_offload) carry both planes and "
+                    "need no change."
                 )
             return None
         # What the pool was built with, not what the hook would recompute: a
@@ -2201,7 +2288,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 num_global_kv_layers + global_compact_index_slot_by_layer[layer_id]
                 for layer_id in local_index_layer_ids
             ]
-            if self._indexer_fp4:
+            if self._indexer_fp4 and not lands_index:
                 # `region_tensors` publishes the FP4 scale planes after the
                 # index data planes, one per index layer; number them after
                 # every consumer's index regions so the list still names one
@@ -2212,6 +2299,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     + global_compact_index_slot_by_layer[layer_id]
                     for layer_id in local_index_layer_ids
                 ]
+
+        index_landing, index_landing_planes = None, slice(0, 0)
+        if lands_index:
+            index_landing = self._build_index_landing(len(index_tensors))
+            index_landing_planes = slice(num_layers, len(pages))
 
         index_staging_region = None
         index_staging_pool_size = 0
@@ -2289,6 +2381,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             index_staging_chunk_pages=index_staging_chunk_pages,
             prepare_sharded_index=prepare_sharded_index,
             gather_sharded_index=gather_sharded_index,
+            index_landing=index_landing,
+            index_landing_planes=index_landing_planes,
             # MLA's latent projection is replicated across TP. Sparse MLA's
             # index-key projection/cache is replicated as well; only the query
             # heads and absorbed KV-B/output projections are TP-sharded.
@@ -2299,6 +2393,28 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 > 1
                 else int(getattr(runner.config, "tensor_parallel_size", 1) or 1)
             ),
+        )
+
+    def _build_index_landing(self, num_index_layers: int):
+        """The pool a P/D decode takes its producer's FP8 index pages in, over
+        this pool's FP4 planes, of the size the KV budget held back for it."""
+        from atom.kv_transfer.disaggregation.index_landing import (
+            IndexLanding,
+            num_landing_pages,
+        )
+
+        config = self.model_runner.config
+        if num_index_layers != target_index_cache_layers(config.hf_config):
+            raise NotImplementedError(
+                f"ATOM_PD_INDEX_FP4 lands the target's index layers alone; this "
+                f"pool holds {num_index_layers}"
+            )
+        return IndexLanding(
+            self.kv_pool.field("index"),
+            self.kv_pool.field("index_scale"),
+            num_pages=num_landing_pages(config),
+            block_size=config.kv_cache_block_size,
+            index_dim=aligned_index_cache_dim(config.hf_config),
         )
 
     def _build_dcp_indexer_prefill_meta(self, attn_metadata, bs: int, prefix: str):
@@ -3077,13 +3193,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             if row_parallel is not None:
                 # The step's DCP sparse prefill transport: rows.
                 attn_metadata.dcp_sparse_prefill_kv = row_parallel
-            elif self._dcp_sparse_prefill_mode == "q":
+            elif self._dcp_sparse_prefill_mode == "q" and (
+                _k31_kern.mla is None or self.dcp_world_size > 1
+            ):
                 self._sparse_prefill_work_plan(
                     attn_metadata,
                     prefix,
                     self.sparse_prefill_num_heads,
                     attn_metadata.sparse_kv_last_page_lens,
                 )
+            elif self._dcp_sparse_prefill_mode == "q":
+                pass  # K3.1 sparse MLA prefill kernel: no work plan (attention_mla)
             else:
                 self._dcp_sparse_prefill_step(
                     batch, attn_metadata, prefix, len(staged.sparse_counts)
@@ -3657,6 +3777,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self.index_logits_workspace.capacity,
             self.dcp_rank,
             self.dcp_world_size,
+            uniform=(
+                envs.ATOM_INDEX_TOPK_SAMPLED
+                and self.dcp_world_size == 1
+                and not pcp_split
+            ),
         )
         group.set_counts({name: len(row_ends)})
         return passes
@@ -4271,13 +4396,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # The sparse layers read the sparse_mtp_ plan below; this dense
             # plan only a dense MLA layer decoding under the target's metadata
             # reads (a block drafter such as DSpark plans its own block).
-            ctx_mla_ps = (
-                self.set_mla_persistent_worker_buffers(running_bs, max_seqlen_q)
-                if batch.is_dummy_run
+            if self._skips_dense_plan():
+                ctx_mla_ps = self._unplanned_dense_buffers()
+            elif (
+                batch.is_dummy_run
                 or not SKIP_UNREAD_DENSE_PLAN
                 or self._has_dense_mla_layer
-                else {}
-            )
+            ):
+                ctx_mla_ps = self.set_mla_persistent_worker_buffers(
+                    running_bs, max_seqlen_q
+                )
+            else:
+                ctx_mla_ps = {}
             # Plan the sparse per-token work over the REAL tokens only, as the
             # cprr branch below does for its requests. This plan is not the
             # target's alone: the MTP drafter's step 0 runs the target's token
@@ -4292,7 +4422,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # The target itself runs padded q/o, and the kernel is
             # work_indptr-driven, so its padded rows are simply left unplanned.
             # The template's row window reads the width the graph captured.
-            ctx_mla_ps_sparse = self._set_mla_persistent_worker_buffers_sparse_mtp(
+            ctx_mla_ps_sparse = self._sparse_mtp_plan(
                 scheduled_tokens, running_bs * max_seqlen_q
             )
         else:

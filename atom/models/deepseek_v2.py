@@ -1610,16 +1610,23 @@ class Indexer(nn.Module):
             if self.n_head not in (32, 64) or self.rope_dim not in (0, 64):
                 raise ValueError("OPUS DSA FP4 requires 32/64 heads and RoPE 0/64")
             from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+            from atom.kv_transfer.disaggregation.index_landing import (
+                index_landing_configured,
+            )
 
             connector = KVConnectorFactory.connector_name(
                 atom_config.kv_transfer_config
             )
             if atom_config.plugin_config or (
-                atom_config.kv_transfer_config and connector != "lmcache_mp"
+                atom_config.kv_transfer_config
+                and connector != "lmcache_mp"
+                and not index_landing_configured(atom_config)
             ):
                 raise ValueError(
-                    "OPUS DSA FP4 supports only standalone lmcache_mp cache transfer; "
-                    "other connectors and plugin routes are not yet supported"
+                    "OPUS DSA FP4 supports only standalone lmcache_mp cache transfer "
+                    "and a Mooncake decode that converts its producer's FP8 index "
+                    "(ATOM_PD_INDEX_FP4=1); other connectors and plugin routes are "
+                    "not yet supported"
                 )
         # A NoPE FP8 cache has its own writer: the RoPE writer requires 64
         # rotary lanes and uses a different Q scale policy. Under DCP every
@@ -1743,6 +1750,7 @@ class Indexer(nn.Module):
         rotary_emb=None,
         *,
         projected_k_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+        quantized_query: torch.Tensor | None = None,
     ) -> None:
         # Under PCP, route the whole indexer through the Dynamo-opaque
         # `sparse_attn_indexer_pcp` op so the runtime `_pcp_active()` branch
@@ -1768,6 +1776,7 @@ class Indexer(nn.Module):
             positions,
             rotary_emb,
             projected_k_weights=projected_k_weights,
+            quantized_query=quantized_query,
         )
 
     def forward_impl(
@@ -1779,13 +1788,16 @@ class Indexer(nn.Module):
         rotary_emb=None,
         *,
         projected_k_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+        quantized_query: torch.Tensor | None = None,
     ) -> None:
+        # quantized_query: the FP8 query of `dsa_fold.front`, which has also
+        # written the keys and folded the query's scales into the head weights.
         # The opaque PCP op can't pass a module, so it relies on
         # the bound `self.rotary_emb`; direct callers (non-PCP / plugins) may still
         # pass their own rope explicitly, which takes precedence.
         if rotary_emb is None:
             rotary_emb = self.rotary_emb
-        q = self.wq_b(qr, qr_scale)
+        q = self.wq_b(qr, qr_scale) if quantized_query is None else quantized_query
         q = q.view(-1, self.n_head, self.head_dim)
 
         if self.external_k_weights:

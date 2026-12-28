@@ -89,6 +89,7 @@ class MlaKvPool:
                 )
             ]
         self.index_dim = index_dim
+        self.index_layout = index_layout
         # The regions a block is charged for, in layout order; one list for the
         # price and the allocation both.
         self.field_groups = [self.cache_fields, self.index_fields]

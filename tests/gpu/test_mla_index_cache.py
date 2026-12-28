@@ -566,6 +566,7 @@ def test_build_kv_cache_tensor_publishes_both_fp4_index_planes():
     )
     builder = _bind_builder(module, {3: 0, 5: 1}, rows_before=2)
     builder._indexer_fp4 = True
+    builder.kv_pool.index_layout = "preshuffle"
 
     cache_tensor = builder.build_kv_cache_tensor(module)
 

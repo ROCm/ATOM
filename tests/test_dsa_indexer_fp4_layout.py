@@ -231,9 +231,11 @@ def test_prefill_builder_passes_the_active_layout(staging, layout):
     assert seen[0][-1] == layout
 
 
+@pytest.mark.parametrize("block", [64, 128])
 @pytest.mark.parametrize("backend", ["aiter_mla", "kimi_mla_gdn_attn"])
-def test_native_bindings_keep_mfma_allocator_byte_types(backend):
+def test_native_bindings_keep_mfma_allocator_byte_types(backend, block):
     from atom.config import KVCacheTensor
+    from atom.model_ops.sparse_indexer_fp4 import fp4_index_groups
 
     path = Path(__file__).parents[1] / "atom/model_ops/attentions" / f"{backend}.py"
     bind = next(
@@ -241,11 +243,11 @@ def test_native_bindings_keep_mfma_allocator_byte_types(backend):
         for node in ast.walk(ast.parse(path.read_text()))
         if isinstance(node, ast.FunctionDef) and node.name == "build_kv_cache_tensor"
     )
-    namespace = {"MLA_ROWS": "mla"}
+    namespace = {"MLA_ROWS": "mla", "fp4_index_groups": fp4_index_groups}
     exec(  # noqa: S102 -- runs production binding without GPU backend imports
         compile(ast.Module(body=[bind], type_ignores=[]), str(path), "exec"), namespace
     )
-    pool = _pool("mfma")
+    pool = _pool("mfma", block)
     pool.allocate(3, "cpu")
     module = torch.nn.Module()
     module.layer_num, module.use_mla, module.base_attention = 5, True, object()
@@ -274,7 +276,9 @@ def test_native_bindings_keep_mfma_allocator_byte_types(backend):
         allocated = pool.layer(field, 0)
         assert bound.dtype == published.dtype == torch.uint8
         assert bound.data_ptr() == published.data_ptr() == allocated.data_ptr()
-        assert bound.shape == published.shape == allocated.shape
+        # What moves blocks sees blocks; the kernels see their 64-row groups.
+        assert published.shape == allocated.shape and allocated.shape[0] == 3
+        assert bound.shape == (3 * block // 64, *allocated.shape[-3:])
         assert bound.is_contiguous()
 
 

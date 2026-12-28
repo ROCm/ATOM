@@ -153,17 +153,30 @@ def fp4_index_scale_rows(rows: torch.Tensor, block_size: int) -> torch.Tensor:
 def fp4_index_block_shapes(
     rows: int, head_dim: int, *, layout: str = PRESHUFFLE
 ) -> tuple[tuple, tuple]:
-    """One block's packed-E2M1 and e8m0 shapes, for one indexer layer."""
-    if rows != FP4_KV_BLOCK_SIZE:
+    """One block's packed-E2M1 and e8m0 shapes, for one indexer layer.
+
+    MFMA permutes 64 rows at a time, so a larger block is as many whole groups
+    one after another (`fp4_index_groups` views them as the kernels do)."""
+    if rows != FP4_KV_BLOCK_SIZE and (layout != MFMA or rows % FP4_KV_BLOCK_SIZE):
         raise ValueError(
-            f"The FP4 sparse indexer requires --block-size {FP4_KV_BLOCK_SIZE}, "
-            f"got {rows}"
+            f"The FP4 sparse indexer requires --block-size {FP4_KV_BLOCK_SIZE}"
+            f"{' or a multiple of it' if layout == MFMA else ''}, got {rows}"
         )
     k_tiles = head_dim // _K_TILE
     if layout == MFMA:
         if head_dim != 128:
             raise ValueError("OPUS DSA FP4 requires head_dim=128")
-        return (4, rows, 16), (2, 32, 4)
+        groups = (rows // FP4_KV_BLOCK_SIZE,) if rows > FP4_KV_BLOCK_SIZE else ()
+        return (*groups, 4, FP4_KV_BLOCK_SIZE, 16), (*groups, 2, 32, 4)
     if layout != PRESHUFFLE:
         raise ValueError(f"Unsupported DSA FP4 layout: {layout}")
     return (k_tiles, 4, rows, 16), (k_tiles, 4, rows)
+
+
+def fp4_index_groups(plane: torch.Tensor, layout: str) -> torch.Tensor:
+    """One layer's FP4 plane as its writer and scorer address it. MFMA:
+    `[groups, ...]`, the 64-row pages, a larger block's groups in order; the
+    preshuffle planes are a page a block already."""
+    if layout != MFMA or plane.dim() == 4:
+        return plane
+    return plane.flatten(0, 1)

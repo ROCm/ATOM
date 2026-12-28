@@ -32,6 +32,7 @@ def _consumer(mc, record_write_done):
         _listener_bound=threading.Event(),
         _listener_error=None,
         _record_write_done=record_write_done,
+        _end_stage_turn=lambda *turn: None,
     )
     conn._publish_listener_state = MethodType(
         mc.MooncakeConnector._publish_listener_state, conn

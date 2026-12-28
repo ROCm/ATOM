@@ -25,8 +25,9 @@ them `confidence_schedule` / `ragged` pick no per-request verify length.
 
 The Kimi-K3.1 draft attends in BF16 over its ring and needs a deployment the
 ring can follow: ReplaySSM (the default under speculative decoding), PAGE
-state checkpoints, PP=1, PCP=1 and no P/D disaggregation. Anything else is
-refused at startup.
+state checkpoints, PCP=1, PP=1 except on a Mooncake P/D prefill (its last
+stage writes the ring), and no P/D transport but Mooncake, which moves the ring
+with the state slot. Anything else is refused at startup.
 
 ## Preparing environment
 

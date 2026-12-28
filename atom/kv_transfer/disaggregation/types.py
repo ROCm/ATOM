@@ -219,6 +219,13 @@ class ConnectorCompletion:
 # token-contiguous, while producer preshuffled DSA index bytes require staging.
 MLA_KV_ROLE = "mla.kv"
 INDEX_CACHE_ROLE = "dsa.index_cache"
+# A decode's pool that takes a producer's `INDEX_CACHE_ROLE` pages where its own
+# index is FP4 (`index_landing`), addressed by landing page, not by block. Named
+# apart so that a producer that does not know it refuses the transfer.
+INDEX_LANDING_ROLE = "dsa.index_landing"
+# A sliding-window draft's K, V and tag planes among the per-request slot
+# regions (`dspark_window_ring`).
+DRAFT_RING_ROLE = "draft.window_ring"
 # FP4 splits the DSv4 CSA indexer into two PAGE regions -- packed data and
 # e8m0 scales -- whose roles share this prefix. The names themselves are minted
 # by DeepseekV4AttentionMetadataBuilder._indexer_page_pools; a transport only
@@ -455,6 +462,11 @@ class KVTransferTensors:
     # Per slot region, whether every TP rank holds the same unit (ReplaySSM's
     # cursor), so a peer at any TP size takes it whole instead of a shard.
     slot_region_tp_replicated: list[bool] | None = None
+    # A P/D decode rank with an FP4 index takes its producer's FP8 index pages in
+    # this pool and converts them (`index_landing.IndexLanding`): on the wire its
+    # regions stand for the FP4 planes, `pages[index_landing_planes]`.
+    index_landing: Any = None
+    index_landing_planes: slice = slice(0, 0)
     # Scheduler blocks the PAGE regions are addressed in. `init=False` because
     # a backend cannot answer it: `req.block_ids` is the scheduler's id space,
     # and a backend counts in its own page -- a different unit even where it is
@@ -465,6 +477,15 @@ class KVTransferTensors:
     def block_regions(self) -> tuple[KVTransferRegion, ...]:
         """Every PAGE region, in publication order (read-only; add `pages`)."""
         return tuple(page.region for page in self.pages)
+
+    @property
+    def wire_pages(self) -> tuple[PageRegion, ...]:
+        """What a P/D transport registers and a peer maps its regions onto:
+        `pages`, with the index landing pool's in place of the FP4 planes."""
+        pages = list(self.pages)
+        if self.index_landing is not None:
+            pages[self.index_landing_planes] = self.index_landing.page_regions()
+        return tuple(pages)
 
     @property
     def block_tensor_views(self) -> tuple[Any, ...]:

@@ -307,6 +307,7 @@ def test_pd_checks_physical_layout_before_writing(
         _MAX_RDMA_ENTRIES_PER_BATCH=4096,
         _MAX_RDMA_CHUNK_BYTES=2 * 1024 * 1024 * 1024 - 64 * 1024,
         _rdma_write=writes,
+        _index_landing_pages=mooncake_page_writer["_index_landing_pages"],
     )
     for name in ("_block_plan", "_rdma_chunk_units", "_block_runs"):
         setattr(

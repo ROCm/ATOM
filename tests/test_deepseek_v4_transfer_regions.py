@@ -23,6 +23,8 @@ import torch
 
 from atom.kv_transfer.disaggregation.types import (
     INDEX_CACHE_FP4_PREFIX,
+    INDEX_CACHE_ROLE,
+    INDEX_LANDING_ROLE,
     KVTransferRegion,
     KVTransferTensors,
     PageRegion,
@@ -906,6 +908,7 @@ def mooncake_page_writer():
         "_UnitPlan",
         "_rdma_chunk_units",
         "_block_runs",
+        "_index_landing_pages",
     }
     methods = [
         node
@@ -913,6 +916,8 @@ def mooncake_page_writer():
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
     ]
     namespace = {
+        "INDEX_CACHE_ROLE": INDEX_CACHE_ROLE,
+        "INDEX_LANDING_ROLE": INDEX_LANDING_ROLE,
         "KVTransferRegion": KVTransferRegion,
         "coalesce_contiguous": coalesce_contiguous,
         "dataclass": dataclass,
@@ -975,6 +980,7 @@ def _fp4_pd_pair(builder_cls, writer, kv_dtype="fp8"):
         "_block_runs",
     ):
         setattr(conn, name, types.MethodType(writer[name], conn))
+    conn._index_landing_pages = writer["_index_landing_pages"]
     req = {
         # FP4 consumers advertise under the FP4-only key (version fence).
         "consumer_block_base_addrs_fp4": [r.base_addr for r in dst.block_regions],
