@@ -1942,7 +1942,7 @@ def test_patch_moe_utils_adds_unbiased_sqrtsoftplus_routing(tmp_path) -> None:
 
     patched = moe_utils.read_text()
     assert 'elif score_function in ("sigmoid", "sqrtsoftplus"):' in patched
-    assert "torch.nn.functional.softplus(logits.float()).sqrt()" in patched
+    assert ".clamp_min(torch.finfo(torch.float32).tiny).sqrt()" in patched
     assert "torch.sigmoid(logits.float()).type_as(logits)" in patched
     assert "scores_for_routing = scores + expert_bias" in patched
     assert "compute_topk(scores_for_routing, topk, num_groups, group_topk)" in patched
@@ -2166,8 +2166,14 @@ def test_sqrtsoftplus_exact_golden_bias_normalization_and_scaling(tmp_path) -> N
         score_function="sqrtsoftplus",
         scaling_factor=1.5,
     )
-    assert torch.isfinite(clamped_probs).all()
-    torch.testing.assert_close(clamped_probs, torch.zeros_like(clamped_probs))
+    torch.testing.assert_close(clamped_probs, torch.full_like(clamped_probs, 0.75))
+
+    logits = torch.tensor([[1.0, -200.0, 2.0, 0.5]], requires_grad=True)
+    probs, _ = route(
+        logits, 2, score_function="sqrtsoftplus", expert_bias=torch.zeros(4)
+    )
+    probs[0, 0].backward()
+    assert torch.isfinite(logits.grad).all() and logits.grad.any()
 
 
 def _write_checkpoint_runtime_fixture(path: Path) -> None:
