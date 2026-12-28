@@ -1075,10 +1075,6 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
     assert delayers[0].prefill_ramp is armed
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 class TestDpRobustCompanyTick:
     """ATOM_DP_ROBUST: a group prefill tick that ran no prefill is not repeated."""
 
@@ -1145,3 +1141,7 @@ class TestDpRobustCompanyTick:
         with caplog.at_level(logging.INFO, logger="atom.model_engine.prefill_delayer"):
             make_delayer(dp_size=2)
         assert f"dp_robust={robust}" in caplog.text
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
