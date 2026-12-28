@@ -420,7 +420,7 @@ all flags via `add_cli_args()` and converts them into a `Config` via
 | `--kv_cache_dtype` | | `str` | `"bf16"` | KV cache dtype; choices: `bf16`, `fp8`, `fp4`, `nvfp4` (MiniMax-M3.1 MXFP4 / NVFP4 K/V, DeepSeek-V4.1's own FP4 KV for `fp4`, or DeepSeek-V3/R1's NVFP4 MLA pages for `nvfp4`; see `kv_cache_dtype` above and [NVFP4 MLA KV cache (DeepSeek-V3/R1)](#nvfp4-mla-kv-cache-deepseek-v3r1)) |
 | `--index-cache-dtype`, `--index_cache_dtype` | | `str` | `None` | Indexer-cache dtype; choices: `bf16`, `fp8`, `fp4`, `nvfp4` (MiniMax-M3's MXFP4 / NVFP4 index cache, or another model's own FP4 layout for `fp4`; see `index_cache_dtype` above). When omitted, uses the architecture- and integration-aware `Config.index_cache_dtype` defaults described above. |
 | `--block-size` | | `int` | `16` | KV cache block size (maps to `kv_cache_block_size`); the DeepSeek-V4 FP4 sparse indexer requires exactly 64, MiniMax-M3's MXFP4 / NVFP4 KV and index caches exactly 128 |
-| `--max-model-len` | | `int` | `None` | Maximum model context length; defaults to `hf_config.max_position_embeddings` |
+| `--max-model-len` | | `int` | `None` | Maximum model context length; defaults to `hf_config.max_position_embeddings`. A request decoded with drafts ends up to three times `--num-speculative-tokens` tokens before it, the drafts' reach |
 | `--cudagraph-capture-sizes` | | `str` | `"[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"` (every batch of 1..8: a padded one runs the next size's step) | CUDA graph capture sizes as a Python list string |
 | `--level` | | `int` | `3` | Compilation level (0 — 3) |
 | `--load_dummy` | | `{empty,zero,xavier}` (optional value) | `None` | Dummy weights: bare/`=empty` skip load; `=zero` all-zero; `=xavier` xavier(bf16)/constant-magnitude(fp4/fp8) |

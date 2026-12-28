@@ -1207,12 +1207,24 @@ class Scheduler:
         # Allocated before the forward, with the step's own blocks: see
         # `draft_kv_lookahead` for the arithmetic and what an unallocated one
         # costs.
+        self.block_drafter = has_spec and config.speculative_config.use_dspark()
         self.draft_lookahead = draft_kv_lookahead(
-            self.mtp_k,
-            block_drafter=(has_spec and config.speculative_config.use_dspark()),
+            self.mtp_k, block_drafter=self.block_drafter
         )
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)
+        # The drafts a P/D producer's consumer verifies (`_drafts_behind`).
+        self.consumer_mtp_k: int = (
+            config.speculative_config.num_speculative_tokens
+            if has_spec and is_pd_producer
+            else 0
+        )
+        # Tokens a row of the forward's block table (`block_table_cols`) holds: the
+        # model length, times the ranks that share a block's column under DCP. 0: the
+        # model length is not known.
+        self.block_row_tokens = (
+            config.max_model_len or 0
+        ) * self.block_manager.dcp_world_size
         # A P/D producer hands each request off after its first token (`add`
         # caps `max_tokens` at 1), deferred or not: undeferred (a recurrent
         # state producer by default) the request finishes on T0, and a decode
@@ -2524,6 +2536,7 @@ class Scheduler:
     def add(self, seq: Sequence):
         if self.caps_handoff_output:
             self._cap_handoff_output(seq)
+        self._cap_drafted_output(seq)
         tracing.enqueue(seq)
         self.metrics.enqueue(seq)
         self._warn_if_unschedulable(seq)
@@ -2536,6 +2549,7 @@ class Scheduler:
         for seq in seqs:
             if self.caps_handoff_output:
                 self._cap_handoff_output(seq)
+            self._cap_drafted_output(seq)
             self.metrics.enqueue(seq)
             self._warn_if_unschedulable(seq)
             self._register_connector_admission(seq)
@@ -2555,6 +2569,60 @@ class Scheduler:
             "do_remote_decode"
         ):
             seq.max_tokens = 1
+
+    def _drafts_behind(self, seq: Sequence) -> int:
+        """The drafts that a decode of `seq` verifies: this engine's, or where a P/D
+        producer hands the request off, its consumer's, whose drafter it holds."""
+        handed_off = (seq.kv_transfer_params or {}).get("do_remote_decode")
+        return self.consumer_mtp_k if handed_off else self.mtp_k
+
+    def _drafted_reach(self, seq: Sequence, max_tokens: int) -> int:
+        """Tokens a row of the block table must have room for when `seq` emits
+        ``max_tokens``, if every draft is accepted.
+
+        A forward writes its verify window and the draft round behind it. With
+        deferred output the window of the forward before has not landed and lies
+        between the request's last token and them; read at once, output leaves a
+        window with a slot for the token the forward adds. The first token comes from
+        the prefill, which verifies nothing. A P/D consumer verifies a window behind
+        the producer's token, even where that one is all the request asks for."""
+        k, params = self._drafts_behind(seq), seq.kv_transfer_params or {}
+        lookahead = draft_kv_lookahead(k, block_drafter=self.block_drafter)
+        most, width = (2, k) if self.is_deferred_out else (1, k + 1)
+        reach = max_tokens + min(max_tokens - 1, most) * width + lookahead - 1
+        if params.get("do_remote_prefill") or params.get("do_remote_decode"):
+            reach = max(reach, 1 + k + lookahead)
+        return seq.num_prompt_tokens + reach
+
+    def _cap_drafted_output(self, seq: Sequence) -> None:
+        """Lower `max_tokens` where a forward of a drafted request would write past
+        its row of the block table, which stops the server: the row ends with the
+        model length, the drafts of a request that comes close to it do not. Such a
+        request ends at most `3 * mtp_k` tokens before the model length. One whose
+        prompt leaves no room at all is refused by `_unschedulable_reason`."""
+        if not self._drafts_behind(seq) or not self.block_row_tokens:
+            return
+        over = self._drafted_reach(seq, seq.max_tokens) - self.block_row_tokens
+        if over <= 0:
+            return
+        fits = next(
+            (
+                n
+                for n in (max(seq.max_tokens - over, 3), 2, 1)
+                if n <= seq.max_tokens
+                and self._drafted_reach(seq, n) <= self.block_row_tokens
+            ),
+            None,
+        )
+        if fits is not None:
+            logger.info(
+                "Request %s: at most %d output tokens, not %d: its drafts would "
+                "reach past the model length",
+                seq.id,
+                fits,
+                seq.max_tokens,
+            )
+            seq.max_tokens = fits
 
     def _register_connector_admission(self, seq: Sequence) -> None:
         # Register every logical P request, including those behind a capacity
@@ -2904,6 +2972,17 @@ class Scheduler:
                 f"input tokens={num_tokens} > max_model_len={self.max_model_len}. "
                 f"Increase --max-model-len or shorten the prompt."
             )
+        if self._drafts_behind(seq) and self.block_row_tokens:
+            # A preempted request comes back with its output: within its cap. A P/D
+            # producer turns away what its consumer would: it would hold such a
+            # request for a pull that does not come.
+            reach = self._drafted_reach(seq, 1)
+            if reach > self.block_row_tokens:
+                return (
+                    f"input tokens={seq.num_prompt_tokens} leave no room for the "
+                    f"drafts behind them within max_model_len={self.max_model_len}. "
+                    f"Increase --max-model-len or shorten the prompt."
+                )
         # Only processors with explicit spans and request leases can chunk.
         is_multimodal = self._requires_atomic_prefill(seq)
         if (

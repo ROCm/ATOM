@@ -29,6 +29,7 @@ import numpy as np
 import pytest
 from conftest import MockConfig
 
+from atom.model_engine import scheduler
 from atom.model_engine.block_manager import BlockManager, draft_kv_lookahead
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
@@ -251,3 +252,167 @@ def test_a_path_that_skips_the_lookahead_fails_loudly(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="would land in block 0"):
         sched.schedule()
+
+
+# ── The end of the model length: a forward's block-table row ends there ─────
+
+
+def serve(sched, seq, accept):
+    """Run `seq` to its end over `sched`, `accept(k)` tokens landing for each decode;
+    the tokens its longest block table held, how far a forward reached and what it
+    emitted. Deferred, a forward returns the tokens of the one before it."""
+    k, idle, deferred = sched.mtp_k, 0, sched.is_deferred_out
+    pending = nothing = ScheduledBatchOutput([], [], None, None, None, deferred)
+    held, reached = 0, 0
+    sched.add(seq)
+    while idle < 5:
+        scheduled = sched.schedule()
+        batch, active = scheduled or (None, {})
+        ran = seq.id in active
+        idle = 0 if ran else idle + 1
+        made = nothing
+        if ran:
+            held = max(held, len(seq.block_table) * sched.block_manager.block_size)
+            reached = max(reached, len(seq) + sched.draft_lookahead)
+            # The prefill samples one token and verifies nothing.
+            landed = 1 if batch.total_seqs_num_prefill else accept(k)
+            rejected = 0 if batch.total_seqs_num_prefill else k + 1 - landed
+            made = output(seq, range(200, 200 + landed), rejected, k)
+            made.is_deferred_out = deferred
+        landing, pending = (pending if deferred else made), made
+        if sched.postprocess(list(active.values()), landing, batch=batch):
+            return held, reached, seq.num_finalized_tokens - seq.num_prompt_tokens
+    raise AssertionError("the request did not end")
+
+
+ACCEPTS = {"full": lambda k: k + 1, "none": lambda k: 1, "half": lambda k: 1 + k // 2}
+
+
+@pytest.mark.parametrize("deferred", [True, False], ids=["deferred", "at_once"])
+@pytest.mark.parametrize("accept", sorted(ACCEPTS))
+@pytest.mark.parametrize("k, dspark", [(1, False), (3, False), (1, True), (6, True)])
+def test_a_drafted_request_ends_before_its_row_does(
+    monkeypatch, k, dspark, accept, deferred
+):
+    """A table of 256 tokens. Without the cap a forward near its end asks for a block
+    the row has no column for, and `BlockTableState.prepare` stops the server."""
+    monkeypatch.setattr(scheduler, "defers_output", lambda *a: deferred)
+    block, model_len, furthest = 64, 256, -1
+    # The verify windows not landed yet, none for the prefill's token, one for the
+    # second, two from then on, and the draft round behind them. Output read at once
+    # leaves one, with a slot for the token its forward adds.
+    round_ = draft_kv_lookahead(k, block_drafter=dspark)
+    most_windows, width = (2, k) if deferred else (1, k + 1)
+    past = lambda n: min(n - 1, most_windows) * width + round_ - 1
+    for room in range(1, 4 * k + 6):
+        prompt = model_len - room
+        sched = make_scheduler(k, block, dspark, max_model_len=model_len)
+        seq = Sequence(
+            list(range(10, 10 + prompt)),
+            block,
+            SamplingParams(max_tokens=room, ignore_eos=True),
+            num_draft_tokens=k,
+        )
+        most = [n for n in range(1, room + 1) if prompt + n + past(n) <= model_len]
+        if not most:
+            sched.add(seq)
+            assert "no room for the drafts" in sched._unschedulable_reason(seq)
+            assert not (sched.schedule() or (None, None))[1]
+            assert [s.id for s in sched.take_rejected()] == [seq.id]
+            continue
+        held, reached, emitted = serve(sched, seq, ACCEPTS[accept])
+        assert held <= model_len and reached <= prompt + most[-1] + past(most[-1])
+        assert emitted == seq.max_tokens == most[-1]
+        furthest = max(furthest, reached)
+    # The bound is met: a cap a token higher would let a forward past the row.
+    assert furthest == model_len or accept == "half"
+
+
+def test_a_request_that_fits_keeps_its_limit():
+    """One token more, and the last one is not emitted."""
+    for asked, kept in ((8192 - 100 - 17, 8192 - 100 - 17), (8192 - 100 - 16, 8075)):
+        sched = make_scheduler(6, 64, dspark=True)
+        params = SamplingParams(max_tokens=asked, ignore_eos=True)
+        seq = Sequence(list(range(100)), 64, params, num_draft_tokens=6)
+        sched.extend([seq])
+        assert seq.max_tokens == kept
+
+
+def test_without_drafts_a_request_runs_to_the_model_length():
+    sched = Scheduler(MockConfig(kv_cache_block_size=16, max_model_len=64))
+    seq = Sequence(list(range(60)), 16, SamplingParams(max_tokens=4))
+    sched.add(seq)
+    assert seq.max_tokens == 4 and sched._unschedulable_reason(seq) is None
+
+
+@pytest.mark.parametrize("asked", [1, 2, 3, 40])
+@pytest.mark.parametrize("room", range(8, 26))
+def test_a_received_request_fits_from_its_first_decode_on(room, asked):
+    """A P/D consumer's first forward verifies a window behind the producer's token,
+    even where that token is all the request asks for."""
+    model_len, k = 256, 6
+    sched = make_scheduler(k, 64, dspark=True, max_model_len=model_len)
+    params = SamplingParams(max_tokens=min(asked, room), ignore_eos=True)
+    seq = Sequence(
+        list(range(model_len - room)),
+        64,
+        params,
+        num_draft_tokens=k,
+        kv_transfer_params={"do_remote_prefill": True, "first_token_id": 7},
+    )
+    sched.add(seq)
+    reach = model_len - room + 1 + k + sched.draft_lookahead
+    if reach > model_len:
+        assert "no room for the drafts" in sched._unschedulable_reason(seq)
+        return
+    assert sched._unschedulable_reason(seq) is None
+    sched._schedule_first_decode_after_remote_kv(seq)
+    # The producer's token and the window: what the first forward runs on.
+    assert len(seq) + sched.draft_lookahead == reach <= model_len
+    assert sched._drafted_reach(seq, seq.max_tokens) <= model_len
+
+
+@pytest.mark.parametrize("deferred", [True, False], ids=["deferred", "at_once"])
+@pytest.mark.parametrize("dspark", [False, True], ids=["serial", "dspark"])
+def test_a_producer_turns_away_what_its_consumer_would(monkeypatch, dspark, deferred):
+    """It hands a request off and holds it until it is pulled. A consumer that has no
+    room for the first window pulls nothing, and the seat would be lost. The producer
+    verifies no draft itself but holds the drafter, so it can tell."""
+    monkeypatch.setattr(scheduler, "defers_output", lambda *a: deferred)
+    no_connector = lambda *a: None
+    monkeypatch.setattr("atom.utils.forward_context.get_kvconnector", no_connector)
+    model_len, k = 256, 6
+    producer = make_scheduler(
+        k,
+        64,
+        dspark,
+        max_model_len=model_len,
+        kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"},
+    )
+    consumer = make_scheduler(k, 64, dspark, max_model_len=model_len)
+    assert producer.mtp_k == 0 and consumer.mtp_k == k
+
+    def refused(engine, side):
+        """The distances from the model length at which it turns a prompt away."""
+        rooms = []
+        for room in range(1, 30):
+            seq = Sequence(
+                list(range(model_len - room)),
+                64,
+                SamplingParams(max_tokens=1),
+                num_draft_tokens=k,
+                kv_transfer_params={side: True},
+            )
+            engine.add(seq)
+            if engine._unschedulable_reason(seq) is not None:
+                rooms.append(room)
+        return rooms
+
+    # The token of the producer, the window and the draft round behind it.
+    needed = 1 + k + draft_kv_lookahead(k, block_drafter=dspark)
+    assert refused(producer, "do_remote_decode") == [*range(1, needed)]
+    assert refused(consumer, "do_remote_prefill") == [*range(1, needed)]
+    # A prompt it answers itself has no drafts behind it.
+    alone = Sequence(list(range(model_len - 1)), 64, SamplingParams(max_tokens=1))
+    producer.add(alone)
+    assert producer._unschedulable_reason(alone) is None
