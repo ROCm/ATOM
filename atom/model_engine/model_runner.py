@@ -3015,6 +3015,34 @@ class ModelRunner:
                 )
                 or "nothing",
             )
+        if pool.numel() and init == "rand":
+            # The rand bytes as E8M0 are 2^-95..2^-64 or, with bit 7, 2^33..2^64: half the indexer keys would carry huge
+            # scales and most DSA index rows take the long way. Its FP4 key scales get 2^-2..2^3, as a real cache holds.
+            gen = torch.Generator(device=pool.device).manual_seed(4321 + self.rank)
+            for builder in builders:
+                try:
+                    kv_pool = builder.kv_pool
+                except (
+                    AttributeError,
+                    RuntimeError,
+                ):  # the DSpark window ring's property raises: it has no paged pool
+                    continue
+                if "index_scale" in getattr(kv_pool, "_views", {}):
+                    scales = kv_pool.field("index_scale")
+                    scales.copy_(
+                        torch.randint(
+                            125,
+                            131,
+                            scales.shape,
+                            dtype=torch.uint8,
+                            device=scales.device,
+                            generator=gen,
+                        )
+                    )
+                    logger.info(
+                        "ATOM_PD_FAKE_KV_INIT=rand: %d indexer scale bytes set to 2^-2..2^3",
+                        scales.numel(),
+                    )
         return pool
 
     def _allocate_per_req_state(self) -> None:
