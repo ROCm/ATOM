@@ -113,7 +113,10 @@ def test_replaying_the_picked_experts_reproduces_the_forward_and_other_experts_d
         RouterReplay.clear_global_router_replay_instances()
 
 
-def test_the_router_gives_tied_scores_to_the_lowest_experts(one_rank, monkeypatch):
+@pytest.mark.parametrize("with_replay", [True, False])
+def test_the_router_gives_tied_scores_to_the_lowest_experts(
+    one_rank, monkeypatch, with_replay
+):
     from megatron.core.transformer.moe.router_replay import (
         RouterReplay,
         RouterReplayAction,
@@ -129,20 +132,43 @@ def test_the_router_gives_tied_scores_to_the_lowest_experts(one_rank, monkeypatc
     RouterReplay.clear_global_router_replay_instances()
     try:
         cfg, moe = _moe(
-            moe_enable_routing_replay=True, freeze_e_score_correction_bias=True
+            moe_enable_routing_replay=with_replay, freeze_e_score_correction_bias=True
         )
         with torch.no_grad():
             moe.layer.router.weight.zero_()  # every expert scores the same
+        maps = []
+        moe.layer.router.register_forward_hook(lambda _m, _i, out: maps.append(out[1]))
         replay = moe.layer.router.router_replay
-        replay.router_replay_action = RouterReplayAction.RECORD
+        if with_replay:
+            replay.router_replay_action = RouterReplayAction.RECORD
         monkeypatch.setattr(torch, "topk", last_first)
         with torch.no_grad():
             moe(_x(cfg, tokens=16))
-        picked = replay.recorded_topk_idx.sort(-1).values
         lowest = torch.arange(cfg.n_activated_experts, device="cuda")
-        assert torch.equal(picked, lowest.expand_as(picked))
+        (routing_map,) = maps
+        assert routing_map[:, lowest].all()
+        assert routing_map.sum(-1).eq(cfg.n_activated_experts).all()
+        if with_replay:
+            picked = replay.recorded_topk_idx.sort(-1).values
+            assert torch.equal(picked, lowest.expand_as(picked))
     finally:
         RouterReplay.clear_global_router_replay_instances()
+
+
+def test_a_forward_clears_what_the_dispatcher_keeps_of_it(one_rank):
+    """Under the names Megatron gives it: a renamed attribute would be kept, unnoticed."""
+    from atomrl.models.deepseek_v41.megatron_moe import _DISPATCH_STATE
+
+    cfg, moe = _moe()
+    dispatcher, kept = moe.layer.token_dispatcher, []
+    moe.layer.register_forward_hook(
+        lambda *_: kept.extend(getattr(dispatcher, n, None) for n in _DISPATCH_STATE)
+    )
+
+    moe(_x(cfg, tokens=16))
+
+    assert len(kept) == 3 and all(torch.is_tensor(t) for t in kept)
+    assert all(getattr(dispatcher, n) is None for n in _DISPATCH_STATE)
 
 
 def test_a_stage_of_megatron_moes_takes_adapters_on_both_kinds_of_expert(one_rank):

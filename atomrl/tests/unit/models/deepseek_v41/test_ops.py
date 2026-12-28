@@ -290,32 +290,36 @@ def test_gathered_rows_and_their_gradient_are_those_of_indexing():
     torch.testing.assert_close(grad_got, grad_want)
 
 
-def test_the_kv_gradient_is_accumulated_outside_deterministic_mode(monkeypatch):
-    """The backward of the row gather was an accumulating index_put, which on the GPU sorts the
-    indices and adds the repeats of each one after another; a kv row is read by most queries, and
-    it was 73% of the GPU time of a 2K-response V4.1 update (180 s of 248 s). `index_add_` takes
-    atomics once deterministic mode is off around it; only the rounding of the sum depends on the
-    order, and the forward stays deterministic, as does everything else."""
-    seen, real = [], torch.Tensor.index_add_
-
-    def spy(self, dim, index, source, **kwargs):
-        seen.append(torch.are_deterministic_algorithms_enabled())
-        return real(self, dim, index, source, **kwargs)
-
-    monkeypatch.setattr(torch.Tensor, "index_add_", spy)
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_the_kv_gradient_is_summed_as_torchs_deterministic_mode_says(
+    monkeypatch, deterministic
+):
+    """With atomics (`index_add_`) unless the mode is on, which is process-wide: the attention
+    reads it and never sets it."""
+    added, real = [], torch.Tensor.index_add_
+    monkeypatch.setattr(
+        torch.Tensor,
+        "index_add_",
+        lambda self, *a, **k: added.append(1) or real(self, *a, **k),
+    )
     g = torch.Generator().manual_seed(5)
     q = torch.randn(1, 6, 2, 8, generator=g)
     kv = torch.randn(1, 9, 8, generator=g).requires_grad_()
     idxs = torch.randint(-1, 9, (1, 6, 5), generator=g).int()
     before = torch.are_deterministic_algorithms_enabled()
-    torch.use_deterministic_algorithms(True)
+    torch.use_deterministic_algorithms(deterministic)
     try:
-        ops.sparse_attention(q, kv, torch.zeros(2), idxs, 0.5).sum().backward()
-        still_on = torch.are_deterministic_algorithms_enabled()
+        with monkeypatch.context() as m:
+            m.setattr(
+                torch,
+                "use_deterministic_algorithms",
+                lambda *a, **k: pytest.fail("the process-wide mode was set"),
+            )
+            ops.sparse_attention(q, kv, torch.zeros(2), idxs, 0.5).sum().backward()
     finally:
         torch.use_deterministic_algorithms(before)
 
-    assert seen == [False] and still_on
+    assert bool(added) is not deterministic
 
 
 def test_the_deterministic_kv_gradient_is_the_indexing_one(monkeypatch):
@@ -448,49 +452,9 @@ def test_topk_is_torch_topk_when_stable_topk_is_off(monkeypatch):
     assert calls == [{"dim": -1, "sorted": False}]
 
 
-def test_torchs_topk_stays_its_own_when_stable_topk_is_off(monkeypatch):
-    """Patched to `ops.topk`, which then calls `torch.topk`, it would call itself."""
-    monkeypatch.setattr(ops, "STABLE_TOPK", False)
-    original = torch.topk
-
-    with ops.stable_torch_topk():
-        assert torch.topk is original
-        assert torch.topk(torch.tensor([[2.0, 1.0]]), 1).indices.tolist() == [[0]]
-
-
 def test_a_width_that_the_blocks_do_not_fill_is_refused():
     with pytest.raises(ValueError, match="last dim 48 is not a multiple"):
         ops.fp8_fake_quant(torch.ones(2, 48), 32)
-
-
-def test_stable_torch_topk_replaces_torch_topk_only_inside_the_block():
-    x = torch.tensor([[0.0, 5.0, 5.0, 5.0]])
-    original = torch.topk
-
-    with pytest.raises(RuntimeError), ops.stable_torch_topk():
-        assert torch.topk(x, k=2, dim=1).indices.tolist() == [[1, 2]]
-        assert torch.equal(
-            torch.topk(x, 1, largest=False).indices,
-            original(x, 1, largest=False).indices,
-        )
-        raise RuntimeError
-
-    assert torch.topk is original
-
-
-def test_megatron_router_routing_runs_with_the_stable_topk():
-    from atomrl.models.deepseek_v41.megatron_moe import _stable_topk_routing
-
-    seen = []
-    routing = _stable_topk_routing(
-        lambda logits, padding_mask=None: seen.append(torch.topk)
-        or torch.topk(logits, 2)
-    )
-
-    out = routing(torch.tensor([[1.0, 1.0, 1.0]]), padding_mask=None)
-
-    assert seen[0] is not torch.topk
-    assert out.indices.tolist() == [[0, 1]]
 
 
 def test_the_compiled_hc_split_is_the_eager_one_and_so_is_its_gradient(monkeypatch):

@@ -8,8 +8,11 @@ shared expert. The rest of a block stays the reference code, replicated over dat
 ranks -- V4.1's non-expert weights are ~16 GB in BF16, so on 288 GB MI355X cards there is no
 tensor parallelism to do.
 
-Needs the DSv4-patched Megatron (atomrl.lumen.patches.source.dsv4: sqrtsoftplus routing, the
-SwiGLU clamp in routed and shared experts). The router is configured as for DSv4, whose gate V4.1
+Needs ROCm/Megatron-LM at the commit `lumen/examples/dsv4/prepare_rocm_megatron.sh` clones, with
+the source patches it applies (atomrl.lumen.patches.source.dsv4: sqrtsoftplus routing, the SwiGLU
+clamp in routed and shared experts); a released megatron-core does not have them. Two things here
+rest on Megatron's internals, and `test_megatron_moe_gpu.py` checks both on that tree: the router
+asks its `router_replay` for the selection, and `_DISPATCH_STATE`. The router is configured as for DSv4, whose gate V4.1
 shares: sqrtsoftplus scores, an expert bias that only selects, normalized top-k weights scaled
 by `route_scale`, no group limit.
 """
@@ -139,14 +142,37 @@ def reference_names(
 _DISPATCH_STATE = ("probs", "routing_map", "reversed_local_input_permutation_mapping")
 
 
-def _stable_topk_routing(routing: Callable) -> Callable:
-    """Megatron's router calls `torch.topk` itself; run it as `ops.topk` (see `ops.STABLE_TOPK`)."""
+def _stable_topk(scores, topk, num_groups=None, group_topk=None):
+    """The selection of Megatron's router (its `_compute_topk`) as `ops.topk`."""
+    if group_topk:
+        raise NotImplementedError("DeepSeek-V4.1 routes over all experts, not by group")
+    return ops.topk(scores, topk, dim=1, sorted=torch.is_grad_enabled())
 
-    def routing_with_stable_topk(*args, **kwargs):
-        with ops.stable_torch_topk():
-            return routing(*args, **kwargs)
 
-    return routing_with_stable_topk
+class _StableTopk:
+    """The `router_replay` of a router that has no replay: Megatron's router leaves the selection
+    to `router_replay.get_replay_topk`, which is where `ops.STABLE_TOPK` reaches it."""
+
+    def get_replay_topk(
+        self, scores, topk, num_groups=None, group_topk=None, default_compute_topk=None
+    ):
+        return _stable_topk(scores, topk, num_groups, group_topk)
+
+
+def _select_experts_stably(router: nn.Module) -> None:
+    replay = router.router_replay
+    if replay is None:
+        router.router_replay = _StableTopk()
+        return
+    # the instance stays: Megatron lists it, and callers set its action and read its record
+    select = replay.get_replay_topk
+
+    def get_replay_topk(
+        scores, topk, num_groups=None, group_topk=None, default_compute_topk=None
+    ):
+        return select(scores, topk, num_groups, group_topk, _stable_topk)
+
+    replay.get_replay_topk = get_replay_topk
 
 
 class MegatronMoE(nn.Module):
@@ -180,7 +206,7 @@ class MegatronMoE(nn.Module):
             self.layer.router = type(self.layer.router)(
                 config=tfcfg, pg_collection=pgs, layer_number=layer_number
             )
-        self.layer.router.routing = _stable_topk_routing(self.layer.router.routing)
+        _select_experts_stably(self.layer.router)
         self.ep_rank = mpu.get_expert_model_parallel_rank()
         self.n_local = local_experts(
             tfcfg.num_moe_experts, mpu.get_expert_model_parallel_world_size()
@@ -212,8 +238,8 @@ class MegatronMoE(nn.Module):
         """
         replay = None
         if routes is not None:
-            replay = getattr(self.layer.router, "router_replay", None)
-            if replay is None:
+            replay = self.layer.router.router_replay
+            if isinstance(replay, _StableTopk):
                 raise RuntimeError(
                     "routes given to a MoE built without moe_enable_routing_replay"
                 )

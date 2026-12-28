@@ -10,6 +10,7 @@ import weakref
 
 import pytest
 import torch
+from atomrl.models.deepseek_v41 import ops
 from atomrl.models.deepseek_v41.expert_replicas import (
     copy_table,
     expand_routing,
@@ -216,11 +217,8 @@ def test_the_experts_settings_reach_megatrons_config(plain_transformer_config):
     assert {name: getattr(built, name) for name in want} == want
 
 
-def test_routes_need_a_router_built_for_replay():
-    moe = MegatronMoE.__new__(MegatronMoE)
-    nn.Module.__init__(moe)
-    moe.layer = _StashingLayer(4)
-    moe.layer.router.router_replay = None
+def test_routes_need_a_router_built_for_replay(megatron_stand_ins):
+    moe = MegatronMoE(_TransformerConfig(), layer_number=1)
     with pytest.raises(RuntimeError, match="moe_enable_routing_replay"):
         moe(torch.randn(1, 2, 4), torch.zeros(1, 2, 6, dtype=torch.long))
 
@@ -254,13 +252,36 @@ def test_a_replica_slot_loads_the_expert_it_hosts():
     assert len([k for k in moe_keys(2, slots=2) if k.startswith("experts.")]) == 8
 
 
+class _Replay:
+    """Megatron's `RouterReplay` as far as it concerns the selection: keeps what was picked."""
+
+    def get_replay_topk(
+        self, scores, topk, num_groups=None, group_topk=None, default_compute_topk=None
+    ):
+        values, self.picked = default_compute_topk(
+            scores, topk, num_groups=num_groups, group_topk=group_topk
+        )
+        return values, self.picked
+
+
 class _Router(nn.Module):
+    """Selects as Megatron's `topk_routing_with_score_function` does."""
+
     def __init__(self, config, pg_collection, layer_number):
         super().__init__()
-        self.n_experts = config.num_moe_experts
+        self.n_experts, self.groups = config.num_moe_experts, config.group_topk
+        self.router_replay = _Replay() if config.replay else None
 
     def routing(self, logits):
-        picked = torch.topk(logits, 2, dim=-1)[1]
+        def default(scores, topk, num_groups=None, group_topk=None):
+            return torch.topk(scores, k=topk, dim=1, sorted=torch.is_grad_enabled())
+
+        if self.router_replay is None:
+            picked = default(logits, 2)[1]
+        else:
+            picked = self.router_replay.get_replay_topk(
+                logits, 2, None, self.groups, default
+            )[1]
         routing_map = torch.zeros_like(logits, dtype=torch.bool).scatter(
             1, picked, True
         )
@@ -336,15 +357,61 @@ def megatron_stand_ins(monkeypatch):
 @dataclasses.dataclass
 class _TransformerConfig:
     num_moe_experts: int = 8
+    replay: bool = False
+    group_topk: int | None = None
 
 
-def test_the_built_router_gives_tied_scores_to_the_lowest_experts(megatron_stand_ins):
-    moe = MegatronMoE(_TransformerConfig(), layer_number=1)
+@pytest.mark.parametrize("replay", [False, True])
+def test_the_built_router_gives_tied_scores_to_the_lowest_experts(
+    megatron_stand_ins, replay
+):
+    moe = MegatronMoE(_TransformerConfig(replay=replay), layer_number=1)
 
     _, routing_map = moe.layer.route(torch.zeros(3, 4))
 
     assert routing_map.nonzero()[:, 1].tolist() == [0, 1] * 3
     assert (moe.ep_rank, moe.n_local, moe.hosted) == (1, 2, ())
+    if replay:  # Megatron's own instance, which keeps the record
+        assert type(moe.layer.router.router_replay) is _Replay
+        assert moe.layer.router.router_replay.picked.tolist() == [[0, 1]] * 3
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_the_router_leaves_torchs_topk_alone(megatron_stand_ins, monkeypatch, replay):
+    """Anything else in the process may call it while a router routes."""
+    moe = MegatronMoE(_TransformerConfig(replay=replay), layer_number=1)
+    installed, during = torch.topk, []
+    is_grad_enabled = torch.is_grad_enabled
+    monkeypatch.setattr(
+        torch,
+        "is_grad_enabled",
+        lambda: during.append(torch.topk) or is_grad_enabled(),
+    )
+
+    moe.layer.route(torch.zeros(3, 4))
+
+    assert during and all(topk is installed for topk in during)
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_with_stable_topk_off_the_router_selects_as_megatron(
+    megatron_stand_ins, monkeypatch, replay
+):
+    monkeypatch.setattr(ops, "STABLE_TOPK", False)
+    moe = MegatronMoE(_TransformerConfig(replay=replay), layer_number=1)
+
+    _, routing_map = moe.layer.route(torch.zeros(3, 4))
+
+    # the stand-in's, which are not the lowest
+    picked = torch.topk(torch.zeros(3, 8), 2, dim=1)[1]
+    assert picked.tolist() != [[0, 1]] * 3
+    assert torch.equal(routing_map, torch.zeros(3, 8).scatter(1, picked, 1).bool())
+
+
+def test_a_router_over_groups_of_experts_is_refused(megatron_stand_ins):
+    moe = MegatronMoE(_TransformerConfig(group_topk=1), layer_number=1)
+    with pytest.raises(NotImplementedError, match="not by group"):
+        moe.layer.route(torch.zeros(3, 4))
 
 
 def test_with_replicas_the_router_keeps_the_models_experts_and_the_layer_gets_the_physical(

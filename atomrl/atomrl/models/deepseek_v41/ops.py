@@ -121,9 +121,8 @@ class _GatherRows(torch.autograd.Function):
     """`kv[batch, idx]`, whose backward adds the kv gradient up with atomics. The backward of the
     indexing is an accumulating index_put, which on the GPU always sorts the indices and adds the
     repeats of each one after another; a kv row is read by most queries, and at 2K positions that
-    was 73% of the GPU time of a V4.1 update. `index_add_` uses atomics once torch's deterministic
-    mode is off around it. Only the rounding of that sum depends on the order; the forward stays
-    deterministic, as does every other op."""
+    was 73% of the GPU time of a V4.1 update. Only the rounding of the sum depends on the order the
+    atomics take. In torch's deterministic mode `index_add_` sorts as well."""
 
     @staticmethod
     def forward(ctx, kv: Tensor, batch: Tensor, idx: Tensor) -> Tensor:
@@ -136,15 +135,7 @@ class _GatherRows(torch.autograd.Function):
         batch, idx = ctx.saved_tensors
         b, n, d = ctx.kv_shape
         out = grad.new_zeros(b * n, d)
-        mode, warn_only = (
-            torch.are_deterministic_algorithms_enabled(),
-            torch.is_deterministic_algorithms_warn_only_enabled(),
-        )
-        torch.use_deterministic_algorithms(False)
-        try:
-            out.index_add_(0, (batch * n + idx).reshape(-1), grad.reshape(-1, d))
-        finally:
-            torch.use_deterministic_algorithms(mode, warn_only=warn_only)
+        out.index_add_(0, (batch * n + idx).reshape(-1), grad.reshape(-1, d))
         return out.view(b, n, d), None, None
 
 
@@ -169,29 +160,10 @@ def topk(x: Tensor, k: int, dim: int = -1, sorted: bool = True):
     )
 
 
-@contextlib.contextmanager
-def stable_torch_topk():
-    """`torch.topk` behaves as `topk` inside the block, for code that calls it itself (Megatron's
-    router)."""
-    if not STABLE_TOPK:
-        yield
-        return
-    original = torch.topk
-
-    def largest_first(input, k, dim=-1, largest=True, sorted=True, **kwargs):
-        if not largest or kwargs:
-            return original(input, k, dim=dim, largest=largest, sorted=sorted, **kwargs)
-        return topk(input, k, dim=dim)
-
-    torch.topk = largest_first
-    try:
-        yield
-    finally:
-        torch.topk = original
-
-
 def gather_rows(kv: Tensor, batch: Tensor, idx: Tensor) -> Tensor:
-    if DETERMINISTIC_KV_GRAD:
+    """`kv[batch, idx]`; its kv gradient is summed in a fixed order under `DETERMINISTIC_KV_GRAD`
+    or torch's deterministic mode, and with atomics otherwise."""
+    if DETERMINISTIC_KV_GRAD or torch.are_deterministic_algorithms_enabled():
         return kv[batch, idx]
     return _GatherRows.apply(kv, batch, idx)
 
