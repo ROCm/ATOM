@@ -250,6 +250,7 @@ def muse_mods():
         yield SimpleNamespace(
             muse_spark=load("atom.models.muse_spark.model"),
             model_runner=load("atom.model_engine.model_runner"),
+            dspark_proposer=load("atom.spec_decode.dspark_proposer"),
             verify_head=load("atom.model_ops.verify_head"),
             consensus=load("atom.mono.runtime.consensus"),
             _dispatch=load("atom.models.muse_spark.mono._dispatch"),
@@ -459,3 +460,161 @@ def test_decode_step_route_and_prepare_step_contract(muse_mods):
     )
     assert rt.prepare_step(SimpleNamespace(), SimpleNamespace()) is None
     assert rt.step_override(torch.zeros(8), 1, SimpleNamespace()) is None
+
+
+def test_served_step_eligibility_declines_when_relaxed_mtp_enabled(
+    monkeypatch, muse_mods
+):
+    guard = object.__new__(muse_mods.host_shadows.ShadowGuard)
+    batch = SimpleNamespace(
+        is_dummy_run=False,
+        is_mixed=False,
+        total_tokens_num_prefill=0,
+        total_seqs_num_prefill=0,
+        next_token_ids=None,
+        num_scheduled_tokens=np.array([8], dtype=np.int32),
+        total_seqs_num=1,
+        total_tokens_num=8,
+        total_seqs_num_decode=1,
+        num_spec_step=7,
+        any_logprobs=False,
+        structured_requests=None,
+        required_channel=None,
+        state_maintenance_ops=None,
+        temperatures=np.array([0.0], dtype=np.float32),
+        needs_independent_noise=np.array([False], dtype=bool),
+    )
+    monkeypatch.setattr(muse_mods.host_shadows, "has_constraints", lambda b: False)
+    monkeypatch.setattr(muse_mods.verify_head, "RELAXED_TOP_N", 1)
+    assert guard.batch_rows_ok(batch) is True
+    monkeypatch.setattr(muse_mods.verify_head, "RELAXED_TOP_N", 10)
+    assert guard.batch_rows_ok(batch) is False
+
+
+def test_dspark_fused_block_staging_plan_guards_and_launch(monkeypatch, muse_mods):
+    dp = muse_mods.dspark_proposer
+    DSparkProposer = dp.DSparkProposer
+
+    anchor_ids = torch.zeros(1, dtype=torch.int32)
+    anchor_pos = torch.zeros(1, dtype=torch.int64)
+    block_tables = torch.zeros((2, 16), dtype=torch.int32)
+    alloc_pages = torch.tensor([4], dtype=torch.int32)
+    next_ids = torch.zeros(1, dtype=torch.int32)
+    positions = torch.zeros(8, dtype=torch.int64)
+    rows = torch.zeros(1, dtype=torch.int32)
+    ctx_n = torch.zeros(1, dtype=torch.int32)
+
+    def _make_proposer(
+        *,
+        with_draft: bool = True,
+        dcp_world_size: int = 1,
+        has_pool_spec: bool = False,
+        **overrides,
+    ):
+        p = object.__new__(DSparkProposer)
+        p.speculative_config = SimpleNamespace(use_dspark_with_draft=lambda: with_draft)
+        p.dcp_world_size = dcp_world_size
+        p.model = SimpleNamespace(
+            kv_pool_spec=object() if has_pool_spec else None,
+            draft_block_has_anchor=True,
+        )
+        p.mtp_k = 7
+        p.runner = SimpleNamespace(
+            block_size=16,
+            draft_kv_builder=SimpleNamespace(kv_pool=SimpleNamespace(entry_tokens=16)),
+        )
+        p._write_context = p._write_window_state_context
+        p._blk_positions = torch.zeros((2, 8), dtype=torch.int64)
+        p._blk_slots = torch.zeros(16, dtype=torch.int64)
+        p._blk_ctx_lens = torch.zeros(2, dtype=torch.int32)
+        p.block = SimpleNamespace(
+            capture_epilogue=True,
+            is_captured=lambda bs: bs == 1,
+            buffer=lambda name, bs: (
+                anchor_ids if name == "anchor_ids" else anchor_pos
+            ),
+        )
+        for k, v in overrides.items():
+            setattr(p, k, v)
+        return p
+
+    call_kw = {
+        "running_bs": 1,
+        "next_ids": next_ids,
+        "positions": positions,
+        "rows": rows,
+        "block_tables": block_tables,
+        "alloc_pages": alloc_pages,
+        "ctx_n_tensor": ctx_n,
+        "vocab_max": 200000,
+    }
+
+    # Every refusal guard returns None
+    assert _make_proposer(with_draft=False).fused_block_staging_plan(**call_kw) is None
+    assert (
+        _make_proposer(dcp_world_size=2, has_pool_spec=False).fused_block_staging_plan(
+            **call_kw
+        )
+        is None
+    )
+    assert (
+        _make_proposer(_write_context=object()).fused_block_staging_plan(**call_kw)
+        is None
+    )
+    assert _make_proposer(block=None).fused_block_staging_plan(**call_kw) is None
+    assert (
+        _make_proposer(
+            block=SimpleNamespace(capture_epilogue=False, is_captured=lambda bs: True)
+        ).fused_block_staging_plan(**call_kw)
+        is None
+    )
+    assert (
+        _make_proposer(
+            block=SimpleNamespace(capture_epilogue=True, is_captured=lambda bs: False)
+        ).fused_block_staging_plan(**call_kw)
+        is None
+    )
+
+    # Happy path populates all 20 plan entries with expected views and scalars
+    proposer = _make_proposer()
+    plan = proposer.fused_block_staging_plan(**call_kw)
+    assert plan is not None
+    assert plan["running_bs"] == 1
+    assert plan["scheduled_bs"] == 1
+    assert plan["T"] == 8
+    assert plan["write_ctx_n"] == 1
+    assert plan["entry_tokens"] == 16
+    assert plan["pad_ctx_len"] == 9
+    assert plan["vocab_max"] == 200000
+    assert plan["block_tables_stride0"] == int(block_tables.stride(0))
+    assert plan["block_tables_cols"] == 16
+    assert plan["anchor_positions"] is anchor_pos
+    assert plan["ids_out"] is anchor_ids
+    assert plan["block_positions"].shape == (1, 8)
+    assert plan["slots"].shape == (1, 8)
+    assert plan["ctx_lens"].shape == (1,)
+
+    # stage_block_fused dispatches _stage_block_fused_kernel with exact grid/args/kwargs
+    launched = {}
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            launched["grid"] = grid
+
+            def _call(*args, **kwargs):
+                launched["args"] = args
+                launched["kwargs"] = kwargs
+
+            return _call
+
+    monkeypatch.setattr(dp, "_stage_block_fused_kernel", _FakeKernel())
+    monkeypatch.setattr(dp.triton, "next_power_of_2", lambda n: 8, raising=False)
+    DSparkProposer.stage_block_fused(plan)
+    assert launched["grid"] == (1,)
+    assert len(launched["args"]) == 18
+    assert launched["args"][0] is anchor_pos
+    assert launched["args"][8] is anchor_ids
+    assert launched["args"][15] == 16
+    assert launched["args"][16] == 9
+    assert launched["args"][17] == 200000
+    assert launched["kwargs"] == {"T": 8, "TP": 8, "num_warps": 1}

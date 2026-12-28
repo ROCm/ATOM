@@ -139,8 +139,10 @@ class MappedHostRings:
     [int32 sampled[8], int32 spec[2]]; draft ring @256, slot s @ 256 + s*128,
     payload int64 draft_ids[7]; seq word @payload + 64 (uint64, 0 => not yet
     published). Slot = (seq - 1) & 1. The device publisher writes payload then
-    seq; the host polls seq and re-checks it after copying the payload. A
-    timeout returns None (the caller keeps its GPU source)."""
+    seq; the host polls seq and re-checks it after copying the payload.
+    ``read_verify`` / ``read_draft`` return ``None`` on a timeout, and
+    ``VerifyHostWait`` / ``DraftHostWait`` raise ``TimeoutError`` through the
+    runtime's ``on_failure`` / ``settle_outputs``."""
 
     def __init__(self, host=None, timeout: float = RING_TIMEOUT_S, directory=None):
         self.timeout = float(timeout)

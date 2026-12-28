@@ -15,8 +15,8 @@ only through the contract hooks:
   only the clean graph replays;
 * ``step_override`` replays the armed clean graph, or the base graph, and
   returns the served-step handle whose verify outputs carry the mapped host
-  ring mirrors and whose ``draft_ids(bs)`` stages the draft ids the graph's
-  fused draft head wrote;
+  ring mirrors and whose ``served_draft_ids(bs)`` stages the draft ids the
+  graph's fused draft head wrote;
 * ``settle_outputs`` raises a recorded mapped-ring timeout before any token
   ids are handed out.
 """
@@ -76,8 +76,8 @@ class _ServedMuseStep:
     bs=1 mapped-ring path both tensors carry a host mirror
     (``atom.model_engine.output_transfer.attach_host_mirror``) so the native
     D2H queues read the coherent host ring instead of copying D2H.
-    ``draft_ids(bs)`` stages the next step's draft ids the replayed graph's
-    fused draft head wrote (through ``tokenIDProcessor.prepare_draft_ids``,
+    ``served_draft_ids(bs)`` stages the next step's draft ids the replayed
+    graph's fused draft head wrote (through ``tokenIDProcessor.prepare_draft_ids``,
     with the mapped host draft ring mirror on the token tensor)."""
 
     __slots__ = (

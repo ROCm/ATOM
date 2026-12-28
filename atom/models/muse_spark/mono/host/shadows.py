@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from atom.model_engine.token_constraints import has_constraints
+from atom.model_ops import verify_head
 from atom.model_ops.attentions.backends import AttentionMetadataBuilder
 from atom.models.muse_spark.mono._dispatch import (
     MonoDecodeModel,
@@ -732,7 +733,8 @@ class ShadowGuard:
         ):
             return False
         if (
-            batch.any_logprobs
+            verify_head.RELAXED_TOP_N > 1
+            or batch.any_logprobs
             or batch.structured_requests
             or batch.required_channel is not None
             or has_constraints(batch)

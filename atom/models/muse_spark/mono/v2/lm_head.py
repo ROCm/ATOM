@@ -402,7 +402,7 @@ class MuseV2VerifyHead(VerifyHead):
         return 0 <= seed_base <= 0xFFFFFFFFFFFFFFFF
 
     def _fill_fused_meta_args(self, m, meta_plan, verifier) -> bool:
-        """Fill the LmHeadMetaArgs tail for the unified-step capture from a ``_muse_block_meta_kernel`` plan, or return False (caller leaves meta.flags == 0 and keeps the separate launches). Host-only; validates the fixed bs=1 / scheduled_bs=1 / T=8 layout and the row pointers produced by the lm-head launch."""
+        """Fill the LmHeadMetaArgs tail for the unified-step capture from a ``DSparkProposer.fused_block_staging_plan`` plan (``_stage_block_fused_kernel``), or return False (caller leaves meta.flags == 0 and keeps the separate launches). Host-only; validates the fixed bs=1 / scheduled_bs=1 / T=8 layout and the row pointers produced by the lm-head launch."""
         if not isinstance(meta_plan, dict):
             return False
         if (
