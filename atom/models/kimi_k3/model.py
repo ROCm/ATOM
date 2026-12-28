@@ -30,7 +30,8 @@ from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.tp_rows import TpRowShard
-from atom.model_ops import dsa_row_parallel
+from atom.model_ops import dsa_fold, dsa_row_parallel
+from atom.model_ops import k31_kern as _k31_kern
 from atom.model_ops.attention_mla import (
     MLAModules,
     qrep_tp_override,
@@ -89,7 +90,10 @@ from atom.quant_spec import effective_layer_quant
 from atom.utils import envs, mark_spliting_op
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.decorators import mark_trace, support_torch_compile
-from atom.utils.forward_context import get_forward_context
+from atom.utils.forward_context import (
+    get_forward_context,
+    pass_scheduled_tokens_gpu,
+)
 from atom.utils.region_graph import (
     eager_region,
     prefill_token_graph_capture,
@@ -144,6 +148,14 @@ def _log_fused_kda_route(
             tp_size,
             num_heads,
         )
+
+
+@lru_cache(maxsize=8)
+def _log_kda_lowrank(reason: str | None) -> None:
+    logging.getLogger("atom").info(
+        "KDA low-rank step (ATOM_KIMI_K3_KDA_LOWRANK): %s",
+        "on" if reason is None else f"off, {reason}",
+    )
 
 
 def _text_config(config):
@@ -395,9 +407,24 @@ class KimiMLP(nn.Module):
         x_scale = None
         if isinstance(x, tuple):
             x, x_scale = x
+        gate_up_proj = self.gate_up_proj
+        if (
+            envs.ATOM_STREAM_GEMM
+            and x_scale is None
+            and gate_up_proj.quant_type.value == QuantType.No.value
+            and gate_up_proj.bias is None
+            and self.act_fn.linear_beta is not None
+            and not self.act_fn.fused_quant
+        ):
+            from atom.model_ops.stream_gemm import gate_up_situ
+
+            act = gate_up_situ(
+                x, gate_up_proj.weight, self.act_fn.beta, self.act_fn.linear_beta
+            )
+            return self.down_proj(act)
         # act_fn always returns (activation, scale): (fp8, scale) when it fused the
         # down_proj activation quant, else (bf16, None) so down_proj self-quantizes.
-        act, act_scale = self.act_fn(self.gate_up_proj(x, x_scale))
+        act, act_scale = self.act_fn(gate_up_proj(x, x_scale))
         return self.down_proj(act, x_scale=act_scale)
 
     def act_and_down_proj(
@@ -473,6 +500,13 @@ class MergedBF16Linears(nn.Module):
 # timed. The bound acts on steps the row tail does not take: TP other than 8,
 # and TP8 under CUDA-graph capture. Under TBO the merged front never runs.
 _FRONT_MERGE_MAX_ROWS = _MOE_ROW_SHARD_MIN_TOKENS
+# TP1's bound where ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE or
+# ATOM_KIMI_K3_FUSED_LAUNCHES is on (`KimiSparseMoeBlock._front_merge_max_rows`):
+# one GEMM of 16,768 columns against three, with a prefill node's AITER tables
+# (us a layer): -6 to -108 from 1,024 to 2,880 rows (but +18 at 2,304), then by the
+# padded row count +19 at 2,944, +68 at 3,072, -10 at 3,200, +88 at 3,456, +93 at 3,584,
+# -27 at 3,712, +75 at 3,968 and +96 at 4,095.
+_FRONT_MERGE_MAX_ROWS_TP1 = 2944
 
 
 def _front_merged(moe: nn.Module, hidden_states: torch.Tensor) -> bool:
@@ -482,11 +516,15 @@ def _front_merged(moe: nn.Module, hidden_states: torch.Tensor) -> bool:
         front is not None
         and front.merged_weight is not None
         and hidden_states.dtype == torch.bfloat16
-        and hidden_states.shape[0] < _FRONT_MERGE_MAX_ROWS
+        and hidden_states.shape[0] < moe._front_merge_max_rows
     )
 
 
 class KimiSparseMoeBlock(nn.Module):
+    # Rows from which `_front_merged` leaves the front split; TP1 has a bound of its
+    # own beside the switches that need it (`__init__`).
+    _front_merge_max_rows = _FRONT_MERGE_MAX_ROWS
+
     def __init__(
         self,
         config,
@@ -647,7 +685,23 @@ class KimiSparseMoeBlock(nn.Module):
             and self.tp_size == _MOE_ROW_SHARD_TP_SIZE
             and not tbo_enabled
         )
-        if self._use_dual_stream:
+        # Experts that forbid the side stream (MegaMoE) can still take the merged
+        # front, or the fused launches: the same opaque op runs
+        # `single_stream_split_moe_forward`, whose row bound is decided per step,
+        # outside any trace.
+        tp1_front = self.tp_size == 1 and (
+            envs.ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE
+            or envs.ATOM_KIMI_K3_FUSED_LAUNCHES
+        )
+        self._front_via_op = (
+            tp1_front
+            and not self._use_dual_stream
+            and self.front_proj is not None
+            and not tbo_enabled
+        )
+        if tp1_front:
+            self._front_merge_max_rows = _FRONT_MERGE_MAX_ROWS_TP1
+        if self._use_dual_stream or self._front_via_op:
             # Register self so `maybe_dual_stream_split_forward` can look this module up
             # by prefix from static_forward_context (the op is Dynamo-opaque).
             cc = get_current_atom_config().compilation_config
@@ -665,9 +719,94 @@ class KimiSparseMoeBlock(nn.Module):
             self.use_latent_moe or self.tp_size == 1
         )
 
+    def _fuses_front(self, num_tokens: int) -> bool:
+        """Whether `_fused_front` has a kernel for a step of ``num_tokens`` rows,
+        which then goes before the merged front's one GEMM."""
+        if not envs.ATOM_KIMI_K3_FUSED_LAUNCHES or not self.use_latent_moe:
+            return False
+        from atom.model_ops.stream_gemm import fused
+
+        width = self.num_experts + self.moe_hidden_size
+        return fused.serves(fused.FRONT, num_tokens, width, self.hidden_dim, fused.TOPK)
+
+    def _fused_front(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Router logits and latent rows, the routes left with the experts, from one
+        launch (`ATOM_KIMI_K3_FUSED_LAUNCHES`); None for a step or a deployment it
+        does not serve. The merged front holds the two weights in one buffer."""
+        from atom.model_ops.stream_gemm import fused
+
+        experts, gate, down = self.experts, self.gate, self.routed_expert_down_proj
+        if (
+            self.front_proj is None
+            or self.front_proj.merged_weight is None
+            or not experts.use_grouped_topk
+            or (experts.num_expert_group, experts.topk_group) != (1, 1)
+            or experts.scoring_func != "sigmoid"
+            or experts.top_k != 16
+            or not experts.renormalize
+            or experts.custom_routing_function is not None
+            or experts.balance_router_logits is not None
+            or experts.num_fused_shared_experts > 0
+        ):
+            fused.refuse(fused.FRONT, "no merged weight, or routing of another kind")
+            return None
+        herd_step = getattr(experts.quant_method, "_flydsl_herd_step", None)
+        if herd_step is not None and herd_step(experts, hidden_states):
+            fused.refuse(fused.FRONT, "the herd kernel routes one candidate more")
+            return None
+        outputs = fused.route_and_project_down(
+            hidden_states,
+            gate.weight,
+            down.weight,
+            experts.e_score_correction_bias,
+            float(experts.routed_scaling_factor),
+            pass_scheduled_tokens_gpu(hidden_states.shape[0]),
+        )
+        if outputs is None:
+            return None
+        router_logits, routed_input, topk_weights, topk_ids = outputs
+        experts.routes_ahead = (router_logits, topk_weights, topk_ids)
+        return router_logits, routed_input
+
+    def _router_and_down_proj(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Router logits and latent rows, in one launch where it serves the step."""
+        if envs.ATOM_KIMI_K3_FUSED_LAUNCHES and not torch.compiler.is_compiling():
+            outputs = self._fused_front(hidden_states)
+            if outputs is not None:
+                return outputs
+        router_logits = self.gate(hidden_states)
+        return router_logits, self.routed_expert_down_proj(hidden_states)
+
+    def _fused_norm_and_up_proj(
+        self, routed_output: torch.Tensor
+    ) -> torch.Tensor | None:
+        """The routed norm inside the up-projection's launch, or None."""
+        norm, up_proj = self.routed_expert_norm, self.routed_expert_up_proj
+        if (
+            norm is None
+            or self.fuse_routed_norm_quant
+            or self.fuse_routed_triton_mxfp4_quant
+            or up_proj.quant_type.value != QuantType.No.value
+            or up_proj.bias is not None
+        ):
+            return None
+        from atom.model_ops.stream_gemm import fused
+
+        return fused.norm_and_project_up(
+            routed_output, norm.weight, norm.eps, up_proj.weight
+        )
+
     def _apply_routed_norm_and_up_proj(
         self, routed_output: torch.Tensor
     ) -> torch.Tensor:
+        if envs.ATOM_KIMI_K3_FUSED_LAUNCHES and not torch.compiler.is_compiling():
+            projected = self._fused_norm_and_up_proj(routed_output)
+            if projected is not None:
+                return projected
         if self.routed_expert_norm is not None:
             if self.fuse_routed_triton_mxfp4_quant:
                 from atom.models.deepseek_v2 import (
@@ -726,6 +865,10 @@ class KimiSparseMoeBlock(nn.Module):
             # single-tensor op sum internally.
             summed = maybe_dual_stream_forward_op(hidden_states, self.prefix)
             return summed, None
+        if self._front_via_op:
+            # `front_proj` implies the latent path with shared experts, whose
+            # branches are always handed back unsummed (`_defer_shared_add`).
+            return maybe_dual_stream_split_forward_op(hidden_states, self.prefix)
         # Without the dual-stream op this call may be traced, where the merged
         # front's row bound would freeze as a compile-time guard, so it always
         # runs the split front. Eager callers without dual-stream (a non-default
@@ -742,6 +885,8 @@ class KimiSparseMoeBlock(nn.Module):
         all-reduce (required before the nonlinear routed_expert_norm); the shared
         branch is handled by the caller. A caller that already ran the gate and
         the latent down-projection passes their outputs."""
+        if router_logits is None and routed_input is None and self.use_latent_moe:
+            router_logits, routed_input = self._router_and_down_proj(hidden_states)
         if router_logits is None:
             router_logits = self.gate(hidden_states)
         if routed_input is None:
@@ -852,7 +997,11 @@ class KimiSparseMoeBlock(nn.Module):
         legal. See `forward` for why the add is worth deferring.
         `merge_front`: the caller runs eagerly (inside an opaque op), so the
         merged front's per-step row bound is decided per step."""
-        if merge_front and _front_merged(self, hidden_states):
+        if (
+            merge_front
+            and not self._fuses_front(hidden_states.shape[0])
+            and _front_merged(self, hidden_states)
+        ):
             gate_up, router_logits, routed_input = self._front(hidden_states)
             if self.tp_size > 1 and self.shared_experts.down_proj.supports_out():
                 return self._one_reduce_split(
@@ -949,8 +1098,7 @@ class KimiSparseMoeBlock(nn.Module):
         alt.wait_stream(current)
 
         if self.use_latent_moe:
-            router_logits = self.gate(hidden_states)
-            routed_input = self.routed_expert_down_proj(hidden_states)
+            router_logits, routed_input = self._router_and_down_proj(hidden_states)
             routed_output = self.experts(routed_input, router_logits)
         else:
             routed_output = self.routed_expert_forward(hidden_states)
@@ -1189,6 +1337,101 @@ class KimiFullAttention(nn.Module):
         self.o_proj_quant_type_value = (
             o_type.value if self.fuse_sigmoid_mul_quant else QuantType.No.value
         )
+        # Decode launches of this half folded into their neighbours (`dsa_fold`),
+        # which needs the half to run inside one opaque op.
+        self.folds_launches = bool(
+            dsa_fold.wanted(envs.ATOM_K31_DSA_FOLD)
+            and has_indexer
+            and self.tp_size == 1
+        )
+        self.half_name = f"{prefix}.dsa_half"
+        if self.folds_launches:
+            cc = atom_config.compilation_config
+            cc.static_forward_context[self.half_name] = self
+
+    def _folded_front(self, projected: torch.Tensor):
+        """``(query, weights)`` for the indexer when `dsa_fold.front` runs all that the
+        qkv_a projection feeds, `decode_q_out`'s result left in the step's metadata; or
+        None."""
+        fc = get_forward_context()
+        indexer, impl, meta = self.indexer, self.attn.impl, fc.attn_metadata
+        plain = (self.q_b_proj, indexer.wq_b)
+        if (
+            "front" not in dsa_fold.ON
+            or fc.context.is_prefill
+            or fc.context.is_dummy_run
+        ):
+            return None
+        for refused, why in (
+            (self.fuse_qknorm_quant, "q_a's norm quantizes"),
+            (not indexer.use_nope_cache_fusion, "the index is not FP8 of one launch"),
+            (not impl.serves_folded_q_out(meta), "another path makes the query"),
+            (
+                any(p.quant_type.value != QuantType.No.value for p in plain),
+                "q_proj or wq_b is quantized",
+            ),
+            (any(p.bias is not None for p in plain), "q_proj or wq_b has a bias"),
+            (
+                self.q_a_layernorm.eps != self.kv_a_layernorm.eps,
+                "the norms' eps differ",
+            ),
+        ):
+            if refused:
+                return dsa_fold.decline("front", why)
+        pages = indexer.k_cache.kv_cache[0]
+        block = get_current_atom_config().kv_cache_block_size
+        made = dsa_fold.front(
+            projected,
+            self.q_b_proj.weight,
+            indexer.wq_b.weight,
+            impl.W_K,
+            (self.q_a_layernorm.weight, self.kv_a_layernorm.weight),
+            self.q_a_layernorm.eps,
+            (indexer.k_norm.weight, indexer.k_norm.bias),
+            indexer.k_norm.eps,
+            fc.kv_cache_data[f"layer_{impl.layer_num}"].k_cache,
+            pages.view(-1, block, pages.shape[-1]).view(torch.uint8),
+            meta.slot_mapping,
+            impl._q_scale,
+            impl._k_scale,
+            indexer._weights_scale,
+        )
+        if made is None:
+            return None
+        meta.dsa_fold_q_out, query, weights = made
+        return query, weights
+
+    def _folded_core(
+        self, positions: torch.Tensor, x: torch.Tensor, q, q_scale, kv, k_rope
+    ) -> torch.Tensor | None:
+        """`_gated_core` behind `_mla_inputs` with the V-up and the output gate in
+        g_proj's launch (`dsa_fold.gated_v_up`), or None."""
+        fc = get_forward_context()
+        impl = self.attn.impl
+        if (
+            "gate" not in dsa_fold.ON
+            or fc.context.is_prefill
+            or fc.context.is_dummy_run
+        ):
+            return None
+        for refused, why in (
+            (impl.W_V_scale is not None, "W_V is quantized"),
+            (impl.dcp_world_size > 1, "more than one context rank"),
+            (impl.kv_format is not None, "a KV cache of another format"),
+            (self.fuse_sigmoid_mul_quant, "the gate quantizes for o_proj"),
+            (self.g_proj.quant_type.value != QuantType.No.value, "g_proj is quantized"),
+            (self.g_proj.bias is not None, "g_proj has a bias"),
+        ):
+            if refused:
+                return dsa_fold.decline("gate", why)
+        kv_cache = fc.kv_cache_data[f"layer_{impl.layer_num}"].k_cache
+        meta = fc.attn_metadata
+        q_out = impl.decode_q_out(q, q_scale, kv, k_rope, positions, kv_cache, meta)
+        latent = impl.decode_latent(q_out, kv_cache, meta)
+        core = dsa_fold.gated_v_up(x, self.g_proj.weight, latent, impl.W_V)
+        if core is None:
+            core, _ = self._gate(impl._v_up_proj_and_o_proj(latent), x, None)
+        return core
 
     def _mla_inputs(self, positions: torch.Tensor, hidden_states):
         """``fused_qkv_a_proj``, the q_a / kv_a RMSNorms (+ q's activation quant)
@@ -1205,12 +1448,24 @@ class KimiFullAttention(nn.Module):
         if isinstance(hidden_states, tuple):
             hidden_states, hidden_states_scale = hidden_states
 
-        projected = torch.split(
-            self.fused_qkv_a_proj(hidden_states, hidden_states_scale),
-            self.projection_split_sizes,
-            dim=-1,
-        )
+        projected = self.fused_qkv_a_proj(hidden_states, hidden_states_scale)
+        folded = None
+        if self.folds_launches and not torch.compiler.is_compiling():
+            folded = self._folded_front(projected)
+        projected = torch.split(projected, self.projection_split_sizes, dim=-1)
         q_c, kv_c, k_rope = projected[:3]
+        if folded is not None:
+            query, weights = folded
+            self.indexer(
+                hidden_states,
+                q_c,
+                None,
+                positions,
+                projected_k_weights=(projected[3], weights),
+                quantized_query=query,
+            )
+            # `decode_q_out` has its result already and reads none of these
+            return hidden_states, hidden_states_scale, q_c, None, kv_c, k_rope
         q_shuffle = False
         q_scale_shuffle_padding = False
         if self.qknorm_dtype == dtypes.fp4x2:
@@ -1262,6 +1517,10 @@ class KimiFullAttention(nn.Module):
         hidden_states, hidden_states_scale, q, q_scale, kv, k_rope = self._mla_inputs(
             positions, hidden_states
         )
+        if self.folds_launches and not torch.compiler.is_compiling():
+            core = self._folded_core(positions, hidden_states, q, q_scale, kv, k_rope)
+            if core is not None:
+                return core, None
         attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
         return self._gate(attn_out, hidden_states, hidden_states_scale, fuse_o_quant)
 
@@ -1287,6 +1546,15 @@ class KimiFullAttention(nn.Module):
         )
 
     def forward(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        if self.folds_launches and not isinstance(hidden_states, tuple):
+            return torch.ops.aiter.dsa_half_with_output(
+                hidden_states, positions, self.half_name
+            )
+        return self._forward_impl(positions, hidden_states)
+
+    def _forward_impl(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         attn_out, attn_scale = self._gated_core(positions, hidden_states)
@@ -1360,6 +1628,29 @@ class KimiFullAttention(nn.Module):
             shape = (rows, self.num_local_heads * self.v_head_dim)
         dtype = get_current_atom_config().torch_dtype
         return torch.empty(shape, dtype=dtype, device=device)
+
+
+def _dsa_half_with_output_fake(
+    hidden_states: torch.Tensor, positions: torch.Tensor, layer_name: str
+) -> torch.Tensor:
+    return torch.empty(
+        hidden_states.shape, dtype=torch.bfloat16, device=hidden_states.device
+    )
+
+
+@mark_spliting_op(is_custom=True, gen_fake=_dsa_half_with_output_fake, mutates_args=[])
+def dsa_half_with_output(
+    hidden_states: torch.Tensor, positions: torch.Tensor, layer_name: str
+) -> torch.Tensor:
+    """A DSA / MLA mixer as one opaque op, for `dsa_fold`: whether a launch folds
+    is decided at call time, and the folds cut across the ops a trace would see
+    (the attention's query is made in the launch that makes the indexer's). The attention and
+    the indexer inside stay ops of their own, so a prefill recording breaks where
+    it did."""
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    return self._forward_impl(positions, hidden_states)
 
 
 def _kda_attention_with_output_fake(
@@ -1446,6 +1737,21 @@ def _kda_recurrence(
         layer_name
     ]
     return self._live_prefill_recurrence(mixed_qkv, gate, beta)
+
+
+def _k31_conv_rows(
+    k_cache: torch.Tensor, conv_weights: torch.Tensor
+) -> torch.Tensor | None:
+    """The conv history the K3.1 prefill kernel reads and writes in place: the
+    first `kernel - 1` rows of every slot, all a prefill commits
+    (`_conv_state_len`). A deployment that drafts keeps `num_spec` rows more for
+    decode's verify window -- a P/D prefill of one included, although it never
+    drafts -- so the pool may be wider than the kernel's three rows; it walks
+    them by stride. None for a conv the kernel does not cover."""
+    rows = conv_weights.shape[-1] - 1
+    if rows != 3 or k_cache.size(1) < rows:
+        return None
+    return k_cache[:, :rows]
 
 
 class KimiKDAAttention(nn.Module):
@@ -1781,6 +2087,89 @@ class KimiKDAAttention(nn.Module):
         )
         return capacity
 
+    def _kda_lowrank_step(self, kda_metadata, cache, fused_in) -> torch.Tensor | None:
+        """A decode / verify step from the fused in_proj output to o_proj's input
+        in one launch (``ATOM_KIMI_K3_KDA_LOWRANK``), None where it does not serve
+        the step: the request count is the padded one and the rest static, so a
+        graph's replays take the path its capture took."""
+        if not envs.ATOM_KIMI_K3_KDA_LOWRANK:
+            return None
+        num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
+        if (
+            kda_metadata.num_prefills > 0
+            or num_seqs <= 0
+            or not getattr(kda_metadata, "replayssm", False)
+        ):
+            return None
+        from atom.model_ops.fla_ops import kda_lowrank
+
+        if kda_metadata.num_decodes > 0:
+            cu, accepted = kda_metadata.non_spec_query_start_loc, None
+            conv_idx = kda_metadata.non_spec_state_indices_tensor
+            conv_idx_in = kda_metadata.non_spec_state_indices_in_tensor
+        else:
+            cu = kda_metadata.spec_query_start_loc
+            accepted = kda_metadata.num_accepted_tokens[:num_seqs]
+            # Only column zero is live under ReplaySSM, even for a fork.
+            conv_idx = kda_metadata.spec_state_indices_tensor[:, 0]
+            conv_idx_in = kda_metadata.spec_state_indices_in_tensor
+            if conv_idx_in is not None:
+                conv_idx_in = conv_idx_in[:, 0]
+        conv_idx, cu = conv_idx[:num_seqs], cu[: num_seqs + 1]
+        if conv_idx_in is not None:
+            conv_idx_in = conv_idx_in[:num_seqs]
+        slot_idx = kda_metadata.slot_idx[:num_seqs]
+        max_query_len = kda_metadata.replayssm_max_query_len
+        if (
+            self.f_b_proj.quant_type != QuantType.No
+            or self.f_b_proj.bias is not None
+            or self.o_norm.quant_type is not None
+            or self.conv_kernel_size != 4
+            or self.activation != "silu"
+        ):
+            reason = "f_b_proj, o_norm or the conv is not the plain one"
+        else:
+            reason = kda_lowrank.kda_lowrank_unsupported(
+                fused_in,
+                cache.k_cache,
+                self.conv_weight,
+                self.f_b_proj.weight,
+                cache.v_cache,
+                cache.replay_buf_k,
+                cache.replay_buf_u,
+                cache.replay_buf_g,
+                (kda_metadata.write_pos, slot_idx, cu, conv_idx, conv_idx_in, accepted),
+                max_query_len,
+                self._kda_gate_lower_bound,
+            )
+        if self.tp_rank == 0:
+            _log_kda_lowrank(reason)
+        if reason is not None:
+            return None
+        return kda_lowrank.replayssm_kda_lowrank_update(
+            fused_in,
+            cache.k_cache,
+            self.conv_weight,
+            self.f_b_proj.weight,
+            self.A_log,
+            self.dt_bias,
+            self.o_norm.weight,
+            cache.v_cache,
+            cache.replay_buf_k,
+            cache.replay_buf_u,
+            cache.replay_buf_g,
+            kda_metadata.write_pos,
+            slot_idx,
+            cu,
+            max_query_len,
+            conv_idx,
+            conv_idx_in,
+            accepted,
+            lower_bound=self._kda_gate_lower_bound,
+            norm_eps=self.o_norm.variance_epsilon,
+            fork_slots=kda_metadata.replayssm_fork_slots,
+        )
+
     def _run_kda(
         self,
         q: torch.Tensor,
@@ -2063,7 +2452,9 @@ class KimiKDAAttention(nn.Module):
         lp = self.local_proj_size
         nlh = self.num_local_heads
         hd = self.head_dim
-        fused_in = self.in_proj(hidden_states, x_scale=hidden_states_scale)
+        fused_in, tails, fused_row = self._run_in_proj(
+            hidden_states, hidden_states_scale
+        )
         # No .contiguous() needed: mixed_qkv is a column slice (feature stride 1,
         # row stride N_fused). Every causal-conv consumer reads the token stride
         # from the tensor itself — causal_conv1d_fn and aiter's tile conv (off
@@ -2071,11 +2462,18 @@ class KimiKDAAttention(nn.Module):
         # stride(0)==1), and causal_conv1d_update only requires x.stride(1)==1
         # (feature-contiguous, which the slice preserves).
         mixed_qkv = fused_in[..., : 3 * lp]
+        core = (
+            None
+            if fused_row is None
+            else self._kda_lowrank_step(kda_metadata, cache, fused_row)
+        )
+        if core is not None:
+            return self.o_proj(core)
         out_gate = fused_in[..., 3 * lp : 4 * lp]
         # beta is widened to fp32 where the recurrence is called (_chunk_kda,
         # and run_checkpoint_split's token recurrence): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
-        beta = fused_in[..., 4 * lp : 4 * lp + nlh].unsqueeze(0)
+        beta = tails[..., :nlh].unsqueeze(0)
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused
         # output, so it needs a unit row stride rather than the fused N_fused one.
         # Under a per-token FP8 f_b_proj that copy would be followed by a quant
@@ -2083,7 +2481,7 @@ class KimiKDAAttention(nn.Module):
         # quant in one kernel, so only the quantized result is ever written.
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
-        f_a_view = fused_in[..., 4 * lp + nlh : 4 * lp + nlh + hd]
+        f_a_view = tails[..., nlh : nlh + hd]
         # One program serves each sequence/head; the wave guard is an
         # admission policy, not a kernel legality constraint. Use the padded
         # request bucket so replay never changes the selected path.
@@ -2121,10 +2519,7 @@ class KimiKDAAttention(nn.Module):
             # Not .contiguous(): it returns a one-row view as is (size-1 dims
             # ignore strides), handing the GEMM the fused row stride, which
             # the gfx950 FlyDSL bf16 path rejects. A fresh buffer is aligned.
-            f_a = torch.empty(
-                f_a_view.shape, dtype=f_a_view.dtype, device=f_a_view.device
-            )
-            gate = self.f_b_proj(f_a.copy_(f_a_view))
+            gate = self._f_b_of_view(f_a_view)
         if gate is not None:
             gate = rearrange(gate, "t (h d) -> 1 t h d", d=self.head_dim)
         # Prefill returns its own contiguous output. Allocate this buffer only
@@ -2150,6 +2545,69 @@ class KimiKDAAttention(nn.Module):
         if state_indices_in is None:
             state_indices_in = state_indices
         query_start_loc = kda_metadata.non_spec_query_start_loc
+
+        k31_ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
+        k31_conv = (
+            _k31_conv_rows(cache.k_cache, conv_weights)
+            if kda_metadata.num_prefills > 0 and _k31_kern.kda is not None
+            else None
+        )
+        if (
+            k31_conv is not None
+            and self.o_norm.quant_type is None
+            and self._kda_gate_lower_bound is not None
+            # A checkpoint inside the prompt needs the head re-run or the cut
+            # recurrence below (`_kda_route`).
+            and (
+                k31_ckpt is None
+                or k31_ckpt.keys().isdisjoint(("kda_tokens", "kda_split"))
+            )
+        ):
+            # K3.1 P kernels (atom/model_ops/k31_kern.py): conv, K1, K2 and o_norm in one call, states in place.
+            qsl_cpu = getattr(kda_metadata, "non_spec_query_start_loc_cpu", None)
+            if qsl_cpu is None:
+                # Without ATOM_GDN_PREFILL_NO_WAIT: one readback a forward, shared by
+                # its KDA layers.
+                qsl_cpu = query_start_loc.cpu()
+                kda_metadata.non_spec_query_start_loc_cpu = qsl_cpu
+            o = _k31_kern.kda(
+                mixed_qkv,
+                gate,
+                beta,
+                out_gate,
+                conv_weights,
+                k31_conv,
+                ssm_state,
+                query_start_loc,
+                qsl_cpu,
+                state_indices,
+                state_indices_in,
+                kda_metadata.has_initial_state,
+                self.A_log,
+                self.dt_bias,
+                self.o_norm.weight,
+                self.o_norm.variance_epsilon,
+                self._kda_gate_lower_bound,
+            )
+            if k31_ckpt is not None:
+                # No checkpoint inside a prompt: the states are the final ones, now in ssm_state.
+                write_state_checkpoints(
+                    ssm_state[state_indices],
+                    ssm_state,
+                    mixed_qkv,
+                    conv_state,
+                    k31_ckpt["rows"],
+                    k31_ckpt["slots"],
+                    k31_ckpt["offs"],
+                    k31_ckpt["is_end"],
+                    k31_ckpt["runtime"],
+                    query_start_loc,
+                    query_start_loc,
+                    chunk_size=1,
+                    conv_state_len=kda_metadata.ssm_conv_state_len,
+                    h_rows=k31_ckpt["h_rows"],
+                )
+            return self.o_proj(rearrange(o, "t h d -> t (h d)"))
 
         if kda_metadata.num_prefills > 0:
             route = _kda_route(kda_metadata)  # read once a layer
@@ -2437,6 +2895,44 @@ class KimiKDAAttention(nn.Module):
             beta.unsqueeze(0),
         )
 
+    def _run_in_proj(
+        self, hidden_states: torch.Tensor, hidden_states_scale: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """in_proj's ``q | k | v | g`` and ``b | f_a`` columns, then the one fused
+        output they are views of; from `ATOM_KDA_INPROJ_SPLIT_ROWS` rows two GEMMs
+        over the same weight, and None. At TP1 the fused width is 192 tiles of 256 columns and
+        a 224-column stub; the stub leaves the wide GEMM short of the rate the
+        library reaches on whole tiles, and is a cheap launch of its own."""
+        wide = 4 * self.local_proj_size
+        least = envs.ATOM_KDA_INPROJ_SPLIT_ROWS
+        if 0 < least <= hidden_states.shape[0] and hidden_states_scale is None:
+            weight = self.in_proj.weight
+            if (
+                hidden_states.dtype == weight.dtype == torch.bfloat16
+                and self.in_proj.bias is None
+            ):
+                return (
+                    tgemm.mm(hidden_states, weight[:wide], otype=dtypes.bf16),
+                    tgemm.mm(hidden_states, weight[wide:], otype=dtypes.bf16),
+                    None,
+                )
+        fused = self.in_proj(hidden_states, x_scale=hidden_states_scale)
+        return fused[..., :wide], fused[..., wide:], fused
+
+    def _f_b_of_view(self, f_a_view: torch.Tensor) -> torch.Tensor:
+        """f_b_proj of the unquantized f_a column slice of the fused projection."""
+        f_b_proj = self.f_b_proj
+        if (
+            envs.ATOM_STREAM_GEMM
+            and f_b_proj.quant_type.value == QuantType.No.value
+            and f_b_proj.bias is None
+        ):
+            from atom.model_ops.stream_gemm import mm_strided
+
+            return mm_strided(f_a_view, f_b_proj.weight)  # no copy first
+        f_a = torch.empty(f_a_view.shape, dtype=f_a_view.dtype, device=f_a_view.device)
+        return f_b_proj(f_a.copy_(f_a_view))
+
     def _project_in(
         self,
         hidden_states: torch.Tensor,
@@ -2454,7 +2950,7 @@ class KimiKDAAttention(nn.Module):
         lp = self.local_proj_size
         nlh = self.num_local_heads
         hd = self.head_dim
-        fused_in = self.in_proj(hidden_states, x_scale=hidden_states_scale)
+        fused_in, tails, _ = self._run_in_proj(hidden_states, hidden_states_scale)
         # No .contiguous() needed: mixed_qkv is a column slice (feature stride 1,
         # row stride N_fused). Both causal-conv consumers read the token stride
         # from the tensor itself — causal_conv1d_fn uses x.stride(1) after
@@ -2464,7 +2960,7 @@ class KimiKDAAttention(nn.Module):
         out_gate = fused_in[..., 3 * lp : 4 * lp]
         # beta is widened to fp32 inside _chunk_kda (see the note there): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
-        beta = fused_in[..., 4 * lp : 4 * lp + nlh]
+        beta = tails[..., :nlh]
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused
         # output, so it needs a unit row stride rather than the fused N_fused one.
         # Under a per-token FP8 f_b_proj that copy would be followed by a quant
@@ -2472,7 +2968,7 @@ class KimiKDAAttention(nn.Module):
         # quant in one kernel, so only the quantized result is ever written.
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
-        f_a_view = fused_in[..., 4 * lp + nlh : 4 * lp + nlh + hd]
+        f_a_view = tails[..., nlh : nlh + hd]
         if self.fuse_f_a_quant:
             from atom.model_ops.kimi_k3 import strided_per_token_quant
 
@@ -2482,10 +2978,7 @@ class KimiKDAAttention(nn.Module):
             # Not .contiguous(): it returns a one-row view as is (size-1 dims
             # ignore strides), handing the GEMM the fused row stride, which
             # the gfx950 FlyDSL bf16 path rejects. A fresh buffer is aligned.
-            f_a = torch.empty(
-                f_a_view.shape, dtype=f_a_view.dtype, device=f_a_view.device
-            )
-            gate = self.f_b_proj(f_a.copy_(f_a_view))
+            gate = self._f_b_of_view(f_a_view)
         return mixed_qkv, out_gate, beta, gate
 
     def _prefill_recurrence(
@@ -2968,6 +3461,10 @@ class KimiDecoderLayer(nn.Module):
 @token_graph(per_phase=True)
 @support_torch_compile
 class KimiLinearModel(nn.Module):
+    # The residual bank's storage order: [T, blocks, H], or (over the PP IPC
+    # boundary, ATOM_PP_BANK_BLOCK_MAJOR) [blocks, T, H] behind the same view.
+    _bank_block_major = False
+
     def __init__(self, atom_config: Config, prefix: str = ""):
         super().__init__()
         config = _text_config(atom_config.hf_config)
@@ -3005,6 +3502,11 @@ class KimiLinearModel(nn.Module):
             layer_num_offset=0,
         )
         use_attn_residuals = getattr(config, "attn_res_block_size", None) is not None
+        if use_attn_residuals and envs.ATOM_PP_BANK_BLOCK_MAJOR:
+            # Only the IPC boundary sends and fills a block-major bank.
+            from atom.distributed.pp_ipc import pp_ipc_enabled
+
+            self._bank_block_major = pp_ipc_enabled(atom_config)
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(
                 config.hidden_size, eps=config.rms_norm_eps, prefix=f"{prefix}.norm"
@@ -3033,6 +3535,24 @@ class KimiLinearModel(nn.Module):
             )
         else:
             self.norm = PPMissingLayer()
+        if use_attn_residuals and envs.ATOM_KIMI_K3_RES_BANKS:
+            self._link_bank_readers(config.attn_res_block_size)
+
+    def _link_bank_readers(self, block_size: int) -> None:
+        """Tell each site that closes a block which sites read the banks after it."""
+        from atom.model_ops.stream_gemm import res_banks
+
+        if not envs.ATOM_KIMI_K3_ATTN_RES_HIP:
+            res_banks.refuse("ATOM_KIMI_K3_ATTN_RES_HIP=1 is not set")
+            return
+        sites = []
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            closes = layer.layer_idx % block_size == 0
+            sites.append((layer.self_attention_attn_res, closes))
+            sites.append((layer.mlp_attn_res, False))
+        if get_pp_group().is_last_rank:
+            sites.append((self.output_attn_res, False))
+        res_banks.link(sites, self.config.hidden_size)
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -3063,7 +3583,13 @@ class KimiLinearModel(nn.Module):
             raise ValueError("received block prefix is missing for this PP stage")
         tokens, hidden = hidden_states.shape
         blocks = -(-self.config.num_hidden_layers // block_size)
-        bank = hidden_states.new_empty(tokens, blocks, hidden)
+        if self._bank_block_major:
+            if received_blocks is not None and received_blocks.shape[1] == blocks:
+                # The IPC receiver copied the ring into a full bank already.
+                return received_blocks
+            bank = hidden_states.new_empty(blocks, tokens, hidden).transpose(0, 1)
+        else:
+            bank = hidden_states.new_empty(tokens, blocks, hidden)
         if received_blocks is not None:
             written = -(-self.start_layer // block_size)
             if received_blocks.shape != (tokens, written, hidden):
@@ -3072,11 +3598,21 @@ class KimiLinearModel(nn.Module):
         return bank
 
     def block_bank_prefix(self, bank: torch.Tensor | None) -> torch.Tensor | None:
-        """Only initialized slots cross PP; keep the wire tensor contiguous."""
+        """Only initialized slots cross PP; keep the wire tensor contiguous.
+        A block-major bank's are contiguous as they lie: [blocks, T, H]."""
         if bank is None:
             return None
-        block_size = self.config.attn_res_block_size
-        return bank[:, : -(-self.end_layer // block_size)].contiguous()
+        written = -(-self.end_layer // self.config.attn_res_block_size)
+        if self._bank_block_major:
+            return bank.transpose(0, 1)[:written]
+        return bank[:, :written].contiguous()
+
+    def pp_ipc_bank_blocks(self) -> int:
+        """Blocks of the full bank the IPC receiver copies the ring into, 0 for
+        a receiver that hands the received blocks back alone (token-major)."""
+        if not self._bank_block_major:
+            return 0
+        return -(-self.config.num_hidden_layers // self.config.attn_res_block_size)
 
     def forward(
         self,
@@ -3163,6 +3699,7 @@ class KimiLinearForCausalLM(nn.Module):
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+        self.pp_ipc_bank_blocks = self.model.pp_ipc_bank_blocks
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.get_input_embeddings(input_ids)
@@ -3229,6 +3766,7 @@ class KimiK3ForCausalLM(nn.Module):
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
+        self.pp_ipc_bank_blocks = self.language_model.pp_ipc_bank_blocks
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_input_embeddings(input_ids)

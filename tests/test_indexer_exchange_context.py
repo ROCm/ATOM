@@ -205,6 +205,7 @@ def test_only_eligible_prefill_dispatches_the_exchange(
 
     ns = {
         "context": SimpleNamespace(is_prefill=prefill),
+        "envs": SimpleNamespace(ATOM_INDEX_TOPK_BYLEN=False),
         "get_dcp_world_size": lambda: dcp,
         "get_dcp_rank": lambda: 0,
         "indexer_module": SimpleNamespace(exchange_stream=side),

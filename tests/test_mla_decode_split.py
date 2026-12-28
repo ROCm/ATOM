@@ -122,6 +122,28 @@ def test_decode_latent_is_the_mla_decode_before_the_v_up(native, monkeypatch, he
     assert kwargs["cp_world_size"] == 1 and kwargs["g_kv_indptr"] is None
 
 
+@pytest.mark.parametrize("extension", [False, True])
+def test_only_an_extension_hears_that_the_logits_are_unread(
+    native, monkeypatch, extension
+):
+    """AITER offers a decode to a kernel provider only when told so. An extension
+    brings the provider: without one the call is made as if there were none."""
+    layer = _layer(native)
+    decodes = []
+    monkeypatch.setattr(
+        attention_mla, "mla_decode_fwd", _recorder(decodes, (None, None))
+    )
+    loaded = {"kernels": "1.0"} if extension else {}
+    monkeypatch.setattr(attention_mla, "loaded_extensions", lambda: loaded)
+
+    q_out = torch.zeros(ROWS, 12, LORA + ROPE, dtype=FP8)
+    layer.decode_latent(q_out, _cache(), _metadata())
+
+    ((_, kwargs),) = decodes
+    said = {k: v for k, v in kwargs.items() if k == "return_logits"}
+    assert said == ({"return_logits": False} if extension else {})
+
+
 def test_decode_is_decode_latent_then_the_v_up(native):
     layer = _layer(native)
     q_out, cache, meta = object(), object(), object()

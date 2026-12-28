@@ -89,6 +89,8 @@ def production(monkeypatch):
             context=SimpleNamespace(scheduled_bs=2)
         ),
         "mla_dcp_sparse_prefill_kv_splits": lambda *_: 2,
+        # The K3.1 kernel hooks, unset (ATOM_K31_KERN_DIR unset).
+        "_k31_kern": SimpleNamespace(mla=None, kvb_kw=lambda *_: {}),
         **granularity_helpers(),
     }
     attention = next(

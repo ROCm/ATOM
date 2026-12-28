@@ -20,6 +20,9 @@ from aiter import (
 )
 from aiter import indexer_qk_rope_quant_and_cache as _indexer_qk_rope_quant_and_cache
 
+from atom.model_ops import k31_kern as _k31_kern
+from atom.model_ops import k31_small
+
 # The segmented (page_size>1) MLA cache kernels only exist in newer aiter
 # builds. Import them lazily so that the default page_size=1 path keeps working
 # on aiter versions that do not ship the seg variants.
@@ -71,6 +74,7 @@ from atom.distributed.pcp_utils import (
     pcp_allgather_rerange_many,
     pcp_is_enabled,
 )
+from atom.extensions import loaded_extensions
 from atom.model_ops import dsa_row_parallel, sparse_mla_work_plan
 from atom.model_ops.attentions.sparse_mla_head_groups import (
     PERSISTENT_WORK_BUFFERS,
@@ -85,6 +89,7 @@ from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import use_triton_gemm
 from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
+from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges, take_written
 from atom.model_ops.triton_fused_mla_ctx_kv import fused_mla_ctx_norm_rope_cache
 from atom.model_ops.triton_fused_qkv_quant import (
@@ -1998,9 +2003,15 @@ class MLAAttention(nn.Module):
             # stored through output strides into a contiguous (B,N,V) buffer so
             # the (B, N*V) view o_proj takes needs no transpose copy.
             _aiter_triton_bf16_bmm(x, W_V, YQ=output.transpose(0, 1))
-        else:
+        elif not k31_small.mla_v(x, W_V, W_V_scale, output):
             _aiter_triton_fp8_bmm(
-                x, W_V, W_V_scale, group_size=128, YQ=output, transpose_bm=True
+                x,
+                W_V,
+                W_V_scale,
+                group_size=128,
+                YQ=output,
+                transpose_bm=True,
+                **_k31_kern.kvb_kw(x, W_V),
             )
         return output
 
@@ -2078,7 +2089,12 @@ class MLAAttention(nn.Module):
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L), Convert from (N, B, L) to (B, N, L)
             # ql_nope = torch.bmm(q_nope, self.W_UK_T).transpose(0, 1)
             ql_nope = _aiter_triton_fp8_bmm(
-                q_nope, W_K, W_K_scale, group_size=128, transpose_bm=True
+                q_nope,
+                W_K,
+                W_K_scale,
+                group_size=128,
+                transpose_bm=True,
+                **_k31_kern.kvb_kw(q_nope, W_K),
             )
         return ql_nope, q_pe
 
@@ -2964,36 +2980,59 @@ class MLAAttention(nn.Module):
                 }
             else:
                 work = {}
-            _, final_lse = mla_decode_fwd(
-                kernel_q,
-                kv_c_and_k_pe_cache.view(-1, page_size, 1, q.shape[-1]),
-                kernel_o,
-                paged_cu_seqlens_q,
-                paged_kv_indptr,
-                paged_kv_indices,
-                kv_last_page_lens,
-                max_q_len,
-                page_size=page_size,
-                # Must not be None: aiter then drops the work plan for
-                # 16-head BF16 at large batch (split-KV kernel), losing batch
-                # invariance and the > 4 GiB addressing on gfx950.
-                num_kv_splits=mla_dcp_sparse_prefill_kv_splits(
-                    nonps, 1 if dcp_kv else self.dcp_world_size
-                ),
-                sm_scale=self.scale,
-                q_scale=self._q_scale if is_fp8 else None,
-                kv_scale=self._k_scale if is_fp8 else None,
-                return_lse=return_lse,
-                # A whole-row plan has no split rows: skip the reduce launch.
-                # bf16 plans are whole on every path; fp8 ones only as the
-                # builder's native "q" plan, which IndexShare consumers reuse.
-                # Ignored without a work plan (non-persistent split-KV kernel).
-                has_partials=not (
-                    sparse_prefill_rows_whole(kernel_q.dtype, kv_c_and_k_pe_cache.dtype)
-                    or (sparse_dcp_persistent and self.dcp_sparse_prefill_plan_native)
-                ),
-                **work,
-            )
+            k31_mla = _k31_kern.mla is not None and self.dcp_world_size <= 1
+            if k31_mla:
+                # aiter_mla skips the work plan for this case: the K3.1 kernel reads the CSR rows only.
+                if not is_fp8 or return_lse or group_heads:
+                    raise RuntimeError(
+                        "K3.1 sparse MLA prefill: unsupported call (fp8 KV, no LSE, no head groups)"
+                    )
+                _k31_kern.mla(
+                    kernel_q,
+                    kv_c_and_k_pe_cache,
+                    kernel_o,
+                    paged_kv_indptr,
+                    paged_kv_indices,
+                    self.scale,
+                    self._q_scale,
+                    self._k_scale,
+                )
+            else:
+                _, final_lse = mla_decode_fwd(
+                    kernel_q,
+                    kv_c_and_k_pe_cache.view(-1, page_size, 1, q.shape[-1]),
+                    kernel_o,
+                    paged_cu_seqlens_q,
+                    paged_kv_indptr,
+                    paged_kv_indices,
+                    kv_last_page_lens,
+                    max_q_len,
+                    page_size=page_size,
+                    # Must not be None: aiter then drops the work plan for
+                    # 16-head BF16 at large batch (split-KV kernel), losing batch
+                    # invariance and the > 4 GiB addressing on gfx950.
+                    num_kv_splits=mla_dcp_sparse_prefill_kv_splits(
+                        nonps, 1 if dcp_kv else self.dcp_world_size
+                    ),
+                    sm_scale=self.scale,
+                    q_scale=self._q_scale if is_fp8 else None,
+                    kv_scale=self._k_scale if is_fp8 else None,
+                    return_lse=return_lse,
+                    # A whole-row plan has no split rows: skip the reduce launch.
+                    # bf16 plans are whole on every path; fp8 ones only as the
+                    # builder's native "q" plan, which IndexShare consumers reuse.
+                    # Ignored without a work plan (non-persistent split-KV kernel).
+                    has_partials=not (
+                        sparse_prefill_rows_whole(
+                            kernel_q.dtype, kv_c_and_k_pe_cache.dtype
+                        )
+                        or (
+                            sparse_dcp_persistent
+                            and self.dcp_sparse_prefill_plan_native
+                        )
+                    ),
+                    **work,
+                )
             if group_heads and final_lse is not None:
                 final_lse = final_lse.view(B, q.shape[1])
 
@@ -3458,6 +3497,14 @@ class MLAAttention(nn.Module):
                     "metadata builder / cudagraph-capture path must set it."
                 )
 
+            # The logits are unread. AITER offers a call to a kernel provider only
+            # where it says so, and only an extension enables a provider: any other
+            # call is made without the argument.
+            unread_logits = (
+                {"return_logits": False}
+                if self.dcp_world_size == 1 and loaded_extensions()
+                else {}
+            )
             seg_kv_buffer_4d = kv_buffer.view(-1, page_size, 1, q.shape[-1])
             _, final_lse = mla_decode_fwd(
                 kernel_q,
@@ -3488,6 +3535,7 @@ class MLAAttention(nn.Module):
                 causal=causal,
                 # The whole-row template keeps every row in one work item.
                 has_partials=template is None,
+                **unread_logits,
             )
             if final_lse is not None and kernel_q is not q:
                 final_lse = final_lse.view(B, q.shape[1])
@@ -3809,6 +3857,10 @@ class MLAAttention(nn.Module):
         its scale: q_proj and the K-up absorb, then the q RoPE into `q_out`,
         with this step's KV-cache rows written from `k_nope` / un-roped
         `k_rope` (the FP8 cache; `kv_format` None)."""
+        # Left by `dsa_fold.front`, which wrote the cache rows too: this layer's alone.
+        q_out = attn_metadata.__dict__.pop("dsa_fold_q_out", None)
+        if q_out is not None:
+            return q_out
         pre = None
         if self._decode_q_writer is not None:
             pre = self._decode_q_writer.prepare(
@@ -3843,6 +3895,20 @@ class MLAAttention(nn.Module):
             use_qrep,
             attn_metadata.slot_mapping,
             q_out_prestored=q_out_prestored,
+        )
+
+    def serves_folded_q_out(self, attn_metadata) -> bool:
+        """Whether `dsa_fold.front` can make this layer's `decode_q_out`: bf16 absorb
+        without positions into the FP8 layout of one rank."""
+        return (
+            self.W_K_scale is None
+            and attn_metadata.dtype_q == dtypes.fp8
+            and isinstance(self.rotary_emb, NoPositionalRotaryEmbedding)
+            and self._decode_q_writer is None
+            and self.dcp_world_size == 1
+            and self.kv_format is None
+            and not (self.use_seg_mla or self.kv_shuffled or self.qrep_enabled)
+            and not (self._fused_q_head_pad or is_rocm_aiter_fp4bmm_enabled())
         )
 
     def _write_q_out(
@@ -4101,6 +4167,12 @@ class MLAAttention(nn.Module):
                     attn_metadata,
                     q_prepadded=self._fused_q_head_pad,
                 )
+            if envs.ATOM_K31_SMALL and not pcp_is_enabled():
+                q_out = k31_small.mla_q(
+                    self, q, q_scale, k_nope, k_rope, positions, kv_cache, attn_metadata
+                )
+                if q_out is not None:
+                    return self._forward_prefill_mla(q_out, kv_cache, attn_metadata)
             absorb_into_q_out = (
                 use_qrep
                 and context.is_prefill

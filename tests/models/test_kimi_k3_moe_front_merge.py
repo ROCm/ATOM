@@ -370,6 +370,31 @@ def test_front_merge_stops_at_the_row_bound(make_block, modules, rows):
     torch.testing.assert_close(actual, moe(x), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "tp, switch, bound",
+    [
+        (1, "ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE", 2944),
+        (1, "ATOM_KIMI_K3_FUSED_LAUNCHES", 2944),
+        (1, None, 4096),
+        (2, "ATOM_KIMI_K3_FUSED_LAUNCHES", 4096),
+    ],
+)
+def test_tp1_has_a_row_bound_of_its_own(
+    make_block, modules, monkeypatch, tp, switch, bound
+):
+    """Only beside the switches that need it: without them every width keeps 4096."""
+    for name in (
+        "ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE",
+        "ATOM_KIMI_K3_FUSED_LAUNCHES",
+    ):
+        monkeypatch.setenv(name, "1" if name == switch else "0")
+    block = make_block(tp=tp)
+    block.load()
+    for rows in (bound - 1, bound):
+        x = torch.zeros(rows, 16, dtype=torch.bfloat16)
+        assert modules.kimi._front_merged(block.moe, x) == (rows < bound)
+
+
 def test_traced_forward_keeps_the_split_front(make_block):
     """Without the opaque dual-stream op, `forward` is traced, where a row
     bound would freeze at compile time, so it always runs the split front."""
@@ -394,3 +419,36 @@ def test_dual_stream_op_targets_keep_the_merged_front(make_block):
         block.gemms.clear()
         run(x)
         assert any(w is moe.front_proj.merged_weight for w in block.gemms)
+
+
+@pytest.mark.parametrize("takes_views", [True, False])
+def test_single_stream_op_runs_the_merged_front(make_block, monkeypatch, takes_views):
+    """ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE: at TP1, experts that forbid the
+    side stream (MegaMoE) take the merged front through the same opaque op:
+    three GEMMs instead of five, the same outputs, no stream forked."""
+    monkeypatch.setenv("ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE", "1")
+    block = make_block(tp=1)
+    block.load()
+    moe = block.moe
+    moe.experts.takes_views = takes_views
+    assert moe._front_via_op and not moe._use_dual_stream
+    monkeypatch.setattr(moe, "_dual_stream_split", None)
+    x = torch.randint(-2, 3, (8, 16)).bfloat16()
+    block.gemms.clear()
+    actual = moe.traced_forward(x)
+    assert sum(w is moe.front_proj.merged_weight for w in block.gemms) == 1
+    assert len(block.gemms) == 3
+    assert block.seen["routed_input"].is_contiguous() is not takes_views
+    moe.front_proj.merged_weight = None
+    block.gemms.clear()
+    want = moe.traced_forward(x)
+    assert len(block.gemms) == 5
+    for got, expected in zip(actual, want):
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+def test_single_stream_front_merge_is_tp1_only(make_block, monkeypatch):
+    monkeypatch.setenv("ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE", "1")
+    assert not make_block(tp=2).moe._front_via_op
+    monkeypatch.delenv("ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE")
+    assert not make_block(tp=1).moe._front_via_op
