@@ -11,6 +11,7 @@ import torch
 from aiter import QuantType, dtypes, get_hip_quant
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
+from atom.model_ops import k31_small
 from atom.utils.decorators import mark_trace
 
 try:
@@ -263,10 +264,20 @@ def situ_and_mul(
     assert two_d % 2 == 0
     d = two_d // 2
     x2 = x.reshape(-1, two_d)
+    if k31_small.situ_serves(x2, beta, linear_beta):
+        return k31_small.situ_and_mul(x2, beta, linear_beta).reshape(*lead, d)
     m = x2.shape[0]
-    y = torch.empty((m, d), dtype=x.dtype, device=x.device)
     if not _HAS_TRITON or m == 0:
         return _situ_and_mul_torch(x, beta, linear_beta)
+    return situ_and_mul_triton(x2, beta, linear_beta).reshape(*lead, d)
+
+
+def situ_and_mul_triton(
+    x2: torch.Tensor, beta: float, linear_beta: float | None
+) -> torch.Tensor:
+    """``situ_and_mul`` of [M, 2 D] rows on the Triton kernel."""
+    m, d = x2.shape[0], x2.shape[1] // 2
+    y = torch.empty((m, d), dtype=x2.dtype, device=x2.device)
     BLOCK = 1024
     grid = (m, triton.cdiv(d, BLOCK))
     has_linear = linear_beta is not None
@@ -284,7 +295,7 @@ def situ_and_mul(
         HAS_LINEAR=has_linear,
         BLOCK=BLOCK,
     )
-    return y.reshape(*lead, d)
+    return y
 
 
 def _situ_and_mul_quant_fake(

@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from aiter import dtypes
 
+from atom.model_ops import k31_small
+
 
 @triton.jit
 def _indexer_nope_quant_and_cache(
@@ -133,7 +135,8 @@ def indexer_nope_quant_and_cache(
     q_out = torch.empty(q.shape, dtype=dtypes.fp8, device=q.device)
     weights_out = torch.empty(weights.shape, dtype=torch.float32, device=q.device)
     if rows:
-        _indexer_nope_quant_and_cache[(rows, triton.cdiv(heads, 4))](
+        heads_per_program, warps = k31_small.nope_program(rows, heads)
+        _indexer_nope_quant_and_cache[(rows, triton.cdiv(heads, heads_per_program))](
             q,
             k,
             weights,
@@ -154,8 +157,8 @@ def indexer_nope_quant_and_cache(
             eps,
             weights_scale,
             torch.finfo(dtypes.fp8).max,
-            HEADS_PER_PROGRAM=4,
-            num_warps=4,
+            HEADS_PER_PROGRAM=heads_per_program,
+            num_warps=warps,
             enable_fp_fusion=False,
         )
     return q_out, weights_out
