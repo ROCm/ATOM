@@ -9,8 +9,13 @@ import torch
 from atom.model_ops.qwen4_exp.ops import qsa
 
 
-@pytest.mark.parametrize("num_tokens", [17, 32, 33, 128, 256, 257, 512])
-def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(monkeypatch, num_tokens):
+@pytest.mark.parametrize(
+    "num_tokens, expected_splits",
+    [(17, 16), (32, 16), (33, 8), (128, 8), (256, 8), (257, 4), (512, 4)],
+)
+def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(
+    monkeypatch, num_tokens, expected_splits
+):
     """Exercise all split buckets, including small four-warp grids and masks.
 
     Compare automatic tuning with the same split count without L1, the generic
@@ -57,12 +62,21 @@ def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(monkeypatch, num_tokens):
 
     real_kernel = qsa._sparse_paged_gqa
     force_l1_off = False
+    automatic_launches = 0
 
     class _CachePolicyKernel:
         def __getitem__(self, grid):
             launcher = real_kernel[grid]
 
             def _call(*args, **kwargs):
+                nonlocal automatic_launches
+                if not force_l1_off:
+                    # Observe the actual auto-dispatch before any baseline override.
+                    # Expected buckets are explicit above, not computed by the policy.
+                    assert kwargs["USE_L1_KV"] is True
+                    assert kwargs["KV_SPLITS"] == expected_splits
+                    assert grid[2] == expected_splits
+                    automatic_launches += 1
                 if force_l1_off:
                     kwargs["USE_L1_KV"] = False
                 return launcher(*args, **kwargs)
@@ -88,10 +102,10 @@ def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(monkeypatch, num_tokens):
         )
 
     automatic = attention()
-    tuned_splits = qsa._kv_splits_heuristic(num_tokens, kv_heads, topk, is_decode=True)
+    assert automatic_launches == 1
     generic_splits = qsa._kv_splits_heuristic(num_tokens, kv_heads, topk)
     force_l1_off = True
-    for splits in sorted({1, generic_splits, tuned_splits}):
+    for splits in sorted({1, generic_splits, expected_splits}):
         baseline = attention(splits)
         torch.testing.assert_close(automatic, baseline, atol=1e-3, rtol=1e-2)
     torch.testing.assert_close(automatic[0], torch.zeros_like(automatic[0]))

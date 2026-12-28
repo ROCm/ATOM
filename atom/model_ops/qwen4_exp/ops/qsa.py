@@ -352,6 +352,11 @@ def _table_width_bucket(width: int) -> int:
     return 1 << (max(int(width), 1) - 1).bit_length()
 
 
+def _use_l1_kv(*, is_decode: bool, kv_fp8: bool, num_cu: int, gfx: str) -> bool:
+    """Whether decode can reuse BF16 KV in L1 on the 80-CU gfx942 device."""
+    return is_decode and not kv_fp8 and num_cu == 80 and gfx == "gfx942"
+
+
 def _kv_splits_heuristic(
     T: int,
     kv_heads: int,
@@ -369,10 +374,12 @@ def _kv_splits_heuristic(
         num_cu = get_cu_num()
     base_ctas = max(1, T * kv_heads)
     if (
-        is_decode
-        and not kv_fp8
-        and num_cu == 80
-        and get_gfx_runtime() == "gfx942"
+        _use_l1_kv(
+            is_decode=is_decode,
+            kv_fp8=kv_fp8,
+            num_cu=num_cu,
+            gfx=get_gfx_runtime(),
+        )
         and T > 16
         and topk >= 1024
     ):
@@ -2780,11 +2787,11 @@ def qsa_sparse_paged_gqa(
         return out.zero_()
     target, partial_max, partial_sum, widths = split_k_buffers(out, kv_splits)
     grid_y = k_cache.shape[2] * num_head_groups
-    use_l1_kv = (
-        is_decode
-        and (not kv_fp8)
-        and (get_cu_num() == 80)
-        and (get_gfx_runtime() == "gfx942")
+    use_l1_kv = _use_l1_kv(
+        is_decode=is_decode,
+        kv_fp8=kv_fp8,
+        num_cu=get_cu_num(),
+        gfx=get_gfx_runtime(),
     )
     _sparse_paged_gqa[(q.shape[0], grid_y, kv_splits)](
         q,

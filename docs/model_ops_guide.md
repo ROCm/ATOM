@@ -234,6 +234,8 @@ Anything else keeps 16, including a bf16 KV cache (not measured), decoding witho
 (`num_decode_requests` supplied, `gfx942`, 80 compute units). It allows L1
 KV caching for reuse between speculative query rows and grouped query heads.
 Prefill, FP8 KV and other devices retain the cache-bypassing loads.
+The pure `_use_l1_kv` eligibility decision is shared by the split heuristic
+and the launch's `USE_L1_KV` flag, including when splits are explicit.
 
 For more than 16 query rows and selection width at least 1024, automatic
 split-K uses 16 splits for `rows * kv_heads <= 64`, 8 through 512, and 4
@@ -244,11 +246,16 @@ this policy does not guarantee two warps or a fixed CTA range. For example,
 with one Q-head group per KV head, 17 rows and 2 KV heads use 544 CTAs and
 four warps, while 128 rows and 2 KV heads use 2048 CTAs and two warps.
 
-Host heuristic-routing coverage lives in
-`tests/model_ops/test_qsa_mi308x_decode.py` (13 cases, no GPU parity).
-`tests/gpu/model_ops/test_qsa_mi308x_decode.py` separately checks real GPU
-parity across all split buckets, including small four-warp grids, empty
-rows, masked split partitions and non-tile-aligned selection tails.
+Host policy coverage lives in `tests/model_ops/test_qsa_mi308x_decode.py`:
+the launch-consumed L1 decision is checked for prefill, FP8 and excluded
+devices, and split counts are checked at row, bucket and selection-width
+boundaries without a GPU or stand-in kernel output.
+`tests/gpu/model_ops/test_qsa_mi308x_decode.py` observes each real automatic
+launch's L1 flag, split constexpr and grid against independent 16/8/4-split
+expectations before applying any baseline override. It then checks real
+GPU numerical parity against L1-off split and unsplit launches, including
+small four-warp grids, empty rows, masked split partitions and
+non-tile-aligned selection tails.
 
 ### Backend abstraction (`attentions/backends.py`)
 
