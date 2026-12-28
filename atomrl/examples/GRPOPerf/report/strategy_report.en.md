@@ -95,7 +95,7 @@ Each row is the mean over steps 3–8 of its counted runs, the gate-passing ones
 | Hardware | AMD Instinct MI355X, 8 GPUs per node, 1–8 nodes |
 | Network | Qwen3-30B-A3B rows: one 200 Gb/s NIC per node; Qwen3-32B and Qwen3-235B-A22B rows: eight 400 Gb/s RoCE v2 NICs per node (rail-only: only same-index NICs reach each other); Qwen3-8B: one node |
 | Image | `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125` (`4ede265ad0f1`) |
-| Code | the commits in [report.en.md](report.en.md) section 3.3, mounted with `--atom-src ..` |
+| Code | the commits in [report.en.md](report.en.md) section 3.3, mounted with `--atom-src ..`. The commands below are written for the entries in this repository. At the measured commits three entries differ, and their commands also need: `Q32-ON`: `--override policy.generation.atom_cfg.tensor_parallel_size=1`; `Q235-ON8`: `--override policy.generation.atom_cfg.tensor_parallel_size=4 --override policy.generation.atom_cfg.gpu_memory_utilization=0.80 --env NCCL_CROSS_NIC=0`; `Q235-ON-SEP8-MX`: `--env NCCL_CROSS_NIC=0` |
 | Models and data | `bash examples/run.sh prepare <alias> --site site.yaml`: the Qwen3 models at pinned revisions; OpenMathInstruct-2 with NeMo-RL's split and chain-of-thought prompt |
 | Site file | per `atomrl/examples/site.example.yaml`, with the `rdma` section for multi-node rows |
 
@@ -143,7 +143,7 @@ The Table 4 commands for Qwen3-30B-A3B and Qwen3-8B switch the FP8 entries `F1`,
 ### 4.4 Pitfalls
 
 - Pre-build the aiter kernels on the node's disk (`AITER_JIT_DIR`); a cold compile adds 35–40 s to a step.
-- Eight nodes need `NCCL_CROSS_NIC=0`; the eight-node entries set it. On the rail-only network every data-parallel group must have the same number of GPUs on each node; uneven splits fail with `status=12`.
+- Eight nodes need `NCCL_CROSS_NIC=0`; the eight-node entries in this repository set it. On the rail-only network every data-parallel group must have the same number of GPUs on each node; uneven splits fail with `status=12`.
 - The 400 Gb/s NICs work inside a container only with the host's matching `libionic` mounted.
 - Separated rows: `PYTORCH_ALLOC_CONF=` and `PYTORCH_CUDA_ALLOC_CONF=` (`expandable_segments` off); colocated rows set `PYTORCH_CUDA_ALLOC_CONF` empty as well.
 - One compile-cache directory per layout and quantization; after changing the tuned block-FP8 GEMM table, rebuild aiter's GEMM module; the MXFP8 one needs no rebuild.

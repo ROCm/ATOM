@@ -77,12 +77,12 @@ Each row's configuration (parallel layout, how many GPUs train and how many gene
 Only equivalent optimizations count: the algorithm, the work per step and the number formats (BF16, FP8, MXFP8) stay as in the case's recipe, and only the system configuration changes. Changes are graded:
 
 - **Level A, mathematically equivalent:** parallel layout, the training / generation GPU split, expert placement, fused kernels, the weight-sync implementation.
-- **Level B, a different numerical path with the same objective (marked):** a Triton RMSNorm backward in every Qwen3-32B row, and tuned GEMM configuration tables for FP8 generation (Qwen3-8B and Qwen3-32B, 128 × 128 block scaling) and MXFP8 generation (Qwen3-32B). Checked with the gate and the train-generation agreement.
+- **Level B, a different numerical path with the same objective (marked):** a Triton RMSNorm backward in every Qwen3-32B row, and tuned GEMM configuration tables for FP8 generation (Qwen3-8B and Qwen3-32B, 128 × 128 block scaling) and MXFP8 generation (Qwen3-32B), and fp32 routing probabilities for the experts in Table 2's Qwen3-30B-A3B rows. Checked with the gate and the train-generation agreement.
 - **Level C, different training numerics:** FP8 training (Table 2, marked †: gate not passed).
 
 ## 4. Results: the four tables
 
-Throughput in tokens/s/GPU and step time in seconds, steps 3–8 of 10-step runs. "Avg gen len" is the average number of generated tokens per sample (G-Average Seq len in NeMo-RL's metrics). "Runs" is the number of counted (gate-passing) runs; † = gate not passed (section 3.2). (B) marks rows with level-B kernel changes.
+Throughput in tokens/s/GPU and step time in seconds, steps 3–8 of 10-step runs. "Avg gen len" is the average number of generated tokens per sample (G-Average Seq len in NeMo-RL's metrics). "Runs" is the number of counted (gate-passing) runs; † = gate not passed (section 3.2). (B) marks rows with level-B changes.
 
 ### 4.1 Table 1: BF16 training, BF16 generation
 
@@ -102,8 +102,8 @@ Qwen3-30B-A3B 1-step off: 12 training and 4 generation GPUs. Qwen3-235B-A22B: co
 
 | Model | Policy | GPUs | Avg gen len | Tok/s/GPU | Step (s) |
 |---|---|---|---|---|---|
-| Qwen3-30B-A3B | on-policy | 16 | 3,162 | 2,492† | 168.3 |
-| Qwen3-30B-A3B | 1-step off | 16 | 3,164 | 2,711† | 154.7 |
+| Qwen3-30B-A3B (B) | on-policy | 16 | 3,162 | 2,492† | 168.3 |
+| Qwen3-30B-A3B (B) | 1-step off | 16 | 3,164 | 2,711† | 154.7 |
 | Qwen3-8B (B) | on-policy | 8 | 3,246 | 6,115† | 140.6 |
 | Qwen3-8B (B) | 1-step off | 8 | 3,250 | 6,205† | 138.9 |
 | Qwen3-32B (B) | on-policy | 16 | 3,218 | 1,649† | 258.6 |

@@ -95,7 +95,7 @@
 | 硬件 | AMD Instinct MI355X，每台 8 卡，1–8 台 |
 | 网络 | Qwen3-30B-A3B 各行每台一张 200 Gb/s 网卡；Qwen3-32B 和 Qwen3-235B-A22B 各行每台 8 张 400 Gb/s RoCE v2 网卡（轨道式：只有同号卡的网卡互通）；Qwen3-8B 单机 |
 | 镜像 | `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`（`4ede265ad0f1`） |
-| 代码 | [report.zh.md](report.zh.md) 3.3 节的提交，用 `--atom-src ..` 挂进去 |
+| 代码 | [report.zh.md](report.zh.md) 3.3 节的提交，用 `--atom-src ..` 挂进去。下面的命令按本仓库里的条目写；测量用的提交里有三个条目不同，命令还要加：`Q32-ON`：`--override policy.generation.atom_cfg.tensor_parallel_size=1`；`Q235-ON8`：`--override policy.generation.atom_cfg.tensor_parallel_size=4 --override policy.generation.atom_cfg.gpu_memory_utilization=0.80 --env NCCL_CROSS_NIC=0`；`Q235-ON-SEP8-MX`：`--env NCCL_CROSS_NIC=0` |
 | 模型和数据 | `bash examples/run.sh prepare <别名> --site site.yaml`：固定版本的 Qwen3 模型；OpenMathInstruct-2，按 NeMo-RL 的切分和思维链 prompt |
 | 站点文件 | 照 `atomrl/examples/site.example.yaml` 写，多机的行要有 `rdma` 一节 |
 
@@ -143,7 +143,7 @@
 ### 4.4 复现时的坑
 
 - aiter 的 kernel 要预编译到节点盘（`AITER_JIT_DIR`）；冷启动现场编译会让一步多 35–40 s。
-- 8 台要设 `NCCL_CROSS_NIC=0`，8 台的条目已经设好。轨道式网络上，每个数据并行组在每台上的卡数必须相同；不对称分卡会报 `status=12`。
+- 8 台要设 `NCCL_CROSS_NIC=0`，本仓库里 8 台的条目已经设好。轨道式网络上，每个数据并行组在每台上的卡数必须相同；不对称分卡会报 `status=12`。
 - 400 Gb/s 网卡在容器里要挂宿主机配套版本的 `libionic` 才能用。
 - 训推分离的行：`PYTORCH_ALLOC_CONF=` 和 `PYTORCH_CUDA_ALLOC_CONF=`（关掉 `expandable_segments`）；共置的行也把 `PYTORCH_CUDA_ALLOC_CONF` 设空。
 - 每种布局 / 量化各用一个编译缓存目录；改了调优的 block-FP8 GEMM 表，要重编 aiter 的 GEMM 模块；MXFP8 那张不用。

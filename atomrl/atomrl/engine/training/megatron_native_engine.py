@@ -215,11 +215,14 @@ def _triton_rmsnorm_backward_only() -> bool:
 
 
 def _keep_te_rmsnorm_modules(module: torch.nn.Module) -> None:
-    """Leave standalone TE RMSNorm modules (Qwen3's per-head q / k norms) on TE.
+    """Leave every standalone TE RMSNorm module on TE, forward and backward.
 
-    TE has tuned kernels for their width, and these modules pick Triton for both
-    directions at construction under ``NVTE_USE_RMSNORM_TRITON=1``. Part of the
-    backward-only mode: call it only where ``_triton_rmsnorm_backward_only`` took.
+    Under ``NVTE_USE_RMSNORM_TRITON=1`` these modules pick Triton for both
+    directions at construction. They are Qwen3's per-head q / k norms, whose width
+    TE has tuned kernels for, and the final norm. The final norm has the hidden
+    size, so on Qwen3-32B it keeps TE's slow backward, once per micro batch. Part
+    of the backward-only mode: call it only where
+    ``_triton_rmsnorm_backward_only`` took.
     """
     for m in module.modules():
         if getattr(m, "use_rmsnorm_triton", False):

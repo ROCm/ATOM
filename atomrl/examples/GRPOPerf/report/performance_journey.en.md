@@ -62,6 +62,7 @@ The starting point is the first configuration that ran NeMo-RL's recipe after th
 | Triton RMSNorm backward (32B rows) | 0.88 → 0.05 ms per 8192 × 5120; training −6.1 s a step (on-policy +2.3%, 1-step off +4.9%) | gate and train-generation mismatch unchanged (1.016) |
 | Tuned GEMM table for 32B MXFP8 generation | generation 155.4 → 98.0 s, on-policy +22% | gate 1.04-1.05, train-generation KL at the BF16-generation level |
 | Tuned GEMM table for 8B / 32B block-FP8 generation | 32B on-policy +4.3%, 8B +1.3%; all 60 kernels in the table have error ratio 0 | both 32B FP8-generation rows pass the gate twice (medians about 1.04) |
+| fp32 routing probabilities for the experts (Table 2's 30B rows, FP8 training) | the probability-weighted SwiGLU no longer runs in fp64; router logits, softmax and top-k stay fp64 | about 4e-6 of the bf16 activations move by one ulp; used only in these rows, which are not counted |
 
 NeMo-RL's own defaults, matched and not counted as optimizations: BF16 gradient reduction (32B training −18%), RoPE and SwiGLU fusion (32B reference −12%, training −9%), DDP gradient reduction overlapped in 40M-element buckets.
 
