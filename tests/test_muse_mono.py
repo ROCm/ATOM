@@ -454,7 +454,8 @@ def test_decode_step_route_and_prepare_step_contract(muse_mods):
     # prepare_step declines when inactive / clean graph not recorded
     rt = object.__new__(muse_mods.host_runtime.MuseHostRuntime)
     rt.active = False
-    rt.recorder = SimpleNamespace(step_graph_clean=None, step_graph=None)
-    rt._clean_step_armed = False
+    rt.recorder = SimpleNamespace(
+        step_graph_clean=None, step_graph=None, clean_step_armed=False
+    )
     assert rt.prepare_step(SimpleNamespace(), SimpleNamespace()) is None
     assert rt.step_override(torch.zeros(8), 1, SimpleNamespace()) is None

@@ -12,7 +12,6 @@ from typing import NamedTuple
 import numpy as np
 import torch
 from aiter.dist.parallel_state import graph_capture
-from triton.errors import TritonError
 
 from atom.models.muse_spark.mono.config import ROWS
 from atom.mono.runtime.build_gate import GateRefused
@@ -416,46 +415,43 @@ class StepGraphRecorder:
         runners = self._adv_runners
         if key in runners:
             return runners[key]
-        try:
-            dev = self.device
+        dev = self.device
 
-            def _z(n, dtype):
-                return torch.zeros(n, dtype=dtype, device=dev)
+        def _z(n, dtype):
+            return torch.zeros(n, dtype=dtype, device=dev)
 
-            scalars_list = [int(a) for a in plan["args"][14:]]
-            real_bt_cols = scalars_list[1] if len(scalars_list) > 1 else 2
-            scratch_bt_cols = max(2, real_bt_cols, 16)
-            if scalars_list:
-                scalars_list[0] = scratch_bt_cols
-            if len(scalars_list) > 1:
-                scalars_list[1] = scratch_bt_cols
-            scratch_args = (
-                _z(3, torch.int32),
-                _z(1, torch.int32),
-                _z(ROWS - 1, torch.int64),
-                _z(ROWS, torch.int32),
-                _z(ROWS, torch.int64),
-                _z(1, torch.int32),
-                _z(ROWS, torch.int64),
-                _z(2, torch.int32),
-                _z(ROWS, torch.int64),
-                _z(ROWS, torch.int64),
-                torch.zeros((1, scratch_bt_cols), dtype=torch.int32, device=dev),
-                _z(16, torch.int32),
-                _z(1, torch.int32),
-                torch.zeros((1, 2), dtype=torch.int32, device=dev),
-            ) + tuple(scalars_list)
-            # Keep scratch alive until the raw-stream warm launch retires.
-            self._adv_warm_refs = scratch_args
-            grid = tuple(int(x) for x in plan["grid"])
-            compiled = plan["kernel"][grid](*scratch_args, **plan["kwargs"])
-            if compiled is not None:
-                if len(runners) >= 8:
-                    runners.clear()
-                runners[key] = compiled
-                return compiled
-        except (RuntimeError, TritonError):
-            logger.exception("muse_mono: device_step_advance warm compile failed")
+        scalars_list = [int(a) for a in plan["args"][14:]]
+        real_bt_cols = scalars_list[1] if len(scalars_list) > 1 else 2
+        scratch_bt_cols = max(2, real_bt_cols, 16)
+        if scalars_list:
+            scalars_list[0] = scratch_bt_cols
+        if len(scalars_list) > 1:
+            scalars_list[1] = scratch_bt_cols
+        scratch_args = (
+            _z(3, torch.int32),
+            _z(1, torch.int32),
+            _z(ROWS - 1, torch.int64),
+            _z(ROWS, torch.int32),
+            _z(ROWS, torch.int64),
+            _z(1, torch.int32),
+            _z(ROWS, torch.int64),
+            _z(2, torch.int32),
+            _z(ROWS, torch.int64),
+            _z(ROWS, torch.int64),
+            torch.zeros((1, scratch_bt_cols), dtype=torch.int32, device=dev),
+            _z(16, torch.int32),
+            _z(1, torch.int32),
+            torch.zeros((1, 2), dtype=torch.int32, device=dev),
+        ) + tuple(scalars_list)
+        # Keep scratch alive until the raw-stream warm launch retires.
+        self._adv_warm_refs = scratch_args
+        grid = tuple(int(x) for x in plan["grid"])
+        compiled = plan["kernel"][grid](*scratch_args, **plan["kwargs"])
+        if compiled is not None:
+            if len(runners) >= 8:
+                runners.clear()
+            runners[key] = compiled
+            return compiled
         return None
 
     def launch_adv_plan(self, plan) -> bool:

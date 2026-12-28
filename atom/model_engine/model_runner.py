@@ -1058,11 +1058,8 @@ def build_argmax_verify_picks(lm_head, runner) -> tuple[ArgmaxVerifyHead, int] |
     if runner is None or getattr(runner, "rejection_sampler", None) is None:
         return None
     config = runner.config
-    spec = config.speculative_config
-    if spec is None:
-        return None
     verifiers = IdVerifiers.from_spec(
-        spec,
+        config.speculative_config,
         runner.device,
         lambda: runner.forward_vars["temperatures"].gpu,
         lambda: runner.forward_vars["top_ps"].gpu,

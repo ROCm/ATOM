@@ -176,8 +176,8 @@ def test_a_mirrored_slot_waits_on_its_ready_event_and_makes_no_copy(fake_cuda):
     # no D2H: nothing was recorded or waited on the copy stream
     fake_cuda.stream.wait_stream.assert_not_called()
     assert not fake_cuda.events[0].record.called
-    # what a writer of the source waits on is the mirror's own event
-    assert done is ready
+    # no D2H copy is enqueued, so a writer of the source has nothing to wait on
+    assert done is None
     output = queue.receive()
     ready.synchronize.assert_called_once()
     assert not fake_cuda.events[0].synchronize.called

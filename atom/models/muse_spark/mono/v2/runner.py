@@ -336,10 +336,7 @@ class MuseV2Runner:
         meta = fc.attn_metadata
         if not kv or meta is None or isinstance(meta, dict):
             return False
-        try:
-            pt_full = meta.page_tables
-        except AttributeError:
-            pt_full = None
+        pt_full = getattr(meta, "page_tables", None)
         npt_full = (
             int(pt_full.shape[-1])
             if isinstance(pt_full, torch.Tensor) and pt_full.dim() >= 1
