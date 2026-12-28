@@ -59,7 +59,7 @@ def test_prefill_asm_decode_output(monkeypatch, device, layout):
     from aiter.ops import mla_sparse_prefill
 
     monkeypatch.setenv("ATOM_USE_V4_PREFILL_ASM_FOR_DECODE", "1")
-    monkeypatch.setattr(paged_decode, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(paged_decode, "get_gfx_runtime", lambda: "gfx1250")
     n, heads, dim = 3, 128, 512
     expected = torch.arange(n * heads * dim, device=device, dtype=torch.float32)
     expected = (expected % 37).to(torch.bfloat16).reshape(n, heads, dim)
@@ -117,7 +117,7 @@ def _decode_output_slice(q):
 @pytest.mark.parametrize("gfx", ["gfx942", "gfx1250"])
 @pytest.mark.parametrize("supplied_output", [False, True])
 def test_aiter_bf16_decode_output_dispatch(monkeypatch, gfx, supplied_output):
-    monkeypatch.setattr(paged_decode, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(paged_decode, "get_gfx_runtime", lambda: gfx)
     q = torch.arange(24.0).reshape(3, 2, 4)
     seen = []
 
@@ -150,7 +150,7 @@ def test_aiter_bf16_decode_output_dispatch(monkeypatch, gfx, supplied_output):
 @pytest.mark.parametrize("kv_splits", [1, 2])
 @pytest.mark.parametrize("alias_query", [False, True])
 def test_aiter_bf16_decode_direct_output_on_device(monkeypatch, kv_splits, alias_query):
-    gfx = paged_decode.get_gfx()
+    gfx = paged_decode.get_gfx_runtime()
     kernel = paged_decode.pa_decode_sparse
     seen = []
 
@@ -162,7 +162,7 @@ def test_aiter_bf16_decode_direct_output_on_device(monkeypatch, kv_splits, alias
 
     monkeypatch.setattr(paged_decode, "pa_decode_sparse", record_destination)
     if gfx == "gfx950":
-        monkeypatch.setattr(paged_decode, "get_gfx", lambda: "gfx942")
+        monkeypatch.setattr(paged_decode, "get_gfx_runtime", lambda: "gfx942")
     torch.manual_seed(41)
     n, heads, dim = 3, 16, 512
     q = torch.randn(n, heads, dim, device="cuda", dtype=torch.bfloat16)

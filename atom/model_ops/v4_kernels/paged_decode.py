@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Sparse decode attention over a unified KV pool with per-token paged indices.
 
@@ -56,7 +57,7 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.asm_guard import is_gfx1250_asm_supported
 from aiter.jit.utils.build_targets import is_gfx1250_family
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.triton.attention.pa_decode_sparse import pa_decode_sparse
 from aiter.ops.triton.utils.device_info import get_num_sms
 
@@ -714,7 +715,7 @@ def _sparse_attn_v4_paged_decode_triton(
 
     qk_scale = float(softmax_scale) * LOG2E
     _bk, num_warps, num_stages = _kernel_config(block_h)
-    cdna_version = {"gfx942": 3, "gfx950": 4}.get(get_gfx())
+    cdna_version = {"gfx942": 3, "gfx950": 4}.get(get_gfx_runtime())
     use_gluon_fused = (
         kv_splits == 1
         and not quant_kv
@@ -1240,7 +1241,7 @@ def sparse_attn_v4_paged_decode(
             and q_packed_in is not None
             and q_packed_in.shape[1] == 128
             and empty_kv_indptr is not None
-            and is_gfx1250_family(get_gfx())
+            and is_gfx1250_family(get_gfx_runtime())
             and is_gfx1250_asm_supported()
         ):
             return _sparse_attn_v4_paged_decode_prefill_asm(
@@ -1261,7 +1262,7 @@ def sparse_attn_v4_paged_decode(
                 compress_ratio=compress_ratio,
                 heads=q_packed_in.shape[1],
                 rows=q_packed_in.shape[0],
-                gfx=get_gfx(),
+                gfx=get_gfx_runtime(),
             )
             and hca_persist.layout_ok(unified_kv, unified_kv_rope)
             and hca_persist.workspace_ready(q_packed_in.device)
@@ -1292,7 +1293,7 @@ def sparse_attn_v4_paged_decode(
             split_indptr=split_indptr,
             out=out,
         )
-    gfx = get_gfx()
+    gfx = get_gfx_runtime()
     if is_gfx1250_family(gfx) or gfx.startswith("gfx94"):
         return pa_decode_sparse(
             q,

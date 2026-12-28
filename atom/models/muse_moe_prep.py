@@ -697,7 +697,7 @@ import csv
 import logging
 import os
 
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.utils.custom_register import direct_register_custom_op
 
@@ -843,7 +843,7 @@ def _why_not(ex) -> str | None:
     from atom.model_ops.moe import Mxfp4MoEMethod
 
     m = ex.quant_method
-    if get_gfx() != "gfx950" or not torch.cuda.is_available():
+    if get_gfx_runtime() != "gfx950" or not torch.cuda.is_available():
         return "not gfx950"
     if not isinstance(m, Mxfp4MoEMethod):
         return f"experts are not MXFP4 ({type(m).__name__})"

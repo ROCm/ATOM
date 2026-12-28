@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The bound that lets the Engram hash leave numpy.
 
 `NgramHashMapping.hash_layer` reduces its rolling accumulator with numpy's `%`,
@@ -56,7 +58,9 @@ class IdentityTokenizer:
         return out
 
 
-def tiny_config():
+def tiny_config(**fields):
+    """Small vocabularies, so its tables fit a test; ``fields`` overrides any
+    field but ``num_embeddings`` (V4.1-Flash's heads and row width, say)."""
     base = {
         "layer_ids": (0, 2),
         "num_embeddings": (0, 0),
@@ -67,6 +71,7 @@ def tiny_config():
         "pad_token_id": 0,
         "compressed_vocab_size": 512,
     }
+    base.update(fields)
     config = EngramConfig(**base)
     seen, totals = set(), []
     for _ in config.layer_ids:

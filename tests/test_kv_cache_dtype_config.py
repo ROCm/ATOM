@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Reject unsupported FP4 KV before a backend allocates its cache."""
 
 import ast
@@ -84,7 +86,6 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def chip(monkeypatch):
     chip = ModuleType("aiter.jit.utils.chip_info")
-    chip.get_gfx = Mock(side_effect=AssertionError("build target queried"))
     chip.get_gfx_runtime = Mock(return_value="gfx950")
     monkeypatch.setitem(sys.modules, chip.__name__, chip)
     monkeypatch.setenv("GPU_ARCHS", "gfx950;gfx1250")
@@ -149,7 +150,6 @@ def test_config_preserves_fp4_sizing_and_reports_performance(
     assert (message in caplog.text) == warns
     if warns:
         assert "--kv_cache_dtype fp8" in caplog.text
-    chip.get_gfx.assert_not_called()
     # Worker startup must not reinterpret the already sized allocation.
     worker = pickle.loads(pickle.dumps(cfg))
     worker._check_kv_cache_dtype()

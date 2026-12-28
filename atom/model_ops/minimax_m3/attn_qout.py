@@ -3,8 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3: o_proj's MXFP8 input straight from the NVFP4 sparse decode attention.
 
-On where it was measured (``kernel_served``: gfx950 with an aiter whose ``sparse_pa_nvfp4_decode`` takes
-``quant_out``; ``MiniMaxM3SparseAttention._attn_qout`` adds TP4 and the layer's own conditions).
+On where it was measured (``kernel_served``: gfx950; ``MiniMaxM3SparseAttention._attn_qout`` adds TP4 and the
+layer's own conditions).
 
 On pure-decode steps of ``ROWS`` rows the attention (aiter ``sparse_pa_nvfp4_decode(quant_out=...)``) writes the
 e4m3 codes and E8M0 scales of o_proj's input and parks them on its impl; ``oproj_input`` hands them to the
@@ -13,12 +13,11 @@ exactly as ``native_quant_linear`` would (``quantize_fp8``): the codes are byte-
 The choice is made inside the custom op at run time, so the compiled graph has one shape for every row count.
 """
 
-import functools
-import inspect
 import math
 
 import torch
 from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from atom.config import get_current_atom_config
@@ -31,24 +30,9 @@ FP8_DTYPE = dtypes.fp8
 ROWS = (8, 128)
 
 
-@functools.cache
 def kernel_served() -> bool:
-    """gfx950, and this aiter's NVFP4 sparse decode attention writes the MXFP8
-    output (``quant_out``): the arch the hand-off was validated on. False on a
-    host without a GPU (``get_gfx_runtime`` raises there; ``Config.compute_hash``
-    asks on any host)."""
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    try:
-        if get_gfx_runtime() != "gfx950":
-            return False
-    except RuntimeError:
-        return False
-    try:
-        from aiter.ops.flydsl import sparse_pa_nvfp4_decode
-    except ImportError:
-        return False
-    return "quant_out" in inspect.signature(sparse_pa_nvfp4_decode).parameters
+    """gfx950: the arch the hand-off was validated on."""
+    return get_gfx_runtime() == "gfx950"
 
 
 def _fake(attn_output: torch.Tensor, layer_name: str):

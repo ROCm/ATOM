@@ -19,7 +19,7 @@ qualify keeps the original code path.
 """
 
 import torch
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.utils.custom_register import direct_register_custom_op
 
@@ -36,7 +36,7 @@ _ones_by_device: dict[int, torch.Tensor] = {}
 def route_supported(config) -> bool:
     """Whether the FlyDSL route replaces ``muse_route`` for this model config."""
     return (
-        get_gfx() == "gfx950"
+        get_gfx_runtime() == "gfx950"
         and config.num_local_experts == EXPERTS
         and config.num_experts_per_tok == TOP_K
         and float(config.output_multiplier) == OUTPUT_MULTIPLIER

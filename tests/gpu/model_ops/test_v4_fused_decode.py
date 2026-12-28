@@ -23,7 +23,7 @@ def fused_arch(request, monkeypatch):
     if request.param:
         # CDNA4 can execute the older BF16 MFMA. Exercise its layout and K32
         # tiling against the same oracle; this is not gfx942 hardware validation.
-        monkeypatch.setattr(paged_decode, "get_gfx", lambda: "gfx942")
+        monkeypatch.setattr(paged_decode, "get_gfx_runtime", lambda: "gfx942")
 
 
 def _inputs(heads, dim, dtype, quantized=False):
@@ -170,7 +170,7 @@ def test_fused_decode_strided_channels(heads, fused_arch):
 @pytest.mark.parametrize("block_k,arch", [(16, None), (None, "gfx90a")])
 def test_fused_decode_fallback_matches_reference(block_k, arch, monkeypatch):
     if arch is not None:
-        monkeypatch.setattr(paged_decode, "get_gfx", lambda: arch)
+        monkeypatch.setattr(paged_decode, "get_gfx_runtime", lambda: arch)
     # Explicit tile overrides and unsupported devices must remain usable
     # without invoking the Gluon implementation.
     monkeypatch.setattr(paged_decode, "_paged_decode_fused_gluon_kernel", None)

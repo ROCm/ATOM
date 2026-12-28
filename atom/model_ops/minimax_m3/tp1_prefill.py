@@ -30,21 +30,9 @@ import torch
 from torch import nn
 from torch.library import Library
 
+from atom.model_ops.minimax_m3 import tp1_triton
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
-
-
-def _load_ops():
-    """The fused norm / MXFP8 quant ops (`tp1_triton`), or None without a Triton
-    that has Gluon's AMD buffer ops."""
-    try:
-        from atom.model_ops.minimax_m3 import tp1_triton as ops
-    except ImportError:
-        return None
-    return ops
-
-
-_K = _load_ops()
 
 logger = logging.getLogger("atom")
 
@@ -54,10 +42,6 @@ _E8M0 = torch.float8_e8m0fnu
 _BF16 = torch.bfloat16
 # The hidden size the fused norms are built and verified for (MiniMax-M3.1).
 _HIDDEN = 6144
-
-
-def kernels_available() -> bool:
-    return _K is not None and bool(_K.is_supported())
 
 
 def _deployment(atom_config) -> bool:
@@ -71,23 +55,18 @@ def _deployment(atom_config) -> bool:
     )
 
 
-def path_enabled(atom_config) -> bool:
-    """`_deployment` with the ops (a compile cache key factor)."""
-    return _deployment(atom_config) and kernels_available()
-
-
 def model_enabled(atom_config, hidden_size: int) -> bool:
-    """Whether a MiniMax-M3 model runs its stage's layers here: `path_enabled`,
-    hidden 6144, and no DP, DP attention, PCP, Ulysses SP, indexer CP or plugin
-    mode (whose attention forward is patched). Logs when only the ops miss."""
+    """Whether a MiniMax-M3 model runs its stage's layers here: `_deployment`
+    on a gfx950 GPU, hidden 6144, and no DP, DP attention, PCP, Ulysses SP,
+    indexer CP or plugin mode (whose attention forward is patched). Logs when
+    only the GPU misses."""
     from atom.distributed.indexer_cp import indexer_cp_enabled
     from atom.plugin.prepare import is_plugin_mode
 
     if not _deployment(atom_config):
         return False
-    if not kernels_available():
-        need = "a Triton with Gluon's AMD buffer ops" if _K is None else "a gfx950 GPU"
-        logger.info(f"MiniMax-M3 TP1 prefill path off: it needs {need}")
+    if not tp1_triton.is_supported():
+        logger.info("MiniMax-M3 TP1 prefill path off: it needs a gfx950 GPU")
         return False
     return (
         hidden_size == _HIDDEN
@@ -150,7 +129,7 @@ def quant_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """`quantize_fp8` of a contiguous [m, k] bf16 activation, in one kernel."""
     xq, xs = _empty_mxfp8(*x.shape, x.device)
     if x.shape[0]:
-        _K.mx8_quant(x, xq, xs, False)
+        tp1_triton.mx8_quant(x, xq, xs, False)
     return xq, xs
 
 
@@ -205,8 +184,8 @@ def _norm_mxfp8(
     res_out = torch.empty_like(residual)
     xq, xs = _empty_mxfp8(m, h, residual.device)
     if m:
-        _K.norm_mx(
-            _K.NORM_INPUT_MX8 if shared is None else _K.NORM_FOLD_MX8,
+        tp1_triton.norm_mx(
+            tp1_triton.NORM_INPUT_MX8 if shared is None else tp1_triton.NORM_FOLD_MX8,
             x.contiguous(),
             shared,
             residual.contiguous(),
@@ -252,8 +231,8 @@ def _norm_moe_input(
     res_out = torch.empty_like(residual)
     q8, s8 = _empty_mxfp8(m, h, residual.device)
     if m:
-        _K.norm_mx(
-            _K.NORM_POST_BF16_MX8,
+        tp1_triton.norm_mx(
+            tp1_triton.NORM_POST_BF16_MX8,
             x.contiguous(),
             None,
             residual.contiguous(),
@@ -293,8 +272,8 @@ def _materialize(routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
     m, h = routed.shape
     out = torch.empty_like(routed)
     if m:
-        _K.norm_mx(
-            _K.NORM_FOLD_H,
+        tp1_triton.norm_mx(
+            tp1_triton.NORM_FOLD_H,
             routed,
             shared,
             None,

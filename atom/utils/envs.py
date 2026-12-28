@@ -1985,8 +1985,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holds nearly every CU for ~2.7 ms, starving the compute stream it is
     # meant to overlap. 32 keeps the gather at ~2.8 ms and frees the CUs.
     # The kernel strides over its rows, so the rows are the same at any cap.
-    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) is never capped,
-    # nor is the vLLM plugin's lookup (it forks on every step, decode too).
+    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) reads the rows in
+    # the snapshot's own launch, which this does not size; the vLLM plugin's
+    # lookup (it forks on every step, decode too) is never capped.
     # 0 removes the cap; a negative or non-integer value warns and keeps 32.
     "ATOM_ENGRAM_UVA_SIDE_PROGRAMS": lambda: _nonnegative_int_env(
         "ATOM_ENGRAM_UVA_SIDE_PROGRAMS", 32
@@ -2179,7 +2180,7 @@ def __getattr__(name: str):
 # HF_HUB_ENABLE_HF_TRANSFER      — HuggingFace fast transfers
 # NCCL_DEBUG, NCCL_TIMEOUT        — NCCL diagnostics
 # FLA_COMPILER_MODE, FLA_CI_ENV,
-#   FLA_GDN_FIX_BT, FLA_USE_CUDA_GRAPH,
+#   FLA_GDN_FIX_BT,
 #   FLA_TRIL_PRECISION             — FLA ops library
 # VLLM_PP_LAYER_PARTITION         — vLLM legacy (still active in models/utils.py)
 # VLLM_USE_MODELSCOPE             — vLLM legacy (benchmarks)

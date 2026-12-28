@@ -155,7 +155,7 @@ def install_fake_aiter(monkeypatch) -> SimpleNamespace:
     package = types.ModuleType("aiter")
     package.dtypes = _FakeAiterDtypes(state)
     chip_info = types.ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx = lambda: state.gfx
+    chip_info.get_gfx_runtime = lambda: state.gfx
     for name, module in (
         ("aiter", package),
         ("aiter.jit", types.ModuleType("aiter.jit")),

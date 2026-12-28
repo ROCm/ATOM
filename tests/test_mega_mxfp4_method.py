@@ -51,7 +51,7 @@ def _mxfp4_method(monkeypatch, gfx, fp8_activations):
     monkeypatch.setattr(
         moe_mod, "get_current_atom_config", lambda: SimpleNamespace(eplb_enable=False)
     )
-    monkeypatch.setattr(moe_mod, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(moe_mod, "get_gfx_runtime", lambda: gfx)
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE", False)
     monkeypatch.setattr(moe_mod.envs, "ATOM_MOE_GU_ITLV", False)
@@ -102,7 +102,7 @@ def test_eplb_controls_effective_triton_backend(
 ):
     config = SimpleNamespace(eplb_enable=eplb_enabled)
     monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
-    monkeypatch.setattr(moe_mod, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(moe_mod, "get_gfx_runtime", lambda: "gfx942")
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE", True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE_DECODE", True)

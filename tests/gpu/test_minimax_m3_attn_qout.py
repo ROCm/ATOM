@@ -16,7 +16,7 @@ unfused path, the bf16 attention output quantized by ``quantize_fp8`` (what
   codes of the new inputs (not the captured ones).
 
 Pages, queries and the selection come from ``test_minimax_m3_nvfp4_read``'s ``Case``.
-Needs gfx950 and an aiter whose ``sparse_pa_nvfp4_decode`` takes ``quant_out``.
+Needs gfx950 (``attn_qout.kernel_served``).
 """
 
 from types import SimpleNamespace
@@ -25,18 +25,6 @@ import pytest
 import torch
 
 pytestmark = pytest.mark.arch("gfx950")
-
-
-@pytest.fixture(autouse=True)
-def _quant_out_served():
-    """``attn_qout.kernel_served``, asked at run time on the arch the marker
-    above admits."""
-    from atom.model_ops.minimax_m3 import attn_qout
-
-    assert (
-        attn_qout.kernel_served()
-    ), "this aiter's sparse_pa_nvfp4_decode takes no quant_out"
-
 
 LAYER = "model.layers.0.self_attn.attn"
 

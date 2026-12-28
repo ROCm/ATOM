@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU coverage for ATOM's communication-fused MoE integration.
 
 The TP8 numerical/kernel coverage lives in AITer's
@@ -1639,7 +1641,7 @@ def test_mega_slots_follow_layer_construction(
     parallel = _moe_parallel(monkeypatch, atom_modules, tp=1, dp=2, ep=True)
     monkeypatch.setattr(moe.FusedMoEParallelConfig, "make", lambda *_: parallel)
     monkeypatch.setattr(moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
-    monkeypatch.setattr(moe, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(moe, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(
         moe,
         "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",

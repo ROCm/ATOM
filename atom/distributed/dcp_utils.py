@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """Decode Context Parallel (DCP) distributed-access helpers (ATOM native mode).
 
 Wraps the DCP world size (ATOM config) and process group (aiter parallel
@@ -231,6 +232,6 @@ def dcp_prefill_merge_bf16_ok() -> bool:
     free: it doubles this collective's bytes, costing ~18% end-to-end wall
     clock on the gfx950 200-shot run.
     """
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx() == "gfx950"
+    return get_gfx_runtime() == "gfx950"

@@ -18,18 +18,17 @@ PULL = "AITER_FLY_AR_PULL"
 
 
 @pytest.mark.parametrize(
-    "tp,arch,runtime,build,expected",
+    "tp,arch,runtime,expected",
     [
-        (4, "MiniMaxM3ForCausalLM", "gfx950", "gfx950", True),
-        (4, "MiniMaxM3ForCausalLM", "gfx950", "gfx942", True),  # the live GPU decides
-        (4, "MiniMaxM3ForCausalLM", "gfx942", "gfx950", False),
-        (8, "MiniMaxM3ForCausalLM", "gfx950", "gfx950", False),
-        (4, "LlamaForCausalLM", "gfx950", "gfx950", False),
+        (4, "MiniMaxM3ForCausalLM", "gfx950", True),
+        (4, "MiniMaxM3ForCausalLM", "gfx942", False),
+        (8, "MiniMaxM3ForCausalLM", "gfx950", False),
+        (4, "LlamaForCausalLM", "gfx950", False),
     ],
 )
-def test_default(monkeypatch, tp, arch, runtime, build, expected):
+def test_default(monkeypatch, tp, arch, runtime, expected):
     chip = types.ModuleType("aiter.jit.utils.chip_info")
-    chip.get_gfx_runtime, chip.get_gfx = (lambda: runtime), (lambda: build)
+    chip.get_gfx_runtime = lambda: runtime
     monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip)
     hf = SimpleNamespace(architectures=[arch], model_type="", text_config=None)
     cfg = SimpleNamespace(tensor_parallel_size=tp, hf_config=hf)

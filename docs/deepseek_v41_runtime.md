@@ -214,8 +214,33 @@ no-EP GPU benchmark results with fixed acceptance length 3.51.
 
 The [chat and tool protocol](deepseek_v41_protocol.md) and
 [vision and multimodal chunking](deepseek_v41_vision.md) are enabled
-independently of speculation. Host Engram lookup still reads final GPU IDs on
-the CPU; moving the lookup to HBM and fusing it further is future work.
+independently of speculation.
+
+## Engram lookup
+
+Engram hashes a step's row ids on the device and reads their rows from this
+rank's page-locked shard of the hash tables over UVA; the tables stay in host
+memory (`ATOM_ENGRAM_UVA=0` gathers the rows on the host instead). A decode
+step, and a step in a graph window kept on one stream, looks its rows up in
+the snapshot's own launch: the launch that freezes the lookbacks also hashes
+this rank's heads and reads their rows (`engram_snapshot`'s `gather`), and
+staging publishes them on the compute stream (`EngramStaging.start`). A forked
+lookup (a prefill overlapping the early layers, and the vLLM plugin's every
+step) hashes the row ids in the snapshot and reads them with the UVA gather on
+the side stream. A step the decode round serves only advances the cursor.
+
+## Verify steps
+
+A verify step is staged before the previous step's verdict is known, its
+requests at tentative heads (`_prepare_step`), and moved to the verdict's
+heads before the step is published (`_settle_heads`), at any batch size. A
+step whose Engram rows the forward looks up settles in `take_spec_status`; any
+other step settles in `prepare_model_inputs`, which reads where its requests
+start. Either restages only what a request's start decides: the positions,
+visible counts and the step planners' tables over them (`stage_positions`),
+and the compress plans' positions and boundary rows, moved in place
+(`move_compress_plans`). Nothing else the step staged depends on where its
+requests start.
 
 ## Data-parallel attention
 

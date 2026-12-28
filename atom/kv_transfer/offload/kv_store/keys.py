@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Object keys for KV chunks: a layout namespace, a rank, and a prefix hash.
 
@@ -97,7 +98,7 @@ def kv_storage_formats(config: Any) -> dict[str, str]:
     A name AITER does not know (``fp4``) stands as it is.
     """
     from aiter import dtypes
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
     def resolve(name: Any) -> str:
         return str(dtypes.d_dtypes.get(str(name), name))
@@ -105,7 +106,7 @@ def kv_storage_formats(config: Any) -> dict[str, str]:
     kv_cache_dtype = getattr(config, "kv_cache_dtype", "auto")
     index_cache_dtype = getattr(config, "index_cache_dtype", None)
     return {
-        "gfx": str(get_gfx()),
+        "gfx": str(get_gfx_runtime()),
         "kv_cache": resolve(kv_cache_dtype),
         "index_cache": resolve(
             kv_cache_dtype if index_cache_dtype is None else index_cache_dtype
