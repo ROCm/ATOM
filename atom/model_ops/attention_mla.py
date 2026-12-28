@@ -3014,7 +3014,11 @@ class MLAAttention(nn.Module):
                         "K3.1 sparse MLA prefill: unsupported call (fp8 KV, no LSE, no head groups)"
                     )
                 o_kw = {}
-                if _k31_kern.ofp8:
+                if (  # the V-up then takes the fp8 W_V branch, which hands it the scales
+                    _k31_kern.ofp8
+                    and self.W_V_scale is not None
+                    and not is_rocm_aiter_fp4bmm_enabled()
+                ):
                     # Hook ofp8: o leaves the kernel in fp8 with the V-up's
                     # per-128 group scales (the V-up's own quant, same bits);
                     # _v_up_proj takes the scales.
