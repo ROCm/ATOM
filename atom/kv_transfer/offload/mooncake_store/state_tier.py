@@ -690,15 +690,17 @@ class MooncakeStoreStateConnector(
         # Guards the queue and the batch out: a finished batch sends the next
         # from the remove thread, so an idle engine still drains the queue.
         self._remove_lock = threading.Lock()
-        self._remove_queue: dict[int, None] = {}
+        # An image -> the times this removal of it was refused, a list of its own.
+        self._remove_queue: dict[int, list[int]] = {}
         self._remove_inflight: Future | None = None
         # ATOM_STATE_TIER_DROP_RETRY_S: the images whose removal is not over here,
-        # with the times it was refused, and when to ask for a refused one again
-        # (an entry whose image left the first table meanwhile is void). The
-        # batches then run on the tier's store thread, among its stores.
+        # with that list, and when to ask for a refused one again. An answer or a
+        # due time with another list than the table's is of a removal before the
+        # image was stored again, and void. The batches then run on the tier's
+        # store thread, among its stores.
         self._remove_retry_s = state_drop_retry_s()
-        self._removing: dict[int, int] = {}
-        self._remove_again: deque[tuple[float, int]] = deque()
+        self._removing: dict[int, list[int]] = {}
+        self._remove_again: deque[tuple[float, int, list[int]]] = deque()
         self.state_images_removed = 0
         self.state_image_removes_refused = 0
         self.state_image_removes_dropped = 0
@@ -814,9 +816,9 @@ class MooncakeStoreStateConnector(
                 if len(self._remove_queue) >= _REMOVE_QUEUE_CAP:
                     self.state_image_removes_dropped += 1
                 else:
-                    self._remove_queue[int(h)] = None
+                    self._remove_queue[int(h)] = refused = [0]
                     if self._remove_retry_s >= 0:
-                        self._removing[int(h)] = 0
+                        self._removing[int(h)] = refused
             # An image this step stores again is live: its queued removal
             # must not run after the new put.
             for op, _units in stores:
@@ -824,45 +826,46 @@ class MooncakeStoreStateConnector(
                 self._removing.pop(op.prefix_hash, None)
         self._send_removes()
 
-    def _ask_again(self, batch: list[int], codes: list[int]) -> None:
+    def _ask_again(self, batch: Mapping[int, list[int]], codes: list[int]) -> None:
         """File a batch's answers: a part still there, as a rule for a read lease
         on it, is asked for again once that has run out, unless the image was
-        stored again meanwhile or was asked for `_REMOVE_ASKS` times."""
+        stored again since the batch went out or was asked for `_REMOVE_ASKS`
+        times."""
         at = time.monotonic() + self._remove_retry_s
         with self._remove_lock:
-            for h, code in zip(batch, codes):
-                refused = self._removing.pop(h, None)
-                if refused is None or code in (0, store_client.OBJECT_NOT_FOUND):
+            for (h, refused), code in zip(batch.items(), codes):
+                if self._removing.get(h) is not refused:
                     continue
-                if refused + 1 >= _REMOVE_ASKS:
+                if code not in (0, store_client.OBJECT_NOT_FOUND):
+                    refused[0] += 1
+                    if refused[0] < _REMOVE_ASKS:
+                        self._remove_again.append((at, h, refused))
+                        continue
                     self.state_image_removes_given_up += 1
-                else:
-                    self._removing[h] = refused + 1
-                    self._remove_again.append((at, h))
+                del self._removing[h]
 
     def _send_removes(self) -> None:
         with self._remove_lock:
             now = time.monotonic()
             while self._remove_again and self._remove_again[0][0] <= now:
-                h = self._remove_again.popleft()[1]
-                if h in self._removing:
-                    self._remove_queue[h] = None
+                _, h, refused = self._remove_again.popleft()
+                if self._removing.get(h) is refused:
+                    self._remove_queue[h] = refused
                     self.state_image_removes_retried += 1
             inflight = self._remove_inflight
             if (inflight is not None and not inflight.done()) or not self._remove_queue:
                 return
             if self._removes_closed:
                 return
-            batch = list(self._remove_queue)
-            self._remove_queue.clear()
+            batch, self._remove_queue = self._remove_queue, {}
             try:
                 if self._remove_retry_s >= 0:
-                    future = self._state_tier.submit_remove(batch)
+                    future = self._state_tier.submit_remove(list(batch))
                 else:
                     if self._remove_executor is None:
                         self._remove_executor = DaemonExecutor("state-remove")
                     future = self._remove_executor.submit(
-                        self._state_tier.codec.remove_many, batch
+                        self._state_tier.codec.remove_many, list(batch)
                     )
             except RuntimeError:
                 # The OS refused the thread (a thread or pids limit). Never
@@ -881,7 +884,7 @@ class MooncakeStoreStateConnector(
             self._remove_inflight = future
         future.add_done_callback(partial(self._note_removes, batch=batch))
 
-    def _note_removes(self, future, batch=()) -> None:
+    def _note_removes(self, future, batch: Mapping = MappingProxyType({})) -> None:
         if future.cancelled():  # the tier closed before the batch ran
             return
         failure = future.exception()

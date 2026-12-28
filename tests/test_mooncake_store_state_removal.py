@@ -238,7 +238,7 @@ def test_a_store_of_the_image_ends_its_removal(k3_worker, monkeypatch, clock):
     assert codec.put(1, [0, 1])
     codec.touch(1)
     _step(worker, removes=[1])
-    assert worker._removing == {1: 1}
+    assert worker._removing == {1: [1]}
     _step(worker, stores=[(StateStoreOperationId(1, 1), [0, 1])])
     clock.now += 10 * RETRY_S
     _step(worker)
@@ -257,6 +257,52 @@ def test_a_store_of_the_image_ends_its_removal(k3_worker, monkeypatch, clock):
     clock.now += RETRY_S
     _step(worker)
     assert len(_asked(store)) == 2 and codec.key(1) in store.objects
+
+
+def test_an_answer_is_of_the_removal_it_was_asked_for(k3_worker, monkeypatch, clock):
+    """The Store takes so long that the image is stored again and moved past again
+    before the first removal is answered. That answer says nothing of the second
+    removal: refused, it has to be asked for again too."""
+    _switch(monkeypatch)
+    worker, _backend, store = k3_worker()
+    codec, thread = worker._state_tier.codec, worker._state_tier._store_executor
+    assert codec.put(1, [0, 1])
+    gate = threading.Event()
+    thread.submit(gate.wait, WAIT_S)
+    worker._remove_states(SimpleNamespace(state_removes=[1], state_stores=[]))
+    op = StateStoreOperationId(1, 1)
+    worker._remove_states(
+        SimpleNamespace(state_removes=[], state_stores=[(op, [0, 1])])
+    )
+    thread.submit(codec.put, 1, [0, 1])
+    thread.submit(codec.touch, 1)
+    worker._remove_states(SimpleNamespace(state_removes=[1], state_stores=[]))
+    gate.set()
+    _idle(worker)
+    assert codec.key(1) in store.objects and _counts(worker) == (1, 1, 0, 0)
+    clock.now += RETRY_S
+    _step(worker)
+    assert codec.key(1) not in store.objects and not worker._removing
+
+
+def test_a_due_time_is_of_the_removal_that_was_refused(k3_worker, monkeypatch, clock):
+    """An image stored again and moved past again sooner than a retry is due."""
+    _switch(monkeypatch, delay_s=1.0)
+    worker, _backend, store = k3_worker()
+    codec = worker._state_tier.codec
+    assert codec.put(1, [0, 1])
+    codec.touch(1)
+    _step(worker, removes=[1])
+    _step(worker, stores=[(StateStoreOperationId(1, 1), [0, 1])])
+    clock.now += RETRY_S / 2
+    codec.touch(1)
+    _step(worker, removes=[1])
+    clock.now += RETRY_S / 2
+    _step(worker)
+    assert len(_asked(store)) == 2, "nothing is asked before the lease has run out"
+    clock.now += RETRY_S / 2
+    _step(worker)
+    assert len(_asked(store)) == 3 and codec.key(1) not in store.objects
 
 
 def test_a_store_runs_behind_the_removals_asked_before_it(k3_worker, monkeypatch):
