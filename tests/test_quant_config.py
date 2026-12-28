@@ -350,6 +350,20 @@ class TestGenericParser:
         assert result.global_spec.quant_dtype == FP8
         assert result.routed_expert_spec is None
 
+    def test_other_moe_quant_algo_keeps_global_spec_for_experts(self):
+        result = GenericParser().parse(
+            {
+                "quant_method": "mxfp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [1, 32],
+                "moe_quant_algo": "FP8",
+                "moe_quant_format": "nvfp4-pack-quantized",
+            }
+        )
+
+        assert result.global_spec.quant_dtype == FP8
+        assert result.routed_expert_spec is None
+
     @pytest.mark.parametrize("model_class", [None, type("NoExpertPattern", (), {})])
     def test_model_without_routed_expert_pattern_keeps_global_spec(self, model_class):
         # SGLang's prepare helpers and most models pass no pattern: their

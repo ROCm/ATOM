@@ -38,11 +38,9 @@ def _has_multimodal_input(prompt) -> bool:
     )
 
 
-def validate_dflash2_prompt(speculative_config, prompt) -> None:
+def validate_dflash2_prompt(prompt) -> None:
     """Reject DFlash2 multimodal input before an EngineCore request is made."""
-    if is_dflash2_speculative_config(speculative_config) and _has_multimodal_input(
-        prompt
-    ):
+    if _has_multimodal_input(prompt):
         raise ValueError(
             "DFlash2 is text-only; use the non-speculative target for multimodal input"
         )
@@ -72,7 +70,7 @@ def apply_vllm_dflash2_input_processor_patch() -> bool:
 
             def guarded_process_inputs(request_id, prompt, *args, **kwargs):
                 try:
-                    validate_dflash2_prompt(speculative_config, prompt)
+                    validate_dflash2_prompt(prompt)
                 except ValueError as exc:
                     raise VLLMValidationError(str(exc)) from None
                 return process_inputs(request_id, prompt, *args, **kwargs)

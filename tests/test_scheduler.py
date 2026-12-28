@@ -3525,7 +3525,6 @@ class _DSparkSpecConfig:
         from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
         self.block_drafter_profile = DSPARK_BLOCK_DRAFTER
-        self.draft_model_hf_config = None
 
     def use_dspark(self) -> bool:
         return True

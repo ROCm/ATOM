@@ -42,7 +42,6 @@ def scheduler(
             SimpleNamespace(
                 num_speculative_tokens=width - 1,
                 block_drafter_profile=DSPARK_BLOCK_DRAFTER,
-                draft_model_hf_config=None,
             )
             if width > 1
             else None

@@ -372,7 +372,6 @@ def test_decode_reserve_counts_the_draft_lookahead_once(
             num_speculative_tokens=3,
             use_dspark=lambda: True,
             block_drafter_profile=DSPARK_BLOCK_DRAFTER,
-            draft_model_hf_config=None,
         ),
         options={"enabled": True, "num_reserved_decode_tokens": 8},
     )
@@ -418,7 +417,6 @@ def test_decode_reserve_counts_the_draft_lookahead_once(
                 num_speculative_tokens=3,
                 use_dspark=lambda: True,
                 block_drafter_profile=DSPARK_BLOCK_DRAFTER,
-                draft_model_hf_config=None,
             ),
             8,
         ),
@@ -745,7 +743,6 @@ def test_speculative_first_decode_uses_existing_lookahead(build, chunked):
             num_speculative_tokens=3,
             use_dspark=lambda: True,
             block_drafter_profile=DSPARK_BLOCK_DRAFTER,
-            draft_model_hf_config=None,
         ),
     )
     a, b = request(), request()
@@ -1476,7 +1473,6 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
                     num_speculative_tokens=3,
                     use_dspark=lambda: True,
                     block_drafter_profile=DSPARK_BLOCK_DRAFTER,
-                    draft_model_hf_config=None,
                 ),
             ]
         ),
@@ -1588,7 +1584,6 @@ def test_the_probes_leave_a_receives_lookahead_to_its_first_decode(
             num_speculative_tokens=3,
             use_dspark=lambda: True,
             block_drafter_profile=DSPARK_BLOCK_DRAFTER,
-            draft_model_hf_config=None,
         ),
     )
     assert sched.block_manager.draft_lookahead_blocks(8) == 1

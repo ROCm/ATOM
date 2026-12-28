@@ -6,7 +6,7 @@ Larger Qwen3.5 variants (e.g. 397B) keep the default vLLM plugin paths.
 
 from __future__ import annotations
 
-from atom.config import maybe_get_current_atom_config
+from atom.config import get_current_atom_config
 
 # Qwen3.5-35B-A3B text config fingerprint (distinct from 397B-A17B).
 _QWEN35_35B_A3B_HIDDEN = 2048
@@ -15,7 +15,7 @@ _QWEN35_35B_A3B_EXPERTS = 256
 
 
 def _qwen35_text_config():
-    atom_config = maybe_get_current_atom_config()
+    atom_config = get_current_atom_config()
     if atom_config is None:
         return None
     hf_config = atom_config.hf_config
@@ -24,14 +24,12 @@ def _qwen35_text_config():
 
 
 def is_qwen35_vllm_plugin_model() -> bool:
-    atom_config = maybe_get_current_atom_config()
-    if (
-        atom_config is None
-        or atom_config.plugin_config is None
-        or not atom_config.plugin_config.is_vllm
-    ):
-        return False
     try:
+        atom_config = get_current_atom_config()
+        if atom_config is None or not getattr(
+            atom_config.plugin_config, "is_vllm", False
+        ):
+            return False
         archs = getattr(atom_config.hf_config, "architectures", None) or []
         qwen35_archs = {
             "Qwen3_5MoeForConditionalGeneration",
@@ -49,10 +47,7 @@ def is_qwen35_vllm_plugin_model() -> bool:
 
 
 def is_qwen35_35b_a3b_vllm_plugin_model() -> bool:
-    """True for Qwen3.5-35B-A3B hybrid models under the vLLM plugin.
-
-    Gates both the Qwen3.5 attention patch and the MoRI dispatch trim.
-    """
+    """True for Qwen3.5-35B-A3B hybrid models under the vLLM plugin."""
     if not is_qwen35_vllm_plugin_model():
         return False
     try:
