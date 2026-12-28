@@ -3,11 +3,30 @@
 
 """The compile cache key must change with every value baked into the graph."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from atom.config import Config
+
+
+@pytest.fixture(autouse=True)
+def _gpu_probes_off(monkeypatch):
+    """The hash asks the installed AITER and the MiniMax-M3 kernels what they
+    serve; here they answer False unless a test sets them. In an image without a
+    GPU, AITER's FP8 dtype does not resolve, and importing those kernels raises
+    in `torch.finfo`."""
+    from atom import config
+
+    monkeypatch.setattr(config, "_aiter_has_tp_small_moe", lambda: False)
+    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
+    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: False)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_ops.minimax_m3.tp1_prefill",
+        SimpleNamespace(path_enabled=lambda cfg: False),
+    )
 
 
 def _hash(**overrides):
