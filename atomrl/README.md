@@ -17,7 +17,7 @@ for rollout and [Lumen](lumen) for training.
 | **Multi-node async** | **2.3×** faster to step 30 (47 vs 108 min), AIME24 0.225 vs 0.228 | Same model and data on 2×8 MI355X (8 training + 8 rollout GPUs) vs 4 + 4 on one node; RCCL weight sync over RoCE |
 | **ATOM rollout** | **1.9×** faster per step than vLLM (56.7 vs 106.7 s) at the same train/rollout alignment (`k3_kl` 0.00153 vs 0.00144, within run-to-run spread) | Qwen3-30B-A3B DAPO, 4k-response smoke, 8× MI355X |
 | **Diffusion RL** | Validation reward **0.978** at step 300 (official best 0.975); **0.523** images/GPU/s vs 0.517 for the official run on 4× H200 | Qwen-Image (20B) full-parameter FlowGRPO, 8× MI350X |
-| **Reproducibility** | 15 examples and the unit-test suite pass against recorded references in the published release image | One command per example; see [release validation](release/VALIDATION.md) |
+| **Reproducibility** | 15 examples and the unit-test suite (without the GPU tests of DeepSeek-V4.1's fused kernels) pass against recorded references in the published release image | One command per example; see [release validation](release/VALIDATION.md) |
 
 ## News
 

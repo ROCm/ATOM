@@ -20,7 +20,7 @@ import pytest
 import torch
 from atomrl.models.deepseek_v41 import ops
 from atomrl.models.deepseek_v41.config import DSV41Config
-from atomrl.models.deepseek_v41.model import DSV41Model, QuantPoints
+from atomrl.models.deepseek_v41.model import DSV41Model, Gate, QuantPoints
 
 _REF_DIR = Path(__file__).parent / "reference"
 _REF_MODULES = ("model", "engram", "kernel", "image_processor", "vision")
@@ -378,6 +378,24 @@ def test_backward_reaches_every_trainable_parameter_but_the_indexer(pair):
     assert all(
         torch.isfinite(p.grad).all() for p in trainable.values() if p.grad is not None
     )
+
+
+def test_an_unpicked_expert_whose_score_underflows_leaves_the_gradients_finite():
+    gate = Gate(_config((0, 0)))
+    logits = torch.tensor([1.0, -200.0, 2.0, 0.5, -1.0, 0.0, -2.0, -3.0])
+    assert torch.nn.functional.softplus(logits[1]) == 0
+    with torch.no_grad():
+        gate.weight.zero_()[:, 0] = logits
+        gate.bias.zero_()
+    x = torch.zeros(1, TINY["dim"]).index_fill_(1, torch.tensor([0]), 1.0)
+    x.requires_grad_()
+
+    weights, indices = gate(x)
+    weights[0, 0].backward()
+
+    assert sorted(indices[0].tolist()) == [0, 2]
+    assert torch.isfinite(x.grad).all() and x.grad.any()
+    assert torch.isfinite(gate.weight.grad).all() and gate.weight.grad.any()
 
 
 def test_quantization_points_can_be_switched_off(pair):

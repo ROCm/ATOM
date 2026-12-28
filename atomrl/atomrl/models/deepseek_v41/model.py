@@ -450,7 +450,10 @@ class Gate(nn.Module):
         elif self.score_func == "sigmoid":
             scores = scores.sigmoid()
         else:
-            scores = F.softplus(scores).sqrt()
+            # softplus is exactly 0 below about -104, where sqrt's gradient is NaN even for an
+            # expert that is not picked
+            tiny = torch.finfo(torch.float32).tiny
+            scores = F.softplus(scores).clamp_min(tiny).sqrt()
         indices = ops.topk(scores + self.bias, self.topk, dim=-1)[1]
         weights = scores.gather(1, indices)
         if self.norm_topk_prob and self.topk > 1:
