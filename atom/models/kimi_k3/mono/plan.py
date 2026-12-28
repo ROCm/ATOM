@@ -78,16 +78,18 @@ def step_shape(metadata, rows: int) -> tuple[int | None, str]:
     if index.dtype != torch.int32 or index.stride(-1) != 1:
         return None, f"slot table {index.dtype} stride {index.stride(-1)}"
     qlen = index.size(-1)
-    if qlen_refusal(qlen):
-        return None, qlen_refusal(qlen)
+    refusal = qlen_refusal(qlen)
+    if refusal:
+        return None, refusal
     if metadata.num_spec_decodes * qlen != rows:
         return None, (
             f"{metadata.num_spec_decodes} requests x {qlen} tokens != {rows} rows"
         )
     if rows != metadata.num_actual_tokens:
         return None, f"{rows} rows != num_actual_tokens {metadata.num_actual_tokens}"
-    if width_refusal(rows):
-        return None, width_refusal(rows)
+    refusal = width_refusal(rows)
+    if refusal:
+        return None, refusal
     accepted = metadata.num_accepted_tokens
     if accepted is None or accepted.dtype != torch.int32:
         return None, "no int32 num_accepted_tokens"
@@ -109,8 +111,9 @@ def _plain_decode_shape(metadata, rows: int) -> tuple[int | None, str]:
         return None, f"{metadata.num_decodes} requests != {rows} rows"
     if rows != metadata.num_actual_tokens:
         return None, f"{rows} rows != num_actual_tokens {metadata.num_actual_tokens}"
-    if width_refusal(rows):
-        return None, width_refusal(rows)
+    refusal = width_refusal(rows)
+    if refusal:
+        return None, refusal
     return 1, ""
 
 

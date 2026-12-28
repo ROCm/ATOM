@@ -265,10 +265,18 @@ def test_a_cache_holds_every_file_its_builds_import(cache, modules, keys_of, bui
     """A file the builders or their launchers import outside the cache's
     sources (``build_key.import_closure``) would let an edit there load the
     stale entry: the constants every mono kernel bakes from ``model_ops``
-    (``mono/device/mx.py``'s) among them, and Kimi-K3's MLA folds, which its
+    (``mono/device/mx.py``'s) among them, aiter's FlyDSL helpers the kernels
+    are traced with (``mono/device/lane_max.py``'s ``dpp_utils``, MiniMax-M3's
+    activation and index-score helpers), and Kimi-K3's MLA folds, which its
     K2 builder imports when it builds one."""
     reached = reached_files(cache, modules, keys_of())
     assert any(f.endswith("blockscale_kernels/quantization.py") for f in reached)
+    aiter_kernels = {
+        f.rpartition("/")[2] for f in reached if "/aiter/ops/flydsl/kernels/" in f
+    }
+    assert "dpp_utils.py" in aiter_kernels
+    m3_helpers = {"act.py", "minimax_m3_index_score.py", "sparse_pa_nvfp4_common.py"}
+    assert (m3_helpers <= aiter_kernels) == (cache is m3_aot.KERNELS)
     folds = any(f.endswith("kimi_k3/mono/kernels/layer_folds.py") for f in reached)
     assert folds == (cache is k3_aot.KERNELS)
     assert reached - sources(cache) == set()

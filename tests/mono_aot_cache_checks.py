@@ -6,9 +6,10 @@ the GPU stack, for the compile-only tests of the caches
 (tests/compile_only/test_mono_runner_aot_builders.py,
 tests/compile_only/test_deepseek_v41_mono_runner_aot.py):
 
-- ``reached_files``: the files of the ``atom`` modules the cache's builder
-  modules and its keys' launchers import, recorded as the imports run in a
-  process of its own, short of the host modules (``is_host_module``), as
+- ``reached_files``: the files of the ``atom`` and ``aiter`` modules
+  (``build_key.CLOSURE_PACKAGES``) the cache's builder modules and its keys'
+  launchers import, recorded as the imports run in a process of its own,
+  short of the host modules (``is_host_module``), as
   ``build_key.import_closure`` reads them from the text. A file it does not
   list is one an edit to would load a stale entry;
 - ``builds``: a key built by the preloader's build process
@@ -22,13 +23,14 @@ import pickle
 import subprocess
 import sys
 
-from atom.mono.plan.build_key import is_host_module
+from atom.mono.plan.build_key import CLOSURE_PACKAGES, is_host_module
 from atom.mono.runtime import aot_preload
 
 # The modules named (argv) imported and the launchers of the keys (stdin:
 # pickled ``(spec, keys)``) built (``spec.build``), every import recorded as
 # it runs (``__import__``, ``importlib.import_module``): "> importer
-# imported" a line, then "= module file" for every ``atom`` module loaded.
+# imported" a line, then "= module file" for every ``atom`` and ``aiter``
+# module loaded.
 IMPORTS = """
 import builtins, importlib, importlib.util, pickle, sys
 
@@ -66,8 +68,9 @@ for key in keys:
 builtins.__import__, importlib.import_module = real_import, real_import_module
 for importer, imported in sorted(edges):
     print(">", importer or "-", imported)
+from atom.mono.plan.build_key import CLOSURE_PACKAGES
 for name, module in sorted(sys.modules.items()):
-    if name.startswith("atom.") and getattr(module, "__file__", None):
+    if name.partition(".")[0] in CLOSURE_PACKAGES and getattr(module, "__file__", None):
         print("=", name, module.__file__)
 """
 
@@ -91,9 +94,10 @@ def sources(spec) -> set[str]:
 
 
 def reached_files(spec, modules, keys) -> set[str]:
-    """The real paths of the ``atom`` modules importing ``modules`` and
-    building ``keys``' launchers (``spec.build``) reaches from ``modules``:
-    each module, its packages, and the ``atom`` modules it imported,
+    """The real paths of the ``atom`` and ``aiter`` modules
+    (``build_key.CLOSURE_PACKAGES``) importing ``modules`` and building
+    ``keys``' launchers (``spec.build``) reaches from ``modules``: each
+    module, its packages, and the modules of those packages it imported,
     transitively, short of the host modules (``build_key.is_host_module``).
     Not through another package's (``torch`` imports ``__main__``)."""
     edges, files = {}, {}
@@ -106,7 +110,8 @@ def reached_files(spec, modules, keys) -> set[str]:
     seen, todo = set(), list(modules)
     while todo:
         name = todo.pop()
-        if name in seen or not name.startswith("atom.") or is_host_module(name):
+        package = name.partition(".")[0]
+        if name in seen or package not in CLOSURE_PACKAGES or is_host_module(name):
             continue
         seen.add(name)
         parts = name.split(".")

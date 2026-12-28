@@ -126,6 +126,91 @@ class TestCapturedDecodeSizes:
         assert model_runner.captured_decode_sizes(config, 1) == []
 
 
+def test_num_tokens_per_req(model_runner):
+    """A decode graph's tokens a request: the draft tokens and one where the
+    rank runs the drafter; one without a speculative config, or on a PP
+    stage without the drafter."""
+    spec = SimpleNamespace(num_speculative_tokens=5)
+    config = SimpleNamespace(speculative_config=spec)
+    assert model_runner.num_tokens_per_req(config) == 6
+    assert model_runner.num_tokens_per_req(config, has_drafter=False) == 1
+    plain = SimpleNamespace(speculative_config=None)
+    assert model_runner.num_tokens_per_req(plain) == 1
+
+
+class _CaptureSized(Exception):
+    """Raised at ``capture_cudagraph``'s first look at its buffers, past
+    its capture sizes."""
+
+
+class _StopAtBuffers:
+    def __contains__(self, name):
+        raise _CaptureSized
+
+
+def _capture_sizes(monkeypatch, load, model_runner, *, tr_hybrid, sp, **config):
+    """``capture_cudagraph``'s capture sizes and the sizes it warned it
+    dropped, on a runner without a drafter, SP over ``sp`` ranks (none at
+    1), stopped before it records anything."""
+    monkeypatch.setattr(
+        load("atom.model_ops.dcp_ops"), "reset_dcp_mailbox_launches", lambda: None
+    )
+    monkeypatch.setattr(
+        load("atom.distributed.indexer_cp"), "warmup_exchange", lambda *a: None
+    )
+    monkeypatch.setattr(
+        model_runner, "torch_reserved_cap", SimpleNamespace(lift=lambda: None)
+    )
+    monkeypatch.setattr(model_runner, "sp_is_enabled", lambda: sp > 1)
+    monkeypatch.setattr(model_runner, "get_sp_world_size", lambda: sp)
+    warned = []
+    logger = SimpleNamespace(
+        info=lambda *args: None,
+        warning=lambda msg, dropped, *args: warned.append(dropped),
+    )
+    monkeypatch.setattr(model_runner, "logger", logger)
+    runner = SimpleNamespace(
+        _recapture=SimpleNamespace(configure_custom_all_reduce=lambda: None),
+        config=SimpleNamespace(speculative_config=None, **_config(**config).__dict__),
+        device="cpu",
+        capture_vote=None,
+        _tr_hybrid_active=lambda: tr_hybrid,
+        forward_vars=_StopAtBuffers(),
+    )
+    with pytest.raises(_CaptureSized):
+        model_runner.ModelRunner.capture_cudagraph(runner)
+    return runner.capture_sizes, warned
+
+
+def test_capture_takes_the_sp_ladder_under_tr_hybrid(monkeypatch, load, model_runner):
+    """TR_HYBRID under SP captures the SP ladder (``split_rows_graph_ladder``):
+    each rung rounded up to whole SP shards, the top one clamped to the
+    schedulable bound, none dropped."""
+    ladder = [1, 2, 4, 8, 16, 32]
+    sizes, warned = _capture_sizes(
+        monkeypatch,
+        load,
+        model_runner,
+        tr_hybrid=True,
+        sp=4,
+        capture_sizes=ladder,
+        max_num_seqs=30,
+    )
+    assert sizes == [30, 16, 8, 4] and warned == []
+    # without TR_HYBRID, the config's ladder within the bound; the warning
+    # names the sizes ``captured_decode_sizes`` dropped
+    sizes, warned = _capture_sizes(
+        monkeypatch,
+        load,
+        model_runner,
+        tr_hybrid=False,
+        sp=4,
+        capture_sizes=ladder,
+        max_num_seqs=30,
+    )
+    assert sizes == [16, 8, 4, 2, 1] and warned == [[32]]
+
+
 @pytest.mark.parametrize("sp", [2, 4, 8])
 @pytest.mark.parametrize("max_bs", [1, 2, 6, 12, 250, 512])
 def test_split_rows_graph_ladder_covers_every_schedulable_batch(

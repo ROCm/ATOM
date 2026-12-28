@@ -576,6 +576,8 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         dcp_config=SimpleNamespace(comm_backend="auto"),
         gpu_memory_utilization=0.9,
         enforce_eager=False,
+        # the drafter's (``mtp_k`` below): a decode graph's one token a request
+        speculative_config=SimpleNamespace(num_speculative_tokens=0),
     )
     runner.forward_vars = {
         "input_ids": SimpleNamespace(gpu=torch.arange(7, 10)),

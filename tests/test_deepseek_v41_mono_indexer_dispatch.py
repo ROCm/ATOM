@@ -306,8 +306,6 @@ def dispatch_module(monkeypatch):
             stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
             setattr(stub, cls, object)
             setattr(stub, plan_name, plan)
-            if mod == "runner":
-                stub.peer_embedding_fits = peer_embedding_fits
             monkeypatch.setitem(sys.modules, stub.__name__, stub)
         dispatch = load("atom.models.deepseek_v41.mono.dispatch")
         # the names dispatch bound at import, whichever runner modules a

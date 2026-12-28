@@ -470,6 +470,9 @@ def test_embeddings_or_images_keep_the_original_model(monkeypatch):
 
 def test_refused_deployment_is_not_wrapped(native, monkeypatch):
     model = torch.nn.Linear(2, 2)
+    # a V4.1 model's embedding (``peer_embedding_fits`` reads it): not
+    # vocab-parallel here, so the preload takes no peer-embedding keys
+    model.embed = torch.nn.Embedding(2, 2)
     assert (
         dispatch.install_mono_decode(
             model, _atom_config(tensor_parallel_size=16), None, metadata_builder=None
@@ -496,7 +499,7 @@ def test_refused_deployment_is_not_wrapped(native, monkeypatch):
     assert isinstance(wrapped, dispatch.MonoDecodeModel)
     start.assert_called_once()
     assert start.call_args.args[0] is config
-    assert [runner[0] for runner in start.call_args.args[1]] == [_PLAN]
+    assert [runner[:2] for runner in start.call_args.args[1]] == [(_PLAN, False)]
     # attributes the runner never overrides pass through to the wrapped model
     assert wrapped.in_features == 2
 

@@ -70,6 +70,7 @@ from atom.model_engine.mixed_budget import (
     captured_decode_sizes,
     max_schedulable_decode,
     max_schedulable_decode_bs,
+    num_tokens_per_req,
 )
 from atom.model_engine.mixed_profile import (
     dp_decode_probe_shapes,
@@ -5448,7 +5449,7 @@ class ModelRunner:
         # Set by this capture's priming; a capture failing before it must not
         # leave the last one's for the cap (a failed recapture sets it).
         self.primed_cache_bytes = 0
-        full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
+        full_q_len = num_tokens_per_req(self.config, hasattr(self, "drafter"))
         warmup_exchange(
             self.device, self.config.max_num_seqs * full_q_len, self.capture_vote
         )
@@ -5499,7 +5500,7 @@ class ModelRunner:
         # The one rule of which batch sizes get a graph, which the mono
         # runners' AOT preloads read too (`aot_keys.graph_rows`).
         self.capture_sizes = captured_decode_sizes(self.config, full_q_len, ladder)
-        oversized = [s for s in ladder if s > max_bs]
+        oversized = [s for s in ladder if s not in self.capture_sizes]
         if oversized:
             logger.warning(
                 "cudagraph capture sizes %s exceed the schedulable batch size "

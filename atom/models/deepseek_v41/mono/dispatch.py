@@ -28,6 +28,7 @@ import logging
 import torch
 from torch import nn
 
+from atom.model_ops.peer_embedding import peer_embedding_fits
 from atom.model_ops.rejection_sampler import StepSampling
 from atom.model_ops.verify_head import VerifyHead
 from atom.model_ops.verify_ids import VerifyOutput
@@ -39,11 +40,7 @@ from atom.models.deepseek_v41.mono.config import (
     indexer_enabled,
 )
 from atom.models.deepseek_v41.mono.draft_runner import DraftMonoRunner, draft_plan
-from atom.models.deepseek_v41.mono.runner import (
-    V41MonoDecodeRunner,
-    peer_embedding_fits,
-    target_plan,
-)
+from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner, target_plan
 from atom.models.deepseek_v41.mono.weight_refresh import (
     DerivedWeights,
     draft_of,

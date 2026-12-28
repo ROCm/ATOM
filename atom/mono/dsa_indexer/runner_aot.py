@@ -14,6 +14,7 @@ whose entries are on disk loads them without a trace. A key the preloader
 does not hold makes its step build at its prepare, as without it.
 """
 
+from atom.model_engine.mixed_budget import num_tokens_per_req
 from atom.mono.runtime import aot_keys
 
 # the module registering the indexer's key type (``build.IxBuild``)
@@ -26,8 +27,8 @@ KERNELS = aot_keys.step_kernels("DSA indexer mono", "atom_dsa_indexer_mono", BUI
 def graph_steps(config) -> list[tuple[int, int]]:
     """The decode graphs' steps, as ``dispatch.decode_qlen`` names them --
     ``(rows, query length)``: a request's tokens
-    (``aot_keys.num_tokens_per_req``)."""
-    qlen = aot_keys.num_tokens_per_req(config)
+    (``mixed_budget.num_tokens_per_req``)."""
+    qlen = num_tokens_per_req(config)
     return [(rows, qlen) for rows in aot_keys.graph_rows(config)]
 
 

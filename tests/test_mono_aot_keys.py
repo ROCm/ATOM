@@ -68,11 +68,12 @@ def _tree(root: Path, files: dict) -> None:
 
 def _closure(monkeypatch, tmp_path, files: dict, *modules) -> set:
     """``import_closure(*modules)`` over a package ``files`` lays out
-    (relative to the ``atom`` package), relative names."""
+    (relative to the ``atom`` package), each file's name in the digest
+    (``build_key._source_name``)."""
     _tree(tmp_path, files)
     monkeypatch.setattr(build_key, "_ATOM", tmp_path)
     got = build_key.import_closure.__wrapped__(*modules)
-    return {Path(f).relative_to(tmp_path).as_posix() for f in got}
+    return {build_key._source_name(Path(f)) for f in got}
 
 
 def test_the_closure_follows_what_a_module_and_its_builders_import(
@@ -131,8 +132,64 @@ def test_the_closure_names_a_module_that_is_not_there(monkeypatch, tmp_path):
         _closure(monkeypatch, tmp_path, {"k/__init__.py": ""}, "atom.k.gone")
 
 
+# an installed aiter: a FlyDSL helper importing another, the package
+# importing its AOT cache, the aiter package importing every op
+AITER = {
+    "__init__.py": "from aiter.ops import everything\n",
+    "ops/__init__.py": "",
+    "ops/everything.py": "",
+    "ops/flydsl/__init__.py": "from aiter.aot.flydsl import source_snapshot\n",
+    "ops/flydsl/kernels/__init__.py": "",
+    "ops/flydsl/kernels/dpp_utils.py": "import torch\nfrom .kernels_common import C\n",
+    "ops/flydsl/kernels/kernels_common.py": "C = 1\n",
+    "aot/__init__.py": "",
+    "aot/flydsl/__init__.py": "",
+    "aot/flydsl/source_snapshot.py": "",
+}
+FILES_IMPORTING_AITER = {
+    "k/__init__.py": "",
+    "k/kernel.py": "from aiter.ops.flydsl.kernels.dpp_utils import f\n",
+}
+
+
+def test_the_closure_follows_aiter_short_of_its_cache(monkeypatch, tmp_path):
+    """The aiter modules an ``atom`` module imports (the FlyDSL helpers its
+    kernels are traced with), transitively, each named under aiter's
+    directory's parent; not aiter's AOT cache (``aiter.aot``) nor the aiter
+    package itself; nor another package's (``torch``)."""
+    aiter = tmp_path / "site" / "aiter"
+    _tree(aiter, AITER)
+    monkeypatch.setattr(build_key, "_installed_dir", {"aiter": aiter}.get)
+    got = _closure(
+        monkeypatch, tmp_path / "atom", FILES_IMPORTING_AITER, "atom.k.kernel"
+    )
+    assert got == {
+        "k/__init__.py",
+        "k/kernel.py",
+        "aiter/ops/__init__.py",
+        "aiter/ops/flydsl/__init__.py",
+        "aiter/ops/flydsl/kernels/__init__.py",
+        "aiter/ops/flydsl/kernels/dpp_utils.py",
+        "aiter/ops/flydsl/kernels/kernels_common.py",
+    }
+    # the digest reads aiter's files: an aiter install changing a helper,
+    # FlyDSL unchanged, is another entry
+    files = build_key.import_closure.__wrapped__("atom.k.kernel")
+    before = build_key.source_digest.__wrapped__(*files)
+    (aiter / "ops/flydsl/kernels/kernels_common.py").write_text("C = 2\n")
+    assert build_key.source_digest.__wrapped__(*files) != before
+
+
+def test_the_closure_without_aiter_installed(monkeypatch, tmp_path):
+    """Where aiter is not installed (the CPU suite), its imports name no
+    file."""
+    monkeypatch.setattr(build_key, "_installed_dir", lambda package: None)
+    got = _closure(monkeypatch, tmp_path, FILES_IMPORTING_AITER, "atom.k.kernel")
+    assert got == {"k/__init__.py", "k/kernel.py"}
+
+
 def _names(sources) -> set:
-    return {Path(f).relative_to(ATOM).as_posix() for f in sources}
+    return {build_key._source_name(Path(f)) for f in sources}
 
 
 @pytest.mark.parametrize(
@@ -196,8 +253,6 @@ def test_the_cache_is_filed_under_the_closure_and_the_baked_variables(spec):
     assert "mono/polling.py" in _names(spec.sources)
     assert spec.entry_key(KeyA())[-1] == build_key.source_digest(*spec.sources)
     assert spec.env == ("ROCM_PATH", polling_env.ENV)
-    extra = aot_keys.step_kernels("t", "n", ("atom.mono.polling",), env=("X_VAR",))
-    assert extra.env == ("ROCM_PATH", polling_env.ENV, "X_VAR")
 
 
 def test_the_spec_crosses_to_a_build_process():
@@ -279,11 +334,6 @@ def _config(capture_sizes, spec_tokens, seqs=512, tokens=16384, eager=False):
         max_num_batched_tokens=tokens,
         enforce_eager=eager,
     )
-
-
-def test_num_tokens_per_req():
-    assert aot_keys.num_tokens_per_req(_config([], 5)) == 6
-    assert aot_keys.num_tokens_per_req(_config([], None)) == 1
 
 
 def test_graph_rows_are_the_captured_batches_in_rows():
@@ -409,7 +459,7 @@ class FakePlan:
 def test_runner_keys_take_the_peer_embedding_either_way():
     """The runner binds the peer embedding after the preload starts
     (``_bind_embedding``): where its group can read it
-    (``runner.peer_embedding_fits``), the keys that read it both ways, the
+    (``peer_embedding.peer_embedding_fits``), the keys that read it both ways, the
     others once."""
     plan = FakePlan("d", 40, 5)
     assert runner_aot.runner_keys(plan, True)(5) == [

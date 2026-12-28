@@ -8,7 +8,8 @@ take needs its kernels before its first step.
 The V4.1 specifics: the keys (``KeyPlan``'s, the slowest kinds first), the
 builder (``kernel.build_indexer``) and its arguments (``build.ABI``). A
 loaded entry is not traced, so an entry and its verdict are keyed on the
-build key and every file the builder imports (``SOURCES``: the poll spacing
+build key and the files of the ``atom`` and ``aiter`` modules the builder
+imports (``SOURCES``: the poll spacing and aiter's FlyDSL helpers
 included), the cache on those files and the variables they read.
 """
 
@@ -23,7 +24,8 @@ from atom.mono.runtime.aot_preload import AotKernels, AotPreloader
 # the kinds slowest to build first (TP8: ~45 s, ~16 s, ~11 s a kernel)
 BUILD_ORDER = ("indexer", "full", "reindex")
 
-# the files the builder's module imports (``build_key.import_closure``)
+# the files of the atom and aiter modules the builder's module imports
+# (``build_key.import_closure``)
 SOURCES = import_closure("atom.mono.dsa_indexer.kernel")
 
 

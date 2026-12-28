@@ -15,14 +15,18 @@ file the builds import, and builds a key into an empty cache
 host tests are in tests/test_mono_aot_keys.py."""
 
 import pickle
+import sys
+import types
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import torch
 from mono_aot_cache_checks import builds, reached_files, run, sources
 
 from atom.config import get_hf_config
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
+from atom.model_ops.peer_embedding import peer_embedding_fits
 from atom.models.deepseek_v41.mono import build_plan as bp
 from atom.models.deepseek_v41.mono import runner_aot
 from atom.mono.runtime import aot_keys
@@ -83,12 +87,31 @@ def _widths(plan) -> list[int]:
     return plan.widths(range(1, plan.max_rows + 1))
 
 
+class _VocabParallelEmbedding:
+    """A loaded model's embedding: bf16 rows, vocab-parallel over the plan's
+    TP ranks."""
+
+    def __init__(self, tp_size: int) -> None:
+        self.tp_size = tp_size
+        self.weight = torch.empty(0, dtype=torch.bfloat16)
+
+
+def _peer_embedding_fits(plan) -> bool:
+    """``peer_embedding_fits`` of a loaded model of ``plan``'s deployment
+    (``atom.model_ops.embed_head``, which needs a GPU to import, stood in)."""
+    embed_head = types.ModuleType("atom.model_ops.embed_head")
+    embed_head.VocabParallelEmbedding = _VocabParallelEmbedding
+    model = types.SimpleNamespace(embed=_VocabParallelEmbedding(plan.tp))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, embed_head.__name__, embed_head)
+        return peer_embedding_fits(model, plan.tp, plan.dp)
+
+
 def _preloaded(plan, widths) -> list:
     """The keys ``runner_aot.start`` preloads for ``plan`` at ``widths``,
-    with the peer embedding where its group may read it (TP > 1 without DP
-    attention: ``runner.peer_embedding_fits`` of a bf16 vocab-parallel
-    embedding)."""
-    keys_of = runner_aot.runner_keys(plan, plan.tp > 1 and plan.dp == 1)
+    with the peer embedding where its group may read it
+    (``_peer_embedding_fits``: TP > 1 without DP attention)."""
+    keys_of = runner_aot.runner_keys(plan, _peer_embedding_fits(plan))
     return aot_keys.step_keys(aot_keys._served(keys_of), widths)
 
 
@@ -145,7 +168,7 @@ def test_a_bound_runners_keys_are_preloaded(plans):
         widths = _widths(plan)
         held = set(_preloaded(plan, widths))
         placed = plan.with_scratch_placed()
-        bound = (True, False) if plan.tp > 1 and plan.dp == 1 else (False,)
+        bound = (True, False) if _peer_embedding_fits(plan) else (False,)
         for peer in bound:
             runner = replace(placed, embed_peer=peer)
             for w in widths:
@@ -176,9 +199,12 @@ def test_the_cache_holds_every_file_its_builds_import(keys):
     """A file the builders or their launchers import outside the cache's
     sources (``build_key.import_closure``) would let an edit there load the
     stale entry: the index cache layout (``model_ops/indexer/layout.py``,
-    through ``mono/dsa_indexer/plan.py``) among them."""
+    through ``mono/dsa_indexer/plan.py``) among them, and aiter's FlyDSL
+    helpers the kernels are traced with (``dpp_utils``, through
+    ``mono/device/lane_max.py``)."""
     reached = reached_files(runner_aot.KERNELS, runner_aot.BUILDERS, keys)
     assert any(f.endswith("model_ops/indexer/layout.py") for f in reached)
+    assert any(f.endswith("aiter/ops/flydsl/kernels/dpp_utils.py") for f in reached)
     assert reached - sources(runner_aot.KERNELS) == set()
 
 

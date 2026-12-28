@@ -46,15 +46,15 @@ BUILDERS = tuple(
 KERNELS = aot_keys.step_kernels("V4.1 mono", "atom_v41_mono_runner", BUILDERS)
 
 
-def runner_keys(plan, peer_embedding: bool) -> Callable[[int], list]:
+def runner_keys(plan, peer_embedding_fits: bool) -> Callable[[int], list]:
     """A runner's keys at a width: ``plan``'s, its scratch placed. Where its
-    group can read the embedding from every rank's shard (``peer_embedding``:
-    ``runner.peer_embedding_fits``; the ranks may still refuse it at the
-    bind) with the peer gather and without, else without: the draft's first
-    K1 reads its rows (``embed_in``), the target's keys do not (taken
-    once)."""
+    group can read the embedding from every rank's shard
+    (``peer_embedding_fits``, ``peer_embedding.peer_embedding_fits``'s
+    answer; the ranks may still refuse it at the bind) with the peer gather
+    and without, else without: the draft's first K1 reads its rows
+    (``embed_in``), the target's keys do not (taken once)."""
     placed = plan.with_scratch_placed()
-    peer = (True, False) if peer_embedding else (False,)
+    peer = (True, False) if peer_embedding_fits else (False,)
     plans = [replace(placed, embed_peer=e) for e in peer]
     return lambda width: [key for p in plans for key in p.kernels(width)]
 
@@ -63,15 +63,15 @@ def start(config, runners) -> AotPreloader | NoPreload:
     """One preloader of ``runners``' keys, started (``aot_keys.start``),
     which the target's and the DSpark draft's runners both take: one budget
     of build processes (``aot_preload._builders``). ``runners`` each ``(plan,
-    peer_embedding, serves)``: its plan, whether its group can read the
+    peer_embedding_fits, serves)``: its plan, whether its group can read the
     embedding from the peers' shards (``runner_keys``), and whether its
     model routes a step of ``rows`` rows to it (``serves(rows)``; None:
     every one). Its keys at the widths of the decode graphs it runs
     (``aot_keys.graph_rows``, ``StepPlan.widths``); a step is ``(width,
     runner)``."""
     keys_of, steps = [], []
-    for runner, (plan, peer_embedding, serves) in enumerate(runners):
-        keys_of.append(runner_keys(plan, peer_embedding))
+    for runner, (plan, peer_embedding_fits, serves) in enumerate(runners):
+        keys_of.append(runner_keys(plan, peer_embedding_fits))
         widths = plan.widths(aot_keys.graph_rows(config, plan.block_rows))
         steps += [(w, runner) for w in widths if serves is None or serves(w)]
     return aot_keys.start(KERNELS, lambda step: keys_of[step[1]](step[0]), steps)

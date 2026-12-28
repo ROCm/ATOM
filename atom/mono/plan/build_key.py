@@ -19,13 +19,16 @@ moves those bodies into nested functions it does not scan) nor one outside the
 kernel's directory -- an edit there kept the old binary.
 
 A kernel loaded from aiter's AOT cache is not traced at all, so its entry is
-filed under every file its builders import (``import_closure``).
+filed under the files of the ``atom`` and ``aiter`` modules its builder
+modules import, as their text reads (``import_closure``): ATOM's kernel code
+and the aiter FlyDSL helpers it is traced with (``kernels/dpp_utils.py``).
 """
 
 import ast
 import enum
 import functools
 import hashlib
+import importlib.util
 import re
 from dataclasses import fields, is_dataclass
 from pathlib import Path
@@ -36,15 +39,23 @@ from atom.mono import polling
 _SCALARS = (int, float, bool, str, enum.Enum)
 _ATOM = Path(__file__).resolve().parents[2]
 
+# The packages whose modules an import closure follows: ATOM's, and aiter's,
+# whose FlyDSL helpers ATOM's kernels are traced with. Each package itself is
+# a host module (``is_host_module``): its ``__init__`` imports the plugins,
+# every aiter op.
+CLOSURE_PACKAGES = ("atom", "aiter")
+
 # The packages a kernel module imports for host-side decisions only: the
 # deployment's checks (``atom.config``, ``atom.plugin``,
 # ``atom.model_engine``), the TP group's votes (``atom.distributed``), the
 # environment switches and their scoping (``atom.utils``,
-# ``atom.process_env``). None of them generates kernel code, and through them
-# an import closure reaches the whole engine (the KV transfer, the
-# scheduler): every edit there would rebuild every mono kernel. The ``atom``
-# package itself is one too (its ``__init__`` imports the plugins).
+# ``atom.process_env``), and aiter's AOT cache itself (``aiter.aot``: what
+# an entry is filed under, the snapshot of the sources a process imported).
+# None of them generates kernel code, and through them an import closure
+# reaches the whole engine (the KV transfer, the scheduler): every edit
+# there would rebuild every mono kernel.
 HOST_PACKAGES = (
+    "aiter.aot",
     "atom.config",
     "atom.distributed",
     "atom.model_engine",
@@ -55,9 +66,9 @@ HOST_PACKAGES = (
 
 
 def is_host_module(name: str) -> bool:
-    """Whether module ``name`` is the ``atom`` package or in
-    ``HOST_PACKAGES``."""
-    return name == "atom" or any(
+    """Whether module ``name`` is a package of ``CLOSURE_PACKAGES`` itself
+    or in ``HOST_PACKAGES``."""
+    return name in CLOSURE_PACKAGES or any(
         name == package or name.startswith(package + ".") for package in HOST_PACKAGES
     )
 
@@ -68,10 +79,33 @@ def is_mono_module(name: str) -> bool:
     return "mono" in name.split(".")
 
 
+@functools.cache
+def _installed_dir(package: str) -> Path | None:
+    """Installed package ``package``'s directory, from its import spec
+    (nothing imported); None where it is not installed (the CPU suite's
+    aiter)."""
+    try:
+        spec = importlib.util.find_spec(package)
+    except (ImportError, ValueError):
+        return None
+    locations = None if spec is None else spec.submodule_search_locations
+    return Path(next(iter(locations))).resolve() if locations else None
+
+
+def _package_dir(package: str) -> Path | None:
+    """The directory of package ``package`` (``CLOSURE_PACKAGES``)."""
+    return _ATOM if package == "atom" else _installed_dir(package)
+
+
 def _module_file(name: str) -> Path | None:
-    """Module ``name``'s file under the ``atom`` package (a package's
-    ``__init__.py``), None where it names none (an attribute)."""
-    path = _ATOM.joinpath(*name.split(".")[1:])
+    """Module ``name``'s file under its package of ``CLOSURE_PACKAGES`` (a
+    package's ``__init__.py``), None where it names none (an attribute,
+    another package's module, a package not installed)."""
+    package, *parts = name.split(".")
+    root = _package_dir(package) if package in CLOSURE_PACKAGES else None
+    if root is None:
+        return None
+    path = root.joinpath(*parts)
     for file in (path.with_suffix(".py"), path / "__init__.py"):
         if file.is_file():
             return file
@@ -79,13 +113,14 @@ def _module_file(name: str) -> Path | None:
 
 
 def _imports(name: str, file: Path) -> list[str]:
-    """The ``atom`` modules module ``name`` (at ``file``) imports, read from
-    its text: every one its import statements outside a function body name,
-    and the mono modules (``is_mono_module``) those inside one name -- a
-    builder may import kernel code when it is called (Kimi-K3's K2 builder
-    its ``layer_folds``, which imports the builder's module); a function's
-    other imports are host code's (a deployment check's). ``from m import
-    x`` names ``m`` and ``m.x`` (``x`` may be a submodule)."""
+    """The modules of ``CLOSURE_PACKAGES`` module ``name`` (at ``file``)
+    imports, read from its text: every one its import statements outside a
+    function body name, and the mono modules (``is_mono_module``) those
+    inside one name -- a builder may import kernel code when it is called
+    (Kimi-K3's K2 builder its ``layer_folds``, which imports the builder's
+    module); a function's other imports are host code's (a deployment
+    check's). ``from m import x`` names ``m`` and ``m.x`` (``x`` may be a
+    submodule)."""
     package = name if file.name == "__init__.py" else name.rpartition(".")[0]
     found = []
     nodes = [(node, False) for node in ast.parse(file.read_bytes()).body]
@@ -101,18 +136,18 @@ def _imports(name: str, file: Path) -> list[str]:
         found += [n for n in named if not in_function or is_mono_module(n)]
         in_function |= isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         nodes.extend((child, in_function) for child in ast.iter_child_nodes(node))
-    return [n for n in found if n.startswith("atom.")]
+    return [n for n in found if n.partition(".")[0] in CLOSURE_PACKAGES]
 
 
 @functools.cache
 def import_closure(*modules: str) -> tuple[str, ...]:
     """The files ``modules`` and their builders import, as absolute paths,
-    sorted: each module, its packages' ``__init__``, and the ``atom``
-    modules they import, transitively (``_imports``: read from their text,
-    nothing imported), short of the host modules (``is_host_module``). A
-    kernel those modules build reads nothing else of ATOM's when it is
-    traced (tests/mono_aot_cache_checks.py imports the modules, builds their
-    launchers, and checks the closure holds every module they reach)."""
+    sorted: each module, its packages' ``__init__``, and the ``atom`` and
+    ``aiter`` modules they import, transitively (``_imports``: read from
+    their text, nothing imported), short of the host modules
+    (``is_host_module``). tests/mono_aot_cache_checks.py imports the
+    modules, builds their launchers, and checks the closure holds every
+    ``atom`` and ``aiter`` module they reach."""
     files, seen, todo = set(), set(), list(modules)
     for name in modules:
         if _module_file(name) is None:
@@ -132,12 +167,25 @@ def import_closure(*modules: str) -> tuple[str, ...]:
     return tuple(sorted(files))
 
 
+def _source_name(file: Path) -> str:
+    """``file``'s name in a digest: its path under the ``atom`` package, or
+    under the directory holding the package of ``CLOSURE_PACKAGES`` it is in
+    (``aiter/...``)."""
+    if file.is_relative_to(_ATOM):
+        return str(file.relative_to(_ATOM))
+    for package in CLOSURE_PACKAGES[1:]:
+        root = _package_dir(package)
+        if root is not None and file.is_relative_to(root):
+            return str(file.relative_to(root.parent))
+    raise ValueError(f"{file} is in no package of {CLOSURE_PACKAGES}")
+
+
 @functools.cache
 def source_digest(*paths: str) -> str:
     """sha256 of every ``.py`` file under ``paths`` (files or directories,
-    relative to the ``atom`` package, or absolute under it), each file's path
-    and contents: one model's kernel sources, so an edit to another model's
-    rebuilds none of these."""
+    relative to the ``atom`` package, or absolute in a package of
+    ``CLOSURE_PACKAGES``), each file's path and contents: one model's kernel
+    sources, so an edit to another model's rebuilds none of these."""
     h = hashlib.sha256()
     for rel in paths:
         root = _ATOM / rel
@@ -145,7 +193,7 @@ def source_digest(*paths: str) -> str:
         if not files:
             raise FileNotFoundError(f"no kernel sources at {root}")
         for f in files:
-            h.update(str(f.relative_to(_ATOM)).encode())
+            h.update(_source_name(f).encode())
             h.update(f.read_bytes())
             if f.name == "polling.py":
                 h.update(polling.CACHE_TAG)  # its value is from the environment

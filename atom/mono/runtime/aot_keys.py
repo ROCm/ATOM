@@ -11,10 +11,11 @@ start whose entries are on disk loads their objects without a trace. What it
 needs of a runner's keys is what ``kernels`` already holds: every key type's
 builder and arguments (``@builds``). A loaded entry is not traced, so nothing
 but its entry key and its cache's sources tell it was built from other code:
-both are filed under every file the builders import
-(``build_key.import_closure``). So one ``step_kernels`` serves every runner
-whose builds a frozen key decides (``build_key``: a build compiles from its
-key alone):
+both are filed under the files of the ``atom`` and ``aiter`` modules the
+builders import, short of the host's (``build_key.import_closure``): ATOM's
+kernel code and the aiter FlyDSL helpers it is traced with. So one
+``step_kernels`` serves every runner whose builds a frozen key decides
+(``build_key``: a build compiles from its key alone):
 
 - ``entry_key``: the key's type and fields (``dataclasses.astuple``) and the
   digest of the builders' import closure: a key edited or a source edited is
@@ -24,8 +25,7 @@ key alone):
   modules that register the runner's key types, which a build process that
   unpickles only the key would not import;
 - the cache filed under the same files and the variables baked into the
-  kernels: ``ROCM_PATH`` and the poll spacing (``polling_env.ENV``), and any
-  the runner adds.
+  kernels: ``ROCM_PATH`` and the poll spacing (``polling_env.ENV``).
 
 ``step_keys`` is a runner's keys at its steps, widest first: the ones a cold
 start waits on longest come first. ``start`` starts a runner's preloader on
@@ -40,7 +40,7 @@ import importlib
 import logging
 from collections.abc import Callable, Iterable
 
-from atom.model_engine.mixed_budget import captured_decode_sizes
+from atom.model_engine.mixed_budget import captured_decode_sizes, num_tokens_per_req
 from atom.mono import polling_env
 from atom.mono.plan.build_key import import_closure, source_digest
 from atom.mono.runtime import kernels
@@ -75,21 +75,17 @@ def _abi(modules: tuple, key):
     return kernels.abi(key)
 
 
-def step_kernels(
-    what: str, name: str, modules: Iterable[str], env: tuple = ()
-) -> AotKernels:
+def step_kernels(what: str, name: str, modules: Iterable[str]) -> AotKernels:
     """A runner's keys in the AOT cache ``name`` (logged as ``what``):
     ``modules`` those registering its key types' builders, the cache and
-    every entry filed under the files they import (``import_closure``),
-    ``env`` variables its kernels read beyond ``ROCM_PATH`` and the poll
-    spacing."""
+    every entry filed under the files they import (``import_closure``)."""
     modules = tuple(modules)
     sources = import_closure(*modules)
     return AotKernels(
         what=what,
         name=name,
         sources=sources,
-        env=("ROCM_PATH", polling_env.ENV, *env),
+        env=("ROCM_PATH", polling_env.ENV),
         entry_key=functools.partial(_entry_key, source_digest(*sources)),
         build=functools.partial(_build, modules),
         abi=functools.partial(_abi, modules),
@@ -107,18 +103,12 @@ def step_keys(kernels_of: Callable[[object], Iterable], steps) -> list:
     return list(keys)
 
 
-def num_tokens_per_req(config) -> int:
-    """A decode request's tokens: its draft tokens and one, one without a
-    speculative config."""
-    spec = config.speculative_config
-    return 1 if spec is None else 1 + spec.num_speculative_tokens
-
-
 def graph_rows(config, block_rows: int = 0) -> list[int]:
     """The rows of the decode graphs ``ModelRunner`` captures, widest first:
     each captured batch size (``mixed_budget.captured_decode_sizes``, none
     under ``--enforce-eager``) times a request's tokens
-    (``num_tokens_per_req``), or its block's rows for a DSpark draft
+    (``mixed_budget.num_tokens_per_req``: mono refuses PP, so a speculative
+    config is a drafter), or its block's rows for a DSpark draft
     (``block_rows``: a graph's requests one block each,
     ``MonoDraftModel.block_backbone``)."""
     tokens = num_tokens_per_req(config)

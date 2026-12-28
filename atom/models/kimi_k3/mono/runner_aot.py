@@ -13,6 +13,7 @@ preloader does not hold (an eager width, a failed build) makes its step
 build at its prepare, as without it.
 """
 
+from atom.model_engine.mixed_budget import num_tokens_per_req
 from atom.models.kimi_k3.mono.plan import qlen_refusal
 from atom.mono.runtime import aot_keys
 
@@ -31,9 +32,9 @@ KERNELS = aot_keys.step_kernels("Kimi-K3 mono", "atom_k3_mono_runner", BUILDERS)
 def graph_steps(config, max_rows: int) -> list[tuple[int, int]]:
     """The decode graphs' steps within ``max_rows``, as ``plan.step_shape``
     names them -- ``(rows, query length)``: a request's tokens
-    (``aot_keys.num_tokens_per_req``) -- none at a query length the kernels
-    have no build for (``plan.qlen_refusal``)."""
-    qlen = aot_keys.num_tokens_per_req(config)
+    (``mixed_budget.num_tokens_per_req``) -- none at a query length the
+    kernels have no build for (``plan.qlen_refusal``)."""
+    qlen = num_tokens_per_req(config)
     if qlen_refusal(qlen):
         return []
     return [(rows, qlen) for rows in aot_keys.graph_rows(config) if rows <= max_rows]

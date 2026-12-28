@@ -36,10 +36,9 @@ from atom.distributed.group_agreement import group_agree
 from atom.model_ops.deepseek_v41.candidate_table import candidate_block_table
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState, initial_pre_mix
-from atom.model_ops.embed_head import VocabParallelEmbedding
 from atom.model_ops.eplb import add_eplb_commit_listener
 from atom.model_ops.moe import MegaMxfp4MoEMethod
-from atom.model_ops.peer_embedding import shared_peer_embedding
+from atom.model_ops.peer_embedding import peer_embedding_fits, shared_peer_embedding
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
 from atom.models.deepseek_v41.mono import build_plan
@@ -1670,22 +1669,6 @@ def engine_deploy(
         confidence_schedule=bool(atom_config.dspark.confidence_schedule),
         block_size=atom_config.kv_cache_block_size,
         ratio_spec=ratio_spec,
-    )
-
-
-def peer_embedding_fits(model, tp: int, dp: int) -> bool:
-    """Whether a runner of ``tp`` TP ranks and ``dp`` DP attention ranks can
-    read ``model``'s embedding as one gather from every rank's vocab shard
-    (``PeerEmbedding``): vocab-parallel over its TP > 1 ranks, no DP
-    attention, bf16 rows. The ranks may still refuse the exchange when the
-    runner binds it (``_bind_embedding``); its preload holds both
-    (``runner_aot.runner_keys``)."""
-    embed = getattr(model, "embed", None)
-    return (
-        isinstance(embed, VocabParallelEmbedding)
-        and embed.tp_size == tp > 1
-        and dp == 1
-        and embed.weight.dtype == torch.bfloat16
     )
 
 
