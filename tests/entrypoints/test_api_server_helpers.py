@@ -932,6 +932,7 @@ def _kv_events_engine(
         enable_dp_attention=enable_dp_attention,
         tensor_parallel_size=tp,
         pipeline_parallel_size=1,
+        max_num_seqs=32,
         kv_cache_block_size=16,
         decode_context_parallel_size=2,
         kv_transfer_config=kv_transfer_config,
@@ -967,7 +968,9 @@ def test_kv_event_sources_reports_every_dp_rank_publisher(monkeypatch):
     _kv_events_engine(monkeypatch, enable=True, endpoint="tcp://*:5557", topic="kv")
     sources = asyncio.run(api_server.kv_event_sources())
     assert sources == _tcp_sources({0: 5557, 1: 5558})
-    assert "kv_event_sources" not in asyncio.run(api_server.server_info())
+    info = asyncio.run(api_server.server_info())
+    assert "kv_event_sources" not in info
+    assert info["max_num_seqs"] == 32
 
 
 def test_kv_event_sources_keys_the_global_rank_on_a_later_node(monkeypatch):
