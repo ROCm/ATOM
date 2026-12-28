@@ -127,6 +127,9 @@ CHUNKED_RETIRED_TRANSFER_LIMIT = 65536
 # How long a retired TP-TP send's id refuses write requests. The id is a
 # sequence id, which is issued again after 2**24 requests: hours, not this long.
 # Past it a late write request finds no saved prefill and fails after its wait.
+# A PP stage keeps no saved prefill and writes from the pages the request
+# names, so there a retired id refuses until a new save takes it (on a later
+# stage, a save at least this long after the retirement: `_await_release`).
 RETIRED_SEND_REFUSE_S = 1800.0
 # PP stage 0 asks a later stage that has not said it stopped writing a source
 # it retires again this often (`_expire_unpulled_sends`).
@@ -1330,7 +1333,9 @@ class _UnpulledSends:
     # Cached prefills the scheduler's abort reached.
     abort_requested: set = field(default_factory=set)
     # Retired transfers and when, oldest first; their late write requests are
-    # refused for `RETIRED_SEND_REFUSE_S`.
+    # refused for `RETIRED_SEND_REFUSE_S` (TP-TP, which keeps the newest
+    # CHUNKED_RETIRED_TRANSFER_LIMIT) or until a new save takes the id (PP,
+    # which keeps every one: a later write there has nothing else to check).
     retired: OrderedDict = field(default_factory=OrderedDict)
     # PP stage 0: sources it retires, each with the later stages that have
     # not yet said no write of it runs there, and when they were last asked.
@@ -2398,21 +2403,36 @@ class MooncakeConnector(KVConnectorBase):
             self._completed_prefills_cv.notify_all()
 
     def _await_release(self, transfer_ids) -> None:
-        """PP stage 0: start the idle clock of finished prefills. Their decode
-        ranks' releases free them (`_record_release`), or the sweep retires
-        them across the stages; a stage keeps no saved prefill to clock."""
+        """PP, at the save of finished prefills. Stage 0 starts their idle
+        clock: their decode ranks' releases free them (`_record_release`), or
+        the sweep retires them across the stages. A later stage only ends the
+        refusal of an id a new request took; a stage keeps no saved prefill."""
+        if self.pp_rank != 0:
+            now = time.monotonic()
+            state = self._unpulled
+            with self._completed_prefills_lock:
+                for transfer_id in transfer_ids:
+                    retired_at = state.retired.get(transfer_id)
+                    # Not this request's own save trailing stage 0's abort.
+                    if (
+                        retired_at is not None
+                        and now - retired_at >= RETIRED_SEND_REFUSE_S
+                    ):
+                        del state.retired[transfer_id]
+            return
         with self._completion_lock:
             # A release can come before the save that names the source.
             fresh = [t for t in transfer_ids if t not in self._released_transfers]
-        if not fresh:
-            return
         now = time.monotonic()
         state = self._unpulled
         with self._completed_prefills_lock:
+            for transfer_id in transfer_ids:
+                # Ids come round again; stage 0 retires only after the save.
+                state.retired.pop(transfer_id, None)
             for transfer_id in fresh:
                 state.idle_since[transfer_id] = now
-                state.retired.pop(transfer_id, None)  # ids come round again
-            state.oldest = min(state.oldest, now)
+            if fresh:
+                state.oldest = min(state.oldest, now)
 
     def _stage_listener_path(self, pp_rank: int) -> str:
         """The write listener of the same DP/TP position at PP stage
@@ -2461,14 +2481,15 @@ class MooncakeConnector(KVConnectorBase):
         with self._completed_prefills_lock:
             state.retired.pop(transfer_id, None)
             state.retired[transfer_id] = time.monotonic()
-            if len(state.retired) > CHUNKED_RETIRED_TRANSFER_LIMIT:
-                state.retired.popitem(last=False)
             if state.active.get(transfer_id):
                 state.answer_when_idle[transfer_id] = True
                 return
         self._answer_source_retired(transfer_id)
 
     def _answer_source_retired(self, transfer_id: TransferId) -> None:
+        # No write of it runs here or comes: drop a partly served fan-out count.
+        with self._transfer_refcount_lock:
+            self._transfer_refcount.pop(transfer_id, None)
         payload = msgpack.dumps({"transfer_id": transfer_id, "pp_rank": self.pp_rank})
         try:
             self._send_on_socket(
@@ -2510,13 +2531,14 @@ class MooncakeConnector(KVConnectorBase):
 
     def _begin_send(self, transfer_id: TransferId) -> bool:
         """Count a write of ``transfer_id`` as running; False if it was retired
-        less than ``RETIRED_SEND_REFUSE_S`` ago and not saved again since."""
+        and not saved again since: at TP-TP, less than
+        ``RETIRED_SEND_REFUSE_S`` ago."""
         state = self._unpulled
         with self._completed_prefills_lock:
             retired_at = state.retired.get(transfer_id)
-            if (
-                retired_at is not None
-                and time.monotonic() - retired_at < RETIRED_SEND_REFUSE_S
+            if retired_at is not None and (
+                self.pp_size > 1
+                or time.monotonic() - retired_at < RETIRED_SEND_REFUSE_S
             ):
                 return False
             state.active[transfer_id] = state.active.get(transfer_id, 0) + 1
@@ -2553,7 +2575,8 @@ class MooncakeConnector(KVConnectorBase):
         (decode went away mid-pull) would keep the scheduler's send claim, so
         the blocks and state slot, for ever. A later write request never reads
         the source: it is refused for ``RETIRED_SEND_REFUSE_S``, and after that
-        finds no saved prefill and fails, unless a new save took the id.
+        finds no saved prefill and fails, unless a new save took the id. At PP
+        it is refused until a new save takes the id.
         Idle counts from the last write's exit. A write that succeeded left no
         RDMA behind. One that failed may have: Mooncake gives up on a sync write
         without cancelling what it posted (`_rdma_write`), and an abort retires
@@ -2609,7 +2632,10 @@ class MooncakeConnector(KVConnectorBase):
                 del state.idle_since[transfer_id]
                 state.abort_requested.discard(transfer_id)
                 state.retired[transfer_id] = now
-                if len(state.retired) > CHUNKED_RETIRED_TRANSFER_LIMIT:
+                if (
+                    self.pp_size == 1
+                    and len(state.retired) > CHUNKED_RETIRED_TRANSFER_LIMIT
+                ):
                     state.retired.popitem(last=False)
                 if self.pp_size > 1:
                     # Every stage writes from these pages: they are freed only
@@ -2757,9 +2783,9 @@ class MooncakeConnector(KVConnectorBase):
                 if self.pp_size > 1:
                     # PP writes take blocks and slot from the consumer; a cached
                     # save would outlive a transfer that finished before it came.
-                    # Stage 0 still clocks the source for the sweep.
-                    if self.pp_rank == 0:
-                        self._await_release([req_id])
+                    # Stage 0 still clocks the source for the sweep; every
+                    # stage ends a refusal the id's new request outlives.
+                    self._await_release([req_id])
                     continue
                 self.cache_saved_prefills(
                     {

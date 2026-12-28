@@ -700,6 +700,13 @@ class _PPRig(_Rig):
             worker._side_channel_port = PORT + rank
             worker._release_count, worker._released_transfers = {}, set()
             monkeypatch.setattr(worker, "_send_on_socket", self._post, raising=False)
+        self.metas = []
+
+    def dispatch(self):
+        """Stage 0's step; the metadata is kept for a later stage's step."""
+        meta = self.mc.build_connector_meta()
+        self.metas.append(meta)
+        self.worker.start_load_kv(meta)
 
     def _post(self, addr, parts):
         assert addr.startswith("tcp://10.0.0.1:")
@@ -902,3 +909,87 @@ def test_pp_the_stages_hear_each_other_on_their_write_listeners(pp, monkeypatch)
     _run_listener_on(pp.worker, monkeypatch, [answer])
     pp.poll()
     pp.assert_reclaimed(seq)
+
+
+def _served_by(pp, monkeypatch, seq):
+    """Which stages serve a write request for ``seq`` now."""
+    served = []
+    for rank, stage in enumerate((pp.worker, pp.stage1)):
+        monkeypatch.setattr(
+            stage,
+            "_serve_transfer",
+            lambda request_data, rank=rank: served.append(rank),
+            raising=False,
+        )
+        stage._execute_transfer(pp.write_request(seq))
+    return served
+
+
+def test_pp_a_retired_source_refuses_past_the_tp_window(pp, monkeypatch):
+    """A PP stage writes from the pages the write request names and keeps no
+    saved prefill to check them against, so the refusal does not lapse."""
+    seq = pp.finish_prefill()
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    pp.advance(mc.RETIRED_SEND_REFUSE_S + 1)
+    assert _served_by(pp, monkeypatch, seq) == []
+
+
+def test_pp_a_later_stage_save_behind_the_abort_keeps_the_refusal(pp, monkeypatch):
+    """Stage 1 runs behind stage 0: it may take the request's save after stage
+    0 retired the source on the abort. That save is not a new request's."""
+    seq = pp.finish_prefill()
+    save = pp.metas[-1]
+    assert pp.sched.abort_request(seq.id) is True
+    pp.dispatch()
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    pp.stage1.start_load_kv(save)
+    assert _served_by(pp, monkeypatch, seq) == []
+
+
+def test_pp_a_new_request_under_a_retired_id_is_served_on_every_stage(pp, monkeypatch):
+    """Sequence ids come round again (hours later): the new request's save
+    ends the refusal on every stage."""
+    seq = pp.finish_prefill()
+    save = pp.metas[-1]
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    pp.advance(mc.RETIRED_SEND_REFUSE_S)
+    for stage in (pp.worker, pp.stage1):
+        stage.start_load_kv(save)
+    assert _served_by(pp, monkeypatch, seq) == [0, 1]
+
+
+def test_pp_every_retired_id_is_kept(pp, monkeypatch):
+    """TP-TP keeps the newest CHUNKED_RETIRED_TRANSFER_LIMIT retired ids (a
+    late write there finds no saved prefill anyway); PP keeps them all."""
+    monkeypatch.setattr(mc, "CHUNKED_RETIRED_TRANSFER_LIMIT", 1)
+    seqs = []
+    for _ in range(2):
+        seq = pp.finish_prefill()
+        pp.advance(TIMEOUT_S)
+        pp.poll()
+        pp.assert_reclaimed(seq)
+        seqs.append(seq)
+    for seq in seqs:
+        assert _served_by(pp, monkeypatch, seq) == []
+
+
+def test_pp_a_later_stage_drops_a_partly_served_fan_out_count(pp, monkeypatch):
+    """D TP > P TP: one of two decode ranks read stage 1's part. Once stage 1
+    answers that the source is retired, its count entry goes too."""
+    seq = pp.finish_prefill()
+
+    def first_of_two_reads(request_data):
+        with pp.stage1._transfer_refcount_lock:
+            pp.stage1._transfer_refcount[request_data["transfer_id"]] = 1
+
+    monkeypatch.setattr(pp.stage1, "_serve_transfer", first_of_two_reads, raising=False)
+    pp.stage1._execute_transfer(pp.write_request(seq))
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    assert seq.id not in pp.stage1._transfer_refcount

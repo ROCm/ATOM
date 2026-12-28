@@ -1012,10 +1012,10 @@ def test_a_pp_stage_keeps_no_saved_prefill(send_process, pp_rank):
     assert stage._completed_prefills == {}
     if send_process:
         stage._send_process.saved.assert_not_called()
-        # Stage 0's send process hears the releases, so it keeps the clock.
-        awaited = [[9]] if pp_rank == 0 else []
+        # Every stage's send process hears the save: stage 0's keeps the clock,
+        # and each ends a refusal of the id that a new request outlives.
         assert [c.args[0] for c in stage._send_process.awaited.call_args_list] == (
-            awaited
+            [[9]]
         )
     else:
         assert list(stage._unpulled.idle_since) == ([9] if pp_rank == 0 else [])

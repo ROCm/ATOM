@@ -4687,8 +4687,8 @@ class Scheduler:
         # no pull may come, so the send owner retires its claim (once no read
         # of it runs) and the normal `finished_sending` path frees the blocks
         # and state slot. An aborted load's cleanup is its own path. Found only
-        # when the connector queued that retirement (not for a PP or chunked
-        # source, or a backend without one).
+        # when the connector queued that retirement (not for a chunked source,
+        # or a backend without one).
         seq = self._deferred_sequence(req_id)
         if (
             seq is not None
