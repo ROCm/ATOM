@@ -40,7 +40,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
@@ -246,13 +246,13 @@ class MuseRouter(nn.Module):
             and self.weight.dtype == torch.float32
             and tuple(self.weight.shape)
             == (muse_g1_router.EXPERTS, muse_g1_router.HIDDEN)
-            and get_gfx() == "gfx950"
+            and get_gfx_runtime() == "gfx950"
         ):
             self.g1_w2 = muse_g1_router.split_weight(self.weight.data)
         if (
             self.weight.is_cuda
             and self.weight.shape == (256, 8192)
-            and get_gfx() == "gfx1250"
+            and get_gfx_runtime() == "gfx1250"
         ):
             # The activation is already BF16. Split the FP32 weight so one
             # BF16 GEMM produces the high and residual dot products in FP32.
@@ -348,7 +348,7 @@ class MuseSparkAttention(nn.Module):
             and hasattr(self.rotary_emb, "cos_cache")
             and hasattr(self.rotary_emb, "sin_cache")
             and self.rotary_emb.cos_cache.dtype == torch.bfloat16
-            and get_gfx() == "gfx1250"
+            and get_gfx_runtime() == "gfx1250"
             and self.head_dim == 64
             and atom_config.kv_cache_dtype == "bf16"
             and atom_config.torch_dtype == torch.bfloat16
@@ -357,7 +357,7 @@ class MuseSparkAttention(nn.Module):
             and not is_plugin_mode()
         )
         attention_kwargs = {}
-        if get_gfx() == "gfx950" and atom_config.kv_cache_dtype == "fp8":
+        if get_gfx_runtime() == "gfx950" and atom_config.kv_cache_dtype == "fp8":
             from atom.models.muse_fixed_fp8 import MuseFixedFp8Attention
 
             # The attention implementation runs the fused prologue itself (in the verify graph, one kernel with the cache store).
@@ -392,7 +392,7 @@ class MuseSparkAttention(nn.Module):
     def process_weights_after_loading(self) -> None:
         qkv, gate = self.qkv_proj, self.gate_proj
         if (
-            get_gfx() == "gfx950"
+            get_gfx_runtime() == "gfx950"
             and qkv.weight.dtype == gate.weight.dtype == torch.bfloat16
         ):
             from atom.models.muse_fixed_fp8 import encode_rows
@@ -420,7 +420,7 @@ class MuseSparkAttention(nn.Module):
                 preshuffle_qkvg_weight(self.qkvg_fp8) if enabled else None
             )
         if not (
-            get_gfx()
+            get_gfx_runtime()
             in (
                 "gfx1250",
                 "gfx950",
@@ -545,7 +545,7 @@ class MuseSparkMoE(nn.Module):
             raise ValueError("Muse Spark has routed experts only")
         self.top_k = config.num_experts_per_tok
         self.use_aiter_routing = (
-            get_gfx() == "gfx1250"
+            get_gfx_runtime() == "gfx1250"
             and config.num_local_experts == 256
             and self.top_k == 8
         )
@@ -602,7 +602,7 @@ class MuseSparkMoE(nn.Module):
             )
         # Norm + sort + MXFP4 quantisation of the decode MoE front in one kernel (muse_moe_prep); the layer opts in here, the row count decides at run time.
         self.prep_experts = muse_moe_prep.supported(self.experts)
-        if get_gfx() == "gfx1250" and isinstance(
+        if get_gfx_runtime() == "gfx1250" and isinstance(
             self.experts.quant_method, UnquantizedFusedMoEMethod
         ):
             from atom.models.muse_spark_bf16 import MuseSparkBF16MoEMethod
@@ -612,7 +612,7 @@ class MuseSparkMoE(nn.Module):
             )
         method = self.experts.quant_method
         self.use_native_slots = (
-            get_gfx() == "gfx1250"
+            get_gfx_runtime() == "gfx1250"
             and self.top_k == 8
             and self.expert_dim == 4096
             and (self.experts.use_ep or self.experts.tp_size == 4)

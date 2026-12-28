@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Lean host prep on the steps the V4.1 mono hi hook serves (``ATOM_DSV41_MONO_HI``).
 
 Once the hook runs every layer of a step on the hi path (``hi_runner``), part of what V4.1's metadata builder lays
@@ -9,7 +10,7 @@ per-ratio indptrs) run only in the layers the hook replaced. The hi runtime's la
 from the step's positions, batch ids, slots and block tables, and the DSpark draft reads the step's positions,
 query starts, slots and window. On such a step this skips, on the host:
 
-- ``_build_compress_plans`` (numpy over the requests, three buffers a ratio staged into the step's publication);
+- ``_compress_plans`` (numpy over the requests, three buffers a ratio staged into the step's publication);
 - the step planner (``ScorePlanner``: the host layout and its buffers' upload);
 
 (the per-ratio indptrs are filled lazily, by the first attention index build that reads them: none on such a step),

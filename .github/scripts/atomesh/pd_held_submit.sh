@@ -186,7 +186,8 @@ held_stop_workers() {
 # A cancelled workflow gives the step about ten seconds before it kills its
 # process tree; stopping the workers over ssh and waiting for the GPU memory
 # to go takes longer, and a submitter killed halfway keeps the lease (run
-# 46529635691). So the cleanup runs in a session of its own and outlives it.
+# 46529635691). So the cleanup runs in a session of its own and outlives it;
+# its log ends `[held] cleanup finished` once it has run to the end.
 # Without RUNNER_TRACKING_ID: at the end of a job the runner kills every
 # process that still carries it, which ended the first detached cleanup
 # before its release (run 46571519225).
@@ -203,6 +204,7 @@ held_on_signal() {
     held_stop_workers
     held_drop_env
     held_release_lease interrupted
+    held_log 'cleanup finished'
   " < /dev/null >> "${log}" 2>&1 &
   exit 143
 }

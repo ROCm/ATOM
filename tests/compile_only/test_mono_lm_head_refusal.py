@@ -17,7 +17,7 @@ from atom.mono.lm_head import serves
 def refusal(monkeypatch):
     """``deployment_refusal`` on a served arch and TP, the TP group on one
     node or across (``multinode``)."""
-    monkeypatch.setattr(serves, "get_gfx", lambda: serves.ARCH)
+    monkeypatch.setattr(serves, "get_gfx_runtime", lambda: serves.ARCH)
     monkeypatch.setattr(serves.envs, "ATOM_MONO_ENABLE", True)
 
     def ask(multinode: bool, tp: int = serves.SERVED_TPS[0]):

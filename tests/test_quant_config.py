@@ -1432,7 +1432,7 @@ class TestBlockscaleE8m0Scale:
 
         def run(scale_fmt, gfx, env=None):
             chip_info = types.ModuleType("aiter.jit.utils.chip_info")
-            chip_info.get_gfx = lambda: gfx
+            chip_info.get_gfx_runtime = lambda: gfx
             monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip_info)
             if env is not None:
                 monkeypatch.setenv("ATOM_FP8_BLOCKSCALE_USE_E8M0_SCALE", env)

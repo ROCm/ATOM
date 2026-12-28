@@ -77,10 +77,10 @@ def test_fp8_prefill_passes_output_to_opaque_api(monkeypatch, backend, supplied_
 def test_bf16_triton_prefill_reuses_output_on_device(
     monkeypatch, two_sources, alias_query
 ):
-    supports_two_sources = paged_2src.get_gfx().startswith("gfx1250")
+    supports_two_sources = paged_2src.get_gfx_runtime().startswith("gfx1250")
     monkeypatch.setattr(paged_2src, "_HAS_OPUS", False)
     # Force ATOM's fallback dispatch while AITER selects the actual GPU kernel.
-    monkeypatch.setattr(paged_2src, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx1250")
     torch.manual_seed(41)
     n, heads, dim = 3, 16, 512
     q = torch.randn(n, heads, dim, device="cuda", dtype=torch.bfloat16)

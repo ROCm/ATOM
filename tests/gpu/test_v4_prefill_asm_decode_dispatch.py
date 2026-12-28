@@ -25,7 +25,7 @@ def _dispatch(
     monkeypatch.setattr(
         paged_decode.envs, "ATOM_USE_V4_PREFILL_ASM_FOR_DECODE", enabled
     )
-    monkeypatch.setattr(paged_decode, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(paged_decode, "get_gfx_runtime", lambda: gfx)
     monkeypatch.setattr(
         paged_decode,
         "_sparse_attn_v4_paged_decode_prefill_asm",

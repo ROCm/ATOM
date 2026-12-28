@@ -179,9 +179,9 @@ if _HAS_TRITON:
 
 
 def _is_gfx9() -> bool:
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx().startswith("gfx9")
+    return get_gfx_runtime().startswith("gfx9")
 
 
 def unsupported_reason(layer) -> str | None:

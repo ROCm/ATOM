@@ -4,9 +4,10 @@
 """ATOM_ENGRAM_UVA_SIDE_PROGRAMS: the UVA gather's grid is capped only when
 core's `EngramStaging.start` forks a prefill's lookup onto the side stream.
 Inline on the compute stream -- a decode step, or a graph window kept on one
-stream -- and on the vLLM plugin's fork (every step, decode included) it keeps
-one program a CU. The kernel strides over its rows, so a smaller grid covers
-the same rows.
+stream -- the snapshot looks the rows up itself and no separate gather runs;
+on the vLLM plugin's fork (every step, decode included) the gather keeps one
+program a CU. The kernel strides over its rows, so a smaller grid covers the
+same rows.
 
 Against the stand-in AITER/Triton where they cannot run, so Pre Checkin (no
 AITER, no Triton) runs this file."""
@@ -112,13 +113,45 @@ class _Launch:
         return lambda *args, **kwargs: None
 
 
-def _gather(layers=2, sms=256):
-    gather = uva_mod.UvaGather.__new__(uva_mod.UvaGather)
-    gather.layers, gather.head_dim, gather._sms = layers, 4, sms
-    gather.rows = torch.zeros(layers, 4, dtype=torch.int64)
-    gather.quant_block, gather.quantized = 1, False
-    gather.weight_dtype = None
-    return gather
+def _gather(monkeypatch, layers=2, sms=256, local_heads=1):
+    """`UvaGather` bound to ``layers`` 4-wide tables, of this rank's
+    ``local_heads`` from head 0, on ``sms`` CUs."""
+    weight = torch.zeros(4, 4, dtype=torch.bfloat16)
+    table = SimpleNamespace(
+        head_dim=4,
+        quantized=False,
+        block_size=None,
+        registered_shard=lambda: (weight, weight, 0, 4),
+    )
+    monkeypatch.setattr(uva_mod, "shard_device_address", lambda shard: 0x1000)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=sms),
+    )
+    return uva_mod.UvaGather(
+        {layer: table for layer in range(layers)},
+        "cpu",
+        head_start=0,
+        local_heads=local_heads,
+        total_heads=max(local_heads, 1),
+    )
+
+
+@pytest.mark.parametrize(
+    "local_heads, split",
+    [(0, (1, 1, 16)), (1, (1, 1, 16)), (2, (2, 1, 8)), (3, (4, 1, 4)), (24, (4, 6, 4))],
+)
+def test_the_snapshot_gather_splits_the_local_heads(monkeypatch, local_heads, split):
+    """(heads a program, programs a layer, tokens a program) of
+    `engram_snapshot`'s gather: a program reads `GATHER_ROWS_PER_PROGRAM` rows
+    of at most `GATHER_HEADS_PER_PROGRAM` heads."""
+    gather = _gather(monkeypatch, local_heads=local_heads)
+    assert (
+        gather.heads_per_program,
+        gather.num_head_programs,
+        gather.tokens_per_program,
+    ) == split
 
 
 @pytest.mark.parametrize("max_programs, want", [(0, 256), (32, 32), (48, 48)])
@@ -126,12 +159,9 @@ def test_the_gather_launches_the_capped_grid(monkeypatch, max_programs, want):
     launch = _Launch()
     monkeypatch.setattr(uva_mod, "_uva_lookup_kernel", launch)
     tokens = 16384
-    _gather()(
+    _gather(monkeypatch)(
         torch.zeros(2, tokens, 1, dtype=torch.int64),
         torch.zeros(2, tokens, 1, 4),
-        head_start=0,
-        local_heads=1,
-        total_heads=1,
         max_programs=max_programs,
     )
     assert launch.grids == [(want, 2)]
@@ -214,32 +244,35 @@ def test_a_forked_prefill_lookup_is_capped(streams, monkeypatch):
     assert _cap(s) == 32
 
 
-def test_a_decode_lookup_inline_keeps_the_default_grid(streams, monkeypatch):
+def _looked_up_in_the_snapshot(s):
+    """The step's rows went to its snapshot, no separate gather ran."""
+    s.gather.assert_not_called()
+    (width, rows), _ = s._snapshot.call_args
+    assert width == 4 and rows.shape == (2, 4, 3)
+
+
+def test_a_decode_step_looks_up_in_its_snapshot(streams, monkeypatch):
     _context(monkeypatch, single=False, prefill=False)
     s = _staging(32)
     s.start(4)
     assert s._inline
     s.stream.wait_stream.assert_not_called()
-    assert _cap(s) == 0
+    _looked_up_in_the_snapshot(s)
 
 
-def test_a_single_stream_graph_window_keeps_the_default_grid(streams, monkeypatch):
+def test_a_single_stream_graph_window_looks_up_in_its_snapshot(streams, monkeypatch):
     _context(monkeypatch, single=True, prefill=True)
     s = _staging(32)
     s.start(4)
     assert s._inline
-    assert _cap(s) == 0
+    _looked_up_in_the_snapshot(s)
 
 
 def test_the_lookup_caps_only_when_its_caller_asks():
     # the stream alone does not pick the cap: the vLLM plugin's fork issues
     # `_lookup` on the side stream on every step, decode included
     s = _staging(32)
-    s._lookup(4, Mock(name="compute"))
-    assert _cap(s) == 0
     s._lookup(4)
-    assert _cap(s) == 0
-    s._lookup(4, s.stream)
     assert _cap(s) == 0
     s._lookup(4, max_programs=32)
     assert _cap(s) == 32

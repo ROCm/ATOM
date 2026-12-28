@@ -19,6 +19,7 @@ from transformers import AutoConfig, GenerationConfig, PretrainedConfig
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.multi.multi_connector import validate_multi_config
+from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 from atom.model_engine import per_request_state
 from atom.model_engine.capabilities import pcp_group_size_of
 from atom.model_engine.mixed_budget import prefill_floor
@@ -32,6 +33,7 @@ from atom.model_loader.weight_utils import (
 # plugin-related utilities
 from atom.model_ops.attentions.pool_layout.v4_pool_fields import (
     MQA_LOGITS_PRESHUFFLE_ROWS,
+    NO_FP4_INDEX_ARCHS,
 )
 from atom.model_ops.indexer.layout import MFMA, PRESHUFFLE
 from atom.mono import polling_env
@@ -295,6 +297,9 @@ class CompilationConfig:
         factors.append(self.local_cache_dir)
         factors.append(self.cudagraph_capture_sizes)
         factors.append(self.cuda_graph_sizes)
+        # Model code reads it at construction (MiniMax-M3 keeps the bf16
+        # attention -> o_proj hand-off under TR_HYBRID token graphs).
+        factors.append(self.cudagraph_mode)
 
         return hashlib.sha256(str(factors).encode()).hexdigest()
 
@@ -436,9 +441,9 @@ class QuantizationConfig:
             return envs.ATOM_FP8_BLOCKSCALE_USE_E8M0_SCALE
         if (self.hf_quant_config or {}).get("scale_fmt") != "ue8m0":
             return False
-        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        return get_gfx() != "gfx942"
+        return get_gfx_runtime() != "gfx942"
 
     # -- typed API (preferred) ----------------------------------------------
 
@@ -2461,27 +2466,6 @@ def _hf_architecture_factor(hf_config) -> tuple:
     return (_hf_config_fields(hf_config), _hf_config_fields(text_config))
 
 
-def _m3_attn_qout_kernel() -> bool:
-    """MiniMax-M3's attention -> o_proj MXFP8 hand-off kernel is available
-    (``attn_qout.kernel_served``); False without a usable aiter."""
-    try:
-        from atom.model_ops.minimax_m3.attn_qout import kernel_served
-    except ImportError:
-        return False
-    return kernel_served()
-
-
-def _m3_pull_mxfp8() -> bool:
-    """aiter's pull AR + Gemma RMSNorm writes the MXFP8 output here
-    (``layernorm._aiter_pull_mxfp8``: kernels present and opted in); False
-    without a usable aiter."""
-    try:
-        from atom.model_ops.layernorm import _aiter_pull_mxfp8
-    except ImportError:
-        return False
-    return _aiter_pull_mxfp8()
-
-
 def _check_connector_settings(kv_transfer_config: dict) -> None:
     """Refuse at startup a setting the backend a connector resolves to refuses.
 
@@ -2521,17 +2505,6 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
             polling_env.COPY_SAFE,
         )
     return None
-
-
-def _aiter_has_tp_small_moe() -> bool:
-    """Whether the installed aiter's MegaMoeTP has the small-M entries: the one
-    check, for the compile hash and `minimax_m3.model._mega_moe_tp` alike."""
-    try:
-        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
-    except ImportError:
-        return False
-    entries = ("small_weights", "small_ok", "forward_small")
-    return all(hasattr(MegaMoeTP, name) for name in entries)
 
 
 # Below this per-forward token budget a DWDP forward cannot hide the pull of
@@ -3367,9 +3340,9 @@ class Config:
         elif self.enable_tbo_decode:
             reason = "decode TBO (--enable-tbo all)"
         else:
-            from aiter.jit.utils.chip_info import get_gfx
+            from aiter.jit.utils.chip_info import get_gfx_runtime
 
-            gfx = get_gfx()
+            gfx = get_gfx_runtime()
             reason = None if gfx == "gfx950" else f"validated on gfx950 only, not {gfx}"
         dcp.comm_backend = "a2a" if reason else "mailbox"
         if self.decode_context_parallel_size > 1:
@@ -3470,9 +3443,9 @@ class Config:
             # and ships only on gfx950; on gfx942 the non-persistent fallback
             # ignores the cprr masking and silently produces WRONG output.
             if self.speculative_config is not None:
-                from aiter.jit.utils.chip_info import get_gfx
+                from aiter.jit.utils.chip_info import get_gfx_runtime
 
-                gfx = get_gfx()
+                gfx = get_gfx_runtime()
                 assert gfx == "gfx950", (
                     f"Speculative decode + DCP is only supported on gfx950 (needs "
                     f"the persistent cprr MLA kernel); got {gfx}. Disable DCP or "
@@ -3781,9 +3754,9 @@ class Config:
             if self.kv_cache_dtype == "fp8" and self.plugin_config is None:
                 # aiter's V4 fp8 (2buff) KV exists only on gfx950 / gfx1250; elsewhere it
                 # is bf16, decided here before the draft's dtype is resolved from it.
-                from aiter.jit.utils.chip_info import get_gfx
+                from aiter.jit.utils.chip_info import get_gfx_runtime
 
-                gfx = get_gfx()
+                gfx = get_gfx_runtime()
                 if gfx not in ("gfx950", "gfx1250"):
                     logger.warning(
                         "DeepSeek-V4 --kv_cache_dtype fp8 (2buff) is only supported "
@@ -3884,16 +3857,18 @@ class Config:
         # Keep ``None`` intact until the model architecture is known so an
         # omitted index-cache option remains distinguishable from an explicit
         # fp8/bf16 override. Native single-node V4 defaults to the FP4 indexer
-        # except on gfx942. Plugin proxy pools and KV-transfer region maps do
-        # not yet describe the separate FP4 scale pool, so those integrations
-        # retain FP8 until their layouts support it. Every other model keeps
-        # the historical KV-cache-dtype default.
+        # except on the GPUs without one (`NO_FP4_INDEX_ARCHS`). Plugin proxy
+        # pools and KV-transfer region maps do not yet describe the separate
+        # FP4 scale pool, so those integrations retain FP8 until their layouts
+        # support it. Every other model keeps the historical KV-cache-dtype
+        # default.
         if self.index_cache_dtype is None:
             if is_deepseek_v4:
                 if self.plugin_config is None and not self.kv_transfer_config:
-                    from aiter.jit.utils.chip_info import get_gfx
+                    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-                    self.index_cache_dtype = "fp8" if get_gfx() == "gfx942" else "fp4"
+                    no_fp4 = get_gfx_runtime() in NO_FP4_INDEX_ARCHS
+                    self.index_cache_dtype = "fp8" if no_fp4 else "fp4"
                 else:
                     self.index_cache_dtype = "fp8"
             elif self.hf_config.model_type == "deepseek_v41_text":
@@ -4085,10 +4060,16 @@ class Config:
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         arch = get_gfx_runtime()
-        if is_v4 and arch == "gfx942":
-            # The V4 runtime falls back to FP8 on gfx942, even for explicit FP4.
+        if arch in NO_FP4_INDEX_ARCHS:
+            if is_v41:
+                raise ValueError(
+                    f"--index-cache-dtype fp4: DeepSeek-V4.1 has no FP4 index "
+                    f"plane on {arch}; use fp8"
+                )
+            # The V4 runtime falls back to FP8 there, even for explicit FP4
+            # (`fp4_indexer_enabled`).
             if requested is not None:
-                raise ValueError("V4 on gfx942 uses FP8 and has no FP4 index layout")
+                raise ValueError(f"V4 on {arch} uses FP8 and has no FP4 index layout")
             return
         if is_v41:
             from atom.model_ops.deepseek_v41.index_plane import (
@@ -4359,7 +4340,6 @@ class Config:
         if not self.enable_mixed_prefill_decode:
             return
 
-        from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
         from atom.kv_transfer.disaggregation.types import kv_config_has_producer
         from atom.utils import get_hf_text_config
         from atom.utils.selector import Family, attn_family
@@ -4573,15 +4553,8 @@ class Config:
         )
         # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
         # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
-        # switch is on and the installed aiter has the small-M entries.
-        factors.append(
-            (
-                "m3_tp_small_moe",
-                envs.ATOM_M3_TP_SMALL_MOE
-                and getattr(self, "moe_backend", None) == "mega"
-                and _aiter_has_tp_small_moe(),
-            )
-        )
+        # switch is on.
+        factors.append(("m3_tp_small_moe", envs.ATOM_M3_TP_SMALL_MOE))
         # Keep mixed attention dispatch/metadata artifacts separate from runs
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)
@@ -4612,32 +4585,18 @@ class Config:
         # shared_experts() and how many experts it routes over (129 / top-5 vs
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
-        # MiniMax-M3's MXFP8 hand-offs change the graph too: the attention's
-        # o_proj input (TP4 where aiter's decode attention writes it: an
-        # oproj_input op, x_scale into o_proj) and the AR + norm's for QKV
-        # (aiter's opt-in pull MXFP8 kernels: a three-output norm, x_scale into qkv).
-        # Resolved as MiniMaxM3SparseAttention._attn_qout decides it from the config:
-        # TP4, the kernel, and no TR_HYBRID token graphs (which keep the bf16
-        # hand-off; CompilationConfig's hash does not carry the cudagraph mode).
-        # KV dtype, SP and indexer CP are factors of their own.
-        mode = getattr(
-            getattr(self, "compilation_config", None), "cudagraph_mode", None
-        )
-        factors.append(
-            getattr(self, "tensor_parallel_size", None) == 4
-            and not (bool(mode) and mode.uses_tr_hybrid())
-            and _m3_attn_qout_kernel()
-        )
-        factors.append(_m3_pull_mxfp8())
+        # aiter's opt-in pull AR + Gemma RMSNorm MXFP8 kernels: where they are
+        # built, MiniMax-M3's folded norms write the QKV input in MXFP8
+        # (`layernorm.fused_ar_mxfp8_served`: a three-output norm, x_scale into
+        # qkv).
+        factors.append(os.environ.get("AITER_FLY_AR_PULL_MXFP8"))
         # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
         # it decides the same output contract.
         factors.append(bool(getattr(self, "enable_tbo", False)))
-        # The MiniMax-M3.1 TP1 prefill path traces other ops; keyed as resolved, so
-        # a Triton that gains or loses Gluon's AMD buffer ops (or a non-gfx950 GPU)
-        # does not reuse the other graph.
-        from atom.model_ops.minimax_m3.tp1_prefill import path_enabled
-
-        factors.append(path_enabled(self))
+        # The MiniMax-M3.1 TP1 prefill path traces other ops: its switch, on a
+        # P/D prefill producer (`tp1_prefill.model_enabled`).
+        factors.append(envs.ATOM_M3_TP1_PREFILL)
+        factors.append(pd_producer_configured(self))
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.

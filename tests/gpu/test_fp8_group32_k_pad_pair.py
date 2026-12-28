@@ -51,7 +51,7 @@ def _qc(quant_type=QuantType.per_1x32, quant_dtype=dtypes.fp8, block=(32, 32)):
 
 @pytest.fixture
 def gfx950(monkeypatch):
-    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", "1")
 
 
@@ -94,7 +94,7 @@ def test_the_align_is_gfx950_group32_fp8_only(monkeypatch, gfx950):
     assert fp8_group32_k_pad_align(_qc(QuantType.No, torch.bfloat16), "x") is None
     assert fp8_group32_k_pad_align(None, "x") is None
     # gfx1250's group32 GEMM runs a ragged K (a 32x32 w_scale): nothing to pad
-    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1250")
     assert fp8_group32_k_pad_align(_qc(), "x") is None
 
 

@@ -12,16 +12,23 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 from transformers import PretrainedConfig
-
-from atom.model_ops.minimax_m3 import tp1_prefill as T
 
 _FP8 = torch.float8_e4m3fn
 
 
+@pytest.fixture(scope="module")
+def tp1_prefill():
+    """The module under test; on a host without a usable AITER (the CPU job)
+    against its stand-ins."""
+    with atom_without_aiter() as load:
+        yield load("atom.model_ops.minimax_m3.tp1_prefill")
+
+
 @pytest.fixture
-def ops(monkeypatch):
-    monkeypatch.setattr(T, "kernels_available", lambda: True)
+def gfx950(tp1_prefill, monkeypatch):
+    monkeypatch.setattr(tp1_prefill.tp1_triton, "is_supported", lambda: True)
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
 
 
@@ -43,6 +50,15 @@ def _deployment(**over):
     )
 
 
+@pytest.fixture
+def no_other_mode(monkeypatch):
+    import atom.distributed.indexer_cp as icp
+    from atom.plugin import prepare
+
+    monkeypatch.setattr(icp, "indexer_cp_enabled", lambda: False)
+    monkeypatch.setattr(prepare, "is_plugin_mode", lambda: False)
+
+
 @pytest.mark.parametrize(
     "over, want",
     [
@@ -53,21 +69,24 @@ def _deployment(**over):
         ({"kv_transfer_config": {"kv_connector": "lmcache_offload"}}, False),  # offload
     ],
 )
-def test_path_needs_the_switch_a_tp1_producer_and_the_ops(ops, monkeypatch, over, want):
-    assert T.path_enabled(_deployment(**over)) is want
+def test_path_needs_the_switch_a_tp1_producer_and_a_gfx950_gpu(
+    tp1_prefill, gfx950, no_other_mode, monkeypatch, over, want
+):
+    assert tp1_prefill.model_enabled(_deployment(**over), 6144) is want
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "0")
-    assert not T.path_enabled(_deployment(**over))
+    assert not tp1_prefill.model_enabled(_deployment(**over), 6144)
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
-    monkeypatch.setattr(T, "kernels_available", lambda: False)
-    assert not T.path_enabled(_deployment(**over))
+    monkeypatch.setattr(tp1_prefill.tp1_triton, "is_supported", lambda: False)
+    assert not tp1_prefill.model_enabled(_deployment(**over), 6144)
 
 
 @pytest.mark.parametrize("min_load", [None, "256"])
 def test_an_unknown_connector_stops_config_or_else_its_compile_key(
     monkeypatch, min_load
 ):
-    """Any model at TP1, not only M3: the path is a factor of every key. The offload
-    load threshold, when not set, follows the connector, and refuses it first."""
+    """Any model, not only M3: the P/D producer role is a factor of every key. The
+    offload load threshold, when not set, follows the connector, and refuses it
+    first."""
     from atom import config as config_module
 
     hf = PretrainedConfig(
@@ -120,30 +139,25 @@ def test_an_unknown_connector_stops_config_or_else_its_compile_key(
     ],
 )
 def test_model_runs_it_only_on_the_measured_deployment(
-    ops, monkeypatch, over, hidden, indexer_cp, plugin, want
+    tp1_prefill, gfx950, monkeypatch, over, hidden, indexer_cp, plugin, want
 ):
     import atom.distributed.indexer_cp as icp
     from atom.plugin import prepare
 
     monkeypatch.setattr(icp, "indexer_cp_enabled", lambda: indexer_cp)
     monkeypatch.setattr(prepare, "is_plugin_mode", lambda: plugin)
-    assert T.model_enabled(_deployment(**over), hidden) is want
-    assert not T.model_enabled(_deployment(tensor_parallel_size=2, **over), hidden)
+    deployment = _deployment(**over)
+    assert tp1_prefill.model_enabled(deployment, hidden) is want
+    tp2 = _deployment(tensor_parallel_size=2, **over)
+    assert not tp1_prefill.model_enabled(tp2, hidden)
 
 
-@pytest.mark.parametrize(
-    "k, need",
-    [
-        (None, "a Triton with Gluon's AMD buffer ops"),  # no tp1_triton
-        (SimpleNamespace(is_supported=lambda: False), "a gfx950 GPU"),
-    ],
-)
-def test_model_logs_what_the_path_needs(monkeypatch, caplog, k, need):
+def test_model_logs_that_the_path_needs_a_gfx950_gpu(tp1_prefill, monkeypatch, caplog):
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
-    monkeypatch.setattr(T, "_K", k)
+    monkeypatch.setattr(tp1_prefill.tp1_triton, "is_supported", lambda: False)
     with caplog.at_level(logging.INFO, logger="atom"):
-        assert not T.model_enabled(_deployment(), 6144)
-    assert f"MiniMax-M3 TP1 prefill path off: it needs {need}" in caplog.text
+        assert not tp1_prefill.model_enabled(_deployment(), 6144)
+    assert "MiniMax-M3 TP1 prefill path off: it needs a gfx950 GPU" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -158,33 +172,36 @@ def test_model_logs_what_the_path_needs(monkeypatch, caplog, k, need):
         ({"native_a8_group_rows": 1, "params_dtype": _FP8, "bias": object()}, False),
     ],
 )
-def test_linear_supported_takes_native_mxfp8_1x32_only(monkeypatch, attrs, ok):
+def test_linear_supported_takes_native_mxfp8_1x32_only(
+    tp1_prefill, monkeypatch, attrs, ok
+):
     """A native MXFP8 1x32 linear stored preshuffled (the GEMM's B layout)."""
     monkeypatch.setenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", attrs.pop("preshuffle", "1"))
     attrs.setdefault("bias", None)
     attrs.setdefault("runs_bf16", False)
-    assert T.linear_supported(SimpleNamespace(**attrs)) is ok
+    assert tp1_prefill.linear_supported(SimpleNamespace(**attrs)) is ok
 
 
-def test_fake_impls_give_the_real_shapes():
+def test_fake_impls_give_the_real_shapes(tp1_prefill):
     m, h = 300, 6144
     x = torch.empty(m, h, dtype=torch.bfloat16, device="meta")
-    res_out, xq, xs = T._norm_mxfp8_fake(x, x, x, None, 1e-6)
+    res_out, xq, xs = tp1_prefill._norm_mxfp8_fake(x, x, x, None, 1e-6)
     assert res_out.shape == (m, h) and xq.dtype == _FP8
     assert xs.shape == (m, h // 32) and xs.dtype == torch.uint8
-    outs = T._norm_moe_input_fake(x, x, None, 1e-6)
+    outs = tp1_prefill._norm_moe_input_fake(x, x, None, 1e-6)
     assert [(tuple(t.shape), t.dtype) for t in outs] == [
         ((m, h), torch.bfloat16),
         ((m, h), torch.bfloat16),
         ((m, h), _FP8),
         ((m, h // 32), torch.uint8),
     ]
-    assert T._materialize_fake(x, x).shape == (m, h)
+    assert tp1_prefill._materialize_fake(x, x).shape == (m, h)
     w = torch.empty(9856, h, dtype=_FP8, device="meta")
-    assert T._linear_q_fake(xq, xs, w, None).shape == (m, 9856)
-    assert T._linear_bf16_fake(x, w, None).shape == (m, 9856)
-    assert T._mlp_fake(xq, xs, "x").shape == (m, h)
-    assert [t.shape for t in T._moe_ffn_fake(x, xq, xs, None, "x")] == [(m, h)] * 2
+    assert tp1_prefill._linear_q_fake(xq, xs, w, None).shape == (m, 9856)
+    assert tp1_prefill._linear_bf16_fake(x, w, None).shape == (m, 9856)
+    assert tp1_prefill._mlp_fake(xq, xs, "x").shape == (m, h)
+    moe_ffn = tp1_prefill._moe_ffn_fake(x, xq, xs, None, "x")
+    assert [t.shape for t in moe_ffn] == [(m, h)] * 2
 
 
 def test_a_tp1_layer_never_takes_the_qkv_chain(monkeypatch):

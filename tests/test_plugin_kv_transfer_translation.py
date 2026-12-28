@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """What the plugin reports as vLLM's KV transport, to every model.
 
 This translation is not V4.1's. The ATOM `Config` it fills is built for every
@@ -176,17 +178,12 @@ def test_the_registry_answers_for_a_vllm_connector_without_its_name(
     load threshold left to the connector: an answer, and one of no transport of
     ATOM's own. What only asks whether there is a transport, or a producer, is
     answered from the rest of the config."""
-    from atom.model_ops.minimax_m3 import tp1_prefill
-
     monkeypatch.delenv("OFFLOAD_MIN_LOAD_TOKENS", raising=False)
-    monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
-    monkeypatch.setattr(tp1_prefill, "kernels_available", lambda: True)
     config = _plugin_config(
         monkeypatch, _PydanticDataclassLike(kv_connector=name, kv_role=role)
     )
     assert config.offload_min_load_tokens == DEFAULT_MIN_LOAD_TOKENS
     assert config.compute_hash()
-    assert not tp1_prefill.path_enabled(config)
     assert pd_roles(config) == (False, False)
     assert config.kv_transfer_config["kv_role"] == role
     assert kv_config_has_producer(config.kv_transfer_config) is (role == "kv_producer")

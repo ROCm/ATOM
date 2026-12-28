@@ -48,23 +48,10 @@ def _geometry(layout, *, fp4=True, kv_dtype="bf16"):
     )
 
 
-@pytest.mark.parametrize(
-    "arch,backend,expected",
-    [
-        ("gfx950", "opus", "mfma"),
-        ("gfx950", "flydsl", "preshuffle"),
-        ("gfx1250", "opus", "natural"),
-    ],
-)
-def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
-    monkeypatch, arch, backend, expected
-):
-    # A multi-arch build override disagrees with the actual device. Neither
-    # startup nor later namespace construction may consult the build target.
-    monkeypatch.setenv("GPU_ARCHS", "gfx950;gfx1250")
-    monkeypatch.setenv("ATOM_V4_UNIFIED_MQA", backend)
+def _live_gpu(monkeypatch, arch):
+    """``arch`` is the GPU `Config` runs on, the only arch it can ask for: the
+    build target (`get_gfx`) is not there (`test_runtime_arch_rule`)."""
     chip = ModuleType("aiter.jit.utils.chip_info")
-    chip.get_gfx = Mock(side_effect=AssertionError("build target queried"))
     chip.get_gfx_runtime = Mock(return_value=arch)
     monkeypatch.setitem(sys.modules, chip.__name__, chip)
     monkeypatch.setattr(config_module, "get_generation_config", lambda _: None)
@@ -73,6 +60,11 @@ def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
         "QuantizationConfig",
         lambda *a, **kw: SimpleNamespace(exclude_layers=[]),
     )
+    return chip
+
+
+def _v41_fp4_config():
+    """The fixture checkpoint's `Config` asking for the FP4 index plane."""
     config = Config(
         model=str(ROOT / "tests/models/deepseek_v41/fixtures"),
         tensor_parallel_size=4,
@@ -84,9 +76,25 @@ def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
         compilation_config=CompilationConfig(level=0, use_cudagraph=False),
     )
     config.quant_config = None
+    return config
+
+
+@pytest.mark.parametrize(
+    "arch,backend,expected",
+    [
+        ("gfx950", "opus", "mfma"),
+        ("gfx950", "flydsl", "preshuffle"),
+        ("gfx1250", "opus", "natural"),
+    ],
+)
+def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
+    monkeypatch, arch, backend, expected
+):
+    monkeypatch.setenv("ATOM_V4_UNIFIED_MQA", backend)
+    chip = _live_gpu(monkeypatch, arch)
+    config = _v41_fp4_config()
     assert config.index_cache_layout == expected
     chip.get_gfx_runtime.assert_called_once()
-    chip.get_gfx.assert_not_called()
     cfg = SimpleNamespace(chunk_size=8192)
     scheduler_namespace = offcfg.build_page_namespace(config, cfg, 4)
     compile_hash = config.compute_hash()
@@ -106,6 +114,16 @@ def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
     worker.index_cache_layout = "natural" if expected != "natural" else "mfma"
     assert offcfg.build_page_namespace(worker, cfg, 4) != scheduler_namespace
     assert worker.compute_hash() != compile_hash
+
+
+@pytest.mark.parametrize("arch", ["gfx942", "gfx1250-strict"])
+def test_fp4_plane_refused_at_startup_without_an_fp4_index_path(monkeypatch, arch):
+    """V4.1 has no FP8 fallback for an FP4 plane it asked for: a GPU with no
+    FP4 index path (`NO_FP4_INDEX_ARCHS`) refuses it at startup, not in the
+    scorer's first build."""
+    _live_gpu(monkeypatch, arch)
+    with pytest.raises(ValueError, match=f"no FP4 index plane on {arch}"):
+        _v41_fp4_config()
 
 
 @pytest.mark.parametrize("kv_dtype", ["bf16", "fp8", "fp4"])
