@@ -172,6 +172,7 @@ from .serving_anthropic import (
     stream_message_start,
     stream_message_stop,
     tool_event_frames,
+    validate_anthropic_tool_choice,
 )
 from .serving_chat import (
     MAX_STOP_CHARS,
@@ -3154,16 +3155,18 @@ async def _chat_completions(
                 prompt_or_tokens, assistant_prefix, _reasoning
             )
 
+        all_tools = request_tools(request)
+        multimodal = _has_multimodal_content(messages)
         await configure_chat_structured_output(
             sampling_params,
             schema,
             _reasoning,
             tools=request.tools,
-            all_tools=request_tools(request),
+            all_tools=all_tools,
             tool_choice=request.tool_choice,
             strict_schemas=strict_schemas,
             kv_transfer=request.kv_transfer_params,
-            multimodal=_has_multimodal_content(messages),
+            multimodal=multimodal,
             tool_grammar=False,
         )
 
@@ -3180,11 +3183,11 @@ async def _chat_completions(
             sampling_params,
             schema,
             _reasoning,
-            all_tools=request_tools(request),
+            all_tools=all_tools,
             tool_choice=request.tool_choice,
             strict_schemas=strict_schemas,
             kv_transfer=request.kv_transfer_params,
-            multimodal=_has_multimodal_content(messages),
+            multimodal=multimodal,
         )
 
         # Streaming
@@ -3747,6 +3750,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     try:
         validate_model(request.model)
         validate_tool_list(anthropic_to_openai_tools(request.tools))
+        validate_anthropic_tool_choice(request.tool_choice, request.tools)
         validate_max_tokens(request.max_tokens)
     except (ValueError, HTTPException) as exc:
         message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
@@ -4396,6 +4400,9 @@ async def responses_create(raw_request: Request):
                                     yield _frame
 
                         if finished:
+                            # A grammar's decode error is a failure, not an end:
+                            # raised before the flush sends a cut call.
+                            raise_for_structured_error(reason)
                             events = tool_parser.flush()
                             if schema is not None:
                                 structured_text.extend(

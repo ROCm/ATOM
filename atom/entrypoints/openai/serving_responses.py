@@ -366,10 +366,16 @@ def responses_to_openai_messages(request: ResponsesRequest) -> list[dict]:
     if not isinstance(raw_input, list):
         raise ValueError("input must be a string or an array")  # noqa: TRY004
 
+    # The assistant turn whose calls have no outputs yet: parallel calls are
+    # items of one turn, its reasoning or text before or between them, and the
+    # outputs that follow answer that one message in order.
+    turn = None
     for item in raw_input:
         if not isinstance(item, dict):
             continue
         item_type = item.get("type")
+        if item_type not in ("function_call", "reasoning"):
+            turn = None
         if item_type in (None, "message") and "role" in item:
             messages.append(
                 _role_message(item.get("role") or "user", _content(item.get("content")))
@@ -384,16 +390,15 @@ def responses_to_openai_messages(request: ResponsesRequest) -> list[dict]:
                     "arguments": item.get("arguments") or "",
                 },
             }
-            # Parallel calls are consecutive items of one assistant turn, after
-            # its reasoning or text: one message, its results answer it in order.
-            if messages and messages[-1].get("role") == "assistant":
-                turn = messages[-1]
-                turn["tool_calls"] = [*(turn.get("tool_calls") or ()), call]
-            else:
-                messages.append(
-                    {"role": "assistant", "content": None, "tool_calls": [call]}
-                )
+            if turn is None:
+                if messages and messages[-1].get("role") == "assistant":
+                    turn = messages[-1]  # the turn's reasoning or text
+                else:
+                    turn = {"role": "assistant", "content": None}
+                    messages.append(turn)
+            turn["tool_calls"] = [*(turn.get("tool_calls") or ()), call]
             if item.get("output") is not None:
+                turn = None
                 messages.append(
                     {
                         "role": "tool",
@@ -410,13 +415,14 @@ def responses_to_openai_messages(request: ResponsesRequest) -> list[dict]:
                 }
             )
         elif item_type == "reasoning":
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "reasoning_content": _reasoning_text(item.get("content")),
-                }
-            )
+            text = _reasoning_text(item.get("content"))
+            if turn is not None:  # between the calls of one turn
+                previous = turn.get("reasoning_content")
+                turn["reasoning_content"] = f"{previous}\n{text}" if previous else text
+            else:
+                messages.append(
+                    {"role": "assistant", "content": None, "reasoning_content": text}
+                )
         elif "role" in item:
             messages.append(
                 _role_message(item.get("role") or "user", _content(item.get("content")))

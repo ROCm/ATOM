@@ -276,6 +276,41 @@ class TestResponsesToChat:
         assert messages[1]["reasoning_content"] == "t"
         assert [c["id"] for c in messages[1]["tool_calls"]] == ["a"]
 
+    def test_reasoning_between_parallel_calls_stays_in_their_turn(self):
+        def reasoning(text):
+            return {
+                "type": "reasoning",
+                "content": [{"type": "reasoning_text", "text": text}],
+            }
+
+        request = ResponsesRequest(
+            input=[
+                {"role": "user", "content": "go"},
+                reasoning("r1"),
+                self._call("a"),
+                reasoning("r2"),
+                self._call("b", "exec"),
+                self._output("a"),
+                self._output("b"),
+                reasoning("r3"),
+                self._call("c"),
+                self._output("c"),
+            ]
+        )
+        messages = responses_to_openai_messages(request)
+        assert [m["role"] for m in messages] == [
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "assistant",
+            "tool",
+        ]
+        assert messages[1]["reasoning_content"] == "r1\nr2"
+        assert [c["id"] for c in messages[1]["tool_calls"]] == ["a", "b"]
+        assert messages[4]["reasoning_content"] == "r3"
+        assert [c["id"] for c in messages[4]["tool_calls"]] == ["c"]
+
     def test_flat_function_tools_wrap_for_template(self):
         tools = responses_tools_to_openai(
             [

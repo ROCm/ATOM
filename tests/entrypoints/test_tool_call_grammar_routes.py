@@ -56,10 +56,14 @@ def grammar(monkeypatch):
     return seen
 
 
-def _finishing_with(monkeypatch, reason):
+# A K3 call cut where its arguments open: what a grammar decode error leaves.
+CUT_CALL = '<|open|>tools<|sep|><|open|>call tool="write" index="1"<|sep|>'
+
+
+def _finishing_with(monkeypatch, reason, text=""):
     async def generate(prompt, _sampling, _request_id, **_kw):
         yield {
-            "text": "",
+            "text": text,
             "finish_reason": reason,
             "num_cached_tokens": 0,
             "num_tokens_input": len(prompt),
@@ -69,7 +73,7 @@ def _finishing_with(monkeypatch, reason):
     class Collector:
         async def get(self):
             return {
-                "text": "",
+                "text": text,
                 "token_ids": [],
                 "finished": True,
                 "finish_reason": reason,
@@ -100,6 +104,17 @@ def test_anthropic_tool_choice_in_chat_spelling(choice, expected):
 
 
 class TestMessages:
+    @pytest.mark.parametrize(
+        "choice", [{"type": "tool", "name": "other"}, {"type": "tool"}]
+    )
+    def test_a_tool_choice_naming_no_declared_tool_is_a_400(self, grammar, choice):
+        response = pd._messages(tools=[ANTHROPIC_WRITE], tool_choice=choice)
+        assert response.status_code == 400
+        body = json.loads(response.body)
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "tool_choice" in body["error"]["message"]
+        assert grammar == []
+
     @pytest.mark.parametrize("stream", [False, True])
     def test_tool_calls_are_held_to_their_schemas(self, grammar, stream):
         pd._messages(
@@ -162,13 +177,20 @@ class TestResponses:
         )
         assert grammar == []
 
-    def test_a_grammar_decode_error_is_an_error(self, grammar, monkeypatch):
-        _finishing_with(monkeypatch, "structured_output_error")
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_a_grammar_decode_error_is_an_error(self, grammar, monkeypatch, stream):
+        _finishing_with(monkeypatch, "structured_output_error", CUT_CALL)
         response = pd._responses(
-            {"model": "m", "input": "hi", "tools": [RESPONSES_WRITE]}
+            {"model": "m", "input": "hi", "tools": [RESPONSES_WRITE], "stream": stream}
         )
-        assert response.status_code == 500
-        assert "Structured decoding failed" in response.json()["error"]["message"]
+        if not stream:
+            assert response.status_code == 500
+            assert "Structured decoding failed" in response.json()["error"]["message"]
+            return
+        # The failure, and no frame for the call the error cut.
+        assert "response.failed" in response.text
+        assert "Structured decoding failed" in response.text
+        assert "function_call" not in response.text
 
 
 @pytest.mark.parametrize("route", ["chat", "messages", "responses"])

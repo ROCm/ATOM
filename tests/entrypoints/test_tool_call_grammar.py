@@ -841,7 +841,7 @@ def test_requests_that_cannot_run_a_grammar_stay_unconstrained(
     assert not calls
 
 
-@pytest.mark.parametrize("case", ["p_d", "missing"])
+@pytest.mark.parametrize("case", ["p_d", "missing", "image"])
 def test_a_deployment_that_cannot_hold_tool_calls_says_so_once(
     case, grammar_on, monkeypatch, caplog
 ):
@@ -849,6 +849,10 @@ def test_a_deployment_that_cannot_hold_tool_calls_says_so_once(
     if case == "p_d":
         kwargs["config"] = NS(kv_transfer_config={"kv_connector": "moriio"})
         reason = "without P/D"
+    elif case == "image":
+        # Not the P/D wording validate_execution_options gives images.
+        kwargs["multimodal"] = True
+        reason = "image input"
     else:
         monkeypatch.setattr(validation.structured_output, "available", lambda: False)
         reason = "structured output needs llguidance"
@@ -857,6 +861,32 @@ def test_a_deployment_that_cannot_hold_tool_calls_says_so_once(
             assert not _configure(_params(), _recorder([]), **kwargs)
     said = [r.getMessage() for r in caplog.records if reason in r.getMessage()]
     assert len(said) == 1 and "ATOM_TOOL_CALL_GRAMMAR" in said[0]
+    assert len(caplog.records) == 1
+
+
+def test_a_request_s_own_schema_or_choice_is_not_a_deployment_warning(
+    grammar_on, caplog
+):
+    # Client schemas carry client names: one warning each would fill the log
+    # and the once-per-reason set. They are request errors, logged at debug.
+    bad = {"type": "string", "pattern": "(a{1,1000}){1,1000}"}
+    with caplog.at_level("WARNING", logger="atom"):
+        for name in ("p", "q", "r"):
+            tools = [tool({"type": "object", "properties": {name: bad}})]
+            assert not _configure(_params(), _recorder([]), tools=tools)
+        named = {"type": "function", "function": {"name": "undeclared"}}
+        assert not asyncio.run(
+            validation.configure_tool_call_grammar(
+                _recorder([]),
+                OFFLOAD,
+                _params(),
+                ReasoningChannel(starts_open=True),
+                parser_cls=KimiK3Parser,
+                tools=[WRITE],
+                tool_choice=named,
+            )
+        )
+    assert not caplog.records and not validation._unconstrained_reasons
 
 
 def test_nothing_is_logged_with_the_grammar_off(monkeypatch, caplog):
