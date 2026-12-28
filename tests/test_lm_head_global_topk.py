@@ -78,6 +78,8 @@ def test_tp_global_topk_matches_full_reference_with_padding_ties_and_rows(
     with atom_under_stubs() as load:
         embed_head = load("atom.model_ops.embed_head")
     monkeypatch.setattr(embed_head, "topk_select", _stable_topk_select)
+    monkeypatch.setattr(embed_head, "local_topk", local_topk)
+    monkeypatch.setattr(embed_head, "merge_gathered_topk", merge_gathered_topk)
     monkeypatch.setattr(embed_head.envs, "ATOM_USE_CUSTOM_ALL_GATHER", True)
 
     rows, local_width = 3, 40
@@ -143,6 +145,8 @@ def test_minimax_shape_exchanges_candidates_not_full_vocab(monkeypatch):
     with atom_under_stubs() as load:
         embed_head = load("atom.model_ops.embed_head")
     monkeypatch.setattr(embed_head, "topk_select", _stable_topk_select)
+    monkeypatch.setattr(embed_head, "local_topk", local_topk)
+    monkeypatch.setattr(embed_head, "merge_gathered_topk", merge_gathered_topk)
     monkeypatch.setattr(embed_head.envs, "ATOM_USE_CUSTOM_ALL_GATHER", True)
 
     rows, world, top_k, vocab = 56, 4, 32, 200064
@@ -178,6 +182,8 @@ def test_qwen_topk16_tp1_preserves_low_id_ties(monkeypatch):
     with atom_under_stubs() as load:
         embed_head = load("atom.model_ops.embed_head")
     monkeypatch.setattr(embed_head, "topk_select", _stable_topk_select)
+    monkeypatch.setattr(embed_head, "local_topk", local_topk)
+    monkeypatch.setattr(embed_head, "merge_gathered_topk", merge_gathered_topk)
     shard = torch.zeros(7, 64, dtype=torch.bfloat16)
     shard[:, :20] = 5
     head = _head(

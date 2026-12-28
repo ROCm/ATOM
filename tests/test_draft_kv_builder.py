@@ -437,7 +437,8 @@ def test_the_real_builder_builds_the_pool_at_the_drafts_dtype_not_the_targets(
     runner.config = SimpleNamespace(
         kv_cache_dtype=target,
         speculative_config=SimpleNamespace(
-            draft_kv_dtype=draft, draft_model_hf_config=None
+            draft_kv_dtype=draft,
+            draft_model_hf_config=SimpleNamespace(architectures=None),
         ),
     )
     builder = draft_kv_builder(
