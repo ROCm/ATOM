@@ -16,7 +16,7 @@ pub(crate) use app_context::{
 };
 pub(crate) use dispatcher::MockDispatcher;
 pub(crate) use parsers::{reasoning_parser_factory, tool_parser_factory};
-pub(crate) use pipeline::pipeline_with;
+pub(crate) use pipeline::{pipeline_with, sticky_grpc_router};
 pub(crate) use planner::MockPdPlanner;
 pub(crate) use responses_context::{responses_context, responses_context_with_chat_path};
 pub(crate) use tokenizer::{hf_tokenizer, tokenizer, tokenizer_registry_with};

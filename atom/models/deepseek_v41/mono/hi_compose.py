@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The hi programs of one TP rank: composed and built (compiled) for the served configuration, no tensors.
 
 ``HiPrograms`` is the composition the hi runner (``hi_runner.HiLayers``) serves with, and the one the CPU program checks
@@ -147,32 +148,40 @@ class HiPrograms:
         # launches of the one-request head at their rows ("split", ``head_launch_ids``) after a chain tail
         self.head_programs, self._heads, self.head_mode = {}, {}, {}
         for s in self.widths:
-            b, rq = self.split[s]
+            batch_size, num_tokens_per_req = self.split[s]
             kern = None
-            if b == 1:
+            if batch_size == 1:
                 self.head_mode[s] = "one"
                 kern = self._head_program(s, self.chain, (1, s))
             elif s in self.band_of:
                 # a band: its wide head, a dyn_rows build (no split fallback: ids for 4 heads)
                 self.head_mode[s] = "wide"
                 kern = self._head_program(
-                    self.pwidth(s), self.chain, (self.band_of[s], rq), dyn=True
+                    self.pwidth(s),
+                    self.chain,
+                    (self.band_of[s], num_tokens_per_req),
+                    dyn=True,
                 )
             else:
                 try:
-                    kern = self._head_program(s, self.chain, (b, rq))
+                    kern = self._head_program(
+                        s, self.chain, (batch_size, num_tokens_per_req)
+                    )
                     self.head_mode[s] = "wide"
                 # PlanError / ResourceError: the hi runtime's head at B
                 except Exception as e:  # noqa: BLE001 - a build refusal
-                    logger.info("V4.1 mono hi: the verify head at %d x %d rows does not build (%s: %s): %d "
-                                "launches of the %d-row head", b, rq, type(e).__name__, str(e)[:160], b, rq)  # fmt: skip
+                    logger.info("V4.1 mono hi: the verify head at %d x %d tokens does not build (%s: %s): %d "
+                                "launches of the %d-token head", batch_size, num_tokens_per_req, type(e).__name__,
+                                str(e)[:160], batch_size, num_tokens_per_req)  # fmt: skip
                 if not self._agree(
                     kern is not None
                 ):  # (another rank's did not build: every rank splits)
                     kern = None
             if kern is None:
                 self.head_mode[s] = "split"
-                kern = self._head_program(rq, False, (1, rq))
+                kern = self._head_program(
+                    num_tokens_per_req, False, (1, num_tokens_per_req)
+                )
             self.head_programs[s] = kern
         self.sources, self.programs = {}, {}
         for i in self.mf:
@@ -383,19 +392,22 @@ class HiPrograms:
         from .hi.v41 import head as H
 
         self.H = H
-        nb, rq = split or (1, s)
-        if (s, nb, chain, dyn) not in self._heads:
-            tag = (f"_b{nb}" if nb > 1 else "") + ("_band" if dyn else "")
+        batch_size, num_tokens_per_req = split or (1, s)
+        if (s, batch_size, chain, dyn) not in self._heads:
+            tag = (f"_b{batch_size}" if batch_size > 1 else "") + (
+                "_band" if dyn else ""
+            )
             name = f"atom_v41_head{'_chain' if chain else ''}_sample_race_r{s}{tag}"
-            # sampling (a row with T > 0: one draw in its top-p nucleus), the rows with top_p >= 1 raced in the dot
-            # epilogue (module docstring)
+            # sampling (a token with T > 0: one sample in its top-p nucleus), the tokens with top_p >= 1 raced in the
+            # dot epilogue (module docstring)
             knobs = {"sample": True, "race": True}
             # (a band's head: launched with the step's live words, as its layers)
             if dyn:
                 knobs["dyn"] = True
-            self._heads[s, nb, chain, dyn] = MonoKernel(H.head_program(name, Scenario(nb, rq, self.tp), chain=chain,
-                                                                       res_out="r_h", **knobs))  # fmt: skip
-        return self._heads[s, nb, chain, dyn]
+            self._heads[s, batch_size, chain, dyn] = MonoKernel(H.head_program(
+                name, Scenario(batch_size, num_tokens_per_req, self.tp), chain=chain, res_out="r_h", **knobs
+            ))  # fmt: skip
+        return self._heads[s, batch_size, chain, dyn]
 
     def _draft_kern(self, key: tuple, make):
         """A draft kernel, built once a key: ``make()`` -> ``Program``."""

@@ -124,6 +124,8 @@ def test_other_modes_take_no_head_and_keep_the_sampler(monkeypatch, modules, mod
     "params, serves",
     [
         ({"temperature": 0.0, "top_k": 1}, True),
+        ({"temperature": 1e-12}, True),
+        ({"temperature": 1e-6}, False),
         ({"temperature": 0.6}, False),
         ({"temperature": 0.0, "logprobs": True}, False),
         ({"temperature": 0.0, "json_schema": "{}"}, False),

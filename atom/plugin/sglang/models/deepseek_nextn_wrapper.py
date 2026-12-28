@@ -234,7 +234,10 @@ class DeepseekV3ForCausalLMNextN(nn.Module):
             set_attn_cls()
             init_aiter_dist(config=self.atom_config)
 
-            self.model = DeepSeekMTP(atom_config=self.atom_config)
+            from atom.model_ops.fused_moe.config import draft_model_build
+
+            with draft_model_build():
+                self.model = DeepSeekMTP(atom_config=self.atom_config)
             if self.use_standalone_draft:
                 _install_local_nextn_weight_remap(self.model)
             self.model.atom_config = self.atom_config

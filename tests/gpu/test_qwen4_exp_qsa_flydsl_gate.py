@@ -224,14 +224,37 @@ def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
 
 
 @pytest.mark.parametrize(
-    "heads, kv_heads",
-    [(16, 2), (8, 1), (4, 1), (24, 2)],
-    ids=["16q-2kv", "8q-1kv", "4q-1kv", "24q-2kv"],
+    "heads, kv_heads, prefixes, extends",
+    [
+        (16, 2, (200, 0), (300, 512)),
+        (8, 1, (200, 0), (300, 512)),
+        (4, 1, (200, 0), (300, 512)),
+        (24, 2, (200, 0), (300, 512)),
+        (16, 2, (0,), (8192,)),
+        (16, 2, (6080,), (2112,)),
+        (8, 1, (0,), (8192,)),
+        (8, 1, (6080,), (2112,)),
+    ],
+    ids=[
+        "16q-2kv-short",
+        "8q-1kv-short",
+        "4q-1kv-short",
+        "24q-2kv-short",
+        "16q-2kv-sparse-fresh",
+        "16q-2kv-sparse-prefix",
+        "8q-1kv-sparse-fresh",
+        "8q-1kv-sparse-prefix",
+    ],
 )
 @pytest.mark.arch("gfx942")  # aiter's FlyDSL QSA prefill
-def test_expanded_head_shapes_match_native_kernel(monkeypatch, heads, kv_heads):
-    """Verify newly accepted Q/KV head shapes (including HK > 1) match the native
-    Triton kernel on both prefixed and fresh requests."""
+def test_expanded_head_shapes_match_native_kernel(
+    monkeypatch, heads, kv_heads, prefixes, extends
+):
+    """New head shapes match native attention on dense and truly sparse rows.
+
+    Long fresh and prefixed contexts exceed the 2048-token budget, exercising
+    direct attention's raw K/V reads, including HK > 1, on shuffled pages.
+    """
     from atom.model_ops.qwen4_exp.ops.qsa import (
         qsa_select_paged_tokens,
         qsa_sparse_paged_gqa,
@@ -242,7 +265,6 @@ def test_expanded_head_shapes_match_native_kernel(monkeypatch, heads, kv_heads):
     monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
 
     device, block, ratio, budget, dim = "cuda", 64, 4, 2048, 256
-    prefixes, extends = (200, 0), (300, 512)
     gen = torch.Generator(device=device).manual_seed(0)
 
     def randn(*shape):
@@ -303,6 +325,13 @@ def test_expanded_head_shapes_match_native_kernel(monkeypatch, heads, kv_heads):
         max_seq_len=max(seqs),
         allow_flydsl=True,
     )
+    if max(seqs) > budget:
+        last_rows = torch.tensor(extends, device=device).cumsum(0) - 1
+        selected_counts = (selected[last_rows] >= 0).sum(dim=1)
+        assert bool((selected_counts > 0).all())
+        assert bool((selected_counts <= budget + ratio - 1).all())
+        assert bool((selected_counts < qsa.seq_lens).all())
+        assert (context_slots is not None) is any(prefixes)
     flydsl = Qwen4ExpAttention._flydsl_attention(
         layer,
         query,

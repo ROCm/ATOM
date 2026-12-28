@@ -9,8 +9,8 @@ shared prompt -- a system prompt, a tool list, a forked conversation -- then
 prefill the same prefix on every rank they land on. `PrefixOwnerSessionPolicy`
 records every request in a prefix index and sends a new session to the rank
 whose completed prefills cover the longest prefix of its prompt, when that is
-worth more than the load it adds. Later turns stay on the session's rank, as
-in `SessionPolicy`.
+worth more than the load it adds. Later turns stay on the session's rank, or
+move off a crowded one, as in `SessionPolicy`.
 
 The index, the thresholds, the counters and the log line are all here; the
 manager chooses the class once (`session_policy`).
@@ -40,13 +40,18 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
 
     A new session goes to the rank holding the longest completed prefix of its
     prompt instead of to the lightest rank when that rank holds at least
-    `owner_tokens` more of it than the lightest one, and has at most
+    `owner_tokens` more of it than the lightest one, counting of each rank's
+    prefix only what a resume restores (`resumable_local`), and has at most
     `owner_extra_reqs` more requests in flight than the least loaded rank.
+    Where sessions may move (`rank_reqs` given), it must also not be a rank
+    the move rule (`SessionPolicy._relieve`) finds crowded: the session's next
+    turn would move it off again.
 
     `counters`: the new sessions placed, how many of them followed a prefix
     (`follows`), how many a prefix on another rank did not move (`refused_
-    threshold`, `refused_guard`), and the prefix tokens the followers found
-    beyond what the lightest rank held (`gained_tokens`: an estimate of the
+    threshold`, `refused_guard`: either load guard above), and the prefix
+    tokens the followers found beyond what the lightest rank held
+    (`gained_tokens`: an estimate of the
     prefill saved, not completed cache hits). A follow is a new session to the
     manager like any other (`affinity_new_total`).
     """
@@ -110,15 +115,18 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
         counters = self.counters
         counters["new_sessions"] += 1
         lightest = route.rank
-        hits = self.index.confirmed_hits(seq, self.rank_count)
-        if hits:
+        held = self.index.confirmed_hits(seq, self.rank_count)
+        if held:
+            # Weighed by what a resume restores of each rank's prefix, the
+            # credit below; ties on it go to the longer prefix.
+            hits = {r: self.resumable_local(tokens) for r, tokens in held.items()}
             reqs = self.load_reqs()
-            rank = max(hits, key=lambda r: (hits[r], -reqs[r], -r))
+            rank = max(hits, key=lambda r: (hits[r], held[r], -reqs[r], -r))
             gained = hits[rank] - hits.get(lightest, 0)
-            if rank != lightest and gained > 0:
+            if rank != lightest and held[rank] > held.get(lightest, 0):
                 if gained < self.owner_tokens:
                     counters["refused_threshold"] += 1
-                elif reqs[rank] - min(reqs[: self.rank_count]) > self.owner_extra_reqs:
+                elif self._too_crowded(rank, reqs):
                     counters["refused_guard"] += 1
                 else:
                     counters["follows"] += 1
@@ -126,6 +134,18 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
                     self.owners[seq.dp_session_id] = rank
                     route = Route(rank, route.decision, hits[rank])
         return route
+
+    def _local_prefix(self, seq: Any, rank: int) -> int:
+        """The index's completed prefix of `seq`'s prompt on `rank`."""
+        return self.index.confirmed_hits(seq, self.rank_count).get(rank, 0)
+
+    def _too_crowded(self, rank: int, reqs: list[int]) -> bool:
+        """Whether a new session must not follow its prefix to `rank`."""
+        if reqs[rank] - min(reqs[: self.rank_count]) > self.owner_extra_reqs:
+            return True
+        # Where sessions may move, the next turn would leave a rank the move
+        # rule finds crowded (`SessionPolicy._relieve`).
+        return self.rank_reqs is not None and self._relieve(rank) is not None
 
     def _log(self) -> None:
         """The counters since start, one line every `LOG_S` seconds or

@@ -18,6 +18,7 @@ So these tests assert that the generic path *always answers*, and that the
 pre-existing non-payload path is left bit-for-bit alone.
 """
 
+import logging
 import pickle
 import queue
 import sys
@@ -49,6 +50,32 @@ with stubbed_aiter():
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_rpc_args_are_formatted_only_for_debug(monkeypatch, caplog, debug):
+    rendered = []
+
+    class Payload:
+        def __repr__(self):
+            rendered.append(True)
+            return "large payload"
+
+    payload = Payload()
+    log = logging.getLogger("atom.test.rpc_args")
+    caplog.set_level(logging.DEBUG if debug else logging.INFO, logger=log.name)
+    monkeypatch.setattr(async_proc_module, "logger", log)
+    sent = []
+    mgr = object.__new__(AsyncIOProcManager)
+    mgr.label = "test"
+    mgr._block_table_encoder = SimpleNamespace(encode_rpc=lambda name, args: args)
+    mgr.rpc_broadcast_mq = SimpleNamespace(enqueue=sent.append)
+    mgr.call_func("process_kvconnector_output", payload)
+    assert sent == [("process_kvconnector_output", payload)]
+    assert rendered == ([True] if debug else [])
+    expected = "test: call_func process_kvconnector_output (large payload,)"
+    messages = [r.getMessage() for r in caplog.records if r.name == log.name]
+    assert messages == ([expected] if debug else [])
 
 
 def test_worker_death_reports_failure_before_blocking_cleanup(monkeypatch):
@@ -1070,3 +1097,16 @@ def test_rpc_output_addr_is_keyword_only_on_the_worker():
         n for n, p in sig.parameters.items() if p.kind is p.VAR_POSITIONAL
     )
     assert names.index("rpc_output_addr") > names.index(var_positional)
+
+
+def test_a_rank_that_gave_no_answer_is_told_apart_from_one_that_answered_an_error():
+    """A caller that must know whether a rank is stuck (a recapture: its engine is
+    wedged) or failed and returned reads `unanswered`, not the error's text."""
+    mgr = _mgr(3, procs=[_Alive(), _Dead(), _Alive()])
+    _reply(mgr, 2, "u1", error="RuntimeError: the capture failed")
+
+    results = mgr.collective_rpc("m", RpcPayload("u1"), timeout=0.3)
+
+    assert "timed out" in results[0].error and results[0].unanswered
+    assert "died" in results[1].error and results[1].unanswered
+    assert "the capture failed" in results[2].error and not results[2].unanswered

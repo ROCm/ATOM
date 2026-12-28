@@ -236,9 +236,10 @@ fn create_dp_aware_workers(
     );
 
     let mut workers = Vec::with_capacity(dp_info.dp_size);
-    for rank in 0..dp_info.dp_size {
+    for rank in dp_info.first_rank..dp_info.first_rank + dp_info.dp_size {
         let mut builder =
             DPAwareWorkerBuilder::new(normalized_url.to_string(), rank, dp_info.dp_size)
+                .first_rank(dp_info.first_rank)
                 .model_id(model_id)
                 .worker_type(worker_type.clone())
                 .connection_mode(connection_mode.clone())

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""``ATOM_DSV41_MONO_HI`` (``mono/hi_gate.py``): "auto" (the default) serves exactly the supported deployment and
-leaves every other on ATOM's mono path, with one info line; "1" refuses loudly; "0" is off. The decision reads the
-configuration, the environment and the device properties only: no hi module is imported.
+"""``ATOM_DSV41_MONO_HI`` (``mono/hi_gate.py``): "0" (the default) is off, with one info line; "1" serves exactly the
+supported deployment and refuses every other loudly. The decision reads the configuration, the environment and the
+device properties only: no hi module is imported.
 
 The configuration is ATOM's own ``Config`` of the served command line (serve_v41.sh's arguments, the InferenceX
 recipe at TP4, and the same at TP2 and TP8), built the way ``LLMEngine`` builds it, so the gate sees every value ATOM
@@ -17,6 +17,7 @@ the TP group before anything is built, so one rank refusing turns the hi path of
 import argparse
 import copy
 import logging
+import re
 import sys
 from dataclasses import fields
 from pathlib import Path
@@ -26,6 +27,7 @@ import pytest
 from aiter_stub import atom_without_aiter
 
 from atom.models.deepseek_v41.mono import hi_gate
+from atom.mono.runtime.consensus import MonoUnsupported
 from atom.utils import envs
 
 FIXTURES = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures"
@@ -133,11 +135,24 @@ def mi355x(monkeypatch):
     monkeypatch.delenv("ATOM_DSV41_MONO_HI", raising=False)
 
 
-def test_the_default_is_auto(mi355x):
-    assert envs.ATOM_DSV41_MONO_HI == "auto" and hi_gate.mode() == "auto"
+@pytest.fixture
+def hi_on(mi355x, monkeypatch):
+    """``mi355x`` with the hi path asked for (``ATOM_DSV41_MONO_HI=1``)."""
+    monkeypatch.setenv("ATOM_DSV41_MONO_HI", "1")
 
 
-def test_auto_serves_the_served_command_line(mi355x, served, caplog):
+def test_the_default_is_off(mi355x, served, caplog):
+    """Off unless asked for: even the deployment the hi path serves keeps ATOM's mono path."""
+    assert envs.ATOM_DSV41_MONO_HI == "0" and hi_gate.mode() == "0"
+    assert hi_gate.refusal(served, _drafter(), _builder(), 0) == ""
+    with caplog.at_level(logging.INFO, logger="atom"):
+        assert not hi_gate.decide(served, _drafter(), _builder(), 0)
+    assert [r.getMessage() for r in caplog.records] == [
+        "V4.1 mono hi off: ATOM_DSV41_MONO_HI=0"
+    ]
+
+
+def test_on_serves_the_served_command_line(hi_on, served, caplog):
     before = set(sys.modules)
     with caplog.at_level(logging.INFO, logger="atom"):
         assert hi_gate.decide(served, _drafter(), _builder(), 0) is True
@@ -146,7 +161,7 @@ def test_auto_serves_the_served_command_line(mi355x, served, caplog):
     assert not [m for m in set(sys.modules) - before if ".mono.hi" in m]
 
 
-def test_auto_serves_the_served_command_line_at_tp2(mi355x, served_tp2, caplog):
+def test_on_serves_the_served_command_line_at_tp2(hi_on, served_tp2, caplog):
     """The same recipe at ``--tensor-parallel-size 2``: served (32 heads, 1152-wide expert slices and 64,640 vocab rows
     a rank: the package's TP2 programs), nothing of the hi path imported to decide it.
     """
@@ -158,7 +173,7 @@ def test_auto_serves_the_served_command_line_at_tp2(mi355x, served_tp2, caplog):
     assert not [m for m in set(sys.modules) - before if ".mono.hi" in m]
 
 
-def test_auto_serves_the_served_command_line_at_tp8(mi355x, served_tp8, caplog):
+def test_on_serves_the_served_command_line_at_tp8(hi_on, served_tp8, caplog):
     """The same recipe at ``--tensor-parallel-size 8``: served (8 heads, 288-wide expert slices and 16,160 vocab rows a
     rank: the package's TP8 programs), nothing of the hi path imported to decide it.
     """
@@ -172,7 +187,7 @@ def test_auto_serves_the_served_command_line_at_tp8(mi355x, served_tp8, caplog):
 
 @pytest.mark.parametrize("tp", [1, 3, 16])
 def test_only_the_served_tp_sizes_are_served(mi355x, served, tp):
-    """TP2, TP4 and TP8 (``SERVED_TPS``); any other size keeps ATOM's path."""
+    """TP2, TP4 and TP8 (``SERVED_TPS``); any other size is refused."""
     assert hi_gate.SERVED_TPS == (2, 4, 8)
     cfg = _config(served, tensor_parallel_size=tp)
     assert hi_gate.refusal(cfg, _drafter(), _builder(), 0) == (
@@ -268,23 +283,16 @@ UNSUPPORTED = {
 
 @pytest.mark.parametrize("tp", [2, 4, 8])
 @pytest.mark.parametrize("case", sorted(UNSUPPORTED))
-def test_auto_leaves_any_other_deployment_on_atoms_path(
-    mi355x, served, served_tp2, served_tp8, caplog, case, tp
+def test_on_refuses_any_other_deployment(
+    hi_on, served, served_tp2, served_tp8, case, tp
 ):
     over, args, why = UNSUPPORTED[case]
     base = {2: served_tp2, 4: served, 8: served_tp8}[tp]
     call = {"drafter": _drafter(), "builder": _builder(), "dp_ranks": 0, **args}
-    with caplog.at_level(logging.INFO, logger="atom"):
-        assert not hi_gate.decide(
+    with pytest.raises(RuntimeError, match=re.escape(why)):
+        hi_gate.decide(
             _config(base, **over), call["drafter"], call["builder"], call["dp_ranks"]
         )
-    lines = [r.getMessage() for r in caplog.records]
-    assert (
-        len(lines) == 1
-        and lines[0].startswith("V4.1 mono hi off: ")
-        and why in lines[0]
-    ), lines
-    assert caplog.records[0].levelno == logging.INFO
 
 
 @pytest.mark.parametrize(
@@ -295,25 +303,27 @@ def test_auto_leaves_any_other_deployment_on_atoms_path(
         (("gfx1250", 256), "gfx1250"),
     ],
 )
-def test_auto_leaves_other_gpus_on_atoms_path(mi355x, served, monkeypatch, device, why):
+def test_on_refuses_other_gpus(hi_on, served, monkeypatch, device, why):
     monkeypatch.setattr(hi_gate, "_device", lambda: device)
     assert why in hi_gate.refusal(served, _drafter(), _builder(), 0)
-    assert not hi_gate.decide(served, _drafter(), _builder(), 0)
+    with pytest.raises(RuntimeError, match=re.escape(why)):
+        hi_gate.decide(served, _drafter(), _builder(), 0)
 
 
-def test_auto_without_flydsl(mi355x, served, monkeypatch):
+def test_refused_without_flydsl(mi355x, served, monkeypatch):
     monkeypatch.setattr(hi_gate.importlib.util, "find_spec", lambda name: None)
     assert "FlyDSL" in hi_gate.refusal(served, _drafter(), _builder(), 0)
 
 
-def test_lossless_sampling_keeps_atoms_path(mi355x, served):
+def test_lossless_sampling_is_refused(hi_on, served):
     """The hi block draft is greedy and publishes no q, so a step it served
     would leave the q slots lossless sampling claimed holding another draft's
-    q: an armed lossless drafter keeps the deployment on ATOM's path."""
+    q: an armed lossless drafter is refused."""
     assert hi_gate.refusal(served, _drafter(), _builder(), 0) == ""
     why = hi_gate.refusal(served, _drafter(lossless=object()), _builder(), 0)
     assert "lossless speculative sampling" in why
-    assert not hi_gate.decide(served, _drafter(lossless=object()), _builder(), 0)
+    with pytest.raises(RuntimeError, match="lossless speculative sampling"):
+        hi_gate.decide(served, _drafter(lossless=object()), _builder(), 0)
 
 
 @pytest.mark.parametrize("tp", [2, 4, 8])
@@ -351,7 +361,7 @@ def test_forced(mi355x, served, served_tp2, served_tp8, monkeypatch):
 
 def test_an_unknown_mode_is_an_error(mi355x, served, monkeypatch):
     monkeypatch.setenv("ATOM_DSV41_MONO_HI", "yes")
-    with pytest.raises(ValueError, match="auto, 1, 0"):
+    with pytest.raises(ValueError, match="one of 1, 0"):
         hi_gate.decide(served, _drafter(), _builder(), 0)
 
 
@@ -374,13 +384,11 @@ def test_the_loaded_models_assumptions_are_the_gates(mi355x, served, over, why):
     assert why in hi_gate.refusal(_config(served, **over), _drafter(), _builder(), 0)
 
 
-def test_triton_moe_keeps_atoms_path(mi355x, served, monkeypatch):
+def test_triton_moe_is_refused(hi_on, served, monkeypatch):
     """``ATOM_USE_TRITON_MOE=1`` (recipes/DeepSeek-V4.md) lays the routed experts out for Triton, not the gfx950 FlyDSL
-    layout the hi path reads: "auto" stays on ATOM's path, "1" refuses."""
+    layout the hi path reads: refused."""
     monkeypatch.setenv("ATOM_USE_TRITON_MOE", "1")
     assert "ATOM_USE_TRITON_MOE" in hi_gate.refusal(served, _drafter(), _builder(), 0)
-    assert not hi_gate.decide(served, _drafter(), _builder(), 0)
-    monkeypatch.setenv("ATOM_DSV41_MONO_HI", "1")
     with pytest.raises(RuntimeError, match="ATOM_USE_TRITON_MOE"):
         hi_gate.decide(served, _drafter(), _builder(), 0)
 
@@ -434,16 +442,12 @@ def test_an_atom_kernel_refusal_leaves_the_hi_path_alone(
     assert got == ("hi mono" if hi_serves else "model")
 
 
-@pytest.mark.parametrize("mode", ["auto", "1"])
-def test_a_model_the_hi_path_does_not_serve_falls_back(
-    mi355x, served, monkeypatch, caplog, dispatch_module, mode
+def test_a_model_the_hi_path_does_not_serve_is_an_error(
+    hi_on, served, monkeypatch, dispatch_module
 ):
     """A mismatch only the loaded model shows (``MonoUnsupported`` from ``install_hi``, e.g. the routed experts outside
-    the gfx950 FlyDSL layout): under "auto" ``install_mono_decode`` logs one line and keeps ATOM's mono decode; under
-    "1" it raises."""
+    the gfx950 FlyDSL layout): ``install_mono_decode`` raises it."""
     import types
-
-    from atom.mono.runtime.consensus import MonoUnsupported
 
     dispatch = dispatch_module
 
@@ -453,7 +457,6 @@ def test_a_model_the_hi_path_does_not_serve_falls_back(
     stub = types.ModuleType("atom.models.deepseek_v41.mono.hi_dispatch")
     stub.install_hi = install_hi
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
-    monkeypatch.setenv("ATOM_DSV41_MONO_HI", mode)
     monkeypatch.setattr(dispatch, "config_refusal", lambda cfg: None)
     monkeypatch.setattr(dispatch, "atom_refusal", lambda cfg: None)
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: 0)
@@ -462,25 +465,13 @@ def test_a_model_the_hi_path_does_not_serve_falls_back(
     monkeypatch.setattr(dispatch, "indexer_enabled", lambda *a, **k: False)
     # (resolving the runner's qualname would import it here, logging its own lines)
     monkeypatch.setattr(dispatch, "_takes_weight_updates", lambda cfg: False)
-    if mode == "1":
-        with pytest.raises(MonoUnsupported, match="FlyDSL layout"):
-            dispatch.install_mono_decode(
-                "model", served, None, metadata_builder=BUILDER
-            )
-        return
-    with caplog.at_level(logging.INFO, logger="atom"):
-        got = dispatch.install_mono_decode(
-            "model", served, None, metadata_builder=BUILDER
-        )
-    assert got == "atom mono"
-    assert [r.getMessage() for r in caplog.records] == [
-        "V4.1 mono hi off: routed experts not in the gfx950 FlyDSL layout"
-    ]
+    with pytest.raises(MonoUnsupported, match="FlyDSL layout"):
+        dispatch.install_mono_decode("model", served, None, metadata_builder=BUILDER)
 
 
 @pytest.mark.parametrize("rank, logged", [(0, 1), (1, 0), (3, 0)])
 def test_a_deployments_line_is_logged_once(monkeypatch, caplog, rank, logged):
-    """``log_once``: the lines every rank would log alike (the gate's and the fallback's "hi off", the install's) come
+    """``log_once``: the lines every rank would log alike (the gate's "hi off", the install's) come
     from rank 0 only, each line once a process (another argument is another line)."""
     import torch.distributed as dist
 
@@ -614,8 +605,6 @@ def test_one_rank_refusing_at_install_refuses_on_every_rank_before_anything_is_b
     then the build. One rank refusing raises ``MonoUnsupported`` on every rank, naming it, before the first
     collective of the build and before anything is built or allocated (no peer group, no packed weight); the draft
     model is left as it was."""
-    from atom.mono.runtime.consensus import MonoUnsupported
-
     error = {
         "padding": MonoUnsupported(
             "V4.1 mono hi weights: a routed expert's padding scale code is 255 (E8M0 NaN)"
@@ -637,8 +626,6 @@ def test_one_rank_refusing_at_install_refuses_on_every_rank_before_anything_is_b
 def test_at_tp2_the_other_ranks_refusal_refuses_here(hi_dispatch_module, monkeypatch):
     """A TP2 group (this process rank 1 of 2): the check runs at TP2, the one other rank's refusal is agreed and
     raised here before anything is built, so both ranks fall back."""
-    from atom.mono.runtime.consensus import MonoUnsupported
-
     monkeypatch.setattr(hi_dispatch_module, "_tp", lambda: ("tp cpu group", 2, 1))
     log, args, draft = _install_world(
         hi_dispatch_module, monkeypatch, others=("MonoUnsupported: shard",)
@@ -653,8 +640,6 @@ def test_at_tp2_the_other_ranks_refusal_refuses_here(hi_dispatch_module, monkeyp
 def test_at_tp8_one_other_ranks_refusal_refuses_here(hi_dispatch_module, monkeypatch):
     """A TP8 group (this process rank 1 of 8): the check runs at TP8, rank 6's refusal is agreed and raised here
     before anything is built, so every rank falls back."""
-    from atom.mono.runtime.consensus import MonoUnsupported
-
     monkeypatch.setattr(hi_dispatch_module, "_tp", lambda: ("tp cpu group", 8, 1))
     others = (None,) * 5 + ("MonoUnsupported: shard", None)  # ranks 0, 2 .. 7
     log, args, draft = _install_world(hi_dispatch_module, monkeypatch, others=others)
@@ -674,11 +659,11 @@ def test_every_rank_passing_builds_after_the_agreement(hi_dispatch_module, monke
                    "audit", ("agree", None, "tp cpu group"), "round", "use round", "decode model"]  # fmt: skip
 
 
-def test_a_refusal_on_another_rank_keeps_atoms_mono_path_here(
-    mi355x, served, monkeypatch, caplog, hi_dispatch_module
+def test_a_refusal_on_another_rank_is_an_error_here(
+    hi_on, served, monkeypatch, hi_dispatch_module
 ):
-    """Through ``install_mono_decode`` under "auto": a refusal agreed at install (here another rank's) leaves this
-    rank on ATOM's mono decode, as every other rank, with one line naming the rank and its reason.
+    """Through ``install_mono_decode``: a refusal agreed at install (here another rank's) raises on this rank too, as
+    on every other rank, naming the rank and its reason, the draft model left as it was.
     """
     dispatch = sys.modules["atom.models.deepseek_v41.mono.dispatch"]
     _, args, draft = _install_world(
@@ -688,29 +673,14 @@ def test_a_refusal_on_another_rank_keeps_atoms_mono_path_here(
     monkeypatch.setattr(dispatch, "atom_refusal", lambda cfg: None)
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: 0)
     monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *a: True)
-    decoder = SimpleNamespace(write_context="atom mono context write")
-    monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a, **k: decoder)
     monkeypatch.setattr(dispatch, "indexer_enabled", lambda *a, **k: False)
     monkeypatch.setattr(dispatch, "_takes_weight_updates", lambda cfg: False)
-    monkeypatch.setattr(
-        dispatch,
-        "MonoDraftModel",
-        lambda m, plan, derived=None: SimpleNamespace(model=m),
-    )
     model, cfg, drafter, builder, *_ = args
-    cfg.enable_dp_attention = False
-    cfg.tensor_parallel_size = 4
-    with caplog.at_level(logging.INFO, logger="atom"):
-        got = dispatch.install_mono_decode(
-            model, cfg, drafter, metadata_builder=builder
-        )
-    assert got is decoder
-    # the draft wrapped, its context written on the target's mono launch
-    assert drafter.model.model is draft
-    assert drafter.model.context_writer == decoder.write_context
-    assert [r.getMessage() for r in caplog.records] == [
-        "V4.1 mono hi off: refused at install: rank 0: MonoUnsupported: shard"
-    ]
+    with pytest.raises(
+        MonoUnsupported, match="refused at install: rank 0: MonoUnsupported: shard"
+    ):
+        dispatch.install_mono_decode(model, cfg, drafter, metadata_builder=builder)
+    assert drafter.model is draft
 
 
 # ---- rollout weight updates
@@ -733,6 +703,7 @@ def _v41_atom_config(**overrides):
         "compilation_config": SimpleNamespace(level=0, cudagraph_mode=mode),
         "kv_cache_dtype": "bf16",
         "index_cache_dtype": "fp8",
+        "index_cache_layout": None,
         "speculative_config": SimpleNamespace(
             method="dspark", num_speculative_tokens=5
         ),

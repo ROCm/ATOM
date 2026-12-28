@@ -2,7 +2,7 @@
 
 This recipe serves DeepSeek-V4.1-Flash (FP4 PTPC checkpoint) through the ATOM SGLang plugin, without speculative
 decoding or with DSpark (below), with SGLang's radix cache and decode CUDA graphs (SGLang's overlap scheduler stays
-on, its default). The configuration below is TP4 on MI308X with SGLang 0.5.22.
+on, its default). The configuration below is TP4 on MI308X with SGLang 0.5.23.
 
 SGLang keeps the server, scheduler, page allocation and sampling. ATOM owns the model, its weights, the CSA2 KV pool
 (which replaces SGLang's DeepSeek-V4 pool) and the attention kernels; the plugin translates each SGLang batch into
@@ -37,10 +37,18 @@ python3 -m sglang.launch_server \
     --model-loader-extra-config '{"online_quant_config": {"layer_quant_config": {"*.ffn.experts*": "ptpc_fp8"}}}'
 ```
 
+Serving needs the `deepseek-recipe` package: SGLang 0.5.23 imports it for the DeepSeek-V4 / V4.1 chat encoding and
+pins `deepseek-recipe==0.2.0` in the `runtime_base` extras. The ATOM SGLang images install it, because the image build
+installs the `runtime_common` extras and `runtime_common` includes `sglang[runtime_base]`. If you install SGLang with
+`--no-deps` and skip the extras, run `pip install deepseek-recipe==0.2.0`.
+
 The plugin refuses, before loading weights:
 
-- an SGLang other than 0.5.22 (an exact match on `sglang.__version__`, so `0.5.22.post1` is refused too),
-  before the plugin's DeepSeek-V4.1 rewiring of SGLang: that rewiring is written against 0.5.22 and has no fallback;
+- an SGLang other than 0.5.23 (an exact match on `sglang.__version__`, so `0.5.23.post1` is refused too),
+  before the plugin's DeepSeek-V4.1 rewiring of SGLang: that rewiring has no fallback for another SGLang. The
+  no-speculation recipe above was run on 0.5.23 (GSM8K 3-shot 0.9151 on MI308X). The DSpark patches are written
+  against 0.5.23's source; each one checks the source shape it replaces and degrades to SGLang's own path with one
+  WARNING line when that shape differs;
 - the FP4PTPC checkpoint without the `--model-loader-extra-config` above;
 - `--chunked-prefill-size -1` (unchunked prefill): SGLang would admit a first prompt whole, past the step size the
   plugin's metadata buffers hold;
@@ -123,10 +131,10 @@ full-vocabulary logits. Greedy requests draft the same tokens up to numerics.
 Every verify rule involved is lossless, so a sampled request's output follows the target distribution (temperature,
 top-p) with or without the flag; only acceptance differs. A round whose batch holds a sampled request accepts eagerly,
 outside the verify CUDA graph. For a top-p batch with no greedy, top-k or min-p request, the plugin then verifies as
-native ATOM does: each verify row draws a token from the target's top-p distribution (`softmax(logits / T)` in fp32 and
-aiter's `top_p_sampling_from_probs`, native's kernels), and the draft is accepted while the drawn token equals it. For
+native ATOM does: each verify row samples a token from the target's top-p distribution (`softmax(logits / T)` in fp32 and
+aiter's `top_p_sampling_from_probs`, native's kernels), and the draft is accepted while the sampled token equals it. For
 an argmax draft this is the same output distribution as SGLang's rejection sampler given the draft as one-hot (a draft
-token is accepted with its target probability, a rejected row emits a draw from the target without it), without
+token is accepted with its target probability, a rejected row emits a sample from the target without it), without
 SGLang's one-hot `[bs, 5, V]` draft distribution, per-row top-p renormalisation and rejection kernel. Batches with a
 greedy, top-k or min-p request and temperature-only sampling keep SGLang's accept.
 
@@ -149,7 +157,7 @@ counts copied without waiting, what those rows cost with what the exact calls sa
 next 1024 calls when that is cheaper (same probabilities either way; its cost table is MI308X's).
 
 The DeepSeek-V4.1 DSpark draft wrapper installs it only with the sampled draft (with
-`SGLANG_DSPARK_USE_GREEDY_DRAFT=1` a top-p verify takes the draw rule above, and one INFO line says the patch is not
+`SGLANG_DSPARK_USE_GREEDY_DRAFT=1` a top-p verify takes the sample-and-match rule above, and one INFO line says the patch is not
 installed), and only when the source of the five SGLang functions it replaces or relies on matches pinned sha256
 fingerprints, PyTorch is the pinned build whose HIP cumsum it replays, and a GPU self-check at 6, 192 and 258 verify
 rows is bitwise equal to SGLang's; otherwise one WARNING line names the reason and SGLang's path stays. It covers at
@@ -162,9 +170,9 @@ After SGLang's own graph capture, ATOM records prefill token graphs for the targ
 buckets (`ATOM_TOKEN_GRAPH_SIZES` up to the chunk size; 256 to 3072 tokens by default). A prefill step pads to the
 smallest bucket that holds it and replays the recording; a larger step runs eagerly. A radix hit step pads on the rows
 ATOM runs (its new rows plus 128 replay rows per hit). Without decode CUDA graphs no prefill token graphs are recorded
-(one log line says so). With DSpark they are recorded only under decoder SWA bounded replay (the default). SGLang
-0.5.22 ranks its deprecated `--disable-cuda-graph` below an explicit `--cuda-graph-backend-decode`: to run without
-decode graphs, replace `--cuda-graph-backend-decode full` with `disabled`.
+(one log line says so). With DSpark they are recorded only under decoder SWA bounded replay (the default).
+To run without decode graphs, replace `--cuda-graph-backend-decode full` with `disabled`; do not add the deprecated
+`--disable-cuda-graph` flag.
 
 With or without graphs, ATOM then runs one eager prefill at the chunk budget (`--chunked-prefill-size`, at most the
 builder's budget; split over two sequences under DSpark), as native ATOM's start-up warm-up does, on the graph-capture

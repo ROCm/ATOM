@@ -342,7 +342,7 @@ def test_dp_sync_rejects_weight_updates_kv_changes_and_no_timeout():
     mgr.label = "mgr"
     mgr._weight_sync_context = SimpleNamespace(active=False)
     mgr._drain_lock = threading.Lock()
-    mgr._dp_sync_lock = threading.Lock()
+    mgr._group_command_lock = threading.Lock()
 
     with pytest.raises(ValueError, match="timeout above 0"):
         mgr.broadcast_utility_command_sync("recapture", timeout=0, dp_sync=True)
@@ -357,7 +357,7 @@ def test_dp_sync_rejects_weight_updates_kv_changes_and_no_timeout():
 
 
 def test_dp_sync_lock_wait_honors_caller_timeout():
-    """A second caller waiting on `_dp_sync_lock` fails with RuntimeError within its
+    """A second caller waiting on `_group_command_lock` fails with RuntimeError within its
     own timeout (distinct from an unanswered RPC TimeoutError) and async
     `broadcast_utility_command(..., dp_sync=True)` is refused even with crafted args."""
     import pytest
@@ -369,17 +369,17 @@ def test_dp_sync_lock_wait_honors_caller_timeout():
     mgr._weight_sync_context = SimpleNamespace(active=False)
     mgr._weight_sync_dispatch_token = object()
     mgr._drain_lock = threading.Lock()
-    mgr._dp_sync_lock = threading.Lock()
+    mgr._group_command_lock = threading.Lock()
     with pytest.raises(ValueError, match="broadcast_utility_command_sync"):
         mgr.broadcast_utility_command(
             "recapture", dp_sync=True, request_id="1" * 32, deadline=1e18
         )
-    mgr._dp_sync_lock.acquire()
+    mgr._group_command_lock.acquire()
     try:
         with pytest.raises(RuntimeError, match="previous dp_sync"):
             mgr.broadcast_utility_command_sync("recapture", timeout=0.05, dp_sync=True)
     finally:
-        mgr._dp_sync_lock.release()
+        mgr._group_command_lock.release()
 
 
 def test_held_dp_sync_command_runs_through_dispatch_command_guards():
@@ -412,7 +412,7 @@ def test_a_lock_wait_that_used_up_the_timeout_sends_nothing(monkeypatch):
     mgr.label = "mgr"
     mgr._weight_sync_context = SimpleNamespace(active=False)
     mgr._drain_lock = threading.Lock()
-    mgr._dp_sync_lock = threading.Lock()
+    mgr._group_command_lock = threading.Lock()
     sent = []
     mgr._broadcast_and_wait = lambda *a, **k: sent.append(a)
     # 100 s before the wait for the lock, 105 s from then on: the wait took the 5 s.
@@ -426,4 +426,4 @@ def test_a_lock_wait_that_used_up_the_timeout_sends_nothing(monkeypatch):
     with pytest.raises(RuntimeError, match="no timeout budget left"):
         mgr.broadcast_utility_command_sync("recapture", timeout=5.0, dp_sync=True)
 
-    assert sent == [] and not mgr._dp_sync_lock.locked()
+    assert sent == [] and not mgr._group_command_lock.locked()

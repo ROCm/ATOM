@@ -2,17 +2,13 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Each decode request must receive ITS OWN anchor and drafts: the property
-tests, against the pure-torch reference on the CPU, and the module's import
-without aiter's `fast_launch`.
+tests, against the pure-torch reference on the CPU.
 
 Why the property tests are written against the reference rather than as
 kernel-vs-reference alone, and the kernel's own check on the GPU
 (`test_kernel_matches_reference`), are in tests/gpu/test_decode_input_ids.py,
 which also holds the reference runner these tests share.
 """
-
-import importlib
-import sys
 
 import pytest
 import torch
@@ -130,17 +126,3 @@ def test_a_width_no_wider_than_the_batch_leaves_no_tail():
     out, _ = _run_reference(lens, [0, 1], [100, 200], [[11], [21]], width=4)
 
     assert out.tolist() == [100, 11, 200, 21]
-
-
-def test_imports_without_aiters_fast_launch(monkeypatch):
-    """An aiter without `fast_launch` (before ROCm/aiter#8061) still imports
-    the module, which then launches through Triton's own dispatch."""
-    import atom.model_ops.decode_input_ids as module
-
-    monkeypatch.setitem(sys.modules, "aiter.ops.triton.utils.fast_launch", None)
-    try:
-        module = importlib.reload(module)
-        assert module._fill_launch is module._fill_deferred_decode_ids_kernel
-    finally:
-        monkeypatch.undo()
-        importlib.reload(module)

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Full-layer eager text backbone. Checkpoint I/O and request preparation live outside."""
 
 from dataclasses import replace
@@ -481,8 +483,7 @@ class DeepseekV41ForCausalLM(nn.Module):
         finally:
             context.attn_metadata = previous
         hidden = hidden[:, logits_start:] if full_logits else hidden[:, -1]
-        logits = self.head.get_logits(self.norm(hidden).flatten(0, -2)).unflatten(
-            0, hidden.shape[:-1]
-        )
+        logits = self.head.get_logits(self.norm(hidden).flatten(0, -2))
+        logits = logits.reshape(logits.shape[0], -1).unflatten(0, hidden.shape[:-1])
         cache.finish_step(step)
         return logits

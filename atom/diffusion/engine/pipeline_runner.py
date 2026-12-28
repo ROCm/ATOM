@@ -171,5 +171,6 @@ class PipelineRunner:
                 elapsed,
                 job.peak_memory_mb or 0.0,
             )
-            logger.debug("%s", self.pipeline.stage_timing_report())
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("%s", self.pipeline.stage_timing_report())
         return batch

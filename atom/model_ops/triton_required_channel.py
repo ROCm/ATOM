@@ -1,30 +1,32 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Hold a step's target logits to each request's `RequiredChannel`.
 
 A request with a required channel (Kimi-K3's tools channel under
 `tool_choice="required"`) may not end before the channel opens, and once its
 output ends with `after` the next tokens are `opening`. Both are decided per
-logits row, from the state the output has reached by that row:
+token's logits, from the state the output has reached by that token:
 
-* a decode row's state is its sequence's state after the anchor;
-* a verification row's state is that, advanced over the drafts before it --
-  the row checks the draft that follows those, so it must be constrained as
+* a decode token's state is its sequence's state after the anchor;
+* a verification token's state is that, advanced over the drafts before it --
+  the token checks the draft that follows those, so it must be constrained as
   if they had been accepted;
-* the bonus row comes after every draft.
+* the bonus token comes after every draft.
 
-Masking the target rows is enough for every sampling path. A sampled target
-row that disagrees with its draft rejects it, greedy verification compares
-against the argmax of the masked row, and the bonus is sampled from its masked
-row like a plain decode.
+Masking the target tokens' logits is enough for every sampling path. A sampled
+target token that disagrees with its draft rejects it, greedy verification
+compares against the argmax of the masked logits, and the bonus is sampled from
+its masked logits like a plain decode.
 
 Where the anchor's state comes from:
 
 * the host, when it has every token up to the anchor (`batch` state, staged
   with the other sampling parameters);
 * the previous forward's output, on the GPU, when deferred output means the
-  host has not seen that forward's tokens yet (`carried_from` names the row).
+  host has not seen that forward's tokens yet (`carried_from` names the
+  request's index in it).
   `advance_states` computes that output after each forward from the tokens
   actually emitted, so the next one reads it in place, as it reads the anchor
   itself.
@@ -32,12 +34,13 @@ Where the anchor's state comes from:
 The host cannot patch a token after the fact: the next forward has already
 taken the sampled ids as its input, and its KV and recurrent state with them.
 
-`constrain_logits` runs `VOCAB_PROGRAMS` programs per request: a forced row
-spans K3's whole 163,840-id vocabulary, and one program per request wrote it
-serially at ~58 us a row (~400 us for a DSpark7 step's seven). Each program
-writes every `VOCAB_PROGRAMS`-th block of the row, -inf everywhere but the
-forced id, without reading it. Few enough programs per request that a step
-with no forced row costs what one program per request did. `advance_states`
+`constrain_logits` runs `VOCAB_PROGRAMS` programs per request: a forced token's
+logits span K3's whole 163,840-id vocabulary, and one program per request wrote
+them serially at ~58 us a token (~400 us for a DSpark7 step's seven). Each
+program writes every `VOCAB_PROGRAMS`-th block of the token's logits, -inf
+everywhere but the forced id, without reading them. Few enough programs per
+request that a step with no forced token costs what one program per request
+did. `advance_states`
 runs one program per request. The pure-torch twins in
 `required_channel.py` follow `RequiredChannel.step` one token at a time and are
 what the CPU tests check.
@@ -93,61 +96,106 @@ def _step(
 
 
 @triton.jit
-def _constrain_row_block(
-    row_ptr,
+def _logit_ptr(token_logits_ptr, token, vocab_shard_stride, vocab_shard_size):
+    """Where id `token` lies in one token's logits, vocab shards of
+    `vocab_shard_size` ids, shard `s` `s * vocab_shard_stride` elements past
+    `token_logits_ptr`."""
+    shard = token // vocab_shard_size
+    vocab_id_in_shard = token - shard * vocab_shard_size
+    return (
+        token_logits_ptr + shard.to(tl.int64) * vocab_shard_stride + vocab_id_in_shard
+    )
+
+
+@triton.jit
+def _constrain_token_logits_block(
+    token_logits_ptr,
     s,
     vb,
     nprog,
-    vocab_size,
+    vocab_shard_stride,
+    vocab_shard_size,
+    blocks_per_shard,
+    num_vocab_blocks,
     table_ptr,
     AFTER_LEN: tl.constexpr,
     OPEN_LEN: tl.constexpr,
     END_LEN: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """Mask program `vb`'s share of one logits row for state `s`.
+    """Mask program `vb`'s share of one token's logits for state `s`.
 
-    A forced row is the whole vocabulary, so each of the request's `nprog`
-    programs writes every `nprog`-th block of it; a row that only bans the end
-    ids is program 0's alone. An `UNCONSTRAINED` row is left alone.
+    A token's `num_vocab_blocks` blocks are each shard's `blocks_per_shard`
+    blocks of `BLOCK_V` ids, the last one short of `vocab_shard_size`. A
+    forced token's logits are the whole vocabulary, so each of the request's
+    `nprog` programs writes every `nprog`-th block of them; a token that only
+    bans the end ids is program 0's alone. An `UNCONSTRAINED` token is left
+    alone.
     """
     neg_inf = float("-inf")
     forced_end = AFTER_LEN + OPEN_LEN
     if (s >= AFTER_LEN) & (s < forced_end):
         forced = tl.load(table_ptr + s)
         # Written, not read: only the forced column keeps a value.
-        for first in range(vb * BLOCK_V, vocab_size, nprog * BLOCK_V):
-            col = first + tl.arange(0, BLOCK_V)
-            tl.store(row_ptr + col, neg_inf, mask=(col < vocab_size) & (col != forced))
-        if (forced // BLOCK_V) % nprog == vb:
+        for block in range(vb, num_vocab_blocks, nprog):
+            shard = block // blocks_per_shard
+            col = (block - shard * blocks_per_shard) * BLOCK_V + tl.arange(0, BLOCK_V)
+            tl.store(
+                token_logits_ptr + shard.to(tl.int64) * vocab_shard_stride + col,
+                neg_inf,
+                mask=(col < vocab_shard_size)
+                & (shard * vocab_shard_size + col != forced),
+            )
+        forced_shard = forced // vocab_shard_size
+        forced_in_shard = forced - forced_shard * vocab_shard_size
+        forced_block = forced_shard * blocks_per_shard + forced_in_shard // BLOCK_V
+        if forced_block % nprog == vb:
             # Its own value, unless the model ruled it out too: then 0, so the
-            # row keeps a finite logit and its softmax is not NaN.
-            x = tl.load(row_ptr + forced)
-            tl.store(row_ptr + forced, tl.where(x == neg_inf, 0.0, x))
+            # token keeps a finite logit and its softmax is not NaN.
+            forced_ptr = _logit_ptr(
+                token_logits_ptr, forced, vocab_shard_stride, vocab_shard_size
+            )
+            x = tl.load(forced_ptr)
+            tl.store(forced_ptr, tl.where(x == neg_inf, 0.0, x))
     elif (s >= 0) & (vb == 0):
         # No all -inf guard here, unlike the forced branch: this writes only
         # the few end ids and leaves every other column as the LM head wrote
-        # it, finite, so the row keeps all of them. A guard would have to read
-        # the whole row to know, on the step a request takes every time until
-        # its channel opens.
+        # it, finite, so the token keeps all of them. A guard would have to
+        # read the token's whole logits to know, on the step a request takes
+        # every time until its channel opens.
         for e in tl.static_range(END_LEN):
-            tl.store(row_ptr + tl.load(table_ptr + forced_end + e), neg_inf)
+            end = tl.load(table_ptr + forced_end + e)
+            end_ptr = _logit_ptr(
+                token_logits_ptr, end, vocab_shard_stride, vocab_shard_size
+            )
+            tl.store(end_ptr, neg_inf)
 
 
-@triton.jit(do_not_specialize=["vocab_size"])
+@triton.jit(
+    do_not_specialize=[
+        "vocab_shard_stride",
+        "vocab_shard_size",
+        "blocks_per_shard",
+        "num_vocab_blocks",
+    ]
+)
 def _constrain_logits_kernel(
-    last_ptr,  # [>=bs, V] -- each request's plain decode or bonus row
-    last_stride,
-    target_ptr,  # [num_drafts, V] -- verification rows, when HAS_DRAFTS
-    target_stride,
-    vocab_size,
+    # (num_tokens, num_vocab_shards, vocab_shard_size) -- the step's logits,
+    # as the LM head lays them
+    logits_ptr,
+    logits_stride,
+    vocab_shard_stride,
+    vocab_shard_size,
+    blocks_per_shard,
+    num_vocab_blocks,
     states_ptr,  # [bs] int32 -- the host's state after each anchor
-    carried_from_ptr,  # [bs] int32 -- previous forward's row, or < 0
+    carried_from_ptr,  # [bs] int32 -- index in the previous forward, or < 0
     carried_ptr,  # [num_prev] int32 -- previous forward's states
     base_ptr,  # [bs] int32 out -- the state each request starts this step in
     cu_num_draft_tokens_ptr,  # [bs] int32 -- inclusive prefix sum of drafts
     input_ids_ptr,  # the step's input ids
-    target_logits_indices_ptr,  # [num_drafts]
+    target_logits_indices_ptr,  # [num_drafts] -- each draft's logits index
+    bonus_logits_indices_ptr,  # [bs] -- each request's bonus logits index
     table_ptr,
     HAS_CARRY: tl.constexpr,
     HAS_DRAFTS: tl.constexpr,
@@ -158,7 +206,7 @@ def _constrain_logits_kernel(
     BLOCK_V: tl.constexpr,
 ):
     # Every one of the request's programs walks its drafts for the states;
-    # each writes only its own share of the rows.
+    # each writes only its own share of the tokens' logits.
     i = tl.program_id(0)
     vb = tl.program_id(1)
     nprog = tl.num_programs(1)
@@ -172,30 +220,39 @@ def _constrain_logits_kernel(
     if s < 0:  # UNCONSTRAINED
         return
 
+    last_token_index = i
     if HAS_DRAFTS:
+        last_token_index = tl.load(bonus_logits_indices_ptr + i)
         start = tl.load(cu_num_draft_tokens_ptr + i - 1, mask=i > 0, other=0)
         end = tl.load(cu_num_draft_tokens_ptr + i)
         for r in range(start, end):
-            _constrain_row_block(
-                target_ptr + r.to(tl.int64) * target_stride,
+            token_index = tl.load(target_logits_indices_ptr + r)
+            _constrain_token_logits_block(
+                logits_ptr + token_index.to(tl.int64) * logits_stride,
                 s,
                 vb,
                 nprog,
-                vocab_size,
+                vocab_shard_stride,
+                vocab_shard_size,
+                blocks_per_shard,
+                num_vocab_blocks,
                 table_ptr,
                 AFTER_LEN,
                 OPEN_LEN,
                 END_LEN,
                 BLOCK_V,
             )
-            draft = tl.load(input_ids_ptr + tl.load(target_logits_indices_ptr + r) + 1)
+            draft = tl.load(input_ids_ptr + token_index + 1)
             s = _step(s, draft, table_ptr, AFTER_LEN, OPEN_LEN, OPENS_AT)
-    _constrain_row_block(
-        last_ptr + i.to(tl.int64) * last_stride,
+    _constrain_token_logits_block(
+        logits_ptr + last_token_index.to(tl.int64) * logits_stride,
         s,
         vb,
         nprog,
-        vocab_size,
+        vocab_shard_stride,
+        vocab_shard_size,
+        blocks_per_shard,
+        num_vocab_blocks,
         table_ptr,
         AFTER_LEN,
         OPEN_LEN,
@@ -204,12 +261,13 @@ def _constrain_logits_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["width"])
+@triton.jit(do_not_specialize=["num_tokens_per_req"])
 def _advance_states_kernel(
     base_ptr,  # [bs] int32
-    sampled_ptr,  # [bs, width] int32 -- emitted ids, -1 after the last
+    # [bs, num_tokens_per_req] int32 -- emitted ids, -1 after the last
+    sampled_ptr,
     sampled_stride,
-    width,
+    num_tokens_per_req,
     out_ptr,  # [bs] int32
     table_ptr,
     AFTER_LEN: tl.constexpr,
@@ -220,7 +278,7 @@ def _advance_states_kernel(
     s = tl.load(base_ptr + i)
     if s >= 0:
         live = s >= 0
-        for j in range(width):
+        for j in range(num_tokens_per_req):
             tok = tl.load(sampled_ptr + i.to(tl.int64) * sampled_stride + j)
             live = live & (tok >= 0)
             s = tl.where(
@@ -232,32 +290,38 @@ def _advance_states_kernel(
 def constrain_logits(
     channel: DeviceChannel,
     states: torch.Tensor,
-    last_logits: torch.Tensor,
+    logits: torch.Tensor,
     *,
     carried_from: torch.Tensor | None = None,
     carried_states: torch.Tensor | None = None,
-    target_logits: torch.Tensor | None = None,
     cu_num_draft_tokens: torch.Tensor | None = None,
     input_ids: torch.Tensor | None = None,
     target_logits_indices: torch.Tensor | None = None,
+    bonus_logits_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Mask the step's target rows in place; return each request's base state.
+    """Mask the step's target tokens' ``logits`` in place; return each
+    request's base state.
 
     Args:
       channel:      the batch's channel, on the device.
       states:       `[bs]` int32 -- the host's state after each anchor, or
                     `UNCONSTRAINED`.
-      last_logits:  `[>= bs, V]` -- row `i` is request `i`'s decode row, or
-                    its bonus row on a verification step.
-      carried_from: `[bs]` int32 -- the row each request held in the previous
-                    forward, negative for one the host has caught up with;
-                    None when no row carries over.
+      logits:       `(num_tokens, num_vocab_shards, vocab_shard_size)` -- the
+                    step's logits as the LM head lays them
+                    (`ParallelLMHead.forward`), masked where each shard lies:
+                    token `i` is request `i`'s decode token, or on a
+                    verification step the tokens the indices below name.
+      carried_from: `[bs]` int32 -- the index each request held in the
+                    previous forward, negative for one the host has caught up
+                    with; None when no request carries over.
       carried_states: `[num_prev]` int32 -- `advance_states` of the previous
                     forward, which `carried_from` indexes.
-      target_logits, cu_num_draft_tokens, input_ids, target_logits_indices:
-                    a verification step's rows, laid out as the rejection
-                    sampler reads them; draft `r` is
-                    `input_ids[target_logits_indices[r] + 1]`.
+      cu_num_draft_tokens, input_ids, target_logits_indices,
+      bonus_logits_indices:
+                    a verification step's (`SpecDecodeMetadata`): draft `r`
+                    is checked on token `target_logits_indices[r]` and is
+                    `input_ids[target_logits_indices[r] + 1]`; request `i`'s
+                    bonus token is `bonus_logits_indices[i]`.
 
     The base state is what `advance_states` folds this step's output into.
     """
@@ -266,17 +330,19 @@ def constrain_logits(
     if bs == 0:
         return base
     has_carry = carried_from is not None
-    has_drafts = target_logits is not None
-    assert last_logits.stride(1) == 1
-    assert not has_drafts or target_logits.stride(1) == 1
-    vocab_size = last_logits.shape[1]
-    nprog = min(VOCAB_PROGRAMS, triton.cdiv(vocab_size, BLOCK_V))
+    has_drafts = bonus_logits_indices is not None
+    assert logits.stride(2) == 1
+    num_vocab_shards, vocab_shard_size = logits.shape[1:]
+    blocks_per_shard = triton.cdiv(vocab_shard_size, BLOCK_V)
+    num_vocab_blocks = num_vocab_shards * blocks_per_shard
+    nprog = min(VOCAB_PROGRAMS, num_vocab_blocks)
     _constrain_logits_kernel[(bs, nprog)](
-        last_logits,
-        last_logits.stride(0),
-        target_logits if has_drafts else last_logits,
-        target_logits.stride(0) if has_drafts else 0,
-        vocab_size,
+        logits,
+        logits.stride(0),
+        logits.stride(1),
+        vocab_shard_size,
+        blocks_per_shard,
+        num_vocab_blocks,
         states,
         carried_from if has_carry else states,
         carried_states if has_carry else states,
@@ -284,6 +350,7 @@ def constrain_logits(
         cu_num_draft_tokens if has_drafts else states,
         input_ids if has_drafts else states,
         target_logits_indices if has_drafts else states,
+        bonus_logits_indices if has_drafts else states,
         channel.table,
         HAS_CARRY=has_carry,
         HAS_DRAFTS=has_drafts,
@@ -301,7 +368,8 @@ def advance_states(
 ) -> torch.Tensor:
     """Each request's state after the tokens this step emitted.
 
-    `sampled_tokens` is `[bs]` or `[bs, width]`, with -1 after each row's last
+    `sampled_tokens` is `[bs]` or `[bs, num_tokens_per_req]`, with -1 after
+    each request's last
     emitted id -- the rejection sampler's layout."""
     bs = int(base.shape[0])
     out = torch.empty_like(base)

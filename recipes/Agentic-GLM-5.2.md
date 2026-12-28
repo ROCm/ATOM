@@ -276,6 +276,11 @@ offload is only used from `C16` upwards. `C1` and `C2` cap the server at exactly
 `CONC` running sequences (`--max-num-seqs` 1 and 2); the other points admit
 2x `CONC`.
 
+> With `--index_cache_dtype fp4` and no DCP, the sparse-prefill indexer splits
+> its query rows across the TP group, with no switch: every TP rank holds the
+> whole index cache, so each scores a contiguous 1/TP of the rows and the
+> selections are all-gathered back in place.
+
 Mono's per-step cost grows with the verify width, so it is fastest at the
 shallowest served draft, while the production path is fastest at MTP5. In a C2
 AgentX sweep (TP4, 1800 s per point, golden AL per depth), mono at MTP3 reached
@@ -532,6 +537,11 @@ unset OFFLOAD_MIN_LOAD_TOKENS
 Also remove the `--kv-transfer-config` argument from the server command.
 
 #### GLM-5.2 MXFP4 Without MTP
+
+> With `--index_cache_dtype fp4` and no DCP, the sparse-prefill indexer splits
+> its query rows across the TP group, with no switch: every TP rank holds the
+> whole index cache, so each scores a contiguous 1/TP of the rows and the
+> selections are all-gathered back in place.
 
 ```bash
 export MODEL_PATH=${MODEL_PATH:-amd/GLM-5.2-MXFP4}

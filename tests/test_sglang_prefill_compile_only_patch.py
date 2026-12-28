@@ -375,7 +375,7 @@ def test_compile_only_promotes_breakable_prefill_to_piecewise(monkeypatch):
 
 
 def test_compile_only_keeps_inductor_on_the_config_trace_reads(monkeypatch):
-    """0.5.22 traces after build_compilation_config returns.
+    """0.5.23 traces after build_compilation_config returns.
 
     The published prefill object is not the server_args copy. Inductor has to
     stay on the published object through the later forward that fp8_utils reads.

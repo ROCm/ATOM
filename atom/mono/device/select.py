@@ -335,9 +335,10 @@ def lds_topk(
                     bin_ = (base + d < n).select((kv[d] >> shift) & 255, dummy)
                     same = bin_ == run_bin
                     fx.llvm.atomic_add(
-                        h + same.select(dummy, run_bin), same.select(0, run),
+                        h + same.select(dummy, run_bin),
+                        same.select(0, run),
                         syncscope="workgroup",
-                    )  # fmt: skip
+                    )
                     run = same.select(run + 1, 1)
                     run_bin = bin_
                 fx.llvm.atomic_add(h + run_bin, run, syncscope="workgroup")
@@ -421,7 +422,8 @@ def select_words(k: int) -> int:
     return _layout(k)["words"]
 
 
-def _lds4(ptr, off):
+def lds4(ptr, off):
+    """The four LDS words from word ``off`` of ``ptr``, one 16-byte load."""
     v = fx.Vector(fx.ptr_load(ptr + off, result_type=fx.Vector.make_type(4, Int32)))
     return [v[e] for e in range(4)]
 
@@ -452,9 +454,9 @@ def _digit(h, lane, copies, remain):
     ``remain``-th largest counted key, one uniform word ``hit << 25 | whole <<
     24 | digit << 16 | remain'`` (``remain'`` still to take in the digit,
     ``whole`` 1 if that is all of its keys; 0: fewer than ``remain`` counted)."""
-    v = _lds4(h, 252 - 4 * lane)
+    v = lds4(h, 252 - 4 * lane)
     for c in range_constexpr(1, copies):
-        w = _lds4(h + c * H0_STRIDE, 252 - 4 * lane)
+        w = lds4(h + c * H0_STRIDE, 252 - 4 * lane)
         v = [a + b for a, b in zip(v, w)]
     cnt = [v[3], v[2], v[1], v[0]]  # digits 255 - 4 l .. 252 - 4 l
     tot = (cnt[0] + cnt[1]) + (cnt[2] + cnt[3])

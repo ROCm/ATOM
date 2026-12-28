@@ -13,9 +13,12 @@ sparse approximation.
 Three paged caches per layer, all riding the SAME block table as the main pool:
 
   * `k_cache` / `v_cache` -- the ordinary BF16 K/V, one row per token;
-  * `raw_key_cache` -- the indexer's key BEFORE normalization, one row per
-    token. It has to be cached raw because a group's mean must be taken over
-    raw keys, and a group can straddle a prefill chunk boundary;
+  * `raw_key_cache` -- the indexer's key BEFORE normalization. It has to be
+    cached raw because a group's mean must be taken over raw keys, and a
+    group can straddle a prefill chunk boundary. Only an open group reads it,
+    so a page keeps a window of `raw_rows_per_page` rows
+    (`qsa_raw_rows_per_page`; token `t` in row `t % raw_rows_per_page`), or
+    one row per token with the window off;
   * `compressed_key_cache` -- the pooled, normalized, rotated group key, one
     row per COMPLETE group, i.e. `block_size / compress_ratio` rows per block.
 
@@ -41,6 +44,7 @@ import torch
 from aiter.ops.qsa import (
     qsa_sparse_prefill,
     qsa_sparse_prefill_supports_selection,
+    qsa_sparse_prefill_supports_shape,
     qsa_sparse_prefill_widths,
 )
 from aiter.rotary_embedding import get_rope
@@ -68,17 +72,48 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_sparse_paged_gqa,
     qsa_store_quantized_rows,
     qsa_store_rows,
+    qsa_store_window_rows,
+)
+from atom.model_ops.qwen4_exp.ops.qsa_prologue import (
+    qsa_gqa_prologue_fp8,
+    qsa_gqa_prologue_supported,
+    qsa_norm_rope,
+    qsa_norm_rope_store_rows,
+    qsa_norm_rope_supported,
 )
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     QSA_ROWS,
     qsa_cache_formats,
+    qsa_raw_rows_per_page,
     qsa_row_space,
 )
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+from atom.utils.region_graph import (
+    eager_region,
+    on_scheduled_rows,
+    scheduled_rows,
+    takes_region,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def records_token_graphs(atom_config) -> bool:
+    """Whether this deployment records prefill token graphs: one rank of one
+    (DP, TP, SP and PCP 1) on ATOM's own runner, not a plugin host's
+    (`Qwen4ExpMetadataBuilder.supports_token_graph` says why). The QSA and
+    PLE layers bind it at load: where it is False nothing ever records or
+    pads, so they call their host-data work directly, as main did, without
+    asking `takes_region` per forward."""
+    return (
+        not is_plugin_mode()
+        and atom_config.parallel_config.data_parallel_size == 1
+        and atom_config.tensor_parallel_size == 1
+        and atom_config.sequence_parallel_size == 1
+        and atom_config.prefill_context_parallel_size == 1
+    )
 
 
 def qsa_rank_heads(
@@ -121,16 +156,10 @@ def flydsl_fallback_reason(
         return "aiter's FlyDSL QSA prefill does not run on this GPU"
     if compress_ratio != 4 or token_topk + 3 not in widths:
         return f"indexer compress ratio {compress_ratio} / budget {token_topk}"
-    if (
-        num_kv_heads <= 0
-        or num_heads <= 0
-        or num_heads % num_kv_heads != 0
-        or num_heads // num_kv_heads > 16
-        or head_dim != 256
-    ):
+    if not qsa_sparse_prefill_supports_shape(num_heads, num_kv_heads, head_dim):
         return (
             f"per-rank head shape {num_heads} q / {num_kv_heads} kv heads "
-            f"x {head_dim} (needs 1..16 q per kv head x 256)"
+            f"x {head_dim} is not supported by aiter"
         )
     return None
 
@@ -350,6 +379,10 @@ class Qwen4ExpIndexer(nn.Module):
         )
         self.q_layernorm = GemmaRMSNorm(self.index_head_dim, eps=eps)
         self.k_layernorm = GemmaRMSNorm(self.index_head_dim, eps=eps)
+        # Norm + RoPE of the index Q, and of the pooled keys with their store
+        # into a BF16 compressed cache, in one launch each (`qsa_norm_rope`,
+        # `qsa_norm_rope_store_rows`), on every step.
+        self.is_norm_rope_fused = qsa_norm_rope_supported(rotary_emb)
 
     def project_qk(
         self,
@@ -366,6 +399,15 @@ class Qwen4ExpIndexer(nn.Module):
             ),
             dim=-1,
         )
+        if self.is_norm_rope_fused:
+            q = qsa_norm_rope(
+                q_raw.view(-1, self.index_n_heads, self.index_head_dim),
+                self.q_layernorm.weight,
+                self.q_layernorm.variance_epsilon,
+                self.rotary_emb,
+                positions,
+            )
+            return q, token_k.reshape(-1, 1, self.index_head_dim)
         q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim))
         q, _ = qsa_apply_mrope(
             self.rotary_emb,
@@ -389,6 +431,26 @@ class Qwen4ExpIndexer(nn.Module):
         keys = self.k_layernorm(keys).view(-1, 1, self.index_head_dim)
         keys, _ = qsa_apply_mrope(self.rotary_emb, positions, keys)
         return keys
+
+    def store_compressed_keys(
+        self,
+        compressed_keys: torch.Tensor,
+        first_rope_positions: torch.Tensor,
+        cache: torch.Tensor,
+        slots: torch.Tensor,
+    ) -> None:
+        """`normalize_compressed_keys`, stored at `slots` of the BF16
+        compressed key cache, in one launch. Only for an indexer with
+        `is_norm_rope_fused` (`Qwen4ExpAttention.is_compressed_key_store_fused`)."""
+        qsa_norm_rope_store_rows(
+            compressed_keys.view(-1, 1, self.index_head_dim),
+            self.k_layernorm.weight,
+            self.k_layernorm.variance_epsilon,
+            self.rotary_emb,
+            first_rope_positions.transpose(0, 1),
+            cache,
+            slots,
+        )
 
 
 class Qwen4ExpAttention(nn.Module):
@@ -481,6 +543,10 @@ class Qwen4ExpAttention(nn.Module):
         self.v_cache: torch.Tensor | None = None
         self.raw_key_cache: torch.Tensor | None = None
         self.compressed_key_cache: torch.Tensor | None = None
+        # Tokens a page, and whether the raw cache keeps only a window of
+        # each page (`qsa_cache_rules.qsa_raw_rows_per_page`): fixed by `bind_caches`.
+        self.cache_page_size = 0
+        self.is_raw_key_windowed = False
         # Only allocated for multimodal serving; None means group positions are
         # derived arithmetically, which is exact while all three mRoPE rows
         # hold the linear position (i.e. text).
@@ -504,6 +570,15 @@ class Qwen4ExpAttention(nn.Module):
             if self.qsa_row_space == QSA_ROWS:
                 self.kv_format, self.index_format = formats
         self.profile_block_size = getattr(atom_config, "kv_cache_block_size", 64)
+        # False where nothing can record or pad: `forward` then calls the core
+        # directly, as main did (`records_token_graphs`).
+        self.may_take_region = records_token_graphs(atom_config)
+        # Set by `bind_caches`: a decode step runs its Q/K norm, RoPE and FP8
+        # K/V cache write as one launch (`_gqa_prologue`); the pooled keys'
+        # norm, RoPE and store into a BF16 compressed cache are one launch
+        # (`Qwen4ExpIndexer.store_compressed_keys`).
+        self.is_gqa_prologue_fused = False
+        self.is_compressed_key_store_fused = False
 
     def bind_caches(
         self,
@@ -521,10 +596,25 @@ class Qwen4ExpAttention(nn.Module):
         self.v_cache = v_cache
         self.raw_key_cache = raw_key_cache
         self.compressed_key_cache = compressed_key_cache
+        self.cache_page_size, self.is_raw_key_windowed = 0, False
+        if compressed_key_cache is not None:
+            # The compressed cache keeps one row a group of `compress_ratio`
+            # tokens; a raw cache with fewer rows than the page's tokens
+            # keeps a window of each page.
+            self.cache_page_size = (
+                compressed_key_cache.shape[1] * self.indexer.compress_ratio
+            )
+            self.is_raw_key_windowed = raw_key_cache.shape[1] != self.cache_page_size
         self.rope_position_cache = rope_position_cache
         self.k_scale_cache = k_scale_cache
         self.v_scale_cache = v_scale_cache
         self.compressed_key_scale = compressed_key_scale
+        self.is_gqa_prologue_fused = qsa_gqa_prologue_supported(
+            self.rotary_emb, k_scale_cache
+        )
+        self.is_compressed_key_store_fused = (
+            self.indexer.is_norm_rope_fused and compressed_key_scale is None
+        )
 
     def _store_kv(self, key, value, slots) -> None:
         if self.k_scale_cache is None:
@@ -570,8 +660,12 @@ class Qwen4ExpAttention(nn.Module):
         qsa,
         rows=None,
         out: torch.Tensor | None = None,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Update both index caches, then return the per-token selection.
+
+        `selected_rows`: every row updates the index caches, but only
+        these rows (indices into the forward's rows) are scored and selected.
 
         The indexer is replicated, so with `rows` (the caller's token sharding:
         `start`, `chunk`, `num_tokens` and a row `gather`) each rank scores and
@@ -583,7 +677,9 @@ class Qwen4ExpAttention(nn.Module):
         its leading columns; the returned selection is then a view of it.
         """
         index_q, raw_key = self.indexer.project_qk(hidden_states, positions)
-        qsa_store_rows(self.raw_key_cache, qsa.slot_mapping, raw_key)
+        page_size, windowed = self.cache_page_size, self.is_raw_key_windowed
+        if not windowed:
+            qsa_store_rows(self.raw_key_cache, qsa.slot_mapping, raw_key)
         if self.rope_position_cache is not None:
             qsa_store_rows(
                 self.rope_position_cache,
@@ -601,21 +697,60 @@ class Qwen4ExpAttention(nn.Module):
             position_cache=self.rope_position_cache,
             # Draft RoPE is one ahead of its logical cache slots.
             rope_position_offset=int(get_forward_context().context.is_draft),
+            page_size=page_size,
+            step_raw_key=raw_key if windowed else None,
         )
-        normalized = self.indexer.normalize_compressed_keys(pooled, first_positions)
-        if self.compressed_key_scale is None:
-            qsa_store_rows(
-                self.compressed_key_cache, qsa.compressed_slot_mapping, normalized
+        if windowed:
+            # Stored after the pooling, which read this step's rows from
+            # `raw_key` and the earlier steps' from the window. A long prefill
+            # chunk's rows share window rows: only each request's newest
+            # window rows of the step are kept.
+            qsa_store_window_rows(
+                self.raw_key_cache,
+                qsa.slot_mapping,
+                qsa.token_to_req,
+                qsa.logical_positions,
+                page_size,
+                raw_key,
+            )
+        if self.is_compressed_key_store_fused:
+            self.indexer.store_compressed_keys(
+                pooled,
+                first_positions,
+                self.compressed_key_cache,
+                qsa.compressed_slot_mapping,
             )
         else:
-            qsa_store_quantized_rows(
-                self.compressed_key_cache,
-                self.compressed_key_scale,
-                qsa.compressed_slot_mapping,
-                normalized,
-            )
+            normalized = self.indexer.normalize_compressed_keys(pooled, first_positions)
+            if self.compressed_key_scale is None:
+                qsa_store_rows(
+                    self.compressed_key_cache, qsa.compressed_slot_mapping, normalized
+                )
+            else:
+                qsa_store_quantized_rows(
+                    self.compressed_key_cache,
+                    self.compressed_key_scale,
+                    qsa.compressed_slot_mapping,
+                    normalized,
+                )
 
         allow_flydsl = get_forward_context().context.is_prefill
+        if selected_rows is not None:
+            # One selected row per request: a decode-shaped batch, which the
+            # FlyDSL prefill scorer must not take.
+            return qsa_select_paged_tokens(
+                index_q.index_select(0, selected_rows),
+                self.compressed_key_cache,
+                qsa.block_tables,
+                qsa.token_to_req.index_select(0, selected_rows),
+                qsa.logical_positions.index_select(0, selected_rows),
+                qsa.seq_lens,
+                self.indexer.token_topk,
+                self.indexer.compress_ratio,
+                max_seq_len=qsa.max_seq_len,
+                allow_flydsl=False,
+                compressed_k_scale=self.compressed_key_scale,
+            )
         if rows is None:
             return qsa_select_paged_tokens(
                 index_q,
@@ -664,11 +799,14 @@ class Qwen4ExpAttention(nn.Module):
         hidden_states: torch.Tensor,
         quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         rows=None,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """`quantized` is an optional `(fp8, scale)` copy of `hidden_states`
         that an FP8 `qkv_proj` takes instead of quantizing it again; the
         indexer still reads the BF16 `hidden_states`. `rows`: the decoder's
-        token sharding, see `_select_tokens`."""
+        token sharding, see `_select_tokens`. `selected_rows` (the MTP
+        draft's prefill): every row writes its K/V and index keys, only the
+        selected rows attend, and the output has one row per entry."""
         num_tokens = hidden_states.shape[0]
         qkv = (
             self.qkv_proj(hidden_states)
@@ -678,16 +816,117 @@ class Qwen4ExpAttention(nn.Module):
         gate, q, k, v = qkv.split(
             [self.q_size, self.q_size, self.kv_size, self.kv_size], -1
         )
-        # Normalization and cache writes accept packed token strides without copies.
-        q, k = self.qk_norm(q, k)
-        query, key = qsa_apply_mrope(
+        value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+        # Nothing records and every row is scheduled: the region and the row
+        # cut would only call `_core_rows` on these tensors.
+        direct = selected_rows is None and not (
+            self.may_take_region and takes_region(num_tokens)
+        )
+        query = forward_context = None
+        if self.is_gqa_prologue_fused and direct and rows is None:
+            # The step's context, read once here and handed to `_core_rows`.
+            forward_context = get_forward_context()
+            if not forward_context.context.is_prefill:
+                query = self._gqa_prologue(
+                    q, k, value, positions, forward_context.attn_metadata.qsa_metadata
+                )
+        if query is not None:
+            # The prologue wrote K / V to the cache, the only reader of a
+            # decode step's normalized key: `_core_rows` stores nothing.
+            key = None
+        else:
+            # Normalization and cache writes accept packed token strides without copies.
+            q, k = self.qk_norm(q, k)
+            query, key = qsa_apply_mrope(
+                self.rotary_emb,
+                positions,
+                q.view(num_tokens, self.num_heads, self.head_dim),
+                k.view(num_tokens, self.num_kv_heads, self.head_dim),
+            )
+        if selected_rows is not None:
+            assert rows is None, "selected_rows runs without token sharding"
+            attn_out = self._core_selected_rows(
+                query, key, value, hidden_states, positions, selected_rows
+            )
+            gate = gate.index_select(0, selected_rows)
+            num_tokens = selected_rows.shape[0]
+        elif direct:
+            attn_out = self._core_rows(
+                query, key, value, hidden_states, positions, rows, forward_context
+            )
+        elif rows is None:
+            attn_out = _qsa_core_region(
+                self, query, key, value, hidden_states, positions
+            )
+        else:
+            attn_out = self._core(query, key, value, hidden_states, positions, rows)
+
+        if is_per_token_fp8_linear(self.o_proj):
+            gated, gated_scale = sigmoid_mul_quant(
+                attn_out.reshape(num_tokens, -1), gate, self.o_proj.params_dtype
+            )
+            return self.o_proj(gated, x_scale=gated_scale)
+        gated = sigmoid_mul(attn_out.reshape(num_tokens, -1), gate)
+        return self.o_proj(gated)
+
+    def _gqa_prologue(self, q, k, value, positions, qsa):
+        """On a layer with `is_gqa_prologue_fused` (an FP8 KV cache, gfx950),
+        a decode step's Gemma RMSNorm of the Q / K heads, mRoPE and FP8 K/V
+        cache write in one launch: the rotated query, or None on a profile
+        step (no `qsa` metadata), where the separate kernels run. `forward`
+        calls it on decode steps only."""
+        if qsa is None:
+            return None
+        return qsa_gqa_prologue_fp8(
+            q,
+            k,
+            value,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.q_norm.variance_epsilon,
             self.rotary_emb,
             positions,
-            q.view(num_tokens, self.num_heads, self.head_dim),
-            k.view(num_tokens, self.num_kv_heads, self.head_dim),
+            qsa.for_tokens(q.shape[0]).slot_mapping,
+            self.k_cache,
+            self.k_scale_cache,
+            self.v_cache,
+            self.v_scale_cache,
         )
-        value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        forward_context = get_forward_context()
+
+    def _core(self, query, key, value, hidden_states, positions, rows=None):
+        """Cache writes, token selection and sparse attention: the part of the
+        layer whose launches depend on host data, so a token graph's eager
+        region (`_qsa_core_region`).
+
+        A prefill padded to a token-graph bucket runs its scheduled rows,
+        which lead the bucket and are the rows its metadata covers
+        (`on_scheduled_rows`); the pad rows' output is zero."""
+        return on_scheduled_rows(
+            self._core_rows,
+            query,
+            key,
+            value,
+            hidden_states,
+            positions=positions,
+            rows=rows,
+        )
+
+    def _core_rows(
+        self,
+        query,
+        key,
+        value,
+        hidden_states,
+        positions,
+        rows=None,
+        forward_context=None,
+    ):
+        """`_core` over rows its metadata covers, every one of them. `key`
+        None: `_gqa_prologue` already wrote K / V. `forward_context`: the
+        step's, where `forward` already read it."""
+        num_tokens = hidden_states.shape[0]
+        if forward_context is None:
+            forward_context = get_forward_context()
         qsa = forward_context.attn_metadata.qsa_metadata
         if qsa is None:
             attn_out = self._profile_attention(
@@ -695,7 +934,8 @@ class Qwen4ExpAttention(nn.Module):
             )
         else:
             qsa = qsa.for_tokens(num_tokens)
-            self._store_kv(key, value, qsa.slot_mapping)
+            if key is not None:
+                self._store_kv(key, value, qsa.slot_mapping)
             plan = out = None
             if forward_context.context.is_prefill:
                 plan = _FlyDSLPrefill.of(self, query, qsa)
@@ -719,14 +959,42 @@ class Qwen4ExpAttention(nn.Module):
                         else qsa.block_tables.shape[0]
                     ),
                 )
+        return attn_out
 
-        if is_per_token_fp8_linear(self.o_proj):
-            gated, gated_scale = sigmoid_mul_quant(
-                attn_out.reshape(num_tokens, -1), gate, self.o_proj.params_dtype
+    def _core_selected_rows(
+        self, query, key, value, hidden_states, positions, selected_rows
+    ):
+        """`_core_rows` with the cache writes over every scheduled
+        row and the selection and attention over the `selected_rows` only.
+        Each row's attention reads only the caches, so the selected rows
+        select what the full pass selects for them up to the index scorer's
+        FP32 rounding (the scorer kernel follows the row count, and the
+        selected rows, one per request, never take the FlyDSL prefill scorer,
+        so the full pass and the selected rows can be scored by different
+        kernels); the attention output can differ in the last BF16 bit (the
+        KV split count follows the row count)."""
+        live = scheduled_rows(hidden_states.shape[0])
+        if live != hidden_states.shape[0]:
+            query, key, value, hidden_states = (
+                t[:live] for t in (query, key, value, hidden_states)
             )
-            return self.o_proj(gated, x_scale=gated_scale)
-        gated = sigmoid_mul(attn_out.reshape(num_tokens, -1), gate)
-        return self.o_proj(gated)
+            positions = positions[..., :live]
+        qsa = get_forward_context().attn_metadata.qsa_metadata
+        if qsa is None:
+            out = self._profile_attention(query, key, value, hidden_states, positions)
+            return out.index_select(0, selected_rows)
+        qsa = qsa.for_tokens(live)
+        self._store_kv(key, value, qsa.slot_mapping)
+        selected = self._select_tokens(
+            hidden_states, positions, qsa, selected_rows=selected_rows
+        )
+        return self._attend(
+            query.index_select(0, selected_rows),
+            selected,
+            qsa.block_tables,
+            qsa.token_to_req.index_select(0, selected_rows),
+            None,
+        )
 
     def _flydsl_attention(self, query, key, value, plan, qsa):
         """aiter FlyDSL sparse attention for an eager prefill, or None for the
@@ -812,7 +1080,14 @@ class Qwen4ExpAttention(nn.Module):
         self.bind_caches(
             k_cache,
             v_cache,
-            query.new_zeros((pages, block, 1, self.indexer.index_head_dim)),
+            query.new_zeros(
+                (
+                    pages,
+                    qsa_raw_rows_per_page(block, ratio),
+                    1,
+                    self.indexer.index_head_dim,
+                )
+            ),
             compressed,
             torch.zeros((pages, block, 1, 3), device=device, dtype=torch.int64),
             k_scale_cache=k_scale,
@@ -827,3 +1102,22 @@ class Qwen4ExpAttention(nn.Module):
             )
         finally:
             self.bind_caches(*saved, **saved_scales)
+
+
+def live_ple_delta(ple, hidden_states, input_ids):
+    """The stateful PLE contribution, or None for a forward without PLE
+    metadata (a profiling or capture pass). A prefill padded to a
+    token-graph bucket hands ``ple`` its scheduled rows, which lead the
+    bucket (`on_scheduled_rows`); the pad rows' contribution is zero."""
+    ple_metadata = get_forward_context().attn_metadata.ple_metadata
+    if ple_metadata is None:
+        return None
+    return on_scheduled_rows(
+        ple.forward_with_state, hidden_states, input_ids, ple_metadata
+    )
+
+
+@eager_region()
+def _qsa_core_region(layer, query, key, value, hidden_states, positions):
+    """`Qwen4ExpAttention._core` as one break in a recorded forward."""
+    return layer._core(query, key, value, hidden_states, positions)

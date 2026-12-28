@@ -247,7 +247,7 @@ def test_proxy_factory_stages_unbound_profiling_full_only(
     model, builder, prepared, snapshot = object(), object(), object(), object()
     stage = Mock(return_value=prepared)
     proxy = SimpleNamespace(
-        _atom_v41_model=model,
+        atom_v41_owner=SimpleNamespace(model=model),
         _atom_v41_builder=builder,
         _atom_v4_profiling_kv_cache=profiling,
     )

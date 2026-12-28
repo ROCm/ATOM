@@ -614,8 +614,8 @@ rank a finding the same way:
    and else the one `rules_expanded.txt` lists first. A request
    for evidence the run lacks -- a run's result a check needs -- is K5's wherever K5 is
    derived ("A check the run cannot finish", Step 5), whatever rule's check needed it;
-   a rule whose break is the missing thing itself keeps it (A2's other models or archs
-   untested, A3's scope beyond what was tested, D4's reversal with no citation, T3's
+   a rule whose break is the missing thing itself keeps it (A2's other models, or an
+   arch-specific path, untested, A3's scope beyond what was tested, D4's reversal with no citation, T3's
    knobs with no tuning shown).
 Nothing else moves it: that the PR body admits the gap, or leaves it for later, or that
 the path is opt-in, is no exception unless the rule names it. Evidence the run

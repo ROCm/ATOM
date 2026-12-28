@@ -54,7 +54,7 @@ def test_decode_rows_follow_their_state():
     states = torch.tensor([0, 2, 3, 4, 5, UNCONSTRAINED], dtype=torch.int32)
     logits = _logits(len(states))
     original = logits.clone()
-    base = constrain_logits_reference(CH, states, logits)
+    base = constrain_logits_reference(CH, states, logits.unsqueeze(1))
     assert base.tolist() == states.tolist()
     kinds = [_kind(logits[i], original[i]) for i in range(len(states))]
     assert kinds == ["ban", "ban", ("force", 20), ("force", 21), "ban", "free"]
@@ -64,7 +64,9 @@ def test_a_forced_id_the_model_ruled_out_still_leaves_a_finite_row():
     """All -inf would be a NaN softmax: the forced logit is then 0."""
     logits = _logits(1)
     logits[0, 20] = NEG_INF
-    constrain_logits_reference(CH, torch.tensor([3], dtype=torch.int32), logits)
+    constrain_logits_reference(
+        CH, torch.tensor([3], dtype=torch.int32), logits.unsqueeze(1)
+    )
     assert torch.isfinite(logits[0]).nonzero().view(-1).tolist() == [20]
     assert logits[0, 20] == 0
 
@@ -78,26 +80,28 @@ def test_verification_rows_walk_the_drafts_before_them():
     # request 2 rows 5-6. A row's draft is the input id after it.
     input_ids = torch.tensor([11, 12, 20, 21, 7, 5, 6, 0], dtype=torch.int32)
     target_logits_indices = torch.tensor([0, 1, 2, 5], dtype=torch.int32)
+    bonus_logits_indices = torch.tensor([3, 4, 6], dtype=torch.int32)
     cu_num_draft_tokens = torch.tensor([3, 3, 4], dtype=torch.int32)
-    target = _logits(4)
-    bonus = _logits(3)
-    t0, b0 = target.clone(), bonus.clone()
+    logits = _logits(7)
+    original = logits.clone()
     constrain_logits_reference(
         CH,
         states,
-        bonus,
-        target_logits=target,
+        logits.unsqueeze(1),
         cu_num_draft_tokens=cu_num_draft_tokens,
         input_ids=input_ids,
         target_logits_indices=target_logits_indices,
+        bonus_logits_indices=bonus_logits_indices,
     )
-    assert [_kind(target[r], t0[r]) for r in range(4)] == [
+    assert [_kind(logits[r], original[r]) for r in range(7)] == [
         "ban",
         ("force", 20),
         ("force", 21),
+        "free",  # request 0's bonus
+        "ban",  # request 1's bonus
         "free",
+        "free",  # request 2's bonus
     ]
-    assert [_kind(bonus[i], b0[i]) for i in range(3)] == ["free", "ban", "free"]
 
 
 def test_carried_requests_start_from_the_previous_forward():
@@ -109,7 +113,11 @@ def test_carried_requests_start_from_the_previous_forward():
     logits = _logits(3)
     original = logits.clone()
     base = constrain_logits_reference(
-        CH, host, logits, carried_from=carried_from, carried_states=carried
+        CH,
+        host,
+        logits.unsqueeze(1),
+        carried_from=carried_from,
+        carried_states=carried,
     )
     assert base.tolist() == [3, 0, UNCONSTRAINED]
     assert _kind(logits[0], original[0]) == ("force", 20)

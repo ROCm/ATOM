@@ -6,11 +6,18 @@ adapts SGLang scheduling, QSA KV pools, PLE state and HC hidden storage.
 Run this recipe inside the ATOM SGLang release Docker image with its bundled
 ATOM, SGLang, and AITER. The
 [release image definition](../../docker/sglang_release.dockerfile) currently
-pins SGLang v0.5.22. This integration requires SGLang 0.5.20 or
-newer; upstream recognizes `qwen4_exp`, and the recognition patch adds only
+pins SGLang v0.5.23. The plugin's full-attention backend imports the 0.5.23
+kernel layout (`sglang.kernels.ops.attention.kv_indices` and friends), so this
+integration requires SGLang 0.5.23; upstream recognizes `qwen4_exp`, and the recognition patch adds only
 the MTP draft-arch and HC-width adapters.
-The bundled AITER must include [ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083)
-(`db870a851` or later), which provides the QSA support queries used by ATOM.
+The bundled AITER must include the shape capability query from
+[ROCm/aiter#10351](https://github.com/ROCm/aiter/pull/10351)
+(`ce194364` was exercised with this integration), in addition to the selection
+queries from [ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083).
+`db870a851` alone is not sufficient: ATOM imports the shape query unconditionally,
+even with `ATOM_QSA_FLYDSL_ATTN=0`. AITER decides supported head geometry; this
+includes Flash TP1 (24 Q / 2 KV heads, D256) for BF16 eager prefill. The KV-format,
+budget, compression-ratio, host-layout and runtime gates still apply.
 
 `Qwen4ExpForConditionalGeneration` is 48 layers: 36 Gated-DeltaNet and 12 QSA
 (query-sparse, 2048-token budget) attention layers, 4-stream
@@ -54,6 +61,19 @@ Flash MTP supports one QSA draft layer and top-k 1; separate draft checkpoints
 and other speculative algorithms are rejected. For eager comparison, replace
 the two CUDA graph flags with `--disable-cuda-graph` and add
 `--disable-overlap-schedule`. To serve without MTP, omit the speculative flags.
+
+PLE committed pools retain fixed n-gram and convolution history widths. Verify
+scratch and QSA graph buffers reserve SGLang's maximum supported draft-token
+width, including adaptive candidates, before capture rather than the initial
+step width. A verify that exceeds an already-bound PLE scratch capacity uses
+separate overflow storage outside capture. Capture rejects insufficient rows,
+either history window's trailing capacity, and cached overflow bindings from
+warmup without replacing captured storage.
+Adaptive variable-width serving is not currently supported by this integration:
+ReplaySSM binds one verify width, and the GDN fallback also requires its dedup
+convolution window's draft dimension to equal the current verify width.
+`ATOM_ENABLE_REPLAYSSM=0` does not remove the fallback restriction. PLE's maximum
+reservation is a storage-safety guarantee, not adaptive-serving support.
 
 A deterministic smoke request:
 

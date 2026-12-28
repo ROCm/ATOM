@@ -5,6 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
+    get_is_capture_mode,
+)
 
 from atom.plugin.sglang.models.deepseek_mla import (
     _align_qknorm_fusion_for_sglang,
@@ -19,24 +23,12 @@ from atom.plugin.sglang.models.glm52_dsa_attention import (
 
 
 def _in_cuda_graph_capture() -> bool:
-    try:
-        from sglang.srt.model_executor.runner_utils.capture_mode import (
-            get_is_capture_mode,
-        )
-    except ImportError:
-        return False
     return bool(get_is_capture_mode())
 
 
 def _capture_attention_variant() -> str | None:
     """SGLang's dual-graph label, when this forward is inside CUDA-graph capture."""
 
-    try:
-        from sglang.srt.model_executor.runner_utils.capture_mode import (
-            get_capture_attention_variant,
-        )
-    except ImportError:
-        return None
     if not _in_cuda_graph_capture():
         return None
     return get_capture_attention_variant()
@@ -230,16 +222,12 @@ def setup_glm52_dsa_for_sglang(model: Any) -> None:
 
         model.atom_config = get_current_atom_config()
 
-    from atom.models.deepseek_v2 import DeepseekV2MLAAttention
-
-    try:
-        from sglang.srt.configs.model_config import is_deepseek_dsa
-    except ImportError:
-        from sglang.srt.configs.model_config import is_deepseek_nsa as is_deepseek_dsa
-
+    from sglang.srt.configs.model_config import is_deepseek_dsa
     from sglang.srt.layers.layer_boundary.adapters.attention import (
         get_attn_tp_context,
     )
+
+    from atom.models.deepseek_v2 import DeepseekV2MLAAttention
 
     config = model.config
     get_attn_tp_context().init_context(config.q_lora_rank, is_deepseek_dsa(config))

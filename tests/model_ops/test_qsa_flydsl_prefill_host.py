@@ -96,6 +96,7 @@ def flydsl(modules, monkeypatch):
     monkeypatch.setattr(
         qa, "qsa_sparse_prefill_supports_selection", _supports_selection
     )
+    monkeypatch.setattr(qa, "qsa_sparse_prefill_supports_shape", lambda *shape: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
         qa,
@@ -291,7 +292,10 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         ),
         q_size=q_size,
         kv_size=kv_size,
-        raw_key_cache=None,
+        # One raw row a token, as `compressed_key_cache`'s pages hold 64.
+        raw_key_cache=torch.zeros(1, 64, 1, 128, dtype=torch.bfloat16),
+        cache_page_size=64,
+        is_raw_key_windowed=False,
         rope_position_cache=None,
         compressed_key_scale=None,
         rotary_emb=None,
@@ -301,8 +305,12 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         qk_norm=lambda q, k: (q, k),
         o_proj=lambda x: x,
         _store_kv=lambda key, value, slots: None,
+        is_gqa_prologue_fused=False,
+        is_compressed_key_store_fused=False,
+        # Sequence-parallel rows exist only at TP > 1, which records nothing.
+        may_take_region=not sharded,
     )
-    for name in ("_select_tokens", "_flydsl_attention"):
+    for name in ("_core", "_core_rows", "_select_tokens", "_flydsl_attention"):
         setattr(layer, name, getattr(qa.Qwen4ExpAttention, name).__get__(layer))
 
     def native(*args, **kwargs):
@@ -383,26 +391,25 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
 
 
 @pytest.mark.parametrize(
-    "num_heads, num_kv_heads, head_dim, supported",
-    [
-        (16, 2, 256, True),  # Qwen4-35B-A3B TP1 (GQA=8, HK=2)
-        (8, 1, 256, True),  # Qwen4-35B-A3B TP2 (GQA=8, HK=1)
-        (4, 1, 256, True),  # Qwen4-35B-A3B TP4 (GQA=4, HK=1)
-        (12, 1, 256, True),  # existing 12Q/1KV
-        (16, 1, 256, True),  # max GQA=16
-        (17, 1, 256, False),  # GQA > 16
-        (5, 2, 256, False),  # non-divisible GQA
-        (8, 0, 256, False),  # invalid kv heads
-        (8, 1, 128, False),  # unsupported head_dim
-    ],
+    "raw_rows_per_page, windowed", [(64, False), (16, True), (None, False)], ids=str
 )
-def test_flydsl_fallback_reason_head_geometries(
-    modules, flydsl, num_heads, num_kv_heads, head_dim, supported
-):
-    reason = modules.qsa_attention.flydsl_fallback_reason(
-        4, 2048, num_heads, num_kv_heads, head_dim, kv_bf16=True
+def test_bind_caches_decides_the_raw_window_once(modules, raw_rows_per_page, windowed):
+    """`bind_caches` fixes the page size and whether the raw cache keeps a
+    window (fewer rows than the page's tokens) for `_select_tokens`; unbound
+    caches (`release_kv_pools`) reset both."""
+    # No RoPE and BF16 caches: no fused prologue.
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(compress_ratio=4, is_norm_rope_fused=False),
+        rotary_emb=None,
     )
-    if supported:
-        assert reason is None
-    else:
-        assert reason is not None and "per-rank head shape" in reason
+    caches = (None, None, None, None)
+    if raw_rows_per_page is not None:
+        caches = (
+            torch.zeros(2, 64, 2, 8),
+            torch.zeros(2, 64, 2, 8),
+            torch.zeros(2, raw_rows_per_page, 1, 128),
+            torch.zeros(2, 16, 1, 128),
+        )
+    modules.qsa_attention.Qwen4ExpAttention.bind_caches(layer, *caches)
+    assert layer.cache_page_size == (0 if raw_rows_per_page is None else 64)
+    assert layer.is_raw_key_windowed is windowed

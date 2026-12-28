@@ -30,8 +30,8 @@ use crate::{
     },
     config::RouterConfig,
     core::{
-        placement::PlacementPlan, steps::WorkflowEngines, worker::RuntimeType, JobQueue,
-        JobQueueConfig,
+        backend_profile::DpSizeSource, placement::PlacementPlan, steps::WorkflowEngines,
+        worker::RuntimeType, JobQueue, JobQueueConfig,
     },
     protocols::{
         chat::ChatCompletionRequest, generate::GenerateRequest as GenerateBody,
@@ -719,6 +719,8 @@ async fn a_vllm_pair_s_prefill_load_ends_at_p_s_complete() {
     let dispatch = DispatchContext {
         tokenizer: &tokenizer,
         headers: None,
+        model_id: None,
+        policies: None,
     };
     let loads = PlanLoads::reserve(&plan, None);
     assert_eq!((prefill.load(), prefill.prefill_tokens()), (1, 7));
@@ -748,7 +750,9 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
         ..Default::default()
     });
     let url = serve(Server::builder().add_service(AtomEngineServer::from_arc(fake.clone()))).await;
-    let info = get_dp_info(&url, None, Some(10)).await.unwrap();
+    let info = get_dp_info(&url, None, Some(10), DpSizeSource::AtomKvTransferInfo)
+        .await
+        .unwrap();
     assert_eq!((info.dp_size, info.model_id.as_str()), (4, "atom-dp"));
 
     // The router's own setting decides whether a worker is registered as its DP ranks.
@@ -763,6 +767,8 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
     let dispatch = DispatchContext {
         tokenizer: &tokenizer,
         headers: None,
+        model_id: None,
+        policies: None,
     };
     for rank in 0..4 {
         let worker = ctx.worker_registry.get_by_url(&format!("{url}@{rank}"));

@@ -80,6 +80,7 @@ def github_expressions(
     review_state: str = "",
     ref: str = "refs/heads/main",
     run_id: str = "1",
+    run_attempt: str = "1",
     action: str = "",
     label_name: str = "",
     label_names: tuple[str, ...] = (),
@@ -105,6 +106,7 @@ def github_expressions(
         "workflow": workflow,
         "ref": ref,
         "run_id": run_id,
+        "run_attempt": run_attempt,
         "job_outputs": _JobOutputs(needs_outputs or {}),
     }
 
