@@ -16,9 +16,8 @@ included), the cache on those files and the variables they read.
 import dataclasses
 
 from atom.models.deepseek_v41.mono.indexer_plan import KeyPlan
-from atom.mono import polling_env
 from atom.mono.dsa_indexer import build
-from atom.mono.plan.build_key import import_closure, source_digest
+from atom.mono.plan.build_key import CLOSURE_ENV, import_closure, source_digest
 from atom.mono.runtime.aot_preload import AotKernels, AotPreloader
 
 # the kinds slowest to build first (TP8: ~45 s, ~16 s, ~11 s a kernel)
@@ -48,13 +47,13 @@ def _abi(key: build.IndexerBuild):
 
 
 # filed under the files ``SOURCES`` names and the variables they read
-# (``ATOM_MONO_POLL_SLEEP_UNITS``: ``polling.py`` bakes it into the kernels'
-# ``s_sleep``)
+# (``build_key.CLOSURE_ENV``; ``ATOM_MONO_POLL_SLEEP_UNITS``: ``polling.py``
+# bakes it into the kernels' ``s_sleep``)
 KERNELS = AotKernels(
     what="V4.1 Mono indexer",
     name="atom_v41_mono_indexer",
     sources=SOURCES,
-    env=("ROCM_PATH", polling_env.ENV),
+    env=CLOSURE_ENV,
     entry_key=entry_key,
     build=_build,
     abi=_abi,

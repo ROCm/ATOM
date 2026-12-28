@@ -252,7 +252,8 @@ def test_the_cache_is_filed_under_the_closure_and_the_baked_variables(spec):
     assert spec.sources == build_key.import_closure("atom.mono.polling")
     assert "mono/polling.py" in _names(spec.sources)
     assert spec.entry_key(KeyA())[-1] == build_key.source_digest(*spec.sources)
-    assert spec.env == ("ROCM_PATH", polling_env.ENV)
+    assert spec.env == build_key.CLOSURE_ENV
+    assert {"ROCM_PATH", polling_env.ENV} <= set(spec.env)
 
 
 def test_the_spec_crosses_to_a_build_process():

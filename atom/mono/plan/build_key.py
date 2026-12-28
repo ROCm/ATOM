@@ -34,7 +34,7 @@ from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import get_args, get_type_hints
 
-from atom.mono import polling
+from atom.mono import polling, polling_env
 
 _SCALARS = (int, float, bool, str, enum.Enum)
 _ATOM = Path(__file__).resolve().parents[2]
@@ -62,6 +62,20 @@ HOST_PACKAGES = (
     "atom.plugin",
     "atom.process_env",
     "atom.utils",
+)
+
+# The variables a closure's files read where a build could depend on them,
+# which a cache filed under the closure declares (aiter refuses to build an
+# entry whose sources read one its cache does not): the ROCm install
+# (``ROCM_PATH``; ``ROCM_HOME``, ``HIP_PATH`` and ``GPU_ENABLE_WGP_MODE``
+# read by aiter's JIT helpers, ``aiter.jit.utils``, which V4.1's closure
+# reaches) and the poll spacing the kernels bake (``polling_env.ENV``).
+CLOSURE_ENV = (
+    "ROCM_PATH",
+    "ROCM_HOME",
+    "HIP_PATH",
+    "GPU_ENABLE_WGP_MODE",
+    polling_env.ENV,
 )
 
 

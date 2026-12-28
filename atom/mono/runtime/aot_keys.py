@@ -24,8 +24,8 @@ kernel code and the aiter FlyDSL helpers it is traced with. So one
   the key's arguments (``kernels.abi``), after importing ``modules`` -- the
   modules that register the runner's key types, which a build process that
   unpickles only the key would not import;
-- the cache filed under the same files and the variables baked into the
-  kernels: ``ROCM_PATH`` and the poll spacing (``polling_env.ENV``).
+- the cache filed under the same files and the variables they read
+  (``build_key.CLOSURE_ENV``: the ROCm install's and the poll spacing).
 
 ``step_keys`` is a runner's keys at its steps, widest first: the ones a cold
 start waits on longest come first. ``start`` starts a runner's preloader on
@@ -41,8 +41,7 @@ import logging
 from collections.abc import Callable, Iterable
 
 from atom.model_engine.mixed_budget import captured_decode_sizes, num_tokens_per_req
-from atom.mono import polling_env
-from atom.mono.plan.build_key import import_closure, source_digest
+from atom.mono.plan.build_key import CLOSURE_ENV, import_closure, source_digest
 from atom.mono.runtime import kernels
 from atom.mono.runtime.aot_preload import AotKernels, AotPreloader, NoPreload
 
@@ -85,7 +84,7 @@ def step_kernels(what: str, name: str, modules: Iterable[str]) -> AotKernels:
         what=what,
         name=name,
         sources=sources,
-        env=("ROCM_PATH", polling_env.ENV),
+        env=CLOSURE_ENV,
         entry_key=functools.partial(_entry_key, source_digest(*sources)),
         build=functools.partial(_build, modules),
         abi=functools.partial(_abi, modules),
