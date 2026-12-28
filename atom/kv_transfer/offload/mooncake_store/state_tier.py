@@ -269,12 +269,15 @@ class StoreImageProbe:
         # so a lookup neither renews their lease nor finds them again.
         self.skip: Mapping[int, object] = {}
 
-    def keys(self, seq) -> tuple[list[int], list[str]]:
-        """The candidate boundaries' prefix hashes, and their keys hash by hash."""
+    def keys(self, seq, hit_tokens: int | None = None) -> tuple[list[int], list[str]]:
+        """The candidate boundaries' prefix hashes, shallowest first, and
+        their keys hash by hash; with `hit_tokens`, only boundaries within it."""
         hbs, step = self._hash_block_size, self._blocks_per_chunk
         # `BlockManager._joint_kv_boundary`'s cap, at most the prompt, floored
         # to the chunk grid a joint load resumes on.
         last = min(seq.num_prompt_tokens // hbs, -(-seq.num_tokens // hbs) - 1)
+        if hit_tokens is not None:
+            last = min(last, int(hit_tokens) // hbs)
         last -= last % step
         if last < step:
             return [], []
