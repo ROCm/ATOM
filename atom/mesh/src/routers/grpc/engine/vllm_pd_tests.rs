@@ -1344,3 +1344,346 @@ async fn a_generic_pairs_decode_lease_is_sent_only_with_its_call() {
         assert_eq!(held, reachable.then(|| vec![tokens.len()]), "{reachable}");
     }
 }
+
+mod late_bind {
+    use super::*;
+    use crate::config::types::AtomPdRankMappingPolicy;
+    use crate::core::{DPAwareWorkerBuilder, WorkerRegistry};
+    use crate::policies::{CacheLease, LateDecodeBinder};
+    use crate::routers::grpc::engine::atom::pair::AtomPairs;
+
+    /// A late binder that answers `pick` and records how many ranks it was offered.
+    struct FixedBinder {
+        pick: Option<usize>,
+        offered: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LateDecodeBinder for FixedBinder {
+        async fn rebind(
+            &self,
+            ranks: &[Arc<dyn Worker>],
+            _planned: &Arc<dyn Worker>,
+            _tokens: &[u32],
+            _headers: Option<&http::HeaderMap>,
+            _lease: Option<&mut CacheLease>,
+        ) -> Option<usize> {
+            self.offered.lock().unwrap().push(ranks.len());
+            self.pick
+        }
+    }
+
+    /// A DP 2 vLLM decode behind `d`, both ranks registered; P on `p`; the engine with
+    /// `binder` and `pull` (pull-after-prefill).
+    async fn setup(
+        p: &Mock,
+        d: &Mock,
+        binder: Option<Arc<FixedBinder>>,
+        pull: bool,
+    ) -> (
+        GrpcEngine,
+        Arc<dyn Worker>,
+        Vec<Arc<dyn Worker>>,
+        Arc<WorkerRegistry>,
+    ) {
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let pw = prefill_worker(p, bport);
+        let dw: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| {
+                let worker =
+                    DPAwareWorkerBuilder::new_with_type(&d.url, rank, 2, WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc { port: None })
+                        .runtime_type(RuntimeType::Vllm)
+                        .build();
+                Arc::new(worker) as Arc<dyn Worker>
+            })
+            .collect();
+        let registry = Arc::new(WorkerRegistry::new());
+        for rank in &dw {
+            registry.register(rank.clone());
+        }
+        let mut pairs = AtomPairs::new(registry.clone(), AtomPdRankMappingPolicy::None);
+        if let Some(binder) = binder {
+            pairs = pairs.with_late_binder(binder);
+        }
+        let info = fetch_vllm_prefill_info(
+            std::slice::from_ref(&pw),
+            &reqwest::Client::new(),
+            PrefillTransport::Grpc,
+        )
+        .await
+        .unwrap();
+        let mut adapter = VllmAdapter::new(Arc::new(info));
+        adapter.pull_after_prefill = pull;
+        let engine = GrpcEngine::with_atom_pairs(pairs).with_vllm_mooncake(Arc::new(adapter));
+        (engine, pw, dw, registry)
+    }
+
+    /// Pull-after-prefill: D's leg, sent after P finished, goes to the rank the binder
+    /// picks among the instance's ranks, with D's load and KV charge; the pair context
+    /// (P's engine and transfer id) is unchanged.
+    #[tokio::test]
+    async fn pull_after_prefill_sends_decode_to_the_late_bound_rank() {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 50,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1, 2],
+            delay_ms: 200,
+            then_hang: false,
+        })
+        .await;
+        let binder = Arc::new(FixedBinder {
+            pick: Some(1),
+            offered: Mutex::default(),
+        });
+        let (engine, pw, dw, _) = setup(&p, &d, Some(binder.clone()), true).await;
+        let plan = pair(&pw, &dw[0]);
+        let run = tokio::spawn(async move {
+            let ctx = DispatchContext {
+                tokenizer: &MockTokenizer::new(),
+                headers: None,
+            };
+            let loads = PlanLoads::reserve(&plan, None).with_decode_kv_tokens(4);
+            let handle = engine
+                .dispatch(&plan, loads, &mut payload(true), ctx)
+                .await?;
+            Ok::<_, EngineError>(collect(handle).await)
+        });
+        wait_until(|| d.request_count() == 1).await;
+        assert_eq!(d.request(0).data_parallel_rank, Some(1));
+        assert_eq!(*binder.offered.lock().unwrap(), [2]);
+        let counts = |w: &Arc<dyn Worker>| (w.load(), w.kv_tokens(), w.unsent());
+        assert_eq!(
+            (counts(&dw[0]), counts(&dw[1])),
+            ((0, 0, (0, 0)), (1, 4, (0, 0)))
+        );
+        let items = run.await.unwrap().unwrap();
+        assert_eq!(partial_ids(&items), vec![1, 2]);
+        assert_eq!(kv(&d.request(0))["remote_engine_id"], "eng-p");
+        assert_eq!(
+            kv(&d.request(0))["transfer_id"],
+            kv(&p.request(0))["transfer_id"]
+        );
+        assert!(dw.iter().all(|w| w.load() == 0 && w.kv_tokens() == 0));
+    }
+
+    /// The planned rank going down while P runs, and the binder picking none (its model
+    /// still cold): D's leg goes nowhere, the request fails, and D's loads are released.
+    #[tokio::test]
+    async fn a_planned_rank_gone_during_prefill_with_no_pick_fails_without_sending_decode() {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 200,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let binder = Arc::new(FixedBinder {
+            pick: None,
+            offered: Mutex::default(),
+        });
+        let (engine, pw, dw, _) = setup(&p, &d, Some(binder.clone()), true).await;
+        let plan = pair(&pw, &dw[0]);
+        let run = tokio::spawn(async move {
+            let ctx = DispatchContext {
+                tokenizer: &MockTokenizer::new(),
+                headers: None,
+            };
+            let loads = PlanLoads::reserve(&plan, None).with_decode_kv_tokens(4);
+            engine
+                .dispatch(&plan, loads, &mut payload(true), ctx)
+                .await
+                .map(|_| ())
+        });
+        wait_until(|| p.request_count() == 1).await;
+        dw[0].set_healthy(false);
+        let outcome = run.await.unwrap();
+        assert!(
+            matches!(outcome, Err(EngineError::Http { status, .. }) if status == http::StatusCode::SERVICE_UNAVAILABLE),
+            "{outcome:?}"
+        );
+        assert_eq!(d.request_count(), 0, "D's leg went to the rank that left");
+        assert_eq!(
+            *binder.offered.lock().unwrap(),
+            [1],
+            "only the live rank offered"
+        );
+        assert!(dw
+            .iter()
+            .all(|w| w.load() == 0 && w.kv_tokens() == 0 && w.unsent() == (0, 0)));
+    }
+
+    /// The planned rank's worker replaced at its URL while P runs: D goes to the
+    /// replacement, its client and load, never to the removed worker.
+    #[tokio::test]
+    async fn a_decode_replaced_at_its_url_during_prefill_is_sent_to_the_replacement() {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 200,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 200,
+            then_hang: false,
+        })
+        .await;
+        let binder = Arc::new(FixedBinder {
+            pick: Some(0),
+            offered: Mutex::default(),
+        });
+        let (engine, pw, dw, registry) = setup(&p, &d, Some(binder), true).await;
+        let plan = pair(&pw, &dw[0]);
+        let run = tokio::spawn(async move {
+            let ctx = DispatchContext {
+                tokenizer: &MockTokenizer::new(),
+                headers: None,
+            };
+            let loads = PlanLoads::reserve(&plan, None).with_decode_kv_tokens(4);
+            let handle = engine
+                .dispatch(&plan, loads, &mut payload(true), ctx)
+                .await?;
+            Ok::<_, EngineError>(collect(handle).await)
+        });
+        wait_until(|| p.request_count() == 1).await;
+        registry.remove(&registry.reserve_id_for_url(dw[0].url()));
+        let replacement: Arc<dyn Worker> = Arc::new(
+            DPAwareWorkerBuilder::new_with_type(&d.url, 0, 2, WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc { port: None })
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        registry.register(replacement.clone());
+        wait_until(|| d.request_count() == 1).await;
+        assert_eq!(d.request(0).data_parallel_rank, Some(0));
+        let counts = |w: &Arc<dyn Worker>| (w.load(), w.kv_tokens());
+        assert_eq!((counts(&dw[0]), counts(&replacement)), ((0, 0), (1, 4)));
+        let items = run.await.unwrap().unwrap();
+        assert_eq!(partial_ids(&items), vec![1]);
+        assert_eq!(counts(&replacement), (0, 0));
+    }
+
+    /// Late binding on a pair outside the ATOM and vLLM Mooncake paths: D keeps its
+    /// planned rank and its lease is claimed and sent there.
+    #[tokio::test]
+    async fn a_generic_pair_under_late_binding_claims_its_lease_on_the_planned_rank() {
+        use crate::core::steps::worker::local::MAX_POOL_TOKENS_LABEL;
+        use crate::policies::{LoadBalancingPolicy, SessionAffinityPolicy};
+
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let pw = prefill_worker(&p, spawn_bootstrap(&[(0, "eng-p")]).await);
+        let tokens = payload(true).token_ids;
+        let labels: std::collections::HashMap<_, _> =
+            [(MAX_POOL_TOKENS_LABEL.to_string(), tokens.len().to_string())].into();
+        let dw: Arc<dyn Worker> = Arc::new(
+            DPAwareWorkerBuilder::new_with_type(&d.url, 0, 1, WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc { port: None })
+                .runtime_type(RuntimeType::Vllm)
+                .labels(labels)
+                .build(),
+        );
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(dw.clone());
+        let cfg = crate::config::DpSessionCacheConfig {
+            unit_tokens: 1,
+            ..Default::default()
+        };
+        let policy = Arc::new(SessionAffinityPolicy::dp_session_with(
+            true,
+            0,
+            Some(cfg),
+            true,
+        ));
+        let pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None)
+            .with_late_binder(policy.clone());
+        let lease = policy.decode_lease(&tokens, &dw);
+        assert_eq!(lease.as_ref().and_then(CacheLease::rank), None);
+        let plan = pair(&pw, &dw);
+        let loads = PlanLoads::reserve(&plan, None).attach_decode_lease(lease);
+        let ctx = DispatchContext {
+            tokenizer: &MockTokenizer::new(),
+            headers: None,
+        };
+        let handle = GrpcEngine::with_atom_pairs(pairs)
+            .dispatch(&plan, loads, &mut payload(true), ctx)
+            .await
+            .unwrap();
+        collect(handle).await;
+        let model = policy.decode_cache().unwrap();
+        let units = model.units(&tokens);
+        assert_eq!(
+            model.held(std::slice::from_ref(&dw), &[0], &units, tokens.len()),
+            Some(vec![tokens.len()])
+        );
+    }
+
+    /// D sent beside P offers the binder only its planned rank; no binder, or no pick,
+    /// keeps the planned rank.
+    #[tokio::test]
+    async fn decode_keeps_its_planned_rank_unless_bound_after_prefill() {
+        for (pick, pull) in [(Some(1), false), (None, true)] {
+            let p = spawn_mock(Behavior::Prefill {
+                delay_ms: 0,
+                finish_reason: "length",
+            })
+            .await;
+            let d = spawn_mock(Behavior::Decode {
+                tokens: vec![1],
+                delay_ms: 0,
+                then_hang: false,
+            })
+            .await;
+            let binder = Arc::new(FixedBinder {
+                pick,
+                offered: Mutex::default(),
+            });
+            let (engine, pw, dw, _) = setup(&p, &d, Some(binder.clone()), pull).await;
+            let items = collect(
+                dispatch(&engine, &pair(&pw, &dw[0]), &mut payload(false))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert!(matches!(
+                items.last(),
+                Some(Ok(TokenChunk::Complete { .. }))
+            ));
+            assert_eq!(d.request(0).data_parallel_rank, Some(0), "pull={pull}");
+            let offered = if pull { 2 } else { 1 };
+            assert_eq!(*binder.offered.lock().unwrap(), [offered]);
+        }
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let (engine, pw, dw, _) = setup(&p, &d, None, true).await;
+        dispatch(&engine, &pair(&pw, &dw[1]), &mut payload(false))
+            .await
+            .unwrap();
+        assert_eq!(d.request(0).data_parallel_rank, Some(1));
+    }
+}
