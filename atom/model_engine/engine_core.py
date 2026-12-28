@@ -179,6 +179,8 @@ class EngineCore:
     # loop does not (the P/D and PP cores) gets none, nor the KV progress
     # doorbell only a hook consumes.
     runs_step_hooks = True
+    # Batches kept in flight; `PPEngineCoreProc` sets its own before __init__.
+    pp_max_inflight = 0
     # The KV progress doorbell's channel this engine serves its workers
     # (`progress_doorbell.serve`), closed by `exit`; None: it serves none.
     kv_progress_doorbell: progress_doorbell.DoorbellChannel | None = None
@@ -269,8 +271,7 @@ class EngineCore:
                 local_proc_num=config.tp_size_local if config.is_multinode_tp else None,
                 on_worker_failure=self._send_engine_dead,
                 kv_progress_event=self._wake_event,
-                # Set by `PPEngineCoreProc` before it gets here.
-                max_inflight=getattr(self, "pp_max_inflight", 0),
+                max_inflight=self.pp_max_inflight,
             )
             self._post_model_load_hook()
             block_info = self.runner_mgr.call_func("get_num_blocks", wait_out=True)

@@ -86,6 +86,7 @@ def core_manager(monkeypatch):
             asyncio_mode=False,
             kv_events_config=KVEventsConfig(),
             enable_dwdp=False,
+            pipeline_parallel_size=1,
         ),
         label="test",
         local_engine_count=0,

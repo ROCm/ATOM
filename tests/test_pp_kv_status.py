@@ -611,8 +611,9 @@ def test_a_pp_engine_core_takes_the_push_choice_from_its_config(
         )
 
     # The class's own module and base: modules imported under the stub are dropped.
+    transport = MagicMock()
     monkeypatch.setitem(
-        PPEngineCoreProc.__init__.__globals__, "PPStageTransport", MagicMock()
+        PPEngineCoreProc.__init__.__globals__, "PPStageTransport", transport
     )
     monkeypatch.setattr(PPEngineCoreProc.__bases__[0], "__init__", engine_core_init)
     config = SimpleNamespace(
@@ -627,6 +628,8 @@ def test_a_pp_engine_core_takes_the_push_choice_from_its_config(
     )
     head = PPEngineCoreProc(config, "in", "out")
     assert head._stages_push_load_terminals is pushes
+    # The fan-out's block-table codec keeps rows across the batches in flight.
+    assert transport.call_args.kwargs["max_inflight"] == head.pp_max_inflight == 2
 
 
 @pytest.mark.parametrize("pushes", [True, False])

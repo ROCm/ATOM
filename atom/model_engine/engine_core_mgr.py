@@ -391,8 +391,7 @@ class CoreManager:
         # A pipeline stage that dies leaves the head waiting on batches no
         # stage will finish, so it stops the whole pipeline too.
         self._stop_all_on_rank_death = (
-            peers_share_memory(config)
-            or getattr(config, "pipeline_parallel_size", 1) > 1
+            peers_share_memory(config) or config.pipeline_parallel_size > 1
         )
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
