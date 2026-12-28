@@ -1410,7 +1410,9 @@ PAGE and SLOT have intentionally different cadences:
   `slot_interval = lcm(snapped_state_interval, resume_alignment)`. SLOT saves
   occur only at that interval. A terminal boundary is eligible only when it
   lands exactly on an interval rung; an off-interval terminal creates no extra
-  SLOT object, and a zero interval disables SLOT saves.
+  SLOT object, and a zero interval disables SLOT saves. A terminal SLOT is
+  copied before the first forward past the prompt or not at all: from then on
+  the live row holds decoded tokens.
 
 `DSV4PageSlotCodec` unifies geometry, typed copy plans, and gather/scatter; it
 does **not** unify persistence cadence or object identity. A normal 256-token
@@ -2104,6 +2106,10 @@ Common diagnostics:
 - **`reason=stateful_nonzero_hbm_floor` in debug load-skip logs:** version 1
   intentionally skips a stateful LMCache load when allocation found a partial
   HBM prefix. This is a correctness guard, not a storage miss.
+- **`SLOT sidecar save skipped ... reason=earlier_save_in_flight`:** the prompt
+  ends on a SLOT boundary, but an earlier SLOT of the request was still being
+  saved when decode began, so this one is not stored. A later request over that
+  prompt restores an earlier boundary.
 - **PAGE saved but no logical sidecar commit at TP>1:** inspect every rank's
   sidecar terminal log for the same boundary. One failed rank makes the global
   exact-generation result a failure.

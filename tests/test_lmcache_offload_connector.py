@@ -205,6 +205,8 @@ def _scheduler() -> LMCacheOffloadConnectorScheduler:
     sched._committed_sidecar_hashes = set()
     sched._sidecar_save_inflight = {}
     sched._failed_sidecar_saves = {}
+    sched._rows_past_prompt = set()
+    sched._leaving_prompt_end = []
     sched._pending_slot_loads = {}
     sched._active_slot_loads = {}
     sched._sidecar_hash_cache = {}
