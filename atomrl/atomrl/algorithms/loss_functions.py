@@ -284,6 +284,7 @@ def gspo_loss(
     rollout_is_weights: Tensor | None = None,
     dp_size: int = 1,
     global_batch_size: int | None = None,
+    metric_sums: dict[str, float] | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """Lumen-RL GSPO (arXiv:2507.18071), selected by algorithm.loss_mode=gspo.
 
@@ -311,9 +312,18 @@ def gspo_loss(
         global_batch_size=global_batch_size,
     )
     with torch.no_grad():
-        count = mask.sum().clamp_min(1)
+        tokens = mask.float().sum()
+        clipped_tokens = ((bounded > raw).float() * mask).sum()
+        if metric_sums is not None:
+            # Reduce counts before dividing across uneven rows, microbatches and ranks.
+            for key, value in (
+                ("gspo_clip_sum", clipped_tokens),
+                ("gspo_clip_tok", tokens),
+            ):
+                metric_sums[key] = metric_sums.get(key, 0.0) + float(value)
+        count = tokens.clamp_min(1)
         stats = {
-            "actor/pg_clipfrac": ((bounded > raw).float() * mask).sum() / count,
+            "actor/pg_clipfrac": clipped_tokens / count,
             "actor/ppo_kl": -(delta * mask).sum() / count,
             "actor/pg_clipfrac_lower": loss.new_zeros(()),
         }

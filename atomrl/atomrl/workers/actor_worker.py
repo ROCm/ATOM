@@ -1027,6 +1027,8 @@ class AtomActorWorker(BaseWorker):
             if ris.dim() > 1 and ris.shape[-1] != L:
                 ris = ris[..., :L]
 
+        gspo_metrics: dict[str, float] = {}
+
         def clip_loss():
             if algo_name == AlgorithmName.DAPO.value:
                 return asymmetric_clip_loss(
@@ -1055,6 +1057,7 @@ class AtomActorWorker(BaseWorker):
                     mask=mask,
                     dp_size=dp,
                     global_batch_size=global_batch_size,
+                    metric_sums=gspo_metrics,
                     rollout_is_weights=ris,
                 )[0]
             if algo_name == AlgorithmName.GRPO.value:
@@ -1120,7 +1123,7 @@ class AtomActorWorker(BaseWorker):
         # outlier sequences and make core/kl look much noisier than verl.
         #   ppo_kl          = Σ(old_logp - new_logp) / Σtok  -> verl actor/ppo_kl
         #   rollout_corr/kl = Σ(rollout_logp - new_logp) / Σtok -> verl rollout_corr/kl
-        out_metrics = {"loss": float(loss.detach()), **sc_stats}
+        out_metrics = {"loss": float(loss.detach()), **sc_stats, **gspo_metrics}
         if mask is not None:
             with torch.no_grad():
                 tok = float(mask.sum())

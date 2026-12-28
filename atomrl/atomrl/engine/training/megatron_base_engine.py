@@ -145,7 +145,7 @@ def _accum_sc(acc: dict[str, float], sc_stats: dict[str, float]) -> None:
 # token that really was certain); with a reference policy its KL. Returned as
 # pairs because the controller averages each key over workers, which keeps
 # sum / count exact.
-_ROW_STAT_NAMES = ("tmpe", "ent", "ris", "refkl", "unrep", "unreplp")
+_ROW_STAT_NAMES = ("tmpe", "ent", "ris", "refkl", "unrep", "unreplp", "gspo_clip")
 _ON_POLICY_STATS = tuple(f"{n}_{p}" for n in _ROW_STAT_NAMES for p in ("sum", "tok"))
 
 # Gradient-buffer elements _grads_finite checks at a time. torch.isfinite's
@@ -703,6 +703,8 @@ class MegatronBaseEngine(BaseEngine):
                 in_loss_is.get("rollout_is_seq_reduction", "sum"),
             )
 
+        gspo_metrics: dict[str, float] = {}
+
         def clip_loss():
             if algo_name == AlgorithmName.DAPO.value:
                 return asymmetric_clip_loss(
@@ -731,6 +733,7 @@ class MegatronBaseEngine(BaseEngine):
                     mask=mask,
                     dp_size=dp,
                     global_batch_size=global_batch_size,
+                    metric_sums=gspo_metrics,
                     rollout_is_weights=ris,
                 )[0]
             if algo_name == AlgorithmName.GRPO.value:
@@ -791,6 +794,7 @@ class MegatronBaseEngine(BaseEngine):
             "rc_kl_tok": 0.0,
             "sc": sc_stats,
             **dict.fromkeys(_ON_POLICY_STATS, 0.0),
+            **gspo_metrics,
         }
         if mask is not None:
             with torch.no_grad():
