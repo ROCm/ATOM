@@ -9,6 +9,13 @@ import torch
 from atom.model_ops.qwen4_exp.ops import qsa
 
 
+@pytest.fixture(autouse=True)
+def physical_device_cache():
+    qsa._is_mi308x_device.cache_clear()
+    yield
+    qsa._is_mi308x_device.cache_clear()
+
+
 def _make_inputs(num_tokens, *, fp8=False, decode=True):
     torch.manual_seed(num_tokens)
     num_heads, kv_heads, head_dim = 16, 2, 256

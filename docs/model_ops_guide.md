@@ -234,9 +234,12 @@ Anything else keeps 16, including a bf16 KV cache (not measured), decoding witho
 (`num_decode_requests` supplied, physical `gfx942` with 80 compute units).
 It allows L1 KV caching for reuse between speculative query rows and grouped
 query heads. Prefill, FP8 KV and other devices retain cache-bypassing loads.
-Eligibility reads PyTorch's physical device properties, not AITER's `CU_NUM`
-override. That override still controls generic occupancy and tile selection.
-The same eligibility gates split tuning and L1, including with explicit splits.
+Eligibility reads PyTorch's physical device properties once per explicit device
+index, not AITER's `CU_NUM` override. Calls without an index resolve the current
+device before consulting this cache, so changing the current device does not
+reuse another device's identity. The occupancy override remains uncached and
+still controls generic occupancy and tile selection. The same eligibility gates
+split tuning and L1, including with explicit splits.
 
 For more than 16 query rows and selection width at least 1024, automatic
 split-K uses 8 splits for `64 < rows * kv_heads <= 512`, and 4 above 512,

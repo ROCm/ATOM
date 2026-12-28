@@ -23,6 +23,8 @@ Source provenance:
   without changing the other model's implementation.
 """
 
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
@@ -353,17 +355,28 @@ def _table_width_bucket(width: int) -> int:
     return 1 << (max(int(width), 1) - 1).bit_length()
 
 
+@cache
+def _is_mi308x_device(device_index: int) -> bool:
+    """Physical identity is immutable for each explicit process-local device index."""
+    properties = get_device_properties(device_index)
+    return (
+        properties.multi_processor_count == 80
+        and properties.gcnArchName.split(":", 1)[0] == "gfx942"
+    )
+
+
 def _use_l1_kv(
     *, is_decode: bool, kv_fp8: bool, device: torch.device | None = None
 ) -> bool:
     """Use physical device identity, not the CU_NUM occupancy override."""
     if not is_decode or kv_fp8:
         return False
-    properties = get_device_properties(device)
-    return (
-        properties.multi_processor_count == 80
-        and properties.gcnArchName.split(":", 1)[0] == "gfx942"
+    device_index = (
+        torch.cuda.current_device()
+        if device is None or device.index is None
+        else device.index
     )
+    return _is_mi308x_device(device_index)
 
 
 def _kv_splits_heuristic(

@@ -15,6 +15,14 @@ def qsa():
         yield load("atom.model_ops.qwen4_exp.ops.qsa")
 
 
+@pytest.fixture(autouse=True)
+def physical_device_cache(qsa, monkeypatch):
+    qsa._is_mi308x_device.cache_clear()
+    monkeypatch.setattr(qsa.torch.cuda, "current_device", lambda: 0)
+    yield
+    qsa._is_mi308x_device.cache_clear()
+
+
 @pytest.mark.parametrize(
     "is_decode, kv_fp8, num_cu, gfx, expected",
     [
@@ -98,3 +106,50 @@ def test_occupancy_override_does_not_impersonate_hardware(
     assert qsa._kv_splits_heuristic(128, 2, 2051, is_decode=True) == expected
     # Outside the specialization the same override still sizes the generic grid.
     assert qsa._kv_splits_heuristic(32, 2, 2051) == (4 if occupancy_cu == 80 else 16)
+
+
+def test_physical_eligibility_cache_tracks_resolved_device(qsa, monkeypatch):
+    current_device = 0
+    queries = []
+
+    def properties(device_index):
+        queries.append(device_index)
+        return SimpleNamespace(
+            multi_processor_count=80 if device_index == 0 else 304,
+            gcnArchName="gfx942",
+        )
+
+    monkeypatch.setattr(qsa, "get_device_properties", properties)
+    monkeypatch.setattr(qsa.torch.cuda, "current_device", lambda: current_device)
+    for device in (None, qsa.torch.device("cuda"), qsa.torch.device("cuda", 0)):
+        assert qsa._use_l1_kv(is_decode=True, kv_fp8=False, device=device)
+    assert queries == [0]
+
+    current_device = 1
+    for device in (None, qsa.torch.device("cuda"), qsa.torch.device("cuda", 1)):
+        assert not qsa._use_l1_kv(is_decode=True, kv_fp8=False, device=device)
+    assert queries == [0, 1]
+
+    # Explicit indices do not follow the current device; None resolves it anew.
+    assert qsa._use_l1_kv(
+        is_decode=True, kv_fp8=False, device=qsa.torch.device("cuda", 0)
+    )
+    current_device = 0
+    assert qsa._use_l1_kv(is_decode=True, kv_fp8=False)
+    assert queries == [0, 1]
+
+
+def test_cached_physical_identity_does_not_cache_occupancy(qsa, monkeypatch):
+    queries = []
+    occupancy = 80
+
+    def properties(device_index):
+        queries.append(device_index)
+        return SimpleNamespace(multi_processor_count=304, gcnArchName="gfx942")
+
+    monkeypatch.setattr(qsa, "get_device_properties", properties)
+    monkeypatch.setattr(qsa, "get_cu_num", lambda: occupancy)
+    assert qsa._kv_splits_heuristic(32, 2, 2051, is_decode=True) == 4
+    occupancy = 304
+    assert qsa._kv_splits_heuristic(32, 2, 2051, is_decode=True) == 16
+    assert queries == [0]
