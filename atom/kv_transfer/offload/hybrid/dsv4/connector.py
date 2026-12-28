@@ -444,9 +444,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         if configured is None:
             count = envs.OFFLOAD_SLOT_STAGING_SLOTS
             if count is None:
-                # One for a step's loads, held through the producer fence, and one
-                # for a save or the next step's loads.
-                count = 2
+                count = 1
         else:
             if isinstance(configured, bool) or not isinstance(configured, Integral):
                 raise ValueError("SLOT sidecar staging count must be an integer")

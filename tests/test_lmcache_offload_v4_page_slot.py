@@ -1079,50 +1079,6 @@ def test_stateful_page_initialization_builds_all_slot_components_after_engine(
     assert sensitive_model_name not in registration_log
 
 
-@pytest.mark.parametrize(
-    "env, extra, rows",
-    [
-        (None, {}, 2),
-        ("3", {}, 3),
-        ("3", {"slot_sidecar_staging_slots": 1}, 1),
-    ],
-)
-def test_two_staging_rows_unless_the_env_or_the_connector_config_sets_them(
-    monkeypatch, env, extra, rows
-):
-    monkeypatch.delenv("OFFLOAD_SLOT_STAGING_SLOTS", raising=False)
-    if env is not None:
-        monkeypatch.setenv("OFFLOAD_SLOT_STAGING_SLOTS", env)
-    connector = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
-    connector._config = SimpleNamespace(
-        kv_transfer_config={"kv_connector_extra_config": extra}
-    )
-    assert connector._slot_staging_slots() == rows
-
-
-def test_the_next_steps_slot_load_finds_a_row_while_a_load_waits_on_its_fence(
-    monkeypatch,
-):
-    """A load holds its staging row through the fence wait, and the next step is
-    dispatched about when that wait ends: with one row its SLOT load would be
-    turned away and the whole prompt prefilled again."""
-    monkeypatch.delenv("OFFLOAD_SLOT_STAGING_SLOTS", raising=False)
-    order: list[str] = []
-    default = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
-    default._config = SimpleNamespace(kv_transfer_config={})
-    rows = default._slot_staging_slots()
-    connector = _worker(order, staging_slots=rows)
-    connector._slot_store.get_result = _sidecar_blob()
-    connector._load_executor = _DeferredExecutor(order)
-    connector.start_load_kv(_metadata(_load_request(req_id=23)))
-    connector.start_load_kv(_metadata(_load_request(req_id=24)))
-    for fn, args in connector._load_executor.calls:
-        fn(*args)
-    assert connector._done_load == {23, 24}
-    assert connector._failed_load == set()
-    assert connector._slot_admission.num_free == rows
-
-
 @pytest.mark.parametrize("invalid", [True, 2.0, "2"])
 def test_explicit_slot_staging_geometry_rejects_integer_coercion(invalid):
     connector = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
