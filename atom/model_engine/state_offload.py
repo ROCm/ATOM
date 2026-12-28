@@ -412,8 +412,9 @@ class StateOffloadIndex:
             # far past `indexed` means the state budget is smaller than the
             # reusable working set.
             "hashes_evicted": self.hashes_evicted,
-            # Hit refresh. `touch_misses`: images a touch found gone, which
-            # left the index (one a load was already offered on also counts in
+            # Hit refresh. `touch_misses`: images a touch, or a question of the
+            # retention policy (not in `touches_sent`), found gone, which left
+            # the index (one a load was already offered on also counts in
             # `loads_failed`). `loads_deferred_for_verify`: admission passes
             # held. `verify_holds_expired`: holds that got no verdict within
             # `defer_s`; non-zero means verdicts are lost or late (e.g. a

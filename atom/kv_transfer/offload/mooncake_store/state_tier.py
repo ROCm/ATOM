@@ -417,8 +417,9 @@ class MooncakeStoreStateConnector(
 
     def __init__(self, config) -> None:
         super().__init__(config)
-        # A Store `exists` has no timeout: touches run off the step thread, on
-        # a daemon a hung call cannot hold the process's exit with.
+        # A Store `exists` or `probe` has no timeout: touches and questions run
+        # off the step thread, on a daemon a hung call cannot hold the process's
+        # exit with.
         self._touch_executor = DaemonExecutor("state-touch")
         self._touch_queue: list = []
         self._touch_inflight: tuple[list, Future] | None = None
@@ -485,8 +486,8 @@ class MooncakeStoreStateConnector(
             )
 
     def _store_calls_done(self) -> bool:
-        # A touch still inside `exists`, or the remove batch still inside the
-        # Store, keeps the client open.
+        # A batch of touches or questions, or the remove batch, still inside the
+        # Store keeps the client open.
         inflight = self._touch_inflight
         remove = self._remove_inflight
         return (inflight is None or inflight[1].done()) and (
@@ -620,9 +621,9 @@ class MooncakeStoreStateConnector(
         self._touch_inflight = (batch, future)
 
     def _emit_touch_verdicts(self, out) -> None:
-        """Also the verdicts of a touch batch that finished since the last
-        call. The engine's admission hold (`OFFLOAD_LOOKUP_DEFER_S`) bounds
-        how long a request waits for one."""
+        """Also the verdicts of a batch of touches or questions that finished
+        since the last call. The engine's admission hold
+        (`OFFLOAD_LOOKUP_DEFER_S`) bounds how long a request waits for a touch's."""
         inflight = self._touch_inflight
         if inflight is not None and inflight[1].done():
             touches, future = inflight

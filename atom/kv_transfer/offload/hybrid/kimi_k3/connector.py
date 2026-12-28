@@ -75,7 +75,7 @@ STATE_LOAD_DISPOSITION_CHANNEL = "k3_state_load_disposition"
 STATE_TOUCH_CHANNEL = "k3_state_touch"
 
 #: Same id: `succeeded=False` when the image was present but not refreshed
-#: (outside LocalCPU's hot cache).
+#: (outside LocalCPU's hot cache), or, on the Mooncake Store, not answered for.
 STATE_TOUCH_REFRESH_CHANNEL = "k3_state_touch_refresh"
 
 #: The connector's standalone stall clock, used only when reclamation is
@@ -781,7 +781,8 @@ class KimiK3StateScheduling(StateOffloadFace):
         return verdicts
 
     def get_statistics(self) -> dict[str, int]:
-        # Touches that only confirmed presence, without refreshing the LRU.
+        # Touches that only confirmed presence, without refreshing the LRU; on the
+        # Mooncake Store, touches and questions that were not answered.
         return {
             **super().get_statistics(),
             "state_touches_unrefreshed": self._state_touches_unrefreshed,

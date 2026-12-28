@@ -52,7 +52,7 @@ class SupersededImages:
     question says nothing: H waits for the next evidence, and with a successor
     found gone it stays. Until then H is the fallback, so a resume normally has
     one of the two. Not always: the Store may evict the successor between that
-    evidence and the next turn, which only a missed load or touch of it shows.
+    evidence and the next turn, which only a later miss of it shows.
 
     The question grants no read lease. Mooncake evicts the oldest lease first, so
     an image leased at every release would move behind the KV chunks of other
@@ -75,7 +75,8 @@ class SupersededImages:
         # Store residency evidence of this policy's own: landed stores and loads,
         # and questions every worker answered with the image present.
         self._fresh: OrderedDict[int, float] = OrderedDict()
-        # Images to ask the Store for with the next metadata.
+        # Images to ask the Store for with the next metadata; an idle engine does
+        # not step for them alone.
         self._questions: OrderedDict[int, None] = OrderedDict()
         self._generation = count()
         self.retired: OrderedDict[int, None] = OrderedDict()
@@ -197,8 +198,8 @@ class SupersededImages:
         return self._uses.get(h, 0) > 1 or is_shared(h)
 
     def _is_fresh(self, index, h: int) -> bool:
-        # Still indexed too: a failed load or a negative touch since the
-        # evidence has taken it out, and it is no fallback then.
+        # Still indexed too: a failed load, or a touch or question that found it
+        # gone since the evidence, has taken it out, and it is no fallback then.
         at = self._fresh.get(h)
         window = index.verified_for_s
         return (
@@ -210,8 +211,9 @@ class SupersededImages:
 
     def _resident(self, index, h: int) -> None:
         if h not in index.hashes:
-            # A failed load (or a negative touch) dropped h meanwhile: as at
-            # release (`_is_fresh`), an unindexed image is no fallback.
+            # A failed load (or a touch or question that found it gone) dropped h
+            # meanwhile: as at release (`_is_fresh`), an unindexed image is no
+            # fallback.
             return
         self._fresh[h] = time.monotonic()
         self._fresh.move_to_end(h)

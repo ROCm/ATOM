@@ -584,8 +584,8 @@ reverse).
   and only the lease keeps it from eviction; ATOM itself removes objects only
   with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)
   and the state tier's retired images (`ATOM_STORE_STATE_DROP_SUPERSEDED`: a
-  state image a request resumed from, once its newer image is fresh in the
-  Store and no other request of this engine resumed from it; every holding
+  state image a request resumed from, once the Store is known to have a newer
+  one and no other request of this engine resumed from it; every holding
   worker removes its part, non-force, once and about 11 s later: until then a
   read lease may be on the image, that request's own if it ran under 10 s or the
   next turn's when its lookup asked for the image before it was retired, and the
