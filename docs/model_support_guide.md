@@ -242,6 +242,9 @@ def load_model(
    `w13_weight`/`w2_weight` rewrites, and a missing vision tower skips
    `model.visual.*` before materialization. The separate prepare-time mapper
    still adapts quantization names; it is not applied again during loading.
+   The focused Qwen4Exp loader regression constructs both Native and SGLang
+   models with tiny CPU layer components, then checks exact parameter writes
+   and pre-materialization vision skipping through those constructors.
 
 3. **Packed module resolution:** The `packed_modules_mapping` dict on each model class defines how HuggingFace checkpoint weight names map to ATOM's fused parameter names. For example, Llama maps:
    ```python

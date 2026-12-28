@@ -11,13 +11,15 @@ CPU jobs import the wrapper with the shared external-module stand-ins. These
 serve every external name its import chain reads, including AITER enums and
 ``aiter.dist.parallel_state``, not kernels. Importable SGLang and a runnable
 AITER/Triton stack are kept real. Modules are restored after the fixture exits.
-The tests themselves run the real CPU loading core and Native stacked loaders
-against tiny torch Parameters; they do not initialize a serving model or GPU.
+The tests run both production constructors with tiny CPU layer components,
+then the real loading core and Native stacked loaders. No serving engine or GPU
+is initialized.
 """
 
 import importlib
+import sys
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -45,64 +47,113 @@ def wrapper_module():
 
 @pytest.fixture
 def loader_case(wrapper_module, monkeypatch):
-    """Use Native metadata and real writes without constructing GPU layers.
-
-    Only the plugin's host-specific loader boundary is replaced: its received
-    model, mapper and prefix go straight into the real loading core. Capture
-    the rewriter that core actually constructs, including skip prefixes.
-    """
+    """Run both constructors and real writes, replacing only GPU/host boundaries."""
     from atom.model_loader import loader as loader_module
     from atom.model_loader import loading_core
     from atom.model_loader.loader import default_weight_loader
     from atom.models import qwen4_exp as native_module
+    from atom.plugin.sglang import prepare as sglang_prepare
 
     monkeypatch.setenv("ATOM_LOADER_NUM_THREADS", "1")
-    native = wrapper_module._NativeQwen4Exp.__new__(wrapper_module._NativeQwen4Exp)
-    nn.Module.__init__(native)
-    native.config = SimpleNamespace(
-        num_hidden_layers=8,
-        num_experts=4,
-        architectures=["Qwen4ExpForConditionalGeneration"],
-    )
-    native.fused_shared_experts = 0
-    native.model = nn.Module()
-    native.model.layers = nn.ModuleList([nn.Module()])
-    native.model.layers[0].mlp = nn.Module()
-    experts = nn.Module()
-    experts.w13_weight = nn.Parameter(torch.zeros(4, 4, 2, dtype=torch.bfloat16))
-    experts.w2_weight = nn.Parameter(torch.zeros(4, 2, 2, dtype=torch.bfloat16))
-    experts.moe_parallel_config = SimpleNamespace(tp_rank=0, tp_size=1)
-    experts.expert_layout = SimpleNamespace(num_routed=4)
-    experts.w13_weight.weight_loader = default_weight_loader
-    experts.w2_weight.weight_loader = default_weight_loader
-    native_module.install_stacked_expert_loaders(experts)
-    native.model.layers[0].mlp.experts = experts
+    monkeypatch.setenv("ATOM_QWEN4_EXP_SP_SDMA", "0")
 
-    wrapper_type = wrapper_module.Qwen4ExpForConditionalGeneration
-    wrapper = wrapper_type.__new__(wrapper_type)
-    nn.Module.__init__(wrapper)
-    wrapper.__dict__["_atom_lm"] = native
-    wrapper.model = native.model
-    wrapper.atom_config = SimpleNamespace(hf_config=native.config)
-    case = SimpleNamespace(native=native, experts=experts, materialized=[])
+    class TinyBackbone(nn.Module):
+        def __init__(self, atom_config, prefix, quant_config):
+            super().__init__()
+            self.config = atom_config.hf_config
+            self.embed_tokens = nn.Embedding(2, 2, dtype=torch.bfloat16)
+            self.layers = nn.ModuleList([nn.Module()])
+            self.layers[0].mlp = nn.Module()
+            experts = nn.Module()
+            experts.w13_weight = nn.Parameter(
+                torch.zeros(4, 4, 2, dtype=torch.bfloat16)
+            )
+            experts.w2_weight = nn.Parameter(torch.zeros(4, 2, 2, dtype=torch.bfloat16))
+            experts.moe_parallel_config = SimpleNamespace(tp_rank=0, tp_size=1)
+            experts.expert_layout = SimpleNamespace(num_routed=4)
+            experts.w13_weight.weight_loader = default_weight_loader
+            experts.w2_weight.weight_loader = default_weight_loader
+            native_module.install_stacked_expert_loaders(experts)
+            self.layers[0].mlp.experts = experts
+            self.make_empty_intermediate_tensors = dict
+
+    class TinyVision(nn.Linear):
+        def __init__(self, config, norm_eps):
+            super().__init__(2, 2, bias=False, dtype=torch.bfloat16)
+
+    vision_module = ModuleType("atom.models.qwen3_5_vl")
+    vision_module.Qwen3VisionTransformer = TinyVision
+    monkeypatch.setitem(sys.modules, vision_module.__name__, vision_module)
+    monkeypatch.setattr(native_module, "Qwen4ExpModel", TinyBackbone)
+    monkeypatch.setattr(
+        native_module,
+        "ParallelLMHead",
+        lambda vocab, hidden, **kwargs: nn.Linear(
+            hidden, vocab, bias=False, dtype=torch.bfloat16
+        ),
+    )
+    monkeypatch.setattr(
+        wrapper_module, "get_parallel", lambda: SimpleNamespace(pp_group=None)
+    )
+    monkeypatch.setattr(
+        wrapper_module, "LogitsProcessor", lambda *a, **kw: nn.Identity()
+    )
     real_rewriter = loading_core.CheckpointNameRewriter
 
-    def capture_rewriter(**kwargs):
-        case.rewriter = real_rewriter(**kwargs)
-        return case.rewriter
-
-    monkeypatch.setattr(loading_core, "CheckpointNameRewriter", capture_rewriter)
-
     def load(checkpoint, *, with_vision=False):
-        # Match Native's instance policy: without a tower the checkpoint-side
-        # prefix must be skipped BEFORE its model.visual. -> visual. rename.
-        native.skip_weight_prefixes = list(type(native).skip_weight_prefixes)
-        if with_vision:
-            native.visual = nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
-        else:
-            native.visual = None
-            native.skip_weight_prefixes.append("model.visual.")
-        wrapper.visual = native.visual
+        config = SimpleNamespace(
+            num_hidden_layers=8,
+            num_experts=4,
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            output_gate_type="sigmoid",
+            split_ngram_parts=2,
+            ple_layer_ids=[],
+            indexer_compress_ratio=4,
+            vocab_size=2,
+            hidden_size=2,
+            tie_word_embeddings=False,
+        )
+        atom_config = SimpleNamespace(
+            hf_config=config,
+            pipeline_parallel_size=1,
+            compilation_config=SimpleNamespace(cudagraph_mode=None),
+            enforce_eager=True,
+            torch_dtype=torch.bfloat16,
+            speculative_config=None,
+            quant_config=None,
+            multimodal_config=(
+                SimpleNamespace(vision_config=SimpleNamespace())
+                if with_vision
+                else None
+            ),
+            enable_dp_attention=False,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_tbo=False,
+            enable_tbo_decode=False,
+            kv_transfer_config={},
+            kv_cache_dtype="bf16",
+            index_cache_dtype="bf16",
+            kv_cache_block_size=64,
+        )
+        monkeypatch.setattr(
+            sglang_prepare,
+            "prepare_model",
+            lambda config: wrapper_module._NativeQwen4Exp(atom_config),
+        )
+        wrapper = wrapper_module.Qwen4ExpForConditionalGeneration(config=config)
+        native = wrapper._atom_lm
+        case = SimpleNamespace(
+            native=native,
+            experts=native.model.layers[0].mlp.experts,
+            materialized=[],
+        )
+
+        def capture_rewriter(**kwargs):
+            case.rewriter = real_rewriter(**kwargs)
+            return case.rewriter
+
+        monkeypatch.setattr(loading_core, "CheckpointNameRewriter", capture_rewriter)
 
         def weights_iterator(path, disable_mmap, wants):
             for name, tensor in checkpoint:

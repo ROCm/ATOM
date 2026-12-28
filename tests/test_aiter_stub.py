@@ -14,7 +14,12 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from aiter_stub import stubbed_aiter, stubbed_flydsl
+from aiter_stub import (
+    _gpu_stack_import_error,
+    stubbed_aiter,
+    stubbed_external_kernel_modules,
+    stubbed_flydsl,
+)
 from conftest import _is_stand_in, _stand_in_state, _stand_ins_left
 
 from atom import quant_spec
@@ -186,3 +191,31 @@ def test_stubbed_flydsl_drops_the_atom_consumers_it_served(monkeypatch, tmp_path
     assert not hasattr(atom, "_flydsl_consumer_pkg")
     assert not any(n == "flydsl" or n.startswith("flydsl.") for n in sys.modules)
     assert "atom" in sys.modules
+
+
+@pytest.mark.parametrize(
+    "prefixes,missing",
+    [(("sglang",), False), (("aiter",), True), (("triton",), True)],
+)
+def test_selective_package_stand_ins_preserve_stack_detection_and_modules(
+    monkeypatch, prefixes, missing
+):
+    # Resolve Torch's optional integrations before simulating importable packages.
+    importlib.import_module("torch._dynamo.config")
+    importlib.import_module("torch._inductor.compile_fx")
+    for package in ("aiter", "triton"):
+        monkeypatch.setitem(sys.modules, package, types.ModuleType(package))
+    dotted = tuple(f"{prefix}." for prefix in prefixes)
+    before = {
+        name: module
+        for name, module in sys.modules.items()
+        if name in prefixes or name.startswith(dotted)
+    }
+    with stubbed_external_kernel_modules(prefixes=prefixes):
+        assert (_gpu_stack_import_error() is not None) is missing
+    after = {
+        name: module
+        for name, module in sys.modules.items()
+        if name in prefixes or name.startswith(dotted)
+    }
+    assert after == before
