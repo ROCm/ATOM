@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import gc
 import time
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -163,16 +164,18 @@ def _own_queue():
 
 
 def _stale_reads(trial):
-    """How many trials read stale data, out of TRIALS that staged the race."""
+    """How many trials read stale data, out of TRIALS that staged the race, and
+    in how many of those TRIALS the overwrite landed on the source's storage."""
     global _COPY_STREAM
     proc = _processor()
-    stale = staged = 0
+    stale = staged = num_reused = 0
     for _ in range(MAX_TRIES):
-        good, raced = trial(proc)
+        good, raced, reused = trial(proc)
         stale += not good
         staged += raced
+        num_reused += raced and reused
         if staged == TRIALS:
-            return stale
+            return stale, num_reused
         if not raced:
             _COPY_STREAM = None
             proc = _processor()
@@ -198,18 +201,25 @@ def _next_step_allocations():
     return nxt
 
 
+def _reuses(nxt, *source_ptrs):
+    """Whether the allocator gave a released source's storage to `nxt`. Every
+    tensor here fits one 512-byte block, so shared storage starts alike."""
+    return any(t.data_ptr() in source_ptrs for t in nxt)
+
+
 def _spec_status_trial(proc):
     torch.cuda.synchronize()
     _block_copy_stream(proc)
     verdict = _fresh((3, BS), torch.int32)
     ready = _forward_done()
     proc.spec_status_queue.send(verdict[:2], ready=ready)
+    source_ptr = verdict.data_ptr()
     del verdict
-    _next_step_allocations()
+    reused = _reuses(_next_step_allocations(), source_ptr)
     raced = _overwritten_while_parked()
     num_rejected, num_bonus = proc.recv_spec_status()
     good = bool((num_rejected == GOOD).all() and (num_bonus == GOOD).all())
-    return good, raced
+    return good, raced, reused
 
 
 def _sampled_ids_trial(proc):
@@ -218,12 +228,13 @@ def _sampled_ids_trial(proc):
     sampled = _fresh((3, BS), torch.int32)
     ready = _forward_done()
     proc.send_to_cpu_async(sampled, proc.token_ids_cpu, ready)
+    source_ptr = sampled.data_ptr()
     del sampled
-    _next_step_allocations()
+    reused = _reuses(_next_step_allocations(), source_ptr)
     raced = _overwritten_while_parked()
     got = proc.recv_async_output(proc.token_ids_cpu)
     proc.recv_logprobs()
-    return bool((got == GOOD).all()), raced
+    return bool((got == GOOD).all()), raced, reused
 
 
 def _logprobs_trial(proc):
@@ -233,11 +244,12 @@ def _logprobs_trial(proc):
     logprobs = _fresh(BS, torch.float32)
     ready = _forward_done()
     proc.send_to_cpu_async(sampled, proc.token_ids_cpu, ready, gpu_logprobs=logprobs)
+    source_ptr = logprobs.data_ptr()
     del sampled, logprobs
-    _next_step_allocations()
+    reused = _reuses(_next_step_allocations(), source_ptr)
     raced = _overwritten_while_parked()
     proc.recv_async_output(proc.token_ids_cpu)
-    return all(v == GOOD for v in proc.recv_logprobs()), raced
+    return all(v == GOOD for v in proc.recv_logprobs()), raced, reused
 
 
 def _draft_ids_trial(proc):
@@ -245,10 +257,11 @@ def _draft_ids_trial(proc):
     _block_copy_stream(proc)
     draft = _fresh((BS, NUM_SPEC), torch.int32)
     proc.send_draft_token_ids_to_cpu(draft)
+    source_ptr = draft.data_ptr()
     del draft
-    _next_step_allocations()
+    reused = _reuses(_next_step_allocations(), source_ptr)
     raced = _overwritten_while_parked()
-    return bool((proc.recv_draft_token_ids() == GOOD).all()), raced
+    return bool((proc.recv_draft_token_ids() == GOOD).all()), raced, reused
 
 
 def _owned_draft_ids_trial(proc, fence=True):
@@ -265,17 +278,18 @@ def _owned_draft_ids_trial(proc, fence=True):
     owned.fill_(STALE)  # the next draft pass
     # Fenced, the rewrite itself waits for the copy.
     raced = own_queue and (_parked() if fence else _overwritten_while_parked())
-    return bool((proc.recv_draft_token_ids() == GOOD).all()), raced
+    # Rewritten in place, so on the source's storage by construction.
+    return bool((proc.recv_draft_token_ids() == GOOD).all()), raced, True
 
 
 def test_the_next_draft_pass_waits_for_a_fixed_buffers_copy():
-    bad = _stale_reads(_owned_draft_ids_trial)
+    bad, _ = _stale_reads(_owned_draft_ids_trial)
     assert bad == 0, f"{bad}/{TRIALS} copies read the next pass's ids"
 
 
 def test_without_the_fence_a_fixed_buffer_races():
     """Positive control: unfenced, the next pass overtakes the late copy."""
-    bad = _stale_reads(lambda proc: _owned_draft_ids_trial(proc, fence=False))
+    bad, _ = _stale_reads(lambda proc: _owned_draft_ids_trial(proc, fence=False))
     assert bad > 0, "no copy read the rewritten buffer: nothing here races"
 
 
@@ -284,19 +298,20 @@ def _record_fresh_ell(vs):
     vs.set_last_ell(ell)
     vs.record_ell(list(range(BS)))
     vs.set_last_ell(None)
+    return ell.data_ptr()
 
 
 def _ell_trial(proc):
     torch.cuda.synchronize()
     vs = _verify_scheduler(proc)
     _block_copy_stream(proc)
-    _record_fresh_ell(vs)
+    source_ptr = _record_fresh_ell(vs)
     assert vs._ell_last_slot == 0
-    _next_step_allocations()
+    reused = _reuses(_next_step_allocations(), source_ptr)
     raced = _overwritten_while_parked()
     event, cpu_buf, _ = vs._ell_pending[-1]
     event.synchronize()
-    return bool((cpu_buf == GOOD).all()), raced
+    return bool((cpu_buf == GOOD).all()), raced, reused
 
 
 def _ell_oneoff_trial(proc):
@@ -306,18 +321,19 @@ def _ell_oneoff_trial(proc):
     _block_copy_stream(proc)
     _record_fresh_ell(vs)
     vs._ell_stage_idx = 0
-    _record_fresh_ell(vs)
+    source_ptr = _record_fresh_ell(vs)
     if vs._ell_last_slot is not None:
         assert not _parked(), "a slot was handed out while its copy was queued"
-    _next_step_allocations()
+    reused = _reuses(_next_step_allocations(), source_ptr)
     raced = _overwritten_while_parked()
     event, cpu_buf, _ = vs._ell_pending[-1]
     event.synchronize()
-    return bool((cpu_buf == GOOD).all()), raced
+    return bool((cpu_buf == GOOD).all()), raced, reused
 
 
-def _clean_trial(proc):
-    """clean() drops every queued entry while the copies are still parked."""
+def _clean_trial(proc, wait=True):
+    """clean() drops every queued entry while the copies are still parked.
+    With `wait` False, clean() is patched not to wait for them first."""
     torch.cuda.synchronize()
     _block_copy_stream(proc)
     own_queue = _own_queue()
@@ -335,16 +351,17 @@ def _clean_trial(proc):
         proc.spec_status_queue._pending[0].tensor_view,
         proc._draft_token_ids_queue._pending[0].tensor_view,
     ]
+    source_ptrs = [t.data_ptr() for t in (sampled, logprobs, verdict, draft)]
     del sampled, logprobs, verdict, draft
     raced = own_queue and _parked()
     proc.clean()
-    waited = not _parked()
     nxt = _next_step_allocations()
-    if not waited:
+    if not wait:
         raced = _overwritten_while_parked()
+    reused = _reuses(nxt, *source_ptrs)
     torch.cuda.synchronize()
     del nxt
-    return all(bool((h == GOOD).all()) for h in host), raced
+    return all(bool((h == GOOD).all()) for h in host), raced, reused
 
 
 TRIAL_FNS = {
@@ -385,22 +402,25 @@ def _remove_holds(monkeypatch):
 
 @pytest.mark.parametrize("path", list(TRIAL_FNS))
 def test_a_late_copy_still_reads_its_own_step(path):
-    bad = _stale_reads(TRIAL_FNS[path])
+    bad, _ = _stale_reads(TRIAL_FNS[path])
     assert bad == 0, f"{path}: {bad}/{TRIALS} copies read the next step's tensor"
 
 
 @pytest.mark.parametrize("path", list(TRIAL_FNS))
 def test_without_the_hold_the_scenario_races(monkeypatch, path):
     """Positive control: the copy really does run after the next allocation."""
+    trial = TRIAL_FNS[path]
     if path == "clean":
         # The holds stay; clean() drops them without waiting for the copies.
         monkeypatch.setattr(
             tokenIDProcessor, "_wait_for_pending_copies", lambda self: None
         )
+        trial = partial(_clean_trial, wait=False)
     else:
         _remove_holds(monkeypatch)
-    bad = _stale_reads(TRIAL_FNS[path])
+    bad, num_reused = _stale_reads(trial)
     assert bad > 0, (
-        f"{path}: no copy read a reused block with the holds removed, so "
+        f"{path}: no copy read the next step's tensor with the holds removed "
+        f"(it reused the source's storage in {num_reused}/{TRIALS} trials), so "
         "nothing here exercises the race and the test above proves nothing"
     )
