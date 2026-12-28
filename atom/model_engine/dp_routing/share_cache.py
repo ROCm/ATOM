@@ -16,7 +16,9 @@ from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 # `OffloadTierProfile.loading_tiers`. The rule is opt-in
 # (`--dp-share-cache-lockstep`); other tiers (`lmcache_mp`, a pool the ranks
 # share such as `umbp_pool` with `share_ratio` above 0, ...) have their own load
-# bandwidth and HBM-hit behaviour and always keep `SharedWorkPlacement`.
+# bandwidth and HBM-hit behaviour and always keep `SharedWorkPlacement`. Only the
+# Store lowers an unaligned HBM hit to a chunk boundary (`lowers_hbm_hit_to_chunk`);
+# `OffloadTierProfile` applies that to the prefill and load tokens the rule scores.
 LOCKSTEP_TIERS = frozenset({"mooncake_store", "umbp_offload"})
 
 
@@ -101,9 +103,10 @@ class LockstepCostPlacement:
     tier load time per token. Only their ratios matter, and choices change
     little when any of them is scaled by 4x either way. They describe that
     model only: `LOAD_MS_PER_TOKEN` is its KV bytes per token over the
-    Mooncake Store's load bandwidth, and other models are unvalidated. The
-    rule is opt-in (`--dp-share-cache-lockstep`) and applies only to the tiers
-    in `LOCKSTEP_TIERS`. Ties go to the prefix owner, then round-robin.
+    Mooncake Store's load bandwidth, used for a UMBP server as well, and other
+    models are unvalidated. The rule is opt-in (`--dp-share-cache-lockstep`)
+    and applies only to the tiers in `LOCKSTEP_TIERS`. Ties go to the prefix
+    owner, then round-robin.
     """
 
     # Group step ms per prefill token of the busiest rank.
@@ -116,8 +119,9 @@ class LockstepCostPlacement:
     LANE_TEMP = 2.0
     TOKEN_TEMP = 4096.0
     # Tier load ms per token: KV bytes per token / tier load bandwidth, for
-    # DeepSeek-V4.1-Flash KV pages read from a Mooncake Store. Another model's
-    # load cost differs by its KV-size ratio.
+    # DeepSeek-V4.1-Flash KV pages read from a Mooncake Store. A UMBP server took
+    # about 16% longer per loaded token (one DEP8 run each); not refitted. Another
+    # model's load cost differs by its KV-size ratio.
     LOAD_MS_PER_TOKEN = 1490 / 1.25e9 * 1e3
     # Capped head-of-line guard for deep prefill queues: inactive up to
     # `QUEUE_GUARD_TOKENS` (four 16k prefill chunks), then ramps gently and caps

@@ -130,6 +130,7 @@ def _init_with_strategy(strategy):
         SimpleNamespace(
             dp_load_balance=strategy,
             enable_dwdp=False,
+            dp_share_cache_lockstep=False,
             max_num_seqs=1536,
             keep_finished_outputs=False,
             asyncio_mode=False,

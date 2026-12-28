@@ -1339,10 +1339,11 @@ class CoreManager:
             self._seq_id_to_callback.pop(seq.id, None)
 
     def _warn_unused_lockstep(self, config) -> None:
-        placement = getattr(self._prefix_router, "placement", None)
-        if getattr(config, "dp_share_cache_lockstep", False) and not isinstance(
-            placement, LockstepCostPlacement
-        ):
+        router = self._prefix_router
+        applies = isinstance(router, ShareCacheRouter) and isinstance(
+            router.placement, LockstepCostPlacement
+        )
+        if config.dp_share_cache_lockstep and not applies:
             logger.warning(
                 "--dp-share-cache-lockstep has no effect: it needs "
                 "--dp-load-balance share_cache over several DP ranks of an "
@@ -1409,8 +1410,8 @@ class CoreManager:
             and tier.loading_tiers & LOCKSTEP_TIERS
         ):
             # Opt-in: the lockstep costs were fitted on an aggregated engine
-            # (it runs both halves of a request) loading a Mooncake Store. An
-            # offload tier alone is not P/D.
+            # (it runs both halves of a request) loading a Mooncake Store; a UMBP
+            # server uses them too. An offload tier alone is not P/D.
             return ShareCacheRouter(tier)
         return ShareCacheRouter(tier, backlog_req_equiv=self._dp_lb_req_equiv)
 

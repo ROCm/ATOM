@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from test_dp_load_balance import _note_charged
 
+from atom.config import KVEventsConfig
 from atom.kv_transfer.offload.tier import OffloadTierProfile
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.share_cache import (
@@ -928,9 +929,12 @@ def test_share_cache_keeps_the_backlog_rule_on_pd_engines_only():
             assert placement.req_equiv == 384
 
 
-def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(caplog):
+def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(
+    caplog, monkeypatch
+):
     """A Mooncake Store and a UMBP server take the lockstep rule. Another offload
     tier keeps the backlog rule. Where the flag has no effect, it says so."""
+    monkeypatch.setenv("ATOM_DP_LB_REQ_EQUIV", "384")
     store = {
         "kv_connector": "mooncake_store",
         "kv_role": "offload",
@@ -942,12 +946,12 @@ def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(caplog):
 
     def build(kv_transfer_config, lockstep=True, strategy="share_cache"):
         caplog.clear()
-        mgr = _bare_mgr(2)
-        mgr.global_engine_count = 2
-        mgr._dp_session_affinity_enabled = False
-        mgr._dp_lb_strategy = strategy
-        mgr._dp_lb_req_equiv = 384
         config = SimpleNamespace(
+            max_num_seqs=256,
+            keep_finished_outputs=False,
+            asyncio_mode=False,
+            kv_events_config=KVEventsConfig(),
+            enable_dwdp=False,
             offload_min_load_tokens=512,
             dp_load_balance=strategy,
             dp_share_cache_lockstep=lockstep,
@@ -955,8 +959,9 @@ def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(caplog):
             kv_transfer_config=kv_transfer_config,
             parallel_config=SimpleNamespace(is_multinode_dp=False),
         )
-        mgr._prefix_router = mgr._build_prefix_router(config)
-        mgr._warn_unused_lockstep(config)
+        # As at startup, so the warning's call is covered as well.
+        mgr = CoreManager.__new__(CoreManager)
+        mgr._init_shared_state(config, label="test", local_engine_count=2)
         return getattr(mgr._prefix_router, "placement", None)
 
     umbp = {

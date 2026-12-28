@@ -213,7 +213,7 @@ The strategy is selected with `--dp-load-balance` (`Config.dp_load_balance`):
 | `round_robin` | none | Load-agnostic rotation (`cursor % n`). |
 | `least_requests` **(default)** | in-flight request count, then prompt-token load | `argmin((num_in_flight_reqs, in_flight_prompt_tokens))` — request count is primary; ties broken by the lighter prompt-token load, then the rotation cursor. |
 | `least_tokens` | combined token load per rank | `argmin(sum_prompt_tokens + ATOM_DP_LB_REQ_EQUIV * num_reqs)`. |
-| `share_cache` | prefill each rank reports it has left, in-flight requests, this request's own work and tier load | Needs an offload tier every rank shares (`mooncake_store`, `lmcache_mp`, `umbp_pool` with `share_ratio` 0 on one node) or a pool the ranks share (`umbp_pool` with `share_ratio` above 0). Default: `argmin(rank_backlog + (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)` (`SharedWorkPlacement`). Opt-in with `--dp-share-cache-lockstep`, for a loading Mooncake Store (`kv_role` `offload` or `kv_both`) on an aggregated engine: the lockstep step time the request adds, i.e. rise of the smooth max of `rank_backlog` by `prompt - shared_prefix_hit`, rise of the smooth max of `num_reqs` by one, plus its own wait (tier load and the prefill queued on that rank) shared by the in-flight requests (`LockstepCostPlacement`). See below. |
+| `share_cache` | prefill each rank reports it has left, in-flight requests, this request's own work and tier load | Needs an offload tier every rank shares (`mooncake_store`, `lmcache_mp`, `umbp_pool` with `share_ratio` 0 on one node) or a pool the ranks share (`umbp_pool` with `share_ratio` above 0). Default: `argmin(rank_backlog + (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)` (`SharedWorkPlacement`). Opt-in with `--dp-share-cache-lockstep`, for a loading Mooncake Store or UMBP server (`kv_role` `offload` or `kv_both`) on an aggregated engine: the lockstep step time the request adds, i.e. rise of the smooth max of `rank_backlog` by `prompt - shared_prefix_hit`, rise of the smooth max of `num_reqs` by one, plus its own wait (tier load and the prefill queued on that rank) shared by the in-flight requests (`LockstepCostPlacement`). See below. |
 | `prefix_spread` | prompt-prefix location, queued prefill per rank | Keep a request on the rank holding its prefix unless that rank has over `2 x ATOM_DP_PREFIX_IDLE_TOKENS` queued prefill and another has under `ATOM_DP_PREFIX_IDLE_TOKENS`; then move it there (it loads the prefix from the offload tier). New prefixes: `least_tokens`. See below. |
 
 `least_requests` (the default) keeps the number of in-flight requests even
@@ -244,7 +244,8 @@ can place it:
   or decode engine): the lockstep step time the request adds
   (`LockstepCostPlacement`, below). Its constants were fitted on
   DeepSeek-V4.1-Flash DEP8 with a shared Mooncake Store (the tier load cost
-  is that model's KV bytes per token); other models are unvalidated. With the
+  is that model's KV bytes per token); other models are unvalidated. On a UMBP
+  server it improved median TTFT, but p90 and p99 TTFT can regress. With the
   flag set, any other tier (`lmcache_mp`, a `umbp_pool` shared pool, a
   Mooncake Store that only saves beside another loading tier, ...) and P/D
   engines still use the backlog rule. `share_cache.LOCKSTEP_TIERS` lists the
@@ -280,7 +281,7 @@ Both rules share the request cost and rank backlog below:
   charges of requests sent after the rank's last report.
 - **Lockstep placement** (`LockstepCostPlacement` in
   `dp_routing/share_cache.py`; `--dp-share-cache-lockstep`, loading Mooncake
-  Store on an aggregated engine only): DP ranks step together, so a step lasts as long as its busiest rank. Each rank
+  Store or UMBP server on an aggregated engine only): DP ranks step together, so a step lasts as long as its busiest rank. Each rank
   is scored in milliseconds of group step time: the rise of the smooth max of
   the ranks' prefill backlogs when the request's cost there is added, the rise
   of the smooth max of in-flight requests by one times the decode steps a
@@ -413,7 +414,7 @@ drained and warns if it is invoked while requests are still charged.
 - `ParallelConfig.data_parallel_rank_local` (int, default `None`): Local DP rank on this node.
 - `Config.dp_load_balance` (str, default `"least_requests"`): DP routing strategy.
 - CLI: `--data-parallel-size N` or `-dp N`; `--dp-load-balance {round_robin,least_requests,least_tokens,prefix_spread,share_cache}`; `--dp-share-cache-lockstep` (opt-in lockstep rule for `share_cache` on a loading Mooncake Store or UMBP server)
-- Env: `ATOM_DP_LB_REQ_EQUIV` (int, default `512`): token-equivalent cost of one in-flight request for `least_tokens`, for new-session placement under `ATOM_DP_SESSION_AFFINITY`, and for the `share_cache` backlog rule (`SharedWorkPlacement`: tiers other than a loading Mooncake Store, and P/D engines). The `share_cache` lockstep rule (loading Mooncake Store, aggregated engine) does not read it.
+- Env: `ATOM_DP_LB_REQ_EQUIV` (int, default `512`): token-equivalent cost of one in-flight request for `least_tokens`, for new-session placement under `ATOM_DP_SESSION_AFFINITY`, and for the `share_cache` backlog rule (`SharedWorkPlacement`: tiers other than a loading Mooncake Store or UMBP server, and P/D engines). The `share_cache` lockstep rule (loading Mooncake Store or UMBP server, aggregated engine) does not read it.
 - Env: `ATOM_DP_DISPATCH_DEPTH` (int, default `0`): per-rank in-flight cap for lazy dispatch of an offline batch (`LLMEngine.generate` / `generate_multimodal`). Online API admission is unchanged. While it is positive, that offline routing balances on in-flight request count and ignores `round_robin` and `least_tokens`; init warns when `dp_load_balance` is not `least_requests`. Under `prefix_spread` and `share_cache` the depth is ignored (init warns). A failed send returns the requests to the pending pool. `abort_request` removes a request that has not been sent yet.
 - Env: `ATOM_DP_SESSION_AFFINITY` (bool, default `0`): load-place each new
   session once, then keep all later turns on its cache owner; it spills only
