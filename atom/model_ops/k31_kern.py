@@ -38,17 +38,20 @@ mqa = (
     None  # fp8_mqa_logits with aiter's signature (falls back to aiter outside its case)
 )
 kvb = None  # kv_b_config(M, W): tile config for the kv_b fp8 bmm, None = aiter's json
+kvb_split = None  # kv_b_bmm(bmm, x, W, W_scale, **kw): M-even launch + tail (snapshots that have it)
 
 
-def kvb_kw(x, w):
-    """Extra kwargs for _aiter_triton_fp8_bmm(x [heads, tokens, K], w [heads, N, K])."""
+def kvb_bmm(bmm, x, w, ws, **kw):
+    """_aiter_triton_fp8_bmm(x [heads, tokens, K], w [heads, N, K], ws, **kw) with the snapshot's kv_b tiling."""
+    if kvb_split is not None:
+        return kvb_split(bmm, x, w, ws, **kw)
     cfg = kvb(x.shape[1], w) if kvb is not None else None
-    return {} if cfg is None else {"config": cfg}
+    return bmm(x, w, ws, **kw) if cfg is None else bmm(x, w, ws, config=cfg, **kw)
 
 
 def install() -> None:
     """Idempotent: put the directory on sys.path, route the MoE GEMMs, bind the other hooks."""
-    global _done, mla, mqa, kda, kvb
+    global _done, mla, mqa, kda, kvb, kvb_split
     if _done or not _ON:
         return
     _done = True
@@ -70,9 +73,10 @@ def install() -> None:
 
         mqa = fp8_mqa_logits
     if "kvb" in _ON:
-        from kv_b_k31 import kv_b_config
+        import kv_b_k31
 
-        kvb = kv_b_config
+        kvb = kv_b_k31.kv_b_config
+        kvb_split = getattr(kv_b_k31, "kv_b_bmm", None)
     if "kda" in _ON:
         from kda_prefill import kda_prefill
 

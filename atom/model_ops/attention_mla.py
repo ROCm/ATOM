@@ -2004,14 +2004,14 @@ class MLAAttention(nn.Module):
             # the (B, N*V) view o_proj takes needs no transpose copy.
             _aiter_triton_bf16_bmm(x, W_V, YQ=output.transpose(0, 1))
         elif not k31_small.mla_v(x, W_V, W_V_scale, output):
-            _aiter_triton_fp8_bmm(
+            _k31_kern.kvb_bmm(
+                _aiter_triton_fp8_bmm,
                 x,
                 W_V,
                 W_V_scale,
                 group_size=128,
                 YQ=output,
                 transpose_bm=True,
-                **_k31_kern.kvb_kw(x, W_V),
             )
         return output
 
@@ -2088,13 +2088,13 @@ class MLAAttention(nn.Module):
         else:
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L), Convert from (N, B, L) to (B, N, L)
             # ql_nope = torch.bmm(q_nope, self.W_UK_T).transpose(0, 1)
-            ql_nope = _aiter_triton_fp8_bmm(
+            ql_nope = _k31_kern.kvb_bmm(
+                _aiter_triton_fp8_bmm,
                 q_nope,
                 W_K,
                 W_K_scale,
                 group_size=128,
                 transpose_bm=True,
-                **_k31_kern.kvb_kw(q_nope, W_K),
             )
         return ql_nope, q_pe
 

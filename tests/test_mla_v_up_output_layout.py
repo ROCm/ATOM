@@ -56,7 +56,7 @@ def projection():
         # V-up's concern (tests/model_ops/test_mla_nope_q_tail.py).
         "select_decode_q_writer": lambda layer: None,
         # The K3.1 kernel hooks, unset (ATOM_K31_KERN_DIR, ATOM_K31_SMALL).
-        "_k31_kern": SimpleNamespace(kvb_kw=lambda *_: {}),
+        "_k31_kern": SimpleNamespace(kvb_bmm=lambda bmm, *a, **kw: bmm(*a, **kw)),
         "k31_small": SimpleNamespace(mla_v=lambda *_: False),
     }
     exec(  # noqa: S102 - execute only the checked-in production method bodies
