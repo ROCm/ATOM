@@ -2992,10 +2992,8 @@ class Expert(nn.Module):
         clamped SwiGLU, no fused activation of ATOM_V4_USE_TRITON_FUSION, a
         native MX w2 that takes the quantized activation as it is, and a
         gate_up weight AITER has fused tiles for on this device
-        (`gate_up_silu_supported`: its measured CU count and per-rank
-        [2 * inter, dim]; for V4.1-Flash that is an unsharded shared expert,
-        TP1 or DEP4, not TP4 and not V4 / V4-Pro). Everything it reads is
-        fixed at construction."""
+        (`gate_up_silu_supported`: per-rank [2 * inter, dim] geometry).
+        Everything it reads is fixed at construction."""
         gate_up = self.gate_up_proj
         if not (
             get_gfx_runtime() == "gfx1250"

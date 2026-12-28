@@ -148,15 +148,6 @@ python -m atom.entrypoints.openai_server --model <V4.1 checkpoint> \
 
 ## gfx1250 (MI455X)
 
-**AITER for gfx1250:** an AITER that contains ROCm/aiter
-[#7667](https://github.com/ROCm/aiter/pull/7667),
-[#7668](https://github.com/ROCm/aiter/pull/7668) and
-[#8057](https://github.com/ROCm/aiter/pull/8057), i.e. aiter main after #8057
-(the exact commit is recorded here once they land). The AITER pin above
-predates them: with it, building V4.1 on gfx1250 fails with an ImportError,
-because the shared expert imports #8057's fused gate_up names when it is
-constructed.
-
 V4.1 runs on gfx1250 at TP4 (`--level 0`, BF16 KV, FP8 index), with or without
 DSpark, and at DEP4 (EP + DP attention). On gfx1250 its FP8 linears, the grouped
 `wo_a` and the FP8 index scoring run on AITER's FlyDSL kernels:
@@ -169,10 +160,14 @@ DSpark, and at DEP4 (EP + DP attention). On gfx1250 its FP8 linears, the grouped
 - FP8 index scoring: `flydsl_fp8_paged_mqa_logits`, over the same packed,
   preshuffled 8-row-page cache.
 
-gfx1250 needs a newer AITER than the pin above, one with
-[#10032](https://github.com/ROCm/aiter/pull/10032): its mxfp8_32 GEMM takes an N
-that is a multiple of 32 but not of 128, and its all-gather falls back when the
-custom communicator is unusable.
+gfx1250 needs a newer AITER than the pin above, at least
+`c1dc1e6400288576b9390043524a39db2407c1f5` (which includes
+[#10032](https://github.com/ROCm/aiter/pull/10032) — its mxfp8_32 GEMM takes an
+N that is a multiple of 32 but not of 128, and its all-gather falls back when
+the custom communicator is unusable — and
+[#10359](https://github.com/ROCm/aiter/pull/10359), whose fused `gate_up`
+SwiGLU + MXFP8 quant names the shared expert imports at construction; building
+V4.1 on gfx1250 against an older AITER fails with an `ImportError`).
 
 What differs from gfx950:
 
