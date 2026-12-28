@@ -26,6 +26,11 @@ cover -- other quantizers, mixed settings, ``use_existing_amax``, amax
 reduction, CPU offloading, the FNUZ formats of MI300X (not compared with TE's
 bytes) -- goes to TE's own ``split_quantize``.
 
+It wraps TE here, and does not change TE, so that it runs on the TE the release
+image already holds, built at the commit in ``release/versions.env``. After a
+change of that commit, run the byte comparison above on a GPU: the scale
+formula and the byte layout are copies of TE's.
+
 Opt-in with ``ATOMRL_TE_GROUPED_FP8_QUANT=1``.
 """
 

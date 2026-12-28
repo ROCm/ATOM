@@ -167,7 +167,8 @@ def _triton_rmsnorm_backward_only() -> bool:
     picks the config and is the key here.
 
     Everything this relies on, the two backward autotunes included, is checked before
-    anything of TE's is changed.
+    anything of TE's is changed. It is done here and not in TE so that it runs on the
+    TE the release image already holds, and a TE that has moved on is left alone.
     """
     if not _triton_rmsnorm_backward_only_on():
         if os.environ.get(_TRITON_RMSNORM_BACKWARD_ONLY, "0") == "1":

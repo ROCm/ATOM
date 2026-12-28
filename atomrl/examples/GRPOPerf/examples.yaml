@@ -209,10 +209,10 @@ examples:
           # Step 8 on the 261209b image with one 200G NIC per host, three runs: 3,408,
           # 3,399 and 3,402 tokens/s/GPU (measured/runs.csv, b2-12p4-261209b-*). Results'
           # 2,800 is the 261125 run (b2-aligned), averaged over steps 3-8, with older
-          # AtomRL training code. The reference is for 261209b: on the default 261125 a
-          # current ATOM does not start (README, Run), and 261125's own ATOM has not been
-          # measured with this code.
-          - {name: perf/throughput, ref: 3400, rtol: 0.10}
+          # AtomRL training code. Recorded, not enforced, until the default image has a
+          # reference: on 261125 a current ATOM does not start (README, Run), and that
+          # image's own ATOM has not been measured with this code.
+          - {name: perf/throughput, info: true}
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
       config: configs/grpo_qwen3_30b_a3b_1stepoff_2node.yaml
