@@ -94,7 +94,7 @@
 |---|---|
 | 硬件 | AMD Instinct MI355X，每台 8 卡，1–8 台 |
 | 网络 | Qwen3-30B-A3B 各行每台一张 200 Gb/s 网卡；Qwen3-32B 和 Qwen3-235B-A22B 各行每台 8 张 400 Gb/s RoCE v2 网卡（轨道式：只有同号卡的网卡互通）；Qwen3-8B 单机 |
-| 镜像 | `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`（`4ede265ad0f1`） |
+| 镜像 | `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`（`4ede265ad0f1`），只配测量用的提交。本仓库现在的 ATOM 在它上面起不来：用本仓库的代码跑这些命令，要用本地构建的镜像，并加 `--image release=atomrl:release`（[README「运行」一节](../README_cn.md#运行)） |
 | 代码 | [report.zh.md](report.zh.md) 3.3 节的提交，用 `--atom-src ..` 挂进去。下面的命令按本仓库里的条目写；测量用的提交里有三个条目不同，命令还要加：`Q32-ON`：`--override policy.generation.atom_cfg.tensor_parallel_size=1`；`Q235-ON8`：`--override policy.generation.atom_cfg.tensor_parallel_size=4 --override policy.generation.atom_cfg.gpu_memory_utilization=0.80 --env NCCL_CROSS_NIC=0`；`Q235-ON-SEP8-MX`：`--env NCCL_CROSS_NIC=0` |
 | 模型和数据 | `bash examples/run.sh prepare <别名> --site site.yaml`：固定版本的 Qwen3 模型；OpenMathInstruct-2，按 NeMo-RL 的切分和思维链 prompt |
 | 站点文件 | 照 `atomrl/examples/site.example.yaml` 写，多机的行要有 `rdma` 一节 |

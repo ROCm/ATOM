@@ -94,7 +94,7 @@ Each row is the mean over steps 3–8 of its counted runs, the gate-passing ones
 |---|---|
 | Hardware | AMD Instinct MI355X, 8 GPUs per node, 1–8 nodes |
 | Network | Qwen3-30B-A3B rows: one 200 Gb/s NIC per node; Qwen3-32B and Qwen3-235B-A22B rows: eight 400 Gb/s RoCE v2 NICs per node (rail-only: only same-index NICs reach each other); Qwen3-8B: one node |
-| Image | `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125` (`4ede265ad0f1`) |
+| Image | `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125` (`4ede265ad0f1`), with the measured commits only. The ATOM in this repository does not start on it: running the commands from this checkout takes a locally built image and `--image release=atomrl:release` ([README, Run](../README.md#run)) |
 | Code | the commits in [report.en.md](report.en.md) section 3.3, mounted with `--atom-src ..`. The commands below are written for the entries in this repository. At the measured commits three entries differ, and their commands also need: `Q32-ON`: `--override policy.generation.atom_cfg.tensor_parallel_size=1`; `Q235-ON8`: `--override policy.generation.atom_cfg.tensor_parallel_size=4 --override policy.generation.atom_cfg.gpu_memory_utilization=0.80 --env NCCL_CROSS_NIC=0`; `Q235-ON-SEP8-MX`: `--env NCCL_CROSS_NIC=0` |
 | Models and data | `bash examples/run.sh prepare <alias> --site site.yaml`: the Qwen3 models at pinned revisions; OpenMathInstruct-2 with NeMo-RL's split and chain-of-thought prompt |
 | Site file | per `atomrl/examples/site.example.yaml`, with the `rdma` section for multi-node rows |

@@ -95,8 +95,8 @@ policy:
       release_grads_between_updates: true
       log_probs_chunk_size: 1024
       enable_dynamic_batch: true
-      # 16384 tokens a micro-batch run out of memory in the backward at TP2 without
-      # pipelining (NeMo-RL's PP4 holds a quarter of the activations a GPU).
+      # 16384 tokens a micro-batch ran out of memory in the backward at TP2. TP1 holds
+      # all the weights and activations a TP pair shares, so it was not tried there.
       max_tokens_per_gpu: 8192
       optimizer_cpu_offload: false
   generation:
