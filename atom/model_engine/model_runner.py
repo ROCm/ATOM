@@ -428,7 +428,7 @@ class tokenIDProcessor:
         if mirror is not None and gpu_logprobs is None:
             # A whole-step kernel (e.g. the gfx1250 single-launch decode step) can write its
             # output ids straight to a host-visible mirror; read them in place once the
-            # mirror's event completes instead of issuing a device-to-host copy per step.
+            # mirror's ready handle completes instead of issuing a device-to-host copy per step.
             cpu_tensor_handle.append((*mirror, (gpu_tensor, None)))
             self.logprobs_cpu.append(None)
             return
@@ -858,6 +858,18 @@ class tokenIDProcessor:
             bs * self.draft_tokens_per_seq,
         )
         input_ids, locs = self._stage_input_ids(batch, max_seqlen_q, publication_group)
+        self.apply_carryover_status(batch, locs, defer_spec_status=defer_spec_status)
+        return input_ids
+
+    def apply_carryover_status(
+        self,
+        batch: ScheduledBatch,
+        locs: TokenLocations | None,
+        *,
+        defer_spec_status: bool,
+    ) -> None:
+        """Record carry-over state and drain/map the previous step's speculative
+        status for ``batch``."""
         self.carries_over = locs is not None
         # The speculative status queue is filled in postprocess but drained here, so a
         # step whose postprocess is skipped must not drain it: `forward()` bails
@@ -879,7 +891,6 @@ class tokenIDProcessor:
             self.num_rejected = batch.num_rejected
             self.num_bonus = batch.num_bonus
             self._map_spec_status()
-        return input_ids
 
     def _stage_input_ids(
         self, batch: ScheduledBatch, max_seqlen_q: int, publication_group
@@ -1120,6 +1131,34 @@ def _step_sampling(
         _any_greedy(batch, all_greedy),
         needs_independent_noise,
     )
+
+
+def build_argmax_verify_picks(lm_head, runner) -> tuple[ArgmaxVerifyHead, int] | None:
+    """Build ATOM's Triton greedy verify picks on ``lm_head`` for ``runner``,
+    returning ``(picks, max_num_tokens)`` or ``None`` when speculative
+    rejection sampling is inactive."""
+    if getattr(runner, "rejection_sampler", None) is None:
+        return None
+    config = runner.config
+    verifiers = IdVerifiers.from_spec(
+        config.speculative_config,
+        runner.device,
+        lambda: runner.forward_vars["temperatures"].gpu,
+        lambda: runner.forward_vars["top_ps"].gpu,
+    )
+    # a decode step's tokens at most: its widest batch's verify tokens
+    max_num_tokens = verifiers.num_tokens_per_req * max_schedulable_decode_bs(
+        config.max_num_seqs,
+        config.max_num_batched_tokens,
+        verifiers.num_tokens_per_req,
+    )
+    picks = ArgmaxVerifyHead(
+        lm_head,
+        verifiers,
+        lambda: runner.forward_vars["input_ids"].gpu,
+        max_num_tokens,
+    )
+    return picks, max_num_tokens
 
 
 class ModelRunner:
@@ -1731,11 +1770,11 @@ class ModelRunner:
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
-        # 0. Join any offload connector's copy threads. Its ThreadPoolExecutors
-        #    are non-daemon, so leaving them running wedges interpreter shutdown
-        #    or races an in-flight copy against atexit. Must run BEFORE the KV
-        #    pool it copies out of is dropped and before the dist env goes away.
-        #    Guarded: only offload workers define close() (moriio etc. do not).
+        # 0. Close any connector that owns worker threads or fabric sessions.
+        #    Their ThreadPoolExecutors are non-daemon, so leaving them running
+        #    wedges interpreter shutdown or races an in-flight copy against
+        #    atexit. Must run BEFORE the KV pool is dropped and before the dist
+        #    env goes away. Guarded: not every connector defines close().
         connector = get_kvconnector()
         close = getattr(connector, "close", None) if connector is not None else None
         if callable(close):
@@ -4433,26 +4472,12 @@ class ModelRunner:
         if self.verify_head is not None:
             return
         lm_head = argmax_lm_head(self.model)
-        if lm_head is None or getattr(self, "rejection_sampler", None) is None:
+        if lm_head is None:
             return
-        verifiers = IdVerifiers.from_spec(
-            self.config.speculative_config,
-            self.device,
-            lambda: self.forward_vars["temperatures"].gpu,
-            lambda: self.forward_vars["top_ps"].gpu,
-        )
-        # a decode step's tokens at most: its widest batch's verify tokens
-        max_num_tokens = verifiers.num_tokens_per_req * max_schedulable_decode_bs(
-            self.config.max_num_seqs,
-            self.config.max_num_batched_tokens,
-            verifiers.num_tokens_per_req,
-        )
-        picks = ArgmaxVerifyHead(
-            lm_head,
-            verifiers,
-            lambda: self.forward_vars["input_ids"].gpu,
-            max_num_tokens,
-        )
+        built = build_argmax_verify_picks(lm_head, self)
+        if built is None:
+            return
+        picks, max_num_tokens = built
         # Resolve the head lazily so fallback skips its FlyDSL imports.
         # This local check assumes identical devices, masks and settings
         # on every TP rank. Binding then agrees on the local build results.
@@ -5867,23 +5892,7 @@ class ModelRunner:
                 full_q_len,
             )
 
-        self.h2d_owner.begin()
-        try:
-            self.attn_metadata_builder.blank_cache_write_targets()
-        except BaseException:
-            try:
-                self.h2d_owner.finish()
-            except Exception:
-                logger.exception(
-                    "failed to seal H2D owner after blank_cache_write_targets"
-                )
-                self.h2d_owner.fail()
-            raise
-        try:
-            self.h2d_owner.finish()
-        except BaseException:
-            self.h2d_owner.fail()
-            raise
+        self.prepare_capture_blank_targets()
 
         # Whether this backend's capture builder supports a dynamic (per-bucket)
         build_capture = self.attn_metadata_builder.build_for_cudagraph_capture
@@ -5892,26 +5901,16 @@ class ModelRunner:
 
         raw_build_capture = build_capture
 
-        def stage_and_build(*args, **kwargs):
-            bs = kwargs.get("bs", args[0] if args else None)
-            q_len = kwargs.get("max_q_len", full_q_len)
-            tokens = bs * q_len
-            self.attn_metadata_builder.publish_query_metadata(
-                np.full(bs, q_len, dtype=np.int32),
-                bs,
-                tokens,
-                kwargs.get("decode_ubatch_slices"),
-            )
-            self.forward_vars["positions"].np[:tokens] = (
-                np.arange(tokens, dtype=np.int64) % q_len
-            )
-            return raw_build_capture(*args, **kwargs)
-
         @wraps(raw_build_capture)
         def build_capture(*args, **kwargs):
-            # Preparation is outside actual graph capture, including calls
-            # made by the drafter and ragged bucket builder.
-            return self._build_capture(stage_and_build, *args, **kwargs)
+            bs = kwargs.get("bs", args[0] if args else None)
+            ubatch = kwargs.get("decode_ubatch_slices")
+            return self.build_decode_capture_metadata(
+                bs,
+                kwargs.get("max_q_len"),
+                fallback_q_len=full_q_len,
+                decode_ubatch_slices=ubatch,
+            )
 
         # Remember the first decode capture batch's metadata: it is the sample input
         # handed to the model's `startup` hook after capture (see below).
@@ -6295,6 +6294,62 @@ class ModelRunner:
         if self.tbo_decode_graphs and decode_bucket_splits(bs):
             return cut_decode_ubatches(bs, bs * max_q_len, np.full(bs, max_q_len))
         return None
+
+    def prepare_capture_blank_targets(self) -> None:
+        """Blank attention cache write targets inside a sealed H2D window before
+        graph capture."""
+        self.h2d_owner.begin()
+        try:
+            self.attn_metadata_builder.blank_cache_write_targets()
+        except BaseException:
+            try:
+                self.h2d_owner.finish()
+            except Exception:
+                logger.exception(
+                    "failed to seal H2D owner after blank_cache_write_targets"
+                )
+                self.h2d_owner.fail()
+            raise
+        try:
+            self.h2d_owner.finish()
+        except BaseException:
+            self.h2d_owner.fail()
+            raise
+
+    def build_decode_capture_metadata(
+        self,
+        bs: int,
+        max_q_len: int | None = None,
+        *,
+        fallback_q_len: int,
+        decode_ubatch_slices=None,
+    ):
+        """Build synthetic decode attention metadata and context for capturing
+        a batch of ``bs`` sequences. Pass ``max_q_len`` when the backend's
+        ``build_for_cudagraph_capture`` takes a dynamic ``max_q_len``; pass
+        ``None`` (with ``fallback_q_len``) otherwise."""
+        raw_build_capture = self.attn_metadata_builder.build_for_cudagraph_capture
+        q_len = max_q_len if max_q_len is not None else fallback_q_len
+        capture_kwargs = {"bs": bs}
+        if decode_ubatch_slices is not None:
+            capture_kwargs["decode_ubatch_slices"] = decode_ubatch_slices
+        if max_q_len is not None:
+            capture_kwargs["max_q_len"] = max_q_len
+
+        def stage_and_build():
+            tokens = bs * q_len
+            self.attn_metadata_builder.publish_query_metadata(
+                np.full(bs, q_len, dtype=np.int32),
+                bs,
+                tokens,
+                decode_ubatch_slices,
+            )
+            self.forward_vars["positions"].np[:tokens] = (
+                np.arange(tokens, dtype=np.int64) % q_len
+            )
+            return raw_build_capture(**capture_kwargs)
+
+        return self._build_capture(stage_and_build)
 
     def _build_capture(self, build, *args, **kwargs):
         """The synthetic step ``build`` makes for a capture, staged in a

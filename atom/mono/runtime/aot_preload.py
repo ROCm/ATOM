@@ -143,13 +143,13 @@ def _spawn_build(spec: AotKernels | AotFamily, keys, device: int):
     import sys
     import tempfile
 
-    from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
     fingerprint = _aot_module("aot_cache").fingerprint
 
-    # the target named, not queried: the child needs no GPU (aiter's AOT
-    # replay switch takes its FP8 dtype from GPU_ARCHS)
-    arch = get_gfx()
+    # this GPU's arch, named to the child, which then needs no GPU (aiter's AOT
+    # replay switch takes the arch and its FP8 dtype from GPU_ARCHS)
+    arch = get_gfx_runtime()
     env = dict(os.environ)
     env.update(
         COMPILE_ONLY="1",

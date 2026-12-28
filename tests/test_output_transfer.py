@@ -161,14 +161,14 @@ def test_drain_waits_for_every_pending_copy_before_dropping_it(fake_cuda, status
 
 
 def _mirrored(host_values):
-    """A step output with a host mirror (readable once its ready event completes)."""
+    """A step output with a host mirror (readable once its ready handle completes)."""
     source = torch.zeros_like(host_values)
     ready = mock.Mock()
     attach_host_mirror(source, host_values, ready)
     return source, ready
 
 
-def test_a_mirrored_slot_waits_on_its_ready_event_and_makes_no_copy(fake_cuda):
+def test_a_mirrored_slot_waits_on_its_ready_handle_and_makes_no_copy(fake_cuda):
     queue = D2HQueue(16, fake_cuda.stream)
     host = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
     source, ready = _mirrored(host)
@@ -176,8 +176,8 @@ def test_a_mirrored_slot_waits_on_its_ready_event_and_makes_no_copy(fake_cuda):
     # no D2H: nothing was recorded or waited on the copy stream
     fake_cuda.stream.wait_stream.assert_not_called()
     assert not fake_cuda.events[0].record.called
-    # what a writer of the source waits on is the mirror's own event
-    assert done is ready
+    # no D2H copy is enqueued, so a writer of the source has nothing to wait on
+    assert done is None
     output = queue.receive()
     ready.synchronize.assert_called_once()
     assert not fake_cuda.events[0].synchronize.called

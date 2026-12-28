@@ -27,7 +27,7 @@ def mods():
     try:
         with atom_without_aiter() as load:
             yield {
-                "dflash2": load("atom.models.muse_spark_dflash2"),
+                "dflash2": load("atom.models.muse_spark.dflash2"),
                 "dba": load("atom.model_ops.attentions.dspark_block_attn"),
                 "proposer": load("atom.spec_decode.dspark_proposer"),
                 "runner": load("atom.model_engine.model_runner"),
