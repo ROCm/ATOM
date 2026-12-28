@@ -222,6 +222,11 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
         p_seq.prefill_completed = True
         p_seq.append_token(42)
         p.request_finished(p_seq)
+        local = seq_factory([6, 7])  # served on P without a remote decode
+        local.block_table = new_block_table([5])
+        local.prefill_completed = True
+        local.append_token(44)
+        p.request_finished(local)
         params = p_seq.kv_transfer_params_output
 
         d_seq = seq_factory([1, 2, 3, 4, 5])

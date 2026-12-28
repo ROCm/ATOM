@@ -903,9 +903,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
         # Claim iff we will send: the same `do_remote_decode` gate that fills
         # `_reqs_need_save`.
-        if self.is_producer and (getattr(seq, "kv_transfer_params", None) or {}).get(
-            "do_remote_decode"
-        ):
+        hands_off = self.is_producer and (
+            getattr(seq, "kv_transfer_params", None) or {}
+        ).get("do_remote_decode")
+        if hands_off:
             self._awaiting_send.add(str(seq.id))
             # A non-chunked source is published only after prefill finishes.
             # Allocation may dispatch Store loads before the P forward; caching
@@ -951,7 +952,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
-        if tracepoints.ON and self.is_producer:
+        if tracepoints.ON and hands_off:
             xfer_key = tracepoints.key(self.host_ip, self.base_handshake_port, seq.id)
             tracepoints.note(tracepoints.PD_HANDOFF, seq.id, xfer_key)
         logger.debug(

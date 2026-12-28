@@ -20,19 +20,21 @@ is and a reader qualifies it by the noting process life (`INSTANCE`: host, pid,
 start ticks). An id that crosses processes or nodes is a `key`: a P->D transfer
 is key(producer IP, producer handshake port, transfer_id). P's handoff params
 carry transfer_id to D and D echoes it in each write request (the port tells
-apart producers sharing a host). It is the producer's seq.id, or on a chunked or
-early handoff the string the request came with.
+apart producers sharing a host). transfer_id is the producer's seq.id, or on a
+chunked or early handoff the string the request came with.
 
 Kinds (readers store the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
   REQ_ADMIT      EngineCore: seq.id, tokens above its HBM prefix hit (allocated):
-                 a first admission on D receives them, any other computes them,
-                 less what an offload load brings in. Noted again when an
-                 admission is taken back or the request preempted: the last one
-                 ran
+                 the first admission of a P/D request on D receives them, any
+                 other computes them, less what an offload load brings in. Noted
+                 again when an admission is taken back or the request preempted:
+                 the last one ran
   PP_BATCH       P head: batch seq, rows (before the metadata goes to the stages)
   PP_STAGE_RECV  P stage k: batch seq, k
-  PP_STAGE_DONE  P stage k: batch seq (its forward RPC answered)
+  PP_STAGE_DONE  P stage k: batch seq (its forward RPC answered: the forward is
+                 launched, its GPU work done only where the RPC waited for the
+                 sampled ids)
   RPC_ENQ        reserved (no site in this tree)
   RPC_DEQ        reserved (no site in this tree)
   PD_SUBMIT      P stage / pd-send: xfer key, ctp << 32 | blocks (write request
@@ -63,7 +65,8 @@ along the prefill, so there is no prefill -> send -> landing chain to time.
 The Mooncake connector alone notes the PD_* kinds and D_RECV, and the base
 `Scheduler` alone REQ_ADMIT and D_FIRST (not in-process P/D's `DecodeScheduler`).
 The batch seq is the number an armed PP head sends beside each batch with
-requests (`PPStageTransport.batch_seq`, from 1); 0 while the head is not armed.
+requests (`PPStageTransport.batch_seq`, from 1); 0 while the head is not armed. It
+is unique within one server launch only, like a `seq.id`.
 """
 
 from __future__ import annotations
