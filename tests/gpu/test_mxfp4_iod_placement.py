@@ -73,7 +73,5 @@ def test_ep4_dspark_iod_placement(monkeypatch, experts, enabled):
     # lookup also checks that the scale is the one registered with the weight.
     for stage in ("w13_weight", "w2_weight"):
         w, scale = getattr(layer, stage), getattr(layer, stage + "_scale")
-        table, _, _ = iod_locality.lookup(
-            w, scale, w.shape[1], w.shape[2] * 2, 256, 128
-        )
-        assert (table is not None) is enabled, stage
+        iod_locality.lookup(w, scale, w.shape[1], w.shape[2] * 2, 256, 128)
+        assert iod_locality.is_placed(w) is enabled, stage
