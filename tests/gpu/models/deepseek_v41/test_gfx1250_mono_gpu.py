@@ -190,7 +190,7 @@ def build_runner(monkeypatch, prepare):
         "buffers": SimpleNamespace(
             T_MAX=12,
             check_catalog=lambda k: [],
-            scratch_bytes=lambda k, layers: {"outh": 0},
+            scratch_bytes=lambda layers: {"outh": 0},
         ),
         "prebuilt_co": mock.Mock(),
         "xnack": mock.Mock(),
