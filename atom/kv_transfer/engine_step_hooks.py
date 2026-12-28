@@ -15,6 +15,7 @@ from __future__ import annotations
 def kv_transfer_step_hooks(engine, config) -> tuple:
     """The step hooks for an engine with KV transfer configured."""
     from atom.kv_transfer.offload.load_wait import load_wait_hook
+    from atom.kv_transfer.pool.midforward import pool_midforward_hook
 
-    hooks = (load_wait_hook(engine, config),)
+    hooks = (load_wait_hook(engine, config), pool_midforward_hook(engine, config))
     return tuple(hook for hook in hooks if hook is not None)

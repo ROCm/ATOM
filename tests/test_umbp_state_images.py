@@ -30,9 +30,11 @@ from test_umbp_ask_async import _Jobs
 from test_umbp_l1_pool import UNIT, FakeL1, cache, make_pool, settle, toks
 
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_tier
+from atom.kv_transfer.pool.midforward import pool_midforward_hook
 from atom.kv_transfer.pool.umbp import pool as umbp_pool
 from atom.kv_transfer.pool.umbp.pool import (
     FabricFetchInDoubtError,
+    UmbpBlockPool,
     UmbpL1Pool,
     make_umbp_block_pool,
 )
@@ -40,6 +42,7 @@ from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 from atom.model_engine import block_manager as bm_module
 from atom.model_engine import pool_state_images
 from atom.model_engine.block_manager import BlockManager
+from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.page_unit_checkpoint import (
     ORPHANED,
     PagedStateCheckpointSpec,
@@ -179,6 +182,35 @@ def _spilled(model, name="p", n=16, units=3, h=0xA1):
     return pool, keys, ids
 
 
+BOUNDARY = 11
+
+
+def _two_copies(model, n, *, copy_first=False, hash_=BOUNDARY):
+    """A pool of `n` blocks with KV block `hash_` cached and an image twice:
+    spilled once, and stored again since in raw units still held, which the
+    eviction of KV `BOUNDARY` spills in turn, as `BlockManager` does. The KV
+    block is the colder one, or with `copy_first` the older copy. Returns the
+    pool, the image's keys, the older units and the newer ones."""
+    keys = [101, 102, 103]
+
+    def evicted(h):
+        if h == BOUNDARY:
+            assert pool.spill_units(new, "again", keys)
+
+    pool = make_pool(model, "p", n, raw_units=True, on_evict=evicted, grant_batch=1)
+    if not copy_first:
+        cache(pool, [hash_])
+    old = pool.reserve_units(3, "store")
+    assert pool.spill_units(old, "store", keys)
+    # Taken from the vacant blocks: neither is spent yet.
+    new = pool.reserve_units(3, "again")
+    if copy_first:
+        cache(pool, [hash_])
+    settle(pool)
+    assert pool.image_unit_slots(keys) == old and pool.lookup(hash_) != -1
+    return pool, keys, old, new
+
+
 # --- the pool's image units ---------------------------------------------------
 
 
@@ -241,6 +273,57 @@ class TestImageUnits:
         state = model.pools["p"]
         assert pool.image_unit_slots(keys) == new
         assert [state["state"][i] for i in old] == ["V"] * 3
+
+    @pytest.mark.parametrize("taken", [1, 2, 3, 4])
+    @pytest.mark.parametrize("copy_first", [False, True], ids=["block", "copy"])
+    def test_one_grant_takes_the_boundary_block_and_an_older_copy(
+        self, taken, copy_first
+    ):
+        """The block's eviction spills the image (`_two_copies`) while the
+        grant that took it is being read: what UMBP evicted there still counts
+        under the keys the image's newer units now have."""
+        model = StoreL1()
+        pool, keys, old, new = _two_copies(model, 8, copy_first=copy_first)
+        assert pool.num_free == 5
+        # The vacant block, then the cached ones, coldest first.
+        assert pool._refill(1 + taken)
+        if copy_first and taken < 4:  # the block is still here
+            left = [None] * taken + old[taken:]
+            assert pool.image_unit_slots(keys) == left
+            _held_as_seen(pool)
+            return
+        assert pool.image_unit_slots(keys) == new
+        _held_as_seen(pool)
+        settle(pool)
+        assert pool.claim_image_units(keys, "back") == new
+        _held_as_seen(pool)
+
+    def test_a_fetch_empties_the_boundary_block_and_an_older_copy(self):
+        """The same in the one call of the foreground `fetch`."""
+        model = StoreL1()
+        cache(make_pool(model, "a", 8), [1, 2, 3, 4, 5, 6])
+        pool, keys, _, new = _two_copies(model, 8)
+        model.fetch_keeps = 5  # its last copy fails: emptied, not filled
+        assert pool.fetch([1, 2, 3, 4, 5, 6], lambda i: toks(i)) == 5
+        assert pool.image_unit_slots(keys) == new
+        _held_as_seen(pool)
+
+    def test_a_block_kept_in_the_private_part_can_spend_a_boundary_block(self):
+        """Shared first: what a grant reclaims moves into the private part,
+        and the private block that takes is a boundary block. Its image is
+        spilled before the slot being kept has even left the index."""
+        model = StoreL1()
+        umbp, keys, _, new = _two_copies(model, 8, hash_=21)
+        private = BlockPool(1, on_evict=umbp._on_evict)
+        block_id = private.pop()
+        private.allocate(block_id)
+        private.publish(block_id, BOUNDARY, toks(BOUNDARY))
+        private.free(block_id)
+        pool = UmbpBlockPool(private, umbp, 1, "shared")
+        umbp._refill(umbp.num_free)
+        assert pool.blocks_kept == 1 and pool.holds(21) and not pool.holds(BOUNDARY)
+        assert umbp.image_unit_slots(keys) == new
+        _held_as_seen(umbp)
 
     def test_a_clear_forgets_every_image(self):
         pool, keys, _ = _spilled(StoreL1())
@@ -939,6 +1022,32 @@ def test_an_orphaned_image_stays_in_the_pool(pools):
     assert p.state_images.catalogue.could_serve(image)
 
 
+def test_one_grant_takes_the_boundary_block_and_the_older_copy_of_its_image(pools):
+    """An image spilled, computed again and stored again; then one admission
+    needs every free block. The boundary block it takes orphans the newer
+    image, which goes into the pool under the keys of the older copy the same
+    grant took: the pool ends with the newer one whole."""
+    bm = _p()
+    h = _turn(bm, TOKENS[:24])[4]  # its prompt-end image, 5 of 6 blocks in
+    store = bm.paged_state_checkpoints.store
+    boundary_blocks = store.records[store.lookup(h)].boundary_blocks
+    _evict_images(bm)
+    keys = bm.state_images.unit_hashes(h)
+    older = bm.kv.image_unit_slots(keys)
+    assert not store.contains(h) and None not in older
+    # A request whose KV was all here asked no pool, so nothing claimed it.
+    assert store.begin_store(h, 0, boundary_blocks)
+    store.complete_inflight()
+    newer = list(store.records[store.lookup(h)].unit_ids)
+    assert not set(newer) & set(older)
+
+    bm.kv.prepare(bm.kv.num_free)
+
+    assert bm.state_images.spills == 2 and not store.contains(h)
+    assert bm.kv.image_unit_slots(keys) == newer
+    _held_as_seen(bm.kv.umbp)
+
+
 def test_a_second_request_waits_for_the_image_the_first_brings_in(pools):
     p = _p()
     chain = _turn(p, TOKENS[:40])
@@ -1060,6 +1169,73 @@ def test_a_request_waiting_for_an_image_another_copy_dropped_asks_itself(
     assert fates["image_fetches_untried"] == int(dropped == "untried")
     assert fates["image_fetches_failed"] == 0
     assert fates["state_offload_loads_failed"] == 0
+
+
+@pytest.mark.parametrize("dp", [1, 2])
+def test_a_pair_over_one_image_gets_in_with_the_pools_work_under_a_forward(
+    pools, monkeypatch, dp
+):
+    """ATOM_POOL_MIDFORWARD: `second` waits for the image `first` asked for, so
+    neither can be scheduled until that ask gets its blocks. Under DP the dummy
+    behind the empty pass takes the answer (`PoolMidForward`); one engine sends
+    nothing behind it, so its passes take the answers themselves."""
+    for name, value in {
+        "ATOM_POOL_MIDFORWARD": "1",
+        "ATOM_POOL_ASK_ASYNC": "1",
+        "ATOM_POOL_ASK_PROBE_ONLY": "1",
+        "ATOM_POOL_EARLY_COPY": "1",
+        "ATOM_POOL_COPY_INPASS_WAIT_MS": "0",
+    }.items():
+        monkeypatch.setenv(name, value)
+    sched = Scheduler(
+        MockConfig(
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=48,
+            enable_prefix_caching=True,
+            pool_entries={"state": 4},
+            state_checkpoint_interval_tokens=-1,
+            state_rebuild=REBUILD,
+            state_checkpoint_demand=False,
+            max_num_seqs=8,
+        ),
+        state_runtime=StateRuntime(
+            transfer=StateTransfer.copy(SPEC.layout_id), checkpoint_spec=SPEC
+        ),
+    )
+    p = sched.block_manager
+    _two_images_in_the_store(p)
+    mgr = SimpleNamespace(
+        while_forward=None,
+        wake=lambda: None,
+        reply_arrived=lambda: False,
+        _pending_kv_aggregation=object(),
+    )
+    engine = SimpleNamespace(
+        label="test",
+        runner_mgr=mgr,
+        scheduler=sched,
+        pull_and_process_input_queue=lambda: False,
+        _collect_kv_transfer_progress=lambda: None,
+    )
+    config = SimpleNamespace(
+        kv_transfer_config={"kv_role": "kv_producer"},
+        parallel_config=SimpleNamespace(data_parallel_size=dp),
+    )
+    # No blocks granted ahead: a full batch's would be this whole small pool.
+    pool_midforward_hook(engine, config)._spare = 0
+    first, second = _seq(TOKENS[:40] + [7] * 8), _seq(TOKENS[:40] + [8] * 8)
+    sched.add(first)
+    sched.add(second)
+    deadline = time.monotonic() + 10
+    waited = False
+    while first.status == SequenceStatus.WAITING:
+        assert time.monotonic() < deadline, "never admitted"
+        scheduled = _prefills(sched.schedule())
+        waited |= p.state_images.waits(second)
+        if scheduled or dp > 1:
+            mgr.forward_sent()
+        time.sleep(0.001)
+    assert waited and first.num_cached_tokens == 36
 
 
 def test_a_second_ask_counts_the_first_copy_as_copied(pools):

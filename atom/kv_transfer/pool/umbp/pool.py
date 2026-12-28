@@ -77,7 +77,7 @@ import threading
 import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterable, Sequence
-from itertools import islice, pairwise
+from itertools import groupby, islice, pairwise
 from typing import Any
 
 from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
@@ -348,6 +348,9 @@ class UmbpL1Pool(KVBlockPool):
     # copying out of it.
     read_by_other_pools = True
 
+    # See `on_async_done`.
+    _async_done = None
+
     def __init__(
         self,
         client,
@@ -446,6 +449,9 @@ class UmbpL1Pool(KVBlockPool):
         # ATOM_POOL_ASK_ASYNC: owner -> `_Ask` whose probe and grant run on
         # the ask executor (`_ask_job`); `advance_asks` commits each answer.
         self._ask_async = envs.ATOM_POOL_ASK_ASYNC
+        # ATOM_POOL_ASK_PROBE_ONLY: only the probe runs there, the grant on
+        # this thread when the answer is committed (`_commit_probe`).
+        self._probe_only = self._ask_async and envs.ATOM_POOL_ASK_PROBE_ONLY
         self._asks: dict = {}
         self._ask_executor = None
         # Blocks the grants of those asks may take: UMBP may have handed them
@@ -595,6 +601,8 @@ class UmbpL1Pool(KVBlockPool):
         """A change to `block_id` that the grants of the asks in flight did not
         see (ATOM_POOL_ASK_ASYNC): recorded for each, with what the block was
         indexed under before it, for `_commit_ask`."""
+        if self._probe_only:
+            return  # no grant is out while an ask is
         h = self._content_hash(block_id)
         for ask in self._asks.values():
             ask.touched.setdefault(block_id, h)
@@ -681,6 +689,20 @@ class UmbpL1Pool(KVBlockPool):
         block.hash = -1
         block.token_ids = array.array("i")
         self._published_hashes.pop(block_id, None)
+        return gone
+
+    def _forget_all(self, block_ids: Sequence[int]) -> list[int]:
+        """`_forget` of every block one UMBP call took, in this order; the
+        hashes and image unit keys that call destroyed.
+
+        Named before any is forgotten: the eviction callback of a boundary
+        block spills its image (`spill_units`), which takes over the keys of an
+        older copy, whose units this same call may have taken too. By then
+        those say nothing here, though UMBP evicted them under their keys.
+        """
+        gone = [h for h in map(self._content_hash, block_ids) if h != -1]
+        for block_id in block_ids:
+            self._forget(block_id)
         return gone
 
     def _check_evicted(self, mine: list[int], theirs: list[bytes]) -> None:
@@ -862,8 +884,7 @@ class UmbpL1Pool(KVBlockPool):
             slots, evicted = self._reserve(count, need)
         else:
             slots, evicted = self._client.allocate(self.pool_id, count, need)
-        gone = [h for h in map(self._forget, slots) if h != -1]
-        self._check_evicted(gone, evicted)
+        self._check_evicted(self._forget_all(slots), evicted)
         self._stash.extend(slots)
         return bool(slots)
 
@@ -909,8 +930,66 @@ class UmbpL1Pool(KVBlockPool):
         return block
 
     def claim_many(self, block_ids: Iterable[int]) -> None:
+        """`claim` of each, in one loop: an admission claims every cached block
+        of its prefix (thousands) between two forwards."""
+        if self._asks and not self._probe_only:
+            for block_id in block_ids:
+                self.claim(block_id)
+            return
+        blocks, used, index = self.blocks, self._used, self._hash_to_block_id
+        granted, stash, released = self._granted, self._stash_view(), self._released
+        kind, kinds, slots = self._op_hold, self._op_kinds, self._op_slots
         for block_id in block_ids:
-            self.claim(block_id)
+            block = blocks[block_id]
+            if block_id in used:
+                block.ref_count += 1
+                continue
+            assert block.ref_count == 0
+            assert block_id not in granted and block_id not in stash
+            block.ref_count = 1
+            used.add(block_id)
+            h = block.hash
+            if h != -1 and index.get(h) == block_id:
+                self._cached_free -= 1
+                released.pop(block_id, None)
+            kinds.append(kind)
+            slots.append(block_id)
+
+    def _stash_view(self):
+        """The stash for membership tests: it is a deque, scanned per test."""
+        return frozenset(self._stash)
+
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` of each, in this order, in one loop."""
+        if self._asks and not self._probe_only:
+            for block_id in block_ids:
+                self.free(block_id)
+            return
+        blocks, used, index = self.blocks, self._used, self._hash_to_block_id
+        raw, landing, released = (
+            self._raw_unit_owner,
+            self._fetch_destinations,
+            self._released,
+        )
+        kind, kinds, slots = self._op_release, self._op_kinds, self._op_slots
+        stamp = self.stamp_release
+        for block_id in block_ids:
+            if block_id in raw or block_id in landing:
+                self.free(block_id)  # raises
+                continue
+            block = blocks[block_id]
+            block.ref_count -= 1
+            if block.ref_count:
+                continue
+            used.remove(block_id)
+            h = block.hash
+            if h != -1 and index.get(h) == block_id:
+                self._cached_free += 1
+                if stamp:
+                    released.pop(block_id, None)
+                    released[block_id] = time.monotonic()
+            kinds.append(kind)
+            slots.append(block_id)
 
     def free(self, block_id: int) -> None:
         if block_id in self._raw_unit_owner:
@@ -1117,6 +1196,8 @@ class UmbpL1Pool(KVBlockPool):
         # What UMBP destroyed to make room comes first, and on its own: a
         # fetch that stops early (a copy or a lower tier failed) has emptied
         # destinations it then did not fill, so they are not among `slots`.
+        # Each found before any is forgotten (`_forget_all`).
+        emptied = []
         for key in evicted:
             block_id = index.get(_hash(key))
             if block_id is None:
@@ -1126,7 +1207,8 @@ class UmbpL1Pool(KVBlockPool):
                     f"UMBP pool {self.pool_id}: local view diverged "
                     f"(UMBP evicted a block this view does not hold free)"
                 )
-            self._forget(block_id)
+            emptied.append(block_id)
+        self._forget_all(emptied)
         for i, block_id in enumerate(slots):
             h = hashes[i]
             current = index.get(h)
@@ -1218,6 +1300,35 @@ class UmbpL1Pool(KVBlockPool):
             return False
         chosen, stale = self._choose_image(candidates, available)
         probed = time.perf_counter()
+        return self._grant_and_copy(
+            owner,
+            keys,
+            hashes,
+            tokens_of,
+            image,
+            candidates,
+            (available, chosen, stale),
+            asked,
+            probed,
+        )
+
+    def _grant_and_copy(
+        self,
+        owner: Hashable,
+        keys: list[bytes],
+        hashes: Sequence[int],
+        tokens_of: Callable[[int], array.array],
+        image,
+        candidates,
+        answer,
+        asked: float,
+        probed: float,
+    ) -> bool:
+        """The rest of an ask on the scheduler's thread once its probe
+        answered (`answer`: the leading run available, the image chosen, those
+        found short): get the blocks, sent after every hold and release made
+        here so far, and start the copy. True when one started."""
+        available, chosen, stale = answer
         for h in stale:
             image.lost(h, "stale")
         room = self.num_free - len(self._stash) - len(self._granted)
@@ -1482,6 +1593,7 @@ class UmbpL1Pool(KVBlockPool):
             asking,
             leg,
         )
+        self._watch(future)
 
     # -- ATOM_POOL_ASK_ASYNC: the ask off the scheduler's thread ------------ #
     # An ask is two RPCs: the probe of what other pools hold, then the grant
@@ -1510,7 +1622,8 @@ class UmbpL1Pool(KVBlockPool):
         # An image's units come on top of the KV, the most any candidate needs.
         units = max((len(c.missing) for c in candidates), default=0)
         reserved = min(len(keys) + units, room)
-        self._reserving += reserved
+        if not self._probe_only:
+            self._reserving += reserved
         ask = _Ask(
             keys=keys,
             hashes=list(hashes),
@@ -1519,17 +1632,26 @@ class UmbpL1Pool(KVBlockPool):
             generation=self._clear_generation,
             # Deferred and not yet sent: UMBP may apply them on either side
             # of the grant, as it may whatever changes here from now on.
-            touched={s: self._content_hash(s) for s in set(self._op_slots)},
+            touched=(
+                {}
+                if self._probe_only
+                else {s: self._content_hash(s) for s in set(self._op_slots)}
+            ),
             image=image,
             candidates=candidates,
         )
         self._asks[owner] = ask
-        if image is None:
+        if self._probe_only:
+            ask.future = self._ask_executor_pool().submit(
+                self._probe_job, keys, candidates
+            )
+        elif image is None:
             ask.future = self._ask_executor_pool().submit(self._ask_job, keys, reserved)
         else:
             ask.future = self._ask_executor_pool().submit(
                 self._ask_job, keys, reserved, image, candidates
             )
+        self._watch(ask.future)
         ask.submit_seconds = time.perf_counter() - asked
 
     def _ask_job(self, keys: list[bytes], room: int, image=None, candidates=()):
@@ -1561,14 +1683,82 @@ class UmbpL1Pool(KVBlockPool):
             None if image is None else (chosen, stale, n, units),
         )
 
-    def advance_asks(self) -> None:
+    def _probe_job(self, keys: list[bytes], candidates=()):
+        """On the ask executor with ATOM_POOL_ASK_PROBE_ONLY: what other pools
+        hold of `keys`, and the image to bring. Takes and evicts nothing."""
+        started = time.perf_counter()
+        try:
+            available = self._probe(keys)
+        except RuntimeError as exc:
+            return None, exc, time.perf_counter() - started
+        chosen, stale = self._choose_image(candidates, available)
+        return (available, chosen, stale), None, time.perf_counter() - started
+
+    def _commit_probe(self, owner: Hashable, ask: _Ask) -> None:
+        """The answer of an ATOM_POOL_ASK_PROBE_ONLY ask, on this thread: the
+        grant is made here, so UMBP sees it after every hold and release this
+        pool made before it and none in between. A grant beside them evicts
+        blocks a request here has just claimed or refreshed, which leaves a
+        hole in that prefix, and hands out blocks this view still counts."""
+        committing = time.perf_counter()
+        answer, error, probe_s = ask.future.result()
+        self.offthread_probe_seconds += probe_s
+        if error is not None:
+            self._take_image_leg(ask.image, ask.candidates, None, 0, 0)
+            self._note_probe_failure(owner, error)
+            return
+        if ask.abandoned or ask.generation != self._clear_generation:
+            for candidate in ask.candidates:
+                ask.image.lost(candidate.prefix_hash, "abandoned")
+            self._unclaim(ask.candidates)
+            return
+        before = committing - ask.submit_seconds
+        started = self._grant_and_copy(
+            owner,
+            ask.keys,
+            ask.hashes,
+            ask.tokens_of,
+            ask.image,
+            ask.candidates,
+            answer,
+            before,
+            committing,
+        )
+        # For `fetch_size` until its request is admitted or gone
+        # (`release_landed`), as `_commit_ask` keeps it.
+        self._given[owner] = (
+            (self.fetch_size(owner), self.fetch_image_units(owner))
+            if started
+            else (0, 0)
+        )
+
+    def copies_in_flight(self) -> int:
+        return len(self._asks) + len(self._fetches)
+
+    def advance_asks(self, grants: bool = True) -> None:
         """Commit the asks whose probe and grant have answered: the copies of
         those that got blocks start here. Called at each pass's poll and by
-        the PP head while its pipeline is full."""
+        the PP head while its pipeline is full. Not ``grants``: only those that
+        need no block, whose requests this very pass can admit."""
         if not self._asks:
             return
-        for owner in [o for o, ask in self._asks.items() if ask.future.done()]:
-            self._commit_ask(owner, self._asks.pop(owner))
+        done = [o for o, ask in self._asks.items() if ask.future.done()]
+        if not grants:
+            done = [o for o in done if self._needs_no_grant(self._asks[o])]
+        for owner in done:
+            commit = self._commit_probe if self._probe_only else self._commit_ask
+            commit(owner, self._asks.pop(owner))
+
+    def _needs_no_grant(self, ask: _Ask) -> bool:
+        """Whether an answered ATOM_POOL_ASK_PROBE_ONLY ask copies nothing: no
+        pool has more of the prefix, the probe failed, or its request is gone."""
+        if not self._probe_only:
+            return False
+        answer, error, _ = ask.future.result()
+        if ask.abandoned or error is not None:
+            return True
+        available, chosen, _ = answer
+        return available <= 0 and chosen is None
 
     def _commit_ask(self, owner: Hashable, ask: _Ask) -> None:
         committing = time.perf_counter()
@@ -1751,6 +1941,13 @@ class UmbpL1Pool(KVBlockPool):
                 f"by UMBP {sum(theirs.values())})"
             )
 
+    def on_async_done(self, callback: Callable[[], None]) -> None:
+        self._async_done = callback
+
+    def _watch(self, future) -> None:
+        if (done := self._async_done) is not None:
+            future.add_done_callback(lambda _: done())
+
     def cancel_fetch(self, owner: Hashable) -> None:
         """`owner` no longer needs its prefix: an ask still in flight starts no
         copy, and its blocks go back. A copy already running lands as before."""
@@ -1830,14 +2027,17 @@ class UmbpL1Pool(KVBlockPool):
             wait((future,), timeout=timeout_s)
         return future.done()
 
-    def poll_fetches(self, new_pass: bool = True) -> None:
+    def poll_fetches(self, new_pass: bool = True, hold_asks: bool = False) -> None:
         """Index what finished copies brought in; release the rest."""
         self._check_fetch_state()
         if new_pass:
             self._pass += 1
             if self._landed:
                 self._expire_landed()
-        self.advance_asks()
+        # `hold_asks`: the pass has work without them, and the forward it sends
+        # takes their answers (`PoolMidForward`): a grant evicts at UMBP, up to
+        # hundreds of ms, with no forward running here.
+        self.advance_asks(grants=not hold_asks)
         if not self._fetches:
             return
         done = [o for o, entry in self._fetches.items() if entry[0].done()]
@@ -2746,8 +2946,28 @@ class UmbpBlockPool(KVBlockPool):
         return self.private.claim(block_id)
 
     def claim_many(self, block_ids: Iterable[int]) -> None:
-        for block_id in block_ids:
-            self.claim(block_id)
+        for umbp, ids in self._runs(block_ids):
+            if umbp:
+                self.umbp.claim_many(ids)
+            else:
+                for block_id in ids:
+                    self.private.claim(block_id)
+
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        for umbp, ids in self._runs(block_ids):
+            if umbp:
+                self.umbp.free_many(ids)
+            else:
+                for block_id in ids:
+                    self.private.free(block_id)
+
+    def _runs(self, block_ids: Iterable[int]):
+        """`block_ids` cut into runs that lie in one part, in order, with that
+        part's own ids."""
+        offset = self.offset
+        for umbp, run in groupby(block_ids, self._is_umbp):
+            ids = list(run)
+            yield umbp, [i - offset for i in ids] if umbp else ids
 
     def free(self, block_id: int) -> None:
         if self._is_umbp(block_id):
@@ -2852,11 +3072,18 @@ class UmbpBlockPool(KVBlockPool):
     def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
         return self.umbp.wait_fetch(owner, timeout_s)
 
-    def poll_fetches(self, new_pass: bool = True) -> None:
-        self.umbp.poll_fetches(new_pass)
+    def poll_fetches(self, new_pass: bool = True, hold_asks: bool = False) -> None:
+        self.umbp.poll_fetches(new_pass, hold_asks)
+
+    def copies_in_flight(self) -> int:
+        """Requests with an ask or a copy that has not landed."""
+        return self.umbp.copies_in_flight()
 
     def advance_asks(self) -> None:
         self.umbp.advance_asks()
+
+    def on_async_done(self, callback: Callable[[], None]) -> None:
+        self.umbp.on_async_done(callback)
 
     def cancel_fetch(self, owner: Hashable) -> None:
         self.umbp.cancel_fetch(owner)
