@@ -67,6 +67,7 @@ class PPEngineCoreProc(EngineCore):
             pc.pp_meta_addrs,
             pc.pp_token_addr,
             kv_status_addr=getattr(pc, "pp_kv_status_addr", ""),
+            max_inflight=self.pp_max_inflight,
         )
         self._in_flight: deque = deque()
         # Stage load terminals land any time: the head also polls between launches.

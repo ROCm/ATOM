@@ -60,6 +60,8 @@ class PPStageTransport:
             terminals (`PPKVStatusPusher`, stage 0's included). The head binds a
             PULL socket; each sender connects a PUSH socket. Empty = disabled.
         ctx: optional shared zmq.Context (one is created if omitted).
+        max_inflight: batches the head keeps in flight (`pp_max_inflight`), so
+            the block-table codec keeps a request's row across them.
     """
 
     def __init__(
@@ -70,6 +72,7 @@ class PPStageTransport:
         token_addr: str,
         kv_status_addr: str = "",
         ctx: zmq.Context | None = None,
+        max_inflight: int = 0,
     ):
         assert pp_size >= 2, "PPStageTransport is only used when pp_size >= 2"
         assert len(meta_addrs) == pp_size
@@ -87,7 +90,9 @@ class PPStageTransport:
         self._kv_status_recv: zmq.Socket | None = None
         self._kv_status_send: zmq.Socket | None = None
         # Every stage reads the fan-out in order, so one encoder serves them all.
-        self._tables_out = BlockTableDeltaEncoder() if self.is_head else None
+        self._tables_out = (
+            BlockTableDeltaEncoder(max_inflight) if self.is_head else None
+        )
         self._tables_in = None if self.is_head else BlockTableDeltaDecoder()
 
         if self.is_head:
@@ -119,7 +124,7 @@ class PPStageTransport:
     def send_metadata(self, batch: Any) -> None:
         """Head: broadcast the scheduled batch to every downstream stage."""
         # A batch without requests (connector metadata only) leaves the codec alone.
-        if getattr(batch, "req_ids", None):
+        if batch.req_ids:
             batch = self._tables_out.encode(batch)
         payload = pickle.dumps(batch)
         for sock in self._meta_send:
@@ -156,7 +161,7 @@ class PPStageTransport:
         if timeout_ms is not None and not self._meta_recv.poll(timeout_ms):
             return None
         batch = pickle.loads(self._meta_recv.recv())
-        if getattr(batch, "req_ids", None):
+        if batch.req_ids:
             batch = self._tables_in.decode(batch)
         return batch
 

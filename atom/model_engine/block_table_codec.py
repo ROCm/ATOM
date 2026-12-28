@@ -43,20 +43,20 @@ FORWARD_RPC = "forward"
 
 _I32 = np.dtype(np.int32)
 
-# Both sides keep a request's row for this many batches after the last one
-# that carried it, by the same rule, so a request that skips batches still
-# travels as appends. Pipeline parallelism keeps up to `pp_max_inflight`
+# Both sides keep a request's row for at least this many batches after the
+# last one that carried it, by the same rule, so a request that skips batches
+# still travels as appends. Pipeline parallelism keeps up to `pp_max_inflight`
 # batches in flight, and a request decodes in at most one of them, so
-# consecutive batches hold different requests.
-# shortcut: fixed, covers pp_max_inflight <= 16; a longer gap sends whole rows.
+# consecutive batches hold different requests; the encoder widens its window
+# to cover them and each delta tells the decoder the window it was built with.
 KEEP_BATCHES = 16
 
 
-def _forget_old(entries, history, seq, req_ids):
+def _forget_old(entries, history, seq, req_ids, keep):
     """Record that delta `seq` carried `req_ids`; drop each request whose last
-    delta was the one KEEP_BATCHES before it."""
+    delta was the one `keep` before it."""
     history.append((seq, req_ids))
-    if len(history) > KEEP_BATCHES:
+    while len(history) > keep:
         old_seq, old_ids = history.popleft()
         for req_id in old_ids:
             entry = entries.get(req_id)
@@ -75,12 +75,14 @@ class BlockTableDelta:
 
     `seq` numbers the encoder's deltas. The rows are relative to the delta
     before, so a decoder that missed one raises instead of reading stale ids.
+    `keep` is the encoder's window (`_forget_old`), which the decoder follows.
     """
 
     base_lengths: np.ndarray  # int32[num_rows]
     tail_offsets: np.ndarray  # int32[num_rows + 1]
     tail_values: np.ndarray  # int32[tail_offsets[-1]]
     seq: int
+    keep: int = KEEP_BATCHES
 
 
 class BlockTableDeltaEncoder:
@@ -90,9 +92,12 @@ class BlockTableDeltaEncoder:
     were last told, so it must see every forward on that channel and no other.
     """
 
-    def __init__(self):
+    def __init__(self, max_inflight: int = 0):
+        # A request in one of `max_inflight` batches in flight is absent from
+        # the others, so its next batch is up to `max_inflight` deltas later.
+        self._keep = max(KEEP_BATCHES, max_inflight + 1)
         # req_id -> (version, length, seq) as last published to the workers,
-        # kept KEEP_BATCHES deltas (`_forget_old`).
+        # kept `self._keep` deltas (`_forget_old`).
         self._published: dict[int, tuple[int, int, int]] = {}
         self._history: deque = deque()
         self._full_send_reason: str | None = None
@@ -164,11 +169,12 @@ class BlockTableDeltaEncoder:
                 else np.empty(0, dtype=_I32)
             ),
             seq=seq,
+            keep=self._keep,
         )
         # Published only once the encoded batch exists: if building it raises,
         # the workers were told nothing and the cache must not claim otherwise.
         self._published.update(published)
-        _forget_old(self._published, self._history, seq, list(published))
+        _forget_old(self._published, self._history, seq, list(published), self._keep)
         self._seq = seq
         self._full_send_reason = None
         return wire_batch
@@ -264,6 +270,6 @@ class BlockTableDeltaDecoder:
 
         batch.block_tables = rows
         self._rows.update(cached)
-        _forget_old(self._rows, self._history, delta.seq, list(cached))
+        _forget_old(self._rows, self._history, delta.seq, list(cached), delta.keep)
         self._seq = delta.seq
         return batch

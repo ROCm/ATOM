@@ -220,7 +220,7 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
         lambda *a, **k: SimpleNamespace(export_handle=lambda: None),
     )
     monkeypatch.setattr(async_proc_module, "init_exit_handler", lambda mgr: None)
-    monkeypatch.setattr(async_proc_module, "BlockTableDeltaEncoder", lambda: None)
+    monkeypatch.setattr(async_proc_module, "BlockTableDeltaEncoder", lambda *a: None)
     monkeypatch.setattr("atexit.register", lambda *a, **k: None)
     for name in (
         "process_output_sockets",

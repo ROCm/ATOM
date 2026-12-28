@@ -388,7 +388,12 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
-        self._stop_all_on_rank_death = peers_share_memory(config)
+        # A pipeline stage that dies leaves the head waiting on batches no
+        # stage will finish, so it stops the whole pipeline too.
+        self._stop_all_on_rank_death = (
+            peers_share_memory(config)
+            or getattr(config, "pipeline_parallel_size", 1) > 1
+        )
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count
@@ -2903,14 +2908,17 @@ class CoreManager:
 
     def _on_engine_rank_dead(self, dp_rank: int) -> None:
         """Mark the manager unhealthy, then stop the dead rank -- or, where the
-        engines read each other's memory (`peers_share_memory`), every rank."""
+        engines read each other's memory (`peers_share_memory`) or form one
+        pipeline, every rank."""
         self._engine_failed.set()
+        if self._closed:
+            return  # close() is already stopping every rank
         if not self._stop_all_on_rank_death:
             self._shutdown_engine_core_rank(dp_rank)
             return
         logger.error(
-            f"{self.label}: DP rank {dp_rank} died; stopping every engine, as "
-            f"each reads the others' memory"
+            f"{self.label}: engine {dp_rank} died; stopping every engine, as "
+            f"none can run without it"
         )
         for rank in range(len(self.input_sockets)):
             self._shutdown_engine_core_rank(rank)

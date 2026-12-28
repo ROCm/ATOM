@@ -378,7 +378,9 @@ def test_engine_initializes_tracing_before_ready(monkeypatch):
 
     failure_callbacks = []
 
-    def runner_manager(*args, local_proc_num, on_worker_failure, kv_progress_event):
+    def runner_manager(
+        *args, local_proc_num, on_worker_failure, kv_progress_event, **_
+    ):
         assert kv_progress_event is not None
         failure_callbacks.append(on_worker_failure)
         return SimpleNamespace(call_func=call)

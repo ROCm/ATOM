@@ -82,6 +82,7 @@ def _bare_manager(cls, **kwargs):
             asyncio_mode=kwargs.get("asyncio_mode", False),
             kv_events_config=KVEventsConfig(),
             enable_dwdp=kwargs.get("enable_dwdp", False),
+            pipeline_parallel_size=kwargs.get("pp", 1),
         ),
         label=cls.__name__,
         local_engine_count=kwargs.get("local_engine_count", 2),
@@ -212,10 +213,13 @@ class OutputThreadStateTest(unittest.TestCase):
 
 class RankDeathTest(unittest.TestCase):
     """One engine's death stops only that engine -- except under DWDP, where
-    every engine reads the others' experts and all of them must stop."""
+    every engine reads the others' memory, and under pipeline parallelism,
+    where no stage runs without the others: there all of them must stop."""
 
-    def _manager(self, enable_dwdp):
-        mgr = _bare_manager(CoreManager, local_engine_count=4, enable_dwdp=enable_dwdp)
+    def _manager(self, enable_dwdp, pp=1):
+        mgr = _bare_manager(
+            CoreManager, local_engine_count=4, enable_dwdp=enable_dwdp, pp=pp
+        )
         self.addCleanup(mgr.ctx.term)
         mgr.input_sockets = [object()] * 4
         stopped = []
@@ -243,6 +247,19 @@ class RankDeathTest(unittest.TestCase):
             self._send_shutdown_from_rank(mgr, 2)
             self.assertFalse(mgr.is_healthy())
             self.assertEqual(stopped, expected)
+
+    def test_a_pipeline_stage_that_reports_its_death_stops_every_stage(self):
+        """The head would otherwise wait on batches no stage will finish."""
+        mgr, stopped = self._manager(enable_dwdp=False, pp=4)
+        self._send_shutdown_from_rank(mgr, 2)
+        self.assertFalse(mgr.is_healthy())
+        self.assertEqual(stopped, [0, 1, 2, 3])
+
+    def test_a_death_reported_during_close_stops_nothing_more(self):
+        mgr, stopped = self._manager(enable_dwdp=False, pp=4)
+        mgr._closed = True
+        mgr._on_engine_rank_dead(2)
+        self.assertEqual(stopped, [])
 
     def test_a_killed_engine_process_stops_every_rank_under_dwdp(self):
         # SIGKILL leaves no SHUTDOWN frame; only the process exit says so.
