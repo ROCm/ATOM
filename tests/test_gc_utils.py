@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import gc
 import json
+import threading
+import time
+import weakref
 
 import pytest
 
@@ -50,7 +53,7 @@ def _leave_gc_as_found():
     thresholds = gc.get_threshold()
     baseline, warned = gc_utils._reclaim_baseline, gc_utils._reclaim_warned
     yield
-    gc.unfreeze()
+    unfreeze_gc_heap()  # ends a refreeze thread too
     gc.collect()
     gc.set_threshold(*thresholds)
     gc_utils._reclaim_baseline, gc_utils._reclaim_warned = baseline, warned
@@ -286,6 +289,45 @@ def test_the_env_gate_turns_it_off(monkeypatch):
     before = gc.get_freeze_count()
     freeze_gc_heap("test")
     assert gc.get_freeze_count() == before
+
+
+def test_what_comes_to_live_later_is_frozen_within_an_interval(monkeypatch):
+    """A running request's token list must leave the collector's reach without
+    anybody freezing by hand, and its memory must still go with its last
+    reference."""
+    monkeypatch.setenv("ATOM_GC_REFREEZE_S", "0.02")
+    freeze_gc_heap("test")
+
+    class Prompt(list):
+        pass
+
+    prompt = Prompt(range(1000))
+    deadline = time.monotonic() + 5
+    while any(o is prompt for o in gc.get_objects()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not any(o is prompt for o in gc.get_objects())
+    gone = weakref.ref(prompt)
+    del prompt
+    assert gone() is None
+
+
+def test_unfreezing_ends_the_further_freezes(monkeypatch):
+    monkeypatch.setenv("ATOM_GC_REFREEZE_S", "0.01")
+    freeze_gc_heap("test")
+    unfreeze_gc_heap()
+    names = [t.name for t in threading.enumerate()]
+    for _ in range(100):
+        if "gc-refreeze" not in names:
+            break
+        time.sleep(0.02)
+        names = [t.name for t in threading.enumerate()]
+    assert "gc-refreeze" not in names
+
+
+def test_no_env_means_one_freeze_only(monkeypatch):
+    monkeypatch.delenv("ATOM_GC_REFREEZE_S", raising=False)
+    freeze_gc_heap("test")
+    assert "gc-refreeze" not in [t.name for t in threading.enumerate()]
 
 
 class _Counted:

@@ -11,8 +11,14 @@ and HIP graph allocations made then find nothing left, and hipMalloc near a full
 (LLM-Booster#564). A per-process fraction stops the cache that much earlier: past it the allocator frees its
 unused blocks and retries (an OOM error, not a hang, if live tensors alone pass it), so the device keeps
 `headroom` GiB beside what lives outside torch now.
+
+At the cap the allocator frees in the middle of a forward, where live tensors hold pieces of most segments: a
+Kimi-K3.1 prefill stage had 12 GiB in pieces, wanted 1.1 and ended with an OOM error. An eager server therefore
+gives its cache back a little earlier, right after a launch, when no temporary of the forward is live and whole
+segments go (`early_limit`). Either way it waits for the work launched.
 """
 
+import functools
 import logging
 
 from atom.utils import envs
@@ -87,15 +93,64 @@ def apply(
     return fraction
 
 
+def apply_absolute(cap_gib: float, device=None) -> float:
+    """Cap torch's cache at `cap_gib` GiB (`ATOM_TORCH_CAP_GIB`), whatever the device
+    reports as free; return the fraction.
+
+    `apply` counts what lives outside torch from `mem_get_info`. Beside a 1.3 TiB host
+    pool that reported 1.6 TiB free on a 288 GiB device: outside came out negative, and
+    the cap 12 GiB too high for the server to keep running under it."""
+    import torch
+
+    _, total = torch.cuda.mem_get_info(device)
+    if cap_gib * GIB > total:
+        raise ValueError(
+            f"ATOM_TORCH_CAP_GIB={cap_gib:g} is more than the device's {total / GIB:.2f} GiB"
+        )
+    fraction = cap_gib * GIB / total
+    torch.cuda.set_per_process_memory_fraction(fraction, device)
+    logger.info(
+        "Torch allocator capped at %.2f GiB (%.4f of %.2f GiB), %.2f GiB reserved now "
+        "(ATOM_TORCH_CAP_GIB)",
+        cap_gib,
+        fraction,
+        total / GIB,
+        torch.cuda.memory_reserved(device) / GIB,
+    )
+    return fraction
+
+
+def early_limit(fraction: float | None, device=None) -> int | None:
+    """Reserved bytes past which an eager server gives its unused cache back between
+    two forwards: `ATOM_TORCH_CAP_EARLY_GIB` below the cap. None without a cap."""
+    if fraction is None or envs.ATOM_TORCH_CAP_EARLY_GIB <= 0:
+        return None
+    import torch
+
+    _, total = torch.cuda.mem_get_info(device)
+    return int(fraction * total - envs.ATOM_TORCH_CAP_EARLY_GIB * GIB)
+
+
+def gives_unused_cache_back(forward):
+    """Between two forwards, once torch holds more than the runner's
+    `torch_early_limit`, give its unused memory back (`early_limit`)."""
+
+    @functools.wraps(forward)
+    def wrapped(runner, batch):
+        out = forward(runner, batch)
+        if runner.torch_early_limit is not None:
+            import torch
+
+            if torch.cuda.memory_reserved() > runner.torch_early_limit:
+                torch.cuda.empty_cache()
+        return out
+
+    return wrapped
+
+
 def lift(device=None) -> None:
     """Lift a cap an earlier capture set (the switch on): no cap while capturing."""
     if envs.ATOM_TORCH_CAP_HEADROOM_GIB > 0:
         import torch
 
         torch.cuda.set_per_process_memory_fraction(1.0, device)
-
-
-def warn_unapplied(why: str) -> None:
-    """Say so when the switch is set in a process that never applies it."""
-    if envs.ATOM_TORCH_CAP_HEADROOM_GIB > 0:
-        logger.warning("ATOM_TORCH_CAP_HEADROOM_GIB is set, but %s: no torch cap", why)

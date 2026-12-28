@@ -16,6 +16,7 @@ acyclic, so reference counting takes it.
 
 import gc
 import logging
+import threading
 import time
 import types
 
@@ -153,7 +154,40 @@ def freeze_gc_heap(context: str) -> int:
     logger.info(
         "[gc] %s: froze %d objects (%d already frozen)", context, total - before, before
     )
+    _start_refreeze(context)
     return total
+
+
+# Set to end the thread `_start_refreeze` started.
+_refreeze_ends: threading.Event | None = None
+
+
+def _start_refreeze(context: str) -> None:
+    """Under ``ATOM_GC_REFREEZE_S``, freeze again every so many seconds what has
+    come to live since.
+
+    The startup freeze leaves out the requests, and with long prompts they are
+    the heap: a collection visits every element of a list, so 300 waiting prompts
+    of 127K token ids cost 150 ms a gen-2 pass and as much for a gen-1 pass that
+    finds them young. In a pipeline's head that is a stop of all scheduling, some
+    of them longer than a forward. Frozen, a prompt is visited once or not at all
+    and still goes by its reference count; what is given up is a cycle that
+    becomes garbage later than one interval after it was made.
+    """
+    from atom.utils import envs
+
+    global _refreeze_ends
+    every = envs.ATOM_GC_REFREEZE_S
+    if every <= 0 or _refreeze_ends is not None:
+        return
+    ends = _refreeze_ends = threading.Event()
+
+    def again() -> None:
+        while not ends.wait(every):
+            gc.freeze()
+
+    threading.Thread(target=again, name="gc-refreeze", daemon=True).start()
+    logger.info("[gc] %s: freezing again every %.2f s", context, every)
 
 
 def unfreeze_gc_heap() -> None:
@@ -161,6 +195,10 @@ def unfreeze_gc_heap() -> None:
     frozen object is invisible to the collector, so an engine destroyed inside
     a live interpreter would leave its weights and KV cache unreachable *and*
     uncollectable, which presents as a GPU memory leak."""
+    global _refreeze_ends
+    if _refreeze_ends is not None:
+        _refreeze_ends.set()
+        _refreeze_ends = None
     frozen = gc.get_freeze_count()
     if frozen:
         logger.info("[gc] unfroze %d objects", frozen)

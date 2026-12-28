@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
+import atexit
 import contextlib
 import copy
 import dataclasses
@@ -11,10 +12,12 @@ import json
 import logging
 import multiprocessing
 import os
+import queue
 import signal
 import socket
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -1053,6 +1056,51 @@ def _patch_torch_dynamo_metrics_config_logging() -> None:
 _CONSOLE_HANDLER_NAME = "atom.console"
 
 
+class ThreadedConsoleHandler(logging.StreamHandler):
+    """The console handler of `ATOM_LOG_THREAD`: a line is made where it is logged
+    and written by a thread of this handler's own, in the same order.
+
+    A write waits while the disk behind the log is busy, and it gives up the
+    interpreter's lock, which every other Python thread may then take first. The
+    scheduler logs in every step: beside a KV store that spills to the same disk
+    a line held a prefill head for 10 ms and more. Lines not written yet are
+    lost if the process is killed.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._records: queue.SimpleQueue = queue.SimpleQueue()
+        self._writer: tuple[int, threading.Thread] | None = None
+        atexit.register(self.drain)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            # Its arguments may change once the caller goes on.
+            record.msg, record.args = record.getMessage(), None
+        except (TypeError, ValueError, KeyError):
+            self.handleError(record)  # as `StreamHandler.emit`: not the caller's
+            return
+        if self._writer is None or self._writer[0] != os.getpid():  # or forked
+            self._records = queue.SimpleQueue()
+            thread = threading.Thread(
+                target=self._write, args=(self._records,), name="atom-log", daemon=True
+            )
+            self._writer = (os.getpid(), thread)
+            thread.start()
+        self._records.put(record)
+
+    def _write(self, records: queue.SimpleQueue) -> None:
+        while (record := records.get()) is not None:
+            super().emit(record)
+
+    def drain(self, timeout_s: float = 2.0) -> None:
+        """Write what is queued and end the thread; a later line starts another."""
+        writer, self._writer = self._writer, None
+        if writer is not None and writer[0] == os.getpid():
+            self._records.put(None)
+            writer[1].join(timeout_s)
+
+
 def _root_has_no_handler(record: logging.LogRecord) -> bool:
     """Let atom's console handler print only while nothing on the root logger
     would; a NullHandler there prints nothing, so it does not count."""
@@ -1097,10 +1145,14 @@ def getLogger():
         # ATOM and the EngineCore / ModelRunner processes it spawns -- atom's
         # console handler prints. The check runs per record, so a root handler
         # installed after this import (basicConfig() in a main()) takes over.
-        console_handler = logging.StreamHandler()
+        from atom.utils import envs as _envs
+
+        threaded = _envs.ATOM_LOG_THREAD
+        console_handler = (
+            ThreadedConsoleHandler() if threaded else logging.StreamHandler()
+        )
         console_handler.set_name(_CONSOLE_HANDLER_NAME)
         console_handler.addFilter(_root_has_no_handler)
-        from atom.utils import envs as _envs
 
         if _envs.ATOM_LOG_MORE:
             formatter = logging.Formatter(
