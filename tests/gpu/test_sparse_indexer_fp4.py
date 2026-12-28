@@ -1033,3 +1033,174 @@ def test_hip_writer_adapter_preserves_outputs_and_dcp_semantics(
         assert "q_scale_out" not in kwargs and "kv_cache_scale" not in kwargs
     assert kwargs["compute_all_q_rope"] == (layout == "opus" or dcp > 1)
     assert kwargs["scale_layout"] == layout and kwargs["rope_dim"] == rope
+
+
+class _LoopbackNic:
+    """Mooncake's RDMA write without Mooncake: copy each descriptor between
+    the device tensors that hold its addresses."""
+
+    def __init__(self, tensors):
+        self.spans = [(t.data_ptr(), t.view(torch.uint8).view(-1)) for t in tensors]
+        self.labels = []
+
+    def _at(self, addr, num_bytes):
+        for base, flat in self.spans:
+            if base <= addr and addr + num_bytes <= base + flat.numel():
+                return flat[addr - base : addr - base + num_bytes]
+        raise AssertionError(f"address {addr:#x}+{num_bytes} outside every buffer")
+
+    def write(
+        self, _target, src, dst, sizes, _req, label, *, engine=None, deadline=None
+    ):
+        for s, d, n in zip(src, dst, sizes):
+            self._at(d, n).copy_(self._at(s, n))
+        # Synchronous like the real write: the staging slot is reused next.
+        torch.cuda.current_stream().synchronize()
+        self.labels.append(label)
+        return True
+
+
+@gfx950
+@pytest.mark.parametrize("dcp_rank", [0, 1, 2, 3])
+def test_pd_fp4_index_planes_land_the_shard_the_consumer_writer_writes(
+    single_dcp_rank, dcp_rank
+):
+    """P/D of the FP4 index, P unsharded (DCP1), D DCP4 interleave 1.
+
+    The producer's writer fills its paged FP4 data and e8m0 planes for a
+    prompt; the real `AiterMLAMetadataBuilder` publishes them and builds the
+    index staging; the real Mooncake connector stages both planes onto rank
+    `dcp_rank`'s shard plan and writes them through a loopback NIC. What lands
+    on D must be byte-for-byte what D's own writer writes for the tokens that
+    rank owns (token `t` at local token `t // 4` where `t % 4 == dcp_rank`),
+    rows past the prompt zero -- so a misplaced row, a scale swizzle
+    applied wrong or a scale left behind all fail here.
+    """
+    import threading
+
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+    from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
+    from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    dcp_size, seed = 4, 11
+    src_ids, dst_ids = [6, 1, 4, 0, 7], [3, 0]
+    num_src_blocks, num_dst_blocks = 8, 4
+    prompt_len = len(src_ids) * _BLOCK - 17
+    token = torch.arange(prompt_len, device="cuda")
+
+    # Producer: the prompt's blocks, written by the production writer.
+    src_table = torch.tensor(src_ids, device="cuda")
+    p_slots = src_table[token // _BLOCK] * _BLOCK + token % _BLOCK
+    torch.manual_seed(seed)
+    *_, p_cache, p_scale = _fused_fp4(p_slots, token, num_src_blocks)
+    # Consumer reference: the same rows, written by D's writer to its shard.
+    dst_table = torch.tensor(dst_ids, device="cuda")
+    local = token // dcp_size
+    d_slots = torch.where(
+        token % dcp_size == dcp_rank,
+        dst_table[local // _BLOCK] * _BLOCK + local % _BLOCK,
+        -1,
+    )
+    torch.manual_seed(seed)
+    *_, want_cache, want_scale = _fused_fp4(d_slots, token, num_dst_blocks)
+
+    pool = MlaKvPool(
+        layers=1,
+        block_size=_BLOCK,
+        entry_dim=8,
+        kv_dtype=torch.bfloat16,
+        index_layers=1,
+        index_rows_per_block=_BLOCK,
+        index_head_dim=HEAD_DIM,
+        index_fp4=True,
+    )
+    pool.allocate(num_src_blocks, device)
+    pool.layer("index", 0).copy_(p_cache)
+    pool.layer("index_scale", 0).copy_(p_scale)
+    pool.layer("kv", 0).view(torch.uint8).random_(0, 256)
+    builder = AiterMLAMetadataBuilder.__new__(AiterMLAMetadataBuilder)
+    builder.model_runner = SimpleNamespace(
+        config=SimpleNamespace(
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
+            kv_transfer_config={
+                "kv_connector": "mooncake",
+                "kv_role": "kv_producer",
+                "num_worker_threads": 1,
+            },
+            kv_cache_block_size=_BLOCK,
+            index_cache_layout="preshuffle",
+            hf_config=SimpleNamespace(num_hidden_layers=1, index_head_dim=HEAD_DIM),
+        )
+    )
+    builder.kv_pool = pool
+    builder._indexer_fp4 = True
+    builder.dcp_world_size = 1
+    transfer = builder.get_kv_transfer_tensors()
+    transfer.set_block_count(num_src_blocks)
+    regions = transfer.block_regions
+    assert [r.semantic_role for r in regions] == [
+        "mla.kv",
+        "dsa.index_cache",
+        "dsa.index_scale",
+    ]
+
+    conn = object.__new__(mc.MooncakeConnector)
+    conn.tp_size = conn.dcp_size = 1
+    conn.block_size = _BLOCK
+    conn.kv_caches_base_addr = [r.base_addr for r in regions]
+    conn._per_block_bytes_list = [r.unit_bytes for r in regions]
+    conn._block_region_roles = [r.semantic_role for r in regions]
+    conn._block_region_consumer_indices = None
+    conn._block_unit_specs = None
+    conn._block_head_major_runs = ()
+    conn._unit_layout = None
+    conn._consumer_region_map = lambda *_a, **_k: [0, 1, 2]
+    conn._kv_staging = None
+    conn._index_staging_chunk_pages = transfer.index_staging_chunk_pages
+    conn._index_staging_slots = mc.SlotPool(transfer.index_staging_pool_size)
+    conn._prepare_sharded_index = transfer.prepare_sharded_index
+    conn._gather_sharded_index = transfer.gather_sharded_index
+    conn._cuda_device = device.index
+    conn._send_worker_streams = threading.local()
+    dst = [
+        torch.zeros(num_dst_blocks, r.unit_bytes, dtype=torch.uint8, device=device)
+        for r in regions
+    ]
+    # The staging pool is the builder's own tensor, held by its gather.
+    gather = transfer.gather_sharded_index
+    staging = gather.__closure__[gather.__code__.co_freevars.index("staging")]
+    staging = staging.cell_contents
+    assert staging.data_ptr() == transfer.index_staging_region.base_addr
+    sources = [pool.layer(name, 0) for name in ("kv", "index", "index_scale")]
+    nic = _LoopbackNic(sources + dst + [staging])
+    conn._rdma_write = nic.write
+    event = torch.cuda.Event()
+    event.record()
+
+    assert mc.MooncakeConnector._execute_block_transfer(
+        conn,
+        {
+            "consumer_base_addrs": [t.data_ptr() for t in dst],
+            "consumer_num_layers": 1,
+            "consumer_region_roles": [r.semantic_role for r in regions],
+            "consumer_block_bpb": [r.unit_bytes for r in regions],
+            "consumer_dcp_size": dcp_size,
+            "consumer_dcp_rank": dcp_rank,
+            "consumer_dcp_interleave": 1,
+        },
+        "consumer:1",
+        src_ids,
+        dst_ids,
+        "req",
+        event,
+    )
+    torch.cuda.synchronize()
+
+    assert nic.labels.count("staged-index") == 2
+    got_cache = dst[1].view(num_dst_blocks, *want_cache.shape[1:])
+    got_scale = dst[2].view(num_dst_blocks, *want_scale.shape[1:])
+    assert want_cache[dst_ids].any() and want_scale[dst_ids].any()
+    assert torch.equal(got_cache[dst_ids], want_cache[dst_ids])
+    assert torch.equal(got_scale[dst_ids], want_scale[dst_ids])
