@@ -127,8 +127,11 @@ CHUNKED_RETIRED_TRANSFER_LIMIT = 65536
 # How long a retired TP-TP send's id refuses write requests, and how many such
 # ids are kept (oldest dropped first). The id is a sequence id, which is issued
 # again after 2**24 requests: hours, not this long. Past either a late write
-# request finds no saved prefill and fails after its wait. A PP stage keeps no
-# record of retired ids: it writes only a source it holds (`_UnpulledSends`).
+# request finds no saved prefill and fails after its wait. A PP stage writes
+# only a source it holds (`_UnpulledSends`); it keeps the newest
+# RETIRED_SEND_LIMIT ids it let go only to refuse their late write requests
+# at once instead of after `PREFILL_LOOKUP_TIMEOUT`. An id comes round only
+# after 2**24 requests of its front end, so none of these is a new request's.
 RETIRED_SEND_REFUSE_S = 1800.0
 RETIRED_SEND_LIMIT = 65536
 # PP stage 0 asks a later stage that has not said it stopped writing a source
@@ -1347,9 +1350,10 @@ class _UnpulledSends:
     active: dict[TransferId, int] = field(default_factory=dict)
     # Cached prefills the scheduler's abort reached.
     abort_requested: set[TransferId] = field(default_factory=set)
-    # TP-TP: retired transfers and when, oldest first; their late write
-    # requests are refused for `RETIRED_SEND_REFUSE_S`, the newest
-    # `RETIRED_SEND_LIMIT` of them.
+    # Retired transfers and when, oldest first, the newest `RETIRED_SEND_LIMIT`
+    # of them: at TP-TP their late write requests are refused for
+    # `RETIRED_SEND_REFUSE_S`; at PP, the sources this stage let go, whose
+    # late write requests are refused without waiting for a save.
     retired: OrderedDict[TransferId, float] = field(default_factory=OrderedDict)
     # PP: the sources this stage may write (`_await_release`).
     held: set[TransferId] = field(default_factory=set)
@@ -1359,6 +1363,18 @@ class _UnpulledSends:
     # A later PP stage: retired sources a write still reads here; stage 0 is
     # told once it exits.
     answer_when_idle: set[TransferId] = field(default_factory=set)
+    # PP: messages to another stage whose send raised, sent again from the
+    # write listener's loop (`_resend_stage_messages`).
+    outbox: list[tuple[int, list]] = field(default_factory=list)
+
+    def let_go(self, transfer_id: TransferId, now: float) -> None:
+        """PP: this stage no longer holds ``transfer_id``; refuse it at once."""
+        self.held.discard(transfer_id)
+        self.retired.pop(transfer_id, None)
+        self.retired[transfer_id] = now
+        if len(self.retired) > RETIRED_SEND_LIMIT:
+            self.retired.popitem(last=False)
+
     # A lower bound on min(idle_since): until it is a timeout old, no source
     # can be due, so a sweep with no abort queued returns without a scan.
     oldest: float = float("inf")
@@ -2453,17 +2469,33 @@ class MooncakeConnector(KVConnectorBase):
         source it retires (each answers) or one decode released (no answer)."""
         payload = msgpack.dumps({"transfer_id": transfer_id, "answer": answer})
         for stage in stages:
-            try:
-                self._send_on_socket(
-                    self._stage_listener_path(stage), [MSG_RETIRE_SOURCE, payload]
-                )
-            except Exception:
-                # Asked again after PP_RETIRE_ASK_INTERVAL_S.
-                logger.exception(
-                    "[PRODUCER] asking stage %d to retire transfer_id=%s failed",
-                    stage,
-                    transfer_id,
-                )
+            self._send_to_stage(stage, [MSG_RETIRE_SOURCE, payload])
+
+    def _send_to_stage(self, pp_rank: int, parts: list) -> None:
+        """Send ``parts`` to stage ``pp_rank``'s write listener; a send that
+        raises is kept and sent again (`_resend_stage_messages`), so a stage
+        message is not lost to one failed send."""
+        try:
+            self._send_on_socket(self._stage_listener_path(pp_rank), parts)
+        except Exception:
+            logger.exception(
+                "[PRODUCER] sending %s to PP stage %d failed; sending it again "
+                "from the write listener",
+                parts[0],
+                pp_rank,
+            )
+            with self._completed_prefills_lock:
+                self._unpulled.outbox.append((pp_rank, parts))
+
+    def _resend_stage_messages(self) -> None:
+        """Send again the stage messages whose send raised."""
+        state = self._unpulled
+        if not state.outbox:  # read without the lock: a later loop sees it
+            return
+        with self._completed_prefills_lock:
+            pending, state.outbox = state.outbox, []
+        for pp_rank, parts in pending:
+            self._send_to_stage(pp_rank, parts)
 
     def _on_retire_source(self, transfer_id: TransferId, answer: bool = True) -> None:
         """A later PP stage: stage 0 frees ``transfer_id``. Stop holding it, so
@@ -2471,12 +2503,13 @@ class MooncakeConnector(KVConnectorBase):
         of it runs here. A source whose save has not reached this stage yet
         (stage 0 retires an aborted source at once, and this stage may run a
         step behind) gets no answer: stage 0 asks again, and the save will
-        have come by then."""
+        have come by then. A source already let go gets none either: its
+        answer was sent (`_send_to_stage` sends it again if that raised)."""
         state = self._unpulled
         with self._completed_prefills_lock:
             if transfer_id not in state.held:
                 return
-            state.held.discard(transfer_id)
+            state.let_go(transfer_id, time.monotonic())
             if answer and state.active.get(transfer_id):
                 state.answer_when_idle.add(transfer_id)
                 return
@@ -2493,16 +2526,7 @@ class MooncakeConnector(KVConnectorBase):
     def _answer_source_retired(self, transfer_id: TransferId) -> None:
         self._forget_fan_out(transfer_id)
         payload = msgpack.dumps({"transfer_id": transfer_id, "pp_rank": self.pp_rank})
-        try:
-            self._send_on_socket(
-                self._stage_listener_path(0), [MSG_SOURCE_RETIRED, payload]
-            )
-        except Exception:
-            # Stage 0 asks again, and this stage answers at once then.
-            logger.exception(
-                "[PRODUCER] telling stage 0 that transfer_id=%s is retired failed",
-                transfer_id,
-            )
+        self._send_to_stage(0, [MSG_SOURCE_RETIRED, payload])
 
     def _on_source_retired(self, transfer_id: TransferId, pp_rank: int) -> None:
         """PP stage 0: stage ``pp_rank`` writes ``transfer_id`` no more. Once
@@ -2528,7 +2552,7 @@ class MooncakeConnector(KVConnectorBase):
         ``_completed_prefills_lock``, under which it also checked the source
         was still held or retiring, so each source is freed once."""
         state = self._unpulled
-        state.held.discard(transfer_id)
+        state.let_go(transfer_id, time.monotonic())
         state.retiring.pop(transfer_id, None)
         state.idle_since.pop(transfer_id, None)
         state.abort_requested.discard(transfer_id)
@@ -2544,13 +2568,18 @@ class MooncakeConnector(KVConnectorBase):
         """Count a write of ``transfer_id`` as running; False if its source is
         not this rank's to read. At TP-TP: it was retired less than
         ``RETIRED_SEND_REFUSE_S`` ago and not saved again since. At PP: this
-        stage does not hold it, after waiting for its save as long as a TP-TP
-        write waits for its saved prefill (``PREFILL_LOOKUP_TIMEOUT``)."""
+        stage does not hold it: at once if it let the source go, otherwise
+        after waiting for its save as long as a TP-TP write waits for its
+        saved prefill (``PREFILL_LOOKUP_TIMEOUT``)."""
         state = self._unpulled
         if self.pp_size > 1:
             with self._completed_prefills_cv:
-                if not self._completed_prefills_cv.wait_for(
-                    lambda: transfer_id in state.held, timeout=PREFILL_LOOKUP_TIMEOUT
+                if transfer_id not in state.held and (
+                    transfer_id in state.retired
+                    or not self._completed_prefills_cv.wait_for(
+                        lambda: transfer_id in state.held,
+                        timeout=PREFILL_LOOKUP_TIMEOUT,
+                    )
                 ):
                     return False
                 state.active[transfer_id] = state.active.get(transfer_id, 0) + 1
@@ -2653,7 +2682,7 @@ class MooncakeConnector(KVConnectorBase):
                     # Every stage writes from these pages: they are freed only
                     # once each later stage says no write of them runs there
                     # (`_on_source_retired`). Stage 0 refuses them from now on.
-                    state.held.discard(transfer_id)
+                    state.let_go(transfer_id, now)
                     stages = set(range(1, self.pp_size))
                     state.retiring[transfer_id] = _Retiring(stages, now)
                     asks.append((transfer_id, sorted(stages)))
@@ -3417,6 +3446,8 @@ class MooncakeConnector(KVConnectorBase):
                     # Likewise unpulled sources; a send process has no
                     # `get_finished` of its own to run this.
                     self._expire_unpulled_sends()
+                    if self.pp_size > 1:
+                        self._resend_stage_messages()
                     if not sock.poll(timeout=1000):
                         continue
                     parts = sock.recv_multipart()

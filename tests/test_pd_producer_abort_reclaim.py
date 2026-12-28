@@ -687,7 +687,8 @@ class _PPRig(_Rig):
         ]
 
     def assert_forgotten(self):
-        """No record of any source is left on either stage."""
+        """No record of any source is left on either stage, but the bounded
+        list of ids each let go (`retired`)."""
         for worker in (self.worker, self.stage1):
             state = worker._unpulled
             assert not (
@@ -695,8 +696,8 @@ class _PPRig(_Rig):
                 or state.retiring
                 or state.idle_since
                 or state.abort_requested
-                or state.retired
                 or state.answer_when_idle
+                or state.outbox
                 or state.active
             )
             assert not worker._release_count and not worker._transfer_refcount
@@ -905,9 +906,10 @@ def test_pp_a_reissued_id_is_reclaimed_like_a_new_one(pp, monkeypatch, how):
     pp.assert_forgotten()
 
 
-def test_pp_records_are_bounded_by_the_sources_alive(pp):
+def test_pp_records_are_bounded_by_the_sources_alive(pp, monkeypatch):
     """Each record goes with its source: after many sources freed every way,
-    neither stage keeps anything."""
+    neither stage keeps anything but the newest ids it let go."""
+    monkeypatch.setattr(mc, "RETIRED_SEND_LIMIT", 4)
     for i in range(30):
         seq = pp.finish_prefill()
         if i % 3 == 0:
@@ -922,6 +924,7 @@ def test_pp_records_are_bounded_by_the_sources_alive(pp):
         pp.poll()
         pp.assert_reclaimed(seq)
     pp.assert_forgotten()
+    assert len(pp.worker._unpulled.retired) == len(pp.stage1._unpulled.retired) == 4
 
 
 def test_pp_stage_0_waits_for_every_later_stage(pp):
@@ -999,3 +1002,72 @@ def test_pp_the_stages_hear_each_other_on_their_write_listeners(pp, monkeypatch)
     _run_listener_on(pp.worker, monkeypatch, [answer])
     pp.poll()
     pp.assert_reclaimed(seq)
+
+
+def _fail_once(pp, monkeypatch, worker, kind, answer=None):
+    """Make ``worker``'s next send of a ``kind`` side message raise."""
+    post, failed = pp._post, []
+
+    def send(addr, parts):
+        data = mc.msgpack.loads(parts[1])
+        if (
+            not failed
+            and parts[0] == kind
+            and (answer is None or data.get("answer") == answer)
+        ):
+            failed.append(parts)
+            raise OSError("send failed")
+        post(addr, parts)
+
+    monkeypatch.setattr(worker, "_send_on_socket", send, raising=False)
+    return failed
+
+
+def test_pp_a_lost_answer_is_sent_again(pp, monkeypatch):
+    seq = pp.finish_prefill()
+    failed = _fail_once(pp, monkeypatch, pp.stage1, mc.MSG_SOURCE_RETIRED)
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    assert failed
+    pp.assert_held(seq)
+    pp.advance(mc.PP_RETIRE_ASK_INTERVAL_S)
+    pp.poll()  # asked again: stage 1 let it go already, so this gets no answer
+    pp.assert_held(seq)
+    pp.stage1._resend_stage_messages()  # its write listener's next loop
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    pp.assert_forgotten()
+
+
+def test_pp_a_lost_release_notice_is_sent_again(pp, monkeypatch):
+    seq = pp.finish_prefill()
+    failed = _fail_once(pp, monkeypatch, pp.worker, mc.MSG_RETIRE_SOURCE, False)
+    pp.worker._record_release(seq.id, 1)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    assert failed and seq.id in pp.stage1._unpulled.held
+    pp.worker._resend_stage_messages()
+    pp.assert_forgotten()
+
+
+def test_pp_the_write_listener_sends_failed_stage_messages_again(pp, monkeypatch):
+    seq = pp.finish_prefill()
+    _fail_once(pp, monkeypatch, pp.worker, mc.MSG_RETIRE_SOURCE, False)
+    pp.worker._record_release(seq.id, 1)
+    _run_listener_on(pp.worker, monkeypatch, [])
+    pp.assert_forgotten()
+
+
+@pytest.mark.parametrize("how", ["timeout", "release"])
+def test_pp_a_let_go_source_is_refused_without_waiting(pp, monkeypatch, how):
+    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 30)
+    seq = pp.finish_prefill()
+    if how == "timeout":
+        pp.advance(TIMEOUT_S)
+    else:
+        pp.worker._record_release(seq.id, 1)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    started = time.monotonic()
+    assert _served_by(pp, monkeypatch, seq) == []
+    assert time.monotonic() - started < 5
