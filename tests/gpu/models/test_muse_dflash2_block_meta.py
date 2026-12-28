@@ -217,7 +217,7 @@ def _run_lm_head_meta_tail(
     # non-sentinel (-inf, 0x7FFFFFFF) so CTA 0's reduce never spins on them;
     # this rank's par-1 slots start as LH_SENT (0xFFFFFFFF) for the push.
     arena = torch.zeros(8192, dtype=torch.uint8, device=dev)
-    arena32 = arena.view(torch.int32).view(128, 2)
+    arena32 = arena[:1024].view(torch.int32).view(128, 2)
     arena32[(1 * 8 + 0) * 8 : (1 * 8 + 1) * 8] = -1
     neg_inf = torch.tensor([-8388608, 0x7FFFFFFF], dtype=torch.int32, device=dev)
     arena32[(1 * 8 + 1) * 8 : (1 * 8 + 8) * 8] = neg_inf
