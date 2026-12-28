@@ -452,6 +452,23 @@ def test_random_multi_conversation_workload(seed, seq_factory):
     assert dev.reads > 0
 
 
+def test_fresh_prompt_blocks_drop_the_window_pages_of_their_old_content(seq_factory):
+    """A prompt's fresh blocks come from `kv.append_fresh`, not `_fresh_block`: the SWA page an evicted block still had must go with its content."""
+    bm = make_bm(blocks=20)
+    dev = Device()
+    old = seq_factory(list(range(80)), block_size=BS)
+    prefill(bm, dev, old, 16)
+    bm.deallocate(old)
+    retained = set(bm.swa._page_of)
+    assert retained
+    new = seq_factory(list(range(1000, 1080)), block_size=BS)
+    assert bm.can_allocate(new) == 0
+    bm.allocate(new, 0)
+    assert retained <= set(new.block_table)
+    assert not bm.swa._page_of
+    bm.deallocate(new)
+
+
 def test_disabled_layout_is_untouched(seq_factory):
     cfg = MockConfig(
         num_kvcache_blocks=50, kv_cache_block_size=BS, enable_prefix_caching=True

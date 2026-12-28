@@ -2589,7 +2589,15 @@ class BlockManager:
         count = self.num_pool_blocks(len(seq)) - len(seq.block_table)
         self.kv.prepare(count)
         if count:
-            self.kv.append_fresh(seq.block_table, count, self._require_page_unit)
+            table = seq.block_table
+            start = len(table)
+            try:
+                self.kv.append_fresh(table, count, self._require_page_unit)
+            finally:
+                # As `_fresh_block`: a window page describes the old content.
+                if self.swa is not None:
+                    for block_id in table[start:]:
+                        self.swa.invalidate(block_id)
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the

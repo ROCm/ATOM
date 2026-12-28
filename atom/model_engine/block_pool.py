@@ -562,6 +562,7 @@ class BlockPool(KVBlockPool):
                 self.blocks_evicted += 1
             block.reset()
             use(i)
+            self.blocks_allocated += 1
             append(i)
 
     def pop(self) -> int:

@@ -228,6 +228,7 @@ class TestAllocateDeallocate:
             assert bm.allocate(seq)
         assert list(seq.block_table) == list(range(10))
         assert pop.call_count == allocate.call_count == (10 if policy == "slru" else 0)
+        assert pool.blocks_allocated == 10
         bm.deallocate(seq)
 
     def test_fresh_suffix_preserves_pop_order_and_evictions(self, seq_factory):
