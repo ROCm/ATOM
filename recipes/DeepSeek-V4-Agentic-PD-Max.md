@@ -551,7 +551,7 @@ environment:
 ```python
 configured = extra.get("slot_sidecar_staging_slots")
 if configured is None:
-    configured = os.environ.get("OFFLOAD_SLOT_STAGING_SLOTS", "2")
+    configured = envs.OFFLOAD_SLOT_STAGING_SLOTS  # unset: 2 rows
 ```
 
 ### `max_pending_saves` — default `max(2, 2 × OFFLOAD_COPY_WORKERS)`, use 8
