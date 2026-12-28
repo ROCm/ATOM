@@ -42,6 +42,7 @@ from __future__ import annotations
 import logging
 import secrets
 from collections.abc import Hashable
+from math import inf
 from time import monotonic
 from weakref import WeakKeyDictionary
 
@@ -119,6 +120,10 @@ class PoolStateImages:
         self._missed: WeakKeyDictionary = WeakKeyDictionary()
         # request -> (checkpoint id, deadline) of the image held for it.
         self._admission: dict[Hashable, tuple[int, float]] = {}
+        # Requests with a reservation (ATOM_POOL_RESERVE_PASSES): the image
+        # held for one has no deadline, it goes with the reservation. A copy
+        # that lands after its request went holds its image as without one.
+        self.reserved: set[Hashable] = set()
         self.spills = 0
         self.spills_skipped_demoted = 0
         self.spills_skipped_short = 0
@@ -319,7 +324,14 @@ class PoolStateImages:
         checkpoint_id = self.coordinator.store.pin_admission(h)
         if checkpoint_id >= 0:
             self.release_admission(seq_id)
-            self._admission[seq_id] = (checkpoint_id, monotonic() + ADMISSION_HOLD_S)
+            kept = seq_id in self.reserved
+            until = inf if kept else monotonic() + ADMISSION_HOLD_S
+            self._admission[seq_id] = (checkpoint_id, until)
+
+    def hold_here(self, seq_id, h: int) -> None:
+        """Hold image `h`, if HBM has it, for `seq_id`, which resumes from it
+        unless its copy brings one further on."""
+        self._hold(seq_id, h)
 
     def _held_blocks(self, seq_id) -> int:
         """The boundary, in hash blocks, of the image held for `seq_id`;

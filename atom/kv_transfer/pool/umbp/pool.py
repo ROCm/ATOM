@@ -444,8 +444,14 @@ class UmbpL1Pool(KVBlockPool):
         # ATOM_POOL_COPY_KEEP_LANDED_S: owner -> (block ids, deadline) of a
         # copy that landed and is still held for the request it was made for.
         self._keep_landed_s = envs.ATOM_POOL_COPY_KEEP_LANDED_S
+        if envs.ATOM_POOL_RESERVE_PASSES > 0:
+            self._keep_landed_s = 0.0  # held for a reservation, or not at all
         self._landed: dict = {}
         self.landed_expired = 0
+        # ATOM_POOL_RESERVE_PASSES: owner -> blocks held for it, with no
+        # deadline (`reserve_for`), and the owners a copy failed (`came_short`).
+        self._reserved_for: dict[Hashable, list[int]] = {}
+        self._short: set[Hashable] = set()
         # ATOM_POOL_ASK_ASYNC: owner -> `_Ask` whose probe and grant run on
         # the ask executor (`_ask_job`); `advance_asks` commits each answer.
         self._ask_async = envs.ATOM_POOL_ASK_ASYNC
@@ -1332,6 +1338,8 @@ class UmbpL1Pool(KVBlockPool):
         for h in stale:
             image.lost(h, "stale")
         room = self.num_free - len(self._stash) - len(self._granted)
+        if owner in self._reserved_for:
+            room += len(self._stash)  # granted already, and counted for it
         n, units = self._copy_size(image, chosen, available, room)
         if n + units > 0:
             self.prepare(n + units)
@@ -1339,6 +1347,10 @@ class UmbpL1Pool(KVBlockPool):
                 units = 0  # no room for the image's units: the KV alone
                 n = self._copy_size(image, None, available, room)[0]
             n = min(n, len(self._stash) - units)
+        if owner in self._reserved_for and (n, units) != self._copy_size(
+            image, chosen, available, 2 * self.num_blocks
+        ):
+            self._short.add(owner)
         leg = self._take_image_leg(image, candidates, chosen, n, units, stale)
         if leg is None:
             units = 0
@@ -1509,6 +1521,8 @@ class UmbpL1Pool(KVBlockPool):
         # is local, as if other pools held none of it. Raising would end the
         # engine from the scheduler's copy paths.
         self.probe_failures += 1
+        if owner in self._reserved_for:
+            self._short.add(owner)  # it asks once more
         logger.warning(
             "UMBP pool %s: request %s: asking other pools failed (%s); "
             "no copy (%d failed asks so far)",
@@ -2080,6 +2094,9 @@ class UmbpL1Pool(KVBlockPool):
             index = self._hash_to_block_id
             published = 0
             kept: list[int] = []
+            reserved = self._reserved_for.get(owner)
+            if reserved is not None and landed < len(ids):
+                self._short.add(owner)
             # The image units this copy brought in, which are no KV blocks.
             units = 0
             if leg is not None:
@@ -2108,7 +2125,12 @@ class UmbpL1Pool(KVBlockPool):
                     kept.append(block_id)
                 else:
                     self.free(block_id)
-            if self._keep_landed_s > 0 and kept:
+                    if reserved is not None and i < landed:
+                        self.claim(index[h])
+                        kept.append(index[h])
+            if reserved is not None:
+                reserved += kept  # until its admission or its end
+            elif self._keep_landed_s > 0 and kept:
                 # Held for `owner` until its admission claims them
                 # (`release_landed`) or the deadline: other requests' grants
                 # cannot evict a prefix that has just been copied in for it.
@@ -2180,6 +2202,22 @@ class UmbpL1Pool(KVBlockPool):
         entry = self._landed.pop(owner, None)
         if entry is not None:
             self._free_chain(entry[0])
+        reserved = self._reserved_for.pop(owner, None)
+        if reserved is not None:
+            self._short.discard(owner)
+            self.free_many(reversed(reserved))
+
+    def reserve_for(self, owner: Hashable) -> None:
+        self._reserved_for[owner] = []
+
+    def held_for(self, owner: Hashable) -> int:
+        under_way = self.fetch_size(owner) - self.fetch_image_units(owner)
+        return len(self._reserved_for.get(owner, ())) + (
+            under_way if owner in self._fetches else 0
+        )
+
+    def came_short(self, owner: Hashable) -> bool:
+        return owner in self._short
 
     def _expire_landed(self) -> None:
         now = time.monotonic()
@@ -3093,6 +3131,15 @@ class UmbpBlockPool(KVBlockPool):
 
     def release_landed(self, owner: Hashable) -> None:
         self.umbp.release_landed(owner)
+
+    def reserve_for(self, owner: Hashable) -> None:
+        self.umbp.reserve_for(owner)
+
+    def held_for(self, owner: Hashable) -> int:
+        return self.umbp.held_for(owner)
+
+    def came_short(self, owner: Hashable) -> bool:
+        return self.umbp.came_short(owner)
 
     def flush(self) -> None:
         self.umbp.flush()
