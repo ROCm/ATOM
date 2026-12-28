@@ -652,6 +652,36 @@ def _shrinking_bound(rows: int, arena_rows: int) -> int | None:
     return rows if rows < arena_rows else None
 
 
+#: AITER_FLYDSL_S1F_EARLY (aiter's switch, off by default), read once.
+_S1F_EARLY = os.environ.get("AITER_FLYDSL_S1F_EARLY", "0")
+
+
+def _set_early_rows(across_dp) -> None:
+    """Tell MegaMoE's early row sends (AITER_FLYDSL_S1F_EARLY, off by default)
+    how many rows every rank of this step runs, or None when they differ or are
+    not known. A rank sends before the plan is complete, so all have to decide
+    alike, and the summed rows alone do not tell. Uneven steps (one where a rank
+    prefills) take the path without early sends."""
+    if _S1F_EARLY in ("", "0"):
+        return
+    if _S1F_EARLY != "4":
+        # Mode 2 also needs early_send() before each layer, which ATOM never
+        # calls; 4 is the mode that was tested.
+        raise RuntimeError(
+            f"AITER_FLYDSL_S1F_EARLY={_S1F_EARLY}: ATOM drives early row sends "
+            "in mode 4 only"
+        )
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
+
+    if not hasattr(s1f_ctl, "EA_STEP_ROWS_MAX"):
+        raise RuntimeError(
+            "AITER_FLYDSL_S1F_EARLY is set, but the installed aiter has no early "
+            "row sends: the switch would do nothing. Unset it, or update aiter"
+        )
+    rows = {int(n) for n in across_dp or ()}
+    s1f_ctl.EA_STEP_ROWS_MAX = rows.pop() if len(rows) == 1 else None
+
+
 class MoriV2ModularKernel(mk.FusedMoEModularKernel):
     """Modular kernel for the v2 path.
 
@@ -684,12 +714,14 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         """
         context = get_forward_context().context
         if context is None:
+            _set_early_rows(None)
             return None
         across_dp = context.running_tokens_across_dp
         assert across_dp is not None, (
             "an all2all MoE needs the group's per-rank counts to bound what its "
             "dispatch delivered; this step reached it with none reduced"
         )
+        _set_early_rows(across_dp)
         return _shrinking_bound(sum(across_dp), arena_rows)
 
     def decode_m_tile(self, rows_per_rank: int, *, dp_size: int) -> int | None:
