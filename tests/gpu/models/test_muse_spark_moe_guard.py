@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from atom.models.muse_spark import _slot_moe_unsupported
+from atom.models.muse_spark.model import _slot_moe_unsupported
 
 
 def _experts(use_triton=None, dp_size=1, use_ep=False, use_triton_ep=False):

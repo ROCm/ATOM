@@ -20,17 +20,17 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
-MODULES = (
-    "atom.models.muse_fixed_fp8",
-    "atom.models.muse_flydsl_attn",
-    "atom.models.muse_gluon",
-    "atom.models.muse_triton",
-    "atom.models.muse_balanced_attn",
-    "atom.models.muse_qkvg",
-    "atom.models.muse_k1_store",
-    "atom.models.muse_attn_reduce_tune",
-    "atom.models.muse_attn_split_tune",
-)
+MODULES = {
+    "muse_fixed_fp8": "atom.models.muse_spark.fixed_fp8",
+    "muse_flydsl_attn": "atom.models.muse_spark.flydsl_attn",
+    "muse_gluon": "atom.models.muse_spark.gluon",
+    "muse_triton": "atom.models.muse_spark.triton",
+    "muse_balanced_attn": "atom.models.muse_spark.balanced_attn",
+    "muse_qkvg": "atom.models.muse_spark.qkvg",
+    "muse_k1_store": "atom.models.muse_spark.k1_store",
+    "muse_attn_reduce_tune": "atom.models.muse_spark.attn_reduce_tune",
+    "muse_attn_split_tune": "atom.models.muse_spark.attn_split_tune",
+}
 
 
 @pytest.fixture(scope="module")
@@ -41,7 +41,7 @@ def stack():
         types = importlib.import_module("aiter.ops.triton.utils.types")
         if str(getattr(types, "__file__", "")).startswith("<test stub"):
             types.e4m3_dtype = torch.float8_e4m3fn
-        yield {name.rsplit(".", 1)[1]: load(name) for name in MODULES}
+        yield {name: load(path) for name, path in MODULES.items()}
 
 
 def test_stack_imports_with_expected_entry_points(stack):
@@ -1096,7 +1096,7 @@ def test_balanced_head_rms_gate_is_local_without_aiter_9815(stack, monkeypatch):
     balanced = stack["muse_balanced_attn"]
     src = Path(balanced.__file__).read_text()
     assert "_triton_kernels" not in src
-    assert "from atom.models.muse_triton import _head_rms_gate" in src
+    assert "from atom.models.muse_spark.triton import _head_rms_gate" in src
     fake = types.ModuleType(
         "aiter.ops.triton._triton_kernels.attention.unified_attention"
     )

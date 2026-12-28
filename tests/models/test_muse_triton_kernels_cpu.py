@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The split-attention reduce kernels of the Muse FP8 stack (`muse_triton`,
-`muse_balanced_attn`) and their small index helpers, run on the CPU interpreter
+"""The split-attention reduce kernels of the Muse FP8 stack (`triton`,
+`balanced_attn`) and their small index helpers, run on the CPU interpreter
 (`triton_cpu_emulator`) and checked against float64 references and brute-force
 enumerations written apart from the kernel source.
 
@@ -84,7 +84,7 @@ def test_attention_config_caches_kv_only_for_decode_launches(all_decode, modifie
 
 @pytest.fixture
 def mt(stack, monkeypatch):
-    """`muse_triton` on the interpreter."""
+    """`triton` on the interpreter."""
     module = stack["muse_triton"]
     emu.emulate(
         monkeypatch,
@@ -99,8 +99,8 @@ def mt(stack, monkeypatch):
 
 @pytest.fixture
 def balanced(stack, mt, monkeypatch):
-    """`muse_balanced_attn` on the interpreter; ``_head_rms_gate`` -- AITER's, which
-    a CPU host cannot import -- is the same epilogue `muse_triton` carries."""
+    """`balanced_attn` on the interpreter; ``_head_rms_gate`` -- AITER's, which
+    a CPU host cannot import -- is the same epilogue `triton` carries."""
     module = stack["muse_balanced_attn"]
     emu.emulate(monkeypatch, module, "_d1_reduce_kernel")
     monkeypatch.setattr(module, "_head_rms_gate", mt._head_rms_gate)

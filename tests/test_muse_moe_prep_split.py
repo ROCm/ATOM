@@ -15,7 +15,7 @@ from aiter_stub import atom_without_aiter
 @pytest.fixture(scope="module")
 def prep():
     with atom_without_aiter() as load:
-        yield load("atom.models.muse_moe_prep")
+        yield load("atom.models.muse_spark.moe_prep")
 
 
 def test_split_gate(prep):

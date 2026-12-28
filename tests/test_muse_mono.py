@@ -18,13 +18,13 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
-from atom.models.muse_mono import dispatch
+from atom.models.muse_spark.mono import dispatch
 
 
 def _stub_dispatch(monkeypatch, install_fn):
-    fake = types.ModuleType("atom.models.muse_mono._dispatch")
+    fake = types.ModuleType("atom.models.muse_spark.mono._dispatch")
     fake.install_mono_decode = install_fn
-    monkeypatch.setitem(sys.modules, "atom.models.muse_mono._dispatch", fake)
+    monkeypatch.setitem(sys.modules, "atom.models.muse_spark.mono._dispatch", fake)
 
 
 def test_non_x86_64_arch_returns_the_model_without_importing_dispatch(monkeypatch):
@@ -73,10 +73,10 @@ def test_supported_platform_delegates_to_dispatch(monkeypatch):
 
 
 def test_abi3_runtime_self_test_and_abi_structs():
-    from atom.models.muse_mono import _muse_mono_rt as rt
-    from atom.models.muse_mono.draft import abi as draft_abi
-    from atom.models.muse_mono.v2 import abi as v2_abi
-    from atom.models.muse_mono.v2 import lm_head_abi
+    from atom.models.muse_spark.mono import _muse_mono_rt as rt
+    from atom.models.muse_spark.mono.draft import abi as draft_abi
+    from atom.models.muse_spark.mono.v2 import abi as v2_abi
+    from atom.models.muse_spark.mono.v2 import lm_head_abi
 
     for name in ("muse_v2", "muse_lm_head", "muse_draft"):
         assert rt.has_module(name) is True
@@ -96,7 +96,7 @@ def test_abi3_runtime_self_test_and_abi_structs():
 
 
 def test_config_refusal_guards(monkeypatch):
-    from atom.models.muse_mono import config as muse_cfg
+    from atom.models.muse_spark.mono import config as muse_cfg
 
     hf = SimpleNamespace(
         hidden_size=muse_cfg.HIDDEN,
@@ -149,18 +149,20 @@ def test_config_refusal_guards(monkeypatch):
 def test_hipmod_missing_runtime_surfaces_load_error(monkeypatch):
     import builtins
 
-    from atom.models.muse_mono import hipmod
+    from atom.models.muse_spark.mono import hipmod
 
     monkeypatch.delitem(
-        sys.modules, "atom.models.muse_mono._muse_mono_rt", raising=False
+        sys.modules, "atom.models.muse_spark.mono._muse_mono_rt", raising=False
     )
     monkeypatch.delattr(
-        sys.modules["atom.models.muse_mono"], "_muse_mono_rt", raising=False
+        sys.modules["atom.models.muse_spark.mono"], "_muse_mono_rt", raising=False
     )
     real_import = builtins.__import__
 
     def _boom(name, globals=None, locals=None, fromlist=(), level=0):
-        if name == "atom.models.muse_mono" and "_muse_mono_rt" in (fromlist or ()):
+        if name == "atom.models.muse_spark.mono" and "_muse_mono_rt" in (
+            fromlist or ()
+        ):
             raise OSError("libstdc++.so.6: version `GLIBCXX_3.4.21' not found")
         return real_import(name, globals, locals, fromlist, level)
 
@@ -170,7 +172,7 @@ def test_hipmod_missing_runtime_surfaces_load_error(monkeypatch):
 
 
 def test_hipmod_load_prebuilt_kernels_enforces_resource_refusals(monkeypatch):
-    from atom.models.muse_mono import hipmod
+    from atom.models.muse_spark.mono import hipmod
     from atom.mono.runtime.build_gate import GateRefused
 
     spilled_meta = {
@@ -222,21 +224,21 @@ def test_runtime_modules_import_and_verify_head_uses_logits_for_sampled_steps(
     4) MonoDecodeModel.bind_runner propagates runtime construction failures.
     """
     with atom_without_aiter() as load:
-        muse_spark = load("atom.models.muse_spark")
+        muse_spark = load("atom.models.muse_spark.model")
         verify_head_mod = load("atom.model_ops.verify_head")
-        _dispatch = load("atom.models.muse_mono._dispatch")
-        runner_mod = load("atom.models.muse_mono.runner")
-        v2_rings = load("atom.models.muse_mono.v2.rings")
-        v2_lm_head = load("atom.models.muse_mono.v2.lm_head")
-        v2_runner = load("atom.models.muse_mono.v2.runner")
-        draft_weights = load("atom.models.muse_mono.draft.weights")
-        draft_dispatch = load("atom.models.muse_mono.draft.dispatch")
-        draft_runner = load("atom.models.muse_mono.draft.runner")
-        host_triton = load("atom.models.muse_mono.host.triton_ops")
-        host_rings = load("atom.models.muse_mono.host.rings")
-        host_shadows = load("atom.models.muse_mono.host.shadows")
-        host_capture = load("atom.models.muse_mono.host.capture")
-        host_runtime = load("atom.models.muse_mono.host.runtime")
+        _dispatch = load("atom.models.muse_spark.mono._dispatch")
+        runner_mod = load("atom.models.muse_spark.mono.runner")
+        v2_rings = load("atom.models.muse_spark.mono.v2.rings")
+        v2_lm_head = load("atom.models.muse_spark.mono.v2.lm_head")
+        v2_runner = load("atom.models.muse_spark.mono.v2.runner")
+        draft_weights = load("atom.models.muse_spark.mono.draft.weights")
+        draft_dispatch = load("atom.models.muse_spark.mono.draft.dispatch")
+        draft_runner = load("atom.models.muse_spark.mono.draft.runner")
+        host_triton = load("atom.models.muse_spark.mono.host.triton_ops")
+        host_rings = load("atom.models.muse_spark.mono.host.rings")
+        host_shadows = load("atom.models.muse_spark.mono.host.shadows")
+        host_capture = load("atom.models.muse_spark.mono.host.capture")
+        host_runtime = load("atom.models.muse_spark.mono.host.runtime")
         consensus = load("atom.mono.runtime.consensus")
 
         # All runtime modules imported cleanly

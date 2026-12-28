@@ -13,7 +13,7 @@ import math
 import pytest
 import torch
 
-from atom.models.muse_spark_math import (
+from atom.models.muse_spark.math_ops import (
     muse_logits,
     muse_rms,
     muse_route,
