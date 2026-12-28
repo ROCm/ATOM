@@ -3051,3 +3051,34 @@ def test_prepare_answers_a_decode_leg_alike_before_and_after_its_handoff(
         assert before.WhichOneof("response") == "sampling"
     else:
         assert before.error.http_status == 400 and refusal in before.error.message
+
+
+@pytest.mark.parametrize("role, held", [("kv_consumer", True), ("kv_producer", False)])
+def test_prepare_holds_a_decode_legs_tool_calls_and_no_prefills(
+    chat, monkeypatch, role, held
+):
+    """The decode server derives the tool-call grammar, alike before and after the
+    handoff; the prefill's leg of the same chat stays free."""
+    pytest.importorskip("llguidance")
+    from atom.entrypoints.openai.tool_parser.kimi_k3_tool_parser import KimiK3Parser
+    from atom.structured_output.validation import TOOL_CALL_GRAMMAR_SCHEMA
+
+    monkeypatch.setenv("ATOM_TOOL_CALL_GRAMMAR", "1")
+    schema = {"type": "object", "properties": {"path": {"type": "string"}}}
+    write = {"name": "write", "parameters": {**schema, "required": ["path"]}}
+    structured = pb.StructuredOutput(
+        tools_json=json.dumps([{"type": "function", "function": write}]),
+        prompt_opens_reasoning=True,
+    )
+    legs = (BEFORE_HANDOFF, HANDED_OFF)
+    if not held:
+        legs = ('{"do_remote_prefill":false,"do_remote_decode":true}',)
+    for leg in legs:
+        engine = FakeEngine()
+        connector = {"kv_connector": "mooncake", "kv_role": role}
+        engine.config.kv_transfer_config = connector
+        servicer = chat(engine)
+        monkeypatch.setattr(api_server, "tool_call_parser_cls", KimiK3Parser)
+        answer = _prepare(servicer, structured, kv_transfer_params_json=leg).sampling
+        assert (answer.json_schema == TOOL_CALL_GRAMMAR_SCHEMA) is held
+        assert len(engine.grammars) == held
