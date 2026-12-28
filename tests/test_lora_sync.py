@@ -171,6 +171,10 @@ def test_a_model_without_adapters_refuses_lora_config():
     with pytest.raises(ValueError, match="_Bare takes no LoRA adapters"):
         build_model(config, bare, cpu)
     assert carries_adapters(build_model(config, lambda config: _model(), cpu))
+    unguarded = _model()
+    del unguarded.partial_sync
+    with pytest.raises(ValueError, match="holds adapters but no partial_sync"):
+        build_model(config, lambda config: unguarded, cpu)
     build_model(atom_config_double(), bare, cpu)
 
 
@@ -275,6 +279,8 @@ def test_a_wrong_shape_is_refused_before_anything_is_written():
         ("layers.0.attn.wq_b.weight", (HEADS, Q_RANK)),
         # of a layer the engine holds no adapter of
         ("layers.7.attn.wq_b.lora_A.weight", (RANK, Q_RANK)),
+        # not told to send the weights unquantised, which it refuses too
+        ("layers.0.attn.wq_b.weight_scale_inv", (1,)),
     ],
 )
 def test_any_other_name_is_refused_before_anything_is_written(name, shape):

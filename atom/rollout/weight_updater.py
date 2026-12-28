@@ -1213,18 +1213,18 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         with _refused_if_it_raises(self.label):
             partial = self._partial_sync()
             for name, tensor in named_tensors:
-                if name not in param_to_module and name.endswith("weight_scale_inv"):
-                    raise ValueError(
-                        f"{name} is the scale of a prequantised weight, which "
-                        f"this model has no parameter for; send the weights "
-                        f"unquantised, and ATOM requantises them"
-                    )
                 if partial is not None:
                     why = partial.refusal(
                         name, tensor.shape, param_to_module, self._resolve_packed_name
                     )
                     if why is not None:
                         raise ValueError(why)
+                if name not in param_to_module and name.endswith("weight_scale_inv"):
+                    raise ValueError(
+                        f"{name} is the scale of a prequantised weight, which "
+                        f"this model has no parameter for; send the weights "
+                        f"unquantised, and ATOM requantises them"
+                    )
                 sync.take(name)
 
         updated = 0

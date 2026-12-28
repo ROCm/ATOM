@@ -118,7 +118,8 @@ def is_checkpoint_format_update(cmd: str, args: dict) -> bool:
 
 def weight_sync_feature(cmd: str, args: dict) -> str:
     """The capability the runners need to take the update *cmd*: an RDMA
-    stream, a checkpoint-format IPC bucket, or else a full-precision reload."""
+    stream, a checkpoint-format IPC bucket, or else a full-precision reload
+    (of its adapters alone, for a model with LoRA adapters)."""
     if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
         return RDMA_WEIGHT_RECEIVE_FEATURE
     if is_checkpoint_format_update(cmd, args):
