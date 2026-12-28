@@ -23,6 +23,11 @@ for a half (two GPUs) to a third (many) of its load, so not last either.
 Without replicas that is the per-replica load, the order `naive` writes. That a
 GPU's slot order is worth choosing for this kernel is from ROCm/ATOM#4770.
 
+AITER's EP8 decode schedule (at most 1024 rows a rank) sends every row before
+the GEMMs start, so there is no sender to wait for and nothing to gain; the
+order can only put a hot expert later than the policy did. A placement learned
+on decode load (`ATOM_EPLB_DECODE_STATS`) keeps the policy's order there.
+
 `SlotOrderPolicy` wraps a policy. Which GPU holds an expert, the replica counts
 and the routing stay the policy's. A layer whose GPUs keep the same experts
 keeps its live order, so a load wiggle never moves an expert within a GPU.
@@ -39,6 +44,10 @@ import torch
 from atom.model_ops.eplb_policy import PlacementPlan, PlacementPolicy, PlanContext
 
 logger = logging.getLogger("atom")
+
+# From this many GPUs a placement learned on decode load keeps the policy's
+# order (`SlotOrderPolicy.orders`).
+_DECODE_SCHEDULE_GPUS = 8
 
 
 def remote_first_order(
@@ -114,6 +123,12 @@ class SlotOrderPolicy(PlacementPolicy):
     def order_load(self, plan: PlacementPlan) -> torch.Tensor:
         return self.inner.order_load(plan)
 
+    @staticmethod
+    def orders(monitor: Any, num_gpus: int) -> bool:
+        """Whether a plan is ordered: not one learned on decode load on the
+        EP sizes with a decode schedule (see the module docstring)."""
+        return not (monitor.count_all_steps and num_gpus >= _DECODE_SCHEDULE_GPUS)
+
     def _policy_row(self, layer: int, row: list[int]) -> list[int]:
         """``layer``'s live row in the policy's own slot order: `biased` reads
         its hot experts from the slots it wrote them in."""
@@ -122,6 +137,8 @@ class SlotOrderPolicy(PlacementPolicy):
 
     def plan(self, monitor: Any, ctx: PlanContext) -> PlacementPlan | None:
         live = ctx.live
+        if not self.orders(monitor, int(live.ep_size)):
+            return self.inner.plan(monitor, ctx)
         live_p2l = live.physical_to_logical_map
         per_gpu = int(live.num_physical_experts) // int(live.ep_size)
         live_rows = live_p2l.tolist()

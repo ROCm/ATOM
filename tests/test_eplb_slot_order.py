@@ -37,6 +37,7 @@ class _Monitor:
 
     def __init__(self, load):
         self.load = load
+        self.count_all_steps = False  # ATOM_EPLB_DECODE_STATS
         self.pass_observer = None
 
     def set_pass_observer(self, observer):
@@ -161,6 +162,21 @@ def test_a_plan_holds_the_policys_experts_remote_first(policy, redundant):
         a = a[:, : b.shape[1]]
         assert torch.equal(a >= 0, b >= 0)
         assert torch.equal(a[a >= 0] // per, b[b >= 0].to(a.dtype) // per)
+
+
+@pytest.mark.parametrize("gpus,ordered", ((8, False), (2, True)))
+def test_a_placement_learned_on_decode_keeps_the_policys_order_on_ep8(gpus, ordered):
+    # AITER's EP8 decode schedule sends every row before the GEMMs start.
+    live = _trivial(LOGICAL + 8, gpus=gpus)
+    monitor = _Monitor(_load_of())
+    monitor.count_all_steps = True
+    want = eplb.make_placement_policy("biased").plan(monitor, _ctx(live))
+    plan = eplb.make_placement_policy("biased", "remote_first").plan(
+        monitor, _ctx(live)
+    )
+    same = torch.equal(plan.physical_to_logical, want.physical_to_logical)
+    assert same is not ordered
+    _commit(live, plan)
 
 
 def test_without_replicas_naives_order_stands():

@@ -124,8 +124,10 @@ That a GPU's slot order is worth choosing was first proposed in ROCm/ATOM#4770.
   ordered. A draft placement (`include_draft_layers`) has no replicas, and
   `naive` already writes it in this order.
 - Without replicas the order is `naive`'s own, so there it changes nothing.
-- One order serves prefill and decode, so a server that runs both needs no
-  threshold.
+- A placement learned on decode load (`ATOM_EPLB_DECODE_STATS=1`) with EP8 or
+  more keeps the policy's order: AITER's EP8 decode schedule (at most 1024 rows
+  a rank) sends every row before the GEMMs start, so there is no sender to wait
+  for. With EP2 the order also makes decode sizes faster and stays on.
 - A layer whose GPUs keep the same experts keeps its live order, so a load
   change moves no expert within a GPU; a layer not yet ordered is ordered
   once, by local copies only (no P2P).
@@ -137,12 +139,14 @@ from the policy's own order, with bit-identical outputs.
 | Placement | EP8, 512-1024 rows a rank | EP8, 1536-8192 | EP2, 512-1024 | EP2, 1536-8192 |
 |---|---|---|---|---|
 | `naive`, 8 redundant | -0.8% to +0.1% | -0.2% to +0.2% | -1.0% to -8.5% | -8.4% to -11.9% |
-| `naive`, 32 redundant | -0.8% to +0.1% | -2.4% to -5.7% | -0.2% to -2.5% | -3.1% to -5.2% |
-| `biased`, 8 redundant | -2.5% to +0.1%, but +1.7% at 512 rows with A4W4 | -5.4% to -9.4% | -1.2% to -8.8% | -7.9% to -11.8% |
+| `naive`, 32 redundant | -0.8% to +0.1% | -2.1% to -5.7% | -0.2% to -2.5% | -3.1% to -5.2% |
+| `biased`, 8 redundant | -2.5% to +0.1%, but +1.7% at 512 rows with A4W4 | -5.4% to -10.8% | -1.2% to -8.8% | -7.9% to -11.8% |
 
-The exception is a decode size at which `biased`'s own order, its replicated
-experts first, is the faster one; the same order costs 5% at 4096 rows. Other
-MoE backends were not measured.
+The 1.7% is a decode size at which `biased`'s own order, its replicated experts
+first, is the faster one; the same order costs 5% at 4096 rows. A decode
+instance keeps that order (above). A server that also prefills, learns on
+prefill load and runs `biased` has one order for both sizes. Other MoE backends
+were not measured.
 
 ## Which policy where
 
