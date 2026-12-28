@@ -36,9 +36,28 @@ attr_source() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; sets ATTR_SOURCE
 }
 
 # git in the project with the attributes of ATTR_SOURCE, never the checkout's: every
-# attribute-sensitive git call here goes through it.
+# attribute-sensitive git call here goes through it, as _scope.git_at runs git: no
+# inherited GIT_* variable (a GIT_DIR would point it at another repository), no system
+# or global config, and the clone's config pinned as _scope.PINNED_CONFIG pins it
+# (_applies_test.py holds the two lists equal). core.attributesFile among them: an
+# attributes file of the clone's or the user's, which --attr-source alone still reads,
+# would set a `merge=union` that merges a conflicting PR. ATTR_SOURCE is empty where
+# _scope.clone_refusal refuses the clone (attr_source), and git_attr then stops.
+GIT_ATTR_PINNED=(
+  -c core.quotePath=true -c core.abbrev=auto -c diff.suppressBlankEmpty=false
+  -c diff.renameLimit=1000 -c core.bigFileThreshold=512m -c core.attributesFile=/dev/null
+  -c diff.indentHeuristic=true
+)
+git_pinned() {  # reads PROJECT_ROOT; git in the project as git_attr runs it, no attr-source
+  (
+    for v in $(compgen -e); do [[ $v == GIT_* ]] && unset "$v"; done
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C exec git -C "$PROJECT_ROOT" \
+      "${GIT_ATTR_PINNED[@]}" "$@"
+  )
+}
 git_attr() {  # reads PROJECT_ROOT ATTR_SOURCE
-  git -C "$PROJECT_ROOT" --attr-source="${ATTR_SOURCE:?no attribute source: run attr_source}" "$@"
+  : "${ATTR_SOURCE:?no attribute source: run attr_source}"
+  git_pinned --attr-source="$ATTR_SOURCE" "$@"
 }
 
 # pr.diff: git's diff from the merge base of
@@ -61,7 +80,7 @@ has_commit() {  # reads PROJECT_ROOT REPO_URL REPO SKILLS_ROOT; <sha>
   held "$1" || rc=$?
   [ "$rc" = 0 ] && return 0
   [ "$rc" = 1 ] || return 2
-  git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$1" 2>/dev/null \
+  git_pinned fetch -q --no-write-fetch-head "$REPO_URL" "$1" 2>/dev/null \
     && held "$1" && return 0
   said=$(gh api "repos/$REPO/commits/$1" --jq .sha 2>&1) && return 2
   grep -qE 'HTTP (404|422)' <<<"$said" && return 1
@@ -103,26 +122,27 @@ applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA ATTR_SOURCE
   : > "$WORK/merge_tree.out"
   if [ -z "${ATTR_SOURCE:-}" ]; then
     echo "no attribute source (the PR's merge base) is known" > "$WORK/merge_tree.err"; rc=2
-  elif git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.err" \
-     && git -C "$PROJECT_ROOT" cat-file -e "${HEAD_SHA}^{commit}" 2>"$WORK/merge_tree.err"; then
+  elif git_pinned cat-file -e "${BASE_SHA}^{commit}" 2>"$WORK/merge_tree.err" \
+     && git_pinned cat-file -e "${HEAD_SHA}^{commit}" 2>"$WORK/merge_tree.err"; then
     git_attr merge-tree --write-tree --name-only --no-messages -z \
       "$BASE_SHA" "$HEAD_SHA" > "$WORK/merge_tree.out" 2>"$WORK/merge_tree.err" || rc=$?
   else
     rc=2
   fi
+  # The merged tree: merge-tree's first field, kept only where git names it a tree.
+  local first="" kind=""
+  if [ "$rc" -eq 0 ]; then
+    # bash's own read, to the first NUL: `head -z` is GNU's alone.
+    IFS= read -r -d '' first < "$WORK/merge_tree.out" || :
+    kind=$(git_pinned cat-file -t --end-of-options "$first" 2>/dev/null) || kind=""
+  fi
   python3 -c '
-import json, subprocess, sys
-base, head, rc, out, root = sys.argv[1:6]
-tree = None
-if rc == "0":
-    first = open(out, "rb").read().split(b"\0")[0].decode()
-    kind = subprocess.run(["git", "-C", root, "cat-file", "-t", "--end-of-options", first],
-                          capture_output=True, text=True, check=False).stdout.strip()
-    tree = first if kind == "tree" else None
+import json, sys
+base, head, rc, first, kind = sys.argv[1:6]
+tree = first if rc == "0" and kind == "tree" else None
 facts = {"base": base, "head": head, "applies": {"0": True, "1": False}.get(rc),
          "git_rc": int(rc), "merged_tree": tree}
-print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" \
-    "$WORK/merge_tree.out" "$PROJECT_ROOT" > "$WORK/applies.json"
+print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "$first" "$kind" > "$WORK/applies.json"
   case "$rc" in
     0) echo "APPLIES: the PR's head $HEAD_SHA merges cleanly into merge target $BASE_SHA (git merge-tree)" ;;
     1) echo "STALE: the PR's head $HEAD_SHA conflicts with merge target $BASE_SHA (git merge-tree) -- the PR needs a rebase,"

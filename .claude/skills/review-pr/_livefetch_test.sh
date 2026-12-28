@@ -35,14 +35,17 @@ g "$O" branch -q -D pr pushed; g "$O" config uploadpack.allowAnySHA1InWant true
 P="$T/repo"; git clone -q --no-local "$O" "$P"; mkdir -p "$P/.claude/skills"
 ln -s "$S" "$P/.claude/skills/review-pr"
 mkdir -p "$T/bin" "$T/tmp"
-# fetch.sh fetches from https://github.com/x/y: here, the origin repository.
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$O.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/x/y"
+# fetch.sh fetches from https://github.com/x/y: here, the origin repository. Set in the
+# clone's own config, not the environment: has_commit fetches through git_pinned, which
+# drops every inherited GIT_* variable.
+g "$P" config "url.$O.insteadOf" "https://github.com/x/y"
 
 # gh: the PR's metadata, an empty page of reviews and of inline comments, the base
-# branch's tip, six CI runs (11 failed, its log; 12 failed, its log not served; 13
+# branch's tip, eight CI runs (11 failed, its log; 12 failed, its log not served; 13
 # green; 14 timed out, its log; 15 failed, its log expired, gh 2.87's text for GitHub's
-# 410; 16 cancelled; 17 awaiting approval; 18 failed to start); no linked issue, and any
-# other call -- a diff, a second run list among them -- is refused and recorded.
+# 410; 16 cancelled; 17 awaiting approval; 18 failed to start), the linked issue (none
+# unless ISSUE=1), the reviewer's login (`api user`), and the commits API. Any other
+# call -- a diff, a second run list among them -- is refused and recorded.
 cat > "$T/bin/gh" <<GH
 #!/usr/bin/env bash
 case "\$1 \$2" in
@@ -53,16 +56,22 @@ case "\$1 \$2" in
       *) python3 -c 'import json, os
 print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files": [],
   "author": {"login": "someone"}, "reviews": [], "comments": [], "baseRefName": "main",
-  "baseRefOid": "$BASE", "headRefOid": "$HEAD", "state": os.environ.get("STATE", "OPEN")}),
+  "baseRefOid": "$BASE", "headRefOid": os.environ.get("HEADOID", "$HEAD"),
+  "state": os.environ.get("STATE", "OPEN")}),
   end="")' ;;
     esac ;;
   "api graphql")
     # CUT: GitHub refuses the reviews, cutting a fetch short after it marked its run.
     [ -z "\${CUT:-}" ] || exit 1
     case "\$3 \$*" in
-      --paginate*) echo '[{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}]' ;;
+      # ODDREVIEW: one review, posted on a commit the clone does not have.
+      --paginate*) nodes=""
+        [ -z "\${ODDREVIEW:-}" ] || nodes='{"id":"R1","author":{"login":"other"},"commit":{"oid":"'"$(printf 'e%.0s' {1..40})"'"},"submittedAt":"2026-01-01T00:00:00Z","state":"COMMENTED","body":"looks fine","lastEditedAt":null,"editor":null}'
+        echo '[{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":['"\$nodes"']}}}}}]' ;;
       # The linked issue: none (jq prints nothing); NOISSUE, GitHub cannot be asked.
-      *closingIssuesReferences*) [ -z "\${NOISSUE:-}" ] || { echo "HTTP 502" >&2; exit 1; } ;;
+      # ISSUE: the PR links one (printed as the jq filter leaves it).
+      *closingIssuesReferences*) [ -z "\${NOISSUE:-}" ] || { echo "HTTP 502" >&2; exit 1; }
+        [ -z "\${ISSUE:-}" ] || echo '{"number":5,"title":"crash","body":"steps"}' ;;
       *) echo "\$*" >> "$T/refused"; exit 1 ;;
     esac ;;
   "api --paginate")
@@ -79,7 +88,9 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
   "run list")
     case "\$*" in
       *--status*|*--jq*) echo "\$*" >> "$T/refused"; exit 1 ;;
-      *) echo '[{"databaseId":11,"conclusion":"failure"},{"databaseId":12,"conclusion":"failure"},{"databaseId":13,"conclusion":"success"},{"databaseId":14,"conclusion":"timed_out"},{"databaseId":15,"conclusion":"failure"},{"databaseId":16,"conclusion":"cancelled"},{"databaseId":17,"conclusion":"action_required"},{"databaseId":18,"conclusion":"startup_failure"}]' ;;
+      # NORUNS: GitHub refuses the head's runs.
+      *) [ -z "\${NORUNS:-}" ] || exit 1
+         echo '[{"databaseId":11,"conclusion":"failure"},{"databaseId":12,"conclusion":"failure"},{"databaseId":13,"conclusion":"success"},{"databaseId":14,"conclusion":"timed_out"},{"databaseId":15,"conclusion":"failure"},{"databaseId":16,"conclusion":"cancelled"},{"databaseId":17,"conclusion":"action_required"},{"databaseId":18,"conclusion":"startup_failure"}]' ;;
     esac ;;
   "run view")
     case "\$3" in
@@ -89,9 +100,13 @@ print(json.dumps({"title": "big", "body": "", "number": 1, "labels": [], "files"
       15) echo "failed to get run log: HTTP 410: Server Error (https://api.github.com/repos/x/y/actions/runs/15/logs)" >&2; exit 1 ;;
       *) echo "\$*" >> "$T/refused"; exit 1 ;;
     esac ;;
+  # The reviewer's login, asked only when the PR has reviews (ODDREVIEW).
+  "api user") echo me ;;
   # The base branch's tip; NOBRANCH: GitHub cannot be asked.
   "api repos/x/y/branches/main")
-    [ -z "\${NOBRANCH:-}" ] || { echo "HTTP 502" >&2; exit 1; }; echo "$BASE" ;;
+    [ -z "\${NOBRANCH:-}" ] || { echo "HTTP 502" >&2; exit 1; }
+    # NULLBRANCH: an answer that is no commit (jq's null where the sha is absent).
+    [ -z "\${NULLBRANCH:-}" ] || { echo null; exit 0; }; echo "$BASE" ;;
   # A commit git could not fetch: GitHub has none (gh 2.87's text for its 422), or with
   # HELD, GitHub has it; with DOWN, GitHub cannot be asked.
   "api repos/x/y/commits/"*)
@@ -186,6 +201,13 @@ rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W4" NOJOBS=1
 check "a fetch whose CI jobs could not be listed fails, and is not marked finished" \
   "$([ "$rc" -ne 0 ] && [ ! -e "$W4/artifacts.txt" ] && grep -q 'jobs could not be listed' "$T/out8" && echo yes || echo no)" "yes"
 git -C "$P" worktree remove --force --force "$W4/merge-target" > /dev/null 2>&1
+# And one whose head's runs GitHub refuses: no run a finder could cite either.
+W5="$T/noruns"; mkdir -p "$W5"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W5" NORUNS=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out9" 2>&1 || rc=$?
+check "a fetch whose CI runs could not be listed fails, and is not marked finished" \
+  "$([ "$rc" -ne 0 ] && [ ! -e "$W5/artifacts.txt" ] && grep -q 'CI runs could not be listed' "$T/out9" && echo yes || echo no)" "yes"
+git -C "$P" worktree remove --force --force "$W5/merge-target" > /dev/null 2>&1
 # A fetch cut short (here: GitHub refuses the reviews, after the run was marked and its
 # metadata written) leaves a run no later step takes, and fetch.sh says so on a retry.
 W3="$T/cut"; mkdir -p "$W3"
@@ -240,17 +262,108 @@ check "one GitHub has that git did not fetch is no answer" \
   "$(has "$(printf 'e%.0s' {1..40})" HELD=1)" "2"
 check "one GitHub cannot be asked about is no answer" \
   "$(has "$(printf 'e%.0s' {1..40})" DOWN=1)" "2"
+check "a name that is no full sha is no answer, never resolved" "$(has "${HEAD:0:12}")" "2"
 # Held is the clone's answer as every later step asks it: a commit seen only through
 # the caller's GIT_* environment, or one whose object git cannot read, is not held.
 A="$T/alt"; git init -q "$A"
 ALT=$(g "$A" commit-tree -m alt "$(g "$A" mktree < /dev/null)")
 check "one only the caller's environment holds, GitHub has: no answer" \
   "$(has "$ALT" HELD=1 GIT_ALTERNATE_OBJECT_DIRECTORIES="$A/.git/objects")" "2"
+# An inherited GIT_DIR naming another repository (git sets one in hooks) changes neither
+# where has_commit fetches nor where fetch.sh adds its merge target: both are the clone's.
+GD=$(g "$O" commit-tree -p "$FORK" -m gitdir "$(g "$O" rev-parse "$FORK^{tree}")")
+check "with another repository's GIT_DIR, a commit is still fetched" \
+  "$(has "$GD" GIT_DIR="$A/.git")" "0"
+check "into the clone, not into GIT_DIR's repository" \
+  "$(g "$P" cat-file -t "$GD" 2>/dev/null):$(g "$A" cat-file -t "$GD" 2>/dev/null || echo none)" "commit:none"
+WG="$T/work-gitdir"; mkdir -p "$WG"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WG" GIT_DIR="$A/.git" \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-gitdir" 2>&1 || rc=$?
+check "with another repository's GIT_DIR, the fetch finishes" "$rc" "0"
+check "its merge target is the clone's, at the base branch's tip" \
+  "$(git -C "$WG/merge-target" rev-parse HEAD 2>/dev/null):$(git -C "$P" worktree list --porcelain | grep -c "^worktree $WG/merge-target\$")" "$BASE:1"
+check "and none is recorded in GIT_DIR's repository" \
+  "$(git -C "$A" worktree list --porcelain | grep -c '^locked review-pr$')" "0"
+git -C "$P" worktree remove --force --force "$WG/merge-target" > /dev/null 2>&1
 EMPTY=$(g "$P" commit-tree -m empty "$(g "$P" mktree < /dev/null)")
 chmod u+w "$P/.git/objects/${EMPTY:0:2}/${EMPTY:2}"
 : > "$P/.git/objects/${EMPTY:0:2}/${EMPTY:2}"
 check "one whose object git cannot read, GitHub has: no answer" \
   "$(has "$EMPTY" HELD=1)" "2"
+# A review's commit the clone could not fetch while GitHub holds it stops the fetch: read
+# as gone, it would widen the round and drop the open findings.
+WH="$T/work-held"; mkdir -p "$WH"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WH" ODDREVIEW=1 HELD=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-held" 2>&1 || rc=$?
+check "a review's commit GitHub holds but git could not fetch stops the fetch" \
+  "$rc:$(grep -c 'could not be fetched, and GitHub may hold it' "$T/out-held")" "1:1"
+check "and the run is not marked finished" "$([ -e "$WH/artifacts.txt" ] && echo yes || echo no)" "no"
+# A head with no change since the merge base has no diff to review: the fetch stops.
+EMPTYH=$(g "$O" commit-tree -p "$FORK" -m empty "$(g "$O" rev-parse "$FORK^{tree}")")
+WE="$T/work-empty"; mkdir -p "$WE"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WE" HEADOID="$EMPTYH" \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-empty" 2>&1 || rc=$?
+check "a head with no diff from the merge base stops the fetch" \
+  "$rc:$(grep -c 'no diff between the merge base and the head' "$T/out-empty")" "1:1"
+check "and that run is not marked finished" "$([ -e "$WE/artifacts.txt" ] && echo yes || echo no)" "no"
+# A linked issue is a fact the run keeps; the first fetch above linked none and kept none.
+WI="$T/work-issue"; mkdir -p "$WI"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WI" ISSUE=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-issue" 2>&1 || rc=$?
+check "a linked issue is fetched into pr_issue.json" \
+  "$rc:$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["number"])' "$WI/pr_issue.json" 2>&1)" "0:5"
+check "and listed as a fact" "$(grep -c ' pr_issue.json' "$WI/artifacts.txt")" "1"
+check "no linked issue, no pr_issue.json" "$([ -e "$W/pr_issue.json" ] && echo yes || echo no)" "no"
+git -C "$P" worktree remove --force --force "$WI/merge-target" > /dev/null 2>&1
+# A merge target git cannot check out (here a git whose `worktree add` fails) is said so,
+# and the fetch still finishes: base files are read with git show.
+mkdir -p "$T/nowt"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = worktree ] && exit 1; done\nexec %s "$@"\n' \
+  "$(command -v git)" > "$T/nowt/git"
+chmod +x "$T/nowt/git"
+WT="$T/work-nowt"; mkdir -p "$WT"
+rc=0; (cd "$P" && PATH="$T/nowt:$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WT" \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-nowt" 2>&1 || rc=$?
+check "a merge target git cannot check out is said unavailable, and the fetch finishes" \
+  "$rc:$(grep -c '^MERGE TARGET: unavailable' "$WT/merge_target.txt"):$([ -f "$WT/artifacts.txt" ] && echo done)" "0:1:done"
+# A base tip GitHub answers with no commit id stops the fetch before it is recorded.
+WN="$T/work-null"; mkdir -p "$WN"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WN" NULLBRANCH=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-null" 2>&1 || rc=$?
+check "a base tip that is no commit id stops the fetch" \
+  "$rc:$(grep -c "base branch's tip of PR #1 could not be read" "$T/out-null")" "1:1"
+check "and nothing records it" \
+  "$(ls "$WN" | grep -cE '^(base_head.txt|artifacts.txt)$')" "0"
+# A REVIEW_WORK that is a file, and a fetch outside any repository, are refused.
+: > "$T/afile"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" REVIEW_WORK="$T/afile" bash "$S/fetch.sh" 'x/y#1') \
+  > "$T/out-file" 2>&1 || rc=$?
+check "a REVIEW_WORK that is no directory is refused" \
+  "$rc:$(grep -c 'is not a directory' "$T/out-file")" "1:1"
+mkdir -p "$T/norepo" "$T/work-norepo"
+rc=0; (cd "$T/norepo" && PATH="$T/bin:$PATH" GIT_CEILING_DIRECTORIES="$T" REVIEW_WORK="$T/work-norepo" \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out-norepo" 2>&1 || rc=$?
+check "a fetch outside any repository is refused" \
+  "$rc:$(grep -c 'must run inside the repository it reviews' "$T/out-norepo")" "1:1"
+# Too old a git or Python is refused before anything is written: a git that names
+# itself 2.42 (every other call goes to the real one), a python3 whose version probe
+# fails; and render.sh refuses that python3 too.
+mkdir -p "$T/oldgit" "$T/oldpy"
+printf '#!/usr/bin/env bash\n[ "$1" = --version ] && { echo "git version 2.42.0"; exit 0; }\nexec %s "$@"\n' \
+  "$(command -v git)" > "$T/oldgit/git"
+printf '#!/usr/bin/env bash\n[ "$1" = -c ] && exit 1\nexec %s "$@"\n' "$(command -v python3)" > "$T/oldpy/python3"
+chmod +x "$T/oldgit/git" "$T/oldpy/python3"
+for old in git:oldgit:"git 2.43" python:oldpy:"Python 3.10"; do
+  IFS=: read -r what dir want <<<"$old"
+  WV="$T/work-$dir"; mkdir -p "$WV"
+  rc=0; (cd "$P" && PATH="$T/$dir:$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$WV" \
+    bash "$S/fetch.sh" 'x/y#1') > "$T/out-$dir" 2>&1 || rc=$?
+  check "too old a $what is refused" "$rc:$(grep -c "needs $want or later" "$T/out-$dir")" "1:1"
+  check "and nothing is written for it" "$(ls -A "$WV")" ""
+done
+rc=0; PATH="$T/oldpy:$PATH" bash "$S/render.sh" finder "$W" finder-a > "$T/out-render" 2>&1 || rc=$?
+check "render.sh refuses too old a Python" \
+  "$rc:$(grep -c 'needs Python 3.10 or later' "$T/out-render")" "1:1"
 git -C "$P" worktree remove --force --force "$W/merge-target" > /dev/null 2>&1
 git -C "$P" worktree remove --force --force "$W2/merge-target" > /dev/null 2>&1
 

@@ -842,9 +842,12 @@ class Round:
     def line_count(self, path, side):
         """site's answer, asked of git: the lines of the file `side`'s tree lists at
         `path`, or None where it lists no file there. A symbolic link is a file with
-        no lines: its text is a path, no source, so a finding there names no line."""
+        no lines: its text is a path, no source, so a finding there names no line. So is
+        a submodule's gitlink (a `commit` entry): a pin bump's place is the path alone."""
         try:
             found = tree_entry(self.root, self.trees[side], path)
+            if found is not None and found[1] == "commit":
+                return 0
             if found is None or found[1] != "blob":
                 return None
             if found[0] == SYMLINK:
@@ -2368,6 +2371,12 @@ def vote(work):
         # mend (that reader runs again, `check-ballot` first): no card is made from the
         # seats that remain, whose verdict would stand in for a panel that never sat.
         raise PanelError("BALLOT NOT TAKEN: " + "; ".join(void))
+    if found and not sat:
+        # Nothing is posted either way; red says the vote never happened, so the run
+        # reports it instead of asking for one more reader of a panel that never sat.
+        raise PanelError(
+            f"PANEL NOT VOTED: {len(found)} finding(s) and no verifier ballot"
+        )
     quorum = len(sat) // 2 + 1
     rows, shown_as = decide(found, votes, quorum)
     # Every fold -- a duplicate into a posted finding, a repeat into one still open --
@@ -2426,12 +2435,6 @@ def vote(work):
         raise PanelError(
             f"REVIEW BODY OVER BUDGET: card.md would be {len(body)} characters, over "
             f"{BODY_CAP} of a review body; nothing is cut"
-        )
-    if found and not sat:
-        # Nothing is posted either way; red says the vote never happened, so the run
-        # reports it instead of publishing a card that verified nothing.
-        raise PanelError(
-            f"PANEL NOT VOTED: {len(found)} finding(s) and no verifier ballot"
         )
     if rnd.kept.get("whole") is not True:
         raise PanelError(f"SCOPE NOT WHOLE: {v['scope']}")

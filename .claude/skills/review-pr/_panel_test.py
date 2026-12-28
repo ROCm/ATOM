@@ -479,6 +479,21 @@ def test_a_link_is_a_file_with_no_lines(work, line, why):
     assert _panel.place_problem("cfg.py", "head", line, _panel.Round(work)) == why
 
 
+@pytest.mark.parametrize(
+    "line, why", [(None, []), (1, ["line 1 is not a line of sub at the head"])]
+)
+def test_a_submodule_pin_is_a_place_with_no_lines(work, line, why):
+    """A gitlink the head holds (a submodule pin, the only path of a pin-bump PR) is a
+    place: a finding there names the path, never a line."""
+    repo = REPO[work][0]
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},sub")
+    git(repo, "commit", "-q", "-m", "pin")
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    meta["headRefOid"] = git(repo, "rev-parse", "HEAD")
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert _panel.place_problem("sub", "head", line, _panel.Round(work)) == why
+
+
 @pytest.mark.parametrize("field", ["what", "validation"])
 def test_a_newline_in_the_card_drops_the_finder_and_the_gate_refuses(
     work, field, capsys
@@ -2102,6 +2117,16 @@ def test_a_finding_no_majority_decides_stops_the_gate(work, rows, votes, split, 
     assert (work / "panel_tally.json").exists()
     seat(work, "v3", votes[0])
     assert gate(work) == 0
+
+
+def test_findings_and_no_seat_is_a_panel_not_voted(work, capsys):
+    """A union with findings and no reader seated is a vote that never happened, not a
+    split one more reader settles."""
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "red", "K3")])])
+    assert gate(work) == 1 and nothing_to_post(work)
+    out = capsys.readouterr().out
+    assert "PANEL NOT VOTED: 1 finding(s) and no verifier ballot" in out
+    assert "NO MAJORITY" not in out
 
 
 def test_an_open_finding_no_majority_decides_stops_the_gate(work, capsys):
@@ -3950,8 +3975,9 @@ def test_every_construct_reaches_the_card_inside_one_code_span(name):
 
 
 def github_html(text):
-    """`text` as GitHub renders it in this repository (gh api markdown, gfm mode with
-    the repository as context: render-only, nothing is posted)."""
+    """`text` as GitHub renders it in this repository, ROCm/ATOM, where the card is
+    posted (gh api markdown, gfm mode with the repository as context: render-only,
+    nothing is posted)."""
     body = {"text": text, "mode": "gfm", "context": "ROCm/ATOM"}
     proc = subprocess.run(
         ["gh", "api", "markdown", "--input", "-"],
@@ -4440,3 +4466,12 @@ def test_the_values_a_finder_or_reader_is_told_are_named_not_copied(constant):
 def test_a_name_the_docs_give_is_the_codes(name, phrase):
     """A ballot's parts and the card's words a doc spells out are the code's own."""
     assert phrase in doc_text(name)
+
+
+@pytest.mark.parametrize("name", ["../outside", "/etc/passwd", "ci/../../x"])
+def test_a_fact_named_outside_the_run_is_refused(tmp_path, name):
+    """artifacts.txt names the run's facts, each a path in the run: one that climbs out
+    or is absolute is refused before any seat copies it."""
+    (tmp_path / _panel.ARTIFACTS).write_text(f"artifacts: pr.diff {name}\n", "utf-8")
+    with pytest.raises(_panel.PanelError, match="no path in the run"):
+        _panel.seat_facts(tmp_path)

@@ -50,6 +50,21 @@ def test_no_round_is_counted_when_gh_cannot_name_the_login(tmp_path, monkeypatch
         GH_LOGIN.cache_clear()
 
 
+def test_no_round_is_counted_when_gh_names_no_login(tmp_path, monkeypatch):
+    """gh answers `api user` with nothing and exits 0: ScopeError, never an empty login
+    (no review is the reviewer's, so every round would read as round 1)."""
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nexit 0\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
+    GH_LOGIN.cache_clear()
+    try:
+        with pytest.raises(_scope.ScopeError, match="gh named no login for the reviewer"):
+            GH_LOGIN()
+    finally:
+        GH_LOGIN.cache_clear()
+
+
 # What GitHub's pulls/N/files says for the head the fixture builds.
 def run(root, *args):
     return subprocess.run(
@@ -130,6 +145,28 @@ def test_head_images_without_a_file_list_is_not_a_write_error(pr):
     kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
     (work / _scope.RECORD).write_text(json.dumps(dict(kept, files=None)), "utf-8")
     assert _scope.main(["head-images", str(work), str(dest)]) == _scope.NO_FILES != 1
+
+
+def test_head_images_passes_over_a_submodule_pin(pr):
+    """A PR that bumps a submodule pin lists its gitlink among its files: no blob to
+    write, so head-images writes nothing for it and goes on (exit 0)."""
+    root, work = pr
+    scope(root, work)
+
+    def g(*args, stdin=None):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], input=stdin, check=True, capture_output=True
+        ).stdout.decode().strip()
+
+    tree = g("mktree", stdin=f"160000 commit {'1' * 40}\tsub\n".encode())
+    head = g("-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree, "-m", "pin")
+    kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
+    pin = {"status": "M", "additions": 1, "deletions": 1, "from": None}
+    kept.update(head=head, files={"sub": pin})
+    (work / _scope.RECORD).write_text(json.dumps(kept), "utf-8")
+    dest = work / "head"
+    assert _scope.main(["head-images", str(work), str(dest)]) == 0
+    assert not (dest / "sub").exists()
 
 
 def test_scope_json_carries_gits_file_list(pr):
