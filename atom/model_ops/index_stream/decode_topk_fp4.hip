@@ -14,6 +14,7 @@
 // threshold, but 0.5 to 2 ms for a long context. The ids are an exact top K of the sums, whose rounding is within 2e-6 of the row's largest logit unless sum_h |w x_h| is many times that logit:
 // where nearly all products of a row cancel, the error follows the terms.
 #define SGPR_GAP "s_nop 4\n\t"
+#include "fp4.h"
 #include "topk_select.h"
 #ifndef NR
 #define NR 7          // rows of a request, 1 .. 8
@@ -47,7 +48,6 @@
 #endif
 constexpr int NP = NR / 2, ODD = NR & 1, PAIRS = NP + ODD, ITEMS = NR + 1, DV = 4;
 constexpr uint32_t RUNS = 256, WAVES = 8, SLOTS = PARTS * 32;
-typedef int v6i __attribute__((ext_vector_type(6)));
 typedef float v2f __attribute__((ext_vector_type(2)));
 typedef float v32f __attribute__((ext_vector_type(32)));
 struct Run { uint32_t b, nth, runs, keys, whole, rest, none[2]; };  // of a workgroup of the scan: the nth of the runs of request b, which has `keys` keys; a wave of these runs gets `whole` groups, the first `rest` one more
@@ -94,9 +94,6 @@ D_ float fold_relu(float w, const v16f& x) {
                : [c] "=&v"(c), [t] "=&v"(t) : [w] "v"(w), "v"(x[0]), "v"(x[1]), "v"(x[2]), "v"(x[3]), "v"(x[4]), "v"(x[5]), "v"(x[6]), "v"(x[7]), "v"(x[8]), "v"(x[9]), "v"(x[10]), "v"(x[11]), "v"(x[12]), "v"(x[13]), "v"(x[14]), "v"(x[15]));
   return c;
 }
-// 32 values to E2M3 under a scale, u[i] and v[i] as numbers 2 i and 2 i + 1. In assembly, since the instruction writes its result in several passes and LLVM does not know: its builtin put the result
-// on top of the scale (measured: wrong but for the first two values). "&" keeps it off every source.
-D_ v6i to_e2m3(v16f u, v16f v, float scale) { v6i c; asm("v_cvt_scalef32_2xpk16_fp6_f32 %0, %1, %2, %3\n\ts_nop 1" : "=&v"(c) : "v"(u), "v"(v), "v"(scale)); return c; }
 // The vectors of Q for 4 rows. A lane sums 8 heads over 32 dims of one row, the four lanes beside each other all 32 heads. Each vector is the rest of the ones before, rounded to E2M3 under
 // the smallest power of two that holds its largest value.
 D_ void vectors(const Step& a, uint32_t first, uint32_t lane) {
