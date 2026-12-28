@@ -12,21 +12,31 @@ useful failure.
 import logging
 
 from atom.model_engine.capabilities import (
+    CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE,
     COLLECTIVE_RPC_PROTOCOL_VERSION,
+    KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
+    WEIGHT_RELEASE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
 )
 from atom.model_engine.collective_rpc import COLLECTIVE_RPC_METHODS
+from atom.rollout.memory_manager import kv_release_refusal, sleep_keeps_memory_resident
 
 logger = logging.getLogger("atom")
 
 
 class CapabilityProviderMixin:
-    """Lets a ModelRunner describe itself to a negotiating caller."""
+    """Lets a ModelRunner describe itself to a negotiating caller.
+
+    Its host gives it the weight-sync refusals it reports: ``_reload_refusal`` and
+    ``_checkpoint_format_refusal`` (``ReloadPolicyMixin``) and
+    ``_rdma_receive_refusal`` (``RDMAWeightReceiverMixin``).
+    """
 
     def get_worker_capabilities(self) -> dict:
         """Report this rank's protocol version, position, and what it supports,
-        with the reason for each weight sync it cannot take (``unavailable``).
+        with the reason for each weight sync or release it cannot take
+        (``unavailable``).
 
         Returns a plain dict rather than a dataclass so the reply stays
         picklable across the worker boundary without the engine and the worker
@@ -52,19 +62,26 @@ class CapabilityProviderMixin:
         # Engine-side (AsyncLLMEngine.pause_generation), reported here so a
         # caller has one place to ask what this ATOM supports.
         features.add("pause_generation")
-        # A weight sync that rewrites this model in place (direct, SHM, IPC),
-        # and AsyncLLMEngine.receive_weights_rdma. The engine asks once, at
-        # startup, and refuses a sync these rule out with the reason.
         unavailable = {}
-        for feature, ask in (
-            (WEIGHT_RELOAD_FEATURE, self._reload_refusal),
-            (RDMA_WEIGHT_RECEIVE_FEATURE, self._rdma_receive_refusal),
-        ):
-            reason = ask()
+
+        def report(feature, reason):
             if reason is None:
                 features.add(feature)
             else:
                 unavailable[feature] = reason
+
+        reload_refusal = self._reload_refusal()
+        report(WEIGHT_RELOAD_FEATURE, reload_refusal)
+        report(RDMA_WEIGHT_RECEIVE_FEATURE, self._rdma_receive_refusal())
+        report(
+            CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE, self._checkpoint_format_refusal()
+        )
+        # A resident sleep is allowed but frees neither resource. Only a
+        # sleep that discards weights needs a way to rewrite them on wake.
+        if not sleep_keeps_memory_resident(self):
+            report(KV_RELEASE_FEATURE, kv_release_refusal(self))
+            report(WEIGHT_RELEASE_FEATURE, reload_refusal)
+
         config = getattr(self, "config", None)
         parallel = getattr(config, "parallel_config", None)
         return {
@@ -79,15 +96,17 @@ class CapabilityProviderMixin:
     def _holds_fp8_weights(self) -> bool:
         """Whether any loaded parameter is one a weight update requantizes.
 
-        Asked of the weights, through the updater's own test, not of whether
-        that test exists: every RLHFModelRunner inherits it, quantised or not.
+        Asked of the weights, through the updater's own test
+        (``_requantized_on_sync``, which the refusal before a sync and the
+        expert writes read too), not of whether that test exists: every
+        RLHFModelRunner inherits it, quantised or not.
         """
-        is_fp8 = getattr(self, "_is_fp8_param", None)
+        requantized = getattr(self, "_requantized_on_sync", None)
         modules = getattr(getattr(self, "model", None), "modules", None)
-        if not callable(is_fp8) or not callable(modules):
+        if not callable(requantized) or not callable(modules):
             return False
         return any(
-            is_fp8(module, param)
+            requantized(module, name, param)
             for module in modules()
-            for param in module.parameters(recurse=False)
+            for name, param in module.named_parameters(recurse=False)
         )

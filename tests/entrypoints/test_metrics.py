@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """What `/metrics` may cost, which here is a correctness property.
 
@@ -19,6 +20,7 @@ from threading import Event
 import pytest
 from prometheus_client import REGISTRY, CollectorRegistry, Gauge, generate_latest
 from prometheus_client.parser import text_string_to_metric_families
+from wait_helpers import WAIT_S, until
 
 from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
 from atom.metrics.exporter import AtomMetricsExporter, _gc_metrics
@@ -223,7 +225,7 @@ def test_cancelled_scrapes_share_one_render_and_shutdown_drains_it(monkeypatch, 
     def blocked_render(**kwargs):
         calls.append(1)
         entered.set()
-        assert resume.wait(5), "API loop did not resume while rendering"
+        assert resume.wait(WAIT_S), "API loop did not resume while rendering"
         if fail:
             raise RuntimeError("render failed")
         return original(**kwargs)
@@ -234,11 +236,7 @@ def test_cancelled_scrapes_share_one_render_and_shutdown_drains_it(monkeypatch, 
         first = asyncio.create_task(exporter.render_async())
         try:
             # Yield the actual event loop while the worker is blocked.
-            async def wait_for_worker():
-                while not entered.is_set():
-                    await asyncio.sleep(0)
-
-            await asyncio.wait_for(wait_for_worker(), 3)
+            await until(entered.is_set, "the render worker to start")
             peers = [asyncio.create_task(exporter.render_async()) for _ in range(8)]
             await asyncio.sleep(0)
             first.cancel()
@@ -274,7 +272,7 @@ def test_failed_render_after_all_clients_disconnect_is_retrieved(monkeypatch):
 
     def failed_render(**kwargs):
         entered.set()
-        assert resume.wait(5)
+        assert resume.wait(WAIT_S)
         raise RuntimeError("client already gone")
 
     monkeypatch.setattr(exporter, "render", failed_render)
@@ -286,23 +284,16 @@ def test_failed_render_after_all_clients_disconnect_is_retrieved(monkeypatch):
         )
         waiter = asyncio.create_task(exporter.render_async())
         try:
-
-            async def wait_for_worker():
-                while not entered.is_set():
-                    await asyncio.sleep(0)
-
-            await asyncio.wait_for(wait_for_worker(), 3)
+            await until(entered.is_set, "the render worker to start")
             waiter.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await waiter
         finally:
             resume.set()
 
-        async def wait_for_release():
-            while exporter._render_task is not None:
-                await asyncio.sleep(0)
-
-        await asyncio.wait_for(wait_for_release(), 3)
+        await until(
+            lambda: exporter._render_task is None, "the failed render to be released"
+        )
         gc.collect()
         assert failures == []
 
@@ -320,7 +311,7 @@ def test_snapshot_copy_does_not_hold_publication_lock(monkeypatch, operation):
 
     def blocked_copy(value):
         entered.set()
-        assert resume.wait(5), "snapshot copy held the publication lock"
+        assert resume.wait(WAIT_S), "snapshot copy held the publication lock"
         return original(value)
 
     monkeypatch.setattr("atom.metrics.exporter.copy.deepcopy", blocked_copy)
@@ -331,12 +322,12 @@ def test_snapshot_copy_does_not_hold_publication_lock(monkeypatch, operation):
             else lambda: exporter.update({"revision": 2})
         )
         try:
-            assert entered.wait(3)
+            assert entered.wait(WAIT_S)
             # Both update and error recording acquire the publication lock.
-            pool.submit(exporter.record_refresh_error).result(timeout=2)
+            pool.submit(exporter.record_refresh_error).result(timeout=WAIT_S)
         finally:
             resume.set()
-        result = operation_future.result(timeout=3)
+        result = operation_future.result(timeout=WAIT_S)
     monkeypatch.setattr("atom.metrics.exporter.copy.deepcopy", original)
     if operation == "read":
         assert result == ({"revision": 1}, 0, exporter.read()[2])

@@ -86,6 +86,7 @@ NOT_RUN = (
     "atomrl/**",  # its own package and CI
     ".claude/**",  # agent instructions
     "CLAUDE.md",
+    "REVIEW.md",  # review rules, read by the review-pr skill
     ".github/CODEOWNERS",  # review rules, read from the base branch
     "LICENSE",
     ".readthedocs.yaml",
@@ -198,13 +199,10 @@ def test_the_derivation_finds_what_the_runs_use():
     assert "docker/sglang_release.dockerfile" in sglang
     # A file read as data (for a pin) is used; what it names is not run.
     assert ".github/workflows/docker-release.yaml" in sglang
-    assert ".github/workflows/lmcache-rocm-wheel.yaml" not in sglang
 
     vllm = set(run_definition(SUITE["atom-vllm-test"].workflow_file))
     assert ".github/scripts/read_mtp_metric.py" in vllm  # "${BASH_SOURCE%/*}/..."
     assert "docker/patches/" in vllm
-    # Named only in a Dockerfile comment; not a repository file.
-    assert ".github/workflows/lmcache-rocm-wheel.yaml" not in vllm
     assert ".git" not in vllm
 
 

@@ -32,6 +32,7 @@ class _Delayer:
         self.reported = []
         self.pending = []
         self.budgets = []
+        self.queued = []
         self.rank_prefill_costs = []
 
     def protects_decode(self, running_decode_batch: int) -> bool:
@@ -43,6 +44,7 @@ class _Delayer:
         self.reported.append(prefill_cost)
         self.pending.append(pending_tokens)
         self.budgets.append(kwargs.get("prefill_budget"))
+        self.queued.append(kwargs.get("queued_prefill_tokens"))
         self.rank_prefill_costs = [prefill_cost, *self.others]
         return PrefillDecision(allow=True, prefillable_ranks=1 + len(self.others))
 
@@ -155,6 +157,7 @@ def test_delayer_is_told_what_a_mixed_step_can_admit(monkeypatch, seq_factory):
     sched.schedule()
     assert delayer.budgets[-1] == 64 - 6  # one row per decode, no drafts
     assert delayer.pending[-1] == 64 - 6
+    assert delayer.queued[-1] == 64
 
 
 def test_per_tick_probes_keep_the_head_walk(monkeypatch, seq_factory):
@@ -184,7 +187,9 @@ def test_per_tick_probes_keep_the_head_walk(monkeypatch, seq_factory):
     assert hashed and len(walks) == 1
     first_probe = len(hashed)
     assert sched._estimate_prefill_chunk_cost(limits=sched._prefill_limits()) == cost
-    assert sched._can_admit_head_prefill() and sched._can_admit_head_prefill()
+    assert sched._can_admit_head_prefill(
+        sched._prefill_limits()
+    ) and sched._can_admit_head_prefill(sched._prefill_limits())
     assert len(hashed) == first_probe and len(walks) == 1
 
 
@@ -348,3 +353,57 @@ def test_costs_ride_the_delayer_reduce_on_a_stateless_gloo_group():
         prefill_budget=64,
     )
     assert plain.rank_prefill_costs == []
+
+
+@pytest.mark.parametrize(
+    "prompts",
+    [
+        (35, 31),  # an 8192 budget's 4400 and 4000 tokens, scaled to 64
+        (60,),  # one prompt well above the floor
+        (20, 20),  # the second fits the batch, not the target left: it waits
+    ],
+)
+def test_a_whole_prompt_above_the_target_still_runs(monkeypatch, seq_factory, prompts):
+    """Prompts that prefill whole (atomic) beside a peer reporting only tiny
+    prefills: the cost target falls to the floor (32 of 64), under the head's
+    size. The step's first prefill still takes the head whole within the hard
+    budget, so it and the queue behind it run instead of waiting forever."""
+    sched = _sched(monkeypatch, min_tokens=32, dp_size=2)
+    sched.set_prefill_delayer(_Delayer(others=[0.5]))
+    seqs = [
+        seq_factory(list(range(1000 * i, 1000 * i + n)))
+        for i, n in enumerate(prompts, 1)
+    ]
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: True)
+    for seq in seqs:
+        sched.add(seq)
+    batch, _ = sched.schedule()
+    assert batch.total_tokens_num == prompts[0] <= sched.max_num_batched_tokens
+    assert seqs[0].id in batch.req_ids
+
+
+@pytest.mark.parametrize("cached", [0, 16])
+def test_a_whole_prompt_resuming_after_its_tier_load_runs_whole(
+    monkeypatch, seq_factory, cached
+):
+    """A prompt that prefills whole and resumes after a completed tier load
+    (it holds its blocks) beside a peer with a small prefill: the cost target
+    (floor 32 of a 64-token budget) is under its 48-60 remaining rows, yet the
+    step's first prefill takes the rest whole, never a shortened part of it."""
+    from test_state_checkpoint import _OffloadConnector
+
+    sched = _sched(monkeypatch, min_tokens=32, dp_size=2)
+    sched.set_prefill_delayer(_Delayer(others=[0.5]))
+    sched.kv_connector = _OffloadConnector()
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: True)
+    seq = seq_factory(list(range(1000, 1060)))
+    bm = sched.block_manager
+    assert bm.allocate(seq, bm.can_allocate(seq))
+    seq.num_cached_tokens = cached
+    seq.offload_loaded = True  # the load landed; it resumes on its own blocks
+    sched.waiting.append(seq)
+    assert sched._is_offload_prefill_resume(seq)
+    batch, _ = sched.schedule()
+    assert seq.id in batch.req_ids
+    assert batch.total_tokens_num == 60 - seq.num_cached_tokens
+    assert seq.num_cached_tokens + batch.total_tokens_num == 60

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Tests for the random dataset the serving benchmark generates.
 
 A synthetic tokenizer stands in for a real one so the properties under test --
@@ -111,7 +114,7 @@ def test_different_seed_produces_different_prompts():
 
 
 def test_global_numpy_rng_does_not_change_the_dataset():
-    """The dataset must not depend on what else drew from the global RNG.
+    """The dataset must not depend on what else sampled from the global RNG.
 
     Sharing np.random makes a benchmark's prompts a function of unrelated code,
     so two runs of the same command can differ.

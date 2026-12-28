@@ -40,7 +40,7 @@ Blog series:
 | verl file | AtomRL counterpart |
 |-----------|---------------------|
 | `verl/trainer/ppo/rollout_corr_helper.py` | [`atomrl/algorithms/rollout_correction.py`](../atomrl/algorithms/rollout_correction.py) |
-| `verl/trainer/ppo/core_algos.py` (bypass_mode, reinforce losses) | [`atomrl/algorithms/policy_losses.py`](../atomrl/algorithms/policy_losses.py) |
+| `verl/trainer/ppo/core_algos.py` (bypass_mode, reinforce losses) | [`atomrl/algorithms/rollout_correction.py`](../atomrl/algorithms/rollout_correction.py) (`apply_bypass_mode`, bypass presets) |
 | `verl/trainer/ppo/ray_trainer.py` (training loop integration) | [`atomrl/trainer/rl_trainer.py`](../atomrl/trainer/rl_trainer.py) |
 | `verl/trainer/config/algorithm.py` (RolloutCorrectionConfig) | [`atomrl/core/config.py`](../atomrl/core/config.py) |
 | `verl/docs/algo/rollout_corr.md` | This document |
@@ -78,7 +78,6 @@ The framework provides two orthogonal mechanisms:
 |------|------|
 | [`atomrl/algorithms/rollout_correction.py`](../atomrl/algorithms/rollout_correction.py) | Primary implementation: IS weights, 11 RS criteria, off-policy diagnostics, bypass mode, factory presets |
 | [`atomrl/quantization/rollout_correction.py`](../atomrl/quantization/rollout_correction.py) | Backward-compatible re-exports (thin redirect to `algorithms/`) |
-| [`atomrl/algorithms/policy_losses.py`](../atomrl/algorithms/policy_losses.py) | `reinforce` and `bypass_mode` registered loss functions |
 | [`atomrl/core/config.py`](../atomrl/core/config.py) | `RolloutCorrectionConfig` dataclass |
 | [`atomrl/trainer/rl_trainer.py`](../atomrl/trainer/rl_trainer.py) | Training loop integration (torchrun + Ray paths) |
 

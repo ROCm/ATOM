@@ -58,17 +58,26 @@ def test_the_table_names_test_files():
 PATTERNS = ("test_*.py", "*_test.py")
 
 
-def test_the_suite_is_the_files_pytest_would_collect(tmp_path):
+def test_the_cpu_suite_is_the_files_pytest_would_collect_outside_the_ignored_paths(
+    tmp_path,
+):
     for name in (
         "test_a.py",
         "sub/b_test.py",
         "sub/test_c.py",
         "helper.py",
         "conftest.py",
+        "gpu/test_kernel.py",
+        "gpu/sub/test_kernel.py",
+        "compile_only/test_build.py",
+        "plugin/test_vllm.py",
+        "entrypoints/test_openai_server.py",
+        "entrypoints/test_serving.py",
     ):
         (tmp_path / "tests" / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / "tests" / name).write_text("")
     assert shard.suite_files(tmp_path, PATTERNS) == [
+        "tests/entrypoints/test_serving.py",
         "tests/sub/b_test.py",
         "tests/sub/test_c.py",
         "tests/test_a.py",

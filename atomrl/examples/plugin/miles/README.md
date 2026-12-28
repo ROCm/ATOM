@@ -1,47 +1,42 @@
-# miles + AtomRL plugin
+# miles + AtomRL plugin: Qwen3-30B-A3B DAPO
 
-Qwen3-8B Megatron training on miles with AtomRL's Lumen FP8 hooks. miles keeps
-its native SGLang rollout by default; `atomrl.plugin.miles.hooks.generate_rollout`
-is available when the trainer explicitly replaces rollout with ATOM.
+miles `54279916cbd05d4e914fc4c2b2adde21eaae8b83` (with its Megatron-LM
+`miles-main` at `e82afba`) trains Qwen3-30B-A3B-Base with AtomRL's Megatron
+model provider and generates with ATOM, wired in through miles'
+`--custom-*-path` hooks without modifying miles. The recipe ports
+`examples/DAPO/configs/dapo_qwen3moe_a3b_ray_vllm_verlref_4k_smoke.yaml`.
 
-## Hooks
+## What is plugged in
 
-`atomrl.plugin.miles.hooks` exposes the host-defined top-level hooks for model
-construction, FP8 reset, rollout, checkpoint callbacks, and rank-zero ATOM
-weight reload. `atomrl.plugin.miles.lifecycle` creates and tears down the public
-`ATOMReplicaManager`.
+| Piece | miles argument | AtomRL code |
+|---|---|---|
+| Actor | `--custom-model-provider-path`, `--custom-megatron-before-{train-step,log-prob}-hook-path` | `atomrl.plugin.miles.hooks` model provider and Lumen FP8 resets |
+| ATOM startup | `--custom-megatron-init-path` | rank 0 starts the colocated ATOM service (one TP=1 replica per GPU) |
+| Rollout | `--rollout-function-path` | one ATOM request per prompt group, DAPO oversampling |
+| Reward | `--custom-reward-post-process-path`, `--dynamic-sampling-filter-path` | `atomrl.plugin.dapo_reward` overlong penalty; miles' `check_reward_nonzero_std` |
+| Weight sync | `MegatronTrainRayActor.update_weights`, patched at import by `atomrl.plugin._host_import_hook` | miles' `export_hf` into `/dev/shm`, then rank-0 ATOM reload |
 
-The adapter imports miles only when a miles-native rollout result is requested,
-so installing AtomRL does not require miles.
-
-## Build
-
-The miles repository has no public default in this example. Supply the reviewed
-repository and revision explicitly:
-
-```bash
-docker build -f atomrl/examples/plugin/miles/Dockerfile \
-  --build-arg MILES_REPOSITORY=<miles repository URL> \
-  --build-arg MILES_REF=<reviewed revision> \
-  -t atomrl-miles-plugin .
-```
+miles' SGLang engines are disabled with `--debug-train-only`; `--save-hf`
+without a save interval only enables the HF exporter. The miles
+engine-weights export (`export_dir`) and `disk-delta` transfer are rejected
+because neither produces a complete HF checkpoint.
 
 ## Run
 
+Needs `$DATA_ROOT/models/Qwen3-30B-A3B-Base` and
+`$DATA_ROOT/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet`.
+
 ```bash
-docker run --rm -it \
-  --device /dev/kfd --device /dev/dri \
-  --group-add video --group-add render \
-  --ipc=host --network=host --privileged \
-  -v /data:/data -e DATA_ROOT=/data \
-  atomrl-miles-plugin
+# From the ATOM repository root
+docker build -f atomrl/examples/plugin/Dockerfile.plugin \
+  --target miles-test -t atomrl-plugin-test-miles .
+
+docker run --rm --network=host --ipc=host \
+  --device /dev/kfd --device /dev/dri --group-add video --group-add render \
+  -v $DATA_ROOT:/data -e DATA_ROOT=/data -e STEPS=3 \
+  atomrl-plugin-test-miles \
+  bash -c 'cd /workspace/ATOM/atomrl && bash examples/plugin/miles/run.sh'
 ```
 
-Set `TRAIN_FP8=1` to enable Lumen training patches and `STEPS=<n>` to change
-the smoke length. The launcher maps that toggle to AtomRL's structured FP8
-configuration. It exports a full HF checkpoint after every rollout for ATOM
-reload; MILES `disk-delta` transfer is intentionally unsupported because its
-post-write directory is not a complete checkpoint.
-
-This example remains `unvalidated` in the unified harness until its pinned
-MILES image completes an end-to-end GPU run.
+Set `ATOMRL_PLUGIN_TRAIN_FP8=1` for Lumen FP8 training. The image filters miles' `ray<2.59`
+and `transformers` pins so the base ROCm stack is kept.

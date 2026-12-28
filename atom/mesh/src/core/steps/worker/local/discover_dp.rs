@@ -14,7 +14,11 @@ use super::{
     discover_metadata::{get_openai_model_id, get_server_info, ServerInfo},
 };
 use crate::{
-    core::{steps::workflow_data::LocalWorkerWorkflowData, worker::RuntimeType, UNKNOWN_MODEL_ID},
+    core::{
+        backend_profile::DpSizeSource, steps::workflow_data::LocalWorkerWorkflowData,
+        worker::RuntimeType, worker_manager::get_text, UNKNOWN_MODEL_ID,
+    },
+    observability::metrics::prometheus_text::PrometheusText,
     routers::grpc::engine::atom::{server_info_within, AtomClient},
 };
 
@@ -30,6 +34,11 @@ static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
 pub struct DpInfo {
     pub dp_size: usize,
     pub model_id: String,
+    /// The first rank the instance serves: its workers are the ranks
+    /// `first_rank..first_rank + dp_size`. Above 0 for a vLLM API server that manages
+    /// its own node's engines of a deployment over several nodes.
+    #[serde(default)]
+    pub first_rank: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,11 +103,61 @@ fn server_info_model_id(info: ServerInfo) -> Option<String> {
         })
 }
 
-/// Get DP info for a worker URL; an ATOM gRPC worker's comes from GetServerInfo.
+/// vLLM serves no `dp_size`: the engines `/metrics` reports, as (first rank, count).
+/// Their labels must be one range `s..s + n`: an API server labels the engines it
+/// manages with their ranks, which start at its `--data-parallel-start-rank` when each
+/// node of a deployment runs an API server for its own engines.
+///
+/// Engines come from `vllm:engine_sleep_state`, which vLLM sets for every engine
+/// when the API server starts. The load gauges cannot be used: with more than one
+/// API server (vLLM's default under DP) an engine's gauges have no sample until
+/// that engine has served a request.
+async fn get_vllm_dp_ranks(url: &str, api_key: Option<&str>) -> Result<(usize, usize), String> {
+    let endpoint = format!("{}/metrics", url.trim_end_matches('/'));
+    let body = get_text(&HTTP_CLIENT, &endpoint, api_key)
+        .await
+        .ok_or_else(|| format!("Failed to read {}", endpoint))?;
+    let gauge = "vllm:engine_sleep_state";
+    let metrics = PrometheusText::parse(&body, &[gauge])
+        .map_err(|reason| format!("Cannot parse {} at {}: {}", gauge, endpoint, reason))?;
+    let mut engines: Vec<String> = metrics
+        .samples(gauge)
+        .filter_map(|(labels, _)| labels.get("engine").map(str::to_string))
+        .collect();
+    engines.sort_unstable();
+    engines.dedup();
+    let dp_size = engines.len();
+    // A label is a rank as vLLM writes it (`str(int)`), so `01` or `+1` is none.
+    let ranks: Option<Vec<usize>> = engines
+        .iter()
+        .map(|engine| {
+            engine
+                .parse()
+                .ok()
+                .filter(|rank: &usize| rank.to_string() == *engine)
+        })
+        .collect();
+    let first = ranks.as_ref().and_then(|ranks| ranks.iter().min().copied());
+    // Distinct ranks from `first` to below `first + n` are exactly that range.
+    match (ranks, first) {
+        (Some(ranks), Some(first)) if ranks.iter().all(|rank| rank - first < dp_size) => {
+            Ok((first, dp_size))
+        }
+        _ => Err(format!(
+            "{} engines {:?} at {} are not one range of ranks",
+            gauge, engines, endpoint
+        )),
+    }
+}
+
+/// Get DP info for a worker URL; an ATOM gRPC worker's comes from GetServerInfo. For
+/// an HTTP worker whose `/server_info` names no `dp_size`, `fallback` is where the
+/// backend serves it.
 pub async fn get_dp_info(
     url: &str,
     api_key: Option<&str>,
     atom_grpc_timeout_secs: Option<u64>,
+    fallback: DpSizeSource,
 ) -> Result<DpInfo, String> {
     if let Some(timeout_secs) = atom_grpc_timeout_secs {
         let info = get_atom_grpc_server_info(url, timeout_secs).await?;
@@ -106,34 +165,48 @@ pub async fn get_dp_info(
             .dp_size
             .ok_or_else(|| format!("No dp_size in GetServerInfo from {}", url))?;
         let model_id = server_info_model_id(info).unwrap_or_else(|| UNKNOWN_MODEL_ID.to_string());
-        return Ok(DpInfo { dp_size, model_id });
+        return Ok(DpInfo {
+            dp_size,
+            model_id,
+            first_rank: 0,
+        });
     }
 
     let info = match get_server_info(url, api_key).await {
         Ok(info) => Some(info),
         Err(e) => {
             debug!(
-                "Unable to fetch /server_info for DP discovery from {}; trying ATOM /kv_transfer_info fallback: {}",
-                url, e
+                "Unable to fetch /server_info for DP discovery from {}; trying the backend's fallback ({:?}): {}",
+                url, fallback, e
             );
             None
         }
     };
 
-    let dp_size = if let Some(dp_size) = info.as_ref().and_then(|info| info.dp_size) {
-        dp_size
+    let (first_rank, dp_size) = if let Some(dp_size) = info.as_ref().and_then(|info| info.dp_size) {
+        (0, dp_size)
     } else {
-        let dp_size = get_atom_dp_size(url, api_key).await.map_err(|e| {
-            format!(
-                "No dp_size in /server_info response from {} and ATOM /kv_transfer_info fallback failed: {}",
-                url, e
-            )
-        })?;
-        warn!(
-            "Using ATOM /kv_transfer_info dp_size={} for DP-aware worker discovery at {}",
-            dp_size, url
-        );
-        dp_size
+        match fallback {
+            DpSizeSource::AtomKvTransferInfo => {
+                let dp_size = get_atom_dp_size(url, api_key).await.map_err(|e| {
+                    format!(
+                        "No dp_size in /server_info response from {}, and ATOM /kv_transfer_info fallback failed: {}",
+                        url, e
+                    )
+                })?;
+                warn!(
+                    "Using ATOM /kv_transfer_info dp_size={} for DP-aware worker discovery at {}",
+                    dp_size, url
+                );
+                (0, dp_size)
+            }
+            DpSizeSource::VllmMetrics => get_vllm_dp_ranks(url, api_key).await.map_err(|e| {
+                format!(
+                    "No dp_size in /server_info response from {}, and vLLM /metrics fallback failed: {}",
+                    url, e
+                )
+            })?,
+        }
     };
 
     let model_id = if let Some(model_id) = info.and_then(server_info_model_id) {
@@ -144,7 +217,11 @@ pub async fn get_dp_info(
             .unwrap_or_else(|_| UNKNOWN_MODEL_ID.to_string())
     };
 
-    Ok(DpInfo { dp_size, model_id })
+    Ok(DpInfo {
+        dp_size,
+        model_id,
+        first_rank,
+    })
 }
 
 /// Step 2b: Discover DP (Data Parallel) information (only for DP-aware workers).
@@ -175,12 +252,23 @@ impl StepExecutor<LocalWorkerWorkflowData> for DiscoverDPInfoStep {
         let atom_grpc =
             determine_runtime_type(connection_mode, &context.data, config) == RuntimeType::Atom;
         let atom_grpc_timeout = atom_grpc.then_some(config.health_check_timeout_secs);
-        let dp_info = get_dp_info(&config.url, config.api_key.as_deref(), atom_grpc_timeout)
-            .await
-            .map_err(|e| WorkflowError::StepFailed {
-                step_id: StepId::new("discover_dp_info"),
-                message: format!("Failed to get DP info: {}", e),
-            })?;
+        let fallback = context
+            .data
+            .app_context
+            .as_ref()
+            .map(|ctx| ctx.backend_profile.dp_size)
+            .unwrap_or(crate::core::BackendProfile::default().dp_size);
+        let dp_info = get_dp_info(
+            &config.url,
+            config.api_key.as_deref(),
+            atom_grpc_timeout,
+            fallback,
+        )
+        .await
+        .map_err(|e| WorkflowError::StepFailed {
+            step_id: StepId::new("discover_dp_info"),
+            message: format!("Failed to get DP info: {}", e),
+        })?;
 
         debug!(
             "Discovered DP size {} for {} (model: {})",

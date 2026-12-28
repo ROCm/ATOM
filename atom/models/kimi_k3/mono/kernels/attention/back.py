@@ -53,7 +53,11 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
 )
-from atom.mono.device.ranks import sum_partials
+from atom.mono.device.ranks import (
+    poll_words,
+    sum_partials,
+    sum_partials_batch,
+)
 from atom.mono.plan.execution import THREADS, WAVES
 from atom.mono.plan.layout import PAIR_BYTES, pair_layout
 
@@ -212,12 +216,34 @@ def stage_reduce(c, task):
     and sends the sum to every rank's DG; every other rank reads it there.
 
     There are ``s * COLS / 2`` work items and ``THREADS`` threads, so the pass
-    is strided past 8 rows.
+    is strided past 8 rows, and then every pass is polled at once
+    (``reduce_owner``; another rank: its DG pairs in one batch).
     """
     s, tid = c["S"], c["tid"]
     n = s * (COLS // 2)
     owner = task // OWN_TASKS == c["rank"]
-    for i in range_constexpr((n + THREADS - 1) // THREADS):
+    npass = (n + THREADS - 1) // THREADS
+    if const_expr(npass > 1):
+        if owner:
+            reduce_owner(c, task)
+        else:
+            es = [tid + THREADS * i for i in range(npass)]
+            ats = []
+            for i in range_constexpr(npass):
+                e = fx.min(es[i], n - 1)
+                ats.append((e // (COLS // 2), task * COLS + 2 * (e % (COLS // 2))))
+            got = poll_words(
+                c["poll"], c["dg_own"], [(t * HIDDEN + col) // 2 for t, col in ats]
+            )
+            for i in range_constexpr(npass):
+                if es[i] < n:
+                    lo, hi = bf2_f32(got[i])
+                    t, cp = ats[i][0], es[i] % (COLS // 2)
+                    fx.ptr_store(lo, c["delta_lds"] + (t * COLS + 2 * cp))
+                    fx.ptr_store(hi, c["delta_lds"] + (t * COLS + 2 * cp + 1))
+        gpu.barrier()
+        return
+    for i in range_constexpr(npass):
         e = tid + THREADS * i
         if e < n:
             t = e // (COLS // 2)
@@ -245,3 +271,40 @@ def stage_reduce(c, task):
             fx.ptr_store(lo, c["delta_lds"] + (t * COLS + 2 * cp))
             fx.ptr_store(hi, c["delta_lds"] + (t * COLS + 2 * cp + 1))
     gpu.barrier()
+
+
+@traced
+def reduce_owner(c, task):
+    """``stage_reduce``'s owner past one pass: every pass's 8 partials in one
+    poll, each summed in rank order (``sum_partials_batch``) -> bf16 -> every
+    rank's DG and this CTA's delta. A pass past ``n`` repeats the last item
+    and stores nothing."""
+    s, tid = c["S"], c["tid"]
+    n = s * (COLS // 2)
+    npass = (n + THREADS - 1) // THREADS
+    es = [tid + THREADS * i for i in range(npass)]
+    items = []
+    for i in range_constexpr(npass):
+        e = fx.min(es[i], n - 1)
+        t, cp = e // (COLS // 2), e % (COLS // 2)
+        items.append((t, cp, task * COLS + 2 * cp))
+    sums = sum_partials_batch(
+        c["poll"],
+        c["ar_own"],
+        [
+            lambda src, t=t, col=col: (
+                (src * s + t) * OWN_COLS + col - c["rank"] * OWN_COLS
+            )
+            // 2
+            for t, _, col in items
+        ],
+        TP,
+    )
+    for i in range_constexpr(npass):
+        t, cp, col = items[i]
+        lo, hi = bf16_round(sums[i][0]), bf16_round(sums[i][1])
+        if es[i] < n:
+            for p in range_constexpr(TP):
+                c["put_bf"](c["dg_peer"][p], t * HIDDEN + col, [lo, hi])
+            fx.ptr_store(lo, c["delta_lds"] + (t * COLS + 2 * cp))
+            fx.ptr_store(hi, c["delta_lds"] + (t * COLS + 2 * cp + 1))

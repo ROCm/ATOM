@@ -71,10 +71,11 @@ def pool_sharing(kv_transfer_config) -> dict[str, Any]:
     settings alone; nothing is built and mori is not imported."""
     settings = UmbpPoolSettings.from_transfer_config(kv_transfer_config)
     return {
-        "loads": settings.fetch,
+        "copies": settings.fetch,
         "session_migrate_margin": (
             settings.session_migrate_margin if settings.fetch else None
         ),
+        "margin_key": "session_migrate_margin",
     }
 
 
@@ -91,11 +92,13 @@ class UmbpPoolConnector(KVConnectorBase):
     def kv_pool_memory(self, config: Any, rank: int) -> KVPoolMemory:
         from atom.kv_transfer.pool.umbp.pool import make_umbp_pool_memory
 
-        self.memory = make_umbp_pool_memory(config, self.settings, rank)
+        if self.memory is None:
+            self.memory = make_umbp_pool_memory(config, self.settings, rank)
         return self.memory
 
     def close(self) -> None:
         if self.memory is not None:
+            # An uncertain FABRIC detach must stop normal KV teardown.
             self.memory.close()
 
     def register_kv_caches(self, kv_caches, transfer_tensors=None, num_blocks=None):

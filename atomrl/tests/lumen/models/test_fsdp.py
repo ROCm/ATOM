@@ -852,12 +852,10 @@ class TestApplyLora:
         except ImportError:
             pytest.skip("peft not installed")
 
-        from transformers import AutoConfig, AutoModelForCausalLM
+        from transformers import AutoModelForCausalLM, GPT2Config
 
-        config = AutoConfig.from_pretrained("gpt2")
-        config.n_layer = 1
-        config.n_head = 2
-        config.n_embd = 64
+        # Built locally: the test never needs the hub checkpoint config.
+        config = GPT2Config(n_layer=1, n_head=2, n_embd=64)
         model = AutoModelForCausalLM.from_config(config)
 
         args = SimpleNamespace(lora_rank=4, lora_alpha=16.0, lora_dropout=0.0)
@@ -877,12 +875,10 @@ class TestApplyLora:
         except ImportError:
             pytest.skip("peft not installed")
 
-        from transformers import AutoConfig, AutoModelForCausalLM
+        from transformers import AutoModelForCausalLM, GPT2Config
 
-        config = AutoConfig.from_pretrained("gpt2")
-        config.n_layer = 1
-        config.n_head = 2
-        config.n_embd = 64
+        # Built locally: the test never needs the hub checkpoint config.
+        config = GPT2Config(n_layer=1, n_head=2, n_embd=64)
         model = AutoModelForCausalLM.from_config(config)
 
         args = SimpleNamespace(lora_rank=4, lora_alpha=16.0, lora_dropout=0.0)

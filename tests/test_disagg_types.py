@@ -4,10 +4,7 @@
 
 """Unit tests for disagg_types.py — no GPU required.
 
-Note: test_mxfp4_moe_has_bias.py purges all atom.* entries from sys.modules at
-collection time (lines 23-25 of that file).  To avoid stale class identity
-issues when pickle resolves the module, we import inside each test function so
-the import always reflects the current sys.modules state.
+Each test imports `atom.model_engine.disagg_types` inside its own body.
 """
 
 import pickle

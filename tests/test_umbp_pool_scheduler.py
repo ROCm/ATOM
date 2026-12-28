@@ -16,6 +16,8 @@ from test_umbp_l1_pool import FakeL1, make_pool, settle
 from test_umbp_pool_connector import config_with, transfer
 
 import atom.utils.forward_context as fc
+from atom.config import KVEventsConfig
+from atom.distributed.kv_events import BlockStored
 from atom.kv_transfer.pool.umbp import pool as umbp_pool
 from atom.kv_transfer.pool.umbp.connector import UmbpPoolConnectorScheduler
 from atom.kv_transfer.pool.umbp.pool import UmbpBlockPool
@@ -55,9 +57,9 @@ def ranks(monkeypatch):
     return connect
 
 
-def _scheduler(monkeypatch, connector):
+def _scheduler(monkeypatch, connector, **overrides):
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: connector)
-    return Scheduler(_config())
+    return Scheduler(_config(**overrides))
 
 
 class _HeldCopies:
@@ -116,7 +118,7 @@ def test_a_prefix_another_rank_holds_is_waited_for_then_hit(
     sched.add(seq)
     # The prefill-delayer probe starts the copy and, like Phase 2, does not
     # count a head that waits for one as prefillable work.
-    assert not sched._can_admit_head_prefill()
+    assert not sched._can_admit_head_prefill(sched._prefill_limits())
     assert pool.fetch_pending(seq.id)
 
     # Phase 2 parks it while the copy is in flight.
@@ -132,6 +134,75 @@ def test_a_prefix_another_rank_holds_is_waited_for_then_hit(
     assert seq.status == SequenceStatus.RUNNING
     assert seq.num_cached_tokens == 20
     assert pool.umbp.blocks_fetched == 5
+
+
+def test_the_probes_charge_a_gated_request_whose_prefix_is_being_copied(
+    ranks, monkeypatch, seq_factory
+):
+    """Phase 2 parks a request for its prefix copy before it asks the
+    connector's admission gate, and that park makes the heads behind it spend
+    the bypass bound, one here. A second gated request spends it, so Phase 2
+    stops at the third, and the probes count no row of it: skipping the first
+    at the gate would charge nothing and reach the third."""
+    peer = BlockManager(_config(), kv_connector=ranks())
+    computed = seq_factory(PROMPT)
+    peer.allocate(computed, 0)
+    peer.hash_blocks(computed, len(PROMPT))
+    settle(peer.kv.umbp)
+
+    sched = _scheduler(monkeypatch, ranks(), max_num_seqs=1)
+    pool = sched.block_manager.kv
+    copies = pool.umbp._client = _HeldCopies(pool.umbp._client)
+    copying, gated = seq_factory(PROMPT + [1, 2]), seq_factory([1, 2, 3])
+    local = seq_factory([4, 5, 6])
+    monkeypatch.setattr(
+        sched.kv_connector,
+        "admission_ready",
+        lambda seq: seq is local,
+    )
+    for seq in (copying, gated, local):
+        sched.add(seq)
+    try:
+        assert not sched._can_admit_head_prefill(sched._prefill_limits())
+        assert pool.fetch_pending(copying.id)
+        _, scheduled = sched.schedule()
+        assert not scheduled
+        assert list(sched.waiting) == [copying, gated, local]
+    finally:
+        copies.go.set()
+
+
+def test_a_scheduling_pass_reports_the_prefix_it_copied_in(
+    ranks, monkeypatch, seq_factory
+):
+    """With KV events on, the pass that indexes a landed copy reports its
+    blocks as stored, under the hashes the rank that computed them stored
+    them by: the scheduler is the only caller of `poll_shared_fetches`."""
+    events = KVEventsConfig(enable=True, publisher="null")
+    peer = BlockManager(_config(kv_events_config=events), kv_connector=ranks())
+    computed = seq_factory(PROMPT)
+    peer.allocate(computed, 0)
+    peer.hash_blocks(computed, len(PROMPT))
+    settle(peer.kv.umbp)
+    (told,) = [e for e in peer._event_log if isinstance(e, BlockStored)]
+
+    sched = _scheduler(monkeypatch, ranks(), kv_events_config=events)
+    bm = sched.block_manager
+    seq = seq_factory(PROMPT + [1, 2])
+    sched.add(seq)
+    deadline = time.monotonic() + 10
+    while seq.status != SequenceStatus.RUNNING:
+        assert time.monotonic() < deadline, "the copy never landed"
+        sched.schedule()
+        time.sleep(0.001)
+    assert seq.num_cached_tokens == 20
+    stored = [e for e in bm._event_log if isinstance(e, BlockStored)]
+    # The copy, in one event from the start of the prompt; nothing else is
+    # stored before a forward.
+    (copied,) = stored
+    assert copied.block_hashes == told.block_hashes
+    assert (copied.parent_block_hash, copied.token_offset) == (None, 0)
+    assert (copied.block_size, copied.medium) == (4, "GPU")
 
 
 def test_demotions_ride_the_batch_and_are_published_after_it(

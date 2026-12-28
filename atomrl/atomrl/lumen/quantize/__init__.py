@@ -340,6 +340,9 @@ _LAYER_INDEX_RE = re.compile(r"layers\.(\d+)\b")
 
 # Module leaf names of the vocab-projection (output) layer across HF / Megatron.
 _OUTPUT_LAYER_NAMES = ("lm_head", "output_layer")
+# Official Qwen3-*-FP8 keeps the MoE router in BF16 (HF ``mlp.gate``,
+# Megatron ``mlp.router``).
+_MOE_ROUTER_NAMES = ("gate", "router")
 
 
 def _is_output_layer(name: str) -> bool:
@@ -350,6 +353,42 @@ def _is_output_layer(name: str) -> bool:
     """
     leaf = name.rsplit(".", 1)[-1]
     return leaf in _OUTPUT_LAYER_NAMES
+
+
+def _is_moe_router(name: str) -> bool:
+    """True if *name* is the MoE router linear (not expert SwiGLU gate)."""
+    return name.rsplit(".", 1)[-1] in _MOE_ROUTER_NAMES
+
+
+def _materialize_linear_weight(module: nn.Module):
+    """Return a dense ``[out, in]`` weight for FP8 GEMM.
+
+    FSDP2 all-gather should already have run on the parent layer. If the live
+    Parameter is still a sharded DTensor, fail closed rather than tiling
+    128×128 on a rank-local slice (``k_proj`` 512/8=64 is not 128-aligned).
+    """
+    w = module.weight
+    to_local = getattr(w, "to_local", None)
+    if callable(to_local):
+        local = to_local()
+        global_shape = tuple(w.shape)
+        if tuple(local.shape) != global_shape:
+            name = getattr(module, "_quant_tensor_id", type(module).__name__)
+            raise RuntimeError(
+                f"{name}: FP8 Linear saw a sharded DTensor local "
+                f"{tuple(local.shape)} vs global {global_shape}. "
+                "blockwise2d needs the full unsharded weight; the parent "
+                "FSDP all-gather did not run before this forward."
+            )
+        w = local
+    if hasattr(module, "out_features") and hasattr(module, "in_features"):
+        expected = (int(module.out_features), int(module.in_features))
+        if tuple(w.shape) != expected:
+            name = getattr(module, "_quant_tensor_id", type(module).__name__)
+            raise RuntimeError(
+                f"{name}: FP8 Linear weight shape {tuple(w.shape)} != {expected}"
+            )
+    return w
 
 
 def _build_bf16_skip_prefixes(
@@ -493,9 +532,34 @@ def _patch_linear_layers(
                 skipped += 1
                 continue
 
+            if _is_moe_router(name):
+                skipped += 1
+                continue
+
             if "lora_" in name:
                 skipped += 1
                 continue
+
+            # Dense attention/MLP GEMMs stay BF16; SonicMoE experts still FP8.
+            if _os.environ.get("LUMEN_FP8_EXPERTS_ONLY", "0") == "1":
+                leaf = name.rsplit(".", 1)[-1]
+                if leaf in (
+                    "linear_qkv",
+                    "linear_proj",
+                    "linear_q",
+                    "linear_k",
+                    "linear_v",
+                    "linear_fc1",
+                    "linear_fc2",
+                    # HuggingFace Qwen3 attention (FSDP path).
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
+                    "o_proj",
+                    "qkv_proj",
+                ):
+                    skipped += 1
+                    continue
 
             tensor_id = f"{name}.weight" if name else "weight"
             module._quant_manager = manager
@@ -803,6 +867,11 @@ def _replace_forward(
     if not is_megatron:
 
         def quant_forward(input_tensor, *args, **kwargs):
+            # MoE token routing can assign zero tokens to a local expert.
+            # AITER's dynamic quantization kernel cannot launch a zero-sized
+            # grid, while the original linear handles the empty tensor.
+            if input_tensor.numel() == 0:
+                return original_forward(input_tensor, *args, **kwargs)
             from atomrl.lumen.ops.quantize.linear import quantized_linear
 
             module._lumen_quant_linear_calls += 1
@@ -863,8 +932,10 @@ def _replace_forward(
             if isinstance(w, Blockwise2DFP8Gathered):
                 _wcache, _wscale = w._fp8, w._scale
                 w._lumen_frozen = True
-            elif getattr(module, "_lumen_frozen", False):
-                w._lumen_frozen = True
+            else:
+                w = _materialize_linear_weight(module)
+                if getattr(module, "_lumen_frozen", False):
+                    w._lumen_frozen = True
             _wcache, _wscale = _mxfp4_cached_weight(
                 module,
                 w,
@@ -901,6 +972,11 @@ def _replace_forward(
     else:
 
         def quant_forward(input_tensor, *args, **kwargs):
+            # MoE token routing can assign zero tokens to a local expert.
+            # AITER's dynamic quantization kernel cannot launch a zero-sized
+            # grid, while the original linear handles the empty tensor.
+            if input_tensor.numel() == 0:
+                return original_forward(input_tensor, *args, **kwargs)
             from atomrl.lumen.ops.quantize.linear import quantized_linear
 
             module._lumen_quant_linear_calls += 1

@@ -11,20 +11,19 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from atomrl.algorithms.advantage_estimators import compute_dapo_advantage
+from atomrl.algorithms.advantage_estimators import (
+    _response_mask_from_batch,
+    compute_dapo_advantage,
+)
 from atomrl.algorithms.base_algorithm import BaseAlgorithm
-from atomrl.algorithms.loss_functions import asymmetric_clip_loss, gmpo_loss, kl_penalty
+from atomrl.algorithms.loss_functions import (
+    asymmetric_clip_loss,
+    gmpo_loss,
+    reference_kl_penalty,
+)
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.core.types import AlgorithmName
-
-
-def _response_mask(batch: DataProto) -> Tensor | None:
-    if "response_mask" in batch.tensors:
-        return batch.tensors["response_mask"].to(dtype=torch.bool)
-    if "attention_mask" in batch.tensors:
-        return batch.tensors["attention_mask"].to(dtype=torch.bool)
-    return None
 
 
 class DAPOAlgorithm(BaseAlgorithm):
@@ -47,7 +46,7 @@ class DAPOAlgorithm(BaseAlgorithm):
         logp = batch.tensors["log_probs"]
         old_logp = batch.tensors["old_log_probs"]
         adv = batch.tensors["advantages"]
-        mask = _response_mask(batch)
+        mask = _response_mask_from_batch(batch, logp.shape[-1])
         sample_mask = batch.tensors.get("dapo_sample_mask")
 
         cfg = self._config.algorithm.dapo
@@ -118,9 +117,7 @@ class DAPOAlgorithm(BaseAlgorithm):
             denom = torch.clamp(sm.sum(dim=-1, keepdim=True), min=1.0)
             seq_logp = (logp * sm).sum(dim=-1, keepdim=True) / denom
             seq_old = (old_logp * sm).sum(dim=-1, keepdim=True) / denom
-            seq_adv = adv.sum(dim=-1, keepdim=True) / torch.clamp(
-                sm.sum(dim=-1, keepdim=True), min=1.0
-            )
+            seq_adv = (adv * sm).sum(dim=-1, keepdim=True) / denom
             pg = asymmetric_clip_loss(
                 seq_logp,
                 seq_old,
@@ -131,13 +128,33 @@ class DAPOAlgorithm(BaseAlgorithm):
                 clip_ratio_c=clip_c,
             )
 
+        # The local trainer sums microbatch gradients before DP averaging.
+        # Convert both row means to their share of the original rollout.
+        row_mean = loss_mode == "gmpo" or not cfg.token_level_pg
+        scale = 1.0
+        if (
+            row_mean
+            and "full_batch_num_tokens" in batch.meta
+            and batch.meta.get("global_batch_size")
+        ):
+            scale = logp.shape[0] * dp_size / batch.meta["global_batch_size"]
+            pg = pg * scale
         loss = pg
         metrics: dict[str, Any] = {"loss_pg": float(pg.detach().cpu())}
 
-        kl_c = cfg.kl_coeff
-        if kl_c > 0.0 and "ref_log_probs" in batch.tensors:
-            kl = kl_penalty(logp, batch.tensors["ref_log_probs"], mask=mask)
-            loss = loss + kl_c * kl
+        ref_kl = reference_kl_penalty(
+            self._config.algorithm.name,
+            self._kl_settings,
+            logp,
+            batch.tensors.get("ref_log_probs"),
+            mask=sm,
+            dp_size=dp_size,
+            batch_num_tokens=batch_num_tokens,
+            row_mean=row_mean,
+        )
+        if ref_kl is not None:
+            kl = ref_kl.value * scale
+            loss = loss + ref_kl.coeff * kl
             metrics["kl"] = float(kl.detach().cpu())
 
         metrics["loss_total"] = float(loss.detach().cpu())

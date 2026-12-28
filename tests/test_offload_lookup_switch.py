@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """The runtime switch that stops an lmcache_mp tier's lookups for new requests
 (`POST /offload/lookups`): no lookup, no load plan and no admission wait once
 off, while an answer held from before still loads and a load planned before
@@ -13,11 +14,8 @@ import pytest
 from test_collective_rpc_dispatch import _Engine, _responses, _RunnerMgr
 from test_lmcache_mp import _config
 from test_lmcache_mp_async_lookup import CHUNK, _Adapter, _Client
-from test_lmcache_mp_async_threads import (
-    _driven_client,
-    _PerRequestClient,
-    _wait_until,
-)
+from test_lmcache_mp_async_threads import _driven_client, _PerRequestClient
+from wait_helpers import wait_until
 
 from atom.kv_transfer.disaggregation.multi.multi_connector import (
     MultiConnectorScheduler,
@@ -146,7 +144,7 @@ def test_the_driver_sends_nothing_once_lookups_are_off():
     client = _driven_client(adapter, window=1)
     try:
         client.offer("answered", lambda: list(range(8)))
-        assert _wait_until(lambda: "answered" in client._async_hits)
+        wait_until(lambda: "answered" in client._async_hits, "the first answer")
         client.offer("queued", lambda: list(range(8)))  # the window is full
 
         client.set_enabled(False)

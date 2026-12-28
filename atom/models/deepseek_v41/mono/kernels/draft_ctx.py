@@ -79,7 +79,7 @@ from atom.mono.device.ops import (
 from atom.mono.device.ranks import group_view
 from atom.mono.device.sync import Mailbox, preg, publish, sreg
 from atom.mono.plan.arith import pick
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.trace import enter_stage
@@ -549,10 +549,10 @@ def build_draft_ctx(key: DraftCtxBuild):
     regions = {r: off for r, (off, _) in scratch_layout(key.rows, key.tp).items()}
     peer = peer_layout(key.peer)
     attn_ranks = key.peer.ranks(WriterGroup.ATTN)
-    marks = {mark: n for mark, n in (("ep", key.ep), ("mtp", key.moe_tp)) if n > 1}
+    marks = parallel_tag(key.tp, key.ep, key.moe_tp)
     if key.taps_from_peers:
         marks["tg"] = 1
-    name = kernel_symbol("v41_draft_ctx", s=key.rows, tp=key.tp, **marks)
+    name = kernel_symbol("v41_draft_ctx", s=key.rows, **marks)
     wkv_words = lds_row(WKV_SLICE_STEPS * KSTEP // 4)
     wkv_codes = lds_row(WKV_SLICE_STEPS * KSTEP // 32)
     assert RG * (wkv_words + wkv_codes) <= RG * (key.x_words + key.x_codes)

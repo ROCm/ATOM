@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from atom.model_engine import block_pool, page_unit_checkpoint
-from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.page_unit_checkpoint import (
     COPYING,
@@ -825,6 +825,26 @@ def test_a_boundary_is_stored_only_while_the_slot_holds_it(staged, forwards, kep
     assert (len(stores), c.checkpoints_dropped) == (kept, 1 - kept)
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_boundary_pends_until_a_drain_turns_it_into_a_store(staged):
+    """`has_pending` is what keeps a finished request's slot: the copy reads it
+    in the batch the drain builds."""
+    c, _ = _snapshot_coordinator(1, KEEP_SETTLED)
+    seq, other = _seq(5), _seq(6)
+    assert not c.has_pending(seq)
+    if staged:
+        c.checkpoint_when_scheduled(seq, 101)
+    else:
+        c.checkpoint(seq, 8, 101)
+    assert c.has_pending(seq) and not c.has_pending(other)
+    if staged:
+        c.take_checkpoint_ops()  # staged: held back from its own batch
+        assert c.has_pending(seq)
+        seq.num_forwards += 1  # ...whose forward then runs
+    stores, _ = c.take_checkpoint_ops()
+    assert len(stores) == 1 and not c.has_pending(seq)
+
+
 @pytest.mark.parametrize("spec_slots, step_slot", [((), 5), ((6, 7, 8), 7)])
 def test_a_decode_image_names_the_slot_its_step_is_in(spec_slots, step_slot):
     """A slot per verify step, or one for all of them (ReplaySSM)."""
@@ -1045,3 +1065,43 @@ class TestRerankCheckpoints:
         c.rerank_checkpoints(seq)
 
         assert next(reversed(c.store._lru)) == c.store.lookup(11)
+
+
+def test_shared_stores_compare_claim_rank_before_use_time():
+    """`_coldest_of_all` orders peers by the same (claim rank, used) rule as
+    the single-store `_colder_victim_by_claim` path."""
+    pool = RetainingBlockPool(40)
+    spec = PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25)
+    a = PageUnitCheckpointStore(pool, spec, owner_kind="state-a")
+    b = PageUnitCheckpointStore(pool, spec, owner_kind="state-b")
+    a.share_pool(b)
+    ready(a, 101)
+    ready(a, 102)
+    ready(b, 201)
+    ready(b, 202)
+    for store, times in ((a, ((101, 1.0), (102, 4.0))), (b, ((201, 2.0), (202, 3.0)))):
+        for h, used in times:
+            store._lru[store.lookup(h)] = used
+
+    # Unclaimed content goes before claimed content even when used more recently.
+    pool.set_retention({101: 5, 102: 2, 202: 9})
+    assert a._coldest_of_all() == (b, b.lookup(201))
+
+    # Among claimed content the later claim goes first, regardless of use time.
+    pool.set_retention({101: 5, 102: 2, 201: 3, 202: 9})
+    assert a._coldest_of_all() == (b, b.lookup(202))
+
+    # Equal claims fall back to the least recently used image.
+    pool.set_retention({101: 5, 102: 2, 201: 3, 202: 5})
+    assert a._coldest_of_all() == (a, a.lookup(101))
+
+    # Against the next cached block, only images with a colder claim (or older
+    # use at the same claim) are eligible.
+    block_id = pool.pop()
+    pool.allocate(block_id)
+    pool.publish(block_id, 7, array.array("i", [7]))
+    pool.free(block_id)
+    pool.set_retention({7: 2, 101: 5, 102: 1, 201: 2, 202: 9})
+    released = pool.next_reusable_release()
+    assert released is not None
+    assert a._coldest_of_all(before=released) == (b, b.lookup(202))

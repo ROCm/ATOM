@@ -115,8 +115,6 @@ quantization:
     rollout_is_batch_normalize: false
 
 reward:
-  type: function
-  function: atomrl.rewards.math_reward.dapo_math_reward
   # Same file as the long run; verl's 2048 prompt budget filters nothing extra
   # out of DAPO-Math-17k, see the note there.
   dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet"

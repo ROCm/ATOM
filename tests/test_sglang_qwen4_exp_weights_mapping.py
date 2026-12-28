@@ -51,6 +51,7 @@ def loader_case(wrapper_module, monkeypatch):
     model, mapper and prefix go straight into the real loading core. Capture
     the rewriter that core actually constructs, including skip prefixes.
     """
+    from atom.model_loader import loader as loader_module
     from atom.model_loader import loading_core
     from atom.model_loader.loader import default_weight_loader
     from atom.models import qwen4_exp as native_module
@@ -58,7 +59,11 @@ def loader_case(wrapper_module, monkeypatch):
     monkeypatch.setenv("ATOM_LOADER_NUM_THREADS", "1")
     native = wrapper_module._NativeQwen4Exp.__new__(wrapper_module._NativeQwen4Exp)
     nn.Module.__init__(native)
-    native.config = SimpleNamespace(num_hidden_layers=8, num_experts=4)
+    native.config = SimpleNamespace(
+        num_hidden_layers=8,
+        num_experts=4,
+        architectures=["Qwen4ExpForConditionalGeneration"],
+    )
     native.fused_shared_experts = 0
     native.model = nn.Module()
     native.model.layers = nn.ModuleList([nn.Module()])
@@ -76,7 +81,7 @@ def loader_case(wrapper_module, monkeypatch):
     wrapper_type = wrapper_module.Qwen4ExpForConditionalGeneration
     wrapper = wrapper_type.__new__(wrapper_type)
     nn.Module.__init__(wrapper)
-    wrapper._atom_lm = native
+    wrapper.__dict__["_atom_lm"] = native
     wrapper.model = native.model
     wrapper.atom_config = SimpleNamespace(hf_config=native.config)
     case = SimpleNamespace(native=native, experts=experts, materialized=[])
@@ -118,9 +123,7 @@ def loader_case(wrapper_module, monkeypatch):
                 weights_iterator=weights_iterator,
             )
 
-        monkeypatch.setattr(
-            wrapper_module, "load_model_in_plugin_mode", load_checkpoint
-        )
+        monkeypatch.setattr(loader_module, "load_model_in_plugin_mode", load_checkpoint)
         case.loaded = wrapper.load_weights(iter(()))
         return case
 

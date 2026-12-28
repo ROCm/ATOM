@@ -12,10 +12,174 @@ Accepts separate q, k, v tensors (after torch.split from QKVGParallelLinear):
 Returns freshly allocated contiguous (q_out, k_out).
 """
 
+import itertools
+from typing import NamedTuple
+
 import torch
 import triton
 import triton.language as tl
 from torch import Tensor
+
+
+@triton.jit
+def _rope_cos_idx(d_offs, ROTARY_DIM: tl.constexpr, ROTARY_DIM_HALF: tl.constexpr):
+    """The cos/sin column each of a head's dims reads (neox, partial rotary)."""
+    first_half_mask = d_offs < ROTARY_DIM_HALF
+    return tl.where(
+        first_half_mask,
+        d_offs,
+        tl.where(d_offs < ROTARY_DIM, d_offs - ROTARY_DIM_HALF, tl.zeros_like(d_offs)),
+    )
+
+
+@triton.jit
+def _k_norm_rope(
+    k_in_ptr,  # this token's K head
+    kw_ptr,
+    cos_cache_ptr,
+    sin_cache_ptr,
+    cos_base,  # the position's cos/sin row offset (per dim under M-RoPE)
+    eps: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    ROTARY_DIM_HALF: tl.constexpr,
+):
+    """One K head: GemmaRMSNorm, then neox RoPE (partial rotary), in fp32."""
+    d_offs = tl.arange(0, BLOCK_D)
+    k = tl.load(k_in_ptr + d_offs).to(tl.float32)
+
+    # GemmaRMSNorm on k
+    k_variance = tl.sum(k * k, axis=0) / BLOCK_D
+    k_normed = k * tl.math.rsqrt(k_variance + eps)
+    kw = tl.load(kw_ptr + d_offs).to(tl.float32)
+    k_normed = k_normed * (1.0 + kw)
+
+    # RoPE on k (neox-style, partial rotary)
+    rot_mask = d_offs < ROTARY_DIM
+    first_half_mask = d_offs < ROTARY_DIM_HALF
+    d_cos_idx = _rope_cos_idx(d_offs, ROTARY_DIM, ROTARY_DIM_HALF)
+    cos_vals = tl.load(
+        cos_cache_ptr + cos_base + d_cos_idx, mask=rot_mask, other=1.0
+    ).to(tl.float32)
+    sin_vals = tl.load(
+        sin_cache_ptr + cos_base + d_cos_idx, mask=rot_mask, other=0.0
+    ).to(tl.float32)
+
+    # Neox RoPE rotation in registers
+    gather_idx = tl.where(
+        first_half_mask,
+        d_offs + ROTARY_DIM_HALF,
+        tl.where(d_offs < ROTARY_DIM, d_offs - ROTARY_DIM_HALF, d_offs),
+    )
+    k_gathered_raw = tl.load(k_in_ptr + gather_idx).to(tl.float32)
+    kw_gathered = tl.load(kw_ptr + gather_idx).to(tl.float32)
+    k_gathered_normed = (
+        k_gathered_raw * tl.math.rsqrt(k_variance + eps) * (1.0 + kw_gathered)
+    )
+    k_rot = tl.where(first_half_mask, -k_gathered_normed, k_gathered_normed)
+    k_rot = tl.where(rot_mask, k_rot, 0.0)
+
+    return k_normed * cos_vals + k_rot * sin_vals
+
+
+@triton.jit
+def _kv_cache_write(
+    k_roped,
+    v,
+    slot,  # int64; < 0: no write
+    kv_h,
+    k_cache_ptr,
+    v_cache_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
+    kc_stride_block,
+    kc_stride_head,
+    kc_stride_dx,
+    kc_stride_slot,
+    kc_stride_x,
+    vc_stride_block,
+    vc_stride_head,
+    vc_stride_sc,
+    vc_stride_d,
+    vc_stride_x,
+    ks_stride_block,
+    ks_stride_head,
+    vs_stride_block,
+    vs_stride_head,
+    BLOCK_SIZE: tl.constexpr,
+    X_SIZE: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    IS_FP8: tl.constexpr,
+    FP8_AMAX: tl.constexpr,
+):
+    """One K/V head's row into the SHUFFLE caches (per-token FP8 scales when
+    ``IS_FP8``)."""
+    if slot >= 0:
+        d_offs = tl.arange(0, BLOCK_D)
+        block_idx = slot // BLOCK_SIZE
+        slot_in_block = slot % BLOCK_SIZE
+
+        if IS_FP8:
+            # FP8 per-token quantization for k
+            k_abs_max = tl.max(tl.abs(k_roped), axis=0)
+            k_scale = k_abs_max / FP8_AMAX
+            k_scale = tl.where(k_scale == 0.0, 1.0, k_scale)
+            k_quant = (k_roped / k_scale).to(k_cache_ptr.dtype.element_ty)
+
+            tl.store(
+                k_scale_ptr
+                + block_idx * ks_stride_block
+                + kv_h * ks_stride_head
+                + slot_in_block,
+                k_scale,
+            )
+        else:
+            k_quant = k_roped.to(k_cache_ptr.dtype.element_ty)
+
+        # K cache SHUFFLE write: [num_blocks, num_kv_heads, head_dim//X, block_size, X]
+        k_quant_2d = tl.reshape(k_quant, (BLOCK_D // X_SIZE, X_SIZE))
+        dx_offs = tl.arange(0, BLOCK_D // X_SIZE).to(tl.int64)
+        x_offs = tl.arange(0, X_SIZE).to(tl.int64)
+        k_cache_ptrs = (
+            k_cache_ptr
+            + block_idx * kc_stride_block
+            + kv_h * kc_stride_head
+            + dx_offs[:, None] * kc_stride_dx
+            + slot_in_block * kc_stride_slot
+            + x_offs[None, :] * kc_stride_x
+        )
+        tl.store(k_cache_ptrs, k_quant_2d)
+
+        if IS_FP8:
+            # FP8 per-token quantization for v
+            v_f32 = v.to(tl.float32)
+            v_abs_max = tl.max(tl.abs(v_f32), axis=0)
+            v_scale = v_abs_max / FP8_AMAX
+            v_scale = tl.where(v_scale == 0.0, 1.0, v_scale)
+            v_quant = (v_f32 / v_scale).to(v_cache_ptr.dtype.element_ty)
+
+            tl.store(
+                v_scale_ptr
+                + block_idx * vs_stride_block
+                + kv_h * vs_stride_head
+                + slot_in_block,
+                v_scale,
+            )
+        else:
+            v_quant = v.to(v_cache_ptr.dtype.element_ty)
+
+        # V cache SHUFFLE write: [num_blocks, num_kv_heads, block_size//X, head_dim, X]
+        slot_chunk = slot_in_block // X_SIZE
+        x_off = slot_in_block % X_SIZE
+        v_cache_ptrs = (
+            v_cache_ptr
+            + block_idx * vc_stride_block
+            + kv_h * vc_stride_head
+            + slot_chunk * vc_stride_sc
+            + d_offs.to(tl.int64) * vc_stride_d
+            + x_off * vc_stride_x
+        )
+        tl.store(v_cache_ptrs, v_quant)
 
 
 @triton.jit
@@ -180,26 +344,9 @@ def _fused_qkv_norm_rope_cache_kernel(
         # --- K: GemmaRMSNorm + RoPE → contiguous k_out + cache write ---
         # Input offset uses strided layout
         k_in_offset = token_id * k_stride_t + kv_h * BLOCK_D
-        k = tl.load(k_ptr + k_in_offset + d_offs).to(tl.float32)
-
-        # GemmaRMSNorm on k
-        k_variance = tl.sum(k * k, axis=0) / BLOCK_D
-        k_normed = k * tl.math.rsqrt(k_variance + eps)
-        kw = tl.load(kw_ptr + d_offs).to(tl.float32)
-        k_normed = k_normed * (1.0 + kw)
-
-        # RoPE on k (neox-style, partial rotary)
-        rot_mask = d_offs < ROTARY_DIM
-        first_half_mask = d_offs < ROTARY_DIM_HALF
-        d_cos_idx = tl.where(
-            first_half_mask,
-            d_offs,
-            tl.where(
-                d_offs < ROTARY_DIM, d_offs - ROTARY_DIM_HALF, tl.zeros_like(d_offs)
-            ),
-        )
 
         if IS_MROPE:
+            d_cos_idx = _rope_cos_idx(d_offs, ROTARY_DIM, ROTARY_DIM_HALF)
             pos_t = tl.load(pos_ptr + 0 * pos_stride_row + token_id)
             pos_h = tl.load(pos_ptr + 1 * pos_stride_row + token_id)
             pos_w = tl.load(pos_ptr + 2 * pos_stride_row + token_id)
@@ -218,28 +365,17 @@ def _fused_qkv_norm_rope_cache_kernel(
             pos = tl.load(pos_ptr + token_id)
             cos_base = pos * cos_sin_stride_pos
 
-        cos_vals = tl.load(
-            cos_cache_ptr + cos_base + d_cos_idx, mask=rot_mask, other=1.0
-        ).to(tl.float32)
-        sin_vals = tl.load(
-            sin_cache_ptr + cos_base + d_cos_idx, mask=rot_mask, other=0.0
-        ).to(tl.float32)
-
-        # Neox RoPE rotation in registers
-        gather_idx = tl.where(
-            first_half_mask,
-            d_offs + ROTARY_DIM_HALF,
-            tl.where(d_offs < ROTARY_DIM, d_offs - ROTARY_DIM_HALF, d_offs),
+        k_roped = _k_norm_rope(
+            k_ptr + k_in_offset,
+            kw_ptr,
+            cos_cache_ptr,
+            sin_cache_ptr,
+            cos_base,
+            eps,
+            BLOCK_D,
+            ROTARY_DIM,
+            ROTARY_DIM_HALF,
         )
-        k_gathered_raw = tl.load(k_ptr + k_in_offset + gather_idx).to(tl.float32)
-        kw_gathered = tl.load(kw_ptr + gather_idx).to(tl.float32)
-        k_gathered_normed = (
-            k_gathered_raw * tl.math.rsqrt(k_variance + eps) * (1.0 + kw_gathered)
-        )
-        k_rot = tl.where(first_half_mask, -k_gathered_normed, k_gathered_normed)
-        k_rot = tl.where(rot_mask, k_rot, 0.0)
-
-        k_roped = k_normed * cos_vals + k_rot * sin_vals
 
         # Write to contiguous k_out: [T, num_kv_heads * BLOCK_D]
         k_out_offset = token_id * (num_kv_heads * BLOCK_D) + kv_h * BLOCK_D
@@ -252,73 +388,36 @@ def _fused_qkv_norm_rope_cache_kernel(
         v_in_offset = token_id * v_stride_t + kv_h * BLOCK_D
         v = tl.load(v_ptr + v_in_offset + d_offs)
 
-        # === KV cache write (SHUFFLE layout) ===
         slot = tl.load(slot_mapping_ptr + token_id).to(tl.int64)
-        if slot >= 0:
-            block_idx = slot // BLOCK_SIZE
-            slot_in_block = slot % BLOCK_SIZE
-
-            if IS_FP8:
-                # FP8 per-token quantization for k
-                k_abs_max = tl.max(tl.abs(k_roped), axis=0)
-                k_scale = k_abs_max / FP8_AMAX
-                k_scale = tl.where(k_scale == 0.0, 1.0, k_scale)
-                k_quant = (k_roped / k_scale).to(k_cache_ptr.dtype.element_ty)
-
-                tl.store(
-                    k_scale_ptr
-                    + block_idx * ks_stride_block
-                    + kv_h * ks_stride_head
-                    + slot_in_block,
-                    k_scale,
-                )
-            else:
-                k_quant = k_roped.to(k_cache_ptr.dtype.element_ty)
-
-            # K cache SHUFFLE write: [num_blocks, num_kv_heads, head_dim//X, block_size, X]
-            k_quant_2d = tl.reshape(k_quant, (BLOCK_D // X_SIZE, X_SIZE))
-            dx_offs = tl.arange(0, BLOCK_D // X_SIZE).to(tl.int64)
-            x_offs = tl.arange(0, X_SIZE).to(tl.int64)
-            k_cache_ptrs = (
-                k_cache_ptr
-                + block_idx * kc_stride_block
-                + kv_h * kc_stride_head
-                + dx_offs[:, None] * kc_stride_dx
-                + slot_in_block * kc_stride_slot
-                + x_offs[None, :] * kc_stride_x
-            )
-            tl.store(k_cache_ptrs, k_quant_2d)
-
-            if IS_FP8:
-                # FP8 per-token quantization for v
-                v_f32 = v.to(tl.float32)
-                v_abs_max = tl.max(tl.abs(v_f32), axis=0)
-                v_scale = v_abs_max / FP8_AMAX
-                v_scale = tl.where(v_scale == 0.0, 1.0, v_scale)
-                v_quant = (v_f32 / v_scale).to(v_cache_ptr.dtype.element_ty)
-
-                tl.store(
-                    v_scale_ptr
-                    + block_idx * vs_stride_block
-                    + kv_h * vs_stride_head
-                    + slot_in_block,
-                    v_scale,
-                )
-            else:
-                v_quant = v.to(v_cache_ptr.dtype.element_ty)
-
-            # V cache SHUFFLE write: [num_blocks, num_kv_heads, block_size//X, head_dim, X]
-            slot_chunk = slot_in_block // X_SIZE
-            x_off = slot_in_block % X_SIZE
-            v_cache_ptrs = (
-                v_cache_ptr
-                + block_idx * vc_stride_block
-                + kv_h * vc_stride_head
-                + slot_chunk * vc_stride_sc
-                + d_offs.to(tl.int64) * vc_stride_d
-                + x_off * vc_stride_x
-            )
-            tl.store(v_cache_ptrs, v_quant)
+        _kv_cache_write(
+            k_roped,
+            v,
+            slot,
+            kv_h,
+            k_cache_ptr,
+            v_cache_ptr,
+            k_scale_ptr,
+            v_scale_ptr,
+            kc_stride_block,
+            kc_stride_head,
+            kc_stride_dx,
+            kc_stride_slot,
+            kc_stride_x,
+            vc_stride_block,
+            vc_stride_head,
+            vc_stride_sc,
+            vc_stride_d,
+            vc_stride_x,
+            ks_stride_block,
+            ks_stride_head,
+            vs_stride_block,
+            vs_stride_head,
+            BLOCK_SIZE,
+            X_SIZE,
+            BLOCK_D,
+            IS_FP8,
+            FP8_AMAX,
+        )
 
 
 def triton_fused_norm_rope_cache(
@@ -445,3 +544,202 @@ def triton_fused_norm_rope_cache(
     )
 
     return q_out, k_out
+
+
+@triton.jit
+def _multi_layer_kv_norm_rope_cache_kernel(
+    kv_ptr,  # [N, L * 2 * H * D]: per layer, its K heads then its V heads
+    kv_stride_row,
+    kw_ptr,  # [L, D] each layer's k_norm weight
+    cos_ptr,
+    sin_ptr,
+    cs_stride_pos,
+    pos_ptr,
+    slot_ptr,
+    k_cache_ptr,  # layer 0's SHUFFLE views; layer l is `l * *_layer` elements on
+    v_cache_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
+    k_layer,
+    v_layer,
+    ks_layer,
+    vs_layer,
+    kc_sb,
+    kc_sh,
+    kc_sdx,
+    kc_sslot,
+    kc_sx,
+    vc_sb,
+    vc_sh,
+    vc_ssc,
+    vc_sd,
+    vc_sx,
+    ks_sb,
+    ks_sh,
+    vs_sb,
+    vs_sh,
+    H: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    X_SIZE: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    ROTARY_DIM_HALF: tl.constexpr,
+    IS_FP8: tl.constexpr,
+    FP8_AMAX: tl.constexpr,
+):
+    """`_fused_qkv_norm_rope_cache_kernel`'s K/V path (no query heads, no
+    M-RoPE, no k_out) for L layers in one launch. Grid: (N * H, L)."""
+    token_id = tl.program_id(0) // H
+    kv_h = tl.program_id(0) % H
+    layer = tl.program_id(1)
+    lyr = layer.to(tl.int64)
+    row = kv_ptr + token_id.to(tl.int64) * kv_stride_row
+
+    pos = tl.load(pos_ptr + token_id)
+    k_roped = _k_norm_rope(
+        row + (2 * layer * H + kv_h) * BLOCK_D,
+        kw_ptr + layer * BLOCK_D,
+        cos_ptr,
+        sin_ptr,
+        pos * cs_stride_pos,
+        eps,
+        BLOCK_D,
+        ROTARY_DIM,
+        ROTARY_DIM_HALF,
+    )
+    v = tl.load(row + ((2 * layer + 1) * H + kv_h) * BLOCK_D + tl.arange(0, BLOCK_D))
+    slot = tl.load(slot_ptr + token_id).to(tl.int64)
+    _kv_cache_write(
+        k_roped,
+        v,
+        slot,
+        kv_h,
+        k_cache_ptr + lyr * k_layer,
+        v_cache_ptr + lyr * v_layer,
+        k_scale_ptr + lyr * ks_layer,
+        v_scale_ptr + lyr * vs_layer,
+        kc_sb,
+        kc_sh,
+        kc_sdx,
+        kc_sslot,
+        kc_sx,
+        vc_sb,
+        vc_sh,
+        vc_ssc,
+        vc_sd,
+        vc_sx,
+        ks_sb,
+        ks_sh,
+        vs_sb,
+        vs_sh,
+        BLOCK_SIZE,
+        X_SIZE,
+        BLOCK_D,
+        IS_FP8,
+        FP8_AMAX,
+    )
+
+
+def _uniform_layer_step(tensors) -> int | None:
+    """The element distance between consecutive tensors of one dtype and one
+    stride set, views of one storage, if it is the same for all of them (and
+    they are all set); else None. One storage: the plan keeps only the first
+    tensor, so another layer's own allocation could be freed under it (and
+    any two allocations are one uniform distance apart)."""
+    if any(t is None for t in tensors):
+        return None
+    t0 = tensors[0]
+    if any(t.dtype != t0.dtype or t.stride() != t0.stride() for t in tensors):
+        return None
+    base = t0.untyped_storage().data_ptr()
+    if any(t.untyped_storage().data_ptr() != base for t in tensors):
+        return None
+    if len(tensors) == 1:
+        return 0
+    size = t0.element_size()
+    deltas = {t.data_ptr() - p.data_ptr() for p, t in itertools.pairwise(tensors)}
+    if len(deltas) != 1:
+        return None
+    (delta,) = deltas
+    return delta // size if delta % size == 0 else None
+
+
+class MultiLayerKvWrite(NamedTuple):
+    """`triton_multi_layer_kv_norm_rope_cache`'s launch, decided once."""
+
+    num_layers: int
+    num_kv_heads: int
+    rope: tuple  # the kernel's arguments between kv and positions
+    caches: tuple  # its arguments after slot_mapping
+    meta: dict  # its constexprs
+
+
+def multi_layer_kv_write(
+    caches,  # per layer (k_cache, v_cache, k_scale, v_scale) SHUFFLE views
+    k_norm_weights: Tensor,  # [L, D]
+    cos_cache: Tensor,  # [max_pos, rotary_dim // 2]
+    sin_cache: Tensor,
+    rotary_dim: int,
+    eps: float,
+    kv_cache_dtype: str,
+) -> MultiLayerKvWrite | None:
+    """The one-launch K/V write over every layer of ``caches``, or None unless
+    each cache tensor sits at one uniform distance from the previous layer's
+    (the layers of one pool, in order). The layers share the norm eps, the
+    RoPE and the head layout; each has its own k_norm weight. Build it once,
+    when the pool is bound: it reads the views' addresses."""
+    fp8 = kv_cache_dtype == "fp8"
+    steps = [
+        _uniform_layer_step([c[0] for c in caches]),
+        _uniform_layer_step([c[1] for c in caches]),
+    ]
+    steps += (
+        [
+            _uniform_layer_step([c[2] for c in caches]),
+            _uniform_layer_step([c[3] for c in caches]),
+        ]
+        if fp8
+        else [0, 0]
+    )
+    if None in steps:
+        return None
+    k0, v0, ks0, vs0 = caches[0]
+    if not fp8:
+        ks0 = vs0 = k0  # dummy pointers, never read
+    rope = (k_norm_weights, cos_cache, sin_cache, cos_cache.stride(0))
+    cache_args = (
+        k0, v0, ks0, vs0, *steps, *k0.stride(), *v0.stride(),
+        ks0.stride(0) if fp8 and ks0.dim() >= 1 else 0,
+        ks0.stride(1) if fp8 and ks0.dim() >= 2 else 0,
+        vs0.stride(0) if fp8 and vs0.dim() >= 1 else 0,
+        vs0.stride(1) if fp8 and vs0.dim() >= 2 else 0,
+    )  # fmt: skip
+    meta = {
+        "H": k0.shape[1],
+        "eps": eps,
+        "BLOCK_SIZE": k0.shape[3],
+        "X_SIZE": k0.shape[4],
+        "BLOCK_D": k_norm_weights.shape[1],
+        "ROTARY_DIM": rotary_dim,
+        "ROTARY_DIM_HALF": rotary_dim // 2,
+        "IS_FP8": fp8,
+        "FP8_AMAX": float(torch.finfo(k0.dtype).max),
+    }
+    return MultiLayerKvWrite(len(caches), k0.shape[1], rope, cache_args, meta)
+
+
+def triton_multi_layer_kv_norm_rope_cache(
+    kv: Tensor,  # [N, L * 2 * H * D]: per layer, its K heads then its V heads
+    positions: Tensor,  # [N]
+    slot_mapping: Tensor,  # [N]; < 0: no write
+    plan: MultiLayerKvWrite,
+) -> None:
+    """Every layer's K GemmaRMSNorm + RoPE and K/V SHUFFLE cache write, the
+    arithmetic of `triton_fused_norm_rope_cache`'s K/V path, in one launch."""
+    _multi_layer_kv_norm_rope_cache_kernel[
+        (kv.shape[0] * plan.num_kv_heads, plan.num_layers)
+    ](
+        kv, kv.stride(0), *plan.rope, positions, slot_mapping, *plan.caches,
+        **plan.meta,
+    )  # fmt: skip

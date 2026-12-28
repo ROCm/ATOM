@@ -37,10 +37,13 @@ EMBED_ROW_BYTES = dict(TOKEN_ROW_BYTES, res_in=HIDDEN * 2)
 def own_view(c, names, row_bytes=TOKEN_ROW_BYTES):
     """``c`` seen from this rank's tokens: S their count, ``t0`` the first one's
     row of the step, and each per-token argument in ``names`` moved to it (a
-    token's row: ``row_bytes``)."""
+    token's row: ``row_bytes``). The move is the view's (``own_lo``,
+    ``own_rows``): an argument a stage reads afresh on it
+    (``kernargs.stage_args``) is moved alike."""
     t0, n = own_rows(c["S"], c["d"].ranks, c["rank"])
     lo = fx.Int64(t0)
     args = dict(c["args"])
-    for name in names:
-        args[name] = args[name] + lo * row_bytes[name]
-    return c | {"S": n, "args": args, "t0": t0}
+    rows = {name: row_bytes[name] for name in names}
+    for name, size in rows.items():
+        args[name] = args[name] + lo * size
+    return c | {"S": n, "args": args, "t0": t0, "own_lo": lo, "own_rows": rows}

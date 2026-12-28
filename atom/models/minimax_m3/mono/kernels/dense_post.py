@@ -49,7 +49,7 @@ from atom.mono.device.ops import kernel_symbol, launcher, load_ptr64
 from atom.mono.device.stamps import stamp as stamp_point
 from atom.mono.device.stamps import stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
-from atom.mono.plan.build_key import key_tuple, symbol_params
+from atom.mono.plan.build_key import key_tuple, parallel_tag, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
@@ -76,7 +76,7 @@ DENSE_TL_POINTS = 16
 class DensePostBuild:
     """Every parameter of a dense_post build (``atom.mono.plan.build_key``)."""
 
-    npes: int = field(metadata={"sym": "tp"})
+    npes: int  # the symbol's parallel tag (``parallel_tag``)
     tokens: int = field(metadata={"sym": "s"})
     index_heads: int = field(metadata={"sym": "ih"})
     timeline: bool = field(metadata={"sym": "tl"})
@@ -127,7 +127,9 @@ def build_dense_post_kernel(key: DensePostBuild):
         misc: fx.Array[fx.Float32, O_ROWS * MAX_TOKENS, 16]  # a task's output rows
         tls: fx.Array[fx.Int64, DENSE_TL_POINTS if timeline else 1, 16]
 
-    kernel_name = kernel_symbol("minimax_m3_mono_dense_post", **symbol_params(key))
+    kernel_name = kernel_symbol(
+        "minimax_m3_mono_dense_post", **symbol_params(key), **parallel_tag(key.npes)
+    )
 
     # every builder name, for the stage factories
     _bc = dict(locals())
