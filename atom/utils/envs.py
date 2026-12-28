@@ -1297,6 +1297,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # paged attention writes o_proj's MXFP8 input (E4M3 + E8M0 per 32) instead
     # of its BF16 output, which o_proj then quantized itself. Opt-in for A/B.
     "ATOM_MINIMAX_M3_PA_MXFP8_OUT": lambda: _flag_env("ATOM_MINIMAX_M3_PA_MXFP8_OUT"),
+    # Prefill token graphs: an eager region that takes its result tensor from
+    # `region_graph.region_output` (the MXFP8 attention) writes it into the next
+    # segment's buffer, in place of a new tensor and a copy. Same bytes.
+    "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT": lambda: _flag_env(
+        "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT"
+    ),
     # gfx1250 MiniMax-M3 sparse layers: the native-MXFP8 QKV GEMM, the q/k Gemma
     # norm + RoPE and the NVFP4 K/V + index-key inserts in one launch (aiter
     # mxfp8_qkv_norm_rope_nvfp4_insert) for decode-sized token counts. Needs the
