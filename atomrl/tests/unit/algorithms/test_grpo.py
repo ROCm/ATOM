@@ -159,8 +159,8 @@ def test_gspo_worker_and_megatron_paths():
     worker = object.__new__(AtomActorWorker)
     worker._engine = None
     worker._pol_meta = {"algorithm": "grpo", "algo_config": cfg, "global_batch_size": 2}
-    actor, _ = worker._policy_loss_fn({"log_probs": lp}, data)
-    native, _ = object.__new__(MegatronBaseEngine)._row_policy_loss(
+    actor, actor_stats = worker._policy_loss_fn({"log_probs": lp}, data)
+    native, native_stats = object.__new__(MegatronBaseEngine)._row_policy_loss(
         data,
         r=0,
         start=0,
@@ -172,6 +172,7 @@ def test_gspo_worker_and_megatron_paths():
         loss_agg_mode="token-mean",
         global_batch_size=2,
     )
+    legacy_stats = {}
     legacy = MegatronEngine._row_policy_loss(
         "grpo",
         cfg.get,
@@ -180,13 +181,34 @@ def test_gspo_worker_and_megatron_paths():
         data["advantages"],
         mask=data["response_mask"],
         rollout_is_weights=data["rollout_is_weights"],
+        gspo_metrics=legacy_stats,
         ref_lp=None,
         batch_num_tokens=9,
         dp_size=1,
         loss_agg_mode="token-mean",
         global_batch_size=2,
     )
+    for stats in (actor_stats, native_stats, legacy_stats):
+        assert stats["gspo_clip_sum"] == 0
+        assert stats["gspo_clip_tok"] == 2
     for loss in (actor, native, legacy):
         torch.testing.assert_close(loss, torch.tensor(-0.5))
         (grad,) = torch.autograd.grad(loss, lp)
         torch.testing.assert_close(grad, torch.tensor([[-0.125, -0.375, 0.0]]))
+
+
+def test_gspo_token_weighted_metrics():
+    from atomrl.algorithms.loss_functions import gspo_loss
+
+    sums = {}
+    for ratio, mask in [(2.0, [1, 1, 1]), (1.0, [1, 0, 0]), (2.0, [0, 0, 0])]:
+        lp = torch.full((1, 3), ratio).log()
+        gspo_loss(
+            lp,
+            torch.zeros_like(lp),
+            torch.ones_like(lp),
+            0.2,
+            mask=torch.tensor([mask]),
+            metric_sums=sums,
+        )
+    assert sums == {"gspo_clip_sum": 3, "gspo_clip_tok": 4}
