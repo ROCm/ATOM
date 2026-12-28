@@ -114,7 +114,11 @@ def quant_dequant_mxfp8(x: torch.Tensor) -> torch.Tensor:
 
 
 def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``[..., K]`` to FP8 values plus row-major per-1x32 E8M0 scales."""
+    """Quantize ``[..., K]`` to FP8 values plus row-major per-1x32 E8M0 scales.
+
+    A group's scale is ``amax / 448`` rounded to a power of two (``float_to_e8m0``), so a group whose scale rounds
+    down saturates at 448 scales; ``mx.quantize_mxfp8`` takes the smallest power of two that holds amax instead.
+    """
 
     if x.shape[-1] % 32:
         raise ValueError(

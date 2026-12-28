@@ -421,6 +421,53 @@ def test_attention_csrc_seq_major_out_matches_default(config):
 
 
 # ###################################################################
+# aiter_opus backend (gfx950 bf16 dense forward + csrc backward)
+# ###################################################################
+
+OPUS_CONFIGS = [
+    AttnConfig(512, 512, 8, 8, 128, 128),  # MHA, D=128
+    AttnConfig(512, 512, 8, 2, 128, 128),  # GQA, D=128
+    AttnConfig(256, 256, 8, 8, 64, 64),  # symmetric D=64
+]
+OPUS_IDS = [repr(c) for c in OPUS_CONFIGS]
+
+
+def _opus_eligible(config, dtype=torch.bfloat16, **kwargs):
+    from atomrl.lumen.kernels.attention.attention_impl import opus_available
+
+    q, k, v = _make_tensors(config, 1, dtype, "cuda")
+    return opus_available(q, k, v, **kwargs)
+
+
+@pytest.mark.skipif(not _gfx950, reason="OPUS attention requires gfx950")
+@pytest.mark.parametrize("config", OPUS_CONFIGS, ids=OPUS_IDS)
+def test_opus_forward_is_available_on_supported_aiter(config):
+    """The pinned AITER ships the OPUS forward, so a supported call must take it.
+
+    Guards against the backend silently reporting itself ineligible and the
+    dispatcher falling back to csrc.
+    """
+    assert _opus_eligible(config)
+
+
+@pytest.mark.skipif(not _gfx950, reason="OPUS attention requires gfx950")
+def test_opus_forward_rejects_what_the_kernel_does_not_implement():
+    config = OPUS_CONFIGS[0]
+    assert not _opus_eligible(config, dtype=torch.float16)
+    assert not _opus_eligible(config, dropout_p=0.1)
+    assert not _opus_eligible(config, window_size_left=64)
+    assert not _opus_eligible(AttnConfig(256, 256, 8, 8, 96, 96))
+
+
+@pytest.mark.skipif(not _gfx950, reason="OPUS attention requires gfx950")
+@pytest.mark.parametrize("config", OPUS_CONFIGS, ids=OPUS_IDS)
+@pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
+def test_attention_opus_fwd_bwd(config, causal):
+    """aiter_opus forward + csrc backward vs PyTorch reference."""
+    _run_fwd_bwd_test(config, "aiter_opus", causal=causal, min_snr=15, label="OPUS")
+
+
+# ###################################################################
 # FP8 quantized attention (attention_fp8_quant)
 # ###################################################################
 

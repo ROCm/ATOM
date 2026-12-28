@@ -25,6 +25,7 @@ outputs and the scaled SiLU input/output are rounded to BF16 before use.
 import torch
 import triton
 import triton.language as tl
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 # Batches from which the multi-row combine+norm kernel is used (prefill).
 COMBINE_NORM_ROWS_MIN_M = 256
@@ -305,6 +306,9 @@ def _hc_gated_mean_tiled_kernel(
     )
 
 
+_hc_gated_mean_tiled = fast_launch(_hc_gated_mean_tiled_kernel, by_specialization=True)
+
+
 def hc_gated_mean(
     normed: torch.Tensor,
     gate: torch.Tensor,
@@ -319,7 +323,7 @@ def hc_gated_mean(
     if m and hidden % bh == 0 and gate.stride(0) == normed.stride(0):
         if out is None:
             out = torch.empty((m, hidden), dtype=normed.dtype, device=normed.device)
-        _hc_gated_mean_tiled_kernel[(triton.cdiv(m, rb), hidden // bh)](
+        _hc_gated_mean_tiled[(triton.cdiv(m, rb), hidden // bh)](
             normed,
             gate,
             out,
@@ -376,6 +380,9 @@ def _hc_gated_mean_quant_kernel(
     tl.store(scale_ptr + rows, scale, mask=rows < M)
 
 
+_hc_gated_mean_quant = fast_launch(_hc_gated_mean_quant_kernel, by_specialization=True)
+
+
 def hc_gated_mean_quant(
     normed: torch.Tensor, gate: torch.Tensor, hc: int, quant_dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -396,7 +403,7 @@ def hc_gated_mean_quant(
     scale = torch.empty((m, 1), dtype=torch.float32, device=normed.device)
     if m:
         rb = 1
-        _hc_gated_mean_quant_kernel[(triton.cdiv(m, rb),)](
+        _hc_gated_mean_quant[(triton.cdiv(m, rb),)](
             normed,
             gate,
             out,
@@ -452,6 +459,9 @@ def _hc_combine_norm_kernel(
         (x * rstd * g).to(normed_ptr.dtype.element_ty),
         mask=mask,
     )
+
+
+_hc_combine_norm = fast_launch(_hc_combine_norm_kernel, by_specialization=True)
 
 
 @triton.jit
@@ -514,6 +524,11 @@ def _hc_combine_norm_rows_kernel(
     tl.store(normed_ptr + oh + cb, (fb * rstd[:, None] * gb).to(dt), mask=rmask)
 
 
+_hc_combine_norm_rows = fast_launch(
+    _hc_combine_norm_rows_kernel, by_specialization=True
+)
+
+
 def hc_row_chunks(hidden: int, hc: int) -> int:
     """How many 512-wide K chunks `hc_rows` splits a stream into: four or five
     of four streams, the geometries it is built and measured for; else 0."""
@@ -537,7 +552,10 @@ def hc_rows(
 
     Returns (streams, mixed, inject logits or None). Rows re-read the weights,
     which stay cache resident, so this is for small batches. `chunks` is the
-    geometry's `hc_row_chunks`, four or five.
+    geometry's `hc_row_chunks`, four or five. `h` must be contiguous: the
+    outputs are `empty_like(h)` and the kernels store them at h's row stride
+    (every caller's streams are dense: the embeddings' `.repeat` and the
+    mixes' own outputs).
     """
     m, width = h.shape
     hidden = width // hc
@@ -604,7 +622,10 @@ def hc_combine_norm(
     h_out: torch.Tensor | None = None,
 ):
     """Deferred combine (optional) + grouped norm; returns (streams, normed).
-    The combined streams go to `h_out` (same strides as `h`) when given."""
+    The combined streams go to `h_out` (same strides as `h`) when given.
+    `h` must be contiguous, as in `hc_rows`: `normed` is `empty_like(h)`,
+    stored at h's row stride. `block_out` and `raw` may have any row stride,
+    with unit column stride."""
     m, width = h.shape
     hidden = width // hc
     combine = block_out is not None
@@ -618,7 +639,7 @@ def hc_combine_norm(
     bb = hidden - ba
     if m >= COMBINE_NORM_ROWS_MIN_M and bb > 0 and bb & (bb - 1) == 0:
         rb = 2
-        _hc_combine_norm_rows_kernel[(triton.cdiv(m, rb), hc)](
+        _hc_combine_norm_rows[(triton.cdiv(m, rb), hc)](
             h,
             block_out if combine else h,
             raw if combine else h,
@@ -640,7 +661,7 @@ def hc_combine_norm(
         )
         return h_new, normed
     if m:
-        _hc_combine_norm_kernel[(m, hc)](
+        _hc_combine_norm[(m, hc)](
             h,
             block_out if combine else h,
             raw if combine else h,

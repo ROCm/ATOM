@@ -18,6 +18,7 @@ from aiter_stub import atom_without_aiter
 def m():
     with atom_without_aiter() as load:
         yield SimpleNamespace(
+            load=load,  # for a test's module under the same stand-ins
             qkv_chain=load("atom.model_ops.minimax_m3.qkv_chain"),
             sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
             attention_mha=load("atom.model_ops.attention_mha"),
@@ -312,6 +313,7 @@ def _m3_model(m, rows=None):
     torch.nn.Module.__init__(model)
     model._qkv_chain_rows = rows
     model.norm_input_reduced = False
+    model.norm_tp_small_block = None
     return model
 
 
@@ -362,6 +364,7 @@ def test_the_decoder_layer_calls_its_attention_as_main_does(monkeypatch, m):
     layer.tp1 = False  # the generic forward, not `_forward_tp1`
     layer.is_moe_layer = True
     layer.block_sparse_moe = lambda h: h
+    layer.prev_tp_small_block = None
     layer.input_layernorm = lambda h: h
     layer.post_attention_layernorm = None
     # The construction-time MXFP8 gates (`_fused_ar_mxfp8`), off: both norms bf16.
@@ -438,29 +441,28 @@ def test_only_a_captured_chain_decode_step_runs_the_eager_forward(
 
 
 @pytest.mark.parametrize("eager", [False, True])
-def test_the_compile_wrapper_runs_the_eager_forward_where_the_model_asks(eager):
-    with atom_without_aiter() as load:
-        decorators = load("atom.utils.decorators")
+def test_the_compile_wrapper_runs_the_eager_forward_where_the_model_asks(m, eager):
+    decorators = m.load("atom.utils.decorators")
 
-        class Toy(torch.nn.Module):
-            def forward(self, x: torch.Tensor):
-                return "eager"
+    class Toy(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            return "eager"
 
-            def runs_eager(self, x):
-                return eager
+        def runs_eager(self, x):
+            return eager
 
-        Toy = decorators._support_torch_compile(Toy, {"x": 0})
-        toy = object.__new__(Toy)
-        torch.nn.Module.__init__(toy)
-        toy.do_not_compile = False
-        toy.compiled_codes = [object()]
-        toy.use_custom_dispatcher = True
-        toy.dispatch_to_code = lambda i: pytest.fail("the compiled code ran")
-        if eager:
-            assert toy(torch.zeros(2)) == "eager"
-        else:
-            with pytest.raises(pytest.fail.Exception, match="compiled code ran"):
-                toy(torch.zeros(2))
+    Toy = decorators._support_torch_compile(Toy, {"x": 0})
+    toy = object.__new__(Toy)
+    torch.nn.Module.__init__(toy)
+    toy.do_not_compile = False
+    toy.compiled_codes = [object()]
+    toy.use_custom_dispatcher = True
+    toy.dispatch_to_code = lambda i: pytest.fail("the compiled code ran")
+    if eager:
+        assert toy(torch.zeros(2)) == "eager"
+    else:
+        with pytest.raises(pytest.fail.Exception, match="compiled code ran"):
+            toy(torch.zeros(2))
 
 
 @pytest.mark.parametrize("dummy", [False, True])
@@ -543,19 +545,18 @@ def test_run_post_load_hooks_runs_children_before_their_parent(m):
 def test_the_sglang_sparse_forward_keeps_mains_signature(m):
     """SGLang replaces the sparse attention's forward (no QKV chain under a plugin
     host); the decoder layer calls it exactly as it calls ATOM's."""
-    with atom_without_aiter() as load:
-        sglang_m3 = load("atom.plugin.sglang.models.minimax_m3")
-        fwd = sglang_m3._sparse_forward_native_for_sglang
-        assert "qkv_chain" not in inspect.signature(fwd).parameters
-        layer = _layer(m, chain=False)
-        layer.attn = lambda q, k, v, positions, qkv: q
-        layer.o_proj = lambda x: x
-        out = fwd(
-            layer,
-            positions=torch.zeros(2),
-            hidden_states=torch.zeros(2, 8),
-            hidden_states_scale=None,
-        )
+    sglang_m3 = m.load("atom.plugin.sglang.models.minimax_m3")
+    fwd = sglang_m3._sparse_forward_native_for_sglang
+    assert "qkv_chain" not in inspect.signature(fwd).parameters
+    layer = _layer(m, chain=False)
+    layer.attn = lambda q, k, v, positions, qkv: q
+    layer.o_proj = lambda x: x
+    out = fwd(
+        layer,
+        positions=torch.zeros(2),
+        hidden_states=torch.zeros(2, 8),
+        hidden_states_scale=None,
+    )
     assert out.shape == (2, 8) and len(layer.qkv_proj.calls) == 1
 
 

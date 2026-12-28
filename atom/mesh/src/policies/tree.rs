@@ -277,6 +277,11 @@ impl Node {
         }
     }
 
+    /// Whether nothing is left of the node: no tenant holds it and it has no child.
+    fn is_empty(&self) -> bool {
+        self.children.is_empty() && self.tenant_last_access_time.is_empty()
+    }
+
     /// Removes `tenant`, finding the newest holder again if it was that one.
     fn forget(&self, tenant: &str) {
         self.tenant_last_access_time.remove(tenant);
@@ -384,6 +389,14 @@ fn shared_prefix_count_chars(a: &str, b: &str) -> usize {
 #[inline]
 fn intern_tenant(tenant: &str) -> TenantId {
     Arc::from(tenant)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by this thread's detach of a node each time it is about to lock a parent's
+    /// children, holding nothing (tests).
+    static BEFORE_A_DETACH_LOCKS_CHILDREN: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl Default for Tree {
@@ -521,8 +534,16 @@ impl Tree {
 
                         entry.insert(Arc::clone(&new_node));
 
-                        *matched_node.text.write().unwrap() = contracted_text;
+                        // Written under `prev`'s children, which `entry` holds: whoever waits
+                        // for a node's children must not hold the text of one of them
+                        // (`detach_emptied`). The parent is written before the text is
+                        // released, so that a reader of both under the text (`place_of`) sees
+                        // the node where it was or where it is, never its new text below its
+                        // old parent.
+                        let mut text = matched_node.text.write().unwrap();
+                        *text = contracted_text;
                         *matched_node.parent.write().unwrap() = Some(Arc::clone(&new_node));
+                        drop(text);
 
                         // Attach tenant to the new split node (intermediate - no timestamp update)
                         // The cloned DashMap already has the tenant; just ensure char count is correct
@@ -730,6 +751,69 @@ impl Tree {
             .collect()
     }
 
+    /// Where `node` hangs: its parent and the character it is under there. `None` for the
+    /// root.
+    ///
+    /// Both are read under the node's text, and the text is released before this returns.
+    /// A split writes the two under the text as well, so the pair is of one moment.
+    fn place_of(node: &NodeRef) -> Option<(NodeRef, char)> {
+        let text = node.text.read().unwrap();
+        let parent = node.parent.read().unwrap().clone()?;
+        Some((parent, text.first_char()?))
+    }
+
+    /// Takes `node`, which no tenant holds any more and which has no child, out of its
+    /// parent's children, and with it every node above that this leaves in the same state.
+    fn detach_emptied(node: &NodeRef) {
+        Self::detach_emptied_from(node, Self::place_of(node));
+    }
+
+    /// [`Self::detach_emptied`] for a node last seen at `place`.
+    ///
+    /// The place is read, and the node's text released, before the parent's children are
+    /// locked. `insert` locks a node's children and, under that lock, writes the text of
+    /// the child it splits: a text held while waiting for the parent's children deadlocks
+    /// with it.
+    ///
+    /// Only the entry that is still this node, and still empty, is removed: an `insert`
+    /// in between may have given the node a tenant, or split it. A split moves the node
+    /// below a new one, so the entry at the place read is then another node, and the
+    /// node is looked for again where it is now. A split holds the lock `remove_if`
+    /// takes, the old parent's children under the node's old first character, until the
+    /// node's parent is written: once `remove_if` has returned without the node, its
+    /// parent read again tells whether it was split. Each split shortens the node's
+    /// text, so this ends.
+    ///
+    /// A parent that lost its last tenant while it still had this child is empty once
+    /// the child is out, and nothing would look at it again: it has no tenant an
+    /// eviction could find it by. It is taken out the same way, and so on upwards, up to
+    /// the first node a tenant holds or that has another child, or the root. Whoever
+    /// takes the last tenant or the last child off a node looks at it after that, so one
+    /// of them sees it empty.
+    fn detach_emptied_from(node: &NodeRef, mut place: Option<(NodeRef, char)>) {
+        let mut node = Arc::clone(node);
+        while let Some((parent, first_char)) = place {
+            #[cfg(test)]
+            BEFORE_A_DETACH_LOCKS_CHILDREN.with(|hook| {
+                if let Some(hook) = hook.borrow().as_ref() {
+                    hook();
+                }
+            });
+            let removed = parent.children.remove_if(&first_char, |_, child| {
+                Arc::ptr_eq(child, &node) && child.is_empty()
+            });
+            if removed.is_none() {
+                place = Self::place_of(&node).filter(|(now, _)| !Arc::ptr_eq(now, &parent));
+            } else if parent.is_empty() {
+                // Checked again under its own parent's children by `remove_if`.
+                place = Self::place_of(&parent);
+                node = parent;
+            } else {
+                return;
+            }
+        }
+    }
+
     pub fn evict_tenant_by_size(&self, max_size: usize) {
         // Calculate used size and collect leaves
         let mut stack = vec![Arc::clone(&self.root)];
@@ -795,12 +879,8 @@ impl Tree {
             let parent_opt = node.parent.read().unwrap().clone();
 
             // Remove empty nodes
-            if node.children.is_empty() && node.tenant_last_access_time.is_empty() {
-                if let Some(ref parent) = parent_opt {
-                    if let Some(fc) = node.text.read().unwrap().first_char() {
-                        parent.children.remove(&fc);
-                    }
-                }
+            if node.is_empty() {
+                Self::detach_emptied(&node);
             }
 
             // If parent has this tenant and no other children have it,
@@ -875,12 +955,8 @@ impl Tree {
             let parent_opt = curr.parent.read().unwrap().clone();
 
             // Remove empty nodes
-            if curr.children.is_empty() && curr.tenant_last_access_time.is_empty() {
-                if let Some(ref parent) = parent_opt {
-                    if let Some(fc) = curr.text.read().unwrap().first_char() {
-                        parent.children.remove(&fc);
-                    }
-                }
+            if curr.is_empty() {
+                Self::detach_emptied(&curr);
             }
 
             // If parent has this tenant and no other children have it,
@@ -2427,6 +2503,318 @@ mod tests {
         // Verify all tenants are tracked
         let sizes = tree.get_used_size_per_tenant();
         assert_eq!(sizes.len(), 100, "Should have 100 tenants");
+    }
+
+    /// Has this thread's detach of a node run `hook` each time it is about to lock a
+    /// parent's children.
+    fn on_this_threads_detach(hook: impl Fn() + 'static) {
+        BEFORE_A_DETACH_LOCKS_CHILDREN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs `empty`, which takes the last tenant off the only node ("hello") and so
+    /// detaches it, while the test holds the root's children; says whether the node's
+    /// text could be written while `empty` waited for them.
+    ///
+    /// The test's hold is a read of the root's children: `empty` walks them freely and
+    /// stops where it removes the node. `insert` holds them there while it splits a node,
+    /// and writes that node's text.
+    fn text_writable_while_detaching(empty: impl FnOnce(&Tree) + Send + 'static) -> bool {
+        let tree = Arc::new(Tree::new());
+        tree.insert("hello", "tenant1");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+
+        let held = tree.root.children.get(&'h').unwrap();
+        let (at_children, reached) = std::sync::mpsc::channel();
+        let emptier = thread::spawn({
+            let tree = Arc::clone(&tree);
+            move || {
+                on_this_threads_detach(move || {
+                    let _ = at_children.send(());
+                });
+                empty(&tree)
+            }
+        });
+        // `empty` says when it has read where the node is and goes for the root's
+        // children, which it cannot have while the test holds them.
+        let reached = reached.recv_timeout(Duration::from_secs(30)).is_ok();
+        let writable = node.text.try_write().is_ok();
+
+        drop(held);
+        emptier.join().unwrap();
+        assert!(
+            tree.root.children.is_empty(),
+            "the emptied node is still in the tree"
+        );
+        assert!(
+            reached,
+            "the node's detach never went for the root's children"
+        );
+        writable
+    }
+
+    #[test]
+    fn test_eviction_holds_no_text_while_it_waits_for_the_parents_children() {
+        assert!(
+            text_writable_while_detaching(|tree| tree.evict_tenant_by_size(0)),
+            "the eviction held the node's text: an insert that splits the node deadlocks with it"
+        );
+    }
+
+    #[test]
+    fn test_tenant_removal_holds_no_text_while_it_waits_for_the_parents_children() {
+        assert!(
+            text_writable_while_detaching(|tree| tree.remove_tenant("tenant1")),
+            "the removal held the node's text: an insert that splits the node deadlocks with it"
+        );
+    }
+
+    #[test]
+    fn test_detaching_a_split_node_leaves_the_other_children_of_its_old_parent() {
+        let tree = Tree::new();
+        tree.insert("hello", "tenant1");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        // An eviction reads where the node is, under 'h' of the root ...
+        let place = Tree::place_of(&node);
+        // ... and an insert splits the node before the eviction takes it out: it is now
+        // "lo" under "hel", and 'l' names another child of the root.
+        tree.insert("help", "tenant2");
+        tree.insert("lamp", "tenant3");
+        node.forget("tenant1");
+
+        Tree::detach_emptied_from(&node, place);
+
+        assert_eq!(tree.prefix_match_tenant("lamp", "tenant3"), "lamp");
+        assert_eq!(tree.prefix_match_tenant("help", "tenant2"), "help");
+        // The node is taken out where the split put it: left there without a tenant, it
+        // would keep "hel", and so the root's child, in the tree for good.
+        let hel = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        assert!(
+            hel.children.get(&'l').is_none(),
+            "the split node is still below the node the split made"
+        );
+        assert_eq!(hel.children.len(), 1);
+        tree.evict_tenant_by_size(0);
+        assert!(
+            tree.root.children.is_empty(),
+            "a node no tenant holds is left in the tree"
+        );
+    }
+
+    #[test]
+    fn test_detaching_leaves_an_empty_node_that_took_the_nodes_place() {
+        let tree = Tree::new();
+        tree.insert("hello", "tenant1");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        // An eviction reads where the node is, under 'h' of the root, and another removal
+        // takes the node out first.
+        let place = Tree::place_of(&node);
+        node.forget("tenant1");
+        Tree::detach_emptied(&node);
+        // The root's child under 'h' is then a new node, which is empty too, as a node a
+        // third removal has emptied and is about to take out itself: only its identity
+        // tells it from the node the eviction came for.
+        tree.insert("hxyz", "tenant2");
+        let other = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        other.forget("tenant2");
+
+        Tree::detach_emptied_from(&node, place);
+
+        assert!(
+            tree.root
+                .children
+                .get(&'h')
+                .is_some_and(|entry| Arc::ptr_eq(entry.value(), &other)),
+            "a node that took the detached node's place was removed"
+        );
+    }
+
+    #[test]
+    fn test_detaching_leaves_a_node_an_insert_took_again() {
+        let tree = Tree::new();
+        tree.insert("hello", "tenant1");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        let place = Tree::place_of(&node);
+        // An eviction empties the node, and an insert takes it again before it is out.
+        node.forget("tenant1");
+        tree.insert("hello", "tenant2");
+
+        Tree::detach_emptied_from(&node, place);
+
+        assert_eq!(tree.prefix_match_tenant("hello", "tenant2"), "hello");
+    }
+
+    #[test]
+    fn test_detaching_takes_out_a_parent_that_lost_its_last_tenant_meanwhile() {
+        let tree = Tree::new();
+        tree.insert("hello", "tenant1");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        // An eviction takes the last tenant off the node and reads where it is ...
+        node.forget("tenant1");
+        let place = Tree::place_of(&node);
+        // ... an insert splits the node, now "lo" under "hel", which only tenant2 holds ...
+        tree.insert("help", "tenant2");
+        // ... and tenant2 is removed before the eviction takes the node out: "hel" has no
+        // tenant left, and stays for the child it still has.
+        tree.remove_tenant("tenant2");
+        assert_eq!(tree.root.children.len(), 1);
+
+        Tree::detach_emptied_from(&node, place);
+
+        // No tenant holds "hel", so no later eviction would find it.
+        assert!(
+            tree.root.children.is_empty(),
+            "the parent the detach left empty is still in the tree"
+        );
+    }
+
+    #[test]
+    fn test_detaching_takes_out_every_node_above_that_it_leaves_empty() {
+        let tree = Tree::new();
+        tree.insert("a", "tenant1");
+        tree.insert("ab", "tenant1");
+        tree.insert("abc", "tenant1");
+        tree.insert("x", "tenant2");
+        let a = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+        let b = Arc::clone(a.children.get(&'b').unwrap().value());
+        let c = Arc::clone(b.children.get(&'c').unwrap().value());
+        // "a" and "b" lost their tenant while each still had its child.
+        for node in [&a, &b, &c] {
+            node.forget("tenant1");
+        }
+
+        Tree::detach_emptied(&c);
+
+        assert!(tree.root.children.get(&'a').is_none(), "\"a\" is left");
+        // The root is where this stops: other children stay.
+        assert_eq!(tree.prefix_match_tenant("x", "tenant2"), "x");
+    }
+
+    #[test]
+    fn test_detaching_leaves_a_parent_a_tenant_holds() {
+        let tree = Tree::new();
+        tree.insert("hel", "tenant2");
+        tree.insert("hello", "tenant1");
+        let hel = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        let node = Arc::clone(hel.children.get(&'l').unwrap().value());
+        node.forget("tenant1");
+        hel.forget("tenant1");
+
+        Tree::detach_emptied(&node);
+
+        // "hel" has no child left, but tenant2 holds it.
+        assert!(hel.children.is_empty());
+        assert_eq!(tree.prefix_match_tenant("hel", "tenant2"), "hel");
+    }
+
+    #[test]
+    fn test_detaching_follows_a_parent_that_is_split_before_it_is_taken_out() {
+        let tree = Arc::new(Tree::new());
+        tree.insert("hel", "tenant1");
+        tree.insert("hello", "tenant1");
+        let hel = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        let node = Arc::clone(hel.children.get(&'l').unwrap().value());
+        node.forget("tenant1");
+        hel.forget("tenant1");
+
+        // The detach goes for a parent's children twice: for those of "hel", to take the
+        // node out, and for the root's, to take out "hel". Before the second, an insert
+        // splits "hel" into "he", which tenant2 holds, and "l".
+        let calls = std::cell::Cell::new(0);
+        on_this_threads_detach({
+            let tree = Arc::clone(&tree);
+            move || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    tree.insert("he", "tenant2");
+                }
+            }
+        });
+        Tree::detach_emptied(&node);
+        on_this_threads_detach(|| ());
+
+        let he = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        assert_eq!(he.text.read().unwrap().as_str(), "he");
+        assert!(
+            he.children.is_empty(),
+            "the split parent is still below the node the split made"
+        );
+        assert_eq!(tree.prefix_match_tenant("he", "tenant2"), "he");
+    }
+
+    #[test]
+    fn test_a_split_node_is_never_seen_with_its_new_text_below_its_old_parent() {
+        let tree = Arc::new(Tree::new());
+        tree.insert("hello", "tenant1");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+
+        // The node's parent is held, as the root: a split of the node stops where it
+        // writes the parent. It must hold the node's text there, or the text it has
+        // written, "lo", is read below the root.
+        let parent = node.parent.read().unwrap();
+        let splitter = thread::spawn({
+            let tree = Arc::clone(&tree);
+            move || tree.insert("help", "tenant2")
+        });
+
+        // Until the split takes the text it reads as "hello"; from then on it must not
+        // be readable. A text that was only busy for a moment is read on a later try.
+        let text_of = || {
+            node.text
+                .try_read()
+                .ok()
+                .map(|text| text.as_str().to_string())
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut seen = text_of();
+        while seen.as_deref() == Some("hello") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+            seen = text_of();
+        }
+        let started = seen.as_deref() != Some("hello");
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while seen.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+            seen = text_of();
+        }
+
+        drop(parent);
+        splitter.join().unwrap();
+        assert!(started, "the split never reached the node's text");
+        assert_eq!(
+            seen, None,
+            "the node's new text was read while its parent was still the root"
+        );
+        let (parent, first_char) = Tree::place_of(&node).unwrap();
+        assert!(!Arc::ptr_eq(&parent, &tree.root));
+        assert_eq!(first_char, 'l');
+    }
+
+    #[test]
+    fn test_inserts_that_split_evicted_nodes_do_not_deadlock() {
+        // Each round leaves one node, "aaaaaaaa" of tenant1; the eviction empties and
+        // detaches it while an insert of a shorter common prefix splits it.
+        let (done, finished) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for _ in 0..2000 {
+                let tree = Arc::new(Tree::new());
+                tree.insert("aaaaaaaa", "tenant1");
+                let evictor = thread::spawn({
+                    let tree = Arc::clone(&tree);
+                    move || tree.evict_tenant_by_size(0)
+                });
+                let inserter = thread::spawn({
+                    let tree = Arc::clone(&tree);
+                    move || tree.insert("aaaab", "tenant2")
+                });
+                evictor.join().unwrap();
+                inserter.join().unwrap();
+            }
+            done.send(()).unwrap();
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(120)).is_ok(),
+            "an eviction and an insert wait for each other"
+        );
     }
 
     #[test]

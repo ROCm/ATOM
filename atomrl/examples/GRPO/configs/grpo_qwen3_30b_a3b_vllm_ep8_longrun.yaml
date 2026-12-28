@@ -109,6 +109,7 @@ policy:
       dtype: bfloat16
       enforce_eager: false
       enable_chunked_prefill: true
+      enable_prefix_caching: true        # vLLM 0.31 returns routed experts (R3) only with it; weight updates reset the cache
       max_num_batched_tokens: 16384
       max_num_seqs: 64
       quantization: ""
@@ -148,8 +149,6 @@ moe:
     replay_mode: hard_assignment         # replay rollout expert ids; recompute router weights
 
 reward:
-  type: function
-  function: atomrl.rewards.math_reward.dapo_math_reward
   dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-30b-a3b-maxprompt1024/dapo-math-17k.filtered.parquet"
   shuffle: true
   shuffle_seed: 10086

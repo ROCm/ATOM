@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """MiniMax-H3 networks: the DiT's blocks and fused kernels, the denoise
 loop over them, VAE decode, and text-encoder parity with the reference.
@@ -334,8 +335,8 @@ def test_initial_latents_are_seed_reproducible():
     assert not torch.allclose(a1, a3)
 
 
-def test_video_noise_is_drawn_on_the_raw_latent_then_patchified():
-    """Drawing in row shape gives a different sample for the same seed."""
+def test_video_noise_is_sampled_on_the_raw_latent_then_patchified():
+    """Sampling in row shape gives a different sample for the same seed."""
     seed = 1101
     v, _ = build_initial_latents(seed=seed, **_latent_kwargs())
     gen = torch.Generator().manual_seed(seed)

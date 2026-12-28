@@ -22,9 +22,8 @@ import json
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import unquote
 
-from .schema import canonical_defs
+from .schema import canonical_defs, node_at, ref_segments
 
 q = json.dumps
 
@@ -276,7 +275,7 @@ def _parameter_value(
     raw = _raw_alternative(resolved, defs)
     if isinstance(schema, dict):
         merged = dict(schema)
-        for container, entries in _referenced_defs(schema, defs).items():
+        for container, entries in reached_defs(schema, defs, defs).items():
             merged[container] = {**entries, **(schema.get(container) or {})}
         schema = merged
     json_value = f"{opener(False)} {json_lexeme(normalize(schema))} {close}"
@@ -346,49 +345,62 @@ def _raw_alternative(schema: Any, defs: dict) -> str | list[str] | None:
     return list(dict.fromkeys(values)) or None
 
 
-def _referenced_defs(schema: Any, defs: dict) -> dict:
-    """The definitions ``schema`` references, directly or through others."""
-    needed: dict[str, dict] = {}
-    pending = [schema]
-    while pending:
-        for ref in _refs(pending.pop()):
-            path = _def_path(ref)
-            if path is None:
-                continue
-            container, def_name = path[:2]
-            found = defs.get(container, {})
-            if def_name in found and def_name not in needed.get(container, {}):
-                needed.setdefault(container, {})[def_name] = found[def_name]
-                pending.append(found[def_name])
-    return needed
-
-
-def _refs(node: Any):
-    """Every ``$ref`` in ``node``'s schema positions."""
-    if isinstance(node, list):
-        for child in node:
-            yield from _refs(child)
-    elif isinstance(node, dict):
+def reached_defs(
+    schema: Any,
+    root: Any,
+    carried: dict,
+    spend: Callable[[int], None] = lambda _n: None,
+) -> dict:
+    """``carried`` (the root's `$defs` / `definitions`) cut to the
+    definitions ``schema``'s refs reach, directly or through other refs (``#``
+    included): what a JSON value's lexeme must carry to compile on its own.
+    A ref carries the whole definition it enters, with what all of it refers
+    to, and is read at its target too, even inside a literal
+    (`#/$defs/X/default`) or across an array. A ref by anchor, or a
+    `$dynamicRef`, carries them all. Each node is read
+    once; ``spend`` is charged with the work (arguments may share a large
+    target)."""
+    reached = {container: {} for container in carried}
+    stack, seen = [schema], set()
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
+            continue
+        seen.add(id(node))  # a list too: many refs may reach one
+        spend(len(node) if isinstance(node, list) else 1)
+        if isinstance(node, list):
+            stack.extend(node)
+            continue
+        ref = node.get("$ref")
+        anchor = (
+            isinstance(ref, str) and ref.startswith("#") and ref[1:2] not in ("", "/")
+        )
+        if anchor or "$dynamicRef" in node:
+            # It names a definition by its anchor, not its path: carry them all.
+            return dict(carried)
+        if isinstance(ref, str) and ref.startswith("#"):
+            path = ref_segments(ref) if ref.startswith("#/") else []
+            defs = carried.get(path[0]) if path else None
+            if len(path) > 1 and isinstance(defs, dict) and path[1] in defs:
+                reached[path[0]][path[1]] = defs[path[1]]
+                # All of it: DSML's lexeme passes the safety check, which
+                # resolves every ref in the definitions it carries.
+                stack.append(defs[path[1]])
+            stack.append(node_at(path, root))
         for key, value in node.items():
-            if key == "$ref" and isinstance(value, str):
-                yield value
-            elif key in _NAME_MAPS and isinstance(value, dict):
-                for child in value.values():
-                    yield from _refs(child)
+            if key in _NAME_MAPS and isinstance(value, dict):
+                stack.extend(value.values())
             elif key not in _LITERALS:
-                yield from _refs(value)
+                stack.append(value)
+    return reached
 
 
 def _def_path(ref: str) -> list[str] | None:
-    """``[container, name, ...]``: the JSON Pointer of a reference into the
-    root's definitions, percent-decoded before it is split, as a URI fragment
-    is (`Scalar%2FanyOf` is a path into `Scalar`)."""
+    """``[container, name, ...]``: the path of a reference into the root's
+    definitions (``ref_segments``)."""
     if not ref.startswith("#/"):
         return None
-    path = [
-        part.replace("~1", "/").replace("~0", "~")
-        for part in unquote(ref[2:]).split("/")
-    ]
+    path = ref_segments(ref)
     if len(path) < 2 or path[0] not in _DEF_CONTAINERS:
         return None
     return path

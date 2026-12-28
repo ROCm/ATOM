@@ -173,3 +173,16 @@ def test_missing_weight_sync_session_fails_loudly() -> None:
     with pytest.raises(AttributeError, match="weight_sync_session"):
         asyncio.run(server.update_weights_from_ipc(False, 3))
     assert seen == []
+
+
+def test_core_manager_session_is_used_when_the_engine_has_none() -> None:
+    """The ATOM in the release image has the session on its core manager only."""
+    core_mgr = SessionCoreMgr()
+    server = _server(core_mgr)
+    server.engine = SimpleNamespace(core_mgr=core_mgr)
+    seen = []
+    server._update_weights_from_ipc_sync = lambda version: seen.append(core_mgr.open)
+
+    asyncio.run(server.update_weights_from_ipc(False, 3))
+
+    assert seen == [True] and not core_mgr.open

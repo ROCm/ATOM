@@ -12,11 +12,13 @@ from conftest import MockConfig
 from prometheus_client import CollectorRegistry
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
+from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.metrics.scheduler import (
     ADMISSION_STOP_REASONS,
     SchedulerMetrics,
     TimeIntegral,
 )
+from atom.model_engine.prefill_order import ShortFirstOrder
 from atom.model_engine.scheduler import (
     DecodeScheduler,
     PrefillScheduler,
@@ -407,6 +409,76 @@ def test_a_parked_load_is_not_a_waiting_request(clock):
     assert _gates(registry) == {}
 
 
+def test_a_head_walked_past_is_set_aside_for_what_it_lacks(monkeypatch):
+    sched, registry = _sched(num_kvcache_blocks=10)
+    monkeypatch.setattr(sched, "blocked_head_walk", BlockedHeadWalk())
+    first, big, small = _seq(32), _seq(16), _seq(4)
+    sched.add(first)
+    _run(sched, [first])
+    sched.add(big)
+    sched.add(small)
+    sched.schedule()
+    assert list(sched.waiting) == [big] and small in sched.running
+    assert _stops(registry) == {"kv_blocks": 1}
+
+
+def test_a_spent_bypass_bound_stops_for_the_parked_heads_reason(monkeypatch):
+    sched, registry = _sched()
+    parked = _seq(8)
+    monkeypatch.setattr(
+        sched.block_manager, "shared_prefix_pending", lambda seq: seq is parked
+    )
+    monkeypatch.setattr(sched, "_prefix_bypass_limit", lambda: 0)
+    sched.add(parked)
+    sched.add(_seq(8))
+    sched.schedule()
+    assert len(sched.waiting) == 2
+    assert _stops(registry) == {"inflight_prefix_wait": 1}
+
+
+def test_a_held_tick_that_admits_only_receives_is_prefill_delay(monkeypatch):
+    sched, registry = _sched()
+    connector = _Connector()
+    connector.runs_no_prefill = lambda seq: False
+    sched.kv_connector = connector
+    held = SimpleNamespace(allow=False, prefillable_ranks=1)
+    monkeypatch.setattr("atom.model_engine.scheduler.PrefillDecision", lambda **k: held)
+    sched.add(_seq(8))
+    sched.schedule()
+    assert _stops(registry) == {"prefill_delay": 1}
+
+
+def test_a_drain_holds_a_waiter_back_at_no_gate(clock):
+    sched, registry = _sched(max_num_seqs=1)
+    first, second = _seq(8), _seq(8)
+    sched.add(first)
+    _run(sched, [first])
+    sched.add(second)
+    sched.admission_closed = True
+    sched.schedule()
+    clock[0] += 5.0
+    sched.schedule()
+    assert second in sched.waiting
+    assert _stops(registry) == {}
+    assert _gates(registry) == {}
+
+
+def test_a_waiter_kept_behind_a_long_prompt_in_progress_is_other():
+    """Short-first runs one short head, then the long prompt in progress: the
+    waiting long prompt stops at the order, not at a budget."""
+    sched, registry = _sched(max_num_batched_tokens=16)
+    sched.prefill_order = ShortFirstOrder(rows=4, long_rows=4, max_skips=0)
+    sched.add(_seq(40))
+    _run(sched, [])  # its first chunk; the rest is in progress
+    assert sched._partial_prefill_count == 1
+    short, late = _seq(4), _seq(40)
+    sched.add(short)
+    sched.add(late)
+    sched.schedule()
+    assert list(sched.waiting) == [late]
+    assert _stops(registry) == {"other": 1}
+
+
 # -- where no pass runs ----------------------------------------------------
 
 
@@ -459,6 +531,7 @@ def test_a_held_engine_charges_its_hold_to_no_gate(clock, monkeypatch, pp_head):
         scheduler=sched,
         pull_and_process_input_queue=lambda: next(passes),
         _is_engine_held=lambda: True,
+        _report_backlog=False,
         _report_held_kv_work=lambda: None,
         _drain_kv_work_at_exit=lambda: None,
         runner_mgr=SimpleNamespace(call_func=lambda *a, **k: None),

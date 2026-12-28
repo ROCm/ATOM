@@ -15,6 +15,7 @@ from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     qsa_cache_formats,
     qsa_page_segments,
     qsa_paged_layout_id,
+    qsa_raw_rows_per_page,
     qsa_row_space,
 )
 from atom.model_ops.qwen4_exp.qsa_kv_transfer import check_kv_transfer
@@ -134,7 +135,7 @@ def test_qwen38_runs_without_transfer_and_on_every_page_image_tier(kv_transfer_c
     _check(kv_transfer_config)
 
 
-_MTP = SimpleNamespace(method="mtp")
+_MTP = SimpleNamespace(method="mtp", num_speculative_tokens=3)
 
 
 @pytest.mark.parametrize(
@@ -145,7 +146,13 @@ _MTP = SimpleNamespace(method="mtp")
         ("fp8", "fp8", "0", _MTP, False),
         ("bf16", None, "1", _MTP, False),  # nothing to keep in BF16
         ("auto", "bfloat16", "1", _MTP, False),
-        ("fp8", "fp8", "1", SimpleNamespace(method="eagle3"), False),
+        (
+            "fp8",
+            "fp8",
+            "1",
+            SimpleNamespace(method="eagle3", num_speculative_tokens=3),
+            False,
+        ),
         ("fp8", "fp8", "1", None, False),
     ],
 )
@@ -158,6 +165,8 @@ def test_the_draft_rows_and_the_page_namespace_read_one_rule(
         index_cache_dtype=index_cache_dtype,
         multimodal_config=None,
         speculative_config=spec,
+        kv_cache_block_size=64,
+        hf_config=SimpleNamespace(indexer_compress_ratio=4),
     )
     assert qsa_page_segments(config)["draft_kv"] == ("bf16" if draft else "target")
     formats = qsa_cache_formats(config)
@@ -196,6 +205,63 @@ def test_the_layout_id_tells_page_fields_apart(other):
     assert qsa_paged_layout_id("base", "kv", [("k", *_KV)], _PLE) != (
         qsa_paged_layout_id("base", "kv", other, _PLE)
     )
+
+
+@pytest.mark.parametrize(
+    "window, block_size, ratio, num_spec, raw_rows_per_page",
+    [
+        (None, 64, 4, 3, 16),  # the default window, MTP 3
+        ("16", 64, 4, 0, 16),
+        ("32", 64, 4, 3, 32),
+        ("16", 128, 4, 3, 16),
+        ("0", 64, 4, 3, 64),  # off: one row a token
+        ("16", 16, 4, 0, 16),  # a page no larger than the window keeps every token
+        ("64", 64, 4, 0, 64),
+        ("128", 64, 4, 0, 64),
+        ("32", 48, 4, 0, 48),  # a page the window does not tile keeps every token
+        # The window holds a step's num_spec + 1 rows beside its open group's
+        # ratio - 1.
+        ("16", 64, 4, 12, 16),
+        ("16", 64, 4, 13, 64),
+        ("32", 64, 4, 13, 32),
+        ("16", 128, 16, 0, 16),
+        ("16", 128, 16, 1, 128),
+        ("16", 64, 32, 0, 64),
+    ],
+)
+def test_the_raw_key_window_rows_a_page(
+    monkeypatch, window, block_size, ratio, num_spec, raw_rows_per_page
+):
+    if window is None:
+        monkeypatch.delenv("ATOM_QSA_RAW_WINDOW", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
+    assert qsa_raw_rows_per_page(block_size, ratio, num_spec) == raw_rows_per_page
+
+
+@pytest.mark.parametrize(
+    "window, raw_rows_per_page", [("16", 16), ("32", 32), ("0", None)]
+)
+def test_the_page_namespace_tells_raw_windows_apart(
+    monkeypatch, window, raw_rows_per_page
+):
+    monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
+    config = SimpleNamespace(
+        kv_cache_dtype="fp8",
+        index_cache_dtype="bf16",
+        multimodal_config=None,
+        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=3),
+        kv_cache_block_size=64,
+        hf_config=SimpleNamespace(indexer_compress_ratio=4),
+    )
+    assert qsa_page_segments(config).get("raw_rows_per_page") == raw_rows_per_page
+
+
+@pytest.mark.parametrize("window", ["8", "24", "48", "-16"])
+def test_the_raw_key_window_must_be_a_power_of_two_of_at_least_16(monkeypatch, window):
+    monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
+    with pytest.raises(ValueError, match="ATOM_QSA_RAW_WINDOW"):
+        qsa_raw_rows_per_page(64, 4)
 
 
 def test_the_layout_id_tells_the_ssm_storage_and_the_ple_planes_apart():

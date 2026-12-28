@@ -84,9 +84,9 @@ Same as above but clamps ratios to `[clip_low, clip_high]` (DAPO).
 
 Clipped value regression combining clipped/unclipped MSE terms.
 
-### `kl_penalty(logprobs, ref_logprobs, *, mask=None)`
+### `reference_kl_loss(logprobs, ref_logprobs, *, mask, kl_type, loss_agg_mode="token-mean", dp_size=1, batch_num_tokens=None, global_batch_size=None)`
 
-Token-average `ref_logprobs - logprobs`, used as an approximate KL penalty.
+The KL to the reference policy as NeMo-RL forms it in the loss: `kl_type` (`algorithm.kl_penalty`) picks k1, k2 or k3, and the tokens are reduced as the policy loss is. See {doc}`/advance/algorithms`.
 
 ### `entropy_bonus(logprobs, *, mask=None)`
 

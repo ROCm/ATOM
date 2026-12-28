@@ -18,30 +18,29 @@ def test_compute_score_accepts_last_boxed_answer_without_answer_prefix() -> None
     assert result == {"score": 1.0, "acc": True, "pred": "33"}
 
 
-def test_verl_score_returns_zero_without_math_verify(monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "math_verify", None)
+def test_verl_score_raises_without_math_verify(monkeypatch) -> None:
+    """It used to score every response 0.0 without a word."""
+    from atomrl.rewards import math_verify_reward
 
-    assert _verl_compute_score("math", "answer", "expected") == 0.0
+    def missing(*_args, **_kwargs):
+        raise ImportError("No module named 'math_verify'")
+
+    monkeypatch.setattr(math_verify_reward, "compute_math_verify_reward", missing)
+    with pytest.raises(ImportError, match="math_verify"):
+        _verl_compute_score("math", "answer", "expected")
 
 
-@pytest.mark.parametrize("failing_name", ["parse", "verify"])
-def test_verl_score_contains_malformed_math_verify_failures(
-    monkeypatch, failing_name
-) -> None:
-    module = ModuleType("math_verify")
+def test_math_verify_contains_malformed_expression_failures(monkeypatch) -> None:
+    from atomrl.rewards import math_verify_reward
 
-    def parse(value):
-        if failing_name == "parse":
-            raise RuntimeError("malformed expression")
-        return value
+    errors = ModuleType("math_verify.errors")
+    errors.TimeoutException = type("TimeoutException", (BaseException,), {})
+    monkeypatch.setitem(sys.modules, "math_verify", ModuleType("math_verify"))
+    monkeypatch.setitem(sys.modules, "math_verify.errors", errors)
 
-    def verify(_answer, _expected):
-        if failing_name == "verify":
-            raise RuntimeError("scorer rejected expression")
-        return True
+    def verifier(_golds, _preds):
+        raise RuntimeError("malformed expression")
 
-    module.parse = parse
-    module.verify = verify
-    monkeypatch.setitem(sys.modules, "math_verify", module)
+    monkeypatch.setattr(math_verify_reward, "_verifier", lambda: verifier)
 
-    assert _verl_compute_score("math", "answer", "expected") == 0.0
+    assert math_verify_reward.hf_math_verify_score("answer", "expected")["score"] == 0.0

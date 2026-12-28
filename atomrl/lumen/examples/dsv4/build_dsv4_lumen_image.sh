@@ -28,10 +28,7 @@ if ! docker image inspect "${LUMEN_IMAGE}" &>/dev/null; then
     fi
 fi
 
-if [[ ! -f "${BOOTSTRAP_DIR}/.ready" ]]; then
-    echo "[prepare] bootstrap missing — running prepare_bootstrap.sh"
-    bash "${SCRIPT_DIR}/prepare_bootstrap.sh"
-fi
+bash "${SCRIPT_DIR}/prepare_bootstrap.sh"
 
 echo "[staging] ${BOOTSTRAP_DIR} -> ${STAGING}"
 rm -rf "${STAGING}"

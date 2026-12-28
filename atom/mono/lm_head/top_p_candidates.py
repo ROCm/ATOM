@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A top-p row's draw over its largest logits (``K`` a rank), one exchange
-between the ranks: the case of a top-p set within them; past them, the
-two-level scan (``top_p_scan``) instead, every rank alike.
+"""A top-p token's sampling over its largest logits (``K`` a rank), one
+exchange between the ranks: the case of a top-p set within them; past them,
+the two-level scan (``top_p_scan``) instead, every rank alike.
 
-A row's ``helpers`` CTAs (``top_p_logits``: slices of its logits) each take
+A token's ``helpers`` CTAs (``top_p_logits``: slices of its logits) each take
 their slice's K largest (a candidate: a signed 64-bit sort key, the bf16's
 16-bit order key high, 0x7FFFFFFF - id low: larger key, then lower id,
 first) by two 256-bin counts (the key's high byte, then the low byte within
 the K-th's bin), its largest key and sum of exp2((b - max) log2(e) / T),
-sort them across a wave (``bitonic.wave_sort``) and hand them to the row's
+sort them across a wave (``bitonic.wave_sort``) and hand them to the token's
 lead (this rank's CAND). The lead merges them into the rank's K largest
 (``bitonic.wave_merge_top``, a tree over waves) and puts them, with the
 rank's largest key, sum and bound (every id above it is in the list), into
@@ -49,7 +49,7 @@ from atom.mono.lm_head import argmax as va
 from atom.mono.lm_head import top_p_logits as tl
 from atom.mono.plan.execution import WAVES
 
-K = 64  # candidates a slice, a rank, the row (a wave's lanes)
+K = 64  # candidates a slice, a rank, the token (a wave's lanes)
 BINS = 256
 # pairs a list record: K candidates (two pairs each), then the header: the
 # largest key, the sum (f32 bits), the bound key (-1: every id), the count
@@ -74,10 +74,10 @@ W_JUNK64 = W_JUNK + 64
 WORDS = W_JUNK64 + 2 * 64
 
 
-def region_pairs(tasks: int, max_rows: int, tp: int) -> tuple[int, int, int]:
+def region_pairs(tasks: int, max_num_tokens: int, tp_size: int) -> tuple[int, int, int]:
     """Pairs of this rank's CAND (a slice's list, [CTA]), one copy of CANDX
-    (a rank's list, [source rank][row]) and GO ([row])."""
-    return tasks * REC, tp * max_rows * REC, max_rows
+    (a rank's list, [source rank][token]) and GO ([token])."""
+    return tasks * REC, tp_size * max_num_tokens * REC, max_num_tokens
 
 
 def _empty():
@@ -95,33 +95,33 @@ def _wave_sum(v):
     return v
 
 
-def _slice_loads(c, r, span):
-    """This thread's loads of the slice ``span`` of row r, batch -> quads
+def _slice_loads(ctx, r, span):
+    """This thread's loads of the slice ``span`` of token r, batch -> quads
     (``top_p_logits``): a slice of one batch loaded once, held over the
     passes; of more, a batch loaded again each pass."""
-    if const_expr(tl.batches(c["key"]) == 1):
-        held = tl.slice_batch(c, r, 0, span)
+    if const_expr(tl.batches(ctx["key"]) == 1):
+        held = tl.slice_batch(ctx, r, 0, span)
         return lambda bi: held
-    return lambda bi: tl.slice_batch(c, r, bi, span)
+    return lambda bi: tl.slice_batch(ctx, r, bi, span)
 
 
-def _for_values(c, loads, use):
+def _for_values(ctx, loads, use):
     """``use(b, key, gid, ok)`` for every logit of this thread's ``loads``
     (``_slice_loads``)."""
-    for bi in range_constexpr(tl.batches(c["key"])):
+    for bi in range_constexpr(tl.batches(ctx["key"])):
         quads = loads(bi)
         for qi in range_constexpr(len(quads)):
             w, q, ok = quads[qi]
             for wi in range_constexpr(4):
                 for h in range_constexpr(2):
                     b, key = tl.key16(w[wi], h == 1)
-                    use(b, key, c["first"] + q * 8 + wi * 2 + h, ok)
+                    use(b, key, ctx["first"] + q * 8 + wi * 2 + h, ok)
 
 
 @traced
-def _clear(c):
+def _clear(ctx):
     """The counts and slot counters to 0, the slice's list to empty."""
-    tid, lds = c["tid"], c["lds"]
+    tid, lds = ctx["tid"], ctx["lds"]
     fx.ptr_store(fx.Int32(0), lds + (W_HI + tid))
     if tid < 4:
         fx.ptr_store(fx.Int32(0), lds + (W_CTR + tid))
@@ -131,10 +131,10 @@ def _clear(c):
 
 
 @traced
-def _count_hi(c, loads):
+def _count_hi(ctx, loads):
     """The slice's keys by high byte (LDS counts) -> its largest key."""
-    lds = c["lds"]
-    junk = fx.Int32(W_JUNK) + c["lane"]
+    lds = ctx["lds"]
+    junk = fx.Int32(W_JUNK) + ctx["lane"]
     top = [fx.Int32(-1)]
 
     def use(b, key, gid, ok):
@@ -142,10 +142,10 @@ def _count_hi(c, loads):
         fx.atomic_add(lds + at, fx.Int32(1), syncscope="workgroup")
         top[0] = fx.max(top[0], ok.select(key, fx.Int32(-1)))
 
-    _for_values(c, loads, use)
+    _for_values(ctx, loads, use)
     m = lane_max(top[0])
-    if c["lane"] == 0:
-        fx.ptr_store(m, lds + (W_RED + c["wave"]))
+    if ctx["lane"] == 0:
+        fx.ptr_store(m, lds + (W_RED + ctx["wave"]))
     gpu.barrier()
     m = fx.Int32(fx.ptr_load(lds + W_RED))
     for w in range_constexpr(1, WAVES):
@@ -177,13 +177,13 @@ def _bin_of_kth(cnt, lane, above0):
 
 
 @traced
-def _cut(c, counts, base, above0, out):
+def _cut(ctx, counts, base, above0, out):
     """Wave 0: the key (``base`` + byte) of ``counts`` (256 LDS counts, the
     highest byte first) where the count from the top first reaches K, the
     count above it (from ``above0``), and the total -> broadcast words
     ``out`` .. + 2 (byte -1: the counts hold fewer than K)."""
-    if c["wave"] == 0:
-        lane, lds = c["lane"], c["lds"]
+    if ctx["wave"] == 0:
+        lane, lds = ctx["lane"], ctx["lds"]
         cnt = [
             fx.Int32(fx.ptr_load(lds + (counts + (BINS - 1 - j) - lane * 4)))
             for j in range(4)
@@ -197,28 +197,28 @@ def _cut(c, counts, base, above0, out):
 
 
 @traced
-def _count_lo(c, loads, hb):
+def _count_lo(ctx, loads, hb):
     """The slice's keys of high byte ``hb`` by low byte (LDS counts)."""
-    lds = c["lds"]
-    junk = fx.Int32(W_JUNK) + c["lane"]
+    lds = ctx["lds"]
+    junk = fx.Int32(W_JUNK) + ctx["lane"]
 
     def use(b, key, gid, ok):
         at = (ok & ((key >> 8) == hb)).select(fx.Int32(W_LO) + (key & 255), junk)
         fx.atomic_add(lds + at, fx.Int32(1), syncscope="workgroup")
 
-    _for_values(c, loads, use)
+    _for_values(ctx, loads, use)
     gpu.barrier()
 
 
 @traced
-def _gather(c, loads, cut, n_gt, top_b, cr):
+def _gather(ctx, loads, cut, n_gt, top_b, cr):
     """The slice's candidates -- every key above ``cut``, then keys equal to
     it to K (``n_gt`` above it: fewer than K) -- into the slice's list (LDS
     slot counters), and its sum of exp2((b - max) log2(e) / T) (summed in a
     fixed order: a thread's values, its wave, the waves) -> the sum."""
-    lds = c["lds"]
+    lds = ctx["lds"]
     lds64 = fx.recast_iter(fx.Int64, lds)
-    lane = c["lane"]
+    lane = ctx["lane"]
     acc = [fx.Float32(0.0)]
 
     def use(b, key, gid, ok):
@@ -235,76 +235,78 @@ def _gather(c, loads, cut, n_gt, top_b, cr):
         at = keep.select(fx.Int32(W_LIST // 2) + slot, fx.Int32(W_JUNK64 // 2) + lane)
         fx.ptr_store(i64_of(fx.Int32(0x7FFFFFFF) - gid, key), lds64 + at)
 
-    _for_values(c, loads, use)
+    _for_values(ctx, loads, use)
     s = _wave_sum(acc[0])
-    if c["lane"] == 0:
-        fx.ptr_store(s, c["ldsf"] + (W_RED + WAVES + c["wave"]))
+    if ctx["lane"] == 0:
+        fx.ptr_store(s, ctx["ldsf"] + (W_RED + WAVES + ctx["wave"]))
     gpu.barrier()
-    s = fx.ptr_load(c["ldsf"] + (W_RED + WAVES))
+    s = fx.ptr_load(ctx["ldsf"] + (W_RED + WAVES))
     for w in range_constexpr(1, WAVES):
-        s = s + fx.ptr_load(c["ldsf"] + (W_RED + WAVES + w))
+        s = s + fx.ptr_load(ctx["ldsf"] + (W_RED + WAVES + w))
     return s
 
 
 @traced
-def _put_list(c, a, at, entry, head):
+def _put_list(ctx, a, at, entry, head):
     """Wave 0: its list (``entry`` a lane) and ``head`` (four words) into
     record ``at`` of region ``a``."""
     lo, hi = i64_words(entry)
-    c["mb"].put_words(a, at + 2 * c["lane"], [lo, hi])
-    if c["lane"] == 0:
-        c["mb"].put_words(a, at + HEAD, head[:2])
-        c["mb"].put_words(a, at + HEAD + 2, head[2:])
+    ctx["mailbox"].put_words(a, at + 2 * ctx["lane"], [lo, hi])
+    if ctx["lane"] == 0:
+        ctx["mailbox"].put_words(a, at + HEAD, head[:2])
+        ctx["mailbox"].put_words(a, at + HEAD + 2, head[2:])
 
 
 @traced
-def _await_logits(c, r, span):
-    """The logits of row r in ``lg`` of the slice ``span``: the MTOP pairs
+def _await_logits(ctx, r, span):
+    """The logits of token r in ``lg`` of the slice ``span``: the MTOP pairs
     of the tasks that wrote them, a thread a task (a task drains its logits
     before its pair, ``kernel.task_bests``)."""
-    p = c["key"]
+    p = ctx["key"]
     first, end = span
     lo = first * 8 // p.task_rows
     hi = (end * 8 - 1) // p.task_rows
-    c["mb"].poll([(c["mtop"], va.task_pair(r, fx.min(lo + c["tid"], hi), p.tasks), 2)])
+    ctx["mailbox"].poll(
+        [(ctx["mtop"], va.task_pair(r, fx.min(lo + ctx["tid"], hi), p.tasks), 2)]
+    )
     gpu.barrier()
 
 
 @traced
-def select_slice(c, r, span, cr):
-    """This CTA's slice of row r, once every task's logits of it are in: its
+def select_slice(ctx, r, span, cr):
+    """This CTA's slice of token r, once every task's logits of it are in: its
     K largest, sorted, and header (largest key, sum, bound, count) into its
     CAND record."""
-    lds = c["lds"]
-    _await_logits(c, r, span)
-    loads = _slice_loads(c, r, span)
-    _clear(c)
-    top = _count_hi(c, loads)
-    _cut(c, W_HI, fx.Int32(0), fx.Int32(0), W_BC)
+    lds = ctx["lds"]
+    _await_logits(ctx, r, span)
+    loads = _slice_loads(ctx, r, span)
+    _clear(ctx)
+    top = _count_hi(ctx, loads)
+    _cut(ctx, W_HI, fx.Int32(0), fx.Int32(0), W_BC)
     hb = fx.Int32(fx.ptr_load(lds + W_BC))
     total = fx.Int32(fx.ptr_load(lds + (W_BC + 2)))
     if hb >= 0:
-        _count_lo(c, loads, hb)
-        _cut(c, W_LO, hb << 8, fx.Int32(fx.ptr_load(lds + (W_BC + 1))), W_BC + 4)
+        _count_lo(ctx, loads, hb)
+        _cut(ctx, W_LO, hb << 8, fx.Int32(fx.ptr_load(lds + (W_BC + 1))), W_BC + 4)
     # fewer than K in the slice: every key (the cut below them all)
     cut = (hb >= 0).select(fx.Int32(fx.ptr_load(lds + (W_BC + 4))), fx.Int32(-1))
     n_gt = (hb >= 0).select(fx.Int32(fx.ptr_load(lds + (W_BC + 5))), fx.Int32(0))
-    s = _gather(c, loads, cut, n_gt, _value(top), cr)
-    if c["wave"] == 0:
+    s = _gather(ctx, loads, cut, n_gt, _value(top), cr)
+    if ctx["wave"] == 0:
         lds64 = fx.recast_iter(fx.Int64, lds)
-        entry = wave_sort(fx.ptr_load(lds64 + (W_LIST // 2 + c["lane"])), c["lane"])
+        entry = wave_sort(fx.ptr_load(lds64 + (W_LIST // 2 + ctx["lane"])), ctx["lane"])
         bound = (total > K).select(cut, fx.Int32(-1))
         head = [top, s.bitcast(fx.Int32), bound, fx.min(total, fx.Int32(K))]
-        _put_list(c, c["cand"], c["t"] * REC, entry, head)
+        _put_list(ctx, ctx["cand"], ctx["t"] * REC, entry, head)
 
 
 @traced
-def _merge_tree(c, n, region, slot):
+def _merge_tree(ctx, n, region, slot):
     """The K largest of ``n`` sorted lists (list i: record ``slot(i)`` of
     ``region``), a tree of ``wave_merge_top`` over the waves through LDS ->
     the merged list, a lane's entry (in every wave)."""
-    lane, wave = c["lane"], c["wave"]
-    lds64 = fx.recast_iter(fx.Int64, c["lds"])
+    lane, wave = ctx["lane"], ctx["wave"]
+    lds64 = fx.recast_iter(fx.Int64, ctx["lds"])
     width = 1 << max(1, (n - 1).bit_length())  # lists, a power of two
 
     def at(i):
@@ -312,8 +314,8 @@ def _merge_tree(c, n, region, slot):
 
     # level 1: wave w merges lists 2w, 2w + 1 from their records
     if wave < width // 2:
-        a = _poll_entry(c, region, slot, 2 * wave, n)
-        b = _poll_entry(c, region, slot, 2 * wave + 1, n)
+        a = _poll_entry(ctx, region, slot, 2 * wave, n)
+        b = _poll_entry(ctx, region, slot, 2 * wave + 1, n)
         fx.ptr_store(wave_merge_top(a, b, lane), lds64 + at(wave))
     gpu.barrier()
     level = width // 2
@@ -330,36 +332,36 @@ def _merge_tree(c, n, region, slot):
     return fx.ptr_load(lds64 + at(fx.Int32(0)))
 
 
-def _poll_entry(c, region, slot, i, n):
+def _poll_entry(ctx, region, slot, i, n):
     """This lane's entry of list i (record ``slot(i)`` of ``region``), empty
     past the ``n`` lists."""
     rec = slot(fx.min(i, fx.Int32(n - 1)))
-    w = c["mb"].poll([(region, rec + 2 * c["lane"], 2)])[0]
+    w = ctx["mailbox"].poll([(region, rec + 2 * ctx["lane"], 2)])[0]
     return (i < n).select(i64_of(w[0], w[1]), _empty())
 
 
 @traced
-def _rank_list(c, r, cr):
-    """The lead: the row's helpers' lists merged into the rank's K largest,
+def _rank_list(ctx, r, cr):
+    """The lead: the token's helpers' lists merged into the rank's K largest,
     put with its header (largest key, sum rescaled to it, bound, count) into
     every rank's CANDX."""
-    p = c["key"]
+    p = ctx["key"]
     n = p.helpers
 
     def slot(j):
-        return (r + p.rows * j) * REC
+        return (r + p.num_tokens * j) * REC
 
     if const_expr(n == 1):
-        entry = _poll_entry(c, c["cand"], slot, fx.Int32(0), n)
+        entry = _poll_entry(ctx, ctx["cand"], slot, fx.Int32(0), n)
     else:
-        entry = _merge_tree(c, n, c["cand"], slot)
-    fan = [dst.read_base() for dst in c["candx_fan"]]
-    if c["wave"] == 0:
-        lane = c["lane"]
+        entry = _merge_tree(ctx, n, ctx["cand"], slot)
+    fan = [dst.read_base() for dst in ctx["candx_fan"]]
+    if ctx["wave"] == 0:
+        lane = ctx["lane"]
         live = lane < n
-        hw = c["mb"].poll(
+        hw = ctx["mailbox"].poll(
             [
-                (c["cand"], slot(fx.min(lane, fx.Int32(n - 1))) + HEAD + f, 2)
+                (ctx["cand"], slot(fx.min(lane, fx.Int32(n - 1))) + HEAD + f, 2)
                 for f in (0, 2)
             ]
         )
@@ -376,9 +378,9 @@ def _rank_list(c, r, cr):
         kth = readlane(i64_words(entry)[1], K - 1)
         bound = (count > K).select(fx.max(bound, kth), bound)
         head = [m, s.bitcast(fx.Int32), bound, fx.min(count, fx.Int32(K))]
-        at = (c["rank"] * p.max_rows + r) * REC
+        at = (ctx["rank"] * p.max_num_tokens + r) * REC
         for dst in fan:
-            _put_list(c, dst, at, entry, head)
+            _put_list(ctx, dst, at, entry, head)
 
 
 def _mass_above(key, mass, lane):
@@ -393,23 +395,25 @@ def _mass_above(key, mass, lane):
 
 
 @traced
-def _decide(c, r, cr, top_p_v):
+def _decide(ctx, r, cr, top_p_v):
     """Every rank's lead alike: the ranks' lists merged; M, Z; the kept
     candidates; where the list decides the set (a candidate above every
     bound not kept), the race over the kept into ``ids`` -> whether it
     decided (uniform)."""
-    p = c["key"]
+    p = ctx["key"]
 
     def slot(q):
-        return (q * p.max_rows + r) * REC
+        return (q * p.max_num_tokens + r) * REC
 
-    entry = _merge_tree(c, p.tp, c["candx"], slot)
-    lds = c["lds"]
-    if c["wave"] == 0:
-        lane = c["lane"]
-        live = lane < p.tp
-        q = fx.min(lane, fx.Int32(p.tp - 1))
-        hw = c["mb"].poll([(c["candx"], slot(q) + HEAD + f, 2) for f in (0, 2)])
+    entry = _merge_tree(ctx, p.tp_size, ctx["candx"], slot)
+    lds = ctx["lds"]
+    if ctx["wave"] == 0:
+        lane = ctx["lane"]
+        live = lane < p.tp_size
+        q = fx.min(lane, fx.Int32(p.tp_size - 1))
+        hw = ctx["mailbox"].poll(
+            [(ctx["candx"], slot(q) + HEAD + f, 2) for f in (0, 2)]
+        )
         top = live.select(hw[0][0], fx.Int32(-1))
         m = uniform(lane_max(top))
         mv = _value(m)
@@ -430,15 +434,16 @@ def _decide(c, r, cr, top_p_v):
         if decided:
             gid = fx.Int32(0x7FFFFFFF) - lo
             u0, u1 = race.philox(
-                (gid >> 1) | (r << race.counter_shift(p.vocab * p.tp)),
-                c["draw_tag"] ^ race.seed_words(p.seed)[1], race.seed_words(p.seed)[0],
-            )  # fmt: skip
+                (gid >> 1) | (r << race.counter_shift(p.vocab_shard_size * p.tp_size)),
+                ctx["sample_tag"] ^ race.seed_words(p.seed)[1],
+                race.seed_words(p.seed)[0],
+            )
             word = ((gid & 1) == 0).select(u0, u1)
             score = mass * hw_rcp(race.exp_var(word))
             g = i64_of(lo, order_key(score.bitcast(fx.Int32)) ^ fx.Int32(INT_MIN))
             win = lane_max_i64(kept.select(g, _empty()))
             if lane == 0:
-                ids = rsrc(c["args"]["ids"], p.rows * 4)
+                ids = rsrc(ctx["args"]["ids"], p.num_tokens * 4)
                 bo.buffer_store(fx.Int32(0x7FFFFFFF) - i64_words(win)[0], ids, r)
         if lane == 0:
             fx.ptr_store(decided.select(fx.Int32(1), fx.Int32(0)), lds + W_BC)
@@ -447,19 +452,19 @@ def _decide(c, r, cr, top_p_v):
 
 
 @traced
-def draw(c, r, j, cr, top_p_v, span):
-    """Helper j of row r: its slice's candidates; the lead (j 0) also the
+def sample_from_candidates(ctx, r, j, cr, top_p_v, span):
+    """Helper j of token r: its slice's candidates; the lead (j 0) also the
     rank's and the decision, handed to the helpers (GO: 1 decided, 2 the
-    scan) -> whether the row is decided (uniform over the CTA)."""
-    select_slice(c, r, span, cr)
-    c["stamp"]("select")
+    scan) -> whether the token is decided (uniform over the CTA)."""
+    select_slice(ctx, r, span, cr)
+    ctx["stamp"]("select")
     if j == 0:
-        _rank_list(c, r, cr)
-        c["stamp"]("rank_list")
-        decided = _decide(c, r, cr, top_p_v)
-        if c["tid"] == 0:
-            c["mb"].put(c["go"], r, decided.select(fx.Int32(1), fx.Int32(2)))
+        _rank_list(ctx, r, cr)
+        ctx["stamp"]("rank_list")
+        decided = _decide(ctx, r, cr, top_p_v)
+        if ctx["tid"] == 0:
+            ctx["mailbox"].put(ctx["go"], r, decided.select(fx.Int32(1), fx.Int32(2)))
     # the lead's decision, read alike by the lead and its helpers
-    decided = c["mb"].poll([(c["go"], r, 1)])[0][0] == 1
-    c["stamp"]("decide")
+    decided = ctx["mailbox"].poll([(ctx["go"], r, 1)])[0][0] == 1
+    ctx["stamp"]("decide")
     return decided

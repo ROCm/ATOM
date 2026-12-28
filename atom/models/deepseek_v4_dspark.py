@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """DeepSeek-V4 DSpark semi-autoregressive block drafter for ATOM.
 
@@ -282,7 +283,7 @@ def _build_block_plan(
     window that ``dspark_attention`` returns as zeros, and the resulting garbage
     is discarded. A gate here would be baked from the warmup trace under
     ``CompilationLevel >= DYNAMO_ONCE`` and permanently zero the window.
-    Re-adding one is a silent accuracy bug; ``tests/test_dspark.py`` asserts the
+    Re-adding one is a silent accuracy bug; ``tests/gpu/test_dspark.py`` asserts the
     parameter stays gone.
 
     ``fp8_planned`` is a different kind of flag and IS safe to bake: it is an

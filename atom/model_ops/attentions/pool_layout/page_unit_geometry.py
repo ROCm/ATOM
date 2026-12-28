@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Where a checkpoint image's bytes live in the MLA paged pool.
 
@@ -10,7 +11,7 @@ copy lands on. `_KimiMLAGDNCommon` mixes it in over `GDNStateMixin`.
 Pure over `self.model_runner`, and here rather than beside that builder for the
 reason the package exists (see `pool_layout/__init__.py`): the geometry deciding
 where every checkpoint byte goes is then testable on a GPU-less runner, which
-the K3 builder's own module -- `importorskip`ped on CI -- is not.
+the K3 builder's own module -- tested only in the GPU suite -- is not.
 """
 
 from __future__ import annotations

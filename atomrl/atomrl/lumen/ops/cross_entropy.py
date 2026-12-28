@@ -32,7 +32,9 @@ from aiter.ops.triton._triton_kernels.cross_entropy import (
 from aiter.ops.triton.cross_entropy import (
     cross_entropy_backward,
 )
-from aiter.ops.triton.cross_entropy import cross_entropy_forward as _aiter_ce_forward
+from aiter.ops.triton.cross_entropy import (
+    cross_entropy_forward as _aiter_ce_forward,
+)
 from aiter.ops.triton.cross_entropy import (
     cross_entropy_forward_chunked as _aiter_ce_forward_chunked,
 )

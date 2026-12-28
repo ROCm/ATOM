@@ -110,8 +110,6 @@ quantization:
     rollout_is_batch_normalize: false
 
 reward:
-  type: function
-  function: atomrl.rewards.math_reward.dapo_math_reward
   dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet"
   shuffle: true
   shuffle_seed: 10086

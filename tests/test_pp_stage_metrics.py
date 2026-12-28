@@ -358,6 +358,7 @@ def _run_model(monkeypatch, *, first, last, ipc):
     runner = SimpleNamespace(
         config=SimpleNamespace(prefill_context_parallel_size=1),
         sp_mega_moe=None,
+        _step_override=None,
         _detailed_label_suffix=lambda batch: "",
         _setup_pp_shared_indexer=lambda: None,
         _dynamic_chunking=mock.Mock(),

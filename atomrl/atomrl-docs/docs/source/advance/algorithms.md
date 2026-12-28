@@ -31,7 +31,7 @@ Classic Proximal Policy Optimization uses a critic network and GAE-Lambda advant
 
 - **GAE-Lambda** — `_gae_returns` constructs token-level advantages and returns using `algorithm.ppo.gae_lambda` and `discount`.
 - **Value loss** — `value_loss` clips value deltas similar to the policy ratio clip.
-- **Entropy bonus** — although not always logged separately, KL and entropy-style regularizers use `kl_penalty` / `entropy_bonus` helpers in related code paths.
+- **Entropy bonus** — although not always logged separately, KL and entropy-style regularizers use `reference_kl_loss` / `entropy_bonus` helpers in related code paths.
 
 PPO requires `values`, `attention_mask`, and compatible `rewards` tensors on the batch.
 
@@ -42,8 +42,20 @@ PPO requires `values`, `attention_mask`, and compatible `rewards` tensors on the
 | `policy_gradient_loss` | Symmetric clipped policy surrogate |
 | `asymmetric_clip_loss` | DAPO-style asymmetric clipping |
 | `value_loss` | Clipped critic regression |
-| `kl_penalty` | Reference KL penalty `mean(ref_logp - logp)` |
+| `reference_kl_loss` | Reference KL in the loss as NeMo-RL forms it (k1, k2 or k3), reduced like the policy loss |
 | `entropy_bonus` | Sampling entropy surrogate from token log-probs |
+
+## KL to the reference policy
+
+`algorithm.kl_penalty` names the KL estimator for two different places:
+
+- **In the reward** (`algorithm.use_kl_in_reward`): the KL is subtracted from the token rewards
+  before the advantages; it takes `kl`, `abs`, `mse`, `k3`, `k3+` and the other estimators of
+  `atomrl/algorithms/kl_controller.py`.
+- **In the loss** (`algorithm.<name>.kl_coeff > 0`, every training backend): `kl_coeff` times
+  `reference_kl_loss` is added to the policy loss, reduced as the policy loss is. It takes
+  `kl` / `k1`, `mse` / `k2` and `low_var_kl` / `k3` only; any other value is refused at
+  setup, before a model loads. NeMo-RL's GRPO uses `k3`.
 
 ## Choosing an RL algorithm
 

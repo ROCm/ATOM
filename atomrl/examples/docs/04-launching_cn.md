@@ -216,7 +216,7 @@ sudo docker exec "$CONTAINER" bash -lc "$ENVX_MOE ATOMRL_WEIGHT_SYNC_VERIFY=1 \
 
 ```bash
 sudo docker exec "$CONTAINER" bash -lc 'cd "$RL_ROOT/ATOM/atomrl" &&
-  python3 -m pytest atomrl/tests/atomrl/test_moe_weight_sync.py &&      # 11 项，融合专家同步
+  python3 -m pytest atomrl/tests/integration/test_moe_weight_sync.py &&      # 11 项，融合专家同步
   python3 -m atomrl.tests.test_rollout_routing &&      #  9 项
   python3 -m atomrl.tests.test_dataproto_ragged &&     # 10 项
   python3 -m atomrl.tests.test_mismatch_metrics'       #  4 项
@@ -305,7 +305,7 @@ PY
 
 > **严禁从不完整的 checkpoint 恢复。** 缺少大体积 `optim_parameter_state_*` shard 的
 > checkpoint 加载不报错，但下一步 optimizer step 会产生 NaN —— FP32 master weights 和
-> Adam moments 缺失。详见[多节点 RDMA](05-multinode-rdma_cn.md#54-checkpoint-损坏记录)。
+> Adam moments 缺失。详见[多节点 RDMA](05-multinode-rdma_cn.md#checkpoint-损坏记录)。
 
 ---
 

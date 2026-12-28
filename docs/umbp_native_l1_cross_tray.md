@@ -74,7 +74,7 @@ and is counted in `allocated_bytes.all.current`. Check accounting on the
 deployment runtime with an idle supported GPU:
 
 ```bash
-python -m pytest -q -s tests/test_umbp_fabric_memory_gpu.py
+python -m pytest -q -s tests/gpu/test_umbp_fabric_memory.py
 ```
 
 This compares IPC and FABRIC allocations against the runner's 3% tolerance.

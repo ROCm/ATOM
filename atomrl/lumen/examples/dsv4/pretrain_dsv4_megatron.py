@@ -31,6 +31,7 @@ from atomrl.lumen.models.dsv4.megatron.pretrain import (
     dsv4_gpt_builder,
     dsv4_model_provider,
     install_dsv4_safe_mock_data,
+    install_dsv4_sample_isolation_data,
 )
 from megatron.core.enums import ModelType
 from megatron.training import pretrain
@@ -38,6 +39,7 @@ from model_provider import model_provider as _megatron_model_provider
 from pretrain_gpt import train_valid_test_datasets_provider
 
 install_dsv4_safe_mock_data()
+install_dsv4_sample_isolation_data()
 
 
 def _build_model_provider():

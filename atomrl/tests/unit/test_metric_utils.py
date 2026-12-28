@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import math
+from types import SimpleNamespace
+
 import torch
 from atomrl.core.protocol import DataProto
 from atomrl.trainer.metric_utils import compute_data_metrics
@@ -19,8 +22,12 @@ def _left_padded(
     attention_mask = torch.zeros(len(prompt_lengths), width, dtype=torch.long)
     for i, (p, r) in enumerate(zip(prompt_lengths, response_lengths)):
         attention_mask[i, width - p - r :] = 1
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(max_total_sequence_length=width, max_prompt_length=0)
+    )
     response_mask = RLTrainer._build_response_mask(
-        object.__new__(RLTrainer),
+        trainer,
         attention_mask,
         attention_mask,
         prompt_lengths,
@@ -49,3 +56,25 @@ def test_a_response_only_mask_needs_no_budget() -> None:
     metrics = compute_data_metrics(batch, use_critic=False)
 
     assert metrics["response_length/clip_ratio"] == 0.5
+
+
+def test_an_empty_selection_leaves_its_statistics_out() -> None:
+    # Every response was rejected: no token defines an advantage, a return or
+    # a value, so the rank reduction must not receive a NaN for them.
+    batch = DataProto(
+        tensors={
+            "response_mask": torch.zeros(2, 3),
+            "rewards": torch.tensor([1.0, 0.0]),
+            "advantages": torch.tensor([0.5, -0.5]),
+            "returns": torch.ones(2, 3),
+            "values": torch.ones(2, 3),
+        },
+        meta={},
+    )
+
+    metrics = compute_data_metrics(batch, use_critic=True)
+
+    gone = ("critic/advantages/", "critic/returns/", "critic/values/")
+    assert not [k for k in metrics if k.startswith(gone)]
+    assert metrics["critic/score/mean"] == 0.5
+    assert all(math.isfinite(v) for v in metrics.values())

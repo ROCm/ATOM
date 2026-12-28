@@ -12,10 +12,19 @@ dsv4_docker_bootstrap_setup() {
         USE_BOOTSTRAP=1
         if [[ "${IMAGE}" == "lumen/dsv4-lumen:mi308x" ]]; then
             BOOTSTRAP_MOUNT=""
-        elif [[ ! -f "${BOOTSTRAP_DIR}/.ready" ]]; then
-            echo "[prepare] bootstrap missing — running prepare_bootstrap.sh"
+        else
             bash "${SCRIPT_DIR}/prepare_bootstrap.sh"
         fi
+    fi
+}
+
+dsv4_docker_append_pretrain_mounts() {
+    # Keep the Python package and its SOURCE patches in sync with the mounted examples.
+    local atomrl_dir="${ATOMRL_DIR:-$(cd "${LUMEN_DIR}/.." && pwd)}"
+    DOCKER_MOUNTS+=(-v "${atomrl_dir}:/workspace/ATOM/atomrl:ro")
+    if [[ "${USE_BOOTSTRAP}" -eq 1 && -n "${BOOTSTRAP_MOUNT}" ]]; then
+        # Megatron-LM in the bootstrap is a symlink to an absolute host path.
+        DOCKER_MOUNTS+=(-v "${BOOTSTRAP_MOUNT}:/bootstrap:ro" -v "${MEGATRON_ROCM_DIR}:/opt/dsv4-megatron-src:ro")
     fi
 }
 

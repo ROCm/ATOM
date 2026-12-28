@@ -17,6 +17,18 @@ from .utils import FLA_GDN_FIX_BT, check_shared_mem, is_nvidia_hopper
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
+# BKV_LIST stops at 64 below 100 KB of shared memory, but BV 128 with two
+# stages fits in gfx942's 64 KB of LDS for BF16 inputs. The autotuner scores a
+# config that does not fit as infinitely slow.
+BV128_CONFIGS = (
+    []
+    if check_shared_mem()
+    else [
+        triton.Config({"BK": BK, "BV": 128}, num_warps=num_warps, num_stages=2)
+        for BK in [32, 64]
+        for num_warps in NUM_WARPS
+    ]
+)
 
 
 @triton.heuristics(
@@ -32,7 +44,8 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
         for BV in BKV_LIST
         for num_warps in NUM_WARPS
         for num_stages in [2, 3, 4]
-    ],
+    ]
+    + BV128_CONFIGS,
     key=["H", "K", "V", "BT"],
 )
 @triton.jit(do_not_specialize=["T"])

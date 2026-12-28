@@ -169,7 +169,10 @@ Phase 2 of `Scheduler._schedule` admits waiting requests until something
 stops it. A pass that leaves a request still waiting counts one stop: where the
 loop stopped if a request waits behind it, else why the first waiter was set
 aside. A parked KV load (`WAITING_FOR_REMOTE_KVS`) was admitted already and
-does not count as waiting.
+does not count as waiting, nor does a request a drain holds back
+(`pause_generation(mode="drain")`). A P/D prefill server can walk past a head
+that does not fit yet; that head was set aside for `state_slots`, `kv_blocks`,
+`token_budget` or `cost_limit`.
 
 | Reason | Admission stopped because |
 | --- | --- |
@@ -183,9 +186,9 @@ does not count as waiting.
 | `tier_lookup` | Set aside: its offload tier lookup is unanswered, or the state offload holds it for a verdict. |
 | `inflight_prefix_wait` | Set aside: its prefix is still being computed or copied in elsewhere. |
 | `decode_not_ready` | Set aside: the P/D connector's `admission_ready` said no. |
-| `prefill_delay` | The prefill delayer or `scheduler_delay_factor` held prefill this pass. |
+| `prefill_delay` | The prefill delayer, `scheduler_delay_factor` or the shortest-first admission interval held prefill this pass. |
 | `pp_inflight` | A PP head pass skipped: the pipeline held `pp_max_inflight` batches. One stop per skipped head iteration, so the count scales with the head's poll rate. |
-| `other` | Any other take-back (a declined lookup detach, a failed disown or state-leg drop). |
+| `other` | Any other take-back (a declined lookup detach, a failed disown or state-leg drop), or a request the short-first order (`ATOM_PREFILL_SHORT_FIRST_ROWS`) keeps behind the long prompts in progress. |
 
 Gate seconds are reported once per pass: with a waiting request, `state_slots`
 and `max_num_seqs` are each judged on their own condition, plus the counted
@@ -372,7 +375,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
-| `atom:dp_affinity_new` | Counter | New sticky DP sessions assigned to a load-aware cache owner. |
+| `atom:dp_affinity_new` | Counter | New sticky DP sessions assigned to a load-aware cache owner, or with `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS` to the rank that holds their prefix. |
 | `atom:dp_affinity_owner_hit` | Counter | Requests routed to an existing session cache owner. |
 | `atom:dp_affinity_spill` | Counter | Existing sessions moved off their cache owner; strict affinity keeps this at 0. |
 | `atom:dp_affinity_parent_ignored` | Counter | New child sessions placed independently instead of inheriting a parent owner. |
@@ -388,7 +391,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 | `atom:dp_prefix_index_tokens` | Gauge, tokens | `prefix_spread` and `share_cache` (one shared index). Tokens currently indexed (unique intervals). The budget is `PrefixSpreadRouter.CAP` tokens; eviction only runs when this exceeds it. |
 | `atom:dp_requests_routed` | Counter, requests | Cumulative requests per rank. Label: `rank`. |
 | `atom:dp_inflight_requests` | Gauge, requests | In-flight requests charged to each rank. Label: `rank`. |
-| `atom:dp_queued_prefill_tokens` | Gauge, tokens | Estimated uncached prefill-token debt per rank; sticky follow-up turns charge only positive prompt growth. Label: `rank`. |
+| `atom:dp_queued_prefill_tokens` | Gauge, tokens | Estimated uncached prefill-token debt per rank. A later sticky turn on its owner is charged what no longer matches the session's previous prompt (all of a shorter prompt without hash chains); a session moved off a crowded owner, what its new rank neither holds nor loads. For a state resumed only at a checkpoint or replayed below the hit, also what a resume cannot restore. Label: `rank`. |
 | `atom:dp_sessions` | Gauge, sessions | Sticky sessions owned by each rank. Label: `rank`. |
 
 ### LMCache offload

@@ -93,6 +93,15 @@ if [ "$drain_rc" -ne 0 ]; then
     done
     kill -KILL -- "-${client_pid}" 2>/dev/null || true
     wait "$client_pid" 2>/dev/null || true
+    # The client and tee are in the group but not this shell's children: a
+    # signal reaches them asynchronously, so wait until none still runs (a
+    # zombie has stopped; whether it is reaped is pid 1's business).
+    for _ in $(seq 50); do
+        ps -e -o pgid=,stat= |
+            awk -v group="$client_pid" '$1 == group && $2 !~ /^Z/ { alive = 1 } END { exit !alive }' ||
+            break
+        sleep 0.1
+    done
     exit "$drain_rc"
 fi
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import os
 import re
 import secrets
@@ -130,6 +131,9 @@ class Runner:
         file only) replaces individual fields.
         """
         image = self.catalog.images[key]
+        # A build with no explicit local tag belongs to the ref at which
+        # it was defined. Only the final selection can invalidate it.
+        implicit_ref = image.ref
         for value in (self.site.images.get(key), self.opts.images.get(key)):
             if isinstance(value, str) and value.startswith("@"):
                 other = self.catalog.images.get(value[1:])
@@ -138,10 +142,19 @@ class Runner:
                         f"--image {key}={value}: no image {value[1:]!r}"
                     )
                 image = dataclasses.replace(other, key=key)
-            elif isinstance(value, str):
-                image = dataclasses.replace(image, ref=value)
-            elif isinstance(value, dict):
+                implicit_ref = image.ref
+                continue
+            if isinstance(value, str):
+                value = {"ref": value}
+            if isinstance(value, dict):
+                # A site's own build need not produce the catalog's local tag.
+                if "build" in value and "build_ref" not in value:
+                    value = {**value, "build_ref": None}
                 image = dataclasses.replace(image, **value)
+                if "build" in value:
+                    implicit_ref = image.ref
+        if image.build and not image.build_ref and image.ref != implicit_ref:
+            image = dataclasses.replace(image, build=None)
         return image
 
     def container(self, image: Image) -> str:
@@ -265,6 +278,18 @@ class Runner:
         mounts.update({m: m for m in self.site.mounts})
         if self.opts.atom_src and image.atom_mount:
             mounts[image.atom_mount] = self.opts.atom_src
+        # A container another site created without these (e.g. a host library
+        # bound over the image's) must not be restarted in their place. Only a
+        # bind mount's source is a host path that inspect reports back.
+        args = list(image.run_args)
+        specs = [v for f, v in itertools.pairwise(args) if f in ("-v", "--volume")]
+        specs += [
+            a.split("=", 1)[1] for a in args if a.startswith(("-v=", "--volume="))
+        ]
+        for spec in specs:
+            src, _, rest = spec.partition(":")
+            if rest and os.path.isabs(src):
+                mounts[rest.split(":")[0]] = src
         return {os.path.normpath(k): os.path.normpath(v) for k, v in mounts.items()}
 
     # ---------------------------------------------------------------- preflight
@@ -273,19 +298,39 @@ class Runner:
         name = self.container(image)
         r = self.docker(host, ["image", "inspect", "--format", "{{.Id}}", image.ref])
         if not r.ok:
-            hint = f" or build it: {image.build}" if image.build else ""
+            hint = ""
+            # A plain CLI ref would replace a CLI alias and lose its mounts
+            # and environment. Building the exact tag needs no override.
+            cli_alias = self.opts.images.get(image.key, "").startswith("@")
+            needs_override = image.build_ref and image.build_ref != image.ref
+            if image.build and not (cli_alias and needs_override):
+                where = ""
+                # An alias keeps the destination key, so match the command.
+                if any(
+                    img.build == image.build for img in self.catalog.images.values()
+                ):
+                    where = " from the ATOM repository root on the GPU host"
+                if needs_override:
+                    hint = (
+                        f". For a local alternative, run `{image.build}`{where} and retry "
+                        f"with `--image {image.key}={image.build_ref}`"
+                    )
+                else:
+                    hint = f" or build it{where}: {image.build}"
             raise Skip(
                 f"image {image.ref} is not on {host.name}: `docker pull {image.ref}`{hint}"
             )
+        # Only a running container can hold GPU memory; a stopped one, such as
+        # another site's container that its last run stopped, is left alone.
         r = self.docker(
             host,
-            ["ps", "-a", "--filter", f"ancestor={image.ref}", "--format", "{{.Names}}"],
+            ["ps", "--filter", f"ancestor={image.ref}", "--format", "{{.Names}}"],
         )
         others = [n for n in r.out.split() if n != name]
         if others:
             if not self.opts.force:
                 raise RunError(
-                    f"{host.name}: other containers on {image.ref} may hold GPU memory: "
+                    f"{host.name}: other containers running on {image.ref} may hold GPU memory: "
                     f"{' '.join(others)} (remove them, or pass --force to remove them)"
                 )
             self.docker(host, ["rm", "-f", *others])

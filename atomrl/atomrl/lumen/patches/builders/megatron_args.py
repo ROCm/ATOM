@@ -25,6 +25,30 @@ TE_FORCE_OVERRIDES = {
 }
 
 
+def add_moe_training_args(parser):
+    """Share the same opt-in flags across the generic and DSV4 parsers."""
+    group = parser.add_argument_group(title="MoE training")
+    safe_add_argument(
+        group,
+        "--freeze-moe-router",
+        action="store_true",
+        help="Freeze MoE router parameters before DDP and skip their weight gradient.",
+    )
+    safe_add_argument(
+        group,
+        "--moe-expert-probs-dtype",
+        choices=["fp32"],
+        default=None,
+        help="Cast fp64 routing probabilities to fp32 only at the expert input.",
+    )
+    safe_add_argument(
+        group,
+        "--moe-router-sorted-topk",
+        action="store_true",
+        help="Sort Megatron router top-k in no-grad forwards as in training.",
+    )
+
+
 def add_common_megatron_args(parser):
     """Register CLI argument groups shared by all Megatron model scripts.
 
@@ -44,15 +68,18 @@ def add_common_megatron_args(parser):
         help="Training backend.",
     )
 
+    add_moe_training_args(parser)
     lumen = parser.add_argument_group(title="Lumen")
     safe_add_argument(
         lumen,
         "--lumen-attn-backend",
         type=str,
         default="auto",
-        choices=["auto", "triton", "csrc", "asm"],
+        choices=["auto", "triton", "csrc", "asm", "opus"],
         help="Lumen attention kernel backend. 'auto' prefers csrc with triton fallback. "
-        "'asm' uses ASM kernels with fallback chain: asm -> csrc -> triton.",
+        "'asm' uses ASM kernels with fallback chain: asm -> csrc -> triton. "
+        "'opus' uses the gfx950 BF16 OPUS forward with the csrc backward, "
+        "falling back to csrc for unsupported shapes.",
     )
     safe_add_argument(
         lumen,
@@ -102,6 +129,20 @@ def add_common_megatron_args(parser):
         default=False,
         help="Use Lumen parallel linear modules (LumenColumnParallelLinear, "
         "LumenRowParallelLinear, LumenLayerNormLinear) via the Lumen spec provider.",
+    )
+    safe_add_argument(
+        lumen,
+        "--lumen-sonic-moe",
+        action="store_true",
+        default=False,
+        help="Replace Megatron MoE expert MLPs with AITER SonicMoE during LumenConfig.enable().",
+    )
+    safe_add_argument(
+        lumen,
+        "--lumen-fused-router",
+        action="store_true",
+        default=False,
+        help="Install autograd-safe AITER router functions during LumenConfig.enable().",
     )
     safe_add_argument(
         lumen,
@@ -233,7 +274,7 @@ def add_common_megatron_args(parser):
         "--lumen-fused-rope",
         action="store_true",
         default=False,
-        help="Use AITER fused RoPE kernel for rotary positional embeddings.",
+        help="Use apex native fused RoPE. AITER RoPE is a different rounding path.",
     )
     safe_add_argument(
         lumen,

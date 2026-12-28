@@ -11,15 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import require_gpu_stack
 
 from atom.models.glm52.mono.config import native_config as glm52_native_config
 from atom.models.glm52.mono.kernels import layout as glm_layout
 from atom.models.glm52.mono.kernels.geometry_config import (
-    EPS,
     GLM5_AGENTX_BATCHES,
     GLM5_CONFIG,
     GLM5_GRAPH_BATCHES,
+    AttentionWeight,
     glm5_kernel_samples,
     glm5_tp_config,
 )
@@ -42,31 +41,12 @@ def _mono_module(name):
         return importlib.import_module(name)
 
 
-def _glm_mono_module():
-    # `mono.dispatch` reaches `mono.runner`, which imports `model_ops.
-    # attention_mla` and so Triton. `stubbed_aiter` covers AITER but not
-    # Triton, whose kernels in attention_mla probe the GPU arch at import, so
-    # this skips on the CPU-only gate and on a host without a GPU, and runs
-    # wherever the GPU toolchain and a GPU are present.
-    require_gpu_stack("triton", reason="mono.runner imports attention_mla")
-    return _mono_module("atom.models.glm52.mono.dispatch")
-
-
-def _glm_mono_config_module():
-    return _mono_module("atom.models.glm52.mono.config")
-
-
 def _glm_mono_contract_module():
     return _mono_module("atom.models.glm52.mono.contract")
 
 
 def _glm_mono_weights_module():
     return _mono_module("atom.models.glm52.mono.weights")
-
-
-def _glm_mono_runner_module():
-    require_gpu_stack("triton", reason="mono.runner imports attention_mla")
-    return _mono_module("atom.models.glm52.mono.runner")
 
 
 def _preshuffle_linear_weight(weight):
@@ -403,103 +383,6 @@ def test_unsupported_glm_forward_falls_back(override):
     assert glm52_native_config(**args) is None
 
 
-def test_glm_announces_samples_once_on_rank_zero(monkeypatch):
-    import torch
-
-    module = _glm_mono_runner_module()
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    rank = [0]
-    messages = []
-    layers = [SimpleNamespace(layer_idx=layer_idx) for layer_idx in (1, 2)]
-
-    class FakeOwned:
-        op = SimpleNamespace(launch="glm5_mono_s5_tp4")
-
-        def close(self):
-            pass
-
-    op_module = types.ModuleType("atom.models.glm52.mono.kernels.op")
-    op_module.prepare_glm5_weights = lambda *_args: {}
-    monkeypatch.setitem(sys.modules, op_module.__name__, op_module)
-    monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: rank[0])
-    monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 4)
-    monkeypatch.setattr(
-        module, "get_tp_group", lambda: SimpleNamespace(cpu_group=object())
-    )
-    monkeypatch.setattr(module, "bf16_vector", lambda tensor, *_args: tensor)
-    monkeypatch.setattr(module, "layer_weights", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(module, "_GlmLayerOp", lambda *_args, **_kwargs: FakeOwned())
-    monkeypatch.setattr(
-        module, "tp_uniform_local_validation", lambda *_args, **_kwargs: None
-    )
-    monkeypatch.setattr(module.logger, "info", lambda *args: messages.append(args))
-    # a compiled launcher's kernel names: here the fake launcher is its name
-    monkeypatch.setattr(module, "kernel_names", lambda launch: [launch])
-
-    def runner():
-        value = object.__new__(module.Glm52MonoRunner)
-        value._lm = SimpleNamespace(
-            model=SimpleNamespace(norm=SimpleNamespace(weight=object()))
-        )
-        value._atom_config = SimpleNamespace(
-            hf_config=SimpleNamespace(index_topk=2048),
-            tensor_parallel_size=4,
-            kv_cache_dtype="fp8",
-            speculative_config=SimpleNamespace(method="mtp"),
-        )
-        value._shard = glm5_tp_config(4)
-        value._query_length = 5
-        # This runner bypasses `__init__`, so every container that `prepare`
-        # or `close` touches has to be created here -- including the fused
-        # ones, which both methods touch unconditionally even with the fused
-        # indexer off (`prepare` counts the fused layers of the width it is
-        # announcing, `close` clears all of them).
-        for attribute in (
-            "_ops",
-            "_weights",
-            "_prepared",
-            "_runtimes",
-            "_fused_ops",
-            "_fused_weights",
-            "_fused_prepared",
-            "_fused_runtimes",
-            # the per-chunk launch counts the one-epoch-per-step scheme needs:
-            # each runtime numbers its own launches 0 .. N-1, so `prepare`
-            # records 18 (full) and 57 (shared) rather than 75 and 75
-            "_base_launches",
-            "_fused_launches",
-        ):
-            setattr(value, attribute, {})
-        value._refused, value._announced = set(), set()
-        value._attention = module.AttentionWeight.FP8_PTPC
-        value._cur_pos = None
-        value._fused_indexer_on = False
-        value._indexer_cp = False
-        value.layers = lambda: layers
-        return value
-
-    rank_zero = runner()
-    assert rank_zero.prepare(5)
-    assert rank_zero.prepare(5)
-    assert rank_zero.prepare(10)
-    # a width's first forward announces it, once: its kernels by name (a name
-    # carries the build, the fused indexer included), so an arm is verifiable
-    # from its log alone
-    assert messages == []
-    for chunk in (5, 5, 10):
-        rank_zero._announce(chunk)
-    rank[0] = 1
-    other = runner()
-    assert other.prepare(5)
-    other._announce(5)
-    assert messages == [
-        ("GLM-5.2 MonoKernel on: %s", "glm5_mono_s5_tp4"),
-        ("GLM-5.2 MonoKernel on: %s", "glm5_mono_s5_tp4"),
-    ]
-    rank_zero.close()
-    assert rank_zero._announced == set()
-
-
 def test_glm_scaled_fp4_dispatch_contract():
     config = glm52_native_config(
         samples=5,
@@ -743,6 +626,151 @@ def test_glm_full_and_shared_layers_use_one_sparse_buffer():
         module.shared_sparse_buffer([full, reused])
 
 
+def test_glm_kv_caches_ok_refuses_unallocated_caches():
+    """The startup memory-profile forward runs before the KV caches are
+    allocated (``kv_cache_data`` is None): mono refuses that step instead of
+    indexing None, and accepts the same step once a fused cache is there."""
+    import torch
+
+    module = _glm_mono_contract_module()
+    layers = [SimpleNamespace(layer_idx=3)]
+    shared = torch.zeros(16, dtype=torch.int32)
+
+    def caches_ok(kv_cache_data):
+        return module.kv_caches_ok(
+            SimpleNamespace(kv_cache_data=kv_cache_data),
+            layers,
+            "bf16",
+            GLM5_CONFIG,
+            shared,
+            8,
+        )
+
+    assert caches_ok(None) is False
+    cache = torch.zeros(
+        4, 1, GLM5_CONFIG.kv_lora + GLM5_CONFIG.pe_dim, dtype=torch.bfloat16
+    )
+    assert caches_ok({"layer_3": SimpleNamespace(k_cache=cache)}) is True
+
+
+def test_glm_refresh_indexer_quantizes_q_where_the_attention_does():
+    """``_refresh_quantizes_q`` reads the decisions the model made at init
+    (``Indexer.quantized_q`` in FP8, the input norm's column-major 128-group
+    FP8 quant, not the attention's Triton branch), and the FP8 refresh hands
+    fused_qkv_a_proj the input norm's FP8 output with its scale and the
+    indexer the q_a norm's FP8 q with its scale (and a folded projection's
+    k / weights)."""
+    import torch
+
+    from tests.aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load, pytest.MonkeyPatch.context() as mp:
+        runner = load("atom.models.glm52.mono.runner")
+        fp8 = runner.dtypes.fp8
+        mp.setattr(runner, "use_triton_gemm", lambda: False)
+
+        def layer(
+            quantized_q=True,
+            quant_dtype=fp8,
+            transpose_scale=True,
+            e8m0=False,
+            indexer=True,
+            skip_topk=False,
+        ):
+            return SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    indexer=(
+                        SimpleNamespace(quantized_q=quantized_q) if indexer else None
+                    ),
+                    skip_topk=skip_topk,
+                    quant_dtype=quant_dtype,
+                ),
+                input_layernorm=SimpleNamespace(
+                    _aiter_transpose_scale=transpose_scale, _aiter_e8m0_scale=e8m0
+                ),
+            )
+
+        assert runner._refresh_quantizes_q(layer())
+        for off in (
+            {"indexer": False},
+            {"skip_topk": True},
+            {"quantized_q": False},
+            {"quant_dtype": torch.bfloat16},
+            {"transpose_scale": False},
+            {"e8m0": True},
+        ):
+            assert not runner._refresh_quantizes_q(layer(**off)), off
+        mp.setattr(runner, "use_triton_gemm", lambda: True)
+        assert not runner._refresh_quantizes_q(layer())
+
+        # The FP8 refresh's wiring, its kernels replaced.
+        seen = {}
+        x_fp8, x_scale = torch.zeros(2, 8), torch.ones(2, 1)
+        normalized = torch.full((2, 8), 2.0)
+        qr, qr_scale = torch.zeros(2, 4), torch.full((2, 1), 3.0)
+
+        def norm_quant(state, residual, weight, eps, **kwargs):
+            seen["norm"] = kwargs
+            return x_fp8, x_scale, normalized
+
+        def q_norm_quant(q_c, weight, eps, **kwargs):
+            seen["q_c"] = q_c
+            return (qr, qr_scale), None, None, None
+
+        layernorm = types.ModuleType("atom.model_ops.layernorm")
+        layernorm.rms_norm_per_group_fp8_quant = norm_quant
+        deepseek_v2 = types.ModuleType("atom.models.deepseek_v2")
+        deepseek_v2._fuse_rmsnorm_quant = q_norm_quant
+        mp.setitem(sys.modules, "atom.model_ops.layernorm", layernorm)
+        mp.setitem(sys.modules, "atom.models.deepseek_v2", deepseek_v2)
+
+        class Indexer:
+            quantized_q = True
+
+            def __call__(self, *args, **kwargs):
+                seen["indexer"] = (args, kwargs)
+
+        state, positions, rope = torch.ones(2, 8), torch.arange(2), object()
+        for split in ([4, 2, 1], [4, 2, 1, 3, 1]):
+            qkv = torch.arange(2 * sum(split), dtype=torch.float32).view(2, -1)
+
+            def qkv_a(x, scale, qkv=qkv):
+                seen["qkv_a"] = (x, scale)
+                return qkv
+
+            refreshed = SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    indexer=Indexer(),
+                    skip_topk=False,
+                    fused_qkv_a_proj=qkv_a,
+                    qkv_a_split=split,
+                    q_a_layernorm=SimpleNamespace(weight=torch.ones(4), eps=1e-6),
+                    quant_dtype=fp8,
+                    qknorm_quant_type=None,
+                    indexer_rope_emb=rope,
+                ),
+                input_layernorm=SimpleNamespace(weight=torch.ones(8), eps=1e-6),
+            )
+            seen.clear()
+            runner.Glm52MonoRunner._refresh_indexer(refreshed, state, positions, True)
+            assert seen["norm"]["transpose_scale"] is True
+            assert seen["qkv_a"][0] is x_fp8 and seen["qkv_a"][1] is x_scale
+            assert torch.equal(seen["q_c"], qkv[:, :4])
+            args, kwargs = seen["indexer"]
+            assert args[0] is normalized
+            assert args[1] is qr
+            assert args[2] is qr_scale
+            assert args[3] is positions and args[4] is rope
+            folded = kwargs["projected_k_weights"]
+            if len(split) == 3:
+                assert folded is None
+            else:
+                assert [part.tolist() for part in folded] == [
+                    qkv[:, 7:10].tolist(),
+                    qkv[:, 10:].tolist(),
+                ]
+
+
 def test_glm_bf16_linear_mapping():
     import torch
 
@@ -780,10 +808,6 @@ def test_glm_bf16_linear_mapping():
         )
 
 
-@pytest.mark.skipif(
-    not hasattr(__import__("torch"), "float8_e4m3fn"),
-    reason="E4M3 FP8 dtype is unavailable",
-)
 def test_glm_recipe_per_token_fp8_attention_mapping():
     import torch
 
@@ -821,162 +845,121 @@ def test_glm_recipe_per_token_fp8_attention_mapping():
     assert head_scale.data_ptr() == batched_scale.data_ptr()
 
 
-def test_glm_default_page_size_accepted_and_segmented_refused(monkeypatch):
-    module = _glm_mono_module()
-    # ``config_refusal`` is where ``is_plugin_mode`` and these two env vars are
-    # read, so that is the module the patches must land on; patching them on
-    # ``dispatch`` would leave the refusal under test unexercised.
-    config = _glm_mono_config_module()
-    cfg = GLM5_CONFIG
-    hf_config = SimpleNamespace(
-        model_type="glm_moe_dsa",
-        hidden_size=cfg.hidden,
-        num_attention_heads=cfg.local_heads * 8,
-        q_lora_rank=cfg.q_lora,
-        kv_lora_rank=cfg.kv_lora,
-        qk_rope_head_dim=cfg.pe_dim,
-        qk_nope_head_dim=cfg.nope_dim,
-        v_head_dim=cfg.v_dim,
-        n_routed_experts=cfg.n_experts,
-        num_experts_per_tok=cfg.top_k,
-        n_shared_experts=cfg.num_shared_experts,
-        index_topk=2048,
-        routed_scaling_factor=cfg.route_scale,
-        scoring_func="sigmoid",
-        topk_method="noaux_tc",
-        norm_topk_prob=True,
-        rms_norm_eps=EPS,
-        moe_intermediate_size=cfg.inter * 8,
-        # as `amd/GLM-5.2-MXFP4` sets it: the flag's default is NeoX, which
-        # the fused indexer kernel cannot serve, so omitting it here would
-        # make this test refuse for a reason it is not about.
-        indexer_rope_interleave=True,
-    )
-    atom_config = SimpleNamespace(
-        hf_config=hf_config,
-        tensor_parallel_size=4,
-        parallel_config=SimpleNamespace(data_parallel_size=1),
-        enable_dp_attention=False,
-        decode_context_parallel_size=1,
-        prefill_context_parallel_size=1,
-        pipeline_parallel_size=1,
-        is_multinode_tp=False,
-        enable_expert_parallel=False,
-        enable_tbo=False,
-        enable_tbo_decode=False,
-        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=4),
-        kv_cache_dtype="fp8",
-    )
-    layer = SimpleNamespace(
-        mlp=SimpleNamespace(experts=object()),
-        self_attn=SimpleNamespace(indexer=object(), skip_topk=False),
-    )
-    causal_lm = SimpleNamespace(
-        model=SimpleNamespace(layers=[layer], start_layer=0, end_layer=1)
-    )
-    monkeypatch.setattr(config, "is_plugin_mode", lambda: False)
-
-    monkeypatch.setattr(
-        config,
-        "envs",
-        SimpleNamespace(
-            ATOM_MONO_ENABLE=True,
-            ATOM_USE_TRITON_MLA_SHUFFLE_KV=False,
-            ATOM_MLA_PAGE_SIZE=1,
-        ),
-    )
-    assert module.MonoDecode(causal_lm, atom_config)._mono.enabled
-
-    config.envs.ATOM_MLA_PAGE_SIZE = 2
-    assert not module.MonoDecode(causal_lm, atom_config)._mono.enabled
-
-    config.envs.ATOM_MLA_PAGE_SIZE = 1
-    config.envs.ATOM_USE_TRITON_MLA_SHUFFLE_KV = True
-    assert not module.MonoDecode(causal_lm, atom_config)._mono.enabled
-
-    config.envs.ATOM_USE_TRITON_MLA_SHUFFLE_KV = False
-    monkeypatch.setattr(config, "is_plugin_mode", lambda: True)
-    assert not module.MonoDecode(causal_lm, atom_config)._mono.enabled
-
-
-def test_glm_c1_c2_padded_graph_dispatches_q5(monkeypatch):
+def _block128_fp8_linear(stored_rows, cols):
+    """A preshuffled 128x128 block-FP8 linear as production stores it, with its
+    row-major codes and its ``[ceil(rows / 128), cols / 128]`` block scales."""
     import torch
 
-    module = _glm_mono_module()
-    samples, active = 16 * 5, 2 * 5
-    decode = object.__new__(module.MonoDecode)
-    decode._atom_config = SimpleNamespace(
-        tensor_parallel_size=4,
-        kv_cache_dtype="fp8",
-        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=4),
-        enable_dp_attention=False,
-        decode_context_parallel_size=1,
+    codes = torch.randn(stored_rows, cols).to(torch.float8_e4m3fn)
+    scale = torch.rand((stored_rows + 127) // 128, cols // 128) + 0.5
+    weight = torch.nn.Parameter(_preshuffle_linear_weight(codes), requires_grad=False)
+    weight.is_shuffled = True
+    linear = SimpleNamespace(
+        weight=weight,
+        weight_scale=scale,
+        quant_type=SimpleNamespace(name="per_1x128"),
+        params_dtype=torch.float8_e4m3fn,
+        is_output_padded=False,
     )
-    decode._lm = SimpleNamespace(
-        model=SimpleNamespace(
-            aux_hidden_state_layers=[], layers=[], start_layer=0, end_layer=0
+    return linear, codes, scale
+
+
+@pytest.mark.parametrize(
+    "logical_rows",
+    [
+        # a merged projection whose last scale block is partial: all three
+        # stored scale rows are read
+        264,
+        # the logical rows end on a block boundary: the stored rows cross into
+        # a third scale block, which is cut
+        256,
+    ],
+)
+def test_glm_block128_fp8_attention_mapping(logical_rows):
+    import torch
+
+    from atom.mono.weights.layer import linear_block128_fp8
+
+    # 272 stored rows, 256 columns: two 128-column scale blocks
+    linear, codes, scale = _block128_fp8_linear(272, 256)
+    rows, row_scale = linear_block128_fp8(
+        linear,
+        name="fused_qkv_a_proj",
+        logical_rows=logical_rows,
+        logical_cols=256,
+    )
+
+    # the checkpoint's own codes and scales, row-major, cut to the logical rows
+    assert torch.equal(rows.view(torch.uint8), codes[:logical_rows].view(torch.uint8))
+    assert torch.equal(row_scale, scale[: (logical_rows + 127) // 128])
+    # dequantized the way the kernel's unit_fp8x2 indexes the scale:
+    # scale row = weight row // 128, scale column = k // 128
+    r = torch.arange(logical_rows).view(-1, 1)
+    k = torch.arange(256).view(1, -1)
+    kernel_scale = row_scale.view(-1)[(r // 128) * 2 + k // 128]
+    block_scale = scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    expected = codes[:logical_rows].float() * block_scale[:logical_rows]
+    assert torch.equal(rows.float() * kernel_scale, expected)
+
+
+@pytest.mark.parametrize(
+    "case, match",
+    [
+        ("quant_type", "must use 128x128 block FP8"),
+        ("params_dtype", "must use E4M3 FP8 weights"),
+        ("rows_beyond_storage", "weight shape"),
+        ("cols", "weight shape"),
+        ("padding", "output padding does not preserve 264 logical rows"),
+        ("cols_off_scale_blocks", "does not tile into 128-column scale blocks"),
+        ("scale_rows", "block scale"),
+        ("scale_dtype", "block scale"),
+        ("scale_missing", "block scale"),
+        ("preshuffle_alignment", r"preshuffled FP8 shape must align to \(16, 32\)"),
+    ],
+)
+def test_glm_block128_fp8_attention_refusals(case, match):
+    import torch
+
+    module = _glm_mono_weights_module()
+    from atom.mono.weights.layer import linear_block128_fp8
+
+    linear, _, scale = _block128_fp8_linear(272, 256)
+    logical_rows, logical_cols = 264, 256
+    if case == "quant_type":
+        linear.quant_type = SimpleNamespace(name="per_Token")
+    elif case == "params_dtype":
+        linear.params_dtype = torch.bfloat16
+    elif case == "rows_beyond_storage":
+        logical_rows = 288
+    elif case == "cols":
+        logical_cols = 128
+    elif case == "padding":
+        linear.is_output_padded = True
+        linear._output_size_before_padding = 272
+    elif case == "cols_off_scale_blocks":
+        # 192 columns: preshuffle-aligned, but not whole 128-column blocks
+        linear, _, _ = _block128_fp8_linear(272, 192)
+        logical_cols = 192
+    elif case == "scale_rows":
+        linear.weight_scale = scale[:2]
+    elif case == "scale_dtype":
+        linear.weight_scale = scale.to(torch.bfloat16)
+    elif case == "scale_missing":
+        linear.weight_scale = None
+    else:
+        # 264 stored rows are not whole 16-row preshuffle tiles
+        weight = torch.nn.Parameter(
+            torch.zeros(264, 256).to(torch.float8_e4m3fn), requires_grad=False
         )
-    )
-    seen = []
-    decode._mono = SimpleNamespace(
-        enabled=True, ready=lambda rows: seen.append(rows) or True
-    )
-    metadata = SimpleNamespace(
-        max_seqlen_q=5,
-        slot_mapping=torch.cat(
-            (
-                torch.arange(active, dtype=torch.int64),
-                torch.full((samples - active,), -1, dtype=torch.int64),
-            )
-        ),
-        sparse_kv_indptr=torch.cat(
-            (
-                torch.arange(active + 1, dtype=torch.int32),
-                torch.full((samples - active,), active, dtype=torch.int32),
-            )
-        ),
-    )
-    context = SimpleNamespace(is_prefill=False, scheduled_bs=2, running_tokens=samples)
-    monkeypatch.setattr(
-        module,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            context=context,
-            attn_metadata=metadata,
-            ubatch_slices=None,
-            kv_cache_data={},
-        ),
-    )
-    monkeypatch.setattr(
-        module,
-        "shared_sparse_buffer",
-        lambda _layers: torch.arange(samples, dtype=torch.int32),
-    )
-    assert decode.supports(
-        torch.arange(samples), torch.arange(samples, dtype=torch.int64), None, None
-    )
-    assert seen == [samples]
-
-    context.scheduled_bs = 1
-    assert decode.supports(
-        torch.arange(samples), torch.arange(samples, dtype=torch.int64), None, None
-    )
-    assert seen == [samples, samples]
-
-    context.scheduled_bs = 4
-    assert not decode.supports(
-        torch.arange(samples), torch.arange(samples, dtype=torch.int64), None, None
-    )
-    assert seen == [samples, samples]
-
-    # q2 (MTP1) is not one of GLM5_QUERY_LENGTHS == (1, 4, 5, 6) the kernels
-    # are built for -- unlike q4, which the widened gate now admits
-    context.scheduled_bs = 2
-    metadata.max_seqlen_q = 2
-    assert not decode.supports(
-        torch.arange(samples), torch.arange(samples, dtype=torch.int64), None, None
-    )
-    assert seen == [samples, samples]
+        weight.is_shuffled = True
+        linear.weight = weight
+    with pytest.raises(module.MonoUnsupported, match=match):
+        linear_block128_fp8(
+            linear,
+            name="fused_qkv_a_proj",
+            logical_rows=logical_rows,
+            logical_cols=logical_cols,
+        )
 
 
 def test_glm_fp8_fused_576_cache_has_explicit_device_io():
@@ -1046,10 +1029,6 @@ def test_rejected_kimi_whole_layer_modules_are_absent():
     assert not any((root / name).exists() for name in rejected)
 
 
-@pytest.mark.skipif(
-    not hasattr(__import__("torch"), "float4_e2m1fn_x2"),
-    reason="MXFP4 dtype is unavailable",
-)
 def test_shared_mxfp4_linear_round_trip():
     import copy
 
@@ -1089,10 +1068,6 @@ def test_shared_mxfp4_linear_round_trip():
         )
 
 
-@pytest.mark.skipif(
-    not hasattr(__import__("torch"), "float4_e2m1fn_x2"),
-    reason="MXFP4 dtype is unavailable",
-)
 def test_shared_mxfp4_linear_dequantizes_only_requested_rows(monkeypatch):
     import torch
 
@@ -1327,25 +1302,68 @@ def test_glm_down_index_form_follows_units_a_wave():
 
 
 def test_glm_qkv_prefetch_first_within_its_vgpr_budget():
-    """The input projection issues its weights before the input norm up to
-    ``qkv_sample_tile`` samples, unless the weights and the held x exceed
-    ``QKV_PREFETCH_FIRST_VGPRS`` (the BF16-row attention at six samples)."""
+    """The input projection's tile is 6 samples, 8 only in the build it was
+    measured in: exactly 8 rows on block-FP8 attention at TP8 outside the
+    in-launch indexer. Every other attention format (FP8 PTPC, BF16), TP4 and
+    the in-launch indexer keep main's 6. At the tile a build uses, it issues
+    its weights before the input norm up to that many samples, unless the
+    weights and the held x exceed ``QKV_PREFETCH_FIRST_VGPRS`` (the BF16
+    attention from six samples)."""
+    tp8 = glm5_tp_config(8).local_heads
+    tp4 = glm5_tp_config(4).local_heads
+    assert tp8 == glm_layout.WAVES != tp4
+    block_fp8 = AttentionWeight.FP8_BLOCK128
 
-    def first(samples, bf16_rows):
-        return glm_layout.qkv_prefetch_first(samples, bf16_rows, 1 if bf16_rows else 2)
+    def tile(samples, attention, heads, with_indexer=False):
+        return glm_layout.qkv_sample_tile_for(
+            samples, with_indexer, attention is block_fp8, heads
+        )
 
-    assert [s for s in range(1, 13) if first(s, False)] == [1, 2, 3, 4, 5, 6]
-    assert [s for s in range(1, 13) if first(s, True)] == [1, 2, 3, 4, 5]
-    assert (
-        glm_layout.qkv_prefetch_vgprs(5, True, 1) <= glm_layout.QKV_PREFETCH_FIRST_VGPRS
-    )
-    assert (
-        glm_layout.qkv_prefetch_vgprs(6, True, 1) > glm_layout.QKV_PREFETCH_FIRST_VGPRS
-    )
-    assert (
-        glm_layout.qkv_prefetch_vgprs(6, False, 2)
-        <= glm_layout.QKV_PREFETCH_FIRST_VGPRS
-    )
+    builds = [
+        (samples, attention, heads, with_indexer)
+        for samples in range(1, 13)
+        for attention in AttentionWeight
+        for heads in (tp8, tp4)
+        for with_indexer in (False, True)
+    ]
+    assert {tile(*build) for build in builds} == {6, 8}
+    assert [build for build in builds if tile(*build) == 8] == [
+        (8, block_fp8, tp8, False)
+    ]
+    # 10 and 12 rows keep main's 6+4 / 6+6 tiles.
+    for samples in (10, 12):
+        assert (
+            glm_layout.qkv_sample_tile_rows(
+                samples, False, tile(samples, block_fp8, tp8)
+            )
+            == 6
+        )
+
+    def first(samples, attention, heads=tp8, with_indexer=False):
+        bf16_rows = attention is AttentionWeight.BF16_ABSORB_FP8
+        bf16 = bf16_rows or attention is AttentionWeight.BF16
+        k_chunks = 1 if bf16 else 2
+        return glm_layout.qkv_prefetch_first(
+            samples,
+            bf16_rows,
+            k_chunks,
+            tile(samples, attention, heads, with_indexer),
+        )
+
+    six = [1, 2, 3, 4, 5, 6]
+    assert [s for s in range(1, 13) if first(s, block_fp8)] == six + [8]
+    assert [s for s in range(1, 13) if first(s, block_fp8, tp4)] == six
+    assert [s for s in range(1, 13) if first(s, block_fp8, with_indexer=True)] == six
+    for heads in (tp8, tp4):
+        assert [
+            s for s in range(1, 13) if first(s, AttentionWeight.FP8_PTPC, heads)
+        ] == six
+    for attention in (AttentionWeight.BF16, AttentionWeight.BF16_ABSORB_FP8):
+        assert [s for s in range(1, 13) if first(s, attention)] == [1, 2, 3, 4, 5]
+    budget = glm_layout.QKV_PREFETCH_FIRST_VGPRS
+    assert glm_layout.qkv_prefetch_vgprs(5, True, 1, 6) <= budget
+    assert glm_layout.qkv_prefetch_vgprs(6, True, 1, 6) > budget
+    assert glm_layout.qkv_prefetch_vgprs(8, False, 2, 8) <= budget
 
 
 def test_glm_q_b_and_o_staging_words():
@@ -1362,6 +1380,97 @@ def test_glm_q_b_and_o_staging_words():
                 glm_layout.o_stage_words(samples, heads, ptpc) * per_word
                 == samples * heads * glm_layout.V_DIM
             )
+
+
+def _glm_work_words(
+    samples,
+    tp,
+    attention,
+    *,
+    sample_tile=None,
+    with_indexer=False,
+    index_max_seq=4096,
+    indexer_cp=False,
+):
+    """The static LDS words ``build_glm5_monokernel`` sizes for one build, from
+    the same ``lds_arena`` it calls; ``sample_tile`` overrides the input
+    projection's tile the build would take."""
+    cfg = glm5_tp_config(tp)
+    bf16_rows = attention is AttentionWeight.BF16_ABSORB_FP8
+    ptpc = attention is AttentionWeight.FP8_PTPC
+    if sample_tile is None:
+        tile = glm_layout.qkv_sample_tile_for(
+            samples,
+            with_indexer,
+            attention is AttentionWeight.FP8_BLOCK128,
+            cfg.local_heads,
+        )
+        sample_tile = glm_layout.qkv_sample_tile_rows(samples, bf16_rows, tile)
+    return glm_layout.lds_arena(
+        samples,
+        cfg.local_heads,
+        2048,
+        output_heads=cfg.local_heads,
+        sample_tile=sample_tile,
+        with_indexer=with_indexer,
+        index_max_seq=index_max_seq,
+        indexer_cp=indexer_cp,
+        attention_ptpc=ptpc,
+        absorb_ptpc=ptpc or bf16_rows,
+        inter=cfg.inter,
+        native_fp4_mfma=True,
+        expert_mxfp4=True,
+        moe_dedup=False,
+    )["WORK_WORDS"]
+
+
+def test_glm_lds_arena_fits_every_served_build():
+    """The input-projection tile each build takes (8 samples on block-FP8
+    attention at TP8, 6 elsewhere) and TP8's 64-key split tiles at 8 rows fit
+    the static LDS budget in every build mono serves: TP8 and TP4 on
+    the external indexer at every attention format, and the TP4 in-launch
+    indexer (FP8 PTPC, CP on and off), at every launch width the kernel takes
+    (1-12 samples)."""
+    from atom.models.glm52.mono.config import FUSED_INDEX_MAX_SEQ
+
+    budget = glm_layout.LDS_BUDGET_WORDS
+    # 64-key split tiles at TP8 only up to 4 samples and at exactly 8.
+    assert [s for s in range(1, 13) if glm_layout.sparse_keys_per_task(s, 8) == 64] == [
+        1,
+        2,
+        3,
+        4,
+        8,
+    ]
+    for samples in range(1, 13):
+        for tp in (8, 4):
+            for attention in AttentionWeight:
+                assert _glm_work_words(samples, tp, attention) <= budget
+        for indexer_cp in (False, True):
+            for index_max_seq in (glm_layout.INDEX_SEG, FUSED_INDEX_MAX_SEQ):
+                assert (
+                    _glm_work_words(
+                        samples,
+                        4,
+                        AttentionWeight.FP8_PTPC,
+                        with_indexer=True,
+                        index_max_seq=index_max_seq,
+                        indexer_cp=indexer_cp,
+                    )
+                    <= budget
+                )
+    # Why the in-launch indexer keeps the 6-sample tile: 8 overflows at 8 rows.
+    assert (
+        _glm_work_words(
+            8,
+            4,
+            AttentionWeight.FP8_PTPC,
+            sample_tile=8,
+            with_indexer=True,
+            index_max_seq=glm_layout.INDEX_SEG,
+        )
+        > budget
+    )
 
 
 def test_glm_mono_kernel_is_always_built_for_atom_bf16_rope_tables():

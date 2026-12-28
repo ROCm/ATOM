@@ -71,6 +71,22 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._copy_plan_cache = None
         self._staging = None
         self._ring_columns = None  # j % ring_blocks for each table column j
+        if self.has_pool:
+            # The geometry P and D must agree on (slot size, layout id), one
+            # line per draft-holding rank, to compare the two servers' logs.
+            # `late_anchor_tokens` is the window's; only a P/D producer files
+            # late anchors (`draft_window.state_rebuild`).
+            logger.info(
+                "draft window ring: window %d read_page %d lookahead %d "
+                "block %d ring_blocks %d extra_blocks %d late_anchor_tokens %d",
+                window.window,
+                window.read_page,
+                window.lookahead,
+                window.block_size,
+                window.ring_blocks,
+                window.extra_blocks,
+                window.late_anchor_tokens,
+            )
 
     @property
     def has_pool(self) -> bool:
@@ -118,10 +134,10 @@ class DraftWindowStateBuilder(DraftKvBuilder):
             pool.block_size if m.page_tokens is None else m.page_tokens
             for m in self.pool_rows[DRAFT_KV_ROWS]
         }
-        if pages != {self.window.read_page}:
+        if pages != {self.window.read_pages}:
             raise ValueError(
                 f"the draft reads its window from {sorted(pages)}-token pages; "
-                f"its ring is sized for {self.window.read_page}"
+                f"its ring is sized for {self.window.read_pages}"
             )
         if pool.block_size != runner.block_size:
             raise ValueError(
@@ -413,8 +429,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         group = runner.h2d_groups[DRAFT_STATE_GROUP]
         # Lists of `batch` index state-holding seqs; `state_rows` maps them to
         # batch rows. A row holding none keeps -1 and writes no ring.
-        slots = np.full(running_bs, -1, dtype=np.int64)
-        slots[batch.state_rows] = batch.state_slots_committed
+        slots = self.window.request_slots(batch, running_bs)
         starts = var["draft_ring_starts"]
         starts.acquire_write()
         starts.np[:running_bs, 0] = self.window.ring_starts(slots)

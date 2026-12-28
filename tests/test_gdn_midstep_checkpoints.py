@@ -14,10 +14,8 @@ Qwen3.5 runs on.
 """
 
 import random
-from types import SimpleNamespace
 
 import pytest
-from conftest import gpu_stack_import
 from test_state_checkpoint import (
     BLOCK,
     DEFAULT_STATE_RUNTIME,
@@ -502,21 +500,6 @@ class TestPagedMidstep:
         )
         coord = self.bm(max_num_seqs=3).paged_state_checkpoints
         assert coord._max_ops_per_batch == 21
-
-    def test_the_runner_stages_the_same_budget(self, monkeypatch):
-        backends = gpu_stack_import("atom.model_ops.attentions.backends")
-        sized = []
-        monkeypatch.setattr(
-            backends, "DescriptorStaging", lambda n, device: sized.append(n)
-        )
-        monkeypatch.setattr(backends, "checkpoint_copy_ops_per_batch", lambda n: 7 * n)
-        builder = SimpleNamespace(
-            _checkpoint_copy_plan=lambda: SimpleNamespace(num_spans=2),
-            _checkpoint_descriptor_device=lambda: "cpu",
-            model_runner=SimpleNamespace(config=SimpleNamespace(max_num_seqs=3)),
-        )
-        backends.AttentionMetadataBuilder._checkpoint_staging(builder)
-        assert sized == [7 * 3 * 2]  # budget x spans per copy
 
 
 class TestPagedAnchorFallback:

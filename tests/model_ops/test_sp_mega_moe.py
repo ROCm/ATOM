@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""CPU checks of SP MegaMoE dispatch, tiling and setup agreement."""
+"""CPU checks of SP MegaMoE dispatch, tiling and setup agreement.
+
+The check against AITER's real activation resolver is in
+tests/gpu/model_ops/test_sp_mega_moe.py, which imports `_layer` from here.
+"""
 
 import sys
 from functools import partial
@@ -10,7 +14,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from conftest import require_gpu_stack
 
 from atom.model_ops.fused_moe import sp_mega_moe as fusion
 from atom.model_ops.fused_moe.sp_mega_moe import SPMegaMoE, TPMegaMoE, local_token_tile
@@ -41,23 +44,6 @@ def _layer(moe):
         reduce_results=False,
         prefix="experts",
     )
-
-
-def test_small_decode_batches_keep_the_native_moe():
-    """AITER's own resolver: at SP4, M3's MXFP4 SwiGLU MoE quantizes to FP4,
-    so MegaMoE runs, from 256 global tokens, 64 rows a rank. First in the
-    module, so that on a GPU host it imports the real MoE before any stub."""
-    resolver = require_gpu_stack("aiter.fused_moe")
-    if not hasattr(resolver, "resolve_activation_dtype"):
-        pytest.skip("AITER without resolve_activation_dtype")
-    from atom.model_ops import moe
-
-    layer = _layer(moe)
-    layer.quant_method.is_guinterleave = False
-    layer.w13_weight = torch.empty(1, dtype=moe.dtypes.fp4x2)
-    runtime = SimpleNamespace(cfg=SimpleNamespace(world_size=4))
-    backend = SPMegaMoE(runtime, layer, 1, None)
-    assert [backend.runs(r) for r in (1, 63, 64, 8192)] == [False, False, True, True]
 
 
 @pytest.mark.parametrize("use_mega", [False, True])
@@ -531,8 +517,10 @@ def test_tp_needs_the_mxfp8_shared_expert_kept_apart_and_unreduced(sp_modules):
 
 
 @pytest.fixture
-def tp_stubs(monkeypatch):
-    """Routing stand-ins for `TPMegaMoE.forward`; returns the capture switch."""
+def tp_stubs(monkeypatch, sp_modules):
+    """Routing stand-ins for `TPMegaMoE.forward`; returns the capture switch.
+    Takes `sp_modules` for the aiter it patches: the stand-in on a host
+    without one."""
     import aiter
 
     from atom.utils import forward_context

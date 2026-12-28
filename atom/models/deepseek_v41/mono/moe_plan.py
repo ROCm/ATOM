@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Every per-step decision of which K2b ug flags (UGF) and intermediate rows
 (MID) the ug stage writes and the down stage reads, defined once (DESIGN_v3
-4.9, I3), the way ``index_plan`` does the indexer's.
+4.9, I3), the way ``dsa_indexer.plan`` does the indexer's.
 
 The route table (``stage_route``) gives each expert with picks a slot of U, its
 picks a run from ``slot_first``, and, past one token tile, its picks tiles of
@@ -14,7 +14,7 @@ slots' flags (``polled_tile`` its tiles) before it reads their MID rows. Called
 by the kernel on traced Int32 and by the CPU property test on Python ints.
 """
 
-from atom.models.deepseek_v41.mono import index_plan as ip
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.plan.arith import sel
 from atom.mono.plan.execution import BLOCKS, XCDS
 

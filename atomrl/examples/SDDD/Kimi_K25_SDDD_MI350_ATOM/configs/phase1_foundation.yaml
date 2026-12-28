@@ -83,8 +83,6 @@ dataset:
   cache_dir: /dev/shm/atomrl_cache
 
 reward:
-  type: function
-  function: math_reward
   dataset: /dev/shm/kimi-mtp-dataset-phase1/train.jsonl
 
 eval:

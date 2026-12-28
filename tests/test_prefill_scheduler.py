@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Unit tests for PrefillScheduler — no GPU required.
 
-NOTE: All atom.* imports are deferred to inside fixtures/tests.
-test_mxfp4_moe_has_bias.py purges sys.modules["atom.*"] at collection time;
-top-level imports here would create a second copy of atom.model_engine.sequence
-and break SequenceStatus enum identity checks in test_scheduler.py.
+All atom.* imports are inside the fixtures and tests.
 """
 
 import pytest
@@ -123,7 +121,7 @@ def test_schedule_respects_max_num_seqs(seq_factory):
     s2.num_cached_tokens = 0
     sched.extend([s1, s2])
 
-    batch, seqs = sched.schedule()
+    batch, _ = sched.schedule()
     assert batch.total_seqs_num_prefill == 1
 
 

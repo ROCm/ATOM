@@ -1,7 +1,8 @@
 use super::{
     AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, EncodeConfig,
     FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
-    RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig,
+    RetryConfig, RouterConfig, RoutingMode, SessionAffinityConfig, TokenizerCacheConfig,
+    VllmKvConnector,
 };
 use crate::core::ConnectionMode;
 
@@ -45,6 +46,16 @@ impl RouterConfigBuilder {
 
     pub fn backend(mut self, backend: BackendType) -> Self {
         self.config.backend = backend;
+        self
+    }
+
+    pub fn vllm_kv_connector(mut self, connector: VllmKvConnector) -> Self {
+        self.config.vllm_kv_connector = connector;
+        self
+    }
+
+    pub fn vllm_moriio_peers(mut self, peers: Vec<super::VllmMoriioPeer>) -> Self {
+        self.config.vllm_moriio_peers = peers;
         self
     }
 
@@ -97,6 +108,11 @@ impl RouterConfigBuilder {
 
     pub fn policy(mut self, policy: PolicyConfig) -> Self {
         self.config.policy = policy;
+        self
+    }
+
+    pub fn session_affinity(mut self, session_affinity: SessionAffinityConfig) -> Self {
+        self.config.session_affinity = session_affinity;
         self
     }
 
@@ -383,6 +399,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn dp_aware_pools(mut self, pools: Vec<String>) -> Self {
+        self.config.dp_aware_pools = pools;
+        self
+    }
+
     pub fn kv_events(mut self, enable: bool) -> Self {
         self.config.kv_events = enable;
         self
@@ -400,6 +421,11 @@ impl RouterConfigBuilder {
 
     pub fn kv_storage_weight(mut self, weight: f64) -> Self {
         self.config.kv_storage_weight = weight;
+        self
+    }
+
+    pub fn kv_share_weight(mut self, weight: f64) -> Self {
+        self.config.kv_share_weight = weight;
         self
     }
 

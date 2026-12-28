@@ -153,6 +153,7 @@ def test_default_first_decode_keeps_ragged_shrink(mixed):
             )
         ),
         enforce_eager=True,
+        graphs_off=True,
     )
     batch = SimpleNamespace(
         req_ids=[3, 4],

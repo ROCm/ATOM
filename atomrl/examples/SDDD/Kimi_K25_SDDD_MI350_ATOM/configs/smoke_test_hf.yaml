@@ -47,10 +47,6 @@ quantization:
   rollout_correction:
     enabled: false
 
-reward:
-  type: function
-  function: math_reward
-
 checkpointing:
   checkpoint_dir: /dev/shm/checkpoints/smoke_test_hf
   save_steps: 9999

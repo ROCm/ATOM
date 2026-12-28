@@ -789,3 +789,170 @@ class TestNonReasoningOutputIsNotWithheld:
             out.extend(f.process(c))
         assert ("reasoning_content", "reasoning here") in out
         assert ("content", "final") in out
+
+
+class TestStopStringsEndTheAnswerNotTheReasoning:
+    """A client stop string in the reasoning is the model's own thinking; the
+    first one in the answer ends it, cut off with everything after it."""
+
+    K3 = (
+        "Reply <block>no</block>, so</block> it is.<|close|>think<|sep|>"
+        "<|open|>response<|sep|><block>no</block> trailing"
+    )
+    THINK = "Reply <block>no</block>, so it is.</think><block>no</block> trailing"
+
+    @pytest.mark.parametrize(
+        "source, text",
+        [("<|open|>think<|sep|>", K3), ("<think></think>", THINK)],
+        ids=["channel", "think"],
+    )
+    @pytest.mark.parametrize("chunk", [1, 3, 999])
+    def test_cut_in_the_answer_only(self, source, text, chunk):
+        dialect, _ = resolve_dialect(source)
+        channel = ReasoningChannel(
+            dialect=dialect, starts_open=True, stops=("</block>",)
+        )
+        filt = channel.stream()
+        segments = []
+        for i in range(0, len(text), chunk):
+            segments += filt.process(text[i : i + chunk])
+        segments += filt.flush(stopped=True)
+        reasoning = "".join(x for k, x in segments if k == "reasoning_content")
+        content = "".join(x for k, x in segments if k == "content")
+        assert "</block>" in reasoning and content == "<block>no"
+        assert filt.hit_stop
+        assert channel.split(text, stopped=True) == (reasoning, content)
+
+    def test_an_answer_with_no_reasoning_is_cut_too(self):
+        channel = ReasoningChannel(stops=("STOP", "END"))
+        filt = channel.stream()
+        out = filt.process("one ST") + filt.process("OP two END")
+        assert out == [("content", "one"), ("content", " ")]
+        assert filt.hit_stop and filt.flush(stopped=True) == []
+        assert filt.process("more") == []
+
+    @pytest.mark.parametrize("stop", [">", "|", "response", "close"])
+    def test_a_stop_inside_the_framing_does_not_cut(self, stop):
+        """K3.1 sends `<|open|>`, `response` and `<|sep|>` as separate tokens:
+        a stop is read on the answer once its framing is gone."""
+        dialect, _ = resolve_dialect("<|open|>think<|sep|>")
+        channel = ReasoningChannel(dialect=dialect, starts_open=True, stops=(stop,))
+        tokens = ["x", "<|close|>", "think", "<|sep|>", "<|open|>", "response"]
+        tokens += ["<|sep|>", "Hello there", "<|close|>", "response", "<|sep|>"]
+        filt = channel.stream()
+        segments = [e for t in tokens for e in filt.process(t)]
+        segments += filt.flush(stopped=True)
+        content = "".join(x for k, x in segments if k == "content")
+        expected = "Hello there".split(stop)[0]
+        assert content == expected
+        assert channel.split("".join(tokens), stopped=True)[1] == expected
+
+    @pytest.mark.parametrize("chunk", [1, 999])
+    def test_a_reply_replayed_from_the_channel_is_cut(self, chunk):
+        """K3 wrote its reply in the think channel and closed it as a reply:
+        the channel goes out again as content, which the stop cuts."""
+        dialect, _ = resolve_dialect("<|open|>think<|sep|>")
+        channel = ReasoningChannel(dialect=dialect, starts_open=True, stops=("X",))
+        text = "Answer X more<|close|>response<|sep|>"
+        filt = channel.stream()
+        out = [
+            e
+            for i in range(0, len(text), chunk)
+            for e in filt.process(text[i : i + chunk])
+        ]
+        out += filt.flush(stopped=True)
+        assert "".join(x for k, x in out if k == "content") == "Answer "
+        assert filt.hit_stop
+        assert channel.split(text, stopped=True) == ("Answer X more", "Answer ")
+
+    @pytest.mark.parametrize(
+        "source, openers, text",
+        [
+            (
+                "<|open|>think<|sep|>",
+                ("<|open|>tools<|sep|>", '<|open|>call tool="'),
+                (
+                    "x<|close|>think<|sep|><|open|>response<|sep|>Sure<|close|>"
+                    'response<|sep|><|open|>tools<|sep|><|open|>call tool="f"<|sep|>'
+                    '<|open|>argument key="a"<|sep|>x re. <<|close|>argument<|sep|>'
+                    "<|close|>call<|sep|>"
+                ),
+            ),
+            (
+                "<think></think>",
+                ("<tool_call>",),
+                (
+                    "x</think>Sure<tool_call>\n<function=f>\n<parameter=a>\nx re. <\n"
+                    "</parameter>\n</function>\n</tool_call>"
+                ),
+            ),
+        ],
+        ids=["k3", "qwen"],
+    )
+    @pytest.mark.parametrize("chunk", [1, 999])
+    @pytest.mark.parametrize("stop", ["<", "re.", "ur"])
+    def test_stops_are_not_read_in_a_tool_call(
+        self, source, openers, text, chunk, stop
+    ):
+        """Main matched stops as token ids, which a marker token never equals;
+        the answer's text ends where a tool call begins, so a stop in its
+        markup or its arguments does not cut it."""
+        dialect, _ = resolve_dialect(source)
+        channel = ReasoningChannel(
+            dialect=dialect, starts_open=True, stops=(stop,), tool_openers=openers
+        )
+        filt = channel.stream()
+        out = [
+            e
+            for i in range(0, len(text), chunk)
+            for e in filt.process(text[i : i + chunk])
+        ]
+        out += filt.flush(stopped=True)
+        streamed = "".join(x for k, x in out if k == "content")
+        assert streamed == channel.split(text, stopped=True)[1]
+        if stop == "ur":  # before the call, a stop still cuts
+            assert streamed == "S" and filt.hit_stop
+            return
+        assert streamed.startswith("Sure") and "x re. <" in streamed
+        assert not filt.hit_stop
+
+    @pytest.mark.parametrize("chunk", [1, 999])
+    def test_a_stop_does_not_span_a_reasoning_block(self, chunk):
+        """Answer text held as a stop's start goes out before the reasoning
+        after it: the two halves of `ab` are not one answer's text."""
+        dialect, _ = resolve_dialect("<think></think>")
+        channel = ReasoningChannel(dialect=dialect, stops=("ab",))
+        text = "a<think>r</think>b"
+        filt = channel.stream()
+        out = [
+            e
+            for i in range(0, len(text), chunk)
+            for e in filt.process(text[i : i + chunk])
+        ]
+        out += filt.flush(stopped=True)
+        assert "".join(x for k, x in out if k == "content") == "ab"
+        assert not filt.hit_stop
+        assert channel.split(text, stopped=True) == ("r", "ab")
+
+    def test_an_empty_stop_is_no_stop(self):
+        """As the engine drops one (it would match at once)."""
+        channel = ReasoningChannel(stops=("",))
+        assert channel.split("answer", stopped=True) == (None, "answer")
+
+    def test_the_stop_that_ends_first_cuts_whatever_the_chunking(self):
+        channel = ReasoningChannel(stops=("abcdef", "cd"))
+        for chunks in (["x abcdef"], ["x abcd", "ef"], list("x abcdef")):
+            filt = channel.stream()
+            out = [e for c in chunks for e in filt.process(c)]
+            out += filt.flush(stopped=True)
+            assert "".join(x for _, x in out) == "x ab"
+
+    def test_no_stop_in_the_answer_changes_nothing(self):
+        dialect, _ = resolve_dialect("<think></think>")
+        plain = ReasoningChannel(dialect=dialect, starts_open=True)
+        stopped = ReasoningChannel(dialect=dialect, starts_open=True, stops=("X",))
+        text = "think X</think>answer"
+        assert stopped.split(text, stopped=True) == plain.split(text, stopped=True)
+        filt = stopped.stream()
+        filt.read_whole_events(text, stopped=True)
+        assert not filt.hit_stop

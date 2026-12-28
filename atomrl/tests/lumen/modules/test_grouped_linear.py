@@ -292,3 +292,30 @@ class TestLumenGroupedLinearBenchmark:
         torch.cuda.synchronize()
         avg_ms = start.elapsed_time(end) / iters
         assert avg_ms > 0
+
+
+def test_forward_with_no_tokens_stays_on_the_autograd_graph():
+    """Every local expert got zero tokens: the empty output must still carry a grad_fn back to
+    the input, or the MoE combine all-to-all after it skips its backward on this EP rank only and
+    the EP group hangs. Built without __init__ (it needs Megatron's parallel state); forward reads
+    only the attributes set here."""
+    m = LumenGroupedLinear.__new__(LumenGroupedLinear)
+    torch.nn.Module.__init__(m)
+    m.num_gemms, m.out_features = 4, 64
+    m.use_bias, m.skip_bias_add = False, False
+    m.scaling_type, m.delay_wgrad, m.use_gemm_bf16 = "none", False, False
+    for i in range(4):
+        m.register_parameter(
+            f"weight{i}",
+            torch.nn.Parameter(
+                torch.randn(64, 32, device="cuda", dtype=torch.bfloat16)
+            ),
+        )
+    x = torch.randn(0, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    out, _ = m(x, [0, 0, 0, 0])
+
+    assert out.shape == (0, 64)
+    assert out.requires_grad and out.grad_fn is not None
+    out.sum().backward()
+    assert x.grad is not None and x.grad.shape == (0, 32)

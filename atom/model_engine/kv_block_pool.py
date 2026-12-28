@@ -124,8 +124,9 @@ class KVBlockPool(ABC):
         """How many of the first `n` of `block_ids` (distinct) are held."""
 
     @abstractmethod
-    def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
-        """Index `block_id` under the content hash of the tokens it now holds."""
+    def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
+        """Index `block_id` under the content hash of the tokens it now holds:
+        an `array("i")` slice or its int32 bytes, kept as `Block.token_bytes`."""
 
     @abstractmethod
     def clear_index(self) -> None:
@@ -159,6 +160,11 @@ class KVBlockPool(ABC):
     def free(self, block_id: int) -> None:
         """Drop one share of `block_id`."""
 
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` each of `block_ids`, in order."""
+        for block_id in block_ids:
+            self.free(block_id)
+
     # ------------------------------ raw units ------------------------------ #
     @abstractmethod
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None: ...
@@ -187,10 +193,11 @@ class KVBlockPool(ABC):
         """Make the longest leading run of `hashes` resident in this pool.
 
         `hashes` is a chain no local block is indexed under. A backend that
-        shares content copies what other pools hold into free blocks of this
-        one and indexes them, so the next `lookup` hits; the bytes are local
-        before this returns. `tokens_of(i)` is the tokens `hashes[i]` stands
-        for. Returns how many leading hashes are now resident.
+        shares content copies what other pools, or a store under them, hold
+        into free blocks of this one and indexes them, so the next `lookup`
+        hits; the bytes are local before this returns. `tokens_of(i)` is the
+        tokens `hashes[i]` stands for. Returns how many leading hashes are now
+        resident.
         """
         return 0
 
@@ -209,9 +216,19 @@ class KVBlockPool(ABC):
         """Whether a background copy for `owner` is still in flight."""
         return False
 
-    def poll_fetches(self) -> None:
+    def take_removals(self) -> list[tuple[str, list[int]]]:
+        """Blocks the backend found gone from a tier it does not evict itself,
+        since the last call: `(medium, hashes)` pairs for the event stream.
+        What the pool itself evicts is told through `on_evict`. Empty for a
+        backend with no such tier."""
+        return []
+
+    def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
         """Index what finished background copies brought in. Once per
-        scheduling pass, before any prefix walk."""
+        scheduling pass, before any prefix walk. For each owner whose copy
+        finished: which of the hashes it asked for are now indexed, by their
+        position among them."""
+        return []
 
     def take_block_copies(self) -> tuple[tuple[int, int], ...]:
         """Whole-block copies (source id, destination id) the batch being
@@ -292,8 +309,13 @@ def make_block_pool(
     protected_ratio: float = 0.5,
     reserve_null_block: bool = False,
     kv_connector: Any = None,
+    retain_waiting_prefix: bool = False,
 ) -> KVBlockPool:
-    """The scheduler-side pool: the connector's if it provides one, else ATOM's."""
+    """The scheduler-side pool: the connector's if it provides one, else ATOM's.
+
+    `retain_waiting_prefix` (decided in `Scheduler.__init__`) builds ATOM's
+    as a `RetainingBlockPool`; a connector's pool orders no claims, and the
+    scheduler then runs no retention."""
     if kv_connector is not None:
         pool = kv_connector.make_block_pool(
             config,
@@ -306,9 +328,9 @@ def make_block_pool(
         )
         if pool is not None:
             return pool
-    from atom.model_engine.block_pool import BlockPool
+    from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
 
-    return BlockPool(
+    return (RetainingBlockPool if retain_waiting_prefix else BlockPool)(
         num_blocks,
         on_evict=on_evict,
         cache_policy=cache_policy,

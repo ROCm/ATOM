@@ -30,8 +30,11 @@ def clock(monkeypatch):
     return now
 
 
-class LegConnector:
+class LegConnector(KVConnectorSchedulerBase):
     """Names each held request's legs; defers while it names any."""
+
+    is_producer = False
+    is_offload = False
 
     def __init__(self):
         self.legs: dict[int, tuple[str, ...]] = {}
@@ -41,6 +44,17 @@ class LegConnector:
 
     def deferring_legs(self, seq):
         return self.legs.get(seq.id, ())
+
+    def get_num_new_matched_tokens(self, seq):
+        return 0, False
+
+    def build_connector_meta(self):
+        return None
+
+    def update_state_after_alloc(self, seq): ...
+    def request_finished(self, seq): ...
+    def send_finished(self, req_id): ...
+    def source_blocks_released(self, seq): ...
 
 
 def scheduler_with_legs():

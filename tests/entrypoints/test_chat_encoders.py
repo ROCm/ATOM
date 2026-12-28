@@ -4,6 +4,7 @@
 """Tests for model-scoped custom chat encoder dispatch."""
 
 import pathlib
+from types import SimpleNamespace
 
 import pytest
 from jinja2 import TemplateError
@@ -22,6 +23,7 @@ from atom.entrypoints.openai.chat_encoders import (
     render_probe_prompt,
     resolve_reasoning_toggle,
     template_needs_tool_call_argument_strings,
+    template_sorts_tool_results,
     template_takes_mid_system,
 )
 from atom.entrypoints.openai.protocol import ChatMessage
@@ -506,3 +508,60 @@ class TestToolCallArgumentStrings:
             None, adapter, [msg], preserve_tool_call_arguments=preserve
         )
         assert out == "{'a': 1}"
+
+
+class TestTemplateSortsToolResults:
+    """Whether imaged tool results must be put in the template's order is the
+    template's to say: one that sorts them would swap their images."""
+
+    @staticmethod
+    def _tokenizer(sort):
+        def render(messages, **_kwargs):
+            results = [m for m in messages if m["role"] == "tool"]
+            if sort:
+                results.sort(key=lambda m: m["tool_call_id"])
+            return "".join(m["content"] for m in results)
+
+        return SimpleNamespace(apply_chat_template=render)
+
+    def test_a_sorting_template_says_so(self):
+        assert template_sorts_tool_results(self._tokenizer(sort=True))
+
+    def test_a_template_that_keeps_their_order_does_not(self):
+        assert not template_sorts_tool_results(self._tokenizer(sort=False))
+
+    def test_a_template_that_fails_leaves_results_as_sent(self):
+        def fail(*_args, **_kwargs):
+            raise ValueError("no tools here")
+
+        assert not template_sorts_tool_results(
+            SimpleNamespace(apply_chat_template=fail)
+        )
+
+    def test_a_template_that_breaks_leaves_results_as_sent_and_says_so(self, caplog):
+        """Not a template's refusal of tool turns: a bug in it, logged."""
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("template bug")
+
+        with caplog.at_level("WARNING"):
+            assert not template_sorts_tool_results(
+                SimpleNamespace(apply_chat_template=broken)
+            )
+        assert "tool-result order probe" in caplog.text
+
+    def test_the_arguments_go_in_the_form_requests_carry(self):
+        """A template that takes only string arguments (as Kimi-K3's
+        renders them) answers when asked with strings, not with a mapping."""
+        sorting = self._tokenizer(sort=True)
+
+        def strings_only(messages, **kwargs):
+            for message in messages:
+                for call in message.get("tool_calls") or ():
+                    if not isinstance(call["function"]["arguments"], str):
+                        raise TypeError("arguments must be a string")
+            return sorting.apply_chat_template(messages, **kwargs)
+
+        tokenizer = SimpleNamespace(apply_chat_template=strings_only)
+        assert template_sorts_tool_results(tokenizer, argument_strings=True)
+        assert not template_sorts_tool_results(tokenizer, argument_strings=False)

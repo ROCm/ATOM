@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``ArgmaxHead``: a greedy LM head. Per row of the step, the index of the largest logit of ``x @ W^T`` over a
 vocab-sharded bf16 weight (exact bf16 products, fp32 sums), the argmax taken across the TP ranks exactly; no logits
 leave the CTA that computed them.
@@ -53,7 +54,7 @@ order, so a logit can round to a different bf16 value: ids differ from such a re
 within about an ulp).
 
 **Sampling** (``sample``; ``key`` "bf16", no ``out``, a rank's ``n`` <= 65536: past 32768 the scans below run in two
-slices, ``SCAN_SLICES``): per row, temperature 0 keeps the greedy pick above; temperature T > 0 draws one id from
+slices, ``SCAN_SLICES``): per row, temperature 0 keeps the greedy pick above; temperature T > 0 samples one id from
 softmax(b / T) restricted to the top-p nucleus, b the bf16 logits.
 The nucleus is aiter's (FlashInfer's) rule, the one ATOM's sampler applies: id v is kept when the probability of the
 ids strictly more likely than v is below top_p (equal logits are all kept or all dropped). As b is bf16 and p a
@@ -70,15 +71,15 @@ monotone function of it, the nucleus is {v : key16(b_v) >= tau}, key16 the 16-bi
   (the exponential race: as Gumbel-max, with one log a candidate), and the best of the ids above B1, into every
   rank's ``<name>.h2``; (4) gathers those: a key of B1 is kept when the mass above B1 plus the mass of B1's keys
   above it is below top_p Z; the id = the best (score, id) over the kept keys and the ranks' bests above B1 (ties:
-  the lower id): the race's winner over the nucleus, a draw of the renormalized distribution. ``vals``: the
+  the lower id): the race's winner over the nucleus, a sample of the renormalized distribution. ``vals``: the
   smallest bf16 logit kept (-inf: every id).
 - U: Philox2x32-10, key = seed word 0, counter (id / 2 | row << 16, launch tag ^ seed word 1), one 32-bit word an id
-  (24 bits used). The launch tag is new every step and the same on every rank: every rank draws the same U, and
-  every rank's id is the same. Only the ids in B1 or above draw (and score) at all.
+  (24 bits used). The launch tag is new every step and the same on every rank: every rank samples the same U, and
+  every rank's id is the same. Only the ids in B1 or above sample (and score) at all.
 
-**Race rows** (``race``, with ``sample``): a row with T > 0 and top_p >= 1 (every id kept) is drawn in the dot's
+**Race rows** (``race``, with ``sample``): a row with T > 0 and top_p >= 1 (every id kept) is sampled in the dot's
 epilogue instead: each id's key is its race score s_v = b_v log2(e) / T - log2(E_v), E_v = -log2 U_v (U_v the same
-Philox word as above, as (k + 1/2) 2^-24 exactly: ``_exp_var``), whose argmax is the Gumbel-max draw from
+Philox word as above, as (k + 1/2) 2^-24 exactly: ``_exp_var``), whose argmax is the Gumbel-max sample from
 softmax(b / T) over the whole vocab. The task's best (key, id) per row then takes the greedy path (the waves,
 ``<name>.top``, the pick's reduction: ties to the lower id); its ``<name>.lg`` pairs are not written, the pick skips
 the scans, and ``vals`` is -inf (every id kept, as the scans give at top_p 1). The dot reads ``<name>.par`` into its
@@ -173,7 +174,7 @@ class _Plan:
         1  # x lands in this many K slices, one at a time (``ArgmaxHead.plan``: the fewest that fit the LDS)
     )
     race: bool = (
-        False  # ``sample``: rows with T > 0 and top_p >= 1 drawn in the dot's epilogue (module docstring)
+        False  # ``sample``: rows with T > 0 and top_p >= 1 sampled in the dot's epilogue (module docstring)
     )
     race_lg: bool = (
         False  # ``race="check"``: their ``<name>.lg`` pairs written too (a check's reference)
@@ -934,7 +935,7 @@ def _philox(c0, c1, key):
 def _race_key(v, word, gid):
     """The (score, id) of a token as one signed Int64 (larger: better; equal scores: the lower id): the exponential
     race, score = v / E with v its mass (``_mass_v``) and E = -log2 U, U = (word >> 8 + 1/2) 2^-24 in (0, 1) (an
-    exponential variable, scaled): argmax v / E draws id i with probability v_i / sum v, as the Gumbel-max
+    exponential variable, scaled): argmax v / E samples id i with probability v_i / sum v, as the Gumbel-max
     argmax (b / T - ln(-ln U)) does, with one log instead of two."""
     u = ((word >> 8) & 0xFFFFFF).to(fx.Float32) * fx.Float32(2.0**-24) + fx.Float32(
         2.0**-25
@@ -947,7 +948,7 @@ def _race_key(v, word, gid):
 
 
 def _races(t, top_p):
-    """A row drawn in the dot's epilogue (``race``): T > 0 and top_p >= 1 (the dot and the pick both decide by this)."""
+    """A row sampled in the dot's epilogue (``race``): T > 0 and top_p >= 1 (the dot and the pick both decide by this)."""
     return (t > fx.Float32(0.0)) & (top_p >= fx.Float32(1.0))
 
 
