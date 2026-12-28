@@ -31,6 +31,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.kernels.mqa_logits import qsa_flydsl_layout
 from aiter.ops.topk import top_k_per_row_prefill
 from aiter.ops.triton.utils.fast_launch import fast_launch
+from torch.cuda import get_device_properties
 
 from atom.model_ops.qwen4_exp.ops.qsa_gfx1250 import (
     qsa_gfx1250_supports,
@@ -352,9 +353,17 @@ def _table_width_bucket(width: int) -> int:
     return 1 << (max(int(width), 1) - 1).bit_length()
 
 
-def _use_l1_kv(*, is_decode: bool, kv_fp8: bool, num_cu: int, gfx: str) -> bool:
-    """Whether decode can reuse BF16 KV in L1 on the 80-CU gfx942 device."""
-    return is_decode and not kv_fp8 and num_cu == 80 and gfx == "gfx942"
+def _use_l1_kv(
+    *, is_decode: bool, kv_fp8: bool, device: torch.device | None = None
+) -> bool:
+    """Use physical device identity, not the CU_NUM occupancy override."""
+    if not is_decode or kv_fp8:
+        return False
+    properties = get_device_properties(device)
+    return (
+        properties.multi_processor_count == 80
+        and properties.gcnArchName.split(":", 1)[0] == "gfx942"
+    )
 
 
 def _kv_splits_heuristic(
@@ -367,6 +376,7 @@ def _kv_splits_heuristic(
     *,
     is_decode: bool = False,
     kv_fp8: bool = False,
+    device: torch.device | None = None,
 ) -> int:
     if topk < 512:
         return 1
@@ -377,16 +387,13 @@ def _kv_splits_heuristic(
         _use_l1_kv(
             is_decode=is_decode,
             kv_fp8=kv_fp8,
-            num_cu=num_cu,
-            gfx=get_gfx_runtime(),
+            device=device,
         )
         and T > 16
         and topk >= 1024
+        and base_ctas > 64
     ):
-        # MI308X BF16 decode/verify split policy. Small grids can remain below
-        # the two-warp threshold; _kernel_config still selects their geometry.
-        if base_ctas <= 64:
-            return _prev_pow2(min(16, max_kv_splits))
+        # Only the measured 8/4-split buckets override generic occupancy.
         if base_ctas <= 512:
             return _prev_pow2(min(8, max_kv_splits))
         return _prev_pow2(min(4, max_kv_splits))
@@ -2771,6 +2778,7 @@ def qsa_sparse_paged_gqa(
             logical_indices.shape[1],
             is_decode=is_decode,
             kv_fp8=kv_fp8,
+            device=q.device,
         )
     if kv_splits < 1 or kv_splits & (kv_splits - 1):
         raise ValueError("kv_splits must be a positive power of two")
@@ -2790,8 +2798,7 @@ def qsa_sparse_paged_gqa(
     use_l1_kv = _use_l1_kv(
         is_decode=is_decode,
         kv_fp8=kv_fp8,
-        num_cu=get_cu_num(),
-        gfx=get_gfx_runtime(),
+        device=q.device,
     )
     _sparse_paged_gqa[(q.shape[0], grid_y, kv_splits)](
         q,
