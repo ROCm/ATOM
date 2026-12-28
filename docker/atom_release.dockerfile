@@ -555,6 +555,31 @@ RUN if [ "${INSTALL_AGENTX_HARNESS}" = "1" ]; then \
         echo "========== Skipped agentx-harness (INSTALL_AGENTX_HARNESS=0) =========="; \
     fi
 
+# ========== atom-mono (precompiled gfx950 decode kernels for DeepSeek V4.1 Flash) ==========
+# The wheel must match this ATOM: a mismatch stops the V4.1 server at start, so the check
+# removes it and the image ships without it. `all` loads the extensions that are installed
+# and is a no-op when there are none. Turn off at run time with ATOM_EXTENSIONS= .
+ARG INSTALL_ATOM_MONO=1
+ARG ATOM_MONO_WHEEL_URL="https://github.com/ROCm/ATOM/releases/download/atom-mono-wheels/atom_mono-0.1.1.dev13%2Bg3a30b9657-py3-none-any.whl"
+ARG ATOM_MONO_SHA256="12da710433f031ae537537d661dee29b059fd8bf71154511ca7795f5f4453b3e"
+RUN if [ "${INSTALL_ATOM_MONO}" = "1" ]; then \
+        echo "========== [ATOM] Install atom-mono =========="; \
+        whl="/tmp/$(basename "${ATOM_MONO_WHEEL_URL}" | sed 's/%2B/+/')"; \
+        if curl -fSL --retry 3 "${ATOM_MONO_WHEEL_URL}" -o "${whl}" && \
+            echo "${ATOM_MONO_SHA256}  ${whl}" | sha256sum -c - && \
+            "${VENV_PYTHON}" -m pip install --no-cache-dir --no-deps "${whl}" && \
+            "${VENV_PYTHON}" /app/ATOM/docker/check_atom_mono.py; then \
+            echo "atom-mono enabled"; \
+        else \
+            echo "WARNING: atom-mono NOT installed: missing, or it does not match this ATOM"; \
+            "${VENV_PYTHON}" -m pip uninstall -y atom-mono; \
+        fi; \
+        rm -f "${whl}"; \
+    else \
+        echo "========== Skipped atom-mono (INSTALL_ATOM_MONO=0) =========="; \
+    fi
+ENV ATOM_EXTENSIONS=all
+
 # ========== Final stack validation ==========
 # pip check ignores one known conflict: atom wants prometheus_client>=0.25,
 # lmcache caps it.
