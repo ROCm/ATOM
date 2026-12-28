@@ -2096,20 +2096,23 @@ Common diagnostics:
   `block_regions`, or startup rejected incomplete PAGE/SLOT geometry, PP, or
   an invalid staging count. Treat startup exceptions as
   configuration errors; do not force PAGE-only stateful operation.
-- **`SLOT sidecar load failed` with `reason=sidecar_unavailable`:** PAGE may
-  exist, but the boundary is not restorable. Expected causes include a failed
-  earlier sidecar save and scheduler restart (version-1 discovery is
-  session-local). Recompute is the correct outcome.
+- **`SLOT sidecar load failed` with `reason=sidecar_unavailable`:** PAGE was
+  loaded, but the tier has evicted the boundary's sidecar, or the sidecar failed
+  validation and was dropped. Recompute is the correct outcome. (A boundary whose
+  sidecar save failed, or that an earlier scheduler stored, is not offered for a
+  load at all: version-1 discovery is session-local.)
 - **Fingerprint, TP, boundary, payload-size, or CRC failure:** the object is
   stale, from different geometry/rank, truncated, or corrupt. Start a fresh
   cache generation; do not bypass validation.
 - **`SLOT sidecar load failed` with `reason=staging_or_submission`, or `SLOT
-  sidecar save failed` with `reason=no_staging_row`:** all full-SLOT rows are
-  reserved; `held_by` says by what (`loads`, `saves` or `loads+saves`). PAGE save
-  can still succeed, but no sidecar commit occurs; load recomputes. A load that
-  its executor refused has the same reason and `held_by=none`. Saves refused with
-  `held_by=loads` need a second row. Increase `OFFLOAD_SLOT_STAGING_SLOTS` only
-  after accounting for `slot_bytes × staging_slots` HBM.
+  sidecar save failed` with `reason=no_staging_row`:** no full-SLOT row is free;
+  `held_by` says what holds them (`loads`, `saves` or `loads+saves`). PAGE save
+  can still succeed, but no sidecar commit occurs; load recomputes. Saves refused
+  with `held_by=loads` need a second row. Increase `OFFLOAD_SLOT_STAGING_SLOTS`
+  only after accounting for `slot_bytes × staging_slots` HBM. `held_by=none` on
+  one line after another means that the rows are quarantined (`quarantined SLOT`
+  in the log): they do not come back, so restart the worker. A single one is a
+  row that was just given back, or a load that its executor refused.
 - **`reason=stateful_nonzero_hbm_floor` in debug load-skip logs:** version 1
   intentionally skips a stateful LMCache load when allocation found a partial
   HBM prefix. This is a correctness guard, not a storage miss.

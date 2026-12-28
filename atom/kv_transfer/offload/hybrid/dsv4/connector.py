@@ -167,15 +167,13 @@ class _SlotLoadReservation:
         self.staging_id = staging_id
         # False once a restore's GPU completion was not confirmed.
         self.reusable = True
-        # `id` of every load not yet terminal, each taken out once. A count would
-        # go wrong when `submit` raises after it queued the load, which then runs.
-        self.pending: set[int] = set()
+        self.num_pending = 0  # its loads that are not terminal yet
         self.reserved_at = time.monotonic()
         self.num_steps = 0
         self.num_loads = 0
 
     def join(self, loads: list[LMCacheReqMeta]) -> None:
-        self.pending.update(id(req) for req in loads)
+        self.num_pending += len(loads)
         self.num_steps += 1
         self.num_loads += len(loads)
 
@@ -617,6 +615,31 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             getattr(cfg, "retrieve_locations", None),
         )
 
+    @staticmethod
+    def _submit(executor, fn, *args) -> None:
+        """`executor.submit`, but a job it raises for never runs.
+
+        `ThreadPoolExecutor.submit` queues the job before it starts a thread for
+        it, which the OS may refuse. The queued job would then still run on a later
+        thread, when it was reported failed and its row and blocks are another
+        request's. Whoever takes `claim` first decides: the job as it starts, or
+        the refusal. A job that had started reports for itself; no raise then.
+        """
+        claim = threading.Lock()
+
+        def run(*args) -> None:
+            if claim.acquire(blocking=False):
+                fn(*args)
+
+        try:
+            executor.submit(run, *args)
+        except Exception:
+            if claim.acquire(blocking=False):
+                raise
+            logger.warning(
+                "LMCache offload: submit raised for a job that runs", exc_info=True
+            )
+
     # -- per-step (RPC thread): enqueue PAGE work, snapshot SLOT ----------
     def start_load_kv(self, metadata) -> None:
         if not isinstance(metadata, LMCacheOffloadMetadata):
@@ -666,7 +689,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
         for req, reservation in reserved_loads:
             try:
-                self._load_executor.submit(
+                self._submit(
+                    self._load_executor,
                     self._guard,
                     "load",
                     self._do_load_req,
@@ -723,7 +747,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                         self._finish_rejected_save(req, None, slot_snapshot)
                         continue
                 try:
-                    self._save_executor.submit(
+                    self._submit(
+                        self._save_executor,
                         self._run_save_req,
                         req,
                         producer_event,
@@ -883,31 +908,31 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
     def _finish_slot_load_reservation(
         self,
-        req: LMCacheReqMeta,
+        req_id,
         reservation: _SlotLoadReservation | None,
         *,
         reusable: bool,
     ) -> bool:
-        """Take the terminal `req` off its row; the last load gives the row back."""
+        """Take a terminal load off its row; the last one gives the row back."""
         if reservation is None:
             return reusable
         with self._lock:
-            reservation.pending.remove(id(req))
+            reservation.num_pending -= 1
             reservation.reusable = reservation.reusable and reusable
-            if reservation.pending:
+            if reservation.num_pending:
                 return reusable
             self._slot_load_rows = tuple(
                 row for row in self._slot_load_rows if row is not reservation
             )
             if reservation.reusable:
                 released = self._release_slot_staging(
-                    req.req_id,
+                    req_id,
                     reservation.staging_id,
                     operation="load",
                 )
             else:
                 self._quarantine_slot_staging(
-                    req.req_id,
+                    req_id,
                     reservation.staging_id,
                     operation="load",
                 )
@@ -929,7 +954,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         *,
         held_by: str = "none",
     ) -> None:
-        self._finish_slot_load_reservation(req, reservation, reusable=True)
+        self._finish_slot_load_reservation(req.req_id, reservation, reusable=True)
         self._lookup_unpin(req.req_id)
         self._complete_load(req, succeeded=False)
         slot_spec = getattr(req, "slot_load_spec", None)
@@ -1419,12 +1444,6 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         slot_reservation: _SlotLoadReservation | None,
         producer_event,
     ) -> None:
-        if slot_reservation is not None:
-            with self._lock:
-                if id(req) not in slot_reservation.pending:
-                    # `submit` raised after it queued this load: it was reported
-                    # failed there, and may hold neither the row nor its blocks.
-                    return
         loaded = False
         staging_reusable = True
         slot_spec = getattr(req, "slot_load_spec", None)
@@ -1467,7 +1486,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             loaded = False
         finally:
             if not self._finish_slot_load_reservation(
-                req,
+                req.req_id,
                 slot_reservation,
                 reusable=staging_reusable,
             ):
