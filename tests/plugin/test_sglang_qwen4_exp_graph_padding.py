@@ -1409,7 +1409,7 @@ def _flydsl_gate_env(monkeypatch, tp=4, arch=True):
     widths = (1027, 2051, 3075, 4099) if arch else ()
     monkeypatch.setattr(qsa_attention, "qsa_sparse_prefill_widths", lambda: widths)
     monkeypatch.setattr(
-        qsa_attention,
+        qsa_attention.aiter_qsa,
         "qsa_sparse_prefill_supports_shape",
         lambda heads, kv_heads, head_dim: arch
         and (heads, kv_heads, head_dim)

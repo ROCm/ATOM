@@ -575,9 +575,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where its public shape, selection-width and byte-span queries allow it.
     # Includes Qwen4-35B-A3B TP1/2/4 and Qwen3.8-Flash-Next TP1 (24Q/2KV).
     # Other steps keep qsa_sparse_paged_gqa. On by default; 0 / false / off
-    # disables. qsa_attention imports the queries at module level: AITER must
-    # provide qsa_sparse_prefill_supports_shape as well as the selection
-    # queries from ROCm/aiter#8083, whether this flag is on or off.
+    # disables. Using FlyDSL prefill requires AITER's public
+    # qsa_sparse_prefill_supports_shape API in addition to the selection
+    # queries from ROCm/aiter#8083; native serving and flag-off do not query it.
     "ATOM_QSA_FLYDSL_ATTN": lambda: _flag_env("ATOM_QSA_FLYDSL_ATTN", "1"),
     # Split the routed experts by phase: FlyDSL fused_moe on prefill, the Triton
     # /gluon GUGU kernel on decode. Needs ATOM_USE_TRITON_MOE=1 (it narrows that
