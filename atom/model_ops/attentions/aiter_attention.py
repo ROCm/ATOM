@@ -332,10 +332,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     model_runner.block_size,
                 )
         super().__init__(model_runner)
-        # Muse FP8 reads the cache through unified_attention, whose block table is in kernel pages (block_size // block_ratio
-        # tokens each): keep a persistent expansion of block_tables, refreshed outside the CUDA graph like kv_indices.
+        # The cache is paged in kernel pages (block_size // block_ratio tokens each), and so is every table its kernels
+        # read -- pa_decode, run_pa_fwd_asm, unified_attention, cp_mha_gather_cache, Muse FP8's own attention -- while
+        # block_tables stays in scheduler blocks. Whenever the two differ, keep a persistent expansion of block_tables,
+        # refreshed outside the CUDA graph like kv_indices; the attention reads it as `page_tables`.
         self._muse_page_tables = None
-        if self.block_ratio > 1 and self._muse_fp8_cache():
+        if self.block_ratio > 1:
             self._muse_page_tables = torch.zeros(
                 (self.max_bs, self.block_table_cols * self.block_ratio),
                 dtype=torch.int32,
@@ -350,7 +352,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._swa_map = None
         self._muse_page_tables_swa = None
         self._swa_slots = None
-        if self._muse_page_tables is not None:
+        if self._muse_page_tables is not None and self._muse_fp8_cache():
             reason = swa_hybrid_reason(model_runner.config)
             self._swa_hybrid = reason is None
             if getattr(model_runner, "rank", 0) == 0:

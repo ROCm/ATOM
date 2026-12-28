@@ -572,7 +572,7 @@ class PagedAttentionImpl(nn.Module):
             v_cache_gather = v_cache
             block_size = k_cache.shape[1]
 
-        block_tables = attn_metadata.block_tables
+        block_tables = self._page_tables(attn_metadata)
         per_token_quant = (
             self.kv_cache_dtype.startswith("fp8")
             and k_scale is not None
@@ -609,6 +609,16 @@ class PagedAttentionImpl(nn.Module):
         n, nh, head_dim, block_size = v_cache.shape
         x = int(k_cache.shape[-1])
         return v_cache.view(n, nh, block_size // x, head_dim, x)
+
+    @staticmethod
+    def _page_tables(attn_metadata) -> torch.Tensor:
+        """The step's block tables in the cache's own pages, which is what every
+        paged kernel here indexes. ``block_tables`` is in scheduler blocks; when
+        one spans several pages (``block_ratio > 1``, e.g. ``--block-size 64``
+        over 16-token pages) the builder publishes the expansion as
+        ``page_tables``."""
+        pages = getattr(attn_metadata, "page_tables", None)
+        return attn_metadata.block_tables if pages is None else pages
 
     def _shuffle_v_for_flydsl(self, v_cache, k_cache):
         # FlyDSL on gfx1250 reads a 4D V as the plain layout; this cache is
@@ -652,7 +662,7 @@ class PagedAttentionImpl(nn.Module):
                 q=q,
                 k_cache=k_cache,
                 v_cache=self._shuffle_v_for_flydsl(v_cache, k_cache),
-                block_tables=attn_metadata.block_tables,
+                block_tables=self._page_tables(attn_metadata),
                 context_lens=attn_metadata.context_lens,
                 max_seqlen_q=attn_metadata.max_seqlen_q,
                 max_context_partition_num=dense_decode_splits(
@@ -709,7 +719,7 @@ class PagedAttentionImpl(nn.Module):
             causal=True,
             alibi_slopes=None,
             window_size=sliding_window,
-            block_table=attn_metadata.block_tables,
+            block_table=self._page_tables(attn_metadata),
             softcap=0,
             q_descale=None,
             k_descale=self.kv_scale,
@@ -761,7 +771,7 @@ class PagedAttentionImpl(nn.Module):
             k_cache=k_cache,
             v_cache=self._shuffle_v_for_flydsl(v_cache, k_cache),
             context_lens=attn_metadata.context_lens,
-            block_tables=attn_metadata.block_tables,
+            block_tables=self._page_tables(attn_metadata),
             softmax_scale=self.scale,
             max_seqlen_q=attn_metadata.max_seqlen_q,
             max_context_partition_num=max_context_partition_num,
@@ -802,7 +812,7 @@ class PagedAttentionImpl(nn.Module):
             q=q,
             k_cache=k_cache,
             v_cache=v_cache,
-            block_tables=attn_metadata.block_tables,
+            block_tables=self._page_tables(attn_metadata),
             context_lens=attn_metadata.context_lens,
             k_scale=k_scale,
             v_scale=v_scale,
@@ -1098,7 +1108,7 @@ class PagedAttentionImpl(nn.Module):
             causal=True,
             alibi_slopes=None,
             window_size=sliding_window,
-            block_table=attn_metadata.block_tables,
+            block_table=self._page_tables(attn_metadata),
             softcap=0,
             q_descale=None,
             k_descale=self.kv_scale,
