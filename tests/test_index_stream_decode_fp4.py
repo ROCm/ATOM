@@ -71,6 +71,9 @@ def operands(fp4, rows=ROWS):
     }
 
 
+SAID = ("group", "block_rows")  # by keyword
+
+
 def slots(rows=ROWS):
     sizes = (4000, REQUESTS + 1, rows, rows + 1, rows * 2048)
     return tuple(torch.zeros(size, dtype=torch.int32) for size in sizes)
@@ -104,6 +107,23 @@ def test_what_is_not_taken_is_named(fp4, change, why):
 def test_a_server_can_hold_one_workspace_for_all_steps(fp4):
     sizes = [fp4.workspace_elements(rows) for rows in range(1, fp4.MAX_ROWS + 1)]
     assert sizes == sorted(sizes)
+
+
+def test_a_step_launches_what_install_has_loaded(fp4, monkeypatch):
+    """Nothing is left to be loaded in a step, which may be recorded."""
+    loaded, launched = [], []
+    load = lambda path, symbol, device: loaded.append((path, symbol)) or loaded[-1]
+    monkeypatch.setattr(fp4.stream_gemm, "_load", load)
+    monkeypatch.setattr(fp4, "_build", lambda group, extra: f"{group} rows")
+    monkeypatch.setattr(fp4.stream_gemm, "_launch", lambda f, *_: launched.append(f))
+    fp4._function.cache_clear()
+    fp4.install(torch.device("cuda", 0), GROUP)
+    before = list(loaded)
+    step = operands(fp4)
+    arguments = [value for name, value in step.items() if name not in SAID]
+    fp4.topk_decode_fp4(*arguments, **{name: step[name] for name in SAID})
+    fp4._function.cache_clear()
+    assert loaded == before == launched and len(before) == len(fp4._KERNELS)
 
 
 def test_the_launches_of_a_step(modules, fp4, monkeypatch):

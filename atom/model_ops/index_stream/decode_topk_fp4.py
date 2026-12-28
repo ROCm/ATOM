@@ -81,7 +81,7 @@ def install(device: torch.device, group: int) -> None:
     recorded; nothing on a GPU they do not serve."""
     if stream_gemm._gfx950_256():
         for kernel in _KERNELS:
-            _function(kernel, group, device.index or 0)
+            _function(kernel, group, device.index or 0, ())
 
 
 def _workspace(rows: int) -> dict[str, int]:
