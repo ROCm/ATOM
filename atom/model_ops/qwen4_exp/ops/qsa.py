@@ -113,6 +113,18 @@ def _e8m0_value_hi(e):
 
 
 @triton.jit
+def _store_fp8_row(
+    cache_ptr, scale_ptr, cache_offset, scale_offset, x, mask, FP8_MAX_C: tl.constexpr
+):
+    """One FP8 cache row of FP32 `x` (zero where `mask` is off) and its FP32
+    scale, the row amax / FP8 max."""
+    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1.0e-12)
+    y = tl.clamp(x * (FP8_MAX_C / amax), -FP8_MAX_C, FP8_MAX_C)
+    tl.store(cache_ptr + cache_offset, y.to(cache_ptr.dtype.element_ty), mask=mask)
+    tl.store(scale_ptr + scale_offset, amax / FP8_MAX_C)
+
+
+@triton.jit
 def _qsa_store_rows_fp8_kernel(
     cache_ptr,
     scale_ptr,
@@ -153,14 +165,9 @@ def _qsa_store_rows_fp8_kernel(
         mask=dims < HEAD_DIM,
         other=0.0,
     ).to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1.0e-12)
-    y = tl.clamp(x * (FP8_MAX_C / amax), -FP8_MAX_C, FP8_MAX_C)
-    tl.store(
-        cache_ptr + cache_offset,
-        y.to(cache_ptr.dtype.element_ty),
-        mask=dims < HEAD_DIM,
+    _store_fp8_row(
+        cache_ptr, scale_ptr, cache_offset, scale_offset, x, dims < HEAD_DIM, FP8_MAX_C
     )
-    tl.store(scale_ptr + scale_offset, amax / FP8_MAX_C)
     if HAS_SECOND:
         x = tl.load(
             second_values_ptr
@@ -170,14 +177,15 @@ def _qsa_store_rows_fp8_kernel(
             mask=dims < HEAD_DIM,
             other=0.0,
         ).to(tl.float32)
-        amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1.0e-12)
-        y = tl.clamp(x * (FP8_MAX_C / amax), -FP8_MAX_C, FP8_MAX_C)
-        tl.store(
-            second_cache_ptr + cache_offset,
-            y.to(second_cache_ptr.dtype.element_ty),
-            mask=dims < HEAD_DIM,
+        _store_fp8_row(
+            second_cache_ptr,
+            second_scale_ptr,
+            cache_offset,
+            scale_offset,
+            x,
+            dims < HEAD_DIM,
+            FP8_MAX_C,
         )
-        tl.store(second_scale_ptr + scale_offset, amax / FP8_MAX_C)
 
 
 @triton.jit
@@ -525,6 +533,72 @@ def qsa_compressed_slots(
 
 
 @triton.jit
+def _interleaved_mrope_axis(freq, SECTION_H: tl.constexpr, SECTION_W: tl.constexpr):
+    """The position axis (0 T, 1 H, 2 W) of each frequency of interleaved
+    mRoPE: H and W take every third frequency inside their sections."""
+    axis = tl.where((freq % 3 == 1) & (freq < 3 * SECTION_H), 1, 0)
+    return tl.where((freq % 3 == 2) & (freq < 3 * SECTION_W), 2, axis)
+
+
+@triton.jit
+def _mrope_cos_sin(cos_ptr, sin_ptr, position, freq, ROTARY_DIM: tl.constexpr, x):
+    """The cos / sin of each frequency at its axis' position, rounded to
+    `x`'s (the activation's) dtype, as MRotaryEmbedding/HF cast them."""
+    half = ROTARY_DIM // 2
+    cos = tl.load(cos_ptr + position * half + freq).to(x.dtype).to(tl.float32)
+    sin = tl.load(sin_ptr + position * half + freq).to(x.dtype).to(tl.float32)
+    return cos, sin
+
+
+@triton.jit
+def _rotate_mrope(x, y, cos, sin, dims, ROTARY_DIM: tl.constexpr):
+    """Partial NeoX RoPE of one head: `x` in the activation dtype, `y` its
+    rotation partner (dim d +/- ROTARY_DIM / 2) in FP32, the result in `x`'s
+    dtype. Each product is rounded to the activation dtype, as
+    MRotaryEmbedding/HF do; keeping those roundings matters near
+    cancellation in BF16."""
+    half = ROTARY_DIM // 2
+    y = tl.where(dims < half, -y, y)
+    xc = (x.to(tl.float32) * cos).to(x.dtype).to(tl.float32)
+    ys = (y * sin).to(x.dtype).to(tl.float32)
+    return tl.where(dims < ROTARY_DIM, (xc + ys).to(x.dtype), x)
+
+
+@triton.jit
+def _gemma_norm_mrope_head(
+    src,
+    weight_ptr,
+    eps,
+    cos_ptr,
+    sin_ptr,
+    positions_ptr,
+    pos_axis_stride,
+    token_offset,
+    dims,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    SECTION_H: tl.constexpr,
+    SECTION_W: tl.constexpr,
+):
+    """Gemma RMSNorm (`1 + weight`) of the head at `src`, rounded to its
+    dtype, then partial interleaved mRoPE at the token's positions: axis `a`
+    of the token at `positions_ptr + a * pos_axis_stride + token_offset`."""
+    dmask = dims < HEAD_DIM
+    x = tl.load(src + dims, mask=dmask, other=0.0).to(tl.float32)
+    w = tl.load(weight_ptr + dims, mask=dmask, other=0.0).to(tl.float32) + 1.0
+    rstd = tl.rsqrt(tl.sum(x * x, 0) / HEAD_DIM + eps)
+    normed = (x * rstd * w).to(src.dtype.element_ty)
+    half = ROTARY_DIM // 2
+    freq = dims % half
+    axis = _interleaved_mrope_axis(freq, SECTION_H, SECTION_W)
+    position = tl.load(positions_ptr + axis * pos_axis_stride + token_offset)
+    cos, sin = _mrope_cos_sin(cos_ptr, sin_ptr, position, freq, ROTARY_DIM, normed)
+    paired = tl.where(dims < half, dims + half, dims - half)
+    partner = tl.gather(normed, paired, axis=0).to(tl.float32)
+    return _rotate_mrope(normed, partner, cos, sin, dims, ROTARY_DIM)
+
+
+@triton.jit
 def _qsa_mrope_kernel(
     q_ptr,
     k_ptr,
@@ -563,27 +637,34 @@ def _qsa_mrope_kernel(
     half = ROTARY_DIM // 2
     freq = dims % half
     if INTERLEAVED:
-        axis = tl.where((freq % 3 == 1) & (freq < 3 * SECTION_H), 1, 0)
-        axis = tl.where((freq % 3 == 2) & (freq < 3 * SECTION_W), 2, axis)
+        axis = _interleaved_mrope_axis(freq, SECTION_H, SECTION_W)
     else:
         axis = tl.where(
             freq < SECTION_T, 0, tl.where(freq < SECTION_T + SECTION_H, 1, 2)
         )
     position = tl.load(pos_ptr + axis * pos_axis_stride + token * pos_token_stride)
-    # MRotaryEmbedding/HF cast frequencies and EACH product to the activation
-    # dtype. Keeping those roundings is important near cancellation in BF16.
-    cos = tl.load(cos_ptr + position * half + freq).to(x.dtype).to(tl.float32)
-    sin = tl.load(sin_ptr + position * half + freq).to(x.dtype).to(tl.float32)
+    cos, sin = _mrope_cos_sin(cos_ptr, sin_ptr, position, freq, ROTARY_DIM, x)
     paired = tl.where(dims < half, dims + half, dims - half)
     y = tl.load(src + paired, dims < ROTARY_DIM, other=0).to(tl.float32)
-    y = tl.where(dims < half, -y, y)
-    xc = (x.to(tl.float32) * cos).to(x.dtype).to(tl.float32)
-    ys = (y * sin).to(x.dtype).to(tl.float32)
-    result = tl.where(dims < ROTARY_DIM, (xc + ys).to(x.dtype), x)
+    result = _rotate_mrope(x, y, cos, sin, dims, ROTARY_DIM)
     tl.store(dst + dims, result, dims < HEAD_DIM)
 
 
 _qsa_mrope = fast_launch(_qsa_mrope_kernel, by_specialization=True)
+
+
+def rope_axis_stride(positions: torch.Tensor, num_tokens: int) -> int:
+    """The stride between the T / H / W rows of `(3, num_tokens)` positions,
+    0 where every axis reads the one row of `(num_tokens,)` or `(1,
+    num_tokens)` positions. Refuses any other shape, and positions shorter
+    than the tokens (longer ones are fine)."""
+    if positions.ndim not in (1, 2) or (
+        positions.ndim == 2 and positions.shape[0] not in (1, 3)
+    ):
+        raise ValueError("QSA positions must be [tokens], [1, tokens] or [3, tokens]")
+    if positions.shape[-1] < num_tokens:
+        raise ValueError("QSA positions are shorter than Q/K")
+    return positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
 
 
 def qsa_apply_mrope(
@@ -615,15 +696,7 @@ def qsa_apply_mrope(
         return out_q, out_k
     rotary_dim = rotary_emb.rotary_dim
     sections = getattr(rotary_emb, "mrope_section", None) or [rotary_dim // 2, 0, 0]
-    if positions.ndim not in (1, 2) or (
-        positions.ndim == 2 and positions.shape[0] not in (1, 3)
-    ):
-        raise ValueError("QSA positions must be [tokens], [1, tokens] or [3, tokens]")
-    if positions.shape[-1] < tokens:
-        raise ValueError("QSA positions are shorter than Q/K")
-    axis_stride = (
-        positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
-    )
+    axis_stride = rope_axis_stride(positions, tokens)
     kv_heads = k.shape[1] if k is not None else 0
     _qsa_mrope[(tokens * (heads + kv_heads),)](
         q,

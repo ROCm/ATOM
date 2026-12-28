@@ -33,7 +33,7 @@ def _make_method(
     monkeypatch.setattr(
         moe_mod, "get_current_atom_config", lambda: SimpleNamespace(eplb_enable=False)
     )
-    monkeypatch.setattr(moe_mod, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(moe_mod, "get_gfx_runtime", lambda: gfx)
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE", use_triton)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE_DECODE", decode_flag)
@@ -126,7 +126,7 @@ def test_mega_backend_keeps_decode_triton_off(monkeypatch):
     monkeypatch.setattr(
         moe_mod, "get_current_atom_config", lambda: SimpleNamespace(eplb_enable=False)
     )
-    monkeypatch.setattr(moe_mod, "get_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(moe_mod, "get_gfx_runtime", lambda: "gfx1250")
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE", True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE_DECODE", True)

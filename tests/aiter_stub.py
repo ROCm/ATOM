@@ -294,6 +294,11 @@ def _external_module_attributes(name: str) -> dict[str, object]:
             "QuantType": QuantType,
             "dtypes": dtypes,
         },
+        # The stand-in GPU is a gfx942, as ``dtypes.fp8`` above says: 64 KiB of
+        # LDS, read at import by fla_ops' shared-memory gate.
+        "aiter.jit.utils.chip_info": {
+            "get_lds_capacity_bytes": lambda _gfx: 64 * 1024,
+        },
         "aiter.jit.utils.torch_guard": {
             "torch_compile_guard": _identity_decorator,
         },
