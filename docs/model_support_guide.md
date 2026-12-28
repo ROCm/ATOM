@@ -236,6 +236,13 @@ def load_model(
    - For speculative decoding (`spec_decode=True`), MTP layer weights are rewritten via `rewrite_spec_layer_name()`.
    - Shared expert fusion: when enabled, `mlp.shared_experts` is remapped to `mlp.experts.<n_routed_experts>` so the shared expert is loaded as the last expert in the `FusedMoE` module.
 
+   The SGLang Qwen4Exp wrapper loads into its Native `atom_lm`, so rewriting,
+   packed-module groups, expert loaders and skip prefixes come from the model
+   that owns the parameters. In particular, BF16 stacked experts use Native's
+   `w13_weight`/`w2_weight` rewrites, and a missing vision tower skips
+   `model.visual.*` before materialization. The separate prepare-time mapper
+   still adapts quantization names; it is not applied again during loading.
+
 3. **Packed module resolution:** The `packed_modules_mapping` dict on each model class defines how HuggingFace checkpoint weight names map to ATOM's fused parameter names. For example, Llama maps:
    ```python
    "q_proj": ("qkv_proj", "q"),
