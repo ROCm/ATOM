@@ -14,6 +14,7 @@ import torch
 from atom.models.deepseek_v41.mono.gfx1250 import abi, xnack
 from atom.models.deepseek_v41.mono.gfx1250.config import (
     config_refusal,
+    engram_refusal,
     step_objects_refusal,
 )
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
@@ -44,12 +45,7 @@ def refusal(atom_config, drafter=None) -> str | None:
         # The step drafts and verifies inside the kernel, without the q the
         # ratio verify of a step it does not serve would read.
         return "lossless speculative sampling (the kernel's draft publishes no q)"
-    if why is None and atom_config.load_dummy:
-        return "dummy weights (no Engram tables to look up)"
-    if why is None and not (envs.ATOM_ENGRAM_UVA and envs.ATOM_ENGRAM_OVERLAP):
-        # The step's own lookup reads the history snapshot of the device staging.
-        return "ATOM_ENGRAM_UVA=0 or ATOM_ENGRAM_OVERLAP=0 (no Engram staging on the device)"
-    return why
+    return why if why is not None else engram_refusal(atom_config)
 
 
 def host_refusal(atom_config) -> str | None:

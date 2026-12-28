@@ -162,6 +162,16 @@ def _step_checks(atom_config) -> list[tuple[bool, str]]:
     ]
 
 
+def engram_refusal(atom_config) -> str | None:
+    """Why the step's own Engram lookup would have nothing to read, or None."""
+    if atom_config.load_dummy:
+        return "dummy weights (no Engram tables to look up)"
+    if not (envs.ATOM_ENGRAM_UVA and envs.ATOM_ENGRAM_OVERLAP):
+        # the lookup reads the history snapshot of the device staging
+        return "ATOM_ENGRAM_UVA=0 or ATOM_ENGRAM_OVERLAP=0 (no Engram staging on the device)"
+    return None
+
+
 def config_refusal(atom_config, dims) -> str | None:
     """Why this deployment cannot run the single-launch step, or None."""
     tp_why = _abi.tp_refusal(int(atom_config.tensor_parallel_size))
@@ -183,8 +193,9 @@ def config_refusal(atom_config, dims) -> str | None:
 
 def keeps_gtt_over_nodes(atom_config) -> bool:
     """Whether a TP group over nodes may run the single-launch step, which a queue eviction can hang: its workers then keep
-    host memory no eviction follows from (``registry.gtt_over_nodes``). Asked in the engine's process before they start, so
-    without ``config_refusal``'s questions to this process's device and TP."""
+    host memory no eviction follows from (``registry.gtt_over_nodes``). Asked before they start, so of the configuration
+    and ATOM's switches only: a group that a host or its device refuses at load keeps GTT too.
+    """
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     from atom.models.deepseek_v41.mono.kernels.dims import Dims
@@ -195,6 +206,9 @@ def keeps_gtt_over_nodes(atom_config) -> bool:
         and _abi.has_format(
             int(atom_config.tensor_parallel_size), atom_config.kv_cache_dtype == "fp4"
         )
+        # the drafter arms the lossless draft, which the step refuses (``gfx1250.refusal``), when this asks for it
+        and not envs.ATOM_SPEC_LOSSLESS_SAMPLING
+        and engram_refusal(atom_config) is None
         and first_refusal(_shared_checks(atom_config, Dims) + _step_checks(atom_config))
         is None
     )

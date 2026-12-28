@@ -721,6 +721,7 @@ def _v41_atom_config(**overrides):
             engram_layer_ids=[1, 14],
         ),
         "max_model_len": 1 << 20,
+        "load_dummy": None,
         "runner_qualname": "atom.rollout.model_runner_ext.RLHFModelRunner",
     }
     fields.update(overrides)
@@ -775,6 +776,10 @@ def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypa
         ({"block": 3}, False),
         ({"dspark": SimpleNamespace(confidence_schedule=True, ragged=False)}, False),
         ({"dspark": SimpleNamespace(confidence_schedule=False, ragged=True)}, False),
+        ({"load_dummy": "zero"}, False),
+        ({"ATOM_ENGRAM_UVA": "0"}, False),
+        ({"ATOM_ENGRAM_OVERLAP": "0"}, False),
+        ({"ATOM_SPEC_LOSSLESS_SAMPLING": "1"}, False),
     ],
 )
 def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
@@ -784,6 +789,12 @@ def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
     changed = dict(changed)
     gfx = changed.pop("gfx", "gfx1250")
     monkeypatch.setenv("ATOM_MONO_ENABLE", changed.pop("mono", "1"))
+    for name, default in (
+        ("ATOM_ENGRAM_UVA", "1"),
+        ("ATOM_ENGRAM_OVERLAP", "1"),
+        ("ATOM_SPEC_LOSSLESS_SAMPLING", "0"),
+    ):
+        monkeypatch.setenv(name, changed.pop(name, default))
     fields = {
         "tensor_parallel_size": 8,
         "is_multinode_tp": True,
