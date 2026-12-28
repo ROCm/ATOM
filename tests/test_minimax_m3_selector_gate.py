@@ -6,7 +6,11 @@
 row is dispatched to -- plain Python, so it runs in the CPU lane against the
 aiter/triton stand-ins (tests/test_minimax_m3_index_topk.py needs triton)."""
 
+import sys
+from types import ModuleType, SimpleNamespace
+
 import pytest
+import torch
 from aiter_stub import atom_without_aiter
 
 
@@ -276,3 +280,163 @@ class TestHeadCountRouting:
         assert self._wins(m, m._AITER_MIN_WIDTH, 4095, 4, emit=False)
         assert not self._wins(m, 2047, 4095, 4, emit=True)
         assert self._wins(m, 2048, 4095, 4, emit=True)
+
+
+class TestOneWaveSelector:
+    """ATOM_MINIMAX_M3_FLY_BLOCK_TOPK: which calls the one-wave-a-row selector takes, and
+    whose choice it keeps where equal scores meet at the 16th place. It and the
+    selectors it stands in for are stand-ins here; the tensors are the CPU's."""
+
+    HEADS, QUERIES, BLOCKS = 4, 6, 40
+
+    @pytest.fixture
+    def fly(self, m, monkeypatch):
+        """The selector, switched on: records its calls."""
+        calls = []
+
+        def select(*args, by_chunk=False):
+            calls.append((args, by_chunk))
+            return True
+
+        selector = SimpleNamespace(
+            MIN_ROWS=self.HEADS * self.QUERIES,
+            MAX_BLOCKS=64,
+            BlockTable=lambda *args, **kw: "table",
+            writes_table=lambda table, rows, width: True,
+            block_topk=select,
+            calls=calls,
+        )
+        monkeypatch.setattr(m, "_fly_block_topk", lambda topk: selector)
+        monkeypatch.setattr(m, "get_gfx_runtime", lambda: "gfx1250")
+        monkeypatch.setattr(m, "_compute_units", lambda device_index: 256)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        return selector
+
+    def _launch(
+        self, m, monkeypatch, *, wins=True, serves=True, queries=QUERIES, decode=0, **kw
+    ):
+        """One `_launch_select`; how often aiter's per-row selector ran."""
+        ran = []
+        monkeypatch.setattr(m, "_aiter_selector_wins", lambda *args, **kw: wins)
+        monkeypatch.setattr(m, "_aiter_serves", lambda *args: serves)
+        monkeypatch.setattr(
+            m, "_select_with_aiter", lambda *args: ran.append(1) or True
+        )
+        monkeypatch.setattr(
+            m, "_launch_sparse_block_table_emit", lambda *args, **kw: None
+        )
+        m._launch_select(
+            torch.zeros(self.HEADS, queries, self.BLOCKS),
+            torch.zeros(self.HEADS, queries, 16, dtype=torch.int32),
+            torch.tensor([0, queries]),
+            torch.tensor([0]),
+            1,
+            16,
+            0,
+            1,
+            torch.zeros(1, self.BLOCKS, dtype=torch.int32),
+            (None, None, self.BLOCKS, 16),
+            self.HEADS,
+            rows_per_req=queries,
+            decode_max_q=decode,
+            block_size_k=128,
+            num_warps=1,
+            emit=True,
+            block_page_stride=1,
+            n_valid_column_per_row=torch.zeros(self.HEADS * queries, dtype=torch.int32),
+            pages_per_block=1,
+            **kw,
+        )
+        return len(ran)
+
+    @pytest.mark.parametrize(
+        "wins, serves, later_ties, by_chunk",
+        [
+            (True, True, False, True),  # in place of aiter's per-row selector
+            (False, True, False, False),  # of the Triton selector: the later block
+            (True, False, False, False),  # aiter declines: the Triton selector again
+            (True, True, True, False),  # of aiter's fused op: the later block
+        ],
+    )
+    def test_keeps_the_choice_of_the_selector_it_replaces(
+        self, m, monkeypatch, fly, wins, serves, later_ties, by_chunk
+    ):
+        case = {"wins": wins, "serves": serves, "later_ties": later_ties}
+        assert self._launch(m, monkeypatch, **case) == 0
+        ((args, chunks),) = fly.calls
+        assert chunks is by_chunk
+        scores, lens, ids, init, local, table = args
+        assert scores.shape == (24, 40) and ids.shape == (24, 16) and len(lens) == 24
+        assert (init, local, table) == (0, 1, "table")
+
+    def test_a_short_prefill_and_a_decode_keep_aiters(self, m, monkeypatch, fly):
+        assert self._launch(m, monkeypatch, queries=self.QUERIES - 1) == 1
+        assert self._launch(m, monkeypatch, decode=1) == 1
+        assert not fly.calls
+
+    @pytest.mark.parametrize(
+        "blocks, queries, stands_in",
+        [(64, QUERIES, True), (65, QUERIES, False), (64, QUERIES - 1, False)],
+    )
+    def test_stands_in_for_the_fused_op(
+        self, m, monkeypatch, fly, blocks, queries, stands_in
+    ):
+        op = ModuleType("aiter.ops.flydsl.index_score_prefill")
+        op.index_topk_prefill_nvfp4 = lambda *args, **kw: None
+        op.index_topk_prefill_nvfp4_supported = lambda *args: True
+        op.index_topk_prefill_nvfp4_preferred = lambda *args: True
+        op.index_topk_prefill_chunk_blocks = lambda *args: 32
+        monkeypatch.setitem(sys.modules, op.__name__, op)
+        monkeypatch.setenv("ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL", "1")
+        monkeypatch.setenv("ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS", "")
+        monkeypatch.setenv("ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS", "1")
+        starts, idx_q = torch.tensor([0, queries]), torch.zeros(queries, self.HEADS, 8)
+        fused, chunk = m._flydsl_prefill_topk(
+            idx_q,
+            None,
+            "scale",
+            None,
+            starts,
+            None,
+            None,
+            1.0,
+            queries,
+            16,
+            blocks,
+            True,
+        )
+        assert (fused is None, chunk) == ((True, 0) if stands_in else (False, 32))
+
+    @pytest.mark.parametrize("fused, later_ties", [((None, 0), True), (None, False)])
+    def test_the_caller_says_when_it_is_in_the_fused_ops_place(
+        self, m, monkeypatch, fly, fused, later_ties
+    ):
+        seen, rows, page = [], self.QUERIES, 128
+        monkeypatch.setattr(m.triton, "cdiv", lambda a, b: -(-a // b))
+        monkeypatch.setattr(m, "_prefill_topk_block_size_k", lambda *args: 256)
+        monkeypatch.setattr(m, "_flydsl_prefill_topk", lambda *args: fused)
+        monkeypatch.setattr(
+            m, "_flydsl_prefill_scorer", lambda *args: lambda *args, **kw: None
+        )
+        monkeypatch.setattr(
+            m, "_launch_select", lambda *args, **kw: seen.append(kw["later_ties"])
+        )
+        m.minimax_m3_index_topk(
+            torch.zeros(rows, self.HEADS, 128, dtype=torch.bfloat16),
+            torch.zeros(2, page, 64, dtype=torch.uint8),
+            torch.arange(2, dtype=torch.int32).view(1, 2),
+            torch.tensor([0, rows], dtype=torch.int32),
+            torch.tensor([page + rows], dtype=torch.int32),
+            torch.tensor([page], dtype=torch.int32),
+            rows,
+            page + rows,
+            16,
+            0,
+            1,
+            self.HEADS,
+            1.0,
+            emit_sparse_block_table=True,
+            index_kv_scale=torch.zeros(2, page, 8, dtype=torch.uint8),
+            pages_per_block=1,
+        )
+        assert seen == [later_ties]
