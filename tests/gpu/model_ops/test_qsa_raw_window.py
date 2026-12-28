@@ -220,6 +220,7 @@ def _indexer():
     indexer.index_head_dim = HEAD_DIM
     indexer.token_topk, indexer.compress_ratio = 2048, COMPRESS_RATIO
     indexer.rotary_emb = rope
+    indexer.is_norm_rope_fused = qsa_attention.qsa_norm_rope_supported(rope)
     indexer.q_layernorm = GemmaRMSNorm(HEAD_DIM).to(device="cuda", dtype=torch.bfloat16)
     indexer.k_layernorm = GemmaRMSNorm(HEAD_DIM).to(device="cuda", dtype=torch.bfloat16)
     # The packed projection output is the hidden state itself.
@@ -248,7 +249,7 @@ def test_indexer_selection_with_a_window_matches_whole_pages(monkeypatch, is_dra
         "get_forward_context",
         lambda: SimpleNamespace(context=context),
     )
-    layers = [SimpleNamespace(indexer=indexer) for _ in range(2)]
+    layers = [SimpleNamespace(indexer=indexer, rotary_emb=None) for _ in range(2)]
     # Bound as the allocators bind them, so the window is the one
     # `bind_caches` decides.
     for layer, rows in zip(layers, (PAGE_SIZE, 16)):
