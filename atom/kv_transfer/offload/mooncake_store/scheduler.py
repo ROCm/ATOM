@@ -176,6 +176,9 @@ class _StoreLookup(StoreLookupBase):
         self.window_probe = None
         self._found_windows: OrderedDict[str, list[bytes]] = OrderedDict()
         self._found_lock = threading.Lock()
+        # Lookup id -> which chunks every rank has in the Store, a byte each, for
+        # a scheduler whose hits need not start at chunk 0 (`lazy_save`).
+        self.presence: OrderedDict[str, bytes] | None = None
         # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
         self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
         self._coevict_lock = threading.Lock()
@@ -232,6 +235,13 @@ class _StoreLookup(StoreLookupBase):
             merged[len(keys) : image_end],
             merged[image_end:],
         )
+        if self.presence is not None and lookup_id is not None:
+            self.presence[lookup_id] = bytes(
+                all(merged[r * chunks + i] == 1 for r in range(self._world))
+                for i in range(chunks)
+            )
+            while len(self.presence) > _FOUND_IMAGES_CAP:
+                self.presence.popitem(last=False)
         decided = self._hit_chunks(merged, chunks, lookup_id)
         if decided is None:
             return None

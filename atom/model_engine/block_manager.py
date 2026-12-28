@@ -641,6 +641,9 @@ class BlockManager:
         # (`align_anchor_to_tier_chunk`, `ATOM_SCHED_ANCHOR_TIER_CHUNK`).
         self._anchor_chunk_tokens = 0
         self.state_offload: StateOffloadIndex | None = None
+        # Told of each sequence whose blocks are about to be freed (an offload
+        # tier that stores what the pool evicts).
+        self.on_release: Callable[[Sequence], None] | None = None
         # (req_id, hash, target_group) admitted this pass and not yet handed to
         # the connector. Kept here rather than in the index because the slot
         # is this object's fact.
@@ -4661,6 +4664,8 @@ class BlockManager:
                         logger.exception(
                             "[SWA-HYBRID] the tail hook failed for %s", seq.id
                         )
+        if self.on_release is not None:
+            self.on_release(seq)
         self.kv.free_many(reversed(seq.block_table))
         seq.num_cached_tokens = 0
         # The block table is gone, so nothing of this seq is hashed any more.

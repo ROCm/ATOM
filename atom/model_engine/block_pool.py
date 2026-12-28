@@ -45,7 +45,7 @@ class ReleaseOrder:
     Anything that writes them keeps `size` equal to the number of members.
     """
 
-    __slots__ = ("end", "next", "prev", "size", "times")
+    __slots__ = ("end", "next", "prev", "resume", "size", "times")
 
     def __init__(self, capacity: int):
         # Slot `capacity` is the sentinel: its `next` is the front, its
@@ -56,6 +56,7 @@ class ReleaseOrder:
         self.prev[end] = self.next[end] = end
         self.times = array.array("d", [0.0]) * capacity
         self.size = 0
+        self.resume = end  # see `put_back`
 
     def __len__(self) -> int:
         return self.size
@@ -96,6 +97,31 @@ class ReleaseOrder:
             nxt[block_id] = end
             nxt[back] = block_id
             self.size += 1
+
+    def put_back(self, block_ids: list[int], taken_at: float) -> None:
+        """Link absent ids where their times belong. Those released before
+        `taken_at` were near the front, the others are near the back; each part
+        costs one walk, the first from where the last one ended if it can."""
+        prev, nxt, times, end = self.prev, self.next, self.times, self.end
+        before, used = self.resume, False
+        for block_id in sorted(block_ids, key=times.__getitem__):
+            at = times[block_id]
+            if at >= taken_at and not used:
+                before, used = prev[end], True
+                while before != end and times[before] > at:
+                    before = prev[before]
+            elif before != end and (prev[before] < 0 or times[before] > at):
+                before = end
+            after = nxt[before]
+            while after != end and times[after] <= at:
+                after = nxt[after]
+            before = prev[after]
+            nxt[before] = prev[after] = block_id
+            prev[block_id], nxt[block_id] = before, after
+            before = block_id
+            if not used:
+                self.resume = block_id
+        self.size += len(block_ids)
 
     def discard(self, block_id: int) -> None:
         if block_id < 0 or block_id >= self.end:
@@ -182,8 +208,9 @@ class BlockPool(KVBlockPool):
     Both cached containers map a block to the `monotonic()` time it was
     released, so the PAGE checkpoint store can weigh the next cached block
     against its coldest image (`next_reusable_release`) instead of always
-    spending the cached block first. Only that store reads the time, so it is
-    taken only once a store is attached (`stamp_release`); otherwise it is 0.
+    spending the cached block first, and `unpin` can put a block back in its
+    place. Only these read the time, so it is taken only once one of their users
+    is attached (`stamp_release`); otherwise it is 0.
 
     Same-hash copies: with `dedupe` the older copy of a block that a recompute
     (or a load) published again is freed at once if nobody holds it
@@ -586,9 +613,14 @@ class BlockPool(KVBlockPool):
         it: `allocate`'s reset would drop the hash and destroy the entry for
         every other request that could still hit it.
         """
-        block = self.blocks[block_id]
-        if self.cache_policy == "slru" and block.hash != -1:
+        if self.cache_policy == "slru" and self.blocks[block_id].hash != -1:
             self._reused.add(block_id)
+        return self.pin(block_id)
+
+    def pin(self, block_id: int) -> Block:
+        """`claim` for a holder that only copies the block out: not a cache hit,
+        so SLRU does not count it as one. Given back with `unpin`."""
+        block = self.blocks[block_id]
         if block_id in self._used:
             block.ref_count += 1
         else:
@@ -606,6 +638,9 @@ class BlockPool(KVBlockPool):
         block = self.blocks[block_id]
         block.ref_count -= 1
         if block.ref_count:
+            if self._stamp_release:  # where `unpin` puts it, if a pin is what is left
+                order = self._protected if block_id in self._reused else self._cached
+                order.times[block_id] = monotonic()
             return
         self._used.remove(block_id)
         self._free.add(block_id)
@@ -640,6 +675,34 @@ class BlockPool(KVBlockPool):
                 self._trim_protected()
             return
         self._push_vacant(block_id)
+
+    def coldest(self) -> Iterator[int]:
+        """Free blocks with content, in the order allocations evict them."""
+        yield from self._cached
+        yield from self._protected
+
+    def unpin(self, block_ids: Iterable[int], pinned_at: float) -> None:
+        """Give back blocks `pin` took at `pinned_at`. A block whose last share
+        this is goes where its release time belongs in its half, so copying it
+        out does not change what is evicted when. Needs `stamp_release`."""
+        back: tuple[list[int], list[int]] = ([], [])
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+            if block.ref_count > 1:
+                block.ref_count -= 1  # not a release: `free` would stamp one
+                continue
+            if self.dedupe and self._hash_to_block_id.get(block.hash) != block_id:
+                self.free(block_id)
+                continue
+            block.ref_count = 0
+            self._used.remove(block_id)
+            self._free.add(block_id)
+            # The pool's own int; see `free`.
+            back[block_id in self._reused].append(block.block_id)
+        self._cached.put_back(back[0], pinned_at)
+        if back[1]:
+            self._protected.put_back(back[1], pinned_at)
+            self._trim_protected()
 
     def _push_vacant(self, block_id: int) -> None:
         """Put a unit that holds no content on the vacant heap."""
