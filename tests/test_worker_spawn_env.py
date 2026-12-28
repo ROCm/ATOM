@@ -29,6 +29,7 @@ with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
 
 SDMA_VAR = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+QUEUES_VAR = "GPU_MAX_HW_QUEUES"
 USERPTR_VAR = "HSA_USERPTR_FOR_PAGED_MEM"
 SVM_VAR = "HSA_SVM_FOR_PAGED_MEM"
 # HIP's threshold for copying pageable host memory by registering its pages.
@@ -77,6 +78,7 @@ class _Recorder:
         self.xfer_at_start = []
         self.log_level_at_start = []
         self.sdma_at_start = []
+        self.queues_at_start = []
 
     def Process(self, *args, **kwargs):
         recorder = self
@@ -87,6 +89,7 @@ class _Recorder:
 
             def start(self):
                 recorder.sdma_at_start.append(os.environ.get(SDMA_VAR))
+                recorder.queues_at_start.append(os.environ.get(QUEUES_VAR))
                 recorder.xfer_at_start.append(os.environ.get(XFER))
                 recorder.log_level_at_start.append(os.environ.get("ATOM_LOG_LEVEL"))
                 assert os.environ[USERPTR_VAR] == os.environ[SVM_VAR] == "0"
@@ -141,6 +144,19 @@ def test_gpu_worker_env_resolves_host_backing_as_a_pair(
     assert os.environ.get(SVM_VAR) == svm
 
 
+@pytest.mark.parametrize(
+    "engines,launcher,worker",
+    [(2, None, "4"), (4, None, "5"), (8, None, "9"), (8, "5", "5")],
+)
+def test_dwdp_has_a_hardware_queue_per_stream(monkeypatch, engines, launcher, worker):
+    """The forward's, one per peer and one more; HIP's own four at least."""
+    monkeypatch.setenv(QUEUES_VAR, launcher or "")
+    if launcher is None:
+        monkeypatch.delenv(QUEUES_VAR)
+    assert gpu_worker_env(dwdp_engines=engines)[QUEUES_VAR] == worker
+    assert QUEUES_VAR not in gpu_worker_env()
+
+
 def test_pageable_copy_env_stages_every_pageable_copy():
     # HIP reads the threshold in MiB: 4 TiB, past any single copy.
     assert pageable_copy_env() == {XFER: XFER_NEVER}
@@ -190,10 +206,14 @@ def test_gpu_worker_spawns_without_the_rocprofiler_registration():
 # -- AsyncIOProcManager --------------------------------------------------
 
 
-@pytest.mark.parametrize("dwdp,sdma", [(False, None), (True, "0")])
-def test_model_runner_workers_start_with_the_gpu_worker_env(monkeypatch, dwdp, sdma):
-    """And, under DWDP, with ROCr's SDMA engine round-robin."""
+@pytest.mark.parametrize("dwdp,sdma,queues", [(False, None, None), (True, "1", "9")])
+def test_model_runner_workers_start_with_the_gpu_worker_env(
+    monkeypatch, dwdp, sdma, queues
+):
+    """And, under DWDP, with the SDMA engine and hardware queues of its pulls."""
     monkeypatch.delenv(SDMA_VAR, raising=False)
+    monkeypatch.delenv(QUEUES_VAR, raising=False)
+    monkeypatch.setattr("torch.version.hip", "7.18.26481")
     recorder = _Recorder()
     manager_cls = async_proc_module.AsyncIOProcManager
     monkeypatch.setattr(async_proc_module, "get_mp_context", lambda: recorder)
@@ -213,10 +233,14 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(monkeypatch, dwdp, s
     ):
         monkeypatch.setattr(manager_cls, name, lambda *a, **k: None)
     monkeypatch.setattr(manager_cls, "_reply_addr", lambda self, i, host: f"ipc://{i}")
-    config = SimpleNamespace(enable_dwdp=dwdp)
+    config = SimpleNamespace(
+        enable_dwdp=dwdp, parallel_config=SimpleNamespace(data_parallel_size=8)
+    )
     manager = manager_cls(None, 2, "pkg.ModelRunner", config)
     try:
         assert recorder.sdma_at_start == [sdma, sdma]
+        assert recorder.queues_at_start == [queues, queues]
+        assert QUEUES_VAR not in os.environ
         assert recorder.xfer_at_start == [XFER_NEVER] * 2
         assert SDMA_VAR not in os.environ
         assert XFER not in os.environ

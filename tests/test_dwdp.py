@@ -437,21 +437,27 @@ def test_a_dp_sharded_argmax_head_is_refused(monkeypatch):
         Config._init_dwdp(_dwdp())
 
 
-@pytest.mark.parametrize("preset,value", [(None, "0"), ("1", "1")])
-def test_peer_pulls_use_rocr_engine_round_robin(monkeypatch, caplog, preset, value):
-    """The workers start with it; an explicit setting wins, with a warning.
-    Neither validation nor the worker env writes this process's environment."""
+@pytest.mark.parametrize(
+    "hip,default",
+    [("7.18.26481", "1"), ("7.14.60850", "1"), ("7.2.53211", "0"), (None, "1")],
+)
+@pytest.mark.parametrize("preset", [None, "0", "1"])
+def test_peer_pulls_keep_off_one_sdma_engine(monkeypatch, caplog, hip, default, preset):
+    """The workers' default goes by the HIP version; an explicit setting wins, with
+    a warning if it is not that default. Neither validation nor the worker env
+    writes this process's environment."""
     from atom.process_env import gpu_worker_env
 
     var = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+    monkeypatch.setattr("torch.version.hip", hip)
     # setenv first so the variable is restored after the test either way
     monkeypatch.setenv(var, preset or "")
     if preset is None:
         monkeypatch.delenv(var)
     with caplog.at_level("WARNING", logger="atom"):
         Config._init_dwdp(_dwdp())
-    assert (var in caplog.text) is (preset is not None)
-    assert gpu_worker_env(dwdp=True)[var] == value
+    assert (var in caplog.text) is (preset not in (None, default))
+    assert gpu_worker_env(dwdp_engines=4)[var] == (preset or default)
     assert var not in gpu_worker_env()
     assert os.environ.get(var) == preset
 

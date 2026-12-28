@@ -3036,7 +3036,11 @@ class Config:
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
         )
-        from atom.process_env import expandable_segments
+        from atom.process_env import (
+            SDMA_ENGINE_ENV,
+            expandable_segments,
+            sdma_engine_default,
+        )
 
         pc = self.parallel_config
         dp = pc.data_parallel_size
@@ -3159,11 +3163,15 @@ class Config:
             )
         elif not envs.is_set("ATOM_MONO_ENABLE"):
             logger.info("--enable-dwdp: mono stays off; it needs DP = 1.")
-        # The workers default it to 0 (`process_env.gpu_worker_env`).
-        if os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
+        # The workers start with the default (`process_env.gpu_worker_env`).
+        engine, default = os.environ.get(SDMA_ENGINE_ENV), sdma_engine_default()
+        if engine not in (None, default):
             logger.warning(
-                "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
-                "pulls from several peers may share an SDMA engine."
+                "--enable-dwdp: %s=%s; on this HIP the expert pulls from "
+                "several peers may then share an SDMA engine (default %s).",
+                SDMA_ENGINE_ENV,
+                engine,
+                default,
             )
 
     def _init_sequence_parallel(self) -> None:

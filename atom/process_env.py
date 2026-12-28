@@ -32,6 +32,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
@@ -47,7 +48,10 @@ DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
 _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
 # copy, read once, as a process opens the GPU (``gpu_worker_env``).
-_SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+# How many hardware queues HIP spreads a process's streams over (4 by default),
+# read once, as a process opens the GPU (``gpu_worker_env``).
+_HW_QUEUES_ENV = "GPU_MAX_HW_QUEUES"
 # What rocprofiler-register exports through C setenv as HIP initializes in a
 # process (ROCm 10.3, rocprofiler-sdk); a GPU worker starts without them
 # (``gpu_worker_env``).
@@ -171,19 +175,39 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
-def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str | None]:
+def sdma_engine_default() -> str:
+    """``HSA_ENABLE_SDMA_RECOMMENDED_ENG`` for DWDP's expert pulls: ``1`` where
+    HIP picks an SDMA engine for every GPU-to-GPU copy, ``0`` where a stream
+    keeps its first one (HIP 7.2, ROCm 7.2.4, and older).
+
+    With ``0`` a newer HIP (ROCm/rocm-systems#2559) takes, per copy, the lowest
+    engine no stream holds, the copying stream's own counted as held. A layer's
+    tensors alternate large and small, so the large ones of all the peers land
+    on one engine and the pulls run one after another. ``1`` gives each peer the
+    engine the driver recommends for that pair of GPUs. On HIP 7.2, ``1`` made
+    two of four MI355X pull at about half the speed of ``0``. Reads torch's
+    build, not the GPU; an unknown version counts as new."""
+    import torch
+
+    version = re.match(r"(\d+)\.(\d+)", torch.version.hip or "")
+    old = version is not None and tuple(map(int, version.groups())) <= (7, 2)
+    return "0" if old else "1"
+
+
+def gpu_worker_env(*, dwdp_engines: int = 0) -> dict[str, str | None]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
     (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
     ``pageable_copy_env``, the two ROCr switches that select driver-owned GTT
-    for pinned allocations, and under DWDP the SDMA engine choice below.
+    for pinned allocations, and under DWDP the two settings below.
 
-    Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
-    launcher set it: with the driver's per-pair recommended engine, a GPU
-    pulling experts from several peers can put two of the pulls on one SDMA
-    engine; ROCr's own round-robin spreads them. Only GPU-to-GPU copies are
-    affected.
+    Under DWDP (``dwdp_engines``, how many share the experts), unless the
+    launcher set them: ``sdma_engine_default``, and one hardware queue per
+    stream that waits on the pulls, the forward's and one per peer, plus one
+    for any other. HIP in ROCm 10.3 gives high-priority streams no queues of
+    their own (``DEBUG_HIP_IGNORE_STREAM_PRIORITY``); with fewer, a pull queues
+    behind another peer's wait, and work on another stream behind the forward.
 
     Without ``ROCPROFILER_REGISTER_LIBRARY`` and
     ``HSA_TOOLS_ROCPROFILER_V1_TOOLS``: with rocprofiler-sdk (ROCm 10.3), a
@@ -207,8 +231,10 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str | None]:
         env[_USERPTR_FOR_PAGED_MEM_ENV] = userptr
     if svm is not None:
         env[_SVM_FOR_PAGED_MEM_ENV] = svm
-    if dwdp:
-        env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
+    if dwdp_engines:
+        env[SDMA_ENGINE_ENV] = os.environ.get(SDMA_ENGINE_ENV, sdma_engine_default())
+        queues = max(4, dwdp_engines + 1)
+        env[_HW_QUEUES_ENV] = os.environ.get(_HW_QUEUES_ENV, str(queues))
     return env
 
 
