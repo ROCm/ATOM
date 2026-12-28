@@ -415,7 +415,12 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             block, slots = self._pp_consumer_region_indices(
                 tensors.block_region_consumer_indices,
                 len(tensors.block_regions),
-                sum(r.semantic_role == INDEX_CACHE_ROLE for r in tensors.block_regions),
+                # An FP4 index's scale planes follow its key planes.
+                sum(
+                    r.semantic_role == INDEX_CACHE_ROLE
+                    or (r.semantic_role or "").startswith("mla.index_scale.")
+                    for r in tensors.block_regions
+                ),
                 len(tensors.slot_regions),
             )
             tensors.block_region_consumer_indices = block

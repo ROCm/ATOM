@@ -454,3 +454,102 @@ def test_an_fp4_block_is_whole_groups_of_64_rows():
     assert data[0, fp4_cache_byte(70, 18)] == 7 and data[0].count_nonzero() == 2
     assert scales[0, fp4_scale_byte(70, 1)] == 127
     assert scales[0, fp4_scale_byte(70, 0)] == 125  # 1.5 = 6 x 2^-2
+
+
+FP4 = {"index_cache_dtype": "fp4", "index_cache_layout": "mfma"}
+
+
+def _fp4_stages(monkeypatch):
+    return [
+        _side(monkeypatch, "kv_producer", SOURCE_BLOCKS, stage, seed=stage + 1, **FP4)
+        for stage in range(2)
+    ]
+
+
+def test_an_fp4_prefill_sends_both_planes_to_an_fp4_decode(monkeypatch):
+    """Without the landing, an FP4 PP prefill's pages reach an FP4 decode as
+    they are: latent rows, packed keys and e8m0 scales, each stage's layers
+    into their own rows. No other block changes."""
+    monkeypatch.setenv("ATOM_PD_INDEX_FP4", "0")
+    stages = _fp4_stages(monkeypatch)
+    decode = _side(monkeypatch, "kv_consumer", DECODE_BLOCKS, seed=9, **FP4)
+    assert decode.tensors.index_landing is None
+    conn, before = _connector(decode), _planes(decode)
+    source, blocks = [7, 2, 3, 8], [5, 11, 0, 6]
+    _start(conn, r0=_receive("r0", source, blocks))
+    (requests,) = conn.posted
+    assert "dst_index_page_ids" not in requests[0]
+    for rank, stage in enumerate(stages):
+        assert _send(_connector(stage, rank), requests[rank], source, [1, 2])
+        _done(conn, requests[rank], rank)
+    assert conn.done_recving == {"r0"} and not conn.failed_recving
+
+    planes = _planes(decode)
+    for layer, stage in enumerate(stages):
+        for name, got in zip(("kv", "index", "index_scale"), planes):
+            assert torch.equal(got[layer, blocks], stage.kv_pool.layer(name, 0)[source])
+    others = [b for b in range(DECODE_BLOCKS) if b not in blocks]
+    for now, was in zip(planes, before):
+        assert torch.equal(now[:, others], was[:, others])
+
+
+@pytest.mark.parametrize("landing", ["0", "1"])
+def test_an_fp4_prefill_and_a_decode_of_another_index_do_not_pair(monkeypatch, landing):
+    """An FP8 decode, or one that lands FP8 pages, takes no FP4 pages: the
+    transfer fails, and the decode's pages stay as they were."""
+    monkeypatch.setenv("ATOM_PD_INDEX_FP4", landing)
+    stages = _fp4_stages(monkeypatch)
+    decode = _side(
+        monkeypatch,
+        "kv_consumer",
+        DECODE_BLOCKS,
+        seed=9,
+        **(
+            {}
+            if landing == "1"
+            else {"index_cache_dtype": "fp8", "index_cache_layout": None}
+        ),
+    )
+    conn = _connector(decode)
+    before = [
+        decode.kv_pool.field(name).clone() for name, _ in decode.kv_pool._views.items()
+    ]
+    _start(conn, r0=_receive("r0", [7, 2], [5, 11]))
+    (requests,) = conn.posted
+    for rank, stage in enumerate(stages):
+        assert not _send(_connector(stage, rank), requests[rank], [7, 2], [2])
+    after = [decode.kv_pool.field(name) for name, _ in decode.kv_pool._views.items()]
+    for now, was in zip(after, before):
+        assert torch.equal(now, was)
+
+
+@pytest.mark.parametrize(
+    ("transfer", "dcp", "travels"),
+    [
+        (None, 1, False),  # nothing reads the region map
+        ({"kv_connector": "mooncake", "kv_role": "kv_producer"}, 1, True),
+        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, 1, True),
+        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, 8, False),
+        ({"kv_connector": "moriio", "kv_role": "kv_producer"}, 1, False),
+        ({"kv_connector": "lmcache_mp"}, 8, True),
+        (
+            {
+                "kv_connector": "multi",
+                "connectors": [
+                    {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                    {"kv_connector": "lmcache_mp"},
+                ],
+            },
+            1,
+            True,
+        ),
+    ],
+)
+def test_which_transports_carry_an_fp4_index_as_it_is(transfer, dcp, travels):
+    config = _config(
+        "kv_producer",
+        kv_transfer_config=transfer,
+        decode_context_parallel_size=dcp,
+        **FP4,
+    )
+    assert landing_mod.fp4_index_planes_travel(config) is travels

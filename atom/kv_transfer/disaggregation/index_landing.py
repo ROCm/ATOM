@@ -71,6 +71,25 @@ def index_landing_configured(config) -> bool:
     return True
 
 
+def fp4_index_planes_travel(config) -> bool:
+    """Whether every transport that reads the PAGE region map moves an FP4 index's
+    two planes (packed keys, e8m0 scales) as they are, and one at least does:
+    whole-block copiers, and a Mooncake P/D at DCP 1, whose peer must keep the same
+    FP4 index (its region map refuses another: region count, role and bytes).
+    The Indexer and the attention builder both ask this, so they agree."""
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory as factory
+
+    leaves = factory.leaf_connectors(config) or ()
+    readers = [
+        name for name, leaf in leaves if factory._leaf_reads_block_regions(name, leaf)
+    ]
+    return bool(readers) and all(
+        factory._copies_whole_block_regions.get(name, False)
+        or (name == "mooncake" and config.decode_context_parallel_size == 1)
+        for name in readers
+    )
+
+
 def num_landing_pages(config) -> int:
     """Pages of the landing pool: ``ATOM_PD_INDEX_LANDING_TOKENS`` tokens' worth,
     never fewer than the longest request receives."""

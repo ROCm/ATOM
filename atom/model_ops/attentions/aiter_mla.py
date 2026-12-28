@@ -2125,6 +2125,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             return None
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
         from atom.kv_transfer.disaggregation.index_landing import (
+            fp4_index_planes_travel,
             index_landing_configured,
         )
 
@@ -2132,9 +2133,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if (
             self._indexer_fp4
             and not lands_index
-            and not KVConnectorFactory.topology_region_readers_copy_whole_blocks(
-                runner.config
-            )
+            and not fp4_index_planes_travel(runner.config)
         ):
             # A P/D connector is handed one `INDEX_CACHE_ROLE` region per layer
             # -- the whole vocabulary it and its DCP shard plan have for the
@@ -2142,7 +2141,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # A transport registered with `copies_whole_block_regions`
             # (`lmcache_mp`) is the exception, admitted above: it copies whole
             # blocks of every published region, so the FP4 data and its e8m0
-            # scale plane travel as two regions per layer (see below).
+            # scale plane travel as two regions per layer (see below). So is a
+            # Mooncake P/D at DCP 1 (`fp4_index_planes_travel`): its region map
+            # pairs both planes with an FP4 peer's and refuses any other.
             #
             # That is a statement about the REGION MAP, so it only binds the
             # transports that read one. Dense offload does not: it never looks
@@ -2161,14 +2162,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 raise NotImplementedError(
                     "KV transfer that addresses the cache through the PAGE "
                     "region map is unsupported with the FP4 sparse indexer "
-                    "unless lmcache_mp is the only transport reading the map: "
-                    "the P/D backends and the hybrid/m3/kimi_k3 offload layouts "
-                    "parse one index region per layer and cannot place its "
-                    "separate e8m0 scale plane. Pass --index_cache_dtype fp8 to "
-                    "use one, or ATOM_PD_INDEX_FP4=1 on a Mooncake decode, which "
-                    "converts its producer's FP8 index; lmcache_mp and dense "
-                    "CPU/NVMe offload (lmcache_offload) carry both planes and "
-                    "need no change."
+                    "unless every transport reading the map copies whole blocks "
+                    "(lmcache_mp, mooncake_store) or is a Mooncake P/D at DCP 1 "
+                    "whose peer keeps the same FP4 index: the others parse one "
+                    "index region per layer and cannot place its separate e8m0 "
+                    "scale plane. Pass --index_cache_dtype fp8 to use one, or "
+                    "ATOM_PD_INDEX_FP4=1 on a Mooncake decode, which converts its "
+                    "producer's FP8 index."
                 )
             return None
         # What the pool was built with, not what the hook would recompute: a
@@ -2183,7 +2183,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # DCP PD still dispatches on the two collapsed roles (`mla.kv` /
         # `dsa.index_cache`) rather than the pool's per-layer names.
         pages: list[PageRegion] = []
+        # An FP4 scale plane is named by its layer's place among the model's
+        # index layers, not this stage's: a PP stage's names then match its
+        # PP=1 peer's, whose region map checks them (equal at PP 1).
+        scale_names = {}
+        if self._indexer_fp4 and getattr(runner, "index_cache_layer_ids", ()):
+            local_ids, global_ids = self._index_cache_layout()
+            scale_names = {
+                f"index_scale.layer_{row}": f"index_scale.layer_{global_ids.index(layer)}"
+                for row, layer in enumerate(local_ids)
+            }
         for role, t in self.kv_pool.region_tensors():
+            role = scale_names.get(role, role)
             if role.startswith("index."):
                 pages.append(page_region(t, semantic_role=INDEX_CACHE_ROLE))
                 index_tensors.append(t)
@@ -2312,6 +2323,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         gather_sharded_index = None
         if (
             index_tensors
+            and not self._indexer_fp4  # the repack reads FP8 pages; FP4 pairs at DCP 1
             and getattr(self, "dcp_world_size", None) == 1
             and mooncake_pd_producer_configured(runner.config)
             and self._supports_dcp_index_staging()

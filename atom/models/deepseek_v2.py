@@ -1609,24 +1609,22 @@ class Indexer(nn.Module):
         if self._indexer_opus:
             if self.n_head not in (32, 64) or self.rope_dim not in (0, 64):
                 raise ValueError("OPUS DSA FP4 requires 32/64 heads and RoPE 0/64")
-            from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
             from atom.kv_transfer.disaggregation.index_landing import (
+                fp4_index_planes_travel,
                 index_landing_configured,
             )
 
-            connector = KVConnectorFactory.connector_name(
-                atom_config.kv_transfer_config
-            )
             if atom_config.plugin_config or (
                 atom_config.kv_transfer_config
-                and connector != "lmcache_mp"
+                and not fp4_index_planes_travel(atom_config)
                 and not index_landing_configured(atom_config)
             ):
                 raise ValueError(
-                    "OPUS DSA FP4 supports only standalone lmcache_mp cache transfer "
-                    "and a Mooncake decode that converts its producer's FP8 index "
-                    "(ATOM_PD_INDEX_FP4=1); other connectors and plugin routes are "
-                    "not yet supported"
+                    "OPUS DSA FP4 supports cache transports that copy whole blocks "
+                    "(lmcache_mp, mooncake_store), Mooncake P/D at DCP 1 between two "
+                    "FP4 mfma sides, and a Mooncake decode that converts its "
+                    "producer's FP8 index (ATOM_PD_INDEX_FP4=1); other connectors "
+                    "and plugin routes are not yet supported"
                 )
         # A NoPE FP8 cache has its own writer: the RoPE writer requires 64
         # rotary lanes and uses a different Q scale policy. Under DCP every
