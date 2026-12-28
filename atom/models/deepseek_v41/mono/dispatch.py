@@ -61,11 +61,14 @@ def step_supported(rows: int, plan, embeds: bool = False) -> bool:
     return decode_step.step_supported(rows, plan.max_rows, dp=plan.dp, embeds=embeds)
 
 
-def draft_blocks_served(draft) -> bool:
-    """Whether the mono kernels may take the DSpark draft's blocks: not with
-    an FP8 draft KV (``--dspark-config '{"draft_kv_dtype": "fp8"}'``), which
-    its blocks keep on the native path (``MonoDraftModel.block_backbone``)."""
-    return draft.draft_kv_dtype != "fp8"
+def draft_blocks_served(draft, width: int) -> bool:
+    """Whether the mono kernels may take the DSpark draft's blocks of
+    ``width`` rows a request (its proposer's ``draft_tokens_per_seq``): only
+    blocks of its ``block_size`` -- a ``--num-speculative-tokens`` other than
+    it, a block with its anchor or one capped at the rolling window stays on
+    the native path (``MonoDraftModel.block_backbone``) -- and not with an
+    FP8 draft KV (``--dspark-config '{"draft_kv_dtype": "fp8"}'``)."""
+    return draft.draft_kv_dtype != "fp8" and width == draft.block_size
 
 
 def layer_rows_supported(plan, rows: int, standalone_indexer: bool) -> bool:
@@ -341,10 +344,8 @@ class MonoDraftModel(nn.Module):
         width = self.model.block_size if num_draft is None else num_draft
         requests = input_ids.numel()
         rows = requests * width
-        fits = (
-            draft_blocks_served(self.model)
-            and 0 < requests <= self._max_requests
-            and width == self.model.block_size
+        fits = draft_blocks_served(self.model, width) and (
+            0 < requests <= self._max_requests
         )
         # the pass's count of its scheduled rows, which the draft's step meta
         # reads; none where the rows are not the pass's whole own
@@ -512,7 +513,7 @@ def install_mono_decode(
         # none for a draft whose blocks stay native (``draft_blocks_served``)
         draft_preloader = (
             runner_aot.start(drafted, atom_config, "V4.1 mono draft")
-            if draft_blocks_served(draft)
+            if draft_blocks_served(draft, drafter.draft_tokens_per_seq)
             else None
         )
         draft = drafter.model = MonoDraftModel(draft, drafted, derived, draft_preloader)
