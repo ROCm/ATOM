@@ -397,7 +397,9 @@ combine knob as a quality/throughput tradeoff.
 
 Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
 (`load_window_size`, `rebalance_interval`, `rebalance_min_balancedness`, ...); see the
-[EPLB guide](eplb_guide.md).
+[EPLB guide](eplb_guide.md). `placement_policy` `"node_swap"` learns from decode load
+without `ATOM_EPLB_DECODE_STATS`; the two arm points and `ATOM_EPLB_MAX_REBALANCES` apply
+to it as they do with that switch.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|

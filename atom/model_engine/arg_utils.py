@@ -1018,13 +1018,16 @@ class EngineArgs:
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
                 "while migrating expert weights.\n"
-                '  - "placement_policy": "naive"|"biased"|"swap", how to '
-                "place experts: 'naive' (spread the redundant budget), "
+                '  - "placement_policy": "naive"|"biased"|"swap"|"node_swap", '
+                "how to place experts: 'naive' (spread the redundant budget), "
                 "'biased' (fully replicate top-K hottest experts to all "
-                "GPUs) or 'swap' (no redundant experts, one node, "
+                "GPUs), 'swap' (no redundant experts, one node, "
                 "dp_size == ep_size; swaps experts across ranks on prefill and "
                 "decode load since the start, frozen for good once none "
-                "gains).\n"
+                "gains) or 'node_swap' (the same deployment over one node or "
+                "several, where an extension's expert launch runs the MoE "
+                "layers; swaps experts inside each node on the load that "
+                "launch counts, decode included).\n"
                 '  - "include_draft_layers": bool (default false), also '
                 "place the drafter's MoE layers (DSpark / MTP) on their own "
                 "load, by the same schedule: a permutation of the draft's "

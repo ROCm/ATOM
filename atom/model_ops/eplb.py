@@ -9,11 +9,15 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
+import numpy as np
 import torch
 from aiter.dist.parallel_state import get_tp_group
 
 from atom.config import get_current_atom_config
+from atom.model_ops.eplb_node_swap import NodeSwapPolicy
 from atom.model_ops.eplb_policy import (
+    EXPERT_LAUNCHES,
+    ExpertLaunch,
     PlacementPlan,
     PlacementPolicy,
     PlanContext,
@@ -426,6 +430,8 @@ def make_placement_policy(name: str | None) -> PlacementPolicy:
     """The `PlacementPolicy` named by `EPLBConfig.placement_policy`."""
     if name == "swap":
         return SwapPolicy()
+    if name == "node_swap":
+        return NodeSwapPolicy()
     return RebalancePolicy(resolve_placement_policy(name))
 
 
@@ -1374,6 +1380,94 @@ def migrate_and_commit_chunk(
         )
 
 
+def _exchange_rounds(old: np.ndarray, new: np.ndarray, num_local: int, slots: int):
+    """The way from placement ``old`` to ``new``, two permutations of the
+    experts ([slots of all ranks] each), as pairs (before, after) that change at
+    most ``slots`` (at least 2) slots a rank: one pair where the whole change
+    fits, as a plan's few swaps do, several for a restore."""
+
+    def most_changed(before, after):
+        changed = np.flatnonzero(before != after) // num_local
+        return int(np.bincount(changed).max(initial=0))
+
+    while not np.array_equal(old, new):
+        after = new
+        if most_changed(old, new) > slots:
+            after = old.copy()
+            for slot in np.flatnonzero(old != new):
+                # The expert that belongs here trades places with the one here.
+                trial = after.copy()
+                source = int(np.flatnonzero(trial == new[slot])[0])
+                trial[[slot, source]] = trial[[source, slot]]
+                if most_changed(old, trial) <= slots:
+                    after = trial
+        yield old, after
+        old = after
+
+
+def exchange_and_commit_layer(
+    *,
+    layer_id: int,
+    old: np.ndarray,
+    new: np.ndarray,
+    expert_weights: list[torch.Tensor],
+    temp_buffers: list[torch.Tensor],
+    group: Any,
+    ep_ranks: list[int],
+    live_meta: Any,
+) -> None:
+    """`migrate_and_commit_chunk` for one layer between two permutations of its
+    experts (``old`` and ``new``: the expert of every slot, on the host), by way
+    of a buffer of a few slots. Only slots whose expert changes are written.
+    ``group`` holds every rank this one trades with, ``ep_ranks`` the global
+    ranks of the EP group. Nothing is read from the device, which would hold
+    the caller until the forward it has just launched is done."""
+    num_local, rank = live_meta.num_local_physical_experts, live_meta.ep_rank
+    slots = int(temp_buffers[0].shape[0])
+    for before, after in _exchange_rounds(old, new, num_local, slots):
+        slot_of = np.argsort(before)
+        p2p: list[Any] = []
+        arrived: list[int] = []  # this rank's slots of the buffered experts
+        # Every rank walks the slots in one order, so the sends and receives
+        # between two ranks pair up.
+        for slot in np.flatnonzero(before != after).tolist():
+            source, source_slot = divmod(int(slot_of[after[slot]]), num_local)
+            target, target_slot = divmod(slot, num_local)
+            if target == rank:
+                buffered = [b[len(arrived)] for b in temp_buffers]
+                arrived.append(target_slot)
+                for b, w in zip(buffered, expert_weights):
+                    if source == rank:
+                        b.copy_(w[source_slot])
+                    else:
+                        recv = torch.distributed.irecv
+                        op = (recv, _as_p2p_bytes(b), ep_ranks[source], group)
+                        p2p.append(torch.distributed.P2POp(*op))
+            elif source == rank:
+                for w in expert_weights:
+                    send = torch.distributed.isend
+                    op = (send, _as_p2p_bytes(w[source_slot]), ep_ranks[target], group)
+                    p2p.append(torch.distributed.P2POp(*op))
+        if p2p:
+            for work in torch.distributed.batch_isend_irecv(p2p):
+                work.wait()
+        # `move_from_buffer` takes buffers of a whole layer only.
+        for at, target_slot in enumerate(arrived):
+            for b, w in zip(temp_buffers, expert_weights):
+                w[target_slot].copy_(b[at])
+    slot_of = np.argsort(new)
+    here = np.where(slot_of // num_local == rank, slot_of, -1)
+    for table, row in (
+        (live_meta.physical_to_logical_map, new),
+        (live_meta.logical_to_physical_map, slot_of[:, None]),
+        (live_meta.logical_to_rank_dispatch_physical_map, here),
+    ):
+        values = torch.from_numpy(row.astype(np.int32))
+        if table.is_cuda:
+            values = values.pin_memory()  # else the copy waits for the stream
+        table[layer_id].copy_(values, non_blocking=True)
+
+
 def count_physical_load(topk_physical: torch.Tensor, num_physical: int) -> torch.Tensor:
     """Count per-physical expert load for one pass.
 
@@ -1738,6 +1832,26 @@ def get_expert_load_monitor(*, enabled: bool, window_size: int) -> ExpertLoadMon
     return _MONITOR
 
 
+def own_expert_launch(layer: Any, launch: ExpertLaunch) -> None:
+    """Say, before the EPLB runtime starts, that ``layer`` runs its experts by
+    ``launch``, which reads the live placement itself (`eplb_launch_tables`)."""
+    EXPERT_LAUNCHES[layer] = launch
+
+
+def eplb_launch_tables(layer: Any) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """What the expert launch of ``layer`` reads and writes where EPLB leaves
+    routes and counts to it (`PlacementPolicy.launch_counts`): the slot of every
+    expert ([experts] int32) and the rows each slot of this rank took so far
+    ([slots] int32, the launch adds its own). Both at fixed addresses, committed
+    between forwards, so cudagraph-safe. None: EPLB does not leave them to it."""
+    placement = _PLACED_LAYERS.get(layer)
+    if placement is None or not placement.policy.launch_counts:
+        return None
+    layer_id = layer.layer_id
+    slot_of_expert = placement.meta.logical_to_physical_map[layer_id].view(-1)
+    return slot_of_expert, placement.policy.slot_rows[layer_id]
+
+
 def get_live_expert_location_metadata() -> ExpertLocationMetadata | None:
     return _MANAGER.live_metadata if _MANAGER is not None else None
 
@@ -1886,11 +2000,17 @@ class EPLBManager:
         # ARM_FORWARDS hold the schedule until that much real load has run
         # (the first threshold reached arms), then drop the window and start:
         # warm-up and the load ramp do not reach the learned placement.
-        self.decode_stats = bool(envs.ATOM_EPLB_DECODE_STATS)
+        # A policy whose layers' own launches count (`launch_counts`) needs no
+        # switch. It arms behind the first real forward at the earliest: those
+        # launches count warm-up rows too.
+        launch_counts = self.policy.launch_counts
+        self.decode_stats = bool(envs.ATOM_EPLB_DECODE_STATS) or launch_counts
         arm_tokens = max(0, envs.ATOM_EPLB_DECODE_ARM_TOKENS)
         arm_forwards = max(0, envs.ATOM_EPLB_DECODE_ARM_FORWARDS)
         if not self.decode_stats:
             arm_tokens = arm_forwards = 0
+        elif launch_counts and not arm_tokens:
+            arm_forwards = max(1, arm_forwards)
         self.decode_arm_tokens = arm_tokens or _NEVER_ARMS
         self.decode_arm_forwards = arm_forwards or _NEVER_ARMS
         self._disarm()
@@ -1906,7 +2026,10 @@ class EPLBManager:
         # a migration send could cross-match a forward op to the same peer and hang.
         # SGLang avoids this by issuing migration P2P on a separate (default) group;
         # we mirror that with an EP-membership subgroup used only for migration.
+        # A policy that makes its own (`PlacementPolicy.connect`) may hold fewer
+        # ranks in it: those this one trades experts with.
         self._migration_group: Any | None = None
+        self._ep_ranks: list[int] = []  # the EP group's global ranks
         self._ep_rank: int = 0
         self._nnodes: int = 1
         self._rebalance_layers_per_chunk: int = 64
@@ -1969,8 +2092,11 @@ class EPLBManager:
         Simulated DP (``dp_logical_size`` above the real DP size, under
         ``--fake-eplb``) on more than one real DP rank takes the gather path
         whatever ``--all2all-backend`` asks for, so it gets its own message:
-        switching backend does not help there."""
-        if not self.decode_stats:
+        switching backend does not help there.
+
+        Layers whose own launch counts their load (`launch_counts`) are not
+        asked: each rank's launch counts the rows its own slots took."""
+        if not self.decode_stats or self.policy.launch_counts:
             return
         gathering = sorted(
             layer_id for layer_id, layer in layers.items() if layer.gathers_dp_rows
@@ -2114,7 +2240,8 @@ class EPLBManager:
         # under a loaded server (KV budget full) spikes memory and OOMs. Reserved
         # here — before KV-cache sizing (model_runner initializes EPLB first) — so
         # the KV budget accounts for it. All DSv4 MoE layers share expert shape.
-        p.temp = [torch.empty_like(w) for w in p.weights[min(layers)]]
+        slots = p.policy.buffer_slots
+        p.temp = [torch.empty_like(w[:slots]) for w in p.weights[min(layers)]]
         # Guard the trivial placement against the checkpoint loader BEFORE
         # _bind_layer_expert_maps overwrites layer.expert_map with our copy.
         self._assert_placement_matches_loaded(p)
@@ -2215,7 +2342,11 @@ class EPLBManager:
             # isend/irecv from cross-matching in-flight forward ops on that group.
             # new_group is collective over the default group; every rank calls it.
             ep_global_ranks = torch.distributed.get_process_group_ranks(self._ep_group)
-            self._migration_group = torch.distributed.new_group(ranks=ep_global_ranks)
+            self._ep_ranks = ep_global_ranks
+            if not self.policy.launch_counts:
+                self._migration_group = torch.distributed.new_group(
+                    ranks=ep_global_ranks
+                )
             # If the DP group is exactly the migration group, the DP sync's
             # any_rank_has_prefill already spans it -> reuse it (free). Otherwise
             # keep False and OR the prefill flag over the migration group ourselves.
@@ -2237,6 +2368,10 @@ class EPLBManager:
                 "manager-owned runtime metadata cannot safely rebalance"
             ) from exc
         self._check_decode_stats_group(len(ep_global_ranks))
+        if self.policy.launch_counts:
+            self._migration_group = self.policy.connect(
+                self, self.target, ep_global_ranks
+            )
 
         try:
             cfg = get_current_atom_config().eplb_config
@@ -2270,7 +2405,8 @@ class EPLBManager:
                 p.meta.ep_size,
                 placement=p,
             )
-            p.monitor.initialize_for_metadata(p.meta)
+            if not p.policy.launch_counts:
+                p.monitor.initialize_for_metadata(p.meta)
             p.policy.start(p.monitor, p.meta)
         # Initialize redundant physical slots the checkpoint loader left empty.
         # At init the weights are loaded, the EP group is up, and no forward has
@@ -2348,19 +2484,31 @@ class EPLBManager:
             for before, _ in heard:
                 before(layers)
         for layer_id in layer_ids:
-            migrate_and_commit_chunk(
-                layer_ids=[layer_id],
-                old_meta=old_meta,
-                new_meta=new_meta,
-                expert_weights_of_layer=p.weights,
-                temp_buffers=p.temp,
-                ep_group=self._migration_group,
-                nnodes=self._nnodes,
-                rank=self._ep_rank,
-                live_meta=p.meta,
-                p2p_batch_chunk_size=self._p2p_batch_chunk_size,
-                cuda_stream=None,
-            )
+            if p.policy.buffer_slots is None:
+                migrate_and_commit_chunk(
+                    layer_ids=[layer_id],
+                    old_meta=old_meta,
+                    new_meta=new_meta,
+                    expert_weights_of_layer=p.weights,
+                    temp_buffers=p.temp,
+                    ep_group=self._migration_group,
+                    nnodes=self._nnodes,
+                    rank=self._ep_rank,
+                    live_meta=p.meta,
+                    p2p_batch_chunk_size=self._p2p_batch_chunk_size,
+                    cuda_stream=None,
+                )
+            else:
+                exchange_and_commit_layer(
+                    layer_id=layer_id,
+                    old=old_meta.physical_to_logical_map[layer_id].cpu().numpy(),
+                    new=new_meta.physical_to_logical_map[layer_id].cpu().numpy(),
+                    expert_weights=p.weights[layer_id],
+                    temp_buffers=p.temp,
+                    group=self._migration_group,
+                    ep_ranks=self._ep_ranks,
+                    live_meta=p.meta,
+                )
             self._committed(layer_id)
         if heard:
             p2l = p.meta.physical_to_logical_map
@@ -2607,12 +2755,15 @@ class EPLBManager:
             and self.decode_arm_forwards == _NEVER_ARMS
         )
         self._real_forwards = 0
+        # The real forward behind which the load statistics began.
+        self._load_since = 0
         self._group_tokens_seen = 0
 
     def _reset_load_statistics(self) -> None:
         """Drop every placement's load window and its policy's own
         statistics, which the policy reads through its placement now live;
         the routes record the load again."""
+        self._load_since = self._real_forwards
         for p in self.placements:
             p.monitor.reset()
             p.monitor.set_recording(True)
@@ -2933,6 +3084,10 @@ class EPLBManager:
         that needs a chunk written waits for the device itself.
         """
         p = placement or self.target
+        own = getattr(p.policy, "rebalance", None)
+        if own is not None:
+            yield from own(self, p)
+            return
         plan = self._plan(placement=p)
         if plan is None:
             return
@@ -3710,6 +3865,10 @@ def _eplb_route(
     # EPLB init); EPLB off or the layer unplaced: nothing to do.
     placement = _PLACED_LAYERS.get(layer)
     if placement is None and num_shared == 0:
+        return topk_weights, topk_ids
+    if layer in EXPERT_LAUNCHES and not gathered:
+        # A rank's own rows go to the layer's own launch, which maps them
+        # (`eplb_launch_tables`). Gathered rows run ATOM's experts.
         return topk_weights, topk_ids
     owned = placement is not None
 

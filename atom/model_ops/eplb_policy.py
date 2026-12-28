@@ -41,6 +41,22 @@ def physical_load_to_logical_load(
 
 
 @dataclass(frozen=True)
+class ExpertLaunch:
+    """An expert launch from outside ATOM that a MoE layer runs in place of its
+    method's (`eplb.own_expert_launch`). Every rank of the EP group joins it
+    with its own rows. It puts their logical routes on slots and counts the
+    rows of its rank's slots itself (`eplb.eplb_launch_tables`)."""
+
+    tile_rows: int  # rows of one expert that share a read of its weights
+    max_rows: int  # the most rows a rank brings to a decode step
+    node_ranks: int  # consecutive EP ranks whose results it sums, then rounds
+
+
+# The MoE layers that run one, by the module itself.
+EXPERT_LAUNCHES: dict[Any, ExpertLaunch] = {}
+
+
+@dataclass(frozen=True)
 class PlanContext:
     """The placement a rebalance starts from and the layers it may move."""
 
@@ -66,13 +82,30 @@ class PlacementPlan:
 
 
 class PlacementPolicy(ABC):
-    """A placement policy; `EPLBManager` drives it through these members."""
+    """A placement policy; `EPLBManager` drives it through these members.
+
+    One that runs its rebalances itself defines ``rebalance(manager,
+    placement)`` too: one rebalance of ``placement`` (an `ExpertPlacement`) as a
+    generator that yields wherever a forward may run. The others are asked for a
+    `plan`, which the manager migrates."""
 
     # Place every EP MoE layer, past a model's `eplb_layer_end` too.
     places_all_layers: bool = False
     # Rebalance only when the live placement's balancedness is below the
     # manager's threshold; a policy that is not gated rebalances on schedule.
     gated: bool = True
+    # Its layers run an `ExpertLaunch`, which counts their load: it adds the
+    # rows each slot of this rank took to ``slot_rows`` ([layers, slots]
+    # int32, a fixed address). The monitor records none, and the schedule
+    # counts every forward in which the DP group ran real tokens, decode
+    # included, from the first one on. The policy makes the process group its
+    # experts move over (`connect`).
+    launch_counts: bool = False
+    slot_rows: torch.Tensor | None = None
+    # Where every placement is a permutation: the slots (at least 2) of the
+    # buffer that a layer's arriving experts pass through; None: a whole
+    # layer's, for any placement.
+    buffer_slots: int | None = None
 
     def check_deployment(
         self,
@@ -92,6 +125,13 @@ class PlacementPolicy(ABC):
     def stop(self, monitor: Any) -> None:
         """Switch the statistics off: rebalancing stopped, no plan reads them
         again."""
+
+    def connect(self, manager: Any, placement: Any, ep_ranks: list[int]) -> Any:
+        """With `launch_counts`, called once at start: the EP group (global
+        ranks ``ep_ranks``) is up, ``placement`` knows its layers, and the ranks
+        have not waited for each other since the weights began to load. Returns
+        the process group of the ranks this one trades experts with."""
+        raise NotImplementedError
 
     def before_layers_commit(self, layer_ids: list[int]) -> None:
         """Called before a migration chunk rewrites the live placement of

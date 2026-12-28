@@ -1960,6 +1960,9 @@ class EPLBConfig:
     #   "swap"   -> no redundant experts, one node, dp_size == ep_size: expert
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
+    #   "node_swap" -> the same deployment over one node or several, for layers
+    #               that run an `ExpertLaunch`: swaps inside each node on the
+    #               load those launches count, decode included, for good
     placement_policy: str = "naive"
     # Also place the drafter's MoE layers (DSpark / MTP): a placement of
     # their own (`ExpertPlacement`) on their own load window and count, at
@@ -1998,15 +2001,20 @@ class EPLBConfig:
             "naive",
             "biased",
             "swap",
-        }, "eplb.placement_policy must be one of {'naive','biased','swap'}"
+            "node_swap",
+        }, "eplb.placement_policy must be one of {'naive','biased','swap','node_swap'}"
         assert (
-            self.placement_policy != "swap" or self.num_redundant_experts == 0
-        ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
+            self.placement_policy not in ("swap", "node_swap")
+            or self.num_redundant_experts == 0
+        ), f"eplb.placement_policy {self.placement_policy!r} needs num_redundant_experts == 0"
         if not isinstance(self.include_draft_layers, bool):
             raise TypeError(
                 "eplb.include_draft_layers must be true or false, got "
                 f"{self.include_draft_layers!r}"
             )
+        assert (
+            self.placement_policy != "node_swap" or not self.include_draft_layers
+        ), "eplb.placement_policy 'node_swap' places no draft layers"
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":

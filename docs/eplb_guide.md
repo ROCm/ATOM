@@ -23,9 +23,9 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 | Key | Default | Meaning |
 |---|---|---|
 | `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
-| `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
+| `placement_policy` | `"naive"` | `naive`, `biased`, `swap` or `node_swap` (below). |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
-| `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
+| `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`, also with `node_swap`, which keeps no window. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
 | `rebalance_balancedness_agg` | `"min"` | How per-layer balancedness is aggregated for that gate (`min` / `mean`). |
 | `rebalance_layers_per_chunk` | `64` | MoE layers migrated per chunk. |
@@ -85,6 +85,9 @@ them back on.
 - A rebalance computes the new placement on every rank alike from all-reduced
   counts, then migrates the moved experts' weights in place (fixed addresses,
   so captured graphs read the new placement) layer by layer between forwards.
+- `node_swap` differs in all of this: the layers' own expert launch counts, every
+  forward with real tokens advances the clock (no `ATOM_EPLB_DECODE_STATS`, any
+  `--all2all-backend`), and one rank plans each layer for all (below).
 
 ## Placement policies
 
@@ -93,8 +96,42 @@ them back on.
 | `naive` | Re-places every expert from the window's load (greedy replication plus balanced packing, the DeepSeek reference algorithm). With `num_redundant_experts=0` it permutes the experts. | Any EP layout. |
 | `biased` | Like `naive`, but replicates the K hottest experts onto every GPU (K = `num_redundant_experts / GPUs`), trading memory for their cross-GPU traffic. With `num_redundant_experts=0`, K is 0 and it behaves as `naive`. | `num_redundant_experts > 0` to differ from `naive`. |
 | `swap` | Makes at most 16 cross-rank expert swaps a layer from the live placement, then re-sorts a moved layer's ranks cold first. It plans on the load since the start (every pure-prefill pass and one pure-decode pass a rank in 8, never decayed), plans only after new prefill load, and freezes the placement for good at the first plan in which no swap gains. It places every EP MoE layer (not a model's `eplb_layer_end`) and does not read `load_window_size` or `rebalance_min_balancedness`. | `num_redundant_experts=0`, `dp_size == ep_size`, the EP group on one host (not checked). |
+| `node_swap` | Makes at most 12 swaps a layer, only between ranks of one node and at most 4 a rank, to lower the tile groups the busiest rank is expected to start in a decode step. It plans on the rows the slots took since the last plan, older load halved each time, for a step of as many rows as the forwards had on average (three quarters of a full one at least), and goes on for good: a layer whose swaps would save less than half a group stays as it is. It places every EP MoE layer and reads no other key but `rebalance_interval`. | `num_redundant_experts=0`, `dp_size == ep_size`, and MoE layers that an [extension](extensions.md) runs by an expert launch of its own (`eplb.own_expert_launch`), one that maps experts to slots and counts rows itself. Refused otherwise. |
 
 Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
+A buffer for arriving experts, on every rank, holds one layer's experts of a rank,
+with `node_swap` four experts.
+
+### `node_swap` step by step
+
+At start, once the weights are loaded, the ranks compare their settings over gloo;
+that wait lasts as long as the slowest node loads (`ATOM_MULTINODE_PG_TIMEOUT_S`).
+Then the ranks of each node make an RCCL group of their own and connect. Its memory
+is taken before the KV cache is sized.
+
+The clock starts behind the first forward with real tokens, so warm-up is not
+counted. After a quarter of `rebalance_interval`, and then every interval:
+
+1. The counters and the tables the launches read are copied to the host behind one
+   forward and read two forwards later, when they are there. The ranks gather them
+   over gloo. Tables that do not fit each other, or differ between ranks, stop all
+   ranks. A window with fewer rows than 16 full decode steps goes on until the next
+   look.
+2. Each rank plans its share of the layers, one a forward, and the swaps are
+   gathered. Each layer is planned by one rank, so the plan is the same everywhere,
+   over several hosts too.
+3. The layers move, the largest gain first, one a forward: RCCL send and receive
+   inside the node, on the forwards' stream, then the slot tables. Forwards
+   launched before read the old weights by the old tables. Rank 0 logs the plan
+   with its layers in this order, and at the end how long the moves took on the
+   device.
+
+An expert that stays on its node changes no bit of the output where the launch
+rounds its sums a node at a time.
+
+While it serves, a rank waits at most 2 minutes for the others in a gather (then it
+raises) or in an exchange of weights (then RCCL's watchdog ends the process),
+whatever `ATOM_MULTINODE_PG_TIMEOUT_S` says.
 
 ## Which policy where
 
@@ -104,6 +141,7 @@ Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
 | Same, stopping on its own | `swap`, `{"num_redundant_experts":0,"rebalance_interval":200,"load_window_size":200}` | Converges early and freezes, no rebalance count to tune; +1.5% P90 interactivity over `naive` at the same interval in the V4.1-Flash case below. With interval 800 it did not converge within a 900 s run. |
 | Prefill instance of a P/D pair | same `naive` setting, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`) | Balances on early traffic, then keeps that placement and pays no further migrations. |
 | Decode instance of a P/D pair | `naive` with redundant experts (the case below: `num_redundant_experts` 8), `ATOM_EPLB_DECODE_STATS=1`, `ATOM_EPLB_MAX_REBALANCES=1` and an arm point | Learns once on serving decode load: +12.0% P90 interactivity and +3.7% throughput in the V4.1-Flash P/D case below. Re-placing without redundant slots had no effect on the D step there. |
+| Decode instance over one node or several whose MoE layers an extension's expert launch runs | `node_swap`, `{"placement_policy":"node_swap","rebalance_interval":512,"load_window_size":1}` | Learns from decode load while serving, follows it, and needs no memory for replicas. Not measured yet. |
 | Several nodes, or hot-expert replicas | `naive` or `biased` with `num_redundant_experts > 0` | Replicas spread or copy the hot experts; see the V4-Pro case below. |
 | Short or prefill-light runs | any policy with a small `rebalance_interval` (e.g. `200`) | Without decode statistics the clock only counts prefill steps; a large interval is never reached. |
 
