@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798456930541,
+  "lastUpdate": 1798477722408,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -8380,6 +8380,40 @@ window.BENCHMARK_DATA = {
             "value": 0.887,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52275126780 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612271442 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1425 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "honglie",
+            "username": "yhl-amd",
+            "email": "hyi@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "86b704376be661b96c555b051278b5f4af409d24",
+          "message": "refactor(muse_spark): consolidate muse_spark package, ship mono host source + abi3 loader, extract capture/verify/carryover helpers, and fix cold-start & poll deadline (#4862)\n\nConsolidate the Muse Spark modules under `atom/models/muse_spark/`, replace the compiled Cython mono host modules with readable `<800`-line Python source files under `atom/models/muse_spark/mono/` (dropping 3 dead v1 host modules `abi`/`arena`/`fallback` and 3 unused `weights*.so` modules), switch the prebuilt GPU code-object loader to the CPython stable ABI (`>= 3.10`), extract shared capture/verify/carryover/host-mirror helpers in `model_runner.py` and `output_transfer.py`, raise the prebuilt kernels' cross-rank poll deadline to 15 s with the host's mapped-ring wait (`RING_TIMEOUT_S = 20.0`) set to outlast it, and fix cold-start FlyDSL launcher binding across Muse FlyDSL modules.\n\n- `atom/models/muse_spark/`: move the 30 top-level `atom/models/muse_*.py` modules and `atom/models/muse_mono/` into `atom/models/muse_spark/` (with `model.py`, `dflash2.py`, `sp_prefill.py`, `mono/`, and lazy `__init__.py`), updating `atom/models/registry.py`, `atom/spec_decode/drafter.py`, `docs/model_support_guide.md`, and the Muse tests.\n- `atom/models/muse_spark/{dflash2,dflash2_block_meta}.py`, `atom/models/muse_spark/mono/draft/dispatch.py`: implement DSpark's `fused_block_metadata_ok()` / `build_block_metadata` hook directly on `MuseSparkDFlash2` (`stage_block_fused_kernel`), forwarded by `MonoDraftModel`, with zero diff in `dspark_proposer.py`. DSpark's own route runs `build_block_metadata`; Muse's unified step graph runs the prebuilt LM-head fused metadata tail (falling back to `build_block_metadata`), and `tests/gpu/models/test_muse_dflash2_block_meta.py` verifies bit-exact parity across the reference chain, `build_block_metadata`, and the prebuilt LM-head metadata tail (via `_fill_fused_meta_args`).\n- `atom/models/muse_spark/{k1_prologue,l3_experts,k1_extra,k1_flydsl,moe_prep}.py`: return `(_run_compiled, fx)` from `_ensure_flydsl()` and bind locally before calling `build_*(...)` across all 8 launch sites, fixing the cold-start `NameError` (covered by `tests/models/test_muse_flydsl_cold_start.py`).\n- `atom/models/muse_spark/model.py`, `atom/models/muse_spark/mono/{config,_dispatch,v2/lm_head}.py`: set `MuseSparkLMHead.logits_are_head = False`, refuse `ATOM_ENABLE_RELAXED_MTP` at install in `config_refusal`, construct `MuseV2VerifyHead` over `build_argmax_verify_picks`, inherit `VerifyHead.samples_step` so `T > 0` steps take `compute_logits`, and return `None` whenever the mono head is refused or not bound.\n- `atom/models/muse_spark/mono/`: ship readable `<800`-line Python host modules with decoupled `ShadowGuard` and `StepGraphRecorder`, delete dead v1/hipcc/graph-meta/kernel code, decide clean-step eligibility in `prepare_step`, raise `TimeoutError` directly from `HostRingWait` on mapped-ring timeout (`RING_TIMEOUT_S = 20.0`), and turn a `_muse_mono_rt` load `RuntimeError` into an agreed refusal logged once while continuing on the original path.\n- `atom/model_engine/{model_runner,output_transfer}.py`: declare `HostReady` and return `None` from `D2HQueue.send` for host-mirrored tensors; extract `build_argmax_verify_picks`, `apply_carryover_status`, `prepare_capture_blank_targets`, and `build_decode_capture_metadata` with zero diff in `aiter_attention.py` and `dspark_proposer.py`.\n- `atom/models/muse_spark/mono/_muse_mono_rt.abi3.so`: single CPython 3.10+ Limited API loader on Linux `x86_64` (requires `glibc >= 2.34` and `libstdc++` `GLIBCXX_3.4.21`; no `libcrypto` dependency; resolves HIP symbols dynamically; prebuilt code objects raise the cross-rank poll deadline from 2s to 15s).\n- `pyproject.toml`, `MANIFEST.in`, `tests/{test_muse_mono,test_output_transfer,test_output_transfer_runner}.py`, `tests/models/test_muse_flydsl_cold_start.py`, `tests/gpu/models/test_muse_dflash2_block_meta.py`: package `_muse_mono_rt.abi3.so` and cover the dispatch gate, `_muse_mono_rt` self-test and ABI struct sizes, `config_refusal` (including `ATOM_ENABLE_RELAXED_MTP`), `hipmod` gating, `T > 0` verify routing, `HostRingWait` timeouts, `_fill_fused_meta_args`, `MonoDraftModel` staging handoffs, CPU-emulated `_muse_device_step_advance_kernel` parity against `_swa_slot_mapping_kernel` and `DraftWindow.context_slots`, FlyDSL cold-start binding, and GPU block-metadata / LM-head metadata-tail parity.",
+          "timestamp": "2026-12-28T15:33:14Z",
+          "url": "https://github.com/ROCm/ATOM/commit/86b704376be661b96c555b051278b5f4af409d24"
+        },
+        "date": 1798477721197,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.887,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52333816914 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612281448 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1289 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8969,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52333816914 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612281448 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1888 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
