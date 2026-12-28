@@ -25,7 +25,7 @@ RING_DRAFT_OFF = 256
 RING_SLOT_BYTES = 128
 RING_SEQ_OFF = 64
 RING_BYTES = 4096
-RING_TIMEOUT_S = 5.0
+RING_TIMEOUT_S = 20.0
 SC_MAP_SEQ = 620288  # mirror of SC_MAP_SEQ in the lm-head kernel (draft seq word)
 
 

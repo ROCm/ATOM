@@ -33,12 +33,16 @@ import torch
 _flydsl_ready = False
 
 
-def _ensure_flydsl() -> None:
-    """Import FlyDSL and its AITER helpers on first kernel build."""
+def _ensure_flydsl():
+    """Import FlyDSL and its AITER helpers on first kernel build.
+
+    Returns ``(_run_compiled, fx)`` so callers bind their launcher and stream
+    helper locally instead of reading lazily bound module globals.
+    """
     global _flydsl_ready, flyc, fx, bld, bst, lds_ld, lds_st, rsrc, _run_compiled
     global gpu, range_constexpr, fmath, Int32, Int64, T
     if _flydsl_ready:
-        return
+        return _run_compiled, fx
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.mega_moe_tp.common import (
@@ -54,6 +58,7 @@ def _ensure_flydsl() -> None:
     from flydsl.expr.typing import Int32, Int64, T
 
     _flydsl_ready = True
+    return _run_compiled, fx
 
 
 logger = logging.getLogger("atom")
@@ -229,8 +234,10 @@ def combine_masked(y, scores, ids, lo, weight, eps, out):
     assert ids.shape == scores.shape == (M, TOP_K) and weight.shape == (HIDDEN,)
     if M == 0:
         return out
-    _run_compiled(
-        build_combine_masked(HIDDEN, TOP_K, LOCAL_EXPERTS),
+    run, fx = _ensure_flydsl()
+    fn = build_combine_masked(HIDDEN, TOP_K, LOCAL_EXPERTS)
+    run(
+        fn,
         y.data_ptr(),
         scores.data_ptr(),
         ids.data_ptr(),

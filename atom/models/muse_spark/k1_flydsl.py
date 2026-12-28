@@ -20,12 +20,16 @@ import torch
 _flydsl_ready = False
 
 
-def _ensure_flydsl() -> None:
-    """Import FlyDSL and its AITER helpers on first kernel build."""
+def _ensure_flydsl():
+    """Import FlyDSL and its AITER helpers on first kernel build.
+
+    Returns ``(_run_compiled, fx)`` so callers bind their launcher and stream
+    helper locally instead of reading lazily bound module globals.
+    """
     global _flydsl_ready, flyc, fx, bld, bst, lds_ld, lds_st, rsrc, _run_compiled
     global const_expr, gpu, range_constexpr, fmath, Int32, Int64, T
     if _flydsl_ready:
-        return
+        return _run_compiled, fx
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.mega_moe_tp.common import (
@@ -41,6 +45,7 @@ def _ensure_flydsl() -> None:
     from flydsl.expr.typing import Int32, Int64, T
 
     _flydsl_ready = True
+    return _run_compiled, fx
 
 
 _WAVE = 64
@@ -200,8 +205,10 @@ def combine_flydsl(y, scores, weight, eps, out=None, round_scaled=False, _dbg=3)
         out = torch.empty((M, H), dtype=torch.bfloat16, device=y.device)
     if M == 0:
         return out
-    _run_compiled(
-        build_combine(H, topk, round_scaled, _dbg),
+    run, fx = _ensure_flydsl()
+    fn = build_combine(H, topk, round_scaled, _dbg)
+    run(
+        fn,
         y.data_ptr(),
         scores.data_ptr(),
         weight.data_ptr(),
@@ -438,6 +445,7 @@ def boundary_flydsl(
         assert aux.dtype in (torch.bfloat16, torch.float32)
     if M == 0:
         return s_out, out2
+    run, fx = _ensure_flydsl()
     fn = build_boundary(
         H,
         w_pre is not None,
@@ -447,7 +455,7 @@ def boundary_flydsl(
         threads,
     )
     z = x.data_ptr()
-    _run_compiled(
+    run(
         fn,
         x.data_ptr(),
         stream.data_ptr(),

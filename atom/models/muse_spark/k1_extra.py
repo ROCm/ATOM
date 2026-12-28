@@ -19,12 +19,16 @@ from atom.models.muse_spark.k1_prologue import _unpack2
 _flydsl_ready = False
 
 
-def _ensure_flydsl() -> None:
-    """Import FlyDSL and its AITER helpers on first kernel build."""
+def _ensure_flydsl():
+    """Import FlyDSL and its AITER helpers on first kernel build.
+
+    Returns ``(_run_compiled, fx)`` so callers bind their launcher and stream
+    helper locally instead of reading lazily bound module globals.
+    """
     global _flydsl_ready, flyc, fx, bld, bst, lds_ld, lds_st, rsrc, _run_compiled
     global gpu, range_constexpr, fmath, Int32, Int64, T
     if _flydsl_ready:
-        return
+        return _run_compiled, fx
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.mega_moe_tp.common import (
@@ -43,6 +47,7 @@ def _ensure_flydsl() -> None:
 
     k1_prologue._ensure_flydsl()
     _flydsl_ready = True
+    return _run_compiled, fx
 
 
 def _wave_sum(x, width=64):
@@ -126,8 +131,10 @@ def attn_out_gate_flydsl(o, gate, eps, heads=32, d=64):
     out = torch.empty_like(o)
     if T_ == 0:
         return out
-    _run_compiled(
-        build_attn_out_gate(heads, d),
+    run, fx = _ensure_flydsl()
+    fn = build_attn_out_gate(heads, d)
+    run(
+        fn,
         o.data_ptr(),
         gate.data_ptr(),
         out.data_ptr(),
@@ -212,8 +219,10 @@ def norm_expand_flydsl(x, weight, eps, topk=8):
     out = torch.empty((M * topk, H), dtype=torch.bfloat16, device=x.device)
     if M == 0:
         return out
-    _run_compiled(
-        build_norm_expand(H, topk),
+    run, fx = _ensure_flydsl()
+    fn = build_norm_expand(H, topk)
+    run(
+        fn,
         x.data_ptr(),
         weight.data_ptr(),
         out.data_ptr(),

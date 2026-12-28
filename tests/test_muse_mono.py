@@ -270,7 +270,7 @@ def muse_mods():
 
 
 def test_runtime_modules_import_cleanly(muse_mods):
-    assert muse_mods.v2_rings.RING_TIMEOUT_S == 5.0
+    assert muse_mods.v2_rings.RING_TIMEOUT_S == 20.0
     assert muse_mods.runner.ForwardVars is not None
     assert muse_mods.v2_runner.MuseV2Runner is not None
     assert muse_mods.draft_weights.DraftPack is not None

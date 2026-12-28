@@ -18,12 +18,16 @@ import torch
 _flydsl_ready = False
 
 
-def _ensure_flydsl() -> None:
-    """Import FlyDSL and its AITER helpers on first kernel build."""
+def _ensure_flydsl():
+    """Import FlyDSL and its AITER helpers on first kernel build.
+
+    Returns ``(_run_compiled, fx)`` so callers bind their launcher and stream
+    helper locally instead of reading lazily bound module globals.
+    """
     global _flydsl_ready, flyc, fx, bld, bst, rsrc, _run_compiled
     global const_expr, gpu, fmath, Int32, Int64, T
     if _flydsl_ready:
-        return
+        return _run_compiled, fx
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.mega_moe_tp.common import bld, bst, rsrc
@@ -33,6 +37,7 @@ def _ensure_flydsl() -> None:
     from flydsl.expr.typing import Int32, Int64, T
 
     _flydsl_ready = True
+    return _run_compiled, fx
 
 
 def _unpack2(x):
@@ -212,8 +217,10 @@ def prologue_flydsl(
     cp = cos.data_ptr() if rope else z
     sp = sin.data_ptr() if rope else z
     pp = positions.data_ptr() if rope else z
-    _run_compiled(
-        build_prologue(rope, positions.dtype == torch.int64, hq, hk, hv, d, rope_mode),
+    run, fx = _ensure_flydsl()
+    fn = build_prologue(rope, positions.dtype == torch.int64, hq, hk, hv, d, rope_mode)
+    run(
+        fn,
         qkv.data_ptr(),
         q.data_ptr(),
         k.data_ptr(),

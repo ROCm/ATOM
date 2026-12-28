@@ -52,14 +52,18 @@ from atom.models.muse_spark.g1_route_kernel import PER_LANE as ROUTE_PER_LANE
 _flydsl_ready = False
 
 
-def _ensure_flydsl() -> None:
-    """Import FlyDSL and its AITER helpers on first kernel build."""
+def _ensure_flydsl():
+    """Import FlyDSL and its AITER helpers on first kernel build.
+
+    Returns ``(_run_compiled, fx)`` so callers bind their launcher and stream
+    helper locally instead of reading lazily bound module globals.
+    """
     global _flydsl_ready, flyc, fx, bld, bst, lds_ld, lds_st, rsrc
     global _wave_incl_scan_i32, _e8m0_roundup, _run_compiled, ptr_buf_tensor
     global Float32, const_expr, gpu, range_constexpr, rocdl, fmath
     global Int32, Int64, ReductionOp, T
     if _flydsl_ready:
-        return
+        return _run_compiled, fx
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.mega_moe_tp.common import (
@@ -80,6 +84,7 @@ def _ensure_flydsl() -> None:
 
     g1_route_kernel._ensure_flydsl()
     _flydsl_ready = True
+    return _run_compiled, fx
 
 
 LOCAL_EXPERTS = 64
@@ -599,8 +604,10 @@ def moe_prep(h, norm_w, eps, ids, lo, hidden=4096, split=None):
         split = prep_split(M)
     assert split == 1 or (M <= SPLIT_MAX_ROWS and max_rows == DECODE_ROWS)
     a1, a1s, sid, sw, seid, nv, y = _prep_alloc(M, hidden, h.device, bm)
-    _run_compiled(
-        build_prep(hidden, max_rows, bm, 0, split),
+    run, fx = _ensure_flydsl()
+    fn = build_prep(hidden, max_rows, bm, 0, split)
+    run(
+        fn,
         h.data_ptr(),
         norm_w.data_ptr(),
         ids.data_ptr(),
@@ -656,8 +663,10 @@ def moe_prep_route(h, norm_w, eps, p, bias, lo, hidden=4096):
     dev = y.device
     ids = torch.empty((M, TOPK), dtype=torch.int32, device=dev)
     weights = torch.empty((M, TOPK), dtype=torch.float32, device=dev)
-    _run_compiled(
-        build_prep(hidden, DECODE_ROWS, BM_SMALL, ROUTE_KS),
+    run, fx = _ensure_flydsl()
+    fn = build_prep(hidden, DECODE_ROWS, BM_SMALL, ROUTE_KS)
+    run(
+        fn,
         h.data_ptr(),
         norm_w.data_ptr(),
         ids.data_ptr(),
