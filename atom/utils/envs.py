@@ -596,8 +596,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1: a rank keeps admitting requests until its step holds MIN_TOKENS, also
     # when the ones it has are already past the target cost. 0: the floor sizes
     # one request's chunk only, and admission ends at the target.
-    "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS": lambda: (
-        os.getenv("ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS", "0") == "1"
+    "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS": lambda: _flag_env(
+        "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS"
     ),
     # Prefix for process titles set via set_process_title (shown in ps/top/rocm-smi)
     "ATOM_PROCESS_NAME_PREFIX": lambda: os.getenv("ATOM_PROCESS_NAME_PREFIX", "ATOM"),
