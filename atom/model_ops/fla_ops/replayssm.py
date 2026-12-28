@@ -2707,9 +2707,9 @@ def replayssm_gated_delta_rule(
             stride_bufg_hv=buf_g.stride(1),
             stride_beta_tok=beta.stride(1),
             USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
-            # MI308X T4/cache32: two waves beat four without the one-wave
-            # spill. Keep four for explicit BH64's larger history tile.
-            num_warps=4 if BH > 32 else 2,
+            # Two waves favor measured non-flush cost across T1..4/BH16/32/64.
+            # BH64 spills are measured; no spill-free/every-step speedup is claimed.
+            num_warps=2,
             num_stages=2,
         )
         return o

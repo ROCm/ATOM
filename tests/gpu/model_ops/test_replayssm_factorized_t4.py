@@ -432,19 +432,21 @@ def test_factorized_t4_committed_history_reset_gate_matches_sequential_oracle(
         )
 
 
-@pytest.mark.parametrize("n", [15, 16])
+@pytest.mark.parametrize("value_heads", [8, 16, 32], ids=["hv8", "hv16", "hv32"])
+@pytest.mark.parametrize("at_crossover", [False, True], ids=["below", "at"])
 @pytest.mark.parametrize(
     "window, cap, requested_route",
     [(1, 16, "factorized"), (4, 32, "auto")],
     ids=["t1", "t4-auto"],
 )
 def test_public_factorized_reset_history_crossover(
-    n, window, cap, requested_route, record_property
+    value_heads, at_crossover, window, cap, requested_route, record_property
 ):
-    """Both sides of N*HV=128 must replay reset history like FP64 recurrence."""
+    """Every supported head count must replay and dispatch at its own crossover."""
     torch.manual_seed(7)
     device = "cuda"
-    H, HV, K, V, history = 4, 8, 128, 128, 4
+    H, HV, K, V, history = value_heads // 2, value_heads, 128, 128, 4
+    n = 128 // HV - int(not at_crossover)
     tokens = n * window
     q = torch.randn(1, tokens, H, K, dtype=torch.bfloat16, device=device) * 0.2
     k = torch.randn_like(q) * 0.2
