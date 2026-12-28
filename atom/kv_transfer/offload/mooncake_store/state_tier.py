@@ -27,6 +27,7 @@ from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import _SAVE_ABANDON_MARGIN_S
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
     _SAVE_STALL_DEFAULT_S,
+    STATE_TOUCH_REFRESH_CHANNEL,
     KimiK3OffloadConnector,
     KimiK3StateScheduling,
 )
@@ -329,13 +330,17 @@ class StoreStateCodec:
         return self.touch_many([h])[0]
 
     def touch_many(self, hashes) -> list[TouchResult]:
-        # `exists` grants a read lease, which also moves the image back in the
-        # Store's eviction order (oldest lease first).
-        # A negative code (`RPC_FAIL`) is unanswered: kept, as a raising touch.
         found = self._client.exists([self.key(h) for h in hashes])
-        return [
-            TouchResult.GONE if code == 0 else TouchResult.PRESENT for code in found
-        ]
+        return [self._touch_result(code) for code in found]
+
+    @staticmethod
+    def _touch_result(code: int) -> TouchResult:
+        if code > 0:
+            # `exists` grants a read lease, which also moves the image back in
+            # the Store's eviction order (oldest lease first).
+            return TouchResult.REFRESHED
+        # A negative code (`RPC_FAIL`) is unanswered: kept, as a raising touch.
+        return TouchResult.GONE if code == 0 else TouchResult.PRESENT
 
     def remove_many(self, hashes) -> list[int]:
         """Remove this worker's part of each superseded image in one batched
@@ -378,10 +383,11 @@ class NullStateCodec:
         return True
 
     def touch(self, h: int) -> TouchResult:
-        return TouchResult.PRESENT
+        return TouchResult.REFRESHED
 
     def touch_many(self, hashes) -> list[TouchResult]:
-        return [TouchResult.PRESENT] * len(hashes)
+        # Never PRESENT: one stage's unanswered touch is the whole image's.
+        return [TouchResult.REFRESHED] * len(hashes)
 
     def remove_many(self, hashes) -> list[int]:
         return [0] * len(hashes)
@@ -655,6 +661,12 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     # ATOM_STORE_STATE_DROP_SUPERSEDED's policy (`bind_block_manager`).
     _superseded: SupersededImages | None = None
 
+    def __init__(self, config) -> None:
+        super().__init__(config)
+        # Hashes whose touch no worker left unanswered since the last
+        # `take_state_touch_verdicts`.
+        self._state_touches_refreshed: set[int] = set()
+
     def can_partially_deallocate_state(self, seq) -> bool:
         """A finished request's state slot is not a source of anything queued.
 
@@ -691,6 +703,25 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         if self._superseded is not None:
             self._superseded.store_enqueued(op.prefix_hash for op, _units in stores)
         return super().enqueue_state_stores(stores)
+
+    def connector_completion(self, completion) -> bool | None:
+        if completion.channel == STATE_TOUCH_REFRESH_CHANNEL and completion.succeeded:
+            self._state_touches_refreshed.add(completion.operation_id.prefix_hash)
+        return super().connector_completion(completion)
+
+    def take_state_touch_verdicts(self) -> dict[int, bool]:
+        """Also tells the retention policy which images a touch was answered
+        present for on every worker: both channels report a touch once all of them
+        have, in one output, and it takes both, as an image found gone is not
+        reported unrefreshed."""
+        verdicts = super().take_state_touch_verdicts()
+        refreshed, self._state_touches_refreshed = self._state_touches_refreshed, set()
+        policy = self._superseded
+        if policy is not None:
+            for h in refreshed:
+                if verdicts.get(h):
+                    policy.refreshed(self._block_manager.state_offload, h)
+        return verdicts
 
     def has_pending_work(self) -> bool:
         policy = self._superseded
@@ -736,9 +767,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
                 )
             else:
                 # A producer stores without loading: retention needs no probe.
-                self._superseded = index.retention = SupersededImages(
-                    envs.ATOM_STORE_STATE_SUCCESSOR_FRESH_S
-                )
+                self._superseded = index.retention = SupersededImages()
                 if dp_size > 1:
                     logger.info(
                         "Mooncake Store state tier: superseded state images are "

@@ -18,8 +18,8 @@ _RETENTION_CAP = 1 << 14
 # Seconds from an image's retirement to its removal. The Store refuses to remove
 # a key under a read lease, and one may be on the image: the releasing request's
 # own if it ran under 10 s, or the next turn's, whose lookup asked for the image
-# too and whose load of the newer one retired it. The margin covers a lookup,
-# touch or load that was already on its way.
+# too before its load or touch of the newer one retired it. The margin covers a
+# lookup, touch or load that was already on its way.
 _REMOVE_DELAY_S = store_client.READ_LEASE_S + 1.0
 
 
@@ -32,13 +32,16 @@ class SupersededImages:
     superseded: the next turn of its conversation resumes from one of those,
     and H only holds Store capacity the KV chunks could use. H is retired --
     dropped from the index, kept out of discovery, and removed (non-force) by
-    every holder `_REMOVE_DELAY_S` later -- once a successor is fresh in the Store: its store or a load
-    of it landed within `fresh_s` seconds, or with 0 the index's verified window
-    (touch verdicts are not evidence: an unanswered touch reads as present).
-    Until then H stays the fallback, so a resume normally has one of the two.
-    Not always: a successor the Store evicted inside the window is noticed only
-    when its load or a touch misses, and Mooncake evicts by when a read lease
-    runs out while a put grants none, so the newer image can go shortly before H.
+    every holder `_REMOVE_DELAY_S` later -- once the Store is known to have a
+    successor: its store or a load of it landed, or every worker's touch of it
+    was answered present, within the index's verified window. A prompt-end image
+    lands before its request decodes, often longer ago than that, so the release
+    touches it, and H goes when the answers are in. An unanswered touch says
+    nothing: H waits for the next evidence, and with a successor found gone it
+    stays. Until then H is the fallback, so a resume normally has one of the two.
+    Not always: the Store may evict the successor between that evidence and the
+    next turn, which only a missed load or touch of it shows.
+
     An image more than one request resumed from -- HBM restores (`restored`) and
     Store loads (`load_landed`) counted together, as they happen -- is a shared
     prefix and stays; that is checked again when a deferred retirement comes
@@ -46,15 +49,15 @@ class SupersededImages:
     retirement of it are dropped.
     """
 
-    def __init__(self, fresh_s: float = 0.0) -> None:
-        self._fresh_s = fresh_s
+    def __init__(self) -> None:
         self._resumed_from: OrderedDict = OrderedDict()
         # image -> requests that resumed from it (HBM restores + Store loads).
         self._uses: OrderedDict[int, int] = OrderedDict()
         # superseded image -> (successors any of which retires it, is_shared)
         self._waiting: OrderedDict[int, tuple[set[int], Callable]] = OrderedDict()
         self._by_successor: dict[int, set[int]] = {}
-        # Store residency evidence of this policy's own: landed stores, loads.
+        # Store residency evidence of this policy's own: landed stores and loads,
+        # and touches answered present on every worker.
         self._fresh: OrderedDict[int, float] = OrderedDict()
         self.retired: OrderedDict[int, None] = OrderedDict()
         # retired image -> `time.monotonic()` its removal is due, soonest first
@@ -87,24 +90,34 @@ class SupersededImages:
         loaded = self._resumed_from.pop(req_id, -1)
         if resumed == -1:
             resumed = loaded
-        newer = {int(h) for h in stored if h != resumed}
-        if resumed == -1 or not newer or self._shared(resumed, is_shared):
+        left = {int(h) for h in stored if h != resumed}
+        if resumed == -1 or not left or self._shared(resumed, is_shared):
             return
-        # Prompt images only: a decode boundary's prefix holds sampled tokens,
-        # which the next turn need not repeat.
-        newer.intersection_update(prompt_chain())
+        # Prompt images only, shallowest first: a decode boundary's prefix holds
+        # sampled tokens, which the next turn need not repeat.
+        newer = [h for h in prompt_chain() if h in left]
         if not newer:
             return
         resumed = int(resumed)
         if any(self._is_fresh(index, h) for h in newer):
             self._retire(index, resumed)
             return
-        successors = self._waiting.pop(resumed, (set(), None))[0] | newer
+        successors = self._waiting.pop(resumed, (set(), None))[0].union(newer)
         self._waiting[resumed] = (successors, is_shared)
         for h in newer:
             self._by_successor.setdefault(h, set()).add(resumed)
         while len(self._waiting) > _RETENTION_CAP:
             self._drop_waiting(next(iter(self._waiting)))
+        # Ask the Store (`refreshed`) for the deepest that landed only: the next
+        # turn resumes from it, and a touch also puts off an image's eviction,
+        # which the shallower ones have no use for.
+        landed = next((h for h in reversed(newer) if h in index.hashes), None)
+        if landed is not None:
+            index.want_touch(landed)
+
+    def refreshed(self, index, h: int) -> None:
+        """A touch of `h` was answered present on every worker."""
+        self._resident(index, h)
 
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line."""
@@ -152,7 +165,7 @@ class SupersededImages:
         # Still indexed too: a failed load or a negative touch since the
         # evidence has taken it out, and it is no fallback then.
         at = self._fresh.get(h)
-        window = self._fresh_s or index.verified_for_s
+        window = index.verified_for_s
         return (
             at is not None
             and window > 0

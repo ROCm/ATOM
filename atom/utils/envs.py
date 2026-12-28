@@ -744,12 +744,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),
-    # Seconds a landed store or load shows that a newer image is still in the
-    # Store. 0: the index's own verified window, which a prompt-end image has
-    # outlived by the time a long answer ends and its request is released.
-    "ATOM_STORE_STATE_SUCCESSOR_FRESH_S": lambda: _nonnegative_int_env(
-        "ATOM_STORE_STATE_SUCCESSOR_FRESH_S", 0
-    ),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the

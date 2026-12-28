@@ -37,9 +37,14 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
 )
 from wait_helpers import WAIT_S, wait_until
 
+from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.multi.multi_connector import (
+    MultiConnectorScheduler,
+)
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
+    KVConnectorOutput,
     SaveOperationId,
     SaveSourceGroupId,
     StateStoreOperationId,
@@ -288,9 +293,13 @@ def test_state_keys_are_per_worker_and_groups_per_checkpoint():
 # --- images found by key ------------------------------------------------------
 
 
-def _bind_state(scheduler, *, can_load=True, can_store=True, holders=()):
+def _bind_state(
+    scheduler, *, can_load=True, can_store=True, holders=(), verified_for_s=None
+):
     """Bind `scheduler` to an engine with copy checkpoints and a state index."""
-    index = state_offload.StateOffloadIndex(can_load=can_load, can_store=can_store)
+    index = state_offload.StateOffloadIndex(
+        can_load=can_load, can_store=can_store, verified_for_s=verified_for_s
+    )
     spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=holders)
     coordinator = SimpleNamespace(store=SimpleNamespace(spec=spec))
     scheduler.bind_block_manager(
@@ -398,7 +407,7 @@ def test_a_checkpoint_round_trips_through_the_store(k3_worker):
     image = bytes(backend.units[5].tolist() + backend.units[2].tolist())
     assert store.objects[codec.key(0xABC)] == image
     assert store.groups[codec.key(0xABC)] == codec._group(0xABC)
-    assert codec.touch(0xABC) is TouchResult.PRESENT
+    assert codec.touch(0xABC) is TouchResult.REFRESHED
     assert codec.touch(0xABD) is TouchResult.GONE
 
     assert codec.get(0xABC, 3)
@@ -638,7 +647,7 @@ def test_only_an_absent_answer_drops_an_image(k3_worker, monkeypatch):
     assert codec.touch_many([1, 2, 3]) == [
         TouchResult.PRESENT,
         TouchResult.GONE,
-        TouchResult.PRESENT,
+        TouchResult.REFRESHED,
     ]
 
     def unreachable(hashes):
@@ -1210,8 +1219,8 @@ def test_a_stage_holding_no_state_answers_every_image_whole():
     assert codec.put(1, [0, 1], on_source_released=lambda: released.append(1))
     assert released == [1]
     assert codec.get(1, 0)
-    assert codec.touch(1) is TouchResult.PRESENT
-    assert codec.touch_many([1, 2]) == [TouchResult.PRESENT] * 2
+    assert codec.touch(1) is TouchResult.REFRESHED
+    assert codec.touch_many([1, 2]) == [TouchResult.REFRESHED] * 2
 
 
 def test_a_segment_gather_is_built_on_the_stream_that_reads_it(monkeypatch):
@@ -1262,8 +1271,13 @@ def test_superseded_images_need_the_switch_and_a_storing_engine(cluster, monkeyp
     monkeypatch.delenv("ATOM_STORE_STATE_DROP_SUPERSEDED", raising=False)
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
-        assert _bind_state(scheduler).retention is None
-        assert scheduler.build_connector_meta().state_removes == []
+        index = _bind_state(scheduler, verified_for_s=5.0)
+        assert index.retention is None
+        index.note_stored(9)
+        index.on_release("r1", 4, (9,), lambda h: False, lambda: (9,))
+        index.publish_touches(scheduler)
+        meta = scheduler.build_connector_meta()
+        assert meta.state_removes == [] and meta.state_touches == []
     finally:
         scheduler.close()
 
@@ -1340,6 +1354,131 @@ def test_an_image_stored_again_while_its_removal_is_held_stays(
         assert scheduler.build_connector_meta().state_removes == [5]
     finally:
         scheduler.close()
+
+
+class _AnsweredTouches:
+    """A Store scheduler with the policy, over workers with a Store client each.
+    Image 4 was superseded by 9, which landed long before the release."""
+
+    def __init__(self, k3_worker, advance, backends=(None, None)) -> None:
+        self.scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+        self.index = _bind_state(self.scheduler, verified_for_s=5.0)
+        built = [k3_worker(backend=backend) for backend in backends]
+        self.workers = [worker for worker, _backend, _store in built]
+        self.stores = [store for _worker, _backend, store in built]
+        self.aggregator = KVOutputAggregator(world_size=len(built))
+        self.advance = advance
+        for h in (4, 9):
+            self.index.note_stored(h)
+        advance(60.0)
+        self.index.on_release("r1", 4, (9,), lambda h: False, lambda: (9,))
+
+    def touch(self, connector=None) -> list[KVConnectorOutput]:
+        """The next step's touches; what each worker then reports."""
+        connector = connector or self.scheduler
+        self.index.publish_touches(connector)
+        meta = self.scheduler.build_connector_meta()
+        assert [touch.prefix_hash for touch in meta.state_touches] == [9]
+        outputs = []
+        for worker in self.workers:
+            worker._touch_states(meta)
+            wait_until(worker._touch_inflight[1].done, "the touch")
+            outputs.append(KVConnectorOutput())
+            worker._emit_touch_verdicts(outputs[-1])
+        return outputs
+
+    def report(self, outputs, connector=None) -> None:
+        merged = self.aggregator.aggregate(outputs)
+        self.scheduler.process_completions(merged)
+        self.index.collect_touch_verdicts(connector or self.scheduler)
+
+
+@pytest.fixture
+def answered_touches(cluster, k3_worker, monkeypatch, offload_clock, remove_clock):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    built = []
+
+    def advance(seconds):  # the index's clock and the policy's
+        offload_clock[0] += seconds
+        remove_clock.now += seconds
+
+    def build(**kwargs):
+        built.append(_AnsweredTouches(k3_worker, advance, **kwargs))
+        return built[-1]
+
+    yield build
+    for engine in built:
+        engine.scheduler.close()
+
+
+@pytest.mark.parametrize(
+    "codes, retired, unrefreshed",
+    [
+        ((1, 1), [4], 0),
+        ((1, store_client.RPC_FAIL), [], 1),
+        ((store_client.RPC_FAIL, store_client.RPC_FAIL), [], 1),
+        ((1, 0), [], 0),
+        ((0, store_client.RPC_FAIL), [], 1),
+    ],
+)
+def test_the_old_image_goes_once_every_rank_has_the_newer_one(
+    answered_touches, codes, retired, unrefreshed
+):
+    engine = answered_touches()
+    key = engine.workers[0]._state_tier.codec.key(9)
+    for store, code in zip(engine.stores, codes):
+        store.exist_codes[key] = code
+    # It goes out with the next step; an idle engine does not poll for it.
+    assert not engine.scheduler.has_pending_work()
+    first, second = engine.touch()
+    for store in engine.stores:
+        assert store.calls.count(("exists", [key])) == 1
+    engine.report([first, KVConnectorOutput()])  # one rank's answer is none
+    assert not engine.index.retention.retired
+    engine.report([KVConnectorOutput(), second])
+    assert list(engine.index.retention.retired) == retired
+    assert engine.index.could_serve(4) is (not retired)
+    # Gone on one rank is gone; an unanswered touch says nothing.
+    assert engine.index.could_serve(9) is (0 not in codes)
+    stats = engine.scheduler.get_statistics()
+    assert stats["state_touches_unrefreshed"] == unrefreshed
+
+
+def test_a_raising_touch_leaves_the_old_image_waiting(answered_touches):
+    engine = answered_touches()
+    assert engine.workers[0]._state_tier.codec.put(9, [0, 1])
+    engine.stores[1].raise_on = "exists"
+    engine.report(engine.touch())
+    assert engine.index.could_serve(4) and engine.index.could_serve(9)
+    # The next one answered, whoever asked for it, retires the old image.
+    engine.stores[1].raise_on = None
+    engine.advance(1.0)
+    engine.index.want_touch(9)
+    engine.report(engine.touch())
+    assert list(engine.index.retention.retired) == [4]
+    # An answer counts once: not for a later touch that gets none.
+    engine.index.note_stored(5)
+    engine.advance(60.0)
+    engine.index.on_release("r2", 5, (9,), lambda h: False, lambda: (9,))
+    engine.stores[1].raise_on = "exists"
+    engine.report(engine.touch())
+    assert engine.index.could_serve(5)
+
+
+def test_a_stage_holding_no_state_answers_for_the_newer_image(answered_touches):
+    engine = answered_touches(backends=(None, EmptyBackend()))
+    assert engine.workers[0]._state_tier.codec.put(9, [0, 1])
+    engine.report(engine.touch())
+    assert list(engine.index.retention.retired) == [4]
+
+
+def test_the_answer_reaches_the_policy_through_multi(answered_touches):
+    engine = answered_touches()
+    multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+    multi._connectors = [SimpleNamespace(), engine.scheduler]
+    assert engine.workers[0]._state_tier.codec.put(9, [0, 1])
+    engine.report(engine.touch(multi), multi)
+    assert list(engine.index.retention.retired) == [4]
 
 
 def test_a_refused_removal_is_not_sent_again(k3_worker, monkeypatch):
@@ -1575,7 +1714,6 @@ def test_dp_ranks_drop_superseded_images_only_with_session_affinity(
 ):
     monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
     monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", affinity)
-    monkeypatch.setenv("ATOM_STORE_STATE_SUCCESSOR_FRESH_S", "600")
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
         scheduler._config.parallel_config = SimpleNamespace(data_parallel_size=ranks)
@@ -1588,7 +1726,6 @@ def test_dp_ranks_drop_superseded_images_only_with_session_affinity(
             assert (name in caplog.text) is (on and ranks > 1)
         if on:
             assert index.retention is scheduler._superseded
-            assert index.retention._fresh_s == 600
     finally:
         scheduler.close()
 

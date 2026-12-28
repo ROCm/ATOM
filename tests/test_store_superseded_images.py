@@ -13,6 +13,7 @@ import pytest
 
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store import superseded_images
+from atom.model_engine import state_offload
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
@@ -31,13 +32,20 @@ def _due_at_once(monkeypatch):
 
 
 @pytest.fixture
-def held(monkeypatch):
-    """The real delay, on a clock advanced by hand."""
+def clock(monkeypatch):
+    """The policy's and the index's monotonic clock, advanced by hand."""
     clock = SimpleNamespace(now=1000.0)
-    monkeypatch.setattr(superseded_images, "_REMOVE_DELAY_S", REMOVE_DELAY_S)
     monkeypatch.setattr(
         superseded_images, "time", SimpleNamespace(monotonic=lambda: clock.now)
     )
+    monkeypatch.setattr(state_offload, "monotonic", lambda: clock.now)
+    return clock
+
+
+@pytest.fixture
+def held(clock, monkeypatch):
+    """`clock`, with the real delay."""
+    monkeypatch.setattr(superseded_images, "_REMOVE_DELAY_S", REMOVE_DELAY_S)
     return clock
 
 
@@ -113,19 +121,93 @@ def test_a_successor_known_only_by_membership_waits_for_its_store(monkeypatch):
     assert policy.take_removes() == [4]
 
 
-def test_a_successor_stored_before_a_long_answer_retires_at_release(monkeypatch):
-    """`ATOM_STORE_STATE_SUCCESSOR_FRESH_S`: a prompt-end image lands long before
-    its request is released, and may never be stored or loaded again."""
-    clock = [100.0]
-    monkeypatch.setattr(superseded_images.time, "monotonic", lambda: clock[0])
-    for fresh_s, age, retired in ((0, 60, []), (600, 60, [4]), (600, 601, [])):
-        index = StateOffloadIndex(verified_for_s=5.0)
-        policy = index.retention = superseded_images.SupersededImages(fresh_s)
-        index.note_stored(4)
+def test_a_release_after_a_long_answer_asks_for_the_newest_image_that_landed(clock):
+    """A prompt-end image lands before its request decodes, and may never be
+    stored or loaded again: the Store's answer to a touch retires the old one."""
+    index, policy = _index()
+    for h in (4, 7, 9):
+        index.note_stored(h)
+    clock.now += 60.0
+    index.on_release("r1", 4, (9, 7, 12), _shared(), _prompt)  # 12 has not landed
+    assert index.could_serve(4) and not policy.retired
+    assert index.take_touches() == [9] and index.take_touches() == []
+    policy.refreshed(index, 9)
+    assert policy.take_removes() == [4] and index.could_serve(9)
+
+
+def test_one_touch_answers_for_every_image_waiting_on_the_successor(clock):
+    index, policy = _index()
+    for h in (4, 5, 9):
+        index.note_stored(h)
+    clock.now += 60.0
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
+    index.on_release("r2", 5, (9,), _shared(), _prompt)
+    assert index.take_touches() == [9]
+    policy.refreshed(index, 9)
+    assert policy.take_removes() == [4, 5]
+
+
+@pytest.mark.parametrize("why", ["shared", "not_landed", "fresh", "no_policy"])
+def test_no_touch_where_its_answer_would_retire_nothing(clock, why):
+    index, policy = _index()
+    index.note_stored(4)
+    if why != "not_landed":
         index.note_stored(9)
-        clock[0] += age
-        index.on_release("r1", 4, (9,), _shared(), _prompt)
-        assert policy.take_removes() == retired
+    clock.now += 60.0
+    if why == "fresh":
+        index.note_stored(9)
+    if why == "no_policy":
+        index.retention = None
+    is_shared = _shared(4) if why == "shared" else _shared()
+    index.on_release("r1", 4, (9,), is_shared, _prompt)
+    assert index.take_touches() == []
+    assert list(policy.retired) == ([4] if why == "fresh" else [])
+
+
+@pytest.mark.parametrize("answered", ["before_the_release", "after_it"])
+def test_a_touch_sent_just_before_the_release_answers_for_it(clock, answered):
+    """No second one goes out within 0.5 s, and the release's is dropped, not
+    put off: the answer to the first must count whenever it comes."""
+    index, policy = _index()
+    index.note_stored(4)
+    index.note_stored(9)
+    clock.now += 60.0
+    index.want_touch(9)  # another request's admission voted for it
+    assert index.take_touches() == [9]
+    clock.now += 0.1
+    if answered == "before_the_release":
+        policy.refreshed(index, 9)
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
+    clock.now += 0.1
+    assert index.take_touches() == []
+    if answered == "after_it":
+        assert index.could_serve(4)
+        policy.refreshed(index, 9)
+    assert policy.take_removes() == [4]
+
+
+def test_an_answer_older_than_the_window_is_asked_for_again(clock):
+    index, policy = _index()
+    index.note_stored(4)
+    index.note_stored(9)
+    policy.refreshed(index, 9)
+    clock.now += 5.1
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
+    assert index.could_serve(4) and index.take_touches() == [9]
+
+
+def test_a_successor_found_gone_leaves_the_old_image_in_place(clock):
+    index, policy = _index()
+    index.note_stored(4)
+    index.note_stored(9)
+    clock.now += 60.0
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
+    assert index.take_touches() == [9]
+    index.apply_touch_verdict(9, False)
+    policy.refreshed(index, 9)  # an earlier touch's answer, no longer true
+    assert index.could_serve(4) and not index.could_serve(9)
+    index.note_stored(9)  # stored again
+    assert policy.take_removes() == [4]
 
 
 def test_sharing_is_checked_again_when_a_deferred_retirement_comes_due():
@@ -190,7 +272,7 @@ def test_a_landed_load_of_the_successor_resolves_a_deferred_retirement():
     assert policy.take_removes() == [4]
 
 
-def test_a_touch_verdict_is_no_residency_evidence():
+def test_an_unanswered_touch_is_no_residency_evidence():
     index, policy = _index()
     index.note_stored(4)
     index.on_release("r1", 4, (9,), _shared(), _prompt)
