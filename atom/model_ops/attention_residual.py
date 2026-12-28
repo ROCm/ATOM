@@ -117,6 +117,11 @@ class AttnRes(nn.Module):
         self.block_size = block_size
         self.layer_idx = layer_idx
         self.num_blocks = None if block_size is None else -(-layer_idx // block_size)
+        # Set by `stream_gemm.res_banks.link`: the group of sites that read the same
+        # closed banks, and at the site that closes the last of them their score
+        # weights [sites, H], whose rows are then those sites' ``score_weight``.
+        self.readers = None
+        self.reader_weights: torch.Tensor | None = None
 
     @property
     def out_quant_dtype(self) -> torch.dtype | None:
@@ -149,6 +154,8 @@ class AttnRes(nn.Module):
         self.score_weight = (
             self.norm.weight.float() * self.proj.weight.squeeze(0).float()
         ).contiguous()
+        if self.readers is not None:
+            self.readers.collect()
 
     def forward(
         self,
@@ -198,6 +205,9 @@ class AttnRes(nn.Module):
                 score_weight = self.score_weight
             from atom.model_ops.kimi_k3 import apply_attn_res
 
+            readers = {}
+            if close_block and self.reader_weights is not None:
+                readers["reader_weights"] = self.reader_weights
             return apply_attn_res(
                 prefix_sum,
                 block_residual,
@@ -210,6 +220,7 @@ class AttnRes(nn.Module):
                 self.out_quant_dtype,
                 self.num_blocks,
                 close_block=close_block,
+                **readers,
             )
 
         # Nothing to mix (residuals off, or no candidates yet). Apply by hand

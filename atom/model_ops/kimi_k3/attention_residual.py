@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import torch
 
+from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.decorators import mark_trace
 
@@ -316,6 +317,21 @@ def _apply_attn_res_impl(
     write_pref = do_add and not close_block
     pref = torch.empty_like(ps) if write_pref else ps
 
+    if envs.ATOM_KIMI_K3_ATTN_RES_HIP and not quant:
+        from atom.model_ops.stream_gemm import attn_res, attn_res_serves
+
+        if envs.ATOM_KIMI_K3_RES_BANKS:
+            from atom.model_ops.stream_gemm import res_banks
+        adds = [a for a in (add_hidden, add_hidden2) if a is not None]
+        if attn_res_serves(prefix_sum, block_residual, sw, adds, out_norm_weight, B):
+            summed = block_residual[:, B] if close_block else pref if do_add else None
+            args = (y, summed, block_residual, prefix_sum, adds, sw, out_norm_weight)
+            args += (B, float(eps), float(out_eps))
+            if not (envs.ATOM_KIMI_K3_RES_BANKS and res_banks.residual(*args)):
+                attn_res(*args)
+            if close_block:
+                return y, y_scale, None
+            return y, pref if do_add else prefix_sum
     nw, ns, bl = (
         _ATTN_RES_BF16_CONFIG
         if ps.dtype == torch.bfloat16 and quant_dtype is None
@@ -573,6 +589,7 @@ def _apply_attn_res_close_op(
     out_eps: float = 1e-6,
     add_hidden2: torch.Tensor | None = None,
     quant_dtype: torch.dtype | None = None,
+    reader_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     result = _apply_attn_res_impl(
         prefix_sum,
@@ -587,6 +604,12 @@ def _apply_attn_res_close_op(
         num_blocks,
         close_block=True,
     )
+    if envs.ATOM_KIMI_K3_RES_BANKS:
+        # The bank just written completes those the next block's sites read; their
+        # score weights ``reader_weights`` [sites, H] sum the banks for all of them.
+        from atom.model_ops.stream_gemm import res_banks
+
+        res_banks.close(block_residual, num_blocks + 1, reader_weights, float(eps))
     return result[0], result[1]
 
 
@@ -601,6 +624,7 @@ def _apply_attn_res_close_op_fake(
     out_eps: float = 1e-6,
     add_hidden2: torch.Tensor | None = None,
     quant_dtype: torch.dtype | None = None,
+    reader_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     y = torch.empty_like(prefix_sum, dtype=quant_dtype or prefix_sum.dtype)
     scale = torch.empty(
@@ -632,6 +656,7 @@ def apply_attn_res(
     quant_dtype: torch.dtype | None = None,
     num_blocks: int | None = None,
     close_block: bool = False,
+    reader_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
     """Dispatch an opaque custom op whose CUDA implementation selects by concrete T.
 
@@ -640,7 +665,10 @@ def apply_attn_res(
     ``add_hidden2`` folds a second addend into the prefix (see the impl).
     ``num_blocks`` bounds the active bank prefix without constructing a view.
     ``close_block`` also writes the prefix into the next bank slot and returns
-    None for it. Only this variant mutates the bank.
+    None for it. Only this variant mutates the bank. ``reader_weights`` [sites, H], the
+    score weights of the sites that read the banks from then on, goes with it
+    (``ATOM_KIMI_K3_RES_BANKS``) and is passed on only when given: without it the graph
+    is the old one.
 
     ``quant_dtype`` additionally folds the consuming GEMM's per-token quant in,
     making the first element of the returned pair a ``(quantized, scale)`` tuple
@@ -660,6 +688,7 @@ def apply_attn_res(
             out_eps,
             add_hidden2,
             quant_dtype,
+            *([] if reader_weights is None else [reader_weights]),
         )
         return (outputs[0] if quant_dtype is None else (outputs[0], outputs[1])), None
     if quant_dtype is not None:

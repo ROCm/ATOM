@@ -181,7 +181,7 @@ def test_bank_layers_match_the_cat_loop(monkeypatch, modules):
     gen = torch.Generator().manual_seed(LAYERS)
     x = torch.randn(TOKENS, HIDDEN, generator=gen).bfloat16()
     bank = kimi.KimiLinearModel.block_bank(
-        SimpleNamespace(config=config, start_layer=0), x
+        SimpleNamespace(config=config, start_layer=0, _bank_block_major=False), x
     )
     assert bank.shape == (TOKENS, -(-LAYERS // BLOCK), HIDDEN)
     bank.fill_(float("nan"))  # a slot read before its block closes shows
