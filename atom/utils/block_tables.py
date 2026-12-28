@@ -4,7 +4,6 @@
 import math
 
 import numpy as np
-import torch
 
 from atom.model_engine.sequence import BlockTable
 from atom.utils.h2d import PublicationError, RowPlan
@@ -47,7 +46,7 @@ class BlockTableState:
         self.flat = memoryview(self.cpu).cast("B").cast("i") if self.cpu.size else ()
         self.versions = []
         self.lengths = []
-        self.max_row_bytes = 0
+        self.max_length = 0
         self.zero_to = 0
         self.revision = 0
         self.published = None
@@ -64,7 +63,7 @@ class BlockTableState:
         # A failed host write must not leave reusable CPU keys or padding.
         self.versions = []
         self.lengths = []
-        self.max_row_bytes = 0
+        self.max_length = 0
         self.zero_to = 0
 
     def _normalize(self, rows, versions, lengths):
@@ -162,7 +161,7 @@ class BlockTableState:
             if clear_tail:
                 self.bytes[n:end] = 0
         self.versions, self.lengths = versions, lengths
-        self.max_row_bytes = ((max_length + 3) & ~3) << 2
+        self.max_length = max_length
         self.zero_to = zero_to
         self.page_limit = page_limit
         self.checked = checked
@@ -224,11 +223,11 @@ class BlockTableState:
 
 
 # Fitted platform and shape domain for the transfer byte-budget model below:
-# measured on MI355X (`gfx950`) and MI455X (`gfx1250`) for tables up to
-# 256 rows x 8192 int32 columns (128K context with 16-token pages). Outside
-# this domain, tables keep `LEGACY_WHOLE_PREFIX_BYTES` (4 MiB) and the
-# row-count gate (`PLAN_MAX_CHANGED_FRACTION * count`).
-BYTE_BUDGET_ARCHES = frozenset({"gfx950", "gfx1250", "gfx1250-strict"})
+# MI355X (`gfx950`) and the MI455X `gfx1250` family (`gfx1250`,
+# `gfx1250-strict`, via AITER's `get_gfx_runtime()` / `is_gfx1250_family()`)
+# for tables up to 256 rows x 8192 int32 columns (128K context with 16-token
+# pages). Outside this domain, tables keep `LEGACY_WHOLE_PREFIX_BYTES` (4 MiB)
+# and the row-count gate (`PLAN_MAX_CHANGED_FRACTION * count`).
 BYTE_BUDGET_MAX_ROWS = 256
 BYTE_BUDGET_MAX_COLUMNS = 8192
 # Plain-stage prefix bound outside the fitted byte-budget domain.
@@ -254,9 +253,9 @@ WHOLE_PREFIX_BYTES = 1 << 20
 # `columns`.
 PLAN_MAX_CHANGED_FRACTION = 0.5
 # Empirical end-to-end per-byte cost slope of a planned upload (`gather_rows` +
-# `scatter_packed_rows`) relative to a contiguous whole-prefix copy, fitted on
-# MI355X (`gfx950`) and MI455X (`gfx1250`) for `max_rows <= 256` and
-# `columns <= 8192`: a plan passes iff
+# `scatter_packed_rows`) relative to a contiguous whole-prefix copy for
+# `max_rows <= 256` and `columns <= 8192`: a plan passes when both
+# `planned_bytes <= PLAN_MAX_CHANGED_FRACTION * whole_bytes` and
 # `whole_bytes - PLAN_BYTE_COST_FACTOR * planned_bytes >= MIN_PLAN_SAVED_BYTES`.
 PLAN_BYTE_COST_FACTOR = 1.6
 # Minimum net H2D byte savings required to emit a `RowPlan` within the fitted
@@ -269,67 +268,56 @@ MIN_PLAN_SAVED_BYTES = 512 << 10
 BUSY_STEPS_TO_LEAVE = 8
 SMALL_STAGES_TO_LEAVE = 8
 
-_ARCH_UNSET = object()
-_GPU_ARCH = _ARCH_UNSET
+
+def _is_byte_budget_arch(device):
+    """Whether ``device`` is a ROCm GPU in the fitted byte-budget platform set
+    (``gfx950`` or the ``gfx1250`` family)."""
+    if device.type != "cuda":
+        return False
+    from aiter.jit.utils.build_targets import is_gfx1250_family
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    arch = get_gfx_runtime()
+    return arch == "gfx950" or is_gfx1250_family(arch)
 
 
-def _gpu_arch(device=None):
-    """Return the ROCm GPU arch (e.g. ``"gfx950"``) for a CUDA device, or
-    ``None`` for CPU devices or when ROCm CUDA is unavailable. Cached once per
-    process after probing a CUDA device."""
-    global _GPU_ARCH
-    if _GPU_ARCH is not _ARCH_UNSET:
-        return _GPU_ARCH
-    if device is not None and device.type != "cuda":
-        return None
-    if torch.version.hip is None or not torch.cuda.is_available():
-        return None
-    target = (
-        device
-        if isinstance(device, torch.device) and device.index is not None
-        else torch.cuda.current_device()
-    )
-    props = torch.cuda.get_device_properties(target)
-    _GPU_ARCH = (props.gcnArchName or "").split(":", 1)[0]
-    return _GPU_ARCH
-
-
-def _use_byte_budget(rows, columns, device=None):
+def _use_byte_budget(rows, columns, device):
     """Whether a table of shape ``(rows, columns)`` on ``device`` falls within
     the fitted platform and shape domain for the byte-budget route."""
-    if rows > BYTE_BUDGET_MAX_ROWS or columns > BYTE_BUDGET_MAX_COLUMNS:
-        return False
-    return _gpu_arch(device) in BYTE_BUDGET_ARCHES
+    return (
+        rows <= BYTE_BUDGET_MAX_ROWS
+        and columns <= BYTE_BUDGET_MAX_COLUMNS
+        and _is_byte_budget_arch(device)
+    )
 
 
-def whole_prefix_bytes(rows, columns, device=None):
+def whole_prefix_bytes(rows, columns, device):
     """Plain-stage byte bound for a ``(rows, columns)`` block table."""
     return (
         WHOLE_PREFIX_BYTES
-        if _use_byte_budget(rows, columns, device=device)
+        if _use_byte_budget(rows, columns, device)
         else LEGACY_WHOLE_PREFIX_BYTES
     )
 
 
 def _build_budget_table(rows, row_bytes, max_fraction, cost_factor, min_saved):
-    """Precompute the exact maximum `planned_bytes` allowed at each row count
+    """Precompute the maximum `planned_bytes` allowed at each row count
     ``0..rows`` for the fitted byte-budget model, so `stage()` needs only one
     table lookup and integer compare per step."""
-    if cost_factor <= 0:
-        raise ValueError(f"cost_factor must be positive, got {cost_factor!r}")
+    if not (math.isfinite(cost_factor) and cost_factor > 0):
+        raise ValueError(
+            f"cost_factor must be positive and finite, got {cost_factor!r}"
+        )
     table = []
     for count in range(rows + 1):
         whole = count * row_bytes
-        cap = math.floor(max_fraction * whole)
         if whole < min_saved:
             limit = -1
         else:
-            s_cap = math.floor((whole - min_saved) / cost_factor)
-            while whole - cost_factor * (s_cap + 1) >= min_saved:
-                s_cap += 1
-            while s_cap >= 0 and whole - cost_factor * s_cap < min_saved:
-                s_cap -= 1
-            limit = min(s_cap, cap)
+            limit = min(
+                math.floor((whole - min_saved) / cost_factor),
+                math.floor(max_fraction * whole),
+            )
         table.append(limit)
     return tuple(table)
 
@@ -357,9 +345,10 @@ class TrackedBlockTableState(BlockTableState):
         super().__init__(buffer)
         rows, columns = self.cpu.shape
         row_bytes = columns * self.cpu.itemsize
-        if _use_byte_budget(rows, columns, device=buffer.gpu.device):
-            self.plain_rows = WHOLE_PREFIX_BYTES // row_bytes
-            self._budget = (
+        device = buffer.gpu.device
+        self.plain_rows = whole_prefix_bytes(rows, columns, device) // row_bytes
+        self._budget = (
+            (
                 row_bytes,
                 _build_budget_table(
                     rows,
@@ -369,9 +358,9 @@ class TrackedBlockTableState(BlockTableState):
                     MIN_PLAN_SAVED_BYTES,
                 ),
             )
-        else:
-            self.plain_rows = LEGACY_WHOLE_PREFIX_BYTES // row_bytes
-            self._budget = None
+            if _use_byte_budget(rows, columns, device)
+            else None
+        )
         self.row_writes = np.zeros(rows, dtype=np.int64)
         self.writes = 0
         self.gpu_writes = np.full(rows, -1, dtype=np.int64)
@@ -546,7 +535,8 @@ class TrackedBlockTableState(BlockTableState):
         table (same revision and count as its last publish) uploads and checks
         nothing.
         """
-        if self.gpu_tracked is None:
+        tracked = self.gpu_tracked is not None
+        if not tracked:
             if count <= self.plain_rows:
                 if self.counting:
                     self._count_writes(False)
@@ -557,29 +547,18 @@ class TrackedBlockTableState(BlockTableState):
                 return BlockTableState.stage(self, count, group)
             if not changed or group.transport != "packed":
                 return BlockTableState.stage(self, count, group)
-            budget = self._budget
-            if budget is not None:
-                row_bytes, limits = budget
-                if (
-                    changed
-                    * (row_bytes if count > self.zero_to else self.max_row_bytes)
-                    > limits[count]
-                ):
-                    return BlockTableState.stage(self, count, group)
-            elif changed > PLAN_MAX_CHANGED_FRACTION * count:
-                return BlockTableState.stage(self, count, group)
-            return self._stage_tracked(count, group, True)
-        changed, self.changed_rows = self.changed_rows, 0
-        if group.transport != "packed":
-            self._untrack()
-            return BlockTableState.stage(self, count, group)
-        if count <= self.plain_rows:
-            self.small_stages += 1
-            if self.small_stages >= SMALL_STAGES_TO_LEAVE:
+        else:
+            changed, self.changed_rows = self.changed_rows, 0
+            if group.transport != "packed":
                 self._untrack()
                 return BlockTableState.stage(self, count, group)
-            return self._stage_tracked(count, group, True)
-        self.small_stages = 0
+            if count <= self.plain_rows:
+                self.small_stages += 1
+                if self.small_stages >= SMALL_STAGES_TO_LEAVE:
+                    self._untrack()
+                    return BlockTableState.stage(self, count, group)
+                return self._stage_tracked(count, group, True)
+            self.small_stages = 0
         budget = self._budget
         if budget is not None:
             row_bytes, limits = budget
@@ -587,12 +566,20 @@ class TrackedBlockTableState(BlockTableState):
             busy = (
                 changed > 0
                 and changed
-                * (row_bytes if count > self.zero_to else self.max_row_bytes)
+                * (
+                    row_bytes
+                    if count > self.zero_to
+                    else ((self.max_length + 3) & ~3) << 2
+                )
                 > limit
             )
         else:
             limit = None
             busy = changed > PLAN_MAX_CHANGED_FRACTION * count
+        if not tracked:
+            if busy:
+                return BlockTableState.stage(self, count, group)
+            return self._stage_tracked(count, group, True)
         if busy:
             self.busy_steps += 1
             if self.busy_steps >= BUSY_STEPS_TO_LEAVE:
@@ -671,9 +658,7 @@ def block_table_state(buffer):
         plain = (
             table.ndim != 2
             or table.nbytes
-            <= whole_prefix_bytes(
-                table.shape[0], table.shape[1], device=buffer.gpu.device
-            )
+            <= whole_prefix_bytes(table.shape[0], table.shape[1], buffer.gpu.device)
             or table.shape[1] * table.itemsize % 16
         )
         cls = BlockTableState if plain else TrackedBlockTableState

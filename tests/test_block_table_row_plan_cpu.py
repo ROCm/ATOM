@@ -33,16 +33,22 @@ _KEYS = (
 _DEFAULTS = {k: getattr(_block_tables, k) for k in _KEYS}
 
 
-def _restore_defaults(mp, arch="gfx950"):
-    for k, v in (*_DEFAULTS.items(), ("_GPU_ARCH", arch)):
+_REAL_IS_BYTE_BUDGET_ARCH = _block_tables._is_byte_budget_arch
+
+
+def _restore_defaults(mp, fitted=True):
+    for k, v in _DEFAULTS.items():
         mp.setattr(_block_tables, k, v)
+    fn = _REAL_IS_BYTE_BUDGET_ARCH if fitted is None else (lambda _device, f=fitted: f)
+    mp.setattr(_block_tables, "_is_byte_budget_arch", fn)
 
 
 @pytest.fixture(autouse=True)
 def _plan_every_table(monkeypatch):
     """These tables are small and often change most rows; plan them anyway."""
-    for k, v in (*zip(_KEYS, (0, 0, 1.0, 0, 1.0)), ("_GPU_ARCH", "gfx950")):
+    for k, v in zip(_KEYS, (0, 0, 1.0, 0, 1.0)):
         monkeypatch.setattr(_block_tables, k, v)
+    monkeypatch.setattr(_block_tables, "_is_byte_budget_arch", lambda _device: True)
 
 
 class _Group:
@@ -109,7 +115,7 @@ def test_churn_matches_the_host_after_every_successful_publish(
     prepares that are never published, prepares between stage and publish, and
     failed or half-applied publishes."""
     columns, capacity = 96, 48
-    if real_rules:  # the counts cross the whole-prefix size; changed-row rule on
+    if real_rules:  # the counts cross the whole-prefix size; byte-budget rule on
         from atom.utils import block_tables
 
         monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 20 * columns * 4)
@@ -553,12 +559,6 @@ class _CpuTorch:
         return torch.tensor(*args, **kwargs)
 
 
-class _PackedDevice:
-    """The device `PackedCopy.create` packs for (it requires a GPU one)."""
-
-    type = "cuda"
-
-
 class _ScatterEmulator:
     """Both scatter kernels in numpy: read the uploaded header (and, on a
     planned publish, the row fields and row map) from the device arena and
@@ -613,7 +613,7 @@ class _ScatterEmulator:
 def test_the_real_packed_transport_carries_the_plans(monkeypatch):
     """The real `PublicationGroup` and `PackedCopy` (Triton stubbed, both
     scatter kernels emulated from the uploaded arena) under scheduler churn
-    with the real changed-row rule: `set_row_plan`, `plan_rows`,
+    with the real byte-budget rule: `set_row_plan`, `plan_rows`,
     `_submit_planned` with its header and row map, and the plain `submit`
     restored after each planned publish. The destination equals the host
     after every publish."""
@@ -640,7 +640,7 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch):
     scatter = _ScatterEmulator(None)
     monkeypatch.setattr(packed_h2d, "scatter_packed_words", scatter.kernel(False))
     monkeypatch.setattr(packed_h2d, "scatter_packed_rows", scatter.kernel(True))
-    packed, why = packed_h2d.PackedCopy.create(group.members, _PackedDevice())
+    packed, why = packed_h2d.PackedCopy.create(group.members, torch.device("cuda", 0))
     assert packed is not None, why
     assert packed.row_kernel is not None  # compiled when the group is created
     scatter.packed = packed
@@ -731,7 +731,7 @@ def test_plan_rows_routes_one_publish_and_withdraws(monkeypatch):
     monkeypatch.setattr(
         packed_h2d, "scatter_packed_rows", _ScatterEmulator(None).kernel(True)
     )
-    packed, why = packed_h2d.PackedCopy.create(members, _PackedDevice())
+    packed, why = packed_h2d.PackedCopy.create(members, torch.device("cuda", 0))
     assert packed is not None, why
     plan = RowPlan(np.asarray([3], dtype=np.int32), 16)
     packed.plan_rows(0, plan)
@@ -786,7 +786,7 @@ def test_the_real_transport_drops_a_plan_a_failed_publish_left(monkeypatch):
     scatter = _ScatterEmulator(None)
     monkeypatch.setattr(packed_h2d, "scatter_packed_words", scatter.kernel(False))
     monkeypatch.setattr(packed_h2d, "scatter_packed_rows", scatter.kernel(True))
-    packed, why = packed_h2d.PackedCopy.create(group.members, _PackedDevice())
+    packed, why = packed_h2d.PackedCopy.create(group.members, torch.device("cuda", 0))
     assert packed is not None, why
     scatter.packed = packed
     group._backend, group.transport = packed, "packed"
@@ -850,46 +850,80 @@ def test_high_row_churn_at_short_context_plans_and_stays_tracked(monkeypatch):
 
 
 def test_default_row_plan_thresholds_and_byte_budget(monkeypatch):
-    assert list(_DEFAULTS.values()) == [1 << 20, 4 << 20, 0.5, 512 << 10, 1.6]
-    arches = frozenset({"gfx950", "gfx1250", "gfx1250-strict"})
-    assert _block_tables.BYTE_BUDGET_ARCHES == arches
-    assert _block_tables.BYTE_BUDGET_MAX_ROWS == 256
-    assert _block_tables.BYTE_BUDGET_MAX_COLUMNS == 8192
-    with pytest.raises(ValueError, match="cost_factor must be positive"):
-        _block_tables._build_budget_table(8, 64, 0.5, 0.0, 0)
-    _restore_defaults(monkeypatch, "gfx950")
+    with pytest.raises(TypeError, match="two-dimensional int32"):
+        block_table_state(
+            CpuGpuBuffer(16, dtype=torch.int32, device="cpu", pin_memory=False)
+        )
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="positive and finite"):
+            _block_tables._build_budget_table(8, 64, 0.5, bad, 0)
+    # whole < min_saved -> -1, whole == min_saved -> 0.
+    tbl = _block_tables._build_budget_table(4, 64, 0.5, 1.0, 128)
+    assert tbl == (-1, -1, 0, 64, 128)
+    _restore_defaults(monkeypatch, fitted=True)
     small = CpuGpuBuffer(32, 8192, dtype=torch.int32, device="cpu", pin_memory=False)
-    assert type(block_table_state(small)).__name__ == "BlockTableState"
+    small_st = block_table_state(small)
+    assert type(small_st).__name__ == "BlockTableState" and small_st.max_length == 0
     table, dev, group, state = _setup(40, 8192)
     assert type(state).__name__ == "TrackedBlockTableState" and state.plain_rows == 32
     rows = [new_block_table(list(range(1, 8193))) for _ in range(40)]
     _enter_tracking(state, group, table, rows, 40, touch=4)
-    # 16 rows fails 512 KiB savings floor (460.8 KiB); 15 rows passes (512 KiB).
+    # 16 rows fails 512 KiB savings floor (460.8 KiB); 15 rows passes (exact 512 KiB).
     for n_chg, want in ((16, False), (15, True)):
         for i in range(n_chg):
             rows[i][0] += 500
         state.prepare(rows, pad_to=40).stage(40, group)
         assert (group.plan is not None) is want and group.publish()
         assert np.array_equal(dev[:40], table.np[:40])
-    # Shrink all 40 rows to 1 page: 16B alignment gives max_row_bytes == 16 so stage()
-    # stays non-busy, while _stage_tracked rejects wide gpu_bound (n_rows * row_bytes).
-    rows = [new_block_table([900 + i]) for i in range(40)]
+    # Exact 16-byte alignment in stage(): 39 * 3150 * 4 = 491,400 <= 491,520 <
+    # 39 * 3152 * 4 = 491,712 (busy), while 3148 stays 16B-aligned non-busy.
+    for width, busy in ((3150, True), (3148, False)):
+        r = [new_block_table(list(range(1, width + 1))) for _ in range(40)]
+        state.prepare(r, pad_to=40).stage(40, group)
+        assert group.publish()
+        for i in range(39):
+            r[i][0] += 700 + i
+        state.prepare(r, pad_to=40).stage(40, group)
+        assert (state.busy_steps > 0) is busy and (group.plan is None) is busy
+        assert group.publish() and np.array_equal(dev[:40], table.np[:40])
+    # Shrink all 40 rows to 1 page: stage() stays non-busy, while _stage_tracked
+    # rejects the wide gpu_bound plan (n_rows * row_bytes > limit).
     state.prepare(rows, pad_to=40).stage(40, group)
-    assert state.max_row_bytes == 16 and group.plan is None and state.busy_steps == 0
     assert group.publish()
-    # Pin 0.5 fraction cap independently of 512 KiB floor on 160 x 8192 (5 MiB).
+    short = [new_block_table([900 + i]) for i in range(40)]
+    state.prepare(short, pad_to=40).stage(40, group)
+    assert state.max_length == 1 and group.plan is None and state.busy_steps == 0
+    assert group.publish()
+    # A failed write resets max_length to 0.
+    monkeypatch.setattr(
+        state, "_copy_changes", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        state.prepare([new_block_table([1, 2, 3])], pad_to=1)
+    assert state.max_length == 0
+    # Tight 0.5 fraction cap independently of 512 KiB floor on 160 x 8192 (5 MiB).
     t2, d2, g2, s2 = _setup(160, 8192)
     r2 = [new_block_table(list(range(1, 8193))) for _ in range(160)]
     _enter_tracking(s2, g2, t2, r2, 160, touch=4)
-    for n_chg, want in ((88, False), (80, True)):
+    for n_chg, want in ((81, False), (80, True)):
         for i in range(n_chg):
             r2[i][0] += 500
         s2.prepare(r2, pad_to=160).stage(160, g2)
         assert (g2.plan is not None) is want and g2.publish()
         assert np.array_equal(d2[:160], t2.np[:160])
+    # Unchanged step (changed == 0) must stay non-busy even when limit == -1.
+    monkeypatch.setattr(_block_tables, "WHOLE_PREFIX_BYTES", 8 * 64 * 4)
+    monkeypatch.setattr(_block_tables, "MIN_PLAN_SAVED_BYTES", 40 * 64 * 4)
+    t3, _, g3, s3 = _setup(40, 64)
+    r3 = [new_block_table([1, 2, 3, 4]) for _ in range(16)]
+    s3._track(t3.gpu)
+    s3.prepare(r3, pad_to=16).stage(16, g3)
+    assert g3.publish()
+    s3.prepare(r3, pad_to=16).stage(16, g3)
+    assert s3.busy_steps == 0 and g3.publish()
 
 
-def _packed_row_kernel_compiled(monkeypatch, rows, cols):
+def _packed_row_kernel_compiled(monkeypatch, rows, cols, device=None):
     from aiter_stub import atom_under_stubs
 
     with atom_under_stubs() as load:
@@ -900,25 +934,27 @@ def _packed_row_kernel_compiled(monkeypatch, rows, cols):
     owner = PublicationOwner("cpu")
     members = [owner.bind(table, "block_tables"), owner.bind(other, "o")]
     monkeypatch.setattr(ph, "scatter_packed_rows", _ScatterEmulator(None).kernel(True))
-    packed, why = ph.PackedCopy.create(members, _PackedDevice())
+    dev = torch.device("cuda", 0) if device is None else device
+    packed, why = ph.PackedCopy.create(members, dev)
     assert packed is not None, why
     return packed.row_kernel is not None
 
 
 @pytest.mark.parametrize(
-    ("arch", "small_shape", "large_shape", "count", "plain_rows"),
+    ("fitted", "small_shape", "large_shape", "count", "plain_rows"),
     [
-        ("gfx950", (512, 2048), (512, 4096), 320, 256),
-        ("gfx950", (32, 32768), (64, 32768), 40, 32),
-        ("gfx942", (128, 8192), (256, 8192), 160, 128),
-        (None, (128, 8192), (256, 8192), 160, 128),
+        (True, (257, 4080), (257, 8192), 160, 128),
+        (True, (127, 8196), (256, 8196), 160, 127),
+        (False, (128, 8192), (256, 8192), 160, 128),
     ],
 )
 def test_out_of_range_shape_and_arch_keep_legacy_route(
-    monkeypatch, arch, small_shape, large_shape, count, plain_rows
+    monkeypatch, fitted, small_shape, large_shape, count, plain_rows
 ):
-    _restore_defaults(monkeypatch, arch)
-    # 4 MiB buffer outside fitted domain stays plain and skips row_kernel compile.
+    _restore_defaults(monkeypatch, fitted=fitted)
+    # Exact max fitted shape (256, 8192) still takes byte-budget when fitted=True.
+    assert _block_tables._use_byte_budget(256, 8192, torch.device("cuda", 0)) is fitted
+    # Buffer <= 4 MiB outside fitted domain stays plain and skips row_kernel compile.
     small = CpuGpuBuffer(
         *small_shape, dtype=torch.int32, device="cpu", pin_memory=False
     )
@@ -929,46 +965,90 @@ def test_out_of_range_shape_and_arch_keep_legacy_route(
     assert state.plain_rows == plain_rows
     assert _packed_row_kernel_compiled(monkeypatch, *large_shape)
     rows = [new_block_table([1, 2, 3, 4]) for _ in range(count)]
+    # Untracked legacy busy gate: >50% changed stays untracked.
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert state.gpu_tracked is None and group.publish()
     _enter_tracking(state, group, table, rows, count)
-    # >50% narrow rows rejected, ==50% allowed by legacy row-count gate.
-    for n_chg, want in ((count // 2 + 4, False), (count // 2, True)):
+    # Tracked legacy gate: >50% narrow rows rejected, ==50% allowed.
+    for n_chg, want in ((count // 2 + 1, False), (count // 2, True)):
         for i in range(n_chg):
             rows[i][0] += 500
         state.prepare(rows, pad_to=count).stage(count, group)
         assert (group.plan is not None) is want and group.publish()
         assert np.array_equal(dev[:count], table.np[:count])
+    # Secondary legacy gate in _stage_tracked: after a failed publish leaves all
+    # rows unknown, 1 changed row passes stage() yet _row_plan's count > 0.5*count
+    # is rejected as a whole-prefix copy.
+    rows[0][0] += 500
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert not group.publish("fail")
+    rows[1][0] += 500
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert state.busy_steps == 0 and group.plan is None and group.publish()
+    assert np.array_equal(dev[:count], table.np[:count])
 
 
-def test_fitted_arches_and_gpu_arch_probe(monkeypatch):
+def test_fitted_arches_cpu_guard_and_device_forwarding(monkeypatch):
     from types import SimpleNamespace as NS
 
-    _restore_defaults(monkeypatch, _block_tables._ARCH_UNSET)
-    probed = []
-    monkeypatch.setattr(torch.version, "hip", "7.18")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    from aiter_stub import atom_under_stubs
 
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda d: (probed.append(d), NS(gcnArchName="gfx950:sramecc+:xnack-"))[1],
-    )
-    assert _block_tables._gpu_arch(torch.device("cpu")) is None and not probed
-    assert not _block_tables._use_byte_budget(64, 8192, torch.device("cpu"))
+    _restore_defaults(monkeypatch, fitted=None)
+    probed = []
     cuda1 = torch.device("cuda", 1)
-    assert _block_tables._gpu_arch(cuda1) == "gfx950" and probed == [cuda1]
-    assert _block_tables._use_byte_budget(64, 8192, cuda1)
-    for raw, want in (("gfx1250-strict:xnack-", True), ("", False)):
-        monkeypatch.setattr(_block_tables, "_GPU_ARCH", _block_tables._ARCH_UNSET)
-        monkeypatch.setattr(
-            torch.cuda, "get_device_properties", lambda _d, r=raw: NS(gcnArchName=r)
-        )
-        assert _block_tables._use_byte_budget(64, 8192, cuda1) is want
-    for arch in ("gfx950", "gfx1250"):
-        _restore_defaults(monkeypatch, arch)
-        buf = CpuGpuBuffer(64, 8192, dtype=torch.int32, device="cpu", pin_memory=False)
-        st = block_table_state(buf)
-        assert type(st).__name__ == "TrackedBlockTableState" and st.plain_rows == 32
-        assert _packed_row_kernel_compiled(monkeypatch, 64, 8192)
+    cpu = torch.device("cpu")
+    with atom_under_stubs():
+        import aiter.jit.utils.chip_info as chip
+
+        for arch, want in (
+            ("gfx950", True),
+            ("gfx1250", True),
+            ("gfx1250-strict", True),
+            ("gfx942", False),
+            ("", False),
+        ):
+            monkeypatch.setattr(
+                chip, "get_gfx_runtime", lambda a=arch: (probed.append(a), a)[1]
+            )
+            assert not _block_tables._is_byte_budget_arch(cpu)
+            assert _block_tables._is_byte_budget_arch(cuda1) is want
+            # CPU guard still returns False after probing CUDA.
+            assert not _block_tables._is_byte_budget_arch(cpu)
+            assert _block_tables._use_byte_budget(64, 8192, cuda1) is want
+            assert not _block_tables._use_byte_budget(64, 8192, cpu)
+    assert probed == [
+        "gfx950",
+        "gfx950",
+        "gfx1250",
+        "gfx1250",
+        "gfx1250-strict",
+        "gfx1250-strict",
+        "gfx942",
+        "gfx942",
+        "",
+        "",
+    ]
+    # Real CPU buffer stays on legacy 4 MiB route without monkeypatching arch.
+    cpu_buf = CpuGpuBuffer(64, 8192, dtype=torch.int32, device="cpu", pin_memory=False)
+    assert type(block_table_state(cpu_buf)).__name__ == "BlockTableState"
+    # Verify exact device forwarding across every hop (identity check on cuda1).
+    seen = []
+    monkeypatch.setattr(
+        _block_tables,
+        "_is_byte_budget_arch",
+        lambda d: (seen.append(d), d is cuda1)[1],
+    )
+    assert _block_tables.whole_prefix_bytes(64, 8192, cuda1) == 1 << 20
+    assert seen == [cuda1] and seen[-1] is cuda1
+    seen.clear()
+    fake_buf = NS(np=np.zeros((64, 8192), np.int32), gpu=NS(device=cuda1))
+    st = block_table_state(fake_buf)
+    assert type(st).__name__ == "TrackedBlockTableState" and st.plain_rows == 32
+    assert st._budget is not None
+    assert len(seen) == 3 and all(d is cuda1 for d in seen)
+    seen.clear()
+    assert _packed_row_kernel_compiled(monkeypatch, 64, 8192, device=cuda1)
+    assert seen == [cuda1] and seen[-1] is cuda1
 
 
 def test_stage_past_zero_to_uses_full_row_width_for_budget(monkeypatch):

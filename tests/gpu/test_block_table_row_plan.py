@@ -13,21 +13,26 @@ import torch
 
 from atom.model_engine.sequence import new_block_table
 from atom.utils import CpuGpuBuffer
+from atom.utils import block_tables as _block_tables
 from atom.utils.block_tables import block_table_state
 from atom.utils.h2d import PublicationOwner, RowPlan
 from tests.block_table_churn import decode_churn, ids
+
+_KEYS = (
+    "WHOLE_PREFIX_BYTES",
+    "LEGACY_WHOLE_PREFIX_BYTES",
+    "PLAN_MAX_CHANGED_FRACTION",
+    "MIN_PLAN_SAVED_BYTES",
+    "PLAN_BYTE_COST_FACTOR",
+)
+_DEFAULTS = {k: getattr(_block_tables, k) for k in _KEYS}
 
 
 @pytest.fixture(autouse=True)
 def _plan_every_table(monkeypatch):
     """These tables are small and often change most rows; plan them anyway."""
-    from atom.utils import block_tables
-
-    monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 0)
-    monkeypatch.setattr(block_tables, "LEGACY_WHOLE_PREFIX_BYTES", 0)
-    monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 1.0)
-    monkeypatch.setattr(block_tables, "MIN_PLAN_SAVED_BYTES", 0)
-    monkeypatch.setattr(block_tables, "PLAN_BYTE_COST_FACTOR", 1.0)
+    for k, v in zip(_KEYS, (0, 0, 1.0, 0, 1.0)):
+        monkeypatch.setattr(_block_tables, k, v)
 
 
 def _buffers(rows, columns, extra=2):
@@ -260,3 +265,36 @@ def test_a_failed_or_partial_publish_resends_its_rows(monkeypatch, applied):
     owner.finish()
     owner.completion.synchronize()
     assert torch.equal(table.gpu[:8].cpu(), torch.from_numpy(table.np[:8]))
+
+
+def test_real_defaults_gpu_route(monkeypatch):
+    """Unmodified production defaults pick byte-budget on fitted arches and
+    legacy 4 MiB elsewhere, with byte-identical GPU destinations either way."""
+    for k, v in _DEFAULTS.items():
+        monkeypatch.setattr(_block_tables, k, v)
+    table, others = _buffers(40, 8192)
+    owner, group = _owner(table, others)
+    state = block_table_state(table)
+    fitted = _block_tables._is_byte_budget_arch(table.gpu.device)
+    if fitted:
+        assert type(state).__name__ == "TrackedBlockTableState"
+        assert state.plain_rows == 32 and state._budget is not None
+        assert group._backend.row_kernel is not None
+    else:
+        assert type(state).__name__ == "BlockTableState"
+        assert group._backend.row_kernel is None
+    rows = [new_block_table(list(range(1, 17))) for _ in range(40)]
+    for step in range(3):
+        owner.begin()
+        n_chg = 1 if step < 2 else 30
+        for i in range(n_chg):
+            rows[i][0] = 1000 + step * 40 + i
+        state.prepare(rows, pad_to=40).stage(40, group)
+        for b in others:
+            group.set_count(b, 1)
+        if fitted and step == 2:
+            assert group._backend.plans[0] is not None
+        group.publish()
+        owner.finish()
+        owner.completion.synchronize()
+        assert torch.equal(table.gpu[:40].cpu(), torch.from_numpy(table.np[:40]))
