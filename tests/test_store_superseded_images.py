@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
+from atom.kv_transfer.offload.mooncake_store import superseded_images
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
@@ -24,7 +24,7 @@ def _shared(*hashes):
 
 def _index(verified_for_s=5.0):
     index = StateOffloadIndex(verified_for_s=verified_for_s)
-    policy = index.retention = store_k3.SupersededImages()
+    policy = index.retention = superseded_images.SupersededImages()
     return index, policy
 
 
@@ -74,7 +74,7 @@ def test_a_successor_dropped_from_the_index_is_no_evidence():
 
 def test_a_successor_known_only_by_membership_waits_for_its_store(monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(store_k3.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(superseded_images.time, "monotonic", lambda: clock[0])
     index, policy = _index(verified_for_s=5.0)
     index.note_stored(4)
     index.note_stored(9)
@@ -89,10 +89,10 @@ def test_a_successor_stored_before_a_long_answer_retires_at_release(monkeypatch)
     """`ATOM_STORE_STATE_SUCCESSOR_FRESH_S`: a prompt-end image lands long before
     its request is released, and may never be stored or loaded again."""
     clock = [100.0]
-    monkeypatch.setattr(store_k3.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(superseded_images.time, "monotonic", lambda: clock[0])
     for fresh_s, age, retired in ((0, 60, []), (600, 60, [4]), (600, 601, [])):
         index = StateOffloadIndex(verified_for_s=5.0)
-        policy = index.retention = store_k3.SupersededImages(fresh_s)
+        policy = index.retention = superseded_images.SupersededImages(fresh_s)
         index.note_stored(4)
         index.note_stored(9)
         clock[0] += age
@@ -239,7 +239,7 @@ def test_nothing_is_retired_without_a_superseding_image(resumed, stored, shared)
 
 
 def test_the_policy_maps_are_bounded(monkeypatch):
-    monkeypatch.setattr(store_k3, "_RETENTION_CAP", 2)
+    monkeypatch.setattr(superseded_images, "_RETENTION_CAP", 2)
     index, policy = _index()
     for i in range(3):
         index.note_stored(i)
@@ -250,7 +250,7 @@ def test_the_policy_maps_are_bounded(monkeypatch):
 
 
 def test_every_policy_map_is_bounded(monkeypatch):
-    monkeypatch.setattr(store_k3, "_RETENTION_CAP", 2)
+    monkeypatch.setattr(superseded_images, "_RETENTION_CAP", 2)
     index, policy = _index()
     for i in range(3):
         index.on_restore(10 + i)  # HBM restores: _uses

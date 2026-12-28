@@ -1456,7 +1456,7 @@ class TestPagedCopyCheckpoint:
         """BlockManager wiring of `StateOffloadIndex.on_release`: the image a
         released request resumed from is retired from the Store tier only
         once the image it left there has landed."""
-        from atom.kv_transfer.offload.mooncake_store.state_tier import (
+        from atom.kv_transfer.offload.mooncake_store.superseded_images import (
             SupersededImages,
         )
         from atom.model_engine.state_offload import StateOffloadIndex
@@ -1495,7 +1495,7 @@ class TestPagedCopyCheckpoint:
     def _resumed_under_retention(self, prompt_tokens=48):
         """A request that resumed from HBM image `h1`, which the Store has too,
         under the Store's retention policy: `(bm, index, policy, seq, h1)`."""
-        from atom.kv_transfer.offload.mooncake_store.state_tier import (
+        from atom.kv_transfer.offload.mooncake_store.superseded_images import (
             SupersededImages,
         )
 
@@ -1564,7 +1564,7 @@ class TestPagedCopyCheckpoint:
     def test_a_joint_retreat_to_hbm_counts_its_restore_for_retention(self):
         """`retreat_joint_to_hbm` -> `_bind_existing_slot` -> `on_restore`:
         a request that falls back to its HBM hit resumed from that image."""
-        from atom.kv_transfer.offload.mooncake_store.state_tier import (
+        from atom.kv_transfer.offload.mooncake_store.superseded_images import (
             SupersededImages,
         )
         from atom.model_engine.state_offload import StateOffloadIndex
