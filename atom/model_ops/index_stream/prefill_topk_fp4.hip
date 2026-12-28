@@ -384,8 +384,8 @@ D_ void select_again(const Pass& a, uint32_t row, bool over, uint32_t lane, uint
       });
       sfor<0, UK>([&](auto u) INLINE {
         const uint32_t j = i + u * (FT / 64); if (j >= groups) return; float x[2];
-        sfor<0, 2>([&](auto t) {
-          v4i k0 = k[u][t][0], k1 = k[u][t][1]; int sk = s[u], sq = qs; landed(k0); landed(k1); landed(sk); landed(sq); v16f acc; mfma<false, 0, t>(acc, q[0], k0, sq, sk); mfma<true, 1, 2 + t>(acc, q[1], k1, sq, sk); nops<XDL8>(); landed(acc);
+        sfor<0, 2>([&](auto t) {  // LLVM may move the operands: 2 wait states from that to the MFMA that reads them (CDNA 4 ISA, table 38)
+          v4i k0 = k[u][t][0], k1 = k[u][t][1]; int sk = s[u], sq = qs; landed(k0); landed(k1); landed(sk); landed(sq); nops<2>(); v16f acc; mfma<false, 0, t>(acc, q[0], k0, sq, sk); mfma<true, 1, 2 + t>(acc, q[1], k1, sq, sk); nops<XDL8>(); landed(acc);
           x[t] = 0; sfor<0, 16>([&](auto y) { const float z = acc[0 + y]; x[t] = __builtin_fmaf(z < 0 ? 0.0f : z, w[y], x[t]); });  // NaN stays NaN
         });
         swap_add(x[0], x[1]); const float v = x[0]; const uint32_t key = j * 64 + lane, o = v == v ? order_of(v) : 0u; f(o - base, key, false, key < m && o >= base);

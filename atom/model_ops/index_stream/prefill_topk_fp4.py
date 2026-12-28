@@ -131,8 +131,9 @@ def workspace_elements(num_rows: int, num_requests: int) -> int:
     return sum(_workspace(num_rows, blocks, num_requests).values())
 
 
-def _sample_tasks(topk: int, request_rows, request_keys) -> tuple[int, int]:
-    """Workgroups of the threshold launch and the groups of the sample each scores."""
+def _sample_tasks(topk: int, request_rows, request_keys) -> tuple[int, int, int]:
+    """Workgroups of the threshold launch, the groups of the sample each scores, and the
+    groups of all requests' samples, which the first launch copies."""
     blocks = [-(-count // BLOCK_ROWS) for count in request_rows]
     groups = []
     for keys in request_keys:
@@ -141,7 +142,8 @@ def _sample_tasks(topk: int, request_rows, request_keys) -> tuple[int, int]:
     work = sum(b * g for b, g in zip(blocks, groups))
     least, most = _TASK_GROUPS
     part = min(max(work // (_WORKERS * _SAMPLE_TASKS), least), most)
-    return sum(b * max(-(-g // part), 1) for b, g in zip(blocks, groups)), part
+    tasks = sum(b * max(-(-g // part), 1) for b, g in zip(blocks, groups))
+    return tasks, part, sum(groups)
 
 
 def _shape_misfit(tensors) -> str | None:
@@ -251,7 +253,7 @@ def topk_prefill_fp4(
     sizes = _workspace(rows, blocks, requests)
     first = dict(zip(sizes, accumulate(sizes.values(), initial=0)))
     at = {name: workspace.data_ptr() + 4 * start for name, start in first.items()}
-    sample_tasks, part = _sample_tasks(topk, request_rows, request_keys)
+    sample_tasks, part, samples = _sample_tasks(topk, request_rows, request_keys)
     step = _Pass(
         **at,
         q=q.data_ptr(),
@@ -276,7 +278,9 @@ def topk_prefill_fp4(
     )
     device, extra = q.device, tuple(sorted(extra.items()))
     for kernel, groups, threads in (
-        ("prepare", -(-rows // 16), 64),
+        # 16 rows each, and the samples' groups between them: many requests of few rows
+        # have more of these.
+        ("prepare", max(-(-rows // 16), min(samples, _WORKERS)), 64),
         ("threshold", sample_tasks, 64),
         ("scan", _WORKERS, 64),
         ("final", blocks * _PAIRS, 256),
