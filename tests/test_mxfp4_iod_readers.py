@@ -112,7 +112,7 @@ def test_flydsl_weight_pairs(modules, monkeypatch, reader, allowed):
 def test_v41_expert_readers(modules, monkeypatch, enabled, refusal, sglang, expected):
     v41 = modules.load("atom.models.deepseek_v41.moe")
     mono = modules.load("atom.models.deepseek_v41.mono.gfx1250")
-    target = SimpleNamespace(load_dummy=False)
+    target = SimpleNamespace(tensor_parallel_size=4, load_dummy=False)
     calls = []
     monkeypatch.setattr(v41, "get_current_atom_config", lambda: target)
     monkeypatch.setattr(v41, "is_sglang", lambda: sglang)
@@ -128,6 +128,22 @@ def test_v41_expert_readers(modules, monkeypatch, enabled, refusal, sglang, expe
     )
     assert all(e.has_inplace_expert_reader is expected for e in experts)
     assert calls == ([(target, mono.Dims)] if enabled and not sglang else [])
+
+
+@pytest.mark.parametrize("sglang", [False, True])
+def test_tp1_does_not_import_the_single_launch_abi(modules, monkeypatch, sglang):
+    """A TP1 build must not bind the deployment TP for a later TP4 runner."""
+    v41 = modules.load("atom.models.deepseek_v41.moe")
+    mono = modules.load("atom.models.deepseek_v41.mono")
+    monkeypatch.delattr(mono, "gfx1250", raising=False)
+    monkeypatch.setitem(sys.modules, f"{mono.__name__}.gfx1250", None)
+    monkeypatch.setattr(v41, "is_sglang", lambda: sglang)
+    target = SimpleNamespace(tensor_parallel_size=1)
+    monkeypatch.setattr(v41, "get_current_atom_config", lambda: target)
+    experts = _experts(modules.moe)
+    layer = SimpleNamespace(ffn=SimpleNamespace(experts=experts))
+    v41.mark_inplace_expert_readers([layer])
+    assert experts.has_inplace_expert_reader is sglang
 
 
 @pytest.mark.parametrize("stage", ["w13_weight", "w2_weight"])
