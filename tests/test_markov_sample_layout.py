@@ -18,6 +18,9 @@ from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
     Q_ROW_WORDS,
     candidate_row_words,
     owned_tokens,
+    replicated_entries,
+    replicated_index,
+    replicated_tokens,
     sample_peer_layout,
 )
 
@@ -35,15 +38,37 @@ def test_the_regions_are_disjoint_whole_cache_lines(
     num_owned = owned_tokens(max_num_tokens, tp_size)
     # every token's owner index within its rank's owned tokens
     assert all(t // tp_size < num_owned for t in range(max_num_tokens))
+    num_replicated = replicated_entries(max_num_tokens, tp_size)
+    # every replicated entry, both halves, within the regions
+    small = replicated_tokens(max_num_tokens)
+    entries = [
+        replicated_index(parity, t, r, tp_size)
+        for parity in (0, 1)
+        for t in range(small)
+        for r in range(tp_size)
+    ]
+    assert all(0 <= entry < num_replicated for entry in entries)
+    # no two (half, token, source rank) share an entry: a launch's half never
+    # aliases the other's (the kernel indexes a replicated candidate row and
+    # its flag both by `replicated_index`)
+    assert len(set(entries)) == len(entries)
     regions = [
         (0, num_owned * tp_size * PAIR_BYTES),
         (layout.q_row_flags_offset, max_num_tokens * PAIR_BYTES),
-        (layout.claims_offset, (max_num_tokens + num_owned) * CLAIM_BYTES),
+        (layout.replicated_flags_offset, num_replicated * PAIR_BYTES),
+        (
+            layout.claims_offset,
+            max(max_num_tokens + num_owned, 2 * small) * CLAIM_BYTES,
+        ),
         (
             layout.candidates_offset,
             num_owned * tp_size * candidate_row_words(num_rank_blocks) * 4,
         ),
         (layout.q_rows_offset, max_num_tokens * Q_ROW_WORDS * 4),
+        (
+            layout.replicated_rows_offset,
+            num_replicated * candidate_row_words(num_rank_blocks) * 4,
+        ),
     ]
     for (offset, size), (next_offset, _) in itertools.pairwise(regions):
         assert offset % CACHE_LINE_BYTES == 0
@@ -112,3 +137,35 @@ def test_the_schedule_finishes_at_any_grid(tp_size, num_tokens):
             max(1, min(num_tokens, grid + tp_rank % 2)) for tp_rank in range(tp_size)
         ]
         assert _schedule_finishes(tp_size, num_tokens, grids), grids
+
+
+@pytest.mark.parametrize(
+    "env, arch, cap",
+    [
+        (None, "gfx950", 8),
+        (None, "gfx942", 0),
+        (None, None, 0),
+        ("0", "gfx950", 0),
+        ("4", "gfx950", 4),
+        ("4", "gfx942", 4),
+        ("99", "gfx950", 8),
+    ],
+)
+def test_the_replicated_launch_cap_follows_its_switch(monkeypatch, env, arch, cap):
+    """``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` sets the replicated launch's
+    batch (0: owner launches only), never past the buffer's
+    `REPLICATED_MAX_TOKENS`; unset, the replicated launch is the default only
+    on the GPUs it was measured on. The regions keep their size."""
+    from atom.model_ops.spec_sampling.draft import sample_peer_buffer as spb
+
+    monkeypatch.setattr(spb, "_runtime_arch", lambda: arch)
+    if env is None:
+        monkeypatch.delenv("ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", env)
+    spb.replicated_launch_cap.cache_clear()
+    try:
+        assert spb.replicated_launch_cap() == cap
+        assert spb.replicated_entries(64, 8) == 2 * spb.REPLICATED_MAX_TOKENS * 8
+    finally:
+        spb.replicated_launch_cap.cache_clear()

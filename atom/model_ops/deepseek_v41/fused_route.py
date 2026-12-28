@@ -35,6 +35,15 @@ the rows before the experts.
 from collections.abc import Callable
 
 import torch
+from aiter.ops.topk import topk_gating_placed, topk_gating_placed_supported
+
+from atom.model_ops.eplb import (
+    _replica_spread,
+    eplb_places,
+    eplb_records,
+    eplb_route_tables,
+)
+from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
 try:
     import triton
@@ -90,6 +99,7 @@ if _HAS_TRITON:
         R,
         dp_size,
         dp_rank,
+        record_on_ptr,  # [1] int32: record only while != 0 (RECORD only)
         N: tl.constexpr,
         NP: tl.constexpr,  # next_pow2(N) (512 for the 384 experts)
         TOP_K: tl.constexpr,
@@ -137,9 +147,11 @@ if _HAS_TRITON:
                 dp_rank,
             )
         if RECORD:
+            # Off once EPLB is frozen (`ExpertLoadMonitor.set_recording`).
+            record_on = tl.load(record_on_ptr)
             # A plain count: nothing in this launch reads it back, so no
             # ordering (the default acq_rel would fence the stores below).
-            rec = is_routed & (phys >= 0) & (phys < num_physical)
+            rec = is_routed & (phys >= 0) & (phys < num_physical) & (record_on != 0)
             tl.atomic_add(
                 load_ptr + tl.where(rec, phys, 0),
                 tl.full((OUT_P,), 1, tl.int32),
@@ -277,9 +289,6 @@ class FusedRoute:
         """`(weights, ids)` in dispatch space, or None where `runs` refuses."""
         if not self.runs(router_logits):
             return None
-        from atom.model_ops.eplb import _replica_spread, eplb_route_tables
-        from atom.utils.forward_context import pass_scheduled_tokens_gpu
-
         logits = router_logits.contiguous()
         rows = logits.shape[0]
         device = logits.device
@@ -287,6 +296,7 @@ class FusedRoute:
         out_ids = torch.empty((rows, self.width), dtype=torch.int32, device=device)
         num_valid = pass_scheduled_tokens_gpu(rows)
         tables = eplb_route_tables(self.layer, device)
+        record = tables is not None and tables.load is not None
         dp_size, dp_rank = _replica_spread(False)
         _fused_route_kernel[(rows,)](
             logits,
@@ -303,13 +313,14 @@ class FusedRoute:
             tables.dispatch if tables else None,
             tables.l2p if tables else None,
             tables.cnt if tables else None,
-            tables.load if tables else None,
+            tables.load if record else None,
             tables.num_logical if tables else 0,
             tables.id_delta if tables else 0,
             tables.num_physical if tables else 0,
             tables.num_replicas if tables else 1,
             int(dp_size),
             int(dp_rank),
+            tables.record_on if record else None,
             N=self.num_experts,
             NP=self.experts_p2,
             TOP_K=self.top_k,
@@ -317,7 +328,216 @@ class FusedRoute:
             OUT_P=self.width_p2,
             HAS_NUM_VALID=num_valid is not None,
             MAP=tables is not None,
-            RECORD=tables is not None and tables.load is not None,
+            RECORD=record,
             num_warps=1,
         )
         return out_w, out_ids
+
+
+# Widest step `PlacedTopk` takes. Its load record is one atomic a selected slot
+# (aiter's kernel runs a row a wave), which queue on hot experts while EPLB
+# learns: MI355X, 384 experts, 392 slots, us a layer against the separate
+# launches (whose record histograms a block first):
+#
+#   rows                  100   400   600  1024  4096  16384
+#   one launch, record   3.39  4.90  5.83  7.53 20.98  78.23
+#   one launch, frozen   2.85  3.02  3.16  3.22
+#   separate launches    5.88  6.17  6.37  7.04 12.14  36.09
+#
+# So a step that may record takes the one launch up to PLACED_RECORD_MAX_ROWS,
+# short of where recording makes it the slower one (about 850 rows here; the
+# atomics queue longer the hotter the experts): from 513 to about 850 rows a
+# learning step gives up to ~0.5 us a layer (600 rows: 5.83 against 6.37) for
+# that margin. A step with nothing to record (EPLB frozen, or no record buffer)
+# takes it up to PLACED_MAX_ROWS. An eager step reads the monitor's host state
+# when it is launched. A launch captured into a CUDA graph takes the one launch
+# up to PLACED_MAX_ROWS whatever that state: graphs are captured at engine
+# start, while EPLB still learns (V4.1 captures FULL graphs, every decode
+# bucket), and replayed for the server's life. Once EPLB freezes (its policy
+# stops, or ATOM_EPLB_MAX_REBALANCES > 0 is reached) the one launch is the
+# cheaper (1024 rows: 3.22 against 7.04). While EPLB learns, which with the
+# default ATOM_EPLB_MAX_REBALANCES=0 can be the server's whole life, such a
+# graph pays at most ~0.5 us a layer (1024 rows: 7.53 against 7.04).
+# Both paths read the record flag on device and write the same ids, weights
+# and counts, so the caps move only time.
+PLACED_MAX_ROWS = 1024
+PLACED_RECORD_MAX_ROWS = 512
+
+
+def _capturing() -> bool:
+    """Whether this launch is being captured into a CUDA graph."""
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+class PlacedTopk:
+    """`layer`'s routes for a step where EPLB places the layer, by aiter's
+    `topk_gating_placed` with the layer's placement tables: one launch that
+    selects the logical experts, as `topk_gating` does, and writes their
+    physical slots and records their load, as `eplb._eplb_route` does after
+    it -- the same ids, weights and counts, without the second launch.
+
+    For the steps `FusedRoute` does not take (more than its `MAX_ROWS` rows,
+    redundant experts) where the layer's routing is plain: sqrtsoftplus with a
+    selection bias, renormalized top-k, no shared expert in the routed call and
+    nothing to widen (`to_dispatch_space` the identity). `__call__` returns
+    None for a step it does not take: EPLB does not place the layer
+    (`eplb_places`, asked first), the rows are not taken (none, past the
+    caps above), aiter's `topk_gating_placed_supported` refuses the call (on
+    another GPU, say), or the owner's routing is not plain this step.
+
+    aiter's query is metadata only and the same for every step of a layout, so
+    it is asked once, at the first call it may take, and its verdict kept, keyed
+    by what varies between steps: the logits' dtype and whether the pass has a
+    real-row count (`num_valid_rows`). The rows up to `PLACED_MAX_ROWS` do not
+    change it, and the tables and the record flag are fixed-address."""
+
+    def __init__(
+        self,
+        layer,
+        bias: torch.Tensor,
+        routed_scaling_factor: float,
+        applies: Callable[[], bool] | None = None,
+    ):
+        self.layer = layer
+        self.bias = bias
+        self.routed_scale = float(routed_scaling_factor)
+        self.applies = applies
+        self.top_k = int(layer.top_k)
+        self.num_experts = int(layer.expert_layout.num_routed)
+        # aiter's verdict on this layer's call, per (logits dtype, whether
+        # num_valid_rows is set).
+        self._supported: dict[tuple[torch.dtype, bool], bool] = {}
+
+    @staticmethod
+    def unsupported_reason(layer) -> str | None:
+        """Why `layer`'s routing is not the one `PlacedTopk` takes, or None.
+        Static: the layer's configuration, so a layer it can never take is not
+        asked every step. The GPU and the call's own shapes and operands are
+        aiter's (`topk_gating_placed_supported`, asked at the first call)."""
+        from atom.model_ops.moe import Mxfp4MoEMethod
+
+        layout = layer.expert_layout
+        checks = (
+            # `Mxfp4MoEMethod.place_experts`: the EPLB map and record, then
+            # `to_dispatch_space`, the identity without a dispatch remap.
+            ("mxfp4 method", lambda: isinstance(layer.quant_method, Mxfp4MoEMethod)),
+            (
+                "no shared expert in the routed call",
+                lambda: not layout.shared_is_routed
+                and not layout.uses_dispatch_remap
+                and layer.num_fused_shared_experts == 0,
+            ),
+            ("sqrtsoftplus", lambda: layer.scoring_func == "sqrtsoftplus"),
+            ("renormalize", lambda: bool(layer.renormalize)),
+            ("no grouped top-k", lambda: not layer.use_grouped_topk),
+            ("no balance logits", lambda: layer.balance_router_logits is None),
+            (
+                "no router weight on input",
+                lambda: not layer.apply_router_weight_on_input,
+            ),
+        )
+        for name, ok in checks:
+            if not ok():
+                return name
+        return None
+
+    @classmethod
+    def for_layer(
+        cls,
+        layer,
+        bias: torch.Tensor | None,
+        routed_scaling_factor: float,
+        applies: Callable[[], bool] | None = None,
+    ) -> "PlacedTopk | None":
+        """One where `layer`'s routing is the one taken and its owner routes by
+        a bias, else None."""
+        if bias is None or cls.unsupported_reason(layer) is not None:
+            return None
+        return cls(layer, bias, routed_scaling_factor, applies)
+
+    def __call__(
+        self, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """`(weights, ids)` on the physical experts, or None for a step it does
+        not take."""
+        # EPLB's own map of the layers it places decides first: a membership
+        # test, no tables built for a layer it does not place.
+        if not eplb_places(self.layer):
+            return None
+        rows = router_logits.shape[0] if router_logits.dim() == 2 else 0
+        if (
+            not 1 <= rows <= PLACED_MAX_ROWS
+            or router_logits.shape[1] != self.num_experts
+            or not router_logits.is_cuda
+            or (self.applies is not None and not self.applies())
+        ):
+            return None
+        num_valid = pass_scheduled_tokens_gpu(rows)
+        key = (router_logits.dtype, num_valid is not None)
+        supported = self._supported.get(key)
+        if supported is False:
+            return None
+        # An eager step past the record cap while EPLB records keeps the
+        # separate launches; decided on host state, before any table is built.
+        # EPLB's record state is read before `_capturing()`: once EPLB is
+        # frozen, a step aiter takes never pays the capture query.
+        if (
+            rows > PLACED_RECORD_MAX_ROWS
+            and eplb_records(self.layer)
+            and not _capturing()
+        ):
+            return None
+        # Only a call that may go to aiter builds the tables: a step declined
+        # above routes through `_eplb_route`, which builds them itself.
+        device = router_logits.device
+        tables = eplb_route_tables(self.layer, device)
+        logits = router_logits.contiguous()
+        ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
+        weights = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
+        dp_size, dp_rank = _replica_spread(False)
+        args = (
+            weights,
+            ids,
+            logits,
+            self.bias,
+            tables.dispatch,
+            tables.cnt,
+            tables.l2p,
+        )
+        kwargs = {
+            "load": tables.load,
+            "record_on": tables.record_on,
+            "dp_size": int(dp_size),
+            "dp_rank": int(dp_rank),
+            "need_renorm": True,
+            "routed_scaling_factor": self.routed_scale,
+            "score_func": "sqrtsoftplus",
+            "num_valid_rows": num_valid,
+        }
+        if supported is None:
+            supported = bool(topk_gating_placed_supported(*args, **kwargs))
+            self._supported[key] = supported
+            if not supported:
+                return None
+        topk_gating_placed(*args, **kwargs)
+        return weights, ids
+
+
+def first_route(*routes):
+    """A layer's `fused_route` that asks `routes` (None ones skipped) in turn and
+    takes the first that routes the step, or None where none is given."""
+    routes = tuple(r for r in routes if r is not None)
+    if not routes:
+        return None
+    if len(routes) == 1:
+        return routes[0]
+
+    def route(router_logits):
+        for r in routes:
+            out = r(router_logits)
+            if out is not None:
+                return out
+        return None
+
+    route.routes = routes
+    return route

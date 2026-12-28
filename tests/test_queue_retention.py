@@ -979,7 +979,9 @@ def test_a_connectors_pool_runs_no_retention(monkeypatch, caplog):
         pools.append(BlockPool(num_blocks, **kw))
         return pools[-1]
 
-    stub = types.SimpleNamespace(is_offload=False, make_block_pool=make_block_pool)
+    stub = types.SimpleNamespace(
+        is_offload=False, make_block_pool=make_block_pool, blocked_head_walk=None
+    )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
     monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
     sched = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))

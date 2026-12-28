@@ -290,6 +290,27 @@ pub struct CliArgs {
     /// the engine's least_requests: the DP ranks of one decode engine step together)
     #[arg(long, default_value_t = LeastLoadOrder::Tokens, help_heading = "Routing Policy")]
     pub least_load_order: LeastLoadOrder,
+    /// dp_sticky in a decode or regular pool: move an established session (inherited
+    /// ones too), at its next request, to the least-loaded worker when its worker
+    /// carries at least this many in-flight requests more. The move costs the
+    /// session's prefix cache. Must be >= 1; unset never moves a session. Taken
+    /// by `--policy dp_sticky` (and by a dp_sticky a worker's policy label
+    /// selects under it) and `--decode-policy dp_sticky`; with another main
+    /// policy, a label-selected dp_sticky never moves sessions
+    #[arg(long, help_heading = "Routing Policy")]
+    pub dp_sticky_migrate_gap: Option<usize>,
+
+    /// With --dp-sticky-migrate-gap: every this many tokens of the prefix a session's
+    /// worker caches (taken to be the longest prompt the session has sent to that
+    /// worker) raise that session's gap by one, so a long session, which a move costs
+    /// more, stays through a load difference that moves a short one. Must be >= 1;
+    /// unset gives every session the same gap
+    #[arg(
+        long,
+        requires = "dp_sticky_migrate_gap",
+        help_heading = "Routing Policy"
+    )]
+    pub dp_sticky_migrate_prefix_tokens: Option<std::num::NonZeroU32>,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -368,6 +389,13 @@ pub struct CliArgs {
     /// cache holds. Above 0, a request waits for the stores that could add to it; 0 asks none
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_storage_weight: f64,
+
+    /// With --kv-events, what a token a worker's engine will copy in from the device pool of
+    /// another rank of its share group (ATOM's umbp_pool) counts for in cache_aware's match
+    /// rate (0 to 1), against one its own device cache holds; 0, the default, ignores
+    /// share groups
+    #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
+    pub kv_share_weight: f64,
 
     // ==================== PD Disaggregation ====================
     /// Enable PD (Prefill-Decode) disaggregated mode
@@ -683,6 +711,8 @@ impl CliArgs {
                 request_token_equivalent: self.agentic_request_token_equivalent,
                 rebalance_factor: self.dp_sticky_rebalance_factor,
                 rebalance_slack: self.dp_sticky_rebalance_slack,
+                migrate_gap: self.dp_sticky_migrate_gap,
+                migrate_prefix_tokens: self.dp_sticky_migrate_prefix_tokens,
             },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
@@ -901,6 +931,7 @@ impl CliArgs {
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
             .kv_storage_weight(self.kv_storage_weight)
+            .kv_share_weight(self.kv_share_weight)
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
             .atom_grpc_session(self.atom_grpc_session)
@@ -1119,11 +1150,11 @@ mod tests {
         }
     }
 
-    /// The weight on the command line is the `TierWeights` each cache-aware policy of the
-    /// `AppContext` built from it routes by: the default policy, one a worker's `policy`
-    /// label asks for by name, and one a PD router creates for a pool. Leaving it out of
-    /// the `RouterConfig`, or of the tiers the context hands its policies, fails it at
-    /// the default.
+    /// The two weights on the command line are the `TierWeights` each cache-aware policy
+    /// of the `AppContext` built from it routes by: the default policy, one a worker's
+    /// `policy` label asks for by name, and one a PD router creates for a pool. Leaving
+    /// either out of the `RouterConfig`, or of the tiers the context hands its policies,
+    /// fails it at the defaults.
     #[tokio::test]
     async fn cli_kv_weights_fill_the_tier_weights_of_every_cache_aware_policy() {
         use crate::{
@@ -1132,7 +1163,7 @@ mod tests {
             policies::{CacheAwarePolicy, LoadBalancingPolicy, SessionAffinityScope, TierWeights},
         };
 
-        let flags = "atomesh --kv-events --kv-storage-weight 0.25";
+        let flags = "atomesh --kv-events --kv-share-weight 0.5 --kv-storage-weight 0.25";
         let args = CliArgs::try_parse_from(flags.split_whitespace()).unwrap();
         let config = args.to_router_config(Vec::new()).unwrap();
         let runtime = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
@@ -1149,20 +1180,24 @@ mod tests {
         ];
         for policy in policies {
             let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
-            let want = TierWeights { stored: 0.25 };
+            let want = TierWeights {
+                shared: 0.5,
+                stored: 0.25,
+            };
             assert_eq!(cache_aware.tier_weights(), Some(want));
         }
     }
 
-    /// The weight no flag sets is `TierWeights::default()`, however the config is made.
+    /// The weights no flag sets are `TierWeights::default()`, however the config is made.
     #[test]
     fn kv_tier_weights_default_alike_on_the_command_line_and_in_the_config() {
         use crate::policies::TierWeights;
 
         let parsed = CliArgs::try_parse_from(["atomesh"]).unwrap();
         let mut saved = serde_json::to_value(RouterConfig::default()).unwrap();
-        let weight = saved.as_object_mut().unwrap().remove("kv_storage_weight");
-        assert!(weight.is_some());
+        for weight in ["kv_share_weight", "kv_storage_weight"] {
+            assert!(saved.as_object_mut().unwrap().remove(weight).is_some());
+        }
         for config in [
             parsed.to_router_config(Vec::new()).unwrap(),
             CliArgs::default().to_router_config(Vec::new()).unwrap(),
@@ -1422,6 +1457,7 @@ mod tests {
             request_token_equivalent,
             rebalance_factor,
             rebalance_slack,
+            ..
         } = parse("atomesh --pd-disaggregation --prefill-policy dp_sticky")
         else {
             panic!("dp_sticky");
@@ -1434,6 +1470,7 @@ mod tests {
             request_token_equivalent,
             rebalance_factor,
             rebalance_slack,
+            ..
         } = parse(
             "atomesh --pd-disaggregation --prefill-policy dp_sticky \
              --agentic-request-token-equivalent 256 --dp-sticky-rebalance-factor 2.5 \
@@ -1446,6 +1483,57 @@ mod tests {
             (request_token_equivalent, rebalance_factor, rebalance_slack),
             (256, Some(2.5), 65536)
         );
+    }
+
+    #[test]
+    fn dp_sticky_migrates_only_when_asked() {
+        let gap = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            match cli.router_args.parse_policy("dp_sticky") {
+                PolicyConfig::DpSticky { migrate_gap, .. } => migrate_gap,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(gap("atomesh --policy dp_sticky"), None);
+        assert_eq!(
+            gap("atomesh --policy dp_sticky --dp-sticky-migrate-gap 4"),
+            Some(4)
+        );
+        assert!(Cli::try_parse_from(["atomesh", "--dp-sticky-migrate-gap", "four"]).is_err());
+    }
+
+    #[test]
+    fn dp_sticky_weighs_the_cached_prefix_only_with_a_gap() {
+        let migration = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            cli.router_args
+                .parse_policy("dp_sticky")
+                .dp_sticky_migration()
+        };
+        assert_eq!(migration("atomesh --policy dp_sticky"), None);
+        assert_eq!(
+            migration("atomesh --policy dp_sticky --dp-sticky-migrate-gap 4"),
+            Some(crate::policies::DpStickyMigration {
+                gap: 4,
+                prefix_tokens: None
+            })
+        );
+        assert_eq!(
+            migration(
+                "atomesh --policy dp_sticky --dp-sticky-migrate-gap 4 \
+                 --dp-sticky-migrate-prefix-tokens 16384"
+            ),
+            Some(crate::policies::DpStickyMigration {
+                gap: 4,
+                prefix_tokens: std::num::NonZeroU32::new(16384)
+            })
+        );
+        // Without a gap no session moves, so there is nothing to weigh.
+        let alone = ["atomesh", "--dp-sticky-migrate-prefix-tokens", "16384"];
+        assert!(Cli::try_parse_from(alone).is_err());
+        // 0 tokens a unit would divide the prefix by nothing.
+        let zero = "atomesh --dp-sticky-migrate-gap 4 --dp-sticky-migrate-prefix-tokens 0";
+        assert!(Cli::try_parse_from(zero.split_whitespace()).is_err());
     }
 
     #[test]
@@ -1519,6 +1607,8 @@ impl Default for CliArgs {
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
             least_load_order: LeastLoadOrder::Tokens,
+            dp_sticky_migrate_gap: None,
+            dp_sticky_migrate_prefix_tokens: None,
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,
@@ -1529,6 +1619,7 @@ impl Default for CliArgs {
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,
             kv_storage_weight: 0.0,
+            kv_share_weight: 0.0,
             pd_disaggregation: false,
             decode: Vec::new(),
             prefill_policy: None,
