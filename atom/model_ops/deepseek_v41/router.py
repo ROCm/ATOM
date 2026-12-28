@@ -17,6 +17,10 @@ in part order, rounded once to bf16. This kernel runs a tile's parts in one CTA
 (24 CTAs, 512 threads); K2b spreads them over PARTS CTAs, and past 16 tokens
 a token tile a CTA too, which the order allows: a CTA alone cannot read a
 tile, or every token's x, fast enough.
+
+gfx942 has no 16x16x32 bf16 MFMA and no mono decode, so there one token's
+logits come from a Triton GEMV instead (`_gfx942_router_gemv`), in an order
+of its own that is fixed as well.
 """
 
 import functools
@@ -24,6 +28,8 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
+import triton
+import triton.language as tl
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -162,12 +168,18 @@ def _build(tokens: int):
 
 
 def router_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
-    # a gfx950 kernel (wave64, 16x16x32 bf16 MFMA), as is the mono MoE whose
-    # summation order it shares
+    # gfx950: the kernel the mono MoE shares its summation order with (wave64,
+    # 16x16x32 bf16 MFMA); gfx942: the Triton GEMV, one token
+    gfx = get_gfx()
+    if gfx == "gfx950":
+        max_tokens = MAX_TOKENS
+    elif gfx == "gfx942":
+        max_tokens = 1
+    else:
+        return False
     return (
-        get_gfx() == "gfx950"
-        and x.dim() == 2
-        and 1 <= x.shape[0] <= MAX_TOKENS
+        x.dim() == 2
+        and 1 <= x.shape[0] <= max_tokens
         and x.shape[1] == HIDDEN
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
@@ -175,6 +187,29 @@ def router_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
         and weight.dtype == torch.bfloat16
         and weight.is_contiguous()
     )
+
+
+# experts a program, and K a step, of `_gfx942_router_gemv`
+_GFX942_ROWS = 2
+_GFX942_K = 1024
+
+
+@triton.jit
+def _gfx942_router_gemv(
+    x, w, out, HIDDEN: tl.constexpr, ROWS: tl.constexpr, K: tl.constexpr
+):
+    """One token's logits for experts ROWS * pid ..: each lane sums its fp32
+    products over the K steps in order, then the lanes are summed; rounded
+    once to bf16."""
+    expert = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    lane = tl.arange(0, K)
+    acc = tl.zeros((ROWS, K), tl.float32)
+    for step in tl.static_range(0, HIDDEN // K):
+        cols = step * K + lane
+        hidden = tl.load(x + cols).to(tl.float32)
+        coeff = tl.load(w + expert[:, None] * HIDDEN + cols[None, :]).to(tl.float32)
+        acc += coeff * hidden[None, :]
+    tl.store(out + expert, tl.sum(acc, 1).to(tl.bfloat16))
 
 
 def _router_logits_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -185,6 +220,12 @@ def _router_logits_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 def router_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """[T, 384] bf16 logits of ``x`` (``router_supported``)."""
     out = torch.empty((x.shape[0], EXPERTS), dtype=torch.bfloat16, device=x.device)
+    if get_gfx() == "gfx942":
+        assert x.shape[0] == 1
+        _gfx942_router_gemv[(EXPERTS // _GFX942_ROWS,)](
+            x, weight, out, HIDDEN=HIDDEN, ROWS=_GFX942_ROWS, K=_GFX942_K, num_warps=4
+        )
+        return out
     _run_compiled(
         _build(x.shape[0]),
         x.data_ptr(),

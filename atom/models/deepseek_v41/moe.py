@@ -12,9 +12,10 @@ format, routing-weight placement and kernel dispatch are owned by V4/FusedMoE.
 `MoE` constructs directly. vLLM's ROCm V4.1 reuses the V4 MoE the same way.
 
 The gate's GEMM at decode widths (`router_supported`) is the fixed-order router
-GEMV of `atom.model_ops.deepseek_v41.router`, the one the mono decode's MoE
-kernel runs, so the two decode paths route alike bit for bit; other widths and
-shapes keep the gate's own GEMM.
+GEMV of `atom.model_ops.deepseek_v41.router`: on gfx950 the one the mono
+decode's MoE kernel runs, so the two decode paths route alike bit for bit, and
+on gfx942 a Triton GEMV for one token; other widths and shapes keep the gate's
+own GEMM.
 
 `bias_vl` is the one V4.1-only tensor: a second routing bias for image sentinel
 tokens. Mixed image/text prefills use the shared fused two-bias router;
@@ -152,8 +153,8 @@ class MoE(V4MoE):
         return weights, ids
 
     def router_logits(self, x: torch.Tensor) -> torch.Tensor:
-        """The gate: at decode widths the fixed-order router GEMV that the mono
-        decode's MoE kernel runs too, else the gate's own GEMM."""
+        """The gate: at decode widths a fixed-order router GEMV (on gfx950 the
+        one the mono decode's MoE kernel runs too), else the gate's own GEMM."""
         if router_supported(x, self.gate.weight):
             return fixed_order_router_logits(x, self.gate.weight)
         return self.gate(x)
