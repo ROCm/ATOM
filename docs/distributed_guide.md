@@ -724,6 +724,10 @@ Collectives between nodes go through RCCL, with MoRI too. Where a node has an
 active RDMA NIC its workers therefore keep userptr-backed pinned memory: the NIC
 cannot register ATOM's single-node default, which avoids GPU queue evictions
 ([`HSA_USERPTR_FOR_PAGED_MEM`](environment_variables.md#worker-placement-numa)).
+gfx1250 workers do not: an eviction can hang DeepSeek-V4.1's persistent decode
+kernel there. A group over gfx1250 nodes has to set
+`HSA_USERPTR_FOR_PAGED_MEM=1` itself and accept that, or keep RCCL off the NIC
+(`NCCL_IB_DISABLE=1` or `NCCL_NET=Socket`).
 
 ### DP state sync interval
 
@@ -869,4 +873,5 @@ the whole group.
   node), and so are barrier RPCs (the TP barrier is a local multiprocessing one).
 - The custom all-reduce is node-local, so collectives between nodes go through
   RCCL. On gfx950 also set `ATOM_USE_CUSTOM_ALL_GATHER=0`. With an active RDMA
-  NIC the workers keep userptr-backed pinned memory, as in section 8.
+  NIC the workers keep userptr-backed pinned memory; on gfx1250 the launcher has
+  to choose, as in section 8.

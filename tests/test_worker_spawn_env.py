@@ -199,13 +199,19 @@ def test_workers_whose_rccl_may_cross_nodes_over_rdma_keep_userptr(rdma_nic):
 
 
 @pytest.mark.parametrize(
-    "name, value", [("NCCL_IB_DISABLE", "1"), ("NCCL_NET", "Socket")]
+    "name, value, backing",
+    [
+        ("NCCL_IB_DISABLE", "1", GTT),
+        ("NCCL_IB_DISABLE", "0", USERPTR),  # as RDMA launches spell it out
+        ("NCCL_NET", "Socket", GTT),
+        ("NCCL_NET", "IB", USERPTR),
+    ],
 )
 def test_workers_whose_rccl_is_kept_off_the_nic_select_gtt(
-    monkeypatch, rdma_nic, name, value
+    monkeypatch, rdma_nic, name, value, backing
 ):
     monkeypatch.setenv(name, value)
-    assert _host_backing(rccl_spans_nodes=True) == GTT
+    assert _host_backing(rccl_spans_nodes=True) == backing
 
 
 @pytest.mark.parametrize(
@@ -322,21 +328,25 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
 
 
 @pytest.mark.parametrize(
-    "tp_spans, dp_size, dp_local, dp_rank, plugin, spans",
+    "tp_spans, dp_size, dp_local, dp_rank, logical, plugin, spans",
     [
-        (True, 1, 1, 0, None, True),
-        (False, 1, 1, 0, None, False),
-        (False, 8, 4, 0, None, True),
-        (False, 8, 4, 4, None, True),
-        (False, 8, 8, 3, None, False),  # rank 3 of a single node's group
-        (False, 8, 4, 0, "vllm", False),
+        (True, 1, 1, 0, 0, None, True),
+        (False, 1, 1, 0, 0, None, False),
+        (False, 8, 4, 0, 0, None, True),
+        (False, 8, 4, 4, 0, None, True),
+        (False, 8, 8, 3, 0, None, False),  # rank 3 of a single node's group
+        # --fake-eplb on 4 GPUs: one node's 8 ranks, then its 8 of 16
+        (False, 8, 4, 0, 8, None, False),
+        (False, 16, 4, 0, 8, None, True),
+        (False, 8, 4, 0, 0, "vllm", False),
     ],
 )
 def test_config_says_whether_rccl_spans_nodes(
-    tp_spans, dp_size, dp_local, dp_rank, plugin, spans
+    tp_spans, dp_size, dp_local, dp_rank, logical, plugin, spans
 ):
     config = SimpleNamespace(
         is_multinode_tp=tp_spans,
+        dp_logical_size=logical,
         plugin_config=plugin,
         parallel_config=SimpleNamespace(
             data_parallel_size=dp_size,
