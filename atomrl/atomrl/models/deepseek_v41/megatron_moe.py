@@ -9,12 +9,14 @@ ranks -- V4.1's non-expert weights are ~16 GB in BF16, so on 288 GB MI355X cards
 tensor parallelism to do.
 
 Needs ROCm/Megatron-LM at the commit `lumen/examples/dsv4/prepare_rocm_megatron.sh` clones, with
-the source patches it applies (atomrl.lumen.patches.source.dsv4: sqrtsoftplus routing, the SwiGLU
-clamp in routed and shared experts); a released megatron-core does not have them. Two things here
-rest on Megatron's internals, and `test_megatron_moe_gpu.py` checks both on that tree: the router
-asks its `router_replay` for the selection, and `_DISPATCH_STATE`. The router is configured as for DSv4, whose gate V4.1
-shares: sqrtsoftplus scores, an expert bias that only selects, normalized top-k weights scaled
-by `route_scale`, no group limit.
+the source patches it applies (atomrl.lumen.patches.source.dsv4: sqrtsoftplus routing whose
+gradient stays finite, the SwiGLU clamp in routed and shared experts). The released megatron-core
+0.18.2 has sqrtsoftplus without the clamp that keeps its gradient finite, and the SwiGLU clamp
+without the config field `activation_func_clamp_shared_expert`, which `moe_config` sets. Two things
+here rest on Megatron's internals, and `test_megatron_moe_gpu.py` checks both on that tree: the
+router asks its `router_replay` for the selection, and `_DISPATCH_STATE`. The router is configured
+as for DSv4, whose gate V4.1 shares: sqrtsoftplus scores, an expert bias that only selects,
+normalized top-k weights scaled by `route_scale`, no group limit.
 """
 
 from __future__ import annotations
