@@ -30,6 +30,77 @@ def test_paged_kernels_read_page_tables_when_published(mha):
     assert pick(SimpleNamespace(block_tables=blocks, page_tables=None)) is blocks
 
 
+def _impl(mha, monkeypatch, seen):
+    """A PagedAttentionImpl with only what the four paged readers touch, and
+    recording stand-ins for the kernels they launch."""
+    impl = mha.PagedAttentionImpl.__new__(mha.PagedAttentionImpl)
+    torch.nn.Module.__init__(impl)
+    impl.sliding_window = -1
+    impl.kv_cache_dtype = "bf16"
+    impl.scale = 1.0
+    impl.sinks = None
+    impl.kv_scale = None
+    impl.use_flash_layout = False
+    impl._cache_format = "SHUFFLE"
+    impl._shuffle_v_for_flydsl = lambda v, k: v
+    impl._flydsl_takes_decode = lambda *a: False
+    impl._reject_per_token_scales_on_unified = lambda *a: None
+
+    def record(key, name):
+        def kernel(*args, **kwargs):
+            seen[name] = kwargs[key]
+
+        return kernel
+
+    monkeypatch.setattr(mha, "dense_decode_splits", lambda *a: 1)
+    monkeypatch.setattr(mha, "run_pa_decode", record("block_tables", "pa_decode"))
+    monkeypatch.setattr(mha, "run_pa_fwd_asm", record("block_tables", "pa_fwd_asm"))
+    monkeypatch.setattr(mha, "unified_attention", record("block_table", "unified"))
+    monkeypatch.setattr(
+        mha, "cp_mha_gather_cache", record("block_tables", "prefix_gather")
+    )
+    return impl
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_each_paged_reader_is_handed_the_page_tables(mha, monkeypatch, published):
+    """Decode (gluon/FlyDSL, ASM, unified) and the prefix-hit gather all index
+    16-token pages: each gets ``page_tables`` when the builder published one,
+    ``block_tables`` otherwise."""
+    seen = {}
+    impl = _impl(mha, monkeypatch, seen)
+    blocks = torch.tensor([[1, 2]], dtype=torch.int32)
+    pages = torch.tensor([[4, 5, 6, 7, 8, 9, 10, 11]], dtype=torch.int32)
+    meta = SimpleNamespace(
+        block_tables=blocks,
+        context_lens=torch.tensor([81], dtype=torch.int32),
+        max_seqlen_q=1,
+        max_seqlen_k=81,
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, 81], dtype=torch.int32),
+        total_kv=81,
+        batch_id_per_k_token=None,
+        seq_starts=None,
+    )
+    if published:
+        meta.page_tables = pages
+    ctx = SimpleNamespace(attn_metadata=meta)
+    q = torch.zeros((1, 2, 64), dtype=torch.bfloat16)
+    k_cache = torch.zeros((12, 1, 8, 16, 8), dtype=torch.bfloat16)
+    v_cache = torch.zeros((12, 1, 64, 16), dtype=torch.bfloat16)
+    kv = torch.zeros((1, 1, 64), dtype=torch.bfloat16)
+
+    impl.paged_attention_triton(q, kv, kv, k_cache, v_cache, None, None, ctx)
+    impl.paged_attention_asm(q, kv, kv, k_cache, v_cache, None, None, ctx)
+    impl.paged_attention_unified(q, kv, kv, k_cache, v_cache, None, None, ctx)
+    impl._gather_prefix_and_concat_kv(q, kv, kv, k_cache, v_cache, None, None, meta)
+
+    want = pages if published else blocks
+    assert set(seen) == {"pa_decode", "pa_fwd_asm", "unified", "prefix_gather"}
+    for name, table in seen.items():
+        assert table is want, name
+
+
 class _Buf:
     def __init__(self, t):
         self.gpu = t
