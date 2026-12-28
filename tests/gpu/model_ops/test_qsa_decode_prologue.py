@@ -250,6 +250,7 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
             cache_page_size=PAGE_SIZE,
             is_raw_key_windowed=False,
             compressed_key_scale=None,
+            _flydsl_scorer=None,
             rope_position_cache=(
                 torch.zeros(pages, PAGE_SIZE, 1, 3, device="cuda", dtype=torch.int64)
                 if multimodal

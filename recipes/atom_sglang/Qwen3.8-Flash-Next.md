@@ -39,6 +39,13 @@ gfx942/gfx950/gfx1250 and does not launch on any of them. Architecture coverage
 in metadata tests is not GPU validation: gfx950 numerical/tolerance validation
 requires a real gfx950 run. Neither suite establishes full-model accuracy.
 
+The MTP RoPE-cache regression also checks selection and raw/compressed index
+caches through chunked prefill, verification, draft and CUDA-graph replay.
+Synthetic attention layers initialize the same empty scorer state as the real
+cache-binding handshake. The gfx950 fused-prologue checks are a separate
+hardware target; sequence-parallel coverage retains its existing concurrency
+skip and is not counted as an executed GPU result.
+
 `Qwen4ExpForConditionalGeneration` is 48 layers: 36 Gated-DeltaNet and 12 QSA
 (query-sparse, 2048-token budget) attention layers, 4-stream
 hyper-connections, 512 routed experts (top-10) plus a sigmoid-gated shared
