@@ -82,6 +82,8 @@ class BlockByteCodec(Protocol):
     # Whether the codec can restore a padded run of Store slots in place
     # (``chunk_major_strided_buffer_to_gpu_prepared``).
     supports_strided_restore: bool
+    # An optional ``supports_strided_save``: it can also fill such a run in place
+    # (``gpu_to_chunk_major_strided_buffer_prepared``); absent, it cannot.
 
     def gpu_to_chunk_major_device_buffer(
         self,

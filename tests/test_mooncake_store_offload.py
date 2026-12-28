@@ -4822,6 +4822,55 @@ class FakeStridedCodec(FakeInPlaceCodec):
         self.calls.append(("strided", items_per_chunk, chunk_stride_bytes))
 
 
+class FakePaddedCodec(FakeStridedCodec):
+    """The dense codec: it fills padded slots in place as well."""
+
+    supports_strided_save = True
+
+    def gpu_to_chunk_major_strided_buffer_prepared(
+        self, buf, owner, index, *, stream, items_per_chunk, chunk_stride_bytes
+    ):
+        assert stream is owner.stream
+        for chunk, blocks in enumerate(owner.groups[index]):
+            assert len(blocks) == items_per_chunk
+            data = b"".join(self.block(b) for b in blocks)
+            start = chunk * chunk_stride_bytes
+            buf[start : start + len(data)].copy_(
+                torch.frombuffer(bytearray(data), dtype=torch.uint8)
+            )
+        self.calls.append(("padded", items_per_chunk, chunk_stride_bytes))
+
+    def block(self, block):
+        return bytes((block * 13 + i) % 251 for i in range(self.block_bytes))
+
+
+@pytest.mark.parametrize("codec_class", [FakePaddedCodec, FakeStridedCodec])
+def test_a_save_fills_padded_slots_in_place_if_the_codec_can(
+    cluster, make_in_place_worker, codec_class
+):
+    """A chunk of 3072 bytes in a slot of 4096. The dense codec packs the run where it
+    lies; the PAGE codec, which cannot, stages as before."""
+    chunk_bytes = 2 * FakeStridedCodec.block_bytes
+    worker, gpu, codec, stream = make_in_place_worker(
+        save_slots=8, chunk_bytes=chunk_bytes, codec=codec_class()
+    )
+    worker._chunk_bytes = chunk_bytes
+    if codec_class is FakeStridedCodec:
+        slots = worker._pool.acquire("save", 2)
+        assert worker._slot_run(worker._pool, slots, save=True) == (None, None)
+        worker._pool.release(slots)
+        return
+    request = _save_req(46, 40)
+    worker._do_save_req(request, producer_event="fence")
+    assert gpu.calls == []
+    assert [c for c in codec.calls if c[0] == "padded"] == [("padded", 2, 4096)] * 3
+    assert stream.waited == ["fence"] * 3
+    for index in range(5):
+        stored = cluster.objects[MASTER][_key(request.chunk_hashes, index)]
+        assert stored == codec.block(2 * index) + codec.block(2 * index + 1)
+    assert worker.get_finished().finished_saving == {request.save_operation}
+
+
 def test_in_place_load_restores_padded_slots_without_staging(
     cluster, make_in_place_worker
 ):
