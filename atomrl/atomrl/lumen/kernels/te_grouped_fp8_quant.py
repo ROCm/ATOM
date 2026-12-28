@@ -15,9 +15,10 @@ Qwen3-30B-A3B at EP8 (16 local experts) spends 12.9 s of a step's reference
 forward and 31.9 s of its update in them, more than its FP8 GEMMs save; at
 EP4 (32 local experts) about twice that.
 
-This does the same for every split in two launches: a segmented amax, and a
-segmented cast that derives each split's scale and also writes the transpose
-when the quantizer asks for one. The scale follows TE's ``compute_scale_from_amax``
+This does the same for every split in three launches: an amax over tiles of
+rows, the scales of the splits from it, and a cast over the same tiles that also
+writes the transpose when the quantizer asks for one. The number of tiles
+follows the rows, so one long split does not slow the others down. The scale follows TE's ``compute_scale_from_amax``
 (``recipe_common.cuh``) and ``scale_inv`` its correctly rounded reciprocal,
 so the bytes match TE's split by split
 (``tests/unit/engine/test_te_grouped_fp8_quant.py``). A call it does not
@@ -33,6 +34,7 @@ from __future__ import annotations
 import logging
 import os
 
+import numpy as np
 import torch
 
 logger = logging.getLogger(__name__)
@@ -52,66 +54,59 @@ except ImportError:  # pragma: no cover - TE on ROCm ships Triton
 
 if triton is not None:
 
+    # A tile is up to BLOCK_M rows of one split. The tiles of all splits are numbered
+    # in one sequence, so the work follows the rows and not the longest split.
+
     @triton.jit
-    def _segment_amax_kernel(
+    def _tile_amax_kernel(
         x_ptr,
         offsets_ptr,
+        first_tile_ptr,
+        split_of_ptr,
         partial_ptr,
         K,
-        TILES,
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        # Every (split, tile) program writes its tile's max, zero past the
-        # split's end, so the cast kernel can reduce them without atomics.
-        seg = tl.program_id(0)
-        tile = tl.program_id(1)
-        start = tl.load(offsets_ptr + seg)
+        tile = tl.program_id(0)
+        seg = tl.load(split_of_ptr + tile)
         end = tl.load(offsets_ptr + seg + 1)
-        row0 = start + tile * BLOCK_M
+        row0 = tl.load(offsets_ptr + seg) + BLOCK_M * (
+            tile - tl.load(first_tile_ptr + seg)
+        )
+        rows = row0 + tl.arange(0, BLOCK_M)
+        row_ok = rows < end
         acc = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
-        if row0 < end:
-            rows = row0 + tl.arange(0, BLOCK_M)
-            row_ok = rows < end
-            for k0 in range(0, K, BLOCK_K):
-                cols = k0 + tl.arange(0, BLOCK_K)
-                mask = row_ok[:, None] & (cols[None, :] < K)
-                x = tl.load(
-                    x_ptr + rows[:, None].to(tl.int64) * K + cols[None, :],
-                    mask=mask,
-                    other=0.0,
-                )
-                acc = tl.maximum(acc, tl.abs(x.to(tl.float32)))
-        tl.store(partial_ptr + seg * TILES + tile, tl.max(tl.max(acc, axis=1), axis=0))
+        for k0 in range(0, K, BLOCK_K):
+            cols = k0 + tl.arange(0, BLOCK_K)
+            x = tl.load(
+                x_ptr + rows[:, None].to(tl.int64) * K + cols[None, :],
+                mask=row_ok[:, None] & (cols[None, :] < K),
+                other=0.0,
+            )
+            acc = tl.maximum(acc, tl.abs(x.to(tl.float32)))
+        tl.store(partial_ptr + tile, tl.max(tl.max(acc, axis=1), axis=0))
 
     @triton.jit
-    def _segment_cast_kernel(
-        x_ptr,
-        offsets_ptr,
+    def _split_scale_kernel(
+        first_tile_ptr,
         partial_ptr,
         amax_ptrs,
         scale_ptrs,
+        scales_ptr,
         scale_inv_ptr,
-        out_ptr,
-        out_t_ptr,
-        K,
-        TILES,
         max_fp8,
         epsilon,
-        FP8: tl.constexpr,
-        TRANSPOSE: tl.constexpr,
         FORCE_POW_2: tl.constexpr,
-        BLOCK_M: tl.constexpr,
-        BLOCK_K: tl.constexpr,
         BLOCK_T: tl.constexpr,
     ):
         seg = tl.program_id(0)
-        tile = tl.program_id(1)
-        start = tl.load(offsets_ptr + seg)
-        end = tl.load(offsets_ptr + seg + 1)
-        t = tl.arange(0, BLOCK_T)
-        part = tl.load(partial_ptr + seg * TILES + t, mask=t < TILES, other=0.0)
-        amax = tl.max(part, axis=0)
+        last = tl.load(first_tile_ptr + seg + 1)
+        acc = tl.zeros([BLOCK_T], dtype=tl.float32)
+        for t0 in range(tl.load(first_tile_ptr + seg), last, BLOCK_T):
+            t = t0 + tl.arange(0, BLOCK_T)
+            acc = tl.maximum(acc, tl.load(partial_ptr + t, mask=t < last, other=0.0))
+        amax = tl.max(acc, axis=0)
         # TE's compute_scale_from_amax (recipe_common.cuh), value_for_inf = FLT_MAX.
         a = tl.where(amax < epsilon, epsilon, amax)
         scale = tl.math.div_rn(a * 0.0 + max_fp8, a)
@@ -122,32 +117,56 @@ if triton is not None:
         # 1.0 for a zero, infinite or NaN amax: a, a maximum of absolute values, is
         # inside this range otherwise.
         scale = tl.where((a > 0.0) & (a < float("inf")), scale, 1.0)
-        if tile == 0:
-            # The cast kernel's reciprocal, and the state TE leaves in the quantizer.
-            tl.store(scale_inv_ptr + seg, tl.math.div_rn(scale * 0.0 + 1.0, scale))
-            tl.store(tl.load(amax_ptrs + seg).to(tl.pointer_type(tl.float32)), amax)
-            tl.store(tl.load(scale_ptrs + seg).to(tl.pointer_type(tl.float32)), scale)
-        row0 = start + tile * BLOCK_M
-        if row0 < end:
-            rows = row0 + tl.arange(0, BLOCK_M)
-            row_ok = rows < end
-            rows64 = rows[:, None].to(tl.int64)
-            m = (end - start).to(tl.int64)
-            for k0 in range(0, K, BLOCK_K):
-                cols = k0 + tl.arange(0, BLOCK_K)
-                mask = row_ok[:, None] & (cols[None, :] < K)
-                x = tl.load(x_ptr + rows64 * K + cols[None, :], mask=mask, other=0.0)
-                q = (x.to(tl.float32) * scale).to(FP8).to(tl.uint8, bitcast=True)
-                tl.store(out_ptr + rows64 * K + cols[None, :], q, mask=mask)
-                if TRANSPOSE:
-                    # Split ``seg``'s transpose is a [K, m] block starting at K * start.
-                    dst = (
-                        out_t_ptr
-                        + start.to(tl.int64) * K
-                        + cols[None, :].to(tl.int64) * m
-                        + (rows64 - start)
-                    )
-                    tl.store(dst, q, mask=mask)
+        # The cast kernel's scale and its reciprocal, and the state TE leaves in the
+        # quantizer.
+        tl.store(scales_ptr + seg, scale)
+        tl.store(scale_inv_ptr + seg, tl.math.div_rn(scale * 0.0 + 1.0, scale))
+        tl.store(tl.load(amax_ptrs + seg).to(tl.pointer_type(tl.float32)), amax)
+        tl.store(tl.load(scale_ptrs + seg).to(tl.pointer_type(tl.float32)), scale)
+
+    @triton.jit
+    def _tile_cast_kernel(
+        x_ptr,
+        offsets_ptr,
+        first_tile_ptr,
+        split_of_ptr,
+        scales_ptr,
+        out_ptr,
+        out_t_ptr,
+        K,
+        FP8: tl.constexpr,
+        TRANSPOSE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        tile = tl.program_id(0)
+        seg = tl.load(split_of_ptr + tile)
+        scale = tl.load(scales_ptr + seg)
+        start = tl.load(offsets_ptr + seg)
+        end = tl.load(offsets_ptr + seg + 1)
+        rows = (
+            start
+            + BLOCK_M * (tile - tl.load(first_tile_ptr + seg))
+            + tl.arange(0, BLOCK_M)
+        )
+        row_ok = rows < end
+        rows64 = rows[:, None].to(tl.int64)
+        m = (end - start).to(tl.int64)
+        for k0 in range(0, K, BLOCK_K):
+            cols = k0 + tl.arange(0, BLOCK_K)
+            mask = row_ok[:, None] & (cols[None, :] < K)
+            x = tl.load(x_ptr + rows64 * K + cols[None, :], mask=mask, other=0.0)
+            q = (x.to(tl.float32) * scale).to(FP8).to(tl.uint8, bitcast=True)
+            tl.store(out_ptr + rows64 * K + cols[None, :], q, mask=mask)
+            if TRANSPOSE:
+                # Split ``seg``'s transpose is a [K, m] block starting at K * start.
+                dst = (
+                    out_t_ptr
+                    + start.to(tl.int64) * K
+                    + cols[None, :].to(tl.int64) * m
+                    + (rows64 - start)
+                )
+                tl.store(dst, q, mask=mask)
 
 
 def _triton_fp8(torch_dtype: torch.dtype):
@@ -169,7 +188,7 @@ class _Fused:
         self._pointers: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] = {}
         self._said = False
 
-    def _upload(self, values: list[int], dev) -> torch.Tensor:
+    def _upload(self, values: np.ndarray, dev) -> torch.Tensor:
         """``values`` as an int32 device tensor, through reused pinned buffers.
 
         A pageable host-to-device copy waits for the stream and a fresh pinned
@@ -185,7 +204,7 @@ class _Fused:
             done.synchronize()
         if host is None or host.numel() < len(values):
             host = torch.empty(
-                max(256, len(values)), dtype=torch.int32, pin_memory=True
+                max(4096, len(values)), dtype=torch.int32, pin_memory=True
             )
             self._slots[slot][0] = host
         host.numpy()[: len(values)] = values
@@ -268,9 +287,8 @@ class _Fused:
             return self.left_to_te("split sizes that are not non-negative integers")
         if sum(split_sections) != tensor.shape[0]:
             return self.left_to_te("splits that do not cover the rows")
-        # Row numbers are int32, and every split is walked for as many tiles as the
-        # longest one has: the highest is below start + longest + one tile.
-        if tensor.shape[0] + max(split_sections) + _TILE_ROWS > _INT32_MAX:
+        # Row numbers are int32, up to the end of the last tile.
+        if tensor.shape[0] + _TILE_ROWS > _INT32_MAX:
             return self.left_to_te("more rows than int32 offsets hold")
         return q0
 
@@ -280,44 +298,55 @@ class _Fused:
         M, K = x.shape
         n = len(split_sections)
         dev = x.device
-        bounds = [0]
-        for s in split_sections:
-            bounds.append(bounds[-1] + s)
-        offsets = self._upload(bounds, dev)
-        longest = max(split_sections)
-        block_m, block_k = _TILE_ROWS, 128
-        tiles = max(1, triton.cdiv(longest, block_m))
-        grid = (n, tiles)
+        rows = np.asarray(split_sections, dtype=np.int64)
+        tiles = -(-rows // _TILE_ROWS)
+        bounds = np.concatenate(([0], np.cumsum(rows)))
+        first_tile = np.concatenate(([0], np.cumsum(tiles)))
+        total = int(first_tile[-1])
+        table = self._upload(
+            np.concatenate((bounds, first_tile, np.repeat(np.arange(n), tiles))), dev
+        )
+        offsets, first, split_of = table[: n + 1], table[n + 1 :], table[2 * n + 2 :]
         fp8 = te.to_torch_fp8(q0.dtype)
-        partial = torch.empty(n * tiles, dtype=torch.float32, device=dev)
+        partial = torch.empty(max(1, total), dtype=torch.float32, device=dev)
+        scales = torch.empty(n, dtype=torch.float32, device=dev)
         scale_inv = torch.empty(n, dtype=torch.float32, device=dev)
         transpose = bool(q0.columnwise_usage)
         data = torch.empty((M, K), dtype=torch.uint8, device=dev)
         data_t = torch.empty(M * K if transpose else 1, dtype=torch.uint8, device=dev)
         amax_ptrs, scale_ptrs = self._state_pointers(quantizers, dev)
-        _segment_amax_kernel[grid](
-            x, offsets, partial, K, tiles, BLOCK_M=block_m, BLOCK_K=block_k
-        )
-        _segment_cast_kernel[grid](
-            x,
-            offsets,
+        blocks = {"BLOCK_M": _TILE_ROWS, "BLOCK_K": 128}
+        if total:
+            _tile_amax_kernel[(total,)](
+                x, offsets, first, split_of, partial, K, **blocks
+            )
+        _split_scale_kernel[(n,)](
+            first,
             partial,
             amax_ptrs,
             scale_ptrs,
+            scales,
             scale_inv,
-            data,
-            data_t,
-            K,
-            tiles,
             float(torch.finfo(fp8).max),
             float(q0.amax_epsilon),
-            FP8=_triton_fp8(fp8),
-            TRANSPOSE=transpose,
             FORCE_POW_2=bool(q0.force_pow_2_scales),
-            BLOCK_M=block_m,
-            BLOCK_K=block_k,
-            BLOCK_T=max(16, triton.next_power_of_2(tiles)),
+            BLOCK_T=64,
         )
+        if total:
+            _tile_cast_kernel[(total,)](
+                x,
+                offsets,
+                first,
+                split_of,
+                scales,
+                data,
+                data_t,
+                K,
+                FP8=_triton_fp8(fp8),
+                TRANSPOSE=transpose,
+                **blocks,
+            )
+        bounds = bounds.tolist()
         out = []
         for i, q in enumerate(quantizers):
             lo, hi = bounds[i], bounds[i + 1]

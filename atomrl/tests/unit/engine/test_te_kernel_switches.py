@@ -167,8 +167,8 @@ _TE_CALLS = {
     "splits that are bools": {"splits": [True, 5]},
     "splits that are tensors": {"splits": [torch.tensor(2), torch.tensor(4)]},
     "more rows than int32 offsets hold": {
-        "tensor": _tensor(rows=2**30),
-        "splits": [0, 2**30],
+        "tensor": _tensor(rows=2**31 - 8),
+        "splits": [0, 2**31 - 8],
     },
     "three dimensions": {"tensor": _tensor(dims=3)},
     "a CPU tensor": {"tensor": _tensor(cuda=False)},
