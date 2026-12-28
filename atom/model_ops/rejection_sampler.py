@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+import os
 from typing import NamedTuple
 
 import torch
@@ -64,6 +65,17 @@ def _synthetic_generator(device: torch.device) -> torch.Generator:
         generator = torch.Generator(device=device)
         _SYNTHETIC_GENERATORS[device] = generator
     return generator
+
+
+def _synthetic_uniform(
+    num_tokens: int, step: int, device: torch.device
+) -> torch.Tensor:
+    """The step's per-draft U(0, 1) samples, alike on every rank."""
+    generator = _synthetic_generator(device)
+    generator.manual_seed(_SYNTHETIC_RNG_BASE_SEED + int(step))
+    return torch.rand(
+        num_tokens, dtype=torch.float32, device=device, generator=generator
+    )
 
 
 def acceptance_length_to_rates(length: float, n: int) -> list[float]:
@@ -166,6 +178,11 @@ class RejectionSampler(nn.Module):
         # The probability-ratio verify's preallocated scratch (`arm_ratio`);
         # None while not armed.
         self._ratio_scratch = None
+        # The words of an all-greedy verify's picks (``ATOM_K31_TAIL``,
+        # `_verify_by_picks`), made on its first step.
+        self._picks = None
+        # (a step's output ids, each request's last of them) of `_verify_by_picks`
+        self._next_ids = None
 
     def arm_ratio(
         self,
@@ -193,6 +210,14 @@ class RejectionSampler(nn.Module):
         would compile.
         Only a drafter whose logits and vocab the verify takes arms
         (`lossless_unsupported_reason`)."""
+        if self._ratio_synthetic_rates is not None and envs.ATOM_SPEC_REAL_ACCEPT_FILE:
+            # The rates are built into this verify's kernels: the file would be
+            # read by the greedy steps alone, and sampled ones stay forced.
+            raise ValueError(
+                "ATOM_SPEC_REAL_ACCEPT_FILE does not reach the verify of a sampled "
+                "draft, whose forced acceptance is fixed at startup; unset it or "
+                "ATOM_SPEC_LOSSLESS_SAMPLING"
+            )
         self._ratio_scratch = ratio_verify_scratch(
             max_bs, num_spec_steps, vocab_size, device, vocab_shard_counts
         )
@@ -310,6 +335,10 @@ class RejectionSampler(nn.Module):
         bonus_logits_indices = metadata.bonus_logits_indices
         # Each token's logits contiguous: a copy where the head shards them.
         logits = logits.reshape(logits.shape[0], -1)
+        if sampling.all_greedy and envs.ATOM_K31_TAIL and RELAXED_TOP_N <= 1:
+            verified = self._verify_by_picks(metadata, logits)
+            if verified is not None:
+                return verified
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         target_token_ids = bonus_token_ids = None
         if not sampling.all_greedy:
@@ -350,6 +379,49 @@ class RejectionSampler(nn.Module):
             metadata, target_logits, bonus_token_ids, target_token_ids=target_token_ids
         )
 
+    def _verify_by_picks(
+        self, metadata: SpecDecodeMetadata, logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """`_verify_by_match` of an all-greedy step in two launches
+        (`k31_tail.picks`): the same picks, forced acceptance with the same
+        uniforms; None for logits it does not take."""
+        from atom.model_ops.k31_tail.picks import Picks
+
+        rows = logits.shape[0]
+        if self._picks is None or self._picks.words.shape[0] < rows:
+            self._picks = Picks(max(rows, 1024), logits.device)
+        if not self._picks.serves(metadata, logits):
+            return None
+        rates = self._synthetic_rates()
+        uniform = cond_rates = None
+        if rates is not None:
+            cond_rates = _get_synthetic_cond_rates(rates, logits.device)
+            uniform = _synthetic_uniform(
+                metadata.target_logits_indices.shape[0],
+                self._synthetic_step,
+                logits.device,
+            )
+        if self.synthetic_acceptance_rates is not None:
+            self._synthetic_step += 1
+        ids, outcome, next_ids = self._picks.verify(
+            metadata, logits, uniform, cond_rates
+        )
+        self._next_ids = (ids, next_ids)
+        return ids, outcome
+
+    def next_ids_of(self, output_token_ids: torch.Tensor) -> torch.Tensor | None:
+        """Each request's last emitted id, where the verify that returned this very
+        ``output_token_ids`` wrote them too; None: the caller gathers them."""
+        ids, next_ids = self._next_ids or (None, None)
+        return next_ids if ids is output_token_ids else None
+
+    def _synthetic_rates(self) -> tuple[float, ...] | None:
+        """This step's forced acceptance rates; None: verify for real."""
+        rates = self.synthetic_acceptance_rates
+        if rates is not None and self._real_acceptance_requested():
+            return None
+        return rates
+
     def forward(
         self,
         metadata: SpecDecodeMetadata,
@@ -364,6 +436,7 @@ class RejectionSampler(nn.Module):
         # logits directly (argmax is the same for logits and probs), but we
         # need to ensure it's contiguous to satisfy the assertion in rejection_sample.
         target_logits = target_logits.contiguous()
+        rates = self._synthetic_rates()
         output_token_ids = rejection_sample(
             metadata.input_ids,
             metadata.target_logits_indices,
@@ -373,13 +446,22 @@ class RejectionSampler(nn.Module):
             target_logits,
             bonus_token_ids,
             metadata.bonus_logits_indices,
-            synthetic_acceptance_rates=self.synthetic_acceptance_rates,
+            synthetic_acceptance_rates=rates,
             synthetic_step=self._synthetic_step,
             target_token_ids=target_token_ids,
         )
         if self.synthetic_acceptance_rates is not None:
             self._synthetic_step += 1
         return output_token_ids
+
+    @staticmethod
+    def _real_acceptance_requested() -> bool:
+        """Whether ``ATOM_SPEC_REAL_ACCEPT_FILE`` names a file that exists: a server
+        started with a forced acceptance length then verifies drafts for real, so
+        one start serves both an accuracy check and a benchmark. Every node of a
+        deployment needs the file. Read once a step, host side."""
+        path = envs.ATOM_SPEC_REAL_ACCEPT_FILE
+        return bool(path) and os.path.exists(path)
 
 
 def rejection_sample(
@@ -465,11 +547,7 @@ def rejection_sample(
         # caller then blocks until the whole target forward has drained, right
         # between verify and propose, so the draft model's kernels cannot be
         # dispatched while the target is still running.
-        generator = _synthetic_generator(device)
-        generator.manual_seed(_SYNTHETIC_RNG_BASE_SEED + int(synthetic_step))
-        uniform = torch.rand(
-            num_tokens, dtype=torch.float32, device=device, generator=generator
-        )
+        uniform = _synthetic_uniform(num_tokens, synthetic_step, device)
         rejection_synthetic_sample_kernel[(batch_size,)](
             output_token_ids,
             verify_outcome,

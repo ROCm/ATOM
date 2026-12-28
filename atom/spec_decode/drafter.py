@@ -25,7 +25,7 @@ from atom.model_ops.fused_moe.config import draft_model_build
 from atom.models.utils import PPMissingLayer
 from atom.spec_decode.aux_capture import aux_hook
 from atom.spec_decode.draft_graph import DraftGraph
-from atom.utils import CpuGpuBuffer, resolve_obj_by_qualname
+from atom.utils import CpuGpuBuffer, envs, resolve_obj_by_qualname
 from atom.utils.forward_context import (
     DPMetadata,
     SpecDecodeMetadata,
@@ -656,15 +656,30 @@ class Drafter(abc.ABC):
         # A tap on an earlier PP stage reaches `take_relayed_aux` instead, so it
         # gets no rows and no hook. install_aux_taps still rejects bad ids.
         own = tuple(lid for lid in spec.layer_ids if tap_is_resident(layers, lid))
-        self._aux_buffers = [
-            torch.zeros(
-                self.max_num_tokens if lid in own else 0,
-                spec.hidden_size,
+        if (
+            envs.ATOM_K31_TAIL
+            and getattr(self.model, "joins_taps", False)
+            and own == tuple(spec.layer_ids)
+        ):
+            # Column slices of one buffer, so that a projection of all taps side by side
+            # needs no copy (`DSparkDraftModel.concat_taps`).
+            joined = torch.zeros(
+                self.max_num_tokens,
+                spec.hidden_size * len(own),
                 device=self.device,
                 dtype=self.dtype,
             )
-            for lid in spec.layer_ids
-        ]
+            self._aux_buffers = list(joined.split(spec.hidden_size, dim=1))
+        else:
+            self._aux_buffers = [
+                torch.zeros(
+                    self.max_num_tokens if lid in own else 0,
+                    spec.hidden_size,
+                    device=self.device,
+                    dtype=self.dtype,
+                )
+                for lid in spec.layer_ids
+            ]
         install_aux_taps(
             target_model,
             spec,

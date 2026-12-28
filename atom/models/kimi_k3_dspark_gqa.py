@@ -80,6 +80,7 @@ from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.spec_decode.dspark_fused_prep import saturate_kv, saturate_kv_block
 from atom.spec_decode.dspark_window_ring import dspark_window_ring
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -557,6 +558,74 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
     # RadixArk checkpoint reads.
     target_aux_capture_spec = None
 
+    # `fc` reads every tap in one GEMM (`Drafter.arm_aux_capture`, ``ATOM_K31_TAIL``).
+    joins_taps = True
+    # `k31_tail.draft.DraftTail` once the ring is bound (``ATOM_K31_TAIL``); False:
+    # refused. Its stacked weights come first, before the KV cache is sized.
+    _tail = _tail_weights = None
+
+    def __init__(self, atom_config, layer_offset: int = 0):
+        super().__init__(atom_config, layer_offset)
+        self._runs_tail = envs.ATOM_K31_TAIL
+
+    def _tail_passes(self):
+        """The draft's passes on the kernels of `k31_tail`, or None for its own."""
+        if not self._runs_tail or self._tail is False:
+            return None
+        from atom.model_ops.k31_tail.draft import DraftTail
+
+        return DraftTail.of(self)
+
+    def block_backbone(self, input_ids, positions, num_draft):
+        tail = self._tail_passes()
+        if tail is None:
+            return super().block_backbone(input_ids, positions, num_draft)
+        return tail.block_backbone(self, input_ids, positions, num_draft)
+
+    def _sample_block(self, base_logits, anchor_ids, greedy: bool = False):
+        if greedy or self.draft_sampling is None:
+            tail = self._tail_passes()
+            ids = None if tail is None else tail.sample_block(base_logits, anchor_ids)
+            if ids is not None:
+                return ids
+        return super()._sample_block(base_logits, anchor_ids, greedy)
+
+    def stage_ring_block(
+        self,
+        stage,
+        row_slots,
+        anchors,
+        positions,
+        ctx_lens,
+        slots,
+        scheduled_bs,
+        tags,
+        tag_store,
+    ) -> None:
+        """`prepare_ring_block` and what the proposer launches before it, in one launch."""
+        self._block_attn.stage_ring(
+            stage,
+            int(self.vocab_size) - 1,
+            row_slots,
+            anchors,
+            positions,
+            ctx_lens,
+            slots,
+            scheduled_bs,
+            tags,
+            tag_store,
+        )
+
+    def write_context_ring(self, taps, positions, slots, tag_store) -> bool:
+        """`write_context_kv` and the rows' ring tags in one go; False where the caller
+        has to do both (`DraftRingKvBuilder.write_context`)."""
+        if not self._runs_tail or get_forward_context().context.is_dummy_run:
+            return False
+        tail = self._tail_passes()
+        return tail is not None and tail.write_context(
+            self, taps, positions, slots, tag_store
+        )
+
     def _build_block_attn(self, atom_config, attn):
         # The proposer builds this draft from a copy of the engine config whose
         # hf_config is the draft's own (`_build_draft_model`); the ring is the
@@ -585,6 +654,8 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
             kv_dtype=ring.kv_dtype,
             softmax_scale=attn.head_dim**-0.5,
             window=window,
+            ring_tokens=ring.ring_tokens,
+            num_heads=getattr(attn, "num_heads", 0),
         )
 
     def prepare_ring_block(

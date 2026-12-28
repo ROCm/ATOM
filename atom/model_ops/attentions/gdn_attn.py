@@ -269,6 +269,12 @@ def _gdn_spec_decode_tail_kernel(
 
 
 class GDNStateMixin(PoolRowsMixin):
+    # The (requests, decodes, lengths) of the last speculative step, whose masks and
+    # query offsets are still on the device, and whether this step is another of them
+    # (``ATOM_K31_TAIL``, `prepare_gdn_metadata`).
+    _spec_layout = None
+    _spec_layout_kept = False
+
     def __init__(self, model_runner, **kwargs):
         super().__init__(model_runner=model_runner, **kwargs)
         self.replayssm_flush_wait = None
@@ -1730,7 +1736,14 @@ class GDNStateMixin(PoolRowsMixin):
             spec_token_indx = self.spec_token_indx[:spec_token_size]
             non_spec_token_indx = self.non_spec_token_indx[:0]
             spec_sequence_masks = self.spec_sequence_masks[:num_reqs]
-            if not fused_spec_tail:
+            if envs.ATOM_K31_TAIL:
+                # A step of the requests and lengths of the one before finds the
+                # masks and query offsets as that one left them, whichever way it
+                # wrote them.
+                layout = (num_reqs, num_decodes, tuple(batch.num_scheduled_tokens))
+                self._spec_layout_kept = layout == self._spec_layout
+                self._spec_layout = layout
+            if not (fused_spec_tail or self._spec_layout_kept):
                 spec_sequence_masks.fill_(True)
             spec_state_indices_tensor = state_indices(self.spec_state_indices_tensor)
             non_spec_state_indices_tensor = None
@@ -1923,17 +1936,19 @@ class GDNStateMixin(PoolRowsMixin):
         if fused_spec_tail:
             self._spec_decode_tail(gdn_metadata, num_decodes)
         elif self.use_spec_decode:
-            self.spec_sequence_masks[num_decodes:].fill_(False)
+            if not self._spec_layout_kept:
+                self.spec_sequence_masks[num_decodes:].fill_(False)
 
-            self.spec_query_start_loc[: num_decodes + 1].copy_(
-                gdn_metadata.spec_query_start_loc[: num_decodes + 1], non_blocking=True
-            )
-            # Broadcast the final prefix directly: fill_(GPU scalar) creates
-            # a temporary device allocation on ROCm.
-            self.spec_query_start_loc[num_decodes + 1 :].copy_(
-                self.spec_query_start_loc[num_decodes : num_decodes + 1],
-                non_blocking=True,
-            )
+                self.spec_query_start_loc[: num_decodes + 1].copy_(
+                    gdn_metadata.spec_query_start_loc[: num_decodes + 1],
+                    non_blocking=True,
+                )
+                # Broadcast the final prefix directly: fill_(GPU scalar) creates
+                # a temporary device allocation on ROCm.
+                self.spec_query_start_loc[num_decodes + 1 :].copy_(
+                    self.spec_query_start_loc[num_decodes : num_decodes + 1],
+                    non_blocking=True,
+                )
             gdn_metadata.spec_query_start_loc = self.spec_query_start_loc[
                 : num_decodes + 1
             ]
@@ -1980,6 +1995,7 @@ class GDNStateMixin(PoolRowsMixin):
         gdn_metadata.num_accepted_tokens = self.num_accepted_tokens[:num_decodes]
 
     def _build_gdn_capture_metadata(self, bs: int):
+        self._spec_layout = None  # a capture's forwards are of another layout
         if self.use_spec_decode:
             gdn_metadata = GDNAttentionMetadata(
                 num_prefills=0,

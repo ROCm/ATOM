@@ -439,6 +439,25 @@ class DSparkConfidenceHead(nn.Module):
         return aiter.sigmoid(logit).view(x.shape[:-1])
 
 
+def side_by_side(columns: Sequence[torch.Tensor]) -> torch.Tensor | None:
+    """``torch.cat(columns, dim=-1)`` as a view, where the matrices are neighbouring
+    column slices of one whole matrix; else None."""
+    first = columns[0]
+    width = sum(c.shape[-1] for c in columns)
+    at = first.storage_offset()
+    for c in columns:
+        if (
+            c.dim() != 2
+            or c.shape[0] != first.shape[0]
+            or c.stride() != (width, 1)
+            or c.storage_offset() != at
+            or c.untyped_storage().data_ptr() != first.untyped_storage().data_ptr()
+        ):
+            return None
+        at += c.shape[1]
+    return first.as_strided((first.shape[0], width), (width, 1), first.storage_offset())
+
+
 class KVCacheBinding(nn.Module):
     """What a draft KV pool binds one layer's cache onto, and nothing else.
 
@@ -730,8 +749,12 @@ class DSparkDraftModel(nn.Module):
     @staticmethod
     def concat_taps(taps: Sequence[torch.Tensor]) -> torch.Tensor:
         """The taps as one ``[N, target_hidden * num_taps]`` tensor, for a
-        projection that wants it; no copy when they arrive already joined."""
-        return taps[0] if len(taps) == 1 else torch.cat(tuple(taps), dim=-1)
+        projection that wants it; no copy when they arrive already joined, or lie
+        side by side in one buffer (`Drafter.arm_aux_capture`)."""
+        if len(taps) == 1:
+            return taps[0]
+        joined = side_by_side(taps)
+        return torch.cat(tuple(taps), dim=-1) if joined is None else joined
 
     #: The TP group ``fc``'s output columns are split over
     #: (``build_context_fc``); None: ``fc`` is replicated.

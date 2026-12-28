@@ -40,6 +40,7 @@ from aiter.ops.triton.attention import unified_attention as ua
 
 from atom.spec_decode.dspark_fused_prep import ring_block_launch, ring_block_meta
 from atom.spec_decode.dspark_window_ring import window_table_cols
+from atom.utils import envs
 
 
 def gluon_takes_pool_dtype_q(
@@ -228,8 +229,16 @@ class DSparkGQAWindowBlockAttention:
         kv_dtype: torch.dtype,
         softmax_scale: float,
         window: int,
+        ring_tokens: int = 0,
+        num_heads: int = 0,
     ):
         self._ua = ua.unified_attention
+        self.ring_tokens = ring_tokens
+        self.num_heads = num_heads
+        # `k31_tail.WindowRead` for this ring (``ATOM_K31_TAIL``), asked for when the ring
+        # is bound; None: aiter's read.
+        self._window_read = None
+        self._asks_window_read = envs.ATOM_K31_TAIL and min(ring_tokens, num_heads) > 0
         self.window = window
         self.num_kv_heads = num_kv_heads
         self.head_size = head_size
@@ -252,6 +261,23 @@ class DSparkGQAWindowBlockAttention:
     def check_cache(self, k_cache, v_cache) -> None:
         """Refuse a ring other than the one this read was built for."""
         _check_pool(self, k_cache, v_cache)
+        if self._asks_window_read:
+            from atom.model_ops.k31_tail import window_read
+
+            self._asks_window_read = False
+            self._window_read = window_read(
+                k_cache,
+                v_cache,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_size,
+                block_rows=self.block_rows,
+                window=self.window,
+                page_tokens=self.block_size,
+                ring_tokens=self.ring_tokens,
+                kv_dtype=self.kv_dtype,
+                softmax_scale=self.softmax_scale,
+            )
 
     def prepare_ring(
         self,
@@ -266,6 +292,52 @@ class DSparkGQAWindowBlockAttention:
         """The block rows' ring slots, their tags cleared (a block row is not
         a context row), and each row's page table and key count, cut to what
         its request's ring holds (`ring_block_meta`, one launch)."""
+        ring_block_meta(
+            row_slots,
+            anchors,
+            block_positions,
+            slots,
+            scheduled_bs,
+            tag_store,
+            self._row_tables,
+            self._row_lens,
+            self._launch_constants(tags, tag_store),
+        )
+
+    def stage_ring(
+        self,
+        stage,
+        vocab_max,
+        row_slots,
+        anchors,
+        block_positions,
+        ctx_lens,
+        slots,
+        scheduled_bs,
+        tags,
+        tag_store,
+    ) -> None:
+        """`prepare_ring` with the block's anchors, positions and context lengths written
+        in the same launch (`k31_tail.draft.staged_ring_block`)."""
+        from atom.model_ops.k31_tail.draft import staged_ring_block
+
+        staged_ring_block(
+            stage,
+            vocab_max,
+            row_slots,
+            anchors,
+            block_positions,
+            ctx_lens,
+            slots,
+            scheduled_bs,
+            tag_store,
+            self._row_tables,
+            self._row_lens,
+            self._launch_constants(tags, tag_store),
+        )
+
+    def _launch_constants(self, tags, tag_store) -> dict:
+        """`ring_block_launch`'s for this ring, made when the read first meets it."""
         bound, launch = self._ring_launch
         if bound() is not tag_store:
             launch = ring_block_launch(
@@ -278,17 +350,7 @@ class DSparkGQAWindowBlockAttention:
                 self._row_lens,
             )
             self._ring_launch = (weakref.ref(tag_store), launch)
-        ring_block_meta(
-            row_slots,
-            anchors,
-            block_positions,
-            slots,
-            scheduled_bs,
-            tag_store,
-            self._row_tables,
-            self._row_lens,
-            launch,
-        )
+        return launch
 
     def __call__(
         self,
@@ -301,6 +363,16 @@ class DSparkGQAWindowBlockAttention:
         """Returns the block's attention output, ``[bs * T, HQ, D]`` in q's dtype."""
         rows = q.shape[0]
         q = q.contiguous()
+        if self._window_read is not None and self._window_read.serves(rows):
+            return self._window_read(
+                q,
+                k_cache,
+                v_cache,
+                k_descale,
+                v_descale,
+                self._row_tables,
+                self._row_lens,
+            )
         out = q.new_empty(q.shape)
         self._ua(
             q=q,

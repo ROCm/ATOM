@@ -85,6 +85,8 @@ class DSparkProposer(Drafter):
     block_greedy: DraftGraph | None = None
     # The block builds its own attention metadata (`_build_paged_block_metadata`).
     reads_dense_decode_metadata = False
+    # Whether the window ring's block is staged and described in one launch.
+    _ring_stages = False
 
     def __init__(self, atom_config, device: torch.device, runner):
         super().__init__(atom_config, device, runner)
@@ -146,9 +148,10 @@ class DSparkProposer(Drafter):
         self._alloc_published = published
 
     def _fused_block(self, forward_context) -> bool:
-        """Whether the block's metadata comes from `build_block_metadata`."""
+        """Whether the block's metadata comes from `build_block_metadata`, or a
+        window ring's from `stage_ring_block` (``ATOM_K31_TAIL``)."""
         return (
-            self._fused_meta
+            (self._fused_meta or self._ring_stages)
             and not self._draft_is_dcp_sharded
             and self._bound_draft_k_cache(forward_context) is not None
         )
@@ -376,6 +379,12 @@ class DSparkProposer(Drafter):
             self._blk_kv_indices = torch.zeros(
                 max_bs * (self.config.max_model_len + t), **i32
             )
+        # `_window_pages`: context tokens the MLA block attends (0: all), and
+        # the windowed block table it fills, allocated on first use.
+        self._block_window = (
+            envs.ATOM_DSPARK_BLOCK_WINDOW if self.model.block_attention_is_mla else 0
+        )
+        self._blk_window_tables = None
 
         self._blk_dtype_q = None
 
@@ -562,6 +571,7 @@ class DSparkProposer(Drafter):
         if isinstance(builder, DraftRingKvBuilder):
             # The window ring writes and reads the requests' rings, not slots.
             self._ring_kv = builder
+            self._ring_stages = envs.ATOM_K31_TAIL
             self._write_context = partial(builder.write_context, model)
             self._block_tail = self._ring_block_tail
         elif isinstance(builder, DraftWindowStateBuilder):
@@ -1116,6 +1126,11 @@ class DSparkProposer(Drafter):
         # the same buffers the capture reads.
         assert fused == (stage is not None), "the fused route always stages"
         if fused:
+            if self._ring_stages:
+                self._staged_ring_block(
+                    attn_metadata, anchor_positions, stage, scheduled_bs, max_seqlen_k
+                )
+                return
             # Everything below for a non-MLA block, in one launch (MiniMax-M3.1).
             published, self._alloc_published = self._alloc_published, 0
             fv = self.runner.forward_vars
@@ -1277,6 +1292,13 @@ class DSparkProposer(Drafter):
             slots[scheduled_bs:].fill_(-1)
             ctx_lens[scheduled_bs:].fill_(self._paged_pad_ctx_len)
 
+        if self._block_window > 0:
+            # After `slots`: the block's own rows are written where the real
+            # table puts them, and only the READ is cut to the window.
+            block_tables, max_seqlen_k = self._window_pages(
+                block_tables, global_lens, ctx_lens, max_seqlen_k
+            )
+
         attn_metadata.slot_mapping = slots.view(-1)
         attn_metadata.block_tables = block_tables
         attn_metadata.cu_seqlens_q = self._blk_cu_seqlens_q[: running_bs + 1]
@@ -1389,6 +1411,77 @@ class DSparkProposer(Drafter):
         attn_metadata.reduce_indptr = ps["reduce_indptr"]
         attn_metadata.reduce_final_map = ps["reduce_final_map"]
         attn_metadata.reduce_partial_map = ps["reduce_partial_map"]
+
+    def _window_pages(
+        self,
+        block_tables: torch.Tensor,  # [running_bs, C]
+        global_lens: torch.Tensor,  # [running_bs] context + block, global tokens
+        ctx_lens: torch.Tensor,  # [running_bs] this rank's, shortened in place
+        max_seqlen_k: int,
+    ) -> "tuple[torch.Tensor, int]":
+        """The MLA block's read cut to each request's last
+        ``ATOM_DSPARK_BLOCK_WINDOW`` tokens, by whole block-table entries: the
+        table of those entries and the new ``max_seqlen_k``.
+
+        The cached latents carry their absolute positions (RoPE is applied
+        before the store), so dropping leading entries moves nothing. The
+        draft only: verification reads the target's own plan. The window keeps
+        at least the asked tokens and at most one entry more. The table lives
+        in one buffer of a fixed width, because a recording holds the address
+        and shape it was captured with.
+        """
+        block_size = self.runner.block_size
+        # Global tokens one entry covers; DCP packs this rank's share of them,
+        # `block_size` tokens, into the entry's page.
+        span = block_size * (self.dcp_world_size if self._draft_is_dcp_sharded else 1)
+        width = block_tables.shape[1]
+        cols = self._block_window // span + 2
+        if cols >= width:
+            return block_tables, max_seqlen_k
+        if self._blk_window_tables is None:
+            self._blk_window_tables = torch.zeros(
+                self.config.max_num_seqs,
+                cols,
+                dtype=block_tables.dtype,
+                device=block_tables.device,
+            )
+            self._blk_window_ramp = torch.arange(
+                cols, dtype=torch.int64, device=block_tables.device
+            )
+        first = torch.div(
+            global_lens - self._block_window, span, rounding_mode="floor"
+        ).clamp_(min=0, max=width - 1)
+        # Columns past the table repeat its last one; `ctx_lens`, bounded by
+        # the table first, stops before them.
+        columns = (first.view(-1, 1) + self._blk_window_ramp).clamp_(max=width - 1)
+        tables = self._blk_window_tables[: block_tables.shape[0]]
+        torch.gather(block_tables, 1, columns, out=tables)
+        ctx_lens.clamp_(max=width * block_size).sub_(first * block_size)
+        return tables, min(max_seqlen_k, cols * span)
+
+    def _staged_ring_block(
+        self, attn_metadata, anchor_positions, stage, scheduled_bs, max_seqlen_k
+    ) -> None:
+        """The anchors, the block positions and `_ring_block_tail` in one launch."""
+        T = self.draft_tokens_per_seq
+        running_bs = anchor_positions.shape[0]
+        slots = self._blk_slots[: running_bs * T].view(running_bs, T)
+        ctx_lens = self._blk_ctx_lens[:running_bs]
+        self._ring_kv.stage_block(
+            self.model,
+            stage,
+            anchor_positions,
+            self._blk_positions[:running_bs],
+            ctx_lens,
+            slots,
+            scheduled_bs,
+        )
+        attn_metadata.slot_mapping = slots.view(-1)
+        attn_metadata.block_tables = self._block_tables(running_bs)
+        attn_metadata.cu_seqlens_q = self._blk_cu_seqlens_q[: running_bs + 1]
+        attn_metadata.context_lens = ctx_lens
+        attn_metadata.max_seqlen_q = T
+        attn_metadata.max_seqlen_k = max_seqlen_k
 
     def _ring_block_tail(
         self,

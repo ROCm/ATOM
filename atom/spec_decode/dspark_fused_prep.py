@@ -64,13 +64,61 @@ def _ring_block_kernel(
     """One request of `ring_block_slots`, the tag clear, `ring_window_avail`
     and `fill_ring_rows`, value for value."""
     b = tl.program_id(0)
-    s = tl.load(row_slots_ptr + b).to(tl.int64)
     a = tl.load(anchor_ptr + b).to(tl.int64)
+    t = tl.arange(0, BLOCK_T)
+    pos = tl.load(pos_ptr + b * T + t, mask=t < T, other=0).to(tl.int64)
+    ring_block_request(
+        b,
+        a,
+        pos,
+        row_slots_ptr,
+        slots_ptr,
+        tag_ptr,
+        tables_ptr,
+        lens_ptr,
+        scheduled_bs,
+        dump,
+        T,
+        R,
+        W,
+        E,
+        PAGES,
+        NCOL,
+        BLOCK_T,
+        BLOCK_W,
+        BLOCK_C,
+    )
+
+
+@triton.jit
+def ring_block_request(
+    b,
+    a,
+    pos,
+    row_slots_ptr,
+    slots_ptr,
+    tag_ptr,
+    tables_ptr,
+    lens_ptr,
+    scheduled_bs,
+    dump,
+    T: tl.constexpr,
+    R: tl.constexpr,
+    W: tl.constexpr,
+    E: tl.constexpr,
+    PAGES: tl.constexpr,
+    NCOL: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """`_ring_block_kernel` for request ``b`` with its anchor ``a`` and block positions
+    ``pos`` at hand (`k31_tail.draft` stages them in the same launch)."""
+    s = tl.load(row_slots_ptr + b).to(tl.int64)
     pad = (s < 0) | (b >= scheduled_bs)
     sc = tl.maximum(s, 0)
     t = tl.arange(0, BLOCK_T)
     tm = t < T
-    pos = tl.load(pos_ptr + b * T + t, mask=tm, other=0).to(tl.int64)
 
     # ring_window_avail. The torch chain clears the block rows' tags first;
     # here the loads and the clear below are unordered, and that is the same

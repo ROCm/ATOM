@@ -9,6 +9,7 @@ from torch.profiler import record_function
 from atom.config import KVCacheTensor, kv_cache_torch_dtype
 from atom.model_ops.attentions.pool_layout.pool_rows import PoolRowsMixin
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import SubPoolSpec, page_pool
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -498,6 +499,9 @@ class DraftRingKvBuilder(DraftKvBuilder):
             layer_num=module.layer_num,
             k_cache=k_cache,
             v_cache=v_cache,
+            # Indexed by state slot, not by block: a host tier saves the ring in
+            # the checkpoint image and must not cut it into blocks.
+            per_request_state=True,
             k_scale=module.k_scale,
             v_scale=module.v_scale,
         )
@@ -543,8 +547,32 @@ class DraftRingKvBuilder(DraftKvBuilder):
             taps = [t.index_select(0, idx_d) for t in taps]
             positions = positions.index_select(0, idx_d)
         with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
-            model.write_context_kv(taps, positions, slots)
-            _ring_tag_writer()(runner.dspark_ring_tag_store, slots, positions)
+            tags = runner.dspark_ring_tag_store
+            if not (
+                envs.ATOM_K31_TAIL
+                and model.write_context_ring(taps, positions, slots, tags)
+            ):
+                model.write_context_kv(taps, positions, slots)
+                _ring_tag_writer()(tags, slots, positions)
+
+    def stage_block(
+        self, model, stage, anchors, positions, ctx_lens, slots, scheduled_bs: int
+    ) -> None:
+        """`prepare_block` with the anchors staged and the block's positions and context
+        lengths written in the same launch (``ATOM_K31_TAIL``). ``stage``: `DSparkProposer`'s
+        (next token ids, target positions, anchor rows, anchor ids out)."""
+        runner = self.model_runner
+        model.stage_ring_block(
+            stage,
+            runner.forward_vars["draft_window_ring_rows"].gpu[: anchors.shape[0]],
+            anchors,
+            positions,
+            ctx_lens,
+            slots,
+            scheduled_bs,
+            runner.dspark_ring_tag[0],
+            runner.dspark_ring_tag_store,
+        )
 
     def prepare_block(
         self, model, anchor_positions, block_positions, slots, scheduled_bs: int
