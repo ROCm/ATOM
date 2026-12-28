@@ -42,12 +42,15 @@ def nothing_held():
 
 
 def _weight(n: int, k: int, seed: int = 1) -> torch.Tensor:
-    """Rows of different scales; one group in a thousand has a value far below its row's
-    window and stays BF16."""
+    """Rows of different scales; one group in a thousand or two has a value far below its
+    row's window and stays BF16."""
     g = torch.Generator(CUDA).manual_seed(seed)
     scale = torch.randint(-12, -3, (n, 1), device=CUDA, generator=g).float().exp2()
     weight = torch.randn(n, k, device=CUDA, generator=g) * scale
-    far = torch.rand(n, k // 8, 1, device=CUDA, generator=g) < 1e-3
+    # Half as many in the output head: its bands are the widest, 320 columns, and hold no
+    # more of them than the others'.
+    share = 5e-4 if n > 100_000 else 1e-3
+    far = torch.rand(n, k // 8, 1, device=CUDA, generator=g) < share
     far = (far & (torch.arange(8, device=CUDA) == 3)).view(n, k)
     return torch.where(far, weight * 2.0**-20, weight).to(BF16)
 
@@ -94,7 +97,11 @@ def test_products_beside_the_bf16_kernels(n, k):
     exact = copy.double().T
     alike = 0
     for num_tokens in ROWS:
-        config = nf12_weights.table()[nf12_weights.lookup(num_tokens, n, k)]
+        key = nf12_weights.lookup(num_tokens, n, k)
+        if key is None:  # the output head's kernels end at 96
+            assert n > 100_000 and num_tokens > 96
+            continue
+        config = nf12_weights.table()[key]
         order = _order(k, config.S, config.WGS, start=config.START)
         x = torch.randn(num_tokens, k, device=CUDA).to(BF16)
         out = tgemm.mm(x, weight, None, otype=BF16)

@@ -48,6 +48,7 @@ constexpr int HF = (BC + 15) / 16, AF = MR / 16, AL = MR / 8;                   
 constexpr int BL = (HF * 3 + 1) / 2, BSZ = BL * 1024, ASZ = AL * 1024, LSZ = LST * 16;     // a block of B: 384 bytes for each 4 columns, in loads of 1 KB
 constexpr int AT = LSZ, BT = AT + DA * ASZ, LDSB = BT + DB * BSZ;                // LDS: list | ring of A | ring of B
 static_assert(NN % UNIT == 0 && KK % (S * KBLK) == 0 && MR % 16 == 0 && LDSB <= 160 * 1024 && DB >= 3 && DA >= 3 && KL > DB && KL > DA && WGS % 256 == 0 && 32 % S == 0 && (S == 1 || WGS == 256), "shape");
+static_assert((HF + CW - 1) / CW * AF <= 32, "a wave's sums and operands do not fit its registers: the compiler spills them, and patch()'s exec mask makes what comes back wrong");
 static __shared__ char lds[LDSB] __attribute__((aligned(1024)));
 constexpr int gcd(int a, int b) { return b ? gcd(b, a % b) : a; }
 constexpr int TURN = DA * DB / gcd(DA, DB);  // blocks until both rings are back at slot 0

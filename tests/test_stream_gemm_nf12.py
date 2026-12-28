@@ -333,6 +333,8 @@ def _config(rows=96, **change) -> SimpleNamespace:
         "updates": False,
         "sequence_parallel_size": 1,
         "parallel_config": SimpleNamespace(data_parallel_size=16),
+        "max_num_seqs": 13,
+        "speculative_config": SimpleNamespace(num_speculative_tokens=6),
     }
     return SimpleNamespace(**{**config, **change})
 
@@ -656,6 +658,20 @@ def test_what_stays_bf16_whatever_its_values(weights, calls, monkeypatch):
     assert why(2, name="lm_head", config=alone) is None
 
 
+def test_a_step_that_may_sample_more_rows_keeps_the_head_in_bf16(weights, calls):
+    """13 requests of 7 rows fit the 96 of the tests' table, 14 do not; other weights
+    get any row of a pass."""
+
+    def why(value, name="lm_head", **change):
+        return weights.misfit(name, _weight(), value == 2, _config(**change))
+
+    assert why(2) is None
+    assert "sample more rows" in why(2, max_num_seqs=14)
+    assert why(1, max_num_seqs=14) is None is why(2, "in_proj", max_num_seqs=14)
+    assert why(2, max_num_seqs=96, speculative_config=None) is None
+    assert "sample" in why(2, max_num_seqs=97, speculative_config=None)
+
+
 def test_servers_that_write_or_share_their_weights_keep_bf16(weights, monkeypatch):
     def why(value, config=None, **change):
         _switches(monkeypatch, **change)
@@ -755,6 +771,20 @@ def test_passes_that_would_decode_are_announced(
     assert all("--max-num-batched-tokens 96" in line for line in said)
 
 
+def test_the_head_does_not_bound_a_pass(weights, calls, monkeypatch, caplog):
+    """It gets the rows a step samples from, whatever the pass holds."""
+    calls.table |= {(128, N, K): calls.table[(96, N, K)]}
+    head = _linear((SLICE, K))
+    models = {"": _tree(in_proj=_linear(), lm_head=head)}
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        _install(weights, monkeypatch, models, 2, 128)
+        assert weights.is_released(head.weight) and not caplog.records
+        weights.held.clear()
+        _install(weights, monkeypatch, {"": _tree(o_proj=_linear((SLICE, K)))}, 2, 128)
+    (line,) = caplog.messages
+    assert "--max-num-batched-tokens 96" in line
+
+
 @pytest.mark.parametrize("value", [1, 2])
 def test_what_the_forms_cost(weights, sg, calls, monkeypatch, value):
     """1 adds the encoded bytes to the weights', 2 leaves the encoded ones alone."""
@@ -805,6 +835,7 @@ def test_every_row_of_the_table_fits_the_kernel(weights, nf12, sg):
         edges = nf12.edges(n, bands)
         fragments = -(-int((edges[1:] - edges[:-1]).max()) // 16)
         assert fragments <= 5 * 4 and rows // 16 <= 8  # PLANS, of four waves
+        assert -(-fragments // 4) * (rows // 16) <= 32  # a wave's sums in registers
         loads_b, loads_a = -(-fragments * 3 // 2), rows // 8  # 1 KB each
         lds = nf12.ROOM // 64 + c.DA * loads_a + c.DB * loads_b
         assert lds * 1024 <= 160 * 1024

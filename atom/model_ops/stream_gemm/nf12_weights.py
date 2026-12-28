@@ -9,10 +9,10 @@ A decode GEMM lasts as long as its weight needs from memory. ``nf12.py`` packs a
 weight into 12 bits a value without a loss, ``nf12.hip`` multiplies from that. `install`
 encodes, once the weights are loaded and merged, those whose shape has a kernel in
 ``nf12.csv`` and that only their own GEMM reads (`LINEARS`). In Kimi-K3.1 at TP1 these
-are the KDA layers' ``in_proj`` (q | k | v | g | b | f_a) and every ``o_proj``; the sparse
-attention's ``fused_qkv_a_proj``, the dense layer's MLP, the LM head and the DSpark
-draft's projections stay BF16 until the table has their shapes. Each weight is decoded
-and compared bit by bit before a GEMM reads it.
+are the KDA layers' ``in_proj`` (q | k | v | g | b | f_a), every ``o_proj`` and the LM
+head, which the DSpark draft reads too; the sparse attention's ``fused_qkv_a_proj``, the
+dense layer's MLP and the draft's projections stay BF16 until the table has their shapes.
+Each weight is decoded and compared bit by bit before a GEMM reads it.
 
 ``=1`` holds both forms: the GEMMs of a decode step read the 12 bits, any other call the
 BF16. The copies take three quarters of the weights' memory, which the KV cache lacks.
@@ -279,9 +279,19 @@ def _sliced_by(name: str, config) -> str | None:
         return "ATOM_KDA_INPROJ_SPLIT_ROWS cuts it in two"
     ranks = config.parallel_config.data_parallel_size * config.sequence_parallel_size
     shares = envs.ATOM_DP_LM_HEAD_MODE != "default" or envs.ATOM_DP_DRAFT_ARGMAX
-    if leaf == "lm_head" and ranks > 1 and shares:
+    if _is_head(name) and ranks > 1 and shares:
         return "the ranks may share the vocabulary out"
     return None
+
+
+def _is_head(name: str) -> bool:
+    return name.rpartition(".")[2] == "lm_head"
+
+
+def _sampled_rows(config) -> int:
+    """The most rows a step sends through the LM head: those it samples from."""
+    spec = config.speculative_config
+    return config.max_num_seqs * (1 + (spec.num_speculative_tokens if spec else 0))
 
 
 def misfit(name: str, weight: torch.Tensor, release: bool, config) -> str | None:
@@ -297,6 +307,8 @@ def misfit(name: str, weight: torch.Tensor, release: bool, config) -> str | None
         return None
     if not storage.resizable():
         return "its BF16 memory is another process's"
+    if _is_head(name) and _sampled_rows(config) > _buckets(*weight.shape)[-1]:
+        return "a step may sample more rows than its kernels take"
     return _sliced_by(name, config)
 
 
@@ -369,7 +381,9 @@ def install(device: torch.device, models: dict[str, nn.Module], config) -> None:
     after = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
     grown = [(b - a) / (1 << 30) for a, b in zip(before, after, strict=True)]
     _report(weights, whys, grown, time.perf_counter() - began)
-    most = min((_buckets(*shape)[-1] for shape in shapes), default=MAX_ROWS)
+    # Whatever a pass holds, the head gets the rows it samples from (`misfit`).
+    dense = {tuple(w.shape) for name, w in weights.items() if not _is_head(name)}
+    most = min((_buckets(*shape)[-1] for shape in shapes & dense), default=MAX_ROWS)
     if release and config.max_num_batched_tokens > most:
         logger.warning(
             "ATOM_STREAM_GEMM_NF12=2: a pass of more than %d rows decodes weights to "
