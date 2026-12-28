@@ -72,32 +72,26 @@ def one_rank():
     dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("slots", [0, 1], ids=["plain", "replicas"])
 def test_replaying_the_picked_experts_reproduces_the_forward_and_other_experts_do_not(
-    one_rank,
+    one_rank, slots
 ):
-    from atomrl.models.deepseek_v41.megatron_moe import MegatronMoE, moe_config
+    from atomrl.models.deepseek_v41.expert_replicas import plan_replicas
     from megatron.core.transformer.moe.router_replay import (
         RouterReplay,
         RouterReplayAction,
     )
 
-    from tests.unit.models.deepseek_v41.test_model_vs_reference import _config
-
     RouterReplay.clear_global_router_replay_instances()
-    cfg = _config((600,))
-    tfcfg = moe_config(
-        cfg,
-        ep=1,
-        moe_enable_routing_replay=True,
-        freeze_e_score_correction_bias=True,
-        deterministic_mode=True,
-        gradient_accumulation_fusion=False,
-        perform_initialization=True,
-    )
-    moe = MegatronMoE(tfcfg, layer_number=3)
-    x = torch.randn(1, 16, cfg.dim, device="cuda", dtype=torch.bfloat16)
-    replay = moe.layer.router.router_replay
     try:
+        plan = plan_replicas([9, 9, 9, 0, 9, 9, 9, 9], ep=1, slots=1) if slots else None
+        cfg, moe = _moe(
+            plan, moe_enable_routing_replay=True, freeze_e_score_correction_bias=True
+        )
+        replay = moe.layer.router.router_replay
+        # Megatron and R3 match this list to the layers by position
+        assert RouterReplay.global_router_replay_instances == [replay]
+        x = _x(cfg, tokens=16)
         replay.router_replay_action = RouterReplayAction.RECORD
         with torch.no_grad():
             natural = moe(x)
