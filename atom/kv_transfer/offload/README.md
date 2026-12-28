@@ -1331,8 +1331,9 @@ save, or the next step's loads. They still run out when a step brings SLOT loads
 and saves, or several saves, or when a load outlasts the next step. More rows
 let more save snapshots coexist, but memory grows linearly with the full
 request-state slot. A row is GPU memory allocated after the KV cache is sized,
-outside its budget: 16.7 MB per rank on V4-Flash, 27.1 MB on V4-Pro. If no row is
-free, save still stores PAGE but does not commit that SLOT boundary; load fails
+outside its budget: about 17 MB per rank on V4-Flash without speculative decoding,
+27 MB in the V4-Pro recipe's run, and more with more speculative tokens. If no row
+is free, save still stores PAGE but does not commit that SLOT boundary; load fails
 before touching PAGE and recomputes.
 
 Worker save admission is separately bounded before operation metadata, a SLOT
