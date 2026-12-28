@@ -7,6 +7,7 @@ the KV budget counts it and nothing is allocated per step (the logits plane
 is `LogitsWorkspace`). PAGE-pool sizing stays with V4.1's builder.
 """
 
+from itertools import pairwise
 from typing import NamedTuple
 
 import numpy as np
@@ -42,6 +43,59 @@ def band_offsets(visible, capacity, out):
         bands.append((first, end))
         base, first = int(ends[end - 1]), end
     return tuple(bands)
+
+
+# A cut band keeps whole workgroups of the scorer's 16 rows.
+_BAND_ROWS = 16
+# Unused share of a band's elements up to which it takes in the next request.
+_BAND_SLACK = 1 / 8
+
+
+def uniform_band_offsets(visible, row_cu, capacity, out):
+    """`band_offsets` for a top-k that reads a band as a plane: every row of a
+    band starts a whole stride after the last, the band's longest row aligned.
+    Returns the bands and their strides.
+
+    `row_cu`: the requests' first rows (and the end). A request's rows are
+    nearly as long as each other, so its band wastes little; a band runs on
+    into the next request while at most `_BAND_SLACK` of it stays unused, and a
+    request past `capacity` is cut into as many bands as it needs."""
+    spans = aligned_spans(visible.astype(np.int64))
+    if spans.size and int(spans.max()) > capacity:
+        raise ValueError(
+            f"a {int(spans.max())}-element row exceeds the {capacity}-element "
+            "packed logits buffer"
+        )
+    bands, strides = [], []
+
+    def close(first, end):
+        stride = int(spans[first:end].max())
+        out[first:end] = np.arange(end - first, dtype=np.int64) * stride
+        bands.append((first, end))
+        strides.append(stride)
+
+    first = end = used = stride = 0  # the open band, empty at first
+    for start, stop in pairwise(row_cu):
+        start, stop = int(start), int(stop)
+        if start == stop:
+            continue
+        need, longest = int(spans[start:stop].sum()), int(spans[start:stop].max())
+        area = (stop - first) * max(stride, longest)
+        if first < end and area <= min(capacity, (used + need) / (1 - _BAND_SLACK)):
+            end, used, stride = stop, used + need, max(stride, longest)
+            continue
+        if first < end:
+            close(first, end)
+        rows = capacity // longest
+        rows = max(rows // _BAND_ROWS * _BAND_ROWS, min(rows, _BAND_ROWS))
+        while stop - start > rows:
+            close(start, start + rows)
+            start += rows
+        first, end, stride = start, stop, int(spans[start:stop].max())
+        used = int(spans[start:stop].sum())
+    if first < end:
+        close(first, end)
+    return tuple(bands), tuple(strides)
 
 
 class ConcatKeyWorkspace:
@@ -121,7 +175,8 @@ def dcp_gather_index(ranges, g_cu, cu_pad, world, interleave):
 class ConcatPass(NamedTuple):
     """Requests `[first, end)` gathered together: keys `[key_base, +keys)` of the
     step's run; rows from `row_base`, `stride` a slot of `world`, this rank's
-    `[lo, hi)` in `bands`. `dcp`: the pass's key gather under DCP."""
+    `[lo, hi)` in `bands`. `dcp`: the pass's key gather under DCP. `strides`:
+    each band's row stride, for bands packed as planes (`uniform_band_offsets`)."""
 
     first: int
     end: int
@@ -135,14 +190,26 @@ class ConcatPass(NamedTuple):
     hi: int
     bands: tuple[tuple[int, int], ...]
     dcp: DcpGather | None = None
+    strides: tuple[int, ...] | None = None
 
 
 def concat_passes(
-    row_cu, key_cu, row_ends, offsets, key_capacity, plane_capacity, rank=0, world=1
+    row_cu,
+    key_cu,
+    row_ends,
+    offsets,
+    key_capacity,
+    plane_capacity,
+    rank=0,
+    world=1,
+    uniform=False,
 ):
     """Consecutive requests whose keys (`key_cu`) fit `key_capacity`, their rows
     (`row_cu`) split over the `world` ranks; this rank's packed into bands of
-    `plane_capacity`, offsets into `offsets`. Every DCP rank plans alike."""
+    `plane_capacity`, offsets into `offsets`. Every DCP rank plans alike.
+    `uniform` (one rank): bands of one row stride each, stated in `strides`."""
+    if uniform and world != 1:
+        raise ValueError("uniform bands take every row of a request on one rank")
     passes, first, requests = [], 0, len(key_cu) - 1
     while first < requests:
         end = first + 1
@@ -157,11 +224,31 @@ def concat_passes(
         key_base, row_base = int(key_cu[first]), int(row_cu[first])
         stride, _, lo, hi = qsplit_rows(int(row_cu[end]) - row_base, rank, world)
         lo, hi = lo + row_base, hi + row_base
-        cuts = band_offsets(row_ends[lo:hi], plane_capacity, offsets[lo:hi])
+        strides = None
+        if uniform:
+            cuts, strides = uniform_band_offsets(
+                row_ends[lo:hi],
+                np.asarray(row_cu[first : end + 1], np.int64) - lo,
+                plane_capacity,
+                offsets[lo:hi],
+            )
+        else:
+            cuts = band_offsets(row_ends[lo:hi], plane_capacity, offsets[lo:hi])
         bands = tuple((a + lo, b + lo) for a, b in cuts)
         passes.append(
             ConcatPass(
-                first, end, key_base, keys, row_base, stride, rank, world, lo, hi, bands
+                first,
+                end,
+                key_base,
+                keys,
+                row_base,
+                stride,
+                rank,
+                world,
+                lo,
+                hi,
+                bands,
+                strides=strides,
             )
         )
         first = end

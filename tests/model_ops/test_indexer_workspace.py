@@ -14,6 +14,7 @@ from atom.model_ops.indexer.workspace import (
     aligned_spans,
     concat_passes,
     dcp_gather_index,
+    uniform_band_offsets,
 )
 
 
@@ -93,3 +94,53 @@ def test_passes_refuse_a_request_past_the_key_workspace():
         concat_passes(
             cu, np.array([0, 10, 410]), ends, np.zeros(2, np.int32), 300, 4096
         )
+
+
+def _mix(seed):
+    """Requests of a prefill pass: (new rows, context) with tails and long prompts."""
+    rng = np.random.default_rng(seed)
+    count = int(rng.integers(1, 9))
+    rows = rng.choice([0, 1, 17, 128, 640, 2300, 5000], count)
+    ctx = rng.integers(rows.max() + 1, 200_000, count)
+    row_cu = np.concatenate([[0], np.cumsum(rows)]).astype(np.int32)
+    ends = [np.arange(c - r, c) + 1 for r, c in zip(rows, ctx)]
+    return row_cu, np.concatenate(ends).astype(np.int32)
+
+
+@pytest.mark.parametrize("capacity", [1 << 18, 384 << 20, 520_093_696])
+@pytest.mark.parametrize("seed", range(12))
+def test_uniform_bands_are_planes_that_hold_every_row(seed, capacity):
+    row_cu, ends = _mix(seed)
+    offsets = np.full(len(ends), -1, np.int32)
+    bands, strides = uniform_band_offsets(ends, row_cu, capacity, offsets)
+    assert [r for b in bands for r in range(*b)] == list(range(len(ends)))
+    spans = aligned_spans(ends.astype(np.int64))
+    for (first, end), stride in zip(bands, strides, strict=True):
+        assert stride == spans[first:end].max() and stride % 64 == 0
+        assert (end - first) * stride <= capacity
+        assert np.array_equal(offsets[first:end], np.arange(end - first) * stride)
+        if any(first < cut < end for cut in row_cu):  # more than one request's rows
+            assert spans[first:end].sum() >= 0.875 * (end - first) * stride - 1
+
+
+def test_uniform_bands_cost_few_more_launches_than_packed_ones():
+    """Six 2,700-row requests near 130K tokens on the plane of a 1M model."""
+    row_cu = np.arange(7) * 2700
+    ctx = [131_000, 128_000, 122_500, 130_400, 118_000, 126_000]
+    ends = np.concatenate([np.arange(c - 2700, c) + 1 for c in ctx]).astype(np.int32)
+    plane, spare = 384 << 20, np.zeros(len(ends), np.int32)
+    keys = np.concatenate([[0], np.cumsum(ctx)])
+    plans = [
+        concat_passes(row_cu, keys, ends, spare, 1 << 20, plane, uniform=uniform)[0]
+        for uniform in (False, True)
+    ]
+    assert plans[0].strides is None and len(plans[1].strides) == len(plans[1].bands)
+    assert len(plans[1].bands) <= len(plans[0].bands) + 2
+
+
+def test_uniform_bands_refuse_a_split_and_a_row_past_the_plane():
+    cu, ends = np.array([0, 2]), np.array([100, 4097], np.int32)
+    with pytest.raises(ValueError, match="one rank"):
+        concat_passes(cu, cu, ends, ends, 10, 10, 0, 2, uniform=True)
+    with pytest.raises(ValueError, match="exceeds the 4096-element"):
+        uniform_band_offsets(ends, cu, 4096, np.zeros(2, np.int32))

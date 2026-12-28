@@ -214,7 +214,13 @@ def test_packed_concat_rows_bound_their_top_k_by_the_longest_row(M, monkeypatch)
     monkeypatch.setattr(score_mod, "_gather_pass_keys", lambda *a: ("k", "s"))
     monkeypatch.setattr(score_mod, "fp8_mqa_logits", lambda **k: None)
     one_pass = SimpleNamespace(
-        lo=0, hi=4, stride=4, key_base=0, bands=((0, 2), (2, 4)), world=1
+        lo=0,
+        hi=4,
+        stride=4,
+        key_base=0,
+        bands=((0, 2), (2, 4)),
+        world=1,
+        strides=None,
     )
     rows = SimpleNamespace(
         concat=SimpleNamespace(row_starts=torch.tensor([0, 10, 21, 33])),
@@ -231,6 +237,87 @@ def test_packed_concat_rows_bound_their_top_k_by_the_longest_row(M, monkeypatch)
     assert len(calls) == 2
     for kwargs in calls:
         assert kwargs["max_row_len"] == rows.width
+
+
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("doors", [(1, 1), (90, 10**9)])
+def test_sampled_top_k_picks_what_the_packed_kernel_picks(
+    M, monkeypatch, doors, stable
+):
+    """ATOM_INDEX_TOPK_SAMPLED over a real plan: uniform bands scored into the
+    plane and selected by the sampled kernel, the packed kernel where a band is
+    too small for it or the order must be stable -- the same ids either way."""
+    import numpy as np
+
+    from atom.model_ops.indexer.workspace import concat_passes
+
+    score_mod, k = M.score, 8
+    row_cu, ctx = np.array([0, 40, 43, 90]), np.array([100, 60, 95])
+    ends = np.concatenate(
+        [np.arange(c - n, c) + 1 for n, c in zip(np.diff(row_cu), ctx)]
+    ).astype(np.int32)
+    ends[0] = 3  # shorter than k
+    logits = torch.rand(len(ends), int(ctx.max()), dtype=torch.float32)
+    plane, used = 40 * 128, {"sampled": 0, "packed": 0}
+
+    def score(Q, out, out_offsets, **_):
+        for row, offset in zip(Q[:, 0, 0].long().tolist(), out_offsets.tolist()):
+            n = int(ends[row])
+            out[offset : offset + n] = logits[row, :n]
+
+    def pick(values, n, out):
+        out.fill_(-1)
+        got = torch.topk(values[:n], min(n, k)).indices
+        out[: len(got)] = got.to(torch.int32)
+
+    def packed(flat, _next, lens, out, rows, *_, row_starts, **__):
+        used["packed"] += 1
+        for r in range(rows):
+            start = int(row_starts[r])
+            pick(flat[start:], int(lens[r]), out[r])
+
+    def sampled(view, starts, stops, out, values, rows, stride0, stride1, k):
+        used["sampled"] += 1
+        assert view.shape == (rows, stride0) and stride1 == 1 and values is None
+        assert view.stride() == (stride0, 1) and not starts.any()
+        for r in range(rows):
+            pick(view[r], int(stops[r]), out[r])
+
+    monkeypatch.setattr(score_mod, "fp8_mqa_logits", score)
+    monkeypatch.setattr(score_mod, "top_k_per_row_decode", packed)
+    monkeypatch.setattr(score_mod, "_gather_pass_keys", lambda *a: ("k", "s"))
+    monkeypatch.setattr(score_mod, "_sampled_kernel", lambda *a: sampled)
+    monkeypatch.setattr(score_mod, "_SAMPLED_MIN_WIDTH", doors[0])
+    monkeypatch.setattr(score_mod, "_SAMPLED_MIN_WORK", doors[1])
+
+    def run(uniform):
+        offsets = np.zeros(len(ends), np.int32)
+        keys = np.concatenate([[0], np.cumsum(ctx)])
+        passes = concat_passes(row_cu, keys, ends, offsets, 400, plane, uniform=uniform)
+        rows = SimpleNamespace(
+            concat=SimpleNamespace(
+                row_starts=torch.zeros(len(ends), dtype=torch.int32)
+            ),
+            workspace=SimpleNamespace(packed_logits=lambda: torch.full((plane,), 9.0)),
+            passes=passes,
+            packed_offsets=torch.from_numpy(offsets),
+            row_ends=torch.from_numpy(ends),
+            width=int(ctx.max()),
+        )
+        out = torch.empty(len(ends), k, dtype=torch.int32)
+        ids = torch.arange(len(ends)).view(-1, 1, 1).float()
+        score_mod._score_concat_passes(ids, ids[:, 0], None, rows, k, stable, out)
+        return out
+
+    want = run(False)
+    assert used["sampled"] == 0 and used["packed"] > 0
+    used["packed"] = 0
+    assert torch.equal(run(True), want)
+    if stable:
+        assert used["sampled"] == 0
+    else:
+        assert used["sampled"] > 0
+        assert (used["packed"] > 0) == (doors == (90, 10**9))
 
 
 def test_a_striped_split_refuses_a_band_top_k(M):

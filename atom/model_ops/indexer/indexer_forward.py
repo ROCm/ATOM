@@ -30,6 +30,7 @@ from atom.model_ops.dcp_ops import (
 )
 from atom.model_ops.dsa_row_parallel import DsaRowParallel
 from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
+from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import eager_region, live_prefill_rows
@@ -40,6 +41,7 @@ from .layout import MFMA, PRESHUFFLE
 from .nope import indexer_nope_quant_and_cache
 from .rows import IndexCache
 from .score import _gather_split, score_topk
+from .topk_bylen import DecodeSlots
 
 
 def _dcp_stage_indexer_fp4_prefill(
@@ -367,6 +369,8 @@ def _sparse_attn_indexer_body(
             q_scale_out=q_fp4_scale,
             kv_cache_scale=indexer_module.k_cache.kv_cache_scale,
         )
+    elif indexer_module.use_nope_cache_fusion and q_input.dtype == dtypes.fp8:
+        q_quant = q_input  # `dsa_fold.front` made it, the weights and the keys
     elif indexer_module.use_nope_cache_fusion:
         q_quant, weights = indexer_nope_quant_and_cache(
             q_input,
@@ -496,6 +500,20 @@ def _sparse_attn_indexer_body(
     # base itself; decode, the DCP filter and the "kv" index read request-local
     # ids.
     single_rank_prefill = context.is_prefill and get_dcp_world_size() == 1
+    slots = None
+    if (
+        envs.ATOM_INDEX_TOPK_BYLEN
+        and not context.is_prefill
+        and attn_metadata.max_seqlen_q > 1
+        and attn_metadata.sparse_kv_indices is not None
+    ):
+        slots = DecodeSlots(
+            attn_metadata.kv_indices,
+            attn_metadata.kv_indptr,
+            attn_metadata.batch_id_per_q_token,
+            attn_metadata.sparse_kv_indptr,
+            attn_metadata.sparse_kv_indices,
+        )
     topk_indices = score_topk(
         ((q_quant.unsqueeze(1), q_fp4_scale.unsqueeze(1)) if indexer_fp4 else q_quant),
         weights_mqa,
@@ -506,9 +524,12 @@ def _sparse_attn_indexer_body(
         stable=stable_topk,
         out=topk_indices[: rows.out_rows],
         request_local=not single_rank_prefill,
+        slots=slots,
     )
     if not context.is_prefill:
-        if attn_metadata.max_seqlen_q > 1:
+        if slots is not None and slots.written == topk_indices.shape[0]:
+            pass  # the top-k has looked them up
+        elif attn_metadata.max_seqlen_q > 1:
             triton_gather_kv_indices_sparse(
                 attn_metadata.sparse_kv_indptr,
                 attn_metadata.batch_id_per_q_token,

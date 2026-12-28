@@ -21,6 +21,9 @@ requests, which a token bucket does not fix. Everything else -- the bands, the
 FP8 launch, the top-k -- follows the rows alone and is recorded.
 """
 
+import functools
+import logging
+
 import torch
 from aiter import cp_gather_indexer_k_quant_cache, dtypes
 from aiter.dist.parallel_state import get_tp_group
@@ -31,9 +34,11 @@ from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logi
 from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
 from atom.distributed.dcp_utils import get_dcp_group
-from atom.utils import forward_context
+from atom.model_ops import k31_kern as _k31_kern
+from atom.utils import envs, forward_context
 from atom.utils.region_graph import eager_region
 
+from . import topk_bylen
 from .layout import MFMA, NATURAL
 from .rows import IndexCache, IndexRows
 
@@ -45,6 +50,58 @@ _fp8_paged_mqa_logits = (
     if get_gfx() == "gfx1250"
     else deepgemm_fp8_paged_mqa_logits
 )
+
+
+# AITER's FlyDSL paged FP8 kernel for gfx950: 32 heads of 128, at most 8 rows a
+# request. A request's 64-row tiles are cut into slices, three a CU.
+_FLYDSL_FP8_HEADS, _FLYDSL_FP8_MAX_ROWS, _FLYDSL_FP8_SLICES_A_CU = (32, 128), 8, 3
+_FLYDSL_FP8_TILE_ROWS = 64
+
+
+def _flydsl_fp8_split(query, requests: int, group: int, cache, width: int) -> int:
+    """Slices a request for the gfx950 FlyDSL kernel, 0 where it does not serve.
+
+    The count is explicit because the kernel's own choice reads the longest
+    context back to the host, which a recorded step cannot do; it follows the
+    batch and the plane alone, so a graph's replays agree with its capture."""
+    if (
+        not envs.ATOM_INDEX_FP8_FLYDSL
+        or tuple(query.shape[-2:]) != _FLYDSL_FP8_HEADS
+        or group > _FLYDSL_FP8_MAX_ROWS
+        or get_gfx() != "gfx950"
+        or not _flydsl_fp8_reads(cache.rows_per_block, cache.values.shape[-1])
+    ):
+        return 0
+    slices = _FLYDSL_FP8_SLICES_A_CU * _cu_count(query.device.index or 0)
+    return max(1, min(-(-width // _FLYDSL_FP8_TILE_ROWS), -(-slices // requests)))
+
+
+@functools.cache
+def _flydsl_fp8_reads(rows_per_block: int, index_dim: int) -> bool:
+    """Whether this AITER's kernel takes a cache of such pages. One without
+    `supports_pages` reads 64 rows of 132 bytes only, while ATOM pads a row to
+    144: said once, since the switch then changes nothing."""
+    try:
+        from aiter.ops.flydsl.kernels.mqa_logits.fp8_paged_mqa_logits_gfx950 import (
+            supports_pages,
+        )
+    except ImportError:
+        reads = (rows_per_block, index_dim) == (_FLYDSL_FP8_TILE_ROWS, 132)
+    else:
+        reads = supports_pages(rows_per_block, index_dim)
+    if not reads:
+        logging.getLogger("atom").warning(
+            "ATOM_INDEX_FP8_FLYDSL: this aiter's kernel does not read index pages "
+            "of %d rows of %d bytes; the Triton one scores them",
+            rows_per_block,
+            index_dim,
+        )
+    return reads
+
+
+@functools.cache
+def _cu_count(device: int) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 def score_topk(
@@ -60,6 +117,7 @@ def score_topk(
     band_topk=None,
     out: torch.Tensor | None = None,
     request_local: bool = True,
+    slots=None,
 ) -> torch.Tensor:
     """`[rows.out_rows, topk]` int32 of `rows`' query rows against `cache`,
     each band scored into the plane the rows were cut to (`rows.workspace`).
@@ -85,7 +143,9 @@ def score_topk(
     slot r holds rows r, r + world, ..., so row i sits at
     `(i % world) * stride + i // world` (`csa_translate_pack` reads it
     there). `out`, `on_band`, `band_topk` and `request_local=False`, which
-    assume rows in order, do not apply."""
+    assume rows in order, do not apply.
+    `slots` (`topk_bylen.DecodeSlots`): a decode's top-k that can look its ids'
+    cache slots up writes them there and counts the rows it did."""
     split = rows.split
     if split.stripe:
         if not (
@@ -119,6 +179,7 @@ def score_topk(
             on_band,
             mine,
             band_topk,
+            slots if out is mine else None,
         )
     _gather_split(out, split)
     return out
@@ -175,6 +236,7 @@ def _score_paged(
     on_band,
     out,
     band_topk=None,
+    slots=None,
 ):
     """Paged rows, band by band into the plane, each band top-k'd at once."""
     workspace = rows.workspace
@@ -221,22 +283,33 @@ def _score_paged(
                 rows,
             )
         else:
-            _fp8_paged_mqa_logits(
-                query[span].view(
-                    count // group, group, weights.shape[1], query.shape[-1]
-                ),
-                cache.values.unsqueeze(-2),
+            requests = count // group
+            keys = query[span].view(requests, group, weights.shape[1], query.shape[-1])
+            served = envs.ATOM_INDEX_FP8_STREAM and _stream_decode(
+                keys,
+                cache.values.view(torch.uint8),
                 weights[span],
                 scores,
                 rows.row_ends[items],
                 rows.row_tables[items],
-                rows.width,
-                KVBlockSize=cache.rows_per_block,
-                Preshuffle=True,
             )
+            if not served:
+                _fp8_paged_band(keys, cache, weights[span], scores, rows, items)
         if on_band is not None:
             on_band(scores, span)
         if offsets is None:
+            if (
+                envs.ATOM_INDEX_TOPK_BYLEN
+                and not stable
+                and topk_bylen.topk_decode(
+                    scores, group, rows.row_ends[items], out[span], topk, slots, first
+                )
+            ):
+                continue
+            if not stable and _sampled_topk_paged(
+                scores, group, rows.row_ends[items], out[span], topk
+            ):
+                continue
             top_k_per_row_decode(
                 scores,
                 group,
@@ -271,6 +344,137 @@ def _score_paged(
             )
 
 
+def _fp8_paged_band(keys, cache, weights, scores, rows, items):
+    """A band's logits by AITER's paged FP8 kernels."""
+    requests, group = keys.shape[:2]
+    split = _flydsl_fp8_split(keys, requests, group, cache, rows.width)
+    pages = cache.values.view(torch.uint8) if split else cache.values
+    (flydsl_fp8_paged_mqa_logits if split else _fp8_paged_mqa_logits)(
+        keys,
+        pages.unsqueeze(-2),
+        weights,
+        scores,
+        rows.row_ends[items],
+        rows.row_tables[items],
+        rows.width,
+        KVBlockSize=cache.rows_per_block,
+        Preshuffle=True,
+        **({"SplitKV": split} if split else {}),
+    )
+
+
+@functools.cache
+def _say_refused(switch: str, why: str) -> None:
+    """Said once a reason: a switch that quietly does nothing looks like no gain."""
+    logging.getLogger("atom").warning("%s: AITER scores this band: %s", switch, why)
+
+
+def _stream_decode(*band) -> bool:
+    """A paged band by `index_stream`'s decode kernel (`ATOM_INDEX_FP8_STREAM`),
+    which takes 1-8 rows a request; False, nothing done, where it does not serve."""
+    from atom.model_ops import index_stream
+
+    why = index_stream.decode_refusal(*band)
+    if why is not None:
+        _say_refused("ATOM_INDEX_FP8_STREAM", why)
+        return False
+    index_stream.score_decode(*band)
+    return True
+
+
+def _stream_prefill(query, keys, scales, weights, starts, ends, out, offsets):
+    """`index_stream`'s scorer of a pass's bands (`ATOM_INDEX_FP8_STREAM_PREFILL`),
+    bit for bit the logits of `_k31_kern.mqa`: called with a band's rows of the same
+    pass, it says whether it took them. Asked once a pass, since P runs eagerly and
+    the bands differ in their rows alone; None where it does not serve."""
+    from atom.model_ops import index_stream
+
+    scales = scales.view(-1)
+    why = index_stream.prefill_refusal(
+        query, keys, scales, weights, starts, ends, out, offsets
+    )
+    if why is not None:
+        _say_refused("ATOM_INDEX_FP8_STREAM_PREFILL", why)
+        return None
+
+    def score(query, weights, starts, ends, offsets) -> bool:
+        if query.shape[0] < index_stream.BLOCK_ROWS:
+            return False
+        index_stream.score_prefill(
+            query, keys, scales, weights, starts, ends, out, offsets
+        )
+        return True
+
+    return score
+
+
+def _stream_topk_prefill(
+    p, width, query, weights, keys, scales, starts, ends, workspace, out
+):
+    """The bands of pass `p` (their places in `p.bands`) whose top-k
+    `index_stream.prefill_topk` took (`ATOM_INDEX_SCORE_TOPK_PREFILL`): it scores
+    and selects without writing the logits, whose plane it works in. `query`,
+    `weights` and `out` are the step's rows, `starts` and `ends` the pass's; `width`
+    bounds a row whose band states no stride. No band where none is large enough,
+    which is seen before any tensor is touched, or where it does not serve, and
+    why is said once."""
+    from atom.model_ops.index_stream import prefill_topk
+
+    strides = p.strides or (min(width, p.keys),) * len(p.bands)
+    taken = []
+    for first, end, longest, bands in prefill_topk.merge_bands(
+        p.bands, strides, workspace.numel()
+    ):
+        span, local = slice(first, end), slice(first - p.lo, end - p.lo)
+        rows = (query[span], keys, scales.view(-1), weights[span])
+        rows += (starts[local], ends[local])
+        if not taken:  # asked once a pass: its launches differ in their rows alone
+            why = prefill_topk.topk_refusal(*rows, workspace, out.shape[1])
+            if why is not None:
+                _say_refused("ATOM_INDEX_SCORE_TOPK_PREFILL", why)
+                break
+        prefill_topk.topk_prefill(*rows, out[span], workspace, longest=longest)
+        taken += bands
+    return taken
+
+
+def _sampled_topk_paged(scores, group, row_ends, out, topk) -> bool:
+    """A decode band's top-k by aiter's sampled kernels, which read a row once
+    where the one-block radix kernel reads it once a pass; False, nothing done,
+    for a shape they do not take. A request's `group` rows end one column after
+    another, the last at the request's own end."""
+    count = scores.shape[0]
+    if not envs.ATOM_INDEX_TOPK_SAMPLED:
+        return False
+    kernel = _sampled_kernel(count, scores.stride(0), topk, scores.device)
+    if kernel is None:
+        return False
+    starts = _held(("starts", scores.device), lambda d: torch.zeros(16384, **d))
+    steps = _held((group, scores.device), lambda d: torch.arange(1 - group, 1, **d))
+    if starts is None or steps is None or count > starts.shape[0]:
+        return False
+    if group > 1:
+        row_ends = (row_ends.view(-1, 1) + steps).view(-1)
+    stride = scores.stride(0)
+    kernel(scores, starts[:count], row_ends, out, None, count, stride, 1, k=topk)
+    return True
+
+
+_HELD: dict = {}
+
+
+def _held(key, make):
+    """An int32 constant kept for the server's life, `key` its name and device.
+    None when a graph capture would be its first use: a capture records the fill
+    without running it, so the values would be missing until that graph replays.
+    The eager run ATOM makes before every capture creates it."""
+    if key not in _HELD:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return None
+        _HELD[key] = make({"dtype": torch.int32, "device": key[1]})
+    return _HELD[key]
+
+
 def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
     """Packed FP8 prefill rows a pass at a time: keys gathered, this rank's rows
     scored band by band, selections all-gathered. Ids are request-local."""
@@ -284,20 +488,59 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
         # keys) stays empty.
         starts = (keys.row_starts[lo:hi] - p.key_base).clamp_min_(0)
         ends = starts + rows.row_ends[lo:hi]
-        for first, end in p.bands:
+        selected = ()
+        if envs.ATOM_INDEX_SCORE_TOPK_PREFILL and not stable:
+            selected = _stream_topk_prefill(
+                p,
+                rows.width,
+                query,
+                weights,
+                k_fp8,
+                k_scale,
+                starts,
+                ends,
+                scores,
+                out,
+            )
+        stream = None
+        if envs.ATOM_INDEX_FP8_STREAM_PREFILL and len(selected) < len(p.bands):
+            stream = _stream_prefill(
+                query[lo:hi],
+                k_fp8,
+                k_scale,
+                weights[lo:hi],
+                starts,
+                ends,
+                scores,
+                rows.packed_offsets[lo:hi],
+            )
+        for band, (first, end) in enumerate(p.bands):
+            if band in selected:
+                continue
             span, local = slice(first, end), slice(first - lo, end - lo)
             offsets = rows.packed_offsets[span]
-            fp8_mqa_logits(
-                Q=query[span],
-                KV=k_fp8,
-                kv_scales=k_scale,
-                weights=weights[span],
-                cu_starts=starts[local],
-                cu_ends=ends[local],
-                clean_logits=False,
-                out=scores,
-                out_offsets=offsets,
-            )
+            if stream is None or not stream(
+                query[span], weights[span], starts[local], ends[local], offsets
+            ):
+                (_k31_kern.mqa or fp8_mqa_logits)(
+                    Q=query[span],
+                    KV=k_fp8,
+                    kv_scales=k_scale,
+                    weights=weights[span],
+                    cu_starts=starts[local],
+                    cu_ends=ends[local],
+                    clean_logits=False,
+                    out=scores,
+                    out_offsets=offsets,
+                )
+            if (
+                p.strides is not None
+                and not stable
+                and _sampled_topk(
+                    scores, rows.row_ends[span], out[span], p.strides[band], topk
+                )
+            ):
+                continue
             # V4.1's packed consumer: a row's ids local to its offset. The
             # width is the longest row, so it bounds every row.
             top_k_per_row_decode(
@@ -318,6 +561,57 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
             _all_gather_slot(
                 out[p.row_base :], p.stride, p.rank, p.world, get_dcp_group()
             )
+
+
+# Where aiter's sampled top-k beats its one-block kernel on uniform rows (MI355X,
+# aiter/ops/topk.py `_sampled_takes`): wide rows, or this much work in all.
+_SAMPLED_MIN_WIDTH, _SAMPLED_MIN_WORK = 131072, 1 << 28
+
+
+def _sampled_topk(scores, row_ends, out, stride, topk) -> bool:
+    """A uniform band's top-k by aiter's sampled kernels, which read a row once
+    where the one-block radix kernel reads it once a pass; False, nothing done,
+    for a band they do not take. Ids are the row's own, `-1` past a short row."""
+    n = row_ends.shape[0]
+    if stride < _SAMPLED_MIN_WIDTH and n * stride < _SAMPLED_MIN_WORK:
+        return False
+    kernel = _sampled_kernel(n, stride, topk, scores.device)
+    if kernel is None:
+        return False
+    plane = scores[: n * stride].view(n, stride)
+    kernel(plane, _row_zeros(n, out.device), row_ends, out, None, n, stride, 1, k=topk)
+    return True
+
+
+@functools.lru_cache(maxsize=1024)
+def _sampled_kernel(rows, stride, topk, device):
+    """aiter's `top_k_per_row_prefill_sampled` if it serves the shape there: for
+    prefill bands (`_sampled_topk`) and paged decode bands alike."""
+    try:
+        from aiter.ops.topk import (
+            top_k_per_row_prefill_sampled,
+            topk_sampled_supports,
+        )
+    except ImportError as error:
+        logging.getLogger("atom").warning(
+            "ATOM_INDEX_TOPK_SAMPLED: this aiter has no sampled top-k (%s)", error
+        )
+        return None
+    if topk_sampled_supports(rows, stride, topk, device.index or 0):
+        return top_k_per_row_prefill_sampled
+    return None
+
+
+def _row_zeros(rows, device):
+    """`rows` int32 zeros, a view of a buffer held for the server's life."""
+    held = _ROW_ZEROS.get(device)
+    if held is None or held.shape[0] < rows:
+        held = torch.zeros(max(rows, 16384), dtype=torch.int32, device=device)
+        _ROW_ZEROS[device] = held
+    return held[:rows]
+
+
+_ROW_ZEROS: dict = {}
 
 
 def _gather_pass_keys(cache, keys, p):
