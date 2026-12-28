@@ -20,8 +20,9 @@
 //! prefill load exceeds the least load among the workers it may move to times
 //! the factor, plus the slack.
 //!
-//! A session stays on its worker while the inner policy's `has_room` admits the
-//! request; else it moves to one with room (`full`), or stays when none has (`overflow`).
+//! A session stays on its worker while the inner policy's `has_room_to_stay` admits
+//! the request; else it moves to one whose `has_room` does (`full`), or stays when none
+//! does (`overflow`).
 
 use std::{
     collections::HashMap,
@@ -487,8 +488,8 @@ impl SessionAffinityPolicy {
         (Some(selected), decision)
     }
 
-    /// `key`'s worker `bound` has no room: move the session to a usable worker with
-    /// room (`full`), or keep it when none has (`overflow`). Caller holds `assign_lock`.
+    /// `key`'s worker `bound` has no room to stay: move the session to a usable worker
+    /// with room (`full`), or keep it when none has (`overflow`). Caller holds `assign_lock`.
     async fn relieve(
         &self,
         key: &str,
@@ -562,7 +563,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         } else {
             Vec::new()
         };
-        let room = |index: usize| self.inner.has_room(workers[index].as_ref(), info);
+        let room = |index: usize| self.inner.has_room_to_stay(workers[index].as_ref(), info);
         if let Lookup::Hit(index) = self.table.lookup(key, workers, now) {
             if room(index) && !self.should_rebalance(key, workers, index, &avoided) {
                 return self.hit(key, index, prompt);
@@ -614,6 +615,10 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 
     fn has_room(&self, worker: &dyn Worker, info: &SelectWorkerInfo<'_>) -> bool {
         self.inner.has_room(worker, info)
+    }
+
+    fn has_room_to_stay(&self, worker: &dyn Worker, info: &SelectWorkerInfo<'_>) -> bool {
+        self.inner.has_room_to_stay(worker, info)
     }
 
     fn on_dispatch(
@@ -719,6 +724,11 @@ mod tests {
 
         fn has_room(&self, _worker: &dyn Worker, _info: &SelectWorkerInfo<'_>) -> bool {
             self.record("has_room");
+            true
+        }
+
+        fn has_room_to_stay(&self, _worker: &dyn Worker, _info: &SelectWorkerInfo<'_>) -> bool {
+            self.record("has_room_to_stay");
             true
         }
 
@@ -850,6 +860,7 @@ mod tests {
         assert_eq!((selected, decision.branch), (Some(0), "inner"));
         policy.on_request_complete(worker.url(), true);
         policy.has_room(worker.as_ref(), &info);
+        policy.has_room_to_stay(worker.as_ref(), &info);
         policy.on_dispatch("regular", Some(&headers), &worker);
         policy.on_dispatch_failed(Some(&headers), &worker);
         policy.needs_request_text();
@@ -864,6 +875,7 @@ mod tests {
                 "select_with_decision",
                 "on_request_complete",
                 "has_room",
+                "has_room_to_stay",
                 "on_dispatch",
                 "on_dispatch_failed",
                 "needs_request_text",
