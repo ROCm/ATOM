@@ -38,7 +38,7 @@ from atom.models.qwen38.mono.kernels.device import buffer_ops as bo
 from atom.models.qwen38.mono.kernels.device import channels as chan
 from atom.models.qwen38.mono.kernels.device import gemv, gemv16
 from atom.models.qwen38.mono.kernels.device import mailbox as mb
-from atom.models.qwen38.mono.kernels.device.ops import rsrc, traced
+from atom.models.qwen38.mono.kernels.device.ops import pin_v, rsrc, traced
 from atom.models.qwen38.mono.kernels.program import PlanError, Region, Scenario, Stage
 from atom.models.qwen38.mono.kernels.target import MI355X
 from atom.mono.plan.trace import note
@@ -448,7 +448,7 @@ def _finish(k, p, s, b, res_words):
     passes = -(-p.out_quads // THREADS)
     if p.k_split == 1:
         for ps in range(passes):
-            ok, n, srcs, col, lead = _items(p, b, fx.Int32(ps * THREADS) + k.tid)
+            ok, n, srcs, col, lead = _items(p, b, fx.Int32(ps * THREADS) + pin_v(k.tid))
             _emit_out(
                 k,
                 p,
@@ -461,7 +461,7 @@ def _finish(k, p, s, b, res_words):
             )
         return
     for ps in range(passes):
-        ok, n, srcs, col, lead = _items(p, b, fx.Int32(ps * THREADS) + k.tid)
+        ok, n, srcs, col, lead = _items(p, b, fx.Int32(ps * THREADS) + pin_v(k.tid))
         for w, idx in srcs:
             _put_partial(k, p, ok, s * (p.rows * p.n) + idx, _sum_red(k, p, w))
     # no wait for the partial stores before arriving: the last arrival's polls check tags
@@ -472,7 +472,7 @@ def _finish(k, p, s, b, res_words):
 
 def _finish_last(k, p, b, res_words):
     for ps in range(-(-p.out_quads // THREADS)):
-        ok, n, srcs, col, lead = _items(p, b, fx.Int32(ps * THREADS) + k.tid)
+        ok, n, srcs, col, lead = _items(p, b, fx.Int32(ps * THREADS) + pin_v(k.tid))
         _emit_out(
             k,
             p,
@@ -809,7 +809,7 @@ def _quant_out(k, p, ok, e, vals, lead, width):
 def _hc_prefetch(k, p, b, ps):
     """HCWrite: pass ``ps``'s residual words of every stream and an attempt at the row's
     injection multipliers (``hc.write_issue``), issued with the weights."""
-    e = fx.min(fx.Int32(ps * THREADS) + k.tid, fx.Int32(p.out_quads - 1))
+    e = fx.min(fx.Int32(ps * THREADS) + pin_v(k.tid), fx.Int32(p.out_quads - 1))
     n, gl, f4 = e // (p.g * 4), (e // 4) % p.g, e % 4
     rg = fx.min(b * p.g + gl, fx.Int32(p.n_rg - 1))
     return write_issue(k, p.hcw, p.n, n, rg * 16 + f4 * 4)
