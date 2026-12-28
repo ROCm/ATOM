@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from atomrl.core.config import WeightSyncConfig
 from atomrl.trainer import rl_trainer
 from atomrl.trainer.rl_trainer import RLTrainer
 
@@ -49,7 +50,7 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
 
     t = object.__new__(RLTrainer)
     t.config = SimpleNamespace(
-        weight_sync=SimpleNamespace(backend="auto", resolve_fp8_quantize=lambda: False),
+        weight_sync=WeightSyncConfig(),
         policy=SimpleNamespace(
             training_backend="fsdp2",
             training=SimpleNamespace(megatron_cfg=SimpleNamespace()),
@@ -60,7 +61,11 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
             ),
         ),
     )
-    t._ray_rollout_mgr = SimpleNamespace(servers=[_Server(), _Server()], num_replicas=2)
+    t._ray_use_atom = False
+    t._ray_use_vllm = True
+    t._ray_rollout_mgr = SimpleNamespace(
+        servers=[_Server(), _Server()], num_replicas=2, tensor_parallel_size=1
+    )
     t._actor_wg = _ActorWG()
     t._rollout_wg = None
     t._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
@@ -132,9 +137,9 @@ def test_every_sync_releases_actor_memory_once_before_a_colocated_rollout_wakes(
         update_weights_from_ipc = _Remote()
 
     class _Manager:
-        # An ATOM replica exposes one IPC endpoint, so TP=2 falls back.
+        # One TP=1 replica has no IPC peer for the second actor, so it falls back.
         num_replicas = 1 if path == "fallback" else 2
-        tensor_parallel_size = 2 if path == "fallback" else 1
+        tensor_parallel_size = 1
         servers = (_Server(), _Server())
         rdma_group_name = "weights"
 
@@ -186,6 +191,7 @@ def test_every_sync_releases_actor_memory_once_before_a_colocated_rollout_wakes(
     t._ray_rollout_mgr = _Manager()
     t._ray_vllm_engine = _Rollout()
     t._ray_use_vllm = False
+    t._ray_use_atom = False
     t.global_step = 0
     t._atom_engine = _Atom()
     t._vllm_persistent = False

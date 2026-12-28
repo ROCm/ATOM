@@ -16,13 +16,12 @@ from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ods
-from flydsl.expr import gpu as _gpu
 from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from atom.mono.device import target
-from atom.mono.device.ops import traced
+from atom.mono.device.ops import lds_lane_byte, traced
 
 DPP_ROW_NEWBCAST = 0x150  # + n: lane n of each 16-lane row to the row
 # the s_waitcnt vmcnt field's largest count (gfx9)
@@ -83,24 +82,26 @@ def g_st_words(addr, words):
     )
 
 
-def global_lds_dma(addr, lds, size: int):
+def global_lds_dma(addr, lds, size: int, offset: int = 0):
     """An async global load of ``size`` bytes a lane at its own 64-bit
     ``addr`` into LDS (`target.has_global_lds_dma`): lane l lands at
     ``lds`` (a wave uniform LDS pointer) + l ``size`` -- gfx9's
     ``global_load_lds`` (``lds`` its M0), gfx1250's
     ``global_load_async_to_lds_b*`` (each lane's own LDS address). Waited
     for by `ops.lds_dma_landed`, the compiler's wait insertion not tracking
-    it."""
+    it. On gfx1250 the instruction's immediate byte offset advances both
+    addresses. Other targets take a zero offset here."""
     assert target.has_global_lds_dma(size), (target.arch(), size)
     if target.has_split_counters():
-        lane_lds = fx.Int32(fx.ptrtoint(lds)) + fx.Int32(_gpu.lane_id()) * size
+        lane_lds = lds_lane_byte(lds, size)
         _ASYNC_TO_LDS[size](
             g_ptr(addr),
             _llvm.inttoptr(_ir.Type.parse("!llvm.ptr<3>"), raw(lane_lds)),
-            0,
+            offset,
             aux=_ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0),
         )
         return
+    assert offset == 0, offset
     _rocdl_ods.global_load_async_lds(
         g_ptr(addr),
         fx.to_llvm_ptr(lds),

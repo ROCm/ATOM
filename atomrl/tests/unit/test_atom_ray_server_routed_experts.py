@@ -205,7 +205,7 @@ def _setup(monkeypatch, r3: SimpleNamespace, atom_extra=None) -> dict:
     trainer.config = SimpleNamespace(
         seed=1,
         moe=SimpleNamespace(r3=r3),
-        weight_sync=SimpleNamespace(backend="ipc"),
+        weight_sync=SimpleNamespace(enabled=False, backend="ipc"),
     )
     vcfg = SimpleNamespace(
         seed=None,
