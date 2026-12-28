@@ -326,6 +326,35 @@ def test_replayssm_verify_rebuilds_the_unfused_states(
     assert torch.equal(model.conv, expected_conv)
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_radix_snapshot_matches_the_live_replay(monkeypatch, fresh_ring, tp):
+    """A track slot restored from 12 records against the checkpoint that aiter's verify
+    flushes from the same 12, with a decay that an fp32 prefix sum loses the next to."""
+    draft, capacity, slot = 4, 16, 5
+    model = _Model(monkeypatch, tp, draft)
+    model.use_replayssm(monkeypatch, capacity)
+    slots, step = _slots(slot), _slots(draft - 1)
+    rows = model.projections(draft)
+    model.verify(rows, slots, True)  # allocates the ring; 0 records, so no flush
+    runtime = ring.replay_runtime()
+    k, u, g = (buf[0, slot] for buf in runtime.layer_major_bufs[:3])
+    k.normal_()
+    u.normal_()
+    g.uniform_(-1, 0)
+    g[::2, 10], g[::2, 11] = -(2.0**25), -1.0
+
+    # A step that appended rows 8 to 11, tracked at its last token.
+    runtime.write_pos[slot] = 8
+    ring._materialize_track_states(
+        SimpleNamespace(req_to_token_pool=model.pool()), slots, _slots(TRACK), step
+    )
+    replayssm_commit(runtime.write_pos, slots, step + 1, draft, capacity)
+    before = model.ssm[slot].clone()
+    model.verify(rows, slots, True)
+    assert not torch.equal(model.ssm[slot], before), "12 records flush"
+    torch.testing.assert_close(model.ssm[TRACK], model.ssm[slot], rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.parametrize(
     "kind,draft,replayssm",
     [("decode", 1, False), ("verify", 4, False), ("verify", 4, True)],

@@ -540,4 +540,6 @@ def _materialize_track_states(
         dst,
         steps.repeat(layers),
         _RUNTIME.max_query_len,
+        # aiter's verify, the one that runs on a VK checkpoint, weights them so.
+        suffix_weights=_RUNTIME.vk_checkpoint,
     )
