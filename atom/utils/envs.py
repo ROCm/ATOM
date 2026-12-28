@@ -2226,6 +2226,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_INFLIGHT_TOKENS": lambda: (
         _optional_int_env("ATOM_PP_INFLIGHT_TOKENS", min_value=0) or 0
     ),
+    # The PP head launches one batch a step, so each launch is followed by the
+    # step's completion collect and the busy loop's input pull (opt-in).
+    "ATOM_PP_HEAD_STEP_LAUNCH": lambda: (
+        os.getenv("ATOM_PP_HEAD_STEP_LAUNCH", "0") == "1"
+    ),
     # "lo,div", pipeline parallelism only: a pass takes about 1/div of the new tokens
     # that running and waiting requests are expected to need, a power of two from lo
     # up to --max-num-batched-tokens (`Scheduler._pp_adaptive_tokens`), so that a

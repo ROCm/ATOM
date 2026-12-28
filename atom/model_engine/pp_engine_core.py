@@ -287,6 +287,12 @@ class PPEngineCoreProc(EngineCore):
                 # Before the next schedule(): take the reports that landed during
                 # the forward RPC, so a request loaded meanwhile can join.
                 self._poll_kv_transfer_progress()
+            if envs.ATOM_PP_HEAD_STEP_LAUNCH:
+                # A forward RPC can last a whole pass (a prefill that reads back
+                # from the device). Launching up to the in-flight cap in one step
+                # held the finished requests' outputs and the new arrivals for
+                # that many passes: the pipeline then ran short of tokens.
+                break
 
         # Flush deferred send when idle — otherwise it dangles until next forward.
         if launched == 0:
