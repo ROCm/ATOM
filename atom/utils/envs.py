@@ -2261,7 +2261,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Slots of the receiver's IPC ring (pp_ipc.SLOTS, default 3): 2 gives a slot's
     # bytes of every stage back to the KV pool; a sender then waits on the
     # next stage one batch earlier.
-    "ATOM_PP_IPC_SLOTS": lambda: _optional_int_env("ATOM_PP_IPC_SLOTS", min_value=2) or 3,
+    "ATOM_PP_IPC_SLOTS": lambda: (
+        _optional_int_env("ATOM_PP_IPC_SLOTS", min_value=2) or 3
+    ),
     # Engram: read the n-gram tables with a device kernel over UVA instead of
     # gathering them on the host. Each rank's shard stays in host memory,
     # page-locked (`engram.host_memory.pin_rows`), not copied to HBM; the
