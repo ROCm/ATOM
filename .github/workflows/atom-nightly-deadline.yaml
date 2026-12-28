@@ -54,7 +54,7 @@ jobs:
                 continue
               fi
               while read -r id; do
-                [ -n "${id}" ] && runs+=("${id}")
+                if [ -n "${id}" ]; then runs+=("${id}"); fi
               done <<< "${out}"
             done
           }
