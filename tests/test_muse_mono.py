@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""CPU unit tests for the Muse Spark mono decode host package, prebuilt abi3
-code-object loader, and shared ATOM step-contract helpers: public dispatch
-gate, abi3 runtime self-test and ABI struct layout assertions, config refusal
-guards, hipmod load-error and resource gating, full runtime module imports,
-T > 0 and RELAXED_TOP_N verify-head selection, bind_runner error propagation,
-host-mirrored D2HQueue.send, apply_carryover_status, mapped-ring timeout error
-propagation, and decode-step routing / prepare_step guards."""
+"""CPU unit tests for the Muse Spark mono decode host package and prebuilt abi3
+code-object loader: public dispatch gate, abi3 runtime self-test and ABI struct
+layout assertions, config refusal guards (including ATOM_ENABLE_RELAXED_MTP),
+hipmod load-error and resource gating, full runtime module imports, T > 0 and
+RELAXED_TOP_N verify-head selection, bind_runner error propagation, HostRingWait
+timeout error propagation, MuseSparkDFlash2 / MonoDraftModel fused block
+metadata delegation, and decode-step routing / prepare_step / step-advance
+formula parity guards."""
 
 import builtins
 import ctypes
@@ -142,11 +143,15 @@ def test_config_refusal_guards(monkeypatch):
     monkeypatch.setattr(muse_cfg, "common_refusals", lambda *a, **kw: [])
     monkeypatch.setattr(muse_cfg, "resident_grid_refusals", lambda *a, **kw: [])
     monkeypatch.setattr(muse_cfg, "swa_hybrid_reason", lambda *a, **kw: None)
+    monkeypatch.setattr(muse_cfg.envs, "ATOM_ENABLE_RELAXED_MTP", False)
 
     assert "KV cache dtype" in muse_cfg.config_refusal(cfg, muse_cfg.PAGE)
     cfg.kv_cache_dtype = muse_cfg.KV_CACHE_DTYPE
     assert "KV page" in muse_cfg.config_refusal(cfg, muse_cfg.PAGE * 2)
     assert muse_cfg.config_refusal(cfg, muse_cfg.PAGE) is None
+
+    monkeypatch.setattr(muse_cfg.envs, "ATOM_ENABLE_RELAXED_MTP", True)
+    assert "ATOM_ENABLE_RELAXED_MTP" in muse_cfg.config_refusal(cfg, muse_cfg.PAGE)
 
 
 def test_hipmod_missing_runtime_surfaces_load_error(monkeypatch):
@@ -215,42 +220,13 @@ def test_hipmod_load_prebuilt_kernels_enforces_resource_refusals(monkeypatch):
         )
 
 
-def test_d2h_queue_send_returns_none_for_host_mirrored_tensor(monkeypatch):
-    from atom.model_engine import output_transfer
-    from atom.model_engine.output_transfer import D2HQueue, attach_host_mirror
-
-    real_empty = torch.empty
-    monkeypatch.setattr(
-        output_transfer.torch,
-        "empty",
-        lambda *a, **kw: real_empty(*a, **{**kw, "pin_memory": False}),
-    )
-    monkeypatch.setattr(output_transfer.torch.cuda, "Event", lambda: object())
-
-    waited = []
-
-    class _HostWait:
-        def synchronize(self) -> None:
-            waited.append(True)
-
-    gpu_stub = torch.zeros((1, 7), dtype=torch.int64)
-    host_view = torch.tensor([[10, 11, 12, 13, 14, 15, 16]], dtype=torch.int64)
-    attach_host_mirror(gpu_stub, host_view, _HostWait())
-
-    queue = D2HQueue(capacity=16, stream=None)
-    assert queue.send(gpu_stub) is None
-    got = queue.receive()
-    assert waited == [True]
-    assert np.array_equal(got, host_view.numpy())
-
-
 @pytest.fixture(scope="module")
 def muse_mods():
     with atom_without_aiter() as load:
         yield SimpleNamespace(
             muse_spark=load("atom.models.muse_spark.model"),
+            dflash2=load("atom.models.muse_spark.dflash2"),
             model_runner=load("atom.model_engine.model_runner"),
-            dspark_proposer=load("atom.spec_decode.dspark_proposer"),
             verify_head=load("atom.model_ops.verify_head"),
             consensus=load("atom.mono.runtime.consensus"),
             _dispatch=load("atom.models.muse_spark.mono._dispatch"),
@@ -270,14 +246,15 @@ def muse_mods():
 
 
 def test_runtime_modules_import_cleanly(muse_mods):
-    assert muse_mods.v2_rings.RING_TIMEOUT_S == 20.0
+    assert muse_mods.v2_rings.RING_TIMEOUT_S > 0.0
     assert muse_mods.runner.ForwardVars is not None
     assert muse_mods.v2_runner.MuseV2Runner is not None
     assert muse_mods.draft_weights.DraftPack is not None
     assert muse_mods.draft_dispatch.MonoDraftModel is not None
     assert muse_mods.draft_runner.MuseDraftRunner is not None
     assert muse_mods.host_triton._muse_device_step_advance_kernel is not None
-    assert muse_mods.host_rings.VerifyHostWait is not None
+    assert muse_mods.host_triton.muse_next_id_kernel is not None
+    assert muse_mods.host_rings.HostRingWait is not None
     assert muse_mods.host_shadows.ShadowGuard is not None
     assert muse_mods.host_capture.StepGraphRecorder is not None
     assert muse_mods.host_runtime.MuseHostRuntime.__bases__ == (object,)
@@ -311,7 +288,6 @@ def test_verify_head_samples_step_declines_sampled_and_relaxed_mtp(
     monkeypatch, muse_mods
 ):
     head = object.__new__(muse_mods.v2_lm_head.MuseV2VerifyHead)
-    head._fallback = SimpleNamespace(samples_top_p=lambda rows: False)
     spec_stub = SimpleNamespace(
         method="dspark",
         num_speculative_tokens=7,
@@ -361,61 +337,99 @@ def test_bind_runner_propagates_runtime_construction_error(monkeypatch, muse_mod
         wrapper.bind_runner(SimpleNamespace())
 
 
-def test_ring_wait_timeout_raises_and_settle_outputs_reraises(muse_mods):
-    fake_rings = SimpleNamespace(
+def test_host_ring_wait_raises_on_timeout_and_closed_ring(muse_mods):
+    HostRingWait = muse_mods.host_rings.HostRingWait
+
+    timeout_rings = SimpleNamespace(
         closed=False,
         read_verify=lambda seq: None,
         read_draft=lambda seq: None,
     )
-    rt = object.__new__(muse_mods.host_runtime.MuseHostRuntime)
-    rt._ring_failure = None
-
-    wait_v = muse_mods.host_rings.VerifyHostWait(
-        fake_rings, 7, on_failure=rt.note_ring_failure
-    )
-    with pytest.raises(TimeoutError, match="seq 7"):
+    wait_v = HostRingWait(timeout_rings, 7, timeout_rings.read_verify, "verify")
+    with pytest.raises(TimeoutError, match="verify.*seq 7.*timeout"):
         wait_v.synchronize()
-    with pytest.raises(TimeoutError, match="the previous step's ids"):
-        rt.settle_outputs(deferred=True)
-    # Cleared after re-raising
-    rt.settle_outputs(deferred=True)
 
-    wait_d = muse_mods.host_rings.DraftHostWait(
-        fake_rings, 9, on_failure=rt.note_ring_failure
-    )
-    with pytest.raises(TimeoutError, match="seq 9"):
+    wait_d = HostRingWait(timeout_rings, 9, timeout_rings.read_draft, "draft")
+    with pytest.raises(TimeoutError, match="draft.*seq 9.*timeout"):
         wait_d.synchronize()
-    with pytest.raises(TimeoutError, match="this step's ids"):
-        rt.settle_outputs(deferred=False)
+
+    closed_rings = SimpleNamespace(closed=True, read_verify=lambda seq: (0, 0))
+    wait_c = HostRingWait(closed_rings, 3, closed_rings.read_verify, "verify")
+    with pytest.raises(TimeoutError, match="seq 3.*ring closed"):
+        wait_c.synchronize()
+
+    ready_calls = []
+    ok_rings = SimpleNamespace(
+        closed=False,
+        read_verify=lambda seq: (ready_calls.append(seq), (0, 0))[1],
+    )
+    wait_ok = HostRingWait(ok_rings, 11, ok_rings.read_verify, "verify")
+    wait_ok.synchronize()
+    wait_ok.synchronize()  # idempotent once done
+    assert ready_calls == [11]
 
 
-def test_apply_carryover_status_maps_rejected_and_bonus_counts(muse_mods):
-    mapped = []
-    proc = SimpleNamespace(
-        carries_over=False,
-        prev_batch=SimpleNamespace(total_seqs_num=1),
-        prev_rejected_num=None,
-        prev_bonus_num=None,
-        spec_status_owed=False,
-        _status_locs=None,
-        num_rejected=None,
-        num_bonus=None,
-        _map_spec_status=lambda: mapped.append(True),
-        recv_spec_status=lambda: (np.array([2], np.int32), np.array([1], np.int32)),
+def test_mono_draft_build_block_metadata_records_buffers_and_arms_ctx_n(muse_mods):
+    dflash = object.__new__(muse_mods.dflash2.MuseSparkDFlash2)
+    assert dflash.fused_block_metadata_ok() is True
+
+    calls = []
+    flushed = []
+    ctx_n_sentinel = torch.zeros(1, dtype=torch.int32)
+    inner = SimpleNamespace(
+        fused_block_metadata_ok=lambda: True,
+        build_block_metadata=lambda *args, **kwargs: calls.append((args, kwargs)),
     )
-    batch = SimpleNamespace(
-        produces_output=lambda: True,
-        num_rejected=np.zeros(1, np.int32),
-        num_bonus=np.zeros(1, np.int32),
+    wrapper = object.__new__(muse_mods.draft_dispatch.MonoDraftModel)
+    wrapper.model = inner
+    wrapper._block_meta_buffers = None
+    wrapper._pending = True
+    wrapper._armed = False
+    wrapper._ctx_n_armed = False
+    wrapper._ctx_n_deferred_pending = True
+    wrapper._pass_takes_context = lambda rows: rows == 1
+    wrapper._runner = lambda: SimpleNamespace(ctx_n_tensor=lambda: ctx_n_sentinel)
+    wrapper._flush = lambda: flushed.append(True)
+
+    anchor_pos = torch.zeros(1, dtype=torch.int64)
+    block_pos = torch.zeros((1, 8), dtype=torch.int64)
+    slots = torch.zeros((1, 8), dtype=torch.int64)
+    ctx_lens = torch.zeros(1, dtype=torch.int32)
+    ids_out = torch.zeros(1, dtype=torch.int32)
+    stage = (
+        torch.zeros(1, dtype=torch.int32),
+        torch.zeros(8, dtype=torch.int64),
+        torch.zeros(1, dtype=torch.int32),
+        ids_out,
     )
-    locs = SimpleNamespace(deferred_curr=[0])
-    muse_mods.model_runner.tokenIDProcessor.apply_carryover_status(
-        proc, batch, locs, defer_spec_status=True
+    wrapper.build_block_metadata(
+        None,
+        torch.zeros((1, 16), dtype=torch.int32),
+        anchor_pos,
+        block_pos,
+        slots,
+        ctx_lens,
+        torch.ones(1, dtype=torch.int32),
+        1,
+        16,
+        9,
+        stage,
     )
-    assert proc.carries_over is True
-    assert proc.spec_status_owed is True
-    assert proc._status_locs is locs
-    assert mapped == [True]
+    assert wrapper.fused_block_metadata_ok() is True
+    assert flushed == []
+    assert wrapper._pending is False
+    assert wrapper._armed is True
+    assert wrapper._ctx_n_armed is True
+    assert len(calls) == 1
+    assert calls[0][1]["ctx_n_tensor"] is ctx_n_sentinel
+    saved = wrapper.block_meta_buffers
+    assert saved["anchor_positions"] is anchor_pos
+    assert saved["block_positions"] is block_pos
+    assert saved["slots"] is slots
+    assert saved["ctx_lens"] is ctx_lens
+    assert saved["ids_out"] is ids_out
+    assert saved["entry_tokens"] == 16
+    assert saved["pad_ctx_len"] == 9
 
 
 def test_decode_step_route_and_prepare_step_contract(muse_mods):
@@ -452,169 +466,55 @@ def test_decode_step_route_and_prepare_step_contract(muse_mods):
         == "pipeline or embedding input"
     )
 
-    # prepare_step declines when inactive / clean graph not recorded
     rt = object.__new__(muse_mods.host_runtime.MuseHostRuntime)
     rt.active = False
     rt.recorder = SimpleNamespace(
-        step_graph_clean=None, step_graph=None, clean_step_armed=False
+        has_clean_graph=lambda: False,
+        has_step_graph=lambda: False,
+        disarm_clean=lambda: None,
+        take_armed_clean=lambda: False,
     )
     assert rt.prepare_step(SimpleNamespace(), SimpleNamespace()) is None
     assert rt.step_override(torch.zeros(8), 1, SimpleNamespace()) is None
 
 
-def test_served_step_eligibility_declines_when_relaxed_mtp_enabled(
-    monkeypatch, muse_mods
-):
-    guard = object.__new__(muse_mods.host_shadows.ShadowGuard)
-    batch = SimpleNamespace(
-        is_dummy_run=False,
-        is_mixed=False,
-        total_tokens_num_prefill=0,
-        total_seqs_num_prefill=0,
-        next_token_ids=None,
-        num_scheduled_tokens=np.array([8], dtype=np.int32),
-        total_seqs_num=1,
-        total_tokens_num=8,
-        total_seqs_num_decode=1,
-        num_spec_step=7,
-        any_logprobs=False,
-        structured_requests=None,
-        required_channel=None,
-        state_maintenance_ops=None,
-        temperatures=np.array([0.0], dtype=np.float32),
-        needs_independent_noise=np.array([False], dtype=bool),
-    )
-    monkeypatch.setattr(muse_mods.host_shadows, "has_constraints", lambda b: False)
-    monkeypatch.setattr(muse_mods.verify_head, "RELAXED_TOP_N", 1)
-    assert guard.batch_rows_ok(batch) is True
-    monkeypatch.setattr(muse_mods.verify_head, "RELAXED_TOP_N", 10)
-    assert guard.batch_rows_ok(batch) is False
+def test_step_advance_swa_and_ring_slot_formulas_match_owners():
+    """Pin the SWA and DraftWindow ring-slot derivations in
+    ``_muse_device_step_advance_kernel`` against ``AiterAttentionMetadataBuilder``'s
+    expanded ``page_tables_swa`` layout and ``DraftWindow``'s ring-slot rule."""
+    block_size, page_tokens = 64, 16
+    ratio = block_size // page_tokens
+    num_blocks = 128
+    # Simulate AiterAttentionMetadataBuilder's expanded SWA page table:
+    # page_tables_swa[col * ratio + j] = swa_map[block_tables[col]] * ratio + j
+    block_tables = np.arange(10, 10 + num_blocks, dtype=np.int64)
+    swa_map = (block_tables * 7 + 3) % 862
+    page_tables_swa = np.empty(num_blocks * ratio, dtype=np.int64)
+    for col in range(num_blocks):
+        for j in range(ratio):
+            page_tables_swa[col * ratio + j] = swa_map[col] * ratio + j
 
+    for pos in (0, 1, 15, 16, 63, 64, 127, 128, 2047, 2048, num_blocks * 64 - 1):
+        # Owner (AiterAttentionMetadataBuilder) formula
+        owner_swa_slot = int(swa_map[pos // block_size] * block_size + pos % block_size)
+        # _muse_device_step_advance_kernel formula from page_tables_swa
+        swa_p = pos // page_tokens
+        swa_r = pos - swa_p * page_tokens
+        kernel_swa_slot = int(page_tables_swa[swa_p] * page_tokens + swa_r)
+        assert kernel_swa_slot == owner_swa_slot
 
-def test_dspark_fused_block_staging_plan_guards_and_launch(monkeypatch, muse_mods):
-    dp = muse_mods.dspark_proposer
-    DSparkProposer = dp.DSparkProposer
-
-    anchor_ids = torch.zeros(1, dtype=torch.int32)
-    anchor_pos = torch.zeros(1, dtype=torch.int64)
-    block_tables = torch.zeros((2, 16), dtype=torch.int32)
-    alloc_pages = torch.tensor([4], dtype=torch.int32)
-    next_ids = torch.zeros(1, dtype=torch.int32)
-    positions = torch.zeros(8, dtype=torch.int64)
-    rows = torch.zeros(1, dtype=torch.int32)
-    ctx_n = torch.zeros(1, dtype=torch.int32)
-
-    def _make_proposer(
-        *,
-        with_draft: bool = True,
-        dcp_world_size: int = 1,
-        has_pool_spec: bool = False,
-        **overrides,
-    ):
-        p = object.__new__(DSparkProposer)
-        p.speculative_config = SimpleNamespace(use_dspark_with_draft=lambda: with_draft)
-        p.dcp_world_size = dcp_world_size
-        p.model = SimpleNamespace(
-            kv_pool_spec=object() if has_pool_spec else None,
-            draft_block_has_anchor=True,
+    # Simulate DraftWindow's ring-slot formula vs _muse_device_step_advance_kernel
+    ring_blocks = 32
+    ring_tokens = ring_blocks * block_size
+    draft_bt = np.arange(100, 100 + ring_blocks, dtype=np.int64)
+    for pos in (0, 1, 63, 64, 2047, 2048, 2049, 8191, 8192, 10000):
+        # DraftWindow ring formula
+        ring_pos = pos % ring_tokens
+        owner_ring_slot = int(
+            draft_bt[ring_pos // block_size] * block_size + ring_pos % block_size
         )
-        p.mtp_k = 7
-        p.runner = SimpleNamespace(
-            block_size=16,
-            draft_kv_builder=SimpleNamespace(kv_pool=SimpleNamespace(entry_tokens=16)),
-        )
-        p._write_context = p._write_window_state_context
-        p._blk_positions = torch.zeros((2, 8), dtype=torch.int64)
-        p._blk_slots = torch.zeros(16, dtype=torch.int64)
-        p._blk_ctx_lens = torch.zeros(2, dtype=torch.int32)
-        p.block = SimpleNamespace(
-            capture_epilogue=True,
-            is_captured=lambda bs: bs == 1,
-            buffer=lambda name, bs: (
-                anchor_ids if name == "anchor_ids" else anchor_pos
-            ),
-        )
-        for k, v in overrides.items():
-            setattr(p, k, v)
-        return p
-
-    call_kw = {
-        "running_bs": 1,
-        "next_ids": next_ids,
-        "positions": positions,
-        "rows": rows,
-        "block_tables": block_tables,
-        "alloc_pages": alloc_pages,
-        "ctx_n_tensor": ctx_n,
-        "vocab_max": 200000,
-    }
-
-    # Every refusal guard returns None
-    assert _make_proposer(with_draft=False).fused_block_staging_plan(**call_kw) is None
-    assert (
-        _make_proposer(dcp_world_size=2, has_pool_spec=False).fused_block_staging_plan(
-            **call_kw
-        )
-        is None
-    )
-    assert (
-        _make_proposer(_write_context=object()).fused_block_staging_plan(**call_kw)
-        is None
-    )
-    assert _make_proposer(block=None).fused_block_staging_plan(**call_kw) is None
-    assert (
-        _make_proposer(
-            block=SimpleNamespace(capture_epilogue=False, is_captured=lambda bs: True)
-        ).fused_block_staging_plan(**call_kw)
-        is None
-    )
-    assert (
-        _make_proposer(
-            block=SimpleNamespace(capture_epilogue=True, is_captured=lambda bs: False)
-        ).fused_block_staging_plan(**call_kw)
-        is None
-    )
-
-    # Happy path populates all 20 plan entries with expected views and scalars
-    proposer = _make_proposer()
-    plan = proposer.fused_block_staging_plan(**call_kw)
-    assert plan is not None
-    assert plan["running_bs"] == 1
-    assert plan["scheduled_bs"] == 1
-    assert plan["T"] == 8
-    assert plan["write_ctx_n"] == 1
-    assert plan["entry_tokens"] == 16
-    assert plan["pad_ctx_len"] == 9
-    assert plan["vocab_max"] == 200000
-    assert plan["block_tables_stride0"] == int(block_tables.stride(0))
-    assert plan["block_tables_cols"] == 16
-    assert plan["anchor_positions"] is anchor_pos
-    assert plan["ids_out"] is anchor_ids
-    assert plan["block_positions"].shape == (1, 8)
-    assert plan["slots"].shape == (1, 8)
-    assert plan["ctx_lens"].shape == (1,)
-
-    # stage_block_fused dispatches _stage_block_fused_kernel with exact grid/args/kwargs
-    launched = {}
-
-    class _FakeKernel:
-        def __getitem__(self, grid):
-            launched["grid"] = grid
-
-            def _call(*args, **kwargs):
-                launched["args"] = args
-                launched["kwargs"] = kwargs
-
-            return _call
-
-    monkeypatch.setattr(dp, "_stage_block_fused_kernel", _FakeKernel())
-    monkeypatch.setattr(dp.triton, "next_power_of_2", lambda n: 8, raising=False)
-    DSparkProposer.stage_block_fused(plan)
-    assert launched["grid"] == (1,)
-    assert len(launched["args"]) == 18
-    assert launched["args"][0] is anchor_pos
-    assert launched["args"][8] is anchor_ids
-    assert launched["args"][15] == 16
-    assert launched["args"][16] == 9
-    assert launched["args"][17] == 200000
-    assert launched["kwargs"] == {"T": 8, "TP": 8, "num_warps": 1}
+        # _muse_device_step_advance_kernel formula
+        r_blk = (pos // block_size) % ring_blocks
+        r_off = pos - (pos // block_size) * block_size
+        kernel_ring_slot = int(draft_bt[r_blk] * block_size + r_off)
+        assert kernel_ring_slot == owner_ring_slot

@@ -414,7 +414,7 @@ class tokenIDProcessor:
         if mirror is not None and gpu_logprobs is None:
             # A whole-step kernel (e.g. the gfx1250 single-launch decode step) can write its
             # output ids straight to a host-visible mirror; read them in place once the
-            # mirror's event completes instead of issuing a device-to-host copy per step.
+            # mirror's ready handle completes instead of issuing a device-to-host copy per step.
             cpu_tensor_handle.append((*mirror, (gpu_tensor, None)))
             self.logprobs_cpu.append(None)
             return
@@ -782,9 +782,9 @@ class tokenIDProcessor:
     def apply_carryover_status(
         self,
         batch: ScheduledBatch,
-        locs: "TokenLocations | None",
+        locs: TokenLocations | None,
         *,
-        defer_spec_status: bool = False,
+        defer_spec_status: bool,
     ) -> None:
         """Record carry-over state and drain/map the previous step's speculative
         status for ``batch``."""
@@ -1055,7 +1055,7 @@ def build_argmax_verify_picks(lm_head, runner) -> tuple[ArgmaxVerifyHead, int] |
     """Build ATOM's Triton greedy verify picks on ``lm_head`` for ``runner``,
     returning ``(picks, max_num_tokens)`` or ``None`` when speculative
     rejection sampling is inactive."""
-    if runner is None or getattr(runner, "rejection_sampler", None) is None:
+    if getattr(runner, "rejection_sampler", None) is None:
         return None
     config = runner.config
     verifiers = IdVerifiers.from_spec(
@@ -6063,23 +6063,15 @@ class ModelRunner:
         bs: int,
         max_q_len: int | None = None,
         *,
-        fallback_q_len: int | None = None,
+        fallback_q_len: int,
         decode_ubatch_slices=None,
     ):
         """Build synthetic decode attention metadata and context for capturing
         a batch of ``bs`` sequences. Pass ``max_q_len`` when the backend's
         ``build_for_cudagraph_capture`` takes a dynamic ``max_q_len``; pass
-        ``None`` (with optional ``fallback_q_len``) otherwise."""
+        ``None`` (with ``fallback_q_len``) otherwise."""
         raw_build_capture = self.attn_metadata_builder.build_for_cudagraph_capture
-        q_len = (
-            max_q_len
-            if max_q_len is not None
-            else (
-                fallback_q_len
-                if fallback_q_len is not None
-                else int(self.forward_vars["max_qlen"])
-            )
-        )
+        q_len = max_q_len if max_q_len is not None else fallback_q_len
         capture_kwargs = {"bs": bs}
         if decode_ubatch_slices is not None:
             capture_kwargs["decode_ubatch_slices"] = decode_ubatch_slices

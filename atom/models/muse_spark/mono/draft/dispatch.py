@@ -12,7 +12,8 @@ over a bound pool; it runs as one launch of ``k_muse_draft``, between the stock
 embedding and the stock candidate-selector head. The context rows
 (``write_context_kv``) of a one-request decode step are staged and written by
 the next launch (``MuseDraftRunner.stage``); a pass that will not run the kernel
-writes them the stock way first (``_flush``) in ``prepare_paged_block``.
+writes them the stock way first (``_flush``) in ``build_block_metadata`` (or
+``prepare_paged_block`` on the fallback path).
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ def draft_refusal(draft, atom_config) -> str | None:
 
     if not isinstance(draft, MuseSparkDFlash2):
         return f"draft {type(draft).__name__}"
-    tp = int(atom_config.tensor_parallel_size or 0)
+    tp = int(atom_config.tensor_parallel_size)
     if tp != draft_abi.NRANK:
         return f"TP{tp}"
     c = draft.config
@@ -97,8 +98,10 @@ class MonoDraftModel(nn.Module):
         self._armed = False
         # whether the device ctx_n word is currently 8 for the next launch
         self._ctx_n_armed = False
-        # stage() defers ctx_n=8 to prepare_paged_block, which arms it
+        # stage() defers ctx_n=8 to the consuming block pass, which arms it
         self._ctx_n_deferred_pending = False
+        # the host views the last one-request fused build_block_metadata wrote
+        self._block_meta_buffers: dict | None = None
         # the paths each block bucket (requests) was recorded with
         self._captured: dict[int, set[str]] = {}
         self.counts: Counter[str] = Counter()
@@ -129,6 +132,16 @@ class MonoDraftModel(nn.Module):
     def graph_runner(self):
         """The resident draft runner (``MuseDraftRunner``) when built, else None."""
         return self._runner()
+
+    @property
+    def block_meta_buffers(self) -> dict | None:
+        """The host views the last one-request fused ``build_block_metadata``
+        wrote, or None."""
+        return self._block_meta_buffers
+
+    def fused_block_metadata_ok(self) -> bool:
+        """Whether the draft builds the block's metadata in one launch."""
+        return self.model.fused_block_metadata_ok()
 
     def take_graph_step(self) -> bool:
         """Hand the staged context rows to a recorded step graph: validate the
@@ -208,8 +221,10 @@ class MonoDraftModel(nn.Module):
     def _ctx_n_deferred(self) -> bool:
         """Whether ``ctx_n = 8`` is armed by the launch that consumes the staged
         rows instead of an eager fill in ``stage``. Always true:
-        MuseSparkDFlash2 inherits ``fused_block_metadata_ok() == False``, so
-        every block pass takes ``prepare_paged_block``, which arms ``ctx_n``."""
+        ``MuseSparkDFlash2.fused_block_metadata_ok()`` is True, so every block
+        pass takes ``build_block_metadata``, which writes ``ctx_n`` inside its
+        own launch (``prepare_paged_block``, the non-fused fallback, arms it
+        before its launch)."""
         return True
 
     def _declined(self, why: str) -> None:
@@ -283,7 +298,8 @@ class MonoDraftModel(nn.Module):
         if stage:
             deferred = self._ctx_n_deferred()
             if deferred:
-                # prepare_paged_block arms ctx_n = 8 through words[CTX_WORD]
+                # the consuming block pass arms ctx_n = 8: build_block_metadata
+                # in its launch, prepare_paged_block on the fallback path
                 ok = runner.stage(taps, positions, slot_mapping, arm_ctx_n=False)
             else:
                 ok = runner.stage(taps, positions, slot_mapping)
@@ -339,6 +355,65 @@ class MonoDraftModel(nn.Module):
             else:
                 self._flush()
         return out
+
+    def build_block_metadata(
+        self,
+        attn_metadata,
+        block_tables,
+        anchor_positions,
+        block_positions,
+        slots,
+        ctx_lens,
+        allocated_pages,
+        scheduled_bs,
+        entry_tokens,
+        pad_ctx_len,
+        stage,
+    ) -> None:
+        """The draft's fused block metadata, with the staged context rows given
+        to this pass (``ctx_n`` armed in the same launch) or flushed.
+
+        A one-request pass records the views it filled as
+        ``block_meta_buffers`` for the step capture's metadata plan."""
+        rows = int(block_positions.shape[0])
+        if rows == 1:
+            self._block_meta_buffers = {
+                "anchor_positions": anchor_positions,
+                "block_positions": block_positions,
+                "slots": slots,
+                "ctx_lens": ctx_lens,
+                "ids_out": stage[3],
+                "entry_tokens": int(entry_tokens),
+                "pad_ctx_len": int(pad_ctx_len),
+            }
+        self._armed = False
+        ctx_n_tensor = None
+        if self._pending:
+            if self._pass_takes_context(rows):
+                self._pending, self._armed = False, True
+                # write_context_kv deferred ctx_n to this pass: write it in the
+                # metadata launch that consumes the staged rows
+                runner = self._runner()
+                if runner is not None and not self._ctx_n_armed:
+                    ctx_n_tensor = runner.ctx_n_tensor()
+                    self._ctx_n_armed = True
+                self._ctx_n_deferred_pending = False
+            else:
+                self._flush()
+        self.model.build_block_metadata(
+            attn_metadata,
+            block_tables,
+            anchor_positions,
+            block_positions,
+            slots,
+            ctx_lens,
+            allocated_pages,
+            scheduled_bs,
+            entry_tokens,
+            pad_ctx_len,
+            stage,
+            ctx_n_tensor=ctx_n_tensor,
+        )
 
     def block_backbone(self, input_ids, positions, num_draft):
         capturing = torch.cuda.is_current_stream_capturing()

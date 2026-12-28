@@ -32,6 +32,7 @@ def _method(owner, name):
         "np": np,
         "torch": torch,
         "ScheduledBatch": ScheduledBatch,
+        "TokenLocations": object,
     }
     exec(  # noqa: S102 -- execute the repository method without its GPU imports
         compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"),

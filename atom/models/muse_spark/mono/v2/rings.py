@@ -25,6 +25,8 @@ RING_DRAFT_OFF = 256
 RING_SLOT_BYTES = 128
 RING_SEQ_OFF = 64
 RING_BYTES = 4096
+# Must outlast the prebuilt kernels' 15 s cross-rank poll deadline (their
+# s_trap 2 bound), so a slow-but-live step publishes before the host gives up.
 RING_TIMEOUT_S = 20.0
 SC_MAP_SEQ = 620288  # mirror of SC_MAP_SEQ in the lm-head kernel (draft seq word)
 
@@ -141,8 +143,7 @@ class MappedHostRings:
     published). Slot = (seq - 1) & 1. The device publisher writes payload then
     seq; the host polls seq and re-checks it after copying the payload.
     ``read_verify`` / ``read_draft`` return ``None`` on a timeout, and
-    ``VerifyHostWait`` / ``DraftHostWait`` raise ``TimeoutError`` through the
-    runtime's ``on_failure`` / ``settle_outputs``."""
+    ``HostRingWait`` raises ``TimeoutError`` directly."""
 
     def __init__(self, host=None, timeout: float = RING_TIMEOUT_S, directory=None):
         self.timeout = float(timeout)

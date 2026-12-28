@@ -16,9 +16,7 @@ only through the contract hooks:
 * ``step_override`` replays the armed clean graph, or the base graph, and
   returns the served-step handle whose verify outputs carry the mapped host
   ring mirrors and whose ``served_draft_ids(bs)`` stages the draft ids the
-  graph's fused draft head wrote;
-* ``settle_outputs`` raises a recorded mapped-ring timeout before any token
-  ids are handed out.
+  graph's fused draft head wrote.
 """
 
 from __future__ import annotations
@@ -31,7 +29,6 @@ from aiter.dist.parallel_state import get_tp_group
 
 from atom.distributed.group_agreement import group_agree
 from atom.model_engine.output_transfer import attach_host_mirror
-from atom.model_ops.attentions.backends import AttentionMetadataBuilder
 from atom.models.muse_spark import draft_topk
 from atom.models.muse_spark.dflash2 import MuseSparkDFlash2
 from atom.models.muse_spark.mono._dispatch import MonoDecodeModel
@@ -40,7 +37,6 @@ from atom.models.muse_spark.mono.draft import abi as draft_abi
 from atom.models.muse_spark.mono.draft.dispatch import MonoDraftModel
 from atom.models.muse_spark.mono.draft.runner import MuseDraftRunner
 from atom.models.muse_spark.mono.v2.lm_head import MuseV2VerifyHead
-from atom.models.muse_spark.mono.v2.runner import MuseV2Runner
 from atom.mono.runtime.build_gate import GateRefused
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import aux_blocks
@@ -53,14 +49,11 @@ from atom.utils.forward_context import (
 from atom.utils.region_graph import retain_eager_cache
 
 from . import rings as ring_rt
-from .capture import ADV_PLAN_VARS, StepGraphRecorder
+from .capture import StepGraphRecorder
 from .shadows import (
     ShadowGuard,
     greedy_flags,
-    head_input_ids,
-    reads_dense_decode_metadata,
     rows_step_ok,
-    v2_decode_skips_kv_indices,
 )
 
 logger = logging.getLogger("atom")
@@ -83,16 +76,16 @@ class _ServedMuseStep:
     __slots__ = (
         "batch",
         "head",
+        "host",
         "output_stream",
         "rings",
-        "runtime",
         "seq",
         "spec_status",
         "token_ids",
     )
 
     def __init__(self, runtime, verified, output_stream, batch) -> None:
-        self.runtime = runtime
+        self.host = runtime
         self.batch = batch
         self.token_ids = verified.token_ids
         self.spec_status = verified.spec_status
@@ -112,17 +105,15 @@ class _ServedMuseStep:
             and tuple(self.token_ids.shape) == (1, ROWS)
             and tuple(self.spec_status.shape) == (3, 1)
         ):
-            views = ring_rt.ring_host_views(rings, self.runtime._ring_cache)
+            views = ring_rt.ring_host_views(rings, self.host._ring_cache)
             sampled_host, spec_host = ring_rt.ring_verify_slot(views, self.seq)
-            wait = ring_rt.VerifyHostWait(
-                rings, self.seq, self.runtime.note_ring_failure
-            )
+            wait = ring_rt.HostRingWait(rings, self.seq, rings.read_verify, "verify")
             attach_host_mirror(tokens, sampled_host, wait)
             attach_host_mirror(spec, spec_host, wait)
         return tokens, spec
 
     def served_draft_ids(self, bs: int):
-        return self.runtime.served_draft_ids(self.batch, bs)
+        return self.host.served_draft_ids(self.batch, bs)
 
 
 class MuseHostRuntime:
@@ -138,12 +129,13 @@ class MuseHostRuntime:
         self.builder = runner.attn_metadata_builder
         self.device = runner.device
         self._ring_cache = {}
-        self._ring_failure = None
         self.draft_head_fused = False
         self.draft_alloc_pages = None
         self.active = self._probe_deployment()
         self.shadows = ShadowGuard(runner, self.builder, self.drafter)
-        self.recorder = StepGraphRecorder(self)
+        self.recorder = StepGraphRecorder(
+            runner, target_model, self.builder, self.drafter, self.shadows
+        )
 
     def _probe_deployment(self):
         hf = self.runner.config.hf_config
@@ -211,136 +203,6 @@ class MuseHostRuntime:
 
     # ------------------------------------------------------------ Startup
 
-    def _capture_ready(self, head, max_q_len: int) -> bool:
-        runner = self.runner
-        builder = self.builder
-        drafter = self.drafter
-        config = runner.config
-        dspark_cfg = config.dspark
-        if (
-            int(max_q_len) != ROWS
-            or runner.enforce_eager
-            or runner.graphs_off
-            or runner.use_mrope
-            or runner.sp_mega_moe is not None
-            or 1 not in runner.capture_sizes
-            or (
-                dspark_cfg is not None
-                and (dspark_cfg.confidence_schedule or dspark_cfg.ragged)
-            )
-        ):
-            return False
-        v2_runner = self.mono_runner()
-        if (
-            not isinstance(v2_runner, MuseV2Runner)
-            or int(v2_runner.rows) != ROWS
-            or not v2_runner.prepare(ROWS)
-            or not isinstance(head, MuseV2VerifyHead)
-        ):
-            return False
-        verifier = head.verifiers.of(ROWS) if head.verifiers is not None else None
-        input_ids_ref = head_input_ids(head)
-        forward_vars = runner.forward_vars
-        if (
-            not head.ids_agree
-            or verifier is None
-            or head.kernel_verify_pub is None
-            or head.kernel_lm_head_verify_pub is None
-            or not head.mapped_rings_enabled
-            or ring_rt.mapped_host_rings(head) is None
-            or input_ids_ref is None
-            or int(input_ids_ref.data_ptr())
-            != int(forward_vars["input_ids"].gpu.data_ptr())
-            or not head.fused_verify_pub_ready(ROWS, verifier, input_ids_ref)
-        ):
-            return False
-        if (
-            drafter is None
-            or not drafter.is_block_drafter
-            or drafter.lossless is not None
-            or drafter.verify_scheduler is not None
-            or drafter.context_kv_only
-            or int(drafter.mtp_k) != ROWS - 1
-            or int(drafter.draft_tokens_per_seq) != ROWS
-        ):
-            return False
-        parts = self.find_draft_parts()
-        if parts is None:
-            return False
-        _dmodel, inner, draft_runner = parts
-        tap_src = draft_runner.tap_src_ptrs
-        if (
-            not draft_runner.fused_embed
-            or len(tap_src) != draft_abi.NTAP
-            or not all(tap_src)
-            or draft_runner.context_pos_ptr == 0
-            or draft_runner.context_slot_ptr == 0
-            or draft_runner.context_pos_ptr
-            != int(forward_vars["positions"].gpu.data_ptr())
-            or draft_runner.context_slot_ptr
-            != int(forward_vars["draft_ring_slots"].gpu.data_ptr())
-        ):
-            return False
-        taps = aux_blocks(drafter)
-        sel = inner.candidate_selector
-        if (
-            tuple(int(b.data_ptr()) for b in taps) != tap_src
-            or sel.hidden_projection.bias is not None
-            or sel.predecessor_codebook is None
-            or sel.successor_codebook is None
-        ):
-            return False
-        if builder is None:
-            return False
-        if int(builder.block_size) in (256, 1024) or int(builder.block_ratio) <= 0:
-            return False
-        owner = builder.state_owner
-        window = owner.window if owner is not None else None
-        if (
-            owner is None
-            or window is None
-            or not owner.has_pool
-            or owner.model_runner is not runner
-            or int(window.ring_blocks) <= 0
-            or int(window.ring_tokens) <= 0
-            or type(builder).commit_speculative_state
-            is not AttentionMetadataBuilder.commit_speculative_state
-        ):
-            return False
-        attn_metadata, _ = runner.build_decode_capture_metadata(
-            1, None, fallback_q_len=ROWS
-        )
-        if int(attn_metadata.max_seqlen_q) != ROWS:
-            return False
-        self.recorder.bind_capture_attn(attn_metadata)
-        captured = self.recorder.captured_attn
-        if captured is None:
-            return False
-        if reads_dense_decode_metadata(runner) and not v2_decode_skips_kv_indices(
-            builder,
-            captured.page_tables,
-            1,
-            ROWS,
-            ROWS,
-            last_route_was_mono=bool(self.target_model.last_route_was_mono),
-        ):
-            return False
-        if any(name not in forward_vars for name in ADV_PLAN_VARS) or not isinstance(
-            forward_vars.get("draft_block_tables"), torch.Tensor
-        ):
-            return False
-        token_processor = runner.tokenID_processor
-        pass_ = drafter.block
-        return not (
-            not token_processor.is_deferred_out
-            or token_processor.is_pipeline_parallel
-            or pass_ is None
-            or not pass_.capture_epilogue
-            or not pass_.is_captured(1)
-            or "anchor_ids" not in pass_.inputs
-            or "anchor_positions" not in pass_.inputs
-        )
-
     def startup_capture(self, mono, input_ids, attn_metadata) -> None:
         if not self.active:
             return
@@ -349,16 +211,25 @@ class MuseHostRuntime:
         self.recorder.reset()
         try:
             head = self.runner.verify_head
-            if self._capture_ready(head, ROWS):
-                captured = self.recorder.captured_attn
-                self.shadows.bind_attn(
-                    captured.page_tables,
-                    captured.page_tables_swa,
-                    captured.slot_mapping_swa,
-                )
+            v2_runner = self.mono_runner()
+            draft_parts = self.find_draft_parts()
+            if self.recorder.capture_ready(
+                head, ROWS, v2_runner=v2_runner, draft_parts=draft_parts
+            ):
                 try:
                     with retain_eager_cache(True):
-                        self.recorder.record_graphs(input_ids, head)
+                        self.recorder.record_unified_graph(
+                            input_ids,
+                            head,
+                            v2_runner=v2_runner,
+                            draft_parts=draft_parts,
+                            draft_alloc_pages=self.draft_alloc_pages,
+                            stage_draft_context=self.stage_draft_context,
+                            launch_draft_head=self.launch_draft_head,
+                            warm_draft_head=self.warm_draft_head,
+                            take_draft_handoff=self.take_draft_handoff,
+                            agree_clean_graph=self.agree_clean_graph,
+                        )
                 except (MonoUnsupported, GateRefused):
                     logger.info("muse_mono: unified step graph refused", exc_info=True)
                     self.recorder.release()
@@ -376,21 +247,21 @@ class MuseHostRuntime:
 
     def prepare_step(self, batch, forward_mode):
         if not self.active:
-            self.recorder.clean_step_armed = False
+            self.recorder.disarm_clean()
             return None
         if not self._clean_eligible(batch, forward_mode):
-            self.recorder.clean_step_armed = False
+            self.recorder.disarm_clean()
             self.shadows.invalidate_step_shadow()
             return None
         self._apply_clean_prepare(batch, forward_mode)
-        self.recorder.clean_step_armed = True
+        self.recorder.arm_clean()
         return self._prepared_tuple(batch)
 
     def _clean_eligible(self, batch, forward_mode) -> bool:
         shadows = self.shadows
         recorder = self.recorder
         runner = self.runner
-        if not recorder.clean_ready():
+        if not recorder.has_clean_graph():
             return shadows.reject_clean("verdict:clean_graph")
         if runner.enforce_eager or runner.graphs_off:
             return shadows.reject_clean("verdict:enforce_eager")
@@ -408,11 +279,7 @@ class MuseHostRuntime:
             scheduled_tokens=forward_mode.scheduled_tokens,
         ):
             return shadows.reject_clean("verdict:decode_shape")
-        if (
-            not forward_mode.use_cudagraph
-            or forward_mode.decode_ubatch_slices is not None
-            or forward_mode.pcp_groups is not None
-        ):
+        if not forward_mode.use_cudagraph:
             return shadows.reject_clean("verdict:forward_mode_shape")
         if not shadows.batch_rows_ok(batch):
             return shadows.reject_clean("verdict:batch_rows")
@@ -426,8 +293,6 @@ class MuseHostRuntime:
         token_processor = runner.tokenID_processor
         if not token_processor.is_deferred_out:
             return shadows.reject_clean("verdict:is_deferred_out")
-        if token_processor.is_pipeline_parallel:
-            return shadows.reject_clean("verdict:is_pipeline_parallel")
         prev = token_processor.prev_batch
         if prev is None or len(prev.req_ids) != 1 or prev.req_ids[0] != req_ids[0]:
             return shadows.reject_clean("verdict:prev_batch")
@@ -435,15 +300,10 @@ class MuseHostRuntime:
             return shadows.reject_clean("verdict:static")
         if self.builder.step_needs_eager(batch):
             return shadows.reject_clean("verdict:step_needs_eager")
-        if (
-            int(recorder.clean_md.max_seqlen_q) != ROWS
-            or recorder.clean_md.ubatches is not None
-            or int(recorder.clean_spec_md.num_spec_steps) != ROWS - 1
-        ):
+        if not recorder.clean_meta_ok():
             return shadows.reject_clean("verdict:clean_metadata")
         head = runner.verify_head
-        meta = recorder.step_graph_meta or {}
-        verifier = meta.get("verifier")
+        verifier = recorder.verifier()
         if (
             head is None
             or not isinstance(head, MuseV2VerifyHead)
@@ -451,20 +311,21 @@ class MuseHostRuntime:
             or head.verifiers.of(ROWS) is not verifier
         ):
             return shadows.reject_clean("verdict:verify_head")
-        if not shadows.live_pointers_ok(
-            recorder.clean_md,
-            verifier,
-            head,
-            recorder.step_graph_meta,
-            recorder.clean_graph_meta,
-            clean=True,
-            draft_alloc_pages=self.draft_alloc_pages,
+        if not recorder.live_pointers_ok(
+            None, verifier, head, clean=True, draft_alloc_pages=self.draft_alloc_pages
         ):
             return False
-        sig = recorder.adv_sig_now(verifier, head)
-        if sig is None or sig != recorder.adv_plan.get("sig"):
+        if not recorder.adv_plan_ok(
+            verifier, head, draft_alloc_pages=self.draft_alloc_pages
+        ):
             return shadows.reject_clean("verdict:adv_plan_sig")
-        if not recorder.draft_outer_ok(verifier, head):
+        draft_parts = self.find_draft_parts()
+        if not recorder.draft_outer_ok(
+            verifier,
+            head,
+            draft_parts=draft_parts,
+            draft_alloc_pages=self.draft_alloc_pages,
+        ):
             return False
         if not self._draft_direct_ok():
             return False
@@ -475,9 +336,8 @@ class MuseHostRuntime:
         return shadows.ring_step_clean(batch)
 
     def _base_eligible(self, input_ids, running_bs, batch) -> bool:
-        if not self.active or not self.recorder.base_ready():
+        if not self.active or not self.recorder.has_step_graph():
             return False
-        meta = self.recorder.step_graph_meta
         runner = self.runner
         if runner.enforce_eager or runner.graphs_off:
             return False
@@ -508,7 +368,7 @@ class MuseHostRuntime:
         ):
             return False
         fm = context.forward_mode
-        if fm is None or not fm.use_cudagraph or fm.decode_ubatch_slices is not None:
+        if fm is None or not fm.use_cudagraph:
             return False
         if not self.shadows.batch_rows_ok(batch):
             return False
@@ -518,7 +378,7 @@ class MuseHostRuntime:
         if not self.shadows.step_static_ok():
             return False
         head = runner.verify_head
-        verifier = meta.get("verifier")
+        verifier = self.recorder.verifier()
         if (
             verifier is None
             or head is None
@@ -526,17 +386,20 @@ class MuseHostRuntime:
             or head.verifiers.of(ROWS) is not verifier
         ):
             return False
-        if not self.shadows.live_pointers_ok(
+        if not self.recorder.live_pointers_ok(
             md,
             verifier,
             head,
-            meta,
-            meta,
             clean=False,
             draft_alloc_pages=self.draft_alloc_pages,
         ):
             return False
-        if not self.recorder.draft_outer_ok(verifier, head):
+        if not self.recorder.draft_outer_ok(
+            verifier,
+            head,
+            draft_parts=self.find_draft_parts(),
+            draft_alloc_pages=self.draft_alloc_pages,
+        ):
             return False
         return self._draft_direct_ok()
 
@@ -584,12 +447,13 @@ class MuseHostRuntime:
             forward_mode=forward_mode,
             scheduled_tokens_gpu=forward_vars["batch_info"].gpu[1:2],
         )
+        attn_metadata, spec_decode_metadata = self.recorder.clean_metadata()
         set_forward_context(
-            attn_metadata=self.recorder.clean_md,
+            attn_metadata=attn_metadata,
             atom_config=runner.config,
             context=ctx,
             running_tokens_per_dp_rank=runner.running_tokens_per_dp_rank,
-            spec_decode_metadata=self.recorder.clean_spec_md,
+            spec_decode_metadata=spec_decode_metadata,
             ubatch_slices=forward_mode.ubatch_slices,
             ub_tokens_across_dp=forward_mode.sync.ub_tokens_across_dp,
         )
@@ -651,7 +515,7 @@ class MuseHostRuntime:
             return drafts
         return self._draft_head_fallback(flat, hidden, selector, inner, anchor_ids)
 
-    def warm_draft_head(self, draft_out, anchor_ids, inner, head):
+    def warm_draft_head(self, draft_out, anchor_ids, inner, head) -> bool:
         hidden = draft_out.view(1, ROWS, -1)[:, 1:].contiguous()
         flat = hidden.reshape(-1, hidden.shape[-1])
         selector = inner.candidate_selector
@@ -664,9 +528,10 @@ class MuseHostRuntime:
         )
         if drafts is not None:
             self.draft_head_fused = True
-            return drafts
+            return True
         self.draft_head_fused = False
-        return self._draft_head_fallback(flat, hidden, selector, inner, anchor_ids)
+        self._draft_head_fallback(flat, hidden, selector, inner, anchor_ids)
+        return False
 
     # ------------------------------------------------------- step_override
 
@@ -687,14 +552,12 @@ class MuseHostRuntime:
 
     def _complete_served(self, batch, output_stream):
         head = self.runner.verify_head
-        verifier = self.recorder.step_graph_meta["verifier"]
+        verifier = self.recorder.verifier()
         verified = head.bookkeeping_verify_pub(verifier)
         return _ServedMuseStep(self, verified, output_stream, batch)
 
     def step_override(self, input_ids, running_bs: int, batch):
-        if self.recorder.clean_step_armed:
-            self.recorder.clean_step_armed = False
-            self.recorder.replay_clean()
+        if self.recorder.take_armed_clean():
             output_stream = torch.cuda.current_stream()
             return self._complete_served(batch, output_stream)
         if not self.active or batch is None:
@@ -709,28 +572,6 @@ class MuseHostRuntime:
         served = self._complete_served(batch, output_stream)
         self.shadows.sync_base_shadows(batch)
         return served
-
-    # ------------------------------------------------------------- outputs
-
-    def note_ring_failure(self, error: BaseException) -> None:
-        """Record a mapped-ring wait timeout so ``settle_outputs`` raises it
-        before any ids leave."""
-        if self._ring_failure is None:
-            self._ring_failure = error
-            logger.warning("muse_mono: mapped host ring wait failed: %s", error)
-
-    def settle_outputs(self, deferred: bool) -> None:
-        """``StepOverrideModel``: ``ModelRunner.postprocess`` is about to hand
-        token ids out (the previous forward's when ``deferred``); raise if a
-        mapped-ring wait timed out so a timed-out step's ids never leave."""
-        error = self._ring_failure
-        if error is None:
-            return
-        self._ring_failure = None
-        raise TimeoutError(
-            f"{error} (handing out {'the previous' if deferred else 'this'} "
-            "step's ids)"
-        )
 
     # --------------------------------------------------------------- drafts
 
@@ -749,7 +590,7 @@ class MuseHostRuntime:
             return view
         views = ring_rt.ring_host_views(rings, self._ring_cache)
         draft_host = ring_rt.ring_draft_slot(views, int(seq))
-        wait = ring_rt.DraftHostWait(rings, int(seq), self.note_ring_failure)
+        wait = ring_rt.HostRingWait(rings, int(seq), rings.read_draft, "draft")
         attach_host_mirror(view, draft_host, wait)
         return view
 

@@ -17,7 +17,7 @@ class HostReady(Protocol):
 # Lets a producer that already writes a step output to pinned host memory (e.g. the
 # gfx1250 single-launch step) skip the per-step device-to-host copy.
 # A step output also written to host memory: id(tensor) -> (weak ref to the
-# tensor, host view, event after which the view is readable). Keyed by id, not
+# tensor, host view, ready handle after which the view is readable). Keyed by id, not
 # by the tensor: a tensor's ``==`` is elementwise, so it cannot be a dict key.
 # An entry is dropped when its tensor is collected; an unregistered tensor is
 # copied D2H as usual.
@@ -143,7 +143,7 @@ class D2HQueue:
         return self._read(self._pending[0])
 
     def _read(self, slot):
-        """``slot``'s output once it is readable: after the mirror's ready event for a
+        """``slot``'s output once it is readable: after the mirror's ready handle for a
         mirrored slot (read in place), after the copy event otherwise."""
         if slot.host is not None:
             slot.host[1].synchronize()
@@ -155,7 +155,7 @@ class D2HQueue:
         """Wait for every pending transfer, then drop its output and source."""
         while self._pending:
             slot = self._pending[0]
-            # Mirrored slots have no copy in flight; wait on the mirror's ready event.
+            # Mirrored slots have no copy in flight; wait on the mirror's ready handle.
             (slot.copy_done if slot.host is None else slot.host[1]).synchronize()
             slot.source = None
             self._pending.popleft()

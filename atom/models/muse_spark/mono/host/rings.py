@@ -67,64 +67,23 @@ def _ring_timeout(rings, kind: str, seq: int) -> TimeoutError:
     )
 
 
-def _fail_wait(wait, rings, kind: str) -> None:
-    error = _ring_timeout(rings, kind, wait.seq)
-    if wait.on_failure is not None:
-        wait.on_failure(error)
-    raise error
+class HostRingWait:
+    """Wait handle for one mapped-host ring sequence number."""
 
+    __slots__ = ("done", "kind", "reader", "rings", "seq")
 
-class VerifyHostWait:
-    """``host_ready`` stand-in for a verify step's mapped host ring slot.
-
-    ``D2HQueue._read`` / ``tokenIDProcessor.recv_async_output`` call
-    ``synchronize()``; the wait polls the ring for both the sampled-id and
-    spec-status mirrors and raises ``TimeoutError`` when the ring did not
-    publish the step (or was closed). ``on_failure`` records the error on the
-    runtime so a deferred hand-out (``settle_outputs``) raises it too."""
-
-    __slots__ = ("done", "on_failure", "rings", "seq")
-
-    def __init__(self, rings, seq, on_failure=None):
+    def __init__(self, rings, seq: int, reader, kind: str) -> None:
         self.rings = rings
         self.seq = int(seq)
-        self.on_failure = on_failure
+        self.reader = reader
+        self.kind = kind
         self.done = False
 
-    def synchronize(self):
+    def synchronize(self) -> None:
         if self.done:
             return
-        rings = self.rings
-        if rings is None:
-            self.done = True
-            return
-        res = None if rings.closed else rings.read_verify(self.seq)
-        if res is None:
-            _fail_wait(self, rings, "verify")
-        self.done = True
-
-
-class DraftHostWait:
-    """``host_ready`` stand-in for a draft step's mapped host ring slot."""
-
-    __slots__ = ("done", "on_failure", "rings", "seq")
-
-    def __init__(self, rings, seq, on_failure=None):
-        self.rings = rings
-        self.seq = int(seq)
-        self.on_failure = on_failure
-        self.done = False
-
-    def synchronize(self):
-        if self.done:
-            return
-        rings = self.rings
-        if rings is None:
-            self.done = True
-            return
-        res = None if rings.closed else rings.read_draft(self.seq)
-        if res is None:
-            _fail_wait(self, rings, "draft")
+        if self.rings.closed or self.reader(self.seq) is None:
+            raise _ring_timeout(self.rings, self.kind, self.seq)
         self.done = True
 
 
@@ -137,8 +96,7 @@ def ring_draft_slot(views, seq: int):
 
 
 __all__ = [
-    "DraftHostWait",
-    "VerifyHostWait",
+    "HostRingWait",
     "mapped_host_rings",
     "output_copy_needed",
     "ring_draft_slot",

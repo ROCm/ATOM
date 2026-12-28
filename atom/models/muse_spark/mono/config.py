@@ -42,6 +42,7 @@ from atom.mono.runtime.deployment import (
     first_refusal,
     resident_grid_refusals,
 )
+from atom.utils import envs
 
 # ---------------------------------------------------------------- model widths
 
@@ -213,6 +214,10 @@ def config_refusal(atom_config, kernel_page: int | None) -> str | None:
         (
             isinstance(max_len, int) and max_len <= MAX_CONTEXT,
             f"max_model_len {max_len} past the {MAX_CONTEXT} the kernels plan for",
+        ),
+        (
+            not envs.ATOM_ENABLE_RELAXED_MTP,
+            "ATOM_ENABLE_RELAXED_MTP set; the step requires strict target verification",
         ),
     ]
     checks += _checkpoint_checks(atom_config.hf_config)

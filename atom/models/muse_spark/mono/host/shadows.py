@@ -6,12 +6,12 @@
 from __future__ import annotations
 
 import logging
+from typing import NamedTuple
 
 import numpy as np
 import torch
 
 from atom.model_engine.token_constraints import has_constraints
-from atom.model_ops import verify_head
 from atom.model_ops.attentions.backends import AttentionMetadataBuilder
 from atom.models.muse_spark.mono._dispatch import (
     MonoDecodeModel,
@@ -46,6 +46,25 @@ def slot_mapping_swa(attn_metadata):
     """The SWA slot mapping the attention builder hangs beside the metadata
     when the hybrid KV layout is on."""
     return getattr(attn_metadata, "slot_mapping_swa", None)
+
+
+class CapturedAttn(NamedTuple):
+    """The persistent attention metadata tensors read off the startup capture
+    metadata: the expanded page tables and the SWA slot mapping."""
+
+    page_tables: torch.Tensor
+    page_tables_swa: torch.Tensor
+    slot_mapping_swa: torch.Tensor
+
+
+def capture_attn(attn_metadata):
+    """The startup capture metadata's persistent tables, or None."""
+    pages = page_tables(attn_metadata)
+    pages_swa = page_tables_swa(attn_metadata)
+    slots_swa = slot_mapping_swa(attn_metadata)
+    if pages is None or pages_swa is None or slots_swa is None:
+        return None
+    return CapturedAttn(pages, pages_swa, slots_swa)
 
 
 def head_input_ids(head):
@@ -174,14 +193,46 @@ def meta_fused_ok(blocks, table, pages_table, slot_swa, ratio, block_size, page_
     )
 
 
-def reads_dense_decode_metadata(runner) -> bool:
-    """Whether the model or its drafter reads the dense decode metadata
-    (``kv_indices`` and the FlyDSL work plan): the attention builder's own rule,
-    read off the same public ``reads_dense_decode_metadata`` attributes."""
-    model = getattr(runner, "model", None)
-    drafter = getattr(runner, "drafter", None)
-    return getattr(model, "reads_dense_decode_metadata", True) or (
-        drafter is not None and getattr(drafter, "reads_dense_decode_metadata", True)
+def draft_plan_ok(plan) -> bool:
+    """Whether a draft block-metadata plan has the fixed bs=1 layout and the
+    metadata tensors the recorded draft launches read."""
+    if not isinstance(plan, dict):
+        return False
+    if (
+        int(plan.get("running_bs", 0)) != 1
+        or int(plan.get("scheduled_bs", 0)) != 1
+        or int(plan.get("T", 0)) != ROWS
+        or int(plan.get("write_ctx_n", 0)) != 1
+        or int(plan.get("entry_tokens", 0)) <= 0
+        or int(plan.get("vocab_max", -1)) < 0
+    ):
+        return False
+    anchor_positions = plan.get("anchor_positions")
+    block_tables = plan.get("block_tables")
+    alloc_dev = plan.get("alloc_dev")
+    next_ids = plan.get("next_ids")
+    positions = plan.get("positions")
+    rows = plan.get("rows")
+    ids_out = plan.get("ids_out")
+    block_positions = plan.get("block_positions")
+    slots = plan.get("slots")
+    ctx_lens = plan.get("ctx_lens")
+    ctx_n = plan.get("ctx_n_tensor")
+    return (
+        ok_1d(anchor_positions, torch.int64, 1)
+        and ok_2d(block_tables, torch.int32)
+        and int(plan.get("block_tables_stride0", -1)) == int(block_tables.stride(0))
+        and int(plan.get("block_tables_cols", 0)) == int(block_tables.shape[1])
+        and ok_1d(alloc_dev, torch.int32, 1)
+        and ok_1d(next_ids, torch.int32, 1)
+        and ok_1d(positions, torch.int64, 1)
+        and (ok_1d(rows, torch.int32, 1) or ok_1d(rows, torch.int64, 1))
+        and ok_1d(ids_out, torch.int32, 1)
+        and ok_strided(block_positions, torch.int64, (1, ROWS), (ROWS, 1))
+        and ok_strided(slots, torch.int64, (1, ROWS), (ROWS, 1))
+        and ok_1d(ctx_lens, torch.int32, 1)
+        and contig(ctx_n, torch.int32, 1)
+        and int(ctx_n.numel()) == 1
     )
 
 
@@ -733,8 +784,7 @@ class ShadowGuard:
         ):
             return False
         if (
-            verify_head.RELAXED_TOP_N > 1
-            or batch.any_logprobs
+            batch.any_logprobs
             or batch.structured_requests
             or batch.required_channel is not None
             or has_constraints(batch)

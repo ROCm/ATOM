@@ -15,6 +15,7 @@ import torch
 from atom.model_ops.verify_head import VerifyHead
 from atom.models.muse_spark.mono import hipmod
 from atom.models.muse_spark.mono.config import ROWS
+from atom.models.muse_spark.mono.host.triton_ops import muse_next_id_kernel
 from atom.models.muse_spark.mono.runner import pack_rows, tp_group
 from atom.models.muse_spark.mono.v2 import lm_head_abi
 from atom.models.muse_spark.mono.v2.rings import (
@@ -27,7 +28,7 @@ from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
-# _muse_next_id_kernel is a scalar program (one request): one warp covers it.
+# muse_next_id_kernel is a scalar program (one request): one warp covers it.
 NEXT_ID_NUM_WARPS = 1
 
 
@@ -42,7 +43,6 @@ class MuseVerifyOutput(NamedTuple):
 class MuseV2VerifyHead(VerifyHead):
     """Drop-in wrapper around ATOM's ArgmaxVerifyHead that runs k_muse_lm_head on bs=1, q=8 greedy steps."""
 
-    samples = False
     supports_lm_head_graph = False
     scheduled_rows_only = True
 
@@ -284,12 +284,6 @@ class MuseV2VerifyHead(VerifyHead):
     def picks(self, rows: int) -> bool:
         return self._fallback.picks(rows)
 
-    def draws_top_p(self, rows: int) -> bool:
-        return bool(self._fallback.samples_top_p(rows))
-
-    def samples_top_p(self, rows: int) -> bool:
-        return self.draws_top_p(rows)
-
     def verify(self, rows: int):
         return self._fallback.verify(rows)
 
@@ -402,7 +396,7 @@ class MuseV2VerifyHead(VerifyHead):
         return 0 <= seed_base <= 0xFFFFFFFFFFFFFFFF
 
     def _fill_fused_meta_args(self, m, meta_plan, verifier) -> bool:
-        """Fill the LmHeadMetaArgs tail for the unified-step capture from a ``DSparkProposer.fused_block_staging_plan`` plan (``_stage_block_fused_kernel``), or return False (caller leaves meta.flags == 0 and keeps the separate launches). Host-only; validates the fixed bs=1 / scheduled_bs=1 / T=8 layout and the row pointers produced by the lm-head launch."""
+        """Fill the LmHeadMetaArgs tail for the unified-step capture from a ``MuseSparkDFlash2.build_block_metadata`` plan (``_stage_block_fused_kernel``), or return False (caller leaves meta.flags == 0 and keeps the separate launches). Host-only; validates the fixed bs=1 / scheduled_bs=1 / T=8 layout and the row pointers produced by the lm-head launch."""
         if not isinstance(meta_plan, dict):
             return False
         if (
@@ -725,14 +719,10 @@ class MuseV2VerifyHead(VerifyHead):
         ):
             verifier = self.verifiers.of(rows)
             if verifier is not None:
-                from atom.models.muse_spark.mono.host.triton_ops import (
-                    _muse_next_id_kernel,
-                )
-
                 next_ids = self.next_ids_buffer(verifier)
                 batch_size = max(int(verifier.batch_size), 1)
                 num_tokens_per_req = max(int(verifier.num_tokens_per_req), 1)
-                _muse_next_id_kernel[(batch_size, 1, 1)](
+                muse_next_id_kernel[(batch_size, 1, 1)](
                     out.token_ids,
                     out.spec_status,
                     next_ids,

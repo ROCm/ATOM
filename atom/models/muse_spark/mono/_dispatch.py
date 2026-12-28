@@ -147,11 +147,6 @@ class MonoDecodeModel(StepOverrideModel, nn.Module):
         if rt is not None:
             rt.startup(self, input_ids, attn_metadata)
 
-    def settle_outputs(self, deferred: bool) -> None:
-        rt = self._mono_rt
-        if rt is not None:
-            rt.settle_outputs(deferred)
-
     def route(self, forward_context, input_ids, intermediate_tensors, inputs_embeds):
         """None when this step is one request's ``ROWS``-row verify, else why
         mono does not take it. Reads host metadata only."""
@@ -203,7 +198,7 @@ class MonoDecodeModel(StepOverrideModel, nn.Module):
         max_seqlen_q = (
             0
             if metadata is None or isinstance(metadata, dict)
-            else int(metadata.max_seqlen_q or 0)
+            else int(metadata.max_seqlen_q)
         )
         key = (int(context.running_bs), max_seqlen_q)
         if key in self.graphs:
