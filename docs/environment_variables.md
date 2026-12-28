@@ -922,14 +922,20 @@ layout selects bytes.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_HIP_BLOCKING_SYNC** | bool | 0 | Model runner workers and P/D send processes ask HIP for `hipDeviceScheduleBlockingSync` on every visible device, so that a host wait on GPU work can sleep instead of spinning a core; it covers every wait in those processes (the relay, the KV send and save threads). Not a guarantee: a device that refuses the flag is logged and keeps spinning, and in a runner worker AITER has already opened the GPU on import when the call runs, so whether queues created before it honour the flag is not verified. |
-| **ATOM_HOST_WAIT_POLL_US** | int (µs) | 0 | `> 0`: background event waits (`atom/utils/host_wait.py`; today only the P/D send relay) poll `query()` with this many µs of sleep in between instead of calling `synchronize()`; `0`, negative or unset: `synchronize()`. A non-integer fails the first wait. The other KV send and save threads keep `synchronize()`. |
+| **ATOM_HIP_BLOCKING_SYNC** | bool | 0 | Model runner workers and P/D send processes ask HIP for `hipDeviceScheduleBlockingSync` on every visible device before their first GPU queue, so that a host wait on GPU work can sleep instead of spinning a core. It covers every wait in those processes: in a runner worker also the per-step device-to-host copy and `torch.cuda.synchronize()`, each of which then wakes by interrupt; in a send process the send threads' waits on their gathers. A request, not a guarantee: a device that refuses it is logged and keeps spinning, and a process that already has a GPU queue keeps spinning although the call succeeds (seen on gfx942; importing AITER creates no queue). |
+| **ATOM_HOST_WAIT_POLL_US** | int (µs) | 0 | `> 0`: background event waits (`atom/utils/host_wait.py`; today only the P/D send relay) poll `query()` with this many µs of sleep in between instead of calling `synchronize()`; `0`, negative or unset: `synchronize()`. Read when the send process starts: a non-integer fails registration. The other KV send and save threads keep `synchronize()`. |
+
+Which one: to stop the P/D send relay thread from spinning a core, use
+`ATOM_HOST_WAIT_POLL_US` (it affects that thread only). `ATOM_HIP_BLOCKING_SYNC`
+also reaches the runner's own per-step waits and the send process's gather
+waits, at the price of an interrupt wake-up on each; with it on, the poll
+setting adds nothing for the relay.
 
 Both are off by default: their effect on host CPU use and the wake-up latency
 they add (up to one poll interval; an interrupt wake for blocking sync) have
-not been measured on GPU. A same-node comparison of the waiting thread's CPU
-use and of time to first token with each switch on and off decides whether
-either becomes the default.
+not been measured end to end. `ATOM_HIP_BLOCKING_SYNC` is not recommended for
+latency-sensitive decode until a same-node comparison of per-step latency
+(time per output token, time to first token) with it on and off exists.
 
 ## P/D concurrent dispatch (late KV)
 

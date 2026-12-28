@@ -24,9 +24,10 @@ def _hip_library():
 
 
 def set_hip_blocking_sync(lib=None) -> bool:
-    """Set hipDeviceScheduleBlockingSync on every visible device, keeping the
-    current one. True if every device took it; raises if the current device
-    cannot be selected again."""
+    """Request hipDeviceScheduleBlockingSync on every visible device, keeping
+    the current one. True if no device refused the call, which does not show
+    the flag took effect: a process that already has a GPU queue keeps spinning.
+    Raises if the current device cannot be selected again."""
     if lib is None:
         lib = _hip_library()
     count, current = ctypes.c_int(), ctypes.c_int()
@@ -60,7 +61,11 @@ def set_hip_blocking_sync(lib=None) -> bool:
             refused,
         )
     else:
-        logger.info("ATOM_HIP_BLOCKING_SYNC: flag set on %d devices", count.value)
+        logger.info(
+            "ATOM_HIP_BLOCKING_SYNC: flag requested on %d devices "
+            "(no effect on a process that already has a GPU queue)",
+            count.value,
+        )
     return not refused
 
 

@@ -863,13 +863,13 @@ def _unsynchronizable():
 def test_ready_is_relayed_only_after_its_forward_completed(
     poll_us, spawnable, monkeypatch
 ):
-    link = link_to(children.echo, monkeypatch)
     completed = threading.Event()
     if poll_us is None:
         forward = SimpleNamespace(synchronize=lambda: completed.wait(30))
     else:
         monkeypatch.setenv("ATOM_HOST_WAIT_POLL_US", poll_us)
         forward = SimpleNamespace(query=completed.is_set, synchronize=_unsynchronizable)
+    link = link_to(children.echo, monkeypatch)
     link.saved({"a": 1})
     link.ready(forward, ["a"])
     link.saved({"b": 2})
@@ -882,6 +882,19 @@ def test_ready_is_relayed_only_after_its_forward_completed(
     link.close()
     assert link._from_child.recv() == ("echo", (sp.STOP, None))
     assert link.proc.exitcode == 0
+
+
+def test_a_bad_poll_interval_fails_registration_before_the_child_starts(
+    spawnable, monkeypatch
+):
+    """Not in the relay thread at the first READY, surfacing a step later."""
+    monkeypatch.setenv("ATOM_HOST_WAIT_POLL_US", "500us")
+    monkeypatch.setattr(sp, "child_main", children.echo)
+    started = []
+    monkeypatch.setattr(sp.StageLink, "_await_bound", started.append)
+    with pytest.raises(ValueError, match="ATOM_HOST_WAIT_POLL_US"):
+        sp.StageLink(SimpleNamespace(label="pd-send-pp0"))
+    assert started == []
 
 
 def test_the_send_process_dies_with_its_stage(spawnable, monkeypatch, tmp_path):
