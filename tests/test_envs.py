@@ -96,6 +96,23 @@ def test_dp_sync_interval_env(monkeypatch, raw, expected):
     assert _get_envs().ATOM_DP_SYNC_INTERVAL == expected
 
 
+@pytest.mark.parametrize("raw, expected", [(None, 3), ("", 3), ("2", 2), ("4", 4)])
+def test_pp_ipc_slots_env(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("ATOM_PP_IPC_SLOTS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_PP_IPC_SLOTS", raw)
+    assert _get_envs().ATOM_PP_IPC_SLOTS == expected
+
+
+@pytest.mark.parametrize("raw", ["1", "0", "-1", "two"])
+def test_pp_ipc_slots_env_rejects(monkeypatch, raw):
+    """A ring needs two slots: one a stage computes from, one the sender fills."""
+    monkeypatch.setenv("ATOM_PP_IPC_SLOTS", raw)
+    with pytest.raises(ValueError, match="ATOM_PP_IPC_SLOTS"):
+        _ = _get_envs().ATOM_PP_IPC_SLOTS
+
+
 class TestEnvsDefaults:
     """Test default values when env vars are NOT set."""
 

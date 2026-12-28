@@ -22,7 +22,7 @@ logger = logging.getLogger("atom")
 
 _HIP_MEMCPY_DEVICE_TO_DEVICE = 3
 _HIP_DEVICE_MALLOC_DEFAULT = 0x0
-SLOTS = 3
+SLOTS = envs.ATOM_PP_IPC_SLOTS  # 3 unless ATOM_PP_IPC_SLOTS says otherwise (>= 2)
 _BANK_KEY = "block_residual"
 # Records per interprocess event before it is replaced (fails at 33).
 EVENT_USES = 16
