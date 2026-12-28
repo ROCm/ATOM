@@ -220,6 +220,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._in_place = False
         # Per copy thread: the stream its in-place packs and unpacks run on.
         self._in_place_tls = threading.local()
+        # Whether a save's in-place packs run beside the forward, on that thread's
+        # own stream (`ATOM_STORE_SAVE_SIDE_STREAM`), and not in its queue. A pack
+        # only reads, and its source is held until the save reports, so unlike an
+        # unpack it needs no place in the forward's order: a load writes blocks
+        # that a pass launched earlier may still read. Behind the passes launched
+        # since, each window waited for them, and the finished request kept its
+        # blocks and its state slot meanwhile. Not for a server whose forward has
+        # persistent kernels (`STAGES_ON_FORWARD_STREAM`).
+        self._saves_beside_forward = envs.ATOM_STORE_SAVE_SIDE_STREAM
         self._next_stats_log_at = 0.0
         self._next_warning_at: dict[str, float] = {}
         self._suppressed_warnings: Counter = Counter()
@@ -712,7 +721,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     def _do_save_req(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
         ss = req.save_spec
         assert ss is not None
-        self._pin_in_place_stream()
+        self._pin_in_place_stream(save=True)
         t_total0 = time.perf_counter()
         chunk = self.chunk_size
         end = len(req.chunk_hashes or b"") // DIGEST_BYTES
@@ -1104,12 +1113,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._in_place_tls.stream = stream
         return stream
 
-    def _pin_in_place_stream(self) -> None:
+    def _pin_in_place_stream(self, *, save: bool = False) -> None:
         """Pin the stream this thread's coming load or save stages on: the
-        forward's, as it is now (None on a side-stream backend). A runner that
-        picks a stream per forward may move on during the transfer; the switch
-        happens between transfers."""
-        self._in_place_tls.pinned = self._forward_stream
+        forward's, as it is now (None on a side-stream backend, and for a save
+        beside the forward). A runner that picks a stream per forward may move on
+        during the transfer; the switch happens between transfers."""
+        self._in_place_tls.pinned = (
+            None if save and self._saves_beside_forward else self._forward_stream
+        )
 
     def _copy_in_place(
         self,
@@ -1133,9 +1144,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         chunk = self.chunk_size
         stream = self._in_place_stream()
         if producer_event is not None:
-            # Also on the forward's stream: it may have changed since the
-            # producer recorded the event, and a same-stream wait is free.
-            stream.wait_event(producer_event)
+            if pack and self._saves_beside_forward:
+                # Here, not in the GPU's queue: a queue that waits for a pass
+                # would hold a hardware slot beside the forward's.
+                producer_event.synchronize()
+            else:
+                # Also on the forward's stream: it may have changed since the
+                # producer recorded the event, and a same-stream wait is free.
+                stream.wait_event(producer_event)
         # Only the window's part of the block table, with token offsets from
         # its first chunk: converting the whole table would cost every window
         # time in proportion to the prompt's length.

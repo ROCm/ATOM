@@ -217,6 +217,10 @@ class FakeStore:
             for k in keys
         ]
 
+    def batch_probe_key(self, keys, lease, replicas):
+        self.calls.append(("probe", list(keys)))
+        return [int(k in self.objects) for k in keys]
+
     def batch_put_from(self, keys, ptrs, sizes, config=None):
         self.calls.append(("put", list(keys)))
         group_ids = None if config is None else list(config.group_ids)
@@ -309,6 +313,7 @@ class FakeStore:
 
     def batch_remove(self, keys, force=False):
         self.calls.append(("batch_remove", list(keys), force))
+        self._maybe_raise("batch_remove")
         return [0 if self.objects.pop(key, None) is not None else -704 for key in keys]
 
     def close(self):
@@ -496,6 +501,13 @@ def test_config_falls_back_to_the_top_level_dict_and_resolves_the_host(monkeypat
     assert cfg.local_hostname == "10.9.9.9"
     assert cfg.metadata == "P2PHANDSHAKE"
     assert cfg.owner_rdma_devices == ("rdma4", "rdma5")
+
+
+def test_config_ask_home_pool_is_a_flag_and_off_by_default():
+    assert parse_mooncake_store_config(_extra()).ask_home_pool is False
+    assert parse_mooncake_store_config(_extra(ask_home_pool=True)).ask_home_pool
+    with pytest.raises(ValueError, match="ask_home_pool must be true or false"):
+        parse_mooncake_store_config(_extra(ask_home_pool="1"))
 
 
 def test_config_per_nic_pools():
@@ -1479,13 +1491,89 @@ def test_lookup_with_per_nic_pools_asks_every_pool(cluster):
     assert [p.paused_until > 0 for p in lookup.backend._pools] == [True, False]
 
 
-def _two_pools(world=2):
+def _two_pools(world=2, **settings):
     pools = {
         "rdma0": {"master": "10.0.0.1:26051", "metadata": METADATA},
         "rdma1": {"master": "10.0.0.1:26151", "metadata": METADATA},
     }
-    extra = _extra(master=None, metadata=None, protocol="rdma", pools=pools)
+    extra = _extra(master=None, metadata=None, protocol="rdma", pools=pools, **settings)
     return MooncakeStoreOffloadScheduler(_config(pp=world, extra=extra))
+
+
+def _exists_calls(cluster, master):
+    """The keys of each lookup `master` was asked, the taint marker left out."""
+    calls = cluster.store_of(master).calls
+    return [args[0][1:] for name, *args in calls if name == "exists"]
+
+
+def _homes(cluster, monkeypatch, *, after=8, every=64, ask_home_pool=True):
+    """Two pools, each stage's chunks in its own, and lookups until the scheduler
+    knows it: 4 chunks a stage are found in one lookup."""
+    monkeypatch.setattr(scheduler_mod, "_HOME_AFTER", after)
+    monkeypatch.setattr(scheduler_mod, "_ASK_ALL_EVERY", every)
+    lookup = _two_pools(ask_home_pool=ask_home_pool)._lookup_client
+    hashes, masters = _hashes(32), ("10.0.0.1:26051", "10.0.0.1:26151")
+    for rank, master in enumerate(masters):
+        _store_chunks(cluster, hashes, range(4), rank=rank, world=2, master=master)
+    for _ in range(-(-after // 4)):
+        assert _completed_lookup(lookup, _seq(0, 32)) == 32
+        assert [len(_exists_calls(cluster, m)[-1]) for m in masters] == [8, 8]
+    return lookup, hashes, masters
+
+
+def test_a_rank_is_asked_only_of_the_pool_its_objects_are_in(cluster, monkeypatch):
+    lookup, _, masters = _homes(cluster, monkeypatch)
+    for seq, hit in ((_seq(0, 32), 32), (_seq(0, 24), 24)):
+        assert _completed_lookup(lookup, seq) == hit
+        for rank, master in enumerate(masters):
+            asked = _exists_calls(cluster, master)[-1]
+            assert len(asked) == hit // CHUNK and set(asked) <= set(
+                cluster.objects[master]
+            )
+    # The renewal before a load too, the one on its own executor included; and a
+    # chunk its home lost is a miss.
+    assert lookup.backend.renew(_seq(0, 32), 8, 32) == 6
+    renewed = [_exists_calls(cluster, m)[-1] for m in masters]
+    assert [len(asked) for asked in renewed] == [3, 3]
+    snapshot = lookup.backend.renew_key_snapshot(_seq(0, 32), 8, 32)
+    assert lookup.backend.renew_keys(snapshot) == 6
+    assert [_exists_calls(cluster, m)[-1] for m in masters] == renewed
+    cluster.objects[masters[1]].popitem()
+    assert _completed_lookup(lookup, _seq(0, 32)) == 24
+
+
+def test_every_pool_is_asked_for_every_key_without_the_setting(cluster, monkeypatch):
+    """`mooncake_store.ask_home_pool` is off by default, whatever was found where."""
+    lookup, _, masters = _homes(cluster, monkeypatch, ask_home_pool=False)
+    asked = [_exists_calls(cluster, m)[-1] for m in masters]
+    assert asked[0] == asked[1] and len(asked[0]) == 8
+    for _ in range(4):
+        assert _completed_lookup(lookup, _seq(0, 32)) == 32
+        assert [_exists_calls(cluster, m)[-1] for m in masters] == asked
+    assert lookup.backend.renew(_seq(0, 32), 8, 32) == 6
+    assert [len(_exists_calls(cluster, m)[-1]) for m in masters] == [6, 6]
+
+
+def test_a_rank_found_in_two_pools_is_asked_of_every_pool_again(cluster, monkeypatch):
+    """Another server may put a rank behind another NIC. The call that asks every
+    pool finds its objects there, and from then on every pool is asked."""
+    lookup, hashes, masters = _homes(cluster, monkeypatch, every=6)
+    _store_chunks(cluster, hashes, range(4), rank=0, world=2, master=masters[1])
+    cluster.objects[masters[0]].clear()
+    hits = [_completed_lookup(lookup, _seq(0, 32)) for _ in range(8)]  # calls 3 to 10
+    assert hits == [0, 0, 0] + [32] * 5
+    assert len(_exists_calls(cluster, masters[1])[-1]) == 8
+    assert len(_exists_calls(cluster, masters[0])[-1]) == 4  # rank 1 is still at home
+
+
+def test_a_rank_whose_home_is_paused_is_asked_of_the_others(cluster, monkeypatch):
+    lookup, _, masters = _homes(cluster, monkeypatch)
+    cluster.store_of(masters[0]).raise_on = "exists"
+    # The call that fails answers nothing for rank 0; then its home is paused, the
+    # other pool says it does not hold the keys, and they are absent, as before.
+    assert _completed_lookup(lookup, _seq(0, 32)) is None
+    assert _completed_lookup(lookup, _seq(0, 32)) == 0
+    assert len(_exists_calls(cluster, masters[1])[-1]) == 8
 
 
 @pytest.mark.parametrize("failure", ["raise", "codes"])
@@ -4838,6 +4926,50 @@ def test_in_place_save_packs_each_window_once(cluster, make_in_place_worker):
         _quiescent(operation),
         *(_safe(operation, index) for index in range(5)),
     }
+
+
+@pytest.mark.parametrize("beside", ["1", "0"])
+def test_a_save_may_run_beside_the_forward_a_load_never(
+    cluster, monkeypatch, make_in_place_worker, beside
+):
+    """`ATOM_STORE_SAVE_SIDE_STREAM`: a save's packs run on the save thread's own
+    stream once their pass is done, which the thread waits for itself. A load
+    writes blocks that a pass launched before it may still read: its unpacks stay
+    behind the forward's launches, on its stream."""
+    monkeypatch.setenv("ATOM_STORE_SAVE_SIDE_STREAM", beside)
+    worker, _gpu, codec, forward = make_in_place_worker(save_slots=8, load_slots=8)
+    monkeypatch.delattr(worker, "_in_place_stream")  # the class's own
+    own = FakeStream()
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: own)
+    worker._forward_stream = forward
+    used = []
+    prepare = codec.prepare_block_id_groups
+
+    def prepared(groups, *, device, stream):
+        used.append(stream)
+        return prepare(groups, device=device, stream=stream)
+
+    monkeypatch.setattr(codec, "prepare_block_id_groups", prepared)
+    fence = SimpleNamespace(done=0)
+    fence.synchronize = lambda: setattr(fence, "done", fence.done + 1)
+
+    request = _save_req(41, 40)
+    worker._do_save_req(request, producer_event=fence)
+    assert worker.get_finished().finished_saving == {request.save_operation}
+    assert len(used) == 3 and set(used) == {own if beside == "1" else forward}
+    if beside == "1":
+        assert fence.done == 3 and not own.waited and not forward.waited
+    else:
+        assert fence.done == 0 and forward.waited == [fence] * 3
+
+    used.clear()
+    worker._do_load_req(_load_req(41, hbm=0, lmc=40, block_ids=list(range(100, 110))))
+    assert used and set(used) == {forward}
+    # The two copies share a thread here: the next save is beside again.
+    used.clear()
+    cluster.objects[MASTER].clear()
+    worker._do_save_req(_save_req(42, 40), producer_event=fence)
+    assert set(used) == {own if beside == "1" else forward}
 
 
 def test_in_place_load_unpacks_each_window_once(cluster, make_in_place_worker):

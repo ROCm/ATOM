@@ -10,6 +10,7 @@ of `test_mooncake_store_offload`, and the state gather as a CPU copy."""
 
 from __future__ import annotations
 
+import random
 import sys
 import threading
 import time
@@ -26,6 +27,8 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     METADATA,
     SLOT,
     FakeGPUConnector,
+    _arm_load,
+    _completed_lookup,
     _completed_match,
     _config,
     _extra,
@@ -34,6 +37,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     _seq,
     aiter_arch,
     cluster,
+    scheduler_clock,
 )
 from wait_helpers import WAIT_S, wait_until
 
@@ -58,6 +62,7 @@ from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store import keys
+from atom.kv_transfer.offload.mooncake_store import scheduler as store_scheduler
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
 from atom.kv_transfer.offload.mooncake_store import taint as taint_mod
 from atom.kv_transfer.offload.mooncake_store.config import (
@@ -71,6 +76,7 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 from atom.kv_transfer.offload.mooncake_store.pool import TransferSlotPool
 from atom.model_engine import state_offload
 from atom.model_engine.prefix_hash import chained_block_hashes
+from atom.model_engine.sequence import OffloadJointRecord
 
 UNIT = 24  # bytes of one PAGE unit
 UNITS = 8
@@ -219,16 +225,67 @@ def test_the_k3_scheduler_takes_the_stores_source_safe_reports(cluster):
         scheduler.close()
 
 
-def test_the_state_tier_renews_synchronously(cluster, monkeypatch, caplog):
-    """A load parked on its renewal would hold the KV leg while the state leg
-    lands, and the request would resume over unfilled KV."""
-    monkeypatch.setenv("ATOM_STORE_ASYNC_RENEW", "1")
-    with caplog.at_level("WARNING", logger="atom"):
-        scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+def _joint_seq(seq_id, num_tokens):
+    seq = _seq(seq_id, num_tokens)
+    seq.offload_joint = OffloadJointRecord()
+    return seq
+
+
+@pytest.mark.parametrize("flag", ["1", "0"])
+def test_a_load_over_the_state_tier_never_parks_on_its_renewal(
+    cluster, scheduler_clock, monkeypatch, flag
+):
+    """Parked, it would hold the KV leg while the state leg lands, and the
+    request would resume over unfilled KV. With the flag the load goes out while
+    the Store is still busy with another call, and the renewal asks for the same
+    keys once the Store is free; without it the scheduler waits for the answer."""
+    monkeypatch.setenv("ATOM_STORE_ASYNC_RENEW", flag)
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    client = scheduler._lookup_client
+    asked = []
+    monkeypatch.setattr(
+        client.backend,
+        "_exists_each",
+        lambda asks, method: [asked.append(keys) for _, keys in asks],
+    )
     try:
         assert scheduler.has_state_tier and not scheduler._async_renew
         assert "build_connector_meta" not in vars(scheduler)
-        assert "ATOM_STORE_ASYNC_RENEW is off" in caplog.text
+        seq = _joint_seq(57, 50)
+        _arm_load(scheduler, seq, hbm=16, lmc=40)
+        scheduler_clock.now += 2.0  # its lookup is old: the leases are renewed
+        if flag == "1":
+            with client.backend_slot.take():
+                [request] = scheduler.build_connector_meta().requests
+                assert not asked
+            wait_until(lambda: asked, "the renewal beside the load")
+        else:
+            [request] = scheduler.build_connector_meta().requests
+        assert request.load_spec is not None and not scheduler._reqs_need_recv
+        [keys_asked] = asked
+        asked.clear()
+        client.backend.renew(seq, 16, 40)
+        assert asked == [keys_asked] and keys_asked
+    finally:
+        scheduler.close()
+
+
+def test_a_failed_renewal_beside_a_load_is_only_logged(
+    cluster, scheduler_clock, monkeypatch, caplog
+):
+    monkeypatch.setenv("ATOM_STORE_ASYNC_RENEW", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+
+    def fail(asks, method):
+        raise RuntimeError("renew boom")
+
+    monkeypatch.setattr(scheduler._lookup_client.backend, "_exists_each", fail)
+    try:
+        _arm_load(scheduler, _joint_seq(57, 50), hbm=16, lmc=40)
+        scheduler_clock.now += 2.0
+        with caplog.at_level("WARNING", logger="atom"):
+            assert len(scheduler.build_connector_meta().requests) == 1
+            wait_until(lambda: "renew boom" in caplog.text, "the renewal's failure")
     finally:
         scheduler.close()
 
@@ -243,6 +300,20 @@ def test_state_stores_loads_and_touches_ride_the_store_metadata(cluster):
         assert meta.state_stores == [("op", [1, 2])]
         assert meta.state_loads == [("7", 11, 0)]
         assert scheduler.build_connector_meta().state_stores == []
+    finally:
+        scheduler.close()
+
+
+def test_superseded_images_ride_the_store_metadata(cluster):
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        assert scheduler.enqueue_state_drops([5, 9])
+        assert scheduler.has_pending_work()
+        meta = scheduler.build_connector_meta()
+        assert meta.state_drops == [5, 9]
+        assert meta.has_work()
+        assert scheduler.build_connector_meta().state_drops == []
+        assert not scheduler.has_pending_work()
     finally:
         scheduler.close()
 
@@ -290,6 +361,11 @@ def test_the_probe_asks_every_holder_at_each_chunk_boundary():
     assert asked == [f"{p}/{h:016x}" for h in hashes for p in prefixes]
     codes = [1, 1, 1, 0, 1, 1, 0, 0]
     assert probe.present(hashes, codes) == [hashes[0], hashes[2]]
+    # Where each holder's keys are, behind five others.
+    behind = ["kv"] * 5 + asked
+    assert [(rank, behind[at]) for rank, at in probe.holder_slices(5)] == [
+        (rank, [f"{p}/{h:016x}" for h in hashes]) for rank, p in zip((2, 3), prefixes)
+    ]
     assert probe.keys(_seq(1, 7, num_tokens=7, cache_seed=-1)) == ([], [])
 
 
@@ -319,6 +395,73 @@ def test_an_image_is_found_in_the_kv_lookups_rpc(cluster, k3_worker):
         ]
         image_keys = [codec.key(h) for h in chain[1::2]]
         assert rpc == [keys.STORE_TAINT_KEY, *kv, *image_keys]
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("coevict", ["0", "1"])
+@pytest.mark.parametrize("homes", [False, True])
+@pytest.mark.parametrize("holders", [(1, 3), (0, 1, 2, 3)])
+def test_a_found_image_is_one_every_holder_stored(
+    cluster, monkeypatch, holders, homes, coevict
+):
+    """What a lookup reports, against what the pools hold. The keys, the part of
+    them each pool is asked for and the codes that come back have to agree on one
+    order: another one reports images whose parts are not there, and says nothing."""
+    monkeypatch.setenv("ATOM_STORE_COEVICT_ORPHANS", coevict)
+    monkeypatch.setattr(store_scheduler, "_HOME_AFTER", 10)
+    monkeypatch.setattr(store_scheduler, "_ASK_ALL_EVERY", 5)
+    masters = [f"10.0.0.1:26{n}51" for n in range(4)]
+    pools = {
+        f"rdma{n}": {"master": m, "metadata": METADATA} for n, m in enumerate(masters)
+    }
+    extra = _extra(
+        master=None, metadata=None, protocol="rdma", pools=pools, ask_home_pool=homes
+    )
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(pp=4, extra=extra))
+    try:
+        _bind_state(scheduler, holders=holders)
+        backend = scheduler._lookup_client.backend
+        probe, namespace = backend.image_probe, scheduler._namespace
+        assert probe.holders == list(holders)
+        seq = _seq(1, 100, num_tokens=100, cache_seed=-1)
+        chunks = prompt_chunk_hashes(seq, CHUNK)
+        kv = [set(keys.chunk_keys(namespace, r, 4, chunks, 0, 12)) for r in range(4)]
+        images, _ = probe.keys(seq)
+        assert len(images) == 12
+        part = {
+            (rank, h): store_k3._image_key(
+                store_k3.state_key_prefixes(namespace, rank, 4, LAYOUT_ID)[0], h
+            )
+            for rank in holders
+            for h in images
+        }
+        rng, alone = random.Random(len(holders)), 0
+        for step in range(40):
+            stored = {key for key in part if rng.random() < 0.8}
+            for rank, master in enumerate(masters):
+                cluster.objects[master] = {
+                    **dict.fromkeys(kv[rank], b"kv"),
+                    **{part[r, h]: b"image" for r, h in stored if r == rank},
+                }
+            for store in cluster.stores:  # each points at its pool's objects
+                store.objects = cluster.objects[store.setup_args[6]]
+                store.calls.clear()
+            assert _completed_lookup(scheduler._lookup_client, seq, "L") == 96
+            want = [h for h in images if all((r, h) in stored for r in holders)]
+            assert backend.take_found_images("L") == want, step
+            asked = [
+                {k for c in store.calls if c[0] == "exists" for k in c[1][1:]}
+                for store in cluster.stores
+            ]
+            everything = set().union(*kv, part.values())
+            if any(keys_asked != everything for keys_asked in asked):
+                alone += 1  # each pool for its own rank's keys, all of them
+                for store, keys_asked in zip(cluster.stores, asked):
+                    rank = masters.index(store.setup_args[6])
+                    own = {part[r, h] for r, h in part if r == rank}
+                    assert keys_asked == kv[rank] | own
+        assert (alone > 25) if homes else not alone
     finally:
         scheduler.close()
 
@@ -388,6 +531,64 @@ def test_a_checkpoint_round_trips_through_the_store(k3_worker):
     assert codec.put(0xABC, [5, 2], on_source_released=lambda: released.append(2))
     assert released == [1, 2]
     assert sum(1 for call in store.calls if call[0] == "put") == puts
+
+
+class TypedBackend(Backend):
+    """A slot of fp32 state between BF16 parts, packed from units of raw bytes."""
+
+    PARTS = ((torch.bfloat16, 6), (torch.float32, 5), (torch.bfloat16, 8))
+
+    def __init__(self) -> None:
+        super().__init__()  # an image is two units, 48 bytes
+        self.parts = [torch.zeros((4, n), dtype=d) for d, n in self.PARTS]
+        self.state = torch.tensor([1.0009765, -3.0e-3, 0.0, 65000.0, 7.0e-6])
+        raw = [torch.arange(6), self.state, torch.arange(8)]
+        flat = torch.cat(
+            [r.to(d).view(torch.uint8) for r, (d, _) in zip(raw, self.PARTS)]
+        )
+        self.units[:2] = flat.view(2, UNIT)
+
+    def state_entry_views(self, slot):
+        return [p[slot] for p in self.parts]
+
+
+@pytest.mark.parametrize("value", [None, 70000.0])
+def test_a_halved_image_comes_back_rounded_once(k3_worker, monkeypatch, value):
+    monkeypatch.setenv("ATOM_STATE_TIER_FP16", "1")
+    backend = TypedBackend()
+    if value is not None:
+        backend.state[3] = value
+        flat = backend.units[:2].reshape(-1)
+        flat[12:32] = backend.state.view(torch.uint8)
+        backend.units[:2] = flat.view(2, UNIT)
+    worker, _, store = k3_worker(backend=backend)
+    codec = worker._state_tier.codec
+    assert (codec.entry_bytes, codec.stored_bytes) == (48, 38)
+    assert codec._lanes.shape[1] == 38
+    stored = codec.put(9, [0, 1])
+    assert codec._free.qsize() == 2
+    if value is not None:  # out of fp16's range: nothing under its key
+        assert not stored and codec.touch(9) is TouchResult.GONE
+        return
+    assert len(store.objects[codec.key(9)]) == 38
+    assert stored and codec.get(9, 2)
+    first, state, last = (p[2] for p in backend.parts)
+    assert torch.equal(first, torch.arange(6).bfloat16())
+    assert torch.equal(last, torch.arange(8).bfloat16())
+    assert torch.equal(state, backend.state.half().float())
+    assert all(p[s].count_nonzero() == 0 for p in backend.parts for s in (0, 1, 3))
+    # Rounding again changes nothing: a state resumed and stored unchanged is kept.
+    assert torch.equal(state.half().float(), state)
+
+
+def test_halved_images_have_keys_of_their_own(monkeypatch):
+    plain = store_k3.stored_layout_id(LAYOUT_ID)
+    monkeypatch.setenv("ATOM_STATE_TIER_FP16", "1")
+    halved = store_k3.stored_layout_id(LAYOUT_ID)
+    assert plain == LAYOUT_ID
+    assert not set(store_k3.state_key_prefixes("ns", 0, 8, plain)) & set(
+        store_k3.state_key_prefixes("ns", 0, 8, halved)
+    )
 
 
 def test_the_tier_unregisters_its_lanes_at_close(k3_worker):
@@ -506,6 +707,30 @@ def test_a_steps_touches_ask_the_store_once(k3_worker):
     worker._touch_inflight[1].result(timeout=WAIT_S)
     assert sum(1 for call in store.calls if call[0] == "exists") == asked + 1
     assert _touch_verdicts(worker) == dict(zip(touches, (True, True, False)))
+
+
+def _drop(worker, hashes):
+    worker._drop_states(SimpleNamespace(state_drops=hashes))
+    # The same thread's next task: the batch, and what follows it, is over.
+    worker._touch_executor.submit(lambda: None).result(timeout=5)
+
+
+def test_a_workers_part_of_a_superseded_image_is_removed(k3_worker, caplog):
+    worker, _backend, store = k3_worker()
+    codec = worker._state_tier.codec
+    assert codec.put(5, [0, 1]) and codec.put(9, [2, 3])
+    _drop(worker, [5])
+    assert codec.key(5) not in store.objects
+    assert codec.key(9) in store.objects
+    # Unforced: an image under a read lease stays for its reader.
+    assert ("batch_remove", [codec.key(5)], False) in store.calls
+    # A Store that fails the call costs nothing but the space.
+    store.raise_on = "batch_remove"
+    with caplog.at_level("WARNING"):
+        _drop(worker, [9])
+    assert codec.key(9) in store.objects
+    assert "stay until the Store evicts them" in caplog.text
+    worker._drop_states(SimpleNamespace())  # a step without any
 
 
 def test_a_hung_store_master_never_holds_the_step_thread(k3_worker, monkeypatch):
@@ -918,6 +1143,116 @@ def test_a_joint_loads_kv_terminal_waits_on_the_poll_for_its_state_leg(
     else:
         assert load.load_operation in failed and load.load_operation not in done
     assert not worker._joint_park.waits_for(load.load_operation)
+
+
+# --- with `ATOM_PP_LOAD_AHEAD`: joint loads settle on the load threads -----------
+
+
+def _dispositions(outputs):
+    """`[(load, state intact)]` of every disposition in `outputs`."""
+    return [
+        (c.operation_id, c.succeeded)
+        for out in outputs
+        for c in out.connector_completions
+        if c.channel == k3_connector.STATE_LOAD_DISPOSITION_CHANNEL
+    ]
+
+
+def _joint_loads(cluster, k3_worker, monkeypatch, n=1):
+    """A worker that settles on its load threads, its pusher, and `n` joint loads
+    with their step's metadata."""
+    monkeypatch.setattr(store_k3, "stages_load_ahead", lambda config: True)
+    worker, _backend, _store = k3_worker()
+    assert worker._state_tier.codec.put(0xABC, [5, 2])
+    loads = [
+        _load_req(f"r{i}", hbm=0, lmc=2 * CHUNK, block_ids=list(range(4)))
+        for i in range(n)
+    ]
+    for load in loads:
+        pusher = _pushing_loader(cluster, worker, load)
+    steps = []
+    for i, load in enumerate(loads):
+        metadata = LMCacheOffloadMetadata()
+        metadata.add_request(load)
+        metadata.state_loads = [(load.req_id, 0xABC, i % 4)]
+        steps.append(metadata)
+    return worker, pusher, [load.load_operation for load in loads], steps
+
+
+@pytest.mark.parametrize("state_ok", [True, False])
+@pytest.mark.parametrize("last", ["state", "kv"])
+def test_ahead_a_joint_load_is_pushed_once_both_legs_landed(
+    cluster, k3_worker, monkeypatch, last, state_ok
+):
+    """No poll runs meanwhile: the stage's RPC thread is inside a forward."""
+    worker, pusher, [load], [step] = _joint_loads(cluster, k3_worker, monkeypatch)
+    codec, gate = worker._state_tier.codec, threading.Event()
+    real_get, real_load = codec.get, worker._do_load_req
+
+    def get(h, slot, deadline=None):
+        assert last == "kv" or gate.wait(30)
+        return real_get(h, slot, deadline=deadline) and state_ok
+
+    def load_kv(req):
+        assert last == "state" or gate.wait(30)
+        real_load(req)
+
+    codec.get, worker._do_load_req = get, load_kv
+    worker.start_load_kv(step)
+    if last == "state":
+        wait_until(
+            lambda: worker._joint_park._need.get(load) == {"state"}, "the KV leg"
+        )
+    else:
+        worker._state_tier.drain()
+    assert pusher.sent == []
+    gate.set()
+    wait_until(lambda: pusher.sent, "the pair's report")
+    [out] = pusher.sent
+    assert (out.finished_loading, out.failed_loading) == (
+        ({load}, set()) if state_ok else (set(), {load})
+    )
+    assert _dispositions([out]) == [(load, state_ok)]
+    assert _poll(worker, 5) == (set(), set())
+
+
+def test_ahead_a_pair_the_heads_pipe_refuses_waits_for_the_poll(
+    cluster, k3_worker, monkeypatch
+):
+    worker, pusher, [load], [step] = _joint_loads(cluster, k3_worker, monkeypatch)
+    refused = []
+    pusher.try_send = refused.append  # None: not taken
+    worker.start_load_kv(step)
+    wait_until(lambda: refused, "the refused push")
+    out = worker.get_finished()
+    assert out.finished_loading == {load} and _dispositions([out]) == [(load, True)]
+    out = worker.get_finished()
+    assert out.finished_loading == set() and _dispositions([out]) == []
+
+
+def test_ahead_loads_start_beside_polls_and_report_once_each(
+    cluster, k3_worker, monkeypatch
+):
+    """The side channel's thread starts loads while the RPC thread polls and the
+    load threads settle: three users of one joint park."""
+    worker, pusher, loads, steps = _joint_loads(cluster, k3_worker, monkeypatch, n=60)
+    polled = []
+    side = threading.Thread(target=lambda: [worker.start_load_kv(s) for s in steps])
+    side.start()
+
+    def reported():
+        polled.append(worker.get_finished())
+        return [
+            load for out in [*pusher.sent, *polled] for load in out.finished_loading
+        ]
+
+    wait_until(lambda: len(reported()) >= len(loads), "every pair's report")
+    side.join()
+    assert sorted(reported(), key=str) == sorted(loads, key=str)
+    assert sorted(_dispositions([*pusher.sent, *polled]), key=str) == sorted(
+        ((load, True) for load in loads), key=str
+    )
+    assert not any(out.failed_loading for out in [*pusher.sent, *polled])
 
 
 def test_a_park_waits_for_a_state_get_that_outlasts_its_window(

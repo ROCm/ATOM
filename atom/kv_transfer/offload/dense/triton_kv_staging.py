@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
 import triton
 import triton.language as tl
+
+from atom.utils import envs
 
 _BLOCK_BYTES = 1024
 # 1024 bytes over two wavefronts is 8 bytes per lane. The tile used to be
@@ -22,6 +25,20 @@ _BLOCK_BYTES = 1024
 # eight warps this used to run, 45 GB/s at 8192x1. Two warps keeps the tile
 # where every other part of this file already assumes it.
 _NUM_WARPS = 2
+
+
+_upload_streams: dict[torch.device, torch.cuda.Stream] = {}
+_upload_streams_lock = threading.Lock()
+
+
+def _upload_stream(device: torch.device) -> torch.cuda.Stream:
+    """The stream every transfer of `device` uploads its tables on, and nothing
+    else runs on."""
+    with _upload_streams_lock:
+        stream = _upload_streams.get(device)
+        if stream is None:
+            stream = _upload_streams[device] = torch.cuda.Stream(device=device)
+        return stream
 
 
 @dataclass(frozen=True)
@@ -313,6 +330,14 @@ def prepare_chunk_major_groups(
     Two H2D uploads, whatever the group count: one int64 tensor of pointers,
     sizes and block ids, and one int32 tile table. ``upload_count`` counts only
     the first, because it is what the connector reports as block-id uploads.
+
+    With ``ATOM_STORE_SAVE_SIDE_STREAM`` they go out on a stream of their own,
+    though the caller's kernels read them on the current one. The tile table takes
+    8 bytes for each KiB moved, so megabytes for a long prompt, and a host copy past
+    512 KiB waits for everything queued on its stream while it keeps that stream
+    from every other thread: on the forward's stream (the KV stores stage there) a
+    load held the launch of the next pass for a whole pass and more. The tables are
+    new storage, so their copies need no place in the caller's order.
     """
 
     device = torch.device(device)
@@ -400,10 +425,17 @@ def prepare_chunk_major_groups(
         ), (job_span, pos_span, num_tiles) in zip(group_slices, tile_spans)
     ]
 
-    metadata = torch.tensor(values, dtype=torch.int64).to(
-        device=device, non_blocking=False
-    )
-    tile_table = tile_table.to(device=device, non_blocking=False)
+    aside = _upload_stream(device) if envs.ATOM_STORE_SAVE_SIDE_STREAM else None
+    with torch.cuda.stream(aside):  # None: the current stream
+        metadata = torch.tensor(values, dtype=torch.int64).to(
+            device=device, non_blocking=False
+        )
+        tile_table = tile_table.to(device=device, non_blocking=False)
+    if aside is not None:
+        # Not handed to the next upload before the reader's kernels are through.
+        reader = torch.cuda.current_stream(device)
+        metadata.record_stream(reader)
+        tile_table.record_stream(reader)
     return PreparedChunkMajorGroups(
         device=device,
         metadata=metadata,

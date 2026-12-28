@@ -67,6 +67,8 @@ class StateOffloadTier:
         self._staging_budget = threading.BoundedSemaphore(max(1, int(staging_lanes)))
         # Loads submitted and not yet reported by `get_finished`.
         self._loads_unreported: set[str] = set()
+        # Called on the load thread once a load's outcome is there to report.
+        self.on_load_settled = None
         self._lock = threading.Lock()
         self._done: set[str] = set()
         self._failed: set[str] = set()
@@ -302,6 +304,8 @@ class StateOffloadTier:
                 self._done.add(req_id)
             else:
                 self._failed.add(req_id)
+        if self.on_load_settled is not None:
+            self.on_load_settled()
 
 
 # Expired parks whose late reports `_JointPark` still recognises.

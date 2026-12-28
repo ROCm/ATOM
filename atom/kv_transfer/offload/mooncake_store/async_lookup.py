@@ -378,6 +378,30 @@ class AsyncStoreLookup(LookupClient):
             )
             return 0
 
+    def renew_unawaited(self, seq, start, end) -> None:
+        """`renew` for a load that goes out in this step, not after the answer.
+
+        The answer never decided the load, but waiting for it held the
+        scheduler thread behind the lookup in the slot and then for its own
+        RPC over every rank's chunks: 20-60 ms a load, in which the running
+        pass can end. The get takes leases of its own; this one covers the
+        chunks its later windows and the later stages read. One that is late,
+        fails or finds the queue full costs a lease, as in `renew`.
+        """
+        future = self.renew_executor.submit(
+            self._renewal_in_slot, self.backend.renewal(seq, start, end)
+        )
+        if future is not None:
+            future.add_done_callback(self._unawaited_renewal_done)
+
+    def _renewal_in_slot(self, renewal):
+        with self.backend_slot.take(renewal=True):
+            return renewal()
+
+    def _unawaited_renewal_done(self, future) -> None:
+        if not future.cancelled() and (exc := future.exception()) is not None:
+            self._warn_failure("lease renewal", "the load went out without it", exc)
+
     def renew_async(self, sid, ident, make_keys):
         """Renew `sid`'s keys on the renewal executor; scheduler thread only.
 

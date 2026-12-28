@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -25,6 +26,9 @@ class _CudaTensor(torch.Tensor):
 
     def to(self, *args, **kwargs):
         return self
+
+    def record_stream(self, stream):
+        self.read_on = stream
 
 
 def _tensor(values, *, dtype=torch.int64):
@@ -59,11 +63,20 @@ def staging(monkeypatch):
         spec.loader.exec_module(module)
 
     uploads = []
+    uploaded_on = []
     launches = []
+    streams = ["the caller's"]
 
     def upload(values, *, dtype):
         uploads.append(tuple(values))
+        uploaded_on.append(streams[-1])
         return _tensor(values, dtype=dtype)
+
+    @contextmanager
+    def on(stream):
+        streams.append(streams[-1] if stream is None else stream)  # as torch's
+        yield
+        streams.pop()
 
     class Kernel:
         def __init__(self, direction):
@@ -91,10 +104,40 @@ def staging(monkeypatch):
         repeat_interleave=torch.repeat_interleave,
         uint8=torch.uint8,
         tensor=upload,
+        cuda=SimpleNamespace(
+            current_stream=lambda device: streams[-1],
+            stream=on,
+            Stream=lambda device: "the uploads'",
+        ),
     )
     module._pack_chunk_major_kernel = Kernel("pack")
     module._unpack_chunk_major_kernel = Kernel("unpack")
-    return SimpleNamespace(module=module, uploads=uploads, launches=launches)
+    return SimpleNamespace(
+        module=module, uploads=uploads, uploaded_on=uploaded_on, launches=launches
+    )
+
+
+@pytest.mark.parametrize("aside", ["1", "0"])
+def test_dense_tables_go_out_beside_the_callers_stream_if_asked(
+    staging, monkeypatch, aside
+):
+    """`ATOM_STORE_SAVE_SIDE_STREAM`: on a stream of their own, held until what the
+    caller launches on its stream has read them; without it, on the caller's."""
+    monkeypatch.setenv("ATOM_STORE_SAVE_SIDE_STREAM", aside)
+    prepared = staging.module.prepare_chunk_major_groups(
+        [_tensor(range(32), dtype=torch.uint8)],
+        [2],
+        [((1,), (0,))],
+        torch.device("cuda:0"),
+    )
+    held = [
+        getattr(t, "read_on", None) for t in (prepared.metadata, prepared.tile_table)
+    ]
+    if aside == "1":
+        assert staging.uploaded_on == ["the uploads'"] and held == ["the caller's"] * 2
+    else:
+        assert staging.uploaded_on == ["the caller's"] and held == [None, None]
+        assert not staging.module._upload_streams
 
 
 def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):

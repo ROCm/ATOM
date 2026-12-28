@@ -239,6 +239,11 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
     def cancel_preadmission(self, seq) -> None:
         self._impl.cancel_preadmission(seq)
 
+    def ask_tier_again(self, seq) -> bool:
+        """Have a waiting request's lookup sent anew; False where no tier can."""
+        callback = getattr(self._impl, "ask_tier_again", None)
+        return bool(callback(seq)) if callable(callback) else False
+
     def close(self) -> None:
         """Close the impl's lookup threads at scheduler teardown (the Mooncake
         Store's)."""
@@ -375,6 +380,11 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
     def enqueue_state_touches(self, hashes) -> bool:
         """State touches for the impl; False when it carries none."""
         callback = getattr(self._impl, "enqueue_state_touches", None)
+        return bool(callback(hashes)) if callback is not None else False
+
+    def enqueue_state_drops(self, hashes) -> bool:
+        """State images for the impl's tier to remove; False when it cannot."""
+        callback = getattr(self._impl, "enqueue_state_drops", None)
         return bool(callback(hashes)) if callback is not None else False
 
     def take_state_touch_verdicts(self) -> dict:

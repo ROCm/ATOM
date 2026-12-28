@@ -53,6 +53,9 @@ class MooncakeStoreOffloadConfig:
     load_pool_mib: int
     save_pool_mib: int
     save_abandon_timeout_s: float
+    # With several pools: lookups and lease renewals ask a rank's own pool alone
+    # once they know it (`scheduler._StoreLookup`), not every pool.
+    ask_home_pool: bool = False
 
     @property
     def load_pool_bytes(self) -> int:
@@ -181,6 +184,9 @@ def parse_mooncake_store_config(
             "mooncake_store.save_abandon_timeout_s",
             values.get("save_abandon_timeout_s", 300.0),
         ),
+        ask_home_pool=_flag(
+            "mooncake_store.ask_home_pool", values.get("ask_home_pool", False)
+        ),
     )
 
 
@@ -289,6 +295,12 @@ def _pools(value: Any) -> dict[str, StorePool]:
             offcfg._strict_text(f"{name}.metadata", pool.get("metadata")),
         )
     return pools
+
+
+def _flag(name: str, value: Any) -> bool:
+    if value is True or value is False:
+        return value
+    raise ValueError(f"{name} must be true or false, got {value!r}")
 
 
 def _choice(name: str, value: Any, choices: tuple[str, ...]) -> str:

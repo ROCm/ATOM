@@ -164,6 +164,11 @@ class KVConnectorSchedulerBase(ABC):
         by default that is cancelling the pending load."""
         self.cancel_pending_load(seq)
 
+    def ask_tier_again(self, seq: Any) -> bool:
+        """Send a waiting request's tier lookup anew; False where that is not
+        possible, or not needed."""
+        return False
+
     def close(self) -> None:
         """Release threads or sockets the connector holds at engine shutdown."""
 
@@ -195,6 +200,11 @@ class KVConnectorSchedulerBase(ABC):
             ``(num_tokens, needs_async_load)``
         """
         ...
+
+    def remote_prefill_pending(self, seq: Any) -> bool:
+        """Whether admitting `seq` loads its prompt's KV with no prefill forward
+        (ATOM_DP_ROBUST): a P/D consumer's lookup answer, without its effects."""
+        return bool((seq.kv_transfer_params or {}).get("do_remote_prefill"))
 
     @abstractmethod
     def build_connector_meta(self) -> ConnectorMetadata:

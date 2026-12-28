@@ -134,7 +134,7 @@ Four rules carry the module:
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
 | `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
-| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
+| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `HalvedImage` (their fp32 parts as fp16 in the Store, `ATOM_STATE_TIER_FP16`), `StoreImageProbe` (image keys asked in the KV lookup), `SupersededImages` (`ATOM_STORE_STATE_DROP_SUPERSEDED`), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
@@ -566,18 +566,30 @@ reverse).
   Servers that place a rank on different NICs -- two on one node, or DP ranks
   -- see each other's objects as hits their workers then miss: the load
   fails, the request recomputes and saves the chunks into its own pool, once
-  per prefix, never with another layout's bytes. Asking each rank's own pool
-  needs the workers' NIC placement in the scheduler (a follow-up).
+  per prefix, never with another layout's bytes.
+  With `mooncake_store.ask_home_pool` (off by default) the scheduler learns
+  where each rank's objects are and asks no other pool: once 256 of them were
+  found, all in one pool, lookups and lease renewals ask that pool alone for
+  the rank's chunks and state image parts. One call in 64 asks every pool
+  again; a rank found in a second pool is asked of all from then on, and one
+  whose own pool is paused or tainted is asked of the others. With a pool for
+  each of eight stages that is an eighth of the keys, whose answers come back
+  as Python lists on threads that share the interpreter with the scheduler.
+  What it can cost: objects another server put behind another NIC are found
+  only by the calls that ask every pool. The lease-free pass of
+  `ATOM_STORE_COEVICT_ORPHANS` always asks every pool.
 - `batch_is_exist` gives each present key a 10 s read lease (master default),
   and only the lease keeps it from eviction; ATOM itself removes objects only
-  with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)
+  with opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)
   and the state tier's retired images (`ATOM_STORE_STATE_DROP_SUPERSEDED`: a
   state image a request resumed from, once its newer image is fresh in the
   Store and no other request of this engine resumed from it; every holding
   worker removes its part, non-force). The use counts are this engine's own, so
   the switch is off with more than one DP rank; several servers of the same
   model and layout on one Store master share the namespace too, and nothing
-  detects that. A request that waits for KV
+  detects that. `ATOM_STATE_TIER_DROP_SUPERSEDED_S` is another rule for the same
+  images, later and for fewer of them (the switch table has it); an engine
+  refuses to start with both. A request that waits for KV
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
@@ -596,7 +608,9 @@ reverse).
   stays parked until its own 1 s timeout. A finished renewal -- judged by
   completion, not by how late the scheduler polls -- a timeout (1 s), an
   executor error, a cancelled renewal, a rejected submission or a renewal
-  still stuck from an earlier load then dispatch the get exactly as above. Polls while parked
+  still stuck from an earlier load then dispatch the get exactly as above. Over a state
+  tier (Kimi-K3) no load parks: with the switch it goes out in the same step and the
+  renewal runs beside it. Polls while parked
   (not steps: the idle drain polls every 1 ms) and each fallback reason are
   counted (`renew_parked`, `renew_fallback_<reason>` in `[OFFLOAD-PERF]`,
   which needs `OFFLOAD_PROFILE=1`). Aborting before the dispatch releases the reservation
@@ -751,6 +765,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
+| `mooncake_store.ask_home_pool` | `false` | With `pools`: lookups and lease renewals ask a rank's own pool alone once they know it, not every pool (see the lookup bullet). |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,
@@ -1795,9 +1810,11 @@ Connector-specific tuning (env):
 | `OFFLOAD_PUBLICATION_TIMEOUT_S` | 5.0 | Finite, nonnegative maximum wait after PAGE or AOS1 submission for session visibility. `0` performs exactly one immediate probe. |
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
-| `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
+| `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. Over a state tier (Kimi-K3) the load does not wait for the renewal but goes out in the same step: parked, it would hold the KV leg while the state leg lands. |
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
-| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
+| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. Not together with `ATOM_STATE_TIER_DROP_SUPERSEDED_S`. |
+| `ATOM_STATE_TIER_DROP_SUPERSEDED_S` | -1 (off) | Mooncake Store state tier only: another rule for the same images. A prompt-end image is removed (non-force) this many seconds after a turn resumed from its successor, not once the successor is stored; an image resumed from more than once, or placed by a ladder or demand rung, stays. It counts only this engine's resumes too: for a namespace one engine uses. The engine refuses to start with both rules. |
+| `ATOM_STORE_SAVE_SIDE_STREAM` | 0 | KV stores only: a save's in-place packs run on a stream of the save thread's own once their pass is done, instead of behind every pass launched since on the forward's stream; a finished request gives its blocks and its state slot back that much sooner. The staging tables of saves and loads (8 bytes for each KiB moved) are then also uploaded on a stream of their own, so a long load does not hold the launch of the next pass. The loads' unpacks stay on the forward's stream, whose order protects what they write over. Not for a server whose forward runs persistent kernels (MiniMax-M3's and DeepSeek-V4.1's mono decode). |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per

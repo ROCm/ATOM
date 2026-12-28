@@ -17,6 +17,8 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
+from itertools import chain
 from typing import Any
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -67,6 +69,11 @@ logger = logging.getLogger("atom")
 # dispatched. Only the lookup's read lease (10 s by default) keeps the chunks
 # from eviction, and a request can wait far longer than that for KV blocks.
 _LOOKUP_REUSE_S = 1.0
+# mooncake_store.ask_home_pool: objects of a rank found in one pool only before that
+# pool alone is asked for the rank's keys, and how often every pool is asked again
+# all the same.
+_HOME_AFTER = 256
+_ASK_ALL_EVERY = 64
 # Store lookups an arrival batch may queue at once (`offer_lookups`).
 _MAX_OFFERS_PER_BATCH = 64
 # ATOM_STORE_COEVICT_ORPHANS: seconds a truncating hole must have been seen
@@ -135,6 +142,13 @@ class _StoreLookup(StoreLookupBase):
     answers only what the unanswered keys cannot change, so a pool that fails
     never makes a hit longer.
 
+    With ``mooncake_store.ask_home_pool`` every pool is asked for a rank's keys
+    only until `_HOME_AFTER` of its objects were found, all in one pool; then
+    that one alone is, and every pool again in one call of `_ASK_ALL_EVERY`
+    (`_ask_homes`). With a pool for each of eight ranks this asks an eighth of
+    the keys, on threads that share the interpreter with the scheduler. A rank
+    whose home cannot be asked is asked of the others.
+
     Each call also asks for the Store's taint marker (:mod:`.taint`). A pool
     that carries it holds nothing from then on, for this scheduler's life, and
     is not asked again; one that cannot say whether it does answers nothing.
@@ -152,6 +166,7 @@ class _StoreLookup(StoreLookupBase):
         namespace: str,
         world: int,
         chunk_tokens: int,
+        ask_home_pool: bool = False,
     ) -> None:
         super().__init__(namespace=namespace, world=world, chunk_tokens=chunk_tokens)
         self._cfg = cfg
@@ -169,6 +184,12 @@ class _StoreLookup(StoreLookupBase):
         # A state tier's images, asked in the same RPC as the chunks
         # (`state_tier.StoreImageProbe`), found ones kept by lookup id.
         self.image_probe = None
+        # `_ask_homes`: whether it is on; per rank, the objects found in each
+        # pool (its place in `_pools`) while every pool was asked; the calls so
+        # far. One call at a time comes here (`AsyncStoreLookup.backend_slot`).
+        self._asks_homes = ask_home_pool and len(self._pools) > 1
+        self._found_in: dict[int, dict[int, int]] = {}
+        self._calls = 0
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
         self._found_lock = threading.Lock()
         # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
@@ -189,6 +210,12 @@ class _StoreLookup(StoreLookupBase):
                 "lease only the hit's chunks and remove the rank objects past a "
                 "hit another rank truncated (hole seen >= %.0fs, not forced)",
                 _COEVICT_HOLE_GRACE_S,
+            )
+        if self._asks_homes:
+            logger.info(
+                "Mooncake Store offload: mooncake_store.ask_home_pool on: a rank "
+                "found in one of the %d pools only is asked of that pool alone",
+                len(self._pools),
             )
 
     def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
@@ -214,7 +241,7 @@ class _StoreLookup(StoreLookupBase):
             return self._lookup_coevict(
                 hashes, chunks, keys, images, image_keys, lookup_id, started
             )
-        merged = self._ask(keys + image_keys)
+        merged = self._ask(keys + image_keys, chunks)
         if merged is None:
             return None
         merged, image_codes = merged[: len(keys)], merged[len(keys) :]
@@ -335,7 +362,7 @@ class _StoreLookup(StoreLookupBase):
         # state images.
         hit_chunks = probe_hit
         lease_keys = self._rank_keys(hashes, 0, hit_chunks) + image_keys
-        leased = self._ask(lease_keys) if lease_keys else []
+        leased = self._ask(lease_keys, hit_chunks) if lease_keys else []
         if leased is None:
             return None
         if hit_chunks:
@@ -525,27 +552,33 @@ class _StoreLookup(StoreLookupBase):
         answer, and its all-or-nothing get fails on a chunk the Store lost.
         A pool that fails is paused as after a lookup.
         """
+        return self.renewal(seq, start, end)()
+
+    def renewal(self, seq: Any, start: int, end: int) -> Callable[[], int]:
+        """`renew` as a call another thread may make: it reads nothing of ``seq``."""
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
+        return functools.partial(self._renew_chunks, hashes, start, end)
+
+    def _renew_chunks(self, hashes: bytes, start: int, end: int) -> int:
         first = int(start) // self._chunk_tokens
         last = min(int(end) // self._chunk_tokens, len(hashes) // DIGEST_BYTES)
         pools = self._pools_to_ask() if first < last else []
         if not pools:
             return 0
         keys = self._rank_keys(hashes, first, last)
-        answers = [a for a in self._exists_on(pools, keys) if a is not None]
-        return sum(1 for codes in zip(*answers) if 1 in codes)
+        return (self._ask(keys, last - first, pools) or []).count(1)
 
     # The two below serve only the asynchronous renewal (ATOM_STORE_ASYNC_RENEW).
     def renew_key_snapshot(self, seq: Any, start: int, end: int) -> tuple[str, ...]:
         """Snapshot keys on the scheduler thread before background renewal."""
-        # `renew`'s range math, repeated so that `renew` stays main's code.
+        # `_renew_chunks`' range math.
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
         first = int(start) // self._chunk_tokens
         last = min(int(end) // self._chunk_tokens, len(hashes) // DIGEST_BYTES)
         return tuple(self._rank_keys(hashes, first, last))
 
     def renew_keys(self, keys: tuple[str, ...]) -> int:
-        answers = self._ask(list(keys)) if keys else None
+        answers = self._ask(list(keys), len(keys) // self._world) if keys else None
         return sum(1 for code in answers or () if code == 1)
 
     def clear_lookup_status(self, lookup_id: str) -> None:
@@ -559,21 +592,36 @@ class _StoreLookup(StoreLookupBase):
         if self._coevict_executor is not None:
             self._coevict_executor.shutdown()
 
-    def _ask(self, keys: list[str]) -> list[int | None] | None:
+    def _ask(
+        self,
+        keys: list[str],
+        chunks: int,
+        pools: list[_PoolLookups] | None = None,
+    ) -> list[int | None] | None:
         """Per key: 1 if a pool holds it, 0 if a pool answered and none holds
         it, None if no pool answered. None when no pool answered any key.
+
+        ``keys`` are every rank's of ``chunks`` chunks (`_rank_keys`), then the
+        image probe's, if any. ``pools``: `_pools_to_ask`, where the caller
+        already has it.
         """
-        return self._ask_each(keys)[0]
+        if self._asks_homes:
+            return self._ask_homes(keys, chunks, pools)
+        return self._ask_each(keys, pools=pools)[0]
 
     def _ask_each(
-        self, keys: list[str], method: str = "exists"
+        self,
+        keys: list[str],
+        method: str = "exists",
+        pools: list[_PoolLookups] | None = None,
     ) -> tuple[list[int | None] | None, list[_PoolLookups], list[list[int] | None]]:
         """`_ask` with the client's ``method`` (`_exists_on`), also returning
         the pools asked and each one's answer (None where it gave none)."""
         answers: list[list[int]] = []
         if any(pool.tainted for pool in self._pools):
             answers.append([0] * len(keys))
-        pools = self._pools_to_ask()
+        if pools is None:
+            pools = self._pools_to_ask()
         per_pool = self._exists_on(pools, keys, method=method) if pools else []
         answers += [answer for answer in per_pool if answer is not None]
         return self._merge(answers), pools, per_pool
@@ -595,6 +643,81 @@ class _StoreLookup(StoreLookupBase):
             return None
         return merged
 
+    # -- mooncake_store.ask_home_pool --------------------------------------
+    def _ask_homes(
+        self,
+        keys: list[str],
+        chunks: int,
+        pools: list[_PoolLookups] | None = None,
+    ) -> list[int | None] | None:
+        """`_ask`, a rank with a home (`_home`) asked of that pool alone."""
+        if pools is None:
+            pools = self._pools_to_ask()
+        self._calls += 1
+        homes = self._calls % _ASK_ALL_EVERY != 0
+        # What each pool is asked for: the rank, where its keys are in `keys`,
+        # and whether no other pool is asked for them.
+        parts: list[list[tuple[int, slice, bool]]] = [[] for _ in pools]
+        for rank, where in self._rank_parts(keys, chunks):
+            home = self._home(rank) if homes else None
+            alone = home is not None and home in pools
+            for asked, pool in zip(parts, pools):
+                if not alone or pool is home:
+                    asked.append((rank, where, alone))
+        asks = [(pool, asked) for pool, asked in zip(pools, parts) if asked]
+        answers = self._exists_each(
+            [
+                (pool, [STORE_TAINT_KEY, *chain(*(keys[at] for _, at, _ in asked))])
+                for pool, asked in asks
+            ]
+        )
+        nobody = 0 if any(pool.tainted for pool in self._pools) else None
+        merged: list[int | None] = [nobody] * len(keys)
+        for (pool, asked), codes in zip(asks, answers):
+            if codes is None:
+                continue
+            taken = 0
+            for rank, where, alone in asked:
+                known = merged[where]
+                part = codes[taken : taken + len(known)]
+                taken += len(known)
+                if not alone:
+                    if found := part.count(1):
+                        found_in = self._found_in.setdefault(rank, {})
+                        index = self._pools.index(pool)
+                        found_in[index] = found_in.get(index, 0) + found
+                elif min(part, default=0) >= 0:
+                    merged[where] = part
+                    continue
+                merged[where] = [
+                    1 if 1 in pair else 0 if 0 in pair else None
+                    for pair in zip(known, part)
+                ]
+        if all(code is None for code in merged):
+            return None
+        return merged
+
+    def _rank_parts(self, keys: list[str], chunks: int) -> list[tuple[int, slice]]:
+        """Each rank with keys among an `_ask`'s ``keys``, and where they are."""
+        parts = []
+        if chunks:
+            parts += [
+                (rank, slice(rank * chunks, (rank + 1) * chunks))
+                for rank in range(self._world)
+            ]
+        images = self._world * chunks
+        if images < len(keys):
+            parts += self.image_probe.holder_slices(images)
+        return parts
+
+    def _home(self, rank: int) -> _PoolLookups | None:
+        """The pool alone to ask for `rank`'s keys, or None: every one."""
+        found = self._found_in.get(rank)
+        if found is None or len(found) != 1:
+            return None
+        ((index, objects),) = found.items()
+        return self._pools[index] if objects >= _HOME_AFTER else None
+
     def _pools_to_ask(self) -> list[_PoolLookups]:
         """The pools neither tainted nor paused, each connected, connecting
         those not yet."""
@@ -610,25 +733,32 @@ class _StoreLookup(StoreLookupBase):
     def _exists_on(
         self, pools: list[_PoolLookups], keys: list[str], method: str = "exists"
     ) -> list[list[int] | None]:
-        """Each pool's codes for ``keys``, concurrently.
+        """Each pool's codes for ``keys``, concurrently (`_exists_each`)."""
+        asked = [STORE_TAINT_KEY, *keys]
+        return self._exists_each([(pool, asked) for pool in pools], method)
+
+    def _exists_each(
+        self, asks: list[tuple[_PoolLookups, list[str]]], method: str = "exists"
+    ) -> list[list[int] | None]:
+        """Each pool's codes for the keys it is asked for, concurrently. The
+        first key of each is the taint marker, which gets no code.
 
         None for a pool that raised or could not say whether it carries the
         taint marker, and all 0 for one that does. A pool that raised or
         answered an error is paused (`pause_lookups`). ``method`` is the client's
         ``exists`` (leasing) or ``probe`` (no lease).
         """
-        asked = [STORE_TAINT_KEY, *keys]
         asked_at = time.monotonic()
         futures = (
             [
                 pool.executor.submit(getattr(pool.client, method), asked)
-                for pool in pools
+                for pool, asked in asks
             ]
-            if all(pool.executor is not None for pool in pools)
+            if all(pool.executor is not None for pool, _ in asks)
             else None
         )
         answers: list[list[int] | None] = []
-        for index, pool in enumerate(pools):
+        for index, (pool, asked) in enumerate(asks):
             try:
                 taint, *codes = (
                     futures[index].result()
@@ -641,7 +771,7 @@ class _StoreLookup(StoreLookupBase):
                     "the Store pool at %s failed a lookup of %d keys; it is not "
                     "asked for %.0fs",
                     pool.pool.master,
-                    len(keys),
+                    len(asked) - 1,
                     pause_lookups(pool, LOOKUP_BACKOFF_S, asked_at),
                     exc_info=exc,
                 )
@@ -658,7 +788,7 @@ class _StoreLookup(StoreLookupBase):
                     pool.pool.master,
                     STORE_TAINT_KEY,
                 )
-                answers.append([0] * len(keys))
+                answers.append([0] * (len(asked) - 1))
                 continue
             errors = [code for code in (taint, *codes) if code < 0]
             if errors:
@@ -718,6 +848,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     # It answers `lookup_ready`, so the scheduler may start its loads early.
     supports_early_load = True
     # Whether a load may park on its lease renewal (`ATOM_STORE_ASYNC_RENEW`).
+    # Where it may not, the load goes out at once and the renewal beside it.
     supports_async_renew = True
 
     def __init__(self, config: Any) -> None:
@@ -731,11 +862,9 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         # time.monotonic() of each request's last lookup; see `_ensure_lookup_pin`.
         self._looked_up_at: dict[str, float] = {}
         self._async_renew = envs.ATOM_STORE_ASYNC_RENEW and self.supports_async_renew
-        if envs.ATOM_STORE_ASYNC_RENEW and not self._async_renew:
-            logger.warning(
-                "%s: ATOM_STORE_ASYNC_RENEW is off, renewing synchronously",
-                self.LABEL,
-            )
+        self._renew_beside_load = (
+            envs.ATOM_STORE_ASYNC_RENEW and not self.supports_async_renew
+        )
         self.cancels_undispatched_loads = self._async_renew
         super().__init__(
             config,
@@ -744,7 +873,11 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             world=world,
             lookup_client=AsyncStoreLookup(
                 _StoreLookup(
-                    cfg, namespace=namespace, world=world, chunk_tokens=cfg.chunk_tokens
+                    cfg,
+                    namespace=namespace,
+                    world=world,
+                    chunk_tokens=cfg.chunk_tokens,
+                    ask_home_pool=cfg.ask_home_pool,
                 )
             ),
             endpoint="masters=" + ",".join(pool.master for pool in cfg.store_masters()),
@@ -779,6 +912,35 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
                 seq, str(seq.id), lambda seq=seq: seq.status == SequenceStatus.WAITING
             ):
                 offered += 1
+
+    def ask_tier_again(self, seq: Any) -> bool:
+        """Drop the answer held for `seq`, which still waits unadmitted, and send its
+        lookup anew. False, changing nothing, when it has no answer to drop: its lookup
+        is out, or its load is.
+
+        A prompt that arrives while the turn before it is being stored is told of the
+        prefix before that one, and the memo keeps the answer for as long as the
+        request waits. A Store answer pins nothing, so there is nothing to give back.
+        """
+        sid = str(seq.id)
+        client = self._lookup_client
+        held = self._lookup_results.get(sid)
+        if (
+            not self._do_load
+            or client is None
+            or sid in self._active_load_operations
+            or (held is not None and held[0] is not seq)
+            or sid in client.pending_ids()
+        ):
+            return False
+        self.cancel_pending_load(seq)
+        self._lookup_results.pop(sid, None)
+        self._forget_tier_hit(sid)
+        self._lookup_defer_since.pop(sid, None)
+        self._perf_bump("lookup_asked_again")
+        # Not taken (a full queue): admission then asks by itself, as for a new request.
+        client.submit(self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq))
+        return True
 
     def _lookup_starting(self, sid: str) -> None:
         # Stamped before asking: the lease runs from the master's answer.
@@ -832,8 +994,12 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         """Renew the leases of tokens ``[start, end)`` now, on this thread.
 
         With ``ATOM_STORE_ASYNC_RENEW`` ``__init__`` binds
-        ``_renew_before_load_async`` instead.
+        ``_renew_before_load_async`` instead, or, where a load cannot park, the
+        renewal is only started here.
         """
+        if self._renew_beside_load:
+            self._lookup_client.renew_unawaited(seq, start, end)
+            return True
         held = self._lookup_client.renew(seq, start, end)
         logger.debug(
             "[OFFLOAD-LOOKUP] seq=%s renewed the leases of tokens [%d, %d): the "

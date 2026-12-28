@@ -644,6 +644,16 @@ def scale_cpu_size_for_pp(cfg, config) -> None:
     if local_layers <= 0 or total_layers <= 0:
         return
 
+    shares = envs.ATOM_OFFLOAD_PP_SHARES
+    if shares:
+        # A stage of a hybrid model holds what its layers' kinds hold, not what
+        # their number says (Kimi-K3.1 at PP8: 1,440 to 2,880 KV bytes a token).
+        if len(shares) != pp_size or min(shares) <= 0:
+            raise ValueError(
+                f"ATOM_OFFLOAD_PP_SHARES needs {pp_size} positive numbers, one a "
+                f"PP stage, got {list(shares)}"
+            )
+        local_layers, total_layers = shares[pp_rank], sum(shares)
     scaled = configured * pp_size * local_layers / total_layers
     try:
         cfg.max_local_cpu_size = scaled
@@ -651,13 +661,14 @@ def scale_cpu_size_for_pp(cfg, config) -> None:
         return
     logger.info(
         "LMCache CPU budget for PP stage %d/%d: %.2fGB -> %.2fGB "
-        "(%d/%d layers; total across stages unchanged at %.2fGB)",
+        "(%g/%g %s; total across stages unchanged at %.2fGB)",
         pp_rank,
         pp_size,
         configured,
         scaled,
         local_layers,
         total_layers,
+        "of ATOM_OFFLOAD_PP_SHARES" if shares else "layers",
         configured * pp_size,
     )
 

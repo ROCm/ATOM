@@ -34,6 +34,8 @@ from typing import Any
 
 import zmq
 
+from atom.utils import envs
+
 logger = logging.getLogger("atom")
 
 
@@ -185,6 +187,12 @@ def stages_push_load_terminals(config) -> bool:
         return False
     leaves = KVConnectorFactory.leaf_connectors(config) or ()
     return any(name == "mooncake_store" for name, _ in leaves)
+
+
+def stages_load_ahead(config) -> bool:
+    """`ATOM_PP_LOAD_AHEAD`, where the stages' load threads can report on their
+    own: a load started beside a forward ends beside it."""
+    return envs.ATOM_PP_LOAD_AHEAD and stages_push_load_terminals(config)
 
 
 class PPKVStatusPusher:

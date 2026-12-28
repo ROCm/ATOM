@@ -5834,6 +5834,23 @@ def test_cpu_budget_split_counts_the_draft_layer_on_the_last_stage(monkeypatch):
     assert budgets[3] < budgets[0]
 
 
+def test_cpu_budget_split_follows_the_shares_it_is_given(monkeypatch):
+    # Kimi-K3.1 at PP8: MB a session a stage. The total does not move.
+    shares = [397, 397, 397, 397, 397, 286, 390, 517]
+    monkeypatch.setenv("ATOM_OFFLOAD_PP_SHARES", ",".join(map(str, shares)))
+    budgets = _budgets(pp_size=8, num_hidden=93, draft_layers=1)
+    assert sum(budgets) == pytest.approx(8 * 256.0)
+    sessions = [budget / share for budget, share in zip(budgets, shares)]
+    assert sessions == pytest.approx([sessions[0]] * 8)
+
+
+@pytest.mark.parametrize("shares", ["1,2,3", "1,1,1,0"])
+def test_cpu_budget_split_refuses_shares_that_are_not_one_a_stage(monkeypatch, shares):
+    monkeypatch.setenv("ATOM_OFFLOAD_PP_SHARES", shares)
+    with pytest.raises(ValueError, match="one a PP stage"):
+        _budgets(pp_size=4, num_hidden=80, draft_layers=None)
+
+
 # ---------------------------------------------------------------------------
 # LMCache engine identity across DP replicas
 # ---------------------------------------------------------------------------

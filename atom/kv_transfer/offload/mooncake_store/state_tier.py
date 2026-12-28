@@ -23,6 +23,8 @@ from concurrent.futures import Future
 
 import torch
 
+from atom.distributed.pp_transport import stages_load_ahead
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import _SAVE_ABANDON_MARGIN_S
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
@@ -249,8 +251,10 @@ class StoreImageProbe:
         hash_block_size: int,
         chunk_tokens: int,
     ) -> None:
+        self.holders = list(holders)
         self._prefixes = [
-            state_key_prefixes(namespace, rank, world, layout_id)[0] for rank in holders
+            state_key_prefixes(namespace, rank, world, layout_id)[0]
+            for rank in self.holders
         ]
         self._hash_block_size = int(hash_block_size)
         self._blocks_per_chunk = int(chunk_tokens) // self._hash_block_size
@@ -273,6 +277,14 @@ class StoreImageProbe:
         hashes = [h for h in chain[step - 1 :: step] if h not in self.skip]
         return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
 
+    def holder_slices(self, start: int) -> list[tuple[int, slice]]:
+        """Each holder's rank, and where its keys are in a list that ends with
+        `keys`' from place `start` on: every `len(holders)`-th of them."""
+        n = len(self.holders)
+        return [
+            (rank, slice(start + i, None, n)) for i, rank in enumerate(self.holders)
+        ]
+
     def present(self, hashes: list[int], codes: list) -> list[int]:
         """The hashes every holder's key is present for."""
         n = len(self._prefixes)
@@ -281,6 +293,85 @@ class StoreImageProbe:
             for i, h in enumerate(hashes)
             if all(code == 1 for code in codes[i * n : (i + 1) * n])
         ]
+
+
+def stored_layout_id(layout_id: str) -> str:
+    """The layout images are stored under: another one for halved images, so a
+    process reads only bytes of the form it writes."""
+    return f"{layout_id}+fp16" if envs.ATOM_STATE_TIER_FP16 else layout_id
+
+
+class HalvedImage:
+    """An image whose fp32 parts are fp16 in the Store and fp32 everywhere else.
+
+    The recurrent state is 90 % of an image and computes in fp32; only what a
+    checkpoint holds is rounded, once for every turn that resumes from it. A value
+    fp16 cannot hold refuses the image: a recompute, never a wrong state."""
+
+    def __init__(self, views: list[torch.Tensor], lanes: int, device) -> None:
+        # (place in the image, place in the stored one, bytes in the image, fp32),
+        # neighbours merged.
+        self.parts: list[tuple[int, int, int, bool]] = []
+        at = stored = 0
+        for view in views:
+            size = view.numel() * view.element_size()
+            wide = view.dtype == torch.float32
+            if wide and (at % 4 or stored % 2):
+                raise ValueError("an fp32 part of the state image is not aligned")
+            taken = size // 2 if wide else size
+            if self.parts and self.parts[-1][3] == wide:
+                a, b, n, _ = self.parts[-1]
+                self.parts[-1] = (a, b, n + size, wide)
+            else:
+                self.parts.append((at, stored, size, wide))
+            at, stored = at + size, stored + taken
+        self.bytes, self.stored_bytes = at, stored
+        self.device = torch.device(device)
+        self.wide = torch.empty((lanes, at), dtype=torch.uint8, device=device)
+        self._tls = threading.local()
+
+    def _run(self, work):
+        if self.device.type != "cuda":
+            return work()
+        with torch.cuda.device(self.device):
+            stream = getattr(self._tls, "stream", None)
+            if stream is None:
+                stream = self._tls.stream = torch.cuda.Stream(self.device)
+            try:
+                with torch.cuda.stream(stream):
+                    return work()
+            finally:
+                # Before the lane is posted or handed on, on every path.
+                stream.synchronize()
+
+    def narrow(self, lane: int, out: torch.Tensor) -> bool:
+        """The packed image of `lane` into `out`; False if fp16 cannot hold it."""
+
+        def work():
+            fits = []
+            for at, to, size, wide in self.parts:
+                src = self.wide[lane, at : at + size]
+                if not wide:
+                    out[to : to + size].copy_(src)
+                    continue
+                half = out[to : to + size // 2].view(torch.float16)
+                half.copy_(src.view(torch.float32))
+                fits.append(torch.isfinite(half).all())
+            return not fits or bool(torch.stack(fits).all())
+
+        return self._run(work)
+
+    def widen(self, lane: int, stored: torch.Tensor) -> None:
+        def work():
+            for at, to, size, wide in self.parts:
+                dst = self.wide[lane, at : at + size]
+                if wide:
+                    half = stored[to : to + size // 2].view(torch.float16)
+                    dst.view(torch.float32).copy_(half)
+                else:
+                    dst.copy_(stored[to : to + size])
+
+        self._run(work)
 
 
 class StoreStateCodec:
@@ -302,6 +393,7 @@ class StoreStateCodec:
         lanes: int = STATE_LANES,
         on_unsettled_put: Callable[[str], None] | None = None,
         load_refusal: Callable[[], str | None] | None = None,
+        halved: HalvedImage | None = None,
     ) -> None:
         self._backend = backend
         self._staged = staged
@@ -313,8 +405,17 @@ class StoreStateCodec:
         self._group_prefix = group_prefix
         self._on_unsettled_put = on_unsettled_put
         self._load_refusal = load_refusal
+        if halved is not None and halved.bytes != self.entry_bytes:
+            raise ValueError(
+                f"the state's views hold {halved.bytes} bytes, an image "
+                f"{self.entry_bytes}"
+            )
+        self._halved = halved
+        self._warned_range = False
+        # What the Store holds of an image; the lanes are what it reads and writes.
+        self.stored_bytes = halved.stored_bytes if halved else self.entry_bytes
         self._lanes = torch.empty(
-            (int(lanes), self.entry_bytes), dtype=torch.uint8, device=device
+            (int(lanes), self.stored_bytes), dtype=torch.uint8, device=device
         )
         client.register(self._lanes.data_ptr(), self._lanes.numel())
         self._free: queue.SimpleQueue[int] = queue.SimpleQueue()
@@ -400,9 +501,13 @@ class StoreStateCodec:
             # bytes would go out under this key, found by every instance.
             self._free.put(lane)
             return False
-        blob = _DeviceBlob(self._lanes[lane])
+        halved = self._halved
+        blob = _DeviceBlob((halved.wide if halved else self._lanes)[lane])
+        fits = True
         try:
             self._staged.pack_units(self._backend, unit_ids, blob)
+            if halved is not None:
+                fits = halved.narrow(lane, self._lanes[lane])
         except BaseException:
             # A failed pack drained the device: nothing reads or writes the lane.
             self._free.put(lane)
@@ -410,12 +515,21 @@ class StoreStateCodec:
         # `pack` synchronized its stream: the units are no longer read.
         if on_source_released is not None:
             on_source_released()
+        if not fits:
+            self._free.put(lane)
+            if not self._warned_range:
+                self._warned_range = True
+                logger.warning(
+                    "Mooncake Store state tier: a state image holds values fp16 "
+                    "cannot (ATOM_STATE_TIER_FP16); such images are not stored"
+                )
+            return False
         clock = store_client.CallClock()
         try:
             [code] = self._client.put(
                 [key],
                 [self._lanes[lane].data_ptr()],
-                [self.entry_bytes],
+                [self.stored_bytes],
                 group_ids=[self._group(h)],
             )
         except store_client.CallRefused:
@@ -440,7 +554,7 @@ class StoreStateCodec:
         clock = store_client.CallClock()
         try:
             [code] = self._client.get(
-                [self.key(h)], [self._lanes[lane].data_ptr()], [self.entry_bytes]
+                [self.key(h)], [self._lanes[lane].data_ptr()], [self.stored_bytes]
             )
         except store_client.CallRefused:
             self._free.put(lane)
@@ -449,16 +563,20 @@ class StoreStateCodec:
             # A get's late RDMA writes only this lane, never the owners'.
             self._retire(lane, "a get raised")
             raise
-        if code != self.entry_bytes:
+        if code != self.stored_bytes:
             self._settle(lane, code, clock.seconds())
             return False
         if self._past(deadline, h, "load"):
             # The engine may have handed the slot to another request.
             self._free.put(lane)
             return False
+        image = self._lanes[lane]
         try:
+            if self._halved is not None:
+                self._halved.widen(lane, image)
+                image = self._halved.wide[lane]
             self._staged.unpack(
-                _DeviceBlob(self._lanes[lane]), self._backend.state_entry_views(slot)
+                _DeviceBlob(image), self._backend.state_entry_views(slot)
             )
         finally:
             # `unpack` synchronized, or drained the device before raising.
@@ -542,6 +660,14 @@ class MooncakeStoreStateConnector(
         self._touch_executor = DaemonExecutor("state-touch")
         self._touch_queue: list = []
         self._touch_inflight: tuple[list, Future] | None = None
+        # `ATOM_PP_LOAD_AHEAD`: joint loads settle on the load threads too, and
+        # start beside a forward. Guards the joint park; taken before `_lock`.
+        self._settles_on_load_threads = stages_load_ahead(config)
+        self._park_lock = threading.RLock()
+        # ATOM_STATE_TIER_DROP_SUPERSEDED_S: removal batches out, on the touches'
+        # thread; no step waits for one.
+        self._drops_inflight: list[Future] = []
+        self._warned_drop_failure = False
         # ATOM_STORE_STATE_DROP_SUPERSEDED: one remove batch at a time on its
         # own thread (touches never wait behind it); hashes asked while one is
         # out ride the next, up to `_REMOVE_QUEUE_CAP` (the rest are left to
@@ -602,12 +728,14 @@ class MooncakeStoreStateConnector(
             )
 
     def _store_calls_done(self) -> bool:
-        # A touch still inside `exists`, or the remove batch still inside the
-        # Store, keeps the client open.
+        # A touch still inside `exists`, or a removal still inside the Store,
+        # keeps the client open.
         inflight = self._touch_inflight
         remove = self._remove_inflight
-        return (inflight is None or inflight[1].done()) and (
-            remove is None or remove.done()
+        return (
+            (inflight is None or inflight[1].done())
+            and (remove is None or remove.done())
+            and all(drop.done() for drop in self._drops_inflight)
         )
 
     def _stop_client_users(self) -> bool:
@@ -717,6 +845,76 @@ class MooncakeStoreStateConnector(
                 exc_info=failure,
             )
 
+    def _build_state_tier(self, transfer_tensors) -> None:
+        super()._build_state_tier(transfer_tensors)
+        if self._settles_on_load_threads and self._state_tier is not None:
+            self._state_tier.on_load_settled = self._push_settled_loads
+
+    def start_load_kv(self, metadata) -> None:
+        self._drop_states(metadata)
+        with self._park_lock:
+            super().start_load_kv(metadata)
+
+    def get_finished(self):
+        with self._park_lock:
+            return super().get_finished()
+
+    def _report_load_terminal(self, req, ok: bool) -> None:
+        super()._report_load_terminal(req, ok)
+        if self._settles_on_load_threads:
+            self._push_settled_loads()
+
+    def _push_settled_loads(self) -> None:
+        """On a load thread: settle the joint loads as `get_finished` does, and
+        push those whose two legs have landed to the PP head. The next poll may
+        be a whole forward away, or behind one waiting for the stage before."""
+        with self._park_lock, self._lock:
+            pusher, tier = self._load_terminal_pusher, self._state_tier
+            if pusher is None:
+                return  # the poll reports them
+            state = (set(), set()) if tier is None else tier.get_finished()
+            done, failed = self._settle_joint(
+                self._done_load, self._failed_load, *state
+            )
+            self._done_load, self._failed_load = set(), set()
+            if not done and not failed:
+                return  # each waits for its other leg
+            # A terminal and its disposition go in one message (the aggregator
+            # reads them together), so what waits here goes along.
+            out = KVConnectorOutput(
+                finished_loading=done,
+                failed_loading=failed,
+                connector_completions=self._connector_completions,
+            )
+            self._emit_load_dispositions(out)
+            if pusher.try_send(out):
+                self._connector_completions = set()
+            else:  # the head's pipe is full: the next poll's
+                self._done_load, self._failed_load = done, failed
+
+    def _drop_states(self, metadata) -> None:
+        """Remove this worker's part of the step's superseded images, off the
+        step thread. One that stays (leased, or a failed call) is left to the
+        Store's eviction."""
+        hashes = getattr(metadata, "state_drops", None)
+        if not hashes or self._state_tier is None:
+            return
+        codec = self._state_tier.codec
+        drop = self._touch_executor.submit(codec.remove_many, hashes)
+        drop.add_done_callback(self._drop_done)
+        self._drops_inflight = [f for f in self._drops_inflight if not f.done()]
+        self._drops_inflight.append(drop)
+
+    def _drop_done(self, future: Future) -> None:
+        exc = None if future.cancelled() else future.exception()
+        if exc is not None and not self._warned_drop_failure:
+            self._warned_drop_failure = True
+            logger.warning(
+                "Mooncake Store state tier: removing superseded state images "
+                "failed; they stay until the Store evicts them",
+                exc_info=exc,
+            )
+
     def _send_touches(self) -> None:
         if self._touch_inflight is not None or not self._touch_queue:
             return
@@ -755,8 +953,17 @@ class MooncakeStoreStateConnector(
             return NullStateCodec()
         device = self._codec.device
         key_prefix, group_prefix = state_key_prefixes(
-            self._namespace, rank, world, layout_id
+            self._namespace, rank, world, stored_layout_id(layout_id)
         )
+        halved = None
+        if envs.ATOM_STATE_TIER_FP16:
+            halved = HalvedImage(backend.state_entry_views(0), STATE_LANES, device)
+            logger.info(
+                "Mooncake Store state tier: fp32 state stored as fp16, %.1f of "
+                "%.1f MiB an image",
+                halved.stored_bytes / (1 << 20),
+                halved.bytes / (1 << 20),
+            )
         # Never allocates: the lanes are on its device, so it packs in place.
         staged = StagedTransfer(device, staging_buffer_bytes=entry_bytes)
         return StoreStateCodec(
@@ -769,6 +976,7 @@ class MooncakeStoreStateConnector(
             device=device,
             on_unsettled_put=self._distrust_store,
             load_refusal=lambda: self._load_refusal(self._client),
+            halved=halved,
         )
 
 
@@ -780,13 +988,23 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     # Neither has run under a joint KV-and-state load.
     supports_early_load = False
     _supports_early_block_release = False
-    # A parked renewal would hold the KV leg while the state leg lands.
+    # A parked renewal would hold the KV leg while the state leg lands: with
+    # `ATOM_STORE_ASYNC_RENEW` the load goes out and the renewal beside it.
     supports_async_renew = False
     # When this step's first state transfer was enqueued, just after the engine
     # pinned its units or committed its slot: where their reclaim clocks start.
     _state_dispatched_at: float | None = None
     # ATOM_STORE_STATE_DROP_SUPERSEDED's policy (`bind_block_manager`).
     _superseded: SupersededImages | None = None
+
+    def __init__(self, config) -> None:
+        super().__init__(config)
+        self._pending_state_drops: list[int] = []
+
+    def enqueue_state_drops(self, hashes) -> bool:
+        """Superseded images for every worker to remove its part of."""
+        self._pending_state_drops.extend(int(h) for h in hashes)
+        return True
 
     def _save_stall_s(self) -> float:
         # Under the Store's own abandon window, not LMCache's pin timeout.
@@ -808,8 +1026,10 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def has_pending_work(self) -> bool:
         policy = self._superseded
-        return super().has_pending_work() or (
-            policy is not None and policy.has_removes()
+        return (
+            super().has_pending_work()
+            or bool(self._pending_state_drops)
+            or (policy is not None and policy.has_removes())
         )
 
     def build_connector_meta(self):
@@ -821,6 +1041,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             meta.state_dispatched_at = self._state_dispatched_at
             meta.state_dispatch_clock = monotonic_clock_id()
         self._state_dispatched_at = None
+        meta.state_drops, self._pending_state_drops = self._pending_state_drops, []
         return meta
 
     def bind_block_manager(self, block_manager) -> None:
@@ -864,7 +1085,12 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             for rank in range(ranks)
         ]
         probe = StoreImageProbe(
-            self._namespace, world, holders, spec.layout_id, hbs, chunk
+            self._namespace,
+            world,
+            holders,
+            stored_layout_id(spec.layout_id),
+            hbs,
+            chunk,
         )
         self._lookup_client.backend.image_probe = probe
         if self._superseded is not None:

@@ -521,6 +521,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         for connector in self._connectors:
             connector.cancel_preadmission(seq)
 
+    def ask_tier_again(self, seq: Any) -> bool:
+        """Have the offload tier look `seq`'s prefix up anew."""
+        ask = getattr(self._prefetch_tier(), "ask_tier_again", None)
+        if not callable(ask) or not ask(seq):
+            return False
+        self._load_winner.pop(seq.id, None)
+        return True
+
     def _sub_methods(self, name: str) -> list:
         """Bound `name` of every sub-connector that implements it."""
         methods = (getattr(c, name, None) for c in self._connectors)
@@ -861,6 +869,12 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         if c is None:
             return False
         return bool(c.enqueue_state_touches(hashes))
+
+    def enqueue_state_drops(self, hashes) -> bool:
+        """State images to remove, to the sub hosting the tier; False if none
+        does or it cannot."""
+        enqueue = getattr(self._state_tier_sub(), "enqueue_state_drops", None)
+        return bool(enqueue(hashes)) if enqueue is not None else False
 
     def take_state_touch_verdicts(self) -> dict:
         """`{hash: resident}` from the tier sub; empty if none."""
