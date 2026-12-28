@@ -207,6 +207,9 @@ def serve_remote_tp_ranks(engine_args) -> int:
     config.parallel_config.tensor_parallel_size_local = local
     config.parallel_config.tensor_parallel_rank = start
 
+    worker_env = gpu_worker_env(
+        rccl_spans_nodes=True, keep_gtt=config.keeps_gtt_across_nodes
+    )
     ctx = get_mp_context()
     procs = []
     for rank in ranks:
@@ -230,7 +233,7 @@ def serve_remote_tp_ranks(engine_args) -> int:
                 "is_remote": True,
             },
         )
-        with scoped_env(**gpu_worker_env(rccl_spans_nodes=True)):
+        with scoped_env(**worker_env):
             proc.start()
         procs.append(proc)
     logger.info("TP ranks %d-%d started for the engine at %s", start, ranks[-1], ip)

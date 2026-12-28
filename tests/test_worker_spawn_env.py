@@ -6,6 +6,7 @@ and the three places that spawn GPU workers, each driven with a fake process
 that records the environment at ``start()`` instead of spawning one."""
 
 import ctypes
+import logging
 import multiprocessing
 import os
 import pickle
@@ -114,18 +115,12 @@ GTT, USERPTR = ("0", "0"), ("1", None)
 
 @pytest.fixture
 def rdma_nic(monkeypatch):
-    """Sets whether this node has an RDMA NIC RCCL may use, and its GPU."""
+    """Sets whether this node has an RDMA NIC RCCL may use."""
     for name in ("NCCL_IB_DISABLE", "NCCL_NET"):
         monkeypatch.delenv(name, raising=False)
 
-    chip_info = ModuleType("aiter.jit.utils.chip_info")
-    for name in ("aiter", "aiter.jit", "aiter.jit.utils"):
-        monkeypatch.setitem(sys.modules, name, ModuleType(name))
-    monkeypatch.setitem(sys.modules, chip_info.__name__, chip_info)
-
-    def set_nic(present, gfx="gfx950"):
+    def set_nic(present):
         monkeypatch.setattr(pci_topology, "has_active_rdma_device", lambda: present)
-        chip_info.get_gfx_runtime = lambda: gfx
 
     set_nic(True)
     return set_nic
@@ -194,8 +189,22 @@ def test_workers_whose_rccl_may_cross_nodes_over_rdma_keep_userptr(rdma_nic):
     assert _host_backing() == GTT
     rdma_nic(False)
     assert _host_backing(rccl_spans_nodes=True) == GTT
-    rdma_nic(True, gfx="gfx1250")
-    assert _host_backing(rccl_spans_nodes=True) == GTT
+
+
+@pytest.mark.parametrize(
+    "userptr, nic, warns", [(None, True, True), ("0", True, True), (None, False, False)]
+)
+def test_a_group_over_nodes_left_on_gtt_is_told_what_to_set(
+    monkeypatch, rdma_nic, caplog, userptr, nic, warns
+):
+    """Its first collective over the NIC fails, naming neither switch."""
+    monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
+    rdma_nic(nic)
+    if userptr is not None:
+        monkeypatch.setenv(USERPTR_VAR, userptr)
+    keep_gtt = userptr is None
+    assert _host_backing(rccl_spans_nodes=True, keep_gtt=keep_gtt) == GTT
+    assert (f"Set {USERPTR_VAR}=1" in caplog.text) is warns
 
 
 @pytest.mark.parametrize(
@@ -312,6 +321,7 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
     config = SimpleNamespace(
         enable_dwdp=dwdp,
         rccl_spans_nodes=spans,
+        keeps_gtt_across_nodes=False,
         parallel_config=SimpleNamespace(data_parallel_size=8),
     )
     manager = manager_cls(None, 2, "pkg.ModelRunner", config)
@@ -357,10 +367,52 @@ def test_config_says_whether_rccl_spans_nodes(
     assert Config.rccl_spans_nodes.fget(config) is spans
 
 
+@pytest.mark.parametrize(
+    "changed, keeps",
+    [
+        ({}, True),
+        ({"gfx": "gfx950"}, False),
+        ({"is_multinode_tp": False}, False),
+        ({"tensor_parallel_size": 4}, False),
+        ({"model_type": "qwen3"}, False),
+        ({"method": "mtp"}, False),
+        ({"mono": "0"}, False),
+    ],
+)
+def test_only_the_persistent_decode_kernels_group_keeps_gtt(
+    monkeypatch, changed, keeps
+):
+    """An eviction can hang it; every other group over nodes needs the NIC."""
+    of = {
+        "gfx": "gfx1250",
+        "is_multinode_tp": True,
+        "tensor_parallel_size": 8,
+        "model_type": "deepseek_v41_text",
+        "method": "dspark",
+        "mono": "1",
+    } | changed
+    chip_info = ModuleType("aiter.jit.utils.chip_info")
+    chip_info.get_gfx_runtime = lambda: of["gfx"]
+    for name in ("aiter", "aiter.jit", "aiter.jit.utils"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, chip_info.__name__, chip_info)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", of["mono"])
+    config = SimpleNamespace(
+        is_multinode_tp=of["is_multinode_tp"],
+        tensor_parallel_size=of["tensor_parallel_size"],
+        hf_config=SimpleNamespace(model_type=of["model_type"]),
+        speculative_config=SimpleNamespace(method=of["method"]),
+    )
+    assert Config.keeps_gtt_across_nodes.fget(config) is keeps
+
+
 # -- tp_multinode, a worker node's TP ranks -------------------------------
 
 
-def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(monkeypatch, rdma_nic):
+@pytest.mark.parametrize("keep_gtt, backing", [(False, USERPTR), (True, GTT)])
+def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(
+    monkeypatch, rdma_nic, keep_gtt, backing
+):
     import atom.config
 
     store = dist.TCPStore("127.0.0.1", 0, is_master=True)
@@ -370,7 +422,11 @@ def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(monkeypatch, rdma
         "local_proc_num": 4,
         "engine_id": "e",
         "env": {},
-        "args": (SimpleNamespace(parallel_config=SimpleNamespace()),),
+        "args": (
+            SimpleNamespace(
+                parallel_config=SimpleNamespace(), keeps_gtt_across_nodes=keep_gtt
+            ),
+        ),
         "handle": None,
         "runner": "pkg.ModelRunner",
         "kv_output_addrs": [None] * 8,
@@ -392,7 +448,7 @@ def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(monkeypatch, rdma
     with stubbed_aiter():
         assert tp_multinode.serve_remote_tp_ranks(args) == 0
     assert recorder.xfer_at_start == [XFER_NEVER] * 4
-    assert recorder.host_backing_at_start == [USERPTR] * 4
+    assert recorder.host_backing_at_start == [backing] * 4
     assert XFER not in os.environ
 
 

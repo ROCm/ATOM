@@ -3004,6 +3004,25 @@ class Config:
             self.is_multinode_tp or dp_local < pc.data_parallel_size
         )
 
+    @property
+    def keeps_gtt_across_nodes(self) -> bool:
+        """Whether a TP group over nodes may run DeepSeek-V4.1's persistent
+        decode kernel on gfx1250, which a queue eviction can hang: DSpark at
+        TP8, the one group over nodes it serves
+        (`deepseek_v41/mono/gfx1250/config.py`)."""
+        if not (
+            self.is_multinode_tp
+            and self.tensor_parallel_size == 8
+            and self.hf_config.model_type == "deepseek_v41_text"
+            and self.speculative_config is not None
+            and self.speculative_config.method == "dspark"
+            and envs.ATOM_MONO_ENABLE
+        ):
+            return False
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        return get_gfx_runtime() == "gfx1250"
+
     def _check_multinode_tp(self) -> None:
         if self._tp_node_slice() == (None, 0):
             return

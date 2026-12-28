@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import traceback
 from collections.abc import Callable
@@ -673,11 +674,19 @@ class RDMAWeightReceiverMixin:
                 refusal=None if refusal is None else WeightReloadRefused(refusal),
             )
         except RDMAStreamOutOfStep as exc:
+            hint = ""
+            if os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0":
+                hint = (
+                    " (a NIC cannot register this worker's buffers at "
+                    "HSA_USERPTR_FOR_PAGED_MEM=0: for a trainer on another node "
+                    "start ATOM with 1)"
+                )
             logger.error(
-                "%s: left RDMA weight group %s, which has to be joined again: %s",
+                "%s: left RDMA weight group %s, which has to be joined again: %s%s",
                 self.label,
                 group_name,
                 exc,
+                hint,
             )
             raise
         weight_group.pending_version = version

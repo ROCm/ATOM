@@ -548,7 +548,10 @@ class AsyncIOProcManager:
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
 
         config = args[0]
-        worker_env = gpu_worker_env(rccl_spans_nodes=config.rccl_spans_nodes) | (
+        worker_env = gpu_worker_env(
+            rccl_spans_nodes=config.rccl_spans_nodes,
+            keep_gtt=config.keeps_gtt_across_nodes,
+        ) | (
             dwdp_worker_env(config.parallel_config.data_parallel_size)
             if config.enable_dwdp
             else {}

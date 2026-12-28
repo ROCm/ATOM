@@ -1343,7 +1343,14 @@ def test_a_trainer_gone_mid_stream_breaks_it_off_at_the_timeout(monkeypatch):
     assert worker.destroyed == [group] and not worker._rdma_groups
 
 
-def test_a_peer_whose_broadcast_failed_leaves_the_group_too(monkeypatch):
+@pytest.mark.parametrize("userptr, hinted", [("0", True), ("1", False)])
+def test_a_peer_whose_broadcast_failed_leaves_the_group_too(
+    monkeypatch, caplog, userptr, hinted
+):
+    """And the log names the switch under which no NIC takes its buffers."""
+    monkeypatch.setattr(receiver.logger, "propagate", True)
+    monkeypatch.setenv("HSA_USERPTR_FOR_PAGED_MEM", userptr)
+
     def peer_left(tensor, src=0, group=None, async_op=False):
         raise RuntimeError("peer left the broadcast")
 
@@ -1352,6 +1359,7 @@ def test_a_peer_whose_broadcast_failed_leaves_the_group_too(monkeypatch):
     with pytest.raises(receiver.RDMAStreamOutOfStep, match="peer left"):
         worker.receive_weights_rdma("g", 1)
     assert len(worker.destroyed) == 1 and not worker._rdma_groups
+    assert ("HSA_USERPTR_FOR_PAGED_MEM=0" in caplog.text) is hinted
 
 
 # ── joining the group ──────────────────────────────────────────────────────

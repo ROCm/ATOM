@@ -172,23 +172,20 @@ def _rccl_may_use_rdma() -> bool:
     """Whether RCCL can pick an RDMA NIC on this node. It picks its transport
     when a communicator is built, long after a worker's environment is fixed,
     so this reads what the choice depends on: an ACTIVE device, and no setting
-    that turns RCCL's IB transport off. Not on gfx1250, where a queue eviction
-    can hang DeepSeek-V4.1's persistent decode kernel."""
+    that turns RCCL's IB transport off."""
     # atom.utils imports this module.
     from atom.utils.pci_topology import has_active_rdma_device
 
-    if (
-        os.environ.get("NCCL_IB_DISABLE", "0") not in ("", "0")
-        or os.environ.get("NCCL_NET", "").lower() == "socket"
-        or not has_active_rdma_device()
-    ):
-        return False
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    return get_gfx_runtime() != "gfx1250"
+    return (
+        os.environ.get("NCCL_IB_DISABLE", "0") in ("", "0")
+        and os.environ.get("NCCL_NET", "").lower() != "socket"
+        and has_active_rdma_device()
+    )
 
 
-def gpu_worker_env(*, rccl_spans_nodes: bool = False) -> dict[str, str | None]:
+def gpu_worker_env(
+    *, rccl_spans_nodes: bool = False, keep_gtt: bool = False
+) -> dict[str, str | None]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
@@ -199,8 +196,10 @@ def gpu_worker_env(*, rccl_spans_nodes: bool = False) -> dict[str, str | None]:
     Where the worker's RCCL collectives reach another node
     (``rccl_spans_nodes``, `Config.rccl_spans_nodes`) and may go through an
     RDMA NIC, pinned allocations keep userptr backing instead: the NIC cannot
-    register GTT, and the first such collective fails in ``ibv_reg_mr``. A
-    value the launcher set for either switch wins.
+    register GTT, and the first such collective fails in ``ibv_reg_mr``. Not
+    where a queue eviction can hang the decode (``keep_gtt``,
+    `Config.keeps_gtt_across_nodes`): the launcher has to choose there, and a
+    warning says so. A value the launcher set for either switch wins.
 
     Without ``ROCPROFILER_REGISTER_LIBRARY`` and
     ``HSA_TOOLS_ROCPROFILER_V1_TOOLS``: with rocprofiler-sdk (ROCm 10.3), a
@@ -218,10 +217,21 @@ def gpu_worker_env(*, rccl_spans_nodes: bool = False) -> dict[str, str | None]:
     # Select GTT by default and when the launcher only disables userptr.
     # With an explicit SVM setting alone, keep ROCr's userptr default:
     # injecting userptr=0 can select SVM pointers that KFD rejects for AQL.
-    if svm is None and userptr is None and rccl_spans_nodes and _rccl_may_use_rdma():
+    over_rdma = rccl_spans_nodes and _rccl_may_use_rdma()
+    if svm is None and userptr is None and over_rdma and not keep_gtt:
         userptr = "1"
     elif svm is None and userptr in (None, "0"):
         userptr = svm = "0"
+    if over_rdma and userptr == "0":
+        logger.warning(
+            "This group spans nodes and its GPU workers start with %s=0: an RDMA "
+            "NIC cannot register their pinned memory, and the first collective "
+            "over it fails. Set %s=1 (a GPU queue eviction can then stall decode, "
+            "or hang DeepSeek-V4.1's persistent kernel on gfx1250), or keep RCCL "
+            "off the NIC with NCCL_IB_DISABLE=1.",
+            _USERPTR_FOR_PAGED_MEM_ENV,
+            _USERPTR_FOR_PAGED_MEM_ENV,
+        )
     if userptr is not None:
         env[_USERPTR_FOR_PAGED_MEM_ENV] = userptr
     if svm is not None:
