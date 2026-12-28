@@ -191,6 +191,31 @@ def test_a_pass_writes_at_most_once_a_second_and_when_all_gates_open(
     assert _gates(registry) == {"kv_blocks": 1.75}
 
 
+def test_unchanged_gates_are_settled_only_when_a_write_is_due(clock, monkeypatch):
+    monkeypatch.setattr("atom.metrics.summed_counters.WRITE_INTERVAL_S", 1.0)
+    registry = CollectorRegistry()
+    metrics = SchedulerMetrics(admission=True, registry=registry)
+    metrics.report_gates(["kv_blocks"])
+    clock[0] += 0.5
+    metrics.report_gates(["kv_blocks"])  # the first write
+    settled = []
+    report = metrics._gate_integral.report
+    monkeypatch.setattr(
+        metrics._gate_integral,
+        "report",
+        lambda keys, now: settled.append(now) or report(keys, now),
+    )
+    for _ in range(3):
+        clock[0] += 0.25
+        metrics.report_gates(["kv_blocks"])
+    assert settled == []
+    metrics.report_gates(["max_num_seqs"])  # other gates: the old one is settled
+    clock[0] += 0.25
+    metrics.report_gates([])
+    assert _gates(registry) == {"kv_blocks": 1.25, "max_num_seqs": 0.25}
+    assert not metrics.charging_gates
+
+
 # -- one stop per pass, by reason ------------------------------------------
 
 
@@ -322,6 +347,28 @@ def test_an_admission_the_step_budget_takes_back_stops_for_token_budget(monkeypa
     sched.schedule()
     assert seq in sched.waiting
     assert _stops(registry) == {"token_budget": 1}
+
+
+def test_a_taken_back_admission_is_judged_from_where_its_chunk_started(monkeypatch):
+    """A cost target that covers the step's tokens from 0 but not from 40."""
+    sched, registry = _sched()
+    seq = _seq(48)
+    looks = []
+
+    def below_resume(*args):
+        looks.append(args)
+        if len(looks) == 1:
+            return False
+        seq.num_cached_tokens = 40  # what the allocation resumed at
+        sched._balance_token_weight, sched._balance_min_tokens = 0, 0
+        sched._tick_cost, sched._tick_cost_limit = 0.0, 64 * 64 / 2
+        return True
+
+    monkeypatch.setattr(sched, "_waits_below_resume", below_resume)
+    sched.add(seq)
+    sched.schedule()
+    assert seq in sched.waiting and seq.num_cached_tokens == 0
+    assert _stops(registry) == {"cost_limit": 1}
 
 
 @pytest.mark.parametrize(

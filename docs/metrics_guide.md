@@ -205,8 +205,9 @@ rank's next pass.
 Only the base `Scheduler` exports these series, every reason from zero. The
 disaggregated `PrefillScheduler` and `DecodeScheduler` run their own loops and
 export none; a PP stage past the head exports zeros, as only the head admits.
-Each pass costs a few assignments and one scan of `waiting` to its first waiting
-request (longer on a decode with parked loads ahead of it).
+A pass that leaves a request waiting costs one scan of `waiting` to its first
+waiting request (longer on a decode with parked loads ahead of it) and the list
+of closed gates, 0.8 us at full seats; with none waiting, one condition.
 
 ### GPU forward timing
 

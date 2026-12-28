@@ -4137,14 +4137,15 @@ class Scheduler:
                 seq, seq.num_cached_tokens, chunk, seq.replay_until
             ):
                 # A replayed hit that cannot pass its hit this step waits too.
-                self._take_back_admission(seq)
-                self.waiting.appendleft(seq)
+                # Named first: the take-back resets where its chunk starts.
                 stop_reason = self._budget_stop(
                     num_batched_tokens,
                     seq.num_cached_tokens,
                     prefill_budget,
                     atomic_prefill,
                 )
+                self._take_back_admission(seq)
+                self.waiting.appendleft(seq)
                 break
 
             self._assert_positive_prefill_chunk(chunk, num_new_tokens, budget_remaining)
@@ -4187,10 +4188,9 @@ class Scheduler:
 
         # Admission is complete; decode spends the pages protected above.
         self.block_manager.reserved_decode_blocks = 0
-        # One look for a waiter left behind, before the parked loads come back.
-        behind = self._waiting_head(self.waiting)
-        counted = self._count_admission_stop(stop_reason, behind, set_aside_reasons)
-        head = self._waiting_head(prefix_waiters) or behind
+        # Before the parked loads come back: they are no waiters.
+        if self.waiting or set_aside_reasons or self.metrics.charging_gates:
+            self._record_admission_end(stop_reason, prefix_waiters, set_aside_reasons)
         if skipped_waiting_requests:
             logger.debug(
                 "Re-adding %d skipped requests back to waiting queue.",
@@ -4201,7 +4201,6 @@ class Scheduler:
             # Keep deferred requests in arrival order while bounded lookahead
             # admits independent work without extending their deadlines.
             self.waiting.extendleft(reversed(prefix_waiters))
-        self._report_gates(head, (counted, *set_aside_reasons))
 
         if self._num_parked_remote_kv > 0 and self._schedule_tick % 1000 == 0:
             logger.info(
@@ -4497,19 +4496,21 @@ class Scheduler:
             return "cost_limit"
         return "prefill_delay" if self.delay_factor > 0 else "other"
 
-    def _count_admission_stop(
+    def _record_admission_end(
         self,
         stop_reason: str | None,
-        behind: Sequence | None,
+        prefix_waiters: Iterable[Sequence],
         set_aside_reasons: Iterable[str],
-    ) -> str | None:
-        """One stop for a pass that leaves a request waiting: where it stopped if
-        a request still waits `behind` that, else the first set-aside reason."""
+    ) -> None:
+        """A pass's one stop and its closed gates. The stop: where admission ended
+        if a request still waits behind that, else the first set-aside reason."""
+        behind = self._waiting_head(self.waiting)
         if stop_reason is None or behind is None:
             stop_reason = next(iter(set_aside_reasons), None)
         if stop_reason is not None:
             self.metrics.record_admission_stop(stop_reason)
-        return stop_reason
+        head = self._waiting_head(prefix_waiters) or behind
+        self._report_gates(head, (stop_reason, *set_aside_reasons))
 
     def count_pp_inflight_stop(self) -> None:
         """A PP head pass skipped at the in-flight cap: a `pp_inflight` stop if a
@@ -4530,14 +4531,10 @@ class Scheduler:
     def _waiting_head(self, seqs: Iterable[Sequence]) -> Sequence | None:
         """The first of `seqs` still waiting for admission; a parked
         load was admitted already, and a drain's end is no gate (`_held_back`)."""
-        return next(
-            (
-                seq
-                for seq in seqs
-                if seq.status == SequenceStatus.WAITING and not self._held_back(seq)
-            ),
-            None,
-        )
+        for seq in seqs:
+            if seq.status == SequenceStatus.WAITING and not self._held_back(seq):
+                return seq
+        return None
 
     def _report_gates(
         self, head: Sequence | None, reasons: Iterable[str | None]

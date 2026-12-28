@@ -204,6 +204,12 @@ def test_the_runners_poll_reads_the_last_forwards_device_parts():
     assert values(registry)["gpu_forward"] == 2.0
 
 
+def test_the_runner_installs_its_forward_metrics_after_the_warmup():
+    source = inspect.getsource(runner_module.ModelRunner.__init__)
+    warmup = source.index("self._maybe_warmup()")
+    assert source.index("self._init_forward_metrics(config)") > warmup
+
+
 @pytest.mark.parametrize("pp_size, timer", [(1, 1), (2, 0), (2, 1)])
 def test_a_runner_installs_its_stages_metrics(monkeypatch, pp_size, timer):
     monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", str(timer))

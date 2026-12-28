@@ -74,9 +74,9 @@ class TimeIntegral:
         self._since: float | None = None
 
     @property
-    def charging(self) -> bool:
-        """Whether the last report named a key, still charged until the next."""
-        return bool(self._keys)
+    def keys(self) -> tuple[str, ...]:
+        """What the last report named, still charged until the next."""
+        return self._keys
 
     def report(self, keys: Iterable[str], now: float) -> dict[str, float]:
         """Hold `keys` from `now`; return the seconds charged to each key held
@@ -250,14 +250,23 @@ class SchedulerMetrics:
         """Written by the pass's `report_gates`."""
         self._admission_sums.add(self._admission_stops[reason])
 
+    @property
+    def charging_gates(self) -> bool:
+        """Whether the last report named a gate, still charged until the next."""
+        return bool(self._gate_integral.keys)
+
     def report_gates(self, closed: Iterable[str]) -> None:
         """The admission gates closed now, none when no request waits; the time
-        since the last report goes to each gate closed then."""
+        since the last report goes to each gate closed then. The same gates
+        again are settled only when a write is due."""
         closed = tuple(closed)
         sums = self._admission_sums
-        if not closed and not self._gate_integral.charging and not sums.unwritten:
+        unchanged = closed == self._gate_integral.keys
+        if unchanged and not closed and not sums.unwritten:
             return
         now = time.perf_counter()
+        if closed and unchanged and not sums.due(now):
+            return
         for gate, seconds in self._gate_integral.report(closed, now).items():
             sums.add(self._gate_seconds[gate], seconds)
         sums.write_due(now, force=not closed)
