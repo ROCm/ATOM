@@ -481,10 +481,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """Drop everything a failed sync left on this rank.
 
         Its writes cannot be rolled back. EngineCore keeps serving fenced
-        until a sync rewrites every parameter, which rewrites and relays out
-        every expert as well, so no relayout entry is kept for it: one kept
-        would let a later sync's shard complete an expert slice whose other
-        shard came from this one.
+        until a sync rewrites every parameter this model takes in one, and
+        relays out every expert among them, so no relayout entry is kept for
+        it: one kept would let a later sync's shard complete an expert slice
+        whose other shard came from this one.
         """
         scope = self._active_sync_scope or self._weight_update_scope
         state = self._weight_scope_states[scope]
@@ -625,6 +625,8 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         module, param_name, param = param_to_module[atom_name]
         whole = self._packed_shards_of(atom_name, param_to_module)
         if self._synced_by_module(module, param_name, tensor, shard_id):
+            # A module that holds only some of the packed shards names them.
+            whole = getattr(module, "synced_shards", whole)
             self._sync.credit_part(param, shard_id, whole)
             return "updated"
         weight_loader = getattr(module, "weight_loader", None)
@@ -1713,8 +1715,8 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
 
         *require_full* is the engine's word that its weights were not whole
         when the sync began -- an earlier one failed, or was abandoned between
-        buckets -- and then only a sync that rewrote every parameter makes them
-        whole again.
+        buckets -- and then only a sync that rewrote every parameter this
+        model takes in one makes them whole again.
         """
         sync = self._sync
         self._relayout_rewritten_experts()

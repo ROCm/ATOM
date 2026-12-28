@@ -2819,7 +2819,7 @@ class CoreManager:
                 f"{self.label}: DP rank(s) {missing} did not answer {cmd!r} "
                 f"within {timeout}s, so whether they wrote the stream is "
                 f"unknown; they stay fenced until a later sync rewrites every "
-                f"parameter"
+                f"parameter this model takes in one"
             )
         if missing:
             if cmd in WEIGHT_UPDATE_UTILITY_CMDS:

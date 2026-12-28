@@ -196,9 +196,10 @@ class AsyncLLMEngine(LLMEngine):
         The number of tensors each engine wrote, in DP-rank order. Raises if
         an engine failed or refused the stream, or did not answer within
         *timeout*; on a timeout whether it wrote the stream is unknown, and
-        the engine stays fenced until a sync rewrites every parameter. The
-        default waits as long as the engines do: they answer once their
-        runners have decided the stream, however long it takes.
+        the engine stays fenced until a sync rewrites every parameter this
+        model takes in one (its adapters alone, where it carries LoRA
+        adapters). The default waits as long as the engines do: they answer
+        once their runners have decided the stream, however long it takes.
         """
         replies = self.core_mgr.broadcast_utility_command_sync(
             RECEIVE_WEIGHTS_RDMA_CMD,

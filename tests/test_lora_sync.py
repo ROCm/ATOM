@@ -263,6 +263,23 @@ def test_a_full_sync_is_whole_only_with_every_adapter():
         _sync(runner, partial, require_full=True)
 
 
+def test_an_adapter_on_one_of_two_packed_projections_is_whole_without_the_other():
+    """``targets`` may name one projection of a fused pair: a full sync, which
+    lifts the fence after a failed one, then has no other half to wait for."""
+    model, sent = _model(), _adapters()
+    fused = model.layers[0].attn.wqkv_a
+    fused.lora_A = LoRAFactor(RANK, HIDDEN, {0: Placement((RANK, HIDDEN))})
+    fused.lora_B = LoRAFactor(Q_RANK + HEAD_DIM, RANK, {0: Placement((Q_RANK, RANK))})
+    ours = {name: tensor for name, tensor in sent.items() if ".wkv." not in name}
+    runner = _Runner(model)
+    assert _sync(runner, ours, require_full=True) == len(ours)
+    with pytest.raises(WeightReloadRefused, match=r"takes a shard id in \[0\]"):
+        _sync(runner, sent, require_full=True)
+    del ours["layers.0.attn.wq_a.lora_B.weight"]
+    with pytest.raises(RuntimeError, match="wqkv_a.lora_B.weight"):
+        _sync(runner, ours, require_full=True)
+
+
 def test_a_wrong_shape_is_refused_before_anything_is_written():
     """A rank the engine was not started with: named by the last tensor."""
     model, sent = _model(tp_size=1), _adapters()
