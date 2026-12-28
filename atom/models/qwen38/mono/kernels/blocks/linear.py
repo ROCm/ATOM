@@ -502,7 +502,7 @@ def _res_prefetch(k, p, b):
 
 def _rs_prefetch(k, p, b, ps):
     """``row_scale``: the f32 scales of pass ``ps``'s four output rows (packed order: ``_items``' columns)."""
-    e = fx.min(fx.Int32(ps * THREADS) + k.tid, fx.Int32(p.out_quads - 1))
+    e = fx.min(fx.Int32(ps * THREADS) + pin_v(k.tid), fx.Int32(p.out_quads - 1))
     f4 = e % 4
     r = rsrc(k.args[p.row_scale])
     rows = [fx.min(b * p.g + (e // 4) % p.g, fx.Int32(p.n_rg - 1))]
