@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 from aiter.dist.parallel_state import get_tp_group
+from aiter.ops.flydsl.iod_locality import is_placed
 
 from atom.config import get_current_atom_config
 from atom.model_ops.eplb_comm import (
@@ -28,7 +29,6 @@ from atom.model_ops.eplb_policy import (
     physical_load_to_logical_load,
 )
 from atom.model_ops.eplb_swap import SwapPolicy
-from atom.model_ops.iod_placement import is_placed
 from atom.utils import envs
 
 try:

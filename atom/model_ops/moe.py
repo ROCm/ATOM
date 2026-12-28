@@ -15,11 +15,13 @@ from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.ops.flydsl.iod_locality import is_placed
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import (
     interleave_gate_up_rows,
     moe_shuffle_scale,
     moe_shuffle_weight,
+    moe_shuffle_weight_scale,
 )
 from aiter.ops.topk import _FLYDSL_HERD_MAX_M, _FLYDSL_HERD_MIN_M, _FLYDSL_USE_HERD
 from torch import nn
@@ -83,7 +85,6 @@ from atom.model_ops.fused_moe.routed_rows import (
 )
 from atom.model_ops.fused_moe.shared_expert_dispatch import remap_topk_to_dispatch
 from atom.model_ops.fused_moe.shared_expert_staging import SharedExpertStaging
-from atom.model_ops.iod_placement import is_placed, moe_shuffle_weight_scale
 from atom.model_ops.topK import (
     init_aiter_topK_meta_data,
     is_rocm_aiter_fuse_routed_scaling_factor,
