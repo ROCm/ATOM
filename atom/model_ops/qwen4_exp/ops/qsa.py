@@ -23,6 +23,8 @@ Source provenance:
   without changing the other model's implementation.
 """
 
+from __future__ import annotations
+
 import torch
 import triton
 import triton.language as tl
@@ -1925,6 +1927,7 @@ def qsa_paged_mqa_logits(
     row_starts: torch.Tensor | None = None,
     allow_flydsl: bool = False,
     compressed_k_scale: torch.Tensor | None = None,
+    flydsl_scorer: aiter_qsa.QsaPagedMqaLogitsFlydsl | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score compressed key groups.
 
@@ -2035,34 +2038,35 @@ def qsa_paged_mqa_logits(
         and head_dim >= 16
     )
     use_mfma = q.shape[0] > 256 and contiguous and head_dim >= 16
-    # AITER owns the complete FlyDSL support contract. Keep ATOM's native
-    # stacked decode policy, and ask the public dispatcher only for supported
-    # prefill batches; all other geometries retain the native scorers below.
-    if (
-        not use_stacked
-        and use_mfma
-        and allow_flydsl
-        and aiter_qsa.qsa_paged_mqa_logits_supports_flydsl(
-            q, compressed_k_cache, page_table, compress_ratio
-        )
-    ):
-        return aiter_qsa.qsa_paged_mqa_logits(
-            q,
-            compressed_k_cache,
-            page_table,
-            token_to_request,
-            query_positions,
-            context_lens,
-            compress_ratio=compress_ratio,
-            score_divisor=divisor,
-            max_columns=max_columns,
-            row_starts=row_starts,
-            allow_flydsl=True,
-            compressed_k_scale=compressed_k_scale,
-        )
+    # A layer binding owns static capability; standalone operator calls bind
+    # here. Unsupported calls stay on ATOM's native kernels, not AITER Triton.
+    scorer = None
+    if not use_stacked and use_mfma and allow_flydsl and key_fmt == _FMT_BF16:
+        scorer = flydsl_scorer
+        if scorer is None:
+            scorer = aiter_qsa.bind_qsa_paged_mqa_logits_flydsl(
+                q, compressed_k_cache, compress_ratio
+            )
+        elif (
+            scorer.cache is not compressed_k_cache
+            or scorer.compress_ratio != compress_ratio
+        ):
+            scorer = None
 
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     visible_groups = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
+    if scorer is not None and scorer(
+        q,
+        page_table,
+        token_to_request,
+        query_positions,
+        context_lens,
+        float(divisor),
+        logits,
+        visible_groups,
+        row_starts,
+    ):
+        return logits, visible_groups
     if use_stacked:
         _scorer_stacked[(row_programs, min(triton.cdiv(columns, bn), column_programs))](
             q,
@@ -2331,6 +2335,7 @@ def qsa_select_paged_groups(
     max_seq_len: int | None = None,
     allow_flydsl: bool = False,
     compressed_k_scale: torch.Tensor | None = None,
+    flydsl_scorer: aiter_qsa.QsaPagedMqaLogitsFlydsl | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Score and select: `[tokens, block_topk]` group ids, and the token width
     `qsa_expand_block_indices` must emit for them.
@@ -2364,6 +2369,7 @@ def qsa_select_paged_groups(
             row_starts=row_starts,
             allow_flydsl=allow_flydsl,
             compressed_k_scale=compressed_k_scale,
+            flydsl_scorer=flydsl_scorer,
         )
         top_k_per_row_prefill(
             logits,
@@ -2396,6 +2402,7 @@ def qsa_select_paged_tokens(
     max_seq_len: int | None = None,
     allow_flydsl: bool = False,
     compressed_k_scale: torch.Tensor | None = None,
+    flydsl_scorer: aiter_qsa.QsaPagedMqaLogitsFlydsl | None = None,
 ) -> torch.Tensor:
     """Score, select and expand in one call: `[tokens, width]` token ids
     (see `qsa_selection_widths` for the width)."""
@@ -2424,6 +2431,7 @@ def qsa_select_paged_tokens(
         max_seq_len=max_seq_len,
         allow_flydsl=allow_flydsl,
         compressed_k_scale=compressed_k_scale,
+        flydsl_scorer=flydsl_scorer,
     )
     return qsa_expand_block_indices(
         groups,

@@ -10,24 +10,30 @@ pins SGLang v0.5.23. The plugin's full-attention backend imports the 0.5.23
 kernel layout (`sglang.kernels.ops.attention.kv_indices` and friends), so this
 integration requires SGLang 0.5.23; upstream recognizes `qwen4_exp`, and the recognition patch adds only
 the MTP draft-arch and HC-width adapters.
-FlyDSL QSA prefill scoring requires an AITER build with
-[ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083) (`db870a851` or later)
-and [ROCm/aiter#9730](https://github.com/ROCm/aiter/pull/9730). The latter provides
-`aiter.ops.qsa.qsa_paged_mqa_logits_supports_flydsl`; source revision
-`83162fe9a301c8311cfb3ac3c2d82388fd303eec` provides this API. A build with #8083
-alone is insufficient for the opted-in FlyDSL scorer. Native scorer imports
-and calls with `allow_flydsl=False` do not access that optional API.
+The bundled AITER must provide the QSA sparse-prefill APIs from
+[ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083) (`db870a851` or later),
+including `qsa_sparse_prefill`, `qsa_sparse_prefill_widths`, and
+`qsa_sparse_prefill_supports_selection`, and the scorer capability/binding APIs
+from [ROCm/aiter#9730](https://github.com/ROCm/aiter/pull/9730):
+`aiter.ops.qsa.qsa_paged_mqa_logits_supports_flydsl` and
+`bind_qsa_paged_mqa_logits_flydsl`. The attention module imports these APIs;
+this is a requirement for the complete recipe, not a user-selectable scorer
+option. Prefill automatically permits FlyDSL scoring on supported BF16 index
+layouts; unsupported layouts retain ATOM's native scorers.
+`ATOM_QSA_FLYDSL_ATTN` controls sparse attention, not this scorer decision.
 
-Keep FlyDSL deployment blocked until the upstream change lands and the actual
-CI or release-image wheel's source revision and exported API are verified.
-A local candidate wheel does not imply that the upstream change or a release
-artifact has been published.
+Operator validation on gfx942 or gfx950 uses:
 
-With that dependency installed, run
-`python -m pytest -q tests/gpu/model_ops/test_qsa_scorer_flydsl_gate.py`
-on gfx942 or gfx950 to check real 257-row native/FlyDSL dispatch, unsupported
-geometries and strided page tables. These operator checks include score and
-metadata oracles; they do not establish full-model accuracy.
+```bash
+ROCPROFILER_REGISTER_ENABLED=1 python -m pytest -q tests/gpu/model_ops/test_qsa_scorer_flydsl_gate.py
+```
+
+The six cases check real 257-row execution, native operator identity, numerical
+scores and metadata, including unsupported geometries and strided page tables.
+The compile-only companion has 14 CPU-metadata cases; it explicitly simulates
+gfx942/gfx950/gfx1250 and does not launch on any of them. Architecture coverage
+in metadata tests is not GPU validation: gfx950 numerical/tolerance validation
+requires a real gfx950 run. Neither suite establishes full-model accuracy.
 
 `Qwen4ExpForConditionalGeneration` is 48 layers: 36 Gated-DeltaNet and 12 QSA
 (query-sparse, 2048-token budget) attention layers, 4-stream

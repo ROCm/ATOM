@@ -5,8 +5,31 @@
 
 import pytest
 import torch
+from aiter.ops import qsa as aiter_qsa
 
+from atom.model_ops.qwen4_exp.ops import qsa as atom_qsa
 from atom.model_ops.qwen4_exp.ops.qsa import qsa_paged_mqa_logits
+
+
+class _LaunchRecorder:
+    """Observe a real launch object's identity, not an ambiguous kernel name."""
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.calls = 0
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def run(*args, **kwargs):
+            self.calls += 1
+            return launch(*args, **kwargs)
+
+        return run
+
+
+def _unexpected_aiter_path(*args, **kwargs):
+    raise AssertionError("ATOM dispatched to AITER's dispatcher/native scorer")
 
 
 @pytest.mark.arch("gfx942", "gfx950")
@@ -30,6 +53,7 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
     strided_table,
     expected_flydsl,
     record_property,
+    monkeypatch,
 ):
     num_tokens, num_pages, num_columns = 257, 16, 53
     generator = torch.Generator(device="cuda").manual_seed(4278)
@@ -53,6 +77,12 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
     contexts = torch.tensor([num_tokens], device="cuda", dtype=torch.int32)
     starts = torch.full((num_tokens,), -17, device="cuda", dtype=torch.int32)
 
+    monkeypatch.setattr(aiter_qsa, "qsa_paged_mqa_logits", _unexpected_aiter_path)
+    monkeypatch.setattr(
+        aiter_qsa, "_triton_qsa_paged_mqa_logits", _unexpected_aiter_path
+    )
+    scorer = None
+
     def score(allow_flydsl):
         return qsa_paged_mqa_logits(
             query,
@@ -66,11 +96,24 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
             max_columns=num_columns,
             row_starts=starts,
             allow_flydsl=allow_flydsl,
+            flydsl_scorer=scorer,
         )
 
     native, native_visible = score(False)
     score(True)  # Compile before recording the actual execution path.
     torch.cuda.synchronize()
+    scorer = aiter_qsa.bind_qsa_paged_mqa_logits_flydsl(
+        query[::2], cache, compress_ratio
+    )
+    assert not scorer.supports(query[::2], table)
+    assert scorer.supports(query, table) is expected_flydsl
+    # Binding is the only static probe. The measured operator call below must
+    # launch real kernels even when any repeated geometry query would fail.
+    monkeypatch.setattr(aiter_qsa, "_flydsl_geometry_problem", _unexpected_aiter_path)
+    native_mfma = _LaunchRecorder(atom_qsa._scorer_mfma)
+    native_scalar = _LaunchRecorder(atom_qsa._qsa_paged_mqa_logits_kernel)
+    monkeypatch.setattr(atom_qsa, "_scorer_mfma", native_mfma)
+    monkeypatch.setattr(atom_qsa, "_qsa_paged_mqa_logits_kernel", native_scalar)
     starts.fill_(-17)
     with torch.profiler.profile(
         activities=[
@@ -93,6 +136,8 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
     ), kernels
     if not expected_flydsl:
         assert any("qsa_paged_mqa_logits" in name for name in kernels), kernels
+    assert native_mfma.calls + native_scalar.calls == int(not expected_flydsl)
+    record_property("atom_native_launches", native_mfma.calls + native_scalar.calls)
 
     assert actual.shape == (num_tokens, num_columns)
     assert actual.dtype == torch.float32
@@ -117,3 +162,48 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
         actual.cpu()[mask], native.cpu()[mask], rtol=2e-5, atol=1e-5
     )
     torch.testing.assert_close(actual.cpu()[mask], expected[mask], rtol=2e-5, atol=1e-5)
+
+    if expected_flydsl:
+        # A different head geometry cannot reuse the binding. The public
+        # operator must execute its own native scorer.
+        changed_query = query.repeat(1, 2, 1)
+        assert not scorer.supports(changed_query, table)
+        changed, changed_visible = qsa_paged_mqa_logits(
+            changed_query,
+            cache,
+            table,
+            requests,
+            positions,
+            contexts,
+            compress_ratio=compress_ratio,
+            score_divisor=7.0,
+            max_columns=num_columns,
+            row_starts=starts,
+            allow_flydsl=True,
+            flydsl_scorer=scorer,
+        )
+        assert native_mfma.calls == 1
+        torch.testing.assert_close(changed_visible, visible, rtol=0, atol=0)
+        torch.testing.assert_close(
+            changed.cpu()[mask], 2 * expected[mask], rtol=2e-5, atol=1e-5
+        )
+        rebound_cache = cache.clone()
+        rebound, rebound_visible = qsa_paged_mqa_logits(
+            query,
+            rebound_cache,
+            table,
+            requests,
+            positions,
+            contexts,
+            compress_ratio=compress_ratio,
+            score_divisor=7.0,
+            max_columns=num_columns,
+            row_starts=starts,
+            allow_flydsl=True,
+            flydsl_scorer=scorer,
+        )
+        assert native_mfma.calls == 2
+        torch.testing.assert_close(rebound_visible, visible, rtol=0, atol=0)
+        torch.testing.assert_close(
+            rebound.cpu()[mask], expected[mask], rtol=2e-5, atol=1e-5
+        )
