@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """CPU routing contracts for the layer-major SGLang ReplaySSM ring."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -195,6 +196,72 @@ def test_cached_pool_still_rejects_changed_call_contract(
         ] += 1
     with pytest.raises(RuntimeError, match="layout"):
         plugin.prepare_layer(17, pool, activation=torch.empty(1, dtype=dtype), **kwargs)
+
+
+def test_replacement_checkpoint_dtype_is_revalidated(routing, plugin):
+    # The verify route is resolved once for the checkpoint dtype (an fp32
+    # checkpoint can pick the matrix kernel); a same-shape BF16 replacement
+    # must not keep that route.
+    pool = Pool()
+    prepare(plugin, pool)
+    original = pool.mamba_pool.mamba_cache.temporal
+    assert plugin.replay_runtime().ckpt_dtype == torch.float32
+    pool.mamba_pool.mamba_cache.temporal = original.to(torch.bfloat16)
+    with pytest.raises(RuntimeError, match="layout changed"):
+        prepare(plugin, pool)
+    assert plugin.replay_runtime().checked_temporal is original
+    plugin.reset_replay_runtime_for_tests()
+    assert plugin.replay_runtime().ckpt_dtype is None
+
+
+@pytest.mark.parametrize(
+    ("requested", "gfx", "heads", "ckpt_dtype", "cache_len", "expected"),
+    [
+        # No SGLang serving run on "mm" yet: "auto" does not take it.
+        ("auto", "gfx950", 48, torch.float32, 16, "auto"),
+        ("mm", "gfx950", 48, torch.float32, 16, "mm"),
+        ("mm", "gfx950", 48, torch.bfloat16, 16, "mm"),
+        ("serial", "gfx950", 48, torch.float32, 16, "serial"),
+        # An explicit "mm" off the measured shape fails at allocation.
+        ("mm", "gfx942", 48, torch.float32, 16, ValueError),
+        ("mm", "gfx950", 24, torch.float32, 16, ValueError),
+        ("mm", "gfx950", 48, torch.float16, 16, ValueError),
+        ("mm", "gfx950", 48, torch.float32, 32, ValueError),
+    ],
+)
+def test_ring_allocation_resolves_the_route(
+    routing, monkeypatch, plugin, requested, gfx, heads, ckpt_dtype, cache_len, expected
+):
+    # The ring resolves ATOM_REPLAYSSM_ROUTE once, from the real resolver,
+    # the ring's head geometry and length and the checkpoint / activation dtypes.
+    monkeypatch.setenv("ATOM_REPLAYSSM_ROUTE", requested)
+    monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", str(cache_len))
+    replay = sys.modules[plugin.resolve_replayssm_route.__module__]
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
+    pool = Pool()
+    pool.mamba_pool.mamba_cache.temporal = torch.zeros(
+        1, 2, heads, 128, 128, dtype=ckpt_dtype
+    )
+    pool.mamba_map = {17: 0}
+
+    def prepare_ring():
+        plugin.prepare_layer(
+            17,
+            pool,
+            num_v_heads=heads,
+            head_k_dim=128,
+            head_v_dim=128,
+            max_query_len=4,
+            activation=torch.empty(1, dtype=torch.bfloat16),
+        )
+
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="route='mm' needs"):
+            prepare_ring()
+        assert plugin.replay_runtime().write_pos is None  # no ring left behind
+    else:
+        prepare_ring()
+        assert plugin.replay_runtime().route == expected
 
 
 def test_replacement_device_is_revalidated(routing, plugin):

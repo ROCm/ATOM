@@ -563,6 +563,12 @@ class _ScatterEmulator:
                 return self
 
             def __call__(self, arena, destinations, wide, *args, **kwargs):
+                # Triton 3.6 expects the constexpr on cached launches too.
+                if "WORDS" in kwargs:
+                    self.words = kwargs["WORDS"]
+                else:
+                    assert len(args) == 1 + int(planned)
+                    assert args[-1] == self.words
                 emulator.run(arena, planned)
                 return self
 

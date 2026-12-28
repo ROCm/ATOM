@@ -6,8 +6,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import datetime
 import importlib
+import importlib.util
+import logging
 import sys
+import tempfile
 import threading
 import types
 from pathlib import Path
@@ -51,8 +55,8 @@ def test_plugin_examples_include_miles_without_restoring_legacy_trees():
         )
     )
     ids = {example["id"] for example in manifest["examples"]}
-    assert "miles-plugin-qwen3-8b" in ids
-    assert "slime-plugin-contract" in ids
+    for framework in ("verl", "vime", "miles", "slime"):
+        assert f"{framework}-plugin-dapo-qwen3moe-a3b-atom-verlref-4k-smoke" in ids
     assert not any("trl" in example_id for example_id in ids)
     assert not (PROJECT_ROOT / "lumen" / "examples" / "rl" / "trl").exists()
     assert not (PROJECT_ROOT / "lumen" / "examples" / "rl" / "verl").exists()
@@ -68,23 +72,30 @@ def test_plugin_docker_sources_require_explicit_revisions():
         encoding="utf-8"
     )
     for revision in (
-        "0.9.1",
-        "8707a5a7156223ce1d92c65279e2eed748addb82",
-        "fe7037f561910f26ac4eccf9082bc5f4410488f8",
-        "8e43d38528aac22fef29d30db7a709041bf257cc",
-        "79aa41a884ab0bf65222c94418f6357d3c31192b",
-        "rocm/atom-dev:sglang-latest",
+        "VERL_VERSION=0.10.0",
+        "TransferQueue==0.1.12",
+        "a29de73749b3f3a9da521b4db0789c7b73c5b735",
+        "54279916cbd05d4e914fc4c2b2adde21eaae8b83",
+        "MILES_MEGATRON_REF=e82afba",
+        "8ec3d9edd9d19ac08e989770dad502f9e3d4db89",
+        "rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125",
     ):
         assert revision in dockerfile
     assert (
         "pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl"
         in dockerfile
     )
-    assert dockerfile.count(':/workspace/ATOM/atomrl:${PYTHONPATH:-}"') == 3
-    assert (
-        'PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM:'
-        '/workspace/ATOM/atomrl:${PYTHONPATH:-}"'
-    ) in dockerfile
+    for framework in ("vime", "miles", "slime"):
+        assert f"install-host-requirements /workspace/{framework}/requirements.txt" in (
+            dockerfile
+        )
+    assert 'PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH:-}"' in dockerfile
+    assert "RUN python -m atomrl.plugin._host_import_hook" in dockerfile
+    assert '"PYTHONPATH=/workspace/ATOM/atomrl:$PYTHONPATH exec' in dockerfile
+    assert "pip install --no-build-isolation --no-deps -e /workspace/ATOM " not in (
+        dockerfile
+    )
+    assert 'PYTHONPATH="/workspace/Megatron-LM:${PYTHONPATH:-}"' in dockerfile
     assert "ENV VIME_ROOT=/workspace/vime" in dockerfile
     assert "ENV MILES_ROOT=/workspace/miles" in dockerfile
     test_script = (PROJECT_ROOT / "examples" / "plugin" / "test.sh").read_text(
@@ -93,30 +104,50 @@ def test_plugin_docker_sources_require_explicit_revisions():
     assert "--build-arg" not in test_script
 
 
-def test_miles_launcher_uses_pinned_cli_and_full_checkpoint_sync():
-    launcher = (PROJECT_ROOT / "examples" / "plugin" / "miles" / "run.sh").read_text(
-        encoding="utf-8"
-    )
+def test_megatron_host_launcher_plugs_in_actor_rollout_and_weight_sync():
+    plugin_dir = PROJECT_ROOT / "examples" / "plugin"
+    launcher = (plugin_dir / "megatron_dapo_atom_smoke.sh").read_text(encoding="utf-8")
 
     for argument in (
-        "--rollout-batch-size 128",
-        "--micro-batch-size 1",
-        "--n-samples-per-prompt 16",
-        "--rollout-max-response-len 2048",
-        "--advantage-estimator grpo",
-        "--save-interval 1",
+        "export ATOMRL_PLUGIN_ROLLOUT=atom",
+        '--custom-megatron-init-path "${HOOKS}.custom_megatron_init"',
+        '--custom-model-provider-path "${HOOKS}.custom_model_provider"',
+        '--rollout-function-path "${HOOKS}.generate_rollout"',
+        "atomrl.plugin.dapo_reward.overlong_reward_post_process",
+        "dynamic_sampling_filters.check_reward_nonzero_std",
+        "--update-weight-transport disk",
+        "--rollout-num-gpus 0",
+        "--debug-train-only",
         "--save-hf",
+        "--rollout-batch-size 8",
+        "--n-samples-per-prompt 16",
+        "--over-sampling-batch-size 24",
+        "--global-batch-size 128",
+        "--rollout-max-prompt-len 2048",
+        "--rollout-max-response-len 4096",
+        "--eps-clip 0.2",
+        "--eps-clip-high 0.28",
+        "--eps-clip-c 10.0",
+        "--calculate-per-token-loss",
+        "--tis-clip 2.0",
+        "--lr-warmup-iters 0",
+        "--weight-decay 0.1",
+        "--clip-grad 1.0",
+        "--seed 10086",
+        "Qwen3-30B-A3B-Base",
     ):
-        assert argument in launcher
+        assert argument in launcher, argument
     for obsolete in (
         "--train-micro-batch-size",
         "--num-generation",
-        "--max-response-len",
+        "--max-response-len ",
         "--loss-type grpo",
-        "--custom-update-weight-post-write-path",
+        "--save-interval ",
     ):
-        assert obsolete not in launcher
-    assert "ATOMRL_PLUGIN_TRAIN_FP8=1" in launcher
+        assert obsolete not in launcher, obsolete
+    for framework in ("vime", "miles", "slime"):
+        wrapper = (plugin_dir / framework / "run.sh").read_text(encoding="utf-8")
+        assert f"FRAMEWORK={framework} exec bash" in wrapper
 
 
 def test_lumenrl_plugin_provenance_is_preserved():
@@ -167,7 +198,7 @@ def test_megatron_hook_modules_import_without_optional_framework(module_name):
     assert callable(module.custom_megatron_init)
     assert callable(module.custom_model_provider)
     assert callable(module.generate_rollout)
-    assert callable(module.custom_update_weight_post_write)
+    assert not hasattr(module, "custom_update_weight_post_write")
 
 
 def test_megatron_fp8_toggle_builds_the_config_consumed_by_the_hook(monkeypatch):
@@ -459,20 +490,19 @@ def test_lifecycle_teardown_clears_manager_when_shutdown_fails():
     assert adapter._manager is None
 
 
-@pytest.mark.parametrize("framework", ("vime", "miles", "slime"))
-def test_checkpoint_reload_runs_on_rank_zero_only(monkeypatch, framework):
-    hooks = importlib.import_module(f"atomrl.plugin.{framework}.hooks")
+def test_checkpoint_reload_runs_on_rank_zero_only(monkeypatch):
+    hooks = importlib.import_module("atomrl.plugin._megatron_hooks")
     manager = _FakeManager()
     args = SimpleNamespace(_atomrl_atom_manager=manager)
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
-    hooks.custom_update_weight_post_write(args, "/weights/v1", [])
+    hooks._reload_full_checkpoint(args, "/weights/v1")
     assert manager.reloaded == []
 
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(Path, "exists", lambda self: True)
-    hooks.custom_update_weight_post_write(args, "/weights/v1", [])
+    hooks._reload_full_checkpoint(args, "/weights/v1")
     assert manager.reloaded == ["/weights/v1"]
     assert manager.events == [
         ("wake", ["weights"]),
@@ -490,27 +520,13 @@ def test_checkpoint_reload_uses_local_rank_when_distributed_is_uninitialized(
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     monkeypatch.setenv("LOCAL_RANK", "1")
 
-    hooks.update_weight_post_write(args, "/weights/v1", [])
+    hooks._reload_full_checkpoint(args, "/weights/v1")
     assert manager.reloaded == []
 
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setattr(Path, "exists", lambda self: True)
-    hooks.update_weight_post_write(args, "/weights/v1", [])
+    hooks._reload_full_checkpoint(args, "/weights/v1")
     assert manager.reloaded == ["/weights/v1"]
-
-
-def test_miles_disk_delta_reload_is_rejected(monkeypatch):
-    hooks = importlib.import_module("atomrl.plugin.miles.hooks")
-    manager = _FakeManager()
-    args = SimpleNamespace(
-        _atomrl_atom_manager=manager,
-        update_weight_transfer_mode="disk-delta",
-    )
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-
-    with pytest.raises(RuntimeError, match="disk-delta"):
-        hooks.custom_update_weight_post_write(args, "/weights/v1", [])
-    assert manager.reloaded == []
 
 
 def test_miles_post_save_reloads_full_hf_checkpoint(monkeypatch, tmp_path):
@@ -707,13 +723,16 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
         raise AssertionError("concurrent rollout must use generate_group")
 
     def generate_group(**kwargs):
-        assert kwargs["num_generations"] == 1
+        assert kwargs["prompt"] == [11, 12]
         sampling_params = kwargs["sampling_params"]
         observed_sampling_params.append(sampling_params)
-        output = next(output_iter)
-        if sampling_params.get("logprobs") == 0:
-            output["logprobs"] = [-0.25] * len(output["token_ids"])
-        return [output]
+        group = []
+        for _ in range(kwargs["num_generations"]):
+            output = next(output_iter)
+            if sampling_params.get("logprobs") == 0:
+                output["logprobs"] = [-0.25] * len(output["token_ids"])
+            group.append(output)
+        return group
 
     server = SimpleNamespace(
         generate=RemoteMethod(unexpected_generate),
@@ -806,16 +825,12 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
         "logprobs": 0,
     }
     assert selectors == [args.rollout_batch_size]
+    assert len(observed_sampling_params) == 1
     if framework == "slime":
         assert generated[1].status == Sample.Status.COMPLETED
         assert generated[0] is samples[0]
         assert generated[1] is samples[1]
-    if framework in {"miles", "slime"}:
-        assert [item.rollout_id for item in generated] == [
-            item.index for item in samples
-        ]
-    else:
-        assert generated[0].rollout_id == 7
+    assert [item.rollout_id for item in generated] == [item.index for item in samples]
     assert manager.wake_tags == ["weights", "kv_cache"]
     assert manager.slept
 
@@ -931,14 +946,14 @@ def test_training_rollout_submits_a_bounded_batch_before_waiting(monkeypatch):
     ray.get = ray_get
     monkeypatch.setitem(sys.modules, "ray", ray)
 
-    samples = [Sample(1), Sample(2)]
+    groups = [[Sample(1)], [Sample(2)]]
     result = hooks.generate_rollout(
         args,
         rollout_id=7,
-        data_source=SimpleNamespace(get_samples=lambda selector: [samples]),
+        data_source=SimpleNamespace(get_samples=lambda selector: groups),
     )
 
-    assert len(result.samples[0]) == 2
+    assert [len(group) for group in result.samples] == [1, 1]
 
 
 def test_group_reward_pipeline_scores_each_prompt_group(monkeypatch):
@@ -1069,8 +1084,64 @@ def test_rollout_sleeps_when_generation_raises(monkeypatch):
     assert manager.slept
 
 
+def _verl_register(monkeypatch):
+    """Import the verl plugin, which registers into verl on import.
+
+    Without verl installed, this directory's ``verl`` example folder resolves as
+    a namespace package; stand in verl's registries for that case.
+    """
+    spec = importlib.util.find_spec("verl")
+    if spec is None or spec.origin is None:
+
+        class BaseEngine:
+            def forward_backward_batch(self, *args, **kwargs):
+                raise NotImplementedError
+
+        class EngineRegistry:
+            @staticmethod
+            def register(**kwargs):
+                return lambda cls: cls
+
+        class RolloutReplicaRegistry:
+            _registry: ClassVar[dict] = {}
+
+            @classmethod
+            def register(cls, name, loader):
+                cls._registry[name] = loader
+
+        modules = {
+            "verl": {},
+            "verl.workers": {},
+            "verl.workers.rollout": {},
+            "verl.workers.rollout.base": {"_ROLLOUT_REGISTRY": {}},
+            "verl.workers.rollout.replica": {
+                "RolloutReplicaRegistry": RolloutReplicaRegistry
+            },
+            "verl.workers.engine": {},
+            "verl.workers.engine.base": {
+                "BaseEngine": BaseEngine,
+                "EngineRegistry": EngineRegistry,
+            },
+        }
+        for name, attributes in modules.items():
+            module = types.ModuleType(name)
+            module.__path__ = []
+            module.__dict__.update(attributes)
+            monkeypatch.setitem(sys.modules, name, module)
+    return importlib.import_module("atomrl.plugin.verl.register")
+
+
+def test_verl_register_raises_when_verl_internals_are_missing(monkeypatch):
+    register = _verl_register(monkeypatch)
+    monkeypatch.setattr(register, "_rollout_registered", False)
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.base", None)
+
+    with pytest.raises(ImportError, match="verl.workers.rollout.base"):
+        register.register()
+
+
 def test_verl_weight_sync_uses_scoped_checkpoint(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._weight_version = 0
@@ -1105,8 +1176,32 @@ def test_verl_weight_sync_uses_scoped_checkpoint(monkeypatch):
     assert written_paths and not written_paths[0].parent.exists()
 
 
-def test_verl_weight_sync_rejects_delta_flush_wire_format():
-    register = importlib.import_module("atomrl.plugin.verl.register")
+def test_verl_manager_weight_sync_drains_stream_when_staging_creation_fails(
+    monkeypatch,
+):
+    register = _verl_register(monkeypatch)
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = _FakeManager()
+    adapter._weight_version = 0
+    drained = []
+
+    def weights():
+        yield "weight", torch.ones(2)
+        drained.append("weight")
+
+    monkeypatch.setattr(
+        tempfile,
+        "TemporaryDirectory",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(adapter.update_weights(weights(), wire_format="named_tensors"))
+    assert drained == ["weight"]
+
+
+def test_verl_weight_sync_rejects_delta_flush_wire_format(monkeypatch):
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._weight_version = 0
@@ -1121,7 +1216,7 @@ def test_verl_weight_sync_rejects_delta_flush_wire_format():
 
 
 def test_verl_weight_sync_writes_bounded_shards_while_consuming(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._weight_version = 0
@@ -1155,7 +1250,7 @@ def test_verl_weight_sync_writes_bounded_shards_while_consuming(monkeypatch):
 
 
 def test_verl_weight_sync_accepts_async_named_tensor_stream(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._weight_version = 0
@@ -1184,7 +1279,7 @@ def test_verl_weight_sync_accepts_async_named_tensor_stream(monkeypatch):
 
 
 def test_verl_weight_sync_keeps_checkpoint_until_slow_reload_finishes(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     entered = threading.Event()
     release = threading.Event()
     observed_paths = []
@@ -1228,7 +1323,7 @@ def test_verl_weight_sync_keeps_checkpoint_until_slow_reload_finishes(monkeypatc
 
 
 def test_verl_multinode_weight_sync_requires_shared_staging(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._manager.replica_node_ids = {"node-a", "node-b"}
@@ -1240,7 +1335,7 @@ def test_verl_multinode_weight_sync_requires_shared_staging(monkeypatch):
 
 
 def test_verl_remote_replica_weight_sync_requires_shared_staging(monkeypatch):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._manager.driver_node_id = "node-a"
@@ -1253,7 +1348,7 @@ def test_verl_remote_replica_weight_sync_requires_shared_staging(monkeypatch):
 
 
 def test_verl_multinode_weight_sync_uses_shared_staging(monkeypatch, tmp_path):
-    register = importlib.import_module("atomrl.plugin.verl.register")
+    register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = _FakeManager()
     adapter._manager.replica_node_ids = {"node-a", "node-b"}
@@ -1312,3 +1407,991 @@ def test_legacy_replica_abort_signature_accepts_reject_request():
     assert [arg.arg for arg in method.args.args][-1] == "reject_request"
     assert isinstance(method.args.defaults[-1], ast.Constant)
     assert method.args.defaults[-1].value is False
+
+
+def _fake_safetensors(monkeypatch, written):
+    safetensors_torch = types.ModuleType("safetensors.torch")
+
+    def save_file(state_dict, path):
+        written.append(Path(path))
+        Path(path).touch()
+
+    safetensors_torch.save_file = save_file
+    safetensors = types.ModuleType("safetensors")
+    safetensors.__path__ = []
+    safetensors.torch = safetensors_torch
+    monkeypatch.setitem(sys.modules, "safetensors", safetensors)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", safetensors_torch)
+
+
+def test_verl_replica_weight_sync_writes_once_and_reloads_every_server(
+    monkeypatch, tmp_path
+):
+    import ray
+
+    register = _verl_register(monkeypatch)
+    written = []
+    _fake_safetensors(monkeypatch, written)
+    reloaded = []
+
+    class Server:
+        def __init__(self, name):
+            self.reload_weights_from_path = SimpleNamespace(
+                remote=lambda path: _done(reloaded.append((name, path)))
+            )
+            self.node_id = SimpleNamespace(remote=lambda: _done("n0"))
+
+    async def _resolved(value):
+        return value
+
+    def _done(value):
+        return _resolved(value)
+
+    lookups = []
+
+    def replica_servers(count):
+        lookups.append(count)
+        return [Server(0), Server(1)]
+
+    monkeypatch.setattr(register, "_replica_servers", replica_servers)
+    monkeypatch.setattr(
+        ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "n0")
+    )
+    monkeypatch.setenv("ATOMRL_SHARED_WEIGHT_DIR", str(tmp_path))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
+
+    def make_adapter():
+        adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+        adapter._manager = None
+        adapter._weight_version = 0
+        adapter.config = SimpleNamespace(tensor_model_parallel_size=2)
+        return adapter
+
+    drained = []
+
+    def weights():
+        yield "a", torch.ones(2)
+        drained.append("a")
+        yield "b", torch.ones(2)
+        drained.append("b")
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+    asyncio.run(make_adapter().update_weights(weights()))
+    assert drained == ["a", "b"]
+    assert written == [] and reloaded == []
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    asyncio.run(make_adapter().update_weights(weights()))
+    assert lookups == [2]
+    version_dir = reloaded[0][1]
+    assert Path(version_dir).parent == tmp_path
+    assert Path(version_dir).name.startswith("weight_v000001-")
+    assert reloaded == [(0, version_dir), (1, version_dir)]
+    assert written and all(str(path).startswith(version_dir) for path in written)
+    assert not Path(version_dir).exists()
+
+
+def _replica_servers_for(register, monkeypatch, node_ids, reload):
+    import ray
+
+    async def _resolved(value):
+        return value
+
+    servers = [
+        SimpleNamespace(
+            node_id=SimpleNamespace(remote=lambda n=node: _resolved(n)),
+            reload_weights_from_path=SimpleNamespace(
+                remote=lambda path, i=i: reload(i, path)
+            ),
+        )
+        for i, node in enumerate(node_ids)
+    ]
+    monkeypatch.setattr(register, "_replica_servers", lambda count: servers)
+    monkeypatch.setattr(
+        ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "n0")
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: len(servers))
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = None
+    adapter._weight_version = 0
+    adapter.config = SimpleNamespace(tensor_model_parallel_size=1)
+    return adapter
+
+
+def test_verl_replica_count_follows_the_rollout_layout(monkeypatch):
+    register = _verl_register(monkeypatch)
+    config = SimpleNamespace(
+        tensor_model_parallel_size=2,
+        data_parallel_size=1,
+        pipeline_model_parallel_size=1,
+    )
+    assert register._expected_replicas(config, 8) == 4
+    with pytest.raises(RuntimeError, match="whole ATOM replicas"):
+        register._expected_replicas(config, 7)
+
+
+def test_verl_replica_lookup_fails_on_a_missing_replica(monkeypatch):
+    register = _verl_register(monkeypatch)
+    replica = types.ModuleType("atomrl.plugin.verl.atom_replica")
+    replica.SERVER_NAMESPACE = "atomrl"
+    replica.server_name = lambda rank: f"job7-{rank}"
+    monkeypatch.setitem(sys.modules, "atomrl.plugin.verl.atom_replica", replica)
+    alive = {"job7-0", "job7-2"}
+    looked_up = []
+
+    def get_actor(name, namespace):
+        looked_up.append((name, namespace))
+        if name not in alive:
+            raise ValueError(name)
+        return name
+
+    ray = types.ModuleType("ray")
+    ray.get_actor = get_actor
+    monkeypatch.setitem(sys.modules, "ray", ray)
+
+    with pytest.raises(RuntimeError, match=r"replicas \[1\] of 3"):
+        register._replica_servers(3)
+    assert [name for name, _ in looked_up] == ["job7-0", "job7-1", "job7-2"]
+    alive.add("job7-1")
+    assert register._replica_servers(3) == ["job7-0", "job7-1", "job7-2"]
+
+
+@pytest.mark.parametrize("node_ids", (["n0", "n1"], ["n1"]))
+def test_verl_replica_weight_sync_off_node_requires_shared_staging(
+    monkeypatch, node_ids
+):
+    register = _verl_register(monkeypatch)
+    written = []
+    _fake_safetensors(monkeypatch, written)
+    monkeypatch.delenv("ATOMRL_SHARED_WEIGHT_DIR", raising=False)
+
+    async def reload(i, path):
+        raise AssertionError("no reload without shared staging")
+
+    adapter = _replica_servers_for(register, monkeypatch, node_ids, reload)
+    drained = []
+
+    def weights():
+        yield "a", torch.ones(2)
+        drained.append("a")
+
+    with pytest.raises(RuntimeError, match="ATOMRL_SHARED_WEIGHT_DIR"):
+        asyncio.run(adapter.update_weights(weights()))
+    assert drained == ["a"]
+    assert written == []
+
+
+def test_verl_replica_weight_sync_keeps_checkpoint_until_every_reload_settles(
+    monkeypatch, tmp_path
+):
+    register = _verl_register(monkeypatch)
+    _fake_safetensors(monkeypatch, [])
+    monkeypatch.setenv("ATOMRL_SHARED_WEIGHT_DIR", str(tmp_path))
+    seen = []
+
+    async def reload(i, path):
+        if i == 0:
+            raise RuntimeError("replica 0 failed")
+        await asyncio.sleep(0.05)
+        seen.append(Path(path).exists())
+
+    adapter = _replica_servers_for(register, monkeypatch, ["n0", "n0"], reload)
+    with pytest.raises(RuntimeError, match="replica 0 failed"):
+        asyncio.run(adapter.update_weights(iter([("a", torch.ones(2))])))
+    assert seen == [True]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure", ("makedirs", "temporary-directory"))
+def test_verl_replica_weight_sync_drains_stream_when_staging_creation_fails(
+    monkeypatch, failure
+):
+    register = _verl_register(monkeypatch)
+
+    async def reload(i, path):
+        raise AssertionError("no reload when staging creation fails")
+
+    adapter = _replica_servers_for(register, monkeypatch, ["n0"], reload)
+    drained = []
+
+    def weights():
+        yield "a", torch.ones(2)
+        drained.append("a")
+
+    if failure == "makedirs":
+        monkeypatch.setattr(
+            register.os,
+            "makedirs",
+            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
+        )
+    else:
+        monkeypatch.setattr(
+            tempfile,
+            "TemporaryDirectory",
+            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
+        )
+
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(adapter.update_weights(weights()))
+    assert drained == ["a"]
+
+
+def test_verl_replica_forwards_only_named_quantization():
+    source = (
+        PROJECT_ROOT / "atomrl" / "plugin" / "verl" / "atom_replica.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_quantization_name"
+    )
+    namespace = {"Any": object, "Mapping": dict}
+    code = compile(ast.Module(body=[function], type_ignores=[]), "q", "exec")
+    exec(code, namespace)  # noqa: S102 -- the module imports verl at load time
+    name = namespace["_quantization_name"]
+
+    assert name(None) is None
+    assert name("") is None
+    assert name("fp8") == "fp8"
+    assert name({"method": "fp8"}) == "fp8"
+    assert name(SimpleNamespace(method=None, name=None, quant_method=None)) is None
+    assert name(SimpleNamespace(method="ptpc_fp8")) == "ptpc_fp8"
+
+
+def _install_rollout_host(monkeypatch, framework, filter_module=None):
+    package = types.ModuleType(framework)
+    package.__path__ = []
+    rollout = types.ModuleType(f"{framework}.rollout")
+    rollout.__path__ = []
+    base_types = types.ModuleType(f"{framework}.rollout.base_types")
+    base_types.RolloutFnTrainOutput = lambda samples: SimpleNamespace(samples=samples)
+    utils = types.ModuleType(f"{framework}.utils")
+    utils.__path__ = []
+    processing = types.ModuleType(f"{framework}.utils.processing_utils")
+    processing.load_tokenizer = lambda *args, **kwargs: SimpleNamespace(
+        decode=lambda tokens, **decode_kwargs: "ok"
+    )
+    reward_module = types.ModuleType(f"{framework}.rollout.rm_hub")
+
+    async def batched_async_rm(_args, samples):
+        return [float(sample.index % 2) for sample in samples]
+
+    reward_module.batched_async_rm = batched_async_rm
+    async_utils = types.ModuleType(f"{framework}.utils.async_utils")
+    async_utils.run = asyncio.run
+    modules = [
+        (framework, package),
+        (f"{framework}.rollout", rollout),
+        (f"{framework}.rollout.base_types", base_types),
+        (f"{framework}.utils", utils),
+        (f"{framework}.utils.processing_utils", processing),
+        (f"{framework}.utils.async_utils", async_utils),
+        (f"{framework}.rollout.rm_hub", reward_module),
+    ]
+    if filter_module is not None:
+        modules.append(("atomrl_test_filters", filter_module))
+    for name, module in modules:
+        monkeypatch.setitem(sys.modules, name, module)
+    ray = types.ModuleType("ray")
+    ray.get = lambda refs: refs
+    monkeypatch.setitem(sys.modules, "ray", ray)
+
+
+class _HostSample:
+    class Status:
+        COMPLETED = "completed"
+        TRUNCATED = "truncated"
+
+    def __init__(self, index):
+        self.index = index
+        self.prompt = "q"
+        self.tokens = [index]
+        self.reward = None
+
+
+def test_dynamic_sampling_oversamples_until_the_batch_is_full(monkeypatch):
+    filters = types.ModuleType("atomrl_test_filters")
+    filter_calls = []
+
+    def keep_mixed(args, group):
+        filter_calls.append([sample.index for sample in group])
+        rewards = {sample.reward for sample in group}
+        return SimpleNamespace(keep=len(rewards) > 1)
+
+    filters.keep_mixed = keep_mixed
+    _install_rollout_host(monkeypatch, "slime", filters)
+    hooks = importlib.import_module("atomrl.plugin.slime.hooks")
+
+    def generate_group(**kwargs):
+        return [
+            {"token_ids": [7], "text": "ok", "logprobs": [-0.1]}
+            for _ in range(kwargs["num_generations"])
+        ]
+
+    manager = _FakeManager()
+    manager.servers = [
+        SimpleNamespace(generate_group=SimpleNamespace(remote=generate_group))
+    ]
+    rounds = iter(
+        [
+            # One mixed group per round: rewards are index % 2.
+            [[_HostSample(2), _HostSample(4)], [_HostSample(1), _HostSample(2)]],
+            [[_HostSample(3), _HostSample(4)], [_HostSample(5), _HostSample(7)]],
+        ]
+    )
+    requested = []
+
+    def get_samples(count):
+        requested.append(count)
+        return next(rounds)
+
+    args = SimpleNamespace(
+        _atomrl_atom_manager=manager,
+        hf_checkpoint="/models/qwen",
+        rollout_batch_size=2,
+        over_sampling_batch_size=2,
+        rollout_max_response_len=8,
+        dynamic_sampling_filter_path=SimpleNamespace(
+            path="atomrl_test_filters.keep_mixed"
+        ),
+        group_rm=False,
+    )
+    result = hooks.generate_rollout(
+        args, 1, SimpleNamespace(get_samples=get_samples), evaluation=False
+    )
+
+    assert requested == [2, 2]
+    assert [[s.index for s in group] for group in result.samples] == [[1, 2], [3, 4]]
+    assert filter_calls == [[2, 4], [1, 2], [3, 4]]
+
+
+def test_dynamic_sampling_fails_loudly_when_rounds_run_out(monkeypatch):
+    filters = types.ModuleType("atomrl_test_filters")
+    filters.reject = lambda args, group: SimpleNamespace(keep=False)
+    _install_rollout_host(monkeypatch, "slime", filters)
+    monkeypatch.setenv("ATOMRL_PLUGIN_MAX_SAMPLING_ROUNDS", "2")
+    hooks = importlib.import_module("atomrl.plugin.slime.hooks")
+    manager = _FakeManager()
+    manager.servers = [
+        SimpleNamespace(
+            generate_group=SimpleNamespace(
+                remote=lambda **kwargs: [{"token_ids": [7]}] * kwargs["num_generations"]
+            )
+        )
+    ]
+    args = SimpleNamespace(
+        _atomrl_atom_manager=manager,
+        hf_checkpoint="/models/qwen",
+        rollout_batch_size=1,
+        rollout_max_response_len=8,
+        dynamic_sampling_filter_path="atomrl_test_filters.reject",
+        group_rm=False,
+    )
+    with pytest.raises(RuntimeError, match="kept 0 of 1 groups after 2 rounds"):
+        hooks.generate_rollout(
+            args,
+            1,
+            SimpleNamespace(get_samples=lambda count: [[_HostSample(1)]]),
+            evaluation=False,
+        )
+    assert manager.slept
+
+
+def test_dapo_overlong_penalty_shapes_then_normalizes_per_group():
+    dapo_reward = importlib.import_module("atomrl.plugin.dapo_reward")
+
+    class Sample:
+        def __init__(self, reward, response_length, group_index=None):
+            self.reward = {"score": reward}
+            self.response_length = response_length
+            self.group_index = group_index
+
+        def get_reward_value(self, args):
+            return self.reward[args.reward_key]
+
+    args = SimpleNamespace(
+        reward_key="score", rollout_max_response_len=4096, n_samples_per_prompt=2
+    )
+    assert dapo_reward.overlong_penalty(3584, 4096) == 0.0
+    assert dapo_reward.overlong_penalty(3840, 4096) == -0.5
+    assert dapo_reward.overlong_penalty(4096, 4096) == -1.0
+
+    samples = [Sample(1.0, 100), Sample(1.0, 4096), Sample(-1.0, 10), Sample(-1.0, 10)]
+    raw, rewards = dapo_reward.overlong_reward_post_process(args, samples)
+
+    assert raw == [1.0, 1.0, -1.0, -1.0]
+    # Group one becomes [1.0, 0.0] before centering; group two has no spread.
+    assert rewards[0] == pytest.approx(0.5 / (2**0.5 / 2 + 1e-6))
+    assert rewards[1] == pytest.approx(-rewards[0])
+    assert rewards[2:] == [0.0, 0.0]
+
+
+def test_megatron_init_starts_atom_rollout_for_its_framework(monkeypatch):
+    hooks = importlib.import_module("atomrl.plugin._megatron_hooks")
+    weight_sync = importlib.import_module("atomrl.plugin._weight_sync")
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    monkeypatch.setattr(hooks, "_fp8_manager", None)
+    monkeypatch.delenv("ATOMRL_PLUGIN_TRAIN_FP8", raising=False)
+    calls = []
+    monkeypatch.setattr(
+        weight_sync, "install", lambda framework: calls.append(framework)
+    )
+    monkeypatch.setattr(
+        atom_service,
+        "start_from_trainer",
+        lambda model, kwargs, **options: calls.append((model, kwargs, options)),
+    )
+    args = SimpleNamespace(
+        hf_checkpoint="/models/a3b",
+        seed=10086,
+        rollout_max_prompt_len=2048,
+        rollout_max_response_len=4096,
+        rollout_num_gpus_per_engine=1,
+    )
+
+    monkeypatch.delenv("ATOMRL_PLUGIN_ROLLOUT", raising=False)
+    hooks.megatron_init(args, "vime")
+    assert calls == []
+
+    monkeypatch.setenv("ATOMRL_PLUGIN_ROLLOUT", "atom")
+    monkeypatch.setenv("ATOMRL_PLUGIN_ATOM_GPU_MEMORY_UTILIZATION", "0.3")
+    hooks.megatron_init(args, "vime")
+    framework, (model, engine_kwargs, options) = calls
+    assert framework == "vime"
+    assert model == "/models/a3b"
+    assert engine_kwargs["max_model_len"] == 6144
+    assert engine_kwargs["gpu_memory_utilization"] == 0.3
+    assert engine_kwargs["tensor_parallel_size"] == 1
+    assert options == {"max_concurrency": 64, "base_seed": 10086}
+
+
+def _install_fake_actor(monkeypatch, framework, actor_cls, extra_modules=()):
+    package = types.ModuleType(framework)
+    package.__path__ = []
+    actor_module = types.ModuleType(f"{framework}.backends.megatron_utils.actor")
+    events = []
+    actor_module.MegatronTrainRayActor = actor_cls
+    actor_module.reload_process_groups = lambda: events.append("reload_groups")
+    actor_module.destroy_process_groups = lambda: events.append("destroy_groups")
+    monkeypatch.setitem(sys.modules, framework, package)
+    monkeypatch.setitem(
+        sys.modules, f"{framework}.backends.megatron_utils.actor", actor_module
+    )
+    for name, module in extra_modules:
+        monkeypatch.setitem(sys.modules, name, module)
+    return events
+
+
+@pytest.mark.parametrize("post_write", (None, "host.publish_to_object_store"))
+@pytest.mark.parametrize("framework", ("slime", "vime"))
+def test_disk_weight_sync_reloads_atom_after_the_host_export(
+    monkeypatch, framework, post_write
+):
+    weight_sync = importlib.import_module("atomrl.plugin._weight_sync")
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+
+    class Updater:
+        weight_version = 0
+
+        def update_weights(self):
+            self.weight_version += 1
+            events.append(("export", self.weight_version))
+
+    class Actor:
+        def update_weights(self):
+            raise AssertionError("the host's engine hand-off must be replaced")
+
+    events = _install_fake_actor(monkeypatch, framework, Actor)
+    monkeypatch.setattr(
+        atom_service,
+        "reload_on_rank_zero",
+        lambda path: events.append(("reload", path)),
+    )
+    monkeypatch.setattr(
+        weight_sync,
+        "_wait_for_reload",
+        lambda error=None: events.append("barrier"),
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        weight_sync.shutil,
+        "rmtree",
+        lambda path, ignore_errors=False: events.append(("remove", str(path))),
+    )
+    weight_sync.install(framework)
+    weight_sync.install(framework)
+
+    actor = Actor()
+    actor.args = SimpleNamespace(
+        debug_train_only=False,
+        debug_rollout_only=False,
+        update_weight_transport="disk",
+        update_weight_disk_dir="/dev/shm/w",
+        custom_update_weight_post_write_path=post_write,
+        offload_train=False,
+    )
+    actor.weight_updater = Updater()
+    actor.update_weights()
+
+    version_dir = str(Path("/dev/shm/w") / "weight_v000001")
+    assert events == [
+        ("export", 1),
+        ("reload", version_dir),
+        "barrier",
+        ("remove", version_dir),
+    ]
+
+    actor.args.update_weight_mode = "delta"
+    with pytest.raises(RuntimeError, match="disk-delta"):
+        actor.update_weights()
+    del actor.args.update_weight_mode
+
+    actor.args.update_weight_transport = "nccl"
+    with pytest.raises(RuntimeError, match="update-weight-transport disk"):
+        actor.update_weights()
+
+
+def test_reload_wait_outlasts_the_host_distributed_timeout(monkeypatch):
+    weight_sync = importlib.import_module("atomrl.plugin._weight_sync")
+    events = []
+    monkeypatch.setattr(
+        torch.distributed,
+        "new_group",
+        lambda **kw: events.append(("new", kw["backend"], kw["timeout"])) or "g",
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "barrier",
+        lambda group=None: events.append(("barrier", group)),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast_object_list",
+        lambda objects, src, group=None: events.append(
+            ("broadcast", list(objects), src, group)
+        ),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "destroy_process_group",
+        lambda group=None: events.append(("destroy", group)),
+    )
+    monkeypatch.setenv("ATOMRL_PLUGIN_RELOAD_TIMEOUT_S", "3600")
+
+    weight_sync._wait_for_reload()
+
+    assert events == [
+        ("new", "gloo", datetime.timedelta(hours=1)),
+        ("broadcast", [None], 0, "g"),
+        ("barrier", "g"),
+        ("destroy", "g"),
+    ]
+
+
+@pytest.mark.parametrize("rank", (0, 1))
+def test_reload_failure_reaches_every_rank(monkeypatch, rank):
+    weight_sync = importlib.import_module("atomrl.plugin._weight_sync")
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    seen = []
+
+    def reload(path):
+        if rank == 0:
+            raise OSError("reload failed")
+
+    monkeypatch.setattr(atom_service, "reload_on_rank_zero", reload)
+    monkeypatch.setattr(
+        weight_sync,
+        "_wait_for_reload",
+        lambda error=None: seen.append(error) or "OSError: reload failed",
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+
+    with pytest.raises(
+        RuntimeError, match="ATOM reload failed.*OSError: reload failed"
+    ):
+        weight_sync._reload_and_remove("/weights/v1")
+    assert seen == ["OSError: reload failed" if rank == 0 else None]
+
+
+def _write_fake_host_package(root, framework):
+    package = root / framework / "backends" / "megatron_utils"
+    package.mkdir(parents=True)
+    for directory in (root / framework, root / framework / "backends", package):
+        (directory / "__init__.py").write_text("", encoding="utf-8")
+    (package / "actor.py").write_text(
+        "class MegatronTrainRayActor:\n"
+        "    def update_weights(self):\n"
+        "        return 'host'\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_host_import_hook_patches_the_actor_before_ray_loads_it(
+    monkeypatch, tmp_path, enabled
+):
+    import_hook = importlib.import_module("atomrl.plugin._host_import_hook")
+    weight_sync = importlib.import_module("atomrl.plugin._weight_sync")
+    _write_fake_host_package(tmp_path, "vime")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    for name in [m for m in sys.modules if m == "vime" or m.startswith("vime.")]:
+        monkeypatch.delitem(sys.modules, name)
+    installed = []
+
+    def install(framework):
+        actor_module = sys.modules[f"{framework}.backends.megatron_utils.actor"]
+        actor_module.MegatronTrainRayActor.update_weights = lambda self: "atom"
+        installed.append(framework)
+
+    monkeypatch.setattr(weight_sync, "install", install)
+    if enabled:
+        monkeypatch.setenv("ATOMRL_PLUGIN_ROLLOUT", "atom")
+    else:
+        monkeypatch.delenv("ATOMRL_PLUGIN_ROLLOUT", raising=False)
+
+    import_hook.install()
+    import_hook.install()
+    actor_module = importlib.import_module("vime.backends.megatron_utils.actor")
+
+    hooks = [f for f in sys.meta_path if isinstance(f, import_hook.HostActorFinder)]
+    assert len(hooks) == (1 if enabled else 0)
+    assert installed == (["vime"] if enabled else [])
+    assert actor_module.MegatronTrainRayActor().update_weights() == (
+        "atom" if enabled else "host"
+    )
+
+
+def test_host_import_hook_pth_installs_the_hook_at_startup(tmp_path):
+    import_hook = importlib.import_module("atomrl.plugin._host_import_hook")
+
+    path = import_hook.write_pth(str(tmp_path))
+
+    assert path.name == import_hook.PTH_NAME
+    assert path.read_text(encoding="utf-8") == (
+        "import atomrl.plugin._host_import_hook as _h; _h.install()\n"
+    )
+
+
+def test_miles_weight_sync_exports_hf_and_reloads_atom(monkeypatch, tmp_path):
+    weight_sync = importlib.import_module("atomrl.plugin._weight_sync")
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    train_actor = types.ModuleType("miles.ray.train_actor")
+
+    class WeightUpdateOutput:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    train_actor.WeightUpdateOutput = WeightUpdateOutput
+
+    class Actor:
+        def update_weights(
+            self, info, debug_weight_update_id, rollout_id, export_dir=None
+        ):
+            raise AssertionError("the host's engine hand-off must be replaced")
+
+        def export_hf(self, rollout_id, path):
+            Path(path).mkdir(parents=True, exist_ok=True)
+            events.append(("export", rollout_id, path))
+
+    events = _install_fake_actor(
+        monkeypatch, "miles", Actor, [("miles.ray.train_actor", train_actor)]
+    )
+    monkeypatch.setattr(
+        atom_service,
+        "reload_on_rank_zero",
+        lambda path: events.append(("reload", path)),
+    )
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(
+        torch.distributed, "broadcast_object_list", lambda objects, src: None
+    )
+    monkeypatch.setattr(
+        weight_sync,
+        "_wait_for_reload",
+        lambda error=None: events.append("barrier"),
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(atom_service, "_trainer_node_ids", frozenset({"n0", "n1"}))
+    monkeypatch.delenv("ATOMRL_PLUGIN_WEIGHT_DIR", raising=False)
+    weight_sync.install("miles")
+
+    actor = Actor()
+    actor.args = SimpleNamespace(offload_train=False)
+    actor._asleep = False
+    actor._heartbeat = SimpleNamespace(bump=lambda: None)
+    with pytest.raises(RuntimeError, match="ATOMRL_PLUGIN_WEIGHT_DIR"):
+        actor.update_weights(info=None, debug_weight_update_id="u0", rollout_id=3)
+    assert events == []
+
+    monkeypatch.setenv("ATOMRL_PLUGIN_WEIGHT_DIR", str(tmp_path))
+    output = actor.update_weights(info=None, debug_weight_update_id="u1", rollout_id=4)
+
+    path = events[0][2]
+    assert Path(path).parent == tmp_path
+    assert Path(path).name.startswith("weight_v000001-")
+    assert events == [("export", 4, path), ("reload", path), "barrier"]
+    assert not Path(path).exists()
+    assert output.weight_version is None
+    assert output.debug_weight_update_id == "u1"
+    with pytest.raises(NotImplementedError, match="engine-weights export"):
+        actor.update_weights(None, "u2", 5, export_dir="/ckpt")
+
+
+def test_atom_service_reloads_and_keeps_atom_resident_by_default(monkeypatch, tmp_path):
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    manager = _FakeManager()
+    manager.max_concurrency = 64
+    service = atom_service.ATOMRolloutService()
+    service._manager = manager
+
+    assert service.reload(str(tmp_path)) == 1
+    assert manager.events == [
+        ("wake", ["weights"]),
+        ("reload", str(tmp_path)),
+        ("wake", ["kv_cache"]),
+    ]
+
+    class Remote:
+        def __init__(self, fn):
+            self.remote = fn
+
+    calls = []
+    handle = SimpleNamespace(
+        servers=Remote(lambda: ["s0", "s1"]),
+        max_concurrency=Remote(lambda: 64),
+        wake=Remote(lambda tags: calls.append(("wake", tags))),
+        sleep=Remote(lambda level: calls.append(("sleep", level))),
+    )
+    ray = types.ModuleType("ray")
+    ray.get = lambda value: value
+    monkeypatch.setitem(sys.modules, "ray", ray)
+
+    monkeypatch.delenv("ATOMRL_PLUGIN_ATOM_SLEEP", raising=False)
+    view = atom_service.ServiceManager(handle)
+    assert view.servers == ["s0", "s1"] and view.max_concurrency == 64
+    view.wake_all(tags=["weights", "kv_cache"])
+    view.sleep_all()
+    assert calls == []
+
+    monkeypatch.setenv("ATOMRL_PLUGIN_ATOM_SLEEP", "1")
+    view = atom_service.ServiceManager(handle)
+    view.wake_all(tags=["weights"])
+    view.sleep_all()
+    assert calls == [("wake", ["weights"]), ("sleep", 2)]
+
+
+def test_atom_service_is_scoped_to_the_training_job(monkeypatch):
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    ray = types.ModuleType("ray")
+    ray.get_runtime_context = lambda: SimpleNamespace(get_job_id=lambda: "05000000")
+    monkeypatch.setitem(sys.modules, "ray", ray)
+
+    assert atom_service.service_name() == "atomrl-atom-rollout-05000000"
+
+
+def test_atom_service_rejects_a_second_start_with_another_launch(monkeypatch):
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    lifecycle = importlib.import_module("atomrl.plugin._lifecycle")
+    created = []
+
+    def create(group, model_path, engine_kwargs, **kwargs):
+        created.append(model_path)
+        return SimpleNamespace(num_replicas=group.num_workers)
+
+    monkeypatch.setattr(lifecycle, "create_atom_manager", create)
+    layout = [{"rank": r, "node_id": "n0", "gpu_ids": [str(r)]} for r in range(2)]
+    service = atom_service.ATOMRolloutService()
+
+    assert service.start("/models/a", {}, layout) == 2
+    assert service.start("/models/a", {}, [dict(i) for i in layout]) == 2
+    with pytest.raises(RuntimeError, match="already runs /models/a"):
+        service.start("/models/b", {}, layout)
+    moved = [dict(layout[0], gpu_ids=["4"]), layout[1]]
+    with pytest.raises(RuntimeError, match="refusing /models/a"):
+        service.start("/models/a", {}, moved)
+    assert created == ["/models/a"]
+
+
+def test_colocation_group_serves_the_manager_contract():
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    infos = [{"rank": r, "node_id": "n", "gpu_ids": [str(r)]} for r in range(2)]
+    group = atom_service.ColocationWorkerGroup(infos)
+
+    assert group.num_workers == 2
+    assert group.execute_all_sync("get_colocation_info") == infos
+    with pytest.raises(NotImplementedError):
+        group.execute_all_sync("init_model")
+    with pytest.raises(ValueError):
+        atom_service.ColocationWorkerGroup([])
+
+
+def _verl_engine_function(name):
+    source = (PROJECT_ROOT / "atomrl" / "plugin" / "verl" / "register.py").read_text(
+        encoding="utf-8"
+    )
+    functions = {
+        node.name: node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef)
+        and node.name in (name, "_left_aligned_mask")
+    }
+    for function in functions.values():
+        function.decorator_list = []
+    namespace = {"logger": logging.getLogger("t"), "Any": object}
+    body = list(functions.values())
+    code = compile(ast.Module(body=body, type_ignores=[]), "s", "exec")
+    exec(code, namespace)  # noqa: S102 -- the module imports verl at load time
+    return namespace[name]
+
+
+def _verl_sanitizer():
+    return _verl_engine_function("_sanitize_verl_data")
+
+
+def test_verl_engine_left_pads_jagged_inputs_for_the_packed_forward():
+    import torch
+
+    ids = torch.nested.nested_tensor(
+        [torch.tensor([5, 6, 7, 4]), torch.tensor([8, 9])], layout=torch.jagged
+    )
+    plain = _verl_sanitizer()({"input_ids": ids, "use_dynamic_bsz": False})
+
+    assert plain["input_ids"].tolist() == [[5, 6, 7, 4], [0, 0, 8, 9]]
+    assert plain["attention_mask"].tolist() == [[1, 1, 1, 1], [0, 0, 1, 1]]
+    assert plain["position_ids"].tolist() == [[0, 1, 2, 3], [0, 0, 0, 1]]
+    assert plain["use_packed_forward"] is True
+    assert plain["_row_index"].tolist() == [0, 1]
+
+
+def test_verl_engine_returns_outputs_in_verl_jagged_layout():
+    import torch
+
+    to_nested = _verl_engine_function("_padded_to_nested")
+    # Left-padded [B, S-1] scores for sequences of length 4 and 2 (S=4).
+    log_probs = torch.tensor([[0.1, 0.2, 0.3], [0.0, 0.0, 0.5]])
+
+    nested = to_nested({"log_probs": log_probs, "aux": 1.0}, torch.tensor([4, 2]))
+
+    assert nested["aux"] == 1.0
+    assert nested["log_probs"].offsets().tolist() == [0, 4, 6]
+    assert nested["log_probs"].values().tolist() == pytest.approx(
+        [0.1, 0.2, 0.3, 0.0, 0.5, 0.0]
+    )
+    with pytest.raises(RuntimeError, match="3 rows"):
+        to_nested({"log_probs": torch.zeros(3, 3)}, torch.tensor([3, 2]))
+
+
+def _fake_verl_metric_module(monkeypatch):
+    import enum
+    import types
+
+    class AggregationType(enum.Enum):
+        MEAN = "mean"
+        SUM = "sum"
+
+    class Metric:
+        def __init__(self, aggregation, value=None):
+            self.aggregation = aggregation
+            self.values = []
+            if value is not None:
+                self.append(value)
+
+        def append(self, value):
+            if isinstance(value, Metric):
+                self.values.extend(value.values)
+            elif isinstance(value, list):
+                self.values.extend(value)
+            else:
+                self.values.append(value)
+
+        def init_list(self):
+            return Metric(self.aggregation)
+
+    module = types.ModuleType("verl.utils.metric.utils")
+    module.AggregationType = AggregationType
+    module.Metric = Metric
+    monkeypatch.setitem(sys.modules, "verl.utils.metric.utils", module)
+    return module
+
+
+def test_verl_engine_keeps_loss_metrics_as_per_micro_batch_metrics(monkeypatch):
+    verl_metric = _fake_verl_metric_module(monkeypatch)
+    Metric, Agg = verl_metric.Metric, verl_metric.AggregationType
+    sanitize = _verl_engine_function("_sanitize_metrics")
+    zero_summed = _verl_engine_function("_zero_summed_metrics")
+
+    padding = zero_summed(
+        {
+            "actor/pg_loss": Metric(Agg.SUM, 0.5),
+            "actor/pg_clipfrac": Metric(Agg.MEAN, 0.2),
+        }
+    )
+    output = sanitize(
+        {
+            "loss": [0.3, 0.0],
+            "metrics": {
+                "actor/pg_loss": [Metric(Agg.SUM, 0.3), padding["actor/pg_loss"]],
+                "actor/pg_clipfrac": [
+                    Metric(Agg.MEAN, 0.1),
+                    padding["actor/pg_clipfrac"],
+                ],
+                "grad_norm": [0.4],
+            },
+        }
+    )
+
+    pg_loss = output["metrics"]["actor/pg_loss"]
+    assert isinstance(pg_loss, Metric) and pg_loss.aggregation is Agg.SUM
+    assert pg_loss.values == [0.3, 0.0]
+    assert output["metrics"]["actor/pg_clipfrac"].values == [0.1, 0.2]
+    assert output["metrics"]["grad_norm"] == [[0.4]]
+    assert output["loss"] == [[0.3], [0.0]]
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+def test_verl_engine_honors_use_dynamic_bsz(dynamic):
+    import torch
+
+    sanitize = _verl_sanitizer()
+    plain = sanitize(
+        {
+            "input_ids": torch.ones(2, 3, dtype=torch.long),
+            "use_dynamic_bsz": dynamic,
+            "max_token_len_per_gpu": 6144,
+            "micro_batch_size_per_gpu": 1,
+        }
+    )
+
+    if dynamic:
+        assert plain["max_token_len_per_gpu"] == 6144
+        assert "micro_batch_size" not in plain
+    else:
+        assert "max_token_len_per_gpu" not in plain
+        assert "max_token_len_per_gpu" not in plain["meta"]
+        assert plain["micro_batch_size"] == 1
+
+
+def test_fsdp_padding_micro_batches_add_no_output_rows():
+    import torch
+    from atomrl.engine.training.fsdp_engine import FSDP2Engine
+
+    engine = object.__new__(FSDP2Engine)
+    real = {"input_ids": torch.ones(2, 3)}
+    engine._prepare_micro_batches = lambda data: [
+        real,
+        dict(real, _padding_micro_batch=True),
+    ]
+    engine.forward_step = lambda mb, loss_function, forward_only: (
+        torch.tensor(0.0),
+        {"model_output": {"log_probs": torch.zeros(2, 2)}, "loss": 0.0},
+    )
+
+    output = engine.forward_backward_batch({}, None, forward_only=True)
+
+    assert output["model_output"]["log_probs"].shape == (2, 2)
+    assert output["loss"] == [0.0, 0.0]

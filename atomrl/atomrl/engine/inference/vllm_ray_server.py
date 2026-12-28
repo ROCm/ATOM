@@ -483,15 +483,9 @@ class VLLMRayServer:
         return True
 
     def rdma_preflight(self, interface: str, hca: str) -> dict[str, Any]:
-        from pathlib import Path
+        from atomrl.utils.ib_devices import require_rdma
 
-        uverbs = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        if not uverbs or not (Path("/sys/class/infiniband") / hca).exists():
-            raise RuntimeError(
-                f"RDMA unavailable in rollout container: uverbs={uverbs}, hca={hca}"
-            )
-        if os.environ.get("NCCL_IB_DISABLE", "0") == "1":
-            raise RuntimeError("NCCL_IB_DISABLE=1 would force Socket transport")
+        uverbs = require_rdma(hca, "rollout container")
         return {
             "replica": self.replica_rank,
             "interface": interface,

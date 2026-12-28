@@ -152,8 +152,7 @@ def gate_refusal(key) -> str | None:
 
 def compile_gated(launcher, abi) -> None:
     """``launcher`` (taking ``abi``) held to the gate, raising
-    ``GateRefused`` with the reason where it refuses (GLM-5.2's ops, whose
-    runner takes it as a failed build)."""
+    ``GateRefused`` with the gate's scratch refusal."""
     why = launcher_refusal(launcher, abi)
     if why:
         raise GateRefused(why)

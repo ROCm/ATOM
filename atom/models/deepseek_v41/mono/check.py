@@ -2,11 +2,15 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Debug aid (``ATOM_MONO_CHECK``, eager only): each layer's K1, K2a and K2b
-outputs against the original modules run on the same inputs, logged on rank 0."""
+outputs against the original modules run on the same inputs, and the draft's
+fused race head against race_sample's race (``check_race_head``), logged on
+rank 0."""
 
 import logging
+from typing import NamedTuple
 
 import torch
+from aiter.dist.parallel_state import get_tp_group
 from aiter.ops.batched_gemm_op_a8w8 import batched_gemm_a8w8_mxscale_bpreshuffle
 from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
 
@@ -17,6 +21,8 @@ from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
 from atom.model_ops.deepseek_v41.mhc_pre_delayed import pre_delayed
 from atom.model_ops.deepseek_v41.paged_scoring import quantize_query_rows
 from atom.model_ops.deepseek_v41.rope_window import rope_quant_window
+from atom.model_ops.spec_sampling.draft.race_sample import race_sample_block
+from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.model_ops.v4_kernels.indexer_weights import scale_indexer_weights
 from atom.model_ops.v4_kernels.paged_decode import _sparse_attn_v4_paged_decode_triton
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
@@ -367,6 +373,97 @@ def check_moe(runner, block):
     ]
     if runner.rank == 0:
         logger.info("V4.1 mono check moe %s: %s", block.layer_name, "; ".join(parts))
+
+
+class RaceHeadDiff(NamedTuple):
+    """The fused race head's block against `race_sample_block`'s race of
+    the logits it stored (``race_head_diff``)."""
+
+    #: positions whose id at a race row, or whose q row's id or meta words
+    #: (entry count, the draft's entry), are not the race's
+    num_differing_positions: int
+    #: positions at a race row: the ones compared
+    num_race_positions: int
+    #: the largest |M diff|, |log Z diff| and |q(x) diff| there
+    max_row_max_diff: float
+    max_log_z_diff: float
+    max_q_x_diff: float
+
+
+def race_head_diff(
+    ids, anchor_ids, markov_w1, markov_w2, sampling, vocab_start, tp_group
+) -> RaceHeadDiff:
+    """`race_sample_block` on the Markov logits a fused race head
+    (``DraftMonoRunner.race_head``) stored at its race rows
+    (``has_stored_logits``), into copies of its q store and ``(M, log Z)``,
+    held to the head's ``ids`` [B, width] and stores at its race rows: the
+    same ids and q rows bit for bit, M the same max, log Z and q(x) to fp32
+    rounding (their sums run in another order). Collective over
+    ``tp_group``: every rank runs it."""
+    race = sampling.race
+    store = race.store
+    bs, width = ids.shape
+    q = sampling.q_store
+    ref_q = SparseQStore(*(t.clone() for t in q))
+    ref_stats = store.row_stats.clone()
+    ref_ids = torch.empty_like(ids)
+    race_sample_block(
+        store.logits.new_zeros(1).expand(bs, width, store.logits.shape[1]),
+        anchor_ids,
+        markov_w1,
+        markov_w2,
+        ref_ids,
+        ref_q,
+        sampling.q_row_base[:bs],
+        sampling.temperatures[:bs],
+        sampling.seed,
+        sampling.position_stride,
+        race._replace(store=store._replace(row_stats=ref_stats)),
+        vocab_start,
+        tp_group,
+        has_stored_logits=True,
+    )
+    pos = torch.arange(width, device=ids.device)
+    race_row_base, q_row_base = race.row_base[:bs], sampling.q_row_base[:bs]
+    raced = (race_row_base >= 0)[:, None].expand(bs, width)
+    has_q = raced & (q_row_base >= 0)[:, None]
+    race_rows = (race_row_base[:, None] + pos).clamp(min=0).long()
+    q_rows = (q_row_base[:, None] + pos).clamp(min=0).long()
+    # a q row as the verify reads it: the draft's id, its entry count and
+    # the draft's entry (the meta words)
+    q_id_differs = ref_q.ids[q_rows, 0] != q.ids[q_rows, 0]
+    q_meta_differs = (ref_q.meta[q_rows] != q.meta[q_rows]).any(-1)
+    differs = ((ref_ids != ids) & raced) | ((q_id_differs | q_meta_differs) & has_q)
+    d_stats = (ref_stats[race_rows] - store.row_stats[race_rows]).abs()
+    d_stats = torch.where(raced[..., None], d_stats, 0.0)
+    d_q = (ref_q.probs[q_rows, 0] - q.probs[q_rows, 0]).abs()
+    d_q = torch.where(has_q, d_q, 0.0)
+    return RaceHeadDiff(
+        int(differs.sum()),
+        int(raced.sum()),
+        float(d_stats[..., 0].max()),
+        float(d_stats[..., 1].max()),
+        float(d_q.max()),
+    )
+
+
+def check_race_head(draft, ids, anchor_ids, sampling) -> None:
+    """``race_head_diff`` of a block the draft's fused race head drafted
+    (``MonoDraftModel.head_and_sample``), logged on rank 0. Collective."""
+    markov = draft.mtp[-1].markov_head
+    shard = draft.lossless_sample_shard()
+    tp_group = get_tp_group()
+    diff = race_head_diff(
+        ids,
+        anchor_ids,
+        markov.markov_w1.weight,
+        markov.markov_w2.weight,
+        sampling,
+        shard.vocab_start_idx,
+        tp_group,
+    )
+    if tp_group.rank_in_group == 0:
+        logger.info("V4.1 mono check race head: %s", diff)
 
 
 def check_selection(runner, spec, step):

@@ -42,11 +42,11 @@ def test_commit_layer_calls_meta_update_after_copy():
         def __init__(self):
             self.calls = []
 
-        def update(self, new_meta, layer_ids):
+        def update(self, new_meta, layer_ids, *, check_expert_map):
             # Verify copy is visible before map switch.
             assert weight[0][0, 0].item() == pytest.approx(4.0)
             assert weight[0][1, 0].item() == pytest.approx(3.0)
-            self.calls.append((new_meta, list(layer_ids)))
+            self.calls.append((new_meta, list(layer_ids), check_expert_map))
 
     live_meta = _LiveMeta()
     new_meta = object()
@@ -59,7 +59,7 @@ def test_commit_layer_calls_meta_update_after_copy():
         layer_id=7,
     )
 
-    assert live_meta.calls == [(new_meta, [7])]
+    assert live_meta.calls == [(new_meta, [7], True)]
 
 
 def test_commit_experts_chunk_uses_upper_plans_explicitly():
@@ -70,8 +70,8 @@ def test_commit_experts_chunk_uses_upper_plans_explicitly():
     calls = []
 
     class _LiveMeta:
-        def update(self, new_meta, layer_ids):
-            calls.append((new_meta, list(layer_ids)))
+        def update(self, new_meta, layer_ids, *, check_expert_map):
+            calls.append((new_meta, list(layer_ids), check_expert_map))
 
     live = _LiveMeta()
     new = object()
@@ -86,7 +86,7 @@ def test_commit_experts_chunk_uses_upper_plans_explicitly():
 
     assert w0[0][0, 0].item() == pytest.approx(2.0)
     assert w1[0][1, 0].item() == pytest.approx(1.0)
-    assert calls == [(new, [0]), (new, [1])]
+    assert calls == [(new, [0], True), (new, [1], True)]
 
 
 def test_migrate_and_commit_chunk_passes_same_stream(monkeypatch):
@@ -96,14 +96,18 @@ def test_migrate_and_commit_chunk_passes_same_stream(monkeypatch):
 
     old = _Meta(torch.tensor([[0, 1]], dtype=torch.int32))
     new = _Meta(torch.tensor([[1, 0]], dtype=torch.int32))
-    live = type("LiveMeta", (), {"update": lambda self, nm, ls: None})()
+    live = type(
+        "LiveMeta", (), {"update": lambda self, nm, ls, *, check_expert_map: None}
+    )()
     temp = [torch.zeros((2, 1), dtype=torch.float32)]
     weights = {0: [torch.zeros((2, 1), dtype=torch.float32)]}
     stream_obj = object()
+    communicator = object()
     seen = {}
 
     def _fake_migrate(**kwargs):
         seen["migrate_stream"] = kwargs["cuda_stream"]
+        seen["communicator"] = kwargs["communicator"]
         return {0: [(0, 0)]}
 
     def _fake_commit(**kwargs):
@@ -118,14 +122,15 @@ def test_migrate_and_commit_chunk_passes_same_stream(monkeypatch):
         new_meta=new,
         expert_weights_of_layer=weights,
         temp_buffers=temp,
-        ep_group=None,
         nnodes=1,
         rank=0,
         live_meta=live,
         cuda_stream=stream_obj,
+        communicator=communicator,
     )
     assert seen["migrate_stream"] is stream_obj
     assert seen["commit_stream"] is stream_obj
+    assert seen["communicator"] is communicator
 
 
 class _FakeEpMoe(torch.nn.Module):

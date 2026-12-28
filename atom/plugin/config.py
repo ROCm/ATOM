@@ -19,18 +19,14 @@ VLLM_MORI_LAUNCH_CONFIG_TOKEN_THRESHOLD = 4096
 def get_sglang_server_args():
     """Read SGLang operator ServerArgs (raw input record).
 
-    Prefer ``runtime_context.get_server_args()``. This is the operator's
-    *input*, not resolution-decided values. Fields known to diverge after
-    resolution include ``mem_fraction_static`` (``get_schedule()``),
+    ``runtime_context.get_server_args()`` is the operator's *input*, not
+    resolution-decided values. Fields known to diverge after resolution
+    include ``mem_fraction_static`` (``get_schedule()``),
     ``attention_backend`` (``get_exec().kernel``), ``max_running_requests``,
     and ``context_length``. Callers that need the in-effect value should
     read the corresponding namespace bag.
     """
-    try:
-        from sglang.srt.runtime_context import get_server_args
-    except ImportError:
-        # Only ≤0.5.18 lacks runtime_context.get_server_args.
-        from sglang.srt.server_args import get_global_server_args as get_server_args
+    from sglang.srt.runtime_context import get_server_args
 
     return get_server_args()
 
@@ -370,7 +366,14 @@ def _vllm_kv_transfer_config(config: Any) -> dict:
     and vLLM spells it as a pydantic model, so the two only meet here. Returns
     an empty dict when vLLM configured no transport, which is what every reader
     already treats as "off".
+
+    The connector's own name stays on vLLM's side, and `kv_connector` is
+    `HOST_FRAMEWORK_CONNECTOR`: ATOM's registry does not know vLLM's names, or
+    knows them as backends of its own (`LMCacheMPConnector`, `LMCacheConnectorV1`).
+    The rest, `kv_role` above all, is vLLM's.
     """
+    from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
+
     kv_transfer_config = getattr(config, "kv_transfer_config", None)
     if kv_transfer_config is None:
         return {}
@@ -407,7 +410,7 @@ def _vllm_kv_transfer_config(config: Any) -> dict:
     # `EngineCore` sets `kv_transfer_enabled` from one.
     if not translated.get("kv_connector"):
         return {}
-    return translated
+    return {**translated, "kv_connector": HOST_FRAMEWORK_CONNECTOR}
 
 
 # vLLM online FP8 flags -> ATOM QuarkOnlineParser format strings
@@ -602,12 +605,11 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
 
     if is_deepseek_v41_vllm_config(config):
         kv_cache_dtype = v41_kv_cache_dtype(config)
-        # A naming boundary, not a workaround. V4.1's transport is a vLLM
-        # connector, gated by vLLM name in `enforce_deepseek_v41_constraints`
-        # and handed its own view of the config by vLLM. The model's validator
-        # resolves names through ATOM's connector registry, where every vLLM
-        # name is unknown, and `atom/models` carries no vLLM knowledge, so it
-        # is not given one.
+        # V4.1's transport is gated by its vLLM name in
+        # `enforce_deepseek_v41_constraints`, and vLLM hands it its own view of
+        # the config. The model's validator admits a few of ATOM's own transports
+        # and no other, `HOST_FRAMEWORK_CONNECTOR` included, so it is not given
+        # one.
         kv_transfer_config = {}
 
     return Config(
@@ -624,11 +626,11 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         num_kvcache_blocks=vllm_cache_config.num_gpu_blocks,
         kv_cache_dtype=kv_cache_dtype,
         enable_prefix_caching=vllm_cache_config.enable_prefix_caching,
-        # vLLM's KV transport, carried across so a model's own
-        # `validate_runtime_config` can gate on it. Without this the gate reads
-        # an empty dict in plugin mode and admits every connector silently --
-        # the check passes because it was never asked the question. V4.1 is
-        # the exception above: its gate is the platform's.
+        # vLLM's KV transport as `_vllm_kv_transfer_config` translates it: its
+        # role and options under `host_framework`, so a model's own
+        # `validate_runtime_config` sees that there is a transport and its role,
+        # never which vLLM connector. V4.1 is the exception above: its gate is
+        # the platform's.
         kv_transfer_config=kv_transfer_config,
         port=None,
         torch_profiler_dir=None,

@@ -16,7 +16,6 @@ run -- calls the indexer's own forward on every rank alike.
 """
 
 import logging
-import os
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import cache
@@ -41,7 +40,7 @@ from atom.mono.dsa_indexer.plan import (
 )
 from atom.mono.dsa_indexer.selection_plan import SPLIT_MIN
 from atom.mono.plan.execution import BLOCKS
-from atom.mono.runtime.deployment import _takes_weight_updates
+from atom.mono.runtime.deployment import _takes_weight_updates, cu_mask_variables
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import (
     get_forward_context,
@@ -266,10 +265,7 @@ def dual_score_device(device=None) -> bool:
     """Whether ``device`` runs the 512-CTA score grid: an unmasked 256-CU
     gfx950. Decided here, at bind, into the build key (``score_blocks``,
     ``short_gemm``): a build compiles from its key alone."""
-    if not torch.cuda.is_available() or any(
-        os.environ.get(name)
-        for name in ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK")
-    ):
+    if not torch.cuda.is_available() or cu_mask_variables():
         return False
     props = torch.cuda.get_device_properties(device)
     return (

@@ -24,6 +24,7 @@ def mods():
             ln=load("atom.model_ops.layernorm"),
             check=load("atom.models.minimax_m3.mono.check"),
             drafter=load("atom.spec_decode.drafter"),
+            aux_capture=load("atom.spec_decode.aux_capture"),
             proposer=load("atom.spec_decode.dspark_proposer"),
             runner=load("atom.rollout.model_runner_ext"),
         )
@@ -971,7 +972,7 @@ def test_install_aux_taps_serves_a_dspark_tap_the_paired_norms_residual(
         is_draft=False, ubatch_token_offset=0, ubatch_token_order=None
     )
     monkeypatch.setattr(
-        drafter, "get_forward_context", lambda: SimpleNamespace(context=ctx)
+        mods.aux_capture, "get_forward_context", lambda: SimpleNamespace(context=ctx)
     )
     spec = drafter.AuxCaptureSpec(
         layer_ids=(1,),
@@ -980,9 +981,7 @@ def test_install_aux_taps_serves_a_dspark_tap_the_paired_norms_residual(
     )
     owner = SimpleNamespace(_aux_buffers=[torch.zeros(6, 8)])
     target = SimpleNamespace(layers=[nn.Identity(), layer])
-    drafter.install_aux_taps(
-        target, spec, (1,), lambda i, e: drafter.Drafter._make_aux_hook(owner, 0, e)
-    )
+    drafter.install_aux_taps(target, spec, (1,), lambda lid: owner._aux_buffers[0])
     x = torch.ones(5, 8)
     layer(None, x, x)  # the layer's own call: TP-partial, nothing recorded
     torch.testing.assert_close(owner._aux_buffers[0], torch.zeros(6, 8))

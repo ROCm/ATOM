@@ -104,17 +104,24 @@ Defined once and used everywhere:
   Relay** (`ci-review-relay.yaml`, which forwards reviews) finished.
 - every 10 minutes: the open non-draft PRs, whatever their base (one moved off
   `main` has a Status to correct), at most 20 a pass, with no state kept
-  between passes: a window of 10 moves through the PRs that have their
-  Statuses, by 10 for each 10-minute slot of the clock, so over ceil(n / 10)
-  slots each is taken however many others miss a Status; those missing one
-  take the remaining slots, newest first. GitHub may start a scheduled run
-  late or skip it: a slot with no pass leaves its window to a later round,
-  and PRs opening or closing shift the order, so the bound holds over the
-  slots that run, not over wall-clock time. Events can be lost, and a
-  Status depends on what the PR list does not show (the PR's text, its runs,
-  its dependencies), so any Status may be out of date: this pass is what
-  makes it catch up. A pass's API calls (about 15 a PR) are a small part of
-  the `GITHUB_TOKEN` hourly limit.
+  between passes: a window of 10 moves through the PRs that are not approved
+  (`reviewDecision` is not `APPROVED`) and have their Statuses, by 10 for
+  each 10-minute slot of the clock, so over ceil(n / 10) slots each is taken
+  however many others are approved or miss a Status. The approved PRs that
+  have their Statuses come first in the other 10, a window of 5 that moves
+  by 5 the same way, so over ceil(n / 5) slots each is taken however many
+  PRs miss a Status (once the Statuses are required, one a lost event left
+  out of date holds an approved PR until a pass takes it). The PRs missing
+  a Status take the rest, the approved ones first, each newest first, and
+  slots they leave go to more approved PRs. GitHub may start a scheduled
+  run late or skip it: a slot with no pass leaves its window to a later
+  round, and PRs opening, closing, being approved or getting their Statuses
+  shift the order, so the bound holds over the slots that run, not over
+  wall-clock time. Events
+  can be lost, and a Status depends on what the PR list does not show (the
+  PR's text, its runs, its dependencies), so any Status may be out of date:
+  this pass is what makes it catch up. A pass's API calls (about 15 a PR)
+  are a small part of the `GITHUB_TOKEN` hourly limit.
 - by hand: **Run workflow** with a PR number (`3862`, or a reference by number
   as above: `#3862`, `PR#3862`, `GH-3862`; ASCII digits, no leading zero).
 
@@ -212,7 +219,7 @@ this repository and on throwaway branches, 2026-11):
 | Each attempt has its own start (`run_started_at`, a re-run's after its run's `created_at`); a later run has a larger id | `attempt_order`: the latest failure, smoke test and re-run target, attempts started in one second | measured |
 | An App's or Actions' account is named `<name>[bot]`; attempt 1 is started by the run's event | a run is re-run automatically at most once, whichever account the gate writes as | docs, measured |
 | A fork run awaiting approval is `completed` / `action_required` | `evidence` (proves nothing) | measured |
-| `reviewDecision` is `APPROVED` exactly when an approval counts for `main` (open PRs: 0 of 100 differ) | `is_authorized`, `changes_ci_definition` | measured |
+| `reviewDecision` is `APPROVED` exactly when an approval counts for `main` (open PRs: 0 of 100 differ). While a review thread is unresolved it is null, even after a writer approved (the ruleset requires resolved threads): such an approval counts once the threads are resolved | `is_authorized`, `changes_ci_definition`, the scheduled pass | measured (12-21: #4539 turned APPROVED the moment its one thread was resolved) |
 | A fork PR's review runs report the base repository; the commit identifies the code | `speaks_for` | measured |
 | `pull_request_target` runs the default branch's workflow; `workflow_run` fires only for it | the jobs never run PR code | measured |
 | Rate limits: REST 403 / 429 (`retry-after`, else `x-ratelimit-reset` at 0 remaining, else 1 min); GraphQL a 200 with an error (primary: `x-ratelimit-remaining` 0) or a 403 | `github_api.py` retries them | docs |

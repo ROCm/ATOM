@@ -109,3 +109,13 @@ def test_the_lookup_marks_each_layer_on_its_stream():
     s._lookup(4)  # the side stream by default
     for event in s.done.values():
         event.record.assert_called_once_with(s.stream)
+
+
+@pytest.mark.parametrize("snapshot", [True, False])
+def test_the_stage_without_a_lookup_leaves_join_nothing(staging, snapshot):
+    s = staging.staging
+    s.stage_without_lookup(8, snapshot=snapshot)
+    assert staging.order == ["snapshot"] * snapshot + ["cursor"]
+    s.join()
+    staging.compute.wait_stream.assert_not_called()
+    assert staging.entered == []

@@ -534,6 +534,10 @@ def test_tp_ids_broadcast_is_skipped_only_where_the_ranks_agree(monkeypatch):
     assert mr._tp_ids_need_broadcast(**{**sampled, "is_deferred_out": False}) is False
     drafter_reads = {**sampled, "is_deferred_out": False, "has_drafter": True}
     assert mr._tp_ids_need_broadcast(**drafter_reads) is True
+    # a step verified by the probability ratio holds the same ids on every rank
+    ratio = {**speculative, "all_greedy": np.bool_(False), "sampler_ids_agree": True}
+    assert mr._tp_ids_need_broadcast(**ratio) is False
+    assert mr._tp_ids_need_broadcast(**{**ratio, "sampler_ids_agree": False}) is True
     # under PCP / SP an all-greedy step's ids can differ by a near-tie
     monkeypatch.setattr(mr, "pcp_is_enabled", lambda: True)
     assert mr._tp_ids_need_broadcast(**greedy) is True

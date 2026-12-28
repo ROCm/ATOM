@@ -250,6 +250,7 @@ def test_a_padded_middle_chunk_drafts_its_scheduled_rows(
         model=draft_model,
         prepare_inputs=lambda _: torch.tensor([tokens - 1]),
         aux_for=lambda _: None,
+        _draft_returns_head_input=False,
         runner=SimpleNamespace(
             tokenID_processor=SimpleNamespace(
                 input_ids=SimpleNamespace(gpu=torch.arange(tokens + padding + 1))
