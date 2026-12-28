@@ -127,10 +127,8 @@ def test_gpu_selector_path_supports_strided_edge_scores():
     edge_scores = backing[..., ::2]
     assert edge_scores.stride(-1) == 2
 
-    expected = mod.select_candidate_path(
-        candidate_ids, edge_scores.contiguous(), greedy=True
-    )
-    actual = mod.select_candidate_path(candidate_ids, edge_scores, greedy=True)
+    expected = mod.select_candidate_path(candidate_ids, edge_scores.contiguous())
+    actual = mod.select_candidate_path(candidate_ids, edge_scores)
 
     assert torch.equal(actual.token_ids, expected.token_ids)
     assert torch.equal(actual.candidate_slots, expected.candidate_slots)
@@ -500,7 +498,7 @@ def test_gpu_fused_path_matches_per_step_walk(batch, top_k):
     assert torch.equal(store.meta, meta)
     torch.testing.assert_close(store.probs, probs, rtol=2e-6, atol=1e-7)
 
-    greedy = mod.select_candidate_path(candidate_ids, edges, greedy=True)
+    greedy = mod.select_candidate_path(candidate_ids, edges)
     previous = torch.zeros(batch, dtype=torch.long, device="cuda")
     rows = torch.arange(batch, device="cuda")
     for step in range(length):

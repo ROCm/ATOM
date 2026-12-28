@@ -2348,6 +2348,7 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
     )
     hf = types.SimpleNamespace(
         model_type="qwen3",
+        architectures=None,
         hidden_size=64,
         intermediate_size=128,
         dspark_ffn_hidden_size=128,
