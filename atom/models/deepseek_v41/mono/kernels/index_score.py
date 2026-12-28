@@ -7,10 +7,10 @@ the candidate-producing layer, the top-2048 blocks -- the answer of the
 original ``score_topk_paged`` (logits: gluon ``deepgemm_fp8_paged_mqa_logits``;
 selection: ``top_k_per_row_decode(stable=True)``; blocks: ``pick_candidate_blocks``)
 at any context length. Which cells each stage writes and polls is decided per
-step only in ``index_plan`` (DESIGN_v3 4.9); the CPU test there checks it.
+step only in ``dsa_indexer.plan`` (DESIGN_v3 4.9); the CPU test there checks it.
 
     iscore  (a task: a run of a request's tokens x up to TASK_CHUNKS chunks
-            of 128 columns, ``index_plan.score_tasks``; a wave a tile pair):
+            of 128 columns, ``plan.score_tasks``; a wave a tile pair):
             every key load first, then each token's scores (4 chained
             16x16x32 fp8 MFMAs, relu x k-scale, gluon's head sum;
             ``harness/p31_score.py``) -> global ``ilog``; a candidate
@@ -29,8 +29,8 @@ step only in ``index_plan`` (DESIGN_v3 4.9); the CPU test there checks it.
             of them or more then has its candidates in ``icand`` (ICRDY), and
             its selection ranks their scores alone, read by block in place
             order, lifted as a REINDEX row's
-            (``index_plan.selects_within_candidates``)
-    imerge  (a row split over the TP ranks, ``index_plan.row_shares``): each
+            (``plan.selects_within_candidates``)
+    imerge  (a row split over the TP ranks, ``plan.row_shares``): each
             rank's tree ranks its share; its last list goes to every rank's
             IXSEL (plain words, then the IXRDY flag), and every rank ranks a
             split row's tp lists into its selection.
@@ -46,7 +46,6 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, T
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels.index_query import await_queries
 from atom.models.deepseek_v41.mono.kernels.index_score_fp4 import (
     run_scores4,
@@ -59,11 +58,8 @@ from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
     CM_SYS,
     ballot,
-    butterfly,
-    head_sum,
     ld_dev,
     ld_i32,
-    mfma_fp8,
     pin_v,
     popcount,
     readlane,
@@ -81,22 +77,27 @@ from atom.mono.device.select import (
     select_words,
 )
 from atom.mono.device.sync import POLL_MAX, preg, publish
+
+# the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer), shared with
+# the standalone indexer
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.score import (
+    NEG,
+    TASK_CHUNKS,
+    TASK_CHUNKS_LOG2,
+    TILE,
+    _chunk_keys,
+    _score_chunk,
+    _token_query,
+)
 from atom.mono.plan.arith import pick, sel
 from atom.mono.plan.execution import BLOCKS, THREADS, first_task
 from atom.mono.plan.shard import own_rows
 from atom.mono.plan.trace import enter_stage
 
-TILE = ip.BLOCK_ROWS
-# a score task's chunks at most: 1 << this, loads in flight together
-TASK_CHUNKS_LOG2 = 3
-TASK_CHUNKS = 1 << TASK_CHUNKS_LOG2
-TILE_BYTES = TILE * ip.DIM + TILE * 4  # 8 preshuffled rows, then 8 fp32 scales
-PER_THREAD = ip.SEG // THREADS
 # the selects' LDS (``select.radix_select``, 16-bit places: the rows' and the
 # candidate blocks')
 SEL_RADIX_WORDS = select_words(max(ip.TOPK, ip.TOPK_BLOCKS))
-NEG = float("-inf")
-FLT_MAX = 3.4028234663852886e38
 # a negative NaN's bits (0xFFFFFFFF): the lowest order key (``order_key``)
 LOWEST = -1
 
@@ -104,8 +105,8 @@ LOWEST = -1
 def scratch_pairs(tokens: int, bound_max: int, tok_par: bool = False) -> dict[str, int]:
     """The indexer's mailbox regions. A tree's last level's list is always a
     token's final one (global), so only levels below it have a region, sized
-    for every tree of its kind (``index_plan.trees``; a prefilter's lists in
-    the candidate blocks', ``index_plan.region_kind``). A token-parallel
+    for every tree of its kind (``plan.trees``; a prefilter's lists in
+    the candidate blocks', ``plan.region_kind``). A token-parallel
     launch's selection and candidate flags are peer regions (``peer_layout``:
     its owner's)."""
     out = {"isf": tokens * ip.chunks(bound_max)}
@@ -144,7 +145,7 @@ def plain_lists(c) -> bool:
 
 def scratch_aliases(layout, bound_max: int) -> dict[str, tuple[int, int]]:
     """A prefiltering build's "bsel" regions: each level's at the candidate
-    blocks' region of that level (``index_plan.region_kind``), named apart so
+    blocks' region of that level (``plan.region_kind``), named apart so
     the hand-off contract tells the two trees' stages apart."""
     out = {}
     for level in range(ip.region_levels("bsel", bound_max)):
@@ -154,130 +155,11 @@ def scratch_aliases(layout, bound_max: int) -> dict[str, tuple[int, int]]:
     return out
 
 
-def _plane_ptr(plane, tile, byte):
-    return fx.inttoptr(
-        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16),
-        plane + fx.Int64(tile) * TILE_BYTES + fx.Int64(byte),
-    )
-
-
-def _chunk_keys(a, t, ch0, width, wave, lane):
-    """This lane's keys of chunks [ch0, ch0 + width) through token t's tile
-    table (wave: a tile pair a chunk): every table load, then every key load,
-    none waited on. A slot past ``width`` re-reads the last chunk (cache hits);
-    a chunk past the table reads its last tile."""
-    j = lane // 16
-    r8 = lane % 8
-    blks = [
-        (ch0 + fx.min(width - 1, m)) * (ip.CHUNK // TILE) + 2 * wave + lane % 16 // 8
-        for m in range(TASK_CHUNKS)
-    ]
-    tiles = [
-        fx.Int32(
-            bo.buffer_load(
-                rsrc(a["itab"]),
-                t * a["itab_stride"] + fx.min(blk, a["itab_len"] - 1),
-                vec_width=1,
-                dtype=T.i32,
-            )
-        )
-        for blk in blks
-    ]
-    keys = []
-    for blk, tile in zip(blks, tiles):
-        ks = fx.Int32(
-            fx.ptr_load(_plane_ptr(a["plane"], tile, TILE * ip.DIM + r8 * 4))
-        ).bitcast(fx.Float32)
-        kv = [
-            fx.Vector(
-                fx.ptr_load(
-                    _plane_ptr(a["plane"], tile, ((4 * p + j) * TILE + r8) * 16),
-                    result_type=fx.Vector.make_type(4, fx.Int32),
-                )
-            )
-            for p in range(2)
-        ]
-        b64 = fx.Vector.from_elements(
-            [kv[p][d] for p in range(2) for d in range(4)], fx.Int32
-        ).bitcast(fx.Int64)
-        keys.append((blk, ks, b64))
-    return keys
-
-
-def _token_query(a, t, lane):
-    """Token t's index q (this lane's MFMA A operand) and head weights, per
-    16-head half."""
-    j = lane // 16
-    query = []
-    for h in range(2):
-        qw = [
-            fx.Vector(
-                bo.buffer_load(
-                    rsrc(a["iq"]),
-                    ((t * ip.HEADS + h * 16 + lane % 16) * ip.DIM + (4 * p + j) * 16)
-                    // 4,
-                    vec_width=4,
-                    dtype=T.i32,
-                )
-            )
-            for p in range(2)
-        ]
-        a64 = fx.Vector.from_elements(
-            [qw[p][d] for p in range(2) for d in range(4)], fx.Int32
-        ).bitcast(fx.Int64)
-        wts = [
-            fx.Float32(
-                bo.buffer_load(
-                    rsrc(a["iw"]),
-                    t * ip.HEADS + h * 16 + 4 * j + e,
-                    vec_width=1,
-                    dtype=T.f32,
-                )
-            )
-            for e in range(4)
-        ]
-        query.append((a64, wts))
-    return query
-
-
-@traced
-def _score_chunk(c, t, bound, blocks, query, blk, ks, b64):
-    """Token t's scores (``bound`` its columns, ``blocks`` its candidate
-    blocks) of the tile holding ``blk``, and its block's best on a candidate
-    producer; see the module."""
-    lane = c["lane"]
-    a = c["args"]
-    r8 = lane % 8
-    col = blk * TILE + r8
-    terms = {}
-    for h in range_constexpr(2):
-        a64, wts = query[h]
-        acc = fx.Vector.filled(4, 0.0, fx.Float32)
-        for x in range_constexpr(4):
-            acc = mfma_fp8(a64[x], b64[x], acc)
-        for e in range_constexpr(4):
-            terms[h, e] = (fx.max(acc[e] * ks, fx.Float32(0.0)), wts[e])
-    live = col < bound
-    score = fx.Float32(live.select(head_sum(terms), fx.Float32(NEG)))
-    if lane < 16:
-        st_dev(score, a["ilog"], t * a["lstride"] + col)
-    if a["iprod"] != 0:
-        # a block's best visible score: its 8 rows are 8 lanes
-        best = fx.Float32(fx.isnan(score).select(fx.Float32(NEG), score))
-        best = fx.Float32(live.select(best, fx.Float32(NEG)))
-        best = butterfly(best, (1, 2, 4), fx.max)
-        best = fx.min(best, fx.Float32(FLT_MAX))
-        newest = blk == blocks - 1
-        best = fx.Float32(newest.select(fx.Float32(float("inf")), best))
-        if (lane < 16) & (r8 == 0) & (blk < blocks):
-            st_dev(best, a["ibmax"], t * a["bstride"] + blk)
-
-
 @traced
 def stage_iscore(c, lead, span, span_max, ch0, width, max_chunks):
     """Chunks [ch0, ch0 + width) of the ``span`` tokens from ``lead`` (traced,
     at most the static ``span_max``), which read lead's tile table
-    (``index_plan.score_tasks``): the keys loaded once, every (token, chunk)
+    (``plan.score_tasks``): the keys loaded once, every (token, chunk)
     scored, then one drain and the chunks' flags."""
     tid, lane, wave = c["tid"], c["lane"], c["wave"]
     a = c["args"]
@@ -343,7 +225,7 @@ def stage_ilist(
     """List j of ``level`` for token t (``share``: its (column bound, columns
     on this rank, split), ``_shares``; a split build's FULL rows carry no
     bound) of a tree of ``seg`` segments; see the module. Only the lists
-    ``index_plan.list_count`` gives a token run. ``gathers_ok`` False: the
+    ``plan.list_count`` gives a token run. ``gathers_ok`` False: the
     tree ranks every column of its rows (a candidate producer's full tree,
     ``run_indexer``)."""
     tid = c["tid"]
@@ -457,9 +339,9 @@ def stage_ilist(
 def _gathers(c, kind, raw):
     """Does row ``raw`` (its bound; None: a split row's share) rank its
     blocks' rows: a prefiltering FULL row past ``TOPK`` blocks
-    (``index_plan.prefilters``; its blocks' tree runs no other), a candidate
+    (``plan.prefilters``; its blocks' tree runs no other), a candidate
     producer's of ``TOPK_BLOCKS`` blocks or more
-    (``index_plan.selects_within_candidates``)."""
+    (``plan.selects_within_candidates``)."""
     if const_expr(raw is None):
         return False
     if const_expr(kind == "bsel"):
@@ -591,7 +473,7 @@ def _select_blk(c, t, j, n, per, load, got, level, seg, slots, to_final, kind):
 def _candidate_column(c, t, col, gathers):
     """The ``ilog`` column of token t's column ``col`` as its selection ranks
     it: on a row ranking its candidates' columns (``gathers``,
-    ``index_plan.candidate_bound``) place col // 8's block's row col % 8,
+    ``plan.candidate_bound``) place col // 8's block's row col % 8,
     the place's block from ``icand`` (this launch's: read at device scope),
     lifted back the same way by ``_selected_rows``; else ``col`` itself. A
     quad never crosses a block (``col`` a multiple of 4)."""
@@ -610,7 +492,7 @@ assert ip.TOPK == THREADS and ip.PREFILTER_COLS == ip.REINDEX_SEG
 
 @traced
 def _select_within_blocks(c, t, idents, bound):
-    """A prefiltering row's selection (``index_plan.prefilters``), in the CTA
+    """A prefiltering row's selection (``plan.prefilters``), in the CTA
     whose final list ranked its TOPK blocks (``idents``: place ``tid``'s,
     ascending): place p's block's eight scores are the list's values 8p ..
     8p + 7 -- the newest block's rows past ``bound`` the lowest key
@@ -828,8 +710,8 @@ PROD_FULL_MAX = 32 * ip.SEG
 @traced
 def run_indexer(c, s, bid, bound_max):
     """Every indexer stage of a selecting layer, the tasks of each laid out from
-    the step's bounds (``index_plan``): only live tasks. The bounds were written
-    before this launch: plain loads."""
+    the step's bounds (``dsa_indexer.plan``): only live tasks. The bounds were
+    written before this launch: plain loads."""
     max_chunks = ip.chunks(bound_max)
     t0, n = _own_rows(c, s)
     # the FP4 scorer reads its arguments itself (``SCORE4_ARGS``): the
@@ -844,13 +726,13 @@ def run_indexer(c, s, bid, bound_max):
     stage_args(c, TREE_ARGS)
     a = c["args"]
     # a candidate producer's blocks first: its long rows' selection ranks
-    # only their rows (``index_plan.selects_within_candidates``), a CTA's
+    # only their rows (``plan.selects_within_candidates``), a CTA's
     # tasks in this order
     if a["iprod"] != 0:
         ((blk, bseg),) = ip.trees("blk", bound_max)
         _run_tree(c, t0, n, bid, "blk", _whole(c, t0, n), blk, max_chunks, bseg)
     # a prefiltering build's FULL layer on a step that prefilters (the step's
-    # choice, every row alike: ``index_plan.prefilter_step``): its blocks'
+    # choice, every row alike: ``plan.prefilter_step``): its blocks'
     # tree, then its selection (``_run_prefiltered``) -- ahead of every other
     # selection tree, as a candidate producer's blocks
     if const_expr(c["index_prefilter"]):  # noqa: SIM102
@@ -858,14 +740,14 @@ def run_indexer(c, s, bid, bound_max):
         if (a["ilift"] == 0) & (a["iprod"] == 0):  # noqa: SIM102
             if step_prefilters(c):
                 _run_prefiltered(c, t0, n, bid, bound_max, max_chunks)
-    # the selection's trees (``index_plan.trees``): the columns', a REINDEX
+    # the selection's trees (``plan.trees``): the columns', a REINDEX
     # row's -- a candidate producer's too, over its candidates
     (full, seg), (reindex, rseg) = ip.trees("sel", bound_max)
     if a["ilift"] != 0:
         _run_tree(c, t0, n, bid, "sel", _whole(c, t0, n), reindex, max_chunks, rseg)
     elif a["iprod"] != 0:
         bound = _lane_bound(c, t0, n)
-        # a narrow build (``index_plan.producer_ranks_every_column``): every
+        # a narrow build (``plan.producer_ranks_every_column``): every
         # column on a step whose rows are at most PROD_FULL_MAX
         if const_expr(ip.producer_ranks_every_column(s)):
             full_tree = uniform(lane_max(bound)) <= PROD_FULL_MAX
@@ -880,7 +762,7 @@ def run_indexer(c, s, bid, bound_max):
                 first=PROD_SEL0, gathers_ok=False,
             )  # fmt: skip
         else:
-            # its candidates' columns (``index_plan.candidate_bound``), apart
+            # its candidates' columns (``plan.candidate_bound``), apart
             # from a REINDEX row's tree: that one computes none
             cols = ip.candidate_bound(bound)
             _run_tree(
@@ -901,8 +783,8 @@ def run_indexer(c, s, bid, bound_max):
 @traced
 def _run_prefiltered(c, t0, n, bid, bound_max, max_chunks):
     """A FULL layer of a prefiltering build on a step that prefilters
-    (``index_plan.prefilter_step``): where a row is past TOPK blocks
-    (``index_plan.prefilters``; a step without runs none of the blocks'
+    (``plan.prefilter_step``): where a row is past TOPK blocks
+    (``plan.prefilters``; a step without runs none of the blocks'
     tree) the blocks' tree over those rows' block keys (``_block_keys``),
     whose final list ranks the rows of the row's TOPK best blocks
     (``_select_within_blocks``); every other row's at most PREFILTER_COLS
@@ -941,7 +823,7 @@ def _whole(c, t0, n):
 def _shares(c, t0, n):
     """A FULL layer's rows (``_whole``'s form) in a build that splits
     (``AttnPostBuild.index_split``): a row's word from the step's plan past its
-    tasks (``index_plan.share_word``; a whole row's columns are its bound,
+    tasks (``plan.share_word``; a whole row's columns are its bound,
     which the tree then needs no more of), decoded at its use; the share's
     first column at its use (``_row_share``)."""
     if const_expr(not c["index_split"]):
@@ -962,14 +844,14 @@ def _whole_of(bound):
 def _row_share(c, t):
     """Row t's (first column, ``share_word``, 0, 0) on this rank -- row 0's
     word ``PREFILTER_WORD`` the step's ``prefilter_step``
-    (``index_plan.fill_shares``) --, a scalar load."""
+    (``plan.fill_shares``) --, a scalar load."""
     share0 = fx.Int64(ip.share_row(BLOCKS, 0) * 16)
     return sload4(c["args"]["iplan"] + share0 + fx.Int64(t) * 16)
 
 
 @traced
 def run_scores(c, t0, n, bid, bounds, max_chunks):
-    """The score stage's tasks (``index_plan.score_tasks``) over rows t0 ..
+    """The score stage's tasks (``plan.score_tasks``) over rows t0 ..
     t0 + n. A request's tokens share its tile table (key metadata word 2: its
     block table offset); a REINDEX layer's are each token's own candidates."""
     assert n * TASK_CHUNKS <= THREADS, n  # a thread a (token, chunk) flag
@@ -995,8 +877,8 @@ def _run_tree(
 ):  # fmt: skip
     """A ``kind`` tree's levels over ``rows`` (decode, the word of row
     ``lane``); ``gate(raw bound)``: the rows it runs
-    (``index_plan.kind_lists``). A level's tasks are its rows' lists laid row
-    after row (``index_plan.flat_task``'s order) from CTA ``first``, counted a
+    (``plan.kind_lists``). A level's tasks are its rows' lists laid row
+    after row (``plan.flat_task``'s order) from CTA ``first``, counted a
     lane a row: a CTA finds its task's row by a ballot, so no SGPR holds a
     row's word or count through the trees. ``gathers_ok``: ``stage_ilist``'s."""
     decode, words = rows
@@ -1031,7 +913,7 @@ def _run_merge(c, t0, n, bid):
 def stage_imerge(c, t):
     """Split row t's selection: every rank's answer (TOPK (value bits, column)
     pairs, ``_put_place``; rank order is column order) ranked as one list --
-    the top-512 of them is the unsplit tree's (``index_plan.row_shares``) --
+    the top-512 of them is the unsplit tree's (``plan.row_shares``) --
     into its slots, rows and IRDY as an unsplit row's last list."""
     tid = c["tid"]
     tp = c["d"].tp

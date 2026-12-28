@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from aiter import QuantType, dtypes, get_hip_quant
 from aiter.jit.utils.torch_guard import torch_compile_guard
@@ -14,6 +16,12 @@ from atom.utils.decorators import mark_trace
 try:
     import triton
     import triton.language as tl
+
+    from atom.model_ops.blockscale_kernels.quantization import (
+        fp8_cast_saturates_inf,
+        fp8_e8m0_group_scale,
+        fp8_inf_as_nan,
+    )
 
     _HAS_TRITON = True
 except ImportError:  # pragma: no cover
@@ -26,6 +34,15 @@ _RMSNORM_MULTIROW_LONG_BLOCK_M = 32
 
 
 if _HAS_TRITON:
+
+    @triton.jit
+    def _situv2(g, u, beta, inv_beta, linear_beta, inv_linear_beta, HAS_LINEAR):
+        # SiTUv2 gate: beta * tanh(gate/beta) * sigmoid(gate); tanh via sigmoid
+        # identity (tanh(z) = 2*sigmoid(2z) - 1) for portability across triton.
+        out = beta * (2.0 * tl.sigmoid(2.0 * g * inv_beta) - 1.0) * tl.sigmoid(g)
+        if HAS_LINEAR:
+            u = linear_beta * (2.0 * tl.sigmoid(2.0 * u * inv_linear_beta) - 1.0)
+        return out * u
 
     @triton.jit
     def _situ_and_mul_kernel(
@@ -49,13 +66,53 @@ if _HAS_TRITON:
         u = tl.load(x_ptr + row * stride_xm + D + col, mask=mask, other=0.0).to(
             tl.float32
         )
-        # SiTUv2 gate: beta * tanh(gate/beta) * sigmoid(gate); tanh via sigmoid
-        # identity (tanh(z) = 2*sigmoid(2z) - 1) for portability across triton.
-        out = beta * (2.0 * tl.sigmoid(2.0 * g * inv_beta) - 1.0) * tl.sigmoid(g)
-        if HAS_LINEAR:
-            u = linear_beta * (2.0 * tl.sigmoid(2.0 * u * inv_linear_beta) - 1.0)
-        y = out * u
+        y = _situv2(g, u, beta, inv_beta, linear_beta, inv_linear_beta, HAS_LINEAR)
         tl.store(y_ptr + row * stride_ym + col, y.to(y_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _situ_and_mul_e8m0_kernel(
+        x_ptr,
+        y_ptr,
+        s_ptr,
+        M,
+        D,
+        stride_xm,
+        stride_ym,
+        stride_s_m,
+        stride_s_g,
+        beta,
+        inv_beta,
+        linear_beta,
+        inv_linear_beta,
+        HAS_LINEAR: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        INF_AS_NAN: tl.constexpr,
+    ):
+        # One 128-column group over BLOCK_M rows: a column-major scale is then
+        # BLOCK_M contiguous bytes.
+        rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+        group = tl.program_id(1)
+        col = group * 128 + tl.arange(0, 128)
+        mask = (rows < M)[:, None]
+        rows64 = rows[:, None].to(tl.int64)  # M * 2D can pass 2^31
+        x_offs = rows64 * stride_xm + col[None, :]
+        g = tl.load(x_ptr + x_offs, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(x_ptr + x_offs + D, mask=mask, other=0.0).to(tl.float32)
+        y = _situv2(g, u, beta, inv_beta, linear_beta, inv_linear_beta, HAS_LINEAR)
+        # quantize the bf16 the unfused path stores
+        y = y.to(x_ptr.dtype.element_ty).to(tl.float32)
+        code, multiplier = fp8_e8m0_group_scale(tl.max(tl.abs(y), axis=1))
+        # |y| * multiplier <= FP8_MAX for finite y; an Inf must become NaN, as in
+        # aiter: the cast does that unless INF_AS_NAN says it saturates instead
+        y = y * multiplier[:, None]
+        if INF_AS_NAN:
+            y = fp8_inf_as_nan(y)
+        tl.store(
+            y_ptr + rows64 * stride_ym + col[None, :],
+            y.to(y_ptr.dtype.element_ty),
+            mask=mask,
+        )
+        tl.store(s_ptr + rows * stride_s_m + group * stride_s_g, code, mask=rows < M)
 
     @triton.jit
     def _rmsnorm_gated_kernel(
@@ -275,13 +332,67 @@ def situ_and_mul_quant(
     return out, scale
 
 
+def _situ_and_mul_fp8_e8m0_quant_fake(
+    x: torch.Tensor, beta: float, linear_beta: float | None, transpose_scale: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, d = x.numel() // x.shape[-1], x.shape[-1] // 2
+    out = torch.empty((m, d), dtype=dtypes.fp8, device=x.device)
+    scale = torch.empty((m, d // 128), dtype=dtypes.fp8_e8m0, device=x.device)
+    return out, scale
+
+
+# Functional, like per_1x128_e8m0_quant: Inductor cannot functionalize an E8M0
+# mutation.
+@torch_compile_guard(gen_fake=_situ_and_mul_fp8_e8m0_quant_fake, mutates_args=[])
+def situ_and_mul_fp8_e8m0_quant(
+    x: torch.Tensor, beta: float, linear_beta: float | None, transpose_scale: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``per_1x128_e8m0_quant(situ_and_mul(x, ...))`` in one kernel; d % 128 == 0."""
+    x2 = x.reshape(-1, x.shape[-1])
+    m, d = x2.shape[0], x2.shape[1] // 2
+    assert d % 128 == 0, f"per-1x128 groups need d % 128 == 0, got d={d}"
+    out = torch.empty((m, d), dtype=dtypes.fp8, device=x.device)
+    # uint8, viewed as E8M0 below; transpose_scale: column-major, as aiter's
+    scale = torch.empty(
+        (d // 128, m) if transpose_scale else (m, d // 128),
+        dtype=torch.uint8,
+        device=x.device,
+    )
+    if m:
+        has_linear = linear_beta is not None
+        # 8 rows: the best of 4-64 rows x 2-8 warps, d 768 / 4224, M 1-16384 (MI455X)
+        # plain ints: triton's next_power_of_2 / cdiv cost host time here
+        block_m = min(8, 1 << (m - 1).bit_length())
+        _situ_and_mul_e8m0_kernel[((m + block_m - 1) // block_m, d // 128)](
+            x2,
+            out,
+            scale,
+            m,
+            d,
+            x2.stride(0),
+            out.stride(0),
+            1 if transpose_scale else d // 128,
+            m if transpose_scale else 1,
+            float(beta),
+            1.0 / float(beta),
+            float(linear_beta) if has_linear else 0.0,
+            (1.0 / float(linear_beta)) if has_linear else 0.0,
+            HAS_LINEAR=has_linear,
+            BLOCK_M=block_m,
+            INF_AS_NAN=fp8_cast_saturates_inf(),
+        )
+    return out, scale.view(m, d // 128).view(dtypes.fp8_e8m0)
+
+
 def situ_and_mul_maybe_quant(
     x: torch.Tensor,
     beta: float,
     linear_beta: float | None,
     quant: bool = False,
+    e8m0_scale: bool = False,
+    transpose_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """SiTUv2 gated activation, optionally fused with per-token FP8 quant.
+    """SiTUv2 gated activation, optionally fused with down_proj's FP8 quant.
 
     Unifies the quant and non-quant paths behind one call site so the caller
     always does ``down_proj(x, x_scale=scale)``:
@@ -292,13 +403,28 @@ def situ_and_mul_maybe_quant(
     - ``quant=True``: fuse SiTUv2 + per-token FP8 quant into one aiter kernel and
       return ``(fp8 [m, d], scale [m, 1])`` for down_proj's ``x_scale=`` path
       (dense-MLP / shared-expert under ptpc_fp8).
-
-    Unlike :func:`fused_sigmoid_mul_maybe_quant`, there is no scheme selector: the
-    aiter ``situv2_and_mul_quant`` kernel implements only the per-token scheme.
+    - ``e8m0_scale``: per-1x128 FP8 with E8M0 scales instead, from ATOM's kernel
+      (aiter's ``situv2_and_mul_quant`` is per-token only); ``transpose_scale``:
+      the column-major scale a preshuffled down_proj reads.
     """
+    if quant and e8m0_scale:
+        return situ_and_mul_fp8_e8m0_quant(x, beta, linear_beta, transpose_scale)
     if quant:
         return situ_and_mul_quant(x, beta, linear_beta)
     return situ_and_mul(x, beta, linear_beta), None
+
+
+@functools.cache
+def _onorm_gluon_module():
+    """The gfx1250 Gluon o_norm + E8M0 quant kernel module, or None on another
+    live GPU."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx1250":
+        return None
+    from atom.model_ops.kimi_k3 import rmsnorm_gated_gluon
+
+    return rmsnorm_gated_gluon
 
 
 @mark_trace
@@ -310,6 +436,8 @@ def rmsnorm_gated(
     quant_type: QuantType | None = None,
     quant_dtype: torch.dtype | None = None,
     is_prefill: bool = False,
+    e8m0_scale: bool = False,
+    transpose_scale: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """rmsnorm(x) over last dim * weight * sigmoid(gate).
 
@@ -317,22 +445,51 @@ def rmsnorm_gated(
     output is also quantized and the function returns
     ``(fp8 [t, heads*H], scale [t, 1])`` ready for the consuming GEMM's
     ``x_scale=`` path. With no quant (``None``/``QuantType.No``) it returns the
-    bf16 tensor shaped like ``x``. Per-token FP8 is the only fused scheme today
-    (the consuming o_proj's a8w8 scheme); any other requested scheme asserts.
+    bf16 tensor shaped like ``x``. Per-token FP8 is the only fused scheme
+    besides ``e8m0_scale`` (per-1x128 FP8, one group per 128-wide head:
+    ``(fp8 [t, heads*H], E8M0 scale [t, heads])``, bit-identical to
+    ``per_1x128_e8m0_quant`` of the bf16 output; ``transpose_scale``: the
+    column-major scale a preshuffled o_proj reads); any other scheme asserts.
 
     ``gate`` may be strided (e.g. a column slice of a fused GEMM output): the
     kernel reads it via (outer, head) strides so no contiguous copy is needed.
     ``x`` is normed row-wise and is made contiguous (cheap; the caller's ``out``
     already is). Supports a 2D ``[M, H]`` or 3D ``[outer, heads, H]`` gate.
     """
-    if quant_type == QuantType.per_Token and quant_dtype == dtypes.fp8:
+    # By value: plugin-mode QuantType members do not compare equal under `==`.
+    qt = None if quant_type is None else quant_type.value
+    if qt == QuantType.per_Token.value and quant_dtype == dtypes.fp8:
         return _rmsnorm_gated_per_token_quant(x, weight, gate, eps, quant_dtype)
+    if e8m0_scale and qt == QuantType.per_1x128.value and quant_dtype == dtypes.fp8:
+        assert x.ndim == 3 and gate.ndim == 3 and x.shape[-1] == 128, (
+            x.shape,
+            gate.shape,
+        )
+        t, heads = x.shape[0], x.shape[1]
+        if t == 0:
+            return (
+                torch.empty((0, heads * 128), dtype=quant_dtype, device=x.device),
+                torch.empty((0, heads), dtype=dtypes.fp8_e8m0, device=x.device),
+            )
+        gluon = None if is_prefill else _onorm_gluon_module()
+        if gluon is not None:
+            return gluon.rmsnorm_gated_e8m0(
+                x, weight, gate, eps, quant_dtype, transpose_scale
+            )
+        # Prefill (the multirow kernel) and other archs quantize separately.
+        from atom.model_ops.linear import per_1x128_e8m0_quant
+
+        y = rmsnorm_gated(x, weight, gate, eps, is_prefill=is_prefill)
+        return per_1x128_e8m0_quant(
+            y.view(t, heads * 128), quant_dtype, transpose_scale
+        )
     # Only the no-quant (bf16) path remains. Any other requested scheme is
     # unsupported here -- fail loud rather than silently feed bf16 activations to
     # a GEMM that expects quantized input.
-    assert quant_type in (None, QuantType.No), (
-        "rmsnorm_gated only fuses per-token FP8 quant; got "
-        f"quant_type={quant_type}, quant_dtype={quant_dtype}"
+    assert qt in (None, QuantType.No.value), (
+        "rmsnorm_gated fuses per-token FP8, or per-1x128 FP8 with e8m0_scale; "
+        f"got quant_type={quant_type}, quant_dtype={quant_dtype}, "
+        f"e8m0_scale={e8m0_scale}"
     )
     h = x.shape[-1]
     x2 = x.reshape(-1, h)

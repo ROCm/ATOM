@@ -24,6 +24,14 @@ Load a pretrained checkpoint → update nearly all weights with **GRPO policy lo
 | `MBS` | `1` | micro-batch |
 
 Pretrain-only scripts (`run_dsv4_*pretrain*`) still default to `GBS=8`, `SEQ_LEN=2048`, which differs from finetune.
+Random initialization (`LOAD_CKPT=0`) reads only the fixed hash-routing tables from
+`$MODEL_DIR/$MODEL_NAME`; keep that Hugging Face directory even with `SKIP_PREPARE=1`.
+Use BF16 on MI300X/MI308X (gfx94x). The checkpoint-aligned FP8 recipe requires OCP E4M3,
+not the native FNUZ format of these GPUs.
+
+**[DSV4-Flash BF16 and FP8 pretraining](fp8_pretrain/README.md)**: prepare DAPO-Math-17k and train from random
+initialization on four nodes with eight GPUs each, in BF16 or FP8. The recipe also covers continuing
+from dense attention into indexer warmup and sparse attention.
 
 ---
 
@@ -64,6 +72,7 @@ examples/dsv4/
 ├── patch_rocm_megatron_dsv4.py         # Deprecated alias for patch_megatron_source.py
 ├── PATCHES.md                          # Patch registry quick reference
 ├── tools/gen_fake_rollout_data.py      # fake_rollout.pt generation
+├── fp8_pretrain/                       # 4-node DSV4-Flash BF16 / FP8 pretraining recipe
 └── …
 ```
 
@@ -140,6 +149,7 @@ Logs: `${LOG_DIR}/lumen_dsv4_flash_finetune_node{0,1}_*.log`
 | `DEBUG_TRAIN_ONLY` | `1` | Must be 1 (no SGLang live rollout) |
 | `FAKE_ROLLOUT_DATA` | `${DATA_ROOT}/models/fake_rollout.pt` (dual-node) or `/root/models/fake_rollout.pt` | debug-train-only rollout |
 | `V4_INDEXER_IMPL` | `aiter` | DSA indexer (aiter triton kernel; `tilelang` is a compat alias only) |
+| `LUMEN_DSV4_INDEXER_CHUNKED` | `0` | `1` = score the DSA indexer by token chunks instead of aiter's whole-block `indexer_fwd` (the indexer KL loss always does); `fp8_pretrain/run_pretrain.sh` sets it |
 | `V4_SPARSE_MLA_BACKEND` | `triton` | sparse MLA |
 | MHC | AIter | Hyper-Connection calls AIter DSV4 fused API directly; no runtime backend switch |
 | `OPTIMIZER_OFFLOAD_FRACTION` | `0.75` | Flash full-model CPU Adam offload |
@@ -161,8 +171,7 @@ run_dsv4.sh (host)
 
 Multi-node details: [runbook.md](./runbook.md).
 
-`tile_kernels` is only used by FP8 QAT quant kernels in `lumen/ops/dsv4/qat.py`;
-it no longer participates in Hyper-Connection.
+Lumen's DSV4 code does not import `tile_kernels`.
 
 ---
 

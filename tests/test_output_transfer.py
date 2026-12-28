@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """D2H reuse, FIFO lifetime and owned outputs, independent of model imports."""
 
-import os
+import gc
 import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -11,7 +13,12 @@ import numpy as np
 import pytest
 import torch
 
-from atom.model_engine.output_transfer import D2HQueue
+from atom.model_engine.output_transfer import (
+    _HOST_MIRRORS,
+    D2HQueue,
+    attach_host_mirror,
+    host_mirror,
+)
 from atom.spec_decode.status import SpecStatusQueue
 
 
@@ -153,44 +160,81 @@ def test_drain_waits_for_every_pending_copy_before_dropping_it(fake_cuda, status
     assert len(fake_cuda.allocations) == 3
 
 
-@pytest.mark.parametrize("status", [False, True])
-def test_gpu_async_copy_count_and_reuse(status):
-    if os.environ.get("RUN_D2H_GPU_TESTS") != "1":
-        pytest.skip("opt-in real asynchronous D2H")
-    stream, producer = torch.cuda.Stream(), torch.cuda.Stream()
-    queue = SpecStatusQueue(128, stream) if status else D2HQueue(640, stream)
-    with torch.cuda.stream(producer):
-        zeros = torch.zeros(256, dtype=torch.int32, device="cuda")
-        sources = []
-        for i, bs in enumerate((64, 63, 64, 1, 128)):
-            if status:
-                source = (
-                    zeros[: 2 * bs].view(2, bs)
-                    if i % 2
-                    else torch.arange(3 * bs, dtype=torch.int32, device="cuda").view(
-                        3, bs
-                    )[:2]
-                )
-            else:
-                source = torch.arange(bs * 5, dtype=torch.int32, device="cuda").view(
-                    bs, 5
-                )
-            sources.append(source)
-        ready = torch.cuda.Event()
-        ready.record(producer)
-    # Warm the peak outstanding slots, then change every slot's active shape.
-    for source in sources:
-        queue.send(source, ready=ready)
-    for _ in sources:
-        queue.receive()
-    with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CPU]
-    ) as profile:
-        for source in sources:
-            queue.send(source, ready=ready)
-        outputs = [queue.receive() for _ in sources]
-    op_counts = {event.key: event.count for event in profile.key_averages()}
-    assert op_counts.get("aten::copy_", 0) == len(sources)
-    assert op_counts.get("aten::empty", 0) == op_counts.get("aten::empty_like", 0) == 0
-    for output, source in zip(outputs, sources, strict=True):
-        assert_owned_output(output, source.cpu().numpy(), status=status)
+def _mirrored(host_values):
+    """A step output with a host mirror (readable once its ready event completes)."""
+    source = torch.zeros_like(host_values)
+    ready = mock.Mock()
+    attach_host_mirror(source, host_values, ready)
+    return source, ready
+
+
+def test_a_mirrored_slot_waits_on_its_ready_event_and_makes_no_copy(fake_cuda):
+    queue = D2HQueue(16, fake_cuda.stream)
+    host = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    source, ready = _mirrored(host)
+    done = queue.send(source)
+    # no D2H: nothing was recorded or waited on the copy stream
+    fake_cuda.stream.wait_stream.assert_not_called()
+    assert not fake_cuda.events[0].record.called
+    # what a writer of the source waits on is the mirror's own event
+    assert done is ready
+    output = queue.receive()
+    ready.synchronize.assert_called_once()
+    assert not fake_cuda.events[0].synchronize.called
+    assert_owned_output(output, host.numpy(), status=False)
+    # the received array is the caller's own, not a view of the host pair
+    host.fill_(0)
+    assert output.tolist() == [[1, 2], [3, 4]]
+
+
+def test_mirrored_and_copied_slots_come_out_in_fifo_order(fake_cuda):
+    queue = D2HQueue(16, fake_cuda.stream)
+    first, first_ready = _mirrored(torch.tensor([1, 1], dtype=torch.int32))
+    plain = torch.tensor([2, 2], dtype=torch.int32)  # no mirror: copied as usual
+    third, third_ready = _mirrored(torch.tensor([3, 3], dtype=torch.int32))
+    for source in (first, plain, third):
+        queue.send(source, ready=fake_cuda.ready)
+    # the plain source took the D2H copy, the mirrored ones did not
+    assert fake_cuda.ready.wait.call_count == 1
+    assert [queue.receive().tolist() for _ in range(3)] == [[1, 1], [2, 2], [3, 3]]
+    first_ready.synchronize.assert_called_once()
+    third_ready.synchronize.assert_called_once()
+    assert queue.receive() is None
+
+
+def test_peek_reads_a_mirrored_slot_from_host_memory(fake_cuda):
+    queue = D2HQueue(16, fake_cuda.stream)
+    source, ready = _mirrored(torch.tensor([7, 8, 9], dtype=torch.int32))
+    queue.send(source)
+    assert queue.peek().tolist() == [7, 8, 9]
+    assert queue.peek().tolist() == [7, 8, 9]  # left queued
+    assert queue.receive().tolist() == [7, 8, 9]
+    assert ready.synchronize.call_count == 3
+
+
+def test_a_source_without_a_mirror_is_copied_and_a_dropped_mirror_is_forgotten(
+    fake_cuda,
+):
+    queue = D2HQueue(16, fake_cuda.stream)
+    plain = torch.tensor([5, 6], dtype=torch.int32)
+    assert host_mirror(plain) is None
+    queue.send(plain, ready=fake_cuda.ready)
+    fake_cuda.ready.wait.assert_called_once()
+    assert queue.receive().tolist() == [5, 6]
+    mirrored, _ = _mirrored(torch.tensor([1, 2], dtype=torch.int32))
+    key = id(mirrored)
+    assert key in _HOST_MIRRORS
+    del mirrored
+    gc.collect()
+    assert key not in _HOST_MIRRORS
+
+
+def test_a_slot_reused_after_a_mirror_copies_the_next_plain_source(fake_cuda):
+    queue = D2HQueue(16, fake_cuda.stream)
+    source, _ = _mirrored(torch.tensor([4, 4], dtype=torch.int32))
+    queue.send(source)
+    queue.receive()
+    plain = torch.tensor([6, 6], dtype=torch.int32)
+    queue.send(plain, ready=fake_cuda.ready)
+    assert queue.receive().tolist() == [6, 6]
+    assert len(fake_cuda.allocations) == 1  # the same slot served both

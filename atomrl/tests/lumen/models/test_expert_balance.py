@@ -15,6 +15,10 @@ def _rank_loads(loads, slot, experts_per_rank):
     return totals
 
 
+def test_pack_slots_accepts_an_empty_expert_list():
+    assert pack_slots([], 2) == []
+
+
 def test_pack_slots_is_a_balanced_permutation():
     loads = [10, 10, 10, 10, 0, 0, 0, 0]
     slot = pack_slots(loads, experts_per_rank=2)
@@ -32,3 +36,13 @@ def test_pack_slots_breaks_load_ties_by_expert_id():
     # seating it leaves every rank tied, so the lowest rank fills first.
     assert pack_slots([5, 5, 5, 5], experts_per_rank=2) == [0, 2, 1, 3]
     assert pack_slots([0, 0, 0, 0], experts_per_rank=2) == [0, 1, 2, 3]
+
+
+def test_runtime_slots_invert_the_offline_placement():
+    from atomrl.lumen.models.moe_expert_placement import balanced_placement
+
+    loads = [60, 50, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1]
+    slots = pack_slots(loads, 4)
+    order = balanced_placement(loads, 4)
+    assert slots != order
+    assert [slots[e] for e in order] == list(range(len(loads)))

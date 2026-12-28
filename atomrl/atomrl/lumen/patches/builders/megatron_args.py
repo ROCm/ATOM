@@ -25,6 +25,30 @@ TE_FORCE_OVERRIDES = {
 }
 
 
+def add_moe_training_args(parser):
+    """Share the same opt-in flags across the generic and DSV4 parsers."""
+    group = parser.add_argument_group(title="MoE training")
+    safe_add_argument(
+        group,
+        "--freeze-moe-router",
+        action="store_true",
+        help="Freeze MoE router parameters before DDP and skip their weight gradient.",
+    )
+    safe_add_argument(
+        group,
+        "--moe-expert-probs-dtype",
+        choices=["fp32"],
+        default=None,
+        help="Cast fp64 routing probabilities to fp32 only at the expert input.",
+    )
+    safe_add_argument(
+        group,
+        "--moe-router-sorted-topk",
+        action="store_true",
+        help="Sort Megatron router top-k in no-grad forwards as in training.",
+    )
+
+
 def add_common_megatron_args(parser):
     """Register CLI argument groups shared by all Megatron model scripts.
 
@@ -44,6 +68,7 @@ def add_common_megatron_args(parser):
         help="Training backend.",
     )
 
+    add_moe_training_args(parser)
     lumen = parser.add_argument_group(title="Lumen")
     safe_add_argument(
         lumen,

@@ -105,26 +105,29 @@ checkpoint pools, bulk embeddings, model weights or KV offload storage.
 
 ## Verification
 
-Run GPU publication and producer tests with `RUN_H2D_GPU_TESTS=1`.
+The GPU publication and producer tests are part of the GPU unit suite
+(`tests/gpu`, `.github/scripts/run_gpu_unit_tests.sh`); the publication
+contracts that hold on host tensors alone stay in the CPU unit suite.
 The suites are organized by contract and consumer, with reentry regressions
 kept beside the producers they protect:
 
 | Test file | Coverage |
 | --- | --- |
-| `tests/test_h2d_publication.py` | Ownership, atomic validation, stream/device identity and graph capture |
-| `tests/test_packed_h2d.py` | Byte-preserving DMA/scatter, arena reuse and direct fallback |
-| `tests/test_h2d_runner_publication.py` | Sampling, token inputs, query prefixes and speculative indices |
-| `tests/test_h2d_attention_publication.py` | Common attention consumers, page maps and PP/TBO buffers |
-| `tests/test_h2d_v4_publication.py` | V4/V4.1 plans, state, step metadata and dummy isolation |
-| `tests/test_h2d_v4_indexer_publication.py` | V4 indexer, PCP, TBO and Opus |
-| `tests/test_h2d_draft_publication.py` | Draft and GDN consumers |
-| `tests/test_block_table_row_plan.py` | Block-table row plans through the real packed transport: the row scatter, scheduler churn, destination replacement and failed publishes |
+| `tests/test_h2d_publication.py` (CPU suite) | Owner thread and aliasing, atomic and retryable group validation, epochs and counts, the sealed-epoch check before capture, bitwise and tail-preserving copies, failure poisoning, transport fallback and V4.1 query metadata reuse |
+| `tests/gpu/test_h2d_publication.py` | Delayed copies and slot rotation, graph capture and replay, stream/thread/device identity, the real runner's and prefill builder's publication, and RapidServe's source gating |
+| `tests/gpu/test_packed_h2d.py` | Byte-preserving DMA/scatter, arena reuse and direct fallback |
+| `tests/gpu/test_h2d_runner_publication.py` | Sampling, token inputs, query prefixes and speculative indices |
+| `tests/gpu/test_h2d_attention_publication.py` | Common attention consumers, page maps and PP/TBO buffers |
+| `tests/gpu/test_h2d_v4_publication.py` | V4/V4.1 plans, state, step metadata and dummy isolation |
+| `tests/gpu/test_h2d_v4_indexer_publication.py` | V4 indexer, PCP, TBO and Opus |
+| `tests/gpu/test_h2d_draft_publication.py` | Draft and GDN consumers |
+| `tests/gpu/test_block_table_row_plan.py` | Block-table row plans through the real packed transport: the row scatter, scheduler churn, destination replacement and failed publishes |
 
 These suites check delayed source reuse, exact values, untouched tails, changing
 batch sizes, graph padding and first consumers. CPU page-table state transitions
 remain in `tests/test_shared_block_tables.py`, and the block-table row tracking
 (plans, the whole-prefix path, races, failed and partial publishes) in
-`tests/test_block_table_row_plan_cpu.py`; both run without GPU opt-in.
+`tests/test_block_table_row_plan_cpu.py`; both are in the CPU unit suite.
 
 Use the server's torch profiler endpoints for model traces. On ROCm, correlate
 copies with HIP runtime `kind=1`; displayed memcpy names can mislabel H2D as DtoD.

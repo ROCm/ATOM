@@ -3,16 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Differential checks against the original torch page-table operation."""
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import gpu_stack_import
 
 
 def cpu_reference(out, kw):
     """Use the production bridge's torch path on independent CPU copies."""
-    bridge = gpu_stack_import("atom.plugin.sglang.qwen4_exp_bridge")
+    bridge = importlib.import_module("atom.plugin.sglang.qwen4_exp_bridge")
     expected = out.to(device="cpu", copy=True)
     bridge._fill_block_tables_into(
         expected,
@@ -80,7 +80,7 @@ def make_inputs(
 
 
 def assert_pair(out, kw):
-    _fill_block_tables_into = gpu_stack_import(
+    _fill_block_tables_into = importlib.import_module(
         "atom.plugin.sglang.qwen4_exp_bridge"
     )._fill_block_tables_into
     expected = cpu_reference(out, kw)
@@ -132,7 +132,7 @@ def test_page_boundaries_and_cast_before_division():
 
 
 def test_unsupported_dtype_and_layout_fall_back(caplog):
-    metadata = gpu_stack_import("atom.plugin.sglang.qsa_page_metadata")
+    metadata = importlib.import_module("atom.plugin.sglang.qsa_page_metadata")
     metadata._warn_gpu_fallback.cache_clear()
     try_fill_qsa_block_tables = metadata.try_fill_qsa_block_tables
     out, kw = make_inputs()
@@ -156,7 +156,7 @@ def test_unsupported_dtype_and_layout_fall_back(caplog):
 
 
 def test_graph_replay_reads_new_indices_and_seq_lens():
-    _fill_block_tables_into = gpu_stack_import(
+    _fill_block_tables_into = importlib.import_module(
         "atom.plugin.sglang.qwen4_exp_bridge"
     )._fill_block_tables_into
     out, kw = make_inputs(live=3)
@@ -185,7 +185,7 @@ def test_graph_replay_reads_new_indices_and_seq_lens():
 
 
 def test_supported_bridge_uses_fused_route(monkeypatch):
-    metadata = gpu_stack_import("atom.plugin.sglang.qsa_page_metadata")
+    metadata = importlib.import_module("atom.plugin.sglang.qsa_page_metadata")
 
     original = metadata.try_fill_qsa_block_tables
     routes = []
@@ -199,7 +199,7 @@ def test_supported_bridge_uses_fused_route(monkeypatch):
     out, kw = make_inputs(bs=1, live=1, width=16384, pages=256)
     assert_pair(out, kw)
     assert routes == [True], "the actual bridge must execute the nonempty fused route"
-    bridge = gpu_stack_import("atom.plugin.sglang.qwen4_exp_bridge")
+    bridge = importlib.import_module("atom.plugin.sglang.qwen4_exp_bridge")
     allocated = bridge._eager_block_tables(device=out.device, **kw)
     assert routes == [True, True], "the production allocator must use the fused route"
     assert torch.equal(allocated.cpu(), cpu_reference(allocated, kw))
@@ -207,7 +207,7 @@ def test_supported_bridge_uses_fused_route(monkeypatch):
 
 @pytest.mark.parametrize("no_seq", [False, True])
 def test_live_batch_and_table_width_changes_reuse_one_kernel(no_seq):
-    metadata = gpu_stack_import("atom.plugin.sglang.qsa_page_metadata")
+    metadata = importlib.import_module("atom.plugin.sglang.qsa_page_metadata")
     kernel = metadata._fill_qsa_block_tables_kernel
     cache = kernel.device_caches[torch.cuda.current_device()][0]
     saved = dict(cache)

@@ -19,14 +19,19 @@ database or web service. A separate local viewer reads these files.
   Verification does not load configuration capture, aggregation or collectors.
 - `io.py` provides bounded JSONL writes, strict JSON reads, hashes and safe paths.
 - `__main__.py` exposes the producer CLI and loads each operation on demand.
-- `.github/scripts/benchmark_bundle.sh` owns collector lifetime, client cleanup
-  and final packaging. Drain failure and cancellation share the same cleanup.
+- `lifecycle.py` (`results run`) is the one process that owns a cell's bundle:
+  it captures the configuration, keeps the collector, runs the phase
+  (`.github/scripts/benchmark_phase.sh`: client, drain supervision, result
+  post-processing) in its own session, stops what is left of that session and
+  packages. A drain failure (the phase's exit status) and a cancellation
+  (SIGTERM / SIGINT, packaged as 128 + the signal) share that one stop. No
+  shell traps the packaging, so no forked child can run it.
 - CI uploads each cell. Local consumers discover/index downloaded files; there
   is no extra CI matrix, run-index job or dashboard dependency on bundles.
 - [AgenticViewer](https://github.com/valarLip/AgenticViewer) owns file indexing,
   GitHub downloads, legacy summary adaptation and HTTP/UI in a separate repository.
 
-The producer has eight Python files under `atom/benchmarks/results/`:
+The producer has nine Python files under `atom/benchmarks/results/`:
 
 ```text
 __init__.py     schema and aggregation versions
@@ -35,6 +40,7 @@ metadata.py     execution configuration and identities
 records.py      request recording and normalization
 aggregate.py    request metrics, derived data and compatible export
 telemetry.py    GPU and server observations
+lifecycle.py    one cell's bundle owner: collector, phase, stop and packaging
 bundle.py       packaging, verification, indexing and rebuild
 io.py           file primitives
 schemas/        five JSON schemas defining the bundle contract

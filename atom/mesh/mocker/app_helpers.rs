@@ -76,7 +76,10 @@ async fn create_mocker_context_inner(
     };
 
     let worker_registry = Arc::new(WorkerRegistry::new());
-    let policy_registry = Arc::new(PolicyRegistry::new(config.policy.clone()));
+    let policy_registry = Arc::new(PolicyRegistry::with_session_affinity(
+        config.policy.clone(),
+        config.session_settings(),
+    ));
     let response_storage = Arc::new(MemoryResponseStorage::new());
     let conversation_storage = Arc::new(MemoryConversationStorage::new());
     let conversation_item_storage = Arc::new(MemoryConversationItemStorage::new());
@@ -84,7 +87,8 @@ async fn create_mocker_context_inner(
         worker_registry.clone(),
         policy_registry.clone(),
         client.clone(),
-        config.worker_startup_check_interval_secs,
+        config.backend,
+        config.load_sample_interval_secs(),
     )));
     let worker_job_queue = Arc::new(OnceLock::new());
     let workflow_engines = Arc::new(OnceLock::new());

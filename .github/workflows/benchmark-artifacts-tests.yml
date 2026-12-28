@@ -36,5 +36,5 @@ jobs:
           bash -n .github/scripts/download_aiter_wheel.sh .github/scripts/install_aiter_wheel.sh
           bash -n .github/scripts/atom_test.sh
           bash -n .github/scripts/aiperf_agentic.sh
-          bash -n .github/scripts/benchmark_bundle.sh
+          bash -n .github/scripts/benchmark_phase.sh
           bash -n .github/scripts/atomesh/pd_server_atom.sh

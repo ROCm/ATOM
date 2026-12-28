@@ -524,7 +524,9 @@ def _install_registration_dependencies(monkeypatch) -> dict:
     cache_engine_module = types.ModuleType("lmcache.v1.cache_engine")
     cache_engine_module.LMCacheEngineBuilder = _FakeEngineBuilder
     memory_management_module = types.ModuleType("lmcache.v1.memory_management")
-    memory_management_module.MemoryFormat = SimpleNamespace(KV_2LTD=object())
+    memory_management_module.MemoryFormat = SimpleNamespace(
+        KV_2LTD=object(), EC_TD=object()
+    )
 
     class _FakeLookupClientFactory:
         @staticmethod
@@ -840,6 +842,8 @@ def test_lmcache_engine_uses_selected_page_codec_bytes_per_block(monkeypatch):
         pytest.skip("real torch is unavailable")
 
     captured = _install_registration_dependencies(monkeypatch)
+    formats = sys.modules["lmcache.v1.memory_management"].MemoryFormat
+    expected_format = formats.EC_TD
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     connector = _registration_connector()
     transfer_tensors = _page_transfer_tensors(24, 40, num_blocks=4)
@@ -850,6 +854,62 @@ def test_lmcache_engine_uses_selected_page_codec_bytes_per_block(monkeypatch):
     assert captured["metadata"].atom_bytes_per_block == 64
     assert captured["gpu_connector"].gpu_staging_chunk_bytes == 128
     assert captured["engine"].post_initialized is True
+    assert captured["engine"].fmt is expected_format
+
+
+def test_state_record_uses_supported_pinned_td_format(monkeypatch):
+    import torch
+
+    from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import StateByteCodec
+
+    _install_registration_dependencies(monkeypatch)
+    formats = sys.modules["lmcache.v1.memory_management"].MemoryFormat
+    expected_format = formats.EC_TD
+    captured = {}
+    marker = object()
+
+    def allocate(shape, dtype, **kwargs):
+        captured.update(shape=shape, dtype=dtype, **kwargs)
+        return marker
+
+    codec = StateByteCodec.__new__(StateByteCodec)
+    codec._storage = SimpleNamespace(allocate=allocate)
+    assert codec._allocate(1272) is marker
+    assert captured == {
+        "shape": torch.Size((1, 1272)),
+        "dtype": torch.uint8,
+        "fmt": expected_format,
+        "busy_loop": False,
+    }
+
+
+@pytest.mark.parametrize("option", ["enable_p2p", "enable_pd"])
+def test_lmcache_config_rejects_token_sliced_transports(monkeypatch, option):
+    fake_config_module = types.ModuleType("lmcache.v1.config")
+
+    class _FakeEngineConfig:
+        @staticmethod
+        def from_env():
+            return SimpleNamespace(
+                chunk_size=256,
+                local_cpu=True,
+                max_local_cpu_size=1,
+                local_disk=None,
+                max_local_disk_size=0,
+                lookup_server_worker_ids=None,
+                enable_p2p=False,
+                enable_pd=False,
+            )
+
+    fake_config_module.LMCacheEngineConfig = _FakeEngineConfig
+    monkeypatch.setitem(sys.modules, "lmcache", types.ModuleType("lmcache"))
+    monkeypatch.setitem(sys.modules, "lmcache.v1", types.ModuleType("lmcache.v1"))
+    monkeypatch.setitem(sys.modules, "lmcache.v1.config", fake_config_module)
+
+    with pytest.raises(ValueError, match=option):
+        offcfg.build_lmcache_config(
+            {"kv_connector_extra_config": {f"lmcache.{option}": True}}
+        )
 
 
 def test_raw_bytes_metadata_shapes_are_block_rounded():
@@ -867,10 +927,10 @@ def test_raw_bytes_metadata_shapes_are_block_rounded():
     )
 
     assert meta.get_dtypes() == [torch.uint8]
-    assert meta.get_shapes(8) == [torch.Size((64,))]
-    assert meta.get_shapes(6) == [torch.Size((64,))]
-    assert meta.get_shapes(4) == [torch.Size((32,))]
-    assert meta.get_shapes() == [torch.Size((64,))]
+    assert meta.get_shapes(8) == [torch.Size((1, 64))]
+    assert meta.get_shapes(6) == [torch.Size((1, 64))]
+    assert meta.get_shapes(4) == [torch.Size((1, 32))]
+    assert meta.get_shapes() == [torch.Size((1, 64))]
 
 
 def test_raw_bytes_metadata_rejects_unaligned_chunk_size():
@@ -936,6 +996,8 @@ def test_build_lmcache_config_validates_extras_and_keeps_gds_disabled(monkeypatc
                 max_local_disk_size=0,
                 use_gds=True,
                 lookup_server_worker_ids=None,
+                enable_p2p=False,
+                enable_pd=False,
             )
 
     fake_config_module.LMCacheEngineConfig = _FakeEngineConfig
@@ -1735,140 +1797,6 @@ def test_pipeline_exception_failed_fence_quarantines_even_in_release_mode(
     assert case.ensured_tensors[-1] is not old_tensor
     assert case.state.staging_buffer.tensor is None
     assert case.connector._quarantined_staging_tensors[0] is old_tensor
-
-
-def test_lmcache_connector_fused_chunk_fastpath_uses_chunk_major(monkeypatch):
-    import torch
-
-    if not hasattr(torch, "arange"):
-        pytest.skip("real torch is unavailable")
-    # The fast path under test runs its copies inside `torch.cuda.stream()`,
-    # so it needs a device even though what it asserts is a layout.
-    if not torch.cuda.is_available():
-        pytest.skip("ROCm GPU required")
-
-    # Force two physical pipeline groups so Dense must prepare all groups in
-    # one metadata upload and launch each group by index.
-    monkeypatch.setenv("OFFLOAD_GPU_STAGING_CHUNKS", "1")
-    original = {
-        "l0": KVCacheTensor(
-            layer_num=0,
-            k_cache=torch.arange(6 * 2, dtype=torch.uint8).reshape(6, 2),
-            v_cache=(torch.arange(6 * 3, dtype=torch.uint8).reshape(6, 3) + 51),
-            k_scale=None,
-            v_scale=None,
-        )
-    }
-    kv_caches = {
-        "l0": KVCacheTensor(
-            layer_num=0,
-            k_cache=original["l0"].k_cache.clone(),
-            v_cache=original["l0"].v_cache.clone(),
-            k_scale=None,
-            v_scale=None,
-        )
-    }
-    codec = DenseKVByteCodec(kv_caches)
-    connector = BlockGPUConnector(codec, block_size=4, chunk_size=8)
-    _install_fake_fused_chunk_major(codec)
-    fused = codec._fused_kv_staging
-    monkeypatch.setattr(connector, "_assert_fused_chunk_major_available", lambda: None)
-
-    buffer_requests = []
-    orig_ensure_staging_buffer = connector._ensure_staging_buffer
-
-    def _ensure_staging_buffer(staging_buffer, nbytes):
-        device_buf = orig_ensure_staging_buffer(staging_buffer, nbytes)
-        buffer_requests.append((nbytes, int(staging_buffer.tensor.numel())))
-        return device_buf
-
-    monkeypatch.setattr(connector, "_ensure_staging_buffer", _ensure_staging_buffer)
-
-    class _FakeState:
-        def begin_transfer(self):
-            pass
-
-        def __init__(self) -> None:
-            # Real streams and events, not doubles: the connector hands these
-            # to `torch.cuda.stream()` and to `Stream.wait_event`, which read a
-            # good deal more of those protocols than a double is worth
-            # reimplementing (device, stream_id, Event.wait ...). Nothing this
-            # test asserts needs them recorded.
-            self.pack_stream = torch.cuda.Stream()
-            self.copy_stream = torch.cuda.Stream()
-            self.staging_buffer = SimpleNamespace(
-                tensor=None,
-                ready_event=torch.cuda.Event(),
-                free_event=torch.cuda.Event(),
-                free_event_valid=False,
-            )
-
-        def stream_ctx(self, stream):
-            return nullcontext()
-
-    fake_state = _FakeState()
-    monkeypatch.setattr(connector, "_thread_state", lambda: fake_state)
-    memory_objs = [
-        SimpleNamespace(
-            tensor=torch.empty(2 * codec.bytes_per_block, dtype=torch.uint8)
-        ),
-        SimpleNamespace(
-            tensor=torch.empty(1 * codec.bytes_per_block, dtype=torch.uint8)
-        ),
-    ]
-
-    connector.batched_from_gpu(
-        memory_objs,
-        [4, 12],
-        [12, 16],
-        block_ids=[0, 1, 2, 3, 4, 5],
-    )
-
-    expected0 = torch.cat(
-        [
-            original["l0"].k_cache[[1, 2]].reshape(-1),
-            original["l0"].v_cache[[1, 2]].reshape(-1),
-        ]
-    )
-    expected1 = torch.cat(
-        [
-            original["l0"].k_cache[[3]].reshape(-1),
-            original["l0"].v_cache[[3]].reshape(-1),
-        ]
-    )
-    # Save staging is tail-to-head, but every MemoryObj still receives the
-    # bytes for its original exact range.
-    assert fused.prepared_groups == [(((1,), (3,)), ((2,), (1, 2)))]
-    assert fused.prepared_pack_indices == [0, 1]
-    assert all(nbytes <= 2 * codec.bytes_per_block for nbytes, _ in buffer_requests)
-    assert all(capacity == 2 * codec.bytes_per_block for _, capacity in buffer_requests)
-    assert torch.equal(memory_objs[0].tensor, expected0)
-    assert torch.equal(memory_objs[1].tensor, expected1)
-
-    kv_caches["l0"].k_cache.zero_()
-    kv_caches["l0"].v_cache.zero_()
-    connector.batched_to_gpu(
-        memory_objs,
-        [4, 12],
-        [12, 16],
-        block_ids=[0, 1, 2, 3, 4, 5],
-    )
-
-    # Load/retrieve remains in ordinary head-to-tail order.
-    assert fused.prepared_groups == [
-        (((1,), (3,)), ((2,), (1, 2))),
-        (((2,), (1, 2)), ((1,), (3,))),
-    ]
-    assert fused.prepared_unpack_indices == [0, 1]
-    for bid in [1, 2, 3]:
-        assert torch.equal(kv_caches["l0"].k_cache[bid], original["l0"].k_cache[bid])
-        assert torch.equal(kv_caches["l0"].v_cache[bid], original["l0"].v_cache[bid])
-    assert torch.count_nonzero(kv_caches["l0"].k_cache[0]) == 0
-    assert torch.count_nonzero(kv_caches["l0"].v_cache[0]) == 0
-    stats = connector.last_transfer_stats()
-    assert stats["batch_block_ids_enabled"] == 1
-    assert stats["batch_id_groups"] == 2
-    assert stats["batch_id_uploads"] == 1
 
 
 def test_lmcache_connector_requires_fused_chunk_major_staging():

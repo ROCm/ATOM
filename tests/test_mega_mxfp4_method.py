@@ -269,9 +269,6 @@ def test_mega_rejects_the_legacy_shared_expert_fusion(monkeypatch):
 
 
 def test_mega_backend_uses_global_dispatch_width(monkeypatch):
-    pytest.importorskip(
-        "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
-    )
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
 
     captured = {}
@@ -311,15 +308,19 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
     assert (captured["model_dim"], captured["inter_dim"]) == (16, 8)
 
 
-def _m31_experts(monkeypatch):
-    """The experts layer MiniMax-M3.1's MoE block builds, its FusedMoE recorded."""
-    m3 = pytest.importorskip("atom.models.minimax_m3.model")
+def _m31_block(monkeypatch, num_fused_shared_experts=0, routed_scaling_factor=1.0):
+    """MiniMax-M3.1's MoE block through its constructor, its FusedMoE recorded."""
+    import atom.models.minimax_m3.model as m3
+    from atom.model_ops.moe import routing_folds_routed_scale
 
     class Experts(torch.nn.Module):
         def __init__(self, **kwargs):
             super().__init__()
             self.activation = kwargs["activation"]
             self.quant_method = None
+            self.num_fused_shared_experts = num_fused_shared_experts
+            # As FusedMoE.__init__ decides it.
+            self.routing_folds_routed_scale = routing_folds_routed_scale(self)
 
     monkeypatch.setattr(m3, "FusedMoE", Experts)
     monkeypatch.setattr(m3, "ReplicatedLinear", lambda *_a, **_k: torch.nn.Identity())
@@ -331,8 +332,27 @@ def _m31_experts(monkeypatch):
         hidden_size=16,
         intermediate_size=8,
         swiglu_limit=7.0,
+        routed_scaling_factor=routed_scaling_factor,
     )
-    return m3.MiniMaxM3MoE(config, layer_id=3).experts
+    return m3.MiniMaxM3MoE(config, layer_id=3)
+
+
+def _m31_experts(monkeypatch):
+    """The experts layer MiniMax-M3.1's MoE block builds, its FusedMoE recorded."""
+    return _m31_block(monkeypatch).experts
+
+
+@pytest.mark.parametrize("num_fused, scale", [(0, 2.0), (1, 1.0)])
+def test_m31_combine_scales_only_what_routing_left_unscaled(
+    monkeypatch, num_fused, scale
+):
+    """The block's combine applies routed_scaling_factor only when routing did
+    not fold it (`routing_folds_routed_scale`): unfused, the model scales the
+    routed output; fused (legacy or all2all), routing already did, and scaling
+    again would double it."""
+    block = _m31_block(monkeypatch, num_fused, routed_scaling_factor=2.0)
+    out = block.combine(torch.ones(2, 4), None)
+    assert torch.equal(out, torch.full((2, 4), scale))
 
 
 def _mega_layer(**attrs):
@@ -352,9 +372,6 @@ def _mega_layer(**attrs):
 def _mega_method(monkeypatch, layer, a_quant_dtype=None):
     """A MegaMxfp4MoEMethod after the real init_prepare_finalize on `layer`,
     recording the inherited apply (Mega's step) and any all2all kernel build."""
-    pytest.importorskip(
-        "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
-    )
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
 
     state = SimpleNamespace(mega=[], prepared=0)
@@ -384,9 +401,6 @@ def _mega_method(monkeypatch, layer, a_quant_dtype=None):
 
 
 def test_m31_mega_combines_over_a_bf16_wire_with_swiglu_oai(monkeypatch):
-    pytest.importorskip(
-        "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
-    )
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
 
     experts = _m31_experts(monkeypatch)
@@ -436,7 +450,8 @@ def _m31_vl_config():
 def test_m31_mega_takes_the_checkpoints_mxfp4_activations():
     """M3.1's experts get the text_config, so the declared activation dtype
     comes from the root config: Mega builds a4w4."""
-    m3 = pytest.importorskip("atom.models.minimax_m3.model")
+    import atom.models.minimax_m3.model as m3
+
     root = _m31_vl_config()
     layer_config = m3._get_text_config(root)
     assert not hasattr(layer_config, "quantization_config")

@@ -89,12 +89,9 @@ def test_postprocess_samples_nothing_without_a_request(monkeypatch):
 
     out = runner.postprocess(
         batch=batch,
+        sampling=mod._step_sampling(batch, torch.ones(0), None, None, True, False),
         # The running rows the LM head emitted; none of them is scheduled.
         lm_head_output=mod.LmHeadOutput(None, torch.zeros(2, 8)),
-        temperatures=torch.ones(0),
-        top_ks=None,
-        top_ps=None,
-        all_greedy=True,
         hidden_states=torch.zeros(0, 8),
     )
 
@@ -144,7 +141,7 @@ def test_prefill_head_projects_the_scheduled_requests_last_tokens(
 
     rows = head(hidden)
 
-    assert rows.squeeze(-1).tolist() == expected
+    assert rows[:, 0, 0].tolist() == expected
 
 
 @pytest.mark.parametrize("all_greedy", [True, False])

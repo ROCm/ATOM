@@ -8,7 +8,7 @@ on one node with 8× AMD Instinct MI350X: full-parameter FlowGRPO on Qwen-Image 
 VeOmni training engine, vLLM-Omni rollout, Qwen3-VL-8B as the OCR reward, 300 steps.
 
 - **Baseline**: the official recipe, with only paths, GPU count and ROCm attention backends changed (§4).
-- **Lumen**: the baseline plus two [Lumen](../../Lumen) patches on the actor (§5).
+- **Lumen**: the baseline plus two [Lumen](../../lumen) patches on the actor (§5).
 
 | | Official (4× H200) | Baseline (8× MI350X) | Lumen (8× MI350X) |
 |---|---:|---:|---:|
@@ -125,7 +125,7 @@ and flow_grpo, and the revisions of both models. Lumen comes from this checkout'
 ## 5. Lumen patches (`LUMEN=1`)
 
 Installed only in the actor processes that build the VeOmni training engine; the rollout and the reward model are
-untouched. The patch code is in Lumen's [`examples/perf-veomni/veomni_patches`](../../Lumen/examples/perf-veomni/veomni_patches).
+untouched. The patch code is in Lumen's [`examples/perf-veomni/veomni_patches`](../../lumen/examples/perf-veomni/veomni_patches).
 
 | `LUMEN_PATCH` | what | numerics |
 |---|---|---|

@@ -161,6 +161,35 @@ def patch_moe_sqrtsoftplus(megatron_root: str) -> bool:
             + """    else:
         raise ValueError(f"Invalid score_function: {score_function}")""",
         )
+    # Scores of the load-balancing losses (DeepSeek-V3's sequence-wise loss normalizes them
+    # per token, as for sigmoid). TE's fused version knows softmax and sigmoid only.
+    if (
+        'score_function == "sqrtsoftplus":\n            scores = torch.nn.functional.softplus'
+        not in moe
+    ):
+        moe = moe.replace(
+            """    if fused:
+        if not HAVE_TE or fused_compute_score_for_moe_aux_loss is None:""",
+            """    if fused and score_function != "sqrtsoftplus":
+        if not HAVE_TE or fused_compute_score_for_moe_aux_loss is None:""",
+            1,
+        )
+        moe = moe.replace(
+            """        elif score_function == "sigmoid":
+            scores = torch.sigmoid(logits)
+            scores = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
+        else:
+            raise ValueError(f"Invalid score_function: {score_function}")""",
+            """        elif score_function == "sigmoid":
+            scores = torch.sigmoid(logits)
+            scores = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
+        elif score_function == "sqrtsoftplus":
+            scores = torch.nn.functional.softplus(logits.float()).sqrt()
+            scores = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
+        else:
+            raise ValueError(f"Invalid score_function: {score_function}")""",
+            1,
+        )
     if moe != moe_orig:
         with open(moe_path, "w") as f:
             f.write(moe)
@@ -792,11 +821,20 @@ def patch_dsv4_hash_routing(megatron_root: str) -> bool:
                 router_replay=self.router_replay,
                 tid2eid=self.tid2eid,
                 input_ids=(
-                    input_ids.reshape(-1)
+                    input_ids.transpose(0, 1).reshape(-1)
                     if self.tid2eid is not None and input_ids is not None
                     else None
                 ),
             )""",
+            1,
+        )
+        # input_ids is [b, s] while the logits are flattened from [s, b]; repair trees
+        # patched by an earlier version that flattened input_ids batch-major.
+        content = content.replace(
+            """                    input_ids.reshape(-1)
+                    if self.tid2eid is not None and input_ids is not None""",
+            """                    input_ids.transpose(0, 1).reshape(-1)
+                    if self.tid2eid is not None and input_ids is not None""",
             1,
         )
         content = content.replace(
@@ -808,6 +846,58 @@ def patch_dsv4_hash_routing(megatron_root: str) -> bool:
         input_ids: Optional[torch.Tensor] = None,
     ):""",
             1,
+        )
+        # A hash layer's experts are fixed by tid2eid: a balance loss on its gate scores
+        # balances nothing.
+        content = content.replace(
+            "        if self.training and torch.is_grad_enabled() and self.is_aux_loss_enabled():",
+            "        if (\n"
+            "            self.training\n"
+            "            and torch.is_grad_enabled()\n"
+            "            and self.is_aux_loss_enabled()\n"
+            "            and self.tid2eid is None\n"
+            "        ):",
+            1,
+        )
+        # MTP layers are numbered from 1 within the MTP block; DSV4's MTP layer is not hash-routed.
+        content = content.replace(
+            """            getattr(self.config, "dsv4_mode", False)
+            and layer_number <= self.config.dsv4_n_hash_layers
+        )""",
+            """            getattr(self.config, "dsv4_mode", False)
+            and not self.is_mtp_layer
+            and layer_number <= self.config.dsv4_n_hash_layers
+        )""",
+            1,
+        )
+        # The MTP shift mask is for statistics only. Dropless all-to-all can allocate
+        # for exactly tokens * topk assignments, including the zero-filled positions.
+        content = content.replace(
+            "        self._routing_mode_initialized = False\n        self.enable_expert_bias = False",
+            """        self._routing_mode_initialized = False
+        self.dsv4_mtp = self.is_mtp_layer and getattr(self.config, "dsv4_mode", False)
+        self.enable_expert_bias = False""",
+            1,
+        )
+        content = content.replace(
+            """        if padding_mask is not None:
+            valid_mask = (~padding_mask).unsqueeze(-1)""",
+            """        if padding_mask is not None and not self.dsv4_mtp:
+            valid_mask = (~padding_mask).unsqueeze(-1)""",
+            1,
+        )
+        # The bias counter ANDs a [tokens, experts] map with the flattened mask.
+        content = content.replace(
+            "                    routing_map = routing_map & (~padding_mask)",
+            """                    valid = ~padding_mask
+                    routing_map = routing_map & (valid.reshape(-1, 1) if self.dsv4_mtp else valid)""",
+            1,
+        )
+        # A pack of single-token samples has zero valid assignments and zero scores.
+        content = content.replace(
+            "total_num_tokens=total_num_tokens,",
+            "total_num_tokens=total_num_tokens.clamp_min(1) "
+            "if self.dsv4_mtp and with_padding_mask else total_num_tokens,",
         )
         content = content.replace(
             "        probs, routing_map = self.routing(logits, padding_mask=padding_mask)",
@@ -868,10 +958,12 @@ def patch_dsv4_hash_routing(megatron_root: str) -> bool:
         probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
 """
         content = content.replace(old_sqrt, new_sqrt, 1)
+        # Hash layers are scaled by routed_scaling_factor as well (official model, vLLM);
+        # repair trees patched by an earlier version that skipped it.
         content = content.replace(
-            """    if scaling_factor:
-        probs = probs * scaling_factor""",
             """    if scaling_factor and tid2eid is None:
+        probs = probs * scaling_factor""",
+            """    if scaling_factor:
         probs = probs * scaling_factor""",
             1,
         )
@@ -1070,11 +1162,58 @@ def patch_transformer_block(megatron_root: str) -> bool:
     if head_anchor in content and "self.hc_util.block_head(" not in content:
         content = content.replace(head_anchor, head_block + head_anchor, 1)
 
+    head_call = "            hidden_states = self.hc_util.block_head(\n"
+    mtp_stash = """            if self.config.mtp_num_layers:
+                # The DSV4 MTP layer starts from the uncollapsed mHC state; GPTModel pops it.
+                self.dsv4_mtp_hc_state = hidden_states
+"""
+    if head_call in content and "self.dsv4_mtp_hc_state = hidden_states" not in content:
+        content = content.replace(head_call, mtp_stash + head_call, 1)
+
     if content != original:
         with open(path, "w") as f:
             f.write(content)
         return True
     return False
+
+
+def patch_dsv4_mtp(megatron_root: str) -> bool:
+    """Hand the decoder's uncollapsed mHC state to the DSV4 MTP layer.
+
+    ``patch_transformer_block`` leaves it in ``decoder.dsv4_mtp_hc_state``; the MTP block
+    forwards its ``extra_block_kwargs`` to each layer (``DeepSeekV4MTPLayer``).
+    """
+    old = """                embedding=self.embedding,
+                **(extra_block_kwargs or {}),
+            )
+
+        if not self.post_process:"""
+    new = """                embedding=self.embedding,
+                **(extra_block_kwargs or {}),
+                **(
+                    {
+                        "extra_block_kwargs": {
+                            "dsv4_hc_state": self.decoder.__dict__.pop("dsv4_mtp_hc_state")
+                        }
+                    }
+                    if getattr(self.config, "dsv4_mode", False)
+                    else {}
+                ),
+            )
+
+        if not self.post_process:"""
+    path = os.path.join(
+        megatron_root, "megatron", "core", "models", "gpt", "gpt_model.py"
+    )
+    with open(path) as f:
+        content = f.read()
+    if '"dsv4_hc_state": self.decoder.__dict__.pop("dsv4_mtp_hc_state")' in content:
+        return False
+    if old not in content:
+        raise RuntimeError(f"{path}: MTP call in GPTModel._postprocess not found")
+    with open(path, "w") as f:
+        f.write(content.replace(old, new, 1))
+    return True
 
 
 def patch_transformer_layer(megatron_root: str) -> bool:
@@ -1086,14 +1225,9 @@ def patch_transformer_layer(megatron_root: str) -> bool:
         content = f.read()
     original = content
 
-    # Add per-layer HC params after self.mlp assignment in __init__
-    # Find a stable anchor point — after the mlp is built
-    if "dsv4_mode" not in content and "self.mlp = build_module" in content:
-        # Find the class __init__ and add HC params
-        # Look for the end of __init__ where self.mlp is assigned
-        anchor = "        self.bias_dropout_add_exec_handler = torch.enable_grad"
-        if anchor in content:
-            hc_layer = """
+    # Older patches already added dsv4_mode and all six parameters, but left
+    # both factors at zero. Match that exact block, not the other mHC hooks.
+    hc_params = """
         # DSV4 Hyper-Connection per-layer params
         if getattr(self.config, 'dsv4_mode', False):
             import torch.nn as nn
@@ -1109,9 +1243,25 @@ def patch_transformer_layer(megatron_root: str) -> bool:
             for p in [self.hc_attn_fn, self.hc_attn_base, self.hc_attn_scale,
                        self.hc_ffn_fn, self.hc_ffn_base, self.hc_ffn_scale]:
                 p._keep_fp32 = True
-
 """
-            content = content.replace(anchor, hc_layer + anchor)
+    hc_init = """\
+            # Random init as Megatron-LM's mHC: the mix is scale * (x . fn) + base, so zero fn and
+            # zero scale give each other a zero gradient and would never leave zero. fn is
+            # Xavier-uniform, scale the gating factor (Megatron's mhc_init_gating_factor, 0.01 by
+            # default), base zero. A loaded checkpoint overwrites all three.
+            with torch.no_grad():
+                gate = getattr(self.config, 'mhc_init_gating_factor', None) or 0.01
+                for fn, scale in ((self.hc_attn_fn, self.hc_attn_scale),
+                                  (self.hc_ffn_fn, self.hc_ffn_scale)):
+                    nn.init.xavier_uniform_(fn)
+                    scale.fill_(gate)
+"""
+    anchor = "        self.bias_dropout_add_exec_handler = torch.enable_grad"
+    hc_layer = hc_params + hc_init + "\n"
+    if hc_params + "\n" in content:
+        content = content.replace(hc_params + "\n", hc_layer, 1)
+    elif "self.hc_attn_fn =" not in content and "self.mlp = build_module" in content:
+        content = content.replace(anchor, hc_layer + anchor, 1)
 
     # Lumen's DSV4 attention returns a tensor, while Megatron BDA expects
     # the standard (output, bias) pair.
@@ -1422,6 +1572,14 @@ register_patch(
     depends_on=("dsv4_transformer_config",),
     tags=frozenset({"dsv4", "hc", "megatron", "rocm"}),
 )(patch_transformer_block)
+
+register_patch(
+    "dsv4_mtp",
+    PatchPhase.SOURCE,
+    description="Pass the decoder's mHC state to the DSV4 MTP layer",
+    depends_on=("dsv4_transformer_block",),
+    tags=frozenset({"dsv4", "hc", "megatron", "rocm"}),
+)(patch_dsv4_mtp)
 
 register_patch(
     "dsv4_transformer_layer",

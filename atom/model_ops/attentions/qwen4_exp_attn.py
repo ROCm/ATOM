@@ -41,13 +41,16 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_compressed_slots,
     qsa_draft_decode_metadata,
 )
+from atom.model_ops.qwen4_exp.qsa_attention import records_token_graphs
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
+    GDN_STATE_DTYPES,
     QSA_DRAFT_ROWS,
     QSA_ROWS,
     QSA_SIDE_PLANES,
     qsa_cache_formats,
     qsa_caches_rope_positions,
     qsa_paged_layout_id,
+    qsa_raw_rows_per_page,
 )
 from atom.model_ops.qwen4_exp.qsa_kv_transfer import (
     check_kv_transfer,
@@ -141,6 +144,10 @@ class Qwen4ExpPLEMetadata:
     # The step's state checkpoints (`GDNMetadata.ssm_checkpoints`), whose PLE
     # windows the layer writes beside the GDN state; None on a step with none.
     checkpoint_targets: dict | None = None
+    # Optional separate write target for deferred-commit speculative verify so
+    # the persistent committed pool stays fixed-width across PD peers.
+    conv_state_out: torch.Tensor | None = None
+    ngram_state_out: torch.Tensor | None = None
 
 
 def attach_ple_checkpoints(attn_metadata, *, has_ple: bool) -> None:
@@ -286,6 +293,48 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
             self.max_bs, dtype=torch.bool, device=self.device, publication_group="ple"
         )
 
+    @property
+    def supports_token_graph(self) -> bool:
+        """A prefill may pad to a recorded token-graph bucket: every launch
+        outside the model's eager regions is sized by the token count alone,
+        and the regions run the live rows only -- the GDN recurrence through
+        `num_actual_tokens`, the QSA core and the PLE through the step's
+        scheduled tokens (`on_scheduled_rows`). Pad rows run the
+        per-token layers (projections, hyper-connections, MoE) on legal ids
+        and zero positions; nothing reads them back.
+
+        Only on one rank of one: under DP a decoding peer would replay the
+        prefill recording, whose regions serve a prefill alone; under TP the
+        model's sequence-parallel split (`ATOM_QWEN4_EXP_SP_MIN_TOKENS`) and
+        the QSA row sharding are decided by the row count, which the bucket
+        changes; SP and PCP shard the rows the regions count. The layers
+        read the same predicate at load (`records_token_graphs`)."""
+        return records_token_graphs(self.model_runner.config)
+
+    def build_for_token_graph_capture(self, tokens: int):
+        """The base's request-less prefill of ``tokens`` rows for recording
+        that token-graph bucket, with this model's own: no GDN, QSA or PLE
+        metadata, so each region runs its profiling path on scratch state and
+        touches no cache (a replay runs the regions on the live step); the
+        MRoPE plane, zeroed, as the positions when the model takes one; and
+        zero ids."""
+        attn_metadata, context = super().build_for_token_graph_capture(tokens)
+        runner = self.model_runner
+        if runner.use_mrope:
+            context.positions = runner._mrope_positions_view(tokens)
+            context.positions.zero_()
+        # The capture's warmup forward runs every layer on these ids, and the
+        # recording runs the regions on them: the embedding, the PLE's n-gram
+        # hash and its convolution window all read them. The buffer holds
+        # whatever the last forward left there (a profiling run's, a live
+        # step's), so zero, a legal id for each table, keeps what the bucket
+        # records on independent of that.
+        runner.forward_vars["input_ids"].gpu[:tokens].zero_()
+        attn_metadata.gdn_metadata = None
+        attn_metadata.qsa_metadata = None
+        attn_metadata.ple_metadata = None
+        return attn_metadata, context
+
     def h2d_group_members(self) -> dict[str, tuple[str, ...]]:
         # Published with either phase's attention metadata.
         own = ("qsa_token_to_req", "qsa_logical_positions", "ple_has_initial_state")
@@ -401,7 +450,13 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
                 EntryField(
                     f"index_raw{sfx}",
                     layers,
-                    (block, 1, self._index_head_dim),
+                    (
+                        qsa_raw_rows_per_page(
+                            block, self._compress_ratio, self.num_spec
+                        ),
+                        1,
+                        self._index_head_dim,
+                    ),
                     torch.bfloat16,
                 ),
                 EntryField(
@@ -437,10 +492,9 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         requested = getattr(
             self.model_runner.config.hf_config, "mamba_ssm_dtype", "float32"
         )
-        types = {"float32": torch.float32, "bfloat16": torch.bfloat16}
-        if requested not in types:
+        if requested not in GDN_STATE_DTYPES:
             raise ValueError(f"unsupported mamba_ssm_dtype: {requested}")
-        return self.model_runner.config.torch_dtype, types[requested]
+        return self.model_runner.config.torch_dtype, GDN_STATE_DTYPES[requested]
 
     def _ple_state_spec(self) -> SubPoolSpec | None:
         """Both PLE windows share one state slot; absent when there is no PLE."""

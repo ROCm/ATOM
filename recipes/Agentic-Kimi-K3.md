@@ -101,7 +101,17 @@ curve rolls over past C72.
 
 ## 0. Container prerequisites
 
-Two things about the container decide whether the numbers above are
+This model needs an aiter that includes
+[ROCm/aiter#8043](https://github.com/ROCm/aiter/pull/8043) (`85f4f667f`,
+December 2026), which also brings ROCm/aiter#3803's tile conv and
+ROCm/aiter#5754's `chunk_kimi_delta_attn` keywords. An aiter from August to
+November 2026 builds the model, then fails at the first prefill with
+`TypeError: chunk_kimi_delta_attn() got an unexpected keyword argument 'out'`
+(or `'cu_seqlens_cpu'`). An older one fails at model construction with
+`ModuleNotFoundError`: there is no tile conv before ROCm/aiter#3803 and no
+`kimi_delta_attn` before ROCm/aiter#4568.
+
+Two more things about the container decide whether the numbers above are
 reproducible at all. Both fail quietly rather than loudly, so they are worth
 checking before the first run.
 
@@ -117,7 +127,9 @@ roughly **2.1x on prefill TTFT** for this workload — C1 p50 TTFT goes from
 Nothing about aiter or ATOM changes the outcome: the same 2x gap survives
 swapping aiter's `.so` between revisions, swapping the ATOM checkout, and
 switching between a full CI prebuild and a lean JIT build. Use an image with
-triton 3.7.x, such as `kimi_k3_agentic_0907`.
+triton 3.7.x, such as `kimi_k3_agentic_0907`, and install an aiter that
+includes ROCm/aiter#8043 in it: that image predates #8043 and ROCm/aiter#5754,
+so its own aiter raises the `TypeError` above at the first prefill.
 
 ### `DRAFT_MODEL_PATH` must point at a local copy
 

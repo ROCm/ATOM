@@ -81,3 +81,44 @@ def test_a_region_without_live_arguments_replays_what_it_recorded(recorder):
     assert held() is not None
     recorder._steps[-1]()
     assert owner.calls == [("recorded", 2.0), ("recorded", 2.0)]
+
+
+@pytest.fixture
+def forks(monkeypatch):
+    """`side_stream` replaced by a spy: the streams a region forked to."""
+    forked = []
+
+    @contextlib.contextmanager
+    def side_stream(stream):
+        forked.append(stream)
+        yield stream, None
+
+    monkeypatch.setattr(region_graph.forward_context, "side_stream", side_stream)
+    return forked
+
+
+def test_a_main_stream_region_off_a_recording_is_a_direct_call(forks):
+    """Nothing records and nothing forks: no fork context around the call,
+    so a forward that records nothing pays no more than the method."""
+    owner = Owner()
+    owner.takes_nothing_live(Step("eager"), 1.0)
+
+    @region_graph.eager_region(stream=lambda owner: None)
+    def on_no_side_stream(owner, scale):
+        owner.calls.append(("unforked", scale))
+
+    on_no_side_stream(owner, 3.0)
+    assert owner.calls == [("eager", 1.0), ("unforked", 3.0)]
+    assert forks == []
+
+
+def test_a_side_stream_region_off_a_recording_forks_as_side_stream_does(forks):
+    side = object()
+
+    @region_graph.eager_region(stream=lambda owner: side)
+    def on_side_stream(owner):
+        owner.calls.append("forked")
+
+    owner = Owner()
+    on_side_stream(owner)
+    assert owner.calls == ["forked"] and forks == [side]

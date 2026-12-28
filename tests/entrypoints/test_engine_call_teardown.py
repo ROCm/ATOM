@@ -10,6 +10,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from wait_helpers import WAIT_S, until
 
 from atom import SamplingParams
 from atom.entrypoints.openai import api_server
@@ -36,7 +37,7 @@ class Engine:
 
     def fanout(self, prompt, params, *, stream_callbacks, **kwargs):
         self.entered.set()
-        self.release.wait(10)
+        assert self.release.wait(WAIT_S), "the test never released preprocessing"
         seqs = []
         for _ in stream_callbacks:
             seq = SimpleNamespace(
@@ -56,14 +57,6 @@ async def _call(name, params):
             return
     else:
         await call
-
-
-async def _until(condition):
-    for _ in range(500):
-        if condition():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition never held")
 
 
 CALLS = [
@@ -91,16 +84,18 @@ def engine(monkeypatch):
 def test_a_call_cancelled_while_preprocessing_leaves_no_seq(engine, name, n):
     async def run():
         call = asyncio.create_task(_call(name, SamplingParams(n=n, temperature=1.0)))
-        await _until(engine.entered.is_set)
+        await until(engine.entered.is_set, "preprocessing to start")
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
         engine.release.set()  # preprocessing goes on, past the cancel
-        await _until(lambda: len(engine.made) == n)
-        await asyncio.sleep(0.05)  # its done callback
+        await until(lambda: len(engine.made) == n, "preprocessing to make the seqs")
+        await until(
+            lambda: engine.io_processor.requests == {},
+            "the cancelled preprocessing's done callback to drop its seqs",
+        )
 
     asyncio.run(run())
-    assert engine.io_processor.requests == {}
 
 
 @pytest.mark.parametrize("name, n", CALLS)
@@ -115,3 +110,42 @@ def test_a_submission_failing_part_way_aborts_every_seq(engine, name, n):
         asyncio.run(_call(name, SamplingParams(n=n, temperature=1.0)))
     assert engine.aborted == engine.made and len(engine.made) == n
     assert engine.io_processor.requests == {}
+
+
+MUSE = SimpleNamespace(
+    model_type="muse_spark", architectures=["MuseSparkForConditionalGeneration"]
+)
+OTHER = SimpleNamespace(
+    model_type="deepseek_v4", architectures=["DeepseekV4ForCausalLM"]
+)
+
+
+@pytest.mark.parametrize(
+    "name", ["setup_streaming_request", "setup_streaming_request_fanout"]
+)
+@pytest.mark.parametrize(
+    "hf_config, coalesces", [(MUSE, True), (OTHER, False), (None, False)]
+)
+def test_only_muse_spark_streams_coalesce(engine, name, hf_config, coalesces):
+    engine.release.set()
+    engine.config.hf_config = hf_config
+    seqs, collector, _ = asyncio.run(
+        getattr(api_server, name)([1, 2], SamplingParams(temperature=1.0), "r")
+    )
+    fanout = name == "setup_streaming_request_fanout"
+
+    def put(token):
+        chunk = {"token_ids": [token], "text": str(token)}
+        collector.put_nowait((0, chunk) if fanout else chunk)
+
+    # The first token is published at once; the second only if the stream does
+    # not coalesce.
+    put(1)
+    assert len(collector._pending) == 1
+    collector._pending.clear()
+    put(2)
+    assert bool(collector._pending) is not coalesces
+
+    for seq_id in seqs if fanout else [seqs]:
+        api_server.cleanup_stream(seq_id)
+    api_server.cleanup_request("r")

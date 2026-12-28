@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Tests for atom/distributed/kv_events.py and the BlockManager hooks.
 
@@ -26,7 +27,9 @@ from types import SimpleNamespace
 import msgspec
 import pytest
 from conftest import MockConfig
+from wait_helpers import WAIT_S, wait_until
 
+import atom.model_engine.block_manager as block_manager_mod
 from atom.config import KVEventsConfig
 from atom.distributed.kv_events import (
     _PACK_MIN_TOKENS,
@@ -49,6 +52,10 @@ from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import new_token_ids
 
+# zmq poll timeouts are in milliseconds.
+_WAIT_MS = int(WAIT_S * 1000)
+_POLL_MS = 200
+
 # ── helpers ───────────────────────────────────────────────────────────────
 
 
@@ -58,15 +65,37 @@ def _bm_with_events(**overrides) -> BlockManager:
     class _KVEventsConfig:
         enable = True
 
-    kwargs = dict(
-        enable_prefix_caching=True,
-        kv_cache_block_size=4,
-        num_kvcache_blocks=8,
-    )
+    kwargs = {
+        "enable_prefix_caching": True,
+        "kv_cache_block_size": 4,
+        "num_kvcache_blocks": 8,
+    }
     kwargs.update(overrides)
     cfg = MockConfig(**kwargs)
     cfg.kv_events_config = _KVEventsConfig()
     return BlockManager(cfg)
+
+
+def _chain_hashes(bm: BlockManager, seq, blocks: int) -> list[int]:
+    """`seq`'s first `blocks` chained hashes, one `compute_hash` per block,
+    independent of the manager's chain cache."""
+    hbs, h, out = bm.hash_block_size, seq.cache_seed, []
+    for i in range(blocks):
+        h = bm.compute_hash(seq.token_ids[i * hbs : (i + 1) * hbs], h)
+        out.append(h)
+    return out
+
+
+def _cache_chain_under_seed(bm: BlockManager, seq, seed: int) -> None:
+    """Leave `seq`'s whole prompt chain cached, by its production writer,
+    under `seed` in place of the seq's own (restored before returning)."""
+    own, seq.cache_seed = seq.cache_seed, seed
+    try:
+        chain = bm.full_prompt_chain(seq)
+        assert chain == _chain_hashes(bm, seq, len(chain))
+    finally:
+        seq.cache_seed = own
+    assert bm._prompt_hash_chains[seq][0] == seed
 
 
 def _token_ids(event: BlockStored) -> list[int]:
@@ -439,6 +468,197 @@ class TestBlockManagerHooks:
         assert (first.token_offset, _token_ids(first)) == (0, tokens[:4])
         assert (rest.block_hashes, rest.parent_block_hash) == (hashes[2:], hashes[1])
         assert (rest.token_offset, _token_ids(rest)) == (8, tokens[8:])
+
+    @pytest.mark.parametrize(
+        "collision, hashed",
+        [
+            (None, [(1, 2), (2, 34), (34, 66), (66, 70)]),
+            (1, [(1, 2)]),
+            (34, [(1, 2), (2, 34), (34, 66)]),
+            (49, [(1, 2), (2, 34), (34, 66)]),
+        ],
+    )
+    def test_loaded_prefix_across_hash_batches(
+        self, seq_factory, monkeypatch, collision, hashed
+    ):
+        # Block 0 is cached. Load block 1, then two batches of 32 and a tail.
+        # A collision must stop publication even if later hashes are ready,
+        # and no batch past the one holding it is hashed.
+        bm = _bm_with_events(num_kvcache_blocks=96)
+        tokens = list(range(70 * 4 + 3))
+        seed = 2**64 - 1
+        seq = seq_factory(tokens, multimodal_data={"cache_seed": seed})
+        bm.allocate(seq)
+        hashes = []
+        for i in range(70):
+            piece = seq.token_ids[i * 4 : i * 4 + 4]
+            hashes.append(bm.compute_hash(piece, hashes[-1] if hashes else seed))
+        bm.hash_blocks(seq, 4)
+        if collision is not None:
+            other = seq_factory([0, 1, 2, 3])
+            bm.allocate(other)
+            bm.kv.publish(other.block_table[0], hashes[collision], other.token_ids)
+        bm.take_events()
+        calls = []
+        hash_run = bm._hash_run
+
+        def spy(s, start, end, parent, known=()):
+            calls.append((start, end))
+            return hash_run(s, start, end, parent, known)
+
+        monkeypatch.setattr(bm, "_hash_run", spy)
+
+        stop = collision if collision is not None else len(hashes)
+        assert bm.publish_loaded_prefix(seq, 4, len(tokens)) == (stop - 1) * 4
+        assert calls == hashed
+        assert [bm.kv.block(b).hash for b in seq.block_table[:stop]] == hashes[:stop]
+        assert all(bm.kv.block(b).hash == -1 for b in seq.block_table[stop:])
+        assert list(seq.token_ids) == tokens
+        if stop == 1:
+            assert not bm.take_events()
+            return
+        (event,) = bm.take_events()
+        assert event.parent_block_hash == hashes[0]
+        assert event.block_hashes == hashes[1:stop]
+        assert event.token_offset == 4
+        assert _token_ids(event) == tokens[4 : stop * 4]
+        assert len(event.extra_keys) == stop - 1
+
+    @staticmethod
+    def _spy_hashing(bm, monkeypatch):
+        """Record the `_hash_run` calls and the blocks they actually hash:
+        `(start, end)` per `chained_block_hashes` run, `1` per lone block."""
+        calls, hashed = [], []
+        hash_run, compute_hash = bm._hash_run, bm.compute_hash
+        chained = block_manager_mod.chained_block_hashes
+
+        def spy_run(s, start, end, parent, known=()):
+            calls.append((start, end))
+            return hash_run(s, start, end, parent, known)
+
+        def spy_chained(tokens, hbs, start, end, parent):
+            hashed.append((start, end))
+            return chained(tokens, hbs, start, end, parent)
+
+        def spy_one(block, parent):
+            hashed.append(1)
+            return compute_hash(block, parent)
+
+        monkeypatch.setattr(bm, "_hash_run", spy_run)
+        monkeypatch.setattr(bm, "compute_hash", spy_one)
+        monkeypatch.setattr(block_manager_mod, "chained_block_hashes", spy_chained)
+        return calls, hashed
+
+    @pytest.mark.parametrize(
+        "chain, hashed",
+        [
+            ("full", []),
+            ("first_40", [(40, 66), (66, 70)]),
+            ("stale_link", [1, (2, 34), (34, 66), (66, 70)]),
+            ("other_seed", [1, (2, 34), (34, 66), (66, 70)]),
+        ],
+    )
+    def test_loaded_prefix_names_blocks_from_prompt_chain(
+        self, seq_factory, monkeypatch, chain, hashed
+    ):
+        # Block 0 is cached; blocks 1-69 are loaded. Blocks the seq's prompt
+        # chain names are not hashed again; a chain for another seed, or one
+        # whose link before the load is not the parent, is not used.
+        bm = _bm_with_events(num_kvcache_blocks=96)
+        tokens = list(range(70 * 4 + 3))
+        seed = 2**64 - 1
+        seq = seq_factory(tokens, multimodal_data={"cache_seed": seed})
+        bm.allocate(seq)
+        hashes = _chain_hashes(bm, seq, 70)
+        bm.hash_blocks(seq, 4)
+        assert bm.kv.block(seq.block_table[0]).hash == hashes[0]
+        # The chain is cached by its production writer (`_prompt_hashes`).
+        if chain == "full":
+            assert bm.full_prompt_chain(seq) == hashes
+        elif chain == "first_40":
+            assert bm.prefix_hash_chain(seq, [], 40) == hashes[:40]
+        elif chain == "other_seed":
+            _cache_chain_under_seed(bm, seq, seed ^ 1)
+        else:
+            # Defensive guard only: no production path is known to leave a
+            # chain under the seq's own seed whose link before the load
+            # differs from the block table, so this state is written by hand.
+            bm._prompt_hash_chains[seq] = (seed, [h ^ 1 for h in hashes])
+        cached = len(bm._prompt_hash_chains[seq][1])
+        assert cached == (40 if chain == "first_40" else 70)
+        bm.take_events()
+        calls, got = self._spy_hashing(bm, monkeypatch)
+
+        assert bm.publish_loaded_prefix(seq, 4, len(tokens)) == 69 * 4
+        assert calls == [(1, 2), (2, 34), (34, 66), (66, 70)]
+        assert got == hashed
+        assert [bm.kv.block(b).hash for b in seq.block_table[:70]] == hashes
+        (event,) = bm.take_events()
+        assert event.block_hashes == hashes[1:]
+        assert _token_ids(event) == tokens[4:280]
+
+    @pytest.mark.parametrize("other_seed", [False, True])
+    def test_loaded_prefix_from_block_0_checks_chain_seed(
+        self, seq_factory, monkeypatch, other_seed
+    ):
+        # A load from block 0 has no parent link to check: only the seed
+        # keeps another seed's chain out.
+        bm = _bm_with_events(num_kvcache_blocks=96)
+        tokens = list(range(70 * 4 + 3))
+        seq = seq_factory(tokens)
+        bm.allocate(seq)
+        hashes = _chain_hashes(bm, seq, 70)
+        if other_seed:
+            _cache_chain_under_seed(bm, seq, 7)  # the seq's own is -1
+        else:
+            assert bm.full_prompt_chain(seq) == hashes
+        bm.take_events()
+        calls, got = self._spy_hashing(bm, monkeypatch)
+
+        assert bm.publish_loaded_prefix(seq, 0, len(tokens)) == 70 * 4
+        assert calls == [(0, 1), (1, 33), (33, 65), (65, 70)]
+        assert got == ([1, (1, 33), (33, 65), (65, 70)] if other_seed else [])
+        assert [bm.kv.block(b).hash for b in seq.block_table[:70]] == hashes
+        (event,) = bm.take_events()
+        assert event.block_hashes == hashes
+
+    def test_completion_block_never_looks_up_the_prompt_chain(
+        self, seq_factory, monkeypatch
+    ):
+        # A completion block lies past the prompt chain (which ends at the
+        # last full prompt block), so publishing it never reads the chain:
+        # `_known_chain` runs only on the `_hash_run` branch, not per step.
+        bm = _bm_with_events(num_kvcache_blocks=16)
+        tokens = list(range(2 * 4 + 1))
+        seq = seq_factory(tokens)
+        assert bm.allocate(seq)
+        hashes = _chain_hashes(bm, seq, 2)
+        assert bm.full_prompt_chain(seq) == hashes
+        looked_up = []
+        known_chain = bm._known_chain
+
+        def spy(s, start, parent):
+            looked_up.append(start)
+            return known_chain(s, start, parent)
+
+        monkeypatch.setattr(bm, "_known_chain", spy)
+        bm.hash_blocks(seq, len(tokens))
+        assert looked_up == [0]  # the prompt run reads the chain
+        assert [bm.kv.block(b).hash for b in seq.block_table[:2]] == hashes
+        bm.take_events()
+        looked_up.clear()
+
+        for t in range(3):
+            seq.append_token(100 + t)
+        assert len(seq.block_table) == 3
+        bm.hash_decode_blocks(seq, 12, snapshot_step=0)
+        assert looked_up == []
+        (h2,) = _chain_hashes(bm, seq, 3)[2:]
+        assert bm.kv.block(seq.block_table[2]).hash == h2
+        (event,) = bm.take_events()
+        assert event.block_hashes == [h2]
+        assert event.parent_block_hash == hashes[1]
+        assert _token_ids(event) == [8, 100, 101, 102]
 
     def test_packed_token_ids_decode_as_the_list(self):
         # The array header changes form at 16 and at 65536 tokens.
@@ -1075,13 +1295,8 @@ class TestReplayEndpointWiring:
             sub.setsockopt(zmq.SUBSCRIBE, b"")
             sub.connect(endpoint)
             decoder = msgspec.msgpack.Decoder(EventBatch)
-            frames: list[bytes] | None = None
-            for _ in range(10):
-                pub.publish([BlockRemoved(block_hashes=[7], medium=MEDIUM_GPU)])
-                if sub.poll(timeout=200):
-                    frames = sub.recv_multipart()
-                    break
-            assert frames is not None, "SUB did not receive any batch"
+            event = BlockRemoved(block_hashes=[7], medium=MEDIUM_GPU)
+            frames = _first_live_batch(sub, lambda: pub.publish([event]))
             # Wire layout is [topic, seq, payload]; topic is empty by default.
             assert len(frames) == 3
             topic, seq_bytes, payload = frames
@@ -1106,27 +1321,20 @@ class TestReplayEndpointWiring:
             sub.setsockopt(zmq.SUBSCRIBE, b"")
             sub.connect(endpoint)
             # Warm up past the ZMQ "slow joiner": publish until the SUB actually
-            # receives one (subscription now live), then drain extras.
-            warmed = False
-            for _ in range(20):
-                pub.publish([BlockRemoved(block_hashes=[0], medium=MEDIUM_GPU)])
-                if sub.poll(timeout=200):
-                    sub.recv_multipart()
-                    warmed = True
-                    break
-            assert warmed, "SUB never received a warm-up batch"
+            # receives one (subscription now live), then drain extras. A
+            # warm-up batch arriving after the drain still carries the seq
+            # right before the next ones, so the check below holds either way.
+            warm_up = BlockRemoved(block_hashes=[0], medium=MEDIUM_GPU)
+            _first_live_batch(sub, lambda: pub.publish([warm_up]))
             while sub.poll(timeout=100):
                 sub.recv_multipart()
             # The next batches must arrive with strictly consecutive seqs.
             for i in range(5):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
             seqs: list[int] = []
-            polls = 50
-            while len(seqs) < 5 and polls > 0:
-                if sub.poll(timeout=200):
-                    _, seq_bytes, _ = sub.recv_multipart()
-                    seqs.append(int.from_bytes(seq_bytes, "big"))
-                polls -= 1
+            while len(seqs) < 5 and sub.poll(timeout=_WAIT_MS):
+                _, seq_bytes, _ = sub.recv_multipart()
+                seqs.append(int.from_bytes(seq_bytes, "big"))
             assert len(seqs) == 5, seqs
             assert all(seqs[i + 1] == seqs[i] + 1 for i in range(4)), seqs
         finally:
@@ -1146,17 +1354,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(3):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 100
-            while pub.stats["sent"] < 3 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == 3
+            _wait_sent(pub, 3)
 
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect(replay_ep)
             dealer.send(b"\x00" * 8)  # start_seq = 0
             replayed_seqs: list[int] = []
-            while len(replayed_seqs) < 3 and dealer.poll(timeout=1000):
+            while len(replayed_seqs) < 3 and dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, payload = dealer.recv_multipart()
                 replayed_seqs.append(int.from_bytes(seq_bytes, "big"))
                 msgspec.msgpack.Decoder(EventBatch).decode(payload)
@@ -1176,17 +1380,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(4):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 100
-            while pub.stats["sent"] < 4 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == 4
+            _wait_sent(pub, 4)
 
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect(replay_ep)
             dealer.send((2).to_bytes(8, "big"))  # start_seq = 2
             replayed_seqs: list[int] = []
-            while len(replayed_seqs) < 2 and dealer.poll(timeout=1000):
+            while len(replayed_seqs) < 2 and dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, _ = dealer.recv_multipart()
                 replayed_seqs.append(int.from_bytes(seq_bytes, "big"))
             dealer.close(linger=0)
@@ -1207,17 +1407,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(3):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 100
-            while pub.stats["sent"] < 3 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == 3
+            _wait_sent(pub, 3)
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect("inproc://term-router")
             dealer.send(b"\x00" * 8)
             data: list[int] = []
             window = None
-            while dealer.poll(timeout=1000):
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, payload = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
                     window = msgspec.msgpack.decode(payload)
@@ -1242,17 +1438,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(2):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 100
-            while pub.stats["sent"] < 2 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == 2
+            _wait_sent(pub, 2)
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect("inproc://term-router2")
             dealer.send((99).to_bytes(8, "big"))  # start_seq beyond latest
             data: list[int] = []
             got_terminal = False
-            while dealer.poll(timeout=1000):
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, _ = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
                     got_terminal = True
@@ -1278,27 +1470,26 @@ class TestReplayEndpointWiring:
         try:
             for i in range(3):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 200
-            while pub.stats["sent"] < 3 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
+            _wait_sent(pub, 3)
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect("inproc://test-kv-replay-malformed-router")
             dealer.send(b"")  # empty start_seq
             dealer.send(b"\x00" * 3)  # too short
             dealer.send(b"\x00" * 9)  # too long
             dealer.send((1).to_bytes(8, "big"))  # the only valid one
+            # The router answers in request order, so a reply to a malformed
+            # request would arrive before the valid one's terminal frame.
             got: list[int] = []
-            dones = 0
-            while dealer.poll(timeout=500):
+            done = False
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, _ = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
-                    dones += 1
-                else:
-                    got.append(int.from_bytes(seq_bytes, "big"))
+                    done = True
+                    break
+                got.append(int.from_bytes(seq_bytes, "big"))
             dealer.close(linger=0)
             assert got == [1, 2]
-            assert dones == 1
+            assert done
             assert pub.stats["replayed"] == 2
         finally:
             pub.shutdown()
@@ -1318,17 +1509,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(n):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 500
-            while pub.stats["sent"] < n and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == n
+            _wait_sent(pub, n)
             dealer = ctx.socket(zmq.DEALER)
             dealer.connect("inproc://test-kv-replay-chunk-router")
             dealer.send((10).to_bytes(8, "big"))
             got: list[int] = []
             window = None
-            while dealer.poll(timeout=1000):
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, payload = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
                     window = msgspec.msgpack.decode(payload)
@@ -1357,17 +1544,13 @@ class TestReplayEndpointWiring:
         try:
             for i in range(20):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 200
-            while pub.stats["sent"] < 20 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            pub._queue.put_nowait(None)  # stop the sender thread
-            pub._sender.join(timeout=2.0)
+            _wait_sent(pub, 20)
+            _stop_sender(pub)
             pub._replay_chunk = 7
 
             dealer.connect("inproc://test-kv-replay-yield-router")
             dealer.send(b"\x00" * 8)
-            assert pub._replay.poll(timeout=1000)
+            assert pub._replay.poll(timeout=_WAIT_MS)
             pub._accept_replay_request()
             assert pub._pending_replay is not None
 
@@ -1382,7 +1565,7 @@ class TestReplayEndpointWiring:
 
             got: list[int] = []
             done = False
-            while dealer.poll(timeout=1000):
+            while dealer.poll(timeout=_WAIT_MS):
                 _, seq_bytes, _ = dealer.recv_multipart()
                 if seq_bytes == REPLAY_DONE:
                     done = True
@@ -1421,29 +1604,20 @@ class TestReplayEndpointWiring:
         try:
             for i in range(n):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
-            polls = 500
-            while pub.stats["sent"] < n and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == n
+            _wait_sent(pub, n)
 
             dealer.connect(replay_ep)
             dealer.send(b"\x00" * 8)  # start_seq = 0: replay everything, never read
-            polls = 500
-            while pub.stats["replay_aborted"] == 0 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
+            wait_until(
+                lambda: pub.stats["replay_aborted"] > 0, "the replay to be abandoned"
+            )
             assert pub.stats["replay_aborted"] == 1
             assert pub.stats["replayed"] < n
             assert pub._sender.is_alive()
 
             # Live publication keeps flowing after the abandoned replay.
             pub.publish([BlockRemoved(block_hashes=[n], medium=MEDIUM_GPU)])
-            polls = 200
-            while pub.stats["sent"] < n + 1 and polls > 0:
-                time.sleep(0.02)
-                polls -= 1
-            assert pub.stats["sent"] == n + 1
+            _wait_sent(pub, n + 1)
         finally:
             dealer.close(linger=0)
             pub.shutdown()
@@ -1462,8 +1636,7 @@ class TestReplayEndpointWiring:
         # data seq, even when the raw counter lands exactly on it.
         pytest.importorskip("zmq")
         pub = ZmqEventPublisher(endpoint="inproc://sentinel-pub", buffer_steps=4)
-        pub._queue.put_nowait(None)  # stop sender so we can inspect the queue
-        pub._sender.join(timeout=2.0)
+        _stop_sender(pub)  # so we can inspect the queue
         try:
             reserved = int.from_bytes(REPLAY_DONE, "big")  # 2**64 - 1
             pub._seq_gen = iter([reserved, reserved + 1, 5])
@@ -1480,8 +1653,7 @@ class TestReplayEndpointWiring:
         # a visible gap like an overflow drop, not a silent renumbering.
         pytest.importorskip("zmq")
         pub = ZmqEventPublisher(endpoint="inproc://test-kv-seq-encode", buffer_steps=4)
-        pub._queue.put_nowait(None)  # stop sender so we can inspect the queue
-        pub._sender.join(timeout=2.0)
+        _stop_sender(pub)  # so we can inspect the queue
 
         class _BadEncoder:
             def encode(self, _):
@@ -1507,8 +1679,7 @@ class TestReplayEndpointWiring:
         # gap for subscribers (rather than silently vanishing).
         pytest.importorskip("zmq")
         pub = ZmqEventPublisher(endpoint="inproc://test-kv-seq-drop", buffer_steps=1)
-        pub._queue.put_nowait(None)  # stop the sender so the queue stays full
-        pub._sender.join(timeout=2.0)
+        _stop_sender(pub)  # so the queue stays full
         try:
             for i in range(5):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
@@ -1531,9 +1702,7 @@ class TestReplayEndpointWiring:
         # drop the oldest queued item and tick stats["dropped"].
         pytest.importorskip("zmq")
         pub = ZmqEventPublisher(endpoint="inproc://test-kv-events-drop", buffer_steps=1)
-        # Stop the sender so the queue stays at capacity.
-        pub._queue.put_nowait(None)
-        pub._sender.join(timeout=2.0)
+        _stop_sender(pub)  # so the queue stays at capacity
         try:
             for i in range(5):
                 pub.publish([BlockRemoved(block_hashes=[i], medium=MEDIUM_GPU)])
@@ -1566,11 +1735,30 @@ class TestReplayEndpointWiring:
 
 
 def _wait_sent(pub, n: int) -> None:
-    polls = 200
-    while pub.stats["sent"] < n and polls > 0:
-        time.sleep(0.02)
-        polls -= 1
+    wait_until(lambda: pub.stats["sent"] >= n, f"the sender to send {n} batches")
     assert pub.stats["sent"] == n
+
+
+def _stop_sender(pub) -> None:
+    pub._queue.put_nowait(None)
+    pub._sender.join(timeout=WAIT_S)
+    assert not pub._sender.is_alive()
+
+
+def _first_live_batch(sub, publish) -> list[bytes]:
+    """Publish until the SUB receives a batch: a SUB misses whatever is
+    published before its subscription reaches the PUB (ZMQ "slow joiner"),
+    and nothing tells when it has."""
+    frames: list[list[bytes]] = []
+
+    def received() -> bool:
+        publish()
+        if sub.poll(timeout=_POLL_MS):
+            frames.append(sub.recv_multipart())
+        return bool(frames)
+
+    wait_until(received, "the SUB to receive a batch")
+    return frames[0]
 
 
 def _vllm_replay(zmq, endpoint: str, start_seq: int) -> list[list[bytes]]:
@@ -1582,7 +1770,7 @@ def _vllm_replay(zmq, endpoint: str, start_seq: int) -> list[list[bytes]]:
         dealer.connect(endpoint)
         dealer.send_multipart([b"", start_seq.to_bytes(8, "big")])
         frames: list[list[bytes]] = []
-        while dealer.poll(timeout=1000):
+        while dealer.poll(timeout=_WAIT_MS):
             frames.append(dealer.recv_multipart())
             if frames[-1][2:3] == [REPLAY_DONE]:
                 break
@@ -1627,13 +1815,8 @@ class TestVllmSubscriber:
 
             sub.setsockopt(zmq.SUBSCRIBE, topic.encode())
             sub.connect(pub.endpoint)
-            live = None
-            for _ in range(20):
-                pub.publish([BlockRemoved(block_hashes=[6], medium=MEDIUM_GPU)])
-                if sub.poll(timeout=200):
-                    live = sub.recv_multipart()
-                    break
-            assert live is not None, "SUB did not receive any batch"
+            event = BlockRemoved(block_hashes=[6], medium=MEDIUM_GPU)
+            live = _first_live_batch(sub, lambda: pub.publish([event]))
             assert len(live) == 3 and live[0] == topic.encode()
             assert int.from_bytes(live[1], "big") >= 2
             assert msgpack.unpackb(live[2])[1] == [

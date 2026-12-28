@@ -31,6 +31,7 @@ import functools
 import logging as _logging
 import os
 import threading
+from collections import OrderedDict
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -38,6 +39,7 @@ from torch.autograd.function import once_differentiable
 # Import the submodule by path. Importing this name from the package cycles
 # with quantize/__init__.py while that package is still initializing.
 from atomrl.lumen.ops.dispatch import Backend, try_backends
+from atomrl.lumen.ops.quantize import blockwise2d_cache
 from atomrl.lumen.quantize.config import _get_float8_e4m3
 from atomrl.lumen.quantize.descriptor import FP8Descriptor
 
@@ -370,22 +372,50 @@ def _quant_blockwise2d_activation(x, dtype, block_size=128):
     return x_fp8.view(orig_shape), x_scale
 
 
+_BLOCKWISE2D_WEIGHT_POW2_SCALE = False
+
+
+def set_blockwise2d_weight_pow2_scale(enabled: bool) -> None:
+    """Select power-of-two weight scales for every blockwise2d weight quantization.
+
+    Process-wide so that the forward and the FP8 weight caches see the same scales.
+    """
+    global _BLOCKWISE2D_WEIGHT_POW2_SCALE
+    _BLOCKWISE2D_WEIGHT_POW2_SCALE = bool(enabled)
+
+
 def _quant_blockwise2d_weight(w, dtype, block_size=128):
-    """2D (block × block) FP8 weight quant via AITER's HIP per-token kernel.
+    """2D (block × block) FP8 weight quant.
 
     DeepSeek-V3 / Jet-RL scheme: weight ``(N, K)`` split into
-    ``block_size × block_size`` tiles, one scale per tile.  Reshapes
-    ``(M, N)`` into tile-major ``(sm·sn, block·block)`` so each tile is one
-    contiguous row, then runs HIP ``per_token_quant_hip`` (one scale per
-    row); reshapes back.  Returns ``(w_fp8 (N, K), w_scales (N/block, K/block))``.
-    """
-    from aiter.ops.quant import per_token_quant_hip
+    ``block_size × block_size`` tiles, one scale per tile.  Returns
+    ``(w_fp8 (N, K), w_scales (N/block, K/block))``.
 
+    With power-of-two scales (:func:`set_blockwise2d_weight_pow2_scale`) the tiles go
+    through :func:`~atomrl.lumen.ops.quantize.blockwise2d_pow2.quant_fp8_blockwise2d_weight_pow2`,
+    the DeepSeek FP8 checkpoint format.  Otherwise ``(M, N)`` is reshaped into
+    tile-major ``(sm·sn, block·block)`` rows for AITER's HIP ``per_token_quant_hip``
+    (scale = amax × fl(1/fp8_max)).
+    """
     assert (
         block_size == 128
     ), f"blockwise2d weight quant only supports block_size=128, got {block_size}"
     orig_shape = w.shape
     flat = _to_2d(w)
+    if _BLOCKWISE2D_WEIGHT_POW2_SCALE:
+        from atomrl.lumen.ops.quantize.blockwise2d_pow2 import (
+            quant_fp8_blockwise2d_weight_pow2,
+        )
+
+        M, N = flat.shape
+        assert (
+            M % block_size == 0 and N % block_size == 0
+        ), f"shape ({M}, {N}) not divisible by block_size={block_size}"
+        w_fp8, w_scale = quant_fp8_blockwise2d_weight_pow2(flat, dtype, block_size)
+        return w_fp8.view(orig_shape), w_scale
+
+    from aiter.ops.quant import per_token_quant_hip
+
     # per_token_quant_hip kernel does not support fp32; cast to bf16 first.
     if flat.dtype == torch.float32:
         flat = flat.bfloat16()
@@ -411,6 +441,22 @@ def _quant_blockwise2d_weight(w, dtype, block_size=128):
         .view(M, N)
     )
     return w_fp8.view(orig_shape), tile_scale.view(sm, sn)
+
+
+def set_blockwise2d_weight_cache(enabled: bool) -> None:
+    """Reuse each weight's blockwise2d FP8 quantization until the next optimizer step."""
+    blockwise2d_cache.set_enabled(enabled)
+
+
+def _cached_blockwise2d_weight(weight, fp8_dtype, block_size):
+    """``quantize_input(weight, "blockwise2d", is_weight=True)``, reused within an optimizer step."""
+    return blockwise2d_cache.cached_weight(
+        weight,
+        (fp8_dtype, block_size, _BLOCKWISE2D_WEIGHT_POW2_SCALE),
+        lambda w: quantize_input(
+            w.contiguous(), "blockwise2d", fp8_dtype, block_size, is_weight=True
+        ),
+    )
 
 
 _IN_GRAPH_CAPTURE = False
@@ -1021,31 +1067,64 @@ def _blockscale_gemm_backend() -> str:
     return "gluon" if get_arch() == "gfx950" else "triton"
 
 
-@functools.lru_cache(maxsize=1)
-def _warn_gluon_blockscale_fallback(reason: str) -> None:
-    _logger.warning(
-        "Gluon blockscale GEMM failed to compile (%s); using the Triton kernel. "
-        "Set LUMEN_BLOCKSCALE_BACKEND=triton to skip the Gluon attempt.",
-        reason,
+# A failed JIT is not cached by Triton. Remember only input metadata, not
+# tensors or exceptions, and bound the cache for variable sequence lengths.
+_gluon_blockscale_failures: OrderedDict[tuple, None] = OrderedDict()
+_gluon_blockscale_incompatible = False
+
+
+def _gluon_blockscale_key(a, w, scale_a, scale_w):
+    return a.device, tuple(
+        (t.shape, t.stride(), t.dtype) for t in (a, w, scale_a, scale_w)
     )
+
+
+def _record_gluon_failure(exc, a, w, scale_a, scale_w):
+    global _gluon_blockscale_incompatible
+    # Triton wraps the actual compile error at the outer JIT call site.
+    cause = exc.__cause__ or exc
+    reason = getattr(cause, "error_message", None) or str(cause)
+    # An incompatible Gluon layout API affects every expert token count.
+    # A shape-specific static_assert (e.g. BLOCK_K), on the other hand, does not.
+    incompatible = (
+        "PaddedSharedLayout" in reason and "unexpected keyword argument" in reason
+    )
+    if incompatible or not _gluon_blockscale_failures:
+        _logger.warning(
+            "Gluon blockscale GEMM failed to compile for %s x %s (%s); "
+            "using Triton for %s. Set LUMEN_BLOCKSCALE_BACKEND=triton to skip Gluon.",
+            tuple(a.shape),
+            tuple(w.shape),
+            reason,
+            "this process" if incompatible else "affected shapes",
+        )
+    if incompatible:
+        _gluon_blockscale_incompatible = True
+        return
+    _gluon_blockscale_failures[_gluon_blockscale_key(a, w, scale_a, scale_w)] = None
+    if len(_gluon_blockscale_failures) > 256:
+        _gluon_blockscale_failures.popitem(last=False)
 
 
 def _gemm_blockscale_triton(a_fp8, w_fp8, scale_a, scale_w):
     from aiter.ops.triton.gemm.basic.gemm_a8w8_blockscale import gemm_a8w8_blockscale
 
     backend = _blockscale_gemm_backend()
-    if backend == "gluon":
+    if backend == "gluon" and not _gluon_blockscale_incompatible:
         from triton.compiler.errors import CompilationError
 
-        try:
-            # The Gluon kernel assumes the weight's native row-major layout; the
-            # column-major copy below is only for the Triton kernel's N-axis bug.
-            return gemm_a8w8_blockscale(a_fp8, w_fp8, scale_a, scale_w, backend=backend)
-        except CompilationError as exc:
-            # Some AITER builds bake Gluon layouts for BLOCK_K=128 and fail to
-            # compile the config picked for other shapes. Runtime errors are
-            # not caught here.
-            _warn_gluon_blockscale_fallback(str(exc).strip().splitlines()[-1])
+        if (
+            not _gluon_blockscale_failures
+            or _gluon_blockscale_key(a_fp8, w_fp8, scale_a, scale_w)
+            not in _gluon_blockscale_failures
+        ):
+            try:
+                # Only the Triton kernel needs the column-major workaround.
+                return gemm_a8w8_blockscale(
+                    a_fp8, w_fp8, scale_a, scale_w, backend=backend
+                )
+            except CompilationError as exc:
+                _record_gluon_failure(exc, a_fp8, w_fp8, scale_a, scale_w)
     return gemm_a8w8_blockscale(
         a_fp8,
         _column_major(w_fp8),
@@ -1627,6 +1706,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
                 ),
                 fp8_dtype=fp8_dtype,
             )
+        elif blockwise2d_cache.enabled and scaling_type == "blockwise2d":
+            weight_desc = _cached_blockwise2d_weight(weight, fp8_dtype, block_size)
         else:
             weight_desc = quantize_input(
                 weight.contiguous(),

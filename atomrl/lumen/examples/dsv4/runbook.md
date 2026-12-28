@@ -152,7 +152,7 @@ bash examples/dsv4/launch_dsv4_2node.sh
 | `MODEL_DIR` | **`/data1/${USER}/models` (head)** | Local NVMe ckpt; do not load full model from NFS |
 | `WORKER_MODEL_DIR` | **`/mnt/nvme0n1/${USER}/models`** | Worker local ckpt |
 | `DATA_ROOT` | `/nfs/data/${USER}` | Shared rollout path |
-| `V4_INDEXER_IMPL` | `aiter` | DSA indexer (aiter triton kernel) |
+| `V4_INDEXER_IMPL` | `aiter` | Ignored by training: the DSA indexer scores in PyTorch token chunks |
 | `V4_SPARSE_MLA_BACKEND` | `triton` | sparse MLA |
 | MHC | AIter | Uses AIter DSV4 fused API directly |
 | `MEGATRON_NO_BATCH_P2P_COMM` | `1` | Avoid PP P2P hang |

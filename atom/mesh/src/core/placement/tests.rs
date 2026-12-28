@@ -821,7 +821,7 @@ mod d_pd_planning {
     }
 
     /// Picks the worker with the fewest prompt tokens in flight, as
-    /// `LeastPrefillLoadPolicy` weighs them.
+    /// `dp_sticky`'s prefill placement (`DpStickyPlacement`) weighs them.
     #[derive(Debug)]
     struct LeastPrefillTokens;
     #[async_trait::async_trait]
@@ -3167,7 +3167,7 @@ mod i_route_metrics {
     fn policy(name: &str) -> Arc<dyn LoadBalancingPolicy> {
         match name {
             "least_load" => Arc::new(LeastLoadPolicy::default()),
-            _ => PolicyFactory::create_by_name(name).unwrap(),
+            _ => PolicyFactory::create_by_name(name, &Default::default(), None).unwrap(),
         }
     }
 

@@ -8,8 +8,8 @@ Every decision here is arithmetic over a step's metadata: no kernels, no TP
 group, no GPU. It sits apart from ``runner`` for that reason -- ``runner``
 binds the TP group and the FlyDSL launchers at import, so a test that imported
 it to reach ``step_shape`` could only run on a machine with AITER and FlyDSL,
-and ATOM's only automated test gate (``.github/scripts/run_unit_tests.sh``) is
-CPU-only. DeepSeek-V4.1 splits its per-step decisions out the same way
+which the CPU unit suite (``.github/scripts/run_unit_tests.sh``) does not have.
+DeepSeek-V4.1 splits its per-step decisions out the same way
 (``deepseek_v41/mono/*_plan.py``), each called by both the kernel and its CPU
 test.
 """

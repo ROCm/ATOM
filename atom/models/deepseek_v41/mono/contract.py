@@ -36,7 +36,6 @@ from dataclasses import replace
 from atom.config import get_hf_config
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.models.deepseek_v41.mono import build_plan as bp
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.config import (
     SUPPORTED_DPA,
     SUPPORTED_TP,
@@ -57,6 +56,7 @@ from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.models.deepseek_v41.mono.kernels.index_query import iq_in_place
 from atom.models.deepseek_v41.mono.kernels.moe import down_by_unit
 from atom.models.deepseek_v41.mono.kernels.moe_shape import MoeBuild, route_shape
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import Record, Space
 from atom.mono.runtime.compile import check_traced, trace
@@ -128,14 +128,14 @@ def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
 def index_tree_tops(
     kind: str, bound_max: int, rows: int, prefilter: bool
 ) -> dict[str, list[int]]:
-    """Each list kind's trees' top levels (``index_plan.top_level``) an
+    """Each list kind's trees' top levels (``plan.top_level``) an
     indexer of ``kind`` runs (``layer.INDEX_KINDS``; "" a K2 launch's own,
     every kind of its step's layers): a FULL row's selection the columns'
     tree, a prefiltering one's blocks' tree (bsel) and its selection within
     them (the REINDEX tree) too; a REINDEX row's the REINDEX tree; a
     candidate producer's its blocks' tree (blk) and its selection within
     them, a narrow build's every column too
-    (``index_plan.producer_ranks_every_column``)."""
+    (``plan.producer_ranks_every_column``)."""
     (full, seg), (reindex, rseg) = ip.trees("sel", bound_max)
     tops = {
         "sel": {"full": ip.top_level("sel", full, seg),
@@ -171,11 +171,11 @@ def indexer_regions(
     """The indexer's: the scores, then per kind (sel, blk; ``prefilter``: bsel)
     a stage a tree level, each level but the last putting its lists for the
     next. A token's selection is final at the level its bound reaches
-    (``index_plan.final_level``), so any sel level may put its ready flag --
+    (``plan.final_level``), so any sel level may put its ready flag --
     and, a prefiltering FULL row's, any bsel level (its blocks' final list
-    ranks its selection, ``index_plan.prefilters``). A candidate producer's
+    ranks its selection, ``plan.prefilters``). A candidate producer's
     blocks put ICRDY, awaited by a row's selection within them
-    (``index_plan.selects_within_candidates``), so its blk stages run before
+    (``plan.selects_within_candidates``), so its blk stages run before
     its sel ones. In a
     token-parallel launch a row's owner puts its flags on every rank, ICRDY too
     (also awaited by ``k2a.icwait``). ``split``: a split row's final list puts
@@ -495,11 +495,15 @@ def draft_head_regions(key: dh.DraftHeadBuild) -> list[RegionDecl]:
     flagged by the tail (HXR), each task's bests into this rank's MTOP and
     each rank's best into every rank's MRANK; ``gather_cols``: each rank's
     collapsed columns into every rank's CG by the tail, an exchange, or
-    (``layer_pushes``) by the last stage's K2 (``cg`` in ``k2_regions``)."""
+    (``layer_pushes``) by the last stage's K2 (``cg`` in ``k2_regions``);
+    ``race``: the rest of each record beside them, in MTOPR / MRANKR."""
     regions = [
         RegionDecl("mtop", P, "dh.task_push"),
         RegionDecl("mrank", P, "dh.rank_reduce"),
     ]
+    if key.race:
+        regions.append(RegionDecl("mtopr", P, "dh.task_push"))
+        regions.append(RegionDecl("mrankr", P, "dh.rank_reduce"))
     if key.from_state:
         regions.append(RegionDecl("hxr", P, "dh.tail"))
     if key.gather_cols and not key.layer_pushes:
@@ -565,7 +569,7 @@ def check_draft_head(keys: tuple) -> None:
     """``keys``: the draft head's build and (``layer_pushes``) its step's
     last stage's K2 build (``collapse_out``), whose CG pushes it lands."""
     key, last_post = keys
-    reader = (dh.build_draft_head(key), dh.ABI)
+    reader = (dh.build_draft_head(key), dh.abi_for(key))
     if last_post is None:
         check_traced(*reader, draft_head_regions(key), require_epoch=True)
         return
@@ -632,22 +636,34 @@ def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
     ctx = plan.draft_ctx_key(s)
     if ctx is not None:
         jobs.append((check_draft_ctx, (ctx, tap_writer(ctx.taps_from_peers))))
-    head = plan.draft_head_key(s)
-    if head is not None:
-        last = plan.stage_post_keys(s)[-1] if head.layer_pushes else None
-        jobs.append((check_draft_head, (head, last)))
+    for head in (plan.draft_head_key(s), plan.draft_head_key(s, race=True)):
+        if head is not None:
+            last = plan.stage_post_keys(s)[-1] if head.layer_pushes else None
+            jobs.append((check_draft_head, (head, last)))
     return jobs
 
 
 def deployed_jobs(config, sizes) -> list[tuple]:
     """``width_jobs`` of every deployment's target and DSpark draft plan
-    (``deployments``, ``build_plan.of_target_config`` / ``of_draft_config``)
+    (``deployments``, ``build_plan.of_target_config`` / ``of_draft_config``,
+    the draft's with its head's race builds, ``build_plan.race_head_keys``)
     at each width of ``sizes`` it runs, each build once; raises where a plan
     runs none of them, or a width it runs no build."""
     jobs = []
     for deploy in deployments(config):
         for of in (bp.of_target_config, bp.of_draft_config):
-            plan = of(config, deploy).with_scratch_placed()
+            plan = of(config, deploy)
+            if of is bp.of_draft_config:
+                # the head's race builds, which the plan holds only where this
+                # process arms the race (``bp._draft_race_keys``): checked
+                # whatever the environment
+                races = bp.race_head_keys(
+                    plan.draft_head_keys,
+                    deploy.confidence_schedule,
+                    deploy.num_speculative_tokens,
+                )
+                plan = replace(plan, draft_race_keys=races)
+            plan = plan.with_scratch_placed()
             widths = plan_widths(plan, sizes)
             if not widths:
                 raise RuntimeError(f"{of.__name__} {deploy}: runs no width of {sizes}")

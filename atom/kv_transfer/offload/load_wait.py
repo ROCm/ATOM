@@ -498,9 +498,12 @@ def load_wait_hook(engine, config) -> OffloadLoadWait | None:
                 engine.label,
             )
         return None
+    from atom.model_engine.capabilities import forward_dp_size
+
     hook = OffloadLoadWait(
         engine,
-        config.parallel_config.data_parallel_size,
+        # The engines that step together: a hold delays each of them.
+        forward_dp_size(config),
         hold=envs.ATOM_OFFLOAD_LOAD_WAIT_HOLD,
     )
     if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD:

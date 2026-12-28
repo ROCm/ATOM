@@ -70,9 +70,9 @@ def test_refused_clears_parked_result(m, enabled, rows, q_rows):
 
 
 # --- the consumer: attn_qout.oproj_input ---------------------------------------------------------------------
-# Real tensors: with a usable AITER (a GPU host) ``oproj_input`` dispatches through its torch custom op, which
-# only carries tensors.
-DEV = "cuda" if torch.cuda.is_available() else "cpu"
+# Real tensors, under the AITER stand-ins. Its dispatch through the real AITER's torch custom op is
+# tests/gpu/test_minimax_m3_attn_qout.py's.
+DEV = "cpu"
 
 
 def _pair(rows, fill):

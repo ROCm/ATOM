@@ -43,7 +43,6 @@ from atom.model_ops.peer_embedding import shared_peer_embedding
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
 from atom.models.deepseek_v41.mono import build_plan
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.check import (
     check_front,
     check_index_score,
@@ -66,10 +65,6 @@ from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import layer_run as lr
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.dims import Dims, kvrow_bytes
-from atom.models.deepseek_v41.mono.kernels.index_query import (
-    QS_BYTES,
-    QS_M_TILES,
-)
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     EPOCH_AT,
     MOE_TAG0,
@@ -80,6 +75,8 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
 from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
 from atom.models.deepseek_v41.mono.weight_refresh import draft_of
 from atom.models.deepseek_v41.mono.weights import bind_model, refuse_unsorted_experts
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.plan import QS_BYTES, QS_M_TILES
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import NUMA_PAGE
 from atom.mono.plan.shard import own_rows
@@ -205,11 +202,11 @@ class V41MonoDecodeRunner:
 
     def __init__(
         self, model, drafter, plan: build_plan.StepPlan, outputs, verify_inputs,
-        draft_context: bool = True, derived=None,
+        draft_context: bool = True, derived=None, *, index_workspace=None,
     ) -> None:  # fmt: skip
         # the deployment's plan (``target_plan``); the forward's output buffer;
         # the step's staged (temperatures, top-p, input ids) the mono LM head
-        # draws by and verifies the drafts of (ModelRunner's staging buffers:
+        # samples by and verifies the drafts of (ModelRunner's staging buffers:
         # a replayed step's as an eager one's), None where the owner verifies
         # otherwise (no head bound); whether the owner routes the draft's
         # context write here (``write_context``; else no launch bound for it)
@@ -217,6 +214,9 @@ class V41MonoDecodeRunner:
         self.outputs, self.verify_inputs = outputs, verify_inputs
         self.draft_context = draft_context
         self.derived = derived
+        # the standalone indexer's buffers (``indexer_workspace``), whose
+        # logits this runner's steps use too (None: its own)
+        self.index_workspace = index_workspace
         # a refused bind leaves nothing registered (its EPLB gates')
         with nullcontext() if derived is None else derived.scoped():
             self._bind_agreed(lambda: self._bind(model, drafter))
@@ -248,8 +248,10 @@ class V41MonoDecodeRunner:
         self.plan = self._with_optional_keys(self.plan)
         if self.lm_head is not None:
             # its own peer buffer (served only without DP attention: the
-            # group is the TP group)
+            # group is the TP group), then its builds, gated apart from the
+            # step's: a width a rank refuses takes the original head alone
             self.lm_head.open_peers(group, self.rank)
+            self.lm_head.prepare(group)
         plain = plain_layout(self.plan.max_rows, len(self.selecting), self.tp)
         self.peers, self._finalizer = owned_peer_buffer(
             self,
@@ -265,11 +267,13 @@ class V41MonoDecodeRunner:
 
     def _with_optional_keys(self, plan: build_plan.StepPlan) -> build_plan.StepPlan:
         """``plan`` without the builds of a launch beside the layers some rank
-        did not bind (``optional_launches``): the LM head's, the Engram
-        gate's, the draft context write's."""
+        did not bind (``optional_launches``): the LM head's (its ratio builds
+        too), the Engram gate's, the draft context write's."""
+        has_lm_head = self.lm_head is not None
         return replace(
             plan,
-            lm_head_keys=plan.lm_head_keys if self.lm_head is not None else (),
+            lm_head_keys=plan.lm_head_keys if has_lm_head else (),
+            lm_head_ratio_keys=plan.lm_head_ratio_keys if has_lm_head else (),
             engram_eps=plan.engram_eps if self.engram is not None else None,
             draft_ctx_eps=plan.draft_ctx_eps if self.draft_ctx is not None else None,
         )
@@ -426,12 +430,7 @@ class V41MonoDecodeRunner:
                 model, rows, self.kv_fp8, self.plan.table_cols, dev
             )
             if self.dp == 1 and (verifiers := self._id_verifiers(dev)) is not None:
-                # DP attention shards the head over the DP ranks instead; the
-                # launch picks a verify's ids, none without a drafter
-                input_ids = self.verify_inputs[2]
-                self.lm_head = bind_lm_head(
-                    model, self.tp, rows, verifiers, lambda: input_ids
-                )
+                self.lm_head = self._bind_lm_head(model, drafter, verifiers)
             self.engram = MonoEngram.bind(model, self.tp, rows, dev)
             if self.draft_context:
                 self.draft_ctx = MonoDraftContext.bind(
@@ -443,16 +442,13 @@ class V41MonoDecodeRunner:
     def _keep_planned_launches(self) -> None:
         """Each launch beside the layers this rank bound kept only where it
         builds what the plan names for it from the config
-        (``StepPlan.lm_head_keys``, ``engram_eps``, ``draft_ctx_eps``), else
-        left to its original path (logged): a runner builds the keys every
-        harness and check builds."""
+        (``StepPlan.lm_head_keys`` and ``lm_head_ratio_keys``,
+        ``engram_eps``, ``draft_ctx_eps``), else left to its original path
+        (logged): a runner builds the keys every harness and check builds."""
         plan = self.plan
-        head_keys = lambda head: tuple(
-            key for rows in range(1, plan.max_rows + 1)
-            if (key := head.key(rows)) is not None
-        )  # fmt: skip
         planned = {
-            "lm_head": lambda head: head_keys(head) == plan.lm_head_keys,
+            "lm_head": lambda head: head.plan.keys()
+            == (plan.lm_head_keys, plan.lm_head_ratio_keys),
             "engram": lambda engram: engram.eps == plan.engram_eps,
             "draft_ctx": lambda ctx: (ctx.mnorm_eps, ctx.kv_eps) == plan.draft_ctx_eps,
         }
@@ -490,8 +486,20 @@ class V41MonoDecodeRunner:
                 return f"{per_page} FP4 index blocks a page at ratio {spec.ratio}"
         return None
 
+    def _bind_lm_head(self, model, drafter, verifiers):
+        """Bind the same verify widths and acceptance rule as the target plan."""
+        input_ids = self.verify_inputs[2]
+        return bind_lm_head(
+            model,
+            self.tp,
+            self.plan.max_rows,
+            verifiers,
+            lambda: input_ids,
+            _ratio_spec(drafter),
+        )
+
     def _id_verifiers(self, dev):
-        """The head's verifies on its ids (``head_launch``), its draws by the
+        """The head's verifies on its ids (``head_launch``), its samples by the
         step's staged sampling; None without a drafter or staged verify
         inputs (their owner verifies otherwise)."""
         spec = get_current_atom_config().speculative_config
@@ -554,7 +562,7 @@ class V41MonoDecodeRunner:
 
     def _split_over(self, s: int) -> tuple[int, int]:
         """(ranks, this rank) an s-row step's FULL rows may split over
-        (``index_plan.row_shares``): the TP group, or none where a rank selects
+        (``plan.row_shares``): the TP group, or none where a rank selects
         its own rows (token parallel) or ranks are DP attention's."""
         if self.plan.tok_par(s) or self.dp > 1:
             return 1, 0
@@ -727,15 +735,19 @@ class V41MonoDecodeRunner:
         # and the candidate blocks live in the peer buffer:
         # ``_place_index_outputs``)
         width = self.plan.index_bound_max
-        self.ilog = torch.empty(s, width, device=dev, dtype=f32)
-        self.ibmax = torch.empty(s, ip.blocks(width), device=dev, dtype=f32)
+        if self.index_workspace is not None:
+            # a step is the mono layers' or the native layers': one set
+            self.ilog, self.ibmax = self.index_workspace.logits(s, width)
+        else:
+            self.ilog = torch.empty(s, width, device=dev, dtype=f32)
+            self.ibmax = torch.empty(s, ip.blocks(width), device=dev, dtype=f32)
         self.isel = {
             layer: torch.empty(s, ip.TOPK, device=dev, dtype=torch.int32)
             for layer in self.selecting
         }
         self.no_selection = torch.zeros(s, ip.TOPK, device=dev, dtype=torch.int32)
         # the FP4 score stage's FULL-layer tasks a ratio, then each row's share
-        # (``index_plan.fill_shares``), each step's written by ``write_step_meta``
+        # (``plan.fill_shares``), each step's written by ``write_step_meta``
         self.walk_plans = (
             {
                 ratio: torch.zeros(BLOCKS + s, 4, device=dev, dtype=torch.int32)
@@ -1033,17 +1045,6 @@ class V41MonoDecodeRunner:
         return SinglePassHCState(
             block.engram_forward(state.residual, None, None), state.pre_mix
         )
-
-    def sample_token_ids(self, hidden: torch.Tensor):
-        """The verify of a step of ``hidden``'s rows (``forward``'s, eager or
-        replayed), the final norm and LM head in one launch
-        (``MonoLmHead.launch``) of that width's build: (output ids, spec
-        status); None where the width has no head launch."""
-        rows = hidden.shape[0]
-        key = self.plan.lm_head_key(rows)
-        if key is None or not hidden.is_contiguous():
-            return None
-        return self.lm_head.launch(self.kernels[rows][key], hidden)
 
     def _gather_rows(self, hidden, rows):
         """A token-parallel step's every row from its owner: the collapsed
@@ -1545,8 +1546,8 @@ class V41MonoDecodeRunner:
 
     def _selection_args(self, spec, attn, cache, step) -> dict:
         """K2a's indexer arguments: a selecting layer's scorer inputs, its bound
-        (the one ``index_plan`` derives every cell from, recorded for the layers
-        that reuse its selection) and outputs; dummies elsewhere."""
+        (the one ``dsa_indexer.plan`` derives every cell from, recorded for the
+        layers that reuse its selection) and outputs; dummies elsewhere."""
         p = torch.Tensor.data_ptr
         dummy = p(self.no_selection)
         args = {
@@ -1636,11 +1637,20 @@ def custom_gather_fits(widest: tuple[int, ...]) -> bool:
     )
 
 
-def engine_deploy(atom_config, mega: bool, aux_ids=()) -> build_plan.Deploy:
+def _ratio_spec(drafter):
+    """The same acceptance rule at planning and binding, absent for picks."""
+    lossless = None if drafter is None else drafter.lossless
+    return None if lossless is None else lossless.ratio_spec
+
+
+def engine_deploy(
+    atom_config, mega: bool, aux_ids=(), ratio_spec=None
+) -> build_plan.Deploy:
     """The engine config's deployment, the target's and the draft's alike
     (the pool both runners bind is one: ``StepPlan.pool_refusal``): the
     ranks (``deploy_ranks``), the routed experts on MegaMoE (``mega``), the
-    DSpark taps (``aux_ids``)."""
+    DSpark taps (``aux_ids``), the drafter's verification rule
+    (``ratio_spec``, None without a lossless drafter)."""
     tp, dp = deploy_ranks()
     index_fp4 = atom_config.index_cache_dtype == "fp4"
     spec = atom_config.speculative_config
@@ -1658,20 +1668,25 @@ def engine_deploy(atom_config, mega: bool, aux_ids=()) -> build_plan.Deploy:
         timeline=bool(envs.ATOM_MONO_TIMELINE),
         debug=envs.ATOM_MONO_DEBUG,
         num_speculative_tokens=0 if spec is None else spec.num_speculative_tokens,
+        confidence_schedule=bool(atom_config.dspark.confidence_schedule),
         block_size=atom_config.kv_cache_block_size,
+        ratio_spec=ratio_spec,
     )
 
 
 def target_plan(model, drafter, atom_config) -> build_plan.StepPlan:
     """The target runner's plan (``build_plan.of_target``) of the loaded
     ``model``: the engine config's deployment, the routed experts' backend
-    (``experts_on_mega``), the DSpark taps ``drafter`` arms (none without
-    one), and a token-parallel step's row gather off where the custom
-    all-gather does not take the widest step's rows. A derivation only: what
-    the runner refuses it refuses when it binds (``_bind``)."""
+    (``experts_on_mega``), the DSpark taps ``drafter`` arms and its lossless
+    sampling (none without one), and a token-parallel step's row gather off
+    where the custom all-gather does not take the widest step's rows. A
+    derivation only: what the runner refuses it refuses when it binds
+    (``_bind``)."""
     tp, dp = deploy_ranks()
     aux_ids = () if drafter is None else aux_tap_layer_ids(drafter)
-    deploy = engine_deploy(atom_config, experts_on_mega(model.layers), aux_ids)
+    deploy = engine_deploy(
+        atom_config, experts_on_mega(model.layers), aux_ids, _ratio_spec(drafter)
+    )
     plan = build_plan.of_target(model, deploy)
     # DP attention gathers no rows: a rank's step is its own
     widest = (plan.max_rows // tp, 1 + len(aux_ids), k1.HIDDEN)

@@ -133,6 +133,7 @@ If you want to collect profiling trace, set the SGLang profiling environment var
 export SGLANG_PROFILE_RECORD_SHAPES=1
 export SGLANG_PROFILE_WITH_STACK=1
 export SGLANG_TORCH_PROFILER_DIR=./profile_sglang/
+export ROCPROFILER_REGISTER_ENABLED=1  # the image sets 0; at 0 the trace has no GPU kernels
 ```
 
 Then append `--profile` to the `benchmark_serving.py` command in Step 3.

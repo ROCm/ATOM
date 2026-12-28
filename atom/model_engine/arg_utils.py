@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import argparse
 import json
@@ -176,6 +177,10 @@ class EngineArgs:
     state_checkpoint_interval_tokens: int = 8192
     state_checkpoint_demand: bool = True
     enable_decoder_swa_bounded_replay: bool = True
+    muse_swa_hybrid_kv: bool = True
+    muse_attn_backend: str = "auto"
+    swa_window_checkpoint: bool = True
+    swa_tail_from_image: bool = True
     enable_encoder_swa_bounded_replay: bool = True
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
@@ -201,6 +206,7 @@ class EngineArgs:
     fake_eplb: bool = False
     torch_profiler_dir: str | None = None
     enable_dp_attention: bool = False
+    enable_dwdp: bool = False
     dp_load_balance: str = DP_LB_DEFAULT
     dp_share_cache_lockstep: bool = False
     enable_tbo: str | None = None
@@ -478,6 +484,14 @@ class EngineArgs:
             help="Enable DP attention.",
         )
         parser.add_argument(
+            "--enable-dwdp",
+            action="store_true",
+            help="Distributed Weight Data Parallelism: run the "
+            "--data-parallel-size engines (TP 1, pure DP) with no cross-rank "
+            "collective in the forward, each stepping on its own. "
+            "gfx950 with MXFP4 experts only.",
+        )
+        parser.add_argument(
             "--dp-load-balance",
             type=str,
             default=DP_LB_DEFAULT,
@@ -661,6 +675,50 @@ class EngineArgs:
             ),
         )
         parser.add_argument(
+            "--muse-swa-hybrid-kv",
+            dest="muse_swa_hybrid_kv",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark: keep only the window of the sliding-window layers' KV in HBM (a small second pool) while the "
+                "full-attention layers keep every position; ~2.6x the resident history for the same HBM. On by default where it "
+                "applies (fp8 KV, no KV connector, no mixed batches); --no-muse-swa-hybrid-kv turns it off. No effect on other models."
+            ),
+        )
+        parser.add_argument(
+            "--muse-attn-backend",
+            dest="muse_attn_backend",
+            choices=("auto", "flydsl", "legacy"),
+            default="auto",
+            help=(
+                "Muse Spark gfx950 FP8 attention backend: 'auto' routes to FlyDSL when available and eligible, "
+                "else the Triton/Gluon path; 'flydsl' requires FlyDSL; 'legacy' forces the Triton/Gluon path."
+            ),
+        )
+        parser.add_argument(
+            "--swa-window-checkpoint",
+            dest="swa_window_checkpoint",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark with the hybrid KV layout: keep the windows a finished request leaves for its conversation's next turn as "
+                "checkpoints in the paged pool, where they share one LRU with the prefix cache's blocks (no quota, no reserved share) and are filed only "
+                "where the prompt they let the next turn skip is worth the units, instead of as retained tails the SWA pool is sized for "
+                "(the unified pool). On by default; --no-swa-window-checkpoint keeps the tails."
+            ),
+        )
+        parser.add_argument(
+            "--swa-tail-from-image",
+            dest="swa_tail_from_image",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark with --swa-window-checkpoint and the Mooncake Store offload: save the SWA tail the Store keeps beside a prompt's KV chunks out of the "
+                "window's image in the paged pool (leased until the workers have read it), not out of window pages the SWA pool keeps pinned for the save; the "
+                "SWA pool then reserves nothing for those holds. On by default with the checkpoint; --no-swa-tail-from-image keeps the held windows."
+            ),
+        )
+        parser.add_argument(
             "--decoder-swa-bounded-replay",
             "--enable-decoder-swa-bounded-replay",
             dest="enable_decoder_swa_bounded_replay",
@@ -724,17 +782,20 @@ class EngineArgs:
             "--sampler-independent-noise",
             action=argparse.BooleanOptionalAction,
             default=False,
-            help="Draw fresh per-row exponential noise for unfiltered "
-            "temperature sampling instead of broadcasting one row across the "
+            help="Sample fresh per-token exponential noise for unfiltered "
+            "temperature sampling instead of broadcasting one noise row across the "
             "batch, so ordinary n=1 stochastic requests are sampled "
             "independently, not only fan-out siblings (n>1) and speculative "
             "verification. Off by default; enabling it allocates a "
             "(num_tokens, vocab_size) float32 noise tensor per sampler call "
             "and changes the RNG stream, so identical seeds no longer "
             "reproduce the default tokens. The top-k/top-p path already "
-            "draws per-row noise, so the option is inert there by design; "
-            "greedy rows never draw noise. Native ATOM "
-            "engine only (vLLM/SGLang plugin paths are unaffected). "
+            "samples per-token noise, so the option is inert there by design; "
+            "greedy tokens never sample noise. The lossless verify "
+            "(ATOM_SPEC_LOSSLESS_SAMPLING) samples every request on its own "
+            "noise stream, keyed by its request id, whether this is on or "
+            "off. Native ATOM engine only (vLLM/SGLang plugin paths are "
+            "unaffected). "
             "Use --no-sampler-independent-noise to state the default "
             "explicitly.",
         )
@@ -996,7 +1057,7 @@ class EngineArgs:
                 '  - "rebalance_interval": int, forward-pass interval for '
                 "EPLB rebalance gating.\n"
                 '  - "rebalance_layers_per_chunk": int, MoE layers migrated '
-                "per EPLB rebalance chunk.\n"
+                "per EPLB rebalance chunk (ignored with use_async).\n"
                 '  - "num_redundant_experts": int, extra physical expert '
                 "slots per MoE layer for EPLB replicas.\n"
                 '  - "rebalance_min_balancedness": float, skip EPLB '
@@ -1004,7 +1065,7 @@ class EngineArgs:
                 '  - "rebalance_balancedness_agg": "min"|"mean", layer '
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
-                "while migrating expert weights.\n"
+                'while migrating expert weights (communicator="rccl" only).\n'
                 '  - "placement_policy": "naive"|"biased"|"swap", how to '
                 "place experts: 'naive' (spread the redundant budget), "
                 "'biased' (fully replicate top-K hottest experts to all "
@@ -1012,6 +1073,19 @@ class EngineArgs:
                 "dp_size == ep_size; swaps experts across ranks on prefill and "
                 "decode load since the start, frozen for good once none "
                 "gains).\n"
+                '  - "include_draft_layers": bool (default false), also '
+                "place the drafter's MoE layers (DSpark / MTP) on their own "
+                "load, by the same schedule: a permutation of the draft's "
+                "experts over its slots, no redundant ones.\n"
+                '  - "communicator": "rccl"|"symm_mem"|"mori_cco"|'
+                '"mori_io_fabric"|"mori_io_rdma" (default "rccl"), expert '
+                "weight-migration transport backend. 'symm_mem' auto-selects "
+                "mori_cco -> mori_io_fabric -> mori_io_rdma in lockstep "
+                "across EP ranks.\n"
+                '  - "use_async": bool (default false), overlap expert weight '
+                "transfers on a background thread/stream (2-slot ping-pong) "
+                "with main-thread forward passes and commit 1 layer/step. "
+                "Requires a non-'rccl' communicator.\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""

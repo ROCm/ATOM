@@ -262,8 +262,27 @@ def lds_topk_words(per_thread: int = PER_THREAD) -> dict[str, int]:
     return {"keys": THREADS * per_thread, "hist": 3 * HIST_WORDS, "buf": WAVES}
 
 
+def _emitter(emit, after_keys):
+    """``emit`` as ``lds_topk`` calls it: as given, or with what
+    ``after_keys()`` returns as a last argument."""
+    if after_keys is None:
+        return emit
+    extra = after_keys()
+    return lambda pos, d, i: emit(pos, d, i, extra)
+
+
 @traced
-def lds_topk(n, k, load, emit, lds, tid, per_thread=PER_THREAD):
+def lds_topk(
+    n,
+    k,
+    load,
+    emit,
+    lds,
+    tid,
+    per_thread=PER_THREAD,
+    after_keys=None,
+    reduce=lane_max,
+):
     """Top ``k`` of ``n`` <= THREADS x per_thread values, given a quad at a
     time: ``load(q, i)`` -> the 4 values (fp32 bits as Int32) at indices i ..
     i + 3, for i = per_thread tid + 4 q clamped to the quad holding index n - 1
@@ -272,7 +291,13 @@ def lds_topk(n, k, load, emit, lds, tid, per_thread=PER_THREAD):
     ascending, and ``emit(pos, None, -1)`` for pos in [min(n, k), k). The keys
     stay in ``lds["keys"]`` (``key_bits`` of one is its value); ``lds["hist"]``
     is free once it returns. Barriers included; every thread of the CTA calls
-    it."""
+    it.
+
+    ``after_keys``: called once the keys are in, before the passes (loads it
+    issues overlap the passes without holding up the keys' own: the load
+    counter is in order); what it returns is ``emit``'s last argument then.
+    ``reduce``: the lane max of the passes (``lane_max``: a whole wave);
+    a caller inside a divergent branch passes an exec-mask-safe one."""
     lane, wave = tid % 64, tid // 64
     keys, hist, buf = lds["keys"], lds["hist"], lds["buf"]
     base = tid * per_thread
@@ -288,6 +313,7 @@ def lds_topk(n, k, load, emit, lds, tid, per_thread=PER_THREAD):
         if tid + THREADS * r < 2 * HIST_WORDS:  # histograms 0 and 1
             fx.ptr_store(Int32(0), hist + (tid + THREADS * r))
     gpu.barrier()
+    emit = _emitter(emit, after_keys)
     prefix = Int32(0)
     mask = Int32(0)
     need = Int32(k)
@@ -309,9 +335,10 @@ def lds_topk(n, k, load, emit, lds, tid, per_thread=PER_THREAD):
                     bin_ = (base + d < n).select((kv[d] >> shift) & 255, dummy)
                     same = bin_ == run_bin
                     fx.llvm.atomic_add(
-                        h + same.select(dummy, run_bin), same.select(0, run),
+                        h + same.select(dummy, run_bin),
+                        same.select(0, run),
                         syncscope="workgroup",
-                    )  # fmt: skip
+                    )
                     run = same.select(run + 1, 1)
                     run_bin = bin_
                 fx.llvm.atomic_add(h + run_bin, run, syncscope="workgroup")
@@ -335,7 +362,7 @@ def lds_topk(n, k, load, emit, lds, tid, per_thread=PER_THREAD):
                     ((255 - 4 * lane - q) << 16) | (need - before), found
                 )
                 before = before + cs[q]
-            found = lane_max(found)
+            found = reduce(found)
             prefix = prefix | (((found >> 16) & 255) << shift)
             mask = mask | Int32(
                 (255 << shift) - (1 << 32) if shift == 24 else 255 << shift
@@ -395,7 +422,8 @@ def select_words(k: int) -> int:
     return _layout(k)["words"]
 
 
-def _lds4(ptr, off):
+def lds4(ptr, off):
+    """The four LDS words from word ``off`` of ``ptr``, one 16-byte load."""
     v = fx.Vector(fx.ptr_load(ptr + off, result_type=fx.Vector.make_type(4, Int32)))
     return [v[e] for e in range(4)]
 
@@ -426,9 +454,9 @@ def _digit(h, lane, copies, remain):
     ``remain``-th largest counted key, one uniform word ``hit << 25 | whole <<
     24 | digit << 16 | remain'`` (``remain'`` still to take in the digit,
     ``whole`` 1 if that is all of its keys; 0: fewer than ``remain`` counted)."""
-    v = _lds4(h, 252 - 4 * lane)
+    v = lds4(h, 252 - 4 * lane)
     for c in range_constexpr(1, copies):
-        w = _lds4(h + c * H0_STRIDE, 252 - 4 * lane)
+        w = lds4(h + c * H0_STRIDE, 252 - 4 * lane)
         v = [a + b for a, b in zip(v, w)]
     cnt = [v[3], v[2], v[1], v[0]]  # digits 255 - 4 l .. 252 - 4 l
     tot = (cnt[0] + cnt[1]) + (cnt[2] + cnt[3])

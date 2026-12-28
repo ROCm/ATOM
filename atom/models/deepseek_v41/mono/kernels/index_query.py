@@ -30,10 +30,8 @@ heads, as the original does.
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.mono.device.gemv import acc_sum
 from atom.mono.device.lane_max import lane_amax, lane_max
 from atom.mono.device.mx import FP8_MAX, clamp_fp8
@@ -41,23 +39,37 @@ from atom.mono.device.ops import (
     CM_NT,
     bf2_f32,
     bf16_round,
-    bf_hi,
-    bf_lo,
     fp8_pack4,
-    lane_gather,
     ld_i32,
     pin_v,
-    row_shr,
     rsrc,
     traced,
 )
 from atom.mono.device.sync import Quad
+
+# the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer), shared with
+# the standalone indexer
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.query import (
+    AMAX_SEED,
+    IDX_ROPE,
+    IDX_WEIGHTS_SCALE,
+    IW_TASKS,
+    fp4_group_scale,
+    fp4_pair_byte,
+    head_weight_sum,
+    poll_query,
+    quantize_fp4_pair,
+)
 from atom.mono.plan.execution import THREADS, WAVES
 
-IDX_ROWS = ip.HEADS * ip.DIM  # 4096
-IDX_ROPE = 64  # a head's rotated tail
-IDX_WEIGHTS_SCALE = ip.DIM**-0.5 * ip.HEADS**-0.5  # 1/64: exact
-IW_TASKS = ip.HEADS  # a row a task, a wave a token
+
+def _group_amax(v):
+    """``fp4_group_scale``'s group max as the layer kernel takes it: a
+    16-lane ``lane_amax`` of the bits."""
+    return lane_amax(v, 16)
+
+
 IQ_GROUPS = ip.DIM // 32  # FP4 groups a head's query: IQDONE flags a (token, head)
 # the widest step whose FP4 query its GEMV quantizes in place: one token tile
 # (``attn_pre.TILE``, an MFMA's N)
@@ -70,31 +82,6 @@ def iq_in_place(s: int, index_fp4: bool) -> bool:
     flag a (token, head, group)) rather than by ``stage_iquant_fp4`` (a flag a
     (token, head)). The producer (K1) and the scorer's wait (K2a) both ask."""
     return index_fp4 and s <= IQ_IN_PLACE_MAX
-
-
-AMAX_SEED = 1e-10
-
-
-def scratch_pairs(tokens: int, hidden: int) -> dict[str, int]:
-    return {
-        "nb": tokens * hidden // 2,  # the normed row, bf16 pairs
-        "iq": tokens * IDX_ROWS // 2,  # the rotated index query, bf16 pairs
-        "iw": tokens * ip.HEADS,  # weights_proj out, f32 of bf16
-    }
-
-
-def _wv_reduce(v, lane):
-    """wv_splitk's cross-lane v_add_f32 dpp chain, the value lane 63 ends with."""
-    for k in (8, 4, 2):
-        v = row_shr(v, lane, k) + v
-    moved = lane_gather(v.bitcast(fx.Int32), fx.max(lane - 1, 0)).bitcast(fx.Float32)
-    v = fx.Float32((lane >= 1).select(moved + v, v))  # wave_shr:1
-    row = lane // 16
-    b15 = lane_gather(v.bitcast(fx.Int32), fx.max(row * 16 - 1, 0)).bitcast(fx.Float32)
-    v = fx.Float32((row % 2 == 1).select(b15 + v, v))
-    b31 = lane_gather(v.bitcast(fx.Int32), 31).bitcast(fx.Float32)
-    v = fx.Float32((row >= 2).select(b31 + v, v))
-    return lane_gather(v.bitcast(fx.Int32), 63).bitcast(fx.Float32)
 
 
 def iw_tasks(s):
@@ -149,29 +136,18 @@ def _iw_group(c, m, g, ks, wvs, hidden, nbl, load_group):
     load_group(g, n)
     tl = fx.min(wave, n - 1)
     t = tl if g == 0 else tl + g
-    total = fx.Float32(0.0)
-    for i in range_constexpr(len(ks)):
-        k = ks[i] + lane * 8
-        live = k < hidden
-        kk = fx.min(k, hidden - 8)
-        xv = fx.Vector(
+
+    def x_at(i):
+        # the chunk from LDS, each load issued just before its FMAs
+        kk = fx.min(ks[i] + lane * 8, hidden - 8)
+        return fx.Vector(
             fx.ptr_load(
                 nbl + ((tl * hidden + kk) // 2),
                 result_type=fx.Vector.make_type(4, fx.Int32),
             )
         )
-        wv = wvs[i]
-        ax = [bf_lo(xv[j]) for j in range(4)]
-        ay = [bf_hi(xv[j]) for j in range(4)]
-        bx = [bf_lo(wv[j]) for j in range(4)]
-        by = [bf_hi(wv[j]) for j in range(4)]
-        accx = ax[0] * bx[0]
-        accy = ay[0] * by[0]
-        for j in range_constexpr(1, 4):
-            accx = fx.Float32(fmath.fma(ax[j], bx[j], accx))
-            accy = fx.Float32(fmath.fma(ay[j], by[j], accy))
-        total = fx.Float32(live.select(total + (accx + accy), total))
-    w = _wv_reduce(total, lane)
+
+    w = head_weight_sum(x_at, wvs, ks, hidden, lane)
     if (lane == 0) & (wave < n):
         if const_expr(c["tok_par"]):
             # token parallel: to every rank, at the token's row of the step
@@ -181,14 +157,6 @@ def _iw_group(c, m, g, ks, wvs, hidden, nbl, load_group):
         else:
             c["put"](c["iw"], t * ip.HEADS + m, bf16_round(w))
     gpu.barrier()
-
-
-def poll_query(c, t, h, lane):
-    """Token t, head h: the lane's pair of the index query and the head's weight,
-    one poll batch (IW in the peer buffer in a token-parallel launch: IWG)."""
-    q = (c["iq"], (t * IDX_ROWS + h * ip.DIM) // 2 + lane, 1)
-    w = (c["iw"], t * ip.HEADS + h, 1)
-    return c["poll"]([q, w])
 
 
 @traced
@@ -222,7 +190,7 @@ def stage_iquant(c, task):
 
 @traced
 def step_queried(c):
-    """Whether this step scores a row (``index_plan.scored`` on its widest
+    """Whether this step scores a row (``plan.scored`` on its widest
     bound, ``ibound``: the bounds the scorer's tasks come from, written before
     the launch). The query, the head weights and their quantization feed the
     scorer alone: a step whose every row selects all it sees needs none of
@@ -309,18 +277,11 @@ def iq_group_fp4(c, group, t0, n, rope, iw, red, red_task):
         cs, sn = rope
         x0 = bf16_round(live.select(v0 * cs - v1 * sn, v0))
         x1 = bf16_round(live.select(v0 * sn + v1 * cs, v1))
-        amax = lane_amax(fx.max(abs(x0), abs(x1)), 16)
-        bits = (fx.max(amax, fx.Float32(FP4_MIN_AMAX)) * fx.Float32(1.0 / 6.0)).bitcast(
-            fx.Int32
-        )
-        code = (bits >> 23) + fx.Int32(
-            ((bits & 0x7FFFFF) != 0).select(fx.Int32(1), fx.Int32(0))
-        )
-        inv = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
+        code, inv = fp4_group_scale(x0, x1, _group_amax)
         h = group // IQ_GROUPS
         g = group % IQ_GROUPS
         row = t * ip.HEADS + h
-        byte = _e2m1(x0 * inv) | (_e2m1(x1 * inv) << 4)
+        byte = fp4_pair_byte(x0, x1, inv)
         bo.buffer_store(
             fx.Int8(byte), rsrc(a["iq_out"]), row * (ip.DIM // 2) + g * 16 + rp
         )
@@ -328,35 +289,16 @@ def iq_group_fp4(c, group, t0, n, rope, iw, red, red_task):
             bo.buffer_store(
                 fx.Int8(code),
                 rsrc(a["iqs_out"]),
-                t * QS_BYTES + g * (16 * QS_M_TILES) + h % 16 * QS_M_TILES + h // 16,
+                t * ip.QS_BYTES
+                + g * (16 * ip.QS_M_TILES)
+                + h % 16 * ip.QS_M_TILES
+                + h // 16,
             )
         if (rp == 0) & (g == 0):
             bo.buffer_store(iw * fx.Float32(IDX_WEIGHTS_SCALE), rsrc(a["iw_out"]), row)
         rocdl.s_waitcnt(vmcnt=0)
         if rp == 0:
             c["put"](c["iqdone"], row * IQ_GROUPS + g, 1)
-
-
-# the FP4 query's E8M0 scales a token, as the mqa_rowgroup scorer packs them:
-# [32-dim chunk][head % 16][head // 16, the M tiles padded to a dword]
-QS_M_TILES = -(-(ip.HEADS // 16) // 4) * 4
-QS_BYTES = ip.DIM // 32 * 16 * QS_M_TILES
-FP4_MIN_AMAX = 6.0 * 2.0**-126  # the smallest normal times E2M1's max
-
-
-def _e2m1(x):
-    """The E2M1 nibble of ``x`` (a value over its scale): nearest-even with
-    ``quantize_fp4``'s asymmetric midpoints, the sign bit x's."""
-    m = abs(x)
-    code = fx.Int32(0)
-    for edge, value, inclusive in (
-        (0.25, 1, False), (0.75, 2, True), (1.25, 3, False), (1.75, 4, True),
-        (2.5, 5, False), (3.5, 6, True), (5.0, 7, False),
-    ):  # fmt: skip
-        past = (m >= fx.Float32(edge)) if inclusive else (m > fx.Float32(edge))
-        code = fx.Int32(past.select(fx.Int32(value), code))
-    sign = (x.bitcast(fx.Int32) >> 31) & 1
-    return code | (sign << 3)
 
 
 @traced
@@ -373,24 +315,16 @@ def stage_iquant_fp4(c, task, live):
     if live:
         got = poll_query(c, t, h, lane)
         x0, x1 = bf2_f32(got[0][0])
-        amax = lane_amax(fx.max(abs(x0), abs(x1)), 16)
-        bits = (fx.max(amax, fx.Float32(FP4_MIN_AMAX)) * fx.Float32(1.0 / 6.0)).bitcast(
-            fx.Int32
-        )
-        code = (bits >> 23) + fx.Int32(
-            ((bits & 0x7FFFFF) != 0).select(fx.Int32(1), fx.Int32(0))
-        )
-        inv = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
+        byte, code = quantize_fp4_pair(x0, x1, _group_amax)
         row = t * ip.HEADS + h
-        byte = _e2m1(x0 * inv) | (_e2m1(x1 * inv) << 4)
         bo.buffer_store(fx.Int8(byte), rsrc(a["iq_out"]), row * (ip.DIM // 2) + lane)
         if lane % 16 == 0:
             bo.buffer_store(
                 fx.Int8(code),
                 rsrc(a["iqs_out"]),
-                t * QS_BYTES
-                + lane // 16 * (16 * QS_M_TILES)
-                + h % 16 * QS_M_TILES
+                t * ip.QS_BYTES
+                + lane // 16 * (16 * ip.QS_M_TILES)
+                + h % 16 * ip.QS_M_TILES
                 + h // 16,
             )
         if lane == 0:

@@ -20,11 +20,9 @@ from atomrl.lumen.patches import (
 
 
 class TestPatchRegistry:
-    def setup_method(self):
-        PatchRegistry.clear()
-
-    def teardown_method(self):
-        PatchRegistry.clear()
+    @pytest.fixture(autouse=True)
+    def _isolated_registry(self, monkeypatch):
+        monkeypatch.setattr(PatchRegistry, "_patches", {})
 
     def test_register_and_list(self):
         @register_patch("alpha", PatchPhase.IMPORT, tags=frozenset({"core"}))

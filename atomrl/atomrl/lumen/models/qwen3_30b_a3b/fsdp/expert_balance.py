@@ -15,6 +15,8 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from atomrl.lumen.models.moe_expert_placement import balanced_placement
+
 _COUNTS: dict[int, torch.Tensor] = {}
 _SLOTS: dict[int, list[int]] | None = None
 
@@ -33,25 +35,14 @@ def pack_slots(loads: list[int], experts_per_rank: int) -> list[int]:
         raise ValueError(
             f"cannot pack {num_experts} experts into groups of {experts_per_rank}"
         )
+    if not num_experts:
+        return []
     num_ranks = num_experts // experts_per_rank
-    order = sorted(range(num_experts), key=lambda expert: (-int(loads[expert]), expert))
-    rank_load = [0] * num_ranks
-    members: list[list[int]] = [[] for _ in range(num_ranks)]
-    for expert in order:
-        rank = min(
-            (
-                item
-                for item in range(num_ranks)
-                if len(members[item]) < experts_per_rank
-            ),
-            key=lambda item: (rank_load[item], item),
-        )
-        members[rank].append(expert)
-        rank_load[rank] += int(loads[expert])
+    # Runtime dispatch needs expert -> slot. Offline weight loading uses its inverse.
+    order = balanced_placement([int(load) for load in loads], num_ranks)
     slot = [0] * num_experts
-    for rank, group in enumerate(members):
-        for local, expert in enumerate(sorted(group)):
-            slot[expert] = rank * experts_per_rank + local
+    for dest, expert in enumerate(order):
+        slot[expert] = dest
     return slot
 
 

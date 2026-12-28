@@ -4,6 +4,7 @@
 # Tests for the empty-window skip of the EPLB rebalance schedule in
 # atom/model_ops/eplb.py (manager scheduling only, CPU).
 
+import threading
 import types
 
 import pytest
@@ -59,7 +60,7 @@ def _manager(monitor, interval):
         fired.append(monitor.dump_global_physical_load().clone())
         return types.SimpleNamespace(layer_ids=[0])
 
-    def _migrate(plan):
+    def _migrate(plan, placement=None):
         return
         yield  # pragma: no cover - marks this a generator
 
@@ -114,7 +115,7 @@ def _drain(gen):
 
 def test_empty_window_keeps_last_balancedness():
     mgr, fired = _manager(_monitor(2), interval=4)
-    mgr._last_balancedness = 0.25  # from an earlier loaded window
+    mgr.target.last_balancedness = 0.25  # from an earlier loaded window
     _drain(mgr._rebalance())
     assert fired == [] and mgr.rebalance_count == 0
     assert mgr.last_balancedness == 0.25
@@ -142,13 +143,19 @@ def test_has_load_comes_from_the_reduced_load(monkeypatch):
 
 
 class _ReadbackCounter:
+    """The host readbacks made on the test's own thread: not those another
+    thread of the process makes meanwhile."""
+
     def __init__(self, monkeypatch):
         self.calls = []
+        thread = threading.get_ident()
         for name in ("cpu", "item", "tolist", "numpy"):
             orig = getattr(torch.Tensor, name)
 
             def _wrap(t, *a, _orig=orig, _name=name, **k):
-                if t.device.type != "cpu" or _name != "tolist":
+                if threading.get_ident() == thread and (
+                    t.device.type != "cpu" or _name != "tolist"
+                ):
                     self.calls.append(_name)
                 return _orig(t, *a, **k)
 

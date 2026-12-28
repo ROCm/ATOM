@@ -41,7 +41,6 @@ import torch
 from megatron.core import tensor_parallel
 from megatron.training import get_args, get_tokenizer, print_rank_0
 from megatron.training.utils import (
-    get_batch_on_this_cp_rank,
     get_ltor_masks_and_position_ids,
     is_first_or_last_pipeline_stage,
 )
@@ -55,6 +54,7 @@ from atomrl.lumen.models.megatron import (  # noqa: F401  # Compatibility re-exp
     apply_lora,
     enable_fp4_for_parallel_linear,
     enable_fp8_for_parallel_linear,
+    get_batch_on_this_cp_rank,
     loss_func,
     make_forward_step,
     reset_fp8_state,

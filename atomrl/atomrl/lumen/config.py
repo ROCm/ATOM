@@ -576,11 +576,8 @@ class LumenConfig:
                     eps = getattr(
                         child, "eps", getattr(child, "variance_epsilon", 1e-6)
                     )
-                    target_dtype = (
-                        child.weight.dtype
-                        if not child.weight.is_meta
-                        else torch.bfloat16
-                    )
+                    # Meta weights carry the same dtype metadata as rank zero.
+                    target_dtype = child.weight.dtype
                     repl = LumenRMSNorm(
                         hidden, eps=eps, grad_quant_type=self.quantize_grad
                     )
@@ -621,7 +618,7 @@ class LumenConfig:
                     is_meta = child.weight is not None and child.weight.is_meta
                     target_dtype = (
                         child.weight.dtype
-                        if (child.weight is not None and not is_meta)
+                        if child.weight is not None
                         else torch.bfloat16
                     )
                     if child.weight is not None and not is_meta:

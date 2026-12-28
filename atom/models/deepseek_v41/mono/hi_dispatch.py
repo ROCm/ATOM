@@ -6,8 +6,8 @@
 ``install_hi`` is ``dispatch.install_mono_decode``'s hi branch: it builds the hook (``hi_runner``) and
 returns the model wrapped as ``HiDecodeModel`` (and the DSpark draft model as ``HiDraftModel``), the
 classes of ``dispatch`` with the hook's routing on top; a loaded model it does not serve raises
-``MonoUnsupported``, and under "auto" the deployment takes ATOM's mono decode unchanged. Nothing here is imported
-unless ``hi_gate.decide`` says yes.
+``MonoUnsupported``, an error out of the install. Nothing here is imported unless ``hi_gate.decide`` says yes
+(``ATOM_DSV41_MONO_HI=1``).
 
 - ``HiDecodeModel``: the forwards the builder's routing decision gives the hook (``AttentionMetaData.served_by_round``,
   ``round.HiRound.service``) run every decoder layer on hi (``HiDecodeModel._hi_forward``); every other forward takes
@@ -141,15 +141,15 @@ class HiDecodeModel(MonoDecodeModel):
 
 class HiVerifyHead(VerifyHead):
     """The hook's in-graph verify as the verify head (``round.post_verify``): on a step the hook served, its output
-    ids and spec status, a sampled row drawn within its top-p in the forward (``HiLayers.token_ids``); its ids
-    broadcast over TP as any head's."""
+    ids and spec status, a temperature token sampled within its top-p in the forward (``HiLayers.token_ids``); its
+    ids broadcast over TP as any head's."""
 
     samples = True
 
     def __init__(self, hook) -> None:
         self.hook = hook
 
-    def draws_top_p(self, rows: int) -> bool:
+    def samples_top_p(self, num_tokens: int) -> bool:
         return True
 
     def sample_token_ids(self, hidden: torch.Tensor):
@@ -218,7 +218,7 @@ def install_hi(
     groups): every rank calls it at the same point. First every refusal this rank's loaded model gives
     (``hi_runner.check``: its weights, Engram host shards), before anything collective or allocated, its verdict
     agreed over the TP group (``consensus.tp_uniform_local_validation``): every rank builds, or every rank raises ``MonoUnsupported``
-    naming the ranks that refused (``dispatch.install_mono_decode`` falls back under "auto") with nothing built, the
+    naming the ranks that refused (an error out of ``dispatch.install_mono_decode``) with nothing built, the
     draft model left as it was. ``derived``: the deployment's derived weights (``weight_refresh``): the
     hook's packed weights registered into it. Its weight-update audit (agreed) is the install's last refusal, made
     once the hook is built: the draft model is restored, the hook's buffers left to the collector.

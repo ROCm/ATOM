@@ -210,8 +210,9 @@ Only runtime image is allowed to change.
 When regression is observed:
 
 ```bash
-# 1) Start (or restart) server with profiler enabled
-vllm serve <model_path> \
+# 1) Start (or restart) server with profiler enabled (the image sets
+#    ROCPROFILER_REGISTER_ENABLED=0; at 0 the trace has no GPU kernels)
+ROCPROFILER_REGISTER_ENABLED=1 vllm serve <model_path> \
   --host localhost \
   --port 8000 \
   --tensor-parallel-size <tp> \

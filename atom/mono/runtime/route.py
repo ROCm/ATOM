@@ -32,17 +32,15 @@ class LazyRunner:
         self.runner = None
         self.enabled = True
 
-    def ready(self, rows: int, *shape) -> bool:
-        """Whether this ``rows``-row step runs on mono. ``shape``: anything else
-        that picks the step's kernels (a model whose kernels specialize on more
-        than the row count passes it through to its ``prepare``)."""
+    def start(self, *args) -> bool:
+        """``create(*args)`` now if it has not run; whether a runner exists."""
         if not self.enabled:
             return False
         if self.runner is None:
             if torch.cuda.is_current_stream_capturing():
                 return False
             try:
-                self.runner = self._create()
+                self.runner = self._create(*args)
             except MonoUnsupported as why:
                 # exc_info: a refusal raised deliberately carries no cause, but
                 # one converted from another failure (consensus.bind_agreed
@@ -54,4 +52,10 @@ class LazyRunner:
                 self.enabled = False
                 return False
             logger.info("%s on", self.what)
+        return True
+
+    def ready(self, rows: int, *shape) -> bool:
+        """Whether this ``rows``-row step runs on mono; ``shape`` is passed to ``prepare``."""
+        if not self.start():
+            return False
         return self.runner.prepare(rows, *shape)
