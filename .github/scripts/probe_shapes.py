@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Collect a bounded synthetic trace on the accuracy server after scoring."""
+"""Collect a bounded synthetic trace on the selected server after scoring."""
 
 import json
 import os
@@ -9,8 +9,14 @@ from http.client import HTTPConnection
 
 
 def call(path, payload=None):
+    # A full eager request includes the time spent flushing trace segments.
+    timeout = (
+        2700
+        if os.getenv("V41_B1_SPLIT") == "true" and path == "/v1/completions"
+        else 350
+    )
     conn = HTTPConnection(
-        "127.0.0.1", int(os.getenv("ATOM_SERVER_PORT", "8000")), timeout=350
+        "127.0.0.1", int(os.getenv("ATOM_SERVER_PORT", "8000")), timeout=timeout
     )
     try:
         body = None if payload is None else json.dumps(payload)
@@ -29,8 +35,8 @@ def call(path, payload=None):
         conn.close()
 
 
-def sample_r1(model):
-    # Use identical token IDs in both jobs so tokenizer and chat-template
+def sample_8k1k(model):
+    # Use identical token IDs across jobs so tokenizer and chat-template
     # differences cannot affect the shape comparison. Avoid special tokens.
     prompt = random.Random(0).choices(range(1000, 30000), k=8192)
     result = call(
@@ -45,9 +51,9 @@ def sample_r1(model):
     )
     usage = result.get("usage") or {}
     lengths = usage.get("prompt_tokens"), usage.get("completion_tokens")
-    print("R1 8k1k probe, prompt and completion tokens:", *lengths, flush=True)
+    print("B1 8k1k probe, prompt and completion tokens:", *lengths, flush=True)
     if not result.get("choices") or lengths != (8192, 1024):
-        raise RuntimeError(f"Expected R1 8k1k completion, got token counts {lengths}")
+        raise RuntimeError(f"Expected B1 8k1k completion, got token counts {lengths}")
 
 
 def probe():
@@ -77,8 +83,11 @@ def probe():
 
     call("/start_profile", {})
     try:
-        if os.getenv("ATOM_R1_8K1K_PROBE") == "true":
-            sample_r1(model)
+        if (
+            os.getenv("ATOM_8K1K_PROBE") == "true"
+            or os.getenv("ATOM_R1_8K1K_PROBE") == "true"
+        ):
+            sample_8k1k(model)
             return
         sample(0)
         with ThreadPoolExecutor(max_workers=2) as pool:

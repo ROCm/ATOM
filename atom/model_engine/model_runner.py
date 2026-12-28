@@ -980,6 +980,14 @@ def _profile_runner_stage(method):
             return method(self, *args, **kwargs)
         stage_label = label
         if name == "forward":
+            # An eager V4.1 decode can emit tens of thousands of events per
+            # step. Rotate only before another forward, never mid-step or
+            # after the last forward (which would leave an empty trace).
+            if envs.ATOM_DSV41_PROFILE_SPLIT:
+                if self._split_profile_steps == 16:
+                    self.stop_profiler()
+                    self.start_profiler()
+                self._split_profile_steps += 1
             batch = args[0] if args else kwargs["batch"]
             stage_label += (
                 f" tokens={batch.total_tokens_num}"
@@ -1737,6 +1745,7 @@ class ModelRunner:
                         if os.path.exists(p):
                             os.remove(p)
 
+            self._split_profile_steps = 0
             self.profiler = torch_profiler.profile(
                 activities=[
                     torch_profiler.ProfilerActivity.CPU,

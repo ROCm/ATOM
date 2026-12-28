@@ -336,6 +336,12 @@ jobs:
       COLLECT_PR_SHAPES: >-
         ${{ github.event.pull_request.head.repo.full_name == github.repository
             && contains(github.event.pull_request.body, format('[kernel-shapes:{0}]', matrix.model_name)) }}
+      # Requires both markers on an already gated same-repository PR.
+      V41_B1_SPLIT: >-
+        ${{ github.event.pull_request.head.repo.full_name == github.repository
+            && matrix.model_name == 'DeepSeek-V4.1-Flash DSpark'
+            && contains(github.event.pull_request.body, '[kernel-shapes:DeepSeek-V4.1-Flash DSpark]')
+            && contains(github.event.pull_request.body, '[v41-b1-split]') }}
       CONTAINER_NAME: atom_test_${{ strategy.job-index }}
 
     steps:
@@ -705,7 +711,7 @@ jobs:
           # (e.g. single-quoted JSON in --default-chat-template-kwargs) naturally.
           echo ".github/scripts/atom_test.sh launch $model_path $launch_args" | \
             docker exec \
-              -e ATOM_PR_SHAPES="$COLLECT_PR_SHAPES" \
+              -e ATOM_PR_SHAPES="${{ env.COLLECT_PR_SHAPES == 'true' && env.V41_B1_SPLIT != 'true' }}" \
               -e ATOM_DEBUG_DEVICE_MAPPING="${ATOM_DEBUG_DEVICE_MAPPING}" \
               -e ATOM_DIAG_DIR="${{ matrix.output_length_check && 'accuracy_test_results/diag' || '' }}" \
               -i "$CONTAINER_NAME" bash -l
@@ -889,16 +895,30 @@ jobs:
           path: accuracy_test_results/diag/
           if-no-files-found: ignore
 
-      # Opt-in only. Reuse the approved accuracy job's live server after scoring.
+      # Keep the accuracy and MTP checks on the stock server. Only once they
+      # pass, release its GPU allocations by restarting this job's container.
+      # Its installed wheel, editable checkout and model mount are retained.
+      - name: Launch isolated V4.1 B1 eager profiler
+        if: success() && env.V41_B1_SPLIT == 'true'
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          docker restart --timeout 30 "$CONTAINER_NAME"
+          model_path="${{ matrix.model_path }}"
+          if [ -n "${MODEL_HOST_ROOT:-}" ] && docker exec "$CONTAINER_NAME" test -d "/models/$model_path"; then
+            model_path="/models/$model_path"
+          fi
+          docker exec "$CONTAINER_NAME" bash -l .github/scripts/profile_v41_b1.sh "$model_path"
+
       - name: Profile a bounded synthetic workload
         if: success() && env.COLLECT_PR_SHAPES == 'true'
-        timeout-minutes: 12
+        timeout-minutes: ${{ env.V41_B1_SPLIT == 'true' && 55 || 12 }}
         env:
-          ATOM_R1_8K1K_PROBE: >-
-            ${{ matrix.model_name == 'DeepSeek-R1-0528-FP4'
+          ATOM_8K1K_PROBE: >-
+            ${{ env.V41_B1_SPLIT == 'true' || matrix.model_name == 'DeepSeek-R1-0528-FP4'
                 || matrix.model_name == 'DeepSeek-R1-0528-FP4 MTP' }}
         run: |
-          docker exec -e ATOM_R1_8K1K_PROBE "$CONTAINER_NAME" python3 .github/scripts/probe_shapes.py
+          docker exec -e ATOM_8K1K_PROBE -e V41_B1_SPLIT "$CONTAINER_NAME" python3 .github/scripts/probe_shapes.py
 
       - name: Copy profiler files before container cleanup
         if: always() && env.COLLECT_PR_SHAPES == 'true'
@@ -918,12 +938,15 @@ jobs:
 
       - name: Collect operator inputs, GPU launches and Linear shapes
         if: always() && env.COLLECT_PR_SHAPES == 'true'
-        timeout-minutes: 15
+        timeout-minutes: ${{ env.V41_B1_SPLIT == 'true' && 60 || 15 }}
         env:
           PROFILE_MODEL: ${{ matrix.model_name }}
         run: |
-          python3 .github/scripts/extract_atom_shapes.py pr-traces pr-shapes \
-            --config "$PROFILE_MODEL" --require-profile
+          options=(--config "$PROFILE_MODEL" --require-profile)
+          if [[ "$V41_B1_SPLIT" == true ]]; then
+            options+=(--verify-v41-b1)
+          fi
+          python3 .github/scripts/extract_atom_shapes.py pr-traces pr-shapes "${options[@]}"
 
       - name: Keep shape tables even when GPU capture is incomplete
         if: always() && env.COLLECT_PR_SHAPES == 'true'

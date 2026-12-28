@@ -177,7 +177,75 @@ def link_kernels(events):
     return pairs
 
 
-def parse_trace(stream):
+def check_v41_events(events, stats):
+    """Count CPU phase markers separately from device launches."""
+    for e in events:
+        if e.get("ph") != "X":
+            continue
+        name = e.get("name", "")
+        cat = e.get("cat")
+        if cat == "user_annotation":
+            if name.startswith(("prefill[", "decode[")):
+                stats["prefill" if name.startswith("prefill[") else "decode"] += 1
+                if not re.search(r"\bbs=1\b", name):
+                    stats["wrong_bs"] += 1
+                if name.startswith("decode[") and not re.search(
+                    r"\btok=6\b.*\bspec=5\b", name
+                ):
+                    stats["wrong_width"] += 1
+            elif name.startswith("propose_dspark["):
+                stats["draft"] += 1
+            elif name == "sparse_attn_v41_paged_2src":
+                stats["sparse_attention"] += 1
+        elif cat == "kernel":
+            if any(
+                k in name
+                for k in (
+                    "v41_layer",
+                    "v41_attn_pre",
+                    "mono_step_begin",
+                    "mono_lm_head",
+                )
+            ):
+                stats["mono"] += 1
+            if "fused_norm_rope_attn_rope_cast" in name:
+                stats["fused_attention"] += 1
+        elif cat in ("cuda_runtime", "hip_runtime", "rocm_runtime") and name.startswith(
+            ("hipGraphLaunch", "cudaGraphLaunch")
+        ):
+            stats["graph_replay"] += 1
+
+
+def verify_v41(out, stats):
+    required = [
+        "files",
+        "prefill",
+        "decode",
+        "draft",
+        "sparse_attention",
+        "linked_dims",
+    ]
+    forbidden = ["wrong_bs", "wrong_width", "mono", "fused_attention", "graph_replay"]
+    issues = []
+    if set(stats) != {f"rank_{i}" for i in range(4)}:
+        issues.append(f"expected TP4, got {sorted(stats)}")
+    with (out / "v41_b1_check.csv").open("w", newline="", encoding="utf-8-sig") as fp:
+        writer = csv.writer(fp)
+        writer.writerow(["rank", *required, *forbidden])
+        for rank, counts in sorted(stats.items()):
+            writer.writerow([rank, *(counts[k] for k in required + forbidden)])
+            print(f"V4.1 B1 {rank}: {dict(counts)}")
+            if any(not counts[k] for k in required) or any(
+                counts[k] for k in forbidden
+            ):
+                issues.append(f"{rank} split trace check failed")
+    if len({tuple(c[k] for k in required[:4]) for c in stats.values()}) > 1:
+        issues.append("ranks disagree on trace files or forward counts")
+    if issues:
+        raise SystemExit(", ".join(issues))
+
+
+def parse_trace(stream, v41_stats=None):
     # Process one rank/bucket at a time. Counts include graph warm-up and capture.
     spans = []
     phases = defaultdict(list)
@@ -186,6 +254,8 @@ def parse_trace(stream):
     kernels = 0
     shaped = 0
     events = json.load(stream)["traceEvents"]
+    if v41_stats is not None:
+        check_v41_events(events, v41_stats)
     for e in events:
         cat = e.get("cat")
         if cat in ("cpu_op", "kernel") and e.get("ph") == "X":
@@ -238,7 +308,8 @@ def grouped():
     return [set(), set(), set(), set(), set(), 0, 0]
 
 
-def run(path, out, config, require_profile=False):
+def run(path, out, config, require_profile=False, verify_v41_b1=False):
+    v41 = defaultdict(Counter)
     out.mkdir(exist_ok=True, parents=True)
     summary = defaultdict(grouped)
     counts = Counter()
@@ -288,7 +359,8 @@ def run(path, out, config, require_profile=False):
         )
         for name, stream in sources(path):
             cfg, rank, kind, bs, q = metadata(name, config or path.stem)
-            rows, kernels, shaped, signatures, links = parse_trace(stream)
+            stats = v41[rank] if verify_v41_b1 and kind == "runtime" else None
+            rows, kernels, shaped, signatures, links = parse_trace(stream, stats)
             linked = 0
             linked_dims = 0
             for pair, hits in links.items():
@@ -300,6 +372,9 @@ def run(path, out, config, require_profile=False):
                         isinstance(d, list) and d for d in json.loads(dims)
                     ):
                         linked_dims += hits
+            if stats is not None:
+                stats["files"] += 1
+                stats["linked_dims"] += linked_dims
             for sig, hits in signatures.items():
                 item = operators[(cfg, kind, *sig)]
                 if rank:
@@ -398,6 +473,8 @@ def run(path, out, config, require_profile=False):
         )
         for pair, count in sorted(gpu_inputs.items()):
             writer.writerow([*pair, count])
+    if verify_v41_b1:
+        verify_v41(out, v41)
     if not operators:
         raise SystemExit("No profiler events found")
     if require_profile and (not runs or failed):
@@ -416,5 +493,10 @@ if __name__ == "__main__":
         action="store_true",
         help="Fail after writing CSVs if any run trace lacks GPU or shape data",
     )
+    parser.add_argument(
+        "--verify-v41-b1",
+        action="store_true",
+        help="Check all TP4 ranks for eager B1 DSpark and standalone V4.1 attention",
+    )
     args = parser.parse_args()
-    run(args.input, args.output, args.config, args.require_profile)
+    run(args.input, args.output, args.config, args.require_profile, args.verify_v41_b1)
