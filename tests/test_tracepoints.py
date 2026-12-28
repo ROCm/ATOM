@@ -15,11 +15,12 @@ from unittest.mock import MagicMock
 import msgpack
 import pytest
 import zmq
-from aiter_stub import stubbed_aiter
+from aiter_stub import atom_without_aiter, stubbed_aiter
 from conftest import MockConfig
 from test_mixed_decode_view import make_batch
 
 from atom.distributed import pp_transport
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput, LoadOperationId
 from atom.model_engine import scheduler as scheduler_mod
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import new_block_table
@@ -28,6 +29,8 @@ from atom.utils import tracepoints as tp
 with stubbed_aiter():
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
     from atom.kv_transfer.disaggregation.mooncake import send_process
+    from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
+    from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import StateOffloadTier
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 
@@ -70,12 +73,29 @@ def test_a_raising_sink_never_reaches_the_site():
 
 
 def test_kinds_and_names_are_the_wire_numbers():
-    assert [tp.NAMES[k] for k in range(1, 16)] == [
+    assert [tp.NAMES[k] for k in range(1, 23)] == [
         "req.arrive", "req.admit", "pp.batch", "pp.stage_recv", "pp.stage_done",
         "rpc.enq", "rpc.deq", "pd.submit", "pd.exec", "pd.done", "d.landed",
-        "d.first", "pd.handoff", "d.recv", "pd.notify",
+        "d.first", "pd.handoff", "d.recv", "pd.notify", "state.load_ok",
+        "state.load_failed", "load.joint_ok", "load.joint_failed",
+        "load.engine_ok", "load.engine_failed", "load.identity_unsupported",
     ]  # fmt: skip
     assert (tp.REQ_ARRIVE, tp.PD_DONE, tp.PD_NOTIFY) == (1, 10, 15)
+    assert (tp.STATE_LOAD_OK, tp.LOAD_IDENTITY_UNSUPPORTED) == (16, 22)
+    assert len(tp.NAMES) == 22
+
+
+def test_a_load_note_carries_the_generation_or_names_a_foreign_id(notes):
+    tp.note_load(tp.LOAD_ENGINE_OK, LoadOperationId(7, 0))
+    tp.note_load(tp.STATE_LOAD_OK, 7)  # a bare id has no generation
+    tp.note_load(tp.LOAD_JOINT_FAILED, "cmpl-7")
+    tp.note_load(tp.LOAD_JOINT_OK, LoadOperationId(1 << 63, 2))
+    assert notes == [
+        (tp.LOAD_ENGINE_OK, 7, 0),
+        (tp.STATE_LOAD_OK, 7, -1),
+        (tp.LOAD_IDENTITY_UNSUPPORTED, tp.LOAD_JOINT_FAILED, 0),
+        (tp.LOAD_IDENTITY_UNSUPPORTED, tp.LOAD_JOINT_OK, 0),
+    ]
 
 
 def test_key_is_stable_and_signed_64_bit():
@@ -364,3 +384,59 @@ def test_pp_stage_notes_each_forward_it_runs(notes):
     stage.runner_mgr = SimpleNamespace(call_func=lambda *args, **kwargs: None)
     stage._downstream_busy_loop()
     assert notes == [(tp.PP_STAGE_DONE, 7, 0)]
+
+
+def test_state_tier_notes_each_codec_load(notes):
+    def get(h, slot, deadline=None):
+        if h == 3:
+            raise RuntimeError("store gone")
+        return h == 1
+
+    tier = StateOffloadTier(SimpleNamespace(get=get, close=lambda: None))
+    try:
+        for req_id, h in ((7, 1), (8, 2), (9, 3)):
+            tier.submit_load(req_id, h, 0)
+            tier.drain()
+    finally:
+        tier.shutdown()
+    assert notes == [
+        (tp.STATE_LOAD_OK, 7, -1),
+        (tp.STATE_LOAD_FAILED, 8, -1),
+        (tp.STATE_LOAD_FAILED, 9, -1),
+    ]
+
+
+def test_worker_notes_the_load_terminals_its_poll_returns(monkeypatch):
+    notes = []
+    with atom_without_aiter() as load:
+        runner_module = load("atom.model_engine.model_runner")
+        types = load("atom.kv_transfer.disaggregation.types")
+        output = types.KVConnectorOutput(
+            finished_recving={5},
+            finished_loading={types.LoadOperationId(7, 3)},
+            failed_loading={types.LoadOperationId(8, 4)},
+        )
+        connector = SimpleNamespace(get_finished=lambda: output)
+        monkeypatch.setattr(runner_module, "get_kvconnector", lambda: connector)
+        runner_module.tracepoints.arm(lambda *note: notes.append(note))
+        try:
+            polled = runner_module.ModelRunner.async_proc_aggregation(None)
+        finally:
+            runner_module.tracepoints.disarm()
+    assert polled is output
+    assert notes == [(tp.LOAD_JOINT_OK, 7, 3), (tp.LOAD_JOINT_FAILED, 8, 4)]
+
+
+def test_engine_notes_only_the_load_generation_it_accepts(notes):
+    scheduler = SimpleNamespace(
+        load_finished=lambda value: value.generation == 3,
+        load_failed=lambda value: value.generation == 4,
+        _accepted_loads=OffloadSchedulerMixin._accepted_loads,
+    )
+    output = KVConnectorOutput(
+        finished_loading={LoadOperationId(7, 2), LoadOperationId(7, 3)},
+        failed_loading={LoadOperationId(8, 4), LoadOperationId(8, 5)},
+    )
+    OffloadSchedulerMixin.process_completions(scheduler, output)
+    assert output.finished_loading == {7} and output.failed_loading == {8}
+    assert notes == [(tp.LOAD_ENGINE_OK, 7, 3), (tp.LOAD_ENGINE_FAILED, 8, 4)]

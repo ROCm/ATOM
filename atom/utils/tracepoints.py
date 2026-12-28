@@ -42,6 +42,15 @@ Kinds (readers store the number: never renumber one). a, b:
   D_RECV         D: xfer key, seq.id (blocks allocated for the receive; again
                  on a re-admission after preemption)
   PD_NOTIFY      reserved (no site in this tree)
+  STATE_LOAD_*   worker: seq.id, -1 (a state tier load's codec returned; its GPU
+                 writes may still be queued)
+  LOAD_JOINT_*   worker: seq.id, load generation (the terminal of an offload load,
+                 its KV and state legs together, leaves this rank)
+  LOAD_ENGINE_*  EngineCore: seq.id, load generation (every rank reported, and the
+                 scheduler connector accepted the generation)
+  LOAD_IDENTITY_UNSUPPORTED  either: the kind of a load note whose request id is
+                 not an int64, 0
+A load generation is `LoadOperationId.generation`, -1 for a load without one.
 The batch seq is `ScheduledBatch.trace_seq`, which an armed PP head stamps on
 each batch with requests before its fan-out (from 1); 0 while the head is not
 armed.
@@ -70,6 +79,13 @@ D_FIRST = 12
 PD_HANDOFF = 13
 D_RECV = 14
 PD_NOTIFY = 15
+STATE_LOAD_OK = 16
+STATE_LOAD_FAILED = 17
+LOAD_JOINT_OK = 18
+LOAD_JOINT_FAILED = 19
+LOAD_ENGINE_OK = 20
+LOAD_ENGINE_FAILED = 21
+LOAD_IDENTITY_UNSUPPORTED = 22
 
 NAMES = {
     REQ_ARRIVE: "req.arrive",
@@ -87,6 +103,13 @@ NAMES = {
     PD_HANDOFF: "pd.handoff",
     D_RECV: "d.recv",
     PD_NOTIFY: "pd.notify",
+    STATE_LOAD_OK: "state.load_ok",
+    STATE_LOAD_FAILED: "state.load_failed",
+    LOAD_JOINT_OK: "load.joint_ok",
+    LOAD_JOINT_FAILED: "load.joint_failed",
+    LOAD_ENGINE_OK: "load.engine_ok",
+    LOAD_ENGINE_FAILED: "load.engine_failed",
+    LOAD_IDENTITY_UNSUPPORTED: "load.identity_unsupported",
 }
 
 _sink = None
@@ -98,6 +121,24 @@ def note(kind: int, a: int = 0, b: int = 0) -> None:
         _sink(kind, a or 0, b or 0)
     except Exception:  # noqa: BLE001, S110 - disarmed, or the sink refused a / b
         pass
+
+
+def note_load(kind: int, completion) -> None:
+    """A load terminal's note; `completion` is a `LoadOperationId` or a bare
+    request id."""
+    request_id = getattr(completion, "req_id", completion)
+    if type(request_id) is not int or not -(1 << 63) <= request_id < 1 << 63:
+        note(LOAD_IDENTITY_UNSUPPORTED, kind)
+        return
+    note(kind, request_id, getattr(completion, "generation", -1))
+
+
+def note_worker_loads(output) -> None:
+    """The load terminals this rank reports in `output` (a `KVConnectorOutput`)."""
+    for completion in output.finished_loading:
+        note_load(LOAD_JOINT_OK, completion)
+    for completion in output.failed_loading:
+        note_load(LOAD_JOINT_FAILED, completion)
 
 
 def key(*parts) -> int:

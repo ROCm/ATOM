@@ -18,6 +18,7 @@ from time import monotonic
 from typing import Any
 
 from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_save_fence
+from atom.utils import tracepoints
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +298,11 @@ class StateOffloadTier:
             # LMCache's LRU can drop bytes under a hash the index still
             # advertises. The report below is what retracts the claim.
             logger.warning("state offload: load of hash %d failed", h, exc_info=True)
+        if tracepoints.ON:
+            tracepoints.note_load(
+                tracepoints.STATE_LOAD_OK if ok else tracepoints.STATE_LOAD_FAILED,
+                req_id,
+            )
         with self._lock:
             if ok:
                 self._done.add(req_id)

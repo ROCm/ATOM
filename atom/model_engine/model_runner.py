@@ -176,6 +176,7 @@ from atom.utils import (
     init_exit_handler,
     resolve_obj_by_qualname,
     torch_reserved_cap,
+    tracepoints,
     worker_process_name,
 )
 from atom.utils.distributed.utils import kv_blocks_differ_across_ranks
@@ -5096,6 +5097,8 @@ class ModelRunner:
         # request for local recompute, and finished_saving to release blocks
         # whose free was deferred while a background save read their KV.
         if isinstance(finished, KVConnectorOutput):
+            if tracepoints.ON:
+                tracepoints.note_worker_loads(finished)
             return finished
 
         # Legacy P/D connectors still return the old

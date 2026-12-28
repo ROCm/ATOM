@@ -3832,6 +3832,23 @@ def test_a_terminal_the_head_pipe_refuses_goes_to_the_poll(cluster, make_worker,
     assert output.failed_loading == (set() if ok else {request.load_operation})
 
 
+@pytest.mark.parametrize("takes", [True, False])
+def test_a_pushed_load_terminal_is_noted_at_the_push(cluster, make_worker, takes):
+    worker, _ = make_worker()
+    worker._load_terminal_pusher = _Pusher(takes=takes)
+    request = _load_req(38, hbm=16, lmc=16, block_ids=[0, 1, 2, 3])
+    notes = []
+    tracepoints = store_worker_mod.tracepoints
+    tracepoints.arm(lambda *note: notes.append(note))
+    try:
+        worker._do_load_req(request)
+    finally:
+        tracepoints.disarm()
+    # Refused, it stays for the poll, whose caller notes it.
+    generation = request.load_operation.generation
+    assert notes == ([(tracepoints.LOAD_JOINT_OK, 38, generation)] if takes else [])
+
+
 def test_registration_opens_the_pusher_and_close_closes_it(cluster, one_rank, tmp_path):
     addr = f"ipc://{tmp_path}/kv"
     ctx = zmq.Context()

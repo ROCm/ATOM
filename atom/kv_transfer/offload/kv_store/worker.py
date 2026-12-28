@@ -99,7 +99,7 @@ from atom.kv_transfer.offload.kv_store.scheduler import (
     require_monotonic_clock_id,
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
-from atom.utils import envs
+from atom.utils import envs, tracepoints
 
 logger = logging.getLogger("atom")
 
@@ -1110,16 +1110,17 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             if not ok:
                 self._record_load_error_blocks(req)
             pusher = self._load_terminal_pusher
-            if (
-                pusher is not None
-                and self._pushes_load_terminal(completion)
-                and pusher.try_send(
+            if pusher is not None and self._pushes_load_terminal(completion):
+                output = (
                     KVConnectorOutput(finished_loading={completion})
                     if ok
                     else KVConnectorOutput(failed_loading={completion})
                 )
-            ):
-                return
+                if pusher.try_send(output):
+                    # A terminal kept for the poll is noted there.
+                    if tracepoints.ON:
+                        tracepoints.note_worker_loads(output)
+                    return
             (self._done_load if ok else self._failed_load).add(completion)
 
     def _pushes_load_terminal(self, completion) -> bool:

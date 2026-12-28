@@ -40,7 +40,7 @@ from atom.kv_transfer.offload.load_math import (
     loadable_hit,
     tier_load_tokens,
 )
-from atom.utils import envs
+from atom.utils import envs, tracepoints
 from atom.utils.omp_threads import one_omp_thread
 
 logger = logging.getLogger("atom")
@@ -679,16 +679,12 @@ class OffloadSchedulerMixin(ABC):
     def process_completions(self, output: KVConnectorOutput) -> KVConnectorOutput:
         """Apply offload-specific completions and expose plain request IDs."""
 
-        loaded = {
-            raw_req_id(value)
-            for value in output.finished_loading
-            if self.load_finished(value) is not False
-        }
-        failed = {
-            raw_req_id(value)
-            for value in output.failed_loading
-            if self.load_failed(value) is not False
-        }
+        loaded = self._accepted_loads(
+            output.finished_loading, self.load_finished, tracepoints.LOAD_ENGINE_OK
+        )
+        failed = self._accepted_loads(
+            output.failed_loading, self.load_failed, tracepoints.LOAD_ENGINE_FAILED
+        )
         terminal_saves = set()
         callback = getattr(self, "connector_completion", None)
         for completion in output.connector_completions:
@@ -714,6 +710,18 @@ class OffloadSchedulerMixin(ABC):
         output.finished_saving = terminal_saves
         output.connector_completions.clear()
         return output
+
+    @staticmethod
+    def _accepted_loads(completions, accept, tracepoint_kind: int) -> set:
+        """The request ids of the load `completions` that `accept` takes."""
+        accepted = set()
+        for value in completions:
+            if accept(value) is False:
+                continue
+            if tracepoints.ON:
+                tracepoints.note_load(tracepoint_kind, value)
+            accepted.add(raw_req_id(value))
+        return accepted
 
     def _track_load_statistics(self, operation, tokens: int) -> None:
         self._load_inflight_tokens[operation] = max(0, int(tokens))
