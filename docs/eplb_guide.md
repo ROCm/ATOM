@@ -145,8 +145,8 @@ from the policy's own order, with bit-identical outputs.
 The 1.7% is a decode size at which `biased`'s own order, its replicated experts
 first, is the faster one; the same order costs 5% at 4096 rows. A decode
 instance keeps that order (above). A server that also prefills, learns on
-prefill load and runs `biased` has one order for both sizes. Other MoE backends
-were not measured.
+prefill load and runs `biased` has one order for both sizes; use `naive` there,
+which is not slower at either. Other MoE backends were not measured.
 
 ## Which policy where
 
