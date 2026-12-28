@@ -663,7 +663,7 @@ class PageUnitCheckpointStore:
         # checkpoint is already counted as available by `has_available_units`,
         # so holding one costs live KV nothing; the unevictable set (COPYING,
         # or pinned by a restore) is created after every allocation in a pass
-        # and resolved before the next one allocates; and every `_fresh_block`
+        # and resolved before the next one allocates; and every fresh block
         # sits behind a pin-aware check in its own pass, so the reachable
         # outcome is a refused admission, never the raise.
         #

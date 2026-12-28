@@ -269,7 +269,7 @@ class BlockPool(KVBlockPool):
         self.dedupe = False
         self.dedupe_replaced = 0  # older free copies dropped by `publish`
         self.dups_dropped = 0  # blocks released as non-canonical copies
-        self.blocks_allocated = 0  # fresh contents taken (`allocate`): the turnover of the cache (raw units included, see `raw_units_taken`)
+        self.blocks_allocated = 0  # fresh contents taken (`allocate`, `append_fresh`): the turnover of the cache (raw units included, see `raw_units_taken`)
         self.raw_units_taken = 0  # ... of which raw PAGE units (state / window images)
         # Reusable content this pool destroyed, split by what destroyed it.
         # Both are evictions in the sense that a later prefix hit is now

@@ -4685,7 +4685,7 @@ class TestGenerationIsHeldToSpacingNotTheGrid:
 class TestTheCacheCannotStarveLiveKv:
     """Why no floor is held back for live KV.
 
-    `_fresh_block` raises when the pool is dry and nothing is evictable, and
+    A fresh block raises when the pool is dry and nothing is evictable, and
     the checkpoint cache shares that pool. These pin the three facts that keep
     the cache from ever taking it there, so that a future reader looking for a
     reserve finds the argument instead of re-inventing one.
@@ -4733,7 +4733,7 @@ class TestTheCacheCannotStarveLiveKv:
         A restore pin is the one thing that makes an image unspendable while
         allocation is running. Even with the whole cache pinned and the free
         list empty, the gate answers no and the request waits for the pass that
-        releases the pin -- `_fresh_block` is never reached.
+        releases the pin -- no fresh block is ever asked for.
         """
         bm, store = self._pool_of_three_with_one_checkpoint(pin=True)
         assert not store.has_available_units(1), "the cache is meant to be pinned"

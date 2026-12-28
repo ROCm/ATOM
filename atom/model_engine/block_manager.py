@@ -852,8 +852,8 @@ class BlockManager:
         if self.swa_checkpoints is not None:
             self.swa_checkpoints.unindex(h)
 
-    def _fresh_block(self) -> int:
-        """Take a block for content this step is about to compute.
+    def _require_page_unit(self) -> None:
+        """Make room for one fresh block, or raise.
 
         The raise is unreachable through `Scheduler` and the checkpoint cache
         cannot make it reachable: a READY unpinned checkpoint counts as
@@ -876,15 +876,19 @@ class BlockManager:
         """
         if not self._ensure_page_units(1):
             raise AssertionError("No PAGE unit available for a fresh KV block")
+
+    def _fresh_block(self) -> int:
+        """Take a block for content this step is about to compute.
+
+        `allocate` takes a prompt's blocks through `kv.append_fresh` instead,
+        which has to do for each what this does for one.
+        """
+        self._require_page_unit()
         block_id = self.kv.pop()
         self.kv.allocate(block_id)
         if self.swa is not None:
             self.swa.invalidate(block_id)
         return block_id
-
-    def _require_page_unit(self) -> None:
-        if not self._ensure_page_units(1):
-            raise AssertionError("No PAGE unit available for a fresh KV block")
 
     def disown_claimed_prefix(self, seq: Sequence, keep_blocks: int = 0) -> bool:
         """Make this seq's claimed canonical prefix private, in place.

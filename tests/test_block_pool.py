@@ -180,6 +180,18 @@ class TestHandOutOrder:
         assert [pool.pop() for _ in range(4)] == [0, 1, 2, 3]
 
 
+class TestAppendFresh:
+    def test_a_dry_pool_raises_and_keeps_what_it_took(self):
+        """The unit check answers for the caller; the pool still refuses to
+        hand out a block it does not have."""
+        pool = BlockPool(4)
+        table = array.array("i")
+        with pytest.raises(AssertionError, match="No free blocks"):
+            pool.append_fresh(table, 5, lambda: None)
+        assert list(table) == [0, 1, 2, 3]
+        assert all(pool.blocks[i].ref_count == 1 for i in table)
+
+
 class TestRetiringTheTopBlock:
     def test_a_vacant_top_costs_nothing(self):
         pool = BlockPool(num_blocks=3)
