@@ -31,8 +31,8 @@ from atomrl.draft_trainer import (
     PolicyWeightProvider,
     _stable_checkpoint_identity,
 )
+from atomrl.lumen.models.utils import sha256_file
 from atomrl.models.qwen3_dspark import Qwen3DSparkModel
-from atomrl.utils.checkpoint import sha256_file
 from atomrl.workers.actor_worker import AtomActorWorker
 
 from tests.unit.optimizer_manager_loader import load_optimizer_manager
@@ -791,3 +791,43 @@ def test_plain_run_checkpoint_resumes_into_cotraining_as_policy_only(
 
     assert "legacy policy-only checkpoint" in caplog.text
     assert worker._draft_trainer.completed_steps == 0
+
+
+def test_commit_listing_a_draft_manifest_without_draft_files_is_refused(
+    tmp_path, monkeypatch
+):
+    # The mirror of the plain-run case: the commit says a draft was saved, so
+    # missing draft files are damage, not a legacy policy-only checkpoint.
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    worker.world_size = 1
+    worker._draft_trainer = _trainer()
+    module = nn.Linear(2, 2)
+    worker._engine = SimpleNamespace(module=module, optimizer=None, lr_scheduler=None)
+    model_path = tmp_path / "model_world_size_1_rank_0.pt"
+    extra_path = tmp_path / "extra_state_world_size_1_rank_0.pt"
+    torch.save(module.state_dict(), model_path)
+    torch.save({"global_step": 9, "lr_scheduler": None, "rng": {}}, extra_path)
+    torch.save(
+        {
+            "version": 1,
+            "global_step": 9,
+            "world_size": 1,
+            "rank": 0,
+            "policy_files": [
+                {
+                    "filename": item.name,
+                    "size": item.stat().st_size,
+                    "sha256": sha256_file(item),
+                }
+                for item in (model_path, extra_path)
+            ],
+            "draft_manifest": {"filename": "draft.json", "size": 1, "sha256": "0"},
+        },
+        tmp_path / "actor_commit_world_size_1_rank_0.pt",
+    )
+    monkeypatch.setenv("ATOMRL_CHECKPOINT_FORMAT", "rank_local")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with pytest.raises(FileNotFoundError, match="draft manifest but the draft"):
+        worker.load_checkpoint(str(tmp_path))

@@ -709,6 +709,13 @@ class RLTrainer:
                 "policy.training.sampled_logprob_vocab_size="
                 f"{configured} does not match tokenizer vocabulary {vocab_size}"
             )
+        if configured and self._gen_backend != "atom":
+            raise ValueError(
+                "policy.training.sampled_logprob_vocab_size="
+                f"{configured} masks the padded vocabulary tail, which only the "
+                f"ATOM rollout engine blanks; got generation_backend="
+                f"{self._gen_backend!r}. Leave it at 0."
+            )
         # Only the ATOM rollout engine blanks the padded vocabulary tail
         # (``true_vocab_size``); other backends sample from the full logits, so
         # masking the trainer would make it disagree with them. The config
@@ -4763,7 +4770,7 @@ class RLTrainer:
         """Per-token log-probs, one sequence row at a time and each row chunked.
 
         The fp32 workspace is a few thousand rows of the vocabulary at a time,
-        never a whole row or batch. Scores over the vocabulary rollout sampled
+        never a whole batch (a row of up to 4096 tokens is one chunk). Scores over the vocabulary rollout sampled
         from (the full one when the rollout did not blank a padded tail).
         """
         from atomrl.engine.training.packing import chunked_sampled_token_log_probs

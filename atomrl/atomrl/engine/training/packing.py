@@ -326,9 +326,13 @@ def _sampled_logprob_settings(logits_width: int) -> tuple[bool, int, bool]:
 
 
 def sampled_token_log_softmax(
-    logits: torch.Tensor, *, temperature: float = 1.0
+    logits: torch.Tensor, *, temperature: float = 1.0, owned: bool = False
 ) -> torch.Tensor:
-    """Log-softmax with the same precision and effective vocabulary as rollout."""
+    """Log-softmax with the same precision and effective vocabulary as rollout.
+
+    ``owned``: ``logits`` is a private buffer the caller no longer needs, so a
+    masked run may blank its tail in place instead of cloning it.
+    """
     consistent, vocab_mask, use_masked_scoring = _sampled_logprob_settings(
         logits.shape[-1]
     )
@@ -336,10 +340,15 @@ def sampled_token_log_softmax(
     if temperature != 1.0:
         values = values / temperature
     if use_masked_scoring:
-        if values is logits:  # fp32 input, no scaling: never blank the caller's logits
+        if values is logits and not owned:  # never blank the caller's logits
             values = values.clone()
         values[..., vocab_mask:] = float("-inf")
     return F.log_softmax(values, dim=-1)
+
+
+def sampled_vocab_is_masked(logits_width: int) -> bool:
+    """Whether scoring over ``logits_width`` columns blanks a padded tail."""
+    return _sampled_logprob_settings(logits_width)[2]
 
 
 def sampled_token_log_probs(
@@ -357,20 +366,23 @@ def chunked_sampled_token_log_probs(
     temperature: float = 1.0,
     chunk_rows: int = 4096,
 ) -> torch.Tensor:
-    """No-grad ``log_softmax(logits)[labels]`` over the vocabulary rollout sampled from.
+    """``log_softmax(logits)[labels]`` over the vocabulary rollout sampled from.
 
-    ``logits`` is ``[R, V]`` and ``labels`` ``[R]``. The fp32 workspace is
-    ``chunk_rows x V`` at a time, where :func:`sampled_token_log_probs` upcasts
-    and normalizes all ``R`` rows at once: use this for a whole batch of rows.
+    ``logits`` is ``[R, V]`` and ``labels`` ``[R]``. Differentiable (only the
+    input and one log-sum-exp per row are saved, the softmax is recomputed per
+    chunk in backward); a caller that does not need the gradient runs it under
+    ``torch.no_grad()``. The fp32 workspace is ``chunk_rows x V`` at a time,
+    where :func:`sampled_token_log_probs` upcasts and normalizes all ``R`` rows
+    at once: use this for many rows. A row count up to ``chunk_rows`` is one
+    chunk.
     """
-    with torch.no_grad():
-        return selected_log_probs(
-            logits,
-            labels.unsqueeze(-1),
-            vocab_size=None,
-            temperature=temperature,
-            chunk_rows=chunk_rows,
-        ).squeeze(-1)
+    return selected_log_probs(
+        logits,
+        labels.unsqueeze(-1),
+        vocab_size=None,
+        temperature=temperature,
+        chunk_rows=chunk_rows,
+    ).squeeze(-1)
 
 
 def packed_token_log_probs(

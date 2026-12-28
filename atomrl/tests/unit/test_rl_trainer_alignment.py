@@ -89,6 +89,27 @@ def test_configure_tokenizer_propagates_sampled_logprob_vocab(
         packing.reset_env_cache()
 
 
+@pytest.mark.parametrize("backend", ["vllm", "hf"])
+def test_explicit_vocab_mask_is_refused_without_the_atom_backend(backend) -> None:
+    class Tokenizer:
+        pad_token = "<pad>"
+        padding_side = "right"
+
+        def __len__(self):
+            return 248077
+
+    trainer = object.__new__(RLTrainer)
+    trainer._gen_backend = backend
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(
+            training=SimpleNamespace(sampled_logprob_vocab_size=248077)
+        )
+    )
+
+    with pytest.raises(ValueError, match="only the ATOM rollout engine"):
+        trainer._configure_tokenizer(Tokenizer())
+
+
 def _cleanup_trainer(**overrides) -> RLTrainer:
     trainer = object.__new__(RLTrainer)
     defaults = {

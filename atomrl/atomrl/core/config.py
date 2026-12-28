@@ -459,7 +459,10 @@ class TrainingConfig:
     megatron_cfg: MegatronConfig = field(default_factory=MegatronConfig)
     fsdp_cfg: dict | None = None
     # Real tokenizer vocabulary used to normalize sampled-token log-probabilities.
-    # 0 means derive it from the policy tokenizer before workers are launched.
+    # Only the ATOM rollout backend blanks the padded lm_head tail, so only it
+    # sets this: 0 means "derive it from the policy tokenizer before workers are
+    # launched" with ``generation_backend='atom'`` and "do not mask" with any
+    # other backend, which refuses a non-zero value.
     sampled_logprob_vocab_size: int = 0
     # Compute (forward/backward) dtype used by FSDP2 MixedPrecisionPolicy
     # param_dtype. The optimizer ALWAYS keeps FP32 master weights + Adam
@@ -1217,9 +1220,10 @@ class CriticConfig:
 class CheckpointConfig:
     checkpoint_dir: str = "results/default"
     save_steps: int = 50
-    # Checkpoints kept. A save prunes down to ``limit - 1`` first (never below
-    # one committed checkpoint), so peak disk is ``limit`` checkpoints, except
-    # at 1, where the previous one stays until the new one has committed: two.
+    # Checkpoints kept. A save prunes down to ``limit - 1`` first, so peak disk
+    # is ``limit`` checkpoints. On the Ray-controller path it never prunes below
+    # one committed checkpoint, so at 1 the previous one stays until the new one
+    # has committed (peak two); the single-process path prunes to 0 first.
     save_total_limit: int = 3
     resume: bool = True
 

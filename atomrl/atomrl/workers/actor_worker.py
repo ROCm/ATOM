@@ -44,12 +44,12 @@ from atomrl.insight.api.stages import (
     STAGE_UPDATE_ACTOR,
     STAGE_UPDATE_WEIGHTS,
 )
+from atomrl.lumen.models.utils import sha256_file
 from atomrl.moe.r3_scope import assert_supported_r3, r3_fields_from_config
 from atomrl.utils.checkpoint import (
     checkpoint_rank_phases,
     create_checkpoint_control_group,
     run_checkpoint_phase,
-    sha256_file,
 )
 
 # base_worker must be imported before torch so that HIP_VISIBLE_DEVICES
@@ -2098,6 +2098,7 @@ class AtomActorWorker(BaseWorker):
         def _preflight_draft_state() -> None:
             nonlocal committed_global_step, legacy_policy_only, validated_draft
             commit_path = path / f"actor_commit_world_size_{world}_rank_{rank}.pt"
+            draft_metadata = None
             if commit_path.is_file():
                 commit = torch.load(commit_path, map_location="cpu", weights_only=False)
                 if (
@@ -2210,6 +2211,12 @@ class AtomActorWorker(BaseWorker):
                 raise FileNotFoundError(
                     "distributed online-draft checkpoint is missing; refusing "
                     "to resume policy weights with a freshly initialized draft"
+                )
+            elif draft_metadata is not None:
+                raise FileNotFoundError(
+                    "actor checkpoint commit lists a draft manifest but the "
+                    "draft checkpoint files are missing; refusing to resume "
+                    "policy weights with a freshly initialized draft"
                 )
             else:
                 legacy_policy_only = True

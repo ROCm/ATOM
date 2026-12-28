@@ -63,7 +63,7 @@ class RefPolicyWorker(BaseWorker):
         with torch.no_grad():
             logits = self._model(input_ids)
             targets = input_ids[:, 1:]
-            # One row at a time, each in row chunks: a whole-batch fp32
+            # One row at a time, each in 4096-row chunks: a whole-batch fp32
             # log-softmax would hold several vocab-sized copies of the batch.
             token_log_probs = torch.stack(
                 [

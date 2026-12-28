@@ -19,7 +19,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from atomrl.utils.checkpoint import sha256_file
+from atomrl.lumen.models.utils import sha256_file
 
 logger = logging.getLogger(__name__)
 

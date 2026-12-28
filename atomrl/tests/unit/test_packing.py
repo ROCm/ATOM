@@ -609,3 +609,46 @@ def test_packing_context_defers_the_host_copy_of_the_boundaries():
     finally:
         packing.clear_packing_context()
     assert packing._boundaries() == ()
+
+
+@pytest.mark.parametrize("mask", ["0", "5"])
+def test_fused_token_log_probs_keeps_its_gradient(monkeypatch, mask):
+    # AsyncRLTrainer._train_step backprops through these log-probs.
+    from atomrl.trainer.rl_trainer import RLTrainer
+
+    monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", mask)
+    packing.reset_env_cache()
+    try:
+        torch.manual_seed(0)
+        logits = torch.randn(2, 5, 8, requires_grad=True)
+        ids = torch.randint(0, 5, (2, 5))
+        out = RLTrainer._fused_token_log_probs(logits, ids)
+        assert out.requires_grad
+        out.sum().backward()
+        width = int(mask) or 8
+        reference = torch.log_softmax(logits[:, :-1, :width].detach(), -1).gather(
+            -1, ids[:, 1:, None]
+        )[..., 0]
+        torch.testing.assert_close(out.detach(), reference)
+        assert logits.grad is not None and logits.grad.abs().sum() > 0
+        assert logits.grad[:, :, width:].abs().sum() == 0
+    finally:
+        packing.reset_env_cache()
+
+
+def test_megatron_no_grad_entropy_is_unchanged_without_a_mask(monkeypatch):
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+
+    monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "0")
+    packing.reset_env_cache()
+    try:
+        torch.manual_seed(0)
+        logits = torch.randn(4, 8).bfloat16()
+        ids = torch.tensor([1, 2, 3, 4])
+        engine = SimpleNamespace(_logprob_chunk_size=3)
+        lp, ent = MegatronBaseEngine._logprob_entropy_nograd(engine, logits, ids, True)
+        lsm = torch.log_softmax(logits.float(), -1)
+        torch.testing.assert_close(lp, lsm.gather(-1, ids[:, None])[:, 0])
+        torch.testing.assert_close(ent, -(lsm.exp() * lsm).sum(-1))
+    finally:
+        packing.reset_env_cache()

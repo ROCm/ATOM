@@ -38,6 +38,7 @@ from atomrl.engine.training.base_engine import BaseEngine
 from atomrl.engine.training.bridges.gpt import GPTDims
 from atomrl.engine.training.packing import (
     sampled_token_log_softmax,
+    sampled_vocab_is_masked,
     selected_log_probs,
 )
 
@@ -595,15 +596,21 @@ class MegatronBaseEngine(BaseEngine):
             # The same vocabulary the train-step log-probs (``selected_log_probs``)
             # score over: the padded tail rollout never sampled from is blanked
             # on every side of the PPO ratio and the KL.
+            chunk = logits[s : s + cs]
+            # fp32 for the normalizer; a bf16 slice's upcast is a private buffer
+            # the op may blank in place, an fp32 one is the caller's own logits.
             lsm = sampled_token_log_softmax(
-                logits[s : s + cs].float(), temperature=temperature
+                chunk.float(),
+                temperature=temperature,
+                owned=chunk.dtype != torch.float32,
             )
             lps.append(lsm.gather(-1, targets[s : s + cs].view(-1, 1)).squeeze(-1))
             if want_entropy:
-                # A blanked column has probability 0: its 0 * -inf term is 0.
-                ents.append(
-                    -(lsm.exp() * lsm.masked_fill(lsm == -math.inf, 0.0)).sum(-1)
-                )
+                term = lsm.exp().mul_(lsm)
+                if sampled_vocab_is_masked(lsm.shape[-1]):
+                    # A blanked column has probability 0: its 0 * -inf is 0.
+                    term.nan_to_num_(nan=0.0)
+                ents.append(-term.sum(-1))
         lp = torch.cat(lps, dim=0)
         ent = torch.cat(ents, dim=0) if want_entropy else None
         return lp, ent
