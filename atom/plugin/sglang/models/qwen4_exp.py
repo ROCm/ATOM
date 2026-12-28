@@ -20,6 +20,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig as SGLangQuantizationConfig,
@@ -28,12 +29,17 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
 from atom.model_loader.loader import WeightsMapper
 from atom.model_ops.qwen4_exp.sp_sdma import get_sdma_collectives
 from atom.plugin.sglang.attention_backend.attention_gdn import SGLangGDNForwardContext
+from atom.plugin.sglang.models.base_model_wrapper import (
+    LogitsHeadAdapter,
+    sglang_calls_adapters,
+)
 from atom.plugin.sglang.qwen4_exp_bridge import (
     qwen4_exp_metadata_from_forward_batch,
 )
@@ -227,6 +233,58 @@ def _should_embed_mm(forward_batch: ForwardBatch) -> bool:
         return bool(contains())
     mm_inputs = getattr(forward_batch, "mm_inputs", None)
     return bool(mm_inputs) and any(item is not None for item in mm_inputs)
+
+
+class _LocalLogitsHead(LogitsHeadAdapter):
+    """ATOM's ``lm_head``, which SGLang calls for ``ParallelLMHead.local_logits``.
+
+    SGLang's own ``torch.matmul`` never reaches AITER's tuned GEMM dispatch. The logits
+    are this rank's vocab shard, as before, so SGLang still all-gathers them over TP.
+    Every other attribute is the wrapped head's.
+    """
+
+    def __init__(self, lm_head: nn.Module) -> None:
+        self._lm_head = lm_head
+
+    def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        head = self._lm_head
+        return head.local_logits(hidden_states.to(head.weight.dtype))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lm_head, name)
+
+
+def qwen4_exp_logits_head(
+    lm_head: nn.Module, logits_processor: LogitsProcessor, forward_batch: ForwardBatch
+) -> Any:
+    """The head to pass to ``logits_processor`` for the target's or the draft's.
+
+    ``_LocalLogitsHead`` on 80-CU gfx942 (MI308X) while SGLang warms up and records the
+    CUDA graph of a decode, verify or draft step. SGLang keeps its own
+    ``hidden @ weight.T``
+
+    - for an eager step, such as a prefill: ``tgemm``'s dispatch takes more host time
+      than ``torch.matmul``;
+    - on other GPUs: only MI308X has been measured;
+    - for FP32 logits, an RL on-policy target and a head with a bias, which it leaves
+      out;
+    - if its source no longer has the rule that calls an adapter.
+    """
+    if (
+        not get_is_capture_mode()
+        # Not is_extend(), which is also true for a verify. A breakable prefill graph
+        # projects eagerly, and is in capture mode when it is replayed.
+        or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        or logits_processor.use_fp32_lm_head
+        or logits_processor.use_fp32_lm_head_output
+        or logits_processor.rl_on_policy_target is not None
+        or lm_head.bias is not None
+        or get_gfx_runtime() != "gfx942"
+        or get_cu_num() != 80
+        or not sglang_calls_adapters(type(logits_processor))
+    ):
+        return lm_head
+    return _LocalLogitsHead(lm_head)
 
 
 class Qwen4ExpForConditionalGeneration(nn.Module):
@@ -467,20 +525,23 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
         if not self.pp_group.is_last_rank:
             return hidden
+        lm_head = qwen4_exp_logits_head(
+            self.lm_head, self.logits_processor, forward_batch
+        )
         # Speculative target exports flattened HC into EAGLE via
         # hidden_states_before_norm. Logits still mix first (same as Native
-        # compute_logits), so the existing ParallelLMHead path is unchanged.
+        # compute_logits).
         if torch.is_tensor(hidden) and hidden.ndim == 3:
             flat = flatten_qwen4_exp_hc(hidden)
             mixed, _ = self.model.hyper_connection_mixer.mix(flat)
             return self.logits_processor(
                 input_ids,
                 mixed,
-                self.lm_head,
+                lm_head,
                 forward_batch,
                 hidden_states_before_norm=flat,
             )
-        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+        return self.logits_processor(input_ids, hidden, lm_head, forward_batch)
 
 
 # SGLang discovers this module's EntryClass. Checkpoint architectures field

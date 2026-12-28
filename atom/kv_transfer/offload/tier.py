@@ -230,3 +230,24 @@ class OffloadTierProfile:
         if loaded and self.lowers_hbm_hit_to_chunk:
             return max(local, chunk_floor(local, chunk) + loaded)
         return local + loaded
+
+
+@dataclass(frozen=True)
+class PoolSharing:
+    """What a KV connector whose DP ranks share their KV offers DP routing
+    (`KVConnectorFactory.pool_sharing`), read once at startup from the leaf
+    that answers.
+
+    `session_migrate_margin`: how crowded a session's owner may get before the
+    session moves (`SessionPolicy._relieve`); None keeps sessions pinned.
+    `margin_key`: that setting's name, for messages. `copies`: a rank copies a
+    prefix it lacks from another rank's pool (umbp_pool), which shared-prefix
+    routing credits like a tier load. `tier`: the offload tier a moved
+    session's history loads from, for an offload Store that set the margin;
+    None where it is copied.
+    """
+
+    session_migrate_margin: float | None
+    margin_key: str
+    copies: bool = False
+    tier: OffloadTierProfile | None = None

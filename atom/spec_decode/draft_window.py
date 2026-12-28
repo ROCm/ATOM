@@ -8,7 +8,8 @@ logical block j of slot s at entry `1 + s * ring_blocks + j % ring_blocks`
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, replace
 from math import ceil
 from typing import Any
 
@@ -19,8 +20,37 @@ from atom.model_engine.per_request_state import StateRebuild
 # Draft architectures whose block pass reads its window from a known page:
 # the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page, the
 # Kimi-K3.1 draft on a 64-token `unified_attention` page of its ring
-# (`dspark_window_ring`, which a Kimi target keeps in its KDA state slot).
-_WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16, "K3DSparkGQASWAModel": 64}
+# (`dspark_window_ring`, which a Kimi target keeps in its KDA state slot);
+# Muse Spark's DFlash2 reads from the row itself (0), in the scheduler's blocks.
+_WINDOW_READ_PAGES = {
+    "DSparkMiniMaxDraftModel": 16,
+    "K3DSparkGQASWAModel": 64,
+    "DFlash2DraftModel": 0,
+}
+
+# Of those, the ones that keep the window as per-request state unless
+# `DSparkConfig.draft_window_state` says otherwise, when nothing refuses it.
+_WINDOW_STATE_DEFAULT = frozenset({"DFlash2DraftModel"})
+
+# Those whose KV connectors (offload tier, P/D) have been taught to move the ring.
+_WINDOW_CONNECTORS = frozenset({"DSparkMiniMaxDraftModel"})
+
+# Those whose ring only an offload tier's state tier moves (the Mooncake Store's):
+# P/D transports have not been taught Muse Spark's, and a pipeline's stages have not
+# been run with it.
+_WINDOW_OFFLOAD_ONLY = frozenset({"DFlash2DraftModel"})
+
+
+logger = logging.getLogger("atom")
+
+
+#: Ring entries a kept draft window holds past what a reader takes on either
+#: side of a P/D pair (`draft_window`), so a P/D producer takes the prompt-end
+#: anchor checkpoint from the forward that runs past it to the prompt's end
+#: instead of cutting the prefill onto the anchor and running the tail as a
+#: forward of its own (`BlockManager.late_anchor_tokens`). P and D derive the
+#: same ring geometry from it; other servers keep the plain ring.
+LATE_ANCHOR_BLOCKS = 2
 
 
 @dataclass(frozen=True)
@@ -31,6 +61,15 @@ class DraftWindow:
     read_page: int  # a row's read starts on this page, up to page - 1 earlier
     lookahead: int  # rows past the anchor a step writes (block, verify)
     block_size: int  # tokens per ring entry, the scheduler's block
+    by_default: bool = False  # kept as state unless `draft_window_state` is False
+    # Entries past what a reader takes: `LATE_ANCHOR_BLOCKS` for a kept ring
+    # on a P/D pair, 0 elsewhere (`draft_window`).
+    extra_blocks: int = 0
+
+    @property
+    def read_pages(self) -> int:
+        """Tokens of the page the draft's cache is read in."""
+        return self.read_page or self.block_size
 
     @property
     def read_tokens(self) -> int:
@@ -40,8 +79,38 @@ class DraftWindow:
 
     @property
     def ring_blocks(self) -> int:
-        """Entries a request's ring holds: what a reader takes."""
-        return ceil(self.read_tokens / self.block_size)
+        """Entries a request's ring holds: what a reader takes, plus
+        `extra_blocks`."""
+        return ceil(self.read_tokens / self.block_size) + self.extra_blocks
+
+    @property
+    def read_back_tokens(self) -> int:
+        """Rows before a checkpoint position A that a resume from A reads: its
+        first row's window starts at `A - window + 1`, and its read starts on
+        the `read_page` holding that key. A checkpoint sits on a block
+        boundary, on the page grid where the block is a whole number of
+        pages, so the read goes back `window - 1` rounded up to a page; else
+        up to a page further."""
+        if self.read_page == 0:
+            return self.window - 1
+        if self.block_size % self.read_page == 0:
+            return ceil((self.window - 1) / self.read_page) * self.read_page
+        return self.window + self.read_page - 1
+
+    @property
+    def late_anchor_tokens(self) -> int:
+        """How far past a checkpoint position A a forward may run with the ring
+        still holding every row a resume from A reads. A resume reads
+        `read_back_tokens` rows back from A; a forward ending at E has written
+        rows up to E + `lookahead` (its block and verify rows), each over the
+        row `ring_tokens` earlier. So the ring at E holds
+        `[A - read_back_tokens, A)` whole while
+        `E - A <= ring_tokens - read_back_tokens - lookahead`; the rows it
+        holds past A are rewritten by the resume before any read reaches them.
+        0 without extra blocks: only a forward ending on A takes it."""
+        if not self.extra_blocks:
+            return 0
+        return max(0, self.ring_tokens - self.read_back_tokens - self.lookahead)
 
     @property
     def ring_tokens(self) -> int:
@@ -117,7 +186,8 @@ def windowed_draft(config: Any) -> DraftWindow | None:
     # The draft's architecture is the gate: every one in the table is DSpark.
     draft = spec.draft_model_hf_config
     architectures = getattr(draft, "architectures", None) or ()
-    page = _WINDOW_READ_PAGES.get(architectures[0] if architectures else None)
+    arch = architectures[0] if architectures else None
+    page = _WINDOW_READ_PAGES.get(arch)
     window = int(getattr(draft, "sliding_window", None) or 0)
     if page is None or window <= 0:
         return None
@@ -126,6 +196,7 @@ def windowed_draft(config: Any) -> DraftWindow | None:
         read_page=page,
         lookahead=2 * int(spec.num_speculative_tokens),
         block_size=int(config.kv_cache_block_size),
+        by_default=arch in _WINDOW_STATE_DEFAULT,
     )
 
 
@@ -133,27 +204,90 @@ def draft_window(config: Any) -> DraftWindow | None:
     """`config`'s draft window when `DSparkConfig.draft_window_state` keeps it as
     per-request state; None where the draft keeps its pages. Config only, so the
     API process can ask before any runner exists; `draft_window_refusal` turned
-    away at startup what cannot keep it."""
+    away at startup what cannot keep it. Unset, a draft that keeps its window by
+    default does so where nothing refuses it."""
     window = windowed_draft(config)
-    if window is None or not config.dspark.draft_window_state:
+    if window is None:
         return None
-    return window
+    state = config.dspark.draft_window_state
+    if state is None:
+        # Not under data-parallel attention: each rank would keep rings for its own
+        # requests, which no run has covered, so it keeps pages unless asked.
+        state = (
+            window.by_default
+            and not config.enable_dp_attention
+            and draft_window_refusal(config) is None
+        )
+    if not state:
+        return None
+    # The late anchor's blocks on both sides of a P/D pair (any P/D transport,
+    # whatever its role), so their ring geometry agrees; only the producer
+    # files the anchor (`state_rebuild`). A standalone or offload-only server
+    # keeps the plain ring.
+    from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+
+    roles = pd_roles(config)
+    if not (roles.producer or roles.consumer):
+        return window
+    return replace(window, extra_blocks=LATE_ANCHOR_BLOCKS)
 
 
-def state_rebuild(config: Any) -> StateRebuild:
+def state_rebuild(config: Any) -> StateRebuild | None:
     """How a prefill rebuilds the ring on a fresh slot, for a config that keeps
     it (`per_request_state.state_rebuild`): it holds the last `ring_tokens`
-    positions, and a resume from a checkpoint reads exactly the draft's
-    `window` rows back, a checkpoint sitting on a block boundary, which is on
-    the `read_page` grid."""
+    positions, and a resume from a checkpoint needs the draft's `window` rows
+    back (`resume_read_tokens`); its reads reach `read_back_tokens` back, the
+    window less one rounded up to the read page, which `late_anchor_tokens`
+    keeps. Late anchors are filed only by a P/D producer (the
+    prompt-end cut they save is a forward of the prefill server's pipeline),
+    so only there `late_anchor_tokens` is the window's late window; 0
+    elsewhere, where every prefill is cut onto its anchor.
+
+    None for a draft in `_WINDOW_OFFLOAD_ONLY`: its ring keeps the
+    checkpoint-image resume path rather than the joint-boundary rebuild."""
+    from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+
     window = draft_window(config)
-    return StateRebuild(tokens=window.ring_tokens, resume_read_tokens=window.window)
+    if window is None:
+        return None
+    arch = config.speculative_config.draft_model_hf_config.architectures[0]
+    if arch in _WINDOW_OFFLOAD_ONLY:
+        return None
+    return StateRebuild(
+        tokens=window.ring_tokens,
+        resume_read_tokens=window.window,
+        late_anchor_tokens=(
+            window.late_anchor_tokens if pd_roles(config).producer else 0
+        ),
+    )
+
+
+# `Config.state_checkpoint_interval_tokens` and `--state-checkpoint-interval-tokens` default to this: a rung every 8192 tokens of context.
+_DEFAULT_CHECKPOINT_INTERVAL = 8192
+
+
+def ring_checkpoint_interval(config: Any, interval: int) -> int:
+    """`interval` (`Config.state_checkpoint_interval_tokens`), or -1 where it is still the default and the draft keeps its window as rings.
+
+    A ring's checkpoint is its whole window in the target's PAGE units (21 units, 11 MB, for Muse Spark at block 64 fp8), and the default ladder files one
+    every 8192 tokens of every prompt and cuts the prompt's prefill chunks to those positions: a 110k-token turn of a long conversation spends 13 of
+    them, each also a Store image. -1 keeps the two placements that are where such traffic resumes, the prompt's own end (its anchor) and the rung a
+    refused hit asks for. A value other than the default is the user's and stays (an explicit 8192 cannot be told from the default: ask for 8000 or 16384).
+    """
+    if interval == _DEFAULT_CHECKPOINT_INTERVAL and draft_window(config) is not None:
+        logger.info(
+            "draft window kept as rings: state checkpoints at prompts' ends and where a hit asks "
+            "(--state-checkpoint-interval-tokens -1), not every %d tokens",
+            interval,
+        )
+        return -1
+    return interval
 
 
 def draft_window_refusal(config: Any) -> str | None:
     """Why `config` cannot keep its draft's window as per-request state, or None."""
     if windowed_draft(config) is None:
-        return "needs a sliding-window DSpark draft (`_WINDOW_READ_PAGES`)"
+        return "needs a sliding-window DSpark draft (MiniMax-M3.1's, Muse Spark's)"
     from atom.spec_decode.dspark_window_ring import RING_HOST_MODEL_TYPES
     from atom.utils import get_hf_text_config
 
@@ -171,6 +305,31 @@ def draft_window_refusal(config: Any) -> str | None:
         KVConnectorFactory,
     )
 
+    arch = config.speculative_config.draft_model_hf_config.architectures[0]
+    leaves = KVConnectorFactory.leaf_connectors(config)
+    if arch in _WINDOW_OFFLOAD_ONLY:
+        if leaves is None:
+            return f"{arch}'s ring cannot be moved by a transport whose topology is unparsed"
+        moved = [
+            name
+            for name, _ in leaves
+            if not KVConnectorFactory.is_offload_backend(name)
+        ]
+        if moved:
+            return (
+                f"{arch}'s ring moves through an offload tier's state tier (the "
+                f"Mooncake Store), not P/D over {moved[0]}; run without it"
+            )
+        if leaves and int(getattr(config, "pipeline_parallel_size", 1) or 1) > 1:
+            return (
+                f"{arch}'s ring is moved with its KV by one pipeline stage only; "
+                "run the offload tier without pipeline parallelism"
+            )
+    elif arch not in _WINDOW_CONNECTORS and (leaves is None or leaves):
+        return (
+            f"{arch}'s KV connectors do not move the ring; run without an "
+            "offload tier or P/D"
+        )
     if not KVConnectorFactory.topology_keeps_draft_window_state(config):
         unmoved = [
             name
@@ -192,9 +351,13 @@ def draft_window_refusal(config: Any) -> str | None:
         not KVConnectorFactory.is_offload_backend(name)
         for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
     )
-    if transfers and config.tensor_parallel_size > heads:
+    # DP attention (DEP) runs every engine at TP1 (`engine_core_mgr` rewrites
+    # `tensor_parallel_size` after this check): each rank holds every draft head
+    # and takes the producer's ring whole.
+    tp = 1 if config.enable_dp_attention else config.tensor_parallel_size
+    if transfers and tp > heads:
         return (
-            f"TP {config.tensor_parallel_size} replicates the draft's {heads} KV "
+            f"TP {tp} replicates the draft's {heads} KV "
             "heads, which the ring's P/D slot transfer does not describe"
         )
     return None
@@ -204,6 +367,7 @@ __all__ = [
     "DraftWindow",
     "draft_window",
     "draft_window_refusal",
+    "ring_checkpoint_interval",
     "state_rebuild",
     "windowed_draft",
 ]

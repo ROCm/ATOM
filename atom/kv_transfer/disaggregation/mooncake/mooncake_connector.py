@@ -62,6 +62,7 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
     LandingReceiver,
 )
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
+from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
     producer_chunked_transfer,
@@ -445,6 +446,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self.is_producer = (
             kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
         )
+        set_pd_admission_hooks(self)
+        # Marked aborted in place (`take_aborted_waiting`).
+        self._aborted_waiting: list[Sequence] = []
         self.handshake_port = get_open_port()
         self.base_handshake_port = kv_transfer_config.get(
             "handshake_port", DEFAULT_HANDSHAKE_PORT
@@ -1195,9 +1199,14 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         )
         seq.status = SequenceStatus.ABORTED
         seq.leave_reason = "aborted"
+        self._aborted_waiting.append(seq)
         self.request_finished(seq)
         self._pending_chunked_admissions.pop(seq.id, None)
         return True
+
+    def take_aborted_waiting(self) -> list[Sequence]:
+        aborted, self._aborted_waiting = self._aborted_waiting, []
+        return aborted
 
     def source_blocks_released(self, seq: Sequence) -> None:
         """No block-lifetime state remains after the send claim is retired."""
@@ -1220,6 +1229,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                     else:
                         # Retired IDs cannot authorize a new source allocation.
                         seq.status = SequenceStatus.ABORTED
+                        self._aborted_waiting.append(seq)
                 elif source is not None and not completion.succeeded:
                     # Allocated before D, and the worker has since retired the
                     # transfer (e.g. it expired D's write request as an orphan
@@ -1238,6 +1248,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                         source.id,
                     )
                     source.status = SequenceStatus.ABORTED
+                    self._aborted_waiting.append(source)
                 output.connector_completions.discard(completion)
         for req_id, handoff in output.received_handoffs.items():
             seq = self._chunked_receiving.pop(req_id, None)

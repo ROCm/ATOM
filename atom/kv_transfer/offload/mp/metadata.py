@@ -14,7 +14,7 @@ from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens, TokenPrefi
 class MPReqMeta(LMCacheReqMeta):
     """Tokens are shipped incrementally (or as chunk hashes) before submission."""
 
-    token_ids: list[int] | ShippedTokens | TokenPrefix | HashedPrompt
+    token_ids: ShippedTokens | TokenPrefix | HashedPrompt
 
 
 class MPOffloadMetadata(LMCacheOffloadMetadata):

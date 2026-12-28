@@ -388,8 +388,15 @@ class DraftKvBuilder(PoolRowsMixin):
             layer_num=module.layer_num,
             k_cache=k_cache,
             v_cache=v_cache,
-            k_scale=getattr(module, "k_scale", None),
-            v_scale=getattr(module, "v_scale", None),
+            # Per-tensor scales are immutable model constants. The compute
+            # module keeps them, while a serialized KV page owns only its
+            # per-page data, including scale planes on layouts that have them.
+            k_scale=(
+                None if self._kv_scale is not None else getattr(module, "k_scale", None)
+            ),
+            v_scale=(
+                None if self._kv_scale is not None else getattr(module, "v_scale", None)
+            ),
         )
 
     def get_kv_transfer_tensors(self):

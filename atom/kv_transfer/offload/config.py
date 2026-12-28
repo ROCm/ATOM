@@ -24,6 +24,7 @@ from typing import Any
 
 import torch
 
+from atom.model_engine.muse_admission_policy import is_muse_spark
 from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_page_segments
 from atom.utils import envs, get_hf_text_config
 from atom.utils.selector import Family, attn_family
@@ -41,6 +42,7 @@ _OFFLOAD_LAYOUT_ALIASES = {
     "qwen": "qwen",
     "m3": "m3",
     "dsv41": "dsv41",
+    "muse": "muse",
     # Compatibility with the names used while the layout split was developed.
     "terminal_unit": "hybrid",
     "page_slot": "hybrid",
@@ -69,12 +71,13 @@ _HF_INTEGER_GEOMETRY_FIELDS = frozenset(_HF_PAGE_FIELDS) - {
 # Layouts that own a tier for a model's per-request *recurrent* state.
 # `kimi_k3` is the kimi_linear KDA state; `qwen` is the same tier over a GDN
 # PAGE image; `dsv41` is DeepSeek-V4.1's CSA2 window rings, compressor rings
-# and Engram cursor. `hybrid` (DSV4 sparse-attention checkpoints) is not
+# and Engram cursor; `muse` is Muse Spark's draft window kept as rings.
+# `hybrid` (DSV4 sparse-attention checkpoints) is not
 # recurrent-state and dense<->hybrid is a legitimate operator override for
 # namespace separation. An explicit `offload_layout` override may not
 # downgrade a recurrent-state model to a layout that owns no tier for it
 # (silent wrong output) -- see `select_offload_layout`.
-_STATE_OWNING_LAYOUTS = frozenset({"kimi_k3", "qwen", "dsv41"})
+_STATE_OWNING_LAYOUTS = frozenset({"kimi_k3", "qwen", "dsv41", "muse"})
 
 
 logger = logging.getLogger("atom")
@@ -188,6 +191,14 @@ def select_offload_layout(config) -> str:
             f"lmcache_offload: offload_layout={override!r} is DeepSeek-V4.1's "
             f"layout; this model resolves to {natural!r}. Drop the override."
         )
+    # `muse` names Muse Spark's PAGEs with its draft ring: a server whose draft
+    # keeps pages would store them under the ring's namespace.
+    if mapped == "muse" and natural != "muse":
+        raise ValueError(
+            f"lmcache_offload: offload_layout={override!r} is Muse Spark's layout "
+            f"for a draft window kept as rings; this server resolves to "
+            f"{natural!r}. Drop the override."
+        )
     return mapped
 
 
@@ -210,6 +221,16 @@ def _layout_from_model(config) -> str:
     # below because M3 is identified by architecture name, not model_type family.
     if _is_minimax_m3(hf_config):
         return "m3"
+    # Muse Spark's DFlash2 draft keeps its window as pages (the dense layout,
+    # below, as before) or as per-request rings (a state the draft owns,
+    # `spec_decode.draft_window`). A ring is no page: the PAGE codec drops it and
+    # the state tier moves it. `dense` would offload KV without the window the
+    # draft reads, so a hit would draft from nothing.
+    if is_muse_spark(hf_config):
+        from atom.model_engine.per_request_state import holds_per_request_state
+
+        if holds_per_request_state(config):
+            return "muse"
     # Resolve the family off the *text* config, exactly as the model-side
     # predicate this mirrors does (`attn_family(hf_text_config)`, which the
     # backend selector runs). Qwen3.5's GDN types (`qwen3_5_text`,
@@ -384,7 +405,19 @@ def build_page_namespace(
         "hybrid": "dsv4-page-regions",
         "dsv41": "dsv4-page-regions",
         "m3": "m3-page-regions",
+        "muse": "muse-page-regions",
     }.get(layout, "dense-opaque-block")
+    if kv_dtype == "fp8" and getattr(get_hf_text_config(hf), "model_type", "") in (
+        "muse_spark_text",
+        "muse_spark",
+    ):
+        # The draft kept as rings leaves its pages out of the PAGE regions:
+        # another layout, another namespace.
+        page_mode = (
+            "muse-ring-e4m3fn-unit-bf16-draft-v1"
+            if layout == "muse"
+            else "dense-muse-e4m3fn-unit-bf16-draft-v1"
+        )
     if layout == "dsv41" and kv_dtype in ("fp4", "fp8"):
         # Quantized V4.1 now stores contiguous data/scale planes instead of
         # interleaved rows. Equal-size old PAGE objects must miss even when

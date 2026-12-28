@@ -50,8 +50,9 @@ from atom.model_ops.spec_sampling.verify.renorm import (
 )
 from atom.mono.device.ops import SUPPORTED_WAVE_SIZES, WAVE32, WAVE64
 
-#: The vocabularies the verify serves (DeepSeek-V3 / V4.1, Kimi-K3).
-VOCAB_SIZES = (129280, 163840)
+#: The vocabularies the verify serves (DeepSeek-V3 / V4.1, Kimi-K3,
+#: MiniMax-M3.1).
+VOCAB_SIZES = (129280, 163840, 200064)
 #: Drafts a step verifies, up to the sequential drafters' default bound.
 SPEC_STEPS = range(1, 9)
 #: int32 or int64 input ids.

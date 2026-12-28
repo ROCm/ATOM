@@ -100,6 +100,10 @@ class StepKernels:
         self._held[step] = held
         return True
 
+    def __contains__(self, step: Hashable) -> bool:
+        """Whether every rank already holds this step. Never starts a collective."""
+        return step in self._held
+
     def __getitem__(self, step) -> StepLaunchers:
         return self._held[step]
 

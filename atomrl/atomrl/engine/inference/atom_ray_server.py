@@ -702,7 +702,17 @@ class ATOMRayServer:
                     if metadata["is_last"]:
                         return
 
-            self.engine.load_weights(weights(), mode="shm")
+            # The sender grows the bucket to fit its largest tensor. ATOM
+            # repacks it in a second SHM segment sized in whole MiB.
+            bucket_bytes = int(comm_metadata.get("size", shm.buf.nbytes))
+            self.engine.load_weights(
+                weights(),
+                bucket_size_mb=(bucket_bytes + (1 << 20) - 1) >> 20,
+                mode="shm",
+            )
+            # The sender waits for a reply even on the final bucket. Only let
+            # it release the shared buffer after the engine has consumed it.
+            socket.send(b"")
         finally:
             if shm is not None:
                 shm.close()
@@ -821,16 +831,9 @@ class ATOMRayServer:
         saying so. Checked before the rendezvous because a missing device here
         would otherwise surface as all nine ranks hanging for the full timeout.
         """
-        from pathlib import Path
+        from atomrl.utils.ib_devices import require_rdma
 
-        uverbs = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        if not uverbs or not (Path("/sys/class/infiniband") / hca).exists():
-            raise RuntimeError(
-                f"RDMA unavailable in ATOM rollout container: "
-                f"uverbs={[p.name for p in uverbs]}, hca={hca!r}"
-            )
-        if os.environ.get("NCCL_IB_DISABLE", "0") == "1":
-            raise RuntimeError("NCCL_IB_DISABLE=1 would force Socket transport")
+        uverbs = require_rdma(hca, "ATOM rollout container")
         return {
             "replica": self.replica_rank,
             "interface": interface,
@@ -1154,6 +1157,14 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                 "disable_custom_all_reduce",
                 disable_custom_ar in ("1", "true", "True"),
             )
+            if atom_tp > 1:
+                # Forward the driver's choice even when custom all-reduce is on.
+                # Without its communicator, default to RCCL for all-gather too.
+                gather_key = "ATOM_USE_CUSTOM_ALL_GATHER"
+                if gather_key in os.environ:
+                    env_vars[gather_key] = os.environ[gather_key]
+                elif engine_kwargs["disable_custom_all_reduce"]:
+                    env_vars[gather_key] = "0"
 
             _dbg = os.environ.get("ATOMRL_DEBUG", "0") in ("1", "true", "True")
             if _dbg:
@@ -1197,17 +1208,31 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             "0" if dynamo_required else "<inherited>",
             os.environ.get("TORCHDYNAMO_DISABLE", "<unset>"),
         )
-        for i, s in enumerate(self.servers):
-            ray.get(s.launch.remote())
-            logger.info(
-                "ATOMReplicaManager: replica %d/%d launched.", i + 1, num_replicas
-            )
+        self._launch_servers()
         logger.info(
             "ATOMReplicaManager: launched %d colocated rollout replicas (atom_tp=%d, workers=%d).",
             num_replicas,
             atom_tp,
             num_workers,
         )
+
+    def _launch_servers(self) -> None:
+        """Start every replica's engine, one after another unless
+        ``ATOMRL_ATOM_PARALLEL_LAUNCH=1``.
+
+        Each replica loads its own copy of the weights from local disk.
+        Serial launch trades startup time for lower peak resource use.
+        """
+        import ray
+
+        n = len(self.servers)
+        if os.environ.get("ATOMRL_ATOM_PARALLEL_LAUNCH", "0") == "1":
+            ray.get([s.launch.remote() for s in self.servers])
+            logger.info("ATOMReplicaManager: %d replicas launched together.", n)
+            return
+        for i, s in enumerate(self.servers):
+            ray.get(s.launch.remote())
+            logger.info("ATOMReplicaManager: replica %d/%d launched.", i + 1, n)
 
     def _torch_compile_enabled(self) -> bool:
         """True when the ATOM engine will run torch.compile (no-eager or level>0)."""

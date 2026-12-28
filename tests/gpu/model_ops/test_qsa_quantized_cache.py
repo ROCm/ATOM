@@ -13,10 +13,11 @@ from atom.model_ops.qwen4_exp.ops import qsa
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def _builder(kv, index, draft_rows, block=16, rope=False):
+def _builder(kv, index, draft_rows, block=16, rope=False, num_spec=3):
     from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpMetadataBuilder
 
     builder = object.__new__(Qwen4ExpMetadataBuilder)
+    builder.num_spec = num_spec
     hf = SimpleNamespace(head_dim=256, indexer_head_dim=128, indexer_compress_ratio=4)
     config = SimpleNamespace(kv_cache_dtype=kv, index_cache_dtype=index, hf_config=hf)
     builder.model_runner = SimpleNamespace(config=config, _get_num_kv_heads=lambda: 2)
@@ -46,24 +47,33 @@ def test_quantized_fields_and_bf16_draft_rows():
         "v": (12, (64, 2, 256), fp8),
         "k_scale": (12, (64, 2), torch.float32),
         "v_scale": (12, (64, 2), torch.float32),
-        "index_raw": (12, (64, 1, 128), torch.bfloat16),
+        # The raw index keys keep a 16-row window a page (ATOM_QSA_RAW_WINDOW).
+        "index_raw": (12, (16, 1, 128), torch.bfloat16),
         "index_compressed": (12, (16, 1, 64), torch.uint8),
         "index_compressed_scale": (12, (16, 1, 4), torch.uint8),
         "k_draft": (1, (64, 2, 256), torch.bfloat16),
         "v_draft": (1, (64, 2, 256), torch.bfloat16),
-        "index_raw_draft": (1, (64, 1, 128), torch.bfloat16),
+        "index_raw_draft": (1, (16, 1, 128), torch.bfloat16),
         "index_compressed_draft": (1, (16, 1, 128), torch.bfloat16),
     }
     assert {n: (f.layers, f.shape, f.dtype) for n, f in fields.items()} == expected
 
 
-def test_fp8_pool_fits_more_blocks():
+def test_fp8_pool_fits_more_blocks(monkeypatch):
     bf16 = _builder("bf16", None, 0, rope=True)
     bf16.row_counts = lambda: {"qsa": 13}
     # Block bytes of Qwen3.8-Flash-Next's 12 target + 1 draft QSA layers, as
-    # served (multimodal, so mRoPE positions are cached).
+    # served (multimodal, so mRoPE positions are cached). A 16-token page is
+    # no larger than the raw-key window, so it keeps every token's raw key.
     assert bf16._page_bytes() == 497664
     assert _builder("fp8", "fp8", 1, rope=True)._page_bytes() == 298240
+    # On 64-token pages the raw keys keep a 16-row window:
+    # 13 layers x 48 rows x 128 x 2 bytes less than whole pages.
+    assert _builder("fp8", "bf16", 1, 64, rope=True)._page_bytes() == 1056256
+    # A speculative step the window cannot hold keeps whole pages.
+    whole = _builder("fp8", "bf16", 1, 64, rope=True, num_spec=13)._page_bytes()
+    assert whole == 1216000
+    monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", "0")
     assert _builder("fp8", "bf16", 1, 64, rope=True)._page_bytes() == 1216000
 
 
