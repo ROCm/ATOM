@@ -407,7 +407,8 @@ class EngineArgs:
             type=str,
             default=None,
             help="Index cache type. Native single-node DeepSeek-V4 defaults to "
-            "'fp4' except on gfx942, which defaults to 'fp8'; other models "
+            "'fp4' except on gfx942 and MI450 A0 (gfx1250-strict), which default "
+            "to 'fp8'; DeepSeek-V4.1 defaults to 'fp8' on every GPU; other models "
             "default to --kv_cache_dtype. 'fp4' is MiniMax-M3's MXFP4 index "
             "cache or another model's own FP4 layout; 'nvfp4' is MiniMax-M3's NVFP4 index "
             "cache (e2m1 + e4m3 per 16); see the configuration guide.",

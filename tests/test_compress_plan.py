@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU unit tests for `make_compress_plans` write/compress slice capacities.
 
 Covers the three slicing modes (eager / decode-CUDAGraph / extend-shaped verify)
@@ -440,3 +443,70 @@ def test_an_all_zero_write_from_drops_nothing():
     )
     for ratio, _ in RATIOS_OVERLAP:
         assert a[ratio].num_compress == b[ratio].num_compress
+
+
+# ── moving a staged plan (`move_compress_plans`) ────────────────────────────
+
+
+def test_a_moved_verify_plan_is_the_plan_staged_at_its_new_positions():
+    """A verify's plans staged at one set of heads, then moved to the heads
+    its verdict settles (`_settle_heads`), are what `make_compress_plans`
+    stages at those heads: request 0 loses its ratio-4 boundary (99), request
+    1's ratio-4 boundary moves from 43 to 127, where it gains a ratio-128
+    one."""
+    spec = 2
+    extend = np.full(2, spec + 1, dtype=np.int32)
+
+    def staged(context, buffers):
+        return make_compress_plans(
+            extend,
+            context,
+            RATIOS_OVERLAP,
+            plan_buffers=buffers,
+            extra_write=spec,
+            running_bs=4,
+            max_q_len=spec + 1,
+        )
+
+    # positions 98..100 and 42..44 -> 96..98 and 125..127
+    moved_buffers, fresh_buffers = _buffers(), _buffers()
+    plans = staged(np.array([101, 45], dtype=np.int32), moved_buffers)
+    context = np.array([99, 128], dtype=np.int32)
+    positions = np.concatenate([np.arange(end - spec - 1, end) for end in context])
+    moved = _cp.move_compress_plans(plans, moved_buffers, positions)
+    fresh = staged(context, fresh_buffers)
+    assert [moved[ratio].num_compress for ratio, _ in RATIOS_OVERLAP] == [1, 1]
+    for ratio, _ in RATIOS_OVERLAP:
+        assert moved[ratio].num_compress == fresh[ratio].num_compress
+        assert moved[ratio].num_write == fresh[ratio].num_write
+        for kind, plan in (
+            ("compress", fresh[ratio].compress_plan_gpu),
+            ("write", fresh[ratio].write_plan_gpu),
+        ):
+            assert np.array_equal(
+                moved_buffers[ratio][kind].np[: plan.shape[0]],
+                fresh_buffers[ratio][kind].np[: plan.shape[0]],
+            )
+
+
+@pytest.mark.parametrize(
+    ("positions", "refusal"),
+    [
+        ([1, 2], "a 3-row write plan cannot move 2 tokens"),
+        ([1, 2, 3], "1 boundaries past a 0-row compress slice"),
+    ],
+)
+def test_a_plan_that_cannot_move_in_place_is_refused(positions, refusal):
+    """A prefill's tight grid fits its own tokens alone: a move of fewer
+    tokens than its write rows is refused, and so is one that closes a group
+    where positions 4..6 closed none (its compress slice is empty)."""
+    buffers = _buffers()
+    plans = make_compress_plans(
+        np.array([3], dtype=np.int32),
+        np.array([7], dtype=np.int32),
+        RATIOS_OVERLAP,
+        plan_buffers=buffers,
+        extra_write=0,
+    )
+    with pytest.raises(ValueError, match=refusal):
+        _cp.move_compress_plans(plans, buffers, np.array(positions))

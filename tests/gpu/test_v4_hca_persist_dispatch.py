@@ -38,7 +38,7 @@ def routes(monkeypatch):
 def _env(monkeypatch, enabled=True, min_rows=15, gfx="gfx950"):
     monkeypatch.setenv("ATOM_V4_HCA_PERSIST", "1" if enabled else "0")
     monkeypatch.setenv("ATOM_V4_HCA_PERSIST_MIN_ROWS", str(min_rows))
-    monkeypatch.setattr(paged_decode, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(paged_decode, "get_gfx_runtime", lambda: gfx)
 
 
 def _call(n, *, heads=128, ratio=128, kv_rows=8, kv=None, kv_rope=None, plan=None):
@@ -113,7 +113,7 @@ def test_other_arch_stays_on_asm(monkeypatch, routes, gfx):
 
 def test_switch_on_by_default(monkeypatch, routes):
     monkeypatch.delenv("ATOM_V4_HCA_PERSIST", raising=False)
-    monkeypatch.setattr(paged_decode, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(paged_decode, "get_gfx_runtime", lambda: "gfx950")
     assert _call(896) == "persist"
 
 
@@ -303,7 +303,7 @@ def test_builder_prepares_only_when_usable(
     from atom.model_ops.attentions import deepseek_v4_attn
 
     monkeypatch.setenv("ATOM_V4_HCA_PERSIST", "1")
-    monkeypatch.setattr(deepseek_v4_attn, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(deepseek_v4_attn, "get_gfx_runtime", lambda: gfx)
     prepared = []
     monkeypatch.setattr(hca_persist, "prepare", prepared.append)
     builder = SimpleNamespace(

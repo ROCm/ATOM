@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Selector policy boundaries; these CPU cases do not measure GPU performance."""
 
 from types import SimpleNamespace
@@ -19,11 +20,8 @@ def replay(monkeypatch):
         yield module
 
 
-def _config(
-    replay, monkeypatch, gfx, N, HV, V=128, T=4, is_kda=False, runtime_gfx=None
-):
-    monkeypatch.setattr(replay, "get_gfx", lambda: gfx, raising=False)
-    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: runtime_gfx or gfx)
+def _config(replay, monkeypatch, gfx, N, HV, V=128, T=4, is_kda=False):
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
     return replay._serial_launch_config(N, HV, V, T, is_kda)
 
 
@@ -107,24 +105,17 @@ def test_gfx942_tile_is_capped_by_value_width(replay, monkeypatch, V, bv):
 
 
 def test_gfx942_rule_uses_runtime_architecture(replay, monkeypatch):
-    assert _bv(replay, monkeypatch, "gfx90a", 2, HV=24, runtime_gfx="gfx942") == 16
-    assert _bv(replay, monkeypatch, "gfx942", 2, HV=24, runtime_gfx="gfx90a") == 64
+    assert _bv(replay, monkeypatch, "gfx942", 2, HV=24) == 16
+    assert _bv(replay, monkeypatch, "gfx90a", 2, HV=24) == 64
 
 
 @pytest.mark.parametrize(
-    ("build_gfx", "runtime_gfx", "bv"),
-    [("gfx950", "gfx942", 64), ("gfx942", "gfx950", 16), ("gfx950", "gfx90a", 64)],
+    ("runtime_gfx", "bv"), [("gfx942", 64), ("gfx950", 16), ("gfx90a", 64)]
 )
 def test_small_verify_rule_uses_runtime_architecture(
-    replay, monkeypatch, build_gfx, runtime_gfx, bv
+    replay, monkeypatch, runtime_gfx, bv
 ):
-    assert _config(
-        replay, monkeypatch, build_gfx, 1, HV=512, runtime_gfx=runtime_gfx
-    ) == (
-        bv,
-        1,
-        3,
-    )
+    assert _config(replay, monkeypatch, runtime_gfx, 1, HV=512) == (bv, 1, 3)
 
 
 @pytest.mark.parametrize("gfx", ["gfx950", "gfx1250", "gfx1200", "gfx90a"])
