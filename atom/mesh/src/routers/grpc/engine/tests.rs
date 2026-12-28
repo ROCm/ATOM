@@ -878,6 +878,38 @@ mod e_engine_dispatch {
         }
     }
 
+    /// Each worker a request is sent to is counted, as the HTTP routers count theirs.
+    #[tokio::test]
+    async fn test_dispatch_counts_no_worker_it_cannot_reach() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let single = PlacementPlan::Single {
+            worker: mock_http_only_worker("http://w:8000"),
+            policy_name: "rr",
+            prefill_tokens: 0,
+        };
+        let pair = PlacementPlan::Pair {
+            prefill: mock_http_only_worker("http://p:8000"),
+            decode: mock_http_only_worker("http://d:8000"),
+            prefill_policy: "rr",
+            decode_policy: "rr",
+            prefill_tokens: 0,
+        };
+        let e = GrpcEngine::new();
+        for plan in [&single, &pair] {
+            let (loads, mut payload) = (PlanLoads::reserve(plan, None), basic_payload());
+            let sent = Dispatcher::dispatch(&e, plan, loads, &mut payload, context());
+            assert!(sent.await.is_err(), "no worker answers");
+        }
+        // No connection, no call: nothing was sent.
+        let rendered = handle.render();
+        assert!(
+            !rendered.contains("mesh_selected_dp_rank_total"),
+            "{rendered}"
+        );
+    }
+
     #[tokio::test]
     async fn test_mock_dispatcher_single_records_call_and_returns_scripted_stream() {
         let stream = synthetic_single_stream(Vec::new());

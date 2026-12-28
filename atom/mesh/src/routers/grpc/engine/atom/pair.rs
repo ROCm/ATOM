@@ -31,6 +31,8 @@ use crate::core::placement::backend::BackendAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
 use crate::observability::events::{Event, RequestPDSentEvent};
+use crate::observability::metrics::metrics_labels::{WORKER_DECODE, WORKER_PREFILL};
+use crate::observability::route_trace::record_dispatch;
 use crate::policies::LateDecodeBinder;
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
 use crate::routers::grpc::engine::DispatchContext;
@@ -302,11 +304,13 @@ impl AtomPairs {
             // and so cancels, the other's call.
             let (_, stream) = tokio::try_join!(
                 async {
+                    record_dispatch(WORKER_PREFILL, prefill);
                     run_prefill(calls, prefill, &prefill_client, prefill_request).await?;
                     drop(prefill_load);
                     Ok::<_, EngineError>(())
                 },
                 async {
+                    record_dispatch(WORKER_DECODE, decode);
                     decode_load.sent();
                     open_decode(calls, decode, &decode_client, decode_request).await
                 },
@@ -315,6 +319,7 @@ impl AtomPairs {
         }
         // P answers its handoff: at once when it took the early handoff asked of it,
         // else with its Complete, when the prefill has ended.
+        record_dispatch(WORKER_PREFILL, prefill);
         let (kv, prefill_end) =
             match start_prefill(calls, prefill, &prefill_client, prefill_request).await? {
                 PrefillAnswer::Early(kv, rest) => {
@@ -333,14 +338,17 @@ impl AtomPairs {
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
         let Some(mut prefill_end) = prefill_end else {
+            record_dispatch(WORKER_DECODE, decode);
             decode_load.sent();
             let stream = open_decode(calls, decode, &decode_client, decode_request).await?;
             return Ok(Opened::after_prefill(stream));
         };
         // D receives while P still prefills. P failing first ends the pair with P's
         // error; leaving here drops `prefill_end`, which hangs up on P.
-        // D counts as sent once its call starts: P may fail before this is polled.
+        // D counts as sent, and is recorded, once its call starts: P may fail before this
+        // is polled.
         let opening = async {
+            record_dispatch(WORKER_DECODE, decode);
             decode_load.sent();
             open_decode(calls, decode, &decode_client, decode_request).await
         };

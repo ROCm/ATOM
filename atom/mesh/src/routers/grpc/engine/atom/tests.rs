@@ -613,6 +613,15 @@ async fn a_pairs_streamed_ttft_includes_the_wait_for_the_first_token() {
     let _guard = metrics::set_default_local_recorder(&recorder);
     let response = route_pair_generate(true, vec![chunk(&[11]), complete(&[], "eos")]).await;
     assert_ttft_at_least_300_ms(response, &metrics).await;
+    // The ATOM pair counts both legs it sends (this pair's rank mapping keeps P).
+    let rendered = metrics.render();
+    for pool in ["prefill", "decode"] {
+        let line = format!(r#"mesh_selected_dp_rank_total{{pool="{pool}","#);
+        assert!(
+            rendered.contains(&line),
+            "no {pool} dispatch in\n{rendered}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1236,8 +1245,11 @@ mod pairs {
         assert_eq!(decode.prompt_token_ids, [7, 8, 9]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn a_relay_prefill_failure_sends_no_decode_and_ends_as_over_http() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         // Every call ends before P's Complete: the HTTP router's 502, after every retry.
         let (p, p_url) = instance(Vec::new(), false, prefill_info(2, None)).await;
         let (d, d_url) = instance(Vec::new(), false, None).await;
@@ -1250,6 +1262,16 @@ mod pairs {
         );
         assert_eq!(sent, (RetryConfig::default().max_retries as usize, 0));
         assert_eq!((pw.load(), dw.load()), (0, 0));
+        // Each prefill attempt is a recorded dispatch; the decode leg never went out.
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(r#"mesh_selected_dp_rank_total{pool="prefill","#),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(r#"mesh_selected_dp_rank_total{pool="decode","#),
+            "a decode dispatch was recorded for a leg never sent:\n{rendered}"
+        );
     }
 
     #[tokio::test]

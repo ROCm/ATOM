@@ -23,6 +23,8 @@ use http::HeaderMap;
 use crate::core::placement::backend::vllm::VllmAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::observability::metrics::metrics_labels;
+use crate::observability::route_trace::record_dispatch;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -415,8 +417,15 @@ impl GrpcEngine {
         let mut client = get_grpc_client_from_worker(worker)
             .await
             .map_err(|_| EngineError::ConnectionAcquireFailed(worker.url().to_string()))?;
-        // The request goes out once its call starts below, so its load counts as sent.
+        // The request goes out once its call starts below: it is recorded, and its load
+        // counts as sent, only then.
         let sent = || {
+            let pool = match role {
+                ProtoErrorRole::Worker => metrics_labels::WORKER_REGULAR,
+                ProtoErrorRole::Prefill => metrics_labels::WORKER_PREFILL,
+                ProtoErrorRole::Decode => metrics_labels::WORKER_DECODE,
+            };
+            record_dispatch(pool, worker);
             if let Some(load) = load {
                 load.sent();
             }
