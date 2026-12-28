@@ -556,22 +556,28 @@ RUN if [ "${INSTALL_AGENTX_HARNESS}" = "1" ]; then \
     fi
 
 # ========== atom-mono (precompiled gfx950 decode kernels for DeepSeek V4.1 Flash) ==========
-# The wheel must match this ATOM: a mismatch stops the V4.1 server at start, so the check
-# removes it and the image ships without it. `all` loads the extensions that are installed
-# and is a no-op when there are none. Turn off at run time with ATOM_EXTENSIONS= .
+# Optional: if any step fails, the log says which one and the image ships without the wheel,
+# on ATOM's own kernels. The check is one of them: a wheel that does not match this ATOM
+# would stop the V4.1 server at start. `all` loads the extensions that are installed and is
+# a no-op when there are none. Turn off at run time with ATOM_EXTENSIONS= .
 ARG INSTALL_ATOM_MONO=1
-ARG ATOM_MONO_WHEEL_URL="https://github.com/ROCm/ATOM/releases/download/atom-mono-wheels/atom_mono-0.1.1.dev14%2Bg9f050f23c-py3-none-any.whl"
-ARG ATOM_MONO_SHA256="606c655a4be8638b49f741a8c72f1342bc81d340c89622520794de4067a9fe6d"
+ARG ATOM_MONO_WHEEL_URL="https://github.com/ROCm/ATOM/releases/download/atom-mono-wheels/atom_mono-0.1.1.dev15%2Bg2d2056f55-py3-none-any.whl"
+ARG ATOM_MONO_SHA256="13a28a7ae8e862ab336b1ae022e0ef1fac8703f2c8aff644bed9b32be422ae30"
 RUN if [ "${INSTALL_ATOM_MONO}" = "1" ]; then \
         echo "========== [ATOM] Install atom-mono =========="; \
         whl="/tmp/$(basename "${ATOM_MONO_WHEEL_URL}" | sed 's/%2B/+/')"; \
-        if curl -fSL --retry 3 "${ATOM_MONO_WHEEL_URL}" -o "${whl}" && \
-            echo "${ATOM_MONO_SHA256}  ${whl}" | sha256sum -c - && \
-            "${VENV_PYTHON}" -m pip install --no-cache-dir --no-deps "${whl}" && \
-            "${VENV_PYTHON}" -m atom_mono.check; then \
+        why=""; \
+        curl -fSL --retry 3 "${ATOM_MONO_WHEEL_URL}" -o "${whl}" || why="download failed"; \
+        [ -n "${why}" ] || echo "${ATOM_MONO_SHA256}  ${whl}" | sha256sum -c - \
+            || why="SHA-256 mismatch, the pinned file was replaced"; \
+        [ -n "${why}" ] || "${VENV_PYTHON}" -m pip install --no-cache-dir --no-deps "${whl}" \
+            || why="pip install failed"; \
+        [ -n "${why}" ] || "${VENV_PYTHON}" -m atom_mono.check \
+            || why="it does not match this ATOM, see the error above"; \
+        if [ -z "${why}" ]; then \
             echo "atom-mono enabled"; \
         else \
-            echo "WARNING: atom-mono NOT installed: missing, or it does not match this ATOM"; \
+            echo "WARNING: atom-mono NOT installed, V4.1 falls back to ATOM's own kernels: ${why}"; \
             "${VENV_PYTHON}" -m pip uninstall -y atom-mono; \
         fi; \
         rm -f "${whl}"; \
