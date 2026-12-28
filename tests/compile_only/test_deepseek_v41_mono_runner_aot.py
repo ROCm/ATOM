@@ -96,15 +96,24 @@ def _widths(plan) -> list[int]:
 
 @pytest.fixture(scope="module")
 def plans() -> list:
-    """The target and DSpark draft plans at every deployment."""
+    """The target and DSpark draft plans at every deployment, with the
+    lossless race off and on: on, the TP8 draft holds its head's race builds
+    too (``StepPlan.draft_race_keys``, another ABI)."""
     config = get_hf_config(str(FIXTURE))
     taps = {
         "aux_ids": tuple(config.dspark_target_layer_ids),
         "num_speculative_tokens": config.dspark_block_size,
     }
-    plans = [bp.of_target_config(config, bp.Deploy(**d, **taps)) for d in TARGETS[:2]]
-    plans += [bp.of_target_config(config, bp.Deploy(**d)) for d in TARGETS[2:]]
-    plans += [bp.of_draft_config(config, bp.Deploy(**d)) for d in DRAFTS]
+    plans = []
+    for lossless in ("0", "1"):
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", lossless)
+            plans += [
+                bp.of_target_config(config, bp.Deploy(**d, **taps)) for d in TARGETS[:2]
+            ]
+            plans += [bp.of_target_config(config, bp.Deploy(**d)) for d in TARGETS[2:]]
+            plans += [bp.of_draft_config(config, bp.Deploy(**d)) for d in DRAFTS]
+    assert any(plan.draft_race_keys for plan in plans)
     return plans
 
 
