@@ -98,9 +98,9 @@ class PlacementPolicy(ABC):
         ``layer_ids``, while the old placement still holds: fold anything the
         policy keeps per physical slot."""
 
-    def order_load(self, plan: PlacementPlan) -> torch.Tensor | None:
+    def order_load(self, plan: PlacementPlan) -> torch.Tensor:
         """[layers, logical] load to order a GPU's slots by
-        (`EPLBConfig.slot_order`) after ``plan``; None: none to order by."""
+        (`EPLBConfig.slot_order`) after ``plan``."""
         return plan.logical_load
 
     @abstractmethod

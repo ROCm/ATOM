@@ -432,7 +432,7 @@ class RebalancePolicy(PlacementPolicy):
 
 
 def make_placement_policy(
-    name: str | None, slot_order: str = "none", slot_order_min_rows: int = 0
+    name: str | None, slot_order: str = "none"
 ) -> PlacementPolicy:
     """The `PlacementPolicy` named by `EPLBConfig.placement_policy`, its
     slots within a GPU in `EPLBConfig.slot_order` (``"none"``: the policy's
@@ -441,15 +441,7 @@ def make_placement_policy(
         policy: PlacementPolicy = SwapPolicy()
     else:
         policy = RebalancePolicy(resolve_placement_policy(name))
-    return _with_slot_order(policy, slot_order, slot_order_min_rows)
-
-
-def _with_slot_order(
-    policy: PlacementPolicy, slot_order: str, slot_order_min_rows: int
-) -> PlacementPolicy:
-    if slot_order == "none":
-        return policy
-    return SlotOrderPolicy(policy, slot_order, slot_order_min_rows)
+    return policy if slot_order == "none" else SlotOrderPolicy(policy)
 
 
 def _rebalance_single_layer_global(
@@ -1479,11 +1471,6 @@ class ExpertLoadMonitor:
         prefill and decode tokens; None removes it."""
         self._pass_observer = observer
 
-    @property
-    def pass_observer(self):
-        """The observer `set_pass_observer` set (None: none)."""
-        return self._pass_observer
-
     def initialize(
         self, *, num_layers: int, num_physical: int, device: torch.device
     ) -> None:
@@ -2137,7 +2124,6 @@ class EPLBManager:
         communicator: str = "rccl",
         use_async: bool = False,
         slot_order: str = "none",
-        slot_order_min_rows: int = 0,
     ):
         self.enabled = enabled
         self.rebalance_interval = int(rebalance_interval)
@@ -2149,16 +2135,12 @@ class EPLBManager:
         self.communicator_name = communicator
         self.use_async = use_async
         self.slot_order = str(slot_order).lower().strip()
-        self.slot_order_min_rows = int(slot_order_min_rows)
         # The target model's placed layers; with ``include_draft_layers`` the
         # drafter's are a second placement (`_draft_placement`). Every one is
         # driven the same way: arm, reset, restore, the forward hooks, the
         # start placement and the schedule.
         self.target = ExpertPlacement(
-            monitor,
-            make_placement_policy(
-                self.placement_policy, self.slot_order, self.slot_order_min_rows
-            ),
+            monitor, make_placement_policy(self.placement_policy, self.slot_order)
         )
         self.placements: list[ExpertPlacement] = [self.target]
         assert self.rebalance_interval > 0, "eplb_rebalance_interval must be > 0"
@@ -2453,15 +2435,9 @@ class EPLBManager:
         self._check_decode_stats_layers(layers)
         monitor = ExpertLoadMonitor(enabled=True, window_size=self.monitor.window_size)
         monitor.count_all_steps = self.monitor.count_all_steps
-        draft = ExpertPlacement(
-            monitor,
-            _with_slot_order(
-                RebalancePolicy(_placement_naive),
-                self.slot_order,
-                self.slot_order_min_rows,
-            ),
-            "draft ",
-        )
+        # No replicas in a draft layer: `naive`'s order is already the one
+        # ``slot_order`` "remote_first" would give.
+        draft = ExpertPlacement(monitor, RebalancePolicy(_placement_naive), "draft ")
         self._place(draft, layers)
         m = draft.meta
         logger.info(
@@ -3591,7 +3567,6 @@ def get_eplb_manager(
     communicator: str = "rccl",
     use_async: bool = False,
     slot_order: str = "none",
-    slot_order_min_rows: int = 0,
 ) -> EPLBManager:
     global _MANAGER, _PLACED_LAYERS
     if (
@@ -3607,7 +3582,6 @@ def get_eplb_manager(
         or _MANAGER.communicator_name != communicator
         or _MANAGER.use_async != use_async
         or _MANAGER.slot_order != str(slot_order).lower().strip()
-        or _MANAGER.slot_order_min_rows != int(slot_order_min_rows)
     ):
         if _MANAGER is not None:
             _MANAGER.close()
@@ -3621,7 +3595,6 @@ def get_eplb_manager(
             communicator=communicator,
             use_async=use_async,
             slot_order=slot_order,
-            slot_order_min_rows=slot_order_min_rows,
         )
         # The layers the manager before placed route by it no more.
         _PLACED_LAYERS = {}
@@ -3645,7 +3618,6 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
         communicator=cfg.eplb_config.communicator,
         use_async=cfg.eplb_config.use_async,
         slot_order=cfg.eplb_config.slot_order,
-        slot_order_min_rows=cfg.eplb_config.slot_order_min_rows,
     )
 
 
