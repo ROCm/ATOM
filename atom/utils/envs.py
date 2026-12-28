@@ -450,7 +450,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # every decode step pulls every peer's experts. Off: DWDP is for prefill.
     "ATOM_DWDP_AGGREGATED": lambda: os.getenv("ATOM_DWDP_AGGREGATED", "0") == "1",
     # Place a new agent session on the lightest DP rank, then keep every later
-    # request on that immutable cache owner. Existing sessions never spill;
+    # request on that cache owner. Existing sessions spill only when the KV
+    # connector sets session_migrate_margin (its ranks share a pool);
     # child correlation ids are independently load-placed rather than
     # inheriting their parent's owner.
     "ATOM_DP_SESSION_AFFINITY": lambda: (
@@ -955,13 +956,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
-    # Qwen3.8 Mono: the target's MoE reads ATOM's own MXFP4 expert tensors in
-    # place, so Mono keeps no ~1.6 GB/layer copy and the KV pool gets it back.
-    # 0: Mono's own padded, gate/up interleaved copy.
-    "ATOM_QWEN38_MONO_NATIVE_EXPERTS": lambda: os.getenv(
-        "ATOM_QWEN38_MONO_NATIVE_EXPERTS", "1"
-    )
-    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
@@ -1123,10 +1117,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # each at B=64, V=163840) that only an argmax ever reads. The fused path
     # keeps W2 bf16, adds the base logits in the GEMM epilogue and reduces to
     # ids in registers, so W2 is read exactly once per block position and no
-    # [B, V] intermediate exists. Covers both native DSpark block samplers,
-    # Kimi-K3 (r=256) and DeepSeek-V4 (r=512); the op is shape-generic and
-    # hands anything it cannot index back to the reference, but only K3 has
-    # been run on hardware.
+    # [B, V] intermediate exists. Used by the greedy blocks of the native
+    # DSpark drafts: Kimi-K3, DeepSeek-V4, DeepSeek-V4.1 and MiniMax-M3.1. The
+    # op is shape-generic and hands anything it cannot index back to the
+    # reference.
     # The bias GEMV moves from an fp32 matmul over an fp32 copy of W2 to bf16
     # MFMA with an fp32 accumulator. Every product is exact in fp32 either way,
     # so the result is equal to the reference up to accumulation order; whether
@@ -1144,8 +1138,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under TP, "0" also turns off the sharded greedy block of both
     # DeepSeek-V4.1 and MiniMax-M3.1 (`_sharded_markov_sample` requires
     # `markov.fused_sample`): their greedy blocks all-gather the logits
-    # instead of exchanging each position's (max, id), and on DeepSeek-V4.1
-    # the sampled block gathers them too rather than keep the LM head sharded.
+    # instead of exchanging each position's (max, id), and their sampled
+    # blocks gather them too rather than keep the LM head sharded.
     "ATOM_DSPARK_FUSED_MARKOV_SAMPLE": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_MARKOV_SAMPLE", "1") == "1"
     ),
@@ -1182,8 +1176,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 8-word record a row) cross the TP ranks by aiter's custom all-gather
     # wherever the TP group's communicator takes them, whatever
     # ATOM_USE_CUSTOM_ALL_GATHER says (race_sample.race_custom_gather). On by
-    # default; "0" sends them through RCCL. Read when the drafter binds its
-    # target.
+    # default; "0" sends them through RCCL. A block the fused V4.1 draft head
+    # races crosses the ranks inside that launch and reads neither. Read when
+    # the drafter binds its target.
     "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER", "1"
     ),
@@ -2039,8 +2034,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holds nearly every CU for ~2.7 ms, starving the compute stream it is
     # meant to overlap. 32 keeps the gather at ~2.8 ms and frees the CUs.
     # The kernel strides over its rows, so the rows are the same at any cap.
-    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) is never capped,
-    # nor is the vLLM plugin's lookup (it forks on every step, decode too).
+    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) reads the rows in
+    # the snapshot's own launch, which this does not size; the vLLM plugin's
+    # lookup (it forks on every step, decode too) is never capped.
     # 0 removes the cap; a negative or non-integer value warns and keeps 32.
     "ATOM_ENGRAM_UVA_SIDE_PROGRAMS": lambda: _nonnegative_int_env(
         "ATOM_ENGRAM_UVA_SIDE_PROGRAMS", 32
@@ -2157,10 +2153,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lmcache_mp: hold a decoding request's prompt save until it finishes
     # (emitted then as a late save), off the decode steps. For low load (C1).
     "OFFLOAD_MP_DEFER_DECODE_SAVE": lambda: _flag_env("OFFLOAD_MP_DEFER_DECODE_SAVE"),
-    # lmcache_mp worker: keep each request's LMCache key tuple and extend it by
-    # the new tokens, instead of building the whole prefix again for every
-    # transfer. Costs host memory (Python ints). Off by default.
-    "OFFLOAD_MP_KEY_TUPLE_REUSE": lambda: _flag_env("OFFLOAD_MP_KEY_TUPLE_REUSE"),
     # lmcache_mp worker: take the destruction of interprocess events (which
     # waits for the GPU) off the step path a save is submitted on. A worker
     # without a transfer thread reuses producer fences too (unless its adapter
@@ -2254,7 +2246,7 @@ def __getattr__(name: str):
 # HF_HUB_ENABLE_HF_TRANSFER      — HuggingFace fast transfers
 # NCCL_DEBUG, NCCL_TIMEOUT        — NCCL diagnostics
 # FLA_COMPILER_MODE, FLA_CI_ENV,
-#   FLA_GDN_FIX_BT, FLA_USE_CUDA_GRAPH,
+#   FLA_GDN_FIX_BT,
 #   FLA_TRIL_PRECISION             — FLA ops library
 # VLLM_PP_LAYER_PARTITION         — vLLM legacy (still active in models/utils.py)
 # VLLM_USE_MODELSCOPE             — vLLM legacy (benchmarks)

@@ -181,6 +181,7 @@ def test_qsa_rope_cache_matches_implicit_positions(monkeypatch, qsa_rope, is_dra
     indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim = 4, 1, 128
     indexer.token_topk, indexer.compress_ratio = 2048, ratio
     indexer.rotary_emb = qsa_rope
+    indexer.is_norm_rope_fused = qsa_attention.qsa_norm_rope_supported(qsa_rope)
     indexer.q_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     indexer.k_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     # Supply packed projection output; exercise the real norm/RoPE/cache/selection.
@@ -204,6 +205,8 @@ def test_qsa_rope_cache_matches_implicit_positions(monkeypatch, qsa_rope, is_dra
             cache_page_size=block,
             is_raw_key_windowed=False,
             compressed_key_scale=None,
+            # What `bind_caches` sets over this BF16 compressed cache.
+            is_compressed_key_store_fused=indexer.is_norm_rope_fused,
             rope_position_cache=(
                 torch.zeros(pages, block, 1, 3, device=device, dtype=torch.int64)
                 if cached

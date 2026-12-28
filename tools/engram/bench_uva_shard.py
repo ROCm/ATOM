@@ -157,10 +157,15 @@ def main():
         out = torch.empty(
             args.tokens, local, cfg.head_dim, dtype=torch.bfloat16, device="cuda"
         )
-        kw = {"head_start": head_start, "local_heads": local, "total_heads": heads}
-        gather = UvaGather([table], torch.device("cuda"))
+        gather = UvaGather(
+            {layer: table},
+            torch.device("cuda"),
+            head_start=head_start,
+            local_heads=local,
+            total_heads=heads,
+        )
         for _ in range(20):
-            gather(ids[None], out[None], **kw)
+            gather(ids[None], out[None])
         # The rows the host path gathers for the same ids (this rank's heads).
         local_ids = ids[:, head_start : head_start + local].cpu().numpy()
         want = table.gather(local_ids, out_dtype=torch.bfloat16)
@@ -168,7 +173,7 @@ def main():
         start_ev, end_ev = torch.cuda.Event(True), torch.cuda.Event(True)
         start_ev.record()
         for _ in range(200):
-            gather(ids[None], out[None], **kw)
+            gather(ids[None], out[None])
         end_ev.record()
         torch.cuda.synchronize()
         gathers.append(start_ev.elapsed_time(end_ev) / 200)

@@ -178,8 +178,14 @@ def test_a_shared_read_only_mapping_is_read_by_the_uva_kernel(tmp_path):
     assert other.enable_uva() is True
     ids = torch.tensor([[[0], [rows - 1], [77]], [[5], [77], [0]]], device="cuda")
     out = torch.empty(2, 3, 1, width, dtype=torch.bfloat16, device="cuda")
-    gather = UvaGather([table, other], torch.device("cuda"))
-    gather(ids, out, head_start=0, local_heads=1, total_heads=1)
+    gather = UvaGather(
+        {0: table, 1: other},
+        torch.device("cuda"),
+        head_start=0,
+        local_heads=1,
+        total_heads=1,
+    )
+    gather(ids, out)
     torch.cuda.synchronize()
     assert torch.equal(out[0].cpu(), expected[[0, rows - 1, 77]].view(3, 1, width))
     assert torch.equal(out[1].cpu(), second[[5, 77, 0]].view(3, 1, width))

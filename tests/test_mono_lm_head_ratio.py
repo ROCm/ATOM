@@ -982,6 +982,7 @@ def test_target_plan_forwards_the_drafters_acceptance(monkeypatch, block, ids_ag
         enable_expert_parallel=False,
         max_model_len=4096,
         kv_cache_block_size=64,
+        dspark=SimpleNamespace(confidence_schedule=False),
     )
     drafter = (
         None
@@ -1174,7 +1175,7 @@ def test_resident_head_requires_available_grid(monkeypatch, cu, connector, accep
     monkeypatch.setattr(serves, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(serves, "peer_memory_refusals", lambda _: [])
     monkeypatch.setattr(deployment, "_cu_count", lambda: cu)
-    monkeypatch.setattr(serves, "get_gfx", lambda: serves.ARCH)
+    monkeypatch.setattr(serves, "get_gfx_runtime", lambda: serves.ARCH)
     monkeypatch.setattr(serves.envs, "ATOM_MONO_ENABLE", True)
     assert (serves.deployment_refusal(8) is None) == accepted
     config.enable_rapidserve = config.disagg_constrained = True

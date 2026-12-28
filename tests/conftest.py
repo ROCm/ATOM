@@ -30,6 +30,7 @@ from unittest.mock import NonCallableMock
 # found yet; torch.profiler then records no HIP event in that process. Remove once
 # the image has ROCm/rocm-systems#17494.
 os.environ.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+os.environ.pop("HSA_TOOLS_ROCPROFILER_V1_TOOLS", None)
 
 import pytest
 import torch
