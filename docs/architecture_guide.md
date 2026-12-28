@@ -321,9 +321,9 @@ stage's runners alone may be the ones that cannot. Such a sync -- a model a
 reload cannot rewrite in place, such as MLA, prefill context parallelism,
 expert-parallel or redundant-expert MoE, or weights in a format a
 full-precision write cannot produce -- writes nothing and fences nothing. A
-model with LoRA adapters is synced through them, so what its base is does not
-matter: only prefill context parallelism and pipeline parallelism refuse it,
-and over RDMA also data parallelism, which no RDMA stream takes. The
+model with LoRA adapters is synced through them, so what its base is, or how
+its experts are placed, does not matter; over RDMA, data parallelism still
+refuses it, since no RDMA stream takes it. The
 engine and the runners refuse it too, before writing. A sync whose updates
 every rank refused before writing, or that never reached a rank, leaves the
 fence and the prefix cache as they were when the sync began. Weights a sleep

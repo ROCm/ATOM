@@ -166,12 +166,6 @@ class LoRAFactor(nn.Module):
         self.weight = _factor_weight(rows, cols, dtype=dtype)
         self.placements = dict(placements)
 
-    @property
-    def synced_shards(self) -> tuple:
-        """The shards that make this factor whole. Of two projections packed
-        into one, only one may carry an adapter."""
-        return tuple(self.placements)
-
     def refusal(self, shard_id, shape) -> str | None:
         """Why a tensor of ``shape`` sent as ``shard_id`` cannot be written here."""
         placement = self.placements.get(shard_id)

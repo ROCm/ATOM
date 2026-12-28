@@ -625,8 +625,6 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         module, param_name, param = param_to_module[atom_name]
         whole = self._packed_shards_of(atom_name, param_to_module)
         if self._synced_by_module(module, param_name, tensor, shard_id):
-            # A module that holds only some of the packed shards names them.
-            whole = getattr(module, "synced_shards", whole)
             self._sync.credit_part(param, shard_id, whole)
             return "updated"
         weight_loader = getattr(module, "weight_loader", None)
