@@ -80,9 +80,15 @@ class LoRAConfig(ModelOption):
         return ("lora", self.rank, self.alpha, self.targets, self.layers)
 
     def refusal(self, model: nn.Module) -> str | None:
-        if carries_adapters(model):
-            return None
-        return f"lora_config: {type(model).__name__} takes no LoRA adapters"
+        name = type(model).__name__
+        if not carries_adapters(model):
+            return f"lora_config: {name} takes no LoRA adapters"
+        if getattr(model, "partial_sync", None) is None:
+            return (
+                f"lora_config: {name} holds adapters but no partial_sync, so a "
+                f"weight sync could rewrite its base"
+            )
+        return None
 
 
 @dataclass(frozen=True)

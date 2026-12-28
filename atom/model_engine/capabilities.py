@@ -32,8 +32,9 @@ COLLECTIVE_RPC_PROTOCOL_VERSION = 1
 
 # The weight syncs a runner may be unable to take, as keys of a capability
 # report's ``unavailable``: a full-precision reload in place (direct, SHM,
-# IPC), a stream over the trainer's RDMA group, and a sync in the
-# checkpoint's own format (IPC), written without requantizing.
+# IPC) of the weights the model takes in a sync, its adapters alone where it
+# carries LoRA adapters; a stream of them over the trainer's RDMA group; and a
+# sync in the checkpoint's own format (IPC), written without requantizing.
 WEIGHT_RELOAD_FEATURE = "weight_reload"
 RDMA_WEIGHT_RECEIVE_FEATURE = "rdma_weight_receive"
 # A joint target+draft publication needs the draft to be reloadable too.
