@@ -2021,6 +2021,20 @@ class MLAAttention(nn.Module):
         # Convert from (B, N, V) to (B, N * V)
         return self.o_proj(x.reshape(-1, self.num_heads * self.v_head_dim))
 
+    def _k31_fp8_absorb(self, use_qrep, dtype_q):
+        """K3.1 hook kvbq: the fp8 K-up stores q_out's nope half itself, after
+        the rope op (which then reads a stand-in, not a bf16 q_nope)."""
+        return (
+            not use_qrep
+            and self.W_K_scale is not None
+            and self._q_scale is self.one_scale  # the K-up's fp8 cast is unscaled
+            and dtype_q == dtypes.fp8
+            and not self.kv_shuffled
+            and not self.use_seg_mla
+            and self.dcp_world_size <= 1
+            and not is_rocm_aiter_fp4bmm_enabled()
+        )
+
     def _absorb_into_q_out(self, kv_cache, dtype_q):
         return (
             self._absorb_q_pack_enabled
@@ -4049,7 +4063,18 @@ class MLAAttention(nn.Module):
                     is_nope_first=True,
                     compute_all_q_rope=self.dcp_world_size > 1,
                 )
-                if absorb_into_q_out:
+                if absorb_into_q_out and not use_qrep:  # _k31_fp8_absorb
+                    _k31_kern.kvb_bmm(
+                        _aiter_triton_fp8_bmm,
+                        q_nope.transpose(0, 1),
+                        self.W_K,
+                        self.W_K_scale,
+                        group_size=128,
+                        transpose_bm=True,
+                        dtype=q_out_write.dtype,
+                        YQ=q_out_write[..., : self.kv_lora_rank],
+                    )
+                elif absorb_into_q_out:
                     fused_bf16_bmm_cat_quant_pad_mla(
                         q_nope.transpose(0, 1),
                         self.W_K_qrep.transpose(1, 2),
@@ -4177,6 +4202,11 @@ class MLAAttention(nn.Module):
                 use_qrep
                 and context.is_prefill
                 and self._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
+            ) or (
+                _k31_kern.kvbq
+                and context.is_prefill
+                and kv_cache.numel() > 0
+                and self._k31_fp8_absorb(use_qrep, attn_metadata.dtype_q)
             )
             # Sparse prefill: decode q writers run only from decode_q_out, on
             # decode steps.

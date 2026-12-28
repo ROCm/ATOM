@@ -141,6 +141,49 @@ def test_forward_selects_prestored_only_for_supported_decode(
         assert "q_nope_out" not in seen["projection_kwargs"]
 
 
+def test_k31_kvbq_prefill_writes_the_fp8_k_up_into_q_out(projection):
+    """ATOM_K31_KERN=...,kvbq: the rope op reads a stand-in q_nope, then the fp8
+    K-up stores q_out[..., :kv_lora_rank] itself."""
+    layer, namespace, seen = projection
+    tokens = 64
+    layer.kv_shuffled = False
+    layer.W_K_scale = torch.tensor([0.5])
+    layer.one_scale = layer._q_scale
+    order = []
+
+    def rope(*args, **kwargs):
+        order.append("rope")
+        seen["rope_args"] = args
+
+    def kvb_bmm(bmm, x, w, ws, **kw):
+        order.append("k_up")
+        seen["kvb"] = (bmm, x, w, ws, kw)
+
+    namespace.update(
+        _k31_kern=SimpleNamespace(kvbq=True, kvb_bmm=kvb_bmm),
+        dtypes=SimpleNamespace(fp8=torch.float8_e4m3fn),
+        fused_qk_rope_concat_and_cache_mla=rope,
+        _aiter_triton_fp8_bmm="fp8_bmm",
+    )
+    metadata = SimpleNamespace(
+        slot_mapping=torch.arange(tokens), dtype_q=torch.float8_e4m3fn, run_sparse=True
+    )
+    layer.is_sparse_mla = True
+    namespace["get_forward_context"] = lambda: SimpleNamespace(
+        attn_metadata=metadata,
+        context=SimpleNamespace(is_prefill=True, is_dummy_run=False),
+        kv_cache_data={"layer_0": SimpleNamespace(k_cache=torch.empty(tokens, 1, 10))},
+    )
+    x = torch.zeros(tokens, 18, dtype=torch.bfloat16)
+    q_out = layer.forward_impl(x, torch.zeros(tokens, 8), torch.zeros(tokens, 1, 2))
+    assert order == ["rope", "k_up"]
+    assert seen["rope_args"][0].stride() == (0, 0, 1)  # the stand-in
+    bmm, q_nope, w, ws, kw = seen["kvb"]
+    assert bmm == "fp8_bmm" and w is layer.W_K and ws is layer.W_K_scale
+    assert q_nope.shape == (3, tokens, 4) and kw["dtype"] == torch.float8_e4m3fn
+    assert kw["YQ"].shape == (tokens, 3, 8) and kw["YQ"].data_ptr() == q_out.data_ptr()
+
+
 def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch):
     layer, namespace, _ = projection
     select = namespace["writers"]["select_decode_q_writer"]

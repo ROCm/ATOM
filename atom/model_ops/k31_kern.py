@@ -8,6 +8,8 @@ if there, ``mqa_logits_hk``), ``moe/`` (``k31moe``) and ``kda/`` (``kda_prefill`
 ``ATOM_K31_KERN`` names the hooks to bind, a comma list of moe, mla, mqa, kda and kvb;
 all five by default. Without a directory nothing is imported and every hook stays None:
 the callers then run the kernels they always ran.
+Opt-in, outside the default list: kvbq, the sparse-prefill K-up writes the FP8 q_out itself
+(``attn/kup_k31.py``; one rounding instead of BF16 then FP8).
 """
 
 import logging
@@ -38,6 +40,7 @@ mqa = (
     None  # fp8_mqa_logits with aiter's signature (falls back to aiter outside its case)
 )
 kvb = None  # kv_b_config(M, W): tile config for the kv_b fp8 bmm, None = aiter's json
+kvbq = False  # sparse-prefill K-up straight into the fp8 q_out (MLAAttention._k31_fp8_absorb)
 kvb_split = None  # kv_b_bmm(bmm, x, W, W_scale, **kw): M-even launch + tail (snapshots that have it)
 
 
@@ -51,7 +54,7 @@ def kvb_bmm(bmm, x, w, ws, **kw):
 
 def install() -> None:
     """Idempotent: put the directory on sys.path, route the MoE GEMMs, bind the other hooks."""
-    global _done, mla, mqa, kda, kvb, kvb_split
+    global _done, mla, mqa, kda, kvb, kvb_split, kvbq
     if _done or not _ON:
         return
     _done = True
@@ -77,6 +80,7 @@ def install() -> None:
 
         kvb = kv_b_k31.kv_b_config
         kvb_split = getattr(kv_b_k31, "kv_b_bmm", None)
+    kvbq = "kvbq" in _ON
     if "kda" in _ON:
         from kda_prefill import kda_prefill
 
