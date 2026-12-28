@@ -265,3 +265,49 @@ def test_nvfp4_pages_move_only_where_every_transport_declares_it():
     assert not moves(multi(pd, {"kv_connector": "lmcache_mp"}))
     assert not moves({"kv_connector": "moriio"}) and not moves({})
     assert not moves(multi())  # unparsable: `_build_subconnectors` raises on it
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config,hf_config,moves",
+    [
+        pytest.param({"kv_connector": "mooncake"}, None, True, id="mooncake"),
+        pytest.param({"kv_connector": "lmcache_mp"}, None, True, id="lmcache_mp"),
+        pytest.param({"kv_connector": "moriio"}, None, False, id="moriio"),
+        pytest.param(
+            {"kv_connector": "lmcache_offload"}, None, False, id="dense-reads-none"
+        ),
+        pytest.param(
+            {
+                "kv_connector": "multi",
+                "connectors": [
+                    {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                    {"kv_connector": "mooncake_store", "kv_role": "offload"},
+                ],
+            },
+            None,
+            True,
+            id="mooncake-and-store",
+        ),
+        pytest.param(
+            {
+                "kv_connector": "multi",
+                "connectors": [
+                    {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                    {"kv_connector": "lmcache_offload", "kv_role": "offload"},
+                ],
+            },
+            SimpleNamespace(compress_ratios=[1, 2], architectures=[]),
+            False,
+            id="mooncake-beside-hybrid-offload",
+        ),
+    ],
+)
+def test_region_readers_move_fp4_index(kv_transfer_config, hf_config, moves):
+    """Mooncake places the FP4 index planes by role without copying whole
+    blocks; a reader that does neither (moriio, a hybrid offload layout)
+    keeps the topology refused."""
+    config = _config(kv_transfer_config, hf_config=hf_config)
+
+    assert KVConnectorFactory.topology_region_readers_move_fp4_index(config) is moves
+    # Mooncake is not declared a whole-block copier for it.
+    assert not KVConnectorFactory._copies_whole_block_regions["mooncake"]

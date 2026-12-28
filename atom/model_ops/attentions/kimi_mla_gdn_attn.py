@@ -65,6 +65,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
     # host-side planner; None without that draft (`dspark_window_ring`).
     window_ring = None
     ring_planner = None
+    # Its FP4 index planes over Mooncake P/D are unvalidated: keep them refused.
+    publishes_fp4_index_planes_for_pd = False
 
     def __init__(self, model_runner):
         ring = dspark_window_ring(model_runner.config)
