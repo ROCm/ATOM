@@ -54,7 +54,8 @@ def _static_source_ptrs(drafter):
         return taps, pos, slot
     from atom.spec_decode.drafter import aux_blocks
 
-    state = drafter.block_draft_state
+    owner = drafter.runner.attn_metadata_builder.state_owner
+    uses_window_state = owner is not None and owner.has_pool
     if drafter.captures_aux:
         bufs = aux_blocks(drafter)
         if len(bufs) == draft_abi.NTAP and all(
@@ -77,7 +78,7 @@ def _static_source_ptrs(drafter):
         and pg.numel() >= draft_abi.NCTX
     ):
         pos = int(pg.data_ptr())
-    if state.uses_window_state:
+    if uses_window_state:
         slot_var = forward_vars.get("draft_ring_slots")
     else:
         slot_var = forward_vars.get("draft_ctx_slots") or forward_vars.get(

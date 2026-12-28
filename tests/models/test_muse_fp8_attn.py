@@ -19,18 +19,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from muse_cpu_stack import MODULES as _BASE_MODULES
 
-MODULES = {
-    "muse_fixed_fp8": "atom.models.muse_spark.fixed_fp8",
-    "muse_flydsl_attn": "atom.models.muse_spark.flydsl_attn",
-    "muse_gluon": "atom.models.muse_spark.gluon",
-    "muse_triton": "atom.models.muse_spark.triton",
-    "muse_balanced_attn": "atom.models.muse_spark.balanced_attn",
-    "muse_qkvg": "atom.models.muse_spark.qkvg",
-    "muse_k1_store": "atom.models.muse_spark.k1_store",
-    "muse_attn_reduce_tune": "atom.models.muse_spark.attn_reduce_tune",
-    "muse_attn_split_tune": "atom.models.muse_spark.attn_split_tune",
-}
+MODULES = (*_BASE_MODULES, "flydsl_attn")
 
 
 @pytest.fixture(scope="module")
@@ -41,11 +32,11 @@ def stack():
         types = importlib.import_module("aiter.ops.triton.utils.types")
         if str(getattr(types, "__file__", "")).startswith("<test stub"):
             types.e4m3_dtype = torch.float8_e4m3fn
-        yield {name: load(path) for name, path in MODULES.items()}
+        yield {name: load(f"atom.models.muse_spark.{name}") for name in MODULES}
 
 
 def test_stack_imports_with_expected_entry_points(stack):
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     for attr in (
         "MuseFixedFp8Attention",
         "MuseUnitScaleLayout",
@@ -58,14 +49,14 @@ def test_stack_imports_with_expected_entry_points(stack):
         "install_gfx950_fp8_tail_mask",
     ):
         assert hasattr(fixed, attr)
-    assert hasattr(stack["muse_gluon"], "_unified_attention_gluon_kernel")
-    assert hasattr(stack["muse_triton"], "kernel_unified_attention")
-    assert hasattr(stack["muse_balanced_attn"], "balanced_verify_attention")
-    assert hasattr(stack["muse_qkvg"], "muse_qkvg_project")
-    assert hasattr(stack["muse_k1_store"], "prologue_store")
-    assert hasattr(stack["muse_attn_reduce_tune"], "install_muse_reduce_tune")
-    assert hasattr(stack["muse_attn_split_tune"], "install_muse_draft_split")
-    fly = stack["muse_flydsl_attn"]
+    assert hasattr(stack["gluon"], "_unified_attention_gluon_kernel")
+    assert hasattr(stack["triton"], "kernel_unified_attention")
+    assert hasattr(stack["balanced_attn"], "balanced_verify_attention")
+    assert hasattr(stack["qkvg"], "muse_qkvg_project")
+    assert hasattr(stack["k1_store"], "prologue_store")
+    assert hasattr(stack["attn_reduce_tune"], "install_muse_reduce_tune")
+    assert hasattr(stack["attn_split_tune"], "install_muse_draft_split")
+    fly = stack["flydsl_attn"]
     for attr in (
         "MUSE_ATTN_BACKEND_DEFAULT",
         "normalize_attn_backend",
@@ -80,7 +71,7 @@ def test_stack_imports_with_expected_entry_points(stack):
 
 
 def test_fp8_projection_window(stack):
-    applies = stack["muse_fixed_fp8"].fp8_projection_applies
+    applies = stack["fixed_fp8"].fp8_projection_applies
     assert not applies(32, is_prefill=False)
     assert applies(33, is_prefill=False)
     assert applies(128, is_prefill=False)
@@ -89,7 +80,7 @@ def test_fp8_projection_window(stack):
 
 
 def test_qkvg_fake_shape(stack):
-    fake = stack["muse_qkvg"]._muse_qkvg_project_fake
+    fake = stack["qkvg"]._muse_qkvg_project_fake
     x = torch.empty((40, 256), dtype=torch.bfloat16)
     weight = torch.empty((4608, 256), dtype=torch.bfloat16)
     weight_fp8 = torch.empty((4608, 256), dtype=torch.float8_e4m3fn)
@@ -100,7 +91,7 @@ def test_qkvg_fake_shape(stack):
 
 
 def test_reduce_tune_hook_guards_swa_verify(stack):
-    tune = stack["muse_attn_reduce_tune"]
+    tune = stack["attn_reduce_tune"]
 
     def base(name, params, backend="triton", arch=None):
         return {"num_warps": 4}
@@ -139,7 +130,7 @@ def test_reduce_tune_hook_guards_swa_verify(stack):
 
 
 def test_draft_split_hook_uses_batch_tiers(stack):
-    split = stack["muse_attn_split_tune"]
+    split = stack["attn_split_tune"]
 
     def base(name, params, backend="triton", arch=None):
         if name == "kv_split":
@@ -202,7 +193,7 @@ def test_install_hook_patches_main_driver_kernels(stack, monkeypatch):
     import sys
     import types
 
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     fake = types.ModuleType("aiter.ops.triton.unified_attention")
     fake.unified_attention = types.FunctionType(
         (lambda: None).__code__, fake.__dict__, "unified_attention"
@@ -232,11 +223,10 @@ def test_install_hook_patches_main_driver_kernels(stack, monkeypatch):
 
     assert (
         bindings["_unified_attention_kernel_gfx950"]
-        is stack["muse_gluon"]._unified_attention_gluon_kernel
+        is stack["gluon"]._unified_attention_gluon_kernel
     )
     assert (
-        bindings["kernel_unified_attention"]
-        is stack["muse_triton"].kernel_unified_attention
+        bindings["kernel_unified_attention"] is stack["triton"].kernel_unified_attention
     )
     config_fn = bindings["get_unified_attention_config"]
     assert getattr(config_fn, "_muse_draft_split", False) is True
@@ -253,7 +243,7 @@ def test_balanced_verify_builds_latest_main_ua_params(stack, monkeypatch):
 
     import torch
 
-    balanced = stack["muse_balanced_attn"]
+    balanced = stack["balanced_attn"]
     fake = types.ModuleType("aiter.ops.triton.attention.unified_attention")
     fake.unified_attention = types.FunctionType(
         (lambda: None).__code__, fake.__dict__, "unified_attention"
@@ -685,7 +675,7 @@ def _muse_io(
 def _make_impl(
     stack, *, backend="auto", entry=None, sliding_window=2048, norm_eps=1e-6
 ):
-    cls = stack["muse_fixed_fp8"].MuseFixedFp8Attention
+    cls = stack["fixed_fp8"].MuseFixedFp8Attention
     impl = object.__new__(cls)
     impl.layer_num = 0
     impl.sliding_window = sliding_window
@@ -826,7 +816,7 @@ def test_legacy_driver_never_receives_gate_even_if_driver_has_norm_eps(
 def test_legacy_full_verify_uses_balanced_and_keeps_gate(stack, monkeypatch):
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=False)
-    balanced = stack["muse_balanced_attn"]
+    balanced = stack["balanced_attn"]
     calls = []
 
     def fake_balanced(*args, **kwargs):
@@ -855,7 +845,7 @@ def test_legacy_full_verify_uses_balanced_and_keeps_gate(stack, monkeypatch):
 def test_legacy_full_verify_balanced_declines_then_driver(stack, monkeypatch):
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=False)
-    balanced = stack["muse_balanced_attn"]
+    balanced = stack["balanced_attn"]
     monkeypatch.setattr(balanced, "balanced_verify_attention", lambda *a, **k: False)
     impl = _make_impl(stack, backend="legacy", entry=None, sliding_window=-1)
     io = _muse_io(num_seqs=2, q_len=8, max_seqlen_k=128, with_gate=True)
@@ -871,9 +861,9 @@ def test_legacy_full_verify_balanced_declines_then_driver(stack, monkeypatch):
 def test_auto_full_verify_routes_to_flydsl_router_and_strict_overrides(
     stack, monkeypatch
 ):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     assert not hasattr(fly, "auto_keeps_balanced_verify")
-    balanced = stack["muse_balanced_attn"]
+    balanced = stack["balanced_attn"]
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
 
@@ -919,7 +909,7 @@ def test_auto_full_verify_routes_to_flydsl_router_and_strict_overrides(
 
 
 def test_strict_flydsl_backend_raises_on_unavailable_or_ineligible(stack, monkeypatch):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
 
     # No FlyDSL entry installed.
     impl = _make_impl(stack, backend="flydsl", entry=None, sliding_window=2048)
@@ -940,7 +930,7 @@ def test_strict_flydsl_backend_raises_on_unavailable_or_ineligible(stack, monkey
 
 
 def test_flydsl_decline_reason_rules(stack):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     entry = _fake_flydsl_entry([])
     entry_no_gate = _fake_flydsl_entry([], with_gate=False)
 
@@ -1062,7 +1052,7 @@ def test_flydsl_decline_reason_rules(stack):
 
 
 def test_normalize_backend_module_constant_and_config_field(stack, monkeypatch):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     assert fly.MUSE_ATTN_BACKEND_DEFAULT == "auto"
     assert fly.normalize_attn_backend(None) == "auto"
     assert fly.normalize_attn_backend("triton") == "legacy"
@@ -1093,7 +1083,7 @@ def test_balanced_head_rms_gate_is_local_without_aiter_9815(stack, monkeypatch):
     import types
     from pathlib import Path
 
-    balanced = stack["muse_balanced_attn"]
+    balanced = stack["balanced_attn"]
     src = Path(balanced.__file__).read_text()
     assert "_triton_kernels" not in src
     assert "from atom.models.muse_spark.triton import _head_rms_gate" in src
@@ -1110,11 +1100,11 @@ def test_balanced_head_rms_gate_is_local_without_aiter_9815(stack, monkeypatch):
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod._head_rms_gate is stack["muse_triton"]._head_rms_gate
+    assert mod._head_rms_gate is stack["triton"]._head_rms_gate
 
 
 def test_attention_backend_marker(stack):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     entry = _fake_flydsl_entry([])
     entry_no_gate = _fake_flydsl_entry([], with_gate=False)
     messages = []
@@ -1169,7 +1159,7 @@ def test_block_table_width_rounds_up_for_odd_pages(stack):
 
 
 def test_flydsl_narrow_block_table_declines_and_fixed_width_passes(stack, monkeypatch):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     entry_record = []
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
@@ -1235,7 +1225,7 @@ def test_flydsl_graph_page16_table_width_from_ceil_passes(stack, monkeypatch):
     block_table_width gives the page-16 table enough pages."""
     from atom.model_ops.attentions.backends import block_table_width
 
-    stack["muse_flydsl_attn"]
+    stack["flydsl_attn"]
     entry_record = []
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
@@ -1259,7 +1249,7 @@ def test_flydsl_graph_page16_table_width_from_ceil_passes(stack, monkeypatch):
 def test_flydsl_accepts_numpy_integral_max_seqlen(stack, monkeypatch):
     import numpy as np
 
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     entry_record = []
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
@@ -1333,7 +1323,7 @@ def test_muse_backend_hash_factor_is_model_scoped():
 
 
 def test_flydsl_accepts_page16_baseline_layout_and_page32_rejected(stack, monkeypatch):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     entry_record = []
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
@@ -1428,7 +1418,7 @@ def test_adapter_accepts_public_router_main_signature(stack, monkeypatch):
     runtime segments/partials) and verify ATOM calls it via backend="flydsl"
     while leaving split-KV segments/workspace to the router."""
     _UNSET = object()
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     record = []
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
@@ -1501,7 +1491,7 @@ def test_adapter_accepts_public_router_main_signature(stack, monkeypatch):
 
 
 def test_load_flydsl_entry_uses_public_router(stack, monkeypatch):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     fake = types.ModuleType("aiter.ops.unified_attention")
 
     def unified_attention():
@@ -1513,7 +1503,7 @@ def test_load_flydsl_entry_uses_public_router(stack, monkeypatch):
 
 
 def test_covered_paths_raise_without_fallback_in_auto(stack, monkeypatch):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
 
@@ -1543,7 +1533,7 @@ def test_covered_paths_raise_without_fallback_in_auto(stack, monkeypatch):
     # through the router with gate fused, not balanced/legacy.
     entry_record.clear()
     entry = _fake_flydsl_entry(entry_record)
-    balanced = stack["muse_balanced_attn"]
+    balanced = stack["balanced_attn"]
     monkeypatch.setattr(
         balanced,
         "balanced_verify_attention",
@@ -1565,7 +1555,7 @@ def test_covered_paths_raise_without_fallback_in_auto(stack, monkeypatch):
 def test_router_runtime_decline_wrapped_as_flydsl_declined(stack, monkeypatch):
     """The public router's own decline is a RuntimeError; the adapter wraps it
     into FlydslDeclined preserving the message and never falls back."""
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
     base = _fake_flydsl_entry([])
@@ -1592,7 +1582,7 @@ def test_router_runtime_decline_wrapped_as_flydsl_declined(stack, monkeypatch):
 def test_production_gate_tail_view_stride4608_through_router(stack, monkeypatch):
     """Production gate is the projected-tensor tail view [T, 4608][:, 2560:4608]
     with row stride 4608; it must pass the precheck and reach the router intact."""
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
     record = []
@@ -1648,7 +1638,7 @@ def test_cold_capture_split_workspace_decline_is_fail_loud(stack, monkeypatch):
     """C1 ATT-SPLITKV-WORKSPACE-CAPTURE contract: a split-KV router call with
     no prewarmed same-stream workspace declines (returns None) inside capture;
     ATOM must raise FlydslDeclined and never fall back to Triton/Gluon."""
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     driver_record = []
     _patch_legacy_driver(monkeypatch, driver_record, with_norm_eps=True)
     record = []
@@ -1720,11 +1710,11 @@ def test_tp8_geometry_through_public_router(stack, monkeypatch):
 
 
 def fly_decline(stack, entry, args):
-    return stack["muse_flydsl_attn"].flydsl_decline_reason(entry, **args)
+    return stack["flydsl_attn"].flydsl_decline_reason(entry, **args)
 
 
 def test_route_declaration_marker(stack):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     entry = _fake_flydsl_entry([])
     messages = []
     logger = SimpleNamespace(info=lambda fmt, *args: messages.append(fmt % args))
@@ -1761,7 +1751,7 @@ def test_route_declaration_marker(stack):
 
 
 def test_narrow_block_table_reason_in_decline_rules(stack):
-    fly = stack["muse_flydsl_attn"]
+    fly = stack["flydsl_attn"]
     entry = _fake_flydsl_entry([])
     args = {
         "q": torch.zeros((16, 32, 64), dtype=torch.float8_e4m3fn),

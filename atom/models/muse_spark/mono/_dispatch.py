@@ -58,32 +58,12 @@ def _build_verify_head(model, runner):
     (with the model's output multiplier and tanh softcap)."""
     if runner is None:
         return None
-    config = runner.config
-    spec = config.speculative_config
-    if spec is None or getattr(runner, "rejection_sampler", None) is None:
-        return None
-    from atom.model_engine.model_runner import max_schedulable_decode_bs
-    from atom.model_ops.verify_head import ArgmaxVerifyHead
-    from atom.model_ops.verify_ids import IdVerifiers
+    from atom.model_engine.model_runner import build_argmax_verify_picks
 
-    lm_head = model.lm_head
-    verifiers = IdVerifiers.from_spec(
-        spec,
-        runner.device,
-        lambda: runner.forward_vars["temperatures"].gpu,
-        lambda: runner.forward_vars["top_ps"].gpu,
-    )
-    max_num_tokens = verifiers.num_tokens_per_req * max_schedulable_decode_bs(
-        config.max_num_seqs,
-        config.max_num_batched_tokens,
-        verifiers.num_tokens_per_req,
-    )
-    picks = ArgmaxVerifyHead(
-        lm_head,
-        verifiers,
-        lambda: runner.forward_vars["input_ids"].gpu,
-        max_num_tokens,
-    )
+    built = build_argmax_verify_picks(model.lm_head, runner)
+    if built is None:
+        return None
+    picks, max_num_tokens = built
     from atom.models.muse_spark.mono.v2.lm_head import MuseV2VerifyHead
 
     try:
@@ -166,6 +146,11 @@ class MonoDecodeModel(StepOverrideModel, nn.Module):
         rt = self._mono_rt
         if rt is not None:
             rt.startup(self, input_ids, attn_metadata)
+
+    def settle_outputs(self, deferred: bool) -> None:
+        rt = self._mono_rt
+        if rt is not None:
+            rt.settle_outputs(deferred)
 
     def route(self, forward_context, input_ids, intermediate_tensors, inputs_embeds):
         """None when this step is one request's ``ROWS``-row verify, else why

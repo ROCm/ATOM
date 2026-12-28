@@ -169,7 +169,7 @@ def balanced_verify_attention(
     """True when it ran (out filled); False when the batch is not a q_len-8 verify of full-attention layers (caller falls back)."""
     from aiter.ops.triton.attention import unified_attention as ua
 
-    import atom.models.muse_spark.gluon as muse_gluon
+    from atom.models.muse_spark import gluon
 
     if not _applicable(ua, q, k, v, out, seqused_k, max_seqlen_q, window_size):
         return False
@@ -294,7 +294,7 @@ def balanced_verify_attention(
             USE_STORE_BUFFER_OP,
             dict(config),
         )
-    muse_gluon._unified_attention_gluon_kernel[(num_kv_heads, slots_grid)](
+    gluon._unified_attention_gluon_kernel[(num_kv_heads, slots_grid)](
         query_ptr=q,
         key_cache_ptr=k,
         value_cache_ptr=v,

@@ -58,39 +58,36 @@ def tp_group():
     return get_tp_group()
 
 
+def pack_rows(w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    """``w`` [R, K] bf16 as the kernel reads it: [R / 16][K / 32][64 lanes][8], lane l of chunk (tile i, chunk c) holding row 16 i + l % 16, k 32 c + (l / 16) * 8 .. + 7. Into ``out`` (same shape, in place) when given."""
+    if w.dim() != 2 or w.dtype != torch.bfloat16:
+        raise ValueError(
+            f"pack_rows takes a 2-D bf16 tensor, not {w.dtype} {tuple(w.shape)}"
+        )
+    r, k = w.shape
+    if r % 16 or k % 32:
+        raise ValueError(f"pack_rows: [{r}, {k}] is not a multiple of [16, 32]")
+    v = w.reshape(r // 16, 16, k // 32, 4, 8).permute(0, 2, 3, 1, 4)
+    if out is None:
+        return v.reshape(r // 16, k // 32, 64, 8).contiguous()
+    if tuple(out.shape) != (r // 16, k // 32, 64, 8) or out.dtype != torch.bfloat16:
+        raise ValueError(
+            f"pack_rows: out {out.dtype} {tuple(out.shape)} for [{r}, {k}]"
+        )
+    out.view(r // 16, k // 32, 4, 16, 8).copy_(v)
+    return out
+
+
 def text_model(model):
     """The text stack a step runs: the loaded model's ``language_model``
     (``MuseSparkTextModel``), holding every layer of the checkpoint."""
-    try:
-        text = model.language_model
-    except AttributeError:
-        text = None
-    needs = (
-        "layers",
-        "norm",
-        "config",
-        "get_input_embeddings",
-        "_aux_taps",
-        "start_layer",
-        "end_layer",
-    )
-    missing = []
-    for name in needs:
-        try:
-            getattr(text, name)
-        except AttributeError:
-            missing.append(name)
-    if text is None or missing:
-        raise MonoUnsupported(
-            "no Muse text model under the loaded model"
-            + (f" (it has no {', '.join(missing)})" if text is not None else "")
-        ) from None
+    text = model.language_model
     span = (text.start_layer, text.end_layer, len(text.layers))
     if span != (0, LAYERS, LAYERS):
         raise MonoUnsupported(
             f"layers {span[0]}..{span[1]} of {span[2]} here, not all "
             f"{LAYERS} of the checkpoint"
-        ) from None
+        )
     return text
 
 
@@ -115,15 +112,12 @@ def attention_roles(text) -> tuple[AttentionRole, ...]:
     """Every layer's ``AttentionRole``, read off its attention impl."""
     roles = []
     for layer_id, layer in enumerate(text.layers):
-        try:
-            impl = layer.self_attn.attn.impl
-            layer_num, window, hybrid = (
-                impl.layer_num,
-                impl.sliding_window,
-                impl.swa_hybrid,
-            )
-        except AttributeError as error:
-            raise Incomplete(f"layer {layer_id}: no attention impl ({error})") from None
+        impl = layer.self_attn.attn.impl
+        layer_num, window, hybrid = (
+            impl.layer_num,
+            impl.sliding_window,
+            impl.swa_hybrid,
+        )
         swa = window is not None and window > 0
         if swa == (layer_id in FULL_ATTENTION_LAYERS):
             raise Incomplete(
@@ -183,7 +177,6 @@ class ForwardVars:
         )
         self.values: dict[str, int] | None = None  # as the block holds them
         self.layout = ""
-        self.why: str | None = "never read"
         self.writes = 0
         self.moved = 0
 
@@ -201,13 +194,7 @@ class ForwardVars:
         for field, (attr, entries, own_pool) in FWD_SOURCES.items():
             if own_pool and not self.hybrid:
                 continue
-            if field == "positions":
-                tensor = positions
-            else:
-                try:
-                    tensor = getattr(meta, attr)
-                except AttributeError:
-                    tensor = None
+            tensor = positions if field == "positions" else getattr(meta, attr)
             values[field] = _address(tensor, attr, entries)
             dtype = str(tensor.dtype).replace("torch.", "")
             layout.append(f"{attr} {dtype} {list(tensor.shape)}")
@@ -232,13 +219,9 @@ class ForwardVars:
     def follow(self, fc, positions=None, *, capturing: bool) -> str | None:
         """Read ``fc``'s forward vars and keep the block on them. Returns what
         changed, or None: ``bound``, ``moved (...): rewritten``, or, under a
-        capture, the same without the write. A failed read keeps the block."""
-        try:
-            values, layout = self.read(fc, positions)
-        except Incomplete as why:
-            self.why = str(why)
-            return None
-        self.why = None
+        capture, the same without the write. Raises ``Incomplete`` when the
+        forward vars cannot be read."""
+        values, layout = self.read(fc, positions)
         if values == self.values:
             return None
         first = self.values is None

@@ -10,10 +10,10 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
-import atom.models.muse_spark.flydsl_attn as muse_flydsl_attn
 from atom.model_ops.attention_mha import PagedAttentionImpl
 from atom.model_ops.attentions.mha_kv_pool import ShuffleLayout
 from atom.model_ops.linear import gemm_a8w8_per_token_fake
+from atom.models.muse_spark import flydsl_attn
 
 
 @torch_compile_guard(gen_fake=gemm_a8w8_per_token_fake, mutates_args=[])
@@ -322,11 +322,9 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
         self.muse_norm_eps = muse_norm_eps
         self.fused_prologue = muse_q_scale is not None
         # "auto" (FlyDSL when eligible, else Triton/Gluon), "flydsl" or "legacy".
-        self.attn_backend = muse_flydsl_attn.normalize_attn_backend(muse_attn_backend)
+        self.attn_backend = flydsl_attn.normalize_attn_backend(muse_attn_backend)
         self._flydsl_entry = (
-            None
-            if self.attn_backend == "legacy"
-            else muse_flydsl_attn.load_flydsl_entry()
+            None if self.attn_backend == "legacy" else flydsl_attn.load_flydsl_entry()
         )
         # the attention output gate (head RMSNorm x sigmoid) of the call in flight rides in q_scale and is applied here
         self._gate = None
@@ -505,7 +503,7 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
             (self.sliding_window - 1, 0) if self.sliding_window > 0 else (-1, -1)
         )
         block_table = page_tables[:count]
-        backend = muse_flydsl_attn.normalize_attn_backend(
+        backend = flydsl_attn.normalize_attn_backend(
             getattr(self, "attn_backend", None)
         )
         # Pure decode stays on the legacy arm.  Every other target path
@@ -527,9 +525,9 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
             if hasattr(self, "_flydsl_entry"):
                 entry = self._flydsl_entry
             else:
-                entry = muse_flydsl_attn.load_flydsl_entry()
+                entry = flydsl_attn.load_flydsl_entry()
             if entry is None:
-                raise muse_flydsl_attn.FlydslDeclined(
+                raise flydsl_attn.FlydslDeclined(
                     f"Muse attention backend={backend!r} declined: "
                     "aiter public unified_attention router is unavailable"
                 )
@@ -553,18 +551,18 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
                 "gate": gate,
                 "gate_norm_eps": self.muse_norm_eps if gate is not None else None,
             }
-            reason = muse_flydsl_attn.flydsl_decline_reason(
+            reason = flydsl_attn.flydsl_decline_reason(
                 entry, is_prefill=is_prefill, **fly_kwargs
             )
             if reason is not None:
-                raise muse_flydsl_attn.FlydslDeclined(
+                raise flydsl_attn.FlydslDeclined(
                     f"Muse attention backend={backend!r} declined: {reason}"
                 )
-            ran = muse_flydsl_attn.run_flydsl_attention(
+            ran = flydsl_attn.run_flydsl_attention(
                 entry, is_prefill=is_prefill, **fly_kwargs
             )
             if ran is None:
-                raise muse_flydsl_attn.FlydslDeclined(
+                raise flydsl_attn.FlydslDeclined(
                     f"Muse attention backend={backend!r}: public router "
                     "declined the call"
                 )
@@ -642,13 +640,12 @@ def install_gfx950_fp8_tail_mask():
         return
     from aiter.ops.triton.unified_attention import unified_attention
 
-    import atom.models.muse_spark.gluon as muse_gluon
-    import atom.models.muse_spark.triton as muse_triton
+    from atom.models.muse_spark import gluon, triton
 
     bindings = unified_attention.__globals__
     kernels = {
-        "_unified_attention_kernel_gfx950": muse_gluon._unified_attention_gluon_kernel,
-        "kernel_unified_attention": muse_triton.kernel_unified_attention,
+        "_unified_attention_kernel_gfx950": gluon._unified_attention_gluon_kernel,
+        "kernel_unified_attention": triton.kernel_unified_attention,
     }
     for symbol in kernels:
         if symbol not in bindings:

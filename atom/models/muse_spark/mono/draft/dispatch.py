@@ -39,7 +39,7 @@ _DRAFT_CTX_SHAPE = (draft_abi.NCTX, draft_abi.HID)
 
 def draft_refusal(draft, atom_config) -> str | None:
     """Why the loaded draft is not the block ``k_muse_draft`` computes (configuration only), else None."""
-    if draft is None or not hasattr(draft, "block_backbone"):
+    if draft is None:
         return "no block draft"
     from atom.models.muse_spark.dflash2 import MuseSparkDFlash2
 

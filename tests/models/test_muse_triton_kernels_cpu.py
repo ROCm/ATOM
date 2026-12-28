@@ -85,7 +85,7 @@ def test_attention_config_caches_kv_only_for_decode_launches(all_decode, modifie
 @pytest.fixture
 def mt(stack, monkeypatch):
     """`triton` on the interpreter."""
-    module = stack["muse_triton"]
+    module = stack["triton"]
     emu.emulate(
         monkeypatch,
         module,
@@ -101,7 +101,7 @@ def mt(stack, monkeypatch):
 def balanced(stack, mt, monkeypatch):
     """`balanced_attn` on the interpreter; ``_head_rms_gate`` -- AITER's, which
     a CPU host cannot import -- is the same epilogue `triton` carries."""
-    module = stack["muse_balanced_attn"]
+    module = stack["balanced_attn"]
     emu.emulate(monkeypatch, module, "_d1_reduce_kernel")
     monkeypatch.setattr(module, "_head_rms_gate", mt._head_rms_gate)
     return module

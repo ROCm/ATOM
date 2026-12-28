@@ -45,11 +45,6 @@ from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
-import atom.models.muse_spark.ep_place as muse_ep_place
-import atom.models.muse_spark.g1_router as muse_g1_router
-import atom.models.muse_spark.k2_ops as muse_k2_ops
-import atom.models.muse_spark.moe_prep as muse_moe_prep
-import atom.models.muse_spark.sp_prefill as muse_sp_prefill
 from atom.config import Config
 from atom.model_ops.base_attention import Attention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
@@ -62,6 +57,13 @@ from atom.model_ops.linear import (
 from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, UnquantizedFusedMoEMethod
 from atom.model_ops.topK import rocm_aiter_grouped_topk
 from atom.model_ops.utils import atom_parameter
+from atom.models.muse_spark import (
+    ep_place,
+    g1_router,
+    k2_ops,
+    moe_prep,
+    sp_prefill,
+)
 from atom.models.muse_spark.k1_ops import k1_decision
 from atom.models.muse_spark.math_ops import (
     muse_logits,
@@ -89,13 +91,10 @@ def _slot_routing(hidden_states, gating_output, topk, renormalize):
     the expert ids themselves, each slot taken with weight 1."""
     del hidden_states, topk, renormalize
     rows = gating_output.shape[0]
-    if (
-        gating_output.dtype == torch.int32
-        and rows <= muse_k2_ops.MAX_ROWS * muse_k2_ops.TOP_K
-    ):
+    if gating_output.dtype == torch.int32 and rows <= k2_ops.MAX_ROWS * k2_ops.TOP_K:
         # The ids are already int32 (muse_k2_route) and the weights are a view of one
         # persistent all-ones buffer: neither ``to(int32)`` nor ``ones_like`` launches a kernel.
-        return muse_k2_ops.slot_ones(rows, gating_output.device), gating_output
+        return k2_ops.slot_ones(rows, gating_output.device), gating_output
     ids = gating_output.to(torch.int32)
     return torch.ones_like(gating_output, dtype=torch.float32), ids
 
@@ -234,19 +233,18 @@ class MuseRouter(nn.Module):
         )
 
         self.register_buffer("split_weight", None, persistent=False)
-        # hi/lo bf16 split of the fp32 weight for the decode/verify router GEMM (muse_g1_router); built after loading on gfx950
+        # hi/lo bf16 split of the fp32 weight for the decode/verify router GEMM (g1_router); built after loading on gfx950
         self.g1_w2 = None
 
     def process_weights_after_loading(self) -> None:
-        muse_ep_place.permute_router(self)
+        ep_place.permute_router(self)
         if (
             self.weight.is_cuda
             and self.weight.dtype == torch.float32
-            and tuple(self.weight.shape)
-            == (muse_g1_router.EXPERTS, muse_g1_router.HIDDEN)
+            and tuple(self.weight.shape) == (g1_router.EXPERTS, g1_router.HIDDEN)
             and get_gfx() == "gfx950"
         ):
-            self.g1_w2 = muse_g1_router.split_weight(self.weight.data)
+            self.g1_w2 = g1_router.split_weight(self.weight.data)
         if (
             self.weight.is_cuda
             and self.weight.shape == (256, 8192)
@@ -322,7 +320,7 @@ class MuseSparkAttention(nn.Module):
             reduce_results=True,
             prefix=f"{prefix}.o_proj",
         )
-        # Row-sharded prefill (muse_sp_prefill) applies the whole o_proj to each
+        # Row-sharded prefill (sp_prefill) applies the whole o_proj to each
         # rank's rows. The whole weight is built by MuseSparkTextModel.process_weights_after_loading,
         # all layers or none, and only when the row-sharded path can really run.
         self.o_proj_full = None
@@ -465,7 +463,7 @@ class MuseSparkAttention(nn.Module):
         )
 
         if isinstance(x, Fp8Rows):
-            # row-sharded prefill: the layer input arrived as E4M3 rows + scales (muse_sp_prefill), the projection is the verify step's fp8 one
+            # row-sharded prefill: the layer input arrived as E4M3 rows + scales (sp_prefill), the projection is the verify step's fp8 one
             projected = qkvg_rows_gemm(x, self.qkvg_fp8, self.qkvg_channels)
             qkv, gate = projected.split(
                 [self.q_size + 2 * self.kv_size, self.q_size], -1
@@ -552,11 +550,11 @@ class MuseSparkMoE(nn.Module):
         # FlyDSL fused routing (gfx950, 256 experts, top-8) in place of muse_route.
         self.use_k2_route = (
             not self.use_aiter_routing
-            and muse_k2_ops.route_supported(config)
+            and k2_ops.route_supported(config)
             and torch.cuda.is_available()
         )
         if self.use_k2_route:
-            muse_k2_ops.warm_up(torch.device("cuda", torch.cuda.current_device()))
+            k2_ops.warm_up(torch.device("cuda", torch.cuda.current_device()))
         self.expert_dim = config.moe_hidden_size
         self.post_norm_eps = config.post_norm_eps
         self.k1 = False  # set by MuseSparkTextModel when the fused kernels apply
@@ -586,20 +584,20 @@ class MuseSparkMoE(nn.Module):
             custom_routing_function=_slot_routing,
             config=config,
         )
-        # Static expert -> rank placement (table of muse_ep_place): relabels the expert id space, weights and router rows follow.
-        _g2_layer = muse_ep_place.layer_of(prefix)
+        # Static expert -> rank placement (table of ep_place): relabels the expert id space, weights and router rows follow.
+        _g2_layer = ep_place.layer_of(prefix)
         if (
             _g2_layer is not None
-            and muse_ep_place.supported(config)
-            and muse_ep_place.attach(self, _g2_layer)
+            and ep_place.supported(config)
+            and ep_place.attach(self, _g2_layer)
             and _g2_layer == 0
         ):
             print(
                 "static expert placement enabled (per-layer table, 62 layers)",
                 flush=True,
             )
-        # Norm + sort + MXFP4 quantisation of the decode MoE front in one kernel (muse_moe_prep); the layer opts in here, the row count decides at run time.
-        self.prep_experts = muse_moe_prep.supported(self.experts)
+        # Norm + sort + MXFP4 quantisation of the decode MoE front in one kernel (moe_prep); the layer opts in here, the row count decides at run time.
+        self.prep_experts = moe_prep.supported(self.experts)
         if get_gfx() == "gfx1250" and isinstance(
             self.experts.quant_method, UnquantizedFusedMoEMethod
         ):
@@ -650,7 +648,7 @@ class MuseSparkMoE(nn.Module):
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.use_k2_route and self.gate.g1_w2 is not None:
             # Split-K partial router GEMM + route with the reduction folded in (rows > 256, i.e. prefill, take the original path inside the op).
-            return muse_g1_router.muse_g1_route(
+            return g1_router.muse_g1_route(
                 x, self.gate.g1_w2, self.gate.weight, self.gate.e_score_correction_bias
             )
         logits = self.gate(x)
@@ -668,7 +666,7 @@ class MuseSparkMoE(nn.Module):
                 routed_scaling_factor=self.route_scale,
             )
         if self.use_k2_route:
-            weights, ids = muse_k2_ops.muse_k2_route(
+            weights, ids = k2_ops.muse_k2_route(
                 logits, self.gate.e_score_correction_bias
             )
             return weights, ids
@@ -699,10 +697,10 @@ class MuseSparkMoE(nn.Module):
         k1_slots = self.k1 and not self.use_native_slots
         prep = k1_slots and self.prep_experts
         # Route + prep + experts in one op: decode batches fold the route's launch into the prep launch
-        # (muse_moe_prep's route-in-prep variant); every other row count keeps the separate route below.
+        # (moe_prep's route-in-prep variant); every other row count keeps the separate route below.
         route_fused = prep and self.use_k2_route and self.gate.g1_w2 is not None
         if route_fused:
-            y, scores, ids = muse_moe_prep.moe_experts_route(
+            y, scores, ids = moe_prep.moe_experts_route(
                 x,
                 self.pre_expert_proj(x),
                 self.gate.g1_w2,
@@ -716,7 +714,7 @@ class MuseSparkMoE(nn.Module):
             scores, ids = self._route(x)
             if prep:
                 # Fused pre_expert_norm + sort + quantisation + the experts; the prefill / > 256 row path of the op is the original one below.
-                y = muse_moe_prep.moe_experts(
+                y = moe_prep.moe_experts(
                     self.pre_expert_proj(x),
                     ids,
                     self.pre_expert_norm.effective_weight,
@@ -862,7 +860,7 @@ class MuseSparkTextModel(nn.Module):
         # because @support_torch_compile skips submodule forward hooks.
         self._aux_taps: dict = {}
         # Row-sharded prefill: the engine-level reason it can never run (None = may run).
-        self._sp_cfg_reason = muse_sp_prefill.config_unsupported_reason(atom_config)
+        self._sp_cfg_reason = sp_prefill.config_unsupported_reason(atom_config)
         # Fused attention-prologue / gate-boundary / post-expert-combine kernels (gfx950, Muse
         # TP4/EP4 shapes only; any other configuration keeps the original code path).
         tp = get_tensor_model_parallel_world_size()
@@ -916,7 +914,7 @@ class MuseSparkTextModel(nn.Module):
     def process_weights_after_loading(self) -> None:
         """Parent-first, so before any layer's own hook: o_proj still holds the loaded shard.
         Builds every layer's whole o_proj or none, and logs which on rank 0."""
-        muse_sp_prefill.build_all(self, self._sp_cfg_reason)
+        sp_prefill.build_all(self, self._sp_cfg_reason)
 
     def set_aux_hidden_state_rows(self, layer_ids, buffers) -> None:
         """Bind the drafter's aux buffers (one per tapped target layer id) so
@@ -1053,9 +1051,9 @@ class MuseSparkForConditionalGeneration(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         language_model = self.language_model
-        sp = muse_sp_prefill.plan(language_model, input_ids.shape[0])
+        sp = sp_prefill.plan(language_model, input_ids.shape[0])
         if sp is not None:
-            return muse_sp_prefill.forward(
+            return sp_prefill.forward(
                 language_model, input_ids, positions, inputs_embeds, sp
             )
         return language_model(input_ids, positions, intermediate_tensors, inputs_embeds)

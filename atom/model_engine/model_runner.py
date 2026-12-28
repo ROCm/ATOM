@@ -462,10 +462,8 @@ class tokenIDProcessor:
 
     def send_draft_token_ids_to_cpu(self, gpu_tensor: torch.Tensor):
         # the copy's own event, as send_to_cpu_async's: the next pass waits
-        # on it (`await_draft_ids_copy`, before `propose`). A mapped host
-        # mirror returns its host wait handle instead of a CUDA event.
-        wait = self._draft_token_ids_queue.send(gpu_tensor)
-        self._draft_ids_copied = wait if isinstance(wait, torch.cuda.Event) else None
+        # on it (`await_draft_ids_copy`, before `propose`)
+        self._draft_ids_copied = self._draft_token_ids_queue.send(gpu_tensor)
 
     def recv_draft_token_ids(self) -> np.ndarray:
         output = self._draft_token_ids_queue.receive()
@@ -778,6 +776,18 @@ class tokenIDProcessor:
             bs * self.draft_tokens_per_seq,
         )
         input_ids, locs = self._stage_input_ids(batch, max_seqlen_q, publication_group)
+        self.apply_carryover_status(batch, locs, defer_spec_status=defer_spec_status)
+        return input_ids
+
+    def apply_carryover_status(
+        self,
+        batch: ScheduledBatch,
+        locs: "TokenLocations | None",
+        *,
+        defer_spec_status: bool = False,
+    ) -> None:
+        """Record carry-over state and drain/map the previous step's speculative
+        status for ``batch``."""
         self.carries_over = locs is not None
         # The speculative status queue is filled in postprocess but drained here, so a
         # step whose postprocess is skipped must not drain it: `forward()` bails
@@ -788,31 +798,6 @@ class tokenIDProcessor:
         if batch.produces_output():
             if defer_spec_status:
                 # A count a request of the forward the status is for.
-                prev = self.prev_batch
-                zeros = np.zeros(0 if prev is None else prev.total_seqs_num, np.int32)
-                self.prev_rejected_num, self.prev_bonus_num = zeros, zeros.copy()
-                self.spec_status_owed = True
-            else:
-                self.prev_rejected_num, self.prev_bonus_num = self.recv_spec_status()
-        self._status_locs = locs
-        if locs is not None:
-            self.num_rejected = batch.num_rejected
-            self.num_bonus = batch.num_bonus
-            self._map_spec_status()
-        return input_ids
-
-    def apply_carryover_status(
-        self,
-        batch: ScheduledBatch,
-        locs: TokenLocations | None,
-        *,
-        defer_spec_status: bool = False,
-    ) -> None:
-        """Record carry-over state and drain/map the previous step's speculative
-        status for ``batch`` when input-id staging is provided by a step override."""
-        self.carries_over = locs is not None
-        if batch.produces_output():
-            if defer_spec_status:
                 prev = self.prev_batch
                 zeros = np.zeros(0 if prev is None else prev.total_seqs_num, np.int32)
                 self.prev_rejected_num, self.prev_bonus_num = zeros, zeros.copy()
@@ -1064,6 +1049,37 @@ def _step_sampling(
         _any_greedy(batch, all_greedy),
         needs_independent_noise,
     )
+
+
+def build_argmax_verify_picks(lm_head, runner) -> tuple[ArgmaxVerifyHead, int] | None:
+    """Build ATOM's Triton greedy verify picks on ``lm_head`` for ``runner``,
+    returning ``(picks, max_num_tokens)`` or ``None`` when speculative
+    rejection sampling is inactive."""
+    if runner is None or getattr(runner, "rejection_sampler", None) is None:
+        return None
+    config = runner.config
+    spec = config.speculative_config
+    if spec is None:
+        return None
+    verifiers = IdVerifiers.from_spec(
+        spec,
+        runner.device,
+        lambda: runner.forward_vars["temperatures"].gpu,
+        lambda: runner.forward_vars["top_ps"].gpu,
+    )
+    # a decode step's tokens at most: its widest batch's verify tokens
+    max_num_tokens = verifiers.num_tokens_per_req * max_schedulable_decode_bs(
+        config.max_num_seqs,
+        config.max_num_batched_tokens,
+        verifiers.num_tokens_per_req,
+    )
+    picks = ArgmaxVerifyHead(
+        lm_head,
+        verifiers,
+        lambda: runner.forward_vars["input_ids"].gpu,
+        max_num_tokens,
+    )
+    return picks, max_num_tokens
 
 
 class ModelRunner:
@@ -4231,26 +4247,12 @@ class ModelRunner:
         if self.verify_head is not None:
             return
         lm_head = argmax_lm_head(self.model)
-        if lm_head is None or getattr(self, "rejection_sampler", None) is None:
+        if lm_head is None:
             return
-        verifiers = IdVerifiers.from_spec(
-            self.config.speculative_config,
-            self.device,
-            lambda: self.forward_vars["temperatures"].gpu,
-            lambda: self.forward_vars["top_ps"].gpu,
-        )
-        # a decode step's tokens at most: its widest batch's verify tokens
-        max_num_tokens = verifiers.num_tokens_per_req * max_schedulable_decode_bs(
-            self.config.max_num_seqs,
-            self.config.max_num_batched_tokens,
-            verifiers.num_tokens_per_req,
-        )
-        picks = ArgmaxVerifyHead(
-            lm_head,
-            verifiers,
-            lambda: self.forward_vars["input_ids"].gpu,
-            max_num_tokens,
-        )
+        built = build_argmax_verify_picks(lm_head, self)
+        if built is None:
+            return
+        picks, max_num_tokens = built
         # Resolve the head lazily so fallback skips its FlyDSL imports.
         # This local check assumes identical devices, masks and settings
         # on every TP rank. Binding then agrees on the local build results.
@@ -5635,23 +5637,24 @@ class ModelRunner:
                 full_q_len,
             )
 
-        ModelRunner.prepare_capture_blank_targets(self)
+        self.prepare_capture_blank_targets()
 
         # Whether this backend's capture builder supports a dynamic (per-bucket)
-        build_capture_fn = self.attn_metadata_builder.build_for_cudagraph_capture
-        _build_params = inspect.signature(build_capture_fn).parameters
+        build_capture = self.attn_metadata_builder.build_for_cudagraph_capture
+        _build_params = inspect.signature(build_capture).parameters
         supports_dynamic_q_len = "max_q_len" in _build_params
 
+        raw_build_capture = build_capture
+
+        @wraps(raw_build_capture)
         def build_capture(*args, **kwargs):
             bs = kwargs.get("bs", args[0] if args else None)
-            q_len = kwargs.get("max_q_len", full_q_len)
             ubatch = kwargs.get("decode_ubatch_slices")
-            return ModelRunner.build_decode_capture_metadata(
-                self,
+            return self.build_decode_capture_metadata(
                 bs,
-                q_len,
+                kwargs.get("max_q_len"),
+                fallback_q_len=full_q_len,
                 decode_ubatch_slices=ubatch,
-                pass_max_q_len=("max_q_len" in kwargs),
             )
 
         # Remember the first decode capture batch's metadata: it is the sample input
@@ -6037,16 +6040,6 @@ class ModelRunner:
             return cut_decode_ubatches(bs, bs * max_q_len, np.full(bs, max_q_len))
         return None
 
-    @property
-    def is_tr_hybrid(self) -> bool:
-        """Whether this runner is using TR_HYBRID token graphs."""
-        return self._tr_hybrid_active()
-
-    @property
-    def has_pending_pp_output(self) -> bool:
-        """Whether an asynchronous PP forward output is pending."""
-        return bool(self._pp_last_async_out)
-
     def prepare_capture_blank_targets(self) -> None:
         """Blank attention cache write targets inside a sealed H2D window before
         graph capture."""
@@ -6071,30 +6064,41 @@ class ModelRunner:
     def build_decode_capture_metadata(
         self,
         bs: int,
-        max_q_len: int,
+        max_q_len: int | None = None,
         *,
+        fallback_q_len: int | None = None,
         decode_ubatch_slices=None,
-        pass_max_q_len: bool = True,
     ):
         """Build synthetic decode attention metadata and context for capturing
-        a batch of ``bs`` sequences of ``max_q_len`` tokens."""
+        a batch of ``bs`` sequences. Pass ``max_q_len`` when the backend's
+        ``build_for_cudagraph_capture`` takes a dynamic ``max_q_len``; pass
+        ``None`` (with optional ``fallback_q_len``) otherwise."""
         raw_build_capture = self.attn_metadata_builder.build_for_cudagraph_capture
+        q_len = (
+            max_q_len
+            if max_q_len is not None
+            else (
+                fallback_q_len
+                if fallback_q_len is not None
+                else int(self.forward_vars["max_qlen"])
+            )
+        )
         capture_kwargs = {"bs": bs}
         if decode_ubatch_slices is not None:
             capture_kwargs["decode_ubatch_slices"] = decode_ubatch_slices
-        if pass_max_q_len:
+        if max_q_len is not None:
             capture_kwargs["max_q_len"] = max_q_len
 
         def stage_and_build():
-            tokens = bs * max_q_len
+            tokens = bs * q_len
             self.attn_metadata_builder.publish_query_metadata(
-                np.full(bs, max_q_len, dtype=np.int32),
+                np.full(bs, q_len, dtype=np.int32),
                 bs,
                 tokens,
                 decode_ubatch_slices,
             )
             self.forward_vars["positions"].np[:tokens] = (
-                np.arange(tokens, dtype=np.int64) % max_q_len
+                np.arange(tokens, dtype=np.int64) % q_len
             )
             return raw_build_capture(**capture_kwargs)
 

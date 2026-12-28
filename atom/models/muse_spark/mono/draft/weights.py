@@ -9,27 +9,8 @@ from __future__ import annotations
 import torch
 
 from atom.models.muse_spark.mono.draft import abi as draft_abi
+from atom.models.muse_spark.mono.runner import pack_rows
 from atom.mono.runtime.consensus import MonoUnsupported
-
-
-def pack_rows(w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-    """``w`` [R, K] bf16 as the kernel reads it: [R / 16][K / 32][64 lanes][8], lane l of chunk (tile i, chunk c) holding row 16 i + l % 16, k 32 c + (l / 16) * 8 .. + 7. Into ``out`` (same shape, in place) when given."""
-    if w.dim() != 2 or w.dtype != torch.bfloat16:
-        raise ValueError(
-            f"pack_rows takes a 2-D bf16 tensor, not {w.dtype} {tuple(w.shape)}"
-        )
-    r, k = w.shape
-    if r % 16 or k % 32:
-        raise ValueError(f"pack_rows: [{r}, {k}] is not a multiple of [16, 32]")
-    v = w.reshape(r // 16, 16, k // 32, 4, 8).permute(0, 2, 3, 1, 4)
-    if out is None:
-        return v.reshape(r // 16, k // 32, 64, 8).contiguous()
-    if tuple(out.shape) != (r // 16, k // 32, 64, 8) or out.dtype != torch.bfloat16:
-        raise ValueError(
-            f"pack_rows: out {out.dtype} {tuple(out.shape)} for [{r}, {k}]"
-        )
-    out.view(r // 16, k // 32, 4, 16, 8).copy_(v)
-    return out
 
 
 def _rows(w: torch.Tensor, first: int, n: int, k: int, what: str) -> torch.Tensor:
@@ -308,12 +289,10 @@ def pool_of(draft) -> tuple[list, int]:
 
 
 def bind_embed(draft):
-    """This rank's vocab-shard embedding, or None when the draft exposes no vocab-parallel ``embed_tokens`` (the old ``a.emb`` fallback)."""
+    """This rank's vocab-shard embedding, or None when the draft exposes no ``embed_tokens`` (the old ``a.emb`` fallback)."""
     embed = draft.embed_tokens
     if embed is None:
         return None
-    if not hasattr(embed, "vocab_start_idx") or not hasattr(embed, "vocab_end_idx"):
-        return None  # replicated / unsharded embedding: keep the stock embed_block path
     vs = embed.vocab_start_idx
     ve = embed.vocab_end_idx
     weight = embed.weight

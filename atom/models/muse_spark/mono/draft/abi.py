@@ -3,8 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """ctypes mirrors of the draft kernel ABI (MD_ABI_VERSION 2): the by-value
 argument of ``k_muse_draft`` (``MdArgs``) and its per-layer table
-(``MdLayer``, ``[NLAYER]`` in device memory), with the header's geometry, GEMV
-deals, tags, arena / scratch offsets and error-record layout.
+(``MdLayer``, ``[NLAYER]`` in device memory), with the header's geometry, tags,
+arena / scratch offsets and error-record layout.
 
 Pointers are ``c_void_p``: the host stores device addresses (ints) in them.
 Pure ctypes: importing this module imports nothing else.
@@ -13,7 +13,6 @@ Pure ctypes: importing this module imports nothing else.
 from __future__ import annotations
 
 import ctypes
-from typing import NamedTuple
 
 ABI_VERSION = 2  # MD_ABI_VERSION
 KERNEL = "k_muse_draft"  # MD_KERNEL
@@ -24,31 +23,10 @@ T, NCTX = 8, 8
 HID, OWN, NTAP, FCK = 8192, 1024, 5, 40960
 NQ, HD, QROWS, QKV = 8, 128, 1024, 1280
 INTER, GU = 3584, 7168
-COEF, COEF_R, GROUP, NGROUP = 2048, 256, 16, 512
+COEF_R, GROUP = 256, 16
 NLAYER = 5
-SUB, NSUB = 128, 64
-NSEG, SEGK, MAXWIN = 64, 32, 2048
-
-
-class Gemv(NamedTuple):
-    """One GEMV's deal (``MdGemv``): rows / 16, K / 32, K parts, B columns."""
-
-    tiles: int
-    kc: int
-    parts: int
-    tokens: int
-
-
-G_FC = Gemv(64, 1280, 16, 8)
-G_KP = Gemv(16, 256, 16, 8)
-G_QKV = Gemv(80, 256, 8, 16)
-G_O = Gemv(512, 32, 2, 8)
-G_GU = Gemv(448, 256, 4, 8)
-G_DN = Gemv(512, 112, 2, 8)
-CHUNK_BYTES, PART_UNIT_BYTES = 1024, 2048
-
-# tags: ((epoch & 0xFFFFFF) << 8) | id
-RID_R0, GID_FC = 1, 64
+SUB = 128
+MAXWIN = 2048
 
 
 def rid(layer: int, k: int) -> int:
@@ -68,8 +46,6 @@ def tag(epoch: int, ident: int) -> int:
 
 
 # the peer arena (MD_AR_*), per source rank (MD_*_SRC)
-AGS_SRC, AGC_SRC, RS_SRC = 4160 * 8, 1024 * 8, 4096 * 8
-AR_R0 = 0
 AR_R1 = 266240
 AR_R2 = AR_R1 + 65536
 AR_R3 = AR_R2 + 262144
@@ -84,7 +60,6 @@ AR_EMB_FLG = (
 ARENA_BYTES = AR_EMB_FLG + 64  # 1,486,912
 
 # local scratch (MD_SC_*)
-SC_BAR = 0
 SC_PART = 20480
 SC_FC = SC_PART + 1792 * 2048
 SC_RA = SC_FC + 131072
@@ -142,7 +117,6 @@ PHASES = {
     13: "barrier",
     14: "embedding",
 }
-DL_TICKS = 1_000_000_000  # s_memrealtime ticks (100 MHz) a wait may take
 
 
 class MdLayer(ctypes.Structure):

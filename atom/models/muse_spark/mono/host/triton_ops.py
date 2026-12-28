@@ -8,109 +8,9 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from atom.spec_decode.dspark_proposer import stage_anchor_row
-
 # Every kernel below is a single-program scalar metadata update (one row or one
 # request): one warp is enough to cover its lanes and keeps the launch minimal.
 SCALAR_KERNEL_NUM_WARPS = 1
-
-
-@triton.jit(
-    do_not_specialize=[
-        "bt_stride",
-        "cols",
-        "scheduled_bs",
-        "entry_tokens",
-        "pad_ctx_len",
-        "vocab_max",
-        "write_ctx_n",
-    ],
-    do_not_specialize_on_alignment=[
-        "anchor_ptr",
-        "bt_ptr",
-        "alloc_ptr",
-        "next_ids_ptr",
-        "positions_ptr",
-        "rows_ptr",
-        "ids_out_ptr",
-        "pos_ptr",
-        "slot_ptr",
-        "ctx_ptr",
-        "ctx_n_ptr",
-    ],
-)
-def _muse_block_meta_kernel(
-    anchor_ptr,  # [running_bs] int64 out: each row's anchor position
-    bt_ptr,  # [running_bs, cols] int32 page ids, row stride bt_stride
-    bt_stride,
-    cols,
-    alloc_ptr,  # [running_bs] int32 device pages each row holds (pad: 1)
-    next_ids_ptr,  # [scheduled_bs] int32 verified anchor tokens
-    positions_ptr,  # the target step's positions
-    rows_ptr,  # [scheduled_bs] each anchor's row in them
-    ids_out_ptr,  # [running_bs] int32 out: the block's anchor ids (0 on pad)
-    pos_ptr,  # [running_bs, T] int64 out: the block's absolute positions
-    slot_ptr,  # [running_bs, T] int64 out: its KV slots, -1 dropped
-    ctx_ptr,  # [running_bs] int32 out: context length capped by allocation
-    # Always a valid int32* (the real 1-element tensor, or a static int32
-    # sink when write_ctx_n == 0): no int address, no int_to_ptr cast, and
-    # the pointer type never changes between warmup and serving (no i32/i64
-    # signature split, no second JIT at the first ctx_n-bearing step).
-    ctx_n_ptr,  # [>=1] int32: receives T (`ROWS`) when write_ctx_n != 0
-    write_ctx_n,  # 0 = no write, 1 = program 0 stores T (runtime i32 scalar)
-    scheduled_bs,
-    entry_tokens,
-    pad_ctx_len,
-    vocab_max,
-    T: tl.constexpr,
-    TP: tl.constexpr,
-):
-    """One request row of the block's metadata, bit-identical to the chain
-    ``_stage_anchors_kernel`` + ``anchor + 1..T`` ramp + ``_stage_block_kernel``
-    + ``AllocationCap.apply`` (``slots.masked_fill_(block_positions >= alloc)``
-    and ``torch.minimum(ctx_lens, alloc)``): pages come from the step's device
-    ``draft_alloc_pages`` (int32, pad rows masked to 1), so the host never
-    syncs, uploads or walks the allocation. A position is dropped (slot -1)
-    past the table or past the allocation; a padded row keeps slot -1 and
-    ``pad_ctx_len`` (capped by one entry, as ``torch.minimum`` does).
-    ``write_ctx_n != 0`` stores int32 ``T`` at ``ctx_n_ptr`` (program 0 only)."""
-    i = tl.program_id(0)
-    real = i < scheduled_bs
-    anchor = stage_anchor_row(
-        ids_out_ptr,
-        anchor_ptr,
-        next_ids_ptr,
-        positions_ptr,
-        rows_ptr,
-        i,
-        real,
-        vocab_max,
-    ).to(tl.int64)
-    # `real` selects but does not suppress the load: mask it so a padded
-    # program never reads past the published pages.
-    pages = tl.load(alloc_ptr + i, mask=real, other=1)
-    pages = tl.where(real, tl.maximum(pages, 1), 1).to(tl.int32)
-    # int32 as `AllocationCap`: `alloc.mul_(entry_tokens)` wraps in int32 and
-    # both the slot mask and `torch.minimum` read that width.
-    alloc_tok = (pages * entry_tokens).to(tl.int32)
-    j = tl.arange(0, TP)
-    jm = j < T
-    pos = anchor + 1 + j.to(tl.int64)
-    tl.store(pos_ptr + i * T + j, pos, mask=jm)
-    page = pos // entry_tokens
-    in_table = real & (page < cols)
-    safe_page = tl.minimum(page, cols - 1)
-    entry = tl.load(
-        bt_ptr + i.to(tl.int64) * bt_stride + safe_page, mask=jm, other=0
-    ).to(tl.int64)
-    slot = entry * entry_tokens + (pos % entry_tokens)
-    slot = tl.where(jm & in_table & (pos < alloc_tok.to(tl.int64)), slot, -1)
-    tl.store(slot_ptr + i * T + j, slot, mask=jm)
-    ctx = tl.where(real, (anchor + (1 + T)).to(tl.int32), pad_ctx_len)
-    ctx = tl.minimum(ctx, alloc_tok)
-    tl.store(ctx_ptr + i, ctx)
-    if write_ctx_n != 0 and i == 0:
-        tl.store(ctx_n_ptr, T)
 
 
 @triton.jit(
@@ -136,7 +36,7 @@ def _muse_block_meta_kernel(
         "slot_swa_ptr",
         "ring_slots_ptr",
         "block_tables_ptr",
-        "smap_ptr",
+        "pages_swa_ptr",
         "alloc_ptr",
         "ring_starts_ptr",
     ],
@@ -153,7 +53,7 @@ def _muse_device_step_advance_kernel(
     slot_swa_ptr,  # int64 [T] out: SWA slot mapping
     ring_slots_ptr,  # int64 [T] out: draft-ring context slots
     block_tables_ptr,  # int32 [rows, cols]: scheduler block table row 0
-    smap_ptr,  # int32 [num_blocks]: swa_map
+    pages_swa_ptr,  # int32 [>=cols*ratio]: row 0 of the expanded SWA page table
     alloc_ptr,  # int32 [1]: allocated scheduler block count
     ring_starts_ptr,  # int32 [rows, 2]: draft_ring_starts (row 0 col 0 = start)
     bt_stride_r,
@@ -169,8 +69,8 @@ def _muse_device_step_advance_kernel(
     """Device step advance: one launch at the head of the clean unified decode
     graph derives every per-step device metadata field from the previous
     graph's device verdict (`spec_status[0]` / `next_ids[0]` and the draft ids)
-    plus GPU-resident `block_tables` / `swa_map` / `draft_ring_starts` /
-    `draft_alloc_pages`.
+    plus GPU-resident `block_tables` / `page_tables_swa` / `draft_ring_starts`
+    / `draft_alloc_pages`.
 
     Bit-exact mirror of the host metadata path (``T`` = ``ROWS``):
       * input_ids[0..T-1]   = [next_id, int32(drafts[0..T-2])]
@@ -181,8 +81,13 @@ def _muse_device_step_advance_kernel(
                               pos % block_size, or -1 when out of
                               table/allocation
       * kv_indptr[0..1]     = [0, cdiv(context_lens, page_tokens)]
-      * slot_mapping_swa    = swa_map[s // block_size] * block_size + s % block_size
-                              (or -1 for invalid target slot)
+      * slot_mapping_swa    = page_tables_swa[pos // page_tokens] * page_tokens +
+                              pos % page_tokens (or -1 for invalid target slot),
+                              the stock `_swa_slot_mapping_kernel` mapping in
+                              kernel-page terms: page_tables_swa[col * RATIO + j]
+                              is swa_map[block] * RATIO + j, so
+                              page_tables_swa[p] * page_tokens + r equals
+                              swa_map[block] * block_size + pos % block_size
       * draft_ring_slots    = ring context slots (or -1 outside the ring window)
     """
     lane = tl.arange(0, T)
@@ -232,14 +137,12 @@ def _muse_device_step_advance_kernel(
 
     # ---- slot_mapping_swa[0..T-1] --------------------------------------
     swa_valid = slot >= 0
-    swa_idx = tl.where(swa_valid, slot // block_size, 0)
-    sp = tl.load(
-        smap_ptr + swa_idx,
-        mask=ms & swa_valid,
-        other=0,
-    ).to(tl.int64)
-    swa_raw = sp * block_size + (slot - swa_idx * block_size)
-    swa_slot = tl.where(swa_valid, swa_raw, -1)
+    swa_p = tl.where(swa_valid, pos // page_tokens, 0)
+    swa_r = pos - swa_p * page_tokens
+    swa_entry = tl.load(pages_swa_ptr + swa_p, mask=ms & swa_valid, other=0).to(
+        tl.int64
+    )
+    swa_slot = tl.where(swa_valid, swa_entry * page_tokens + swa_r, -1)
     tl.store(slot_swa_ptr + lane, swa_slot, mask=ms)
 
     # ---- draft_ring_slots[0..T-1] --------------------------------------

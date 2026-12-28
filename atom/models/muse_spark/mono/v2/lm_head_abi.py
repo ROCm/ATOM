@@ -10,10 +10,7 @@ Pure ctypes: importing this module imports nothing else.
 from __future__ import annotations
 
 import ctypes
-from pathlib import Path
 
-CSRC = Path(__file__).resolve().parent / "csrc"
-KERNEL_SOURCE = "muse_lm_head.hip"
 KERNEL_NAME = "muse_lm_head"
 KERNEL_ENTRY = "k_muse_lm_head"
 KERNEL_ENTRY_TOPK16 = "k_muse_lm_head_topk16"
@@ -23,9 +20,6 @@ KERNEL_ENTRY_LM_VERIFY_PUB = "k_muse_lm_head_and_verify_pub"
 NCTA = 512
 NTHR = 512
 PUB_NTHR = 64
-SC_PUB_SEQ = (
-    620416  # mirror of SC_PUB_SEQ in the lm-head kernel (device verify pub seq)
-)
 ARENA_BYTES = 32768
 EPOCH_OFF = 4096
 TOPK16_ARENA_OFF = 8192
@@ -37,7 +31,6 @@ SCRATCH_BYTES = 1048576
 WALK_T = 7
 WALK_K = 16
 WALK_R = 256
-SC_PROJ_OUT = 528384
 
 
 class LmHeadArgs(ctypes.Structure):

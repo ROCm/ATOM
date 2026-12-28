@@ -223,6 +223,14 @@ class MappedHostRings:
     def draft_ring(self) -> int:
         return self.device_ptr + RING_DRAFT_OFF if self.device_ptr else 0
 
+    @property
+    def verify_buffers(self):
+        return self._verify_bufs
+
+    @property
+    def draft_buffers(self):
+        return self._draft_bufs
+
     def _release(self) -> None:
         if self._host and self._api is not None:
             try:

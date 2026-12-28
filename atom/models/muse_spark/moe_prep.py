@@ -76,9 +76,9 @@ def _ensure_flydsl() -> None:
     from flydsl.expr import math as fmath
     from flydsl.expr.typing import Int32, Int64, ReductionOp, T
 
-    import atom.models.muse_spark.g1_route_kernel as muse_g1_route_kernel
+    from atom.models.muse_spark import g1_route_kernel
 
-    muse_g1_route_kernel._ensure_flydsl()
+    g1_route_kernel._ensure_flydsl()
     _flydsl_ready = True
 
 
@@ -228,7 +228,7 @@ def build_prep(
         if const_expr(fused):
             # ---- 0. Router: split-K partial reduction + sigmoid x multiplier + bias + top-8 of every row, into LDS.
             # The batch-wide sort below reads every row's ids, and one launch cannot wait on another workgroup, so each
-            # workgroup recomputes the (tiny) route from the same partials.  Bit-identical to muse_g1_route_kernel:
+            # workgroup recomputes the (tiny) route from the same partials.  Bit-identical to g1_route_kernel:
             # same fixed partial-sum order, same sigmoid constants, same lowest-expert tie break.
             p_rs = rsrc(p_addr, fx.Int32(route_ks * FUSED_ROWS * 2 * ROUTE_EXPERTS * 4))
             bias_buf = ptr_buf_tensor(bias_addr, elem=Float32)
@@ -1047,8 +1047,8 @@ def _experts_route_impl(
     """Route + prep + experts as one custom op: rows <= FUSED_ROWS fold the route into the prep launch (one kernel
     instead of two) and return the route's (weights, ids) for the combine; every other row count takes the original
     two-launch route + the prep / fallback experts path inside this op."""
-    import atom.models.muse_spark.g1_router as muse_g1_router
     from atom.config import get_current_atom_config
+    from atom.models.muse_spark import g1_router
 
     ex = get_current_atom_config().compilation_config.static_forward_context[layer_name]
     rows = h.shape[0]
@@ -1061,10 +1061,10 @@ def _experts_route_impl(
         and h.is_contiguous()
         and norm_w.dtype == torch.bfloat16
         and norm_w.is_contiguous()
-        and tuple(x.shape) == (rows, muse_g1_router.HIDDEN)
+        and tuple(x.shape) == (rows, g1_router.HIDDEN)
         and tuple(h.shape) == (rows, 4096)
     ):
-        p = muse_g1_router.partials(x, w2)
+        p = g1_router.partials(x, w2)
         if p.dim() == 2:  # a config with NUM_KSPLIT == 1 returns [M, N]
             p = p.unsqueeze(0)
         a1, a1s, sid, sw, seid, nv, y, ids, weights = moe_prep_route(
@@ -1075,7 +1075,7 @@ def _experts_route_impl(
             weights,
             ids,
         )
-    weights, ids = muse_g1_router._route_impl(x, w2, w32, bias)
+    weights, ids = g1_router._route_impl(x, w2, w32, bias)
     return _experts_impl(h, ids, norm_w, eps, layer_name), weights, ids
 
 

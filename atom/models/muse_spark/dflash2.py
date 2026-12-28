@@ -49,7 +49,6 @@ from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
-import atom.models.muse_spark.draft_topk as muse_draft_topk
 from atom.config import envs
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.attentions.dspark_block_attn import DSparkGQABlockAttention
@@ -68,6 +67,7 @@ from atom.models.dspark_draft import (
     draft_rope_kwargs,
     linear_out,
 )
+from atom.models.muse_spark import draft_topk
 from atom.models.muse_spark.draft_walk import candidate_walk
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
@@ -1079,14 +1079,12 @@ class MuseSparkDFlash2(DSparkDraftModel):
             # [B*T, vocab].  The walk is one kernel (draft_walk) instead of ~85 graph nodes.
             flat = hidden.view(-1, hidden.shape[-1])
             if (
-                top_k == muse_draft_topk.TOP_K
+                top_k == draft_topk.TOP_K
                 and flat.is_cuda
-                and muse_draft_topk.plain_tp_head(self.lm_head)
+                and draft_topk.plain_tp_head(self.lm_head)
             ):
                 # per-shard top-k + a [N, 2k] all-gather instead of the full-logits all-gather and a global torch.topk
-                raw_vals, cand_ids = muse_draft_topk.sharded_topk(
-                    self.lm_head, flat, top_k
-                )
+                raw_vals, cand_ids = draft_topk.sharded_topk(self.lm_head, flat, top_k)
                 raw_vals, cand_ids = raw_vals.view(b, n_pred, top_k), cand_ids.view(
                     b, n_pred, top_k
                 )

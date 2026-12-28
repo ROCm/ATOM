@@ -39,9 +39,9 @@ def _ensure_flydsl() -> None:
     from flydsl.expr import math as fmath
     from flydsl.expr.typing import Int32, Int64, T
 
-    import atom.models.muse_spark.k1_prologue as muse_k1_prologue
+    from atom.models.muse_spark import k1_prologue
 
-    muse_k1_prologue._ensure_flydsl()
+    k1_prologue._ensure_flydsl()
     _flydsl_ready = True
 
 

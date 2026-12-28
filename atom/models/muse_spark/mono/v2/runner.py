@@ -18,6 +18,7 @@ from atom.models.muse_spark.mono.runner import (
     ForwardVars,
     Incomplete,
     attention_roles,
+    pack_rows,
     text_model,
     tp_group,
 )
@@ -43,19 +44,6 @@ def _embed_into(text, input_ids: torch.Tensor, stream: torch.Tensor) -> torch.Te
     # embed_norm: weightless, in the embedding dtype.
     h = muse_rms(h, None, text.config.rms_norm_eps).to(h.dtype)
     return stream.copy_(h)
-
-
-def _pack_rows(w: torch.Tensor) -> torch.Tensor:
-    """Pack [R, K] bf16 into the kernel's [R/16, K/32, 64 lanes, 8 bf16] contiguous row layout."""
-    r, k = w.shape
-    assert r % 16 == 0 and k % 32 == 0 and w.dtype == torch.bfloat16
-    return (
-        w.contiguous()
-        .view(r // 16, 16, k // 32, 4, 8)
-        .permute(0, 2, 3, 1, 4)
-        .contiguous()
-        .view(r // 16, k // 32, 64, 8)
-    )
 
 
 def _embedding_binding(text, rank: int, device):
@@ -102,10 +90,7 @@ def _ids_eligible(ids, device) -> bool:
 def _ids_probe(buf, device):
     """The persistent ``forward_vars["input_ids"]`` GPU buffer (``CpuGpuBuffer``
     or plain tensor): enough rows and a supported dtype, else None."""
-    try:
-        tensor = buf.gpu
-    except AttributeError:
-        tensor = buf
+    tensor = buf if isinstance(buf, torch.Tensor) else buf.gpu
     if not isinstance(tensor, torch.Tensor):
         return None
     if tensor.device != device or tensor.dtype not in (torch.int32, torch.int64):
@@ -233,9 +218,9 @@ class MuseV2Runner:
         self.kernel_mid = kernels[KERNEL_MID]
         self.kernel_l61 = kernels[KERNEL_L61]
 
-        self._host_layers = (v2_abi.Mv2Layer * v2_abi.NLAYER)()
+        self._host_layers = (v2_abi.Mv2Layer * LAYERS)()
         self._keep_refs = []
-        for l in range(v2_abi.NLAYER):
+        for l in range(LAYERS):
             mod = text.layers[l]
             row = self._host_layers[l]
             is_full = l in FULL_SET
@@ -254,7 +239,7 @@ class MuseV2Runner:
             qkvg = mod.self_attn.qkvg_weight
             if qkvg is None:
                 raise MonoUnsupported(f"L{l}: missing fused qkvg_weight")
-            pq = _pack_rows(qkvg)
+            pq = pack_rows(qkvg)
             self._keep_refs.append(pq)
             row.w_qkvg = pq.data_ptr()
             if not is_full:
@@ -264,7 +249,7 @@ class MuseV2Runner:
                 row.cos_cache = cos.data_ptr()
                 row.sin_cache = sin.data_ptr()
                 row.max_pos = int(cos.shape[0])
-            po = _pack_rows(mod.self_attn.o_proj.weight)
+            po = pack_rows(mod.self_attn.o_proj.weight)
             self._keep_refs.append(po)
             row.w_o = po.data_ptr()
             row.alpha1 = mod.post_attention_residual_gate.alpha.data_ptr()
@@ -274,7 +259,7 @@ class MuseV2Runner:
             g1_w2 = mod.mlp.gate.g1_w2
             if g1_w2 is None:
                 raise MonoUnsupported(f"L{l}: missing router g1_w2")
-            pr = _pack_rows(g1_w2)
+            pr = pack_rows(g1_w2)
             self._keep_refs.append(pr)
             row.w_router = pr.data_ptr()
             row.router_bias = mod.mlp.gate.e_score_correction_bias.data_ptr()
@@ -284,7 +269,7 @@ class MuseV2Runner:
                 raise MonoUnsupported(
                     f"L{l}: unexpected pre_expert_proj.weight {tuple(pre_w.shape)}"
                 )
-            ppre = _pack_rows(pre_w[self.rank * 512 : (self.rank + 1) * 512])
+            ppre = pack_rows(pre_w[self.rank * 512 : (self.rank + 1) * 512])
             self._keep_refs.append(ppre)
             row.w_pre_exp = ppre.data_ptr()
             row.w_pre_norm = mod.mlp.pre_expert_norm.effective_weight.data_ptr()
@@ -301,7 +286,7 @@ class MuseV2Runner:
                 raise MonoUnsupported(
                     f"L{l}: unexpected post_expert_proj.weight {tuple(post_w.shape)}"
                 )
-            ppost = _pack_rows(post_w[:, self.rank * 512 : (self.rank + 1) * 512])
+            ppost = pack_rows(post_w[:, self.rank * 512 : (self.rank + 1) * 512])
             self._keep_refs.append(ppost)
             row.w_post_exp = ppost.data_ptr()
             row.w_post_ffn = mod.post_feedforward_layernorm.effective_weight.data_ptr()
@@ -319,10 +304,10 @@ class MuseV2Runner:
             view = _outputs_view(fvars.get("outputs"), self.device)
             if view is not None:
                 self._out_ret = view
-        self._host_layers[v2_abi.NLAYER - 1].rsv[
+        self._host_layers[LAYERS - 1].rsv[
             0
         ] = self.text.norm.effective_weight.data_ptr()
-        self._host_layers[v2_abi.NLAYER - 1].rsv[1] = self._out_ret.data_ptr()
+        self._host_layers[LAYERS - 1].rsv[1] = self._out_ret.data_ptr()
         self._aux_ptrs: tuple[int, ...] = ()
         self.layer_table = torch.empty(
             ctypes.sizeof(self._host_layers), dtype=torch.uint8, device=self.device
@@ -393,7 +378,7 @@ class MuseV2Runner:
         a.rank = self.rank
         a.nrank = v2_abi.NRANK
         a.l0 = 0
-        a.nl = v2_abi.NLAYER
+        a.nl = LAYERS
         a.layers = self.layer_table.data_ptr()
         a.stream = self.stream.data_ptr()
         a.taps = self.taps.data_ptr()
@@ -418,9 +403,9 @@ class MuseV2Runner:
         self._args_l0.nl = 1
         self._args_mid = v2_abi.Mv2Args.from_buffer_copy(bytes(a))
         self._args_mid.l0 = 1
-        self._args_mid.nl = v2_abi.NLAYER - 2
+        self._args_mid.nl = LAYERS - 2
         self._args_l61 = v2_abi.Mv2Args.from_buffer_copy(bytes(a))
-        self._args_l61.l0 = v2_abi.NLAYER - 1
+        self._args_l61.l0 = LAYERS - 1
         self._args_l61.nl = 1
 
     def prepare(self, rows: int, *shape) -> bool:

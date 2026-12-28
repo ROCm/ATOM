@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""muse_mono's prebuilt HIP code objects: loaded through ``_muse_mono_rt``,
+"""muse_spark.mono's prebuilt HIP code objects: loaded through ``_muse_mono_rt``,
 resource-gated on their kernel metadata, and launched on torch's current stream.
 
 The GPU code objects (``muse_v2``, ``muse_lm_head``, ``muse_draft``) and their
@@ -10,7 +10,10 @@ kernel metadata ship inside ``_muse_mono_rt.abi3.so``.
 decodes every ``KernelMeta`` and holds the object to the persistent-grid rules
 (no scratch or spills; each entry's wavefront, block size, register and LDS
 budgets, kernarg segment limit and ``abi`` mirror size). A gate refusal is
-``GateRefused``; a missing module or failed load is ``MonoUnsupported``.
+``GateRefused``; a missing module or failed module load is ``MonoUnsupported``.
+A ``_muse_mono_rt`` load failure raises ``RuntimeError``, which
+``consensus.bind_agreed`` turns into an agreed refusal logged once, leaving the
+model on the original path.
 
 ``Module`` and ``Kernel`` wrap the loaded functions: a launch is
 ``hipModuleLaunchKernel`` with the kernarg bytes on

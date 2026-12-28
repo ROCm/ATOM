@@ -10,7 +10,6 @@ no intermediate bf16 rounding (Inductor elides ``x.to(bf16).to(fp32)`` round tri
 bf16 stores of the normalized outputs.
 """
 
-import importlib
 import logging
 
 import torch
@@ -38,8 +37,6 @@ def k1_decision(
         if gfx != "gfx950":
             return False, f"chip is {gfx}, the fused kernels are gfx950-only"
         import flydsl  # noqa: F401
-
-        importlib.import_module("atom.models.muse_spark.k1_flydsl")
     except Exception as exc:  # report, do not swallow
         logger.debug("fused kernels unavailable", exc_info=True)
         return False, f"import failed: {type(exc).__name__}: {exc}"

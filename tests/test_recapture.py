@@ -1608,7 +1608,7 @@ def test_blank_cache_write_targets_failure_seals_h2d_owner(model_runner, monkeyp
         def failing_blank():
             raise RuntimeError("blank failed")
 
-        return SimpleNamespace(
+        r = SimpleNamespace(
             rank=0,
             _recapture=recapture_mod.RunnerRecapture(),
             device=torch.device("cpu"),
@@ -1634,6 +1634,10 @@ def test_blank_cache_write_targets_failure_seals_h2d_owner(model_runner, monkeyp
                 blank_cache_write_targets=failing_blank
             ),
         )
+        r.prepare_capture_blank_targets = types.MethodType(
+            model_runner.ModelRunner.prepare_capture_blank_targets, r
+        )
+        return r
 
     # Real PublicationOwner: must be sealed after blank failure so next begin() works.
     real_owner = PublicationOwner("cpu")

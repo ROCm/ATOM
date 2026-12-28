@@ -12,26 +12,15 @@ import torch
 from aiter_stub import atom_under_stubs
 
 MODULES = (
-    "muse_fixed_fp8",
-    "muse_gluon",
-    "muse_triton",
-    "muse_balanced_attn",
-    "muse_qkvg",
-    "muse_k1_store",
-    "muse_attn_reduce_tune",
-    "muse_attn_split_tune",
+    "fixed_fp8",
+    "gluon",
+    "triton",
+    "balanced_attn",
+    "qkvg",
+    "k1_store",
+    "attn_reduce_tune",
+    "attn_split_tune",
 )
-
-_MODULE_STEMS = {
-    "muse_fixed_fp8": "fixed_fp8",
-    "muse_gluon": "gluon",
-    "muse_triton": "triton",
-    "muse_balanced_attn": "balanced_attn",
-    "muse_qkvg": "qkvg",
-    "muse_k1_store": "k1_store",
-    "muse_attn_reduce_tune": "attn_reduce_tune",
-    "muse_attn_split_tune": "attn_split_tune",
-}
 
 
 @contextmanager
@@ -45,10 +34,7 @@ def muse_stack():
     with atom_under_stubs() as load:
         types = importlib.import_module("aiter.ops.triton.utils.types")
         types.e4m3_dtype = torch.float8_e4m3fn
-        yield {
-            name: load(f"atom.models.muse_spark.{_MODULE_STEMS[name]}")
-            for name in MODULES
-        }
+        yield {name: load(f"atom.models.muse_spark.{name}") for name in MODULES}
 
 
 class Layout:

@@ -2,7 +2,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 import logging
-from dataclasses import dataclass
 from functools import partial
 
 import torch
@@ -115,18 +114,76 @@ def _stage_block_kernel(
         tl.store(slots_out + base + t, tl.where(in_table, slot, -1))
 
 
-@dataclass(frozen=True)
-class BlockDraftState:
-    """Read-only view of a DSpark block drafter's staging buffers and geometry."""
-
-    slots: torch.Tensor | None
-    positions: torch.Tensor | None
-    context_lens: torch.Tensor | None
-    entry_tokens: int
-    pad_context_len: int
-    has_draft_model: bool
-    is_dcp_sharded: bool
-    uses_window_state: bool
+@triton.jit(
+    do_not_specialize=[
+        "bt_stride",
+        "cols",
+        "write_ctx_n",
+        "scheduled_bs",
+        "entry_tokens",
+        "pad_ctx_len",
+        "vocab_max",
+    ],
+)
+def _stage_block_fused_kernel(
+    anchor_ptr,  # [running_bs] int64 out: each row's anchor position
+    bt_ptr,  # [running_bs, cols] int32 page ids, row stride bt_stride
+    bt_stride,
+    cols,
+    alloc_ptr,  # [running_bs] int32 device pages each row holds (pad: 1)
+    next_ids_ptr,  # [scheduled_bs] int32 verified anchor tokens
+    positions_ptr,  # the target step's positions
+    rows_ptr,  # [scheduled_bs] each anchor's row in them
+    ids_out_ptr,  # [running_bs] int32 out: the block's anchor ids (0 on pad)
+    pos_ptr,  # [running_bs, T] int64 out: the block's absolute positions
+    slot_ptr,  # [running_bs, T] int64 out: its KV slots, -1 dropped
+    ctx_ptr,  # [running_bs] int32 out: context length capped by allocation
+    ctx_n_ptr,  # [>=1] int32: receives T when write_ctx_n != 0
+    write_ctx_n,  # 0 = no write, 1 = program 0 stores T
+    scheduled_bs,
+    entry_tokens,
+    pad_ctx_len,
+    vocab_max,
+    T: tl.constexpr,
+    TP: tl.constexpr,
+):
+    """One-launch fused block staging, bit-identical to ``_stage_anchors_kernel``
+    + ``anchor + 1..T`` ramp + ``_stage_block_kernel`` + ``AllocationCap.apply``.
+    Reads allocated page counts from ``alloc_ptr`` on the device so a whole-step
+    graph never syncs on the host."""
+    i = tl.program_id(0)
+    real = i < scheduled_bs
+    anchor = stage_anchor_row(
+        ids_out_ptr,
+        anchor_ptr,
+        next_ids_ptr,
+        positions_ptr,
+        rows_ptr,
+        i,
+        real,
+        vocab_max,
+    ).to(tl.int64)
+    pages = tl.load(alloc_ptr + i, mask=real, other=1)
+    pages = tl.where(real, tl.maximum(pages, 1), 1).to(tl.int32)
+    alloc_tok = (pages * entry_tokens).to(tl.int32)
+    j = tl.arange(0, TP)
+    jm = j < T
+    pos = anchor + 1 + j.to(tl.int64)
+    tl.store(pos_ptr + i * T + j, pos, mask=jm)
+    page = pos // entry_tokens
+    in_table = real & (page < cols)
+    safe_page = tl.minimum(page, cols - 1)
+    entry = tl.load(
+        bt_ptr + i.to(tl.int64) * bt_stride + safe_page, mask=jm, other=0
+    ).to(tl.int64)
+    slot = entry * entry_tokens + (pos % entry_tokens)
+    slot = tl.where(jm & in_table & (pos < alloc_tok.to(tl.int64)), slot, -1)
+    tl.store(slot_ptr + i * T + j, slot, mask=jm)
+    ctx = tl.where(real, (anchor + (1 + T)).to(tl.int32), pad_ctx_len)
+    ctx = tl.minimum(ctx, alloc_tok)
+    tl.store(ctx_ptr + i, ctx)
+    if write_ctx_n != 0 and i == 0:
+        tl.store(ctx_n_ptr, T)
 
 
 class DSparkProposer(Drafter):
@@ -689,22 +746,85 @@ class DSparkProposer(Drafter):
             return self.runner.draft_kv_builder.kv_pool.entry_tokens
         return self.runner.block_size
 
-    @property
-    def block_draft_state(self) -> BlockDraftState:
-        """Read-only view of this block drafter's staging buffers and configuration."""
-        has_draft = bool(self._with_draft)
-        return BlockDraftState(
-            slots=self._blk_slots if has_draft else None,
-            positions=self._blk_positions if has_draft else None,
-            context_lens=self._blk_ctx_lens if has_draft else None,
-            entry_tokens=int(self._draft_entry_tokens),
-            pad_context_len=int(self._paged_pad_ctx_len),
-            has_draft_model=has_draft,
-            is_dcp_sharded=bool(self._draft_is_dcp_sharded),
-            uses_window_state=(
-                getattr(self, "_write_context", None)
-                == self._write_window_state_context
-            ),
+    def fused_block_staging_plan(
+        self,
+        *,
+        running_bs: int,
+        next_ids: torch.Tensor,
+        positions: torch.Tensor,
+        rows: torch.Tensor,
+        block_tables: torch.Tensor,
+        alloc_pages: torch.Tensor,
+        ctx_n_tensor: torch.Tensor,
+        vocab_max: int,
+    ) -> dict | None:
+        """Build the persistent-buffer plan for one-launch fused paged block
+        staging into this proposer's block pass, or ``None`` when this proposer
+        does not run a captured paged window-state block pass."""
+        if (
+            not self._with_draft
+            or self._draft_is_dcp_sharded
+            or self._write_context != self._write_window_state_context
+            or self.block is None
+            or not self.block.capture_epilogue
+            or not self.block.is_captured(running_bs)
+        ):
+            return None
+        num_tokens = int(self.draft_tokens_per_seq)
+        anchor_ids = self.block.buffer("anchor_ids", running_bs)
+        anchor_positions = self.block.buffer("anchor_positions", running_bs)
+        block_positions = self._blk_positions[:running_bs]
+        slots = self._blk_slots[: running_bs * num_tokens].view(running_bs, num_tokens)
+        ctx_lens = self._blk_ctx_lens[:running_bs]
+        return {
+            "running_bs": int(running_bs),
+            "T": num_tokens,
+            "anchor_positions": anchor_positions,
+            "block_tables": block_tables,
+            "block_tables_stride0": int(block_tables.stride(0)),
+            "block_tables_cols": int(block_tables.shape[1]),
+            "alloc_dev": alloc_pages,
+            "next_ids": next_ids,
+            "positions": positions,
+            "rows": rows,
+            "ids_out": anchor_ids,
+            "block_positions": block_positions,
+            "slots": slots,
+            "ctx_lens": ctx_lens,
+            "ctx_n_tensor": ctx_n_tensor,
+            "write_ctx_n": 1,
+            "scheduled_bs": int(running_bs),
+            "entry_tokens": int(self._draft_entry_tokens),
+            "pad_ctx_len": int(self._paged_pad_ctx_len),
+            "vocab_max": int(vocab_max),
+        }
+
+    @staticmethod
+    def stage_block_fused(plan: dict) -> None:
+        """Launch ``_stage_block_fused_kernel`` for a plan returned by
+        ``fused_block_staging_plan``."""
+        _stage_block_fused_kernel[(plan["running_bs"],)](
+            plan["anchor_positions"],
+            plan["block_tables"],
+            plan["block_tables_stride0"],
+            plan["block_tables_cols"],
+            plan["alloc_dev"],
+            plan["next_ids"],
+            plan["positions"],
+            plan["rows"],
+            plan["ids_out"],
+            plan["block_positions"],
+            plan["slots"],
+            plan["ctx_lens"],
+            plan["ctx_n_tensor"],
+            plan["write_ctx_n"],
+            plan["scheduled_bs"],
+            plan["entry_tokens"],
+            plan["pad_ctx_len"],
+            plan["vocab_max"],
+            T=plan["T"],
+            TP=triton.next_power_of_2(plan["T"]),
+            num_warps=1,
         )
 
     def _bound_draft_k_cache(self, forward_context) -> "torch.Tensor | None":

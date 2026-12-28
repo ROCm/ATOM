@@ -436,9 +436,9 @@ def _l3():
     """The prefill expert module, or None where it cannot be imported (no FlyDSL: CPU tests, other chips)."""
     if not _L3:
         try:
-            import atom.models.muse_spark.l3_experts as muse_l3_experts
+            from atom.models.muse_spark import l3_experts
 
-            _L3.append(muse_l3_experts)
+            _L3.append(l3_experts)
         except Exception as exc:  # noqa: BLE001 - logged once on rank 0
             _L3.append(None)
             _announce(

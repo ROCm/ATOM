@@ -12,21 +12,18 @@ from typing import NamedTuple
 
 import torch
 
-from atom.model_engine.token_constraints import has_constraints
-from atom.model_ops.verify_head import VerifyHead, _verify_alone_reads_logits
+from atom.model_ops.verify_head import VerifyHead
 from atom.models.muse_spark.mono import hipmod
 from atom.models.muse_spark.mono.config import ROWS
-from atom.models.muse_spark.mono.runner import tp_group
-from atom.models.muse_spark.mono.v2 import lm_head_abi as abi
+from atom.models.muse_spark.mono.runner import pack_rows, tp_group
+from atom.models.muse_spark.mono.v2 import lm_head_abi
 from atom.models.muse_spark.mono.v2.rings import (
     RING_TIMEOUT_S,
     SC_MAP_SEQ,
     MappedHostRings,
 )
-from atom.models.muse_spark.mono.v2.runner import _pack_rows
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
-from atom.sampling_params import is_greedy
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -42,29 +39,15 @@ class MuseVerifyOutput(NamedTuple):
     next_token_ids: torch.Tensor | None = None
 
 
-def _verifier_batch_size(verifier) -> int:
-    return int(verifier.batch_size)
-
-
-def _verifier_num_tokens_per_req(verifier) -> int:
-    return int(verifier.num_tokens_per_req)
-
-
-def next_ids_buffer(head, verifier) -> torch.Tensor:
-    """The head-owned int32 next-id buffer of ``verifier`` (module helper)."""
-    return head.next_ids_buffer(verifier)
-
-
 class MuseV2VerifyHead(VerifyHead):
     """Drop-in wrapper around ATOM's ArgmaxVerifyHead that runs k_muse_lm_head on bs=1, q=8 greedy steps."""
 
+    samples = False
     supports_lm_head_graph = False
     scheduled_rows_only = True
 
     def __init__(self, fallback, max_num_tokens: int | None = None) -> None:
         self._fallback = fallback
-        # MuseV2VerifyHead serves greedy steps only; non-greedy steps fall back.
-        self.samples = False
         self.ids_agree = fallback.ids_agree
         self.lm_head = fallback.lm_head
         self.verifiers = fallback.verifiers
@@ -84,29 +67,35 @@ class MuseV2VerifyHead(VerifyHead):
                     f"k_muse_lm_head unsupported shape {tuple(w.shape)} tp={self.tp}"
                 )
             ntiles = (int(w.shape[0]) + 15) // 16
-            if ntiles > 1536 + abi.NCTA:
+            if ntiles > 1536 + lm_head_abi.NCTA:
                 raise MonoUnsupported(
                     f"k_muse_lm_head unsupported tile count {ntiles} "
                     f"(vocab_shard={int(w.shape[0])})"
                 )
             req = hipmod.EntryRequirement
-            entry = req(abi.NTHR, ctypes.sizeof(abi.LmHeadArgs))
-            pub_entry = req(abi.PUB_NTHR, ctypes.sizeof(abi.PubVerifyArgs))
-            verify_pub_entry = req(abi.PUB_NTHR, ctypes.sizeof(abi.VerifyAndPubArgs))
-            lm_verify_pub_entry = req(abi.NTHR, ctypes.sizeof(abi.LmHeadVerifyPubArgs))
+            entry = req(lm_head_abi.NTHR, ctypes.sizeof(lm_head_abi.LmHeadArgs))
+            pub_entry = req(
+                lm_head_abi.PUB_NTHR, ctypes.sizeof(lm_head_abi.PubVerifyArgs)
+            )
+            verify_pub_entry = req(
+                lm_head_abi.PUB_NTHR, ctypes.sizeof(lm_head_abi.VerifyAndPubArgs)
+            )
+            lm_verify_pub_entry = req(
+                lm_head_abi.NTHR, ctypes.sizeof(lm_head_abi.LmHeadVerifyPubArgs)
+            )
             kernels = hipmod.load_kernels(
-                abi.KERNEL_NAME,
+                lm_head_abi.KERNEL_NAME,
                 {
-                    abi.KERNEL_ENTRY: entry,
-                    abi.KERNEL_ENTRY_TOPK16: entry,
-                    abi.KERNEL_ENTRY_PUB: pub_entry,
-                    abi.KERNEL_ENTRY_VERIFY_PUB: verify_pub_entry,
-                    abi.KERNEL_ENTRY_LM_VERIFY_PUB: lm_verify_pub_entry,
+                    lm_head_abi.KERNEL_ENTRY: entry,
+                    lm_head_abi.KERNEL_ENTRY_TOPK16: entry,
+                    lm_head_abi.KERNEL_ENTRY_PUB: pub_entry,
+                    lm_head_abi.KERNEL_ENTRY_VERIFY_PUB: verify_pub_entry,
+                    lm_head_abi.KERNEL_ENTRY_LM_VERIFY_PUB: lm_verify_pub_entry,
                 },
                 resident={
-                    abi.KERNEL_ENTRY: abi.NCTA,
-                    abi.KERNEL_ENTRY_TOPK16: abi.NCTA,
-                    abi.KERNEL_ENTRY_LM_VERIFY_PUB: abi.NCTA,
+                    lm_head_abi.KERNEL_ENTRY: lm_head_abi.NCTA,
+                    lm_head_abi.KERNEL_ENTRY_TOPK16: lm_head_abi.NCTA,
+                    lm_head_abi.KERNEL_ENTRY_LM_VERIFY_PUB: lm_head_abi.NCTA,
                 },
             )
             return ntiles, kernels
@@ -116,31 +105,32 @@ class MuseV2VerifyHead(VerifyHead):
         self.vocab_shard = int(w.shape[0])
         pad_rows = self.ntiles * 16 - self.vocab_shard
         if pad_rows > 0:
-            wp = torch.zeros(
+            packed_weight = torch.zeros(
                 (self.ntiles * 16, 8192), dtype=torch.bfloat16, device=self.device
             )
-            wp[: self.vocab_shard].copy_(w)
+            packed_weight[: self.vocab_shard].copy_(w)
         else:
-            wp = w
-        self._packed_w = _pack_rows(wp)
+            packed_weight = w
+        self._packed_w = pack_rows(packed_weight)
         self.scratch = torch.zeros(
-            abi.SCRATCH_BYTES, dtype=torch.uint8, device=self.device
+            lm_head_abi.SCRATCH_BYTES, dtype=torch.uint8, device=self.device
         )
-        self.kernel = kernels[abi.KERNEL_ENTRY]
-        self.kernel_topk16 = kernels[abi.KERNEL_ENTRY_TOPK16]
-        self.kernel_pub = kernels[abi.KERNEL_ENTRY_PUB]
-        self.kernel_verify_pub = kernels[abi.KERNEL_ENTRY_VERIFY_PUB]
-        self.kernel_lm_head_verify_pub = kernels[abi.KERNEL_ENTRY_LM_VERIFY_PUB]
+        self.kernel = kernels[lm_head_abi.KERNEL_ENTRY]
+        self.kernel_topk16 = kernels[lm_head_abi.KERNEL_ENTRY_TOPK16]
+        self.kernel_pub = kernels[lm_head_abi.KERNEL_ENTRY_PUB]
+        self.kernel_verify_pub = kernels[lm_head_abi.KERNEL_ENTRY_VERIFY_PUB]
+        self.kernel_lm_head_verify_pub = kernels[lm_head_abi.KERNEL_ENTRY_LM_VERIFY_PUB]
         self._verify_pub_args = None
         self._verify_pub_verifier = None
         self._fused_pub_args = None
         self._fused_pub_verifier = None
         self.peers, self._finalizer = owned_peer_buffer(
-            self, abi.ARENA_BYTES, group.cpu_group, self.rank, 8, self.device
+            self, lm_head_abi.ARENA_BYTES, group.cpu_group, self.rank, 8, self.device
         )
-        self.peers.bytes[: abi.EPOCH_OFF].fill_(0xFF)
+        self.peers.bytes[: lm_head_abi.EPOCH_OFF].fill_(0xFF)
         self.peers.bytes[
-            abi.TOPK16_ARENA_OFF : abi.TOPK16_ARENA_OFF + abi.TOPK16_ARENA_DATA_BYTES
+            lm_head_abi.TOPK16_ARENA_OFF : lm_head_abi.TOPK16_ARENA_OFF
+            + lm_head_abi.TOPK16_ARENA_DATA_BYTES
         ].fill_(0xFF)
         torch.cuda.synchronize()
         bind_agreed(lambda: None, group.cpu_group)
@@ -148,28 +138,27 @@ class MuseV2VerifyHead(VerifyHead):
         # Mapped coherent host rings: every rank maps them or construction fails.
         self._pub_seq = 0
         self._last_pub_seq = None
-        self._zero_sdma_draft_arm = False
         self._zero_sdma_rings = None
         self._zero_sdma_enabled = False
         self._zero_sdma_finalizer = None
         self._next_ids_bufs: dict[int, torch.Tensor] = {}
         if (
             self.verifiers is not None
-            and _verifier_num_tokens_per_req(self.verifiers) == ROWS
+            and int(self.verifiers.num_tokens_per_req) == ROWS
         ):
             rings = MappedHostRings(timeout=RING_TIMEOUT_S)
             self._zero_sdma_rings = rings
             self._zero_sdma_enabled = True
             self._zero_sdma_finalizer = weakref.finalize(self, rings.close)
             self._zero_sdma_finalizer.atexit = False
-        self._pub_args = abi.PubVerifyArgs()
+        self._pub_args = lm_head_abi.PubVerifyArgs()
         rings = self._zero_sdma_rings
         draft_ring = rings.draft_ring if rings is not None else 0
 
         self._tk_vals = torch.empty((7, 16), dtype=torch.float32, device=self.device)
         self._tk_ids = torch.empty((7, 16), dtype=torch.int64, device=self.device)
         self._tk_drafts = torch.empty(
-            (1, abi.WALK_T), dtype=torch.int64, device=self.device
+            (1, lm_head_abi.WALK_T), dtype=torch.int64, device=self.device
         )
         self._proj_packed = None
         self._proj_src = None
@@ -188,13 +177,13 @@ class MuseV2VerifyHead(VerifyHead):
                 self.vocab_shard,
                 self.ntiles * 16,
                 self.ntiles,
-                ctypes.sizeof(abi.LmHeadVerifyPubArgs),
+                ctypes.sizeof(lm_head_abi.LmHeadVerifyPubArgs),
             )
 
     def _make_lm_head_args(
         self, out_ids: int, out_vals: int, draft_ids: int, pad1: int
-    ) -> abi.LmHeadArgs:
-        return abi.LmHeadArgs(
+    ) -> lm_head_abi.LmHeadArgs:
+        return lm_head_abi.LmHeadArgs(
             rank=self.rank,
             nrank=8,
             vocab_shard=self.vocab_shard,
@@ -222,7 +211,7 @@ class MuseV2VerifyHead(VerifyHead):
 
     def packed_proj(self, weight: torch.Tensor) -> torch.Tensor:
         if self._proj_src is not weight:
-            self._proj_packed = _pack_rows(weight.detach().contiguous())
+            self._proj_packed = pack_rows(weight.detach().contiguous())
             self._proj_src = weight
         return self._proj_packed
 
@@ -242,7 +231,7 @@ class MuseV2VerifyHead(VerifyHead):
         if (
             not hidden.is_contiguous()
             or hidden.dtype != torch.bfloat16
-            or tuple(hidden.shape) != (abi.WALK_T, 8192)
+            or tuple(hidden.shape) != (lm_head_abi.WALK_T, 8192)
             or anchor_ids.dtype not in (torch.int64, torch.int32)
             or not anchor_ids.is_contiguous()
             or anchor_ids.device != hidden.device
@@ -254,7 +243,7 @@ class MuseV2VerifyHead(VerifyHead):
         succ_cb = selector.successor_codebook
         if (
             hproj.bias is not None
-            or tuple(hproj.weight.shape) != (abi.WALK_R, 8192)
+            or tuple(hproj.weight.shape) != (lm_head_abi.WALK_R, 8192)
             or hproj.weight.dtype != torch.bfloat16
             or not hproj.weight.is_contiguous()
             or hproj.weight.device != hidden.device
@@ -266,10 +255,10 @@ class MuseV2VerifyHead(VerifyHead):
             )
             or pred_cb.dim() != 2
             or succ_cb.dim() != 2
-            or pred_cb.shape[1] != abi.WALK_R
-            or tuple(succ_cb.shape) != (pred_cb.shape[0], abi.WALK_R)
+            or pred_cb.shape[1] != lm_head_abi.WALK_R
+            or tuple(succ_cb.shape) != (pred_cb.shape[0], lm_head_abi.WALK_R)
             or int(succ_cb.shape[0]) < self.tp * self.vocab_shard
-            or int(selector.top_k) != abi.WALK_K
+            or int(selector.top_k) != lm_head_abi.WALK_K
         ):
             return None
         packed_proj = self.packed_proj(hproj.weight)
@@ -286,8 +275,8 @@ class MuseV2VerifyHead(VerifyHead):
         self._tk_walk_args.vocab_size = int(succ_cb.shape[0])
         self.kernel_topk16.launch(
             self._tk_walk_args,
-            (abi.NCTA, 1, 1),
-            (abi.NTHR, 1, 1),
+            (lm_head_abi.NCTA, 1, 1),
+            (lm_head_abi.NTHR, 1, 1),
             stream=torch.cuda.current_stream().cuda_stream,
         )
         return self._tk_drafts
@@ -300,19 +289,6 @@ class MuseV2VerifyHead(VerifyHead):
 
     def samples_top_p(self, rows: int) -> bool:
         return self.draws_top_p(rows)
-
-    def samples_step(self, batch, spec, rows: int) -> bool:
-        if not self.samples:
-            if spec is None or has_constraints(batch):
-                return False
-            if not _verify_alone_reads_logits(batch, spec):
-                return False
-            bs = batch.total_seqs_num
-            if not is_greedy(batch.temperatures[:bs]).all():
-                return False
-            noise = batch.needs_independent_noise
-            return not (noise is not None and noise.any())
-        return self._fallback.samples_step(batch, spec, rows)
 
     def verify(self, rows: int):
         return self._fallback.verify(rows)
@@ -337,22 +313,14 @@ class MuseV2VerifyHead(VerifyHead):
     def mapped_rings_enabled(self) -> bool:
         return self._zero_sdma_enabled
 
-    @mapped_rings_enabled.setter
-    def mapped_rings_enabled(self, enabled: bool) -> None:
-        self._zero_sdma_enabled = bool(enabled)
-
     @property
     def draft_tokens_buffer(self) -> torch.Tensor:
         return self._tk_drafts
 
-    def arm_draft_ring_publish(self, enabled: bool) -> None:
-        """Set the arm flag carried by the next mapped-ring verify publish."""
-        self._zero_sdma_draft_arm = bool(enabled)
-
     def next_ids_buffer(self, verifier) -> torch.Tensor:
         """This head's int32 next-id buffer for ``verifier`` ([batch_size]), owned here (never attached to the verifier)."""
         key = id(verifier)
-        batch_size = _verifier_batch_size(verifier)
+        batch_size = int(verifier.batch_size)
         buf = self._next_ids_bufs.get(key)
         if (
             buf is None
@@ -371,10 +339,7 @@ class MuseV2VerifyHead(VerifyHead):
         seq = self._last_pub_seq
         if seq is None or draft_token is None:
             return None
-        try:
-            if int(draft_token.data_ptr()) != int(self._tk_drafts.data_ptr()):
-                return None
-        except (AttributeError, RuntimeError, TypeError):
+        if int(draft_token.data_ptr()) != int(self._tk_drafts.data_ptr()):
             return None
         return int(seq)
 
@@ -387,62 +352,54 @@ class MuseV2VerifyHead(VerifyHead):
             return False
         if rows != ROWS or verifier is None:
             return False
-        try:
-            if (
-                _verifier_batch_size(verifier) != 1
-                or _verifier_num_tokens_per_req(verifier) != ROWS
-            ):
-                return False
-            next_ids = self.next_ids_buffer(verifier)
-            out, spec, launches = verifier.out, verifier.spec_status, verifier.launches
-            cond = verifier.cond_rates
-            if launches is None:
-                return False
-            if not all(t.dtype == torch.int32 for t in (out, spec, next_ids)) or (
-                launches.dtype != torch.int64
-            ):
-                return False
-            if (
-                tuple(out.shape) != (1, ROWS)
-                or tuple(spec.shape) != (3, 1)
-                or tuple(next_ids.shape) != (1,)
-                or int(launches.numel()) < 2
-                or not all(t.is_contiguous() for t in (out, spec, next_ids, launches))
-            ):
-                return False
-            dev = out.device
-            if dev.type != "cuda":
-                return False
-            if any(
-                t.device != dev
-                for t in (
-                    spec,
-                    next_ids,
-                    launches,
-                    self.row_ids,
-                    self.scratch,
-                    input_ids,
-                )
-            ):
-                return False
-            if any(
-                t.dtype != torch.int32 or int(t.numel()) < ROWS or not t.is_contiguous()
-                for t in (self.row_ids, input_ids)
-            ):
-                return False
-            if cond is not None and (
-                cond.device != dev
-                or cond.dtype != torch.float32
-                or int(cond.numel()) < ROWS - 1
-                or not cond.is_contiguous()
-            ):
-                return False
-            seed_base = int(verifier.seed_base or 0)
-            if seed_base < 0 or seed_base > 0xFFFFFFFFFFFFFFFF:
-                return False
-        except (AttributeError, RuntimeError, TypeError, ValueError):
+        if int(verifier.batch_size) != 1 or int(verifier.num_tokens_per_req) != ROWS:
             return False
-        return True
+        next_ids = self.next_ids_buffer(verifier)
+        out, spec, launches = verifier.out, verifier.spec_status, verifier.launches
+        cond = verifier.cond_rates
+        if launches is None:
+            return False
+        if not all(t.dtype == torch.int32 for t in (out, spec, next_ids)) or (
+            launches.dtype != torch.int64
+        ):
+            return False
+        if (
+            tuple(out.shape) != (1, ROWS)
+            or tuple(spec.shape) != (3, 1)
+            or tuple(next_ids.shape) != (1,)
+            or int(launches.numel()) < 2
+            or not all(t.is_contiguous() for t in (out, spec, next_ids, launches))
+        ):
+            return False
+        dev = out.device
+        if dev.type != "cuda":
+            return False
+        if any(
+            t.device != dev
+            for t in (
+                spec,
+                next_ids,
+                launches,
+                self.row_ids,
+                self.scratch,
+                input_ids,
+            )
+        ):
+            return False
+        if any(
+            t.dtype != torch.int32 or int(t.numel()) < ROWS or not t.is_contiguous()
+            for t in (self.row_ids, input_ids)
+        ):
+            return False
+        if cond is not None and (
+            cond.device != dev
+            or cond.dtype != torch.float32
+            or int(cond.numel()) < ROWS - 1
+            or not cond.is_contiguous()
+        ):
+            return False
+        seed_base = int(verifier.seed_base or 0)
+        return 0 <= seed_base <= 0xFFFFFFFFFFFFFFFF
 
     def _fill_fused_meta_args(self, m, meta_plan, verifier) -> bool:
         """Fill the LmHeadMetaArgs tail for the unified-step capture from a ``_muse_block_meta_kernel`` plan, or return False (caller leaves meta.flags == 0 and keeps the separate launches). Host-only; validates the fixed bs=1 / scheduled_bs=1 / T=8 layout and the row pointers produced by the lm-head launch."""
@@ -538,7 +495,7 @@ class MuseV2VerifyHead(VerifyHead):
         m.entry_tokens = entry_tokens & 0xFFFFFFFF
         m.vocab_max = vocab_max & 0xFFFFFFFF
         m.pad_ctx_len = pad_ctx_len & 0xFFFFFFFF
-        m.flags = abi.META_FLAG_ENABLE | abi.META_FLAG_WRITE_CTX_N
+        m.flags = lm_head_abi.META_FLAG_ENABLE | lm_head_abi.META_FLAG_WRITE_CTX_N
         m.scheduled_bs = 1
         return True
 
@@ -552,7 +509,7 @@ class MuseV2VerifyHead(VerifyHead):
         next_ids = self.next_ids_buffer(verifier)
         a = self._fused_pub_args
         if a is None or self._fused_pub_verifier is not verifier:
-            a = abi.LmHeadVerifyPubArgs()
+            a = lm_head_abi.LmHeadVerifyPubArgs()
             a.rank = self.rank
             a.nrank = 8
             a.vocab_shard = self.vocab_shard
@@ -610,13 +567,13 @@ class MuseV2VerifyHead(VerifyHead):
         return a
 
     def _launch_verify_and_pub(
-        self, verifier, input_ids, stream: int, *, draft_arm: bool | None = None
+        self, verifier, input_ids, stream: int, *, draft_arm: bool = False
     ) -> None:
-        """Launch k_muse_verify_and_pub_host (1 CTA, 64 threads) with static pointers; the device increments SC_PUB_SEQ, the host mirrors it in ``_pub_seq``. ``draft_arm`` pins the arm flag; None keeps the head's flag."""
+        """Launch k_muse_verify_and_pub_host (1 CTA, 64 threads) with static pointers; the device increments SC_PUB_SEQ, the host mirrors it in ``_pub_seq``. ``draft_arm`` sets the arm flag."""
         next_ids = self.next_ids_buffer(verifier)
         a = self._verify_pub_args
         if a is None or self._verify_pub_verifier is not verifier:
-            a = abi.VerifyAndPubArgs()
+            a = lm_head_abi.VerifyAndPubArgs()
             a.verify_ring = int(self._zero_sdma_rings.verify_ring)
             a.scratch = int(self.scratch.data_ptr())
             a.head_ids = int(self.row_ids.data_ptr())
@@ -631,9 +588,10 @@ class MuseV2VerifyHead(VerifyHead):
             self._verify_pub_verifier = verifier
         a.input_ids = int(input_ids.data_ptr())
         a.next_ids = int(next_ids.data_ptr())
-        arm = self._zero_sdma_draft_arm if draft_arm is None else bool(draft_arm)
-        a.draft_arm = 1 if arm else 0
-        self.kernel_verify_pub.launch(a, (1, 1, 1), (abi.PUB_NTHR, 1, 1), stream=stream)
+        a.draft_arm = 1 if draft_arm else 0
+        self.kernel_verify_pub.launch(
+            a, (1, 1, 1), (lm_head_abi.PUB_NTHR, 1, 1), stream=stream
+        )
 
     def launch_lm_head_and_verify_pub(
         self,
@@ -670,11 +628,11 @@ class MuseV2VerifyHead(VerifyHead):
             raise RuntimeError("fused lm-head verify-publish args unavailable")
         self.kernel_lm_head_verify_pub.launch(
             fused_args,
-            (abi.NCTA, 1, 1),
-            (abi.NTHR, 1, 1),
+            (lm_head_abi.NCTA, 1, 1),
+            (lm_head_abi.NTHR, 1, 1),
             stream=stream,
         )
-        return bool(int(fused_args.meta.flags) & abi.META_FLAG_ENABLE)
+        return bool(int(fused_args.meta.flags) & lm_head_abi.META_FLAG_ENABLE)
 
     def bookkeeping_verify_pub(self, verifier) -> MuseVerifyOutput:
         """Host half of the fused verify+publish: advance the publish sequence
@@ -696,7 +654,7 @@ class MuseV2VerifyHead(VerifyHead):
         if (
             rows != ROWS
             or self.verifiers is None
-            or _verifier_num_tokens_per_req(self.verifiers) != ROWS
+            or int(self.verifiers.num_tokens_per_req) != ROWS
             or not hidden.is_contiguous()
             or hidden.dtype != torch.bfloat16
         ):
@@ -707,8 +665,8 @@ class MuseV2VerifyHead(VerifyHead):
         stream = torch.cuda.current_stream().cuda_stream
         self.kernel.launch(
             self._args,
-            (abi.NCTA, 1, 1),
-            (abi.NTHR, 1, 1),
+            (lm_head_abi.NCTA, 1, 1),
+            (lm_head_abi.NTHR, 1, 1),
             stream=stream,
         )
         rings = self._zero_sdma_rings
@@ -721,8 +679,8 @@ class MuseV2VerifyHead(VerifyHead):
             verifier = self.verifiers.of(rows)
             input_ids = self.input_ids()
             spec = get_forward_context().spec_decode_metadata
-            spec_ok = spec is None or int(spec.num_spec_steps) + 1 == (
-                _verifier_num_tokens_per_req(verifier)
+            spec_ok = spec is None or int(spec.num_spec_steps) + 1 == int(
+                verifier.num_tokens_per_req
             )
             if (
                 spec_ok
@@ -757,9 +715,9 @@ class MuseV2VerifyHead(VerifyHead):
                 a.seq = seq
                 a.draft_seq = int(self.scratch.data_ptr()) + SC_MAP_SEQ
                 a.spec_stride = req
-                a.draft_arm = 1 if self._zero_sdma_draft_arm else 0
+                a.draft_arm = 0
                 self.kernel_pub.launch(
-                    a, (1, 1, 1), (abi.PUB_NTHR, 1, 1), stream=stream
+                    a, (1, 1, 1), (lm_head_abi.PUB_NTHR, 1, 1), stream=stream
                 )
                 self._last_pub_seq = seq
         if out is not None and (
@@ -772,8 +730,8 @@ class MuseV2VerifyHead(VerifyHead):
                 )
 
                 next_ids = self.next_ids_buffer(verifier)
-                batch_size = max(_verifier_batch_size(verifier), 1)
-                num_tokens_per_req = max(_verifier_num_tokens_per_req(verifier), 1)
+                batch_size = max(int(verifier.batch_size), 1)
+                num_tokens_per_req = max(int(verifier.num_tokens_per_req), 1)
                 _muse_next_id_kernel[(batch_size, 1, 1)](
                     out.token_ids,
                     out.spec_status,
