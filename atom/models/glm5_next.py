@@ -1175,15 +1175,17 @@ class Glm5NextModel(nn.Module):
             assert intermediate_tensors is not None
             residual = intermediate_tensors["residual"]
 
-        aux_hidden_states: list[torch.Tensor] = []
         aux_layers = self.aux_hidden_state_layers
-        for idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            self.start_layer,
-        ):
-            residual = layer(residual, positions)
-            if idx + 1 in aux_layers:
-                aux_hidden_states.append(layer.aux_hidden_state(residual))
+        active_layers = islice(self.layers, self.start_layer, self.end_layer)
+        if not aux_layers:
+            for layer in active_layers:
+                residual = layer(residual, positions)
+        else:
+            aux_hidden_states: list[torch.Tensor] = []
+            for idx, layer in enumerate(active_layers, self.start_layer):
+                residual = layer(residual, positions)
+                if idx + 1 in aux_layers:
+                    aux_hidden_states.append(layer.aux_hidden_state(residual))
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"residual": residual})
