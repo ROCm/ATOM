@@ -347,6 +347,12 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     pub dp_session_cache_ctx_ms_per_mtok: f64,
 
+    /// dp_session cache model: which decode workers step together. `url` (default): each
+    /// decode URL's DP ranks; `all`: every decode worker, across URLs (one DP engine behind
+    /// several URLs, e.g. vLLM hybrid LB), for the context term and late binding
+    #[arg(long, default_value = "url", value_parser = ["url", "all"], help_heading = "Routing Policy")]
+    pub dp_session_instance_group: String,
+
     /// dp_session: fix the decode rank when the decode leg is sent, after the prefill answered
     /// (gRPC vLLM Mooncake with ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1; other gRPC pairs keep
     /// the planned rank and claim its cache lease there: the ATOM pair and the generic pair
@@ -737,6 +743,7 @@ impl CliArgs {
                         ctx_weight: self.dp_session_cache_ctx_weight,
                         ctx_temp_ms: self.dp_session_cache_ctx_temp_ms,
                         ctx_ms_per_mtok: self.dp_session_cache_ctx_ms_per_mtok,
+                        group_all: self.dp_session_instance_group == "all",
                     })
                 }),
                 late_bind: self.dp_session_late_bind,
@@ -779,6 +786,11 @@ impl CliArgs {
     /// The context weight lives in the cache model's config, which only a P/D decode pool's
     /// dp_session builds: anywhere else the weight would be lost.
     fn validate_dp_session_cache_args(&self) -> ConfigResult<()> {
+        if self.dp_session_instance_group != "url" && !self.dp_session_cache_model {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-instance-group needs --dp-session-cache-model".to_string(),
+            });
+        }
         let consumed = self.dp_session_cache_model
             && self.pd_disaggregation
             && self.decode_policy.as_deref() == Some("dp_session");
@@ -1534,6 +1546,39 @@ mod tests {
     }
 
     #[test]
+    fn dp_session_instance_group_is_per_url_unless_asked_and_needs_the_cache_model() {
+        let policy = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            cli.router_args.parse_policy("dp_session")
+        };
+        let base =
+            "atomesh --pd-disaggregation --decode-policy dp_session --dp-session-cache-model";
+        let PolicyConfig::DpSession {
+            cache: Some(off), ..
+        } = policy(base)
+        else {
+            panic!("dp_session with the cache model");
+        };
+        assert!(!off.group_all);
+        assert!(!serde_json::to_string(&off).unwrap().contains("group_all"));
+        let PolicyConfig::DpSession {
+            cache: Some(all), ..
+        } = policy(&format!("{base} --dp-session-instance-group all"))
+        else {
+            panic!("dp_session with the cache model");
+        };
+        assert!(all.group_all);
+        let json = serde_json::to_string(&all).unwrap();
+        assert!(json.ends_with(r#""group_all":true}"#), "{json}");
+        let args = ["atomesh", "--dp-session-instance-group", "all"];
+        let refused = CliArgs::try_parse_from(args)
+            .unwrap()
+            .to_router_config(Vec::new());
+        assert!(refused.is_err_and(|e| e.to_string().contains("--dp-session-cache-model")));
+        assert!(CliArgs::try_parse_from(["atomesh", "--dp-session-instance-group", "x"]).is_err());
+    }
+
+    #[test]
     fn cli_accepts_agentic_with_its_request_weight() {
         let flags = "atomesh --pd-disaggregation --prefill-policy agentic \
                      --agentic-request-token-equivalent 256";
@@ -1580,6 +1625,7 @@ impl Default for CliArgs {
             dp_session_cache_ctx_weight: 0.0,
             dp_session_cache_ctx_temp_ms: 0.5,
             dp_session_cache_ctx_ms_per_mtok: 1.0,
+            dp_session_instance_group: "url".to_string(),
             dp_session_late_bind: false,
             dp_aware: false,
             kv_events: false,

@@ -734,7 +734,7 @@ impl LateDecodeBinder for SessionAffinityPolicy {
                 self.table.bind(key, worker, now, result, false, None);
             }
         }
-        lease.claim_on(ranks[pick].as_ref());
+        cache.claim_on(lease, &ranks[pick]);
         let outcome = if Some(pick) == planned {
             LATE_BIND_KEPT
         } else {
