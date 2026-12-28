@@ -15,6 +15,7 @@ import numpy as np
 from prometheus_client import Counter, Gauge, Histogram
 
 from atom.metrics.histogram import LATENCY_BUCKETS
+from atom.metrics.summed_counters import SummedCounters
 
 # Why a prefill admission pass left a request waiting (`Scheduler._schedule`);
 # each reason is also the gate `atom:prefill_admission_gate_seconds` times.
@@ -33,8 +34,6 @@ ADMISSION_STOP_REASONS = (
     "pp_inflight",
     "other",
 )
-# Seconds between writes of the summed gate seconds to their counters.
-_GATE_FLUSH_S = 1.0
 
 BATCH_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024)
 TOKEN_BUCKETS = (
@@ -213,8 +212,7 @@ class SchedulerMetrics:
                 for gate in ADMISSION_STOP_REASONS
             }
         self._gate_integral = TimeIntegral()
-        self._unflushed_gate_seconds: dict[str, float] = {}
-        self._next_gate_flush = 0.0
+        self._admission_sums = SummedCounters()
         # Only in-flight external loads are retained; removed on every terminal
         # path, including abort and fallback. Sequence timing dies with the seq.
         self._loads: dict[str, tuple[object, float]] = {}
@@ -249,24 +247,20 @@ class SchedulerMetrics:
         )
 
     def record_admission_stop(self, reason: str) -> None:
-        self._admission_stops[reason].inc()
+        """Written by the pass's `report_gates`."""
+        self._admission_sums.add(self._admission_stops[reason])
 
     def report_gates(self, closed: Iterable[str]) -> None:
         """The admission gates closed now, none when no request waits; the time
         since the last report goes to each gate closed then."""
         closed = tuple(closed)
-        if not closed and not self._gate_integral.charging:
+        sums = self._admission_sums
+        if not closed and not self._gate_integral.charging and not sums.unwritten:
             return
         now = time.perf_counter()
-        unflushed = self._unflushed_gate_seconds
         for gate, seconds in self._gate_integral.report(closed, now).items():
-            unflushed[gate] = unflushed.get(gate, 0.0) + seconds
-        # At most once a second, and at once when every gate opens.
-        if unflushed and (not closed or now >= self._next_gate_flush):
-            self._next_gate_flush = now + _GATE_FLUSH_S
-            for gate, seconds in unflushed.items():
-                self._gate_seconds[gate].inc(seconds)
-            unflushed.clear()
+            sums.add(self._gate_seconds[gate], seconds)
+        sums.write_due(now, force=not closed)
 
     def start_kv_wait(self, seq) -> None:
         key = str(seq.id)

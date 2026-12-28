@@ -208,6 +208,8 @@ def test_the_pp_head_kv_poll_samples():
 
 
 class FlagConnector(KVConnectorSchedulerBase):
+    is_producer = False
+
     def __init__(self, defers, **flags):
         self.defers = defers
         for name, value in flags.items():
@@ -226,7 +228,6 @@ FlagConnector.__abstractmethods__ = frozenset()
         (True, {"is_producer": True}, ("send",)),
         (True, {"is_offload": True}, ("save",)),
         (True, {"is_producer": False}, ()),
-        (True, {}, ()),
         (False, {"is_producer": True}, ()),
         (False, {"is_offload": True}, ()),
     ],

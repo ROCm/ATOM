@@ -29,6 +29,7 @@ def _observe(rank):
     for _ in range(5):
         scheduler.queue_time.observe(0.05 * (rank + 1))
     scheduler.record_admission_stop("kv_blocks")
+    scheduler.report_gates(())
     with patch("atom.metrics.scheduler.time.perf_counter", return_value=0.0):
         for phase in ("prefill", "decode"):
             context_metrics = (

@@ -43,6 +43,11 @@ def _engine_modules():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _write_at_once(monkeypatch):
+    monkeypatch.setattr("atom.metrics.summed_counters.WRITE_INTERVAL_S", 0.0)
+
+
 class FakeClock:
     def __init__(self):
         self.now = 0.0
@@ -228,6 +233,23 @@ def test_a_middle_stage_splits_its_forward_into_host_parts():
         "steps": 1.0,
     }
     assert clock.reads == 6
+
+
+def test_steps_are_written_at_most_once_a_second_and_the_rest_by_an_idle_poll(
+    monkeypatch,
+):
+    monkeypatch.setattr("atom.metrics.summed_counters.WRITE_INTERVAL_S", 1.0)
+    metrics, clock, registry = stage_metrics()
+    for _ in range(3):  # 0.5 s each: written at 0.5 and at 1.5 s, not at 1.0 s
+        run_step(metrics, clock, (0.1,) * 5)
+        written = values(registry)["steps"]
+        assert written == (1 if clock.now < 1.4 else 3)
+    run_step(metrics, clock, (0.1,) * 5)
+    assert values(registry)["steps"] == 3
+    clock.advance(1.0)
+    metrics.poll()
+    assert values(registry)["steps"] == 4
+    assert values(registry)["launch"] == pytest.approx(0.4)
 
 
 def test_the_first_stage_prepares_until_the_model_call():

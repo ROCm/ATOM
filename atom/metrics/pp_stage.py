@@ -16,6 +16,8 @@ from contextlib import contextmanager
 
 from prometheus_client import Counter
 
+from atom.metrics.summed_counters import SummedCounters
+
 logger = logging.getLogger("atom")
 
 # A forward's host parts in order; each runs from its mark to the next one.
@@ -108,6 +110,7 @@ class PPStageMetrics:
         self._steps = Counter(
             "atom:pp_stage_steps", _STEPS_HELP, list(labels), registry=registry
         ).labels(**labels)
+        self._sums = SummedCounters()
         self.clock = clock
         self._event_factory = event_factory
         self._max_pending = max_pending
@@ -176,7 +179,8 @@ class PPStageMetrics:
             # A last stage sends nothing: its post starts at the forward's end.
             self._part = "post"
             self._enter(None)
-            self._steps.inc()
+            self._sums.add(self._steps)
+            self._sums.write_due(self._since)
         self._part = None
 
     @contextmanager
@@ -186,17 +190,20 @@ class PPStageMetrics:
         try:
             yield
         finally:
-            self._seconds[part].inc(self.clock() - start)
+            now = self.clock()
+            self._sums.add(self._seconds[part], now - start)
+            self._sums.write_due(now)
 
     def poll(self) -> None:
-        """Count completed forwards' device parts, oldest first, never waiting."""
+        """Count completed forwards' device parts, oldest first, never waiting,
+        and write what an idle stage has left unwritten."""
         while self._pending and self._pending[0][2].query():
             recv, start, end = self._pending.popleft()
             forward = start.elapsed_time(end) / 1000
             recv_wait = 0.0 if recv is None else recv.elapsed_time(start) / 1000
             if math.isfinite(forward + recv_wait) and min(forward, recv_wait) >= 0:
-                self._seconds["gpu_forward"].inc(forward)
-                self._seconds["gpu_recv_wait"].inc(recv_wait)
+                self._sums.add(self._seconds["gpu_forward"], forward)
+                self._sums.add(self._seconds["gpu_recv_wait"], recv_wait)
             else:
                 logger.warning(
                     "Invalid PP stage device timing: forward %r s, recv wait %r s",
@@ -204,10 +211,12 @@ class PPStageMetrics:
                     recv_wait,
                 )
             self._free.extend(e for e in (recv, start, end) if e is not None)
+        if self._sums.unwritten:
+            self._sums.write_due(self.clock())
 
     def _enter(self, part) -> None:
         now = self.clock()
-        self._seconds[self._part].inc(now - self._since)
+        self._sums.add(self._seconds[self._part], now - self._since)
         self._part, self._since = part, now
 
     def _record(self, slot: int) -> None:
@@ -233,6 +242,7 @@ class PPLoopMetrics:
     ):
         labels = _stage_labels(pp_rank, dp_rank, engine_role)
         self._seconds = _seconds_by_part(labels, LOOP_PARTS, registry)
+        self._sums = SummedCounters()
         self._clock = clock
         self._since = clock()
 
@@ -241,5 +251,6 @@ class PPLoopMetrics:
 
     def lap(self, part: str) -> None:
         now = self._clock()
-        self._seconds[part].inc(now - self._since)
+        self._sums.add(self._seconds[part], now - self._since)
+        self._sums.write_due(now)
         self._since = now

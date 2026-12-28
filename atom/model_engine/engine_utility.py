@@ -277,11 +277,13 @@ class EngineUtilityHandler:
         label: str = "Engine Core",
         scheduler=None,
         runner_capabilities: dict[str, str | None] | None = None,
+        has_pp_stage_metrics: bool = False,
     ):
         self.runner_mgr = runner_mgr
         self.output_queue = _ReplyQueue(output_queue)
         self.label = label
         self.scheduler = scheduler
+        self._has_pp_stage_metrics = has_pp_stage_metrics
         # Set by process_queue to the engine whose queue it drains.
         self.engine = None
         self._recapture = UtilityRecapture()
@@ -1467,9 +1469,12 @@ class EngineUtilityHandler:
         caller to mistake for its own. Pushing removes the deadline, and with it
         the last off-loop writer on the control socket.
         """
-        # Poll ready device events even after the final forward. Workers write
-        # native metrics directly; this RPC has no response payload.
-        if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER and self.runner_mgr is not None:
+        # Poll ready device events, and a PP stage's unwritten sums, even after
+        # the final forward. Workers write native metrics directly; this RPC has
+        # no response payload.
+        if self.runner_mgr is not None and (
+            envs.ATOM_ENABLE_METRICS_DEVICE_TIMER or self._has_pp_stage_metrics
+        ):
             self.runner_mgr.call_func("poll_forward_metrics")
         if scheduler_metrics:
             self.output_queue.put_nowait(("METRICS", self.collect_metrics()))

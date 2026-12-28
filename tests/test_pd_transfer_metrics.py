@@ -6,9 +6,13 @@
 
 import functools
 import logging
+import threading
+import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import msgpack
 import pytest
 from aiter_stub import stubbed_aiter
 from prometheus_client import CollectorRegistry
@@ -174,6 +178,40 @@ def test_a_sent_request_records_every_phase_from_its_receipt(monkeypatch):
         "ok",
         {"queue": 0.5, "lookup": 0.1, "write": 1.0, "notify": 0.05, "total": 1.65},
     )
+
+
+def test_the_write_listener_stamps_a_requests_receipt(monkeypatch):
+    mc = pytest.importorskip(MC)
+    conn = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
+    conn._side_channel_port = 1
+    conn._listener_bound, conn._listener_error = threading.Event(), None
+    conn._completed_prefills_lock = threading.Lock()
+    conn._pending_chunked_requests = []
+    conn._dispatch_ready_chunked_requests = lambda: None
+    submitted = []
+    conn._send_executor = SimpleNamespace(submit=lambda fn, req: submitted.append(req))
+    request = {"transfer_id": 1, "request_id": "r", "dst_block_ids": [5]}
+    request |= {"consumer_host": "d", "consumer_rpc_port": 1}
+    messages = [[b"d", mc.MSG_WRITE_REQUEST, msgpack.dumps(request)]]
+
+    class Stop(Exception):
+        pass
+
+    class Socket:
+        def poll(self, timeout):
+            if not messages:
+                raise Stop
+            return mc.zmq.POLLIN
+
+        def recv_multipart(self):
+            return messages.pop()
+
+    monkeypatch.setattr(mc, "zmq_socket_ctx", lambda *a, **k: nullcontext(Socket()))
+    before = time.monotonic()
+    with pytest.raises(Stop):
+        conn._write_listener()
+    [sent] = submitted
+    assert before <= sent["_received_at"] <= time.monotonic()
 
 
 def test_a_failed_write_records_a_failed_send_without_notify(monkeypatch):

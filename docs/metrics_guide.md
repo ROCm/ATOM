@@ -197,16 +197,15 @@ closed now, so shares can sum past 1 and are pass-granular (an interval
 includes the work between two passes, such as a forward). A held or idle
 engine, and one that ends its waiting requests outside a pass, charges no gate
 for that time; an idle DP rank whose blocked request still waits keeps its
-gates. Seconds are summed in the scheduler and written at most once a
-second, and at once when no gate is charged: up to 1 s can be unflushed at a
-scrape.
+gates. Stops and seconds are summed in the scheduler and written at most once
+a second, and at once when no gate is charged: up to 1 s can be unflushed at
+a scrape.
 
 Only the base `Scheduler` exports these series, every reason from zero. The
 disaggregated `PrefillScheduler` and `DecodeScheduler` run their own loops and
 export none; a PP stage past the head exports zeros, as only the head admits.
 Each pass costs a few assignments, up to two scans of `waiting` to its first
-waiting request (longer on a decode with parked loads ahead of it) and, when
-the pass stops, one counter increment.
+waiting request (longer on a decode with parked loads ahead of it).
 
 ### GPU forward timing
 
@@ -278,14 +277,15 @@ Reading them:
   `RapidServeModelRunner.forward` is not instrumented.
 
 **Cost.** Host parts and loop laps need no device timer and are not gated. Per
-real forward on TP rank 0: up to six `perf_counter()` reads and six counter
-increments (with multiprocess storage, a locked mmap write each). Per downstream
-loop iteration: one read and one increment per lap, two on an idle iteration;
-with the 1 ms metadata poll of a chunked-transfer P/D producer that is up to
-about 2,000 increments per second while idle. The device timer adds three event
-records per forward (two on stage 0) and non-blocking `query()` polls; nothing
-synchronizes. At most 256 forwards wait for their events; a forward past that
-gets no device sample.
+real forward on TP rank 0: up to six `perf_counter()` reads, one more while sums
+wait to be written, and one per runner part outside it. Per downstream loop
+iteration: one read per lap, two on an idle iteration. The seconds and steps are
+summed in process and written at most once a second, since each write is a locked
+mmap store with multiprocess storage; an idle runner's last ones go out with the
+engine's metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`). The device timer adds
+three event records per forward (two on stage 0) and non-blocking `query()`
+polls; nothing synchronizes. At most 256 forwards wait for their events; a
+forward past that gets no device sample.
 
 ### P/D send phases
 

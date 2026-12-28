@@ -53,6 +53,11 @@ class _Connector(KVConnectorSchedulerBase):
     def source_blocks_released(self, seq): ...
 
 
+@pytest.fixture(autouse=True)
+def _write_at_once(monkeypatch):
+    monkeypatch.setattr("atom.metrics.summed_counters.WRITE_INTERVAL_S", 0.0)
+
+
 @pytest.fixture
 def clock(monkeypatch):
     now = [100.0]
@@ -163,7 +168,10 @@ def test_gates_closed_together_each_take_the_interval(clock):
     assert _gates(registry) == {"kv_blocks": 3.0, "max_num_seqs": 3.0}
 
 
-def test_gate_seconds_are_written_at_most_once_a_second_and_when_all_open(clock):
+def test_a_pass_writes_at_most_once_a_second_and_when_all_gates_open(
+    clock, monkeypatch
+):
+    monkeypatch.setattr("atom.metrics.summed_counters.WRITE_INTERVAL_S", 1.0)
     registry = CollectorRegistry()
     metrics = SchedulerMetrics(admission=True, registry=registry)
     metrics.report_gates(["kv_blocks"])
@@ -171,11 +179,13 @@ def test_gate_seconds_are_written_at_most_once_a_second_and_when_all_open(clock)
     metrics.report_gates(["kv_blocks"])  # the first write, at once
     assert _gates(registry) == {"kv_blocks": 0.25}
     clock[0] += 0.5
+    metrics.record_admission_stop("kv_blocks")
     metrics.report_gates(["kv_blocks"])  # held back: within the second
-    assert _gates(registry) == {"kv_blocks": 0.25}
+    assert _gates(registry) == {"kv_blocks": 0.25} and _stops(registry) == {}
     clock[0] += 0.75
     metrics.report_gates(["kv_blocks"])
     assert _gates(registry) == {"kv_blocks": 1.5}
+    assert _stops(registry) == {"kv_blocks": 1}
     clock[0] += 0.25
     metrics.report_gates([])  # every gate opens: written at once
     assert _gates(registry) == {"kv_blocks": 1.75}
@@ -271,6 +281,78 @@ def test_a_deferred_receive_stops_admission_for_decode_reserve(monkeypatch):
     sched.add(_seq(8))
     sched.schedule()
     assert _stops(registry) == {"decode_reserve": 1}
+
+
+def test_a_receive_without_private_pages_stops_admission_for_kv_blocks(monkeypatch):
+    sched, registry = _sched(enable_prefix_caching=True)
+    first, second = _seq(24), _seq(28)
+    sched.add(first)
+    _run(sched, [first])
+    monkeypatch.setattr(sched, "_query_connector_prefill_match", lambda seq, skip: True)
+    monkeypatch.setattr(sched, "_lower_hbm_hit_for_receive", lambda seq, probe: False)
+    sched.add(second)
+    sched.schedule()
+    assert _stops(registry) == {"kv_blocks": 1}
+
+
+def test_a_replays_load_without_a_seat_stops_admission_for_load_parked_cap():
+    sched, registry = _sched(max_num_seqs=2)
+    sched._num_parked_remote_kv = 2
+    seq = _seq(8)
+    seq.replay_kv_load = True
+    sched.add(seq)
+    sched.schedule()
+    assert _stops(registry) == {"load_parked_cap": 1}
+
+
+def test_a_prompt_the_step_budget_cannot_start_stops_for_token_budget(monkeypatch):
+    sched, registry = _sched()
+    monkeypatch.setattr(sched, "_prefill_chunk_for_budget", lambda *a, **k: None)
+    sched.add(_seq(8))
+    sched.schedule()
+    assert _stops(registry) == {"token_budget": 1}
+
+
+def test_an_admission_the_step_budget_takes_back_stops_for_token_budget(monkeypatch):
+    sched, registry = _sched()
+    below_resume = iter([False, True])  # the look before the allocation, then after
+    monkeypatch.setattr(sched, "_waits_below_resume", lambda *a: next(below_resume))
+    seq = _seq(8)
+    sched.add(seq)
+    sched.schedule()
+    assert seq in sched.waiting
+    assert _stops(registry) == {"token_budget": 1}
+
+
+@pytest.mark.parametrize(
+    "allocated, reason",
+    [
+        (None, "tier_lookup"),  # held for the state tier's verdict
+        (False, "kv_blocks"),  # its boundary could not be made private
+    ],
+)
+def test_an_allocation_that_fails_names_what_it_lacked(monkeypatch, allocated, reason):
+    sched, registry = _sched()
+    monkeypatch.setattr(sched, "_allocate_admitted_prefill", lambda *a: allocated)
+    seq = _seq(8)
+    sched.add(seq)
+    sched.schedule()
+    assert seq in sched.waiting
+    assert _stops(registry) == {reason: 1}
+
+
+def test_the_shortest_first_order_stops_at_full_seats(monkeypatch):
+    sched, registry = _sched(max_num_seqs=1)
+    first = _seq(8)
+    sched.add(first)
+    _run(sched, [first])
+    monkeypatch.setattr(sched, "_muse_admission", True)
+    monkeypatch.setattr(sched.admission_policy, "allow", lambda *a: True)
+    # The seats fill between the loop's own check and the pick.
+    monkeypatch.setattr(sched, "_loop_exit_reason", lambda *a: "other")
+    sched.add(_seq(8))
+    sched.schedule()
+    assert _stops(registry) == {"max_num_seqs": 1}
 
 
 def test_a_failed_take_back_stops_admission_as_other(monkeypatch):
@@ -395,6 +477,27 @@ def test_a_stop_with_a_waiter_behind_it_wins_over_a_set_aside(clock, monkeypatch
 def test_a_parked_load_is_not_a_waiting_request(clock):
     sched, registry = _sched()
     sched.kv_connector = _Connector()
+    seq = _seq(8)
+    sched.add(seq)
+    bm = sched.block_manager
+    assert bm.allocate(seq, bm.can_allocate(seq))
+    seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    sched._count_inflight_load(seq)
+    sched.schedule()
+    clock[0] += 1.0
+    sched.schedule()
+    assert seq in sched.waiting
+    assert _stops(registry) == {}
+    assert _gates(registry) == {}
+
+
+def test_a_parked_load_on_a_held_tick_is_not_a_waiting_request(clock, monkeypatch):
+    sched, registry = _sched()
+    connector = _Connector()
+    connector.runs_no_prefill = lambda seq: False
+    sched.kv_connector = connector
+    held = SimpleNamespace(allow=False, prefillable_ranks=1)
+    monkeypatch.setattr("atom.model_engine.scheduler.PrefillDecision", lambda **k: held)
     seq = _seq(8)
     sched.add(seq)
     bm = sched.block_manager

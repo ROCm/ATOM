@@ -159,17 +159,17 @@ def test_failed_forwards_recycle_events_and_successful_retry_is_measured(error_t
     assert not metrics.pending and not metrics.requests
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_idle_device_poll_has_no_snapshot_or_response(monkeypatch, enabled):
-    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "1" if enabled else "0")
+@pytest.mark.parametrize("timer, pp_stage", [(0, False), (1, False), (0, True)])
+def test_idle_device_poll_has_no_snapshot_or_response(monkeypatch, timer, pp_stage):
+    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", str(timer))
     calls = []
     manager = SimpleNamespace(
         call_func=lambda *args, **kwargs: calls.append((args, kwargs)),
     )
     output = Queue()
-    utility = EngineUtilityHandler(manager, output)
+    utility = EngineUtilityHandler(manager, output, has_pp_stage_metrics=pp_stage)
     utility.push_metrics(scheduler_metrics=False)
-    assert calls == ([(("poll_forward_metrics",), {})] if enabled else [])
+    assert calls == [(("poll_forward_metrics",), {})] * (timer or pp_stage)
     assert output.empty()
 
 
