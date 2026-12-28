@@ -27,10 +27,18 @@ from atomrl.trainer.rl_trainer import RLTrainer
 
 
 @pytest.mark.parametrize(
-    ("backend", "expected_mask"), [("atom", 248077), ("vllm", 0), ("hf", 0)]
+    ("backend", "rollout", "expected_mask"),
+    [
+        ("atom", "ray_http", 248077),
+        # The non-Ray and fifo ATOM rollouts do not blank the padded tail.
+        ("atom", "engine", 0),
+        ("atom", "fifo", 0),
+        ("vllm", "ray_http", 0),
+        ("hf", "hf", 0),
+    ],
 )
 def test_configure_tokenizer_propagates_sampled_logprob_vocab(
-    monkeypatch: pytest.MonkeyPatch, backend: str, expected_mask: int
+    monkeypatch: pytest.MonkeyPatch, backend: str, rollout: str, expected_mask: int
 ) -> None:
     from atomrl.engine.training import packing
 
@@ -46,6 +54,7 @@ def test_configure_tokenizer_propagates_sampled_logprob_vocab(
 
     trainer = object.__new__(RLTrainer)
     trainer._gen_backend = backend
+    trainer.__dict__["_rollout_kind"] = rollout
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(training=SimpleNamespace(sampled_logprob_vocab_size=0))
     )
@@ -89,8 +98,13 @@ def test_configure_tokenizer_propagates_sampled_logprob_vocab(
         packing.reset_env_cache()
 
 
-@pytest.mark.parametrize("backend", ["vllm", "hf"])
-def test_explicit_vocab_mask_is_refused_without_the_atom_backend(backend) -> None:
+@pytest.mark.parametrize(
+    ("backend", "rollout"),
+    [("vllm", "ray_http"), ("hf", "hf"), ("atom", "engine"), ("atom", "fifo")],
+)
+def test_explicit_vocab_mask_is_refused_without_the_atom_ray_rollout(
+    backend, rollout
+) -> None:
     class Tokenizer:
         pad_token = "<pad>"
         padding_side = "right"
@@ -100,13 +114,14 @@ def test_explicit_vocab_mask_is_refused_without_the_atom_backend(backend) -> Non
 
     trainer = object.__new__(RLTrainer)
     trainer._gen_backend = backend
+    trainer.__dict__["_rollout_kind"] = rollout
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(
             training=SimpleNamespace(sampled_logprob_vocab_size=248077)
         )
     )
 
-    with pytest.raises(ValueError, match="only the ATOM rollout engine"):
+    with pytest.raises(ValueError, match="ATOM Ray rollout"):
         trainer._configure_tokenizer(Tokenizer())
 
 

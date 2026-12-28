@@ -38,6 +38,7 @@ from atom.model_ops.mamba_ops.causal_conv1d import (
     PAD_SLOT_ID,
     compute_causal_conv1d_metadata,
 )
+from atom.model_ops.qwen4_exp.qsa_cache_rules import GDN_STATE_DTYPES
 from atom.utils import CpuGpuBuffer, envs
 from atom.utils.forward_context import (
     AttentionMetaData,
@@ -582,24 +583,21 @@ class GDNStateMixin(PoolRowsMixin):
         text_config = getattr(hf, "text_config", hf)
         model_type = getattr(text_config, "model_type", None)
         if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
-            requested = getattr(text_config, "mamba_ssm_dtype", None)
-            aliases = {
-                "float32": torch.float32,
-                "fp32": torch.float32,
-                "bfloat16": torch.bfloat16,
-                "bf16": torch.bfloat16,
-            }
+            # Serving keeps the state at the model dtype, as it always has,
+            # whatever the checkpoint declares. A run that needs the
+            # recurrence's fp32 (an RL rollout scored against an fp32 trainer)
+            # asks for it with ``--hf-overrides '{"mamba_ssm_dtype":
+            # "float32"}'``: only that override is read, never the checkpoint's
+            # own ``mamba_ssm_dtype``.
+            requested = (config.hf_overrides or {}).get("mamba_ssm_dtype")
             if requested is None:
-                # No declared recurrence dtype: keep the state at the model
-                # dtype, as before this was configurable.
                 return (config.torch_dtype, config.torch_dtype)
-            temporal_dtype = aliases.get(str(requested).lower())
-            if temporal_dtype is None:
+            if requested not in GDN_STATE_DTYPES:
                 raise ValueError(
-                    f"mamba_ssm_dtype={requested!r} is not one of "
-                    f"{sorted(aliases)}."
+                    f"unsupported mamba_ssm_dtype override: {requested!r} "
+                    f"(one of {sorted(GDN_STATE_DTYPES)})"
                 )
-            return (config.torch_dtype, temporal_dtype)
+            return (config.torch_dtype, GDN_STATE_DTYPES[requested])
         if model_type in (
             "kimi_linear",
             "glm5_next_text",

@@ -354,10 +354,8 @@ def test_an_explicit_static_prefix_is_not_owed_by_a_full_sync():
     model = _dense_model()
     model.visual = nn.Module()
     model.visual.weight = _param(HIDDEN, HIDDEN)
-    runner = _Runner(
-        model,
-        _config(weight_update_static_prefixes=("visual.",)),
-    )
+    model.weight_update_static_prefixes = ("visual.",)
+    runner = _Runner(model, _config())
 
     _sync(runner, "direct", [_dense_checkpoint()], require_full=True)
 

@@ -709,19 +709,22 @@ class RLTrainer:
                 "policy.training.sampled_logprob_vocab_size="
                 f"{configured} does not match tokenizer vocabulary {vocab_size}"
             )
-        if configured and self._gen_backend != "atom":
+        masks_tail = self._gen_backend == "atom" and self._rollout_kind == "ray_http"
+        if configured and not masks_tail:
             raise ValueError(
                 "policy.training.sampled_logprob_vocab_size="
                 f"{configured} masks the padded vocabulary tail, which only the "
-                f"ATOM rollout engine blanks; got generation_backend="
-                f"{self._gen_backend!r}. Leave it at 0."
+                "ATOM Ray rollout (transport ray_http) blanks; got "
+                f"generation_backend={self._gen_backend!r}, rollout "
+                f"{self._rollout_kind!r}. Leave it at 0."
             )
-        # Only the ATOM rollout engine blanks the padded vocabulary tail
-        # (``true_vocab_size``); other backends sample from the full logits, so
-        # masking the trainer would make it disagree with them. The config
-        # field is what every Ray worker arms its mask from (``BaseWorker``),
-        # so it is written for the ATOM backend only.
-        if self._gen_backend == "atom":
+        # Only the ATOM Ray rollout blanks the padded vocabulary tail
+        # (``true_vocab_size``, passed to its engines from this number); other
+        # rollouts, the non-Ray ATOM engine included, sample from the full
+        # logits, so masking the trainer would make it disagree with them. The
+        # config field is what every Ray worker arms its mask from
+        # (``BaseWorker``), so it is written for that rollout only.
+        if masks_tail:
             self.config.policy.training.sampled_logprob_vocab_size = vocab_size
             from atomrl.engine.training.packing import (
                 configure_sampled_logprob_vocab,
@@ -1496,6 +1499,14 @@ class RLTrainer:
             engine_kwargs["max_model_len"] = int(max_model_len)
         if quant_cfg:
             engine_kwargs["online_quant_config"] = quant_cfg
+
+        # The rollout blanks the padded lm_head tail from the same number the
+        # trainer masks scoring with: one source, no second tokenizer lookup.
+        mask_vocab = int(
+            getattr(self.config.policy.training, "sampled_logprob_vocab_size", 0) or 0
+        )
+        if mask_vocab:
+            engine_kwargs["true_vocab_size"] = mask_vocab
 
         extra = getattr(atom_cfg, "engine_kwargs", {}) or {}
         if extra:

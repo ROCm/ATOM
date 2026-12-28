@@ -1559,7 +1559,14 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         num_replicas = max(1, num_workers // atom_tp)
         self.num_replicas = num_replicas
 
-        true_vocab_size = self._get_true_vocab_size()
+        # The trainer passes the vocabulary it masks scoring with; only a run
+        # that did not is resolved here.
+        true_vocab_size = (
+            None
+            if "true_vocab_size" in self.engine_kwargs
+            else self._get_true_vocab_size()
+        )
+        gdn_state_overrides = self._gdn_state_overrides()
         # ATOM's no-eager compilation_config.level>0 rollout needs a live Dynamo, but the
         # FSDP2 training actors must stay on TORCHDYNAMO_DISABLE=1. Scope the opt-in to the
         # rollout actors here instead of letting the launcher export it process-tree wide.
@@ -1627,6 +1634,11 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             engine_kwargs = self._engine_kwargs_for_replica(r, job_id)
             if true_vocab_size is not None:
                 engine_kwargs.setdefault("true_vocab_size", int(true_vocab_size))
+            if gdn_state_overrides:
+                hf_overrides = dict(engine_kwargs.get("hf_overrides") or {})
+                for key, value in gdn_state_overrides.items():
+                    hf_overrides.setdefault(key, value)
+                engine_kwargs["hf_overrides"] = hf_overrides
             engine_kwargs.setdefault(
                 "disable_custom_all_reduce",
                 disable_custom_ar in ("1", "true", "True"),
@@ -1715,6 +1727,28 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         comp_cfg = self.engine_kwargs.get("compilation_config") or {}
         level = int(comp_cfg.get("level", 0) or 0)
         return level > 0 or not bool(self.engine_kwargs.get("enforce_eager", True))
+
+    def _gdn_state_overrides(self) -> dict[str, str]:
+        """Rollout opt-in to the fp32 GDN temporal state of a Qwen3.5-family model.
+
+        Native ATOM serves these models' state at the model dtype. The trainer
+        recurs in the checkpoint's declared ``mamba_ssm_dtype`` (normally fp32),
+        so an RL rollout asks for that dtype with an ``hf_overrides`` entry,
+        and a rollout that sampled from a bf16 state would score against a
+        different recurrence than the one training uses. Plain serving is not
+        affected.
+        """
+        from transformers import AutoConfig
+
+        config = AutoConfig.from_pretrained(self.model_name, trust_remote_code=True)
+        text = getattr(config, "text_config", config)
+        declared = str(getattr(text, "mamba_ssm_dtype", None)).removeprefix("torch.")
+        if (
+            getattr(text, "model_type", None) in ("qwen3_5_text", "qwen3_5_moe_text")
+            and declared == "float32"
+        ):
+            return {"mamba_ssm_dtype": "float32"}
+        return {}
 
     def _get_true_vocab_size(self) -> int | None:
         try:

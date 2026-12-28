@@ -474,6 +474,12 @@ class EngineUtilityHandler:
                     # Resumed, they are allocated, not written: only a
                     # sync that rewrites every parameter makes them
                     # whole, and nothing serves before it.
+                    # Only the policy: a release frees ``self.model``'s weights
+                    # (and the draft's KV pool and graphs), while the draft's own
+                    # weights stay resident and keep their last published
+                    # version. A co-training run publishes target and draft
+                    # together (``joint_draft_pending``), so the draft moves with
+                    # the policy at the next sync.
                     held = self._inconsistent_scopes(engine)
                     held.add("policy")
                     engine._rl_weights_inconsistent = True

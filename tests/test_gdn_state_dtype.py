@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Qwen3.5/3.8 GDN temporal-state dtype follows the checkpoint's mamba_ssm_dtype."""
+"""Qwen3.5/3.8 GDN temporal state stays at the model dtype unless the engine
+config's ``hf_overrides`` asks for another one (the RL rollout's opt-in)."""
 
 from types import SimpleNamespace
 
@@ -11,38 +12,49 @@ gdn_attn = pytest.importorskip("atom.model_ops.attentions.gdn_attn")
 GDNStateMixin = gdn_attn.GDNStateMixin
 
 
-def _qwen35_gdn_builder(checkpoint_dtype):
+def _builder(model_type="qwen3_5_text", declared=None, overrides=None):
     builder = object.__new__(GDNStateMixin)
     builder.model_runner = SimpleNamespace(
         config=SimpleNamespace(
             torch_dtype=torch.bfloat16,
+            hf_overrides=overrides,
             hf_config=SimpleNamespace(
-                model_type="qwen3_5_text",
-                mamba_ssm_dtype=checkpoint_dtype,
+                model_type=model_type,
+                mamba_ssm_dtype=declared,
             ),
         )
     )
     return builder
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+@pytest.mark.parametrize("declared", [None, "float32", "bfloat16"])
+def test_serving_ignores_the_checkpoints_declared_state_dtype(model_type, declared):
+    got = _builder(model_type, declared)._state_dtypes()
+    assert got == (torch.bfloat16, torch.bfloat16)
+
+
 @pytest.mark.parametrize(
-    ("checkpoint_dtype", "expected"),
+    ("override", "expected"),
     [("float32", torch.float32), ("bfloat16", torch.bfloat16)],
 )
-def test_qwen35_gdn_state_dtype_follows_checkpoint(checkpoint_dtype, expected):
-    assert _qwen35_gdn_builder(checkpoint_dtype)._state_dtypes() == (
-        torch.bfloat16,
-        expected,
-    )
+def test_hf_override_picks_the_temporal_state_dtype(override, expected):
+    builder = _builder(declared="bfloat16", overrides={"mamba_ssm_dtype": override})
+    assert builder._state_dtypes() == (torch.bfloat16, expected)
 
 
-def test_qwen35_gdn_state_dtype_defaults_to_model_dtype_when_undeclared():
-    assert _qwen35_gdn_builder(None)._state_dtypes() == (
-        torch.bfloat16,
-        torch.bfloat16,
-    )
+@pytest.mark.parametrize("override", ["fp32", "float16", "auto"])
+def test_unsupported_override_is_refused(override):
+    with pytest.raises(ValueError):
+        _builder(overrides={"mamba_ssm_dtype": override})._state_dtypes()
 
 
-def test_qwen35_gdn_state_dtype_rejects_unknown_name():
-    with pytest.raises(ValueError, match="mamba_ssm_dtype"):
-        _qwen35_gdn_builder("float16")._state_dtypes()
+def test_unrelated_overrides_leave_the_dtype_alone():
+    got = _builder(overrides={"foo": 1})._state_dtypes()
+    assert got == (torch.bfloat16, torch.bfloat16)
+
+
+def test_one_alias_table_for_every_gdn_state_dtype_reader():
+    from atom.model_ops.qwen4_exp import qsa_cache_rules
+
+    assert gdn_attn.GDN_STATE_DTYPES is qsa_cache_rules.GDN_STATE_DTYPES
