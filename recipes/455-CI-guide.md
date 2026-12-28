@@ -732,7 +732,7 @@ Lowlights 每一行的 Fix 列都要写上说法，不能只报问题。下面�
 
 同一个仓库的多个 PR 只写一次仓库名：`ROCm/ATOM#2647 + #2760`。结果里不 @ 任何人。
 
-`make_report.py` 按下表比较本次和历史结果，生成草稿；测试 agent 读一遍再提交，可以改措辞，但不能删掉 ❌ 和 🔴 的行，也不能改数字。例外：按 §3.7 确认不是回退的行（🔴 或 ⚠️）从 Lowlights 删掉，免得读的人当成没修的问题；量到的数字和排查结论留在 Findings、`followups.csv` 和复现文档里（例如 2026-12-12 的 MiniMax-M3、Kimi-K3）。同样，按 §3.7 确认不是真提升的行（输出变长、接受率的波动、DeepSeek R1 全部 token 的速度持平）从 Highlights 删掉，在 Findings 里写明原因（例如 2026-12-19 的 Kimi-K3、MiniMax-M3）。
+`make_report.py` 按下表比较本次和历史结果，生成草稿；测试 agent 读一遍再提交，可以改措辞，但不能删掉 ❌ 和 🔴 的行，也不能改数字。例外：按 §3.7 确认不是回退的行（🔴 或 ⚠️）从 Lowlights 删掉，免得读的人当成没修的问题；量到的数字和排查结论留在 Findings、`followups.csv` 和复现文档里（例如 2026-12-12 的 MiniMax-M3、Kimi-K3）。同样，按 §3.7 确认不是真提升的行（输出变长、接受率的波动；DeepSeek R1 只在前后两场有一场没记全部 token 的速度时需要手删，§5.1 表后）从 Highlights 删掉，在 Findings 里写明原因（例如 2026-12-19 的 Kimi-K3、MiniMax-M3）。
 
 比较都对该模型最近一次成功的那一场（"上一场"），不和更早的最好成绩比。另外，有已知正确精度的模型（`accuracy_baseline.csv`，§4.3），在上一场没什么可说的时候（例如第一次跑），GSM8K 还要和已知正确的值比。
 
@@ -746,6 +746,7 @@ Lowlights 每一行的 Fix 列都要写上说法，不能只报问题。下面�
 | ✅ | 上一场跑挂，这一场跑通 | `recovered from the previous failure` | Highlights |
 
 - throughput 指并发 64 的每卡吞吐，和总表一致。并发 4 按同样的门槛判断，但只在 c64 没变化、或并发 4 更严重时才写，例如 `c4 throughput down 5.0%`。
+- 前后两场的 `note` 都记了全部生成 token 的速度（DeepSeek R1，§4.1）时，按它判断，措辞是 `speed over every generated token down 4.0%`；这时 Results 和 Details 的 Delta 写成 `+2.8% (every generated token, client +15.5%)`。只有一场记了，照旧按 `tps` 判断。
 - GSM8K 看 flexible-extract，差值按点算（0.01 = 1 point）。
 - 门槛的来由：吞吐跑到跑之间有 1% 到 2% 的波动；GSM8K 在这套环境上 temp 0 也不完全确定，±0.02 以内通常是噪声。
 
@@ -801,7 +802,7 @@ Lowlights 每一行的 Fix 列都要写上说法，不能只报问题。下面�
 
 - 总表（Results）一个模型一行，依次是 Model、Scenario、上一场、本场、Delta、% of target、Unmerged optimization PRs、GSM8K delta。表格下面不加说明文字。周三只测精度时是 Model、上一场、本场、Delta 四列，不写 Scenario。
 - 第三、四列是并发 64 的每卡吞吐（口径见 §4.1：endpoint 是输出 token，8K/1K 是输入加输出 token），表头写上一场和本场的日期。上一场取该模型最近一次成功的那一场：例子里 Kimi-K3 上一场（11-07）跑挂了，就和 10-31 那场比，并在格子里注明日期。
-- Delta 只写百分比，例如 `+6.9%`。GSM8K delta 也只写变了多少个点，例如 `−4.6 pts`，不写现在的分数和比的日期；它和上一次测过精度的那场比，周六比的是上周三。
+- Delta 只写百分比，例如 `+6.9%`；按全部生成 token 判断的点在括号里写明，并附上 client 的变化（§5.1）。GSM8K delta 也只写变了多少个点，例如 `−4.6 pts`，不写现在的分数和比的日期；它和上一次测过精度的那场比，周六比的是上周三。
 - % of target 是并发 64 的每卡吞吐占目标的百分比，后面带目标值，例如 `16.0% of 250`。目标写在 `perf_target.csv`（§4.2），没设目标的写 —。
 - Unmerged optimization PRs 列出这个模型还没合入 main 的优化，PR 写成 `ATOM-2942`、`aiter-7876` 这样的链接，还没开 PR 的分支用它的名字，例如 `aiter-qkv-proj-fusion`。取自 `pending_optimizations.csv`（§4.2），没有的写 —。
 - N/A 表示跑挂、没有值；— 表示没有结果（例如机器挂了没测成，§3.6）；first 表示第一次有数据，没有可比的。
