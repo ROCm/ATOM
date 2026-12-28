@@ -245,7 +245,7 @@ pass yet.
     </tr>
     <tr>
       <td rowspan="3">Repository</td>
-      <td>AtomRL unit tests in the release image</td>
+      <td>AtomRL unit tests in the release image, without the GPU tests of DeepSeek-V4.1's fused kernels (<a href="../tests/README.md"><code>../tests/README.md</code></a>)</td>
       <td><code>unit-tests</code></td>
       <td>1×8</td>
       <td>validated</td>

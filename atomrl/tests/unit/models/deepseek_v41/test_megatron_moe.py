@@ -7,6 +7,7 @@ import gc
 import sys
 import types
 import weakref
+from typing import ClassVar
 
 import pytest
 import torch
@@ -253,7 +254,13 @@ def test_a_replica_slot_loads_the_expert_it_hosts():
 
 
 class _Replay:
-    """Megatron's `RouterReplay` as far as it concerns the selection: keeps what was picked."""
+    """Megatron's `RouterReplay` as far as it concerns the selection: keeps what was picked,
+    and lists every instance."""
+
+    listed: ClassVar[list] = []
+
+    def __init__(self):
+        self.listed.append(self)
 
     def get_replay_topk(
         self, scores, topk, num_groups=None, group_topk=None, default_compute_topk=None
@@ -270,7 +277,7 @@ class _Router(nn.Module):
     def __init__(self, config, pg_collection, layer_number):
         super().__init__()
         self.n_experts, self.groups = config.num_moe_experts, config.group_topk
-        self.router_replay = _Replay() if config.replay else None
+        self.router_replay = _Replay() if config.moe_enable_routing_replay else None
 
     def routing(self, logits):
         def default(scores, topk, num_groups=None, group_topk=None):
@@ -345,6 +352,7 @@ def megatron_stand_ins(monkeypatch):
 
     module("megatron.core.transformer.spec_utils", build_module=build_module)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    monkeypatch.setattr(_Replay, "listed", [])
     topk = torch.topk
 
     def last_first(input, k, dim=-1, largest=True, sorted=True):
@@ -357,7 +365,7 @@ def megatron_stand_ins(monkeypatch):
 @dataclasses.dataclass
 class _TransformerConfig:
     num_moe_experts: int = 8
-    replay: bool = False
+    moe_enable_routing_replay: bool = False
     group_topk: int | None = None
 
 
@@ -365,7 +373,9 @@ class _TransformerConfig:
 def test_the_built_router_gives_tied_scores_to_the_lowest_experts(
     megatron_stand_ins, replay
 ):
-    moe = MegatronMoE(_TransformerConfig(replay=replay), layer_number=1)
+    moe = MegatronMoE(
+        _TransformerConfig(moe_enable_routing_replay=replay), layer_number=1
+    )
 
     _, routing_map = moe.layer.route(torch.zeros(3, 4))
 
@@ -379,7 +389,9 @@ def test_the_built_router_gives_tied_scores_to_the_lowest_experts(
 @pytest.mark.parametrize("replay", [False, True])
 def test_the_router_leaves_torchs_topk_alone(megatron_stand_ins, monkeypatch, replay):
     """Anything else in the process may call it while a router routes."""
-    moe = MegatronMoE(_TransformerConfig(replay=replay), layer_number=1)
+    moe = MegatronMoE(
+        _TransformerConfig(moe_enable_routing_replay=replay), layer_number=1
+    )
     installed, during = torch.topk, []
     is_grad_enabled = torch.is_grad_enabled
     monkeypatch.setattr(
@@ -398,7 +410,9 @@ def test_with_stable_topk_off_the_router_selects_as_megatron(
     megatron_stand_ins, monkeypatch, replay
 ):
     monkeypatch.setattr(ops, "STABLE_TOPK", False)
-    moe = MegatronMoE(_TransformerConfig(replay=replay), layer_number=1)
+    moe = MegatronMoE(
+        _TransformerConfig(moe_enable_routing_replay=replay), layer_number=1
+    )
 
     _, routing_map = moe.layer.route(torch.zeros(3, 4))
 
@@ -440,6 +454,16 @@ def test_a_stages_layers_get_their_own_number_and_replica_plan(megatron_stand_in
     assert (plain.layer.number, plain.layer.experts_built) == (7, 8)
     assert (replicated.layer.number, replicated.layer.experts_built) == (8, 12)
     assert plain.hosted == () and replicated.hosted == plan.hosted[1]
+
+
+def test_a_layer_with_replicas_lists_one_replay_too(megatron_stand_ins):
+    """Megatron and R3 match its list to the layers by position."""
+    plan = plan_replicas([50, 1, 1, 1, 1, 1, 1, 1], ep=4, slots=1)
+    ffn = megatron_ffn(_TransformerConfig(moe_enable_routing_replay=True), {7: plan})
+
+    layers = [ffn(types.SimpleNamespace(layer=i)).layer for i in (6, 7, 8)]
+
+    assert _Replay.listed == [layer.router.router_replay for layer in layers]
 
 
 def _tied_routing(tokens):

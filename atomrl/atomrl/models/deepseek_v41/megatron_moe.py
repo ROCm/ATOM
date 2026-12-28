@@ -190,11 +190,15 @@ class MegatronMoE(nn.Module):
         from megatron.core.process_groups_config import ProcessGroupCollection
         from megatron.core.transformer.spec_utils import build_module
 
-        built = (
-            tfcfg
-            if replicas is None
-            else dataclasses.replace(tfcfg, num_moe_experts=replicas.n_physical)
-        )
+        built = tfcfg
+        if replicas is not None:
+            # The router built with the layer is replaced below, so it must not register a
+            # replay: Megatron lists one per router, in layer order.
+            built = dataclasses.replace(
+                tfcfg,
+                num_moe_experts=replicas.n_physical,
+                moe_enable_routing_replay=False,
+            )
         spec = get_moe_module_spec(
             use_te=True, num_experts=built.num_moe_experts, moe_grouped_gemm=True
         )

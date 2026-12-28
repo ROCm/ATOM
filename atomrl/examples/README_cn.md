@@ -241,7 +241,7 @@ release 镜像固定了 ROCm、PyTorch、AITER、ATOM、Megatron 和 vLLM 的版
     </tr>
     <tr>
       <td rowspan="3">仓库</td>
-      <td>release 镜像里的 AtomRL 单测</td>
+      <td>release 镜像里的 AtomRL 单测，不含 DeepSeek-V4.1 融合算子的 GPU 用例（<a href="../tests/README.md"><code>../tests/README.md</code></a>）</td>
       <td><code>unit-tests</code></td>
       <td>1×8</td>
       <td>validated</td>

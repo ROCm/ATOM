@@ -25,7 +25,7 @@ examples:
   # ROCm/aiter#10302 and #10303 in its AITER, and an ATOM with DeepSeek-V4.1's
   # hyper-connection kernel for test_atom_kernels_gpu.py.
   - id: unit-tests
-    title: "AtomRL unit tests (tests/unit, tests/integration), GPU tests included"
+    title: "AtomRL unit tests (tests/unit, tests/integration), GPU tests included but for DeepSeek-V4.1's fused kernels"
     tier: t0
     status: validated
     gpus_per_node: 8
