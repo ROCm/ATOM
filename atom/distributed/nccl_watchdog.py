@@ -11,15 +11,16 @@ from torch.distributed.distributed_c10d import _world
 def drain_nccl_works() -> None:
     """Wait until the watchdog of every legacy NCCL group has retired its works.
 
-    The watchdog polls the end event of each eager collective. Before ROCm
-    7.2.1, and in 7.9 to 7.11, a poll of an event whose stream is being captured
-    fails with `hipErrorCapturedEvent` and invalidates the capture. Finishing the
-    device is not enough: the watchdog drops a work only on its next poll. A
-    group with nothing pending returns at once.
+    The watchdog polls the end event of each eager collective. On some ROCm
+    releases (7.2.0 is one; ROCm/rocm-systems#3169 changed it) a poll of an event
+    whose stream is being captured fails with `hipErrorCapturedEvent` and
+    invalidates the capture. Finishing the device is not enough: the watchdog
+    drops a work only on its next poll. A group with nothing pending returns at
+    once.
 
     torch >= 2.15 builds nccl2 for "nccl" by default. It has no such wait, and on
-    the other ROCm releases needs none: a poll there fails only for an event
-    recorded inside the capture, and nccl2's watchdog does not track those.
+    the ROCm releases it ships for needs none: a poll there fails only for an
+    event recorded inside the capture, and nccl2's watchdog does not track those.
     """
     if not dist.is_initialized():
         return
