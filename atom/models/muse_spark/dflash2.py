@@ -1059,7 +1059,7 @@ class MuseSparkDFlash2(DSparkDraftModel):
         ctx_n_tensor=None,
     ) -> None:
         """The block's whole paged metadata, anchors staged, in one launch
-        (``_stage_block_fused_kernel``): what the proposer's generic build
+        (``stage_block_fused_kernel``): what the proposer's generic build
         (``_stage_anchors_kernel`` + the position ramp + ``_stage_block_kernel``)
         and ``prepare_paged_block`` build, bit-identical. ``allocated_pages`` as
         a device tensor (published with the step's inputs) skips the

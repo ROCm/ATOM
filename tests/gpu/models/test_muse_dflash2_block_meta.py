@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """MuseSparkDFlash2.build_block_metadata's fused block-staging kernel
-(``_stage_block_fused_kernel``) against the proposer/torch chain it replaces
+(``stage_block_fused_kernel``) against the proposer/torch chain it replaces
 (``_stage_anchors_kernel`` + the ``anchor + 1..T`` ramp + ``_stage_block_kernel``
 + ``AllocationCap.apply``): bit-exact ids, anchor positions, block positions,
 slots, context lengths and the ``ctx_n`` word, with the allocation given on the
@@ -276,9 +276,11 @@ def _run_lm_head_meta_tail(
         "vocab_max": vocab_max,
         "pad_ctx_len": pad_ctx_len,
     }
-    head_stub = object.__new__(MuseV2VerifyHead)
     verifier_stub = SimpleNamespace(spec_status=spec_status)
-    assert head_stub._fill_fused_meta_args(args.meta, meta_plan, verifier_stub) is True
+    MuseV2VerifyHead._fill_fused_meta_args(args.meta, meta_plan, verifier_stub)
+    assert args.meta.flags == (
+        lm_head_abi.META_FLAG_ENABLE | lm_head_abi.META_FLAG_WRITE_CTX_N
+    )
     kernel.launch(args, (lm_head_abi.NCTA, 1, 1), (lm_head_abi.NTHR, 1, 1))
     torch.cuda.synchronize()
     verify = (head_ids, out_ids, spec_status, next_ids, launches)

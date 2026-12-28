@@ -395,33 +395,33 @@ class MuseV2VerifyHead(VerifyHead):
         seed_base = int(verifier.seed_base)
         return 0 <= seed_base <= 0xFFFFFFFFFFFFFFFF
 
-    def _fill_fused_meta_args(self, m, meta_plan, verifier) -> bool:
+    @staticmethod
+    def _fill_fused_meta_args(meta, meta_plan, verifier) -> None:
         """Fill the LmHeadMetaArgs tail for the unified-step capture from a
         ``StepGraphRecorder.draft_plan`` dict (matching ``stage_block_fused_kernel``),
-        or return False when ``rows`` is not at ``verifier.spec_status + 8`` (caller
-        leaves ``meta.flags == 0`` and falls back to ``build_block_metadata``)."""
+        leaving ``meta.flags == 0`` when ``rows`` is not at ``verifier.spec_status + 8``
+        so the caller falls back to ``build_block_metadata``."""
         if (
             int(meta_plan["rows"].data_ptr())
             != int(verifier.spec_status.data_ptr()) + 8
         ):
-            return False
-        m.anchor_ptr = int(meta_plan["anchor_positions"].data_ptr())
-        m.bt_ptr = int(meta_plan["block_tables"].data_ptr())
-        m.alloc_ptr = int(meta_plan["alloc_dev"].data_ptr())
-        m.ids_out_ptr = int(meta_plan["ids_out"].data_ptr())
-        m.pos_out_ptr = int(meta_plan["block_positions"].data_ptr())
-        m.slot_out_ptr = int(meta_plan["slots"].data_ptr())
-        m.ctx_out_ptr = int(meta_plan["ctx_lens"].data_ptr())
-        m.ctx_n_ptr = int(meta_plan["ctx_n_tensor"].data_ptr())
-        m.positions_ptr = int(meta_plan["positions"].data_ptr())
-        m.bt_stride = int(meta_plan["block_tables_stride0"]) & 0xFFFFFFFF
-        m.cols = int(meta_plan["block_tables_cols"]) & 0xFFFFFFFF
-        m.entry_tokens = int(meta_plan["entry_tokens"]) & 0xFFFFFFFF
-        m.vocab_max = int(meta_plan["vocab_max"]) & 0xFFFFFFFF
-        m.pad_ctx_len = int(meta_plan["pad_ctx_len"]) & 0xFFFFFFFF
-        m.flags = lm_head_abi.META_FLAG_ENABLE | lm_head_abi.META_FLAG_WRITE_CTX_N
-        m.scheduled_bs = 1
-        return True
+            return
+        meta.anchor_ptr = int(meta_plan["anchor_positions"].data_ptr())
+        meta.bt_ptr = int(meta_plan["block_tables"].data_ptr())
+        meta.alloc_ptr = int(meta_plan["alloc_dev"].data_ptr())
+        meta.ids_out_ptr = int(meta_plan["ids_out"].data_ptr())
+        meta.pos_out_ptr = int(meta_plan["block_positions"].data_ptr())
+        meta.slot_out_ptr = int(meta_plan["slots"].data_ptr())
+        meta.ctx_out_ptr = int(meta_plan["ctx_lens"].data_ptr())
+        meta.ctx_n_ptr = int(meta_plan["ctx_n_tensor"].data_ptr())
+        meta.positions_ptr = int(meta_plan["positions"].data_ptr())
+        meta.bt_stride = int(meta_plan["block_tables_stride0"]) & 0xFFFFFFFF
+        meta.cols = int(meta_plan["block_tables_cols"]) & 0xFFFFFFFF
+        meta.entry_tokens = int(meta_plan["entry_tokens"]) & 0xFFFFFFFF
+        meta.vocab_max = int(meta_plan["vocab_max"]) & 0xFFFFFFFF
+        meta.pad_ctx_len = int(meta_plan["pad_ctx_len"]) & 0xFFFFFFFF
+        meta.flags = lm_head_abi.META_FLAG_ENABLE | lm_head_abi.META_FLAG_WRITE_CTX_N
+        meta.scheduled_bs = 1
 
     def fused_lm_head_verify_pub_args(
         self, hidden, verifier, input_ids, *, draft_arm: bool, meta_plan=None
@@ -466,7 +466,7 @@ class MuseV2VerifyHead(VerifyHead):
         a.draft_arm = 1 if draft_arm else 0
         # The meta tail is per-launch; clear on every call so a capture's fused
         # plan can never leak into a later eager launch.
-        m = a.meta
+        meta = a.meta
         for field in [
             "anchor_ptr",
             "bt_ptr",
@@ -485,9 +485,9 @@ class MuseV2VerifyHead(VerifyHead):
             "flags",
             "scheduled_bs",
         ]:
-            setattr(m, field, 0)
+            setattr(meta, field, 0)
         if meta_plan is not None:
-            self._fill_fused_meta_args(m, meta_plan, verifier)
+            self._fill_fused_meta_args(meta, meta_plan, verifier)
         return a
 
     def _launch_verify_and_pub(

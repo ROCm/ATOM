@@ -368,14 +368,14 @@ def test_host_ring_wait_raises_on_timeout_and_closed_ring(muse_mods):
 def test_fill_fused_meta_args_populates_every_field_and_checks_rows_offset(muse_mods):
     from atom.models.muse_spark.mono.v2 import lm_head_abi
 
-    head = object.__new__(muse_mods.v2_lm_head.MuseV2VerifyHead)
+    fill_meta = muse_mods.v2_lm_head.MuseV2VerifyHead._fill_fused_meta_args
     spec_status = torch.zeros(3, dtype=torch.int32)
     verifier = SimpleNamespace(spec_status=spec_status)
     plan = {
         "anchor_positions": torch.zeros(1, dtype=torch.int64),
-        "block_tables": torch.zeros((1, 16), dtype=torch.int32),
-        "block_tables_stride0": 16,
-        "block_tables_cols": 16,
+        "block_tables": torch.zeros((1, 24), dtype=torch.int32),
+        "block_tables_stride0": 32,
+        "block_tables_cols": 24,
         "alloc_dev": torch.ones(1, dtype=torch.int32),
         "next_ids": torch.zeros(1, dtype=torch.int32),
         "positions": torch.zeros(8, dtype=torch.int64),
@@ -389,30 +389,32 @@ def test_fill_fused_meta_args_populates_every_field_and_checks_rows_offset(muse_
         "vocab_max": 202047,
         "pad_ctx_len": 9,
     }
-    m = lm_head_abi.LmHeadMetaArgs()
-    assert head._fill_fused_meta_args(m, plan, verifier) is True
-    assert m.anchor_ptr == int(plan["anchor_positions"].data_ptr())
-    assert m.bt_ptr == int(plan["block_tables"].data_ptr())
-    assert m.alloc_ptr == int(plan["alloc_dev"].data_ptr())
-    assert m.ids_out_ptr == int(plan["ids_out"].data_ptr())
-    assert m.pos_out_ptr == int(plan["block_positions"].data_ptr())
-    assert m.slot_out_ptr == int(plan["slots"].data_ptr())
-    assert m.ctx_out_ptr == int(plan["ctx_lens"].data_ptr())
-    assert m.ctx_n_ptr == int(plan["ctx_n_tensor"].data_ptr())
-    assert m.positions_ptr == int(plan["positions"].data_ptr())
-    assert m.bt_stride == 16
-    assert m.cols == 16
-    assert m.entry_tokens == 16
-    assert m.vocab_max == 202047
-    assert m.pad_ctx_len == 9
-    assert m.flags == (lm_head_abi.META_FLAG_ENABLE | lm_head_abi.META_FLAG_WRITE_CTX_N)
-    assert m.scheduled_bs == 1
+    meta = lm_head_abi.LmHeadMetaArgs()
+    fill_meta(meta, plan, verifier)
+    assert meta.anchor_ptr == int(plan["anchor_positions"].data_ptr())
+    assert meta.bt_ptr == int(plan["block_tables"].data_ptr())
+    assert meta.alloc_ptr == int(plan["alloc_dev"].data_ptr())
+    assert meta.ids_out_ptr == int(plan["ids_out"].data_ptr())
+    assert meta.pos_out_ptr == int(plan["block_positions"].data_ptr())
+    assert meta.slot_out_ptr == int(plan["slots"].data_ptr())
+    assert meta.ctx_out_ptr == int(plan["ctx_lens"].data_ptr())
+    assert meta.ctx_n_ptr == int(plan["ctx_n_tensor"].data_ptr())
+    assert meta.positions_ptr == int(plan["positions"].data_ptr())
+    assert meta.bt_stride == 32
+    assert meta.cols == 24
+    assert meta.entry_tokens == 16
+    assert meta.vocab_max == 202047
+    assert meta.pad_ctx_len == 9
+    assert meta.flags == (
+        lm_head_abi.META_FLAG_ENABLE | lm_head_abi.META_FLAG_WRITE_CTX_N
+    )
+    assert meta.scheduled_bs == 1
 
     # Misaligned rows pointer (not spec_status + 8) must refuse without setting flags.
-    bad_m = lm_head_abi.LmHeadMetaArgs()
+    bad_meta = lm_head_abi.LmHeadMetaArgs()
     bad_plan = {**plan, "rows": spec_status[1:2]}
-    assert head._fill_fused_meta_args(bad_m, bad_plan, verifier) is False
-    assert bad_m.flags == 0
+    fill_meta(bad_meta, bad_plan, verifier)
+    assert bad_meta.flags == 0
 
 
 def test_mono_draft_write_context_kv_handoff_to_block_passes(monkeypatch, muse_mods):

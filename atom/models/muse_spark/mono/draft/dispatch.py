@@ -97,8 +97,6 @@ class MonoDraftModel(nn.Module):
         # staged rows the next pass takes; an eager pass that does not run the
         # kernel writes them the stock way first
         self._armed = False
-        # whether the device ctx_n word is currently 8 for the next launch
-        self._ctx_n_armed = False
         # the host views the last one-request fused build_block_metadata wrote
         self._block_meta_buffers: dict | None = None
         # the paths each block bucket (requests) was recorded with
@@ -156,7 +154,6 @@ class MonoDraftModel(nn.Module):
             return False
         self._pending = False
         self._armed = True
-        self._ctx_n_armed = True
         return True
 
     def abort_graph_step(self) -> None:
@@ -167,14 +164,12 @@ class MonoDraftModel(nn.Module):
             runner.disarm()
         self._pending = False
         self._armed = False
-        self._ctx_n_armed = False
 
     def note_step_ran(self) -> None:
         """An eager launch consumed the staged rows (startup warmup): nothing
         is pending for the next pass."""
         self._pending = False
         self._armed = False
-        self._ctx_n_armed = False
 
     def _kv_bound(self) -> bool:
         return all(layer.self_attn.kv.bound for layer in self.model.layers)
@@ -242,7 +237,6 @@ class MonoDraftModel(nn.Module):
                 self.counts["context:flushed"] += 1
             runner.disarm()
         self._pending = self._armed = False
-        self._ctx_n_armed = False
 
     # -- the drafter's calls
 
@@ -274,8 +268,6 @@ class MonoDraftModel(nn.Module):
         )
         if self._pending:
             self._flush()
-        # no staged rows remain; the previous launch's kernel (if any) cleared ctx_n at exit
-        self._ctx_n_armed = False
         if stage:
             # the consuming block pass arms ctx_n = 8: build_block_metadata in
             # its launch, prepare_paged_block on the fallback path
@@ -322,10 +314,7 @@ class MonoDraftModel(nn.Module):
             if self._pass_takes_context(int(block_positions.shape[0])):
                 self._pending, self._armed = False, True
                 # write_context_kv deferred ctx_n to this pass: arm the word before its launch
-                runner = self._runner()
-                if runner is not None:
-                    runner.arm_ctx_n()
-                    self._ctx_n_armed = True
+                self._runner().arm_ctx_n()
             else:
                 self._flush()
         return out
@@ -367,10 +356,7 @@ class MonoDraftModel(nn.Module):
                 self._pending, self._armed = False, True
                 # write_context_kv deferred ctx_n to this pass: write it in the
                 # metadata launch that consumes the staged rows
-                runner = self._runner()
-                if runner is not None:
-                    ctx_n_tensor = runner.ctx_n_tensor()
-                    self._ctx_n_armed = True
+                ctx_n_tensor = self._runner().ctx_n_tensor()
             else:
                 self._flush()
         self.model.build_block_metadata(
@@ -417,7 +403,6 @@ class MonoDraftModel(nn.Module):
             if not capturing:
                 runner.check_pools()
                 self._armed = self._pending = False
-                self._ctx_n_armed = False
             md = get_forward_context().attn_metadata
             if (
                 runner.fused_embed
@@ -438,7 +423,7 @@ class MonoDraftModel(nn.Module):
             return runner.backbone(
                 emb, positions, md.slot_mapping, md.context_lens, md.block_tables
             )
-        if not capturing and (self._armed or self._pending or self._ctx_n_armed):
+        if not capturing and (self._armed or self._pending):
             self._flush()
         return self.model.block_backbone(input_ids, positions, num_draft)
 
