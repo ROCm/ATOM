@@ -196,7 +196,8 @@ stop and every set-aside reason. The time to the next report goes to every gate
 closed now, so shares can sum past 1 and are pass-granular (an interval
 includes the work between two passes, such as a forward). A held or idle
 engine, and one that ends its waiting requests outside a pass, charges no gate
-for that time. Seconds are summed in the scheduler and written at most once a
+for that time; an idle DP rank whose blocked request still waits keeps its
+gates. Seconds are summed in the scheduler and written at most once a
 second, and at once when no gate is charged: up to 1 s can be unflushed at a
 scrape.
 
