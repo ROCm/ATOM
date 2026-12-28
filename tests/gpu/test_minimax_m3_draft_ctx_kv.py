@@ -6,7 +6,7 @@ layers (loaded, then preshuffled by `process_weights_after_loading`, as
 served):
 
 - the one-GEMM context K/V (`MiniMaxM3DSpark.write_context_kv` through
-  `_context_kv_weight` / `make_row_view` / `concat_row_shards`) writes, layer
+  `_context_kv_weight` / `make_row_view` / `concat_linears`) writes, layer
   by layer, the K/V each layer's own projection gives on the same quantized
   input, and the K/V the unfused path (`super().write_context_kv`: bf16
   `hidden_norm`, then each `qkv_proj`) writes;

@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """``GDNCore``: the gated-delta-net mixer between its two linears (Qwen3.8-Flash-Next).
 
-For a ``GDNGeometry`` (``geo``: k_dim = v_dim = 128, a 4-tap conv, fp32 state; k-head ``h // rep``
+For a ``GDNGeometry`` (``geo``: k_dim = v_dim = 128, a 4-tap conv, fp32 or BF16 state; k-head ``h // rep``
 serves v-head ``h``), per request ``b`` (rows ``b * S .. b * S + S - 1`` of the step,
 consecutive tokens):
 
@@ -29,7 +29,7 @@ Input: the BF16 channel ``proj`` = in_proj_qkv (q | k | v) | z, HF row order.
 State (plain memory, Atom's pools; every address goes through the
 helpers under "state pools" so a layout change touches one place):
 
-- ``ssm_pool`` fp32 [slots, v_heads, K=128, V=128] (V contiguous); ``ssm_read`` int32
+- ``ssm_pool`` fp32 or BF16 [slots, v_heads, K=128, V=128] (V contiguous); ``ssm_read`` int32
   [batch]: each request's state before the step; ``ssm_write`` int32 [rows]: the
   slot receiving the state after each row (an accepted prefix commits by slot);
 - ``conv_pool`` bf16 [slots, 2 + S, conv_dim] (token-major); ``conv_slot`` /
@@ -131,7 +131,7 @@ WAVES = THREADS // WAVE
 GROUP = 32  # MXFP8 group
 ZERO_CODE = 127
 
-# The geometry the device code supports (lane mappings, the 4-tap conv, fp32 state); head counts
+# The geometry the device code supports (lane mappings, the 4-tap conv, fp32 or BF16 state); head counts
 # and eps come from the ``GDNGeometry`` (``GDNPlan.geo``).
 KD = 128  # k_dim
 VD = 128  # v_dim
@@ -150,14 +150,14 @@ FLASH_NUMERICS = ("tap_bf16", "sigmoid", "div_sqrt")
 
 
 def check_geometry(geo: GDNGeometry) -> None:
-    """Raise unless the device code supports ``geo`` (k_dim = v_dim = 128, a 4-tap conv, fp32 state)."""
+    """Raise unless the device code supports ``geo`` (k_dim = v_dim = 128, a 4-tap conv, fp32 or bf16 state)."""
     if (geo.k_dim, geo.v_dim, geo.conv_kernel) != (
         KD,
         VD,
         HIST + 1,
-    ) or geo.state_dtype != torch.float32:
+    ) or geo.state_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError(
-            f"GDNCore supports k_dim = v_dim = {KD}, conv_kernel {HIST + 1}, fp32 state; got {geo}"
+            f"GDNCore supports k_dim = v_dim = {KD}, conv_kernel {HIST + 1}, fp32 or bf16 state; got {geo}"
         )
 
 
@@ -178,12 +178,24 @@ def ssm_index(h, kk, v):
     return (h * KD + kk) * VD + v
 
 
-def load_state(base, idx, n, nbytes=None, cm=0):
-    """``n`` fp32 state elements (4 or 8) at a slot base (Int64) + element index
-    (``nbytes``: the resource's size, ``slot_bytes``; ``cm``: the loads' cache policy).
+def load_state(base, idx, n, nbytes=None, cm=0, bf16=False):
+    """``n`` state elements (4 or 8) at a slot base (Int64) + element index, as f32
+    (``nbytes``: the resource's size, ``slot_bytes``; ``cm``: the loads' cache policy;
+    ``bf16``: the pool stores bf16, packed pairs at word ``idx / 2``, ``idx`` even).
     """
     r = rsrc(base, nbytes)
     out = []
+    if bf16:
+        for q in range(0, n, 8):
+            w = min(8, n - q) // 2
+            v = fx.Vector(
+                bo.buffer_load(
+                    r, _dv(idx + q, 2), vec_width=w, dtype=T.i32, cache_modifier=cm
+                )
+            )
+            for e in range(w):
+                out += [bf_lo(v[e]), bf_hi(v[e])]
+        return out
     for q in range(0, n, 4):
         w = min(4, n - q)
         v = fx.Vector(
@@ -193,9 +205,22 @@ def load_state(base, idx, n, nbytes=None, cm=0):
     return out
 
 
-def store_state(base, idx, vals, cm, nbytes=None):
-    """f32 ``vals`` (a multiple of 4) at a slot base + element index."""
+def store_state(base, idx, vals, cm, nbytes=None, bf16=False):
+    """f32 ``vals`` (a multiple of 4) at a slot base + element index (``bf16``: rounded
+    to bf16, RNE, and stored as packed pairs at word ``idx / 2``)."""
     r = rsrc(base, nbytes)
+    if bf16:
+        for q in range(0, len(vals), 8):
+            m = min(8, len(vals) - q) // 2
+            words = fx.Vector.from_elements(
+                [
+                    bf16_pair(vals[q + 2 * e], vals[q + 2 * e + 1]).bitcast(fx.Int32)
+                    for e in range(m)
+                ],
+                fx.Int32,
+            )
+            bo.buffer_store(words, r, _dv(idx + q, 2), cache_modifier=cm)
+        return
     for q in range(0, len(vals), 4):
         words = fx.Vector.from_elements(vals[q : q + 4], fx.Float32).bitcast(fx.Int32)
         bo.buffer_store(words, r, idx + q, cache_modifier=cm)
@@ -306,8 +331,12 @@ class GDNPlan:
         return self.conv
 
     @property
-    def slot_nbytes(self) -> int:  # bytes of one fp32 state slot [v_heads, K, V]
-        return self.vh * KD * VD * 4
+    def is_state_bf16(self) -> bool:  # the state pool stores bf16 (else fp32)
+        return self.geo.state_dtype == torch.bfloat16
+
+    @property
+    def slot_nbytes(self) -> int:  # bytes of one state slot [v_heads, K, V]
+        return self.vh * KD * VD * (2 if self.is_state_bf16 else 4)
 
     @property
     def vs(self) -> int:  # V columns per task
@@ -1024,7 +1053,14 @@ def _snapshot_row(c: GDNPlan, k, lane, st, sw, task: _Task, t, ecol):
     nbytes = slot_bytes(slot, c.slot_nbytes)
     for i in range(c.steps):
         st[i] = [_fma(kv[i], ecol[cc], dec * st[i][cc]) for cc in range(c.cw)]
-        store_state(base, ssm_index(task.h, kk0 + i, v0), st[i], STATE_CM, nbytes)
+        store_state(
+            base,
+            ssm_index(task.h, kk0 + i, v0),
+            st[i],
+            STATE_CM,
+            nbytes,
+            c.is_state_bf16,
+        )
 
 
 # ---- phase E (wave 0): gated norm, MXFP8, core puts
@@ -1292,7 +1328,14 @@ def _flush_if(c: GDNPlan, k, flush, st, slot, task: _Task, kk0, v0):
         base = ssm_slot(c, _arg(k, "ssm_pool"), slot)
         nbytes = slot_bytes(slot, c.slot_nbytes)
         for i in range_constexpr(c.steps):
-            store_state(base, ssm_index(task.h, kk0 + i, v0), st[i], STATE_CM, nbytes)
+            store_state(
+                base,
+                ssm_index(task.h, kk0 + i, v0),
+                st[i],
+                STATE_CM,
+                nbytes,
+                c.is_state_bf16,
+            )
 
 
 def _records(c: GDNPlan, k, lane, slot, base, task: _Task):
@@ -1429,7 +1472,14 @@ def _task(c: GDNPlan, k, task: _Task):
     kk0 = c.kpw * wk + c.steps * g
     nbytes = slot_bytes(rd_ssm, c.slot_nbytes)
     st = [
-        load_state(src, ssm_index(task.h, kk0 + i, v0), c.cw, nbytes, STATE_LD_CM)
+        load_state(
+            src,
+            ssm_index(task.h, kk0 + i, v0),
+            c.cw,
+            nbytes,
+            STATE_LD_CM,
+            c.is_state_bf16,
+        )
         for i in range(c.steps)
     ]
     if c.replay:
@@ -1613,7 +1663,7 @@ class GDNCore(Block):
     """The GDN mixer core: ``proj`` (BF16 channel) and ``ba`` (the mixed row's BF16 channel) -> ``core``
     (MXFP8 channel).
 
-    ``geo``: the ``GDNGeometry`` (head counts, fp32 state, eps; ``check_geometry``).
+    ``geo``: the ``GDNGeometry`` (head counts, state dtype, eps; ``check_geometry``).
     ``args``: local arg name -> pointer-table name, for ``ARGS`` (state pools and
     slots, plain memory) and ``WEIGHTS`` + ``BA_WEIGHTS`` (``pack``); defaults ``<name>.<local>``.
     ``retained``: local weight name -> ``QuantizedLayer.retained`` name (default ``RETAINED``).

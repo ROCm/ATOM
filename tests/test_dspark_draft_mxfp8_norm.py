@@ -5,7 +5,7 @@
 linears take one (`mxfp8_input_config`), which quant configs put
 `GemmaRMSNorm` in its per_1x32 FP8 mode, how `DSparkGQADecoderLayer` hands
 the quantized input on (`x_scale`), and when several linears' rows concatenate
-into one GEMM (`concat_row_shards`, the draft's context K/V), and that the
+into one GEMM (`concat_linears`, the draft's context K/V), and that the
 MiniMax-M3.1 draft layer, built through its own `__init__`, wires its norms and
 `qkv_proj` that way. CPU."""
 
@@ -276,10 +276,14 @@ def _shard(rows=4, **kw):
 
 def test_shards_of_one_layout_concatenate(m):
     a, b = _shard(), _shard(weight=torch.ones(4, 8))
-    got = m.draft.concat_row_shards([a, b])
+    got = m.draft.concat_linears([a, b])
     assert torch.equal(got.weight, torch.cat([a.weight, b.weight]))
     assert torch.equal(got.weight_scale, torch.cat([a.weight_scale, b.weight_scale]))
-    assert (got.group_rows, got.width, got.weight.is_shuffled) == (1, 4, False)
+    assert (
+        got.native_a8_group_rows,
+        got.output_size_per_linear,
+        got.weight.is_shuffled,
+    ) == (1, 4, False)
 
 
 @pytest.mark.parametrize(
@@ -295,10 +299,10 @@ def test_shards_of_one_layout_concatenate(m):
 )
 def test_shards_that_one_gemm_cannot_serve_do_not_concatenate(m, kw):
     other = _shard(**kw)
-    assert m.draft.concat_row_shards([_shard(), other]) is None
+    assert m.draft.concat_linears([_shard(), other]) is None
     # a shard that is not native A8, runs bf16 or has a bias: not even alone
     if {"runs_bf16", "bias"} & kw.keys() or kw.get("native_a8_group_rows", 1) is None:
-        assert m.draft.concat_row_shards([other, other]) is None
+        assert m.draft.concat_linears([other, other]) is None
 
 
 @pytest.mark.parametrize(

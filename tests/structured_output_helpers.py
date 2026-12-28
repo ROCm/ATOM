@@ -77,7 +77,7 @@ def check_packed_mask_preserves_exact_logits_and_unrequested_rows(device, dtype,
     for i, row in enumerate(rows):
         allowed = ((masks[i, tokens // 32] >> (tokens % 32)) & 1).bool()
         expected[::2, ::2][row].masked_fill_(~allowed.to(device), -float("inf"))
-    buffer.apply(logits, rows)
+    buffer.apply(logits.unsqueeze(1), rows)
     assert torch.equal(storage, expected)
 
 
@@ -92,5 +92,5 @@ def check_buffer_reuse_growth_and_changing_batches(device):
         if buffer.capacity in pointers:
             assert pointer == pointers[buffer.capacity]
         pointers[buffer.capacity] = pointer
-        buffer.apply(logits, list(range(size)))
+        buffer.apply(logits.unsqueeze(1), list(range(size)))
         assert torch.all(logits == (1 if size % 2 or size == 0 else -float("inf")))

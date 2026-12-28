@@ -2,6 +2,7 @@
 //! The owner lives through body completion or cancellation, outside backend retries.
 use super::{
     metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
+    route_trace,
     ttft::FirstOutputSse,
     usage::UsageObserver,
 };
@@ -151,11 +152,7 @@ impl Drop for RequestMetrics {
         }
         if let Some(usage) = self.usage.usage(self.streaming) {
             if let (Some((pool, estimate)), Some(cached)) = (self.reconcile, usage.cached) {
-                MeshMetrics::record_route_cache_tokens(pool, usage.prompt, cached);
-                if let Some(ratio) = estimate {
-                    let estimated = (ratio * usage.prompt as f64).round() as u64;
-                    MeshMetrics::record_route_cache_estimate(pool, usage.prompt, estimated, cached);
-                }
+                route_trace::reconcile(pool, estimate, usage.prompt, cached);
             }
             for (kind, token_type, count) in [
                 ("prompt", metrics_labels::TOKEN_INPUT, usage.prompt),

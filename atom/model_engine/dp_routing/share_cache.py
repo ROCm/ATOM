@@ -71,26 +71,38 @@ class LockstepCostPlacement:
       + DECODE_MS_PER_LANE * DECODE_STEPS * rise of smooth-max(in-flight) by 1
       + (LOAD_MS_PER_TOKEN * tokens r loads from the tier
          + PF_MS_PER_TOKEN * backlog of r) / in-flight requests
+      + min(QUEUE_GUARD_CAP_MS,
+            QUEUE_GUARD_MS_PER_TOKEN * max(0, backlog of r - QUEUE_GUARD_TOKENS))
 
     Both balance terms follow the busiest rank, so a placement is charged only
     when it raises (or may soon raise) the step everyone waits for; ranks well
-    below it are not pulled level with each other. The last term is the
+    below it are not pulled level with each other. The third term is the
     request's own wait before its prefill -- its tier load, and the prefill
     queued ahead of it on r -- shared by the in-flight requests a lockstep step
-    serves. It keeps a request on the rank that holds its prefix in HBM unless
-    the queue there costs it more than loading the prefix elsewhere; the
+    serves. It keeps a request on the rank that holds its prefix in HBM, as
+    far as `_credit` credits that prefix, unless the queue there costs it
+    more than loading the prefix elsewhere; the
     balance terms do not see ranks below the busiest, so without the queue
-    part a cheap request would wait behind its owner's whole queue. The
-    constants were fitted on DeepSeek-V4.1-Flash DEP8 with an agentic
-    workload: the decode step cost per lane of the widest rank, the prefill
-    pass plus the step after it per token of the busiest rank, the mean decode
-    steps of a request, and the tier load time per token. Only their ratios
-    matter, and choices change little when any of them is scaled by 4x either
-    way. They describe that model only: `LOAD_MS_PER_TOKEN` is its KV bytes
-    per token over the Mooncake Store's load bandwidth, and other models are
-    unvalidated. The rule is opt-in (`--dp-share-cache-lockstep`) and applies
-    only to the tiers in `LOCKSTEP_TIERS`. Ties go to the prefix owner, then
-    round-robin.
+    part a cheap request would wait behind its owner's whole queue. The final
+    term is a capped head-of-line queue guard: when a rank is draining a very
+    long uncached prompt (well above `QUEUE_GUARD_TOKENS`) while holding few
+    decoding requests, dividing `PF_MS_PER_TOKEN * backlog` by the group's
+    total in-flight count underestimates head-of-line wait across chunked
+    prefill cycles and lets short arrivals pile up behind it. Charging excess
+    backlog above `QUEUE_GUARD_TOKENS` and capping it at `QUEUE_GUARD_CAP_MS`
+    (below one full decode-lane rise `DECODE_MS_PER_LANE * DECODE_STEPS`)
+    diverts arrivals to lighter peers without pushing an already-widest peer
+    past the decode-width boundary, while leaving backlogs within
+    `QUEUE_GUARD_TOKENS` untouched. The constants were fitted on
+    DeepSeek-V4.1-Flash DEP8 with an agentic workload: the decode step cost
+    per lane of the widest rank, the prefill pass plus the step after it per
+    token of the busiest rank, the mean decode steps of a request, and the
+    tier load time per token. Only their ratios matter, and choices change
+    little when any of them is scaled by 4x either way. They describe that
+    model only: `LOAD_MS_PER_TOKEN` is its KV bytes per token over the
+    Mooncake Store's load bandwidth, and other models are unvalidated. The
+    rule is opt-in (`--dp-share-cache-lockstep`) and applies only to the tiers
+    in `LOCKSTEP_TIERS`. Ties go to the prefix owner, then round-robin.
     """
 
     # Group step ms per prefill token of the busiest rank.
@@ -106,6 +118,12 @@ class LockstepCostPlacement:
     # DeepSeek-V4.1-Flash KV pages read from a Mooncake Store. Another model's
     # load cost differs by its KV-size ratio.
     LOAD_MS_PER_TOKEN = 1490 / 1.25e9 * 1e3
+    # Capped head-of-line guard for deep prefill queues: inactive up to
+    # `QUEUE_GUARD_TOKENS` (four 16k prefill chunks), then ramps gently and caps
+    # below a full decode-lane rise (`DECODE_MS_PER_LANE * DECODE_STEPS`).
+    QUEUE_GUARD_TOKENS = 65536
+    QUEUE_GUARD_MS_PER_TOKEN = 0.0015
+    QUEUE_GUARD_CAP_MS = 75.0
 
     def __init__(self) -> None:
         self.cursor = 0
@@ -119,6 +137,11 @@ class LockstepCostPlacement:
             self.PF_MS_PER_TOKEN * pf
             + decode_ms * dc
             + (self.LOAD_MS_PER_TOKEN * load + self.PF_MS_PER_TOKEN * queued) / sharing
+            + min(
+                self.QUEUE_GUARD_CAP_MS,
+                self.QUEUE_GUARD_MS_PER_TOKEN
+                * max(0, queued - self.QUEUE_GUARD_TOKENS),
+            )
             for pf, dc, load, queued in zip(prefill, decode, loads, backlog)
         ]
 
@@ -177,6 +200,8 @@ class ShareCacheRouter(PrefixSpreadRouter):
         "share_cache_cold_total": "Requests placed without a known prefix.",
         "share_cache_stale_total": "Actual reuse reports corrected stale prefix hints.",
     }
+    # The prefix owner only breaks ties of the placement score.
+    KEEPS_PREFIX_RANK = False
 
     def __init__(self, tier, backlog_req_equiv: int | None = None) -> None:
         super().__init__(idle_tokens=0, tier=tier, max_seqs=0)

@@ -10,6 +10,9 @@ rank abort()s inside the Triton AMDGCN backend. So the cap is a hard one and the
 bound is exclusive.
 """
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -21,6 +24,7 @@ from atom.model_ops.sparse_indexer_chunk import (
     indexer_qsplit_world,
     plane_rows,
     sparse_indexer_row_chunk,
+    tp_indexer_qsplit_world,
 )
 from atom.utils import envs
 
@@ -237,3 +241,76 @@ def test_qsplit_off_on_a_pd_decode_instance():
 
 def test_qsplit_off_with_the_flag():
     assert indexer_qsplit_world(8, **{**_GATE, "enabled": False}) == 1
+
+
+def _tp_gate(
+    monkeypatch,
+    *,
+    tp=8,
+    physical_tp=8,
+    pcp=1,
+    consumer=False,
+    dp_attention=False,
+    tbo=False,
+    **builder,
+):
+    """`tp_indexer_qsplit_world` for one deployment. It imports the TP group,
+    PCP and the P/D role at call time, so they are stood in there."""
+
+    def tp_group():
+        return SimpleNamespace(device_group="tp")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.dist.parallel_state",
+        SimpleNamespace(
+            get_tensor_model_parallel_world_size=lambda: tp, get_tp_group=tp_group
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.distributed.pcp_utils",
+        SimpleNamespace(get_pcp_world_size=lambda: pcp),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.kv_transfer.disaggregation.factory",
+        SimpleNamespace(is_pd_consumer=lambda kv: kv == "pd decode"),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda group: physical_tp if group == "tp" else None,
+    )
+    config = SimpleNamespace(
+        enable_dp_attention=dp_attention,
+        enable_tbo=tbo,
+        kv_transfer_config="pd decode" if consumer else None,
+    )
+    args = {"dcp": 1, "enabled": True, "gfx1250_opus": False, **builder}
+    return tp_indexer_qsplit_world(config, **args)
+
+
+@pytest.mark.parametrize("tp", [2, 8])
+def test_tp_qsplit_world_is_the_tp_width_under_plain_tp(monkeypatch, tp):
+    assert _tp_gate(monkeypatch, tp=tp, physical_tp=tp) == tp
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"tp": 1, "physical_tp": 1}, id="tp1"),
+        pytest.param({"physical_tp": 4}, id="simulated-tp"),
+        pytest.param({"dp_attention": True}, id="dp-attention"),
+        pytest.param({"tbo": True}, id="tbo"),
+        pytest.param({"pcp": 2}, id="pcp"),
+        pytest.param({"consumer": True}, id="pd-decode-instance"),
+        pytest.param({"dcp": 2}, id="dcp"),
+        pytest.param({"enabled": False}, id="flag-off"),
+        pytest.param({"gfx1250_opus": True}, id="gfx1250-opus"),
+    ],
+)
+def test_tp_qsplit_world_reads_the_run_into_the_gate(monkeypatch, kwargs):
+    """Each of the run's inputs reaches `indexer_qsplit_world`: one that keeps
+    the rows whole keeps them whole here."""
+    assert _tp_gate(monkeypatch, **kwargs) == 1

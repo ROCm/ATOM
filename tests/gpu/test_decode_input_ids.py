@@ -14,8 +14,8 @@ previous one (GSM8K 0.9098 -> 0.9484 on the fix).
 
 This half holds `test_kernel_matches_reference`, the Triton kernel on the GPU
 against the pure-torch reference, and the reference runner both halves use.
-The property tests, against the reference on the CPU, and the import without
-aiter's `fast_launch` are in tests/compile_only/test_decode_input_ids.py.
+The property tests, against the reference on the CPU, are in
+tests/compile_only/test_decode_input_ids.py.
 
 Deliberately NOT written as kernel-vs-reference alone: both would express the
 same addressing, so a wrong contract moves them together and they still agree.

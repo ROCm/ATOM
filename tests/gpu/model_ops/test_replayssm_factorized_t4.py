@@ -8,11 +8,10 @@ import torch
 import triton
 
 from atom.model_ops.fla_ops.replayssm import (
-    _replay_dot_mode,
     _replayssm_factorized_t4_fwd_kernel,
-    _replayssm_fwd_kernel,
-    _serial_launch_config,
     replayssm_flush_wait,
+    replayssm_gated_delta_rule,
+    resolve_replayssm_route,
 )
 
 # Exercises the gfx942-specific factorized T<=4 ReplaySSM kernel.
@@ -28,12 +27,16 @@ def _run_parity(
     use_qk_l2norm: bool,
     g_override: torch.Tensor | None = None,
     pad_indices: tuple[int, ...] = (),
+    cap: int = 32,
+    window: int = 4,
+    requested_route: str = "auto",
+    auto_factorized: bool = True,
 ):
     torch.manual_seed(42)
     device = "cuda"
     K = V = 128
-    CAP = 32
-    T_MAX = 4
+    CAP = cap
+    T_MAX = window
     N = len(lens)
 
     cu_seqlens = torch.tensor(
@@ -49,6 +52,9 @@ def _run_parity(
     v = torch.randn(1, T_tot, HV, V, dtype=torch.bfloat16, device=device) * 0.2
     if g_override is not None:
         g = g_override.to(device=device, dtype=torch.float32)
+        # Keep interval-cancellation errors well above BF16 parity tolerance.
+        q *= 2.5
+        k *= 2.5
     else:
         g = -torch.rand(1, T_tot, HV, dtype=torch.float32, device=device) * 0.15
     beta = torch.sigmoid(torch.randn(1, T_tot, HV, dtype=torch.float32, device=device))
@@ -82,101 +88,50 @@ def _run_parity(
     o_ref = torch.full((T_tot, HV, V), 99.0, dtype=torch.bfloat16, device=device)
     flush_arrivals = torch.zeros(num_slots, HV, dtype=torch.int32, device=device)
 
-    BH = max(16, triton.next_power_of_2(CAP - T_MAX))
-    scale = K**-0.5
-
-    _replayssm_factorized_t4_fwd_kernel[(1, N * HV)](
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        o=o_fac,
+    route = resolve_replayssm_route(
+        requested_route,
+        max_query_len=T_MAX,
+        num_v_heads=HV,
+        head_k_dim=K,
+        head_v_dim=V,
+        ckpt_dtype=ckpt_ref.dtype,
+        record_dtype=buf_u_ref.dtype,
+        cache_len=CAP,
+        auto_factorized=auto_factorized,
+    )
+    common = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "g": g,
+        "beta": beta,
+        "write_pos": write_pos,
+        "slot_idx": slot_idx,
+        "cu_seqlens": cu_seqlens,
+        "max_query_len": T_MAX,
+        # Non-default scale and norm catch incorrect dispatcher arguments.
+        "scale": 0.17,
+        "use_qk_l2norm_in_kernel": use_qk_l2norm,
+        "flush_arrivals": flush_arrivals,
+        "flush_wait": replayssm_flush_wait(),
+    }
+    replayssm_gated_delta_rule(
+        **common,
         ckpt=ckpt_fac,
         buf_k=buf_k_fac,
         buf_u=buf_u_fac,
         buf_g=buf_g_fac,
-        write_pos=write_pos,
-        slot_idx=slot_idx,
-        cu_seqlens=cu_seqlens,
-        scale=scale,
-        N=N,
-        T_TOT=T_tot,
-        T_MAX=T_MAX,
-        CAP=CAP,
-        H=H,
-        HV=HV,
-        K=K,
-        V=V,
-        BK=128,
-        BV=128,
-        BH=BH,
-        BK_TILE=64,
-        stride_ckpt_slot=ckpt_fac.stride(0),
-        stride_bufk_slot=buf_k_fac.stride(0),
-        stride_bufk_pos=buf_k_fac.stride(2),
-        stride_bufk_hv=buf_k_fac.stride(1),
-        stride_bufu_slot=buf_u_fac.stride(0),
-        stride_bufu_pos=buf_u_fac.stride(2),
-        stride_bufu_hv=buf_u_fac.stride(1),
-        stride_bufg_slot=buf_g_fac.stride(0),
-        stride_bufg_pos=buf_g_fac.stride(2),
-        stride_bufg_hv=buf_g_fac.stride(1),
-        stride_beta_tok=beta.stride(1),
-        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm,
-        num_warps=1,
-        num_stages=2,
+        route=route,
+        o=o_fac,
     )
-
-    BV, nw, ns = _serial_launch_config(N, HV, V, T_MAX, False)
-    NV = triton.cdiv(V, BV)
-    _replayssm_fwd_kernel[(NV, N * HV)](
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        o=o_ref,
+    replayssm_gated_delta_rule(
+        **common,
         ckpt=ckpt_ref,
         buf_k=buf_k_ref,
         buf_u=buf_u_ref,
         buf_g=buf_g_ref,
-        flush_arrivals=flush_arrivals,
-        WAIT=replayssm_flush_wait(),
-        write_pos=write_pos,
-        slot_idx=slot_idx,
-        cu_seqlens=cu_seqlens,
-        scale=scale,
-        N=N,
-        T_TOT=T_tot,
-        T_MAX=T_MAX,
-        CAP=CAP,
-        H=H,
-        HV=HV,
-        K=K,
-        V=V,
-        BK=128,
-        BV=BV,
-        BH=BH,
-        stride_ckpt_slot=ckpt_ref.stride(0),
-        stride_bufk_slot=buf_k_ref.stride(0),
-        stride_bufk_pos=buf_k_ref.stride(2),
-        stride_bufk_hv=buf_k_ref.stride(1),
-        stride_bufu_slot=buf_u_ref.stride(0),
-        stride_bufu_pos=buf_u_ref.stride(2),
-        stride_bufu_hv=buf_u_ref.stride(1),
-        stride_bufg_slot=buf_g_ref.stride(0),
-        stride_bufg_pos=buf_g_ref.stride(2),
-        stride_bufg_hv=buf_g_ref.stride(1),
-        stride_beta_tok=beta.stride(1),
-        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm,
-        IS_KDA=False,
-        IS_BETA_HEADWISE=False,
-        DOT_MODE=_replay_dot_mode(buf_u_ref.dtype),
-        T1_FAST=False,
-        T1_TILED=False,
-        num_warps=nw,
-        num_stages=ns,
+        route="serial",
+        o=o_ref,
     )
 
     torch.testing.assert_close(o_fac, o_ref, atol=1.5e-2, rtol=1.5e-2)
@@ -184,31 +139,53 @@ def _run_parity(
         b, e = int(cu_seqlens[pad_i].item()), int(cu_seqlens[pad_i + 1].item())
         assert torch.count_nonzero(o_fac[b:e]) == 0
     torch.testing.assert_close(ckpt_fac, ckpt_ref, atol=2e-3, rtol=2e-3)
-    do_flush = init_write_pos + 2 * T_MAX > CAP
-    base = 0 if do_flush else init_write_pos
-    for i in range(N):
-        s = int(slot_idx[i].item())
-        if s < 0:
-            continue
-        t_len = lens[i]
-        torch.testing.assert_close(
-            buf_u_fac[s, :, base : base + t_len],
-            buf_u_ref[s, :, base : base + t_len],
-            atol=1.5e-2,
-            rtol=1.5e-2,
-        )
-        torch.testing.assert_close(
-            buf_k_fac[s, :, base : base + t_len],
-            buf_k_ref[s, :, base : base + t_len],
-            atol=1e-2,
-            rtol=1e-2,
-        )
-        torch.testing.assert_close(
-            buf_g_fac[s, :, base : base + t_len],
-            buf_g_ref[s, :, base : base + t_len],
-            atol=1e-5,
-            rtol=1e-5,
-        )
+    torch.testing.assert_close(buf_u_fac, buf_u_ref, atol=1.5e-2, rtol=1.5e-2)
+    torch.testing.assert_close(buf_k_fac, buf_k_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(buf_g_fac, buf_g_ref, atol=1e-5, rtol=1e-5)
+    assert torch.all(write_pos == init_write_pos)
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 4])
+@pytest.mark.parametrize("cache", [16, 32, "bh64"])
+@pytest.mark.parametrize("flush", [False, True])
+def test_public_factorized_supported_boundaries(window, cache, flush):
+    cap = window + 64 if cache == "bh64" else cache
+    _run_parity(
+        lens=[window] * 16,
+        init_write_pos=cap - 2 * window + int(flush),
+        H=4,
+        HV=8,
+        use_qk_l2norm=True,
+        cap=cap,
+        window=window,
+        requested_route="factorized",
+        pad_indices=(3,),
+    )
+
+
+@pytest.mark.parametrize("n", [8, 16, 48, 49])
+@pytest.mark.parametrize("flush", [False, True])
+def test_public_auto_batch_and_serial_bv_boundaries(n, flush):
+    _run_parity(
+        lens=[4] * n,
+        init_write_pos=25 if flush else 24,
+        H=4,
+        HV=8,
+        use_qk_l2norm=True,
+        pad_indices=(1,),
+    )
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_native_public_auto_retains_serial_default(flush):
+    _run_parity(
+        lens=[4] * 16,
+        init_write_pos=25 if flush else 24,
+        H=4,
+        HV=8,
+        use_qk_l2norm=True,
+        auto_factorized=False,
+    )
 
 
 @pytest.mark.parametrize("use_qk_l2norm", [False, True])
@@ -424,7 +401,7 @@ def test_factorized_t4_committed_history_reset_gate_matches_sequential_oracle(
         stride_bufg_hv=buf_g.stride(1),
         stride_beta_tok=beta.stride(1),
         USE_QK_L2NORM_IN_KERNEL=False,
-        num_warps=1,
+        num_warps=4,
         num_stages=2,
     )
 

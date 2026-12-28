@@ -237,9 +237,10 @@ class VLLMEngine:
     """Upstream vLLM inference engine with subprocess isolation for colocated RL.
 
     API-compatible with :class:`AtomEngine` (``generate``, ``sleep``/``wake``,
-    ``sleep_inprocess``/``wake_inprocess``, ``update_weights``, ``shutdown``,
-    ``_send_cmd``, ``_weight_dir``, ``_sleeping``, ``_model_name``,
-    ``_initialized``, ``is_awake``) so :class:`RLTrainer` can drive either engine.
+    ``wake_up``, ``sleep_inprocess``/``wake_inprocess``, ``update_weights``,
+    ``set_weight_path``, ``shutdown``, ``_send_cmd``, ``_weight_dir``,
+    ``_sleeping``, ``_model_name``, ``_initialized``, ``is_awake``,
+    ``is_sleeping``) so :class:`RLTrainer` can drive either engine.
     Adds :meth:`generate_with_logprobs` for TIS-aware rollout.
     """
 
@@ -264,6 +265,30 @@ class VLLMEngine:
         return (
             self._initialized and self._proc is not None and self._proc.poll() is None
         )
+
+    @property
+    def is_sleeping(self) -> bool:
+        """Whether the live worker has released its model resources.
+
+        :meth:`sleep_inprocess` kills the worker instead, so this stays False
+        through the trainer's sleep/wake cycle; a killed worker reads as not
+        :attr:`is_awake`.
+        """
+        return self._sleeping
+
+    def set_weight_path(self, weight_dir: str | os.PathLike[str]) -> None:
+        """Set the model path used by the next wake/reload operation."""
+        self._weight_dir = os.fspath(weight_dir)
+
+    def wake_up(self) -> None:
+        """Ensure the inference worker is running with the current weights.
+
+        The trainer calls this before every rollout. A running worker is left
+        as is (the persistent path updates its weights in place through
+        :meth:`reload_weights`); a worker killed by :meth:`sleep` is started
+        again from the latest weight path.
+        """
+        self.wake_inprocess()
 
     def _worker_cfg(self, model_path: str, seed: int | None = None) -> dict[str, Any]:
         c = self._config

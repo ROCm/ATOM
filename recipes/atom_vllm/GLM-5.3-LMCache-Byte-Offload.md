@@ -229,7 +229,7 @@ prefixes have nothing underneath them. It is not slow to warm up; it never
 warms up.
 
 Cold requests are also spread across the first 600 s rather than bunched at
-t = 0, and that is coupon collection, not a defect: each request draws a prefix
+t = 0, and that is coupon collection, not a defect: each request samples a prefix
 uniformly from 128, so the last distinct prefix first appears around request
 `128 x ln(128) ~ 621`.
 

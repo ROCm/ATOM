@@ -7,6 +7,8 @@ formats a reload can rewrite."""
 
 import torch
 
+from atom.model_ops.fused_moe.expert_layout import is_expert_parallel
+from atom.rollout.checkpoint_sync import layout_refusal
 from atom.rollout.weight_sync_record import is_calibrated
 
 
@@ -108,12 +110,6 @@ def synced_experts_refusal(module: torch.nn.Module) -> str | None:
     return ask() if callable(ask) else None
 
 
-def is_expert_parallel(module: torch.nn.Module) -> bool:
-    return getattr(module, "expert_map", None) is not None or bool(
-        getattr(module, "num_redundant_experts", 0)
-    )
-
-
 class ReloadPolicyMixin:
     """What a weight updater asks before a sync's first write. Its host, a
     ModelRunner, gives it the model (``_sync_target_model``), ``config`` and
@@ -197,5 +193,42 @@ class ReloadPolicyMixin:
                 f"a format a full-precision write cannot produce: FP4 or MXFP4 "
                 f"packed bytes, integer quantisation, or FP8 of a scheme the "
                 f"updater does not requantise"
+            )
+        return None
+
+    def _checkpoint_format_refusal(self) -> str | None:
+        """Why this model cannot take a sync in its checkpoint's own format
+        (`atom.rollout.checkpoint_sync`), if it cannot.
+
+        Asked for the capability report and before such a sync's first write.
+        `CheckpointFormatSync` refuses the layouts again itself, and a
+        checkpoint with a tensor routed to a missing parameter.
+        """
+        from atom.model_loader.weight_iterator import has_safetensors
+        from atom.model_loader.weight_utils import local_model_dir
+
+        pcp = self.config.prefill_context_parallel_size
+        if pcp > 1:
+            return (
+                f"prefill_context_parallel_size={pcp}: the per-GPU IPC buffers "
+                f"are indexed by DP replica and TP rank, but a worker's rank "
+                f"also counts the prefill-context ranks, so some workers' index "
+                f"would not name their own GPU's buffer"
+            )
+        pp = self.config.pipeline_parallel_size
+        if pp > 1:
+            return (
+                f"pipeline_parallel_size={pp}: each stage holds only its own "
+                f"layers, so the checkpoint tensors of the other stages route "
+                f"to parameters this stage does not have"
+            )
+        refusal = layout_refusal(self._sync_target_model())
+        if refusal is not None:
+            return refusal
+        model_dir = local_model_dir(self.config.model)
+        if not has_safetensors(model_dir):
+            return (
+                f"no safetensors checkpoint in {model_dir}: the sync checks "
+                f"every tensor it is sent against one"
             )
         return None

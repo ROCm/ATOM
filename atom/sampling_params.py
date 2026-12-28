@@ -1,11 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
+#: The greedy temperature: a request at or below it samples greedily, and the
+#: runner clamps every temperature to it before any kernel divides by one.
+SAMPLER_EPS = 1e-10
+
 UNCONSTRAINED = -1
 """The channel state of a sequence whose request requires no channel."""
+
+
+def is_greedy(temperatures):
+    """Whether a request (array, tensor or float) samples greedily: at or
+    below `SAMPLER_EPS`, the one test the API and the host apply; a kernel's
+    sampled row is its complement, ``temperature > SAMPLER_EPS``."""
+    return temperatures <= SAMPLER_EPS
 
 
 @dataclass(frozen=True)
@@ -141,7 +153,7 @@ class SamplingParams:
     # prompt. n == 1 preserves the historical single-sequence behavior.
     # n > 1 causes the engine to fan out N sibling sequences sharing the
     # same prompt; each uses independent random noise at the sampler so
-    # outputs diverge when temperature > 0.
+    # outputs diverge unless the request is greedy (`is_greedy`).
     n: int = 1
     logprobs: bool | int | None = None
     # Set by the server for `tool_choice="required"` when the tool-call format

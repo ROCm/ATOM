@@ -59,6 +59,18 @@ class _Held:
 
 def _manager(eplb, monkeypatch):
     """A manager and the layers it migrates: (manager, migrated)."""
+    # The EPLB config the runtime reads (no draft layers placed).
+    monkeypatch.setattr(
+        eplb,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            eplb_config=SimpleNamespace(
+                include_draft_layers=False,
+                rebalance_layers_per_chunk=64,
+                p2p_batch_chunk_size=32,
+            )
+        ),
+    )
     manager = eplb.EPLBManager(
         enabled=True,
         monitor=eplb.ExpertLoadMonitor(enabled=True, window_size=2),
@@ -88,6 +100,7 @@ def _owner():
         layer.global_num_experts, layer.num_redundant_experts = 6, 2
         layer.ep_size, layer.ep_rank = 2, 0
         layer.w13_weight, layer.w2_weight = torch.zeros(3, 1), torch.zeros(3, 1)
+        layer.quant_method = SimpleNamespace(places_experts=True)
         model.layers.append(layer)
     return SimpleNamespace(model=model)
 
@@ -206,7 +219,7 @@ def test_a_restore_moves_the_experts_back_and_tells_the_daemon(eplb, monkeypatch
     # A rebalance had moved layer 1's experts, with another one under way.
     assert manager._adopt({1: _ELSEWHERE}) == {1}
     gen = manager._gen
-    manager._rebalance_count, manager._rebalancing_stopped = 2, True
+    manager.target.rebalance_count, manager._rebalancing_stopped = 2, True
     heard, p2l = [], manager.live_metadata.physical_to_logical_map
     manager.add_commit_listener(lambda i: heard.append((i, p2l[i].tolist())))
 
@@ -246,7 +259,7 @@ def test_a_reset_puts_the_placement_back_where_a_load_leaves_the_experts(
     monitor._cur_pass_count.fill_(3)
     monitor.on_forward_end(is_dummy_run=False)
     gen = manager._gen
-    manager._rebalance_count, manager._rebalancing_stopped = 2, True
+    manager.target.rebalance_count, manager._rebalancing_stopped = 2, True
     heard, p2l = [], live.physical_to_logical_map
     manager.add_commit_listener(
         lambda i: heard.append((i, p2l[i].tolist(), len(migrated)))

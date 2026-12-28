@@ -17,7 +17,7 @@ from atom.models.deepseek_v41.runtime import (
     DeepseekV41RuntimeModel,
     RuntimeBlock,
 )
-from atom.spec_decode.drafter import Drafter
+from atom.spec_decode.aux_capture import aux_hook
 from atom.utils import forward_context
 from atom.utils.backends import VllmBackend
 
@@ -154,12 +154,11 @@ def test_runtime_guard_with_live_steps_and_aux_hooks(
     model = DeepseekV41RuntimeModel(config)
     names = tuple(model.state_dict())
     aux = torch.full((32, 8), float("nan"), device="cuda")
-    drafter = SimpleNamespace(_aux_buffers=[aux])
 
     def extract(inputs, block):
         return inputs[0].residual.mean(-2).reshape(-1, 8)
 
-    hook = Drafter._make_aux_hook(drafter, 0, extract)
+    hook = aux_hook(extract, aux)
 
     def pre_hook(module, inputs):
         hook(module, (), inputs)
@@ -373,6 +372,7 @@ def test_idle_prefill_runs_padding_ffn_without_attention_or_cache_writes(monkeyp
         1, ((0, 2),), 32, 4, 512, 32, layer_ratios=(2,), index_block_rows=8
     )
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry, builder.device, builder.block_size = geo, "cuda", 32
     builder.cache = PagedAttentionCache(geo, 4, 2, "cuda", max_tokens=8)
     builder.model_runner = SimpleNamespace(

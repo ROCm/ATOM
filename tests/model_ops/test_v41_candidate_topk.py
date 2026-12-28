@@ -3,7 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """A V4.1 candidate-source indexer layer takes its packed bands' top-k over
 the blocks it has just picked (`paged_scoring._topk_within_picks`), and the
-shared scorer runs its plain top-k only when that does not."""
+shared scorer runs its plain top-k only when that does not; every top-k the
+scorer runs on a plane states the plane width as its row bound."""
 
 from types import SimpleNamespace
 
@@ -140,7 +141,7 @@ def test_the_scorer_runs_its_top_k_only_when_the_band_did_not(M, monkeypatch, ta
     score_mod = M.score
     plain, seen = [], []
     monkeypatch.setattr(
-        score_mod, "top_k_per_row_decode", lambda *a, **k: plain.append(a[3])
+        score_mod, "top_k_per_row_decode", lambda *a, **k: plain.append(k)
     )
     monkeypatch.setattr(score_mod, "_fp4_band_logits", lambda *a, **k: None)
     cache = SimpleNamespace(fp4=True)
@@ -168,6 +169,68 @@ def test_the_scorer_runs_its_top_k_only_when_the_band_did_not(M, monkeypatch, ta
         ("packed", slice(2, 4), [2, 3], [12, 13]),
     ]
     assert len(plain) == (0 if taken else 2)
+    # Packed rows state the plane width as their bound, as plain rows do.
+    for kwargs in plain:
+        assert kwargs["plane_width"] == 64
+        assert kwargs["max_row_len"] == 64
+
+
+def test_plain_rows_bound_their_top_k_by_the_plane_width(M, monkeypatch):
+    """Rows scored into the plane itself (no `packed_offsets`) tell the top-k
+    the plane width as every row's bound."""
+    score_mod = M.score
+    calls = []
+    monkeypatch.setattr(
+        score_mod, "top_k_per_row_decode", lambda *a, **k: calls.append(k)
+    )
+    monkeypatch.setattr(score_mod, "_fp4_band_logits", lambda *a, **k: None)
+    rows = SimpleNamespace(
+        workspace=None,
+        bands=((0, 2), (2, 4)),
+        next_n=1,
+        packed_offsets=None,
+        row_ends=torch.arange(10, 14, dtype=torch.int32),
+        width=48,
+    )
+    query = (torch.zeros(4, 1), torch.zeros(4, 1))
+    out = torch.empty(4, 2, dtype=torch.int32)
+    score_mod._score_paged(
+        query, torch.zeros(4, 1), SimpleNamespace(fp4=True), rows,
+        2, 1.0, True, None, out,
+    )  # fmt: skip
+    assert len(calls) == 2
+    for kwargs in calls:
+        assert kwargs["max_row_len"] == rows.width
+
+
+def test_packed_concat_rows_bound_their_top_k_by_the_longest_row(M, monkeypatch):
+    """Packed FP8 prefill rows: `rows.width` is the longest row, stated as
+    every row's bound."""
+    score_mod = M.score
+    calls = []
+    monkeypatch.setattr(
+        score_mod, "top_k_per_row_decode", lambda *a, **k: calls.append(k)
+    )
+    monkeypatch.setattr(score_mod, "_gather_pass_keys", lambda *a: ("k", "s"))
+    monkeypatch.setattr(score_mod, "fp8_mqa_logits", lambda **k: None)
+    one_pass = SimpleNamespace(
+        lo=0, hi=4, stride=4, key_base=0, bands=((0, 2), (2, 4)), world=1
+    )
+    rows = SimpleNamespace(
+        concat=SimpleNamespace(row_starts=torch.tensor([0, 10, 21, 33])),
+        workspace=SimpleNamespace(packed_logits=lambda: "packed"),
+        passes=(one_pass,),
+        packed_offsets=torch.arange(4, dtype=torch.int32),
+        row_ends=torch.tensor([10, 11, 12, 13], dtype=torch.int32),
+        width=13,
+    )
+    out = torch.empty(4, 2, dtype=torch.int32)
+    score_mod._score_concat_passes(
+        torch.zeros(4, 1), torch.zeros(4, 1), None, rows, 2, True, out
+    )
+    assert len(calls) == 2
+    for kwargs in calls:
+        assert kwargs["max_row_len"] == rows.width
 
 
 def test_a_striped_split_refuses_a_band_top_k(M):
