@@ -436,3 +436,136 @@ def test_bind_caches_decides_the_raw_window_once(modules, raw_rows_per_page, win
     modules.qsa_attention.Qwen4ExpAttention.bind_caches(layer, *caches)
     assert layer.cache_page_size == (0 if raw_rows_per_page is None else 64)
     assert layer.is_raw_key_windowed is windowed
+
+
+@pytest.mark.parametrize("sharded", [False, True], ids=["unsharded", "sharded"])
+def test_select_tokens_binds_reuses_and_invalidates_flydsl_scorer(
+    modules, monkeypatch, sharded
+):
+    """Over 256 local prefill rows, the layer binds once, reuses the binding,
+    forwards its exact identity, and invalidates it on `bind_caches`."""
+    qa = modules.qsa_attention
+    local_rows = 257
+    total_rows = local_rows * 2 if sharded else local_rows
+    index_q = torch.zeros(total_rows, 4, 128, dtype=torch.bfloat16)
+    cache_a = torch.zeros(4, 16, 1, 128, dtype=torch.bfloat16)
+    cache_b = torch.zeros(4, 16, 1, 128, dtype=torch.bfloat16)
+    raw_cache = torch.zeros(4, 64, 1, 128, dtype=torch.bfloat16)
+    kv_cache = torch.zeros(4, 64, 1, 16, dtype=torch.bfloat16)
+
+    class _Indexer:
+        compress_ratio = 4
+        token_topk = 2048
+        is_norm_rope_fused = False
+
+        def project_qk(self, hidden, positions):
+            return index_q, index_q[:, :1]
+
+        def normalize_compressed_keys(self, pooled, positions):
+            return pooled
+
+    layer = SimpleNamespace(
+        indexer=_Indexer(),
+        rotary_emb=None,
+        _flydsl_scorer=None,
+    )
+    qa.Qwen4ExpAttention.bind_caches(layer, kv_cache, kv_cache, raw_cache, cache_a)
+    assert layer._flydsl_scorer is None
+
+    bind_calls = []
+    bindings = []
+
+    def fake_bind(q_arg, cache_arg, ratio_arg):
+        bind_calls.append((q_arg, cache_arg, ratio_arg))
+        binding = SimpleNamespace(
+            id=len(bind_calls), cache=cache_arg, compress_ratio=ratio_arg
+        )
+        bindings.append(binding)
+        return binding
+
+    forwarded = []
+
+    def fake_select_tokens(q_arg, *args, **kwargs):
+        forwarded.append(("tokens", q_arg.shape[0], kwargs["flydsl_scorer"]))
+        return torch.zeros(q_arg.shape[0], 16, dtype=torch.int32)
+
+    def fake_select_groups(q_arg, *args, **kwargs):
+        forwarded.append(("groups", q_arg.shape[0], kwargs["flydsl_scorer"]))
+        return torch.zeros(q_arg.shape[0], 4, dtype=torch.int32), 16
+
+    is_prefill = True
+    forward_context = SimpleNamespace(
+        context=SimpleNamespace(is_prefill=True, is_draft=False)
+    )
+
+    def get_ctx():
+        forward_context.context.is_prefill = is_prefill
+        return forward_context
+
+    monkeypatch.setattr(
+        qa.aiter_qsa,
+        "bind_qsa_paged_mqa_logits_flydsl",
+        fake_bind,
+        raising=False,
+    )
+    for name, value in {
+        "get_forward_context": get_ctx,
+        "qsa_store_rows": lambda *args: None,
+        "qsa_compress_groups": lambda *args, **kwargs: (None, None),
+        "qsa_select_paged_tokens": fake_select_tokens,
+        "qsa_select_paged_groups": fake_select_groups,
+        "qsa_expand_block_indices": lambda groups, *a, **kw: torch.zeros(
+            total_rows, 16, dtype=torch.int32
+        ),
+    }.items():
+        monkeypatch.setattr(qa, name, value)
+
+    qsa = _qsa(modules, tokens=total_rows)
+    rows = (
+        SimpleNamespace(
+            start=0,
+            chunk=local_rows,
+            num_tokens=total_rows,
+            gather=lambda local: torch.zeros(total_rows, 4, dtype=torch.int32),
+        )
+        if sharded
+        else None
+    )
+    hidden = torch.zeros(total_rows, 16, dtype=torch.bfloat16)
+    positions = torch.arange(total_rows)
+    expected_callee = "groups" if sharded else "tokens"
+
+    # Decode does not bind even when >256 rows are passed.
+    is_prefill = False
+    qa.Qwen4ExpAttention._select_tokens(layer, hidden, positions, qsa, rows=rows)
+    assert bind_calls == []
+    assert layer._flydsl_scorer is None
+    assert forwarded[-1] == (expected_callee, local_rows, None)
+
+    # First prefill selection binds once and forwards that exact object.
+    is_prefill = True
+    qa.Qwen4ExpAttention._select_tokens(layer, hidden, positions, qsa, rows=rows)
+    assert len(bind_calls) == 1
+    assert bind_calls[0][0].shape[0] == local_rows
+    assert bind_calls[0][1] is cache_a and bind_calls[0][2] == 4
+    assert layer._flydsl_scorer is bindings[0]
+    assert forwarded[-1] == (expected_callee, local_rows, bindings[0])
+
+    # Second prefill selection on the same cache reuses the binding.
+    qa.Qwen4ExpAttention._select_tokens(layer, hidden, positions, qsa, rows=rows)
+    assert len(bind_calls) == 1
+    assert forwarded[-1] == (expected_callee, local_rows, bindings[0])
+
+    # Replacing caches via bind_caches invalidates the binding and rebinds once.
+    qa.Qwen4ExpAttention.bind_caches(layer, kv_cache, kv_cache, raw_cache, cache_b)
+    assert layer._flydsl_scorer is None
+    qa.Qwen4ExpAttention._select_tokens(layer, hidden, positions, qsa, rows=rows)
+    assert len(bind_calls) == 2
+    assert bind_calls[1][1] is cache_b and bind_calls[1][2] == 4
+    assert layer._flydsl_scorer is bindings[1]
+    assert bindings[1] is not bindings[0]
+    assert forwarded[-1] == (expected_callee, local_rows, bindings[1])
+
+    # Releasing caches through bind_caches clears the binding.
+    qa.Qwen4ExpAttention.bind_caches(layer, None, None, None, None)
+    assert layer._flydsl_scorer is None
