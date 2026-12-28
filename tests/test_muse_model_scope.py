@@ -201,5 +201,5 @@ def test_muse_spark_imports_without_flydsl(monkeypatch):
             if name == "flydsl" or name.startswith("flydsl."):
                 monkeypatch.delitem(sys.modules, name, raising=False)
         monkeypatch.setitem(sys.modules, "flydsl", None)
-        module = load("atom.models.muse_spark")
+        module = load("atom.models.muse_spark.model")
         assert hasattr(module, "MuseSparkForConditionalGeneration")
