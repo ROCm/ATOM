@@ -111,6 +111,7 @@ class AccCell:
     prev_date: str | None
     prev_failed: bool
     error: str
+    shots: str = ""  # num_fewshot of this session's row
 
     @property
     def delta(self):
@@ -125,6 +126,18 @@ class AccuracyPoint:
     date: str  # session (test) date
     flexible: float | None  # None when the run failed
     strict: float | None
+    shots: str = ""  # num_fewshot
+
+
+def shots_text(counts):
+    """'3-shot', '3- and 5-shot' or '3-, 4- and 5-shot' for a set of num_fewshot values;
+    None when none is known."""
+    n = sorted({int(c) for c in counts if str(c).strip().isdigit()})
+    if not n:
+        return None
+    if len(n) == 1:
+        return f"{n[0]}-shot"
+    return ", ".join(f"{x}-" for x in n[:-1]) + f" and {n[-1]}-shot"
 
 
 def read_csv(path):
@@ -245,6 +258,7 @@ def acc_cell(rows, scenario, model, date):
         prev_date=prev["test_date"] if prev else None,
         prev_failed=bool(earlier) and last[earlier[-1]]["status"] != "ok",
         error=(now or {}).get("error", "") if status == "fail" else "",
+        shots=((now or {}).get("num_fewshot") or "").strip(),
     )
 
 
@@ -263,6 +277,7 @@ def accuracy_history(rows, scenario, model, date, max_sessions=12):
                 day,
                 _number(r["gsm8k"]) if ok else None,
                 _number(r.get("gsm8k_strict")) if ok else None,
+                (r.get("num_fewshot") or "").strip(),
             )
         )
     return hist

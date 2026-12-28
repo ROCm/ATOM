@@ -3,7 +3,14 @@
 A session is one day's run of one scenario (Saturday: MLPerf Endpoint,
 Wednesday: 8K/1K on the previous Saturday's image), keyed by its test date."""
 
-from ci455_data import acc_cell, accuracy_history, models, perf_cells, perf_trend
+from ci455_data import (
+    acc_cell,
+    accuracy_history,
+    models,
+    perf_cells,
+    perf_trend,
+    shots_text,
+)
 
 
 def perf_row(
@@ -265,3 +272,20 @@ def test_a_replaced_model_is_listed_until_its_successor_has_a_result():
     assert slugs("2026-12-02") == {"qwen-35b-a3b"}  # a rebuilt older report
     assert slugs("2026-12-05") == {"qwen3.6-35b-a3b"}
     assert slugs("2026-12-09") == {"qwen3.6-35b-a3b"}  # still listed when it has no row
+
+
+def test_acc_cell_and_history_carry_the_few_shot_count_of_the_row():
+    rows = [
+        {**acc_row("2026-11-07"), "num_fewshot": "3"},
+        {**acc_row("2026-11-14"), "num_fewshot": "5"},
+    ]
+    assert acc_cell(rows, "endpoint", "kimi-k3", "2026-11-14").shots == "5"
+    hist = accuracy_history(rows, "endpoint", "kimi-k3", "2026-11-14")
+    assert [h.shots for h in hist] == ["3", "5"]
+
+
+def test_shots_text_names_one_count_or_all_of_them():
+    assert shots_text(["3", "3"]) == "3-shot"
+    assert shots_text(["5", "3", ""]) == "3- and 5-shot"
+    assert shots_text(["5", "3", "4"]) == "3-, 4- and 5-shot"
+    assert shots_text(["", "n/a"]) is None

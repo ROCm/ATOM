@@ -2,6 +2,8 @@
 
 import csv
 import json
+import ntpath
+import posixpath
 import re
 
 import pytest
@@ -11,7 +13,7 @@ from ci455_data import (
     PENDING_COLUMNS,
     PERF_COLUMNS,
 )
-from make_report import main
+from make_report import _rel, main
 
 
 @pytest.fixture
@@ -430,3 +432,13 @@ def test_a_wednesday_gsm8k_session_reports_accuracy_only(ci):
     assert "| Model | 2026-11-14 (GSM8K) | 2026-11-18 (GSM8K) | Delta |" in text
     assert "| Kimi-K3 (2.8T) | 95.0% | 88.0% | 🔴 −7.0 pts |" in text
     assert "### Performance" not in text and "tok/s/GPU" not in text
+
+
+def test_link_targets_are_slash_separated_whatever_the_host():
+    win = _rel(
+        ntpath.join("C:" + ntpath.sep, "ci", "455-CI", "runs", "20261114", "charts"),
+        ntpath.join("C:" + ntpath.sep, "ci", "result"),
+        osp=ntpath,
+    )
+    posix = _rel("/ci/455-CI/runs/20261114/charts", "/ci/result", osp=posixpath)
+    assert win == posix == "../455-CI/runs/20261114/charts"

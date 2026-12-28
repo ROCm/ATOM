@@ -46,6 +46,11 @@ from ci455_report import (
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+def _rel(path, start, osp=os.path):
+    """`path` relative to `start` as a markdown link target: '/'-separated on every OS."""
+    return osp.relpath(path, start).replace(osp.sep, "/")
+
+
 def _rows(path):
     return read_csv(path) if os.path.exists(path) else []
 
@@ -176,7 +181,7 @@ def main(argv=None):
         link = (row.get("link") or "").strip()
         if row.get("action") == "repro" and link and "://" not in link:
             # A repro's path is relative to the data dir, not to the result.
-            link = os.path.relpath(os.path.join(args.data_dir, link), out)
+            link = _rel(os.path.join(args.data_dir, link), out)
             row = {**row, "link": link}
         followups[row["model"]] = row  # the same session rewritten: the last row wins
     os.makedirs(out, exist_ok=True)
@@ -186,8 +191,8 @@ def main(argv=None):
                 day,
                 env,
                 results,
-                os.path.relpath(os.path.join(run_dir, "charts"), out),
-                os.path.relpath(run_dir, out),
+                _rel(os.path.join(run_dir, "charts"), out),
+                _rel(run_dir, out),
                 args.mock,
                 followups,
                 _read(os.path.join(run_dir, "findings.md")),
