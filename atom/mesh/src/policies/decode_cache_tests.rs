@@ -59,23 +59,23 @@ fn prompt_units_are_atoms_prefix_chained_block_hashes() {
 #[test]
 fn a_rank_frees_a_prompt_tail_first_and_evicts_the_oldest_free_unit_first() {
     let (mut lru, now) = (RankLru::new(4), Instant::now());
-    assert!(lru.claim(&[1, 2, 3]));
+    assert!(lru.claim(&[1, 2, 3], &mut Vec::new()));
     assert_eq!((lru.vacant, lru.held.len(), lru.free.len()), (1, 3, 0));
     lru.release(&[1, 2, 3], now);
     let order: Vec<u64> = lru.free.values().map(|(unit, _)| *unit).collect();
     assert_eq!(order, [3, 2, 1]);
     // One never-used unit, then the front of the free list: the prompt's tail.
-    assert!(lru.claim(&[7, 8]));
+    assert!(lru.claim(&[7, 8], &mut Vec::new()));
     assert_eq!(lru.held_prefix(&[1, 2, 3]), 2);
-    assert!(lru.claim(&[9]));
+    assert!(lru.claim(&[9], &mut Vec::new()));
     assert_eq!((lru.held_prefix(&[1, 2, 3]), lru.vacant), (1, 0));
 }
 
 #[test]
 fn units_two_prompts_share_stay_held_until_both_end() {
     let (mut lru, now) = (RankLru::new(16), Instant::now());
-    lru.claim(&[1, 2, 3]);
-    lru.claim(&[1, 2, 4]);
+    lru.claim(&[1, 2, 3], &mut Vec::new());
+    lru.claim(&[1, 2, 4], &mut Vec::new());
     assert_eq!(
         (lru.held[&1].0, lru.held[&2].0, lru.held[&3].0, lru.vacant),
         (2, 2, 1, 12)
@@ -91,9 +91,9 @@ fn units_two_prompts_share_stay_held_until_both_end() {
 #[test]
 fn held_prefix_stops_at_the_first_unit_the_rank_lacks() {
     let (mut lru, now) = (RankLru::new(16), Instant::now());
-    lru.claim(&[1, 2, 3, 4]);
+    lru.claim(&[1, 2, 3, 4], &mut Vec::new());
     lru.release(&[1, 2, 3, 4], now);
-    lru.claim(&[1, 2, 5]);
+    lru.claim(&[1, 2, 5], &mut Vec::new());
     assert_eq!(
         lru.held_prefix(&[1, 2, 3, 4]),
         4,
@@ -107,7 +107,7 @@ fn held_prefix_stops_at_the_first_unit_the_rank_lacks() {
 #[test]
 fn claims_past_the_free_units_over_commit_until_frees_pay_it_back() {
     let (mut lru, now) = (RankLru::new(2), Instant::now());
-    assert!(lru.claim(&[1, 2, 3]));
+    assert!(lru.claim(&[1, 2, 3], &mut Vec::new()));
     assert_eq!(lru.vacant, -1);
     lru.release(&[1, 2, 3], now);
     assert_eq!((lru.vacant, lru.free_units()), (0, 2));
@@ -121,9 +121,9 @@ fn claims_past_the_free_units_over_commit_until_frees_pay_it_back() {
 #[test]
 fn an_over_commit_past_the_capacity_resets_the_rank() {
     let mut lru = RankLru::new(2);
-    assert!(lru.claim(&[1, 2, 3, 4]));
+    assert!(lru.claim(&[1, 2, 3, 4], &mut Vec::new()));
     assert_eq!(lru.vacant, -2);
-    assert!(!lru.claim(&[5]));
+    assert!(!lru.claim(&[5], &mut Vec::new()));
     assert_eq!(
         (lru.vacant, lru.held.len(), lru.epoch, lru.claimed_total),
         (2, 0, 1, 0)
@@ -289,6 +289,39 @@ fn an_unsent_claim_dropped_last_leaves_a_cached_prefix_cached() {
     assert_eq!(units_held(&model, &workers[0], &units), (0, 0));
     let (instance, _) = model.instance(&workers[0]).unwrap();
     assert_eq!(instance.ranks[0].lock().vacant, 8);
+}
+
+#[test]
+fn an_unsent_lease_dropped_leaves_the_free_cache_as_it_was() {
+    let cfg = DpSessionCacheConfig {
+        unit_tokens: 1,
+        ..Default::default()
+    };
+    let model = DecodeCacheModel::new(cfg);
+    let workers = ranks(1, 32, 4);
+    let lease = |tokens: &[u32]| {
+        let mut lease = model.lease(tokens, &workers[0]).unwrap();
+        lease.claim(0);
+        lease
+    };
+    let snapshot = || {
+        let (instance, _) = model.instance(&workers[0]).unwrap();
+        let lru = instance.ranks[0].lock();
+        let free: Vec<_> = lru.free.iter().map(|(seq, entry)| (*seq, *entry)).collect();
+        (free, lru.free_of.clone(), lru.held.len(), lru.vacant)
+    };
+    // A warm rank: four free cached units, none vacant.
+    let mut warm = lease(&[1, 2, 3, 4]);
+    warm.sent();
+    drop(warm);
+    let before = snapshot();
+    assert_eq!((before.0.len(), before.3), (4, 0));
+    // Reclaims two warm units and evicts the other two for its new ones, never sent.
+    drop(lease(&[1, 2, 7, 8]));
+    assert_eq!(snapshot(), before);
+    // Over-commits past the free units too.
+    drop(lease(&[9, 10, 11, 12, 13, 14]));
+    assert_eq!(snapshot(), before);
 }
 
 #[test]

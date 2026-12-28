@@ -39,6 +39,10 @@ impl Hasher for UnitHasher {
 
 type UnitMap<V> = HashMap<u64, V, BuildHasherDefault<UnitHasher>>;
 
+/// Free units a claim took (reclaimed or evicted), each with its place in `free` and when it
+/// was freed, so a claim never sent puts them back as they were.
+type Taken = Vec<(u64, u64, Instant)>;
+
 /// The full `unit_tokens`-token units of `tokens`, each its prefix-chained hash.
 pub(crate) fn prompt_units(tokens: &[u32], unit_tokens: usize) -> Arc<[u64]> {
     let hashes = block_hashes(tokens, unit_tokens);
@@ -93,20 +97,22 @@ impl RankLru {
             .count()
     }
 
-    /// Evicts up to `count` free units from the front; returns how many it could not.
-    fn evict(&mut self, count: usize) -> usize {
+    /// Evicts up to `count` free units from the front into `taken`; returns how many it
+    /// could not.
+    fn evict(&mut self, count: usize, taken: &mut Taken) -> usize {
         for left in (1..=count).rev() {
-            let Some((_, (unit, _))) = self.free.pop_first() else {
+            let Some((seq, (unit, freed))) = self.free.pop_first() else {
                 return left;
             };
             self.free_of.remove(&unit);
+            taken.push((seq, unit, freed));
         }
         0
     }
 
-    /// Holds `units` for a request; false when the claim over-committed the rank past its
-    /// capacity and reset it.
-    fn claim(&mut self, units: &[u64]) -> bool {
+    /// Holds `units` for a request, recording the free units it takes in `taken`; false when
+    /// the claim over-committed the rank past its capacity and reset it.
+    fn claim(&mut self, units: &[u64], taken: &mut Taken) -> bool {
         let mut new = 0;
         for &unit in units {
             if let Some((count, _)) = self.held.get_mut(&unit) {
@@ -114,7 +120,10 @@ impl RankLru {
                 continue;
             }
             let cached = match self.free_of.remove(&unit) {
-                Some(seq) => self.free.remove(&seq).is_some(),
+                Some(seq) => self.free.remove(&seq).is_some_and(|(_, freed)| {
+                    taken.push((seq, unit, freed));
+                    true
+                }),
                 None => {
                     new += 1;
                     false
@@ -124,7 +133,7 @@ impl RankLru {
         }
         let take = new.min(self.vacant.max(0) as usize);
         self.vacant -= take as isize;
-        let short = self.evict(new - take);
+        let short = self.evict(new - take, taken);
         self.vacant -= short as isize;
         if self.vacant < -(self.capacity as isize) {
             self.reset();
@@ -146,12 +155,32 @@ impl RankLru {
     /// Frees `units` of an ended request, last unit first, so its tail is evicted first.
     fn release(&mut self, units: &[u64], now: Instant) {
         self.unhold(units, now, false);
+        self.repay();
     }
 
     /// Takes back the claim of `units` by a request that was never sent: its units held by
-    /// no one else leave the rank unless the rank cached them anyway.
-    fn abandon(&mut self, units: &[u64], now: Instant) {
+    /// no one else leave the rank unless the rank cached them anyway, and the free units
+    /// it `taken` go back to their places unless another request holds or refreshed them.
+    fn abandon(&mut self, units: &[u64], now: Instant, taken: &[(u64, u64, Instant)]) {
+        let fresh = self.next_seq;
         self.unhold(units, now, true);
+        for &(seq, unit, freed) in taken {
+            if self.held.contains_key(&unit) {
+                continue;
+            }
+            match self.free_of.get(&unit).copied() {
+                // Freed again by this abandon: back to its old place.
+                Some(moved) if moved >= fresh => {
+                    self.free.remove(&moved);
+                }
+                // Freed since by a sent request: its newer place stands.
+                Some(_) => continue,
+                None => self.vacant -= 1,
+            }
+            self.free_of.insert(unit, seq);
+            self.free.insert(seq, (unit, freed));
+        }
+        self.repay();
     }
 
     fn unhold(&mut self, units: &[u64], now: Instant, abandoned: bool) {
@@ -172,9 +201,13 @@ impl RankLru {
                 None => {}
             }
         }
+    }
+
+    /// Evicts free units for what claims over-committed.
+    fn repay(&mut self) {
         if self.vacant < 0 {
             let owed = self.vacant.unsigned_abs();
-            self.vacant += (owed - self.evict(owed)) as isize;
+            self.vacant += (owed - self.evict(owed, &mut Vec::new())) as isize;
         }
     }
 
@@ -261,13 +294,14 @@ impl InstanceCache {
         (self.ranks[rank].lock().held_prefix(units) * unit).min(prompt_len)
     }
 
-    /// Claims `units` on `rank`; returns the rank's epoch the claim belongs to (a stale
-    /// one when the claim reset the rank, so its release frees nothing).
-    fn claim(&self, rank: usize, units: &[u64]) -> u64 {
+    /// Claims `units` on `rank`, recording the free units it takes in `taken`; returns the
+    /// rank's epoch the claim belongs to (a stale one when the claim reset the rank, so its
+    /// release frees nothing).
+    fn claim(&self, rank: usize, units: &[u64], taken: &mut Taken) -> u64 {
         let now = Instant::now();
         let mut lru = self.ranks[rank].lock();
         let epoch = lru.epoch;
-        let kept = lru.claim(units);
+        let kept = lru.claim(units, taken);
         let (free, held, horizon) = (lru.free_units(), lru.held.len(), lru.horizon_seconds(now));
         drop(lru);
         if !kept {
@@ -301,10 +335,10 @@ impl InstanceCache {
         }
     }
 
-    fn abandon(&self, rank: usize, units: &[u64], epoch: u64) {
+    fn abandon(&self, rank: usize, units: &[u64], epoch: u64, taken: &[(u64, u64, Instant)]) {
         let mut lru = self.ranks[rank].lock();
         if lru.epoch == epoch {
-            lru.abandon(units, Instant::now());
+            lru.abandon(units, Instant::now(), taken);
         }
     }
 
@@ -350,6 +384,8 @@ pub struct CacheLease {
     /// The request reached its decode: its claim ends cached and counts toward trust. One
     /// never sent is taken back as if it never was.
     sent: bool,
+    /// The free units the claim took, kept until it is sent.
+    taken: Taken,
 }
 
 impl std::fmt::Debug for CacheLease {
@@ -375,9 +411,10 @@ impl CacheLease {
             return;
         }
         self.release();
-        let epoch = self.instance.claim(rank, &self.units);
+        let epoch = self.instance.claim(rank, &self.units, &mut self.taken);
         self.claimed = Some((rank, epoch));
         if self.sent {
+            self.taken.clear();
             self.instance.count_sent(rank, &self.units, epoch);
         }
     }
@@ -392,6 +429,7 @@ impl CacheLease {
         if std::mem::replace(&mut self.sent, true) {
             return;
         }
+        self.taken = Vec::new();
         if let Some((rank, epoch)) = self.claimed {
             self.instance.count_sent(rank, &self.units, epoch);
         }
@@ -403,7 +441,8 @@ impl CacheLease {
                 self.instance
                     .release(rank, &self.units, epoch, Instant::now());
             } else {
-                self.instance.abandon(rank, &self.units, epoch);
+                let taken = std::mem::take(&mut self.taken);
+                self.instance.abandon(rank, &self.units, epoch, &taken);
             }
         }
     }
@@ -521,6 +560,7 @@ impl DecodeCacheModel {
             units: self.units(tokens),
             claimed: None,
             sent: false,
+            taken: Vec::new(),
         })
     }
 
