@@ -230,6 +230,7 @@ def initialize_dummy_weights(model: nn.Module, mode: str) -> None:
     - fp8 packed weight               -> 1.0
     - fp4x2 packed weight (uint8-view) -> ``_FP4_UNIT_BYTE`` (each fp4 = 1.0)
     - e8m0 (uint8) block scale        -> ``_E8M0_UNIT_CODE`` (= 2^-4)
+    - marked ``zero_until_synced`` (a LoRA factor) -> 0.0, before any of these
 
     Quantized weights are filled with a *constant* magnitude (not a true random
     distribution), so the effective weights survive the shuffle/swizzle in each
