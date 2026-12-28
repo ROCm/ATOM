@@ -377,8 +377,6 @@ class DFlash2SamplingBinding:
     probabilities: torch.Tensor
     token_ids: torch.Tensor
     candidate_slots: torch.Tensor
-    rows: torch.Tensor
-    previous_slots: torch.Tensor
     draw_position_offsets: torch.Tensor
     q_store: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     q_row_base: torch.Tensor | None = None
@@ -412,8 +410,6 @@ class DFlash2SamplingBinding:
             candidate_slots=torch.empty(
                 batch, length, dtype=torch.int32, device=device
             ),
-            rows=torch.arange(batch, dtype=torch.long, device=device),
-            previous_slots=torch.empty(batch, dtype=torch.long, device=device),
             draw_position_offsets=torch.arange(
                 1, length + 1, dtype=torch.int64, device=device
             ),
@@ -460,121 +456,27 @@ class DFlash2SamplingBinding:
                 f"DFlash2 candidate storage is {tuple(self.candidate_ids.shape)}, "
                 f"got {tuple(candidate_ids.shape)}"
             )
-        rows = self.rows[:batch]
-        previous_slots = self.previous_slots[:batch]
         token_ids = self.token_ids[:batch, :length]
         candidate_slots = self.candidate_slots[:batch, :length]
-        if candidate_ids.is_cuda:
-            _dflash2_path(candidate_ids, edge_scores, token_ids, candidate_slots, self)
-            return CandidatePath(token_ids, candidate_slots)
-        temperatures = self.temperatures[:batch]
-        self.candidate_ids[:batch].copy_(candidate_ids)
-        previous_slots.zero_()
-        sampled_rows = (
-            torch.ones(batch, dtype=torch.bool, device=candidate_ids.device)
-            if self.q_row_base is None
-            else self.q_row_base[:batch] >= 0
-        )
-        for step in range(length):
-            logits = edge_scores[rows, step, previous_slots].float()
-            self.edge_logits[:batch, step].copy_(logits)
-            torch.softmax(
-                logits / temperatures[:, None],
-                dim=-1,
-                out=self.probabilities[:batch, step],
-            )
-            _dflash2_philox_select(
-                self.probabilities[:batch, step],
-                candidate_ids[:, step],
-                self.noise_stream_ids[:batch],
-                self.draw_counter_positions[:batch, step],
-                candidate_slots[:, step],
-            )
-            chosen = candidate_slots[:, step].long()
-            chosen = torch.where(sampled_rows, chosen, logits.argmax(dim=-1))
-            candidate_slots[:, step].copy_(chosen)
-            token_ids[:, step].copy_(candidate_ids[rows, step, chosen])
-            previous_slots.copy_(chosen)
-            if self.q_store is not None:
-                ids, probs, meta = self.q_store
-                sorted_ids, order = torch.sort(candidate_ids[:, step], dim=-1)
-                sorted_probs = torch.gather(
-                    self.probabilities[:batch, step], dim=-1, index=order
-                )
-                emitted = token_ids[:, step, None].to(sorted_ids.dtype)
-                sorted_slot = (sorted_ids == emitted).to(torch.int32).argmax(dim=-1)
-                sink = self.q_sink_base + rows * length + step
-                q_rows = torch.where(
-                    sampled_rows, self.q_row_base[:batch] + step, sink
-                ).long()
-                ids.index_copy_(0, q_rows, sorted_ids.to(torch.int32))
-                probs.index_copy_(0, q_rows, sorted_probs)
-                stored_n = torch.where(
-                    sampled_rows,
-                    torch.full_like(previous_slots, top_k),
-                    torch.zeros_like(previous_slots),
-                ).to(torch.int32)
-                meta.index_copy_(
-                    0,
-                    q_rows,
-                    torch.stack((stored_n, sorted_slot.to(torch.int32)), dim=-1),
-                )
+        if not candidate_ids.is_cuda:
+            raise RuntimeError("DFlash2 sampling requires a CUDA/ROCm tensor")
+        _dflash2_path(candidate_ids, edge_scores, token_ids, candidate_slots, self)
         return CandidatePath(token_ids, candidate_slots)
 
 
 def select_candidate_path(
-    candidate_ids: torch.Tensor,
-    edge_scores: torch.Tensor,
-    *,
-    greedy: bool,
-    uniforms: torch.Tensor | None = None,
-    temperature: float | torch.Tensor = 1.0,
+    candidate_ids: torch.Tensor, edge_scores: torch.Tensor
 ) -> CandidatePath:
-    """Trace one coherent path, indexing each row by the prior chosen slot."""
+    """Trace the greedy path, indexing each row by the prior chosen slot."""
     batch, length, top_k = candidate_ids.shape
     if edge_scores.shape != (batch, length, top_k, top_k):
         raise ValueError(
             "edge_scores must have shape "
             f"{(batch, length, top_k, top_k)}, got {tuple(edge_scores.shape)}"
         )
-    if greedy and edge_scores.is_cuda:
-        token_ids = candidate_ids.new_empty((batch, length))
-        slots = candidate_ids.new_empty((batch, length))
-        _dflash2_path(candidate_ids, edge_scores, token_ids, slots)
-        return CandidatePath(token_ids, slots)
-    if not greedy and uniforms is None:
-        uniforms = torch.rand(
-            batch, length, device=edge_scores.device, dtype=torch.float32
-        )
+    if not edge_scores.is_cuda:
+        raise RuntimeError("DFlash2 path selection requires a CUDA/ROCm tensor")
     token_ids = candidate_ids.new_empty((batch, length))
     slots = candidate_ids.new_empty((batch, length))
-    previous = torch.zeros(batch, dtype=torch.long, device=candidate_ids.device)
-    rows = torch.arange(batch, device=candidate_ids.device)
-    for step in range(length):
-        logits = edge_scores[rows, step, previous].float()
-        if greedy:
-            chosen = logits.argmax(dim=-1)
-        else:
-            if isinstance(temperature, (float, int)) or temperature.ndim == 0:
-                step_temperature = temperature
-            elif temperature.shape == (batch,):
-                step_temperature = temperature[:, None]
-            elif temperature.shape in ((batch, 1), (batch, length)):
-                step_temperature = temperature[:, min(step, temperature.shape[1] - 1)]
-                step_temperature = step_temperature[:, None]
-            else:
-                raise ValueError(
-                    "temperature must be scalar, [B], [B, 1], or [B, L], got "
-                    f"{tuple(temperature.shape)} for B={batch}, L={length}"
-                )
-            probabilities = torch.softmax(logits / step_temperature, dim=-1)
-            chosen = torch.searchsorted(
-                probabilities.cumsum(dim=-1),
-                uniforms[:, step, None].contiguous(),
-                right=False,
-            ).squeeze(-1)
-            chosen.clamp_max_(top_k - 1)
-        slots[:, step] = chosen
-        token_ids[:, step] = candidate_ids[rows, step, chosen]
-        previous = chosen
+    _dflash2_path(candidate_ids, edge_scores, token_ids, slots)
     return CandidatePath(token_ids, slots)

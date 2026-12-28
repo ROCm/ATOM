@@ -40,26 +40,6 @@ _OUT_IDS = 0  # ids int64 and logits fp32, two [rows, K]
 _OUT_PAIRS = 1  # [rows, K, 2] fp32 (logit, id bits)
 
 
-def _cpu_topk(values: torch.Tensor, ids: torch.Tensor, top_k: int):
-    """Reference ordering for the CPU lane: non-NaN logit descending, then
-    global id ascending; NaNs sort strictly below ``-inf``."""
-    order = torch.argsort(ids.expand_as(values), dim=-1, stable=True)
-    values = values.float()
-    values = torch.where(values == 0, values.new_zeros(()), values)
-    values = torch.gather(values, -1, order)
-    ids = torch.gather(ids.expand_as(values), -1, order)
-    nan = torch.isnan(values)
-    by_value = torch.argsort(
-        values.masked_fill(nan, -torch.inf), dim=-1, descending=True, stable=True
-    )
-    values, ids, nan = (torch.gather(t, -1, by_value) for t in (values, ids, nan))
-    by_nan = torch.argsort(nan.to(torch.int8), dim=-1, stable=True)
-    return (
-        torch.gather(ids, -1, by_nan)[..., :top_k],
-        torch.gather(values, -1, by_nan)[..., :top_k],
-    )
-
-
 @triton.jit
 def _vocab_key(x, gid, valid):
     """One int64 that orders like (x descending, gid ascending); 0 if not
@@ -208,16 +188,7 @@ def local_topk(
     if vocab_start + width > MAX_VOCAB:
         raise ValueError(f"vocab top-k packs ids below {MAX_VOCAB}")
     if not logits.is_cuda:
-        ids = torch.arange(
-            vocab_start, vocab_start + width, dtype=torch.int64, device=logits.device
-        )
-        values = logits.float().masked_fill(ids >= num_embeddings, torch.nan)
-        selected_ids, selected = _cpu_topk(values, ids, top_k)
-        if not pairs:
-            return selected_ids, selected
-        return torch.stack(
-            (selected, selected_ids.to(torch.int32).view(torch.float32)), dim=-1
-        )
+        raise RuntimeError("vocab top-k requires a CUDA/ROCm tensor")
     block_t = triton.next_power_of_2(top_k)
     tile = max(block_t, min(TILE, triton.next_power_of_2(width)))
     tiles = triton.cdiv(width, tile)
@@ -258,16 +229,7 @@ def merge_gathered_topk(gathered: torch.Tensor, world: int, top_k: int):
     if gathered.dtype != torch.float32 or not gathered.is_contiguous():
         raise ValueError("gathered vocab top-k pairs must be contiguous fp32")
     if not gathered.is_cuda:
-        sources = gathered.view(world, rows, top_k, 2).permute(1, 0, 2, 3)
-        values = sources[..., 0].reshape(rows, world * top_k)
-        ids = (
-            sources[..., 1]
-            .contiguous()
-            .view(torch.int32)
-            .to(torch.int64)
-            .reshape(rows, world * top_k)
-        )
-        return _cpu_topk(values, ids, top_k)
+        raise RuntimeError("vocab top-k merge requires a CUDA/ROCm tensor")
     return _merge(
         gathered, rows * top_k, top_k, rows, top_k, world * top_k, top_k, True, _OUT_IDS
     )

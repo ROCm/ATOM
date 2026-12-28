@@ -20,6 +20,7 @@ from tests.dflash2_profile_fixtures import (
     checkpoint_weight_names,
     load_draft_checkpoint,
 )
+from tests.dflash2_reference import install_cpu_references
 
 _LOAD = None
 
@@ -31,8 +32,15 @@ def _stubbed_atom():
     same module objects a test patches, and a test's own `from atom... import`
     resolves inside the same import."""
     global _LOAD
-    with atom_without_aiter() as load:
+    with atom_without_aiter() as load, pytest.MonkeyPatch.context() as patch:
         _LOAD = load
+        # The product's selector takes CUDA tensors; a CPU test walks the
+        # lattice with the tests' reference.
+        install_cpu_references(
+            patch,
+            load("atom.models.dflash2.selector"),
+            load("atom.models.dflash2.model"),
+        )
         yield
     _LOAD = None
 

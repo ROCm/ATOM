@@ -9,6 +9,8 @@ import pytest
 import torch
 from aiter_stub import atom_under_stubs
 
+from tests.dflash2_reference import install_cpu_references
+
 
 def _state(*, max_num_seqs=3, top_k=16, metadata_buffers=None):
     with atom_under_stubs() as load:
@@ -227,6 +229,7 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
         out.copy_(chosen.to(torch.int32))
 
     monkeypatch.setattr(selector, "_dflash2_philox_select", full_stream_boundary)
+    install_cpu_references(monkeypatch, selector)
     proposer = SimpleNamespace(
         config=SimpleNamespace(max_num_seqs=4),
         draft_tokens_per_seq=7,

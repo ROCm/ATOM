@@ -441,7 +441,7 @@ class DFlash2Model(DSparkDraftModel):
         )
         binding = self.dflash2_sampling
         if greedy or binding is None:
-            path = select_candidate_path(candidate_ids, edges, greedy=True)
+            path = select_candidate_path(candidate_ids, edges)
         else:
             path = binding.sample_and_publish(candidate_ids, edges)
         return path.token_ids.to(torch.int32), None

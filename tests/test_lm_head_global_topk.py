@@ -11,6 +11,8 @@ import torch
 from aiter_stub import atom_under_stubs
 from torch import nn
 
+from tests.dflash2_reference import local_topk, merge_gathered_topk
+
 
 def _stable_topk_select(
     values,
@@ -193,31 +195,25 @@ def test_qwen_topk16_tp1_preserves_low_id_ties(monkeypatch):
 
 
 def test_cpu_vocab_topk_matches_transport_semantics_for_special_values():
-    with atom_under_stubs() as load:
-        vocab_topk = load("atom.model_ops.vocab_topk")
-
     shards = [
         torch.tensor([[0.0, -0.0, -torch.inf, torch.nan, 4.0]]),
         torch.tensor([[4.0, 4.0, -torch.inf, torch.nan, 99.0]]),
     ]
     true_vocab = 9  # rank 1's final 99 is padding
     pairs = [
-        vocab_topk.local_topk(shard, 4, rank * 5, true_vocab, True)
+        local_topk(shard, 4, rank * 5, true_vocab, True)
         for rank, shard in enumerate(shards)
     ]
     gathered = torch.cat(pairs, dim=0)
-    ids, values = vocab_topk.merge_gathered_topk(gathered, 2, 4)
+    ids, values = merge_gathered_topk(gathered, 2, 4)
 
     assert ids.tolist() == [[4, 5, 6, 0]]
     assert values.tolist() == [[4.0, 4.0, 4.0, 0.0]]
 
 
 def test_cpu_vocab_topk_canonicalizes_negative_zero_value_and_tie():
-    with atom_under_stubs() as load:
-        vocab_topk = load("atom.model_ops.vocab_topk")
-
     logits = torch.tensor([[-0.0, 0.0, -1.0]], dtype=torch.float32)
-    ids, values = vocab_topk.local_topk(logits, 2, 7, 10, False)
+    ids, values = local_topk(logits, 2, 7, 10, False)
 
     assert ids.tolist() == [[7, 8]]
     assert values.tolist() == [[0.0, 0.0]]
