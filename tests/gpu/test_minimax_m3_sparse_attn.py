@@ -3,11 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Empty and fully masked blocks in MiniMax M3 Triton sparse attention."""
 
+import pytest
 import torch
 
 from atom.model_ops.minimax_m3.sparse_attn import (
     minimax_m3_sparse_attn,
     minimax_m3_sparse_attn_decode,
+)
+from atom.plugin.sglang.attention_backend.minimax_m3_sparse import (
+    minimax_m3_sparse_attn_decode_split_kv,
+    minimax_m3_sparse_attn_split_kv,
 )
 
 
@@ -25,13 +30,16 @@ def _inputs(rows):
     return q, kv, torch.full_like(q, float("nan"))
 
 
-def test_prefill_masked_blocks_and_empty_selection():
+@pytest.mark.parametrize("split_kv", [False, True], ids=["packed", "split"])
+def test_prefill_masked_blocks_and_empty_selection(split_kv):
     # Positions 124..128. Block 1 becomes visible only on the last row.
     q, kv, out = _inputs(5)
     topk = _i32([[[1, 0], [0, 1], [1, -1], [-1, -1], [1, -1]]])
-    minimax_m3_sparse_attn(
+    attend = minimax_m3_sparse_attn_split_kv if split_kv else minimax_m3_sparse_attn
+    cache = (kv[:, 0], kv[:, 1]) if split_kv else (kv,)
+    attend(
         q,
-        kv,
+        *cache,
         topk,
         _i32([[0, 1]]),
         cu_seqlens_q=_i32([0, 5]),
@@ -46,13 +54,20 @@ def test_prefill_masked_blocks_and_empty_selection():
     torch.testing.assert_close(out, expected[:, None, None].expand_as(out))
 
 
-def test_decode_empty_and_nonempty_chunks():
+@pytest.mark.parametrize("split_kv", [False, True], ids=["packed", "split"])
+def test_decode_empty_and_nonempty_chunks(split_kv):
     # Two chunks per row. The last row averages 128 values of 0.5 and 64 of 2.
     q, kv, out = _inputs(4)
     topk = _i32([[[-1, -1], [0, -1], [1, 0], [0, 1]]])
-    minimax_m3_sparse_attn_decode(
+    attend = (
+        minimax_m3_sparse_attn_decode_split_kv
+        if split_kv
+        else minimax_m3_sparse_attn_decode
+    )
+    cache = (kv[:, 0], kv[:, 1]) if split_kv else (kv,)
+    attend(
         q,
-        kv,
+        *cache,
         topk,
         _i32([[0, 1]] * 4),
         seq_lens=_i32([0, 128, 128, 192]),

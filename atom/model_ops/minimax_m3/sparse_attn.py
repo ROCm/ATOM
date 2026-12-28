@@ -31,6 +31,7 @@ from atom.model_ops.minimax_m3.index_topk import (
     flydsl_ops,
 )
 from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_row_positions
+from atom.model_ops.minimax_m3.sparse_softmax import softmax_shift, sparse_softmax_step
 from atom.utils.forward_context import get_forward_context
 
 # Page-16 SHUFFLE layout for the AITER paged-attention path. The KV
@@ -408,25 +409,6 @@ def _sparse_pa_ran_on_asm(
 # ---------------------------------------------------------------------------
 # GQA block-sparse attention. BLOCK_SIZE_K == 128, matching one selected block.
 # ---------------------------------------------------------------------------
-@triton.jit
-def _softmax_shift(x):
-    # Subtract a finite shift even when every score is -inf. Keep the actual
-    # maximum at -inf so a later block can establish a negative maximum.
-    return tl.where(x == float("-inf"), 0.0, x)
-
-
-@triton.jit
-def _sparse_softmax_step(qk, m_i, lse_i):
-    m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-    shift = _softmax_shift(m_ij)
-    p = tl.exp2(qk - shift[:, None])
-    alpha = tl.exp2(m_i - shift)
-    denom = tl.exp2(lse_i - shift) + tl.sum(p, axis=1)
-    # A nonempty row has at least one unit weight. An empty one keeps lse=-inf.
-    lse_ij = m_ij + tl.log2(tl.maximum(denom, 1.0))
-    return p, alpha, m_ij, lse_ij
-
-
 @triton.heuristics(
     {
         "BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"]),
@@ -552,7 +534,7 @@ def _gqa_sparse_fwd_kernel(
             qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
             qk += tl.dot(q, k) * sm_scale_log2e
             qk += tl.where(pos_mask[None, :], 0, float("-inf"))
-            p, alpha, m_i, lse_i = _sparse_softmax_step(qk, m_i, lse_i)
+            p, alpha, m_i, lse_i = sparse_softmax_step(qk, m_i, lse_i)
             acc_o = acc_o * alpha[:, None]
             v = tl.load(
                 kv_cache_ptr
@@ -567,7 +549,7 @@ def _gqa_sparse_fwd_kernel(
             if FP8_KV_CACHE:
                 v = v.to(q.dtype)
             acc_o += tl.dot(p.to(v.dtype), v)
-        acc_o = acc_o * tl.exp2(m_i - _softmax_shift(lse_i))[:, None]
+        acc_o = acc_o * tl.exp2(m_i - softmax_shift(lse_i))[:, None]
         acc_o = tl.reshape(acc_o, BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D)
         _o_ptrs_0 = (pid_q_j * BLOCK_SIZE_Q) + tl.arange(0, BLOCK_SIZE_Q)
         _o_ptrs_1 = (0) + tl.arange(0, BLOCK_SIZE_H)
@@ -705,7 +687,7 @@ def _gqa_sparse_decode_kernel(
         qk = tl.zeros((BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
         qk += tl.where(pos_mask[None, :], 0, float("-inf"))
         qk += tl.dot(q, k) * sm_scale_log2e
-        p, alpha, m_i, lse_i = _sparse_softmax_step(qk, m_i, lse_i)
+        p, alpha, m_i, lse_i = sparse_softmax_step(qk, m_i, lse_i)
         acc_o = acc_o * alpha[:, None]
         v = tl.load(
             kv_cache_ptr
@@ -721,7 +703,7 @@ def _gqa_sparse_decode_kernel(
             v = v.to(q.dtype)
         acc_o += tl.dot(p.to(v.dtype), v)
     # Empty chunks keep lse_i = -inf and contribute zero in the merge.
-    acc_o = acc_o * tl.exp2(m_i - _softmax_shift(lse_i))[:, None]
+    acc_o = acc_o * tl.exp2(m_i - softmax_shift(lse_i))[:, None]
     _o_ptrs_0 = (0) + tl.arange(0, BLOCK_SIZE_H)
     _o_ptrs_1 = (0) + tl.arange(0, BLOCK_SIZE_D)
     tl.store(
@@ -787,7 +769,7 @@ def _merge_topk_attn_out_kernel(
     )
     lse = tl.load(lse_ptrs)  # empty chunks contribute -inf -> weight 0
     lse_max = tl.max(lse, axis=0)
-    weights = tl.exp2(lse - _softmax_shift(lse_max))
+    weights = tl.exp2(lse - softmax_shift(lse_max))
     # Only an all-empty row has no unit weight. Leave its weights at zero.
     weights = weights / tl.maximum(tl.sum(weights, axis=0), 1.0)
     o_merged = tl.sum(o * weights[:, None], axis=0)
