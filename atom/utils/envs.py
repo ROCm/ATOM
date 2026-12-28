@@ -1855,7 +1855,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ATOM_MNS_SOFT hold one, unless the waiting queue escapes it (oldest wait,
     # queue depth, or every running request decoded far enough); then admission
     # runs up to --max-num-seqs. ATOM_MNS_SOFT2 / ATOM_MNS_ESCAPE2_WAIT_MS add a
-    # second tier the first escape stops at.
+    # second tier the first escape stops at. The 800 ms / depth 3 defaults are
+    # provisional: no serving load has measured them yet.
     "ATOM_MNS_SOFT": lambda: int(os.getenv("ATOM_MNS_SOFT", "0")),
     "ATOM_MNS_ESCAPE_WAIT_MS": lambda: float(
         os.getenv("ATOM_MNS_ESCAPE_WAIT_MS", "800")

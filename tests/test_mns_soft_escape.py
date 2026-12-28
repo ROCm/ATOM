@@ -6,10 +6,13 @@ waiting queue escapes it (oldest wait, queue depth, or every running request
 decoded far enough); off by default."""
 
 import time
+from types import SimpleNamespace
 
 import pytest
 from conftest import MockConfig
 
+from atom.kv_transfer.offload.load_wait import load_wait_tradeoff
+from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import Sequence
 
@@ -112,7 +115,9 @@ def test_depth_escape_opens_the_fourth_seat(monkeypatch):
     waiters = _fresh(seq(4, 900), seq(4, 1000))
     got = admit(sched, *waiters)
     assert waiters[0].id in got and waiters[1].id not in got  # 4 = max_num_seqs
-    assert sched.soft_seat_cap.stats["escapes"] == 1
+    stats = sched.soft_seat_cap.stats
+    assert stats["escapes"] == 1 and stats["passes_escaped"] == 2  # depth 3, 2
+    assert stats["blocks"] == 0  # stopped at --max-num-seqs, not the soft cap
 
 
 def test_soft_cap_at_or_above_max_is_off(monkeypatch):
@@ -267,10 +272,10 @@ def test_a_refused_admission_is_not_counted(monkeypatch):
     _soft(monkeypatch, soft=1, wait_ms=800, depth=0)
     sched = scheduler(max_num_seqs=2)
     _running_one(sched)
-    real, refusals = sched._allocate_admitted_prefill, [False, False]
-    sched._allocate_admitted_prefill = lambda *a: (
-        refusals.pop() if refusals else real(*a)
-    )
+    # The pool's own refusal after the probe said it fits (a small pool makes
+    # the probe refuse instead, so the request would never be admitted).
+    real, refusals = sched.block_manager.allocate, [False, False]
+    sched.block_manager.allocate = lambda *a: (refusals.pop() if refusals else real(*a))
     old = seq(4, 500)
     old.arrive_time = time.time() - 1.0
     assert old.id not in admit(sched, old)
@@ -326,6 +331,11 @@ def test_startup_line_says_never_past_tier2_at_wait_zero(monkeypatch, caplog):
     [
         ({"enable_rapidserve": True}, "--enable-rapidserve"),
         (
+            {"parallel_config": SimpleNamespace(data_parallel_size=2)},
+            "data parallelism",
+        ),
+        ({"pipeline_parallel_size": 2}, "pipeline parallelism"),
+        (
             {"kv_transfer_config": {"kv_connector": "mooncake", "kv_role": "kv_both"}},
             "prefill/decode disaggregation",
         ),
@@ -335,3 +345,115 @@ def test_refuses_a_server_it_does_not_apply_to(monkeypatch, config, what):
     _soft(monkeypatch, soft=1)
     with pytest.raises(ValueError, match=f"ATOM_MNS_SOFT does not apply with {what}"):
         scheduler(max_num_seqs=2, **config)
+
+
+@pytest.mark.parametrize(
+    "config, env",
+    [
+        ({"enable_mixed_prefill_decode": True}, {}),
+        (
+            {},
+            {
+                "ATOM_PREFILL_SHORT_FIRST_ROWS": "8",
+                "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS": "16",
+            },
+        ),
+        (
+            {"parallel_config": SimpleNamespace(data_parallel_size=1)},
+            {"ATOM_SCHED_SHORTEST_FIRST_AGE_S": "30"},
+        ),
+        ({"scheduler_delay_factor": 0.5}, {}),
+    ],
+)
+def test_soft_cap_holds_beside_the_other_admission_switches(monkeypatch, config, env):
+    _soft(monkeypatch)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    sched = scheduler(max_num_seqs=4, **config)
+    three = _fresh(*(seq(4, 10 + 100 * i) for i in range(3)))
+    for s in three:
+        sched.add(s)
+    for _ in range(4):  # the delay factor may hold a pass
+        sched.schedule()
+    assert len(sched.running) == 3
+    (fourth,) = _fresh(seq(4, 900))
+    sched.add(fourth)
+    for _ in range(4):
+        sched.schedule()
+    assert fourth in sched.waiting and len(sched.running) == 3
+
+
+def test_the_seat_cap_is_read_once_per_step(monkeypatch):
+    """The admit policy's free slots, its probe and Phase 2 share one reading."""
+    _soft(monkeypatch)
+    sched = scheduler(max_num_seqs=4)
+    sched.prefill_delayer = SimpleNamespace(
+        protects_decode=lambda count: False,
+        max_queue_ms=None,
+        should_allow_prefill=lambda **kw: PrefillDecision(
+            allow=True, prefillable_ranks=1
+        ),
+    )
+    calls = []
+    real = sched.soft_seat_cap.seat_cap
+    sched.soft_seat_cap.seat_cap = lambda *a: calls.append(1) or real(*a)
+    assert len(admit(sched, *_fresh(*(seq(4, 10 + 100 * i) for i in range(3))))) == 3
+    assert len(calls) == 1
+    admit(sched, *_fresh(seq(4, 900)))
+    assert len(calls) == 2
+
+
+def test_the_depth_escape_reads_only_depth_entries(monkeypatch):
+    _soft(monkeypatch, wait_ms=0, depth=3)
+    cap = scheduler(max_num_seqs=4).soft_seat_cap
+
+    class Unread:
+        @property
+        def status(self):
+            raise AssertionError("read past the depth")
+
+    waiting = [*_fresh(*(seq(4, 10 + 100 * i) for i in range(3))), Unread()]
+    assert cap.seat_cap(waiting, []) == (4, "depth")
+
+
+def test_the_admit_policy_is_told_the_seats_the_soft_cap_leaves(monkeypatch):
+    _soft(monkeypatch, soft=2, wait_ms=0, depth=0)
+    sched = scheduler(max_num_seqs=4)
+    _running_one(sched)
+    seen = []
+    sched.prefill_delayer = SimpleNamespace(
+        protects_decode=lambda count: False,
+        max_queue_ms=None,
+        should_allow_prefill=lambda **kw: seen.append(kw)
+        or PrefillDecision(allow=False, prefillable_ranks=0),
+    )
+    for s in _fresh(seq(4, 500), seq(4, 900)):
+        sched.add(s)
+    sched.schedule()
+    assert seen[0]["free_slots"] == 1  # 2 - 1 running, not 4 - 1
+    assert seen[0]["admittable_requests"] == 1
+
+
+def test_a_tier_load_wait_counts_no_seat_while_the_soft_cap_holds(monkeypatch):
+    _soft(monkeypatch, soft=1, wait_ms=0, depth=0)
+    sched = scheduler(max_num_seqs=2)
+    _running_one(sched)
+    (loading,) = _fresh(seq(4, 500))
+    sched.add(loading)
+    monkeypatch.setattr(sched, "_still_loading", lambda s: s is loading)
+    assert load_wait_tradeoff(sched, [loading]) == (0, 1)  # no seat: no gain
+
+
+def test_a_preempted_request_takes_its_seat_back_by_age(monkeypatch):
+    """A preempted request keeps its arrival time, so once it has waited past
+    the age bound since it arrived it escapes the cap as soon as it is back."""
+    _soft(monkeypatch, soft=1, wait_ms=800, depth=0)
+    sched = scheduler(max_num_seqs=2)
+    _running_one(sched)
+    old = seq(4, 500)
+    old.arrive_time = time.time() - 1.0
+    assert old.id in admit(sched, old)
+    sched.preempt(old)
+    assert old in sched.waiting
+    assert sched._admission_seat_cap() == (2, "age")
+    assert old.id in admit(sched)

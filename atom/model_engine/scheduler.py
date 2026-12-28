@@ -1146,6 +1146,8 @@ class Scheduler:
         )
         self.max_num_seqs = config.max_num_seqs
         self.soft_seat_cap = choose_soft_seat_cap(config, self.max_num_seqs)
+        # `_admission_seat_cap` of this step, until `schedule()` returns
+        self._step_seat_cap: tuple[int, str | None] | None = None
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.admission_policy = MuseAdmissionPolicy.for_max_num_seqs(self.max_num_seqs)
         # The Muse Spark admission policy applies to Muse Spark models only;
@@ -2592,12 +2594,17 @@ class Scheduler:
         return walk is not None and walk.walk_past(seq.id, time.monotonic())
 
     def _admission_seat_cap(self) -> tuple[int, str | None]:
-        """Seats new requests may fill now: `max_num_seqs`, or what the soft
-        seat cap leaves open (`SoftSeatCap.seat_cap`), with the escape that
-        opened seats past it."""
+        """Seats new requests may fill this step: `max_num_seqs`, or what the
+        soft seat cap leaves open (`SoftSeatCap.seat_cap`), with the escape
+        that opened seats past it. Read once per step (from the first call
+        until `schedule()` returns), so every site of a step sees one cap."""
         if self.soft_seat_cap is None:
             return self.max_num_seqs, None
-        return self.soft_seat_cap.seat_cap(self.waiting, self.running)
+        if self._step_seat_cap is None:
+            self._step_seat_cap = self.soft_seat_cap.seat_cap(
+                self.waiting, self.running
+            )
+        return self._step_seat_cap
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads admission walks past once a request is parked that
@@ -3469,6 +3476,7 @@ class Scheduler:
             result = self._schedule()
         finally:
             self.block_manager.reserved_decode_blocks = 0
+            self._step_seat_cap = None
         if self.pd_admission is not None and result is not None:
             batch, seqs = result
             if not batch.is_dummy_run:

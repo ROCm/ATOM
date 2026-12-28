@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Iterator
+from itertools import islice
 from typing import Any
 
 from atom.model_engine.sequence import Sequence, SequenceStatus
@@ -62,23 +63,36 @@ class SoftSeatCap:
         )
 
     def seat_cap(
-        self, waiting: Iterable[Sequence], running: Iterable[Sequence]
+        self, waiting: Collection[Sequence], running: Iterable[Sequence]
     ) -> tuple[int, str | None]:
         """Seats new requests may fill now, and the escape that opened seats
         past the soft cap ("depth" / "age" / "decoded", None when held). With a
         second tier an escape opens seats up to `ATOM_MNS_SOFT2` only; the rest
         open once the oldest waiting request has waited
-        `ATOM_MNS_ESCAPE2_WAIT_MS` (0 = never). Pure: no state changes."""
-        waiting = [seq for seq in waiting if seq.status == SequenceStatus.WAITING]
-        arrived = [seq.arrive_time for seq in waiting if seq.arrive_time > 0]
-        age = time.time() - min(arrived) if arrived else 0.0
-        if self.soft2 and 0 < self.escape2_s <= age:
-            return self.max_num_seqs, "age"
-        if self.escape_depth and len(waiting) >= self.escape_depth:
+        `ATOM_MNS_ESCAPE2_WAIT_MS` (0 = never). A preempted request keeps its
+        arrival time, so back in the queue it usually trips the age escape and
+        takes a seat again. Pure: no state changes. The depth escape reads at
+        most `ATOM_MNS_ESCAPE_DEPTH` entries; the age escapes read the whole
+        queue."""
+
+        def ready() -> Iterator[Sequence]:
+            return (s for s in waiting if s.status == SequenceStatus.WAITING)
+
+        def age() -> float:
+            arrived = [s.arrive_time for s in ready() if s.arrive_time > 0]
+            return time.time() - min(arrived) if arrived else 0.0
+
+        age_s = None
+        if self.soft2 and self.escape2_s > 0:
+            age_s = age()
+            if age_s >= self.escape2_s:
+                return self.max_num_seqs, "age"
+        depth = self.escape_depth
+        if depth and sum(1 for _ in islice(ready(), depth)) == depth:
             why = "depth"
-        elif self.escape_s > 0 and arrived and age >= self.escape_s:
+        elif self.escape_s > 0 and (age() if age_s is None else age_s) >= self.escape_s:
             why = "age"
-        elif waiting and self.decoded_escape(running):
+        elif next(ready(), None) is not None and self.decoded_escape(running):
             why = "decoded"
         else:
             return self.soft, None
@@ -146,6 +160,13 @@ def choose_soft_seat_cap(config: Any, max_num_seqs: int) -> SoftSeatCap | None:
         # Neither of its schedulers (`PrefillScheduler`, `DecodeScheduler`)
         # reads the admission seat cap.
         refusal = "--enable-rapidserve"
+    elif getattr(getattr(config, "parallel_config", None), "data_parallel_size", 1) > 1:
+        # Each rank's cap reads its own clock and queue, so ranks open seats
+        # on different passes; not run.
+        refusal = "data parallelism (DP > 1)"
+    elif getattr(config, "pipeline_parallel_size", 1) > 1:
+        # Not run with micro-batches in flight.
+        refusal = "pipeline parallelism (PP > 1)"
     else:
         from atom.kv_transfer.disaggregation.factory import (
             PD_TRANSFER_BACKENDS,
