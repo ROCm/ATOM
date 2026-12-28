@@ -146,13 +146,15 @@ class StreamSender:
 
     def put_nowait(self, stream_outputs) -> None:
         self.output_queue.put_nowait(("STREAM", stream_outputs))
-        # A free follows only a step that finished something; a handoff on
-        # every decode step would cost tens of microseconds for nothing.
+        # Wait only on a step that produced a finished output: a handoff on
+        # every decode step would cost tens of microseconds for nothing. An
+        # abort-only step has no stream output, so its free is not waited on.
         if any(output.finished for _, output in stream_outputs):
             # One yield is a race: a sender not yet waiting for the GIL misses
             # it and then sits a switch interval behind the free.
             # FIFO, and the engine thread (blocked here) is the queue's producer:
-            # it is empty exactly when this message and those ahead of it are taken.
+            # it is empty exactly when this message and those ahead of it are
+            # taken; taken, not yet pickled or sent.
             deadline = time.monotonic() + STREAM_HANDOFF_TIMEOUT_S
             while self.output_queue.qsize() and time.monotonic() < deadline:
                 yield_gil()

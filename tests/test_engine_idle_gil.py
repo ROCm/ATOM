@@ -24,7 +24,11 @@ from atom.sampling_params import SamplingParams
 
 with stubbed_aiter():
     from atom.model_engine import engine_core
-    from atom.model_engine.engine_core import EngineCore, StreamSender
+    from atom.model_engine.engine_core import (
+        DecodeEngineCore,
+        EngineCore,
+        StreamSender,
+    )
 
 
 def _idle_engine(passes):
@@ -218,6 +222,8 @@ def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
     ((seq_id, output),) = before_free[0][1]
     assert seq_id == seq.id and output.finished
     # The finished seq itself still follows the free, which mutates it.
+    # This pins that `postprocess` mutates the finished seqs; if that
+    # premise goes, delete this line rather than reorder STREAM.
     assert output_queue.taken[-2:] == [[seq], None]
 
     # Same tokens and the same pool as the default path.
@@ -248,3 +254,29 @@ def test_engine_core_init_wires_the_switch(monkeypatch):
     monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "0")
     core, _ = _engine_core(monkeypatch)
     assert type(core.stream_output_queue) is queue.Queue
+
+
+def test_a_decode_instance_step_sends_each_stream_output_once():
+    """`DecodeEngineCore` drains `stream_output_queue` after `postprocess`, as
+    the base step does; with `StreamSender` it finds nothing parked, so each
+    STREAM message reaches `output_queue` once, ahead of the finished list."""
+    output_queue = queue.Queue()
+    seq = object()
+    stream = [("r", SimpleNamespace(finished=True))]
+
+    def postprocess(seqs, fwd_out, stream_output_queue):
+        stream_output_queue.put_nowait(stream)
+        return [seq]
+
+    core = DecodeEngineCore.__new__(DecodeEngineCore)
+    core.output_queue = output_queue
+    core.stream_output_queue = StreamSender(output_queue)
+    core.scheduler = SimpleNamespace(
+        has_requests=lambda: True,
+        schedule=lambda: (SimpleNamespace(), {}),
+        metrics=SimpleNamespace(record_forward=lambda *args: None),
+        postprocess=postprocess,
+    )
+    core.runner_mgr = SimpleNamespace(call_func=lambda *args, **kw: None)
+    assert core._process_engine_step_inner()
+    assert list(output_queue.queue) == [("STREAM", stream), [seq]]
