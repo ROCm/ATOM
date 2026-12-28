@@ -49,6 +49,10 @@ class LoRAConfig(ModelOption):
         self.alpha = float(self.alpha)
         if self.rank <= 0:
             raise ValueError(f"lora_config.rank must be positive, got {self.rank}")
+        for name in ("targets", "layers"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                raise TypeError(f"lora_config.{name} must be a list, got {value!r}")
         if self.targets is not None:
             self.targets = tuple(self.targets)
             if not self.targets:

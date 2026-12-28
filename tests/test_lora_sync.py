@@ -53,6 +53,9 @@ def test_lora_config():
         LoRAConfig(rank=4, alpha=1, layers=[])
     with pytest.raises(ValueError, match="by index"):
         LoRAConfig(rank=4, alpha=1, layers=[-1, 3])
+    for one in ({"targets": "attn.wq_b"}, {"layers": "20"}):
+        with pytest.raises(TypeError, match="must be a list"):
+            LoRAConfig(rank=4, alpha=1, **one)
 
 
 def test_config_takes_lora_config_as_a_dict_of_its_fields():
