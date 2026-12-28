@@ -430,3 +430,133 @@ def test_factorized_t4_committed_history_reset_gate_matches_sequential_oracle(
             atol=1e-5,
             rtol=1e-5,
         )
+
+
+@pytest.mark.parametrize("n", [15, 16])
+@pytest.mark.parametrize(
+    "window, cap, requested_route",
+    [(1, 16, "factorized"), (4, 32, "auto")],
+    ids=["t1", "t4-auto"],
+)
+def test_public_factorized_reset_history_crossover(
+    n, window, cap, requested_route, record_property
+):
+    """Both sides of N*HV=128 must replay reset history like FP64 recurrence."""
+    torch.manual_seed(7)
+    device = "cuda"
+    H, HV, K, V, history = 4, 8, 128, 128, 4
+    tokens = n * window
+    q = torch.randn(1, tokens, H, K, dtype=torch.bfloat16, device=device) * 0.2
+    k = torch.randn_like(q) * 0.2
+    v = torch.randn(1, tokens, HV, V, dtype=torch.bfloat16, device=device) * 0.2
+    g = -torch.rand(1, tokens, HV, device=device) * 0.15
+    beta = torch.sigmoid(torch.randn_like(g))
+    ckpt = torch.randn(n, HV, K, V, device=device) * 0.05
+    buf_k = torch.randn(n, HV, cap, K, dtype=torch.bfloat16, device=device) * 0.2
+    buf_u = torch.randn(n, HV, cap, V, dtype=torch.bfloat16, device=device) * 0.2
+    buf_g = torch.zeros(n, HV, cap, device=device)
+    buf_g[:, :, :history] = torch.tensor([-1e8, -1.0, -1.0, -1.0], device=device)
+    write_pos = torch.full((n,), history, dtype=torch.int32, device=device)
+    slot_idx = torch.arange(n, dtype=torch.int32, device=device)
+    cu_seqlens = torch.arange(0, tokens + 1, window, dtype=torch.int32, device=device)
+    common = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "g": g,
+        "beta": beta,
+        "write_pos": write_pos,
+        "slot_idx": slot_idx,
+        "cu_seqlens": cu_seqlens,
+        "scale": K**-0.5,
+    }
+    expected = _sequential_oracle_step(
+        **common,
+        ckpt=ckpt,
+        buf_k=buf_k,
+        buf_u=buf_u,
+        buf_g=buf_g,
+        T_max=window,
+        cap=cap,
+    )
+    route = resolve_replayssm_route(
+        requested_route,
+        max_query_len=window,
+        num_v_heads=HV,
+        head_k_dim=K,
+        head_v_dim=V,
+        ckpt_dtype=ckpt.dtype,
+        record_dtype=buf_u.dtype,
+        cache_len=cap,
+        auto_factorized=True,
+    )
+    state = {"ckpt": ckpt, "buf_k": buf_k, "buf_u": buf_u, "buf_g": buf_g}
+    serial_state = {name: tensor.clone() for name, tensor in state.items()}
+    output = torch.empty(tokens, HV, V, dtype=q.dtype, device=device)
+    serial_output = torch.empty_like(output)
+    flush_arrivals = torch.zeros(n, HV, dtype=torch.int32, device=device)
+    serial_arrivals = torch.zeros_like(flush_arrivals)
+    flush_wait = replayssm_flush_wait()
+
+    def launch():
+        replayssm_gated_delta_rule(
+            **common,
+            **state,
+            max_query_len=window,
+            route=route,
+            o=output,
+            flush_arrivals=flush_arrivals,
+            flush_wait=flush_wait,
+        )
+
+    # Warm compilation outside the profile. No flush or cursor advance occurs:
+    # the launch only overwrites uncommitted rows, never its own input history.
+    launch()
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as profile:
+        launch()
+        torch.cuda.synchronize()
+    replayssm_gated_delta_rule(
+        **common,
+        **serial_state,
+        max_query_len=window,
+        route="serial",
+        o=serial_output,
+        flush_arrivals=serial_arrivals,
+        flush_wait=flush_wait,
+    )
+    for actual, serial, reference, tolerance in zip(
+        (output, *state.values()),
+        (serial_output, *serial_state.values()),
+        expected,
+        (1.5e-2, 2e-3, 1e-2, 1.5e-2, 1e-5),
+    ):
+        torch.testing.assert_close(actual, reference, atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(serial, reference, atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(actual, serial, atol=tolerance, rtol=tolerance)
+
+    # Check executed GPU events, not host dispatch names or mocked launch calls.
+    kernels = {
+        event.name
+        for event in profile.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+        and "_replayssm_" in event.name
+    }
+    record_property("executed_replay_kernels", sorted(kernels))
+    physical_cu = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    pool_factorized = requested_route == "factorized" or physical_cu == 80
+    expected_kernel = (
+        "_replayssm_factorized_t4_fwd_kernel"
+        if pool_factorized and n * HV >= 128
+        else "_replayssm_fwd_kernel"
+    )
+    assert kernels, "profiler did not record executed ReplaySSM GPU kernels"
+    assert all(expected_kernel in name for name in kernels), kernels
+    assert torch.all(write_pos == history)

@@ -39,7 +39,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .op import exp, zero_pad_output
 
@@ -938,8 +938,7 @@ def _replayssm_fwd_kernel(
             mask=m_h,
             other=0.0,
         ).to(tl.float32)
-        b_ctot1 = tl.sum(b_g1, axis=0)
-        b_w = exp(b_ctot1 - tl.cumsum(b_g1, axis=0))
+        b_w, b_ctot1 = _replay_gate_weights(b_g1)
         b_decay = exp(b_ctot1)
 
         b_ru = tl.load(
@@ -1810,9 +1809,10 @@ def resolve_replayssm_route(
     record ring length, per-rank head geometry), not per call.
 
     ``"auto"`` becomes ``"mm"`` where `_mm_verify_fits` and ``auto_mm``;
-    SGLang may opt into ``"factorized"`` on MI308X 80 CU, a four-token
-    window, cache 32, K=V=128, fp32 checkpoint and BF16 records. Native
-    ATOM keeps its existing default until serving is measured there.
+    SGLang may opt into ``"factorized"`` on MI308X with 80 physical CUs
+    (independent of ``CU_NUM``), a four-token window, cache 32, K=V=128,
+    fp32 checkpoint and BF16 records. Native ATOM keeps its existing default
+    until serving is measured there.
     Explicit special routes must fit; ``"serial"`` restores the serial kernel.
     """
     if route not in REPLAYSSM_ROUTES:
@@ -1843,7 +1843,10 @@ def resolve_replayssm_route(
             and max_query_len == 4
             and cache_len == 32
             and num_v_heads in (8, 16, 32)
-            and get_cu_num() == 80
+            and torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            == 80
         ):
             return "factorized"
     if route not in ("auto", "mm"):

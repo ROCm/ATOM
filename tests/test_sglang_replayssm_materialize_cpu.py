@@ -242,7 +242,12 @@ def test_ring_allocation_resolves_the_route(
     monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", str(cache_len))
     replay = sys.modules[plugin.resolve_replayssm_route.__module__]
     monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
-    monkeypatch.setattr(replay, "get_cu_num", lambda: 80)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=80),
+    )
     pool = Pool()
     pool.mamba_pool.mamba_cache.temporal = torch.zeros(
         1, 2, heads, 128, 128, dtype=ckpt_dtype
@@ -267,6 +272,40 @@ def test_ring_allocation_resolves_the_route(
     else:
         prepare_ring()
         assert plugin.replay_runtime().route == expected
+
+
+@pytest.mark.parametrize(
+    "physical_cu, override, expected",
+    [(304, "80", "auto"), (80, "304", "factorized")],
+)
+def test_ring_route_uses_physical_cus_not_tuning_override(
+    routing, monkeypatch, plugin, physical_cu, override, expected
+):
+    monkeypatch.setenv("ATOM_REPLAYSSM_ROUTE", "auto")
+    monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", "32")
+    monkeypatch.setenv("CU_NUM", override)
+    replay = sys.modules[plugin.resolve_replayssm_route.__module__]
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+
+    def properties(device):
+        assert device == 3
+        return SimpleNamespace(multi_processor_count=physical_cu)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    pool = Pool()
+    pool.mamba_pool.mamba_cache.temporal = torch.zeros(1, 2, 8, 128, 128)
+    pool.mamba_map = {17: 0}
+    plugin.prepare_layer(
+        17,
+        pool,
+        num_v_heads=8,
+        head_k_dim=128,
+        head_v_dim=128,
+        max_query_len=4,
+        activation=torch.empty(1, dtype=torch.bfloat16),
+    )
+    assert plugin.replay_runtime().route == expected
 
 
 def test_replacement_device_is_revalidated(routing, plugin):

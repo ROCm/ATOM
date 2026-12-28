@@ -3,6 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Pool-static factorized route contracts; real dispatcher parity lives on GPU."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from aiter_stub import atom_under_stubs
@@ -13,7 +15,12 @@ def resolve(monkeypatch):
     with atom_under_stubs() as load:
         replay = load("atom.model_ops.fla_ops.replayssm")
         monkeypatch.setattr(replay, "get_gfx_runtime", lambda: "gfx942")
-        monkeypatch.setattr(replay, "get_cu_num", lambda: 80)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda device: SimpleNamespace(multi_processor_count=80),
+        )
 
         def call(route="auto", **changes):
             shape = {
@@ -64,8 +71,33 @@ def test_unmeasured_auto_pool_retains_existing_route(resolve, changes):
 @pytest.mark.parametrize("cu", [64, 104, 304])
 def test_other_cu_counts_do_not_automatically_opt_in(resolve, monkeypatch, cu):
     replay, call = resolve
-    monkeypatch.setattr(replay, "get_cu_num", lambda: cu)
+    monkeypatch.setattr(
+        replay.torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=cu),
+    )
     assert call() == "auto"
+
+
+@pytest.mark.parametrize(
+    "physical_cu, override, expected",
+    [(304, "80", "auto"), (80, "304", "factorized")],
+)
+def test_cu_override_cannot_change_physical_eligibility(
+    resolve, monkeypatch, physical_cu, override, expected
+):
+    _, call = resolve
+    monkeypatch.setenv("CU_NUM", override)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+
+    def properties(device):
+        assert device == 3
+        return SimpleNamespace(multi_processor_count=physical_cu)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    assert call() == expected
+    # Explicit supported pools are not restricted to the measured 80-CU device.
+    assert call("factorized") == "factorized"
 
 
 @pytest.mark.parametrize("gfx", ["gfx950", "gfx1250", "gfx90a"])

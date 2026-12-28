@@ -1197,9 +1197,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 16-record ring): MTP 3 at TP1 on Qwen3.8-Flash-Next (fp32 state, or BF16
     # by --hf-overrides) and on the Qwen3.5 / 3.6 / 3.8-27B models (BF16 state);
     # SGLang takes "mm" only explicitly. Its "auto" takes "factorized" on
-    # MI308X gfx942 80 CU, GDN T4/cache32, K=V=128, HV=8/16/32, fp32 state,
-    # BF16 records, N*HV>=128 (smaller batches: serial). Native gfx942 T<=4
-    # stays serial. Elsewhere auto uses UT for windows >=12, serial below.
+    # MI308X gfx942 with 80 physical CUs (not the CU_NUM tuning override),
+    # GDN T4/cache32, K=V=128, HV=8/16/32, fp32 state, BF16 records,
+    # N*HV>=128 (smaller batches: serial). Native gfx942 T<=4 stays serial.
+    # Elsewhere auto uses UT for windows >=12, serial below.
     # ATOM_REPLAYSSM_ROUTE=serial restores the serial kernel everywhere;
     # explicit special routes are validated at pool creation.
     "ATOM_REPLAYSSM_ROUTE": lambda: os.getenv("ATOM_REPLAYSSM_ROUTE", "auto").lower(),
