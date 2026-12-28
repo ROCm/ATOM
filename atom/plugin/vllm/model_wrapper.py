@@ -1072,10 +1072,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             return eagle_config.get("use_aux_hidden_state", True)
         return True
 
-    def _enable_eagle3_target_interface(
-        self,
-        default_aux_hidden_state_layers: Iterable[int] | None = None,
-    ) -> None:
+    def _enable_eagle3_target_interface(self) -> None:
         """Expose vLLM's SupportsEagle3 target surface by bridging to the inner
         ATOM model's server-mode aux_hidden_state interface.
         ATOM target models follow the server-mode convention, exposing
@@ -1097,15 +1094,9 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         self.has_own_lm_head = False
         self.has_own_embed_tokens = False
         self.set_aux_hidden_state_layers = model.set_aux_hidden_state_layers
-        if default_aux_hidden_state_layers is None:
-            self.get_eagle3_default_aux_hidden_state_layers = (
-                self._resolve_eagle3_aux_hidden_state_layers
-            )
-        else:
-            self.get_eagle3_default_aux_hidden_state_layers = functools.partial(
-                self._resolve_eagle3_aux_hidden_state_layers,
-                tuple(default_aux_hidden_state_layers),
-            )
+        self.get_eagle3_default_aux_hidden_state_layers = (
+            self._resolve_eagle3_aux_hidden_state_layers
+        )
         if self.is_dspark:
             # A DSpark draft has no output projection of its own and expects
             # the target's under the name vLLM uses. Nothing fails without it:
@@ -1114,13 +1105,9 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
 
             attach_v41_target_lm_head(self, model)
 
-    def _resolve_eagle3_aux_hidden_state_layers(
-        self,
-        default_aux_hidden_state_layers: tuple[int, ...] | None = None,
-    ) -> tuple[int, ...]:
+    def _resolve_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         return resolve_eagle3_aux_hidden_state_layers(
             self.atom_config.speculative_config,
-            profile_layer_ids=default_aux_hidden_state_layers,
             model_layer_ids=self.model.get_eagle3_aux_hidden_state_layers,
         )
 

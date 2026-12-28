@@ -14,7 +14,6 @@ if TYPE_CHECKING:
     import torch
 
     from atom.model_ops.embed_head import ParallelLMHead
-    from atom.spec_decode.dflash2_contract import DFlash2Profile
 
 DFLASH2_TARGET_INSTALLER = (
     "atom.plugin.vllm.dflash2_target:install_dflash2_target_interface"
@@ -88,18 +87,6 @@ class DFlash2LMHeadShardIndices:
         self.num_org_vocab_padding = partition - owned
 
 
-def resolve_dflash2_target_profile(
-    vllm_config,
-) -> DFlash2Profile:
-    """Resolve the exact profile after the generic registry matched DFlash2."""
-    from atom.spec_decode.dflash2_contract import resolve_dflash2_profile
-
-    return resolve_dflash2_profile(
-        vllm_config.speculative_config.draft_model_config.hf_config,
-        vllm_config.model_config.hf_config,
-    )
-
-
 def install_dflash2_lm_head_adapter(wrapper) -> None:
     """Attach the exact vLLM shard ABI to every alias of the target head."""
     heads: list[object] = []
@@ -123,9 +110,12 @@ def install_dflash2_lm_head_adapter(wrapper) -> None:
 
 
 def install_dflash2_target_interface(wrapper, vllm_config) -> None:
-    """Install DFlash2's target surface without changing generic model state."""
-    profile = resolve_dflash2_target_profile(vllm_config)
-    default_layers = tuple(layer_id + 1 for layer_id in profile.target_layer_ids)
-    wrapper._enable_eagle3_target_interface(default_layers)
+    """Install DFlash2's target surface without changing generic model state.
+
+    The shared EAGLE3 interface reads the profile's taps from the wrapper's own
+    `Config` (`speculative_config.dflash2_profile`), so every enable, an
+    extension's re-enable included, takes them from the same place."""
+    del vllm_config
+    wrapper._enable_eagle3_target_interface()
     wrapper._expose_spec_decode_attrs()
     install_dflash2_lm_head_adapter(wrapper)

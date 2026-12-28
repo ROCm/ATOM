@@ -23,12 +23,13 @@ from vllm.model_executor.models.qwen3_dflash2 import (
 )
 from vllm.model_executor.models.utils import maybe_prefix
 
+from atom.config import get_current_atom_config
 from atom.models.dflash2.layers import convolve_dflash2_side
 from atom.spec_decode.dflash2_contract import (
     DRAFT_ARCHITECTURE,
     draft_modality_flags,
     validate_bound_dflash2_kv,
-    validate_dflash2_admission,
+    validate_dflash2_deployment,
 )
 
 logger = logging.getLogger("atom")
@@ -98,9 +99,14 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             raise ValueError(f"{DRAFT_ARCHITECTURE} requires draft_model_config")
         draft_config = draft_model_config.hf_config
         parallel_config = vllm_config.parallel_config
-        self._dflash2_profile = validate_dflash2_admission(
-            draft_config,
-            vllm_config.model_config.hf_config,
+        # The target was built first, and its `Config` admission resolved the
+        # pair's profile; this draft checks vLLM's own runtime values against
+        # it.
+        self._dflash2_profile = (
+            get_current_atom_config().speculative_config.dflash2_profile
+        )
+        validate_dflash2_deployment(
+            self._dflash2_profile,
             speculative_config.num_speculative_tokens,
             pipeline_parallel_size=parallel_config.pipeline_parallel_size,
             prefill_context_parallel_size=(

@@ -40,7 +40,7 @@ def test_qwen_wrapper_does_not_import_unrelated_deepseek_indexer(monkeypatch):
     wrapper._register_indexer_caches_with_vllm()
 
 
-def _eagle3_target_wrapper(model_wrapper, configured_layers):
+def _eagle3_target_wrapper(model_wrapper, configured_layers, profile=None):
     atom_model_base = model_wrapper.ATOMModelBase
 
     class Wrapper:
@@ -61,6 +61,7 @@ def _eagle3_target_wrapper(model_wrapper, configured_layers):
     wrapper.atom_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
             eagle3_aux_layer_ids=configured_layers,
+            dflash2_profile=profile,
         )
     )
     return wrapper
@@ -79,9 +80,10 @@ def test_shared_eagle3_target_setup_accepts_profile_defaults(
 ):
     with atom_under_stubs() as load:
         model_wrapper = load("atom.plugin.vllm.model_wrapper")
-    wrapper = _eagle3_target_wrapper(model_wrapper, configured_layers)
+    profile = SimpleNamespace(target_layer_ids=(5, 19, 33, 47, 61))
+    wrapper = _eagle3_target_wrapper(model_wrapper, configured_layers, profile)
 
-    wrapper._enable_eagle3_target_interface((6, 20, 34, 48, 62))
+    wrapper._enable_eagle3_target_interface()
 
     assert wrapper.get_eagle3_default_aux_hidden_state_layers() == expected
 
@@ -200,20 +202,43 @@ def _exact_dflash_configs():
     return draft, target
 
 
-def test_plugin_uses_framework_neutral_native_admission_before_model_init(
+def _the_targets_stored_profile(monkeypatch, wrapper, draft, target):
+    """What the draft finds when vLLM builds it: the target's `Config`
+    admission has stored the pair's profile on its speculative config."""
+    from atom.spec_decode.dflash2_contract import resolve_dflash2_profile
+
+    profile = resolve_dflash2_profile(draft, target)
+    monkeypatch.setattr(
+        wrapper,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            speculative_config=SimpleNamespace(dflash2_profile=profile)
+        ),
+    )
+    return profile
+
+
+def test_plugin_checks_vllms_runtime_against_the_stored_profile_before_model_init(
     monkeypatch,
 ):
     import atom.plugin.vllm.models.dflash2 as wrapper
-    from atom.spec_decode.dflash2_contract import validate_dflash2_admission
+    from atom.spec_decode import dflash2_contract
 
     draft, target = _exact_dflash_configs()
+    profile = _the_targets_stored_profile(monkeypatch, wrapper, draft, target)
     seen = []
+    real_deployment = dflash2_contract.validate_dflash2_deployment
 
-    def admission(*args, **kwargs):
-        seen.append((args, kwargs))
-        return validate_dflash2_admission(*args, **kwargs)
+    def deployment(*args, **kwargs):
+        seen.append(args)
+        return real_deployment(*args, **kwargs)
 
-    monkeypatch.setattr(wrapper, "validate_dflash2_admission", admission)
+    monkeypatch.setattr(wrapper, "validate_dflash2_deployment", deployment)
+    monkeypatch.setattr(
+        dflash2_contract,
+        "resolve_dflash2_profile",
+        lambda *args: pytest.fail("the draft resolves the profile again"),
+    )
     monkeypatch.setattr(
         wrapper.VllmDFlash2Qwen3ForCausalLM,
         "__init__",
@@ -239,11 +264,12 @@ def test_plugin_uses_framework_neutral_native_admission_before_model_init(
         ),
         kv_transfer_config=None,
     )
-    wrapper.DFlash2Qwen3ForCausalLM(vllm_config=config)
-    assert len(seen) == 1
+    model = wrapper.DFlash2Qwen3ForCausalLM(vllm_config=config)
+    assert seen == [(profile, 7)]
+    assert model._dflash2_profile is profile
 
-    draft.dflash_config["selector_top_k"] = 15
-    with pytest.raises(ValueError, match="selector_top_k"):
+    config.parallel_config.pipeline_parallel_size = 2
+    with pytest.raises(ValueError, match="pipeline parallelism"):
         wrapper.DFlash2Qwen3ForCausalLM(vllm_config=config)
 
 
@@ -267,6 +293,7 @@ def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
     from tests.dflash2_profile_fixtures import dflash2_profile_configs
 
     draft, target = dflash2_profile_configs(profile_id)
+    _the_targets_stored_profile(monkeypatch, wrapper, draft, target)
     calls = []
     monkeypatch.setattr(
         wrapper.VllmDFlash2Qwen3ForCausalLM,
@@ -346,6 +373,7 @@ def test_actual_five_layer_wrapper_walk_and_full_state_loading(monkeypatch):
             calls.append((base, block_size, group_size)) or x
         ),
     )
+    _the_targets_stored_profile(monkeypatch, wrapper, draft, target)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=target),
         speculative_config=SimpleNamespace(

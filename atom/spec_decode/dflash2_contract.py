@@ -454,9 +454,8 @@ def draft_modality_flags(draft_config, *, is_multimodal: bool = False) -> dict:
     }
 
 
-def validate_dflash2_admission(
-    draft_config,
-    target_config,
+def validate_dflash2_deployment(
+    profile: DFlash2Profile,
     num_speculative_tokens: int,
     *,
     pipeline_parallel_size: int = 1,
@@ -470,15 +469,18 @@ def validate_dflash2_admission(
     draft_uses_mrope: bool = False,
     draft_is_multimodal: bool = False,
     target_dtype: torch.dtype | None = None,
-) -> DFlash2Profile:
-    """Validate DFlash2 before framework model weights or caches are allocated:
-    the published profile the pair resolves to, on a deployment it serves.
+) -> None:
+    """Refuse a deployment the resolved `profile` does not serve, before
+    framework model weights or caches are allocated.
+
+    A caller that already holds the profile (the plugin's draft model reads the
+    one `Config` admission stored) checks its host's own runtime values here,
+    without resolving the profile again.
 
     `target_dtype` is the dtype the target model runs in. A caller that does
     not know it (a plugin host, which resolves its own) passes None; the
     target then refuses a wrong dtype where it arms its taps (GLM-5.3-Flash's
     `Glm5NextModel.set_aux_hidden_state_layers`)."""
-    profile = resolve_dflash2_profile(draft_config, target_config)
     if (
         profile.target_dtype is not None
         and target_dtype is not None
@@ -551,6 +553,18 @@ def validate_dflash2_admission(
             "DFlash2 is text-only; a multimodal draft configuration is unsupported."
         )
 
+
+def validate_dflash2_admission(
+    draft_config,
+    target_config,
+    num_speculative_tokens: int,
+    **deployment,
+) -> DFlash2Profile:
+    """Validate DFlash2 before framework model weights or caches are allocated:
+    the published profile the pair resolves to, on a deployment it serves
+    (`validate_dflash2_deployment`'s keywords)."""
+    profile = resolve_dflash2_profile(draft_config, target_config)
+    validate_dflash2_deployment(profile, num_speculative_tokens, **deployment)
     return profile
 
 
