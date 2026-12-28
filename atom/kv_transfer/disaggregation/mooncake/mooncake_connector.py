@@ -985,9 +985,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
         Its addresses are out (`request_finished`), so the claim cannot simply
         drop: a write already running reads these blocks. The workers retire
-        the send once none of its writes runs, refuse later write requests,
-        and report it in `finished_sending`, which releases the blocks through
-        the normal path. A chunked source has its own terminal timeout, and a
+        the send once none of its writes runs, refuse later write requests
+        (`_begin_send`), and report it in `finished_sending`, which releases
+        the blocks through the normal path. A chunked source has its own terminal timeout, and a
         PP stage takes its blocks from D's request, so both are left alone.
         """
         params = seq.kv_transfer_params or {}
@@ -2382,7 +2382,8 @@ class MooncakeConnector(KVConnectorBase):
             self._completed_prefills_cv.notify_all()
 
     def _begin_send(self, transfer_id: TransferId) -> bool:
-        """Count a write of ``transfer_id`` as running; False if it is retired."""
+        """Count a write of ``transfer_id`` as running; False if it was retired
+        less than ``RETIRED_SEND_REFUSE_S`` ago and not saved again since."""
         state = self._unpulled
         with self._completed_prefills_lock:
             retired_at = state.retired.get(transfer_id)
@@ -2416,8 +2417,9 @@ class MooncakeConnector(KVConnectorBase):
         write. A decode that never sends its write request (its request ended
         before the pull, or the router never reached it) or whose write failed
         (decode went away mid-pull) would keep the scheduler's send claim, so
-        the blocks and state slot, for ever. Retiring refuses any later write
-        request, so decode fails that receive instead of reading reused pages.
+        the blocks and state slot, for ever. A later write request never reads
+        the source: it is refused for ``RETIRED_SEND_REFUSE_S``, and after that
+        finds no saved prefill and fails, unless a new save took the id.
         Idle counts from the last write's exit. A write that succeeded left no
         RDMA behind. One that failed may have: Mooncake gives up on a sync write
         without cancelling what it posted (`_rdma_write`), and an abort retires

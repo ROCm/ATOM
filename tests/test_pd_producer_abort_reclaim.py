@@ -393,6 +393,75 @@ def test_abort_during_a_running_write_waits_for_it(rig, monkeypatch):
     rig.assert_reclaimed(seq)
 
 
+def test_an_abort_after_a_failed_write_retires_at_once(rig, monkeypatch):
+    seq = rig.finish_prefill()
+    monkeypatch.setattr(
+        rig.worker,
+        "_serve_transfer",
+        lambda data: rig.worker._notify_transfer_result(data, success=False),
+        raising=False,
+    )
+    rig.worker._execute_transfer(rig.write_request(seq))
+    rig.poll()
+    rig.assert_held(seq)
+
+    assert rig.sched.abort_request(seq.id) is True
+    rig.dispatch()
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+
+def test_an_abort_waits_for_every_overlapping_write(rig, monkeypatch):
+    """D TP > P TP: two decode ranks read one source at the same time. The
+    first one's exit does not free what the second still reads."""
+    seq = rig.finish_prefill()
+    data = rig.write_request(seq)
+
+    def second_write(request_data):
+        pass
+
+    def first_write(request_data):
+        monkeypatch.setattr(rig.worker, "_serve_transfer", second_write)
+        rig.worker._execute_transfer(data)
+        assert rig.sched.abort_request(seq.id) is True
+        rig.dispatch()
+        rig.poll()
+        rig.assert_held(seq)  # one write exited, this one still reads
+
+    monkeypatch.setattr(rig.worker, "_serve_transfer", first_write, raising=False)
+    rig.worker._execute_transfer(data)
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+
+@pytest.mark.parametrize("abort", ["during the write", "after the write"])
+def test_an_abort_around_a_write_that_succeeds_leaves_no_mark(rig, monkeypatch, abort):
+    """The send ends by its success. A mark left behind would retire a later
+    request under this id at once, and make every sweep scan."""
+    seq = rig.finish_prefill()
+
+    def abort_now():
+        assert rig.sched.abort_request(seq.id) is True
+        rig.dispatch()
+
+    def write(request_data):
+        if abort == "during the write":
+            abort_now()
+            assert rig.worker._unpulled.abort_requested == {seq.id}
+        with rig.worker._completion_lock:
+            rig.worker._mark_done_sending(seq.id)
+        rig.worker._drop_completed_prefill(seq.id)
+
+    monkeypatch.setattr(rig.worker, "_serve_transfer", write, raising=False)
+    rig.worker._execute_transfer(rig.write_request(seq))
+    if abort == "after the write":
+        abort_now()  # before the scheduler hears of the success
+    assert not rig.worker._unpulled.abort_requested
+    assert not rig.worker._unpulled.retired
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+
 def test_late_write_request_after_retirement_is_refused(rig, monkeypatch):
     seq = rig.finish_prefill()
     rig.sched.abort_request(seq.id)
