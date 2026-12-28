@@ -16,10 +16,13 @@ including `qsa_sparse_prefill`, `qsa_sparse_prefill_widths`, and
 `qsa_sparse_prefill_supports_selection`, and the scorer capability/binding APIs
 from [ROCm/aiter#9730](https://github.com/ROCm/aiter/pull/9730):
 `aiter.ops.qsa.qsa_paged_mqa_logits_supports_flydsl` and
-`bind_qsa_paged_mqa_logits_flydsl`. The attention module imports these APIs;
-this is a requirement for the complete recipe, not a user-selectable scorer
-option. Prefill automatically permits FlyDSL scoring on supported BF16 index
-layouts; unsupported layouts retain ATOM's native scorers.
+`bind_qsa_paged_mqa_logits_flydsl`. The #8083 APIs are imported when the
+attention module loads; the #9730 binding is accessed by eligible BF16 prefill
+scoring when this rank scores more than 256 rows. Its public capability query
+is also required by the operator validation below. These are requirements for
+the complete recipe, not a user-selectable scorer option. Prefill automatically
+permits FlyDSL scoring on supported index layouts; unsupported layouts retain
+ATOM's native scorers.
 `ATOM_QSA_FLYDSL_ATTN` controls sparse attention, not this scorer decision.
 
 Operator validation on gfx942 or gfx950 uses:
@@ -28,8 +31,9 @@ Operator validation on gfx942 or gfx950 uses:
 ROCPROFILER_REGISTER_ENABLED=1 python -m pytest -q tests/gpu/model_ops/test_qsa_scorer_flydsl_gate.py
 ```
 
-The six cases check real 257-row execution, native operator identity, numerical
-scores and metadata, including unsupported geometries and strided page tables.
+The 12 cases check six geometries through both standalone and bound public
+calls: real 257-row execution, native operator identity, numerical scores and
+metadata, including unsupported geometries and strided page tables.
 The compile-only companion has 14 CPU-metadata cases; it explicitly simulates
 gfx942/gfx950/gfx1250 and does not launch on any of them. Architecture coverage
 in metadata tests is not GPU validation: gfx950 numerical/tolerance validation

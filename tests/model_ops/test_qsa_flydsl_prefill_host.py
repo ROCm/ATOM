@@ -21,7 +21,18 @@ def _supports_selection(rows, width):
 
 @pytest.fixture(scope="module")
 def modules():
-    with atom_without_aiter() as load:
+    with atom_without_aiter() as load, pytest.MonkeyPatch.context() as patch:
+        # Import the real model modules against stable prefill APIs only. The
+        # optional scorer binder is needed for prefill execution, not imports.
+        qsa = load("aiter.ops.qsa")
+        for name in (
+            "qsa_sparse_prefill",
+            "qsa_sparse_prefill_supports_selection",
+            "qsa_sparse_prefill_widths",
+        ):
+            patch.setattr(qsa, name, getattr(qsa, name))
+        patch.delattr(qsa, "__getattr__", raising=False)
+        patch.delattr(qsa, "bind_qsa_paged_mqa_logits_flydsl", raising=False)
         yield SimpleNamespace(
             qsa_attention=load("atom.model_ops.qwen4_exp.qsa_attention"),
             attn=load("atom.model_ops.attentions.qwen4_exp_attn"),
@@ -35,6 +46,7 @@ def _layer(**overrides):
     layer = SimpleNamespace(
         indexer=SimpleNamespace(compress_ratio=4, token_topk=2048),
         k_scale_cache=None,
+        _flydsl_scorer=None,
         num_kv_heads=1,
         num_heads=12,
         head_dim=256,
@@ -269,8 +281,14 @@ def _mark(rows, width):
     ).contiguous()
 
 
-@pytest.mark.parametrize("sharded", [False, True], ids=["whole", "sequence-parallel"])
-def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sharded):
+@pytest.mark.parametrize(
+    "sharded,tokens",
+    [(False, TOKENS), (True, TOKENS), (True, 512)],
+    ids=["whole", "sequence-parallel", "large-prefill-small-rank"],
+)
+def test_forward_selects_into_the_kernel_buffer(
+    modules, flydsl, monkeypatch, sharded, tokens
+):
     """`forward` on a prefill: the layout is made, the selection lands in its
     kernel-width buffer (`out=`, and `out[:, :width]` when the rows are
     sharded), and that buffer is what the kernel reads. Without `out` the
@@ -284,7 +302,9 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
             token_topk=2048,
             # The spies read the query rows back from the index query.
             project_qk=lambda h, p: (
-                torch.arange(h.shape[0], dtype=torch.float32)[:, None],
+                torch.arange(h.shape[0], dtype=torch.bfloat16)[:, None, None]
+                .expand(-1, 4, 128)
+                .contiguous(),
                 None,
             ),
             normalize_compressed_keys=lambda pooled, first: None,
@@ -316,7 +336,7 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         raise AssertionError("a ready layout must not reach the native kernel")
 
     layer._attend = native
-    qsa = _qsa(modules, max_seq_len=40)
+    qsa = _qsa(modules, tokens=tokens, max_seq_len=max(40, tokens))
     width = qa.qsa_selection_widths(
         layer.compressed_key_cache, qsa.block_tables, 2048, 4, qsa.max_seq_len
     )[2]
@@ -334,7 +354,7 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         return out
 
     def select_groups(index_q, *args, **kwargs):
-        return index_q.to(torch.int32), width
+        return index_q[:, :1, 0].to(torch.int32), width
 
     def expand(
         groups,
@@ -368,24 +388,28 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
 
     rows = None
     if sharded:
-        # This rank holds rows 4..7 of two ranks' 8; the gather returns every
-        # rank's groups, row r's as r.
+        # For the large prefill, rank 0 scores 256 of the global 512 rows:
+        # the stable-API-only fixture must suffice despite the global size.
+        start, chunk = (0, tokens // 2) if tokens > 256 else (tokens // 2, tokens // 2)
+
         def gather(local):
-            groups = torch.arange(TOKENS, dtype=torch.int32)[:, None]
-            assert torch.equal(local, groups[4:])
+            groups = torch.arange(tokens, dtype=torch.int32)[:, None]
+            assert torch.equal(local, groups[start : start + chunk])
             return groups
 
-        rows = SimpleNamespace(start=4, chunk=4, num_tokens=TOKENS, gather=gather)
-    hidden = torch.zeros(TOKENS, 64, dtype=torch.bfloat16)
-    positions = torch.arange(TOKENS)
+        rows = SimpleNamespace(
+            start=start, chunk=chunk, num_tokens=tokens, gather=gather
+        )
+    hidden = torch.zeros(tokens, 64, dtype=torch.bfloat16)
+    positions = torch.arange(tokens)
     out = qa.Qwen4ExpAttention.forward(layer, positions, hidden, rows=rows)
 
-    assert out.shape == (TOKENS, q_size)
+    assert out.shape == (tokens, q_size)
     ((_, _, indices, _),) = flydsl
     plan = qsa.flydsl_prefill
     assert plan.ready and indices is plan.indices
-    assert indices.shape == (TOKENS, plan.width) and plan.width > width
-    assert torch.equal(indices[:, :width], _mark(TOKENS, width))
+    assert indices.shape == (tokens, plan.width) and plan.width > width
+    assert torch.equal(indices[:, :width], _mark(tokens, width))
     assert bool((indices[:, width:] == -1).all())
 
 

@@ -41,8 +41,8 @@ from types import SimpleNamespace
 
 import aiter
 import torch
+from aiter.ops import qsa as aiter_qsa
 from aiter.ops.qsa import (
-    bind_qsa_paged_mqa_logits_flydsl,
     qsa_sparse_prefill,
     qsa_sparse_prefill_supports_selection,
     qsa_sparse_prefill_widths,
@@ -737,14 +737,6 @@ class Qwen4ExpAttention(nn.Module):
                 )
 
         allow_flydsl = get_forward_context().context.is_prefill
-        if (
-            allow_flydsl
-            and self.compressed_key_scale is None
-            and self._flydsl_scorer is None
-        ):
-            self._flydsl_scorer = bind_qsa_paged_mqa_logits_flydsl(
-                index_q, self.compressed_key_cache, self.indexer.compress_ratio
-            )
         if selected_rows is not None:
             # One selected row per request: a decode-shaped batch, which the
             # FlyDSL prefill scorer must not take.
@@ -760,6 +752,24 @@ class Qwen4ExpAttention(nn.Module):
                 max_seq_len=qsa.max_seq_len,
                 allow_flydsl=False,
                 compressed_k_scale=self.compressed_key_scale,
+            )
+        if rows is not None:
+            local = slice(rows.start, min(rows.start + rows.chunk, rows.num_tokens))
+            index_q = index_q[local]
+        if (
+            allow_flydsl
+            and index_q.shape[0] > 256
+            and self.compressed_key_scale is None
+            and index_q.dtype == torch.bfloat16
+            and self.compressed_key_cache.dtype == torch.bfloat16
+            and index_q.stride(2) == 1
+            and self.compressed_key_cache.stride(3) == 1
+            and qsa.block_tables.stride(1) == 1
+            and index_q.shape[2] >= 16
+            and self._flydsl_scorer is None
+        ):
+            self._flydsl_scorer = aiter_qsa.bind_qsa_paged_mqa_logits_flydsl(
+                index_q, self.compressed_key_cache, self.indexer.compress_ratio
             )
         if rows is None:
             return qsa_select_paged_tokens(
@@ -777,9 +787,8 @@ class Qwen4ExpAttention(nn.Module):
                 compressed_k_scale=self.compressed_key_scale,
                 flydsl_scorer=self._flydsl_scorer,
             )
-        local = slice(rows.start, min(rows.start + rows.chunk, rows.num_tokens))
         groups, width = qsa_select_paged_groups(
-            index_q[local],
+            index_q,
             self.compressed_key_cache,
             qsa.block_tables,
             qsa.token_to_req[local],
