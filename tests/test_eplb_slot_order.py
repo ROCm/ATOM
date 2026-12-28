@@ -352,3 +352,22 @@ def test_config_and_factory():
     swap = eplb.make_placement_policy("swap", "remote_first")
     assert isinstance(swap.inner, eplb.SwapPolicy)
     assert swap.places_all_layers and not swap.gated
+
+
+def test_the_configured_slot_order_reaches_the_target_placement(monkeypatch):
+    # EPLBConfig.slot_order -> the manager (a new one when it changes) -> the
+    # target placement's policy; "none" leaves the policy unwrapped.
+    cfg = SimpleNamespace(
+        eplb_enable=True,
+        eplb_config=EPLBConfig.from_dict({"slot_order": "remote_first"}),
+    )
+    monkeypatch.setattr(eplb, "get_current_atom_config", lambda: cfg)
+    monkeypatch.setattr(eplb, "_MANAGER", None)
+    monkeypatch.setattr(eplb, "_MONITOR", None)
+    monkeypatch.setattr(eplb, "_PLACED_LAYERS", {})
+    ordered = eplb._get_configured_eplb_manager()
+    assert isinstance(ordered.target.policy, slot_order.SlotOrderPolicy)
+    cfg.eplb_config.slot_order = "none"
+    plain = eplb._get_configured_eplb_manager()
+    assert plain is not ordered
+    assert not isinstance(plain.target.policy, slot_order.SlotOrderPolicy)
