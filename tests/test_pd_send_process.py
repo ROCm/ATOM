@@ -1015,8 +1015,8 @@ def test_a_pp_stage_keeps_no_saved_prefill(send_process, pp_rank):
     assert stage._completed_prefills == {}
     if send_process:
         stage._send_process.saved.assert_not_called()
-        # Every stage's send process hears the save: stage 0's keeps the clock,
-        # and each ends a refusal of the id that a new request outlives.
+        # Every stage's send process hears the save: each holds the source from
+        # then on, and stage 0's also keeps the clock.
         assert [c.args[0] for c in stage._send_process.awaited.call_args_list] == (
             [[9]]
         )

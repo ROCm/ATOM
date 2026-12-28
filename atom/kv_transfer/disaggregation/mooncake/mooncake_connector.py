@@ -2828,8 +2828,8 @@ class MooncakeConnector(KVConnectorBase):
                 if self.pp_size > 1:
                     # PP writes take blocks and slot from the consumer; a cached
                     # save would outlive a transfer that finished before it came.
-                    # Stage 0 still clocks the source for the sweep; every
-                    # stage ends a refusal the id's new request outlives.
+                    # Every stage holds the source from here until stage 0
+                    # frees it; stage 0 also clocks it for the sweep.
                     self._await_release([req_id])
                     continue
                 self.cache_saved_prefills(
@@ -3808,10 +3808,9 @@ class MooncakeConnector(KVConnectorBase):
                 self._notify_transfer_result(request_data, success=False)
                 return
 
-            # Notify consumer — all data (blocks + slot state) is written.
-            self._notify_transfer_result(request_data, success=True)
-
-            # Track refcount for multi-consumer TP fan-out.
+            # Track refcount for multi-consumer TP fan-out, before the
+            # write-done: decode may release the source right after the last
+            # one, and that release drops the count (`_forget_fan_out`).
             all_done = False
             with self._transfer_refcount_lock:
                 if transfer_id not in self._transfer_refcount:
@@ -3820,6 +3819,9 @@ class MooncakeConnector(KVConnectorBase):
                 if self._transfer_refcount[transfer_id] <= 0:
                     self._transfer_refcount.pop(transfer_id)
                     all_done = True
+
+            # Notify consumer — all data (blocks + slot state) is written.
+            self._notify_transfer_result(request_data, success=True)
 
             if all_done:
                 if self.pp_size > 1:

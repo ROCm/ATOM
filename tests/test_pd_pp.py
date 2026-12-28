@@ -1716,6 +1716,29 @@ def test_only_a_pp_stage_past_0_frees_its_ready_event_once_served(pp_rank):
     assert conn._completed_prefills == {} and conn.done_sending == set()
 
 
+def test_a_release_right_after_the_last_write_done_leaves_no_fan_out_count():
+    """Decode may release the source as soon as its last write-done arrives.
+    The stage's fan-out count must be updated before that write-done, or the
+    write recreates the entry the release dropped."""
+    conn = _make_transfer_connector({}, [])
+    _pp_stage(conn)
+    conn.dp_rank = conn.tp_rank = 0
+    conn.dp_size = 1
+    conn.base_handshake_port, conn.local_ip = 6301, "127.0.0.1"
+    conn._release_count = {}
+    conn._send_on_socket = lambda *args, **kwargs: None  # the later stage's notice
+    conn._kv_cache_ready_events["prefill-1"] = MagicMock()
+    # Decode's release, the moment this write-done reaches it.
+    conn._send_write_done = lambda *args, **kwargs: conn._record_release("prefill-1", 1)
+
+    conn._execute_transfer(
+        _stateful_write_request(src_block_ids=[3], consumer_tp_size=2)
+    )
+
+    assert conn.done_sending == {"prefill-1"}
+    assert conn._transfer_refcount == {}
+
+
 @pytest.mark.parametrize(
     ("producer_dcp", "consumer_dcp", "sent"),
     [(1, 2, True), (1, 8, True), (2, 4, False)],
