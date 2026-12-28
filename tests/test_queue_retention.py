@@ -15,6 +15,7 @@ import array
 import random
 from collections import Counter
 
+import numpy as np
 import pytest
 from conftest import MockConfig
 
@@ -319,6 +320,7 @@ class TestPoolOrder:
             else:
                 pool.set_retention(None)
             assert pool.num_free + pool.num_used == pool.num_usable_blocks
+            assert set(np.flatnonzero(pool._held_flags)) == pool._used
         handed = []
         while pool.num_free:
             block_id = pool.pop()

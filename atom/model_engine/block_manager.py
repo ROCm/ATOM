@@ -35,6 +35,7 @@ from atom.kv_transfer.offload.load_math import (
     tier_load_tokens,
 )
 from atom.kv_transfer.offload.tier import PrefixResume
+from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.kv_block import STATE_SLOT_CLASS, TOKEN_ITEMSIZE
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
 from atom.model_engine.page_unit_checkpoint import (
@@ -232,6 +233,14 @@ class _PrefixWalk:
     index_version: int
     hashes: list[int]
     ids: list[int]
+    _id_array: np.ndarray | None = None
+
+    def id_array(self) -> np.ndarray:
+        """`ids` for `KVBlockPool.count_used`, made once: a memoised walk is asked
+        about in every step, and `ids` does not change after the walk."""
+        if self._id_array is None:
+            self._id_array = np.array(self.ids, np.int64)
+        return self._id_array
 
 
 @dataclass(slots=True)
@@ -306,6 +315,9 @@ class BlockManager:
         )
         self._recent_index_changes: deque[int] = deque(maxlen=_RECENT_INDEX_CHANGES)
         self._index_changes = 0
+        # `_index_changes_of_last`: the count its sets were made at, and the sets.
+        self._changes_at = 0
+        self._changes_of: dict[int, set[int]] = {}
         self._index_clears = 0
         self.walk_memo: bool = envs.ATOM_PREFIX_WALK_MEMO
         # `_hit_walk`, whose ids `allocate` claims; off = per-block walks.
@@ -414,6 +426,18 @@ class BlockManager:
         )
         if envs.is_set("ATOM_STATE_CHECKPOINT_DEMAND"):
             self.state_checkpoint_demand = envs.ATOM_STATE_CHECKPOINT_DEMAND
+        # Demands that would have saved less than this place no rung.
+        self.state_checkpoint_demand_min_tokens = (
+            envs.ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS
+        )
+        # Prompts computing less than this get no interval rung (`_ladder_applies`).
+        self.state_checkpoint_ladder_min_new_tokens = (
+            envs.ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS
+        )
+        # Rungs a prompt keeps at most, nearest its end (`_keeps_rung`), 0 = all.
+        self.state_checkpoint_ladder_max_rungs = (
+            envs.ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS
+        )
         if not self.state_checkpoint_demand:
             logger.info(
                 "[State Cache] demand rung disabled: the prompt-end anchor is "
@@ -540,7 +564,7 @@ class BlockManager:
         # Class names already warned about in `state_checkpoint_fates`. See
         # there for why the warning latches.
         self._warned_no_checkpoint_fates: set[str] = set()
-        from atom.model_engine.state_offload import StateOffloadIndex
+        from atom.model_engine.state_offload import StateOffloadIndex, SupersededImages
 
         # Joint boundaries, split by what the state leg cost: `hbm` forked a
         # resident checkpoint, `tier` paid an entry-sized H2D and a park. Almost
@@ -635,6 +659,18 @@ class BlockManager:
                     self.state_offload,
                     sink=self.state_tier_capability.can_store_state,
                 )
+                drop_s = envs.ATOM_STATE_TIER_DROP_SUPERSEDED_S
+                if drop_s >= 0 and self.state_tier_capability.can_store_state:
+                    if envs.ATOM_STORE_STATE_DROP_SUPERSEDED:
+                        raise ValueError(
+                            "ATOM_STATE_TIER_DROP_SUPERSEDED_S and "
+                            "ATOM_STORE_STATE_DROP_SUPERSEDED are two rules for "
+                            "removing the same state images from the Mooncake "
+                            "Store; set one of them"
+                        )
+                    superseded = SupersededImages(drop_s)
+                    self.state_offload.superseded = superseded
+                    self.paged_state_checkpoints.superseded = superseded
         # The demand funnel: recorded at admission, cut for when a prefill
         # chunk is shortened to land on it, kept when the state pool files it.
         # Counted at all three because a gap between any two is a different
@@ -646,6 +682,8 @@ class BlockManager:
         # floored anchor leaves the next turn, and also a real fork under one
         # chunk above a grid rung (`_record_checkpoint_demand`).
         self.demands_dropped_at_grid_hit: int = 0
+        # Gaps under ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS, placed no rung for.
+        self.demands_below_min: int = 0
         # The anchor's own cut counter, kept separate from the demand's: the
         # anchor fires on nearly every prompt and would drown the convergence
         # signal `chunks_cut_for_demand` exists to expose.
@@ -775,6 +813,57 @@ class BlockManager:
         block_id = self.kv.pop()
         self.kv.allocate(block_id)
         return block_id
+
+    def _extend_fresh(self, table: list[int], count: int) -> None:
+        """Append `count` blocks to `table`, as that many `_fresh_block`.
+
+        A load of a long prompt takes a thousand or two at once, nearly all of
+        them the coldest cached blocks one after the other. Asked one by one, each
+        of them weighs the same coldest checkpoint again and walks the pool, the
+        index, the events and the checkpoints: 10 us, half of what the head of a
+        prefill pipeline did in its long steps. A run takes them together; the
+        block that ends it goes through `_fresh_block`.
+        """
+        if type(self.kv) is not BlockPool:  # another order of taking: no run
+            for _ in range(count):
+                table.append(self._fresh_block())
+            return
+        images = self.paged_state_checkpoints
+        while count > 0:
+            if images is None:
+                run, gone = self.kv.take_run(count, inf, ())
+            else:
+                run, gone = self.kv.take_run(
+                    count, images.coldest_use(), images.filed_hashes()
+                )
+            if gone:
+                self._record_evicted_run(gone)
+            table.extend(run)
+            count -= len(run)
+            if count > 0:
+                table.append(self._fresh_block())
+                count -= 1
+
+    def _record_evicted_run(self, hashes: list[int]) -> None:
+        """`_record_evicted` of each of `hashes`, in order."""
+        self.total_evicted_blocks += len(hashes)
+        self._index_changes += len(hashes)
+        self._recent_index_changes.extend(hashes)
+        if self._event_log is not None:
+            last = self._event_log[-1] if self._event_log else None
+            if (
+                type(last) is BlockRemoved
+                and last.medium == MEDIUM_GPU
+                and last.group_idx is None
+            ):
+                last.block_hashes.extend(hashes)
+            else:
+                self._event_log.append(_make_block_removed(list(hashes)))
+        if self.paged_state_checkpoints is not None:
+            self.paged_state_checkpoints.note_evicted(hashes)
+            return
+        for h in hashes:
+            self._state_checkpoint_cache.unindex(h)
 
     def disown_claimed_prefix(self, seq: Sequence, keep_blocks: int = 0) -> bool:
         """Make this seq's claimed canonical prefix private, in place.
@@ -1554,7 +1643,7 @@ class BlockManager:
         # allocates right after `allocate` (`may_append(..., lookahead=)`).
         num_new_blocks = (
             self._n_hash_blocks(seq)
-            - self.kv.count_used(walk.ids, num_cached_blocks)
+            - self.kv.count_used(walk.id_array(), num_cached_blocks)
             + self.draft_lookahead_blocks(len(seq))
         )
         protected_hash = (
@@ -1869,6 +1958,34 @@ class BlockManager:
         walk_of = self._memoised_walk if self.walk_memo else self._walk_prefix
         return self._evaluate(seq, walk_of, False, None)
 
+    def admission_need(self, seq: Sequence) -> int:
+        """Pool units `can_allocate_memoized(seq)` found room for, or -1 when it does
+        not fit now. Several requests fit together when `admission_fits` takes the
+        sum; each fits alone as soon as its own number is not negative."""
+        walk_of = self._memoised_walk if self.walk_memo else self._walk_prefix
+        probe = AdmissionProbe()
+        if self._evaluate(seq, walk_of, False, None, probe) < 0:
+            return -1
+        return probe.num_new_blocks
+
+    def admission_fits(self, units: int) -> bool:
+        """Whether the pool can give `units` beside the decode reserve."""
+        return self._has_page_units(units + self.reserved_decode_blocks)
+
+    def state_image_units(self, count: int) -> int:
+        """Pool units `count` state images take beside live KV, at most a sixteenth
+        of the pool; 0 for a model without images in it."""
+        paged = self.paged_state_checkpoints
+        if paged is None:
+            return 0
+        return min(
+            count * paged.store.units_per_checkpoint, self.kv.num_usable_blocks // 16
+        )
+
+    def free_state_groups(self) -> int:
+        """Requests whose per-request state the pool still has slots for."""
+        return self.state.num_free() // self.state_slots_per_req
+
     def _memoised_walk(self, seq: Sequence) -> _PrefixWalk:
         memo = self._cached_walks.get(seq)
         if memo is not None and self._walk_still_valid(seq, memo):
@@ -1908,15 +2025,25 @@ class BlockManager:
         if new:
             if new > len(self._recent_index_changes):
                 return False
-            watched = memo.watched
-            for h in islice(reversed(self._recent_index_changes), new):
-                if h in watched:
-                    return False
+            if not memo.watched.isdisjoint(self._index_changes_of_last(new)):
+                return False
             memo.index_changes_seen = self._index_changes
         return (
             memo.boundary_hash is None
             or self.kv.lookup(memo.boundary_hash) == memo.boundary_id
         )
+
+    def _index_changes_of_last(self, new: int) -> set[int]:
+        """The hashes of the last `new` index changes, kept until the next one:
+        the waiting requests were all checked in one step, so they ask alike."""
+        if self._changes_at != self._index_changes:
+            self._changes_at, self._changes_of = self._index_changes, {}
+        changed = self._changes_of.get(new)
+        if changed is None:
+            changed = self._changes_of[new] = set(
+                islice(reversed(self._recent_index_changes), new)
+            )
+        return changed
 
     def record_allocation(
         self,
@@ -2330,8 +2457,8 @@ class BlockManager:
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
         self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
-        for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
-            seq.block_table.append(self._fresh_block())
+        fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
+        self._extend_fresh(seq.block_table, fresh)
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the
@@ -2597,6 +2724,8 @@ class BlockManager:
         if not self.state_offload.request_load(seq.id, hit_hash):
             return False
         seq.offload_joint.load_hash = hit_hash
+        if self.paged_state_checkpoints is not None:
+            self.paged_state_checkpoints.resume_from_tier(hit_hash, seq)
         self._state_loads.append((seq.id, hit_hash, seq.state_slot))
         return True
 
@@ -3102,6 +3231,21 @@ class BlockManager:
         seq.state_fork_src = -1
         return True
 
+    def _ladder_applies(self, seq: Sequence) -> bool:
+        """Whether the interval ladder places rungs on `seq`'s prompt: it computes
+        at least `ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS` of it (0: every
+        prompt). The demand rung and the prompt-end anchor do not ask."""
+        least = self.state_checkpoint_ladder_min_new_tokens
+        computed = seq.num_prompt_tokens - seq.prefix_cache_hit_tokens
+        return not least or computed >= least
+
+    def _keeps_rung(self, pos: int, limit: int) -> bool:
+        """Whether the interval rung `pos` is one of the last
+        `ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS` up to `limit`, the prompt's last
+        (`checkpoint_limit`)."""
+        most = self.state_checkpoint_ladder_max_rungs
+        return not most or pos > limit - most * self.state_checkpoint_interval_tokens
+
     def checkpoint_limit(self, seq: Sequence) -> int:
         """Rightmost prompt position any state class may checkpoint at, 0 none.
 
@@ -3116,7 +3260,7 @@ class BlockManager:
         takes it either way.
         """
         interval = self.state_checkpoint_interval_tokens
-        if interval <= 0:
+        if interval <= 0 or not self._ladder_applies(seq):
             return 0
         # The smallest room reaches furthest right, and `inf` — no class can
         # checkpoint this seq at all — falls out as 0 without a special case.
@@ -3192,9 +3336,18 @@ class BlockManager:
         # the other thing: the interval grid is off but checkpointing is on, and
         # the demand rung is one of the two placements that then carries it.
         interval_on = self.state_checkpoint_interval_tokens != 0
+        reach = wanted
+        if self.state_checkpoint_demand_min_tokens:
+            # The KV a CPU tier holds past HBM's: a fork whose shared prefix
+            # left the pool still finds it there, and recomputes it all the
+            # same for want of a state. Never the last block, as in the walk.
+            # A rung the joint load resumes at sits at that request's start,
+            # where no cut looks for it (`checkpoint_cut`).
+            tier = int(seq.offload_joint.kv_prefix_tokens or 0) // self.hash_block_size
+            reach = max(reach, min(tier, self._n_hash_blocks(seq) - 1))
         demand = (
-            wanted * self.hash_block_size
-            if interval_on and self.state_checkpoint_demand and wanted > hit
+            reach * self.hash_block_size
+            if interval_on and self.state_checkpoint_demand and reach > hit
             else 0
         )
         # A replayed hit (`_replay_hit`) reaches `wanted` already, and the
@@ -3242,6 +3395,13 @@ class BlockManager:
                 self.demands_dropped_at_grid_hit += not seq.checkpoint_demand_dropped
                 seq.checkpoint_demand_dropped = True
                 demand = 0
+        # Most gaps are a block or so past an anchor, a few are a whole forked
+        # context. Each rung costs the same cut and the same image, so only a
+        # gap that saves a forward worth having gets one.
+        if demand and demand - hit_tokens < self.state_checkpoint_demand_min_tokens:
+            self.demands_below_min += not seq.checkpoint_demand_small
+            seq.checkpoint_demand_small = True
+            demand = 0
         # A demand is an instruction to cut a prefill chunk onto a rung, and
         # that cut costs the request a forward. Buying one for a store
         # `begin_store` is about to refuse is the only part of this funnel
@@ -3481,6 +3641,8 @@ class BlockManager:
         if limit := self.checkpoint_limit(seq):
             rung = min(end, limit)
             rung -= rung % interval
+            if not self._keeps_rung(rung, limit):
+                rung = 0
         out = {}
         for pos in sorted(
             {p for p in (rung, seq.checkpoint_demand_pos, seq.checkpoint_end_pos) if p}
@@ -3662,6 +3824,8 @@ class BlockManager:
             # it needs no special case.
             rung = min(end, limit)
             rung -= rung % self.state_checkpoint_interval_tokens
+            if not self._keeps_rung(rung, limit):
+                rung = 0
         # A demand is capped by neither the grid nor `limit`. `limit` is the
         # last position on the *grid* that leaves the widest class its room; a
         # demand carries that room by construction, so it may sit to the right
@@ -3719,6 +3883,7 @@ class BlockManager:
             "demands_recorded": self.demands_recorded,
             "demands_declined_no_room": self.demands_declined_no_room,
             "demands_dropped_at_grid_hit": self.demands_dropped_at_grid_hit,
+            "demands_below_min": self.demands_below_min,
             "chunks_cut_for_demand": self.chunks_cut_for_demand,
             "chunks_cut_for_end": self.chunks_cut_for_end,
             "midstep_positions_unreadable": self.midstep_positions_unreadable,
@@ -3847,7 +4012,17 @@ class BlockManager:
         # would be a ZeroDivisionError's less honest cousin — -1 divides
         # everything, admitting every position as a rung. The demand and the
         # anchor are then the only two placements, which is the whole point.
-        on_grid = interval > 0 and not pos % interval
+        on_grid = (
+            interval > 0
+            and not pos % interval
+            and (
+                not aimed
+                or (
+                    self._ladder_applies(seq)
+                    and self._keeps_rung(pos, self.checkpoint_limit(seq))
+                )
+            )
+        )
         if aimed:
             if (
                 not on_grid
@@ -4210,6 +4385,7 @@ class BlockManager:
         seq.checkpoint_demand_counted = False
         seq.checkpoint_demand_declined = False
         seq.checkpoint_demand_dropped = False
+        seq.checkpoint_demand_small = False
         # The anchor is derived from `num_prompt_tokens` alone, so it would
         # still be correct on re-admission — but `_record_checkpoint_end` runs
         # unconditionally in `can_allocate`, and leaving a stale value here

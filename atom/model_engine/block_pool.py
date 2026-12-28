@@ -3,11 +3,12 @@
 
 import array
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Iterable, Iterator
+from collections.abc import Callable, Container, Hashable, Iterable, Iterator
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
-from itertools import islice
 from time import monotonic
+
+import numpy as np
 
 from atom.model_engine.kv_block import Block
 from atom.model_engine.kv_block_pool import KVBlockPool
@@ -252,6 +253,10 @@ class BlockPool(KVBlockPool):
         self._cached = ReleaseOrder(self.max_blocks)
         self._free: set[int] = set(self._vacant)
         self._used: set[int] = set()
+        # A flag for each block, set for those in `_used`, and the same bytes as an
+        # array: `count_used` looks a thousand of them up at once.
+        self._held = bytearray(self.max_blocks)
+        self._held_flags = np.frombuffer(self._held, np.uint8)
         # Raw PAGE units reserved by multi-unit objects such as state checkpoints.
         self._raw_unit_owner: dict[int, tuple[Hashable, int]] = {}
         # Reusable content this pool destroyed, split by what destroyed it.
@@ -369,17 +374,18 @@ class BlockPool(KVBlockPool):
         of a whole chain with `map`. Read it per walk, not once per pool."""
         return self._hash_to_block_id.get
 
-    def count_used(self, block_ids: list[int], n: int) -> int:
+    def count_used(self, block_ids: np.ndarray, n: int) -> int:
         """How many of the first `n` of `block_ids` (distinct) some live
-        sequence holds. No slice; the set it builds holds only the used ids,
-        and a waiting head's hit blocks are mostly free."""
-        return len(self._used.intersection(islice(block_ids, n)))
+        sequence holds. A set probes once an id, all over its table: a queue
+        of 250 prompts with a thousand hit blocks each, asked every step, made
+        that 40 % of a prefill head's work."""
+        return int(np.count_nonzero(self._held_flags.take(block_ids[:n])))
 
     def claim_many(self, block_ids) -> None:
         """`claim` each of `block_ids`, in order, with the lookups hoisted and
         `_take_named` inlined: a prefix hit runs this once per hit block."""
         blocks, used, reused = self.blocks, self._used, self._reused
-        use, unfree = used.add, self._free.discard
+        use, unfree, held = used.add, self._free.discard, self._held
         slru = self.cache_policy == "slru"
         # Only an id in `_reused` can be in `_protected` (see `_take_named`),
         # and only SLRU adds to it, so under LRU an empty set stays empty.
@@ -408,6 +414,7 @@ class BlockPool(KVBlockPool):
                 if protected is not None and block_id in reused:
                     protected.discard(block_id)
                 use(block_id)
+                held[block_id] = 1
         finally:
             cached.size -= unlinked
 
@@ -556,7 +563,66 @@ class BlockPool(KVBlockPool):
         block.reset()
         self._take_named(block_id)
         self._used.add(block_id)
+        self._held[block_id] = 1
         return block
+
+    def take_run(
+        self, count: int, before: float, spare: tuple[Container[int], ...]
+    ) -> tuple[list[int], list[int]]:
+        """`KVBlockPool.take_run`: vacant blocks, then the front of the cached
+        ones, each step of `pop` and `allocate` inlined. A load of a long prompt
+        takes a thousand or two, one after the other from that front."""
+        ids: list[int] = []
+        gone: list[int] = []
+        if type(self) is not BlockPool:  # another order of taking
+            return ids, gone
+        blocks, reused, index = self.blocks, self._reused, self._hash_to_block_id
+        unfree, use, held = self._free.discard, self._used.add, self._held
+        free, vacant = self._free, self._vacant
+        while vacant and len(ids) < count:
+            block_id = vacant[0]
+            if block_id in reused:  # `_unindex` has more to do for it
+                return ids, gone
+            heappop(vacant)
+            block = blocks[block_id]
+            if block_id not in free or block.hash != -1:
+                continue  # stale, as in `_take_free`
+            unfree(block_id)
+            block.reset()
+            use(block_id)
+            held[block_id] = 1
+            ids.append(block_id)
+        cached = self._cached
+        prev, nxt, times, end = cached.prev, cached.next, cached.times, cached.end
+        vacant_taken = len(ids)
+        block_id = nxt[end]
+        while block_id != end and len(ids) < count:
+            block = blocks[block_id]
+            h = block.hash
+            if (
+                times[block_id] > before
+                or h == -1
+                or block_id not in free
+                or block_id in reused
+                or any(h in kept for kept in spare)
+            ):
+                break
+            prev[block_id] = -1
+            unfree(block_id)
+            if index.get(h) == block_id:
+                del index[h]
+                gone.append(h)
+            block.reset()
+            use(block_id)
+            held[block_id] = 1
+            ids.append(block_id)
+            block_id = nxt[block_id]
+        nxt[end] = block_id
+        prev[block_id] = end
+        cached.size -= len(ids) - vacant_taken
+        self.index_version += len(gone)
+        self.blocks_evicted += len(gone)
+        return ids, gone
 
     def claim(self, block_id: int) -> Block:
         """Take a share of `block_id` for the content it already holds.
@@ -575,6 +641,7 @@ class BlockPool(KVBlockPool):
             block.ref_count = 1
             self._take_named(block_id)
             self._used.add(block_id)
+            self._held[block_id] = 1
         return block
 
     def free(self, block_id: int) -> None:
@@ -587,6 +654,7 @@ class BlockPool(KVBlockPool):
         if block.ref_count:
             return
         self._used.remove(block_id)
+        self._held[block_id] = 0
         self._free.add(block_id)
         if block.hash != -1:
             block_id = block.block_id  # the pool's own int; see `ReleaseOrder`
@@ -636,7 +704,7 @@ class BlockPool(KVBlockPool):
         # publishes a raw id), so `block.hash == -1` already sends it to
         # `free`, which refuses it.
         slru = self.cache_policy == "slru"
-        unuse, add_free = self._used.remove, self._free.add
+        unuse, add_free, held = self._used.remove, self._free.add, self._held
         cached = self._cached
         prev, nxt, end, times = cached.prev, cached.next, cached.end, cached.times
         stamp = self._stamp_release
@@ -653,6 +721,7 @@ class BlockPool(KVBlockPool):
                     continue
                 block.ref_count = 0
                 unuse(block_id)
+                held[block_id] = 0
                 add_free(block_id)
                 block_id = block.block_id  # the pool's own int; see `free`
                 if stamp:
@@ -832,7 +901,9 @@ class BlockPool(KVBlockPool):
             if self._on_remap is not None:
                 self._on_remap(src.hash)
         self._used.discard(source)
+        self._held[source] = 0
         self._used.add(destination)
+        self._held[destination] = 1
         src.ref_count, src.hash, src.token_bytes = 0, -1, b""
 
 
@@ -997,6 +1068,7 @@ class RetainingBlockPool(BlockPool):
         ):
             block.ref_count = 0
             self._used.remove(block_id)
+            self._held[block_id] = 0
             self._free.add(block_id)
             released = monotonic() if self._stamp_release else 0.0
             self._put_retained(block.block_id, retain[block.hash], released)
@@ -1010,7 +1082,7 @@ class RetainingBlockPool(BlockPool):
         blocks, reused, free = self.blocks, self._reused, self.free
         indexed = self._hash_to_block_id.get
         slru = self.cache_policy == "slru"
-        unuse, add_free = self._used.remove, self._free.add
+        unuse, add_free, held = self._used.remove, self._free.add, self._held
         cached = self._cached
         prev, nxt, end, times = cached.prev, cached.next, cached.end, cached.times
         stamp = self._stamp_release
@@ -1033,6 +1105,7 @@ class RetainingBlockPool(BlockPool):
                     continue
                 block.ref_count = 0
                 unuse(block_id)
+                held[block_id] = 0
                 add_free(block_id)
                 block_id = block.block_id  # the pool's own int; see `free`
                 if stamp:

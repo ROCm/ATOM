@@ -14,6 +14,7 @@ import array
 import random
 from collections import OrderedDict
 
+import numpy as np
 import pytest
 
 from atom.model_engine import block_pool
@@ -682,6 +683,12 @@ class TestPoolMatchesTheOrderedDictPool:
             assert set(new._protected) <= new._reused
             # `free` links an id without checking: `_cached` is free ids only.
             assert set(new._cached) <= new._free
+            # `count_used` reads the flags, everything else the set.
+            assert set(np.flatnonzero(new._held_flags)) == new._used
+            asked = rng.sample(range(num_blocks), rng.randrange(num_blocks))
+            n = rng.randrange(len(asked) + 1)
+            count = new.count_used(np.array(asked, np.int64), n)
+            assert count == len(new._used.intersection(asked[:n]))
         for p in pools:
             p.free_many(reversed(held))
         assert snapshot(new) == snapshot(ref)

@@ -13,7 +13,7 @@ lifetime.
 
 import logging
 import os
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from math import inf
 from time import monotonic
@@ -31,6 +31,71 @@ _TIER_VERIFIED_MAX_S = 60.0
 
 #: A hash voted on every scheduling pass is touched at most this often.
 _TIER_TOUCH_INTERVAL_S = 0.5
+
+
+class SupersededImages:
+    """``ATOM_STATE_TIER_DROP_SUPERSEDED_S``: which stored images a conversation
+    has moved past, and when each may leave the tier.
+
+    A conversation stores an image at every prompt's end and resumes its next
+    turn from it. Once the turn after that has resumed from the successor, the
+    older image serves only a branch off an old turn, yet it takes as much of
+    the tier as ~29K tokens of Kimi-K3's KV until eviction reaches it. HBM
+    already spends such an image first (`PagedStateCheckpointCoordinator.
+    begin_restore`); this is the same rule for the tier, for prompt-end images
+    only: a ladder or demand rung marks where prompts branch. An image resumed
+    from more than once is shared and stays. ``delay_s`` lets the read leases a
+    lookup grants run out, and a branch that starts beside the next turn find
+    its image.
+
+    The Mooncake Store tier has another rule for the same images, its retention
+    policy (``ATOM_STORE_STATE_DROP_SUPERSEDED``,
+    `mooncake_store.state_tier.SupersededImages`): there an image goes once its
+    successor is stored, here once a turn has resumed from the successor.
+    `BlockManager` refuses to start with both.
+    """
+
+    #: Images remembered; the oldest is forgotten (and left to eviction) beyond.
+    CAP = 1 << 18
+
+    def __init__(self, delay_s: float) -> None:
+        self.delay_s = float(delay_s)
+        self._ends: OrderedDict[int, bool] = OrderedDict()
+        self._resumes: OrderedDict[int, int] = OrderedDict()
+        self._predecessor: OrderedDict[int, int] = OrderedDict()
+        self._due: deque[tuple[float, int]] = deque()
+
+    def _keep(self, table: OrderedDict, h: int, value) -> None:
+        table[h] = value
+        table.move_to_end(h)
+        while len(table) > self.CAP:
+            table.popitem(last=False)
+
+    def resumed(self, h: int) -> None:
+        """A request resumes from image `h`, wherever it was held."""
+        self._keep(self._resumes, h, self._resumes.get(h, 0) + 1)
+        predecessor = self._predecessor.pop(h, None)
+        if predecessor is not None:
+            self._due.append((monotonic() + self.delay_s, predecessor))
+
+    def ended(self, h: int, resumed_from: int) -> None:
+        """A request that resumed from `resumed_from` (-1: from nothing) stored
+        `h` at its prompt's end."""
+        self._keep(self._ends, h, True)
+        if resumed_from != h and resumed_from in self._ends:
+            self._keep(self._predecessor, h, resumed_from)
+
+    def take_due(self) -> list[int]:
+        """The images to remove now, each once."""
+        now, out = monotonic(), []
+        while self._due and self._due[0][0] <= now:
+            h = self._due.popleft()[1]
+            if self._resumes.get(h, 0) <= 1:
+                self._resumes.pop(h, None)
+                self._predecessor.pop(h, None)
+                self._ends.pop(h, None)
+                out.append(h)
+        return out
 
 
 class StateOffloadIndex:
@@ -122,6 +187,9 @@ class StateOffloadIndex:
         # Holds that ran out; admitted unheld until evidence arrives.
         self._hold_expired: set[int] = set()
         self.touches_sent = 0
+        # Set by `BlockManager` under ATOM_STATE_TIER_DROP_SUPERSEDED_S.
+        self.superseded: SupersededImages | None = None
+        self.images_dropped = 0
         self.touch_misses = 0
         self.loads_deferred_for_verify = 0
         self.verify_holds_expired = 0
@@ -163,6 +231,13 @@ class StateOffloadIndex:
         self._drop_touch_state(h)
         if self.retention is not None:
             self.retention.forgotten(h)
+
+    def forget_all(self) -> int:
+        """Drop every hash, as for images that are all gone; returns how many."""
+        held = list(self.hashes)
+        for h in held:
+            self.forget(h)
+        return len(held)
 
     def _drop_touch_state(self, h: int) -> None:
         self._touch_wanted.discard(h)
@@ -254,6 +329,25 @@ class StateOffloadIndex:
             type(connector).__name__,
         )
         self.refresh_hits = False
+
+    def publish_drops(self, connector) -> None:
+        """Hand the superseded images whose time has come to `connector`, which
+        removes them from the tier; one that cannot turns the rule off."""
+        due = self.superseded.take_due() if self.superseded is not None else None
+        if not due:
+            return
+        enqueue = getattr(connector, "enqueue_state_drops", None)
+        if enqueue is not None and enqueue(due):
+            for h in due:
+                self.forget(h)
+            self.images_dropped += len(due)
+            return
+        logger.warning(
+            "state offload: %s removes no state images; "
+            "ATOM_STATE_TIER_DROP_SUPERSEDED_S is ignored.",
+            type(connector).__name__,
+        )
+        self.superseded = None
 
     def collect_touch_verdicts(self, connector) -> None:
         """Apply the verdicts `connector` reached TP quorum on."""
@@ -420,6 +514,12 @@ class StateOffloadIndex:
             "verify_holds_expired": self.verify_holds_expired,
             # The tier's retention policy, if any (`retention.stats`).
             **(self.retention.stats() if self.retention is not None else {}),
+            # Superseded images handed over for removal (`SupersededImages`).
+            **(
+                {"images_dropped": self.images_dropped}
+                if self.superseded is not None
+                else {}
+            ),
         }
 
 
@@ -738,7 +838,7 @@ def state_tier_verified_for_s(config) -> float:
     `state_tier_chunk_tokens`, call it only when a tier is hosted."""
     if _offload_connector(config)[0] == "mooncake_store":
         # The Store evicts on its own clock; a touch's read lease lasts 10 s.
-        return _TIER_VERIFIED_MIN_S
+        return envs.ATOM_STATE_TIER_VERIFIED_S
     try:
         pool_gib = float(_lmcache_engine_config(config).max_local_cpu_size)
     except Exception:  # noqa: BLE001 - `state_tier_chunk_tokens` logged why

@@ -23,12 +23,13 @@ from __future__ import annotations
 
 import array
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Sequence
+from collections.abc import Callable, Container, Hashable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from atom.model_engine.kv_block import Block
 
 if TYPE_CHECKING:
+    import numpy as np
     import torch
 
     from atom.model_engine.block_pool import BlockRetirement
@@ -120,7 +121,7 @@ class KVBlockPool(ABC):
         walk, not once per pool."""
 
     @abstractmethod
-    def count_used(self, block_ids: list[int], n: int) -> int:
+    def count_used(self, block_ids: np.ndarray, n: int) -> int:
         """How many of the first `n` of `block_ids` (distinct) are held."""
 
     @abstractmethod
@@ -147,6 +148,19 @@ class KVBlockPool(ABC):
     @abstractmethod
     def allocate(self, block_id: int) -> Block:
         """Take `block_id` (from `pop`) for fresh content, evicting what it held."""
+
+    def take_run(
+        self, count: int, before: float, spare: tuple[Container[int], ...]
+    ) -> tuple[list[int], list[int]]:
+        """Up to `count` blocks as that many `pop` and `allocate` would take them,
+        and the hashes that left the index with them, which the caller reports in
+        the place of the pool's `on_evict`.
+
+        The run ends where one of them would need more than the pool: before a
+        cached block released after `before`, and before one whose hash is in
+        `spare`. A pool that has no such run returns two empty lists.
+        """
+        return [], []
 
     @abstractmethod
     def claim(self, block_id: int) -> Block:

@@ -3087,6 +3087,43 @@ class TestDemandDrivenCheckpoints:
         bm = make_block_manager(demand_config(state_checkpoint_demand=True))
         assert bm.state_checkpoint_demand is True
 
+    @pytest.mark.parametrize("least, placed", [(0, 28), (28, 28), (29, 0)])
+    def test_a_gap_under_the_minimum_places_no_rung(self, monkeypatch, least, placed):
+        """`ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS`: BRANCH misses 28 tokens."""
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", str(least))
+        bm = make_block_manager(demand_config())
+        run_prompt_on_the_ladder(bm, stateful_seq(PROMPT))
+
+        second = stateful_seq(BRANCH)
+        for _ in range(2):  # a deferred request asks again; it counts once
+            assert bm.can_allocate(second) == 0
+        assert second.num_wanted_hit_blocks == 7  # still measured either way
+        assert second.checkpoint_demand_pos == placed
+        funnel = bm.checkpoint_funnel()
+        assert funnel["demands_recorded"] == int(placed > 0)
+        assert funnel["demands_below_min"] == int(placed == 0)
+        bm.allocate(second, 0)
+        rungs = [32, 36] if not placed else [28, 32, 36]
+        assert forward_on_the_ladder(bm, second) == rungs
+
+    def test_the_minimum_counts_the_kv_a_tier_still_holds(self, monkeypatch):
+        """A fork whose shared prefix left HBM misses it in LMCache's KV too."""
+
+        def ask(least, tier_tokens):
+            monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", str(least))
+            bm = make_block_manager(demand_config())
+            seq = stateful_seq(BRANCH)  # nothing cached in HBM at all
+            seq.offload_joint.kv_prefix_tokens = tier_tokens
+            assert bm.can_allocate(seq) == 0
+            assert seq.num_wanted_hit_blocks == 0  # the HBM statistic is HBM's
+            return seq.checkpoint_demand_pos
+
+        assert ask(0, 28) == 0  # off: HBM's reach alone, as before
+        assert ask(8, 28) == 28
+        assert ask(8, 30) == 28  # whole hash blocks
+        assert ask(8, len(BRANCH)) == len(BRANCH) - BLOCK  # never the last one
+        assert ask(8, 0) == 0
+
     def test_the_third_request_finds_what_the_second_was_missing(self):
         """Self-limiting: nothing to want, want it once, want nothing again."""
         bm = make_block_manager(demand_config())
@@ -4432,6 +4469,73 @@ class TestLadderOffButCheckpointingOn:
         assert coord.checkpoints_dropped == 0
 
 
+class TestLadderOnColdPromptsOnly:
+    """`ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS`: interval rungs only on a
+    prompt that computes at least that much. What branches from the middle of a
+    prompt is a family sharing a head (sub-agents, side calls), and its first
+    member computes that head; a turn that resumes near its end adds a rung for
+    nobody."""
+
+    @pytest.fixture(autouse=True)
+    def _threshold(self, monkeypatch):
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_MIN_NEW_TOKENS", "24")
+        # A block past the last anchor is no branch.
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", "16")
+
+    def test_a_cold_prompt_keeps_its_rungs(self):
+        bm = make_block_manager(demand_config())
+        assert run_prompt_on_the_ladder(bm, stateful_seq(PROMPT)) == [32, 36]
+
+    def test_a_warm_turn_keeps_only_its_end(self):
+        bm = make_block_manager(demand_config())
+        run_prompt_on_the_ladder(bm, stateful_seq(PROMPT))
+        turn = stateful_seq(CONTINUATION)  # resumes at 36 of 60: 24 computed
+        bm.allocate(turn, bm.can_allocate(turn))
+        turn.prefix_cache_hit_tokens = turn.num_cached_tokens
+        assert forward_on_the_ladder(bm, turn) == [48, 52]
+        warm = stateful_seq(CONTINUATION + list(range(1000, 1012)))  # 20 computed
+        bm.allocate(warm, bm.can_allocate(warm))
+        warm.prefix_cache_hit_tokens = warm.num_cached_tokens
+        assert warm.num_cached_tokens == 52
+        assert bm.checkpoint_limit(warm) == 0
+        assert forward_on_the_ladder(bm, warm) == [64]
+        # A chunk that happens to end on the grid keeps nothing either.
+        assert not bm.checkpointers_at(warm, 48)
+
+    def test_only_the_last_rungs_are_kept(self, monkeypatch):
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS", "2")
+        bm = make_block_manager(demand_config())
+        cold = stateful_seq(list(range(76)))  # rungs at 16, 32, 48, 64
+        bm.allocate(cold, bm.can_allocate(cold))
+        assert bm.checkpoint_limit(cold) == 64
+        # Chunks no longer than the interval, as under a token budget: the cut
+        # and the keep agree at each.
+        assert [bm.checkpoint_cut(cold, p - 16, p) for p in (16, 32, 48, 64)] == [
+            0,
+            0,
+            48,
+            64,
+        ]
+        assert [bool(bm.checkpointers_at(cold, p)) for p in (16, 32, 48, 64)] == [
+            False,
+            False,
+            True,
+            True,
+        ]
+        assert bm.checkpointers_at(cold, cold.checkpoint_end_pos)
+
+    def test_demand_and_end_do_not_ask(self):
+        bm = make_block_manager(demand_config())
+        run_prompt_on_the_ladder(bm, stateful_seq(PROMPT))
+        branch = stateful_seq(BRANCH)
+        bm.can_allocate(branch)
+        branch.prefix_cache_hit_tokens = branch.num_prompt_tokens  # nothing computed
+        assert branch.checkpoint_demand_pos == 28
+        assert bm.checkpointers_at(branch, 28)
+        assert bm.checkpointers_at(branch, 36)
+        assert not bm.checkpointers_at(branch, 32)
+
+
 class TestCacheAttribution:
     """Splitting declined reuse into the part a checkpoint reaches and the rest.
 
@@ -5307,6 +5411,114 @@ class TestPagedAllocateAimsTheStateLegAtTheJointBoundary:
 
         assert seq.state_slot >= 0
         assert bm.state_gate_lost_boundary == before
+
+
+# ── superseded images leave the Store: ATOM_STATE_TIER_DROP_SUPERSEDED_S ────
+
+
+class TestSupersededTierImages:
+    """`state_offload.SupersededImages` from the engine's configuration to the
+    connector: told of resumes out of HBM and out of the tier and of the image
+    each prompt left at its end, and what it drops leaves the index."""
+
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        from atom.model_engine import state_offload
+
+        now = [100.0]
+        monkeypatch.setattr(state_offload, "monotonic", lambda: now[0])
+        return now
+
+    @staticmethod
+    def _bm(monkeypatch, delay_s=None, retention=None):
+        for name, value in (
+            ("ATOM_STATE_TIER_DROP_SUPERSEDED_S", delay_s),
+            ("ATOM_STORE_STATE_DROP_SUPERSEDED", retention),
+        ):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+        config = paged_copy_config(
+            state_checkpoint_interval_tokens=-1,
+            hf_config=SimpleNamespace(model_type="kimi_linear", num_hidden_layers=4),
+            kv_transfer_config={
+                "kv_connector": "mooncake_store",
+                "kv_role": "offload",
+                "kv_connector_extra_config": {"mooncake_store.chunk_tokens": BLOCK},
+            },
+        )
+        return make_block_manager(config, state_runtime=PAGED_COPY_RUNTIME)
+
+    @staticmethod
+    def _turn(bm, tokens):
+        """Prefill a conversation's next prompt, store the image it leaves, and
+        return (the image it resumed from or -1, the one it left)."""
+        seq = stateful_seq(list(range(tokens)))
+        bm.allocate(seq, bm.can_allocate(seq))
+        images = bm.paged_state_checkpoints
+        resumed = images._resumed_from.get(id(seq), -1)
+        for req_id, _hash, _slot in bm.take_state_loads():
+            bm.settle_state_load(req_id, ok=True)
+        forward_on_the_ladder(bm, seq)
+        for _ in range(2):  # the image's copy rides one batch, READY the next
+            bm.take_state_maintenance_ops()
+            bm.complete_previous_state_batch()
+        [(op, _units)] = bm.take_state_stores(8)
+        bm.settle_state_store(op, ok=True)
+        bm.deallocate(seq)
+        return resumed, op.prefix_hash
+
+    def test_no_rule_runs_unless_it_is_asked_for(self, monkeypatch):
+        bm = self._bm(monkeypatch)
+        assert bm.state_offload.superseded is None
+        assert bm.paged_state_checkpoints.superseded is None
+        assert bm.state_offload.retention is None
+
+    def test_an_engine_refuses_the_two_rules_together(self, monkeypatch):
+        with pytest.raises(ValueError, match="two rules for removing the same"):
+            self._bm(monkeypatch, delay_s="15", retention="1")
+        # The Store tier's own rule is the connector's to attach.
+        bm = self._bm(monkeypatch, retention="1")
+        assert bm.state_offload.superseded is None
+
+    @pytest.mark.parametrize("resumes_out_of", ["hbm", "tier"])
+    def test_an_image_goes_once_a_turn_resumed_from_its_successor(
+        self, monkeypatch, clock, resumes_out_of
+    ):
+        bm = self._bm(monkeypatch, delay_s="15")
+        index, dropped = bm.state_offload, []
+        connector = SimpleNamespace(
+            enqueue_state_drops=lambda hashes: dropped.append(list(hashes)) or True
+        )
+
+        _, first = self._turn(bm, 40)
+        resumed, second = self._turn(bm, 56)
+        assert resumed == first and second != first
+        clock[0] += 60.0
+        index.publish_drops(connector)
+        assert dropped == []  # `second` is stored; nobody has resumed from it yet
+        if resumes_out_of == "tier":
+            bm.paged_state_checkpoints.unindex(second)
+        resumed, third = self._turn(bm, 72)
+        assert resumed == second
+        assert index.loads_attempted == int(resumes_out_of == "tier")
+        clock[0] += 14.0
+        index.publish_drops(connector)
+        assert dropped == [] and index.could_serve(first)
+        clock[0] += 1.0
+        index.publish_drops(connector)
+        assert dropped == [[first]] and not index.could_serve(first)
+        assert index.could_serve(second) and index.could_serve(third)
+        fates = bm.paged_state_checkpoints.checkpoint_fates()
+        assert fates["state_offload_images_dropped"] == 1
+
+    def test_the_switch_off_keeps_every_image(self, monkeypatch, clock):
+        bm = self._bm(monkeypatch)
+        ends = [self._turn(bm, tokens)[1] for tokens in (40, 56, 72)]
+        clock[0] += 3600.0
+        bm.state_offload.publish_drops(SimpleNamespace())  # asks nothing of it
+        assert all(bm.state_offload.could_serve(h) for h in ends)
 
 
 # ── state tier hit refresh: the admission hold and the voters ──────────────

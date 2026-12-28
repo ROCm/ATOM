@@ -412,7 +412,7 @@ class Sequence:
         # `BlockManager._record_checkpoint_demand` at admission; this one is
         # read by `checkpoint_cut` and `checkpointers_at`, which must agree.
         self.checkpoint_demand_pos = 0
-        # Which of the three demand counters this seq has already been put
+        # Which of the demand counters this seq has already been put
         # against. `can_allocate` re-runs for a sequence the queue keeps
         # deferring, and the position above cannot serve as the marker for any
         # of them: a declined or dropped demand writes 0 back, so it does not
@@ -422,6 +422,7 @@ class Sequence:
         self.checkpoint_demand_counted = False
         self.checkpoint_demand_declined = False
         self.checkpoint_demand_dropped = False
+        self.checkpoint_demand_small = False
         # The demand's sibling: this prompt's own end, floored to the hash
         # grid. 0 = nowhere.
         #
@@ -579,6 +580,9 @@ class Sequence:
 
         # statistics fields
         self.arrive_time = 0.0
+        # Its KV connector has answered how much of the prompt a tier holds
+        # (`Scheduler._query_connector_prefill_match`): `ShortestFirstOrder`.
+        self.tier_asked = False
         self.first_token_time = 0.0
         self.leave_time = 0.0
         self.leave_reason = ""

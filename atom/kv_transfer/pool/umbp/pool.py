@@ -54,13 +54,16 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Sequence
-from itertools import islice, pairwise
-from typing import Any
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any
 
 from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.kv_block import Block, pack_tokens
 from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
+
+if TYPE_CHECKING:
+    import numpy as np
 
 logger = logging.getLogger("atom")
 
@@ -283,8 +286,8 @@ class UmbpL1Pool(KVBlockPool):
     def index_get(self):
         return self._hash_to_block_id.get
 
-    def count_used(self, block_ids: list[int], n: int) -> int:
-        return len(self._used.intersection(islice(block_ids, n)))
+    def count_used(self, block_ids: np.ndarray, n: int) -> int:
+        return len(self._used.intersection(block_ids[:n].tolist()))
 
     def _indexed(self, block_id: int) -> bool:
         h = self.blocks[block_id].hash
@@ -1084,8 +1087,8 @@ class UmbpBlockPool(KVBlockPool):
 
         return get
 
-    def count_used(self, block_ids: list[int], n: int) -> int:
-        return sum(1 for block_id in block_ids[:n] if self.is_used(block_id))
+    def count_used(self, block_ids: np.ndarray, n: int) -> int:
+        return sum(1 for block_id in block_ids[:n].tolist() if self.is_used(block_id))
 
     def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
         if self._is_umbp(block_id):

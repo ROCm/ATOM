@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict, deque
-from collections.abc import Hashable, Iterator, Mapping
+from collections.abc import Container, Hashable, Iterator, Mapping
 from dataclasses import dataclass, replace
+from math import inf
 from time import monotonic
 
 from atom.kv_transfer.disaggregation.types import StateStoreOperationId
@@ -16,6 +17,7 @@ from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.state_cache import KEEP_SETTLED, KEEP_SNAPSHOT
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_entry_bytes
+from atom.utils import envs
 
 _CHANGE_LOG_LIMIT = 4096
 
@@ -196,6 +198,15 @@ def checkpoint_copy_ops_per_batch(max_num_seqs: int) -> int:
     `build()` raise mid-serving.
     """
     return 2 * int(max_num_seqs or 0)
+
+
+def checkpoint_step_buffers(config) -> int:
+    """`DescriptorStaging` buffers the steps of ``config``'s server take in turn:
+    ATOM_PP_STATE_COPY_BUFFERS on a pipeline stage. Elsewhere one: there the
+    runner prepares a step only after the uploads of the step before."""
+    if getattr(config, "pipeline_parallel_size", 1) <= 1:
+        return 1
+    return envs.ATOM_PP_STATE_COPY_BUFFERS
 
 
 @dataclass(frozen=True)
@@ -690,6 +701,12 @@ class PageUnitCheckpointStore:
     def _note_change(self, prefix_hash: int | None) -> None:
         self.generation += 1
         self._changes.append((self.generation, prefix_hash))
+
+    def note_evicted(self, hashes: list[int]) -> None:
+        """`unindex` of each of `hashes`, none of which has a checkpoint."""
+        first = self.generation + 1
+        self._changes.extend(enumerate(hashes, first))
+        self.generation += len(hashes)
 
     def changed_since(self, generation: int) -> set[int] | None:
         """Hashes whose READY state may have changed after ``generation``.
@@ -1227,6 +1244,9 @@ class PagedStateCheckpointCoordinator:
         # `rerank_checkpoints`.
         self._resumed_from: dict[int, int] = {}
         self._stored_by: dict[int, list[int]] = {}
+        # The offload tier's side of `demote` (`state_offload.SupersededImages`),
+        # None where the tier keeps what it is given.
+        self.superseded = None
         self.checkpoints_demoted = 0
 
     def applies(self, seq: Sequence) -> bool:
@@ -1472,12 +1492,22 @@ class PagedStateCheckpointCoordinator:
         predecessor = self.store.take_predecessor(h)
         if predecessor not in (-1, h) and self.store.demote(predecessor):
             self.checkpoints_demoted += 1
+        if self.superseded is not None:
+            self.superseded.resumed(h)
         return True
+
+    def resume_from_tier(self, h: int, seq: Sequence) -> None:
+        """`seq` resumes from image `h` out of the offload tier, not from HBM."""
+        if self.superseded is None:
+            return
+        self._resumed_from[id(seq)] = h
+        self.superseded.resumed(h)
 
     def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:
         """Re-rank `seq`'s checkpoints as its blocks are released, and return
-        `(resumed, stored)`: the HBM image it resumed from (-1 for none) and
-        the images it left that HBM still holds.
+        `(resumed, stored)`: the HBM image it resumed from (-1 for none; under
+        `superseded` also one out of the tier) and the images it left that HBM
+        still holds.
 
         Its stored images become as warm as its prefix. The image it resumed
         from is superseded, but is demoted only when a successor is restored
@@ -1485,7 +1515,11 @@ class PagedStateCheckpointCoordinator:
         lands inside the successor's anchor block.
         """
         resumed = self._resumed_from.pop(id(seq), -1)
-        stored = [h for h in self._stored_by.pop(id(seq), ()) if self.store.contains(h)]
+        stored = self._stored_by.pop(id(seq), ())
+        if self.superseded is not None and stored:
+            # In position order, so the last one is the prompt's end.
+            self.superseded.ended(stored[-1], resumed)
+        stored = [h for h in stored if self.store.contains(h)]
         for h in stored:
             self.store.touch(h)
             if resumed != -1 and h != resumed:
@@ -1675,6 +1709,21 @@ class PagedStateCheckpointCoordinator:
     def was_reclaimed(self, op) -> bool:
         """Whether this store's source was taken back before it reported."""
         return self.store.was_reclaimed(op)
+
+    def coldest_use(self) -> float:
+        """When the image that would be spent first was last useful, inf when none
+        may be: a cached block released no later goes before it (`_colder_victim`)."""
+        victim = self.store._next_victim()
+        return inf if victim < 0 else self.store._lru[victim]
+
+    def filed_hashes(self) -> tuple[Container[int], ...]:
+        """The hashes whose `unindex` does more than note the change."""
+        filed = {h for f in (self._pending, self._staged) for _, h, *_ in f.values()}
+        return self.store.hash_to_checkpoint, self.store._pending_by_hash, filed
+
+    def note_evicted(self, hashes: list[int]) -> None:
+        """`unindex` of each of `hashes`, none of them in `filed_hashes`."""
+        self.store.note_evicted(hashes)
 
     def unindex(self, h: int) -> None:
         # `_pending` is keyed by `(seq, hash)`, so one hash can be pending for

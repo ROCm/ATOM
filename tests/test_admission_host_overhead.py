@@ -4,7 +4,9 @@
 # the frontend-hashed prompt chain (`ATOM_FRONTEND_PREFIX_HASH`).
 
 import array
+import copy
 import importlib
+import itertools
 import pickle
 import queue
 import random
@@ -13,6 +15,7 @@ import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
@@ -27,7 +30,9 @@ from test_state_checkpoint import (
 )
 
 from atom.model_engine import block_manager as bm_module
+from atom.model_engine import block_pool, page_unit_checkpoint
 from atom.model_engine.block_manager import AdmissionProbe, BlockManager
+from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.prefix_hash import (
     attach_shipped_chains,
     chained_block_hashes,
@@ -70,6 +75,7 @@ def pool_state(bm):
     kv = bm.kv
     blocks = [(b.ref_count, b.hash, list(b.token_ids)) for b in kv.blocks]
     sets = [sorted(kv._used), sorted(kv._free), sorted(kv._reused)]
+    assert np.flatnonzero(kv._held_flags).tolist() == sets[0]  # `count_used`'s
     order = [list(kv._cached), list(kv._protected), bm.total_evicted_blocks]
     return [blocks, dict(kv._hash_to_block_id), sets, order]
 
@@ -184,6 +190,97 @@ def test_random_churn(monkeypatch, seed, variant, ship, preempted):
     assert fast.total_evicted_blocks > 0
     admitted = [e for e in fast_log if isinstance(e, tuple) and len(e) == 5]
     assert any(map(witness, admitted))
+
+
+def image_state(bm):
+    """What the checkpoints and the caches of answers saw of the evictions."""
+    out = [bm._index_changes, list(bm._recent_index_changes), bm.kv.index_version]
+    if (images := bm.paged_state_checkpoints) is not None:
+        store = images.store
+        out += [store.generation, list(store._changes), list(store._lru.items())]
+        out += [store.evictions, sorted(store.hash_to_checkpoint.items())]
+        out += [images.checkpoint_fates()]
+    return out
+
+
+@pytest.mark.parametrize("variant", CHURNS)
+@pytest.mark.parametrize("seed", range(4))
+def test_blocks_taken_in_runs_are_those_taken_one_by_one(monkeypatch, seed, variant):
+    """The same admissions and frees with `take_run` and without: the same blocks
+    in the same tables, the same evictions, events and checkpoint bookkeeping."""
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    make, make_seq, _ = CHURNS[variant]
+    logs, runs = [], []
+    take_run = BlockPool.take_run
+    for one_by_one in (False, True):
+        clock = itertools.count(1)
+        for module in (block_pool, page_unit_checkpoint):
+            monkeypatch.setattr(
+                module, "monotonic", lambda clock=clock: float(next(clock))
+            )
+
+        def counted(pool, *args):
+            ids, gone = take_run(pool, *args)
+            runs.append((len(ids), len(gone)))
+            return ids, gone
+
+        monkeypatch.setattr(
+            BlockPool,
+            "take_run",
+            (lambda pool, *args: ([], [])) if one_by_one else counted,
+        )
+        rng = random.Random(seed)
+        bm = make()
+        bm._event_log = []
+        bm.kv.stamp_release = True
+        base = [rng.randrange(1, 40) for _ in range(160)]
+        live, log = [], []
+        for step in range(220):
+            op, n = rng.random(), rng.randrange(1, 160)
+            tail = [rng.randrange(1, 40) for _ in range(rng.randrange(0, 60))]
+            if op < 0.75 or not live:
+                own = [100 + step] if rng.random() < 0.4 else []
+                seq = make_seq(own + base[:n] + tail)
+                out = admit(bm, seq, rng.choice([None, None, rng.randrange(1, 64)]))
+                log.append(out)
+                if out[0] >= 0 and (rng.random() < 0.6 or len(live) >= 3):
+                    bm.deallocate(seq)
+                elif out[0] >= 0:
+                    live.append(seq)
+            else:
+                bm.deallocate(live.pop(rng.randrange(len(live))))
+            events = [
+                (type(e).__name__, getattr(e, "block_hashes", None))
+                for e in bm._event_log
+            ]
+            log.append((pool_state(bm), image_state(bm), copy.deepcopy(events)))
+        logs.append(log)
+    assert len(logs[0]) == len(logs[1])
+    for step, (runs_at_once, single) in enumerate(zip(*logs)):
+        assert runs_at_once == single, f"entry {step}"
+    assert max(n for n, _ in runs) >= 8 and sum(gone for _, gone in runs) > 100
+
+
+def test_a_pool_with_another_order_of_taking_is_asked_for_no_run(monkeypatch):
+    """Queue-aware retention spends claimed blocks last: its pool takes each block
+    by itself, and nothing is worked out for a run it cannot give."""
+    monkeypatch.setattr(BlockPool, "take_run", lambda *_: pytest.fail("a run"))
+    monkeypatch.setattr(
+        page_unit_checkpoint.PagedStateCheckpointCoordinator,
+        "coldest_use",
+        lambda _: pytest.fail("weighed for a run"),
+    )
+    bm = BlockManager(
+        ckpt_config(num_kvcache_blocks=60, pool_entries={"state": 8}),
+        state_runtime=PAGED_COPY_RUNTIME,
+        retain_waiting_prefix=True,
+    )
+    assert type(bm.kv) is block_pool.RetainingBlockPool
+    for first in (0, 1000, 2000):  # the third evicts what the first left
+        out = admit(bm, seq := stateful_seq(list(range(first, first + 120))))
+        assert out[0] == 0 and len(seq.block_table) == 30
+        bm.deallocate(seq)
+    assert bm.total_evicted_blocks > 0
 
 
 @pytest.mark.parametrize("fast,stale", [(1, 0), (1, 1), (0, 1)])

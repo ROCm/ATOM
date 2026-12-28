@@ -282,3 +282,99 @@ class TestTouchPlumbing:
         assert idx.take_touches() == []
         offload_clock[0] += STALE
         assert not idx.hold_admission(7), "nothing would ever answer the hold"
+
+
+# ── superseded images leave the tier ───────────────────────────────────────
+
+
+class TestSupersededImages:
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        now = [100.0]
+        monkeypatch.setattr(so, "monotonic", lambda: now[0])
+        return now
+
+    def _conversation(self, superseded, *ends):
+        """Turns that each resume from the last turn's end image."""
+        last = -1
+        for h in ends:
+            if last != -1:
+                superseded.resumed(last)
+            superseded.ended(h, last)
+            last = h
+
+    def test_an_image_leaves_once_its_successor_was_resumed_from(self, clock):
+        s = so.SupersededImages(15.0)
+        self._conversation(s, 1, 2)
+        clock[0] += 60
+        assert s.take_due() == []  # 2 is stored, nobody has resumed from it yet
+        s.resumed(2)
+        s.ended(3, 2)
+        clock[0] += 14
+        assert s.take_due() == []
+        clock[0] += 1
+        assert s.take_due() == [1]
+        assert s.take_due() == []
+
+    def test_a_shared_image_stays(self, clock):
+        s = so.SupersededImages(0.0)
+        s.ended(1, -1)
+        s.resumed(1)  # a branch
+        s.ended(7, 1)
+        s.resumed(1)  # the conversation itself
+        s.ended(2, 1)
+        s.resumed(2)
+        assert s.take_due() == []
+
+    def test_a_branch_inside_the_delay_keeps_its_image(self, clock):
+        s = so.SupersededImages(15.0)
+        self._conversation(s, 1, 2, 3)
+        clock[0] += 10
+        s.resumed(1)
+        clock[0] += 10
+        assert s.take_due() == []
+
+    def test_a_rung_where_prompts_branch_stays(self, clock):
+        s = so.SupersededImages(0.0)
+        # 50 is a ladder rung, never an end: siblings resume from it.
+        self._conversation(s, 1)
+        s.resumed(50)
+        s.ended(2, 50)
+        s.resumed(2)
+        assert s.take_due() == []
+
+    def test_tables_are_bounded(self, clock, monkeypatch):
+        monkeypatch.setattr(so.SupersededImages, "CAP", 8)
+        s = so.SupersededImages(1e9)
+        self._conversation(s, *range(1, 100))
+        assert len(s._ends) == len(s._resumes) == 8
+        assert len(s._predecessor) <= 8
+
+
+def test_due_images_go_to_the_connector_and_leave_the_index(monkeypatch):
+    idx = StateOffloadIndex()
+    _stored(idx, [1, 2, 3])
+    assert "images_dropped" not in idx.stats()
+    idx.superseded = so.SupersededImages(0.0)
+    s = idx.superseded
+    s.ended(1, -1), s.resumed(1), s.ended(2, 1), s.resumed(2)
+    sent = []
+    connector = SimpleNamespace(enqueue_state_drops=lambda h: sent.append(h) or True)
+    idx.publish_drops(connector)
+    assert sent == [[1]]
+    assert idx.hashes == {2, 3}
+    assert idx.stats()["images_dropped"] == 1
+    idx.publish_drops(connector)
+    assert sent == [[1]]
+
+
+def test_a_connector_that_removes_nothing_turns_the_rule_off(caplog):
+    idx = StateOffloadIndex()
+    _stored(idx, [1])
+    idx.superseded = so.SupersededImages(0.0)
+    s = idx.superseded
+    s.ended(1, -1), s.resumed(1), s.ended(2, 1), s.resumed(2)
+    idx.publish_drops(SimpleNamespace())
+    assert idx.superseded is None
+    assert idx.hashes == {1}
+    assert "ATOM_STATE_TIER_DROP_SUPERSEDED_S is ignored" in caplog.text
