@@ -4207,18 +4207,22 @@ class ModelRunner:
 
         return hidden_states
 
-    def _record_target_dispatch(self, batch) -> None:
+    def _record_target_dispatch(self, batch, unpadded: bool = False) -> None:
         """Count a real target forward of the current step in
-        `dispatch_metrics` (TP rank 0)."""
+        `dispatch_metrics` (TP rank 0). `unpadded`: the caller runs the
+        scheduled tokens without padding them to the step's token bucket, so
+        a padded bucket's recording cannot replay."""
         dispatch_metrics = self.dispatch_metrics
         if dispatch_metrics is None or batch is None or batch.is_dummy_run:
             return
         context = get_forward_context().context
         if context.scheduled_bs > 0:
+            mode = context.forward_mode
             dispatch_metrics.record(
                 "target",
                 context.is_prefill,
-                context.forward_mode.replays_graph(self._tr_hybrid_active()),
+                mode.replays_graph(self._tr_hybrid_active())
+                and not (unpadded and mode.running_tokens > mode.scheduled_tokens),
             )
 
     def _bind_step_override(self) -> None:

@@ -283,6 +283,7 @@ def test_prefill_confidence_cannot_change_decode_budget_or_request_mapping(
     published = []
     runner = SimpleNamespace(
         drafter=drafter,
+        dispatch_metrics=None,
         _commit_target_step=lambda *a: torch.arange(scheduled_bs),
         attn_metadata_builder=SimpleNamespace(publish_draft_state=published.append),
         tokenID_processor=SimpleNamespace(

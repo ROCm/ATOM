@@ -389,7 +389,8 @@ class RLHFModelRunner(
         context = forward_context.context
 
         if context.is_prefill:
-            self._record_target_dispatch(batch)
+            # `self.model` below gets the scheduled ids, not the padded bucket.
+            self._record_target_dispatch(batch, unpadded=True)
             metrics = self.gpu_forward_metrics
             with metrics.measure(batch) if metrics is not None else nullcontext():
                 positions = context.positions

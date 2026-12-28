@@ -367,15 +367,22 @@ def test_only_tp_rank_zero_gets_a_recorder(modules, monkeypatch, rank):
     )
 
 
-def test_a_hidden_state_extraction_prefill_is_counted(modules, monkeypatch):
-    """The extraction prefill runs the model itself, before the base
-    `run_model`; it is a real target forward all the same."""
-    mode = _prefill(142, ())
+@pytest.mark.parametrize(
+    "tokens,buckets,replayed",
+    [(142, (), False), (142, PREFILL_BUCKETS, False), (256, PREFILL_BUCKETS, True)],
+)
+def test_a_hidden_state_extraction_prefill_is_counted(
+    modules, monkeypatch, tokens, buckets, replayed
+):
+    """The extraction prefill runs the model itself on the unpadded ids,
+    before the base `run_model`; it is a real target forward all the same,
+    and replays only where its token count is a recorded bucket."""
+    mode = _prefill(tokens, buckets)
     ctx = types.SimpleNamespace(
         context=types.SimpleNamespace(
             scheduled_bs=1,
             is_prefill=True,
-            positions=torch.arange(142),
+            positions=torch.arange(tokens),
             forward_mode=mode,
         )
     )
@@ -390,5 +397,7 @@ def test_a_hidden_state_extraction_prefill_is_counted(modules, monkeypatch):
     runner.dispatch_metrics = mock.Mock()
     runner._tr_hybrid_active = lambda: False
     runner.model = lambda ids, pos, **kw: torch.zeros(ids.shape[0], 1)
-    cls.run_model(runner, torch.arange(142), types.SimpleNamespace(is_dummy_run=False))
-    runner.dispatch_metrics.record.assert_called_once_with("target", True, False)
+    cls.run_model(
+        runner, torch.arange(tokens), types.SimpleNamespace(is_dummy_run=False)
+    )
+    runner.dispatch_metrics.record.assert_called_once_with("target", True, replayed)
