@@ -141,29 +141,33 @@ def test_forward_selects_prestored_only_for_supported_decode(
         assert "q_nope_out" not in seen["projection_kwargs"]
 
 
-def test_k31_kvbq_prefill_writes_the_fp8_k_up_into_q_out(projection):
-    """ATOM_K31_KERN=...,kvbq: the rope op reads a stand-in q_nope, then the fp8
-    K-up stores q_out[..., :kv_lora_rank] itself."""
+@pytest.mark.parametrize("nope", [False, True])
+def test_k31_kvbq_prefill_writes_the_fp8_k_up_into_q_out(projection, nope):
+    """ATOM_K31_KERN=...,kvbq: the K-up kernel stores q_out[..., :kv_lora_rank]
+    after the rope op (which reads a stand-in q_nope); on a NoPE model it also
+    stores the rope half, and k goes through the plain cache writer instead."""
     layer, namespace, seen = projection
     tokens = 64
     layer.kv_shuffled = False
     layer.W_K_scale = torch.tensor([0.5])
     layer.one_scale = layer._q_scale
+    if nope:
+        layer.rotary_emb = namespace["NoPositionalRotaryEmbedding"]()
     order = []
 
     def rope(*args, **kwargs):
         order.append("rope")
         seen["rope_args"] = args
 
-    def kvb_bmm(bmm, x, w, ws, **kw):
+    def kup(q_nope, w, ws, q_out, q_pe=None):
         order.append("k_up")
-        seen["kvb"] = (bmm, x, w, ws, kw)
+        seen["kup"] = (q_nope, w, ws, q_out, q_pe)
 
+    layer._write_kv = lambda cache, k_nope, k_rope, slots: order.append("kv")
     namespace.update(
-        _k31_kern=SimpleNamespace(kvbq=True, kvb_bmm=kvb_bmm),
+        _k31_kern=SimpleNamespace(kvbq=True, kup=kup),
         dtypes=SimpleNamespace(fp8=torch.float8_e4m3fn),
         fused_qk_rope_concat_and_cache_mla=rope,
-        _aiter_triton_fp8_bmm="fp8_bmm",
     )
     metadata = SimpleNamespace(
         slot_mapping=torch.arange(tokens), dtype_q=torch.float8_e4m3fn, run_sparse=True
@@ -176,12 +180,14 @@ def test_k31_kvbq_prefill_writes_the_fp8_k_up_into_q_out(projection):
     )
     x = torch.zeros(tokens, 18, dtype=torch.bfloat16)
     q_out = layer.forward_impl(x, torch.zeros(tokens, 8), torch.zeros(tokens, 1, 2))
-    assert order == ["rope", "k_up"]
-    assert seen["rope_args"][0].stride() == (0, 0, 1)  # the stand-in
-    bmm, q_nope, w, ws, kw = seen["kvb"]
-    assert bmm == "fp8_bmm" and w is layer.W_K and ws is layer.W_K_scale
-    assert q_nope.shape == (3, tokens, 4) and kw["dtype"] == torch.float8_e4m3fn
-    assert kw["YQ"].shape == (tokens, 3, 8) and kw["YQ"].data_ptr() == q_out.data_ptr()
+    q_nope, w, ws, out, q_pe = seen["kup"]
+    assert w is layer.W_K and ws is layer.W_K_scale and out.data_ptr() == q_out.data_ptr()
+    assert q_nope.shape == (tokens, 3, 4) and out.shape == (tokens, 3, 10)
+    if nope:
+        assert order == ["kv", "k_up"] and q_pe.shape == (tokens, 3, 2)
+    else:
+        assert order == ["rope", "k_up"] and q_pe is None
+        assert seen["rope_args"][0].stride() == (0, 0, 1)  # the stand-in
 
 
 def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch):

@@ -41,6 +41,7 @@ mqa = (
 )
 kvb = None  # kv_b_config(M, W): tile config for the kv_b fp8 bmm, None = aiter's json
 kvbq = False  # sparse-prefill K-up straight into the fp8 q_out (MLAAttention._k31_fp8_absorb)
+kup = None  # kup_fp8(q_nope, W_K, W_K_scale, q_out, q_pe=None): that K-up
 kvb_split = None  # kv_b_bmm(bmm, x, W, W_scale, **kw): M-even launch + tail (snapshots that have it)
 
 
@@ -54,7 +55,7 @@ def kvb_bmm(bmm, x, w, ws, **kw):
 
 def install() -> None:
     """Idempotent: put the directory on sys.path, route the MoE GEMMs, bind the other hooks."""
-    global _done, mla, mqa, kda, kvb, kvb_split, kvbq
+    global _done, mla, mqa, kda, kvb, kvb_split, kvbq, kup
     if _done or not _ON:
         return
     _done = True
@@ -80,7 +81,10 @@ def install() -> None:
 
         kvb = kv_b_k31.kv_b_config
         kvb_split = getattr(kv_b_k31, "kv_b_bmm", None)
-    kvbq = "kvbq" in _ON
+    if "kvbq" in _ON:
+        from kup_k31 import kup_fp8
+
+        kup, kvbq = kup_fp8, True
     if "kda" in _ON:
         from kda_prefill import kda_prefill
 

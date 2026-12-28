@@ -87,6 +87,7 @@ from atom.model_ops.dcp_ops import (
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.layernorm import RMSNorm
+from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 from atom.model_ops.linear import use_triton_gemm
 from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
 from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
@@ -2022,8 +2023,9 @@ class MLAAttention(nn.Module):
         return self.o_proj(x.reshape(-1, self.num_heads * self.v_head_dim))
 
     def _k31_fp8_absorb(self, use_qrep, dtype_q):
-        """K3.1 hook kvbq: the fp8 K-up stores q_out's nope half itself, after
-        the rope op (which then reads a stand-in, not a bf16 q_nope)."""
+        """K3.1 hook kvbq: the fp8 K-up (kup_k31) stores q_out's nope half
+        itself, after the rope op (which then reads a stand-in, not a bf16
+        q_nope), or with a NoPE model the rope half too, in place of the op."""
         return (
             not use_qrep
             and self.W_K_scale is not None
@@ -4025,6 +4027,17 @@ class MLAAttention(nn.Module):
                     self.rotary_emb.sin_cache,
                     is_neox=self.rotary_emb.is_neox_style,
                 )
+            elif (
+                absorb_into_q_out
+                and not use_qrep
+                and isinstance(self.rotary_emb, NoPositionalRotaryEmbedding)
+            ):
+                # _k31_fp8_absorb on a NoPE model: the rope op would only cast
+                # q_pe, which the K-up kernel stores too; k takes the plain writer.
+                self._write_kv(kv_cache, k_nope, k_rope, write_slot_mapping)
+                _k31_kern.kup(
+                    q_nope, self.W_K, self.W_K_scale, q_out_write, q_pe=q_rope
+                )
             else:
                 # DCP: q_out is head all-gathered, so every rank must compute
                 # Q RoPE for all tokens (incl. slot=-1 non-owned). Non-DCP
@@ -4064,16 +4077,7 @@ class MLAAttention(nn.Module):
                     compute_all_q_rope=self.dcp_world_size > 1,
                 )
                 if absorb_into_q_out and not use_qrep:  # _k31_fp8_absorb
-                    _k31_kern.kvb_bmm(
-                        _aiter_triton_fp8_bmm,
-                        q_nope.transpose(0, 1),
-                        self.W_K,
-                        self.W_K_scale,
-                        group_size=128,
-                        transpose_bm=True,
-                        dtype=q_out_write.dtype,
-                        YQ=q_out_write[..., : self.kv_lora_rank],
-                    )
+                    _k31_kern.kup(q_nope, self.W_K, self.W_K_scale, q_out_write)
                 elif absorb_into_q_out:
                     fused_bf16_bmm_cat_quant_pad_mla(
                         q_nope.transpose(0, 1),

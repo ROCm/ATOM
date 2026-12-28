@@ -484,6 +484,7 @@ def projection(monkeypatch):
         "AttentionMetaData": object,
         # The K3.1 kernel hooks, unset (ATOM_K31_KERN_DIR unset).
         "_k31_kern": SimpleNamespace(kvbq=False),
+        "NoPositionalRotaryEmbedding": type("NoPositionalRotaryEmbedding", (), {}),
     }
     exec(  # noqa: S102 - checked-in production bodies, following the V-up CPU test
         compile(
