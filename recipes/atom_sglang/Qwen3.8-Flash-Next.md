@@ -10,13 +10,16 @@ pins SGLang v0.5.23. The plugin's full-attention backend imports the 0.5.23
 kernel layout (`sglang.kernels.ops.attention.kv_indices` and friends), so this
 integration requires SGLang 0.5.23; upstream recognizes `qwen4_exp`, and the recognition patch adds only
 the MTP draft-arch and HC-width adapters.
-The bundled AITER must include [ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083)
-(`db870a851` or later) and [ROCm/aiter#9730](https://github.com/ROCm/aiter/pull/9730).
-The latter provides the public
-`aiter.ops.qsa.qsa_paged_mqa_logits_supports_flydsl` capability query used by
-ATOM's QSA prefill scorer. Source revision `83162fe9a301c8311cfb3ac3c2d82388fd303eec`
-provides this API; a build with #8083 alone is insufficient. Verify the actual
-CI or release-image wheel's source revision and exported API before deploying.
+FlyDSL QSA prefill scoring requires an AITER build with
+[ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083) (`db870a851` or later)
+and [ROCm/aiter#9730](https://github.com/ROCm/aiter/pull/9730). The latter provides
+`aiter.ops.qsa.qsa_paged_mqa_logits_supports_flydsl`; source revision
+`83162fe9a301c8311cfb3ac3c2d82388fd303eec` provides this API. A build with #8083
+alone is insufficient for the opted-in FlyDSL scorer. Native scorer imports
+and calls with `allow_flydsl=False` do not access that optional API.
+
+Keep FlyDSL deployment blocked until the upstream change lands and the actual
+CI or release-image wheel's source revision and exported API are verified.
 A local candidate wheel does not imply that the upstream change or a release
 artifact has been published.
 

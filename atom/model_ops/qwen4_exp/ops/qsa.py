@@ -28,8 +28,7 @@ import triton
 import triton.language as tl
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.qsa import qsa_paged_mqa_logits as aiter_qsa_paged_mqa_logits
-from aiter.ops.qsa import qsa_paged_mqa_logits_supports_flydsl
+from aiter.ops import qsa as aiter_qsa
 from aiter.ops.topk import top_k_per_row_prefill
 from aiter.ops.triton.utils.fast_launch import fast_launch
 
@@ -1942,7 +1941,11 @@ def qsa_paged_mqa_logits(
 
     `allow_flydsl` lets the FlyDSL MFMA scorer take prefill calls. It tiles
     64 rows and makes one pass per request in the tile, so decode-shaped
-    batches (a few rows per request) must not set it.
+    batches (a few rows per request) must not set it. The optional backend's
+    capability API is accessed only for eligible, opted-in prefill calls;
+    native scoring does not require that API. FlyDSL still requires an AITER
+    build with the documented capability contract; missing support is not
+    silently ignored.
 
     `max_columns` caps how many compressed groups are scored. Column `c`
     addresses group `c` through the page table, so dropping the tail simply
@@ -2039,11 +2042,11 @@ def qsa_paged_mqa_logits(
         not use_stacked
         and use_mfma
         and allow_flydsl
-        and qsa_paged_mqa_logits_supports_flydsl(
+        and aiter_qsa.qsa_paged_mqa_logits_supports_flydsl(
             q, compressed_k_cache, page_table, compress_ratio
         )
     ):
-        return aiter_qsa_paged_mqa_logits(
+        return aiter_qsa.qsa_paged_mqa_logits(
             q,
             compressed_k_cache,
             page_table,

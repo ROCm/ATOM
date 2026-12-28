@@ -8,6 +8,10 @@ against GPU initialization. Missing APIs or dependencies must fail, not skip.
 There is deliberately no local implementation of AITER's geometry predicate.
 """
 
+import importlib.util
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 from aiter.ops.qsa import qsa_paged_mqa_logits_supports_flydsl
@@ -64,3 +68,29 @@ def test_unsupported_index_geometry_is_refused_by_real_aiter(change):
     elif change == "no-requests":
         table = torch.empty(0, 4, dtype=torch.int32)
     assert qsa_paged_mqa_logits_supports_flydsl(q, cache, table, ratio) is False
+
+
+def test_native_empty_rows_work_without_optional_flydsl_api(monkeypatch):
+    from aiter.ops import qsa as aiter_qsa
+
+    monkeypatch.delattr(aiter_qsa, "qsa_paged_mqa_logits_supports_flydsl")
+    path = Path(__file__).resolve().parents[3] / "atom/model_ops/qwen4_exp/ops/qsa.py"
+    name = "atom.model_ops.qwen4_exp.ops._native_scorer_import_test"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+
+    logits, visible = module.qsa_paged_mqa_logits(
+        torch.empty(0, 4, 128, dtype=torch.bfloat16),
+        torch.empty(1, 16, 1, 128, dtype=torch.bfloat16),
+        torch.zeros(1, 1, dtype=torch.int32),
+        torch.empty(0, dtype=torch.int32),
+        torch.empty(0, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
+        allow_flydsl=False,
+    )
+    assert logits.shape == (0, 16) and logits.dtype == torch.float32
+    assert visible.shape == (0,) and visible.dtype == torch.int32
+    assert logits.device.type == visible.device.type == "cpu"
