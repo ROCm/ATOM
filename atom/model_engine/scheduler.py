@@ -2199,7 +2199,10 @@ class Scheduler:
             return AdmissionDecision(
                 AdmissionAction.BLOCKED,
                 reason=self._budget_stop(
-                    admission.num_batched_tokens, start, admission.budget
+                    admission.num_batched_tokens,
+                    start,
+                    admission.budget,
+                    atomic_prefill,
                 ),
                 is_out_of_budget=is_out_of_budget,
             )
@@ -2348,12 +2351,15 @@ class Scheduler:
         room = max(room, self._balance_min_tokens - batched_tokens)
         return max(min(room, cap_room), 0)
 
-    def _budget_stop(self, batched_tokens: int, start: int, budget: int) -> str:
+    def _budget_stop(
+        self, batched_tokens: int, start: int, budget: int, atomic_prefill: bool
+    ) -> str:
         """Which budget left no room for a chunk from `start`: the DP cost
         balance's when it binds below the token budget, else the tokens."""
-        if self._prefill_room(batched_tokens, start, budget) < budget - batched_tokens:
-            return "cost_limit"
-        return "token_budget"
+        room = self._prefill_room(
+            batched_tokens, start, budget, atomic_prefill=atomic_prefill
+        )
+        return "cost_limit" if room < budget - batched_tokens else "token_budget"
 
     def _decode_candidates(self):
         """Running rows eligible for decode in this step, in scheduling order."""
@@ -4134,7 +4140,10 @@ class Scheduler:
                 self._take_back_admission(seq)
                 self.waiting.appendleft(seq)
                 stop_reason = self._budget_stop(
-                    num_batched_tokens, seq.num_cached_tokens, prefill_budget
+                    num_batched_tokens,
+                    seq.num_cached_tokens,
+                    prefill_budget,
+                    atomic_prefill,
                 )
                 break
 

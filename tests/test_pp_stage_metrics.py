@@ -25,6 +25,7 @@ from atom.metrics.pp_stage import (
     RUNNER_PARTS,
     PPLoopMetrics,
     PPStageMetrics,
+    UntimedLoop,
     worker_engine_role,
 )
 
@@ -96,10 +97,12 @@ class FakeEvent:
 
 
 def stage_metrics(pp_rank=1, gpu=None, **kw):
+    """Without `gpu`, on a device that never reaches an event."""
     registry, clock = CollectorRegistry(), FakeClock()
+    gpu = gpu or FakeGpu(*[0.0] * 64)
     metrics = PPStageMetrics(
         pp_rank,
-        None if gpu is None else gpu.event,
+        gpu.event,
         clock=clock,
         registry=registry,
         **kw,
@@ -176,13 +179,14 @@ def _config(pp_size, pp_rank=1):
     )
 
 
-def test_a_pp_stages_tp_rank_0_alone_builds_runner_metrics():
-    registry = CollectorRegistry()
+def test_a_timed_pp_stages_tp_rank_0_alone_builds_runner_metrics():
+    registry, event = CollectorRegistry(), FakeGpu().event
     build = PPStageMetrics.for_runner
-    assert build(_config(1), 0, None, registry=registry) is None
-    assert build(_config(2), 1, None, registry=registry) is None
+    assert build(_config(2), 0, None, registry=registry) is None
+    assert build(_config(1), 0, event, registry=registry) is None
+    assert build(_config(2), 1, event, registry=registry) is None
     assert values(registry) == {}
-    assert build(_config(2), 0, None, registry=registry) is not None
+    assert build(_config(2), 0, event, registry=registry) is not None
     labels = [s.labels for f in registry.collect() for s in f.samples]
     assert {(x["pp_rank"], x["dp_rank"], x["engine_role"]) for x in labels} == {
         ("1", "3", "default")
@@ -200,33 +204,23 @@ def test_the_runners_poll_reads_the_last_forwards_device_parts():
     assert values(registry)["gpu_forward"] == 2.0
 
 
-@pytest.mark.parametrize("pp_size", [1, 2])
-def test_a_runner_installs_its_stages_metrics(monkeypatch, pp_size):
-    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "0")
+@pytest.mark.parametrize("pp_size, timer", [(1, 1), (2, 0), (2, 1)])
+def test_a_runner_installs_its_stages_metrics(monkeypatch, pp_size, timer):
+    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", str(timer))
+    monkeypatch.setattr(runner_module, "GPUForwardMetrics", mock.Mock())
     built = functools.partial(PPStageMetrics.for_runner, registry=CollectorRegistry())
     monkeypatch.setattr(
         runner_module, "PPStageMetrics", SimpleNamespace(for_runner=built)
     )
     runner = SimpleNamespace(rank=0)
     runner_module.ModelRunner._init_forward_metrics(runner, _config(pp_size))
-    assert isinstance(runner.pp_stage_metrics, PPStageMetrics) == (pp_size > 1)
+    assert (runner.pp_stage_metrics is not None) == (pp_size > 1 and timer == 1)
 
 
-@pytest.mark.parametrize("is_pp", [False, True])
-def test_a_pp_stages_metrics_push_polls_its_runner(monkeypatch, is_pp):
-    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "0")
-    core = pp_core_module.PPEngineCoreProc
-    core = object.__new__(core if is_pp else core.__bases__[0])
-    calls = []
-    core.runner_mgr = SimpleNamespace(call_func=calls.append)
-    core.output_queue, core.label, core.scheduler = None, "pp", None
-    core._init_utility_handler({})
-    core.utility_handler.push_metrics(scheduler_metrics=False)
-    assert calls == ["poll_forward_metrics"] * is_pp
-
-
-@pytest.mark.parametrize("pp_rank", [0, 1])
-def test_a_downstream_stages_engine_core_builds_loop_metrics(monkeypatch, pp_rank):
+@pytest.mark.parametrize("pp_rank, timer", [(0, 1), (1, 0), (1, 1)])
+def test_a_timed_downstream_stages_engine_core_builds_loop_metrics(
+    monkeypatch, pp_rank, timer
+):
     def engine_core_init(self, config, input_address, output_address):
         self.label = "pp"
         self.scheduler = SimpleNamespace(
@@ -236,14 +230,19 @@ def test_a_downstream_stages_engine_core_builds_loop_metrics(monkeypatch, pp_ran
     built = []
     core = pp_core_module.PPEngineCoreProc
     monkeypatch.setenv("ATOM_PP_IPC", "0")
+    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", str(timer))
     monkeypatch.setattr(core.__bases__[0], "__init__", engine_core_init)
     monkeypatch.setattr(pp_core_module, "PPStageTransport", lambda *a, **k: None)
     monkeypatch.setattr(
         pp_core_module, "PPLoopMetrics", lambda *a, **k: built.append((a, k)) or "loop"
     )
     stage = core(_config(2, pp_rank), "in", "out")
-    assert stage.pp_loop_metrics == (None if pp_rank == 0 else "loop")
-    assert built == [((1,), {"dp_rank": 3, "engine_role": "default"})] * pp_rank
+    timed = pp_rank == 1 and timer == 1
+    assert built == [((1,), {"dp_rank": 3, "engine_role": "default"})] * timed
+    if not timed:
+        assert isinstance(stage.pp_loop_metrics, UntimedLoop)
+        stage.pp_loop_metrics.start()
+        stage.pp_loop_metrics.lap("loop_util")
 
 
 def test_a_middle_stage_splits_its_forward_into_host_parts():
@@ -255,7 +254,7 @@ def test_a_middle_stage_splits_its_forward_into_host_parts():
         "launch": 0.5,
         "send": 1.5,
         "post": 0.25,
-        **dict.fromkeys(RUNNER_PARTS, 0.0),
+        **dict.fromkeys(RUNNER_PARTS + DEVICE_PARTS, 0.0),
         "steps": 1.0,
     }
     assert clock.reads == 6
@@ -380,11 +379,6 @@ def test_invalid_device_timing_is_logged_and_not_counted(caplog):
     assert "Invalid PP stage device timing" in caplog.text
     got = values(registry)
     assert (got["gpu_recv_wait"], got["gpu_forward"]) == (0.0, 0.0)
-
-
-def test_no_device_timer_means_no_device_series():
-    _, _, registry = stage_metrics(gpu=None)
-    assert not set(DEVICE_PARTS) & set(values(registry))
 
 
 def test_runner_parts_are_timed_even_when_the_block_raises():

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Where a pipeline-parallel stage's time goes (`atom:pp_stage_seconds`).
+"""Where a pipeline-parallel stage's time goes (`atom:pp_stage_seconds`), with
+ATOM_ENABLE_METRICS_DEVICE_TIMER=1.
 
 A stage's runner, on its TP rank 0, splits each real forward into host parts
-and, with the device timer, reads two device parts from completed events. A
-downstream stage's engine loop splits its own wall time into loop parts.
+and reads two device parts from completed events. A downstream stage's engine
+loop splits its own wall time into loop parts.
 """
 
 import logging
@@ -24,7 +25,7 @@ logger = logging.getLogger("atom")
 HOST_PARTS = ("prepare", "recv_wait", "launch", "send", "post")
 # Runner time outside a forward (`PPStageMetrics.timed`).
 RUNNER_PARTS = ("connector", "out_wait")
-# Only with ATOM_ENABLE_METRICS_DEVICE_TIMER=1.
+# From device events, read once complete.
 DEVICE_PARTS = ("gpu_recv_wait", "gpu_forward")
 # A downstream stage's engine loop; together they are its wall time.
 LOOP_PARTS = (
@@ -47,11 +48,10 @@ _SECONDS_HELP = (
     "forward; on a last stage without the IPC boundary it includes the host "
     "wait for the sampled ids). Runner parts outside a forward: connector (KV "
     "connector metadata dispatch), out_wait (the last stage over the IPC "
-    "boundary waiting for a step's sampled ids). Device parts, with "
-    "ATOM_ENABLE_METRICS_DEVICE_TIMER=1: gpu_recv_wait (from the receive to the "
-    "model forward), gpu_forward (the model forward). Loop parts of a "
-    "downstream stage's engine loop, summing to its wall time: loop_util "
-    "(utility and input queues, metrics push, hold check), loop_held (held "
+    "boundary waiting for a step's sampled ids). Device parts: gpu_recv_wait "
+    "(from the receive to the model forward), gpu_forward (the model forward). "
+    "Loop parts of a downstream stage's engine loop, summing to its wall time: "
+    "loop_util (utility and input queues, metrics push, hold check), loop_held (held "
     "ticks), loop_meta (a metadata receive that returned a batch), loop_idle "
     "(metadata time-outs, idle KV polls and send flushes), loop_connector (KV "
     "connector dispatch), loop_rpc (the forward RPC), loop_kv (the KV status "
@@ -94,7 +94,7 @@ class PPStageMetrics:
     def __init__(
         self,
         pp_rank,
-        event_factory=None,
+        event_factory,
         *,
         dp_rank=0,
         engine_role="default",
@@ -103,9 +103,7 @@ class PPStageMetrics:
         registry=None,
     ):
         labels = _stage_labels(pp_rank, dp_rank, engine_role)
-        parts = HOST_PARTS + RUNNER_PARTS
-        if event_factory is not None:
-            parts += DEVICE_PARTS
+        parts = HOST_PARTS + RUNNER_PARTS + DEVICE_PARTS
         self._seconds = _seconds_by_part(labels, parts, registry)
         self._steps = Counter(
             "atom:pp_stage_steps", _STEPS_HELP, list(labels), registry=registry
@@ -124,8 +122,9 @@ class PPStageMetrics:
 
     @classmethod
     def for_runner(cls, config, tp_rank, event_factory, **kwargs):
-        """A runner's metrics on TP rank 0 of a pipeline stage, else None."""
-        if config.pipeline_parallel_size <= 1 or tp_rank != 0:
+        """A runner's metrics with the device timer on, on TP rank 0 of a
+        pipeline stage, else None."""
+        if event_factory is None or config.pipeline_parallel_size <= 1 or tp_rank != 0:
             return None
         parallel_config = config.parallel_config
         return cls(
@@ -147,7 +146,7 @@ class PPStageMetrics:
             return
         self._part = "prepare"
         self._since = self.clock()
-        if self._event_factory is not None and len(self._pending) < self._max_pending:
+        if len(self._pending) < self._max_pending:
             self._events = [None, None, None]
 
     def recv_begin(self) -> None:
@@ -254,3 +253,10 @@ class PPLoopMetrics:
         self._sums.add(self._seconds[part], now - self._since)
         self._sums.write_due(now)
         self._since = now
+
+
+class UntimedLoop:
+    """A downstream stage's laps without the device timer: nothing."""
+
+    def start(self) -> None: ...
+    def lap(self, part: str) -> None: ...

@@ -180,8 +180,6 @@ class EngineCore:
     # loop does not (the P/D and PP cores) gets none, nor the KV progress
     # doorbell only a hook consumes.
     runs_step_hooks = True
-    # Whether its runner sums a PP stage's metrics, which its metrics push writes.
-    has_pp_stage_metrics = False
     # The KV progress doorbell's channel this engine serves its workers
     # (`progress_doorbell.serve`), closed by `exit`; None: it serves none.
     kv_progress_doorbell: progress_doorbell.DoorbellChannel | None = None
@@ -446,7 +444,6 @@ class EngineCore:
             label=self.label,
             scheduler=self.scheduler,
             runner_capabilities=runner_capabilities,
-            has_pp_stage_metrics=self.has_pp_stage_metrics,
         )
 
     def _send_ready_signal(self):

@@ -21,7 +21,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     connector_metadata_has_work,
 )
-from atom.metrics.pp_stage import PPLoopMetrics, worker_engine_role
+from atom.metrics.pp_stage import PPLoopMetrics, UntimedLoop, worker_engine_role
 from atom.model_engine.engine_core import (
     HELD_POLL_S,
     EngineCore,
@@ -48,7 +48,6 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
 class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
-    has_pp_stage_metrics = True
     _pending_wake: tuple[str, tuple[str, ...]] | None = None
 
     def __init__(self, config, input_address, output_address):
@@ -89,13 +88,13 @@ class PPEngineCoreProc(EngineCore):
         self.scheduler.on_save_abandoned = self._forget_pp_save_quorum
         # Where a downstream stage's engine loop time goes (`_downstream_busy_loop`).
         self.pp_loop_metrics = (
-            None
-            if self.is_head
-            else PPLoopMetrics(
+            PPLoopMetrics(
                 self.pp_rank,
                 dp_rank=pc.data_parallel_rank,
                 engine_role=worker_engine_role(config),
             )
+            if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER and not self.is_head
+            else UntimedLoop()
         )
         logger.info(
             f"{self.label}: PP stage {self.pp_rank}/{self.pp_size} "

@@ -232,8 +232,8 @@ individual step timestamps or request records.
 
 ### PP stage time by part
 
-Counters on every stage of a pipeline-parallel engine, always on when
-`pipeline_parallel_size` is above 1. Labels: `dp_rank`, `engine_role`,
+Counters on every stage of a pipeline-parallel engine, with
+`ATOM_ENABLE_METRICS_DEVICE_TIMER=1`. Labels: `dp_rank`, `engine_role`,
 `pp_rank`, plus `part` on the seconds.
 
 | Metric | Type / unit | Definition |
@@ -250,8 +250,8 @@ Counters on every stage of a pipeline-parallel engine, always on when
 | `post` | runner, host | The rest of the forward: KV hooks and, on the last stage, LM head, sampling and postprocess. On a last stage without the IPC boundary it includes the host wait for the sampled ids (`.tolist()`), so there it follows device time. |
 | `connector` | runner, host | `process_kvconnector_output`, the KV connector metadata dispatch outside any forward. |
 | `out_wait` | runner, host | Last stage over the IPC boundary (`ATOM_PP_IPC`) only: the wait in `pp_collect_output` for a step's sampled ids to reach the host. 0 everywhere else. |
-| `gpu_recv_wait` | runner, device | With `ATOM_ENABLE_METRICS_DEVICE_TIMER=1`: device time from the receive to the model forward's start, the wait for the upstream hidden states plus their copy-out. 0 on stage 0. |
-| `gpu_forward` | runner, device | With the device timer: the model forward alone. |
+| `gpu_recv_wait` | runner, device | Device time from the receive to the model forward's start, the wait for the upstream hidden states plus their copy-out. 0 on stage 0. |
+| `gpu_forward` | runner, device | Device time of the model forward alone. |
 | `loop_util` | engine loop | Utility queue, metrics push, input queue and hold check. |
 | `loop_held` | engine loop | Iterations while the engine is held, including a held last stage's pending reports. |
 | `loop_meta` | engine loop | A batch-metadata receive that returned a batch, with its wait. |
@@ -270,23 +270,23 @@ Reading them:
 - `atom:gpu_forward_seconds` times all of `run_model` from before the receive,
   so on a downstream stage its sum covers `gpu_recv_wait` + `gpu_forward` (and
   the send's enqueue). `gpu_forward` alone is the stage's compute.
-- Every series exists at zero from startup; the device parts exist only with
-  the timer. Stage 0 has runner parts only: its engine loop is the scheduler's.
+- Every series exists at zero from startup, and none without the timer. Stage 0
+  has runner parts only: its engine loop is the scheduler's.
 - Only TP rank 0 of each stage records runner parts. The marks sit in
   `run_model` and `forward` around `self.model`, never inside compiled code,
   and PP requires `--enforce-eager`, so no step replays a graph.
   `RapidServeModelRunner.forward` is not instrumented.
 
-**Cost.** Host parts and loop laps need no device timer and are not gated. Per
-real forward on TP rank 0: up to six `perf_counter()` reads, one more while sums
+**Cost.** Without the timer a stage builds none of this. With it, per real
+forward on TP rank 0: up to six `perf_counter()` reads, one more while sums
 wait to be written, and one per runner part outside it. Per downstream loop
-iteration: one read per lap, two on an idle iteration. The seconds and steps are
-summed in process and written at most once a second, since each write is a locked
-mmap store with multiprocess storage; an idle runner's last ones go out with the
-engine's metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`). The device timer adds
-three event records per forward (two on stage 0) and non-blocking `query()`
-polls; nothing synchronizes. At most 256 forwards wait for their events; a
-forward past that gets no device sample.
+iteration: one read per lap, two on an idle iteration. The seconds and steps
+are summed in process and written at most once a second, since each write is a
+locked mmap store with multiprocess storage; an idle runner's last ones go out
+with the engine's metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`). The device
+timer adds three event records per forward (two on stage 0) and non-blocking
+`query()` polls; nothing synchronizes. At most 256 forwards wait for their
+events; a forward past that gets no device sample.
 
 ### P/D send phases
 

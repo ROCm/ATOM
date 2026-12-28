@@ -429,10 +429,12 @@ def test_a_loop_condition_names_the_exit(args, reason):
 
 def test_a_binding_cost_balance_is_cost_limit_not_token_budget():
     sched, _ = _sched()
-    assert sched._budget_stop(0, 0, 64) == "token_budget"
+    assert sched._budget_stop(0, 0, 64, False) == "token_budget"
     sched._tick_cost_limit, sched._tick_cost = 0.0, 0.0
     sched._balance_min_tokens = 0
-    assert sched._budget_stop(0, 0, 64) == "cost_limit"
+    assert sched._budget_stop(0, 0, 64, False) == "cost_limit"
+    # The cost target does not hold back the step's first whole prefill.
+    assert sched._budget_stop(0, 0, 64, True) == "token_budget"
     sched._tick_cost_limit = sched._tick_cost = 1.0
     assert sched._loop_exit_reason(True, 0, 0, 64) == "cost_limit"
 
