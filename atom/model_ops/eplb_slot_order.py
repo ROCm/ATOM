@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The order of the slots within each GPU (`EPLBConfig.slot_order`), on top
-of any placement policy.
+of the `naive` and `biased` placement policies.
 
 A placement policy decides which experts a GPU holds and how many replicas
 each has; within a GPU the slots' order is free. AITER's MegaMoEV2
@@ -28,7 +28,8 @@ the GEMMs start, so there is no sender to wait for and nothing to gain; the
 order can only put a hot expert later than the policy did. A placement learned
 on decode load (`ATOM_EPLB_DECODE_STATS`) keeps the policy's order there.
 
-`SlotOrderPolicy` wraps a policy. Which GPU holds an expert, the replica counts
+`SlotOrderPolicy` wraps `naive` or `biased` (`swap` keeps its own order,
+cold first). Which GPU holds an expert, the replica counts
 and the routing stay the policy's. A layer whose GPUs keep the same experts
 keeps its live order, so a load wiggle never moves an expert within a GPU.
 """
@@ -120,9 +121,6 @@ class SlotOrderPolicy(PlacementPolicy):
     def before_layers_commit(self, layer_ids: list[int]) -> None:
         self.inner.before_layers_commit(layer_ids)
 
-    def order_load(self, plan: PlacementPlan) -> torch.Tensor:
-        return self.inner.order_load(plan)
-
     @staticmethod
     def orders(monitor: Any, num_gpus: int) -> bool:
         """Whether a plan is ordered: not one learned on decode load on the
@@ -153,7 +151,7 @@ class SlotOrderPolicy(PlacementPolicy):
         if plan is None:
             return None
         new_rows = plan.physical_to_logical.tolist()
-        load = self.order_load(plan).to(torch.float64).cpu().tolist()
+        load = plan.logical_load.to(torch.float64).cpu().tolist()
         count = plan.replica_count.tolist()
         orders: dict[int, list[int]] = {}
         kept: list[int] = []

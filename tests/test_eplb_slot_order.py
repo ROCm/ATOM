@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 # `EPLBConfig.slot_order` (atom/model_ops/eplb_slot_order.py, CPU): each GPU's
-# slots by load and the GPUs that send its rows, on top of any placement policy.
+# slots by load and the GPUs that send its rows, on top of `naive` and `biased`.
 
 from types import SimpleNamespace
 
@@ -275,69 +275,6 @@ def test_a_live_placement_not_yet_ordered_is_ordered_in_place():
         )
 
 
-class _PermutePolicy(eplb_policy.PlacementPolicy):
-    """Swaps two experts across GPU 0 and 1 in layer 0 only, swap-style: a
-    one-replica map, ``layer_ids`` the moved layers, its own pass observer."""
-
-    def __init__(self, load):
-        self.load = load
-
-    def start(self, monitor, live):
-        monitor.set_pass_observer(lambda c, **kw: None)
-
-    def stop(self, monitor):
-        monitor.set_pass_observer(None)
-
-    def order_load(self, plan):
-        return self.load
-
-    def plan(self, monitor, ctx):
-        p2l = ctx.live.physical_to_logical_map.clone()
-        per = p2l.shape[1] // GPUS
-        p2l[0, 0], p2l[0, per] = p2l[0, per].clone(), p2l[0, 0].clone()
-        l2p = torch.empty(p2l.shape[0], p2l.shape[1], 1, dtype=torch.int32)
-        for layer in range(p2l.shape[0]):
-            l2p[layer, p2l[layer].long(), 0] = torch.arange(
-                p2l.shape[1], dtype=torch.int32
-            )
-        return eplb_policy.PlacementPlan(
-            physical_to_logical=p2l,
-            logical_to_physical=l2p,
-            replica_count=torch.ones_like(p2l),
-            layer_ids=[0],
-        )
-
-
-def test_a_swap_style_policy_orders_moved_and_unordered_layers():
-    live, load = _trivial(LOGICAL), _load_of()
-    wrapped = slot_order.SlotOrderPolicy(_PermutePolicy(load))
-    monitor = _Monitor(load)
-    wrapped.start(monitor, live)
-    assert monitor.pass_observer is not None  # the inner policy's
-    plan = wrapped.plan(monitor, _ctx(live))
-    # Layer 1 moved no expert, but its live order is not remote-first yet.
-    assert plan.layer_ids == [0, 1]
-    live = _commit(live, plan)
-    for layer in range(2):
-        _assert_remote_first(
-            live.physical_to_logical_map[layer].tolist(),
-            load[layer].tolist(),
-            [1] * LOGICAL,
-        )
-    wrapped.stop(monitor)
-    assert monitor.pass_observer is None
-
-
-def test_swap_picks_its_order_load_only_when_asked():
-    # Reading the counts back is a device sync: none unless a slot order asks.
-    policy = eplb.SwapPolicy()
-    prefill, decode = torch.tensor([[3, 1]]), torch.tensor([[0, 2]])
-    policy.planned_counts = (prefill, decode)
-    assert policy.order_load(None) is decode
-    policy.planned_counts = (prefill, torch.zeros_like(decode))
-    assert policy.order_load(None) is prefill
-
-
 def test_config_and_factory():
     assert EPLBConfig().slot_order == "none"
     assert EPLBConfig.from_dict({"slot_order": "REMOTE_FIRST"}).slot_order == (
@@ -349,9 +286,8 @@ def test_config_and_factory():
     plain = eplb.make_placement_policy("biased")
     assert isinstance(plain, eplb.RebalancePolicy)
     assert plain.place_layer is eplb.resolve_placement_policy("biased")
-    swap = eplb.make_placement_policy("swap", "remote_first")
-    assert isinstance(swap.inner, eplb.SwapPolicy)
-    assert swap.places_all_layers and not swap.gated
+    # swap keeps its own order (cold first): never wrapped.
+    assert type(eplb.make_placement_policy("swap", "remote_first")) is eplb.SwapPolicy
 
 
 def test_the_configured_slot_order_reaches_the_target_placement(monkeypatch):

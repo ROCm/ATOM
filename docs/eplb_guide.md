@@ -24,7 +24,7 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 |---|---|---|
 | `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
 | `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
-| `slot_order` | `"none"` | The order of each GPU's slots on top of any policy: `none` (the policy's) or `remote_first` (below). |
+| `slot_order` | `"none"` | The order of each GPU's slots on top of `naive` or `biased`: `none` (the policy's) or `remote_first` (below). `swap` keeps its own order. |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
 | `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
@@ -118,10 +118,10 @@ per-replica load times `GPUs / 2` + the GPUs without a replica, most first. An
 expert on every GPU counts for a half (two GPUs) to a third (many) of its load.
 That a GPU's slot order is worth choosing was first proposed in ROCm/ATOM#4770.
 
-- It wraps any policy: which GPU holds an expert, the replica counts and the
-  routing stay the policy's. The load is the plan's own (`swap`: its sampled
-  decode counts, or prefill where it saw none). Only the layers EPLB places are
-  ordered. A draft placement (`include_draft_layers`) has no replicas, and
+- It wraps `naive` and `biased`: which GPU holds an expert, the replica counts
+  and the routing stay the policy's. The load is the plan's own. Only the
+  layers EPLB places are ordered. `swap` keeps its own order (a moved layer's
+  ranks cold first): it was not measured with this one. A draft placement (`include_draft_layers`) has no replicas, and
   `naive` already writes it in this order.
 - Without replicas the order is `naive`'s own, so there it changes nothing.
 - A placement learned on decode load (`ATOM_EPLB_DECODE_STATS=1`) with EP8 or

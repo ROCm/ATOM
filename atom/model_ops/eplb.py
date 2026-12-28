@@ -436,11 +436,10 @@ def make_placement_policy(
 ) -> PlacementPolicy:
     """The `PlacementPolicy` named by `EPLBConfig.placement_policy`, its
     slots within a GPU in `EPLBConfig.slot_order` (``"none"``: the policy's
-    own order, the policy itself)."""
+    own order, the policy itself). `swap` keeps its own order."""
     if name == "swap":
-        policy: PlacementPolicy = SwapPolicy()
-    else:
-        policy = RebalancePolicy(resolve_placement_policy(name))
+        return SwapPolicy()
+    policy = RebalancePolicy(resolve_placement_policy(name))
     return policy if slot_order == "none" else SlotOrderPolicy(policy)
 
 
