@@ -88,6 +88,12 @@ def install() -> None:
         kvb_split = getattr(kv_b_k31, "kv_b_bmm", None)
         vgate = "vgate" in _ON and kvb_split is not None
         ofp8 = "ofp8" in _ON and kvb_split is not None and mla is not None
+    for name, bound in (("vgate", vgate), ("ofp8", ofp8)):
+        if name in _ON and not bound:
+            _log.warning(
+                "k31_kern %s: off, it needs kvb, kv_b_k31.kv_b_bmm (and mla for ofp8)",
+                name,
+            )
     if "kvbq" in _ON:
         from kup_k31 import kup_fp8
 

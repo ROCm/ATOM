@@ -56,7 +56,9 @@ def projection():
         # V-up's concern (tests/model_ops/test_mla_nope_q_tail.py).
         "select_decode_q_writer": lambda layer: None,
         # The K3.1 kernel hooks, unset (ATOM_K31_KERN_DIR, ATOM_K31_SMALL).
-        "_k31_kern": SimpleNamespace(kvb_bmm=lambda bmm, *a, **kw: bmm(*a, **kw)),
+        "_k31_kern": SimpleNamespace(
+            vgate=False, kvb_bmm=lambda bmm, *a, **kw: bmm(*a, **kw)
+        ),
         "k31_small": SimpleNamespace(mla_v=lambda *_: False),
     }
     exec(  # noqa: S102 - execute only the checked-in production method bodies
@@ -493,7 +495,7 @@ def test_k31_vgate_hands_the_gate_to_the_own_heads_v_up_once(projection, own_hea
         seen.update(kw)
         return YQ
 
-    namespace["_k31_kern"] = SimpleNamespace(kvb_bmm=kvb_bmm)
+    namespace["_k31_kern"] = SimpleNamespace(vgate=True, kvb_bmm=kvb_bmm)
     namespace["_aiter_triton_fp8_bmm"] = "fp8_bmm"
     namespace["is_rocm_aiter_fp4bmm_enabled"] = lambda: False
     if own_heads:
@@ -519,7 +521,7 @@ def test_k31_ofp8_v_up_takes_smla_fp8_o_and_its_scales(projection):
         seen.update(kw, x=x)
         return YQ
 
-    namespace["_k31_kern"] = SimpleNamespace(kvb_bmm=kvb_bmm)
+    namespace["_k31_kern"] = SimpleNamespace(vgate=False, kvb_bmm=kvb_bmm)
     namespace["_aiter_triton_fp8_bmm"] = "fp8_bmm"
     namespace["is_rocm_aiter_fp4bmm_enabled"] = lambda: False
     x = torch.zeros(tokens, heads, rank, dtype=torch.float8_e4m3fn)

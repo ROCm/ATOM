@@ -24,9 +24,8 @@ def _gated_core(**names):
         if isinstance(n, ast.FunctionDef) and n.name == "_gated_core"
     )
     ns = dict(names, torch=torch)
-    exec(
-        compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns
-    )  # noqa: S102
+    code = compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec")
+    exec(code, ns)  # noqa: S102 - only the checked-in method body
     return ns["_gated_core"]
 
 

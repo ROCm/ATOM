@@ -2007,7 +2007,7 @@ class MLAAttention(nn.Module):
             # K3.1 hook vgate: the model's DSA output gate, applied in the V-up's
             # epilogue (KimiFullAttention._gated_core sets it for this call).
             kw = {}
-            if W_V is self.W_V:  # this layer's own heads (not DCP's W_V_dcp)
+            if _k31_kern.vgate and W_V is self.W_V:  # own heads, not DCP's W_V_dcp
                 gate, self.k31_gate = getattr(self, "k31_gate", None), None
                 if gate is not None:
                     kw["gate"] = gate.view(output.shape)
@@ -3015,6 +3015,7 @@ class MLAAttention(nn.Module):
                 o_kw = {}
                 if (  # the V-up then takes the fp8 W_V branch, which hands it the scales
                     _k31_kern.ofp8
+                    and o.shape[1] == num_heads_q  # padded heads: the scales stay uncut
                     and self.W_V_scale is not None
                     and not is_rocm_aiter_fp4bmm_enabled()
                 ):
