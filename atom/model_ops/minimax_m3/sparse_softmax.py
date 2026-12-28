@@ -1,5 +1,11 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Adapted from the online softmax in sparse_attn.py to handle empty rows.
+# The original vLLM code remains under Apache-2.0.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 """Online softmax shared by MiniMax M3 packed and split KV attention."""
 
 import triton
