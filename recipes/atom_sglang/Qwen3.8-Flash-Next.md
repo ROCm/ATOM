@@ -23,6 +23,12 @@ CI or release-image wheel's source revision and exported API are verified.
 A local candidate wheel does not imply that the upstream change or a release
 artifact has been published.
 
+With that dependency installed, run
+`python -m pytest -q tests/gpu/model_ops/test_qsa_scorer_flydsl_gate.py`
+on gfx942 or gfx950 to check real 257-row native/FlyDSL dispatch, unsupported
+geometries and strided page tables. These operator checks include score and
+metadata oracles; they do not establish full-model accuracy.
+
 `Qwen4ExpForConditionalGeneration` is 48 layers: 36 Gated-DeltaNet and 12 QSA
 (query-sparse, 2048-token budget) attention layers, 4-stream
 hyper-connections, 512 routed experts (top-10) plus a sigmoid-gated shared
