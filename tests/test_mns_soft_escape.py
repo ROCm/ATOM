@@ -20,7 +20,12 @@ from atom.model_engine.sequence import Sequence
 def scheduler(**overrides):
     return Scheduler(
         MockConfig(
-            **{"num_kvcache_blocks": 40, "enable_rapidserve": False, **overrides}
+            **{
+                "num_kvcache_blocks": 40,
+                "enable_rapidserve": False,
+                "parallel_config": SimpleNamespace(data_parallel_size=1),
+                **overrides,
+            }
         )
     )
 
@@ -358,10 +363,7 @@ def test_refuses_a_server_it_does_not_apply_to(monkeypatch, config, what):
                 "ATOM_PREFILL_SHORT_FIRST_LONG_ROWS": "16",
             },
         ),
-        (
-            {"parallel_config": SimpleNamespace(data_parallel_size=1)},
-            {"ATOM_SCHED_SHORTEST_FIRST_AGE_S": "30"},
-        ),
+        ({}, {"ATOM_SCHED_SHORTEST_FIRST_AGE_S": "30"}),
         ({"scheduler_delay_factor": 0.5}, {}),
     ],
 )

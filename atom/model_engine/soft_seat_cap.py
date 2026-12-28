@@ -160,11 +160,11 @@ def choose_soft_seat_cap(config: Any, max_num_seqs: int) -> SoftSeatCap | None:
         # Neither of its schedulers (`PrefillScheduler`, `DecodeScheduler`)
         # reads the admission seat cap.
         refusal = "--enable-rapidserve"
-    elif getattr(getattr(config, "parallel_config", None), "data_parallel_size", 1) > 1:
+    elif config.parallel_config.data_parallel_size > 1:
         # Each rank's cap reads its own clock and queue, so ranks open seats
         # on different passes; not run.
         refusal = "data parallelism (DP > 1)"
-    elif getattr(config, "pipeline_parallel_size", 1) > 1:
+    elif config.pipeline_parallel_size > 1:
         # Not run with micro-batches in flight.
         refusal = "pipeline parallelism (PP > 1)"
     else:
