@@ -2247,6 +2247,36 @@ def test_async_renewal_runs_on_the_real_renewal_executor(
         scheduler.close()
 
 
+@pytest.mark.parametrize(
+    "chunks,first,last",
+    [
+        (3, 0, 3),
+        (3, 1, 5),  # past the end of the chain
+        (3, -2, 2),  # a negative start slices from the end, as per chunk
+        (3, 4, 6),  # wholly past the end
+        (3, 2, 1),  # empty
+    ],
+)
+def test_rank_keys_match_the_workers_spelling_for_any_range(
+    cluster, chunks, first, last
+):
+    """The batched encoding covers complete in-chain ranges only. Any other
+    range keeps the worker's per-chunk slicing, key for key."""
+    scheduler = MooncakeStoreOffloadScheduler(_config("kv_consumer", pp=2))
+    backend = scheduler._lookup_client.backend
+    try:
+        hashes = bytes(range(16 * chunks))
+        assert backend._rank_keys(hashes, first, last) == [
+            key
+            for rank in range(backend._world)
+            for key in keys.chunk_keys(
+                backend._namespace, rank, backend._world, hashes, first, last
+            )
+        ]
+    finally:
+        scheduler.close()
+
+
 @pytest.mark.parametrize("pp", [1, 2])
 @pytest.mark.parametrize(
     "num_tokens,start,end",
