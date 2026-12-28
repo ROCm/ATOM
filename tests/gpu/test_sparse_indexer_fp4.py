@@ -609,7 +609,7 @@ def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
     copy, and two prefills through `prepare_prefill` fill them in place --
     every set's gather index, staging slots and staged block tables out of
     that set's own buffer, none regrown, none bound to a publication group."""
-    from atom.distributed.dcp_layout import dcp_padded_shard_size
+    from atom.distributed.dcp_layout import dcp_padded_local_lens
     from atom.model_ops.attentions import aiter_mla
     from atom.model_ops.indexer.workspace import dcp_gather_index
     from atom.utils.tbo import cut_prefill_ubatches
@@ -635,7 +635,7 @@ def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
     shapes = {
         "dcp_gather_index": (num_keys,),
         "dcp_indexer_fp4_slots": (
-            num_keys + dcp_padded_shard_size(num_keys, world, interleave),
+            num_keys + dcp_padded_local_lens(num_keys, world, interleave),
         ),
         "dcp_indexer_fp4_block_tables": (runner.max_bs, cols),
     }
@@ -676,7 +676,7 @@ def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
             committed = "cu_seqlens_k" if meta.has_cached else "cu_seqlens_q"
             g_cu = var[p + committed].np[: n + 1].astype(np.int64)
             g_lens = np.diff(g_cu)
-            lpad = dcp_padded_shard_size(g_lens, world, interleave)
+            lpad = dcp_padded_local_lens(g_lens, world, interleave)
             cu_pad = np.r_[0, lpad.cumsum()]
             gather = dcp_gather_index([(0, n)], g_cu, cu_pad, world, interleave)[0]
             index = meta.dcp_indexer_gather_index

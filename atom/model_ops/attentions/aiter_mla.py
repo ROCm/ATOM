@@ -22,7 +22,7 @@ from aiter.ops.attention import (
 )
 
 from atom.config import kv_cache_torch_dtype
-from atom.distributed.dcp_layout import dcp_padded_shard_size
+from atom.distributed.dcp_layout import dcp_padded_local_lens
 from atom.distributed.dcp_utils import (
     NONPS_MAX_Q_ROWS,
     get_dcp_rank,
@@ -888,7 +888,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 mla_metadata["dcp_gather_index"] = CpuGpuBuffer(num_keys, **i32_kwargs)
                 if self._indexer_fp4:
                     # Each key's staging slot and its shard's read slot.
-                    shard_size = dcp_padded_shard_size(
+                    shard_size = dcp_padded_local_lens(
                         num_keys,
                         self.dcp_world_size,
                         self.cp_kv_cache_interleave_size,
@@ -3111,7 +3111,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         same contiguous local packing used by the Phase-1 slot_mapping writes.
         """
         from atom.model_ops.dcp_ops import (
-            dcp_padded_local_lens,
             dcp_reorg_row_indices,
             get_dcp_local_seq_lens,
         )
@@ -3410,7 +3409,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         committed = "cu_seqlens_k" if attn_metadata.has_cached else "cu_seqlens_q"
         g_cu = var[prefix + committed].np[: bs + 1].astype(np.int64)
         g_lens = g_cu[1:] - g_cu[:bs]
-        lpad = dcp_padded_shard_size(
+        lpad = dcp_padded_local_lens(
             g_lens, self.dcp_world_size, self.cp_kv_cache_interleave_size
         )
         cu_pad = np.zeros(bs + 1, dtype=np.int64)

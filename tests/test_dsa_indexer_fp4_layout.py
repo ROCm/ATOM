@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import torch
 
+from atom.distributed.dcp_layout import dcp_padded_local_lens
 from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
 from atom.model_ops.indexer.layout import fp4_scale_byte
 from atom.model_ops.indexer.workspace import DcpGather, dcp_gather_index
@@ -80,8 +81,9 @@ def staging():
 @pytest.mark.parametrize("layout", ["mfma", "preshuffle"])
 @pytest.mark.parametrize("world", [2, 8])
 @pytest.mark.parametrize("interleave", [1, 16])
+@pytest.mark.parametrize("prefix", ["", "ub0_"])
 def test_builder_and_staging_preserve_bytes_across_batches(
-    monkeypatch, staging, layout, world, interleave
+    monkeypatch, staging, layout, world, interleave, prefix
 ):
     generator = torch.Generator().manual_seed(91)
     data = [
@@ -119,15 +121,19 @@ def test_builder_and_staging_preserve_bytes_across_batches(
     # for the first batch: the second fits them, the longer last regrows them.
     first_lengths = np.array([65, 1, 34])
     num_keys = int(first_lengths.sum())
-    num_read_slots = int((-(-first_lengths // (world * interleave)) * interleave).sum())
+    num_read_slots = int(dcp_padded_local_lens(first_lengths, world, interleave).sum())
+    # Keyed by the set's prefix: a step stages from its own set's buffers.
     staged = {
-        "dcp_gather_index": CpuGpuBuffer(
+        prefix
+        + "dcp_gather_index": CpuGpuBuffer(
             num_keys, dtype=torch.int32, device="cpu", pin_memory=False
         ),
-        "dcp_indexer_fp4_slots": CpuGpuBuffer(
+        prefix
+        + "dcp_indexer_fp4_slots": CpuGpuBuffer(
             num_read_slots + num_keys, dtype=torch.int32, device="cpu", pin_memory=False
         ),
-        "dcp_indexer_fp4_block_tables": CpuGpuBuffer(
+        prefix
+        + "dcp_indexer_fp4_block_tables": CpuGpuBuffer(
             3, 4, dtype=torch.int32, device="cpu", pin_memory=False
         ),
     }
@@ -148,28 +154,26 @@ def test_builder_and_staging_preserve_bytes_across_batches(
         (np.array([0, 0, 0]), False),
         (np.array([139, 17, 0]), True),
     ):
-        lpad = -(-lengths // (world * interleave)) * interleave
+        lpad = dcp_padded_local_lens(lengths, world, interleave)
         cu_pad, g_cu = np.r_[0, lpad.cumsum()], np.r_[0, lengths.cumsum()]
         table = np.array([[7, 3, 0, 0], [11, 2, 9, 0], [5, 1, 0, 0]], dtype=np.int32)
         staging["_build_dcp_indexer_fp4_prefill_meta"](
-            builder, meta, 3, "", lpad, cu_pad, g_cu, lengths, table, layout
+            builder, meta, 3, prefix, lpad, cu_pad, g_cu, lengths, table, layout
         )
         # The real gather, out of its own staging buffer.
         ((local_total, local_cu, gather_index),) = builder._dcp_gathers(
-            [(0, 3)], cu_pad, g_cu, ""
+            [(0, 3)], cu_pad, g_cu, prefix
         )
         assert local_total == int(cu_pad[-1])
         assert local_cu.tolist() == cu_pad.tolist()
         # A view of the buffer (of its storage: an empty batch's has no data).
-        storage = staged["dcp_gather_index"].gpu.untyped_storage()
+        storage = staged[prefix + "dcp_gather_index"].gpu.untyped_storage()
         assert gather_index.untyped_storage().data_ptr() == storage.data_ptr()
         # A batch past the per-key buffers' rows regrows them to twice their
         # rows, with the originals' device and pinning; the tables fit.
-        assert (
-            staged["dcp_indexer_fp4_block_tables"]
-            is homes["dcp_indexer_fp4_block_tables"]
-        )
-        for name in ("dcp_gather_index", "dcp_indexer_fp4_slots"):
+        tables_name = prefix + "dcp_indexer_fp4_block_tables"
+        assert staged[tables_name] is homes[tables_name]
+        for name in (prefix + "dcp_gather_index", prefix + "dcp_indexer_fp4_slots"):
             buf, home = staged[name], homes[name]
             assert (buf is not home) == regrows, name
             assert buf.cpu.shape[0] == home.cpu.shape[0] * (2 if regrows else 1)
@@ -180,9 +184,7 @@ def test_builder_and_staging_preserve_bytes_across_batches(
         pages = -(-lengths // 64)
         first = np.r_[0, pages.cumsum()]
         tables = meta.dcp_indexer_fp4_block_tables
-        assert (
-            tables.data_ptr() == staged["dcp_indexer_fp4_block_tables"].gpu.data_ptr()
-        )
+        assert tables.data_ptr() == staged[tables_name].gpu.data_ptr()
         assert tables.tolist() == [
             [int(first[b]) + c if c < pages[b] else 0 for c in range(4)]
             for b in range(3)
