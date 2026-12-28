@@ -7,11 +7,11 @@
 A linear that carries an adapter holds two `LoRAFactor` submodules, ``lora_A``
 [rank, in] and ``lora_B`` [out, rank] as this rank holds them, and a float
 ``lora_scale``. Its output gains ``lora_scale * (x Aᵀ) Bᵀ`` (`add_lora`), read
-off the input its GEMM is handed: ``x``, or an MXFP8 pair dequantized. ATOM's
-linears add it in their forward (`LinearBase.output_hook`), before a
-row-parallel one's all-reduce; a projection that runs its own GEMM over the
-weight calls `add_grouped_lora` itself. The base weights are left as loaded, in whatever
-format they have.
+off the input its GEMM is handed: ``x``, or an MXFP8 pair dequantized. A
+forward hook on the linear adds it, before a row-parallel one's all-reduce, so
+a linear without an adapter runs nothing for this; a projection that runs its
+own GEMM over the weight calls `add_grouped_lora` itself. The base weights are
+left as loaded, in whatever format they have.
 
 The factors are BF16, allocated once and zero, so an adapted model computes
 what its checkpoint does until a weight sync writes them, and a captured graph
@@ -30,6 +30,7 @@ import torch
 from torch import nn
 
 from atom.config import ModelOption
+from atom.model_ops.communication_op import tensor_model_parallel_all_reduce
 
 
 @dataclass
@@ -197,7 +198,9 @@ class LoRAFactor(nn.Module):
 
 
 def attach_lora(linear: nn.Module, lora_a: LoRAFactor, lora_b: LoRAFactor, scale):
-    """Give ``linear`` an adapter: ``lora_A``, ``lora_B`` and ``lora_scale``."""
+    """Give ``linear`` an adapter: ``lora_A``, ``lora_B`` and ``lora_scale``,
+    which a forward hook adds to its output. The hook takes over the all-reduce
+    of a linear that has one: the adapter goes into what it sums."""
     if lora_a.weight.shape[0] != lora_b.weight.shape[1]:
         raise ValueError(
             f"adapter factors disagree on the rank: A {tuple(lora_a.weight.shape)}, "
@@ -206,7 +209,18 @@ def attach_lora(linear: nn.Module, lora_a: LoRAFactor, lora_b: LoRAFactor, scale
     linear.lora_A = lora_a
     linear.lora_B = lora_b
     linear.lora_scale = float(scale)
-    linear.output_hook = add_lora
+    linear.reduces_adapted = (
+        linear.reduce_results and linear.tp_dim == 1 and linear.tp_size > 1
+    )
+    if linear.reduces_adapted:
+        linear.reduce_results = False
+    linear.register_forward_hook(_adapted_output, with_kwargs=True)
+
+
+def _adapted_output(linear, args, kwargs, out) -> torch.Tensor:
+    """The forward hook of an adapted linear, on ``linear(x, x_scale=None)``."""
+    out = add_lora(linear, out, *args, **kwargs)
+    return tensor_model_parallel_all_reduce(out) if linear.reduces_adapted else out
 
 
 def carries_adapters(model: nn.Module) -> bool:
@@ -252,7 +266,7 @@ class AdapterSync:
 
 def has_adapter(linear) -> bool:
     """Whether ``linear`` carries an adapter (`attach_lora`)."""
-    return linear.output_hook is add_lora
+    return hasattr(linear, "lora_A")
 
 
 def dequantize_mxfp8(
@@ -283,11 +297,7 @@ def torch_path_reasons(model: nn.Module) -> list[str]:
         fused_gemm_lowrank_add_supported,
     )
 
-    shapes = {
-        tuple(m.lora_A.weight.shape)
-        for m in model.modules()
-        if getattr(m, "output_hook", None) is add_lora
-    }
+    shapes = {tuple(m.lora_A.weight.shape) for m in model.modules() if has_adapter(m)}
     asked = (fused_gemm_lowrank_add_supported(*s, torch.bfloat16) for s in shapes)
     return sorted({why for ok, why in asked if not ok})
 
@@ -329,7 +339,7 @@ def _shrink(x, x_scale, a, dtype) -> torch.Tensor:
 
 def add_lora(linear: nn.Module, out: torch.Tensor, x, x_scale=None) -> torch.Tensor:
     """``out``, ``linear``'s output for ``x``, plus ``linear``'s adapter
-    ``lora_scale * (x Aᵀ) Bᵀ``: the `LinearBase.output_hook` of an adapted one.
+    ``lora_scale * (x Aᵀ) Bᵀ``, added in place where ``out`` is contiguous.
 
     ``x_scale`` makes ``(x, x_scale)`` the MXFP8 pair the GEMM was handed. A
     row-parallel ``linear`` holds its rank's columns of ``A``, so this adds
@@ -349,8 +359,6 @@ def add_grouped_lora(
     goes through rows [g * N, (g + 1) * N) of the weight into ``out``
     [..., groups, N], so its adapter shares ``A`` and takes those rows of
     ``B``; ``out`` is added to in place."""
-    if not has_adapter(linear):
-        return out
     groups, n = out.shape[-2:]
     if out.is_contiguous() and _on_gpu(linear, out.view(-1, n), x, x_scale, groups):
         return out

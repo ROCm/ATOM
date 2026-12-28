@@ -12,7 +12,7 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
-from atom.model_ops.lora import add_grouped_lora, attach_lora, has_adapter
+from atom.model_ops.lora import add_grouped_lora, attach_lora
 from atom.models.deepseek_v41.lora import _whole
 
 
@@ -52,7 +52,6 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         "batched_gemm_a8w8_mxscale_bpreshuffle": plain,
         "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant": fused,
         "add_grouped_lora": add_grouped_lora,
-        "has_adapter": has_adapter,
     }
     exec(  # noqa: S102 - execute production methods without GPU-only imports.
         compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"),
@@ -68,8 +67,8 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
             runs_bf16=False,
             weight=torch.empty(groups * rank, 8 * head_dim),
             weight_scale=torch.empty(groups * rank // 32, 8 * head_dim // 32),
-            output_hook=None,
         ),
+        wo_a_adapted=False,
         wo_b=Mock(return_value=object()),
     )
     project = scope["_project_quantized_out"]
@@ -123,7 +122,9 @@ GROUPS, O_RANK, WIDTH, LORA_RANK = 2, 64, 256, 4
 
 
 def _adapted_woa(**fields):
-    woa = SimpleNamespace(output_hook=None, **fields)
+    woa = torch.nn.Module()
+    for name, value in {**fields, "reduce_results": False}.items():
+        setattr(woa, name, value)
     attach_lora(woa, _whole(LORA_RANK, WIDTH), _whole(GROUPS * O_RANK, LORA_RANK), 0.5)
     g = torch.Generator().manual_seed(0)
     for factor in (woa.lora_A, woa.lora_B):
@@ -174,6 +175,7 @@ def test_an_adapted_wo_a_adds_its_delta_to_what_wo_b_reads(
         o_rank=O_RANK,
         _fuse_woa_quant=False,
         wo_a=woa,
+        wo_a_adapted=True,
         wo_b=Mock(),
     )
     model._project_quantized_out = methods._project_quantized_out.__get__(model)
@@ -201,11 +203,12 @@ def test_an_adapted_wo_a_keeps_off_the_epilogue_that_quantizes_its_output(
         "weight_scale": torch.empty(GROUPS * O_RANK // 32, WIDTH // 32),
     }
     for woa, fused in (
-        (SimpleNamespace(output_hook=None, **fields), True),
+        (SimpleNamespace(**fields), True),
         (_adapted_woa(**fields), False),
     ):
         model = SimpleNamespace(
             wo_a=woa,
+            wo_a_adapted=not fused,
             wo_b=SimpleNamespace(native_a8_group_rows=1, runs_bf16=False),
             groups=GROUPS,
             o_rank=O_RANK,

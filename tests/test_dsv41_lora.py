@@ -22,6 +22,7 @@ from conftest import atom_config_double
 from torch import nn
 
 from atom.model_engine.collective_rpc import WeightReloadRefused
+from atom.model_ops import lora
 from atom.model_ops.lora import (
     LoRAConfig,
     add_grouped_lora,
@@ -58,7 +59,7 @@ class _Linear(nn.Module):
         super().__init__()
         self.input_size, self.output_size = in_features, out_features
         self.tp_rank, self.tp_size = tp_rank, tp_size
-        self.output_hook = None
+        self.tp_dim, self.reduce_results = 0, False
         for name, value in sizes.items():
             setattr(self, name, value)
         self.weight = nn.Parameter(
@@ -83,22 +84,18 @@ def test_an_unwritten_adapter_leaves_the_output_bit_for_bit():
     assert torch.equal(after.view(torch.int16), before.view(torch.int16))
 
 
-def test_a_projection_without_an_adapter_is_left_alone():
-    out = torch.randn(TOKENS, 6)
-    assert add_grouped_lora(_Linear(8, 6), out, None) is out
-
-
 def test_a_linears_forward_adds_its_adapter_before_the_reduction(monkeypatch):
     """`LinearBase.forward` itself, on a row-parallel BF16 layer: the partial
     product goes into what the one all-reduce sums, off the input it was given."""
     with atom_without_aiter() as load:
         linear = load("atom.model_ops.linear")
     reduced = []
-    monkeypatch.setattr(
-        linear,
-        "tensor_model_parallel_all_reduce",
-        lambda y: reduced.append(y.clone()) or y,
-    )
+    for module in (linear, lora):
+        monkeypatch.setattr(
+            module,
+            "tensor_model_parallel_all_reduce",
+            lambda y: reduced.append(y.clone()) or y,
+        )
     monkeypatch.setattr(
         linear, "tgemm", SimpleNamespace(mm=lambda x, w, bias, otype: x @ w.t())
     )
@@ -114,16 +111,17 @@ def test_a_linears_forward_adds_its_adapter_before_the_reduction(monkeypatch):
     ):
         setattr(layer, name, value)
     layer.weight.data = w = _ints(6, 8, seed=20)
-    forward = inspect.unwrap(linear.LinearBase.forward)
+    layer.forward = inspect.unwrap(linear.LinearBase.forward).__get__(layer)
     x = _ints(TOKENS, 8, seed=21)
-    assert torch.equal(forward(layer, x).double(), x.double() @ w.double().t())
+    assert torch.equal(layer(x).double(), x.double() @ w.double().t())
+    assert len(reduced) == 1
     attach_lora(layer, v41_lora._whole(RANK, 8), v41_lora._whole(6, RANK), SCALE)
     a, b = _ints(RANK, 8, seed=22), _ints(6, RANK, seed=23)
     _write(layer.lora_A, a)
     _write(layer.lora_B, b)
     want = x.double() @ w.double().t() + _delta(x, a, b)
-    assert torch.equal(forward(layer, x).double(), want)
-    assert torch.equal(reduced[-1].double(), want)
+    assert torch.equal(layer(x).double(), want)
+    assert len(reduced) == 2 and torch.equal(reduced[-1].double(), want)
 
 
 def test_a_linears_forward_hands_its_adapter_the_mxfp8_pair(monkeypatch):
@@ -163,10 +161,11 @@ def test_a_linears_forward_hands_its_adapter_the_mxfp8_pair(monkeypatch):
     x = dequantize_mxfp8(codes, scale)
     assert not torch.equal(x, codes.to(x.dtype))
 
-    out = inspect.unwrap(linear.LinearBase.forward)(layer, codes, scale)
+    layer.forward = inspect.unwrap(linear.LinearBase.forward).__get__(layer)
 
     want = x.double() @ w.double().t() + _delta(x, a, b)
-    assert torch.equal(out.double(), want)
+    assert torch.equal(layer(codes, scale).double(), want)
+    assert torch.equal(layer(codes, x_scale=scale).double(), want)
 
 
 def test_the_adapter_adds_its_scaled_product():
@@ -473,6 +472,7 @@ def test_attaching_turns_off_what_would_skip_an_adapter():
         ):
             assert linear.lora_scale == SCALE
             assert linear.lora_A.weight.shape[0] == linear.lora_B.weight.shape[1]
+        assert attn.wo_a_adapted  # Attention runs wo_a's GEMM, not wo_a
         # the MoE runs the shared expert itself, with its adapter
         assert layer.ffn.experts._shared_in_expert is None
     assert carries_adapters(model)

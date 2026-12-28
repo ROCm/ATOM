@@ -164,6 +164,7 @@ def attach_attention_lora(attn, targets, rank: int, scale: float) -> None:
         attach_lora(attn.wq_b, *_column_parallel(attn.wq_b, rank), scale)
     if "attn.wo_a" in targets:
         attach_lora(attn.wo_a, *_column_parallel(attn.wo_a, rank), scale)
+        attn.wo_a_adapted = True
     if "attn.wo_b" in targets:
         wo_b = attn.wo_b
         sent_cols = wo_b.input_size * wo_b.tp_size
