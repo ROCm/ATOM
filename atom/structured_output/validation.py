@@ -564,9 +564,11 @@ def validate_execution_options(
     relaxed_mtp=False,
     synthetic=False,
     custom_stops=False,
+    tool_calls=False,
 ):
     """Refuses a grammar the deployment or request cannot run. `custom_stops`: the
-    request has stops of its own that `params` does not carry (given as ids)."""
+    request has stops of its own that `params` does not carry (given as ids).
+    `tool_calls`: the grammar is the one `configure_tool_call_grammar` sets."""
     from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 
     if getattr(config, "pipeline_parallel_size", 1) > 1:
@@ -575,12 +577,16 @@ def validate_execution_options(
         raise ValueError("Structured output cannot use relaxed MTP verification")
     # A KV offload tier (LMCache CPU) is not P/D: the request still decodes on
     # this engine, so its grammar state is never handed to another one.
-    if (
-        kv_transfer
-        or multimodal
-        or getattr(config, "enable_rapidserve", False)
-        or disaggregated_kv_role(config) is not None
-    ):
+    role = disaggregated_kv_role(config)
+    p_d = bool(kv_transfer) or role is not None
+    if p_d and tool_calls and role == "kv_consumer":
+        # Tool calls are held where they are written, on the decode server.
+        # Prefill, which refuses the grammar here, samples the first token
+        # without it, and the matcher takes that token as committed output
+        # (`StructuredRequest.capture`): the grammar leaves a message's opening
+        # to the model. A response schema may rule it out, so it stays refused.
+        p_d = bool((kv_transfer or {}).get("do_remote_decode"))
+    if p_d or multimodal or getattr(config, "enable_rapidserve", False):
         raise ValueError("Structured output currently requires text without P/D")
     spec = getattr(config, "speculative_config", None)
     if synthetic or getattr(spec, "synthetic_acceptance_rates", None):
@@ -874,6 +880,7 @@ async def configure_tool_call_grammar(
             relaxed_mtp=relaxed_mtp,
             synthetic=synthetic,
             custom_stops=custom_stops,
+            tool_calls=True,
         )
     except ValueError as exc:
         _left_unconstrained(str(exc))

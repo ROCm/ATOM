@@ -810,12 +810,56 @@ def test_off_by_default():
     assert params.json_schema is None and not calls
 
 
-def test_offload_admits_response_format_and_p_d_still_refuses():
+PREFILL, DECODE = (
+    NS(kv_transfer_config={"kv_connector": "mooncake", "kv_role": role})
+    for role in ("kv_producer", "kv_consumer")
+)
+# What a router gives the two legs of a pair before the prefill hands off.
+PREFILL_LEG = {"do_remote_prefill": False, "do_remote_decode": True}
+DECODE_LEG = {"do_remote_prefill": True, "do_remote_decode": False}
+
+
+@pytest.mark.parametrize("p_d", [PREFILL, DECODE])
+def test_offload_admits_response_format_and_p_d_still_refuses(p_d):
     params = _params()
     validation.validate_execution_options(OFFLOAD, params)
-    p_d = NS(kv_transfer_config={"kv_connector": "moriio", "kv_role": "kv_producer"})
     with pytest.raises(ValueError, match="P/D"):
         validation.validate_execution_options(p_d, params)
+
+
+@pytest.mark.parametrize("leg", [None, DECODE_LEG, {**DECODE_LEG, "first_token_id": 7}])
+def test_a_decode_server_holds_tool_calls(leg, grammar_on):
+    calls, params = [], _params()
+    assert _configure(params, _recorder(calls), DECODE, kv_transfer=leg)
+    assert params.json_schema == validation.TOOL_CALL_GRAMMAR_SCHEMA
+    assert params.required_channel is None and len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "server, leg",
+    [
+        (PREFILL, PREFILL_LEG),
+        (PREFILL, None),
+        (DECODE, PREFILL_LEG),
+        (OFFLOAD, DECODE_LEG),
+    ],
+)
+def test_a_prefill_leg_keeps_its_required_channel_and_no_grammar(
+    server, leg, grammar_on
+):
+    calls, params = [], _params()
+    assert not _configure(params, _recorder(calls), server, kv_transfer=leg)
+    assert params.json_schema is None and params.required_channel == "held"
+    assert not calls
+
+
+@pytest.mark.parametrize("starts_in_reasoning", [True, False])
+@pytest.mark.parametrize("choice", ["auto", "required"])
+def test_a_message_opens_with_any_token_prefill_may_sample(choice, starts_in_reasoning):
+    # Prefill samples the first token without the grammar: text, or a marker
+    # that closes the open channel or opens the tools section.
+    m = matcher([WRITE], choice, starts_in_reasoning)
+    assert all(allowed(m, token) for token in [*range(128), OPEN, CLOSE])
 
 
 @pytest.mark.parametrize("case", ["multimodal", "stop", "p_d", "missing", "unsafe"])
