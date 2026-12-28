@@ -7,6 +7,8 @@ Dotted paths, so an implementation is imported only when its architecture is
 selected.
 """
 
+from atom.utils import resolve_obj_by_qualname
+
 support_model_arch_dict = {
     "Qwen3ForCausalLM": "atom.models.qwen3.Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM": "atom.models.qwen3_moe.Qwen3MoeForCausalLM",
@@ -99,3 +101,22 @@ def serves_pp_speculation(atom_config) -> bool:
     return method is not None and any(
         method in pp_speculative_methods.get(a, ()) for a in archs
     )
+
+
+# Architectures with a decode kernel that a GPU queue eviction can hang: whether
+# a deployment whose TP group spans nodes may run it (a dotted path, given the config).
+gtt_over_nodes = {
+    "DeepseekV41ForCausalLM": (
+        "atom.models.deepseek_v41.mono.gfx1250.config.keeps_gtt_over_nodes"
+    ),
+}
+
+
+def keeps_gtt_over_nodes(atom_config) -> bool:
+    """Whether the workers of this TP group over nodes must keep driver-owned
+    pinned memory, which no eviction follows from (``process_env.gpu_worker_env``).
+    """
+    if not atom_config.is_multinode_tp:
+        return False
+    hook = gtt_over_nodes.get(atom_config.hf_config.architectures[0])
+    return hook is not None and resolve_obj_by_qualname(hook)(atom_config)

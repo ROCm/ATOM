@@ -762,6 +762,53 @@ def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypa
         assert gfx1250.config_refusal(config, dims).startswith("rollout weight updates")
 
 
+@pytest.mark.parametrize(
+    "changed, keeps",
+    [
+        ({}, True),
+        ({"gfx": "gfx950"}, False),
+        ({"mono": "0"}, False),
+        ({"tensor_parallel_size": 4}, False),
+        ({"kv_cache_dtype": "fp4"}, False),  # no TP8 objects in this KV format
+        ({"index_cache_dtype": "fp8"}, False),  # V4.1's default
+        ({"speculative_config": None}, False),
+        ({"block": 3}, False),
+        ({"dspark": SimpleNamespace(confidence_schedule=True, ragged=False)}, False),
+        ({"dspark": SimpleNamespace(confidence_schedule=False, ragged=True)}, False),
+    ],
+)
+def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
+    monkeypatch, changed, keeps
+):
+    """The engine asks with no deployment set in its process, against the shipped manifest."""
+    changed = dict(changed)
+    gfx = changed.pop("gfx", "gfx1250")
+    monkeypatch.setenv("ATOM_MONO_ENABLE", changed.pop("mono", "1"))
+    fields = {
+        "tensor_parallel_size": 8,
+        "is_multinode_tp": True,
+        "index_cache_dtype": "fp4",
+        "index_cache_layout": "natural",
+        "speculative_config": SimpleNamespace(
+            method="dspark", num_speculative_tokens=changed.pop("block", 5)
+        ),
+    } | changed
+    with atom_without_aiter() as load:
+        config = load("atom.models.deepseek_v41.mono.gfx1250.config")
+        deployment = load("atom.mono.runtime.deployment")
+        for name, value in (
+            ("is_vllm", False),
+            ("is_sglang", False),
+            ("_fabric_supported", True),
+            ("_gfx", gfx),
+        ):
+            monkeypatch.setattr(deployment, name, lambda value=value: value)
+        monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: False)
+        chip_info = load("aiter.jit.utils.chip_info")
+        monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: gfx)
+        assert config.keeps_gtt_over_nodes(_v41_atom_config(**fields)) is keeps
+
+
 # ---- the rollout sync through V4.1's routing wrapper
 
 

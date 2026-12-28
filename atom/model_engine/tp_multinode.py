@@ -22,6 +22,7 @@ import time
 import uuid
 from datetime import timedelta
 
+from atom.models.registry import keeps_gtt_over_nodes
 from atom.process_env import gpu_worker_env, scoped_env
 from atom.utils import envs, get_mp_context, shutdown_all_processes
 
@@ -208,7 +209,7 @@ def serve_remote_tp_ranks(engine_args) -> int:
     config.parallel_config.tensor_parallel_rank = start
 
     worker_env = gpu_worker_env(
-        rccl_spans_nodes=True, keep_gtt=config.keeps_gtt_across_nodes
+        rccl_spans_nodes=True, keep_gtt=keeps_gtt_over_nodes(config)
     )
     ctx = get_mp_context()
     procs = []

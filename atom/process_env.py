@@ -198,8 +198,8 @@ def gpu_worker_env(
     RDMA NIC, pinned allocations keep userptr backing instead: the NIC cannot
     register GTT, and the first such collective fails in ``ibv_reg_mr``. Not
     where a queue eviction can hang the decode (``keep_gtt``,
-    `Config.keeps_gtt_across_nodes`): the launcher has to choose there, and a
-    warning says so. A value the launcher set for either switch wins.
+    `models.registry.keeps_gtt_over_nodes`): the launcher has to choose there,
+    and a warning says so. A value the launcher set for either switch wins.
 
     Without ``ROCPROFILER_REGISTER_LIBRARY`` and
     ``HSA_TOOLS_ROCPROFILER_V1_TOOLS``: with rocprofiler-sdk (ROCm 10.3), a
@@ -227,8 +227,8 @@ def gpu_worker_env(
             "This group spans nodes and its GPU workers start with %s=0: an RDMA "
             "NIC cannot register their pinned memory, and the first collective "
             "over it fails. Set %s=1 (a GPU queue eviction can then stall decode, "
-            "or hang DeepSeek-V4.1's persistent kernel on gfx1250), or keep RCCL "
-            "off the NIC with NCCL_IB_DISABLE=1.",
+            "or hang a persistent kernel), or keep RCCL off the NIC with "
+            "NCCL_IB_DISABLE=1.",
             _USERPTR_FOR_PAGED_MEM_ENV,
             _USERPTR_FOR_PAGED_MEM_ENV,
         )

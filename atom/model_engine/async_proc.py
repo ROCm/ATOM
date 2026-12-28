@@ -47,6 +47,7 @@ from atom.model_engine.collective_rpc import (
     is_plain_rpc_value,
 )
 from atom.model_ops.fused_moe.dwdp import dwdp_worker_env
+from atom.models.registry import keeps_gtt_over_nodes
 from atom.process_env import (
     gpu_worker_env,
     scoped_env,
@@ -550,7 +551,7 @@ class AsyncIOProcManager:
         config = args[0]
         worker_env = gpu_worker_env(
             rccl_spans_nodes=config.rccl_spans_nodes,
-            keep_gtt=config.keeps_gtt_across_nodes,
+            keep_gtt=keeps_gtt_over_nodes(config),
         ) | (
             dwdp_worker_env(config.parallel_config.data_parallel_size)
             if config.enable_dwdp

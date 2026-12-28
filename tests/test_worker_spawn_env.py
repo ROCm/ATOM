@@ -12,7 +12,7 @@ import os
 import pickle
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch.distributed as dist
@@ -22,6 +22,7 @@ from atom.diffusion.config import DiffusionConfig
 from atom.diffusion.engine import core_manager
 from atom.model_engine import tp_multinode
 from atom.model_engine.arg_utils import EngineArgs
+from atom.models import registry
 from atom.process_env import gpu_worker_env, pageable_copy_env, scoped_env
 from atom.utils import pci_topology
 
@@ -281,16 +282,17 @@ def test_gpu_worker_spawns_without_the_rocprofiler_registration():
 
 
 @pytest.mark.parametrize(
-    "dwdp,launcher,sdma,queues,spans,backing",
+    "dwdp,launcher,sdma,queues,spans,keep_gtt,backing",
     [
-        (False, {}, None, None, False, GTT),
-        (True, {}, "1", "9", False, GTT),
-        (True, {SDMA_VAR: "0", QUEUES_VAR: "many"}, "0", "many", False, GTT),
-        (False, {}, None, None, True, USERPTR),
+        (False, {}, None, None, False, False, GTT),
+        (True, {}, "1", "9", False, False, GTT),
+        (True, {SDMA_VAR: "0", QUEUES_VAR: "many"}, "0", "many", False, False, GTT),
+        (False, {}, None, None, True, False, USERPTR),
+        (False, {}, None, None, True, True, GTT),
     ],
 )
 def test_model_runner_workers_start_with_the_gpu_worker_env(
-    monkeypatch, rdma_nic, dwdp, launcher, sdma, queues, spans, backing
+    monkeypatch, rdma_nic, dwdp, launcher, sdma, queues, spans, keep_gtt, backing
 ):
     """And, under DWDP, with the SDMA engine and hardware queues of its pulls,
     or the launcher's own values as they are."""
@@ -321,8 +323,10 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
     config = SimpleNamespace(
         enable_dwdp=dwdp,
         rccl_spans_nodes=spans,
-        keeps_gtt_across_nodes=False,
         parallel_config=SimpleNamespace(data_parallel_size=8),
+    )
+    monkeypatch.setattr(
+        async_proc_module, "keeps_gtt_over_nodes", lambda c: c is config and keep_gtt
     )
     manager = manager_cls(None, 2, "pkg.ModelRunner", config)
     try:
@@ -368,42 +372,27 @@ def test_config_says_whether_rccl_spans_nodes(
 
 
 @pytest.mark.parametrize(
-    "changed, keeps",
-    [
-        ({}, True),
-        ({"gfx": "gfx950"}, False),
-        ({"is_multinode_tp": False}, False),
-        ({"tensor_parallel_size": 4}, False),
-        ({"model_type": "qwen3"}, False),
-        ({"method": "mtp"}, False),
-        ({"mono": "0"}, False),
-    ],
+    "arch, spans, keeps",
+    [(True, True, True), (True, False, False), (False, True, False)],
 )
-def test_only_the_persistent_decode_kernels_group_keeps_gtt(
-    monkeypatch, changed, keeps
+def test_a_model_says_whether_its_group_over_nodes_keeps_gtt(
+    monkeypatch, arch, spans, keeps
 ):
-    """An eviction can hang it; every other group over nodes needs the NIC."""
-    of = {
-        "gfx": "gfx1250",
-        "is_multinode_tp": True,
-        "tensor_parallel_size": 8,
-        "model_type": "deepseek_v41_text",
-        "method": "dspark",
-        "mono": "1",
-    } | changed
-    chip_info = ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx_runtime = lambda: of["gfx"]
-    for name in ("aiter", "aiter.jit", "aiter.jit.utils"):
-        monkeypatch.setitem(sys.modules, name, ModuleType(name))
-    monkeypatch.setitem(sys.modules, chip_info.__name__, chip_info)
-    monkeypatch.setenv("ATOM_MONO_ENABLE", of["mono"])
-    config = SimpleNamespace(
-        is_multinode_tp=of["is_multinode_tp"],
-        tensor_parallel_size=of["tensor_parallel_size"],
-        hf_config=SimpleNamespace(model_type=of["model_type"]),
-        speculative_config=SimpleNamespace(method=of["method"]),
+    """Its hook is asked for such a group only: elsewhere GTT is the default."""
+    asked = []
+    monkeypatch.setattr(
+        registry, "gtt_over_nodes", {"Arch": "pkg.hook"} if arch else {}
     )
-    assert Config.keeps_gtt_across_nodes.fget(config) is keeps
+    monkeypatch.setattr(
+        registry,
+        "resolve_obj_by_qualname",
+        lambda name: lambda config: not asked.append(name),
+    )
+    config = SimpleNamespace(
+        is_multinode_tp=spans, hf_config=SimpleNamespace(architectures=["Arch"])
+    )
+    assert registry.keeps_gtt_over_nodes(config) is keeps
+    assert asked == (["pkg.hook"] if keeps else [])
 
 
 # -- tp_multinode, a worker node's TP ranks -------------------------------
@@ -422,11 +411,7 @@ def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(
         "local_proc_num": 4,
         "engine_id": "e",
         "env": {},
-        "args": (
-            SimpleNamespace(
-                parallel_config=SimpleNamespace(), keeps_gtt_across_nodes=keep_gtt
-            ),
-        ),
+        "args": (SimpleNamespace(parallel_config=SimpleNamespace()),),
         "handle": None,
         "runner": "pkg.ModelRunner",
         "kv_output_addrs": [None] * 8,
@@ -438,6 +423,11 @@ def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(
     monkeypatch.setattr(tp_multinode, "_supervise", lambda *a: 0)
     monkeypatch.setattr(tp_multinode, "_store", lambda ip, p, t: store)
     monkeypatch.setattr(atom.config, "get_hf_config", lambda *a, **k: None)
+    monkeypatch.setattr(
+        tp_multinode,
+        "keeps_gtt_over_nodes",
+        lambda c: c.parallel_config.tensor_parallel_rank == 4 and keep_gtt,
+    )
     args = EngineArgs(
         tensor_parallel_size=8,
         tensor_parallel_size_local=4,

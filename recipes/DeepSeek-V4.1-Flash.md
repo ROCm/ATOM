@@ -405,7 +405,11 @@ DSpark proposer of a served step
   `HSA_SVM_FOR_PAGED_MEM` to `0` before spawning native GPU workers when
   neither is set. Both settings select GTT for paged host allocations.
   With userptr backing, page migration evicted GPU queues on
-  gfx1250 and could stall or hang the persistent kernel. See
+  gfx1250 and could stall or hang the persistent kernel. An RDMA NIC cannot
+  register GTT: for TP8 over two hosts, keep RCCL off the NIC with
+  `NCCL_IB_DISABLE=1`, or set `HSA_USERPTR_FOR_PAGED_MEM=1` and accept that risk
+  (ATOM warns when neither is done). Other groups over hosts with an active NIC
+  start with userptr at `1`. See
   [environment_variables.md](../docs/environment_variables.md).
 - **Steps it does not serve** take the production path. Top-k, a table or index
   bound and a request count between two capture sizes log why once per kind

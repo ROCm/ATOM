@@ -196,6 +196,16 @@ def format_widths(kv_fp4: bool) -> frozenset:
     return _format_widths(constants(), kv_fp4)
 
 
+def has_format(tp: int, kv_fp4: bool) -> bool:
+    """Whether the manifest has step widths for ``tp`` in this KV format. By the
+    TP asked, not this process's: the engine asks before any worker starts."""
+    try:
+        block = prebuilt_co.load_manifest(PREBUILT_DIR).abi_block(tp)
+        return block is not None and bool(_format_widths(block, kv_fp4))
+    except MonoUnsupported:
+        return False
+
+
 def _format_widths(block: dict, kv_fp4: bool) -> frozenset:
     fmt = "fp4" if kv_fp4 else "bf16"
     table = block.get("widths_by_format") or {}
