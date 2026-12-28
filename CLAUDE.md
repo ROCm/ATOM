@@ -122,7 +122,9 @@ Key entry points:
   loops) over `atom/distributed/pp_transport.py`; dynamic chunked PP prefill in
   `atom/model_engine/dynamic_chunking.py` (latency model, pure) and
   `dynamic_chunking_worker.py` (startup sweep and runtime timing in the runner),
-  sized by `Scheduler._dynamic_chunk_limit`
+  sized by `Scheduler._dynamic_chunk_limit`; a stage border inside a layer, between
+  its attention and its MLP, in `atom/models/pp_mlp_shift.py` (`ATOM_PP_MLP_SHIFT`;
+  Kimi-K3's `KimiAttentionHalf` / `KimiMLPHalf`)
 - Ulysses sequence parallel (`-sp`, on the PCP rank dimension):
   `atom/distributed/ulysses_sp.py` (the SP group, the token shard / gather and
   the QKV exchange), `group_agreement.py` (verdicts every rank of a CPU group
