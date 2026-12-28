@@ -103,6 +103,8 @@ def producer(pp_rank=0, pp_size=1, num_tokens=10):
     c._pending_recv_failed = set()
     c._pending_recv_started_writes = set()
     c.done_sending = set()
+    c._released_transfers = set()
+    c._release_count = {}
     c.done_recving = set()
     c.failed_recving = set()
     c._received_handoffs = {}

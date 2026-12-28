@@ -291,7 +291,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
-    # Mooncake P/D producer (TP-TP, non-chunked): seconds a finished request's
+    # Mooncake P/D producer (non-chunked): seconds a finished request's
     # source may sit with no write of it running -- never pulled by decode, or
     # its last write failed -- before the producer retires the send and frees
     # the blocks and state slot. A write request arriving later is refused, so

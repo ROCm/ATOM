@@ -33,6 +33,7 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 READY, SAVED, ABORTED, STOP = "ready", "saved", "aborted", "stop"
+AWAITED = "awaited"
 BOUND, DONE, FATAL = "bound", "done", "fatal"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
@@ -43,7 +44,7 @@ SEND_PROCESS_RESERVE_BYTES = 1 << 30
 # What the stage's config and registration set for the send path; the rest is
 # `_init_transfer_state`'s, as in the stage.
 STATE_KEYS = (
-    "tp_rank", "tp_size", "dp_rank", "pp_rank", "pp_size", "num_hidden_layers",
+    "tp_rank", "tp_size", "dp_rank", "dp_size", "pp_rank", "pp_size", "num_hidden_layers",
     "block_size", "dcp_size", "_start_layer", "_num_local_layers", "local_ip",
     "protocol", "ib_devices", "_side_channel_port", "num_blocks", "block_len",
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
@@ -222,6 +223,10 @@ class StageLink:
     def ready(self, event, req_ids: list) -> None:
         self._queue.put((READY, (event, list(req_ids))))
 
+    def awaited(self, req_ids) -> None:
+        """PP stage 0's finished prefills, for the child's idle clock."""
+        self._queue.put((AWAITED, list(req_ids)))
+
     def aborted(self, req_ids) -> None:
         """Behind the SAVED of the same step: the child knows the source."""
         self._queue.put((ABORTED, list(req_ids)))
@@ -328,6 +333,10 @@ def stage_class():
 
         def cache_saved_prefills(self, entries: dict) -> None:
             self._send_process.saved(entries)
+
+        def _await_release(self, transfer_ids) -> None:
+            # The send process hears the releases, so it keeps the clock.
+            self._send_process.awaited(transfer_ids)
 
         def _abort_unpulled_sends(self, req_ids) -> None:
             # The send process caches the saves, so it retires the source.
@@ -606,8 +615,8 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
 
 def _follow_stage(connector, from_stage) -> None:
-    """Apply the stage's READY, SAVED and ABORTED until STOP or the stage is
-    gone."""
+    """Apply the stage's READY, SAVED, AWAITED and ABORTED until STOP or the
+    stage is gone."""
     while True:
         try:
             kind, payload = from_stage.recv()
@@ -617,6 +626,8 @@ def _follow_stage(connector, from_stage) -> None:
             connector._ready.mark(payload)
         elif kind == SAVED:
             connector.cache_saved_prefills(payload)
+        elif kind == AWAITED:
+            connector._await_release(payload)
         elif kind == ABORTED:
             connector._abort_unpulled_sends(payload)
         else:

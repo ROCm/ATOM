@@ -85,7 +85,7 @@
 //     to both Cores, the prefill one with `max_tokens` = 1.
 //   * aborting: `Abort` names seq_ids; aborting a finished id is a no-op, except
 //     for a P/D prefill decode has not pulled, whose KV it retires where the
-//     connector can (Mooncake TP-TP without chunked transfer). An Abort the
+//     connector can (Mooncake without chunked transfer). An Abort the
 //     Core handles before the Submit it follows (the two ride different
 //     sockets) is held for a while and applied on admission.
 //   * structured output: a request whose `SamplingParams.json_schema` is set

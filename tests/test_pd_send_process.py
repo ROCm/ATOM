@@ -516,6 +516,16 @@ def test_the_stage_messages_mark_ready_and_cache_saved_until_stop(monkeypatch):
     sp._follow_stage(c, reader)  # returns at EOF too
 
 
+def test_the_stage_messages_start_stage_0s_clock_of_a_pp_source():
+    c = protocol.producer(pp_rank=0, pp_size=2)[0]
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    for message in ((sp.AWAITED, ["r"]), (sp.STOP, None)):
+        writer.send(message)
+    sp._follow_stage(c, reader)
+    assert list(c._unpulled.idle_since) == ["r"]
+    writer.close()
+
+
 def test_the_stage_messages_retire_an_aborted_source_after_its_save(monkeypatch):
     """ABORTED follows the SAVED of the same step down the pipe; the send
     process, which caches the save, retires the source and reports it done."""
@@ -1002,6 +1012,13 @@ def test_a_pp_stage_keeps_no_saved_prefill(send_process, pp_rank):
     assert stage._completed_prefills == {}
     if send_process:
         stage._send_process.saved.assert_not_called()
+        # Stage 0's send process hears the releases, so it keeps the clock.
+        awaited = [[9]] if pp_rank == 0 else []
+        assert [c.args[0] for c in stage._send_process.awaited.call_args_list] == (
+            awaited
+        )
+    else:
+        assert list(stage._unpulled.idle_since) == ([9] if pp_rank == 0 else [])
 
 
 @pytest.mark.parametrize(

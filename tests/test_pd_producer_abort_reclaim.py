@@ -173,7 +173,7 @@ class _Rig:
         assert finished == [seq]
         assert self.sched.deferred_free_blocks.get(seq.id) is seq
         self.dispatch()
-        assert seq.id in self.worker._completed_prefills
+        assert seq.id in self.worker._unpulled.idle_since  # its clock runs
         return seq
 
     def dispatch(self):
@@ -590,18 +590,14 @@ def test_timeout_zero_keeps_the_old_rule(monkeypatch):
     rig.assert_reclaimed(seq)
 
 
-@pytest.mark.parametrize("why", ["pp", "chunked"])
-def test_an_abort_the_connector_cannot_retire_is_not_found(rig, why):
-    """A PP stage or a chunked source keeps its own release rule: nothing is
-    queued, so the abort reports not found and the source stays held."""
+def test_an_abort_the_connector_cannot_retire_is_not_found(rig):
+    """A chunked source keeps its own release rule: nothing is queued, so the
+    abort reports not found and the source stays held."""
     seq = rig.finish_prefill()
     params = seq.kv_transfer_params
-    if why == "pp":
-        rig.mc.pp_size = 2
-    else:
-        seq.kv_transfer_params = dict(params, chunked_transfer=True)
+    seq.kv_transfer_params = dict(params, chunked_transfer=True)
     assert rig.sched.abort_request(seq.id) is False
-    rig.mc.pp_size, seq.kv_transfer_params = 1, params
+    seq.kv_transfer_params = params
     rig.dispatch()
     rig.poll()
     rig.assert_held(seq)
@@ -638,9 +634,10 @@ def test_multi_connector_forwards_the_abort_to_the_sub_that_owns_the_send(rig):
     hooks["abort_advertised_send"] = multi.abort_advertised_send
     rig.sched.kv_connector = _ConnectorNamespace(**hooks)
 
-    rig.mc.pp_size = 2  # a PP stage queues nothing: not found
-    assert rig.sched.abort_request(seq.id) is False
-    rig.mc.pp_size = 1
+    params = seq.kv_transfer_params
+    seq.kv_transfer_params = dict(params, chunked_transfer=True)
+    assert rig.sched.abort_request(seq.id) is False  # queues nothing: not found
+    seq.kv_transfer_params = params
     rig.dispatch()
     rig.poll()
     rig.assert_held(seq)
@@ -677,3 +674,231 @@ def test_an_aborted_load_cleanup_keeps_its_own_path(rig):
     assert rig.sched.abort_request(seq.id) is False
     assert seen == []
     rig.assert_held(seq)
+
+
+# --- A PP prefill: stage 0 decides, every stage must stop writing first ---
+
+PORT = 7000
+
+
+class _PPRig(_Rig):
+    """The rig at PP=2: the worker is stage 0 (it hears the releases and
+    reports to the scheduler) and `stage1` is the later stage. Their side
+    messages are delivered at once, through each stage's own handlers, unless
+    `mail_held` keeps them back."""
+
+    def __init__(self, monkeypatch):
+        super().__init__(monkeypatch)
+        self.mc.pp_size = 2
+        self.stage1 = _worker(monkeypatch)
+        self.mail, self.mail_held = [], False
+        for rank, worker in enumerate((self.worker, self.stage1)):
+            worker.pp_rank, worker.pp_size = rank, 2
+            worker.dp_rank = worker.tp_rank = 0
+            worker.dp_size = worker.tp_size = 1
+            worker.local_ip = "10.0.0.1"
+            worker._side_channel_port = PORT + rank
+            worker._release_count, worker._released_transfers = {}, set()
+            monkeypatch.setattr(worker, "_send_on_socket", self._post, raising=False)
+
+    def _post(self, addr, parts):
+        assert addr.startswith("tcp://10.0.0.1:")
+        self.mail.append((int(addr.rsplit(":", 1)[1]) - PORT, parts))
+        if not self.mail_held:
+            self.deliver()
+
+    def deliver(self):
+        while self.mail:
+            rank, (kind, payload) = self.mail.pop(0)
+            worker = (self.worker, self.stage1)[rank]
+            data = mc.msgpack.loads(payload)
+            if kind == mc.MSG_RETIRE_SOURCE:
+                worker._on_retire_source(data["transfer_id"])
+            else:
+                assert kind == mc.MSG_SOURCE_RETIRED
+                worker._on_source_retired(data["transfer_id"], data["pp_rank"])
+
+    def asked(self):
+        return [p for p in self.sent if p[0] == mc.MSG_RETIRE_SOURCE]
+
+
+@pytest.fixture
+def pp(monkeypatch):
+    rig = _PPRig(monkeypatch)
+    rig.sent = []
+    post = rig._post
+
+    def logged(addr, parts):
+        rig.sent.append(parts)
+        post(addr, parts)
+
+    for worker in (rig.worker, rig.stage1):
+        monkeypatch.setattr(worker, "_send_on_socket", logged, raising=False)
+    return rig
+
+
+def test_pp_an_unpulled_source_is_freed_once_every_stage_stopped_writing(
+    pp, monkeypatch
+):
+    seq = pp.finish_prefill()
+    assert not pp.stage1._unpulled.idle_since  # stage 0 alone keeps the clock
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    assert len(pp.asked()) == 1
+
+    served = []
+    for stage in (pp.worker, pp.stage1):
+        monkeypatch.setattr(stage, "_serve_transfer", served.append, raising=False)
+        stage._execute_transfer(pp.write_request(seq))
+    assert served == [], "every stage refuses a late write request"
+
+
+def test_pp_a_stage_still_writing_holds_the_source_until_its_write_exits(
+    pp, monkeypatch
+):
+    seq = pp.finish_prefill()
+
+    def stage1_write(request_data):
+        pp.advance(TIMEOUT_S)
+        pp.poll()
+        pp.assert_held(seq)  # stage 1 still reads these pages
+        assert pp.worker._unpulled.retiring
+
+    monkeypatch.setattr(pp.stage1, "_serve_transfer", stage1_write, raising=False)
+    pp.stage1._execute_transfer(pp.write_request(seq))
+    pp.poll()
+    pp.assert_reclaimed(seq)
+
+
+def test_pp_a_stage_that_does_not_answer_is_asked_again(pp):
+    seq = pp.finish_prefill()
+    pp.mail_held = True
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    pp.assert_held(seq)
+    pp.mail.clear()  # lost
+    pp.advance(mc.PP_RETIRE_ASK_INTERVAL_S - 1)
+    pp.poll()
+    assert len(pp.asked()) == 1
+    pp.advance(1)
+    pp.mail_held = False
+    pp.poll()
+    assert len(pp.asked()) == 2
+    pp.poll()
+    pp.assert_reclaimed(seq)
+
+
+def test_pp_an_abort_reaches_stage_0(pp):
+    seq = pp.finish_prefill()
+    assert pp.sched.abort_request(seq.id) is True
+    pp.dispatch()
+    pp.poll()
+    pp.assert_reclaimed(seq)
+
+
+def test_pp_releases_while_the_stages_are_asked_free_it_once(pp):
+    seq = pp.finish_prefill()
+    pp.mail_held = True
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    pp.assert_held(seq)
+    pp.worker._record_release(seq.id, 1)  # decode's release came after all
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    assert not pp.worker._unpulled.retiring  # nobody is asked again
+    pp.deliver()  # the stage's late answer
+    assert not pp.worker.done_sending
+    pp.poll()
+    assert not pp.worker._unpulled.retiring
+
+
+def test_pp_a_released_source_is_never_retired(pp):
+    seq = pp.finish_prefill()
+    pp.worker._record_release(seq.id, 1)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    assert pp.asked() == []
+
+
+def test_pp_a_release_ahead_of_the_save_starts_no_clock(pp):
+    pp.worker._record_release(77, 1)
+    pp.worker._await_release([77])
+    assert 77 not in pp.worker._unpulled.idle_since
+
+
+def test_pp_a_release_recorded_as_the_last_stage_answers_frees_it_once(pp):
+    seq = pp.finish_prefill()
+    pp.mail_held = True
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    # `_record_release` has counted the last release and reported the send,
+    # but not yet dropped the source, when the stage's answer is handled.
+    with pp.worker._completion_lock:
+        pp.worker._released_transfers.add(seq.id)
+        pp.worker._mark_done_sending(seq.id)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    pp.deliver()
+    assert not pp.worker.done_sending, "a second report frees nothing twice"
+
+
+def test_pp_stage_0_waits_for_every_later_stage(pp):
+    seq = pp.finish_prefill()
+    pp.worker.pp_size = 3
+    pp.mail_held = True
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    pp.mail.clear()
+    pp.worker._on_source_retired(seq.id, 2)
+    pp.poll()
+    pp.assert_held(seq)  # stage 1 may still write
+    pp.worker._on_source_retired(seq.id, 1)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+
+
+def _run_listener_on(worker, monkeypatch, messages):
+    """Run the real `_write_listener` loop over ``messages``, then stop."""
+    import contextlib
+    import threading
+
+    queue = list(messages)
+
+    class _Socket:
+        def poll(self, timeout=None):
+            if not queue:
+                raise _ListenerStop
+            return 1
+
+        def recv_multipart(self):
+            return [b"peer", *queue.pop(0)]
+
+    @contextlib.contextmanager
+    def _socket_ctx(*args, **kwargs):
+        yield _Socket()
+
+    monkeypatch.setattr(mc, "zmq_socket_ctx", _socket_ctx)
+    worker._listener_bound = threading.Event()
+    worker._listener_error = None
+    with pytest.raises(_ListenerStop):
+        worker._write_listener()
+
+
+def test_pp_the_stages_hear_each_other_on_their_write_listeners(pp, monkeypatch):
+    seq = pp.finish_prefill()
+    pp.mail_held = True
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    ((rank, ask),) = pp.mail
+    pp.mail.clear()
+    assert rank == 1
+    _run_listener_on(pp.stage1, monkeypatch, [ask])
+    ((rank, answer),) = pp.mail
+    pp.mail.clear()
+    assert rank == 0 and answer[0] == mc.MSG_SOURCE_RETIRED
+    _run_listener_on(pp.worker, monkeypatch, [answer])
+    pp.poll()
+    pp.assert_reclaimed(seq)

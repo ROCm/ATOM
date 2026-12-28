@@ -353,7 +353,7 @@ _SAVE_RECONCILE_INTERVAL_S = 5.0
 # before `_reconcile_stalled_deferred_saves` calls it wedged. The reclaimer
 # retries rather than force-freeing (a claimed source may be under a live RDMA
 # read), so a claim nobody will ever retire no longer has a way out -- it has
-# to be visible instead. (A Mooncake TP-TP send retires its own: after
+# to be visible instead. (A Mooncake send retires its own: after
 # `ATOM_PD_SEND_TIMEOUT_S`, by default later than this, or on the chunked
 # source's own timeout.) Deliberately well past the abandon timeout: a P/D send
 # that is merely slow must not trip it.
@@ -3262,7 +3262,7 @@ class Scheduler:
                 "Blocks for request(s) %s survived %d release attempts (%.0fs) "
                 "after their save was abandoned -- a connector still claims the "
                 "source. These blocks and has_pending_kv_work() wait for its "
-                "completion report. A Mooncake TP-TP prefill makes one without "
+                "completion report. A Mooncake prefill makes one without "
                 "decode: after ATOM_PD_SEND_TIMEOUT_S with no write (0 = never), "
                 "or for a chunked source on that source's own timeout. Other "
                 "P/D sends wait for decode's read. Check the P/D backend's "
