@@ -608,6 +608,10 @@ examples:
     full:
       config: configs/grpo_qwen3_8b_onpolicy_mxfp8edge_1node.yaml
 
+  # The four Q235-ON-SEP* cases generate at TP8, where ATOM now and then samples a token the
+  # model rules out (a standalone ATOM shows it too, not at TP4), so a run can fail NeMo-RL's gate.
+  # Passed on 64 GPUs: 1 of 3 runs with BF16 generation, 2 of 3 with MXFP8. Report, section 5.
+
   # ---- Qwen3-235B-A22B, four nodes (half NeMo-RL's 64 GPUs), the rollout on GPUs of its own ----
   - id: grpoperf-qwen3-235b-onpolicy-sep-4node
     aliases: ["Q235-ON-SEP"]

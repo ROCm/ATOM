@@ -91,7 +91,7 @@ policy:
       # NeMo-RL's Megatron defaults: fused RoPE and fused SwiGLU.
       apply_rope_fusion: true
       bias_activation_fusion: true
-      # Colocated: the gradient buffers (131 GB a GPU at TP1) go back between updates.
+      # Colocated: the gradient buffers (about 65 GB a GPU at TP1) go back between updates.
       release_grads_between_updates: true
       log_probs_chunk_size: 1024
       enable_dynamic_batch: true

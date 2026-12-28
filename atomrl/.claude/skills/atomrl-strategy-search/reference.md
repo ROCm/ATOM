@@ -23,7 +23,7 @@ row: [strategy_report.en.md](../../../examples/GRPOPerf/report/strategy_report.e
 | `megatron_cfg.{grad_reduce_in_fp32,overlap_grad_reduce,ddp_bucket_size}` | true, false, - | NeMo-RL v0.8: BF16 gradient reduction, overlapped, in 40M-element buckets. `ddp_bucket_size` alone is ignored without `overlap_grad_reduce`, and one 65 GB bucket deadlocked 32B TP1 x DP16 after a few steps |
 | `megatron_cfg.{apply_rope_fusion,bias_activation_fusion}` | false, false | NeMo-RL turns both on (32B reference forward -12%, training -9%) |
 | `megatron_cfg.{tensor,pipeline,context,expert}_model_parallel_size` | 1 | No VPP. A MoE with TP > 1 turns sequence parallel on. EP ranks are consecutive, so EP stays inside a node |
-| `megatron_cfg.enable_dynamic_batch`, `max_tokens_per_gpu` | false, 0 (21504) | Token budget of a training / log-prob micro batch. GRPOPerf uses true / 16384; Qwen3-30B-A3B on one node already peaks near 238 GB |
+| `megatron_cfg.enable_dynamic_batch`, `max_tokens_per_gpu` | false, 0 (21504) | Token budget of a training / log-prob micro batch. GRPOPerf uses true / 16384, and 8192 for Qwen3-32B; Qwen3-30B-A3B on one node already peaks near 238 GB |
 | `megatron_cfg.freeze_moe_router`, `moe_router_dtype`, `moe_router_load_balancing_type` | false, fp32, aux_loss | NeMo-RL's GRPO freezes the router, in fp64, with no load balancing |
 | `controller.ray.actor.{num_workers,process_on_nodes,topology_tags.node_ips}` | - | Trainer placement, e.g. `[8,4]` with `node_ips=A,B`; do not set `node_ip` and `node_ips` together |
 | `controller.ray.rollout.{num_workers,process_on_nodes,topology_tags.node_ip}` | 0 | > 0 separates rollout GPUs; required for 1-step off |
@@ -75,6 +75,9 @@ bash examples/run.sh <id or alias> --site <site.yaml> --atom-src .. --no-check \
   [--steps N] [--override key=value ...] [--env K=V ...] [--dry-run]
 ```
 
+- With `--atom-src ..` also pass `--image release=atomrl:release`, a locally built
+  image: this checkout's ATOM imports `spec_verify_pick` from AITER, which the default
+  261125 image does not have, and stops with an `ImportError` as it starts.
 - Aliases: GRPOPerf's B1-B4, F1-F4, and its other layouts `B2-12P4`, `F2-12P4`,
   `B1-1N` (B1's colocated layout on one node, for training-side experiments);
   Qwen3-32B `Q32-ON` (16 GPUs) and `Q32-OFF` (32 GPUs); Qwen3-235B-A22B `Q235-ON-SEP`
