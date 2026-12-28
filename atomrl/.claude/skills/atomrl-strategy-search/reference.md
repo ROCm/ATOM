@@ -43,7 +43,7 @@ Environment variables used by the final configurations:
 
 | Variable | Effect |
 |---|---|
-| `NVTE_USE_RMSNORM_TRITON=1` | TE's Triton RMSNorm for the backward only (level B). ROCm TE's untuned backward for hidden 5120 took 0.88 ms against 0.05 ms; look for TE's "Falling back to general normalization kernel" warning on a new model |
+| `NVTE_USE_RMSNORM_TRITON=1` with `ATOMRL_TE_TRITON_RMSNORM_BACKWARD_ONLY=1` | TE's Triton RMSNorm for the backward only (level B); the first alone is TE's own switch, both directions. ROCm TE's untuned backward for hidden 5120 took 0.88 ms against 0.05 ms; look for TE's "Falling back to general normalization kernel" warning on a new model |
 | `ATOMRL_ATOM_PARALLEL_LAUNCH=1` | Generation replicas start in parallel (Qwen3-8B's eight: 330 -> 60 s); the step is unchanged |
 | `ATOMRL_DISABLE_CUSTOM_AR=0` | Colocated ATOM with TP > 1 (see Pitfalls) |
 | `ATOMRL_TE_GROUPED_FP8_QUANT=1` | FP8 training: two launches quantize every local expert's input, instead of five per expert; bit-identical to TE's path |

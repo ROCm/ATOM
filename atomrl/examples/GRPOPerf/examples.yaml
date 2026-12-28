@@ -435,8 +435,9 @@ examples:
       # default; at TP1 this changes nothing.
       ATOMRL_DISABLE_CUSTOM_AR: "0"
       # ROCm TE has no tuned RMSNorm kernel for hidden 5120 (0.88 ms per 8192-token
-      # backward); the engine uses TE's Triton one for the backward only.
+      # backward); TE's Triton one, for the backward only.
       NVTE_USE_RMSNORM_TRITON: "1"
+      ATOMRL_TE_TRITON_RMSNORM_BACKWARD_ONLY: "1"
     smoke:
       config: configs/grpo_qwen3_32b_onpolicy_2node.yaml
       overrides: *colocated
@@ -480,7 +481,8 @@ examples:
       MODEL_PATH: "{data_root}/models/Qwen3-32B"
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
       HSA_USERPTR_FOR_PAGED_MEM: "1"  # as B2
-      NVTE_USE_RMSNORM_TRITON: "1"  # as Q32-ON
+      NVTE_USE_RMSNORM_TRITON: "1"  # both as Q32-ON
+      ATOMRL_TE_TRITON_RMSNORM_BACKWARD_ONLY: "1"
     smoke:
       config: configs/grpo_qwen3_32b_1stepoff_4node.yaml
       overrides: &split4

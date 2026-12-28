@@ -13,6 +13,7 @@ import pytest
 import torch
 from atomrl.engine.training import megatron_native_engine as eng
 
+_BACKWARD_ONLY = "ATOMRL_TE_TRITON_RMSNORM_BACKWARD_ONLY"
 _TUNERS = (
     "_rmsnorm_fwd_triton",
     "_rmsnorm_bwd_triton",
@@ -44,8 +45,15 @@ def te(monkeypatch):
     return SimpleNamespace(kernels=kernels, common=common)
 
 
+def _untouched(te, choose):
+    """TE's selector and autotune keys are the ones it came with."""
+    assert te.common._get_normalization_func is choose
+    assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_rows", "n_cols"]] * 3
+
+
 def test_triton_rmsnorm_runs_backward_only_and_is_tuned_per_width(te, monkeypatch):
     monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
+    monkeypatch.setenv(_BACKWARD_ONLY, "1")
     eng._triton_rmsnorm_backward_only()
     eng._triton_rmsnorm_backward_only()  # idempotent: one wrapper, not two
 
@@ -59,6 +67,7 @@ def test_triton_rmsnorm_runs_backward_only_and_is_tuned_per_width(te, monkeypatc
 
 def test_standalone_rmsnorm_modules_stay_on_te(monkeypatch):
     monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
+    monkeypatch.setenv(_BACKWARD_ONLY, "1")
     q_norm = torch.nn.Module()
     q_norm.use_rmsnorm_triton = True
     model = torch.nn.Sequential(torch.nn.Linear(2, 2), q_norm)
@@ -68,14 +77,49 @@ def test_standalone_rmsnorm_modules_stay_on_te(monkeypatch):
     assert q_norm.use_rmsnorm_triton is False
 
 
-def test_nothing_changes_without_the_variable(te, monkeypatch):
-    monkeypatch.delenv("NVTE_USE_RMSNORM_TRITON", raising=False)
+@pytest.mark.parametrize(
+    "te_switch, ours", [(None, None), ("1", None), ("1", "0"), (None, "1")]
+)
+def test_te_keeps_its_own_meaning_unless_both_variables_are_set(
+    te, monkeypatch, caplog, te_switch, ours
+):
+    """`NVTE_USE_RMSNORM_TRITON=1` alone is TE's switch: Triton in both directions."""
+    for name, value in (("NVTE_USE_RMSNORM_TRITON", te_switch), (_BACKWARD_ONLY, ours)):
+        monkeypatch.delenv(name, raising=False)
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    choose = te.common._get_normalization_func
     q_norm = torch.nn.Module()
     q_norm.use_rmsnorm_triton = True
 
     eng._triton_rmsnorm_backward_only()
     eng._keep_te_rmsnorm_modules(q_norm)
 
-    assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_rows", "n_cols"]] * 3
-    assert te.common._get_normalization_func("RMSNorm", True) == "triton RMSNorm fwd"
+    _untouched(te, choose)
     assert q_norm.use_rmsnorm_triton is True
+    # asking for the backward alone does nothing without TE's switch, and says so
+    assert [_BACKWARD_ONLY in r.getMessage() for r in caplog.records] == (
+        [True] if ours == "1" else []
+    )
+
+
+@pytest.mark.parametrize("change", ["no selector", "a third argument", "no C++ kernel"])
+def test_a_te_the_patch_does_not_fit_is_left_untouched_with_a_warning(
+    te, monkeypatch, caplog, change
+):
+    monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
+    monkeypatch.setenv(_BACKWARD_ONLY, "1")
+    if change == "no selector":
+        del te.common._get_normalization_func
+    elif change == "a third argument":
+        te.common._get_normalization_func = lambda normalization, forward, dtype: "new"
+    else:
+        del sys.modules["transformer_engine_torch"].rmsnorm_fwd
+    choose = getattr(te.common, "_get_normalization_func", None)
+
+    eng._triton_rmsnorm_backward_only()
+
+    assert getattr(te.common, "_get_normalization_func", None) is choose
+    assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_rows", "n_cols"]] * 3
+    (record,) = caplog.records
+    assert record.levelname == "WARNING" and _BACKWARD_ONLY in record.getMessage()

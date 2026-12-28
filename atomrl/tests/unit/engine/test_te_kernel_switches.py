@@ -100,6 +100,10 @@ def test_a_te_without_a_grouped_linear_is_left_alone_with_a_warning(
     monkeypatch.delattr(
         sys.modules["transformer_engine.pytorch.module"], "grouped_linear"
     )
+    # with a TE in the process, the import would find its own module here
+    monkeypatch.delitem(
+        sys.modules, "transformer_engine.pytorch.module.grouped_linear", raising=False
+    )
     assert gq.install() is False
     assert gq.ENV in caplog.text
 
@@ -131,15 +135,17 @@ def test_the_first_call_left_to_te_is_reported_with_its_reason(
 
 
 def test_a_te_without_triton_rmsnorm_is_reported(monkeypatch, caplog):
+    switch = "ATOMRL_TE_TRITON_RMSNORM_BACKWARD_ONLY"
     monkeypatch.setitem(sys.modules, "transformer_engine_torch", None)
-    monkeypatch.delenv("NVTE_USE_RMSNORM_TRITON", raising=False)
+    monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
+    monkeypatch.delenv(switch, raising=False)
     native._triton_rmsnorm_backward_only()
     assert not caplog.records
-    monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
+    monkeypatch.setenv(switch, "1")
     native._triton_rmsnorm_backward_only()
     (record,) = caplog.records
     assert record.levelname == "WARNING"
-    assert "NVTE_USE_RMSNORM_TRITON=1" in record.getMessage()
+    assert f"{switch}=1" in record.getMessage()
 
 
 def test_a_plain_current_scaling_call_is_fused():
@@ -153,6 +159,17 @@ _TE_CALLS = {
     "no split": {"splits": [], "quantizers": []},
     "a quantizer short": {"quantizers": [_Quantizer()]},
     "splits that do not cover the rows": {"splits": [2, 3]},
+    "an option of another TE": {"kwargs": {"disable_bulk_allocation": False, "x": 1}},
+    # each adds up to the six rows, so the sum alone lets it through
+    "a negative split": {"splits": [-1, 7]},
+    "a negative split after a longer one": {"splits": [7, -1]},
+    "fractional splits": {"splits": [2.5, 3.5]},
+    "splits that are bools": {"splits": [True, 5]},
+    "splits that are tensors": {"splits": [torch.tensor(2), torch.tensor(4)]},
+    "more rows than int32 offsets hold": {
+        "tensor": _tensor(rows=2**30),
+        "splits": [0, 2**30],
+    },
     "three dimensions": {"tensor": _tensor(dims=3)},
     "a CPU tensor": {"tensor": _tensor(cuda=False)},
     "fp64": {"tensor": _tensor(dtype=torch.float64)},
@@ -207,6 +224,32 @@ def test_a_call_the_fused_path_does_not_cover_goes_to_te(call):
         )
         is None
     )
+
+
+def test_empty_splits_and_te_s_default_option_are_fused():
+    first = _Quantizer()
+    ours = [first, _Quantizer(), _Quantizer(), _Quantizer()]
+    kwargs = {"disable_bulk_allocation": False}
+    assert gq._Fused(_te()).plan(_tensor(), [0, 2, 0, 4], ours, kwargs) is first
+
+
+@pytest.mark.parametrize("splits", [[-1, 7], [7, -1], [2.5, 3.5]])
+def test_a_malformed_split_reaches_te_and_never_a_kernel(
+    grouped_linear, monkeypatch, splits
+):
+    monkeypatch.setenv(gq.ENV, "1")
+    given = []
+    grouped_linear.tex.split_quantize = lambda *a, **kw: given.append((a, kw)) or "TE"
+    gq.install()
+
+    def kernel(*a, **kw):
+        raise AssertionError("the fused path was taken")
+
+    monkeypatch.setattr(gq._Fused, "__call__", kernel)
+    x, ours = _tensor(), [_Quantizer(), _Quantizer()]
+    assert grouped_linear.tex.split_quantize(x, splits, ours, an_option=3) == "TE"
+    assert grouped_linear.tex.split_quantize(x, splits, ours) == "TE"
+    assert given == [((x, splits, ours), {"an_option": 3}), ((x, splits, ours), {})]
 
 
 @pytest.mark.parametrize("build_optimizer", [True, False])

@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 ENV = "ATOMRL_TE_GROUPED_FP8_QUANT"
 _PATCHED_FLAG = "_atomrl_grouped_fp8_quant"
 
+_TILE_ROWS = 32
+_INT32_MAX = 2**31 - 1
+
 try:
     import triton
     import triton.language as tl
@@ -224,6 +227,9 @@ class _Fused:
         te = self.te
         if kwargs.get("disable_bulk_allocation"):
             return self.left_to_te("CPU offloading")
+        unknown = sorted(set(kwargs) - {"disable_bulk_allocation"})
+        if unknown:
+            return self.left_to_te(f"options not known here: {', '.join(unknown)}")
         if not split_sections or len(quantizers) != len(split_sections):
             return self.left_to_te("no split, or not one quantizer a split")
         if tensor.dim() != 2 or not tensor.is_cuda:
@@ -256,8 +262,16 @@ class _Fused:
         fp8 = te.to_torch_fp8(q0.dtype)
         if fp8 not in (torch.float8_e4m3fn, torch.float8_e5m2):
             return self.left_to_te(f"{fp8}, whose bytes were not compared with its own")
+        # The kernels index with these and check only a split's end, so a size that
+        # is not a row count must not reach them; TE raises its own error for it.
+        if any(type(s) is not int or s < 0 for s in split_sections):
+            return self.left_to_te("split sizes that are not non-negative integers")
         if sum(split_sections) != tensor.shape[0]:
             return self.left_to_te("splits that do not cover the rows")
+        # Row numbers are int32, and every split is walked for as many tiles as the
+        # longest one has: the highest is below start + longest + one tile.
+        if tensor.shape[0] + max(split_sections) + _TILE_ROWS > _INT32_MAX:
+            return self.left_to_te("more rows than int32 offsets hold")
         return q0
 
     def __call__(self, tensor, split_sections, quantizers, q0):
@@ -268,10 +282,10 @@ class _Fused:
         dev = x.device
         bounds = [0]
         for s in split_sections:
-            bounds.append(bounds[-1] + int(s))
+            bounds.append(bounds[-1] + s)
         offsets = self._upload(bounds, dev)
-        longest = max(int(s) for s in split_sections)
-        block_m, block_k = 32, 128
+        longest = max(split_sections)
+        block_m, block_k = _TILE_ROWS, 128
         tiles = max(1, triton.cdiv(longest, block_m))
         grid = (n, tiles)
         fp8 = te.to_torch_fp8(q0.dtype)

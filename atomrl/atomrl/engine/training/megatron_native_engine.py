@@ -14,6 +14,7 @@ are reconstructed with a differentiable CP all-reduce.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -137,32 +138,70 @@ def _te_attention_kwargs(ec, spec) -> dict:
     return {"attention_backend": AttnBackend[name]}
 
 
+_TRITON_RMSNORM_BACKWARD_ONLY = "ATOMRL_TE_TRITON_RMSNORM_BACKWARD_ONLY"
+
+
+def _triton_rmsnorm_backward_only_on() -> bool:
+    """Whether AtomRL narrows TE's ``NVTE_USE_RMSNORM_TRITON=1`` to the backward.
+
+    TE's variable alone keeps TE's meaning, Triton in both directions.
+    """
+    return (
+        os.environ.get(_TRITON_RMSNORM_BACKWARD_ONLY, "0") == "1"
+        and os.environ.get("NVTE_USE_RMSNORM_TRITON", "0") == "1"
+    )
+
+
 def _triton_rmsnorm_backward_only() -> None:
-    """Under ``NVTE_USE_RMSNORM_TRITON=1``, use TE's Triton RMSNorm in backward only.
+    """Use TE's Triton RMSNorm in backward only, where both variables ask for it.
 
     ROCm TE's general RMSNorm kernel has no tuned variant for Qwen3-32B's hidden
     5120: 0.88 ms per 8192 x 5120 backward on MI355X against Triton's 0.05 ms.
     Swapping both directions made the 32B reference forward slower (31 -> 35 s)
     although each forward kernel saves only 0.03 ms, so the forward stays on TE's
-    kernel; the fused norm + linear layers read the variable again in backward.
+    kernel; the fused norm + linear layers read TE's variable again in backward.
     TE keys the Triton autotune on (n_rows, n_cols), and dynamic micro batches
     give nearly every call a new n_rows, each re-running the config sweep (the
     reference forward took 58 s); the kernels loop over the rows, so the width
     picks the config and is the key here.
+
+    Everything this relies on is checked before anything of TE's is changed.
     """
-    if os.environ.get("NVTE_USE_RMSNORM_TRITON", "0") != "1":
+    if not _triton_rmsnorm_backward_only_on():
+        if os.environ.get(_TRITON_RMSNORM_BACKWARD_ONLY, "0") == "1":
+            logger.warning(
+                "%s=1 has no effect without NVTE_USE_RMSNORM_TRITON=1, which selects "
+                "TransformerEngine's Triton RMSNorm",
+                _TRITON_RMSNORM_BACKWARD_ONLY,
+            )
         return
     try:
         import transformer_engine_torch as tex
         from transformer_engine.pytorch.module import _common
         from transformer_engine.pytorch.triton_kernels import rmsnorm
-    except ImportError as e:
+
+        te_forward_kernel = tex.rmsnorm_fwd
+        choose = _common._get_normalization_func
+        if getattr(choose, "_atomrl_te_forward", False):
+            return
+        parameters = list(inspect.signature(choose).parameters)
+        if parameters != ["normalization", "forward"]:
+            raise TypeError(f"_get_normalization_func takes {parameters}")
+    except (ImportError, AttributeError, TypeError, ValueError) as e:
         logger.warning(
-            "NVTE_USE_RMSNORM_TRITON=1, but the installed TransformerEngine has no Triton "
-            "RMSNorm: %s",
+            "%s=1, but the installed TransformerEngine does not support it and is left "
+            "as it is: %s",
+            _TRITON_RMSNORM_BACKWARD_ONLY,
             e,
         )
         return
+
+    def te_forward(normalization, forward):
+        if forward and normalization == "RMSNorm":
+            return te_forward_kernel
+        return choose(normalization, forward)
+
+    te_forward._atomrl_te_forward = True
     for name in (
         "_rmsnorm_fwd_triton",
         "_rmsnorm_bwd_triton",
@@ -171,16 +210,6 @@ def _triton_rmsnorm_backward_only() -> None:
         tuner = getattr(rmsnorm, name, None)
         if tuner is not None and hasattr(tuner, "keys"):
             tuner.keys = ["n_cols"]
-    choose = _common._get_normalization_func
-    if getattr(choose, "_atomrl_te_forward", False):
-        return
-
-    def te_forward(normalization, forward):
-        if forward and normalization == "RMSNorm":
-            return tex.rmsnorm_fwd
-        return choose(normalization, forward)
-
-    te_forward._atomrl_te_forward = True
     _common._get_normalization_func = te_forward
 
 
@@ -188,9 +217,10 @@ def _keep_te_rmsnorm_modules(module: torch.nn.Module) -> None:
     """Leave standalone TE RMSNorm modules (Qwen3's per-head q / k norms) on TE.
 
     TE has tuned kernels for their width, and these modules pick Triton for both
-    directions at construction under ``NVTE_USE_RMSNORM_TRITON=1``.
+    directions at construction under ``NVTE_USE_RMSNORM_TRITON=1``. Part of the
+    backward-only mode: without it they stay as TE built them.
     """
-    if os.environ.get("NVTE_USE_RMSNORM_TRITON", "0") != "1":
+    if not _triton_rmsnorm_backward_only_on():
         return
     for m in module.modules():
         if getattr(m, "use_rmsnorm_triton", False):

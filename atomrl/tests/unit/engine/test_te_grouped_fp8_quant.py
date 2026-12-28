@@ -159,6 +159,17 @@ def test_mixed_settings_existing_amax_and_cpu_offloading_stay_on_te():
     )
 
 
+@pytest.mark.parametrize("splits", [[-1, 97], [97, -1], [-32, 64, 64]])
+def test_a_split_before_the_first_row_never_reaches_a_kernel(splits):
+    """Each adds up to the 96 rows, and TE refuses it with an error of its own."""
+    x = _input([96], 256, torch.bfloat16)
+    tex_like = gq._TexProxy(tex, gq._Fused(gq._TE()))
+    quantizers = _quantizers(len(splits), tex.DType.kFloat8E4M3, True)
+    assert tex_like._fused.plan(x, splits, quantizers, {}) is None
+    with pytest.raises((TypeError, ValueError, RuntimeError)):
+        tex_like.split_quantize(x, splits, quantizers)
+
+
 @pytest.mark.parametrize("num_gemms,in_f,out_f", [(16, 2048, 1536), (32, 768, 2048)])
 def test_grouped_linear_forward_backward_bitwise(monkeypatch, num_gemms, in_f, out_f):
     """A TE GroupedLinear under FP8 current scaling: same output and gradients."""
