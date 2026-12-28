@@ -888,6 +888,19 @@ class ScheduledBatch:
             return True
         return any(self.is_final_chunk)
 
+    def used_state_slots(self) -> frozenset[int]:
+        """The state slots this batch reads or writes on the device: its requests'
+        and those of the state copies it runs first."""
+        ops = self.state_maintenance_ops
+        slots = {slot for group in self.state_slots for slot in group}
+        slots.update(self.state_fork_srcs)
+        slots.update(slot for saves in self.state_save_all for slot, _position in saves)
+        slots.update(slot for pair in ops.relocations for slot in pair)
+        for op in ops.checkpoint_stores:
+            slots.update((op.src_slot, op.scratch_slot, op.step_slot))
+        slots.update(op.dst_slot for op in ops.checkpoint_restores)
+        return frozenset(slots - {-1})
+
     def final_prefill_requests(self) -> int:
         """The requests whose prompt this batch's prefill finishes; none for a
         dummy batch, whose rows belong to no request."""

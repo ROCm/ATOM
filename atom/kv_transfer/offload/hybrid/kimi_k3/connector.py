@@ -133,6 +133,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         # the no-tier store path and took the whole step's KV loads/saves down
         # with it (super().start_load_kv never ran).
         self._store_failed_no_tier: set[StateStoreOperationId] = set()
+        # `ModelRunner.track_state_slots`, once the tier is built.
+        self._state_slot_ends: dict = {}
         # Touch verdicts since the last `get_finished`.
         self._touch_verdicts: dict[StateTouchId, TouchResult] = {}
         # Only the first touch whose codec call raised is logged.
@@ -248,6 +250,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         # No index here: StateOffloadIndex lives in the engine process; both
         # directions report and the engine applies.
         self._state_tier = StateOffloadTier(codec)
+        track = getattr(backend.model_runner, "track_state_slots", None)
+        self._state_slot_ends = track() if callable(track) else {}
         logger.info(
             "kimi_k3 offload: state tier up, entry=%.2f MiB rank=%d, "
             "max_state_entries=%s, layout=%s",
@@ -426,9 +430,13 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
     def _start_state_loads(self, metadata) -> None:
         """Hand this step's state loads to the tier's executor.
 
-        No producer fence, unlike the save path: a load writes the entry, the
-        owning request is parked so no forward touches it, and unpack
-        synchronizes the producing stream before it returns.
+        No fence for the whole step, unlike the save path: a load writes the
+        entry, the owning request is parked so no forward of its own touches it,
+        and unpack synchronizes the producing stream before it returns. A load
+        waits only for a forward launched before that still uses its slot, an
+        earlier owner's (`ModelRunner.track_state_slots`). Waiting for every
+        forward launched would hold the tier's one load thread for a pass or two
+        a load on a busy pipeline stage.
         """
         loads = getattr(metadata, "state_loads", None)
         if not loads:
@@ -463,7 +471,11 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             # legs super() still owes.
             try:
                 self._state_tier.submit_load(
-                    req_id, int(h), int(group), deadline=deadline
+                    req_id,
+                    int(h),
+                    int(group),
+                    deadline=deadline,
+                    ready_event=self._state_slot_ends.get(int(group)),
                 )
             except Exception:
                 logger.exception(

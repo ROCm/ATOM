@@ -1027,6 +1027,9 @@ class ModelRunner:
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
+    # By state slot, the end of the last forward launched that uses it, once a
+    # connector loads states into slots (`track_state_slots`).
+    _state_slot_ends: "dict[int, torch.cuda.Event] | None" = None
     # Pipeline stages with ATOM_PP_LAUNCH_LEAD: when the GPU began each of the
     # last forwards, the oldest first.
     _fv_begun: "deque[torch.cuda.Event] | tuple[()]" = ()
@@ -4671,10 +4674,29 @@ class ModelRunner:
         if callable(callback):
             callback()
 
+    def track_state_slots(self) -> "dict[int, torch.cuda.Event]":
+        """From now on keep, by state slot, the end of the last forward launched
+        that uses it; returns that map. A state load into a slot waits for it: the
+        engine can hand a slot on while such a forward still runs (an aborted
+        request's, with passes queued on a pipeline stage), and the load, on a
+        stream of its own, would be overwritten by that forward."""
+        self._state_slot_ends = {}
+        return self._state_slot_ends
+
+    def _note_state_slots(self, batch: ScheduledBatch) -> None:
+        """`track_state_slots`' map, behind everything this forward enqueued."""
+        slots = batch.used_state_slots()
+        if slots:
+            end = torch.cuda.Event()
+            end.record()
+            self._state_slot_ends.update(dict.fromkeys(slots, end))
+
     def _record_kv_cache_ready(self, batch: ScheduledBatch) -> None:
         """Publish completed chunk snapshots and the legacy final-ready event."""
         # Before the early return: decodes write the pool too.
         self._kv_pool_memory().writes_issued()
+        if self._state_slot_ends is not None:
+            self._note_state_slots(batch)
         if self._final_chunk_released and batch.total_seqs_num > 0:
             # Released before this forward, so any copy they staged was
             # relocated ahead of it (`process_kvconnector_output`). Not on a

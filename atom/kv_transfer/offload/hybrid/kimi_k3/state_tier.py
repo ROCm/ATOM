@@ -138,7 +138,9 @@ class StateOffloadTier:
             )
         )
 
-    def submit_load(self, req_id: str, h: int, slot: int, deadline=None) -> None:
+    def submit_load(
+        self, req_id: str, h: int, slot: int, deadline=None, ready_event=None
+    ) -> None:
         """Fetch `h` into pool slot `slot` for the parked request `req_id`.
 
         Its own lane, so a load is never behind a backlog of stores. What the
@@ -146,12 +148,14 @@ class StateOffloadTier:
         `_do_load` warns when that remaining wait crosses `_LOAD_WAIT_WARN_MS`.
         Past `deadline` (monotonic) the codec writes nothing into the slot: the
         engine may have handed an aborted request's slot to another request.
+        `ready_event` is ordered after the last forward that uses the slot; None:
+        none was launched.
         """
         with self._lock:
             self._loads_unreported.add(req_id)
         try:
             future = self._load_executor.submit(
-                self._do_load, req_id, h, slot, monotonic(), deadline
+                self._do_load, req_id, h, slot, monotonic(), deadline, ready_event
             )
         except BaseException:
             with self._lock:
@@ -270,7 +274,13 @@ class StateOffloadTier:
         return released
 
     def _do_load(
-        self, req_id: str, h: int, slot: int, submitted_at=None, deadline=None
+        self,
+        req_id: str,
+        h: int,
+        slot: int,
+        submitted_at=None,
+        deadline=None,
+        ready_event=None,
     ) -> None:
         # The bytes land in the committed slot, where the resuming request
         # reads them.
@@ -298,6 +308,8 @@ class StateOffloadTier:
                             waited_ms,
                             self.oldest_store_age_s(),
                         )
+                if ready_event is not None:
+                    ready_event.synchronize()
                 ok = bool(self.codec.get(h, slot, deadline=deadline))
         except Exception:  # a failed load is a normal path
             # Same reasoning as `_do_store`, and here a miss is expected:

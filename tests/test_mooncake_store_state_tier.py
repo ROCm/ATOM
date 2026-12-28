@@ -998,6 +998,32 @@ def test_a_get_returning_past_its_deadline_is_not_unpacked(k3_worker, monkeypatc
     assert codec._free.qsize() == store_k3.STATE_LANES
 
 
+def test_a_load_waits_for_the_forward_that_still_uses_its_slot(k3_worker):
+    """The engine can hand an aborted request's slot on while a pass of it still
+    runs here. That pass ends by writing its state into the slot, so the load
+    comes behind it; it waits for no other slot's pass."""
+    backend, ends = Backend(), {}
+    backend.model_runner.track_state_slots = lambda: ends
+    worker, _, _store = k3_worker(backend=backend)
+    tier = worker._state_tier
+    assert tier.codec.put(77, [3, 4])
+
+    def the_pass_ends():
+        if ends.pop(1, None) is not None:
+            backend.slots[1] = 255
+
+    def another_pass_ends():
+        raise AssertionError("waited for another slot's pass")
+
+    ends[1] = SimpleNamespace(synchronize=the_pass_ends)
+    ends[2] = SimpleNamespace(synchronize=another_pass_ends)
+    worker._start_state_loads(_state_meta(time.monotonic(), loads=[("b", 77, 1)]))
+    tier.drain()
+    the_pass_ends()  # had the load not waited for it
+    assert tier.get_finished() == ({"b"}, set())
+    assert torch.equal(backend.slots[1, 0], backend.units[3])
+
+
 def test_a_joint_park_waits_out_the_stores_abandon_window(k3_worker, monkeypatch):
     """Not LMCache's window: a park must outlive every load's deadline, or a
     late KV terminal passes unarmed while the state leg is still out."""

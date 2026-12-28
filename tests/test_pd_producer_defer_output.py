@@ -1288,6 +1288,35 @@ def test_a_runner_without_the_map_only_releases_the_builder(runner_mod):
     assert runner._final_chunk_ready is None and runner._final_chunk_released == ()
 
 
+def test_the_end_of_the_last_forward_is_kept_by_state_slot(runner_mod, monkeypatch):
+    """What a state load into a slot waits for (`ModelRunner.track_state_slots`).
+    No event is recorded before a connector asks, nor for a forward without state."""
+    recorded = []
+
+    class _Event:
+        def record(self):
+            recorded.append(self)
+
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    runner = object.__new__(runner_mod.ModelRunner)
+    runner._kv_pool_memory = lambda: SimpleNamespace(writes_issued=lambda: None)
+
+    def end_forward(*slots):
+        batch = SimpleNamespace(
+            total_seqs_num_prefill=0, used_state_slots=lambda: frozenset(slots)
+        )
+        runner._record_kv_cache_ready(batch)
+
+    end_forward(1)
+    assert recorded == []
+    ends = runner.track_state_slots()
+    end_forward(1, 2)
+    end_forward(2, 3)
+    end_forward()
+    first, second = recorded
+    assert ends == {1: first, 2: second, 3: second}
+
+
 # ── EngineCore: the idle flush ──────────────────────────────────────────────
 
 

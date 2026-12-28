@@ -22,7 +22,8 @@ load fills. A load therefore goes ahead only if no batch in front of it on this
 stage touches its targets (`_touched_by`); otherwise it stays where it was. A
 batch counts as in front until its forward RPC has returned, which is when an
 in-order load would have started. From there on nothing changes: a KV unpack
-runs on the forward's stream, behind every pass launched before it.
+runs on the forward's stream, behind every pass launched before it, and a state
+load waits for the last of them that uses its slot.
 """
 
 from __future__ import annotations
@@ -64,17 +65,9 @@ def _touched_by(batch) -> _Touched:
     blocks = [np.array(table, dtype=np.int32) for table in batch.block_tables]
     blocks += [np.array(ids, dtype=np.int32) for ids in ops.block_copies]
     blocks.append(np.array(batch.remote_kv_block_ids, dtype=np.int32))
-    slots = {slot for group in batch.state_slots for slot in group}
-    slots.update(batch.state_fork_srcs)
-    slots.update(slot for saves in batch.state_save_all for slot, _position in saves)
-    slots.update(slot for pair in ops.relocations for slot in pair)
-    for op in ops.checkpoint_stores:
-        slots.update((op.src_slot, op.scratch_slot, op.step_slot))
+    for op in (*ops.checkpoint_stores, *ops.checkpoint_restores):
         blocks.append(np.array(op.unit_ids, dtype=np.int32))
-    for op in ops.checkpoint_restores:
-        slots.add(op.dst_slot)
-        blocks.append(np.array(op.unit_ids, dtype=np.int32))
-    return _Touched(np.concatenate(blocks), frozenset(slots - {-1}))
+    return _Touched(np.concatenate(blocks), batch.used_state_slots())
 
 
 class _InUse:
