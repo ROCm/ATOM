@@ -45,7 +45,9 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # Native fused FP8 decode can share AITER tail plans on its step. The vLLM
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
-CORE_FORWARD_DIGEST = "d11eaa0d1121bd22"
+# Core's packed prefill takes the step's query tile (`BatchStep.query_tile`);
+# not ported on purpose: the plugin keeps the kernel's default tile.
+CORE_FORWARD_DIGEST = "1d670ac5ec1fc919"
 
 
 @pytest.fixture
@@ -630,7 +632,8 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
         # runner has no decode round, so its steps are never served by one.
         # The single-stream recording (`graph_records_single_stream`) needs no
         # port either: the plugin calls core's `start` / `join` themselves.
-        # Nor core's inline lookup on a decode step: measured on core's own
+        # Nor core's inline lookup on a decode step (the snapshot looking the
+        # rows up itself, `_snapshot(width, rows)`): measured on core's own
         # FULL graphs, where the fork cost the graph's other side streams
         # their overlap; the plugin keeps its fork (its breakable capture).
         (
@@ -640,7 +643,7 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
             # core's prefill fork passes the UVA side-grid cap (#4402); not
             # ported on purpose: the plugin forks on decode too and stays
             # uncapped
-            "e741ffd6402a6419",
+            "f692fe9450c1a360",
         ),
     ],
 )

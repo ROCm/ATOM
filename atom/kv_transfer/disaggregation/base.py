@@ -19,11 +19,13 @@ Two roles are defined:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVConnectorOutput
 
 if TYPE_CHECKING:
+    from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
     from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 
 
@@ -131,6 +133,14 @@ class KVConnectorSchedulerBase(ABC):
     chunk_size: int = 0
     lowers_hbm_hit_to_chunk: bool = False
     supports_early_load: bool = False
+    # Which requests admitting runs no prefill forward on this engine (their
+    # prompt's KV is computed elsewhere and received), so the scheduler admits
+    # them while the prefill delayer holds prefill. None: every request
+    # prefills here.
+    runs_no_prefill: Callable[[Any], bool] | None = None
+    # What lets admission walk past a waiting request it cannot admit yet and
+    # admit those behind it. None: FIFO admission.
+    blocked_head_walk: BlockedHeadWalk | None = None
 
     def lookup_ready(self, seq: Any) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip."""
@@ -232,6 +242,11 @@ class KVConnectorSchedulerBase(ABC):
     def admission_ready(self, seq: Any) -> bool:
         """Whether the scheduler may allocate this request and start prefill."""
         return True
+
+    def take_aborted_waiting(self) -> list[Any]:
+        """The requests this connector marked aborted in place since the last
+        call; the scheduler finishes those still waiting at its tick's start."""
+        return []
 
     def drop_cached_kv(self) -> bool:
         """Forget KV computed with weights that are about to change.

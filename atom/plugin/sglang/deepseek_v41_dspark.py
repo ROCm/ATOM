@@ -122,8 +122,8 @@ class V41DSparkTargetSurface:
                 f"DeepSeek-V4.1 DSpark taps are installed on {self.layer_ids}"
             )
         if self.draft is None:
-            # SGLang 0.5.22 builds the DSpark worker (which attaches the
-            # draft) before the target's attention backends ask for the taps.
+            # SGLang 0.5.22 and 0.5.23 build the DSpark worker (which attaches
+            # the draft) before the target's attention backends ask for the taps.
             raise RuntimeError(
                 "DeepSeek-V4.1 DSpark taps asked for before the draft was attached"
             )

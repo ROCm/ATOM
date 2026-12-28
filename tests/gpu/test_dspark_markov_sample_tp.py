@@ -4,7 +4,7 @@
 
 """`dspark_markov_sample_tp` against the whole-vocab op. Every rank of a
 vocab-sharded LM head stores and samples the same bits. Where each shard starts
-on a `markov_logits_and_tile_stats.tile_ids` boundary, those are the whole-vocab op's bits; where
+on a `markov_tile_gemv.tile_ids` boundary, those are the whole-vocab op's bits; where
 a boundary tile is split, Z rounds otherwise, so a token without top-p is still
 the whole-vocab op's bit for bit and a top-p token the oracle's
 (`markov_q_reference`) wherever its cut clears the tolerance.
@@ -34,15 +34,15 @@ from spec_lossless_reference import (
 )
 
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
-    MarkovWork,
     dspark_markov_sample_tp,
-    sample_layout,
 )
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     RUN_IDS,
     plane_ids,
-    tile_ids,
 )
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_sample_plan import sample_layout
+from atom.model_ops.spec_sampling.draft.markov_tile_gemv import tile_ids
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.sampling_params import SAMPLER_EPS
 
@@ -115,9 +115,19 @@ def _rank_worker(tp_rank, tp_size, init_method, out_dir, call, replays):
         temperatures, top_k, top_p, q_row_base, seed = _on_dev(per_token)
         store = empty_store(store_num_tokens, NUM_Q_CANDIDATES)
         out = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
-        work = poisoned_work(num_tokens, vocab_size, tp_size, dist.group.WORLD, tp_rank)
+        prev_ids, w1, w2 = _on_dev(tables)
+        work = poisoned_work(
+            num_tokens,
+            vocab_size,
+            w1,
+            w2,
+            own_logits.dtype,
+            tp_size,
+            dist.group.WORLD,
+            tp_rank,
+        )
         _check_work(work, num_tokens, vocab_size, tp_size)
-        args = (own_logits, *_on_dev(tables), out, *store, q_row_base, position)
+        args = (own_logits, prev_ids, w1, w2, out, *store, q_row_base, position)
         args += (temperatures, top_k, top_p, seed, noise_offset, *work)
         args += (vocab_start, tp_rank)
         dspark_markov_sample_tp(*args)
@@ -143,8 +153,8 @@ def _rank_worker(tp_rank, tp_size, init_method, out_dir, call, replays):
 
 def _check_work(work, num_tokens, vocab_size, tp_size):
     """`dspark_markov_sample_work` at a TP degree: the planes and statistics
-    over a rank's shard, the staging tokens, and a sample peer buffer of
-    every rank's base and the layout's bytes."""
+    over a rank's shard, the survivors form's and the staging tokens, and a
+    sample peer buffer of every rank's base and the layout's bytes."""
     assert isinstance(work, MarkovWork)
     assert work.planes.shape == (2, num_tokens, plane_ids(vocab_size // tp_size))
     # the run maxima a one-GPU fused sampling reads; none over TP ranks
@@ -154,6 +164,10 @@ def _check_work(work, num_tokens, vocab_size, tp_size):
         work.planes.shape[-1] // RUN_IDS,
     )
     assert work.stats.shape[0] == num_tokens
+    # the hand-offs of a one-GPU survivors batch: none over TP ranks
+    assert work.heads_and_floors.shape[0] == 0
+    assert work.candidate_tiles.shape[1] == 0
+    assert work.survivor_records.shape[0] == 0
     # the entries a one-GPU split launch stages; none over TP ranks
     staged_entries = NUM_Q_CANDIDATES if tp_size == 1 else 0
     assert work.staging.shape[:2] == (num_tokens, staged_entries)
@@ -216,14 +230,16 @@ def _same(a, b):
     "tp_size",
     [pytest.param(n, marks=pytest.mark.multi_gpu(n)) for n in (2, 4, 8)],
 )
-@pytest.mark.parametrize("vocab_size", [4 * 8192, 129280], ids=["aligned", "real"])
+@pytest.mark.parametrize(
+    "vocab_size", [4 * 8192, 129280, 200064], ids=["aligned", "real", "m31"]
+)
 @pytest.mark.parametrize("num_tokens", [8, 32])
 def test_every_rank_stores_and_samples_alike_and_as_the_whole_vocab_op(
     num_tokens, vocab_size, tp_size
 ):
-    """At 32768 ids every shard starts on a tile; at the real vocab TP2's do
-    and TP4's and TP8's do not. A greedy token, a token without a
-    destination, a top-k and a top-p token among them."""
+    """At 32768 ids every shard starts on a tile; at the real vocabs
+    (DeepSeek-V4.1's, MiniMax-M3.1's) not at every TP size. A greedy token, a
+    token without a destination, a top-k and a top-p token among them."""
     _check_ranks(num_tokens, vocab_size, tp_size)
 
 
@@ -342,7 +358,14 @@ def _widths_worker(tp_rank, tp_size, init_method, out_dir, call, widths):
         prev_ids, w1, w2 = _on_dev(tables)
         *token_args, seed = _on_dev(per_token)
         work = poisoned_work(
-            max(widths), vocab_size, tp_size, dist.group.WORLD, tp_rank
+            max(widths),
+            vocab_size,
+            w1,
+            w2,
+            own_logits.dtype,
+            tp_size,
+            dist.group.WORLD,
+            tp_rank,
         )
         results = []
         for num_tokens in widths:

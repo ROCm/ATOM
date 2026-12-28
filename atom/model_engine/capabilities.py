@@ -31,10 +31,16 @@ from dataclasses import dataclass, field
 COLLECTIVE_RPC_PROTOCOL_VERSION = 1
 
 # The weight syncs a runner may be unable to take, as keys of a capability
-# report's ``unavailable``: a reload in place (direct, SHM, IPC), and a stream
-# over the trainer's RDMA group.
+# report's ``unavailable``: a full-precision reload in place (direct, SHM,
+# IPC), a stream over the trainer's RDMA group, and a sync in the
+# checkpoint's own format (IPC), written without requantizing.
 WEIGHT_RELOAD_FEATURE = "weight_reload"
 RDMA_WEIGHT_RECEIVE_FEATURE = "rdma_weight_receive"
+CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE = "checkpoint_format_weight_update"
+# Releases that free storage. A resident sleep can keep even weights that
+# cannot be reloaded.
+KV_RELEASE_FEATURE = "kv_release"
+WEIGHT_RELEASE_FEATURE = "weight_release"
 
 
 def pcp_group_size_of(config) -> int:

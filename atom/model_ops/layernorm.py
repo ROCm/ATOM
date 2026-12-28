@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import functools
 import inspect
@@ -16,7 +17,9 @@ from aiter import (
     rmsnorm2d_fwd,
     rmsnorm2d_fwd_with_add,
 )
+from aiter.dist.device_communicators.flydsl_backends import pull_mxfp8_enabled
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.fused_qk_rmsnorm_group_quant import (
@@ -334,6 +337,11 @@ class RMSNorm(nn.Module):
         # RMSNorm emits BF16 regardless, so nothing to realign.
         if self.use_fused_quant:
             self.online_quantize_activation()
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the post-load hook realigns only the
+        activation quant scheme, nothing a sync writes."""
+        return None
 
     def online_quantize_activation(self):
         """Realign the fused RMSNorm activation quant scheme with online quant.
@@ -1471,41 +1479,25 @@ def fused_allreduce_gemma_rms_norm_mxfp8_supported(linear: nn.Module) -> bool:
     ``native_a8_group_rows`` only for native ``per_1x32`` E4M3FN and W4A8 FP4
     weights (never FNUZ), and the dtype check leaves out the FP4 ones."""
     return (
-        get_gfx_runtime() == "gfx1250"
+        is_gfx1250_family(get_gfx_runtime())
         and linear.native_a8_group_rows is not None
         and linear.params_dtype == torch.float8_e4m3fn
         and not linear.runs_bf16
     )
 
 
-@functools.cache
-def _aiter_pull_mxfp8() -> bool:
-    """Whether this aiter's pull AR + Gemma RMSNorm (gfx950 TP4, inside a
-    registered graph capture) has the MXFP8 output its group-32 MXFP8 fused op
-    routes to; elsewhere that op still runs, as the AR + RMSNorm and then the
-    quant. Opt-in on the aiter side (``AITER_FLY_AR_PULL_MXFP8=1`` builds those
-    kernels)."""
-    try:
-        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
-        from aiter.dist.device_communicators.flydsl_backends import (
-            pull_mxfp8_enabled,
-        )
-    except ImportError:
-        return False
-    return hasattr(CustomAllreduce, "fly_pull_rmsnorm_mxfp8") and pull_mxfp8_enabled()
-
-
 def fused_ar_mxfp8_served() -> bool:
     """Whether aiter's AR + Gemma RMSNorm + MXFP8 op serves a folded norm here:
     gfx950 at TP4, where its pull AR + Gemma RMSNorm writes the MXFP8 output in
-    the same launch (`_aiter_pull_mxfp8`; inside a registered graph capture,
-    else the op is the AR + RMSNorm and then aiter's ``per_1x32_mx_quant_hip``,
-    the same E4M3 / row-major E8M0 bytes). The configuration it was measured
-    on; gfx1250's fused op is not served to these callers until it is."""
+    the same launch (aiter's opt-in ``pull_mxfp8_enabled``,
+    ``AITER_FLY_AR_PULL_MXFP8=1``; inside a registered graph capture, else the
+    op is the AR + RMSNorm and then aiter's ``per_1x32_mx_quant_hip``, the same
+    E4M3 / row-major E8M0 bytes). The configuration it was measured on;
+    gfx1250's fused op is not served to these callers until it is."""
     return (
         get_gfx_runtime() == "gfx950"
         and get_tensor_model_parallel_world_size() == 4
-        and _aiter_pull_mxfp8()
+        and pull_mxfp8_enabled()
     )
 
 

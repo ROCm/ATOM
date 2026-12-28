@@ -5,7 +5,7 @@
 """Oracles and reference helpers for the lossless speculative-sampling tests.
 
 Kept out of `atom/model_ops/spec_sampling/draft/dspark_markov_sample.py` and
-its kernels (`markov_logits_and_tile_stats`, `q_select_and_sample`)
+its kernels' modules (`markov_logits_and_tile_stats`, `q_sample_device`)
 so the shipped modules hold only
 what serving runs. The reach (`MAX_GAP`) is imported from them rather than
 restated, so a change there reaches the oracle too.
@@ -18,17 +18,22 @@ guards.
 from typing import NamedTuple
 
 import torch
+from philox_reference import philox
+from philox_reference import uniform_of_word as _unit
 from sharded_logits import all2all_logits
 
+from atom.model_ops.spec_sampling.draft import markov_sample_launch, markov_sample_plan
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample,
-    dspark_markov_sample_work,
-    sample_layout,
 )
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     MASKED_KEY,
 )
-from atom.model_ops.spec_sampling.draft.q_select_and_sample import MAX_GAP
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import (
+    dspark_markov_sample_work,
+)
+from atom.model_ops.spec_sampling.draft.markov_sample_plan import sample_layout
+from atom.model_ops.spec_sampling.draft.q_sample_device import MAX_GAP
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.model_ops.spec_sampling.verify.chain_speculative_sampling_from_renorm import (
     ACCEPT_TEST_PURPOSE,
@@ -238,28 +243,80 @@ class _WorkOwner:
 
 
 _WORK_OWNER = _WorkOwner()
-#: A process's works, one for each (num_tokens, vocab_size, TP degree): a
-#: work's sample peer buffer is never freed, so a test reuses its key's.
+#: A process's works, one for each (num_tokens, vocab_size, TP degree, the
+#: ``survivors`` form's rows): a work's sample peer buffer is never freed,
+#: so a test reuses its key's.
 _WORKS: dict = {}
 
 
-def poisoned_work(num_tokens, vocab_size, tp_size=1, group=None, tp_rank=0):
-    """`dspark_markov_sample_work` (this ``tp_rank`` of ``group``, the TP CPU
-    group, at ``tp_size`` > 1) with every hand-off buffer but the row
+def poisoned_work(
+    num_tokens,
+    vocab_size,
+    markov_w1,
+    markov_w2,
+    logits_dtype,
+    tp_size=1,
+    group=None,
+    tp_rank=0,
+):
+    """`dspark_markov_sample_work` over the Markov tables ``markov_w1`` /
+    ``markov_w2`` and base logits of ``logits_dtype`` (this ``tp_rank`` of
+    ``group``, the TP CPU group, at ``tp_size`` > 1), the ``survivors``
+    form's hand-offs as the form a test holds the op to sizes them
+    (`device_survivors_max_num_tokens`), with every hand-off buffer (the
+    statistics' whole allocation) but the row
     counters (which start at zero) and the sample peer buffer's flags (tagged
     by launch) filled with `POISON_HALF` in each 16-bit half (a live key in
     a plane, a finite head no real logit has as a float): a launch reading
-    what no launch of its own call wrote drafts wrong. Over a group, past
+    what no launch of its own call wrote drafts wrong. The split staging
+    entries' tags too: a poisoned word is no launch's tag (a token's count
+    up from 1), so the sampler's poll waits past it for its launch's
+    entry. Over a group, past
     every rank's fill: no rank pushes into a peer's buffer it fills."""
-    key = (num_tokens, vocab_size, tp_size)
+    num_survivor_tokens = markov_sample_launch.device_survivors_max_num_tokens(
+        num_tokens,
+        vocab_size,
+        markov_w1,
+        markov_w2,
+        logits_dtype,
+        tp_size,
+        torch.device(DEV).index,
+    )
+    key = (num_tokens, vocab_size, tp_size, num_survivor_tokens)
     if key not in _WORKS:
         _WORKS[key] = dspark_markov_sample_work(
-            _WORK_OWNER, num_tokens, vocab_size, DEV, group, tp_rank, tp_size
+            _WORK_OWNER,
+            num_tokens,
+            vocab_size,
+            markov_w1,
+            markov_w2,
+            logits_dtype,
+            DEV,
+            group,
+            tp_rank,
+            tp_size,
         )
     work = _WORKS[key]
     layout = sample_layout(work.staging.shape[0], work.planes.shape[-1], tp_size)
     sample_data = work.sample_bytes[layout.data_byte_offset :]
-    for t in (work.planes, work.run_max_keys, work.stats, work.staging, sample_data):
+    survivors_buffers = (
+        work.heads_and_floors,
+        work.candidate_tiles,
+        work.survivor_records,
+    )
+    # the statistics' whole allocation, its tail past the last token's
+    # (`stats_tail_words`) too: what `block_stats` reads there it masks
+    stats_allocation = work.stats.as_strided(
+        (work.stats.untyped_storage().nbytes() // work.stats.element_size(),), (1,), 0
+    )
+    for t in (
+        work.planes,
+        work.run_max_keys,
+        stats_allocation,
+        *survivors_buffers,
+        work.staging,
+        sample_data,
+    ):
         t.view(torch.int16).fill_(POISON_HALF)
     if group is not None:
         torch.cuda.synchronize()
@@ -290,13 +347,16 @@ def sample(
     work=None,
 ):
     """One `dspark_markov_sample` call; ``(out, logits)``, ``logits`` the
-    fp32 Markov logits its planes hold (`plane_logits`). Its work buffers
-    are sized to ``base``'s tokens unless given. A ``greedy`` token drafts at
+    fp32 Markov logits its planes hold (`plane_logits`), None at a batch the
+    ``survivors`` form may take, which writes the planes only in part (its
+    first launch none) (`is_survivors_batch`; `planes_forms` holds the op
+    to the forms that write them whole). Its work buffers are sized to
+    ``base``'s tokens unless given. A ``greedy`` token drafts at
     ``SAMPLER_EPS``, the clamped temperature the op reads as greedy."""
     num_tokens, vocab_size = base.shape
     temps = greedy_at_eps(temps, greedy)
     if work is None:
-        work = poisoned_work(num_tokens, vocab_size)
+        work = poisoned_work(num_tokens, vocab_size, w1, w2, base.dtype)
     if top_k is None:
         top_k, _ = filters(num_tokens)
     if top_p is None:
@@ -318,7 +378,41 @@ def sample(
         noise_offset,
         *work,
     )
+    if markov_sample_plan.is_survivors_batch(num_tokens, w2.shape[1]):
+        return out, None
     return out, plane_logits(work.planes, num_tokens, vocab_size)
+
+
+def planes_forms(monkeypatch):
+    """Hold `dspark_markov_sample` to the forms that write its planes, at
+    any batch: no ``survivors`` form at any Markov rank
+    (`is_survivors_batch`)."""
+    monkeypatch.setattr(markov_sample_plan, "is_survivors_batch", lambda *_: False)
+
+
+def survivors_form(monkeypatch):
+    """Relax only the is_survivors_batch width threshold.
+
+    survivors_batch_unsupported and survivor_buffers_unsupported still
+    validate the kernel geometry, storage and hand-offs.
+    """
+    monkeypatch.setattr(markov_sample_plan, "is_survivors_batch", lambda *_: True)
+
+
+def forms_taken(monkeypatch):
+    """The forms `dspark_markov_sample`'s one-GPU calls take from here on,
+    a call's each (`markov_sample_launch.one_gpu_sample_args`): what a test
+    holding the op to a form checks its calls took."""
+    taken = []
+    one_gpu_sample_args = markov_sample_launch.one_gpu_sample_args
+
+    def recorded(*args):
+        form, launches = one_gpu_sample_args(*args)
+        taken.append(form)
+        return form, launches
+
+    monkeypatch.setattr(markov_sample_launch, "one_gpu_sample_args", recorded)
+    return taken
 
 
 def stored(store, row):
@@ -540,15 +634,7 @@ def tied_logits(num_tokens, vocab_size, low, high):
     return logits
 
 
-# Triton's Philox4x32-10 (`triton.language.random.philox_impl`): the round
-# multipliers, and the constants the key advances by after each round.
-_PHILOX_ROUND = (0xD2511F53, 0xCD9E8D57)
-_PHILOX_BUMP = (0x9E3779B9, 0xBB67AE85)
-_PHILOX_ROUNDS = 10
 _U32 = 0xFFFFFFFF
-# `uint_to_uniform_float`'s scale for a 32-bit word, applied in fp32 (the
-# draft's `tl.rand`).
-_RAND_SCALE = 4.6566127342e-10
 
 # A decision of the verify is compared only where it clears its threshold by
 # this much: the verify's p is fp32 (GPU exp2, 1/Z summed in its own order),
@@ -559,38 +645,6 @@ _RAND_SCALE = 4.6566127342e-10
 _P_RTOL = 1e-5
 _MASS_ATOL = 2**-20
 _CUM_RTOL = 2**-20
-
-
-def _mul_hi_lo(a, b):
-    """``(hi, lo)`` 32-bit words of ``a * b``: ``a`` an int64 tensor of uint32
-    words, ``b`` a uint32 constant, multiplied by the 16-bit halves of ``b`` so
-    no product leaves int64."""
-    low = a * (b & 0xFFFF)
-    high = a * (b >> 16) + (low >> 16)
-    return high >> 16, ((high & 0xFFFF) << 16) | (low & 0xFFFF)
-
-
-def philox(counter, key):
-    """Philox4x32-10 as Triton runs it: four counter and two key words, int64
-    tensors holding uint32 values; the four output words."""
-    c0, c1, c2, c3 = counter
-    k0, k1 = key
-    a, b = _PHILOX_ROUND
-    for _ in range(_PHILOX_ROUNDS):
-        hi_a, lo_a = _mul_hi_lo(c0, a)
-        hi_b, lo_b = _mul_hi_lo(c2, b)
-        c0, c1, c2, c3 = hi_b ^ c1 ^ k0, lo_b, hi_a ^ c3 ^ k1, lo_a
-        k0 = (k0 + _PHILOX_BUMP[0]) & _U32
-        k1 = (k1 + _PHILOX_BUMP[1]) & _U32
-    return c0, c1, c2, c3
-
-
-def _unit(word):
-    """A Philox word as `tl.rand` reads it: as int32, complemented if
-    negative, scaled in fp32."""
-    word = torch.where(word >= 1 << 31, _U32 - word, word)
-    scale = torch.tensor(_RAND_SCALE, dtype=torch.float32, device=word.device)
-    return word.to(torch.int32).float() * scale
 
 
 def philox_uniform(seed: int, offsets: torch.Tensor):

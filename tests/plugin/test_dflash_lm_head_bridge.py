@@ -195,12 +195,13 @@ def test_patch_rejects_a_head_that_ignores_the_output_storage(dflash_module):
         )
 
 
-def test_install_is_noop_without_sglang_dflash(monkeypatch):
-    """Older SGLang releases have no DFLASH worker; installing must not raise."""
+def test_install_requires_sglang_dflash(monkeypatch):
+    """0.5.23 ships DFlashWorkerV2. A missing module is an import error."""
     for name in ("sglang", "sglang.srt", "sglang.srt.speculative"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "sglang.srt.speculative.dflash_worker_v2", None)
-    install_dflash_lm_head_patch()
+    with pytest.raises(ImportError):
+        install_dflash_lm_head_patch()
 
 
 def test_install_warns_when_target_method_is_gone(dflash_module, caplog):

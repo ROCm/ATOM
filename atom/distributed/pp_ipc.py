@@ -2,7 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """PP stage boundary over HIP IPC (``ATOM_PP_IPC``): the sender copies its outputs into
-the receiver's ring on a copy stream, ordered by interprocess events (`PPIpcSender.send`).
+the receiver's ring on a copy stream, ordered by per-slot counters in each side's
+uncached memory that the peer's stream writes and this side's streams wait on
+(`PPIpcSender.send`).
 """
 
 from __future__ import annotations
@@ -22,10 +24,8 @@ _KEYS = ("hidden_states", "residual")
 _HIP_MEMCPY_DEVICE_TO_DEVICE = 3
 _HIP_DEVICE_MALLOC_DEFAULT = 0x0
 SLOTS = 3
-# Records per interprocess event before it is replaced (fails at 33).
-EVENT_USES = 16
-# Replaced events awaiting their fence; past this the oldest fence is waited.
-_RETIRED_MAX = 64
+_COUNTER_BYTES = 8
+_HIP_STREAM_WAIT_VALUE_GTE = 0x0
 # Unwaited gloo isends; a peer posts the matching receive only on its next
 # transfer, so they are never drained on idle.
 _SENDS_MAX = 64
@@ -99,75 +99,77 @@ def _hip():
         ctypes.c_int,
         ctypes.c_void_p,
     ]
+    lib.hipStreamWriteValue64.restype = ctypes.c_int
+    lib.hipStreamWriteValue64.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_uint,
+    ]
+    lib.hipStreamWaitValue64.restype = ctypes.c_int
+    lib.hipStreamWaitValue64.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_uint,
+        ctypes.c_uint64,
+    ]
     return lib
 
 
-# ---- interprocess events ------------------------------------------------------
+# ---- counters -----------------------------------------------------------------
 
 
-class _Retired:
-    """Replaced events, each destroyed once its local fence completed: the
-    fence follows every wait on the event that can still be queued."""
+class _Counters:
+    """Per-slot 64-bit counters: ``local`` in this side's uncached memory (its
+    streams wait on them), ``remote`` the peer's (this side's streams write
+    them). A counter holds the sequence number of the last transfer of its
+    slot that wrote it (`aux_ready` only those that carry aux).
 
-    def __init__(self):
-        self.items: list = []
+    HIP documents hipStreamWaitValue64 on hipMallocSignalMemory; on this plain
+    memory it takes HIP's default wait, a polling kernel. With
+    GPU_STREAMOPS_CP_WAIT=1 the wait returns hipErrorInvalidValue and `wait`
+    raises."""
 
-    def add(self, event, stream) -> None:
-        fence = torch.cuda.Event()
-        fence.record(stream)
-        self.items.append((event, fence))
-        self.reap()
+    def __init__(self, n: int):
+        from atom.mono.runtime.hip_ipc import allocate_uncached
 
-    def reap(self) -> None:
-        self.items = [(e, f) for e, f in self.items if not f.query()]
-        while len(self.items) > _RETIRED_MAX:
-            self.items.pop(0)[1].synchronize()
+        self.hip = _hip()
+        self.local = allocate_uncached(n * _COUNTER_BYTES)
+        self.remote = None
 
-    def __len__(self) -> int:
-        return len(self.items)
+    def handle(self) -> bytes:
+        from atom.mono.runtime.hip_ipc import get_ipc_handle
 
+        return get_ipc_handle(self.local)
 
-class _Rotating:
-    """One interprocess event per slot this side records, replaced every
-    ``EVENT_USES`` records; the new handle travels with the message it orders."""
+    def open(self, handle: bytes) -> None:
+        from atom.mono.runtime.hip_ipc import open_ipc_handle
 
-    def __init__(self, retired: _Retired):
-        self.retired = retired
-        self.events = [None] * SLOTS
-        self.uses = [0] * SLOTS
-        self.created = 0
+        self.remote = open_ipc_handle(handle)
 
-    def record(self, k: int, stream) -> bytes | None:
-        """Record slot k's event on ``stream``; the new event's IPC handle if
-        it was replaced (the peer's waits on the old one are queued by then)."""
-        handle = None
-        if self.events[k] is None or self.uses[k] >= EVENT_USES:
-            if self.events[k] is not None:
-                self.retired.add(self.events[k], stream)
-            self.events[k] = torch.cuda.Event(interprocess=True, enable_timing=False)
-            self.uses[k] = 0
-            self.created += 1
-            handle = bytes(self.events[k].ipc_handle())
-        self.events[k].record(stream)
-        self.uses[k] += 1
-        return handle
+    def wait(self, i: int, value: int, stream) -> None:
+        """``stream`` waits until local counter i reaches ``value``."""
+        err = self.hip.hipStreamWaitValue64(
+            ctypes.c_void_p(stream.cuda_stream),
+            ctypes.c_void_p(self.local + i * _COUNTER_BYTES),
+            ctypes.c_uint64(value),
+            _HIP_STREAM_WAIT_VALUE_GTE,
+            ctypes.c_uint64(2**64 - 1),
+        )
+        if err != 0:
+            raise RuntimeError(f"hipStreamWaitValue64 on a PP IPC counter: {err}")
 
-
-class _Opened:
-    """The peer's interprocess events this side waits on, one per slot."""
-
-    def __init__(self, device, retired: _Retired):
-        self.device = device
-        self.retired = retired
-        self.events = [None] * SLOTS
-
-    def wait(self, k: int, handle: bytes | None, stream) -> None:
-        if handle is not None:
-            if self.events[k] is not None:
-                # This stream's waits on it are all queued already.
-                self.retired.add(self.events[k], stream)
-            self.events[k] = torch.cuda.Event.from_ipc_handle(self.device, handle)
-        stream.wait_event(self.events[k])
+    def write(self, i: int, value: int, stream) -> None:
+        """Set the peer's counter i to ``value`` once ``stream``'s work so far is done."""
+        err = self.hip.hipStreamWriteValue64(
+            ctypes.c_void_p(stream.cuda_stream),
+            ctypes.c_void_p(self.remote + i * _COUNTER_BYTES),
+            ctypes.c_uint64(value),
+            0,
+        )
+        if err != 0:
+            raise RuntimeError(f"hipStreamWriteValue64 to a PP IPC counter: {err}")
 
 
 # ---- the two ends -------------------------------------------------------------
@@ -175,16 +177,14 @@ class _Opened:
 
 class _End:
     def close(self) -> None:
-        """Graceful exit: destroy every interprocess event, so HIP removes
-        their /dev/shm segments (a killed process leaves its live ones)."""
+        """Graceful exit: every queued wait and write is done."""
         torch.cuda.synchronize(self.device)
-        for events in (self.ready, self.aux_ready, self.consumed):
-            events.events = [None] * SLOTS
-        self.retired.items.clear()
 
 
 class PPIpcReceiver(_End):
-    """The receiving side of one stage boundary (this stage's input)."""
+    """The receiving side of one stage boundary (this stage's input). Its
+    counters: ready[k] and aux_ready[k] (slot k's blocks landed); the sender's:
+    consumed[k] (every copy out of slot k is done)."""
 
     def __init__(self, max_tokens: int, hidden: int, dtype: torch.dtype, aux_cols: int):
         from aiter.dist.parallel_state import get_pp_group
@@ -210,6 +210,7 @@ class PPIpcReceiver(_End):
         ptr = HipRuntime().allocate_uncached(nbytes, _HIP_DEVICE_MALLOC_DEFAULT)
         self.buf = torch.as_tensor(DeviceBytes(ptr, nbytes), device=self.device)
         base = get_allocation_base(ptr)
+        self.counters = _Counters(2 * SLOTS)
         _send_obj(
             {
                 "handle": get_ipc_handle(base),
@@ -217,15 +218,12 @@ class PPIpcReceiver(_End):
                 "slot_bytes": self.slot_bytes,
                 "key_bytes": self.key_bytes,
                 "aux_bytes": self.aux_bytes,
+                "counters": self.counters.handle(),
             },
             self.src,
             self.group,
         )
-        self.retired = _Retired()
-        self.ready = _Opened(self.device, self.retired)
-        self.aux_ready = _Opened(self.device, self.retired)
-        self.consumed = _Rotating(self.retired)
-        self._aux = None  # (slot, rows, aux tensor, aux_ready handle)
+        self._aux = None  # (slot, seq, rows, aux tensor)
         logger.info(
             f"PP IPC receiver: {SLOTS} slots x {self.slot_bytes / 2**20:.0f} MiB"
             f" (aux {aux_cols} columns)"
@@ -239,10 +237,11 @@ class PPIpcReceiver(_End):
     def recv(self) -> tuple[IntermediateTensors, torch.Tensor | None]:
         """This forward's hidden_states/residual, copied out of the ring after
         their transfer, and the aux block's tensor, which `finish_aux` fills."""
-        self.retired.reap()
         meta = _recv_obj(self.src, self.group)
-        k, rows = meta["slot"], meta["rows"]
-        self.ready.wait(k, meta["ready"], torch.cuda.current_stream())
+        if "counters" in meta:
+            self.counters.open(meta["counters"])
+        k, seq, rows = meta["slot"], meta["seq"], meta["rows"]
+        self.counters.wait(k, seq, torch.cuda.current_stream())
         # Local copies: the model faulted reading the ring slots directly.
         tensors = {
             key: self._view(k, j * self.key_bytes, rows, self.hidden).clone()
@@ -251,9 +250,9 @@ class PPIpcReceiver(_End):
         aux = None
         if meta["aux_cols"]:
             aux = torch.empty(rows, self.aux_cols, dtype=self.dtype, device=self.device)
-            self._aux = (k, rows, aux, meta["aux_ready"])
+            self._aux = (k, seq, rows, aux)
         else:
-            self._release(k)
+            self._release(k, seq)
         return IntermediateTensors(tensors), aux
 
     def finish_aux(self) -> None:
@@ -261,17 +260,16 @@ class PPIpcReceiver(_End):
         the aux is first read."""
         if self._aux is None:
             return
-        k, rows, aux, handle = self._aux
+        k, seq, rows, aux = self._aux
         self._aux = None
-        self.aux_ready.wait(k, handle, torch.cuda.current_stream())
+        stream = torch.cuda.current_stream()
+        self.counters.wait(SLOTS + k, seq, stream)
         aux.copy_(self._view(k, len(_KEYS) * self.key_bytes, rows, self.aux_cols))
-        self._release(k)
+        self._release(k, seq)
 
-    def _release(self, k: int) -> None:
+    def _release(self, k: int, seq: int) -> None:
         """Every copy out of slot k is enqueued: hand it back to the sender."""
-        handle = self.consumed.record(k, torch.cuda.current_stream())
-        meta = {"slot": k, "consumed": handle}
-        _send_obj(meta, self.src, self.group, blocking=False)
+        self.counters.write(k, seq, torch.cuda.current_stream())
 
 
 class PPIpcSender(_End):
@@ -291,10 +289,8 @@ class PPIpcSender(_End):
         self.remote = open_ipc_handle(theirs["handle"]) + theirs["offset"]
         self.slot_bytes = theirs["slot_bytes"]
         self.key_bytes, self.aux_bytes = theirs["key_bytes"], theirs["aux_bytes"]
-        self.retired = _Retired()
-        self.consumed = _Opened(self.device, self.retired)
-        self.ready = _Rotating(self.retired)
-        self.aux_ready = _Rotating(self.retired)
+        self.counters = _Counters(SLOTS)
+        self.counters.open(theirs["counters"])
         # High priority: its own hardware queue, so the copy's completion
         # barrier never sits in front of the next forward's kernels.
         self.stream = torch.cuda.Stream(self.device, priority=-1)
@@ -322,28 +318,26 @@ class PPIpcSender(_End):
         next stage's ring. No clone: PP runs eager (`_pp_ipc_sender` asserts
         it), so they are this forward's fresh allocations, kept alive for the
         copy by `record_stream`, and no graph output buffer can overwrite them."""
-        self.retired.reap()
-        k = self.sent % SLOTS
-        if self.sent >= SLOTS:
-            ack = _recv_obj(self.dst, self.group)
-            assert ack["slot"] == k, (ack, k)
-            self.consumed.wait(k, ack["consumed"], self.stream)
+        k, seq = self.sent % SLOTS, self.sent // SLOTS + 1
+        if seq > 1:
+            self.counters.wait(k, seq - 1, self.stream)
         self.stream.wait_stream(torch.cuda.current_stream())
         slot = self.remote + k * self.slot_bytes
         for j, key in enumerate(_KEYS):
             self._copy(slot + j * self.key_bytes, it.tensors[key], self.key_bytes)
-        ready = self.ready.record(k, self.stream)
-        aux_ready, aux_cols = None, 0
+        self.counters.write(k, seq, self.stream)
+        aux_cols = 0
         if aux is not None:
             aux_cols = aux.shape[1]
             self._copy(slot + len(_KEYS) * self.key_bytes, aux, self.aux_bytes)
-            aux_ready = self.aux_ready.record(k, self.stream)
-        self.sent += 1
+            self.counters.write(SLOTS + k, seq, self.stream)
         meta = {
             "slot": k,
+            "seq": seq,
             "rows": it.tensors["hidden_states"].shape[0],
-            "ready": ready,
-            "aux_ready": aux_ready,
             "aux_cols": aux_cols,
         }
+        if self.sent == 0:
+            meta["counters"] = self.counters.handle()
+        self.sent += 1
         _send_obj(meta, self.dst, self.group, blocking=False)

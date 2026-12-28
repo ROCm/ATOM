@@ -787,8 +787,9 @@ class Attention(nn.Module):
         if not step.requests:
             self._zero_mxfp8(out, out_scale)
             return
-        # ASM rotates Q. Write Decode's KV into the ring now, or stage
-        # Prefill's KV until attention has consumed the previous window.
+        # ASM rotates Q. Write Decode's KV into the ring now. A prefill either
+        # snapshots the window and commits its rows here (the fused producer)
+        # or stages its KV until attention has consumed the previous window.
         kv, window_kv = cache.rope_quant_window(
             self.spec.layer_id, None, kv_normed, rope, step, a8w4=True
         )
@@ -870,6 +871,8 @@ class Attention(nn.Module):
         else:
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query
+            if cache.packed:
+                kwargs["query_tile"] = step.query_tile
         if step.decode:
             cache.write_window(self.spec.layer_id, window_kv, step)
             if cache.packed and not a8w4:

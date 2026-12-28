@@ -159,6 +159,11 @@ DSpark, and at DEP4 (EP + DP attention). On gfx1250 its FP8 linears, the grouped
 - FP8 index scoring: `flydsl_fp8_paged_mqa_logits`, over the same packed,
   preshuffled 8-row-page cache.
 
+gfx1250 needs a newer AITER than the pin above, one with
+[#10032](https://github.com/ROCm/aiter/pull/10032): its mxfp8_32 GEMM takes an N
+that is a multiple of 32 but not of 128, and its all-gather falls back when the
+custom communicator is unusable.
+
 What differs from gfx950:
 
 - **The per-layer mono kernels are gfx950-only** (wave64, `permlane32`). On
@@ -169,18 +174,23 @@ What differs from gfx950:
   `ATOM_MONO_ENABLE=0`, or a deployment it refuses, DSpark's draft passes and
   verify steps take the original, unfused path.
 - **The router GEMV** (bf16 MFMA) is gfx950-only; gfx1250 uses the regular gate.
-- **FP4 index interface (hardware validation pending).** With
+- **FP4 index interface.** With
   `--index-cache-dtype fp4`, gfx1250 uses natural query/cache rows with AITER's
   H32 OPUS MQA API, including full-layer and candidate tables and packed logits.
   Requires AITER [#7128](https://github.com/ROCm/aiter/pull/7128) and
-  [#6952](https://github.com/ROCm/aiter/pull/6952). gfx1250 correctness, model E2E
-  and performance remain unvalidated. On gfx950, FP4 defaults to the OPUS
+  [#6952](https://github.com/ROCm/aiter/pull/6952). The single-launch step needs
+  this format. On the original path (TP4, DSpark, FP4 KV) GSM8K is 0.965 (T=0,
+  1319 questions). On gfx950, FP4 defaults to the OPUS
   scorer with MFMA cache layout; set `ATOM_V4_UNIFIED_MQA=flydsl` before
   startup to use the FlyDSL scorer and its page-8 layout.
 - **`--level 0`.** A first `--level 3` start can stall while ranks compile and
   autotune at different times.
 
-TP4 (add `--method dspark --num-speculative-tokens 5` for DSpark):
+TP4. For DSpark with the
+[single-launch step](#gfx1250-single-launch-decode-step), add
+`--method dspark --num-speculative-tokens 5` and use
+`--kv_cache_dtype fp4 --index-cache-dtype fp4`; with the FP8 index below, DSpark
+takes the original path:
 
 ```bash
 HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 ATOM_DISABLE_MMAP=true \
@@ -215,6 +225,11 @@ python3 -m atom.entrypoints.openai_server \
 
 `--max-num-seqs` counts per DP rank. If the image's mori loads only
 `libamd_smi.so.<N>`, point `MORI_AMD_SMI_PATH` at it.
+
+DP attention shares Engram tables through memfd by default. These tables
+remain userptr-backed and page migration can still evict GPU queues, even
+when other pinned host allocations use GTT. Set `ATOM_ENGRAM_DP_IPC=1` on
+every DP rank to opt into GTT-backed table sharing through ROCr IPC.
 
 Validation on MI455X, GSM8K 3-shot on the full test set (`lm_eval
 local-completions`, `num_concurrent=32`):
@@ -338,7 +353,7 @@ p50 1.52 ms at c1 and c8), and GSM8K on all 1,319 questions at 64 in flight is
 
 On gfx1250, mono decode (`ATOM_MONO_ENABLE`, on by default) runs each DSpark
 decode step as one
-persistent FlyDSL kernel per TP rank, issued as two launches: the target
+persistent kernel per TP rank, issued as two launches: the target
 launch covers the 40 target layers, the LM head, sampling and the block
 verification; the draft launch covers the draft context KV, the three draft
 stages, the draft head and the Markov drafts. Inside the kernel:
@@ -350,28 +365,63 @@ It replaces the target forward, the sampler, the rejection sampler and the
 DSpark proposer of a served step
 (`atom/models/deepseek_v41/mono/gfx1250/`).
 
-- **Deployment.** TP4, DSpark with 5 speculative tokens, BF16 KV cache, FP8
-  index cache, up to 8 requests (6 verify rows each), no DSpark confidence
-  schedule or ragged verify. Anything else is refused at load
-  (`V4.1 single-launch step off: <why>`).
+- **Deployment.** TP4 (1 to 16 requests, 6 to 96 verify rows a step) and TP8
+  (one request, 6 rows; one host or two), DSpark with 5 speculative tokens, FP4 index cache
+  (`--index-cache-dtype fp4`), no DSpark confidence schedule or ragged verify.
+  Prebuilt objects ship for the KV formats a width is served in: at TP4 the FP4
+  KV cache has all 16 widths (6, 12, ..., 96 rows) and the BF16 KV cache has
+  6 rows only; at TP8 the BF16 KV cache has 6 rows only. A step of any other
+  width takes the native path (mono stays on for the covered widths).
+  The prebuilt objects need xnack-off code generation: the amdgpu module's
+  `noretry` must be non-zero (and readable) and the device must not report
+  xnack+. A host where it is 0 or unreadable finds no object and serves the
+  native path.
+  A device that cannot run an object (its ISA or wave width, fewer than its
+  256 workgroups resident, a CU mask: `HSA_CU_MASK`, `ROC_GLOBAL_CU_MASK` or
+  `HIP_CU_MASK`) takes the native path too, and so does a server started with
+  `ATOM_ENGRAM_UVA=0`, `ATOM_ENGRAM_OVERLAP=0` or dummy weights: the step looks
+  Engram up from its staging on the device. A KV format with no objects at the
+  TP (FP4 KV at TP8) takes it as well.
+  These are decided at load (`V4.1 single-launch step off: <why>`). A refusal
+  found later (the KV cache geometry, the Engram layout, Engram tables that
+  could not be page-locked) stops the startup with an error; `ATOM_MONO_ENABLE=0` then serves the native path.
+- **LM head.** The target's BF16 LM head is quantized to MXFP8 at load; the
+  native path and the draft head keep BF16.
 - **Memory.** The kernel reads the routed experts in place, as the
-  production MoE keeps them (no second copy). Its own buffers a rank: ~77 MB
-  scratch, ~28 MB peer receive and the shared experts' FP8 planes (~0.4 GB).
-- **Steps it does not serve** take the production path; it says why once per
-  kind in the log (`not served (...)`). These are:
+  production MoE keeps them (no second copy). Its own buffers a rank: scratch
+  of ~324 MB (309 MiB) at TP4 for 96 rows (a 512K index bound; the 145 MiB
+  selection-level buffer is the largest, then ~20 MB for the MoE histogram), or
+  ~223 MB (213 MiB) at TP8 (sized for 48 rows, a 1M index bound), a peer receive
+  buffer of ~154 MiB (161 MB) at TP4 for 96 rows or 50 MiB (52 MB) at TP8, and the
+  shared experts' FP8 planes (~0.4 GB). With the full embedding table and the LM
+  head copies, the tensors derived from the weights take 4.43 GiB at TP4 with BF16
+  KV. All of it is allocated after the KV cache is sized, outside its budget.
+- **Host memory.** ATOM defaults `HSA_USERPTR_FOR_PAGED_MEM` and
+  `HSA_SVM_FOR_PAGED_MEM` to `0` before spawning native GPU workers when
+  neither is set. Both settings select GTT for paged host allocations.
+  With userptr backing, page migration evicted GPU queues on
+  gfx1250 and could stall or hang the persistent kernel. See
+  [environment_variables.md](../docs/environment_variables.md).
+- **Steps it does not serve** take the production path. Top-k, a table or index
+  bound and a request count between two capture sizes log why once per kind
+  (`not served (...)`), a width without objects logs `no prebuilt objects`; the
+  others are not logged. These are:
   - prefill;
   - steps with structured output, logprobs or top-k;
-  - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`).
-- **Build.** Every width (6..48 rows) is built at startup, ~2.5 min cold.
-  The builds go to the FlyDSL disk cache; clear it after editing a kernel.
-- **Debug switches** (the mono ones, `atom/utils/envs.py`):
-  - `ATOM_MONO_TIMELINE=<prefix>`: per-step time split, averaged over 64
-    steps, logged and appended to `<prefix>_r<rank>.jsonl`;
-  - `ATOM_MONO_CHECK` (eager): the launch beside the production forward,
-    its head, selection, taps and drafts compared.
+  - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`);
+  - a width with no prebuilt object (BF16 KV above 6 rows, more
+    than 16 requests at TP4, more than one at TP8);
+  - a request count between two capture sizes, which runs padded to the larger
+    one (a count above the largest is served): start the server with
+    `--cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]'` to
+    serve every count from 1 to 16.
+- **Objects.** The step is a set of prebuilt code objects
+  (`gfx1250/prebuilt/`, one `.co` each), loaded and launched through the HIP
+  runtime; nothing is built at run time and FlyDSL is not used to load them.
 
-Measured on MI455X (TP4, `--level 0`, same machine, original path as the
-reference):
+Measured on MI455X with the earlier step that built its kernel at run time (FP8
+index cache), not with these objects (TP4, `--level 0`, same machine, original
+path as the reference):
 
 | | single launch | original |
 |---|---|---|
