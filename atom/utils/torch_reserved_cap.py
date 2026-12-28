@@ -20,12 +20,14 @@ segments go (`early_limit`). Either way it waits for the work launched.
 
 import functools
 import logging
+import time
 
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
 GIB = 1 << 30
+_LOG_EVERY_S = 30.0
 
 
 def cap_fraction(
@@ -135,14 +137,31 @@ def gives_unused_cache_back(forward):
     """Between two forwards, once torch holds more than the runner's
     `torch_early_limit`, give its unused memory back (`early_limit`)."""
 
+    times, logged_at = 0, 0.0
+
     @functools.wraps(forward)
     def wrapped(runner, batch):
+        nonlocal times, logged_at
         out = forward(runner, batch)
         if runner.torch_early_limit is not None:
             import torch
 
-            if torch.cuda.memory_reserved() > runner.torch_early_limit:
+            held = torch.cuda.memory_reserved()
+            if held > runner.torch_early_limit:
                 torch.cuda.empty_cache()
+                times += 1
+                # Often is a problem: the driver frees late, and a device that is
+                # full meanwhile has all its queues stopped.
+                if time.monotonic() - logged_at >= _LOG_EVERY_S:
+                    logged_at = time.monotonic()
+                    logger.info(
+                        "Torch's unused cache given back, %d times so far: "
+                        "%.1f GiB reserved -> %.1f, %.1f of it live",
+                        times,
+                        held / GIB,
+                        torch.cuda.memory_reserved() / GIB,
+                        torch.cuda.memory_allocated() / GIB,
+                    )
         return out
 
     return wrapped
