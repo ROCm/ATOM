@@ -589,41 +589,62 @@ async def _client_stream(
     timing = get_stream_timing()
     it = gen.__aiter__()
     delivered = False
-    while True:
-        # The first wait is the queue, not silence: every generator awaits the
-        # collector before its opening frame.
-        with FrameWait(request_id, armed=delivered):
-            try:
-                chunk = await it.__anext__()
-            except StopAsyncIteration:
-                return
-        delivered = True
-        # Parse each complete local frame once for both logging and TTFT.
-        # After first output (or a terminal event), logging alone needs parsing.
-        if timing is not None or _request_logger is not None:
-            for data in iter_sse_data(chunk):
-                if data == "[DONE]":
-                    timing = None
-                    _log_request_event("stream_done", request_id, None)
-                else:
-                    try:
-                        payload = json.loads(data)
-                    except ValueError:
-                        # Diagnostics must not swallow malformed output.
-                        _log_request_event("stream_chunk_unparsed", request_id, data)
-                        continue
-                    _log_request_event("stream_chunk", request_id, payload)
-                    if timing is not None:
-                        if isinstance(payload, dict) and (
-                            "error" in payload or payload.get("type") == "error"
-                        ):
-                            timing = None
-                        elif has_generated_output(payload):
-                            timing.first_output(streaming=True)
-                            timing = None
-                if timing is None and _request_logger is None:
-                    break
-        yield chunk
+    try:
+        while True:
+            # The first wait is the queue, not silence: every generator awaits the
+            # collector before its opening frame.
+            with FrameWait(request_id, armed=delivered):
+                try:
+                    chunk = await it.__anext__()
+                except StopAsyncIteration:
+                    return
+            delivered = True
+            # Parse each complete local frame once for both logging and TTFT.
+            # After first output (or a terminal event), logging alone needs parsing.
+            if timing is not None or _request_logger is not None:
+                for data in iter_sse_data(chunk):
+                    if data == "[DONE]":
+                        timing = None
+                        _log_request_event("stream_done", request_id, None)
+                    else:
+                        try:
+                            payload = json.loads(data)
+                        except ValueError:
+                            # Diagnostics must not swallow malformed output.
+                            _log_request_event(
+                                "stream_chunk_unparsed", request_id, data
+                            )
+                            continue
+                        _log_request_event("stream_chunk", request_id, payload)
+                        if timing is not None:
+                            if isinstance(payload, dict) and (
+                                "error" in payload or payload.get("type") == "error"
+                            ):
+                                timing = None
+                            elif has_generated_output(payload):
+                                timing.first_output(streaming=True)
+                                timing = None
+                    if timing is None and _request_logger is None:
+                        break
+            yield chunk
+    finally:
+        # A client that left: the source's own `finally` aborts the request.
+        await gen.aclose()
+
+
+class _ClientStreamingResponse(StreamingResponse):
+    """A response over `_client_stream` that closes it when the response ends.
+
+    Starlette cancels the response when the client leaves. While a frame is being
+    sent, the generator is not running but suspended at its `yield`, so the
+    cancel does not reach it, and nothing closes it: the request would run on
+    in the engine until a garbage collection finds the generator."""
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.body_iterator.aclose()
 
 
 # ============================================================================
@@ -2989,7 +3010,7 @@ async def _chat_completions(
                 gen = validate_chat_stream(
                     gen, schema, strict_schemas, declared_tool_names(request.tools)
                 )
-            return StreamingResponse(
+            return _ClientStreamingResponse(
                 _client_stream(gen, request_id),
                 media_type="text/event-stream",
             )
@@ -3400,7 +3421,7 @@ async def _completions(
                     include_usage=include_usage,
                     usage_on_finish=usage_on_finish,
                 )
-            return StreamingResponse(
+            return _ClientStreamingResponse(
                 _client_stream(gen, request_id),
                 media_type="text/event-stream",
             )
@@ -3780,7 +3801,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     cleanup_stream(seq_id, aborted=aborted)
                     cleanup_request(request_id)
 
-            return StreamingResponse(
+            return _ClientStreamingResponse(
                 _client_stream(generate_anthropic_stream(), request_id),
                 media_type="text/event-stream",
                 headers={
@@ -4167,7 +4188,7 @@ async def responses_create(raw_request: Request):
                     cleanup_stream(seq_id, aborted=aborted)
                     cleanup_request(request_id)
 
-            return StreamingResponse(
+            return _ClientStreamingResponse(
                 _client_stream(generate_responses_stream(), request_id),
                 media_type="text/event-stream",
                 headers={"x-request-id": request_id},
