@@ -335,7 +335,8 @@ def stage_class():
             self._send_process.saved(entries)
 
         def _await_release(self, transfer_ids) -> None:
-            # The send process hears the releases, so it keeps the clock.
+            # The send process serves the writes and hears the releases, so it
+            # keeps the holds and the clock.
             self._send_process.awaited(transfer_ids)
 
         def _abort_unpulled_sends(self, req_ids) -> None:

@@ -239,6 +239,8 @@ def prepare(
         c._transfer_refcount, c._transfer_refcount_lock = {}, threading.Lock()
         c._completed_prefills = saved
         c._kv_cache_ready_events["xfer-a"] = h.event
+    if len(h.partition) > 1:
+        c._await_release(["xfer-a"])  # the stage's save: it holds the source
     done, ready_sink = [], c._send_on_socket
 
     def send(addr, parts, repeat=1):
@@ -550,6 +552,7 @@ def test_the_stage_messages_retire_an_aborted_source_after_its_save(monkeypatch)
 
 def test_all_decode_ranks_releasing_sends_one_done_and_drops_the_ready(monkeypatch):
     c = as_child(Harness(SINGLE, 0), monkeypatch)
+    c._await_release(["xfer-a"])  # stage 0's save
     for _ in range(5):  # four ranks and a duplicate
         c._record_release("xfer-a", 4)
     assert c._done_ids == ["xfer-a"] and not c.done_sending
@@ -1117,7 +1120,7 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
     c.serve()  # its listener has no stop: a daemon thread, it ends with pytest
     sources.append(c._kv_staging)  # the only memory its engine registered
     reader, writer = multiprocessing.Pipe(duplex=False)
-    for message in ((sp.READY, ["xfer-a"]), (sp.STOP, None)):
+    for message in ((sp.AWAITED, ["xfer-a"]), (sp.READY, ["xfer-a"]), (sp.STOP, None)):
         writer.send(message)
     sp._follow_stage(c, reader)
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", ",".join(map(str, h.partition)))

@@ -1619,6 +1619,7 @@ def _make_transfer_connector(prefill_data, captured):
     conn._transfer_refcount_lock = threading.Lock()
     conn._transfer_refcount = {}
     conn._completed_prefills_lock = threading.Lock()
+    conn._completed_prefills_cv = threading.Condition(conn._completed_prefills_lock)
     conn._completed_prefills = {}
     conn._kv_cache_ready_events = {}
     conn.done_sending = set()
@@ -1631,6 +1632,12 @@ def _make_transfer_connector(prefill_data, captured):
     )
     conn._send_write_done = lambda *_args, **_kwargs: None
     return conn
+
+
+def _pp_stage(conn, pp_rank=0):
+    """Make ``conn`` a stage of a PP=2 prefill that saved "prefill-1"."""
+    conn.pp_size, conn.pp_rank = 2, pp_rank
+    conn._await_release(["prefill-1"])
 
 
 def _stateful_write_request(**overrides):
@@ -1703,8 +1710,7 @@ def test_stateful_transfer_without_final_source_slot_fails_closed(caplog, invali
 def test_only_a_pp_stage_past_0_frees_its_ready_event_once_served(pp_rank):
     captured = []
     conn = _make_transfer_connector({}, captured)
-    conn.pp_size = 2
-    conn.pp_rank = pp_rank
+    _pp_stage(conn, pp_rank)
     conn._kv_cache_ready_events["prefill-1"] = MagicMock()
 
     conn._execute_transfer(_stateful_write_request(src_block_ids=[3]))
@@ -1726,7 +1732,7 @@ def test_slot_transfer_refuses_only_a_sharded_producer_of_another_dcp(
 ):
     captured = []
     conn = _make_transfer_connector({}, captured)
-    conn.pp_size = 2
+    _pp_stage(conn)
     conn.dcp_size = producer_dcp
 
     conn._execute_transfer(
@@ -1779,7 +1785,8 @@ def _slot_write(conn, ret):
 
 
 def _asymmetric_dcp(conn, request):
-    conn.pp_size, conn.dcp_size = 2, 2
+    _pp_stage(conn)
+    conn.dcp_size = 2
     request.update(src_block_ids=[3, 4, 5, 6], consumer_dcp_size=4)
 
 
@@ -1788,7 +1795,7 @@ _PRE_WRITE_FAILURES = {
     "prefill-data-timeout": lambda conn, request: setattr(
         conn, "_wait_for_prefill_data", lambda _transfer_id: None
     ),
-    "pp-missing-src-blocks": lambda conn, request: setattr(conn, "pp_size", 2),
+    "pp-missing-src-blocks": lambda conn, request: _pp_stage(conn),
     "block-count-mismatch": lambda conn, request: request.update(dst_block_ids=[9, 10]),
     "asymmetric-dcp": _asymmetric_dcp,
     "deadline-before-post": lambda conn, request: request.update(_deadline=0),
