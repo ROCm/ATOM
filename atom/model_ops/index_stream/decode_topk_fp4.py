@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """The best keys of a decode step's rows on an FP4 index, with no logits plane
-(``decode_topk_fp4.hip``).
+(``ATOM_INDEX_SCORE_TOPK_DECODE=1``, ``decode_topk_fp4.hip``).
 
 Three launches for all rows of a step: a small one scores a sample of every request's
 keys, for the thresholds, and cuts the scan into runs; the scan scores all keys and

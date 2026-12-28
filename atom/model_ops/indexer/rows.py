@@ -124,6 +124,17 @@ class TopkRows(NamedTuple):
     row_ends: torch.Tensor
 
 
+class DecodeTopkRows(NamedTuple):
+    """A decode step's rows as `index_stream.decode_topk_fp4` reads them, all in one
+    call: a table row for each request, which has `next_n` of the rows, their bounds,
+    and the flat fp32 storage its launches work in."""
+
+    next_n: int
+    block_tables: torch.Tensor
+    row_ends: torch.Tensor
+    workspace: torch.Tensor
+
+
 class IndexRows(NamedTuple):
     """A step's index query rows. Row r sees columns `[0, row_ends[r])` of its
     request's keys and is scored in one of `bands` (row ranges) into a
@@ -143,10 +154,12 @@ class IndexRows(NamedTuple):
     `workspace`: the plane the bands were cut to (`LogitsWorkspace`, or one
     that also packs); None, a plane allocated as the rows are scored.
 
-    `launches`: FP4 prefill rows whose top-k is taken as they are scored, all in
-    these launches (`topk_rows`), which work in `workspace` and leave no logits.
-    There are no `bands` then; `banded()` is the same rows cut into them, for a
-    layer the launches do not serve."""
+    `launches`: FP4 rows whose top-k is taken as they are scored, all in these
+    launches, which leave no logits: a prefill's (`topk_rows`), working in
+    `workspace`, or a decode's (`decode_topk_rows`). `banded()` is the same rows cut
+    into bands, for a layer the launches do not serve. A prefill's have no `bands`
+    before that. A decode's do: a graph may have been recorded with a layer in them,
+    and replays what every step writes for its launch."""
 
     row_ends: torch.Tensor
     width: int
@@ -159,7 +172,7 @@ class IndexRows(NamedTuple):
     next_n: int = 1
     workspace: LogitsWorkspace | None = None
     passes: tuple[ConcatPass, ...] | None = None
-    launches: tuple[TopkRows, ...] = ()
+    launches: tuple[TopkRows, ...] | tuple[DecodeTopkRows] = ()
     banded: Callable[[], "IndexRows"] | None = None
 
     @property
@@ -431,3 +444,11 @@ def topk_rows(
         launches=tuple(taken),
         banded=functools.cache(banded),
     )
+
+
+def decode_topk_rows(rows: IndexRows, next_n: int, block_tables, workspace):
+    """A decode's FP4 `rows` (`fp4_rows`), ``next_n`` for each request, whose top-k one
+    call takes as it scores them, working in ``workspace``: beside the bands they are
+    cut into."""
+    step = DecodeTopkRows(next_n, block_tables, rows.row_ends, workspace)
+    return rows._replace(launches=(step,), banded=lambda: rows)

@@ -2004,6 +2004,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_INDEX_SCORE_TOPK_PREFILL": lambda: (
         os.getenv("ATOM_INDEX_SCORE_TOPK_PREFILL", "0") == "1"
     ),
+    # A decode step's rows on an FP4 index in the mfma layout at TP 1 and DCP 1 scored
+    # and top-k'd without a plane of logits, their ids' cache slots looked up as they
+    # are written (index_stream/decode_topk_fp4.py): three launches a layer, recorded
+    # with the step, before AITER's scorer and ATOM_INDEX_TOPK_BYLEN, which keep what
+    # it does not take. For requests of equally many rows, 8 at most, and steps of at
+    # most 128 rows. Ids as ATOM_INDEX_SCORE_TOPK_PREFILL's on an FP4 index: exact but
+    # for keys that close to the cut, in no order. gfx950 with 256 CUs; off by default.
+    "ATOM_INDEX_SCORE_TOPK_DECODE": lambda: (
+        os.getenv("ATOM_INDEX_SCORE_TOPK_DECODE", "0") == "1"
+    ),
     # BF16 GEMMs of at most 128 rows whose shape is in model_ops/stream_gemm/table.csv
     # run on ATOM's weight-stream kernel instead of AITER's tuned one (gfx950 with
     # 256 CUs; built with hipcc at start-up). Half the rounding error; off by default.

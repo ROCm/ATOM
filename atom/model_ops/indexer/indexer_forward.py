@@ -502,10 +502,10 @@ def _sparse_attn_indexer_body(
     single_rank_prefill = context.is_prefill and get_dcp_world_size() == 1
     slots = None
     if (
-        envs.ATOM_INDEX_TOPK_BYLEN
-        and not context.is_prefill
+        not context.is_prefill
         and attn_metadata.max_seqlen_q > 1
         and attn_metadata.sparse_kv_indices is not None
+        and (envs.ATOM_INDEX_TOPK_BYLEN or rows.launches)
     ):
         slots = DecodeSlots(
             attn_metadata.kv_indices,

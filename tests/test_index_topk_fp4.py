@@ -8,7 +8,7 @@ every call (`index_topk_fp4_reference`), AITER's scorer and top-k numpy ones tha
 read the layout through `indexer.layout`'s byte addresses."""
 
 import sys
-from itertools import accumulate, pairwise
+from itertools import accumulate
 from types import SimpleNamespace
 
 import index_topk_fp4_reference as reference
@@ -37,67 +37,6 @@ def mods():
             stream=load("atom.model_ops.index_stream"),
             workspace=load("atom.model_ops.indexer.workspace"),
         )
-
-
-# ---- AITER's side: a config that keeps its bounds, the logits, a decode top-k
-def aiter_config(calls, device, **bounds):
-    calls.append(("config", bounds["max_rows"]))
-    entry = bounds["page_size"] * bounds["pages_per_block"]
-    return SimpleNamespace(
-        block_table_width=-(-bounds["max_seq_len"] // entry), **bounds
-    )
-
-
-def aiter_logits(
-    layout,
-    calls,
-    q,
-    q_scale,
-    kv_cache,
-    kv_scale,
-    weights,
-    block_tables,
-    query_start_loc,
-    row_ends,
-    *,
-    cfg,
-    schedule,
-    weight_scale,
-    out,
-    out_offsets,
-):
-    assert schedule is None and out_offsets is None
-    calls.append(("aiter", len(q)))
-    levels = np.array([*reference.LEVELS, *(-v for v in reference.LEVELS)])
-    plane, plane_scale = kv_cache.numpy().reshape(-1), kv_scale.numpy().reshape(-1)
-    chunks, columns = np.arange(4), np.arange(64)
-
-    def vectors(packed, scale):
-        codes = np.stack((packed & 15, packed >> 4), axis=-1).reshape(len(packed), 128)
-        return levels[codes] * np.repeat(np.exp2(scale - 127.0), 32, axis=1)
-
-    entry = cfg.page_size * cfg.pages_per_block
-    for request, (lo, hi) in enumerate(pairwise(query_start_loc.tolist())):
-        for row in range(lo, hi):
-            j = np.arange(int(row_ends[row]))
-            at = block_tables[request].numpy()[j // entry] * np.int64(entry) + j % entry
-            packed = plane[layout.fp4_cache_byte(at[:, None], columns)]
-            scale = plane_scale[layout.fp4_scale_byte(at[:, None], chunks)]
-            query = vectors(
-                q[row].numpy(), q_scale[row].numpy()[chunks % 2, :, chunks // 2].T
-            )
-            dots = np.maximum(vectors(packed, scale) @ query.T, 0)
-            logits = dots @ weights[row].double().numpy() * weight_scale
-            out[row, : len(j)] = torch.from_numpy(logits)
-    return out
-
-
-def aiter_topk(scores, group, row_ends, out, count, *strides, k, **shape):
-    assert group == 1 and len(scores) == len(row_ends) == len(out) == count
-    out.fill_(-1)
-    for logits, end, ids in zip(scores, row_ends.tolist(), out):
-        best = logits[:end].topk(min(k, end)).indices
-        ids[: len(best)] = best.int()
 
 
 def blocks_of(rows, requests):
@@ -138,11 +77,11 @@ def server(mods, monkeypatch):
     monkeypatch.setattr(kernels, "MIN_ROWS", 1)
     monkeypatch.setattr(kernels, "MIN_WORK", 0)
     monkeypatch.setattr(kernels, "workspace_elements", elements_of)
-    config = lambda device, **bounds: aiter_config(calls, device, **bounds)
+    config = lambda device, **bounds: reference.aiter_config(calls, device, **bounds)
     monkeypatch.setattr(mods.opus, "mqa_logits_mxfp4_config", config)
-    logits = lambda *a, **k: aiter_logits(mods.layout, calls, *a, **k)
+    logits = lambda *a, **k: reference.aiter_logits(mods.layout, calls, *a, **k)
     monkeypatch.setattr(mods.opus, "mqa_logits_mxfp4", logits)
-    monkeypatch.setattr(score, "top_k_per_row_decode", aiter_topk)
+    monkeypatch.setattr(score, "top_k_per_row_decode", reference.aiter_topk)
     score._say_refused.cache_clear()
 
     def build(on=True, *, block=128, elements=1 << 25, **change):

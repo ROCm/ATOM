@@ -16,9 +16,10 @@ row's bound; split across ranks (`RowSplit`: DCP, or TP for a TP-replicated
 indexer) each rank scores its share of the rows and the selections are
 all-gathered in place -- striped shares left rank-major, slot after slot.
 
-Under a token graph only the FP4 launch breaks: its plan follows the step's
+Under a token graph only AITER's FP4 launch breaks: its plan follows the step's
 requests, which a token bucket does not fix. Everything else -- the bands, the
-FP8 launch, the top-k -- follows the rows alone and is recorded.
+FP8 launch, the top-k, FP4 decode rows that leave no logits (`DecodeTopkRows`) --
+follows the rows alone and is recorded.
 """
 
 import functools
@@ -40,7 +41,7 @@ from atom.utils.region_graph import eager_region
 
 from . import topk_bylen
 from .layout import MFMA, NATURAL
-from .rows import IndexCache, IndexRows
+from .rows import DecodeTopkRows, IndexCache, IndexRows
 
 # gfx1250 scores the FP8 plane with FlyDSL's paged MQA logits (8-row pages
 # included); it reads the same packed preshuffled pages as the Triton kernel
@@ -239,11 +240,11 @@ def _score_paged(
     slots=None,
 ):
     """Paged rows, band by band into the plane, each band top-k'd at once -- or, FP4
-    prefill rows with `launches`, their top-k alone where nothing else is asked for."""
+    rows with `launches`, their top-k alone where nothing else is asked for."""
     if rows.launches:
         logits_read = on_band is not None or band_topk is not None
         if not (stable or logits_read) and _score_launches(
-            query, weights, cache, rows, weight_scale, out
+            query, weights, cache, rows, weight_scale, out, slots
         ):
             return
         rows = rows.banded()
@@ -372,9 +373,9 @@ def _fp8_paged_band(keys, cache, weights, scores, rows, items):
 
 
 @functools.cache
-def _say_refused(switch: str, why: str) -> None:
+def _say_refused(switch: str, why: str, what="AITER scores this band") -> None:
     """Said once a reason: a switch that quietly does nothing looks like no gain."""
-    logging.getLogger("atom").warning("%s: AITER scores this band: %s", switch, why)
+    logging.getLogger("atom").warning("%s: %s: %s", switch, what, why)
 
 
 def _stream_decode(*band) -> bool:
@@ -446,11 +447,16 @@ def _stream_topk_prefill(
     return taken
 
 
-def _score_launches(query, weights, cache, rows, weight_scale, out) -> bool:
+def _score_launches(query, weights, cache, rows, weight_scale, out, slots) -> bool:
     """Every row's top-k by `index_stream.prefill_topk_fp4`, a launch of the step's
     at a time (`ATOM_INDEX_SCORE_TOPK_PREFILL`): it reads the keys where they lie and
-    works in the plane the logits would have filled. False, nothing done, where it
+    works in the plane the logits would have filled. A decode's rows, and with `slots`
+    their ids' cache slots, by `_score_decode_topk`. False, nothing done, where it
     does not serve, and why is said once."""
+    if isinstance(rows.launches[0], DecodeTopkRows):
+        return _score_decode_topk(
+            query, weights, cache, rows.launches[0], weight_scale, out, slots
+        )
     from atom.model_ops.index_stream import prefill_topk_fp4
 
     values, scales = (part.squeeze(1) for part in query)
@@ -474,6 +480,38 @@ def _score_launches(query, weights, cache, rows, weight_scale, out) -> bool:
         return False
     for args, host in calls:
         prefill_topk_fp4.topk_prefill_fp4(*args, **host)
+    return True
+
+
+def _score_decode_topk(query, weights, cache, step, weight_scale, out, slots) -> bool:
+    """A decode step's top-k by `index_stream.decode_topk_fp4`, and with `slots` its
+    ids' cache slots (`ATOM_INDEX_SCORE_TOPK_DECODE`). Its launches read the keys where
+    they lie, and on the device all that differs from step to step, so a graph records
+    them. False, nothing done, where they do not serve, and why is said once."""
+    from atom.model_ops.index_stream import decode_topk_fp4
+
+    switch, maps = "ATOM_INDEX_SCORE_TOPK_DECODE", None
+    # A padded step's query has more rows than are scored.
+    count = step.row_ends.shape[0]
+    values, scales = (part[:count].squeeze(1) for part in query)
+    args = (values, scales, cache.values, cache.scales, weights[:count])
+    args += (step.block_tables, step.row_ends, out, step.workspace)
+    if slots is not None:
+        no_slots = slots.refusal(count)
+        if no_slots is None:
+            maps = slots.tensors()
+        else:
+            _say_refused(switch, no_slots, "the ids' slots keep their launch")
+    host = {"group": step.next_n, "block_rows": cache.rows_per_block, "slots": maps}
+    # The order alone counts, so the kernels leave the scale out.
+    why = None if weight_scale > 0 else "head weights scaled by zero or less"
+    why = why or decode_topk_fp4.topk_refusal(*args, **host)
+    if why is not None:
+        _say_refused(switch, why)
+        return False
+    decode_topk_fp4.topk_decode_fp4(*args, **host)
+    if maps is not None:
+        slots.written += count
     return True
 
 

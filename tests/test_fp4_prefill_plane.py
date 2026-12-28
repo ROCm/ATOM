@@ -5,7 +5,8 @@
 """How big a logits plane the FP4 prefill needs, that the sparse MLA builder
 sizes its one logits workspace to the larger of it and the decode plane, and
 that the FP4 prefill bands against the whole workspace. And what the plane shrinks
-to where the launches of `ATOM_INDEX_SCORE_TOPK_PREFILL` leave no logits in it.
+to where the launches of `ATOM_INDEX_SCORE_TOPK_PREFILL` leave no logits in it, and
+that those of `ATOM_INDEX_SCORE_TOPK_DECODE` find room in it.
 
 `_fp4_prefill_plane_capacity` sizes the FP4 prefill's plane (up to the logits
 budget per GPU, counted against the KV pool); `__init__` allocates one plane of
@@ -35,6 +36,7 @@ from aiter_stub import atom_without_aiter
 with atom_without_aiter() as load:
     aiter_mla = load("atom.model_ops.attentions.aiter_mla")
     chunk = load("atom.model_ops.sparse_indexer_chunk")
+    decode_topk_fp4 = load("atom.model_ops.index_stream.decode_topk_fp4")
     index_stream = load("atom.model_ops.index_stream")
     prefill_topk_fp4 = load("atom.model_ops.index_stream.prefill_topk_fp4")
 
@@ -144,7 +146,7 @@ class _Buffer:
         pass
 
 
-def _init_planes(monkeypatch, max_bs, pcp_world=1, **settings):
+def _init_planes(monkeypatch, max_bs, pcp_world=1, num_spec_tokens=0, **settings):
     """Run AiterMLAMetadataBuilder.__init__ for an FP4 index cache at DCP 1
     up to the layer wiring after the logits plane. The base builder's
     __init__ pins host buffers, which a CPU runner cannot; AITER's work
@@ -174,6 +176,7 @@ def _init_planes(monkeypatch, max_bs, pcp_world=1, **settings):
     monkeypatch.setattr(aiter_mla.CommonAttentionBuilder, "__init__", base_init)
     monkeypatch.setattr(Builder, "_persistent_work_buffer_sizes", lambda *a: sizes)
     monkeypatch.setattr(Builder, "_sparse_prefill_work_info", lambda *a: sizes)
+    monkeypatch.setattr(Builder, "_sparse_mtp_work_buffer_sizes", lambda *a: sizes)
     # Imports the DCP kernels before it finds no DCP.
     monkeypatch.setattr(Builder, "_resolve_dcp_sparse_prefill_mode", lambda *a: "q")
     monkeypatch.setenv("ATOM_MLA_PAGE_SIZE", "1")
@@ -205,7 +208,7 @@ def _init_planes(monkeypatch, max_bs, pcp_world=1, **settings):
         max_bs=max_bs,
         max_num_batched_tokens=INIT_TOKENS,
         block_size=64,
-        num_spec_tokens=0,
+        num_spec_tokens=num_spec_tokens,
         has_mla_indexer=True,
         forward_vars={},
     )
@@ -320,3 +323,38 @@ def test_a_pcp_rank_bands_against_a_plane_of_its_rows(monkeypatch, launches):
     assert builder._prefill_topk_fp4 is None
     assert made == [INIT_TOKENS // 2 * INIT_MODEL_LEN]
     assert _served(monkeypatch, 4, PRODUCER)[1] == [2 * INIT_MODEL_LEN]
+
+
+# ---- ATOM_INDEX_SCORE_TOPK_DECODE: launches that work where the logits would lie
+@pytest.mark.parametrize("each", [1, 5000], ids=["less than logits", "more"])
+@pytest.mark.parametrize("max_bs, num_spec_tokens", [(4, 0), (13, 6), (40, 6)])
+def test_decode_launches_work_at_the_front_of_the_plane(
+    monkeypatch, max_bs, num_spec_tokens, each
+):
+    """The plane of logits stays, for the steps they do not take; it grows only where
+    the model is so short that they need more than that."""
+    for module in (index_stream, decode_topk_fp4):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    installed = []
+    monkeypatch.setenv("ATOM_INDEX_SCORE_TOPK_DECODE", "1")
+    monkeypatch.setattr(decode_topk_fp4, "config_refusal", lambda *a: None)
+    monkeypatch.setattr(decode_topk_fp4, "install", lambda *a: installed.append(a[1]))
+    monkeypatch.setattr(decode_topk_fp4, "workspace_elements", lambda rows: each * rows)
+    settings = {
+        "dspark": SimpleNamespace(confidence_schedule=False),
+        "num_spec_tokens": num_spec_tokens,
+    }
+    builder, made = _served(monkeypatch, max_bs, **settings)
+    rows = max_bs * (num_spec_tokens + 1)
+    decode, prefill = rows * INIT_MODEL_LEN, INIT_TOKENS * INIT_MODEL_LEN
+    # Its kernels take steps of 128 rows at most.
+    work = each * min(rows, 128)
+    assert made == [max(decode, prefill, work)]
+    assert installed == [num_spec_tokens + 1]
+    assert builder.index_logits_workspace.capacity == decode
+    plane = builder.index_prefill_logits_workspace.packed_logits()
+    assert builder._decode_topk_workspace.numel() == work
+    assert builder._decode_topk_workspace.data_ptr() == plane.data_ptr()
+    monkeypatch.setenv("ATOM_INDEX_SCORE_TOPK_DECODE", "0")
+    builder, made = _served(monkeypatch, max_bs, **settings)
+    assert made == [max(decode, prefill)] and builder._decode_topk_fp4 is None

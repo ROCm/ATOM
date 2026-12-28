@@ -38,8 +38,12 @@ class DecodeSlots:
     out: torch.Tensor
     written: int = 0
 
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        """The five, in the order `index_stream.decode_topk_fp4` takes them."""
+        return self.slots, self.first, self.request, self.place, self.out
+
     def refusal(self, rows: int) -> str | None:
-        """Why the kernel cannot write the slots of the step's first `rows` rows."""
+        """Why a kernel cannot write the slots of the step's first `rows` rows."""
         for name in ("slots", "first", "request", "place", "out"):
             t = getattr(self, name)
             if t.dtype != torch.int32 or t.dim() != 1 or not t.is_contiguous():

@@ -87,6 +87,7 @@ from atom.model_ops.indexer import (
     IndexRows,
     RowSplit,
     concat_rows,
+    decode_topk_rows,
     fp4_rows,
     fp4_stage,
     fp8_rows,
@@ -536,6 +537,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     _indexer_fp4 = False
     # `index_stream.prefill_topk_fp4` where FP4 prefill rows go to it.
     _prefill_topk_fp4 = None
+    # `index_stream.decode_topk_fp4` where FP4 decode rows go to it, the numbers of rows
+    # a request its kernels are loaded for, and the storage they work in.
+    _decode_topk_fp4 = None
+    _decode_topk_groups: frozenset[int] = frozenset()
+    _decode_topk_workspace: torch.Tensor | None = None
     mtp_keeps_selection = False
     kv_format = None
     # True or False once decided; None until the first prefill.
@@ -1128,12 +1134,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     # bands, one request's rows in each at least.
                     one = max_seqlen_qo * self._index_decode_width()
                     capacity = min(capacity, max(fp4_prefill, one))
+            # Decode rows whose launches leave no logits work at the front of the plane,
+            # which stays a decode plane: they do not take every step.
+            self._decode_topk_fp4 = self._resolve_decode_topk_fp4(max_seqlen_qo)
+            decode_topk = self._decode_topk_capacity(max_seqlen_qo)
             if max(capacity, fp4_prefill):
-                plane = LogitsWorkspace(max(capacity, fp4_prefill), self.device)
+                elements = max(capacity, fp4_prefill, decode_topk)
+                plane = LogitsWorkspace(elements, self.device)
                 logger.info(
                     "Sparse indexer logits workspace: %.2f GiB",
                     plane.nbytes / (1 << 30),
                 )
+                self._decode_topk_workspace = plane.packed_logits()[:decode_topk]
                 self.index_logits_workspace = plane
                 if fp4_prefill:
                     self.index_prefill_logits_workspace = plane
@@ -3825,6 +3837,73 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         logger.info("FP4 prefill index rows are scored and selected with no logits")
         return prefill_topk_fp4
 
+    def _resolve_decode_topk_fp4(self, next_n: int):
+        """`index_stream.decode_topk_fp4` where a decode step's rows, ``next_n`` for each
+        request, go to it (`ATOM_INDEX_SCORE_TOPK_DECODE`): it takes a row's top-k as it
+        scores the row and leaves no logits. Its kernels are then built and loaded, here,
+        before any graph is recorded. Else None, and if the switch asked, why."""
+        if not envs.ATOM_INDEX_SCORE_TOPK_DECODE:
+            return None
+        from atom.model_ops.index_stream import decode_topk_fp4
+
+        config = self.model_runner.config
+        if self.index_kpool > 1:
+            why = "a pooled index"
+        elif not self._indexer_fp4:
+            why = "an FP8 index"
+        elif self.dcp_world_size > 1:
+            why = "DCP ranks score in their candidate exchange"
+        elif config.tensor_parallel_size > 1:
+            why = "TP ranks need equal logits in one order"
+        elif get_pcp_world_size() > 1:
+            why = "PCP ranks decode the same rows and have to select alike"
+        elif config.index_cache_layout != MFMA:
+            why = f"index layout {config.index_cache_layout}, not {MFMA}"
+        elif config.dspark.confidence_schedule:
+            why = "a confidence schedule gives requests unequal rows"
+        elif pd_producer_configured(config):
+            why = "a P/D prefill server"
+        elif config.max_model_len > decode_topk_fp4.MAX_KEYS:
+            why = f"contexts of more than {decode_topk_fp4.MAX_KEYS} keys"
+        else:
+            why = decode_topk_fp4.config_refusal(
+                self.index_n_heads,
+                config.hf_config.index_head_dim,
+                self.index_topk,
+                self.model_runner.block_size,
+                next_n,
+            )
+        if why is not None:
+            logger.warning(
+                "ATOM_INDEX_SCORE_TOPK_DECODE: decode rows keep their scorer and "
+                "top-k: %s",
+                why,
+            )
+            return None
+        # An MTP draft with an index of its own runs one row a request after its first
+        # step, which has the target's rows.
+        groups = {next_n, 1} if self._global_num_draft_index_layers() else {next_n}
+        for group in groups:
+            decode_topk_fp4.install(self.device, group)
+        self._decode_topk_groups = frozenset(groups)
+        logger.info(
+            "FP4 decode index rows are scored and selected with no logits: %d a "
+            "request, steps of up to %d rows and %d requests",
+            next_n,
+            decode_topk_fp4.MAX_ROWS,
+            decode_topk_fp4.MAX_REQUESTS,
+        )
+        return decode_topk_fp4
+
+    def _decode_topk_capacity(self, next_n: int) -> int:
+        """fp32 elements the launches of `decode_topk_fp4` work in for the largest step
+        they take, of ``next_n`` rows for each request that runs at once; 0 without it.
+        """
+        kernels = self._decode_topk_fp4
+        if kernels is None:
+            return 0
+        return kernels.workspace_elements(min(self.max_bs * next_n, kernels.MAX_ROWS))
+
     def _prefill_topk_capacity(self, plane: int) -> int:
         """fp32 elements of the FP4 prefill's plane where `prefill_topk_fp4` takes
         a step's rows: what one launch of them works in, not the logits' `plane`,
@@ -3954,7 +4033,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         buffer prefix, the step's by default), unless ``row_ends``
         says otherwise: FP8 a request's rows reading its keys together, FP4 a
         request's rows scored together -- a decode is recorded, so its
-        launches keep `ubatch`'s fixed homes (`Fp4LaunchStorage`) -- a pooled
+        launches keep `ubatch`'s fixed homes (`Fp4LaunchStorage`), also in a step
+        that `decode_topk_fp4` takes (`decode_topk_rows`) -- a pooled
         indexer's rows each off its own table row (`token_block_tables`)."""
         if not self._publishes_decode_index_rows():
             return None
@@ -3974,7 +4054,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 meta.block_tables[:bs],
                 next_n=next_n,
             )
-        return fp4_rows(
+        rows = fp4_rows(
             row_ends[:tokens],
             width,
             workspace,
@@ -3985,6 +4065,23 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             page_size=self.model_runner.block_size,
             storage=self._fp4_launches[ubatch],
             layout=self.model_runner.config.index_cache_layout,
+        )
+        if self._takes_decode_topk(bs, next_n, tokens):
+            tables, workspace = meta.block_tables[:bs], self._decode_topk_workspace
+            return decode_topk_rows(rows, next_n, tables, workspace)
+        return rows
+
+    def _takes_decode_topk(self, bs: int, next_n: int, tokens: int) -> bool:
+        """Whether `decode_topk_fp4` takes a step of ``bs`` requests, ``tokens`` rows of
+        at most ``next_n`` each: only one whose requests all have that many, and that
+        its kernels have room for."""
+        kernels = self._decode_topk_fp4
+        return (
+            kernels is not None
+            and next_n in self._decode_topk_groups
+            and 0 < bs <= kernels.MAX_REQUESTS
+            and tokens == bs * next_n
+            and tokens <= kernels.MAX_ROWS
         )
 
     def _mtp_index_rows(

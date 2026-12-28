@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""`index_stream.prefill_topk_fp4.topk_prefill_fp4` in torch, on any device: its ids
-from exact logits, after checking all that the engine owes the kernels. FP4 rows and
-key pages to call it with, laid out as the gfx950 index writer lays them out. And the
-prefill metadata builder as far as it plans such rows."""
+"""index_stream's FP4 top-k launches in torch, on any device: `topk_prefill_fp4` of
+prefill_topk_fp4 and `topk_decode_fp4` of decode_topk_fp4. Their ids come from exact
+logits, and a check beside each holds a call to all that the engine owes the kernels.
+FP4 rows and key pages to call them with, laid out as the gfx950 index writer lays them
+out. The metadata builder as far as it plans such rows. And AITER's scorer, its top-k
+and the launch behind it, for a CPU test to compare with."""
 
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,6 +16,7 @@ import torch
 
 HEADS, DIM, GROUP = 32, 128, 64  # a group: the keys the "mfma" layout permutes together
 LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+WEIGHT_SCALE = 0.015625
 
 
 def dequantize(values, scales):
@@ -142,6 +145,107 @@ def topk_prefill_fp4(
     return workspace[:1].view(torch.int32).zero_()
 
 
+def check_decode_call(
+    elements,
+    q,
+    q_scale,
+    kv_cache,
+    kv_scale,
+    weights,
+    block_tables,
+    row_ends,
+    ids,
+    workspace,
+    *,
+    group,
+    block_rows,
+    slots=None,
+):
+    """What the engine owes `topk_decode_fp4`, `elements` its `workspace_elements`."""
+    rows, groups = len(ids), len(kv_cache)
+    requests = rows // group
+    assert rows == requests * group > 0
+    tensors = [
+        (q, torch.uint8, (rows, HEADS, DIM // 2)),
+        (q_scale, torch.uint8, (rows, 2, 32, 2)),
+        (kv_cache, torch.uint8, (groups, 4, GROUP, 16)),
+        (kv_scale, torch.uint8, (groups, 2, 32, 4)),
+        (weights, torch.bfloat16, (rows, HEADS)),
+        (row_ends, torch.int32, (rows,)),
+        (ids, torch.int32, (rows, ids.shape[1])),
+        (workspace, torch.float32, (workspace.numel(),)),
+    ]
+    if slots is not None:
+        tensors += [(tensor, torch.int32, (len(tensor),)) for tensor in slots]
+        _, first, request, place, out = slots
+        assert len(request) >= rows and len(place) > rows
+        assert len(first) > int(request[:rows].max()) + 1
+        assert len(out) >= rows * ids.shape[1]
+    for tensor, dtype, shape in tensors:
+        assert tensor.dtype == dtype and tensor.shape == shape
+        assert tensor.is_contiguous()
+    assert block_tables.dtype == torch.int32 and block_tables.shape[0] == requests
+    assert block_tables.stride(1) == 1
+    assert workspace.numel() >= elements(rows)
+    assert type(group) is int and type(block_rows) is int
+    for table, keys in zip(block_tables, row_ends[group - 1 :: group].tolist()):
+        blocks = table[: -(-keys // block_rows)]
+        assert len(blocks) * block_rows >= keys >= 0
+        assert not keys or 0 <= blocks.min() <= blocks.max() < groups * GROUP // (
+            block_rows
+        )
+
+
+def topk_decode_fp4(
+    q,
+    q_scale,
+    kv_cache,
+    kv_scale,
+    weights,
+    block_tables,
+    row_ends,
+    ids,
+    workspace,
+    *,
+    group,
+    block_rows,
+    slots=None,
+):
+    """The kernels' ids, in ascending order here: they promise none. A request's last
+    row alone says how many keys it has, each row before it sees one fewer."""
+    workspace.fill_(torch.nan)  # theirs until they return
+    ids.fill_(-1)
+    ends = row_ends[group - 1 :: group].tolist()
+    for request, (table, end) in enumerate(zip(block_tables, ends, strict=True)):
+        span = slice(request * group, (request + 1) * group)
+        logits = exact_logits(
+            query_values(q[span], q_scale[span]),
+            weights[span],
+            request_keys_of(kv_cache, kv_scale, table, end, block_rows),
+        )
+        for row, picked in enumerate(ids[span]):
+            seen = logits[row, : max(end - group + 1 + row, 0)]
+            best = seen.topk(min(len(picked), len(seen))).indices
+            picked[: len(best)] = best.sort().values.int()
+    if slots is not None:
+        held, first, request, place, out = slots
+        gather_slots(place, request, ids, held, first, out)
+    return ids
+
+
+def gather_slots(place, request, ids, slots, first, out):
+    """`triton_gather_kv_indices_sparse`: row r's ids as cache slots of its request, into
+    `out` from `place[r]` up to `place[r + 1]`, 0 for one that names no key."""
+    for row, picked in enumerate(ids):
+        start, end = place[row : row + 2].tolist()
+        picked, base, have = picked[: end - start].long(), 0, 0
+        if (owner := int(request[row])) >= 0:  # -1: padding
+            base, have = int(first[owner]), int(first[owner + 1] - first[owner])
+        named = (picked >= 0) & (picked < have)
+        chosen = slots[torch.where(named, base + picked, 0)]
+        out[start : start + len(picked)] = torch.where(named, chosen, 0)
+
+
 def random_fp4(count, generator, *, spread=3):
     """`count` vectors of 128 random FP4 values as `[count, 64]` bytes, `[count, 4]` scales."""
     values = torch.randint(0, 256, (count, DIM // 2), generator=generator)
@@ -229,3 +333,197 @@ def index_rows(aiter_mla, builder, contexts, counts, tables):
     split = aiter_mla.RowSplit.of(staged.rows)
     builder._finish_prefill_index_rows(metadata, requests, staged, 0, "", split)
     return metadata.index_rows
+
+
+def decode_builder(aiter_mla, chunk, *, topk, block_rows, next_n, device, **change):
+    """A server's `AiterMLAMetadataBuilder` as far as its FP4 decode rows go, of
+    ``next_n`` for each request, with the logits plane its `__init__` allocates."""
+    change = {
+        "max_bs": 16,
+        "kv_transfer_config": None,
+        "speculative_config": None,
+        "dspark": SimpleNamespace(confidence_schedule=False),
+        **change,
+    }
+    builder = index_builder(aiter_mla, topk=topk, block_rows=block_rows, **change)
+    builder.device = torch.device(device)
+    builder._decode_topk_fp4 = builder._resolve_decode_topk_fp4(next_n)
+    rows, room = builder.max_bs * next_n, builder._decode_topk_capacity(next_n)
+    capacity = chunk.plane_capacity(rows, builder._index_decode_width())
+    plane = chunk.LogitsWorkspace(max(capacity, room), device).packed_logits()
+    builder._decode_topk_workspace = plane[:room]
+    builder.index_logits_workspace = chunk.LogitsWorkspace.over(plane[:capacity])
+    builder._fp4_launches = aiter_mla.Fp4LaunchStorages(
+        builder.device, rows, builder.max_bs
+    )
+    ends = torch.zeros(rows, dtype=torch.int32, device=device)
+    builder.model_runner.forward_vars = {"index_row_ends": SimpleNamespace(gpu=ends)}
+    return builder
+
+
+def decode_metadata(aiter_mla, builder, contexts, tables, next_n, *, running_bs=None):
+    """The metadata of a decode step whose requests hold `contexts` keys each, their last
+    ``next_n`` those of the step's own tokens, padded to ``running_bs`` requests as
+    `stage_decode` pads: rows without a key or a request, and room for no slot."""
+    bs, device = len(contexts), tables.device
+    running_bs, topk = running_bs or bs, builder.index_topk
+    rows, running = bs * next_n, running_bs * next_n
+    lengths, cu = np.full(bs, next_n), np.arange(bs + 1) * next_n
+    positions = aiter_mla.decode_positions(np.array(contexts), lengths, cu)
+    ends = np.zeros(running, dtype=np.int32)
+    ends[:rows] = aiter_mla.decode_row_ends(positions, 1, builder._index_decode_width())
+    builder.model_runner.forward_vars["index_row_ends"].gpu[:running] = torch.tensor(
+        ends
+    ).to(device)
+    ints = lambda values: torch.tensor(values, dtype=torch.int32, device=device)
+    padding = [0] * (running_bs - bs)
+    block = builder.model_runner.block_size
+    keys = [torch.arange(context, device=device) for context in contexts]
+    slots = [table[j // block] * block + j % block for table, j in zip(tables, keys)]
+    metadata = SimpleNamespace(
+        max_seqlen_q=next_n,
+        cu_seqlens_q=ints([*cu, *(rows for _ in padding)]),
+        block_tables=torch.cat(
+            (tables, tables.new_zeros(len(padding), tables.shape[1]))
+        ),
+        kv_indices=torch.cat(slots).int(),
+        kv_indptr=ints([0, *accumulate([*contexts, *padding])]),
+        batch_id_per_q_token=ints(
+            [*np.repeat(np.arange(bs), next_n), *[-1] * (running - rows)]
+        ),
+        sparse_kv_indptr=ints([0, *accumulate(np.minimum(ends, topk).tolist())]),
+        sparse_kv_indices=ints([-9]).expand(running * topk).clone(),
+        slot_mapping=ints([-1] * running),
+        run_sparse=True,
+    )
+    metadata.index_rows = builder._decode_index_rows(metadata, bs, next_n, rows)
+    return metadata
+
+
+def run_indexer(forward, monkeypatch, builder, metadata, query, pages):
+    """`_sparse_attn_indexer_body` on a decode step's `metadata`, as a layer of a model
+    calls it; the launch that would quantize the layer's query hands out `query`, the
+    `(values, scales, weights)` of the running rows. The selection is in `metadata`."""
+    q, q_scale, weights = query
+    kv_cache, kv_scale = pages
+
+    def written(q_in, q_out, weights_in, weights_out, *args, q_scale_out, **named):
+        q_out.copy_(q), q_scale_out.copy_(q_scale), weights_out.copy_(weights)
+
+    indexer = SimpleNamespace(
+        _indexer_fp4=True,
+        _index_cache_layout=builder.model_runner.config.index_cache_layout,
+        exchange_stream=None,
+        k_cache=SimpleNamespace(kv_cache_scale=kv_scale),
+        rope_dim=0,
+        use_nope_cache_fusion=False,
+    )
+    config = SimpleNamespace(
+        kv_cache_block_size=builder.model_runner.block_size,
+        dcp_config=SimpleNamespace(interleave_size=1),
+        compilation_config=SimpleNamespace(static_forward_context={"layer": indexer}),
+    )
+    context = SimpleNamespace(is_prefill=False, is_dummy_run=False)
+    step = SimpleNamespace(context=context, attn_metadata=metadata, tr_graph=None)
+    for name, value in {
+        "get_current_atom_config": lambda: config,
+        "get_forward_context": lambda: step,
+        "get_dcp_world_size": lambda: 1,
+        "pcp_is_enabled": lambda: False,
+        "indexer_qk_rope_quant_and_cache": written,
+    }.items():
+        monkeypatch.setattr(forward, name, value)
+    none = torch.empty(0, dtype=torch.int32, device=q.device)
+    rows = q.shape[0]
+    forward._sparse_attn_indexer_body(
+        hidden_states=q,
+        k_cache_prefix="layer.k_cache",
+        kv_cache=kv_cache,
+        q_input=torch.empty(rows, HEADS, DIM, dtype=torch.bfloat16, device=q.device),
+        k=none,
+        weights=weights,
+        quant_block_size=DIM,
+        scale_fmt=None,
+        topk_tokens=builder.index_topk,
+        head_dim=DIM,
+        max_model_len=builder._index_decode_width(),
+        total_seq_lens=0,
+        sparse_kv_indices_buffer=none,
+        dcp_sparse_kv_indptr_buffer=none,
+        dcp_owned_counts_buffer=none,
+        k_norm_weight=none,
+        k_norm_bias=none,
+        k_norm_eps=1e-6,
+        positions=none,
+        cos_cache=none,
+        sin_cache=none,
+        weights_scale=WEIGHT_SCALE,
+        is_neox_style=False,
+        use_qk_rope_cache_fusion=False,
+        stable_topk=False,
+        kv_cache_scale=kv_scale,
+    )
+
+
+def aiter_config(calls, device, **bounds):
+    """`mqa_logits_mxfp4_config`, noted in `calls`: the bounds it was given."""
+    calls.append(("config", bounds["max_rows"]))
+    entry = bounds["page_size"] * bounds["pages_per_block"]
+    return SimpleNamespace(
+        block_table_width=-(-bounds["max_seq_len"] // entry), **bounds
+    )
+
+
+def aiter_logits(
+    layout,
+    calls,
+    q,
+    q_scale,
+    kv_cache,
+    kv_scale,
+    weights,
+    block_tables,
+    query_start_loc,
+    row_ends,
+    *,
+    cfg,
+    schedule,
+    weight_scale,
+    out,
+    out_offsets,
+):
+    """`mqa_logits_mxfp4` in numpy, noted in `calls`. It reads the planes through the
+    byte addresses of `layout` (`indexer.layout`)."""
+    assert schedule is None and out_offsets is None
+    calls.append(("aiter", len(q)))
+    levels = np.array([*LEVELS, *(-v for v in LEVELS)])
+    plane, plane_scale = kv_cache.numpy().reshape(-1), kv_scale.numpy().reshape(-1)
+    chunks, columns = np.arange(4), np.arange(64)
+
+    def vectors(packed, scale):
+        codes = np.stack((packed & 15, packed >> 4), axis=-1).reshape(len(packed), 128)
+        return levels[codes] * np.repeat(np.exp2(scale - 127.0), 32, axis=1)
+
+    entry = cfg.page_size * cfg.pages_per_block
+    for request, (lo, hi) in enumerate(pairwise(query_start_loc.tolist())):
+        for row in range(lo, hi):
+            j = np.arange(int(row_ends[row]))
+            at = block_tables[request].numpy()[j // entry] * np.int64(entry) + j % entry
+            packed = plane[layout.fp4_cache_byte(at[:, None], columns)]
+            scale = plane_scale[layout.fp4_scale_byte(at[:, None], chunks)]
+            query = vectors(
+                q[row].numpy(), q_scale[row].numpy()[chunks % 2, :, chunks // 2].T
+            )
+            dots = np.maximum(vectors(packed, scale) @ query.T, 0)
+            logits = dots @ weights[row].double().numpy() * weight_scale
+            out[row, : len(j)] = torch.from_numpy(logits)
+    return out
+
+
+def aiter_topk(scores, group, row_ends, out, count, *strides, k, **shape):
+    """`top_k_per_row_decode` of a band whose rows have an end each."""
+    assert group == 1 and len(scores) == len(row_ends) == len(out) == count
+    out.fill_(-1)
+    for logits, end, ids in zip(scores, row_ends.tolist(), out):
+        best = logits[:end].topk(min(k, end)).indices
+        ids[: len(best)] = best.int()

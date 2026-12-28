@@ -222,6 +222,7 @@ def mla_builder_cls():
             fp4_stage=noop,
             fp8_rows=noop,
             packed_concat_rows=noop,
+            decode_topk_rows=noop,
             topk_launches=noop,
             topk_rows=noop,
         ),
