@@ -2606,7 +2606,7 @@ class MooncakeConnector(KVConnectorBase):
                     meta.local_slot_index,
                     req_id,
                 )
-            aborted = getattr(metadata, "reqs_not_processed", None)
+            aborted = metadata.reqs_not_processed
             if aborted and self.pp_size == 1:
                 # After this step's saves (above), so the source is known.
                 self._abort_unpulled_sends(aborted)

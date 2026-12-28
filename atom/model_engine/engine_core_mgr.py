@@ -2201,7 +2201,9 @@ class CoreManager:
 
         Broadcast to every DP rank (only the one holding ``req_id`` acts). The
         scheduler finishes the seq at its next step via the normal stop path,
-        freeing its KV blocks. Fire-and-forget; safe if the seq already finished.
+        freeing its KV blocks. Fire-and-forget. A seq that already finished is
+        left alone, except on a P/D prefill whose KV decode has not pulled: the
+        abort retires that send (`Scheduler.abort_request`).
 
         A seq still in the backpressure pool has not reached any engine, so the
         broadcast would not find it and a later refill would run it anyway.
