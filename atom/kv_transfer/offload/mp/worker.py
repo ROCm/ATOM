@@ -510,7 +510,7 @@ class LMCacheMPConnector(KVConnectorBase):
                 type(self._adapter).__name__,
             )
             return
-        self._fences = _ProducerFences()
+        self._fences = _ProducerFences(reuse_emulated=True)
         self._transfer = _TransferThread(
             f"mp-transfer-{rank}", poll=self._poll_round if off_step else None
         )
@@ -558,6 +558,8 @@ class LMCacheMPConnector(KVConnectorBase):
         if transfer is None:
             submit(req, event)
             return
+        if ready is None and self._fences is not None and self._fences.emulated(event):
+            ready = event.query
         if not transfer.polls:
             transfer.submit(submit, req, event, ready=ready)
             return

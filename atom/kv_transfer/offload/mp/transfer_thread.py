@@ -37,6 +37,7 @@ on this thread. Otherwise native ATOM polls on its forward thread.
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import sys
 import threading
@@ -53,6 +54,11 @@ logger = logging.getLogger("atom")
 # exporter has recorded it more than 32 times; a fence gets a fresh event after
 # this many records.
 _FENCE_MAX_RECORDS = 31
+# ``ihipIpcEventHandleType`` of an event backed by a ROCr signal the processes
+# share: the handle's first field, followed by the creating pid (hipamd
+# ``hip_internal.hpp``). ROCm 7.2's handle is only a shared-memory name.
+_HIP_SHARED_SIGNAL_EVENT = 1
+_HIP = bool(torch.version.hip)
 # Poll period while a queued submission waits for its fence to complete.
 _READY_POLL_S = 0.0005
 # With ``poll`` and transfers in flight: the round period when nothing wakes the
@@ -72,6 +78,27 @@ def _sole_owner_refcount() -> int:
 _SOLE_OWNER_REFCOUNT = _sole_owner_refcount()
 
 
+def _shared_signal_event(event: Any) -> bool:
+    """Whether a consumer's import of ``event`` follows its later records.
+
+    Otherwise HIP emulates it over named shared memory (the only kind up to
+    ROCm 7.2, the fallback after it): destroying an import unlinks the name, so
+    the import of a later record opens a new zero-filled object and its wait
+    returns at once (ROCm/rocm-systems#11511). Unreadable counts as emulated.
+    """
+    if not _HIP:
+        return True
+    try:
+        handle = bytes(event.ipc_handle())
+    except (AttributeError, RuntimeError):
+        return False
+    return (
+        len(handle) >= 8
+        and int.from_bytes(handle[:4], "little") == _HIP_SHARED_SIGNAL_EVENT
+        and int.from_bytes(handle[4:8], "little", signed=True) == os.getpid()
+    )
+
+
 class _ProducerFences:
     """Interprocess producer events reused across steps (forward thread only).
 
@@ -81,13 +108,19 @@ class _ProducerFences:
     a re-record is far behind any submission that still waits to go out. An
     event replaced after `_FENCE_MAX_RECORDS` is kept until `release_retired`,
     which the worker calls once the step's forward has finished.
+
+    An emulated event (`_shared_signal_event`) is safe to reuse only if each
+    transfer goes out after its fence has completed (`emulated`); without
+    ``reuse_emulated`` (inline submission) it is recorded once, never pooled.
     """
 
-    def __init__(self, slots: int = 64) -> None:
+    def __init__(self, slots: int = 64, *, reuse_emulated: bool = False) -> None:
         self._events: list[Any] = [None] * slots
         self._records = [0] * slots
+        self._emulated = [False] * slots
         self._next = 0
         self._retired: list[Any] = []
+        self._reuse_emulated = reuse_emulated
 
     def record(self) -> Any:
         slot = self._next % len(self._events)
@@ -96,12 +129,27 @@ class _ProducerFences:
         if event is None or self._records[slot] >= _FENCE_MAX_RECORDS:
             if event is not None:
                 self._retired.append(event)
+                self._events[slot] = None
             event = torch.cuda.Event(interprocess=True)
+            event.record(torch.cuda.current_stream())
+            emulated = not _shared_signal_event(event)
+            if emulated and not self._reuse_emulated:
+                return event
             self._events[slot] = event
-            self._records[slot] = 0
+            self._records[slot] = 1
+            self._emulated[slot] = emulated
+            return event
         event.record(torch.cuda.current_stream())
         self._records[slot] += 1
         return event
+
+    def emulated(self, event: Any) -> bool:
+        """Whether ``event`` is a pooled emulated event: a transfer it fences
+        must not be sent before it has completed."""
+        return any(
+            pooled is event and emulated
+            for pooled, emulated in zip(self._events, self._emulated)
+        )
 
     def release_retired(self, drop: Callable[[list[Any]], None] | None = None) -> None:
         """Drop replaced events whose last record has completed (destroying one

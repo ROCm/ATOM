@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -312,6 +313,88 @@ def test_fences_reuse_events_and_retire_them_after_the_record_limit(monkeypatch)
     assert fences._retired == []
 
 
+def _hip_handle(kind: int) -> bytes:
+    """A HIP interprocess event handle: type, creator pid, payload."""
+    return (kind.to_bytes(4, "little") + os.getpid().to_bytes(4, "little")).ljust(
+        64, b"\0"
+    )
+
+
+_SHARED_SIGNAL = _hip_handle(1)
+_EMULATED = [_hip_handle(0), b"/hip_4242_0".ljust(64, b"\0"), b""]
+
+
+class _HipEvent(_FakeEvent):
+    handle = _SHARED_SIGNAL
+
+    def ipc_handle(self):
+        return self.handle
+
+
+def _hip_events(monkeypatch, handle, done=True):
+    class Event(_HipEvent):
+        def __init__(self, interprocess=False):
+            super().__init__(interprocess)
+            self.handle, self.done = handle, done
+
+    monkeypatch.setattr(transfer_thread, "_HIP", True)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", Event)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: None)
+    _FakeEvent.created = 0
+
+
+@pytest.mark.parametrize(
+    "handle, shared",
+    [(_SHARED_SIGNAL, True)] + [(h, False) for h in _EMULATED],
+    ids=["shared-signal", "emulated", "name-only", "empty"],
+)
+def test_inline_fences_record_an_emulated_hip_event_only_once(
+    monkeypatch, handle, shared
+):
+    """ROCm/rocm-systems#11511: the import of a re-recorded emulated event can
+    open a new zero-filled object, so inline submission, which cannot wait for
+    the fence, gets a new event per transfer; a shared-signal one is reused."""
+    _hip_events(monkeypatch, handle)
+    fences = transfer_thread._ProducerFences(slots=1)
+    first, second = fences.record(), fences.record()
+    assert (first is second) is shared
+    assert _FakeEvent.created == (1 if shared else 2)
+    assert first.records == (2 if shared else 1)
+    assert not fences.emulated(first)
+
+
+def test_threaded_fences_reuse_an_emulated_hip_event_and_flag_it(monkeypatch):
+    _hip_events(monkeypatch, _EMULATED[0])
+    fences = transfer_thread._ProducerFences(slots=1, reuse_emulated=True)
+    first = fences.record()
+    assert fences.record() is first and fences.emulated(first)
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("shared", [True, False])
+def test_threaded_transfer_waits_for_an_emulated_fence_before_it_is_sent(
+    monkeypatch, shared
+):
+    """A transfer fenced by a reused emulated event goes out only once that
+    fence has completed: a consumer that misses the record then waits on
+    nothing it still needs. A shared-signal fence is sent at once."""
+    _hip_events(monkeypatch, _SHARED_SIGNAL if shared else _EMULATED[0], done=False)
+    adapter = _RecordingAdapter()
+    worker = _fenced_worker(adapter, threaded=True)
+    del worker._producer_fence  # the worker's own, from the pool
+    worker._fences = transfer_thread._ProducerFences(slots=2, reuse_emulated=True)
+    try:
+        worker.start_load_kv(_meta(_save(5, after_forward=False)))
+        if not shared:
+            time.sleep(0.02)
+            assert adapter.saves == []
+            worker._fences._events[0].done = True
+        assert worker._transfer.drain(WAIT_S)
+        assert len(adapter.saves) == 1
+    finally:
+        worker.close()
+
+
 def test_transfer_thread_runs_in_order_off_the_caller_and_returns_arguments():
     caller = threading.current_thread()
     seen = []
@@ -505,7 +588,9 @@ def _fenced_worker(adapter, *, threaded):
 
     worker._producer_fence = fence
     if threaded:
-        worker._fences = SimpleNamespace(release_retired=lambda: None)
+        worker._fences = SimpleNamespace(
+            release_retired=lambda: None, emulated=lambda event: False
+        )
         worker._transfer = transfer_thread._TransferThread("mp-transfer-test")
     return worker
 
