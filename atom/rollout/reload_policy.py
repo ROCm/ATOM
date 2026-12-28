@@ -163,7 +163,9 @@ class ReloadPolicyMixin:
 
         Asked before any sync writes, whatever carries it. Of a model a sync
         writes in part, that part writes itself; what the rest holds, or how
-        its experts are placed, is no sync's to change.
+        its experts are placed, is no sync's to change. Every pipeline stage
+        gets the whole of an update, though, and such a sync refuses a name the
+        stage does not hold, where one of the base skips it.
         """
         pcp = self.config.prefill_context_parallel_size
         if pcp > 1:
@@ -173,7 +175,15 @@ class ReloadPolicyMixin:
                 f"tensor by it as by a TP rank, so some workers would load "
                 f"another rank's shard"
             )
-        if self._partial_sync() is not None:
+        partial = self._partial_sync()
+        if partial is not None:
+            pp = self.config.pipeline_parallel_size
+            if pp > 1:
+                return (
+                    f"pipeline_parallel_size={pp}: a sync of this model's "
+                    f"{partial.writes} reaches every stage whole, and a stage "
+                    f"refuses those of another stage's layers"
+                )
             return None
         model = self._sync_target_model()
         if self.attn_family.is_mla:

@@ -287,6 +287,17 @@ def test_an_adapter_sync_does_not_ask_what_the_base_holds():
     assert _sync(runner, _adapters()) == len(_adapters())
 
 
+def test_a_sync_under_pipeline_parallelism_is_refused_before_anything_is_written():
+    """Every stage gets the whole update, the other stages' adapters with it."""
+    model, sent = _model(), _adapters()
+    runner = _Runner(model)
+    runner.config.pipeline_parallel_size = 2
+    assert "pipeline_parallel_size=2" in runner._reload_refusal()
+    with pytest.raises(WeightReloadRefused, match="another stage's layers"):
+        _sync(runner, sent)
+    assert not _written(model)
+
+
 def test_a_checkpoint_format_sync_is_refused_on_a_model_with_adapters(monkeypatch):
     """It would rewrite the base, which only stays as loaded: whatever the
     layers could restore after it."""
