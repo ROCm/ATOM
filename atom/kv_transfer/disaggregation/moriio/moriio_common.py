@@ -71,6 +71,7 @@ class MoRIIOAgentMetadata(
     # Region-mode layout (JSON list of [name, kind, unit_bytes, total_bytes,
     # reverse_indexed, chunk_bytes]), or None for per-layer registration.
     region_layout: str | None = None
+    backend: str = "rdma"
 
 
 # ---------------------------------------------------------------------------
