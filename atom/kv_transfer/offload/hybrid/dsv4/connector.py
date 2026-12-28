@@ -96,7 +96,6 @@ from atom.kv_transfer.offload.metadata import (
     SlotLoadSpec,
     SlotSaveSpec,
 )
-from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -438,19 +437,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         # owned by the immutable DSV4PageSlotCodec snapshot constructed next.
         return True
 
-    @classmethod
-    def kv_budget_reserve_bytes(cls, config) -> int:
-        """The SLOT staging rows, which ``_initialize_slot_sidecar`` allocates.
-
-        0 without a STATE class: a dense model forced onto this layout, which
-        ``register_kv_caches`` refuses.
-        """
-        row_bytes = config.pool_entry_bytes.get(STATE_SLOT_CLASS, 0)
-        return cls._slot_staging_slots(config) * row_bytes
-
-    @staticmethod
-    def _slot_staging_slots(config) -> int:
-        kvc = getattr(config, "kv_transfer_config", {}) or {}
+    def _slot_staging_slots(self) -> int:
+        kvc = getattr(self._config, "kv_transfer_config", {}) or {}
         extra = kvc.get("kv_connector_extra_config", kvc) or {}
         configured = extra.get("slot_sidecar_staging_slots")
         if configured is None:
@@ -490,7 +478,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 "SLOT sidecar initialization requires the unified DSV4 PAGE/SLOT codec"
             )
 
-        staging_slots = self._slot_staging_slots(self._config)
+        staging_slots = self._slot_staging_slots()
         staging = torch.empty(
             (staging_slots, codec.slot_bytes),
             dtype=torch.uint8,
