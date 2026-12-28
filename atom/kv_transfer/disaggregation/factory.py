@@ -815,7 +815,7 @@ class KVConnectorFactory:
                 "buffers need after the KV cache is sized; free GPU memory or "
                 "make those buffers smaller (ATOM_PD_MLA_STAGING=0 / "
                 "ATOM_PD_MLA_LANDING=0; for DeepSeek-V4 offload a lower "
-                "OFFLOAD_SLOT_STAGING_SLOTS)."
+                "OFFLOAD_SLOT_STAGING_SLOTS, or slot_sidecar_staging_slots if set)."
             )
         return free_for_kv
 
