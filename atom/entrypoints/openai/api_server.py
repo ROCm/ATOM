@@ -2211,7 +2211,7 @@ def cleanup_stream(seq_id: int, aborted: bool = False) -> None:
     or abnormal generator teardown), so the seq is likely still running in the
     engine and must be stopped. On normal completion pass False (the default):
     an abort would only flood the control path (one broadcast per engine core,
-    per request), and on a P/D prefill it would retire the KV that decode has
+    per request), and on a P/D prefill it can retire the KV that decode has
     not pulled yet (`Scheduler.abort_request`).
     """
     _seq_id_to_request_id.pop(seq_id, None)

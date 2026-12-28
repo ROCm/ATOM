@@ -2203,7 +2203,8 @@ class CoreManager:
         scheduler finishes the seq at its next step via the normal stop path,
         freeing its KV blocks. Fire-and-forget. A seq that already finished is
         left alone, except on a P/D prefill whose KV decode has not pulled: the
-        abort retires that send (`Scheduler.abort_request`).
+        abort retires that send if the connector can
+        (`KVConnectorSchedulerBase.abort_advertised_send`).
 
         A seq still in the backpressure pool has not reached any engine, so the
         broadcast would not find it and a later refill would run it anyway.
