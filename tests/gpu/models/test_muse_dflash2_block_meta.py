@@ -254,23 +254,31 @@ def _run_lm_head_meta_tail(
     args.spec_status = int(spec_status.data_ptr())
     args.next_ids = int(next_ids.data_ptr())
     args.launches = int(launches.data_ptr())
-    meta = args.meta
-    meta.anchor_ptr = int(anchor_positions.data_ptr())
-    meta.bt_ptr = int(block_tables.data_ptr())
-    meta.alloc_ptr = int(alloc_dev.data_ptr())
-    meta.ids_out_ptr = int(meta_ids.data_ptr())
-    meta.pos_out_ptr = int(block_positions.data_ptr())
-    meta.slot_out_ptr = int(slots.data_ptr())
-    meta.ctx_out_ptr = int(ctx_lens.data_ptr())
-    meta.ctx_n_ptr = int(ctx_n.data_ptr())
-    meta.positions_ptr = int(positions.data_ptr())
-    meta.bt_stride = int(block_tables.stride(0))
-    meta.cols = int(block_tables.shape[1])
-    meta.entry_tokens = ENTRY
-    meta.vocab_max = vocab_max
-    meta.pad_ctx_len = pad_ctx_len
-    meta.flags = lm_head_abi.META_FLAG_ENABLE | lm_head_abi.META_FLAG_WRITE_CTX_N
-    meta.scheduled_bs = 1
+    from types import SimpleNamespace
+
+    from atom.models.muse_spark.mono.v2.lm_head import MuseV2VerifyHead
+
+    meta_plan = {
+        "anchor_positions": anchor_positions,
+        "block_tables": block_tables,
+        "block_tables_stride0": int(block_tables.stride(0)),
+        "block_tables_cols": int(block_tables.shape[1]),
+        "alloc_dev": alloc_dev,
+        "next_ids": next_ids,
+        "positions": positions,
+        "rows": spec_status[2:3],
+        "ids_out": meta_ids,
+        "block_positions": block_positions.view(1, T),
+        "slots": slots.view(1, T),
+        "ctx_lens": ctx_lens,
+        "ctx_n_tensor": ctx_n,
+        "entry_tokens": ENTRY,
+        "vocab_max": vocab_max,
+        "pad_ctx_len": pad_ctx_len,
+    }
+    head_stub = object.__new__(MuseV2VerifyHead)
+    verifier_stub = SimpleNamespace(spec_status=spec_status)
+    assert head_stub._fill_fused_meta_args(args.meta, meta_plan, verifier_stub) is True
     kernel.launch(args, (lm_head_abi.NCTA, 1, 1), (lm_head_abi.NTHR, 1, 1))
     torch.cuda.synchronize()
     verify = (head_ids, out_ids, spec_status, next_ids, launches)
@@ -278,6 +286,7 @@ def _run_lm_head_meta_tail(
     return verify, meta_out
 
 
+@pytest.mark.arch("gfx950")
 @pytest.mark.parametrize(
     "num_acc,anchor,alloc_pages",
     [
@@ -290,11 +299,6 @@ def _run_lm_head_meta_tail(
 def test_lm_head_fused_meta_tail_matches_build_block_metadata(
     num_acc, anchor, alloc_pages
 ):
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    if get_gfx_runtime() != "gfx950":
-        pytest.skip("prebuilt lm_head code object is gfx950-only")
-
     from types import SimpleNamespace
 
     from atom.models.dspark_draft import AllocationCap

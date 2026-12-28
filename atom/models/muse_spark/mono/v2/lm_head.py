@@ -396,45 +396,24 @@ class MuseV2VerifyHead(VerifyHead):
         return 0 <= seed_base <= 0xFFFFFFFFFFFFFFFF
 
     def _fill_fused_meta_args(self, m, meta_plan, verifier) -> bool:
-        """Fill the LmHeadMetaArgs tail for the unified-step capture from a ``MuseSparkDFlash2.build_block_metadata`` plan (``_stage_block_fused_kernel``), or return False (caller leaves meta.flags == 0 and keeps the separate launches). Host-only; the plan's tensors and scalars are validated by the capture's ``draft_plan``, and the row pointers the fused verify tail writes are checked against ``verifier`` here."""
-        if not isinstance(meta_plan, dict):
-            return False
-        need = (
-            "anchor_positions",
-            "block_tables",
-            "alloc_dev",
-            "next_ids",
-            "positions",
-            "rows",
-            "ids_out",
-            "block_positions",
-            "slots",
-            "ctx_lens",
-            "ctx_n_tensor",
-        )
-        t = {name: meta_plan.get(name) for name in need}
-        if any(
-            not isinstance(obj, torch.Tensor) or int(obj.data_ptr()) == 0
-            for obj in t.values()
+        """Fill the LmHeadMetaArgs tail for the unified-step capture from a
+        ``StepGraphRecorder.draft_plan`` dict (matching ``stage_block_fused_kernel``),
+        or return False when ``rows`` is not at ``verifier.spec_status + 8`` (caller
+        leaves ``meta.flags == 0`` and falls back to ``build_block_metadata``)."""
+        if (
+            int(meta_plan["rows"].data_ptr())
+            != int(verifier.spec_status.data_ptr()) + 8
         ):
             return False
-        # The fused verify tail writes num_acc at spec_status + 8 and next_id at
-        # next_ids[0]; the original kernel reads rows[0] / next_ids[0] from these.
-        if int(t["next_ids"].data_ptr()) != int(
-            self.next_ids_buffer(verifier).data_ptr()
-        ):
-            return False
-        if int(t["rows"].data_ptr()) != int(verifier.spec_status.data_ptr()) + 8:
-            return False
-        m.anchor_ptr = int(t["anchor_positions"].data_ptr())
-        m.bt_ptr = int(t["block_tables"].data_ptr())
-        m.alloc_ptr = int(t["alloc_dev"].data_ptr())
-        m.ids_out_ptr = int(t["ids_out"].data_ptr())
-        m.pos_out_ptr = int(t["block_positions"].data_ptr())
-        m.slot_out_ptr = int(t["slots"].data_ptr())
-        m.ctx_out_ptr = int(t["ctx_lens"].data_ptr())
-        m.ctx_n_ptr = int(t["ctx_n_tensor"].data_ptr())
-        m.positions_ptr = int(t["positions"].data_ptr())
+        m.anchor_ptr = int(meta_plan["anchor_positions"].data_ptr())
+        m.bt_ptr = int(meta_plan["block_tables"].data_ptr())
+        m.alloc_ptr = int(meta_plan["alloc_dev"].data_ptr())
+        m.ids_out_ptr = int(meta_plan["ids_out"].data_ptr())
+        m.pos_out_ptr = int(meta_plan["block_positions"].data_ptr())
+        m.slot_out_ptr = int(meta_plan["slots"].data_ptr())
+        m.ctx_out_ptr = int(meta_plan["ctx_lens"].data_ptr())
+        m.ctx_n_ptr = int(meta_plan["ctx_n_tensor"].data_ptr())
+        m.positions_ptr = int(meta_plan["positions"].data_ptr())
         m.bt_stride = int(meta_plan["block_tables_stride0"]) & 0xFFFFFFFF
         m.cols = int(meta_plan["block_tables_cols"]) & 0xFFFFFFFF
         m.entry_tokens = int(meta_plan["entry_tokens"]) & 0xFFFFFFFF

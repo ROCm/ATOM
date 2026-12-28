@@ -328,30 +328,23 @@ class StepGraphRecorder:
         alloc = draft_alloc_pages[:1]
         ctx_n = draft_runner.ctx_n_tensor()
         vocab_max = int(inner.vocab_size) - 1
-        spec_status = verifier.spec_status
-        rows_offset = 2 * int(spec_status.stride(0)) * int(spec_status.element_size())
-        lookup = saved.get
         if not (
             ok_2d(block_tables, torch.int32)
             and ok_1d(next_ids, torch.int32, 1)
             and ok_1d(positions, torch.int64, 1)
-            and (ok_1d(rows, torch.int32, 1) or ok_1d(rows, torch.int64, 1))
+            and ok_1d(rows, torch.int32, 1)
             and contig(ctx_n, torch.int32, 1)
             and int(ctx_n.numel()) == 1
-            and vocab_max >= 0
-            and int(next_ids.data_ptr())
-            == int(head.next_ids_buffer(verifier).data_ptr())
-            and int(rows.data_ptr()) == int(spec_status.data_ptr()) + rows_offset
             and int(positions.data_ptr())
             == int(forward_vars["positions"].gpu.data_ptr())
             and ok_1d(alloc, torch.int32, 1)
-            and ok_1d(lookup("anchor_positions"), torch.int64, 1)
-            and ok_1d(lookup("ids_out"), torch.int32, 1)
-            and ok_strided(lookup("block_positions"), torch.int64, (1, ROWS), (ROWS, 1))
-            and ok_strided(lookup("slots"), torch.int64, (1, ROWS), (ROWS, 1))
-            and ok_1d(lookup("ctx_lens"), torch.int32, 1)
-            and int(lookup("entry_tokens", 0)) > 0
-            and int(lookup("pad_ctx_len", -1)) >= 0
+            and ok_1d(saved["anchor_positions"], torch.int64, 1)
+            and ok_1d(saved["ids_out"], torch.int32, 1)
+            and ok_strided(saved["block_positions"], torch.int64, (1, ROWS), (ROWS, 1))
+            and ok_strided(saved["slots"], torch.int64, (1, ROWS), (ROWS, 1))
+            and ok_1d(saved["ctx_lens"], torch.int32, 1)
+            and int(saved["entry_tokens"]) > 0
+            and int(saved["pad_ctx_len"]) >= 0
         ):
             return None
         return {

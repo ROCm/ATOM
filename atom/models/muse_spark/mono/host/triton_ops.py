@@ -332,7 +332,7 @@ def warm_step_advance(plan, device, runners):
         return torch.zeros(n, dtype=dtype, device=device)
 
     scalars_list = [int(a) for a in plan["args"][14:]]
-    scratch_bt_cols = max(2, scalars_list[1], 16)
+    scratch_bt_cols = max(scalars_list[1], 16)
     scalars_list[0] = scratch_bt_cols
     scalars_list[1] = scratch_bt_cols
     scratch_args = (

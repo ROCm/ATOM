@@ -24,7 +24,7 @@ def next_pow2(n: int) -> int:
         "vocab_max",
     ],
 )
-def _stage_block_fused_kernel(
+def stage_block_fused_kernel(
     anchor_ptr,  # [running_bs] int64 out: each row's anchor position
     bt_ptr,  # [running_bs, cols] int32 page ids, row stride bt_stride
     bt_stride,

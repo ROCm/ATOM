@@ -365,34 +365,119 @@ def test_host_ring_wait_raises_on_timeout_and_closed_ring(muse_mods):
     assert ready_calls == [11]
 
 
-def test_mono_draft_build_block_metadata_records_buffers_and_arms_ctx_n(muse_mods):
+def test_fill_fused_meta_args_populates_every_field_and_checks_rows_offset(muse_mods):
+    from atom.models.muse_spark.mono.v2 import lm_head_abi
+
+    head = object.__new__(muse_mods.v2_lm_head.MuseV2VerifyHead)
+    spec_status = torch.zeros(3, dtype=torch.int32)
+    verifier = SimpleNamespace(spec_status=spec_status)
+    plan = {
+        "anchor_positions": torch.zeros(1, dtype=torch.int64),
+        "block_tables": torch.zeros((1, 16), dtype=torch.int32),
+        "block_tables_stride0": 16,
+        "block_tables_cols": 16,
+        "alloc_dev": torch.ones(1, dtype=torch.int32),
+        "next_ids": torch.zeros(1, dtype=torch.int32),
+        "positions": torch.zeros(8, dtype=torch.int64),
+        "rows": spec_status[2:3],
+        "ids_out": torch.zeros(1, dtype=torch.int32),
+        "block_positions": torch.zeros((1, 8), dtype=torch.int64),
+        "slots": torch.zeros((1, 8), dtype=torch.int64),
+        "ctx_lens": torch.zeros(1, dtype=torch.int32),
+        "ctx_n_tensor": torch.zeros(1, dtype=torch.int32),
+        "entry_tokens": 16,
+        "vocab_max": 202047,
+        "pad_ctx_len": 9,
+    }
+    m = lm_head_abi.LmHeadMetaArgs()
+    assert head._fill_fused_meta_args(m, plan, verifier) is True
+    assert m.anchor_ptr == int(plan["anchor_positions"].data_ptr())
+    assert m.bt_ptr == int(plan["block_tables"].data_ptr())
+    assert m.alloc_ptr == int(plan["alloc_dev"].data_ptr())
+    assert m.ids_out_ptr == int(plan["ids_out"].data_ptr())
+    assert m.pos_out_ptr == int(plan["block_positions"].data_ptr())
+    assert m.slot_out_ptr == int(plan["slots"].data_ptr())
+    assert m.ctx_out_ptr == int(plan["ctx_lens"].data_ptr())
+    assert m.ctx_n_ptr == int(plan["ctx_n_tensor"].data_ptr())
+    assert m.positions_ptr == int(plan["positions"].data_ptr())
+    assert m.bt_stride == 16
+    assert m.cols == 16
+    assert m.entry_tokens == 16
+    assert m.vocab_max == 202047
+    assert m.pad_ctx_len == 9
+    assert m.flags == (lm_head_abi.META_FLAG_ENABLE | lm_head_abi.META_FLAG_WRITE_CTX_N)
+    assert m.scheduled_bs == 1
+
+    # Misaligned rows pointer (not spec_status + 8) must refuse without setting flags.
+    bad_m = lm_head_abi.LmHeadMetaArgs()
+    bad_plan = {**plan, "rows": spec_status[1:2]}
+    assert head._fill_fused_meta_args(bad_m, bad_plan, verifier) is False
+    assert bad_m.flags == 0
+
+
+def test_mono_draft_write_context_kv_handoff_to_block_passes(monkeypatch, muse_mods):
     dflash = object.__new__(muse_mods.dflash2.MuseSparkDFlash2)
     assert dflash.fused_block_metadata_ok() is True
 
-    calls = []
-    flushed = []
+    build_calls = []
+    prepare_calls = []
+    stock_writes = []
+    stage_calls = []
+    arm_calls = []
     ctx_n_sentinel = torch.zeros(1, dtype=torch.int32)
-    inner = SimpleNamespace(
-        fused_block_metadata_ok=lambda: True,
-        build_block_metadata=lambda *args, **kwargs: calls.append((args, kwargs)),
+
+    class _FakeDraft(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [
+                SimpleNamespace(
+                    self_attn=SimpleNamespace(kv=SimpleNamespace(bound=True))
+                )
+            ]
+
+        def write_context_kv(self, taps, positions, slot_mapping=None, **kw):
+            stock_writes.append((taps, positions, slot_mapping, kw))
+
+        def build_block_metadata(self, *args, **kwargs):
+            build_calls.append((args, kwargs))
+
+        def prepare_paged_block(self, *args, **kwargs):
+            prepare_calls.append((args, kwargs))
+            return "prepared"
+
+    fake_runner = SimpleNamespace(
+        stage=lambda taps, pos, slots: (stage_calls.append((taps, pos, slots)), True)[
+            1
+        ],
+        ctx_n_tensor=lambda: ctx_n_sentinel,
+        arm_ctx_n=lambda: arm_calls.append(True),
+        disarm=lambda: None,
+        staged=lambda: (None, None, None),
     )
-    wrapper = object.__new__(muse_mods.draft_dispatch.MonoDraftModel)
-    wrapper.model = inner
-    wrapper._block_meta_buffers = None
-    wrapper._pending = True
-    wrapper._armed = False
-    wrapper._ctx_n_armed = False
-    wrapper._ctx_n_deferred_pending = True
-    wrapper._pass_takes_context = lambda rows: rows == 1
-    wrapper._runner = lambda: SimpleNamespace(ctx_n_tensor=lambda: ctx_n_sentinel)
-    wrapper._flush = lambda: flushed.append(True)
+
+    wrapper = muse_mods.draft_dispatch.MonoDraftModel(_FakeDraft(), pack=None)
+    wrapper._mono = SimpleNamespace(enabled=True, runner=fake_runner)
+    fc = SimpleNamespace(
+        context=SimpleNamespace(is_dummy_run=False, is_prefill=False, running_bs=1)
+    )
+    monkeypatch.setattr(muse_mods.draft_dispatch, "get_forward_context", lambda: fc)
+
+    taps = [torch.zeros((8, 8192), dtype=torch.bfloat16) for _ in range(5)]
+    ctx_pos = torch.arange(8, dtype=torch.int64)
+    ctx_slots = torch.arange(8, dtype=torch.int64)
+
+    # Path 1: write_context_kv -> build_block_metadata (ctx_n armed inside launch)
+    wrapper.write_context_kv(taps, ctx_pos, ctx_slots)
+    assert len(stage_calls) == 1
+    assert stock_writes == []
+    assert arm_calls == []
 
     anchor_pos = torch.zeros(1, dtype=torch.int64)
     block_pos = torch.zeros((1, 8), dtype=torch.int64)
     slots = torch.zeros((1, 8), dtype=torch.int64)
     ctx_lens = torch.zeros(1, dtype=torch.int32)
     ids_out = torch.zeros(1, dtype=torch.int32)
-    stage = (
+    stage_arg = (
         torch.zeros(1, dtype=torch.int32),
         torch.zeros(8, dtype=torch.int64),
         torch.zeros(1, dtype=torch.int32),
@@ -409,14 +494,11 @@ def test_mono_draft_build_block_metadata_records_buffers_and_arms_ctx_n(muse_mod
         1,
         16,
         9,
-        stage,
+        stage_arg,
     )
-    assert flushed == []
-    assert wrapper._pending is False
-    assert wrapper._armed is True
-    assert wrapper._ctx_n_armed is True
-    assert len(calls) == 1
-    assert calls[0][1]["ctx_n_tensor"] is ctx_n_sentinel
+    assert len(build_calls) == 1
+    assert build_calls[0][1]["ctx_n_tensor"] is ctx_n_sentinel
+    assert arm_calls == []
     saved = wrapper.block_meta_buffers
     assert saved["anchor_positions"] is anchor_pos
     assert saved["block_positions"] is block_pos
@@ -425,6 +507,24 @@ def test_mono_draft_build_block_metadata_records_buffers_and_arms_ctx_n(muse_mod
     assert saved["ids_out"] is ids_out
     assert saved["entry_tokens"] == 16
     assert saved["pad_ctx_len"] == 9
+
+    # Path 2: write_context_kv -> prepare_paged_block (fallback arms ctx_n eagerly)
+    wrapper.write_context_kv(taps, ctx_pos, ctx_slots)
+    assert len(stage_calls) == 2
+    assert stock_writes == []
+    out = wrapper.prepare_paged_block(
+        None,
+        torch.zeros((1, 16), dtype=torch.int32),
+        block_pos,
+        slots,
+        ctx_lens,
+        [1],
+        1,
+        16,
+    )
+    assert out == "prepared"
+    assert len(prepare_calls) == 1
+    assert arm_calls == [True]
 
 
 def test_decode_step_route_and_prepare_step_contract(muse_mods):
@@ -654,13 +754,17 @@ def test_step_advance_kernel_matches_swa_and_draft_window_owners(monkeypatch, ca
         )
         assert np.array_equal(ring_slots.numpy(), owner_ring)
 
-        # Pin scalar/ramp outputs and edge-case expectations directly.
+        # Pin all kernel outputs (input_ids, positions, context_lens, kv_indptr)
+        # and edge-case expectations directly.
+        expected_ids = torch.cat([next_ids, tk_drafts[: T - 1].to(torch.int32)])
+        assert torch.equal(input_ids, expected_ids)
         assert torch.equal(
             positions, torch.arange(anchor + 1, anchor + 1 + T, dtype=torch.int64)
         )
-        assert int(context_lens[0].item()) == min(
-            anchor + 1 + T, case["alloc_pages"] * block_size
-        )
+        expected_ctx = min(anchor + 1 + T, case["alloc_pages"] * block_size)
+        assert int(context_lens[0].item()) == expected_ctx
+        expected_kv_end = (expected_ctx + page_tokens - 1) // page_tokens
+        assert kv_indptr.tolist() == [0, expected_kv_end]
         if case["state_slot"] < 0:
             assert (ring_slots == -1).all()
         if case["ring_window"] == 2:

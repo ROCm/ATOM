@@ -99,8 +99,6 @@ class MonoDraftModel(nn.Module):
         self._armed = False
         # whether the device ctx_n word is currently 8 for the next launch
         self._ctx_n_armed = False
-        # stage() defers ctx_n=8 to the consuming block pass, which arms it
-        self._ctx_n_deferred_pending = False
         # the host views the last one-request fused build_block_metadata wrote
         self._block_meta_buffers: dict | None = None
         # the paths each block bucket (requests) was recorded with
@@ -159,7 +157,6 @@ class MonoDraftModel(nn.Module):
         self._pending = False
         self._armed = True
         self._ctx_n_armed = True
-        self._ctx_n_deferred_pending = False
         return True
 
     def abort_graph_step(self) -> None:
@@ -171,7 +168,6 @@ class MonoDraftModel(nn.Module):
         self._pending = False
         self._armed = False
         self._ctx_n_armed = False
-        self._ctx_n_deferred_pending = False
 
     def note_step_ran(self) -> None:
         """An eager launch consumed the staged rows (startup warmup): nothing
@@ -179,7 +175,6 @@ class MonoDraftModel(nn.Module):
         self._pending = False
         self._armed = False
         self._ctx_n_armed = False
-        self._ctx_n_deferred_pending = False
 
     def _kv_bound(self) -> bool:
         return all(layer.self_attn.kv.bound for layer in self.model.layers)
@@ -248,7 +243,6 @@ class MonoDraftModel(nn.Module):
             runner.disarm()
         self._pending = self._armed = False
         self._ctx_n_armed = False
-        self._ctx_n_deferred_pending = False
 
     # -- the drafter's calls
 
@@ -282,7 +276,6 @@ class MonoDraftModel(nn.Module):
             self._flush()
         # no staged rows remain; the previous launch's kernel (if any) cleared ctx_n at exit
         self._ctx_n_armed = False
-        self._ctx_n_deferred_pending = False
         if stage:
             # the consuming block pass arms ctx_n = 8: build_block_metadata in
             # its launch, prepare_paged_block on the fallback path
@@ -294,8 +287,6 @@ class MonoDraftModel(nn.Module):
                 self.counts["context:stock"] += 1
                 return self.model.write_context_kv(taps, positions, slot_mapping)
             self._pending = True
-            self._ctx_n_armed = False
-            self._ctx_n_deferred_pending = True
             self.counts["context:staged"] += 1
             return
         self.counts["context:stock"] += 1
@@ -332,10 +323,9 @@ class MonoDraftModel(nn.Module):
                 self._pending, self._armed = False, True
                 # write_context_kv deferred ctx_n to this pass: arm the word before its launch
                 runner = self._runner()
-                if runner is not None and not self._ctx_n_armed:
+                if runner is not None:
                     runner.arm_ctx_n()
                     self._ctx_n_armed = True
-                self._ctx_n_deferred_pending = False
             else:
                 self._flush()
         return out
@@ -378,10 +368,9 @@ class MonoDraftModel(nn.Module):
                 # write_context_kv deferred ctx_n to this pass: write it in the
                 # metadata launch that consumes the staged rows
                 runner = self._runner()
-                if runner is not None and not self._ctx_n_armed:
+                if runner is not None:
                     ctx_n_tensor = runner.ctx_n_tensor()
                     self._ctx_n_armed = True
-                self._ctx_n_deferred_pending = False
             else:
                 self._flush()
         self.model.build_block_metadata(
@@ -429,7 +418,6 @@ class MonoDraftModel(nn.Module):
                 runner.check_pools()
                 self._armed = self._pending = False
                 self._ctx_n_armed = False
-                self._ctx_n_deferred_pending = False
             md = get_forward_context().attn_metadata
             if (
                 runner.fused_embed
@@ -450,12 +438,7 @@ class MonoDraftModel(nn.Module):
             return runner.backbone(
                 emb, positions, md.slot_mapping, md.context_lens, md.block_tables
             )
-        if not capturing and (
-            self._armed
-            or self._pending
-            or self._ctx_n_armed
-            or self._ctx_n_deferred_pending
-        ):
+        if not capturing and (self._armed or self._pending or self._ctx_n_armed):
             self._flush()
         return self.model.block_backbone(input_ids, positions, num_draft)
 

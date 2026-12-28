@@ -69,8 +69,8 @@ from atom.models.dspark_draft import (
 )
 from atom.models.muse_spark import draft_topk
 from atom.models.muse_spark.dflash2_block_meta import (
-    _stage_block_fused_kernel,
     next_pow2,
+    stage_block_fused_kernel,
 )
 from atom.models.muse_spark.draft_walk import candidate_walk
 from atom.models.qwen3 import Qwen3MLP
@@ -1075,7 +1075,7 @@ class MuseSparkDFlash2(DSparkDraftModel):
         next_ids, positions, anchor_rows, ids_out = stage
         write_ctx_n = 1 if ctx_n_tensor is not None else 0
         ctx_n = ctx_n_tensor if ctx_n_tensor is not None else alloc
-        _stage_block_fused_kernel[(running_bs,)](
+        stage_block_fused_kernel[(running_bs,)](
             anchor_positions,
             block_tables,
             block_tables.stride(0),
