@@ -4,7 +4,8 @@
 
 """How big a logits plane the FP4 prefill needs, that the sparse MLA builder
 sizes its one logits workspace to the larger of it and the decode plane, and
-that the FP4 prefill bands against the whole workspace.
+that the FP4 prefill bands against the whole workspace. And what the plane shrinks
+to where the launches of `ATOM_INDEX_SCORE_TOPK_PREFILL` leave no logits in it.
 
 `_fp4_prefill_plane_capacity` sizes the FP4 prefill's plane (up to the logits
 budget per GPU, counted against the KV pool); `__init__` allocates one plane of
@@ -24,6 +25,7 @@ host without a GPU (the CPU job), and with the real AITER on a GPU host.
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +35,8 @@ from aiter_stub import atom_without_aiter
 with atom_without_aiter() as load:
     aiter_mla = load("atom.model_ops.attentions.aiter_mla")
     chunk = load("atom.model_ops.sparse_indexer_chunk")
+    index_stream = load("atom.model_ops.index_stream")
+    prefill_topk_fp4 = load("atom.model_ops.index_stream.prefill_topk_fp4")
 
 Builder = aiter_mla.AiterMLAMetadataBuilder
 
@@ -140,7 +144,7 @@ class _Buffer:
         pass
 
 
-def _init_planes(monkeypatch, max_bs):
+def _init_planes(monkeypatch, max_bs, **settings):
     """Run AiterMLAMetadataBuilder.__init__ for an FP4 index cache at DCP 1
     up to the layer wiring after the logits plane. The base builder's
     __init__ pins host buffers, which a CPU runner cannot; AITER's work
@@ -193,6 +197,7 @@ def _init_planes(monkeypatch, max_bs):
         attn_prefill_chunk_size=0,
         compilation_config=SimpleNamespace(static_forward_context=_Layers()),
         hf_config=hf_config,
+        **settings,
     )
     runner = SimpleNamespace(
         config=config,
@@ -226,3 +231,82 @@ def test_one_plane_of_the_larger_decode_a_view_of_its_front(monkeypatch, max_bs)
     view = builder.index_logits_workspace
     assert view.capacity == decode and view.nbytes == 4 * decode
     assert view.packed_logits().data_ptr() == plane.packed_logits().data_ptr()
+
+
+# ---- ATOM_INDEX_SCORE_TOPK_PREFILL: no logits, so no plane of them
+PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+
+
+@pytest.fixture
+def launches(monkeypatch):
+    """The switch on, and launches that take the server unless told otherwise."""
+    # The builder imports them by name when it is made.
+    for module in (index_stream, prefill_topk_fp4):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def serve(why=None, elements=lambda rows, requests: 32 * rows + requests):
+        monkeypatch.setenv("ATOM_INDEX_SCORE_TOPK_PREFILL", "1")
+        monkeypatch.setattr(prefill_topk_fp4, "config_refusal", lambda *a: why)
+        monkeypatch.setattr(prefill_topk_fp4, "workspace_elements", elements)
+
+    return serve
+
+
+def _served(monkeypatch, max_bs, transfer=None, **settings):
+    settings = {"tensor_parallel_size": 1, "index_cache_layout": "mfma"} | settings
+    return _init_planes(monkeypatch, max_bs, kv_transfer_config=transfer, **settings)
+
+
+def test_the_launches_storage_takes_the_place_of_the_logits(monkeypatch, launches):
+    launches()
+    # Room for one launch of the step's 64 rows, of as many requests as run at once, 32
+    # at most; decode rows keep their own front of it, which can be the larger part.
+    for max_bs, requests in ((4, 4), (15, 15), (40, 32)):
+        builder, made = _served(monkeypatch, max_bs)
+        decode, storage = max_bs * INIT_MODEL_LEN, 32 * INIT_TOKENS + requests
+        assert made == [max(decode, storage)] and made[0] < INIT_TOKENS * INIT_MODEL_LEN
+        assert builder.index_prefill_logits_workspace.capacity == made[0]
+        assert builder.index_logits_workspace.capacity == decode
+
+
+def test_a_prefill_only_server_needs_no_decode_plane(monkeypatch, launches):
+    launches()
+    storage = 32 * INIT_TOKENS + 32
+    builder, made = _served(monkeypatch, 128, PRODUCER)
+    assert made == [storage]
+    # A decode step it might still run is cut into bands of what there is.
+    decode = builder.index_logits_workspace
+    assert decode.capacity == storage and decode.logits_rows(128, INIT_MODEL_LEN) == 16
+    for transfer in (None, {**PRODUCER, "kv_role": "kv_consumer"}):
+        assert _served(monkeypatch, 128, transfer)[1] == [128 * INIT_MODEL_LEN]
+
+
+@pytest.mark.parametrize(
+    "needed, held", [(1, INIT_MODEL_LEN), (5000, 5000), (1 << 40, 8192)]
+)
+def test_the_storage_stays_between_a_row_and_the_plane(needed, held):
+    """More than the logits would take is never held: such a step takes several
+    launches. A step too small for them scores its logits, a row at a time at worst."""
+    kernels = SimpleNamespace(workspace_elements=lambda rows, requests: needed)
+    config = SimpleNamespace(max_model_len=INIT_MODEL_LEN)
+    builder = SimpleNamespace(
+        _prefill_topk_fp4=kernels,
+        max_bs=4,
+        max_num_batched_tokens=INIT_TOKENS,
+        model_runner=SimpleNamespace(config=config),
+    )
+    assert Builder._prefill_topk_capacity(builder, 8192) == held
+
+
+@pytest.mark.parametrize("change", ["off", "refused", "tp", "layout"])
+def test_the_plane_stays_where_the_launches_do_not_serve(monkeypatch, launches, change):
+    launches("no kernels for it" if change == "refused" else None)
+    settings = {
+        "tp": {"tensor_parallel_size": 2},
+        "layout": {"index_cache_layout": "preshuffle"},
+    }.get(change, {})
+    if change == "off":
+        monkeypatch.setenv("ATOM_INDEX_SCORE_TOPK_PREFILL", "0")
+    builder, made = _served(monkeypatch, 4, PRODUCER, **settings)
+    assert made == [INIT_TOKENS * INIT_MODEL_LEN]
+    assert builder.index_logits_workspace.capacity == 4 * INIT_MODEL_LEN

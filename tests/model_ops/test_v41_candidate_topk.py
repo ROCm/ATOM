@@ -133,6 +133,7 @@ def _packed_rows(bands):
         packed_offsets=torch.arange(4, dtype=torch.int32),
         row_ends=torch.arange(10, 14, dtype=torch.int32),
         width=64,
+        launches=(),
     )
 
 
@@ -191,6 +192,7 @@ def test_plain_rows_bound_their_top_k_by_the_plane_width(M, monkeypatch):
         packed_offsets=None,
         row_ends=torch.arange(10, 14, dtype=torch.int32),
         width=48,
+        launches=(),
     )
     query = (torch.zeros(4, 1), torch.zeros(4, 1))
     out = torch.empty(4, 2, dtype=torch.int32)

@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
-"""The packed row layout DSA prefill scorers share with V4.1, and the FP8
-prefill indexer's gathered keys with the passes they are gathered in.
+"""The packed row layout DSA prefill scorers share with V4.1, the FP8 prefill
+indexer's gathered keys with the passes they are gathered in, and the launches of
+FP4 prefill rows whose top-k needs no plane of logits.
 
 Builders size the storage from the configuration before memory profiling, so
 the KV budget counts it and nothing is allocated per step (the logits plane
 is `LogitsWorkspace`). PAGE-pool sizing stays with V4.1's builder.
 """
 
+from bisect import bisect_left, bisect_right
+from functools import partial
 from itertools import pairwise
 from typing import NamedTuple
 
@@ -253,6 +256,64 @@ def concat_passes(
         )
         first = end
     return tuple(passes)
+
+
+class TopkLaunch(NamedTuple):
+    """Rows `[first, end)` of a step whose top-k one call of
+    `index_stream.prefill_topk_fp4` takes as it scores them, and what that call
+    has to know on the host: they are those of requests `[lo, hi)`, request `lo + i`
+    has `request_rows[i]` of them and the last of these sees `request_keys[i]` keys."""
+
+    first: int
+    end: int
+    lo: int
+    hi: int
+    request_rows: tuple[int, ...]
+    request_keys: tuple[int, ...]
+
+
+def topk_launches(row_cu, row_ends, capacity, block_rows, most_requests, elements):
+    """A step's rows, request b's from `row_cu[b]` on, each seeing `row_ends` keys,
+    in as few launches as the workspace and the kernels allow, as a rule one: `rows`
+    rows of `requests` requests, `most_requests` at most, work in
+    `elements(rows, requests)` of the workspace's `capacity` fp32 elements. The
+    kernels cut a request's rows into blocks of `block_rows`, so a launch ends where
+    a block does. Empty where a request has no row, or where not even a block fits."""
+    starts = [int(row) for row in row_cu]
+    blocks = [0]  # the step's blocks before each request
+    for start, stop in pairwise(starts):
+        if start == stop:
+            return ()
+        blocks.append(blocks[-1] + cdiv(stop - start, block_rows))
+
+    def row_of(block):
+        request = bisect_right(blocks, block) - 1
+        return starts[request] + (block - blocks[request]) * block_rows
+
+    def requests_of(first, end):
+        return bisect_right(starts, first) - 1, bisect_left(starts, end)
+
+    def too_long(first, block):
+        end = row_of(block)
+        lo, hi = requests_of(first, end)
+        return hi - lo > most_requests or elements(end - first, hi - lo) > capacity
+
+    launches, done, total = [], 0, blocks[-1]
+    while done < total:
+        first, stop = row_of(done), total
+        if too_long(first, stop):
+            over = partial(too_long, first)
+            stop = bisect_left(range(total), True, lo=done + 1, key=over) - 1
+            if stop == done:
+                return ()
+        end = row_of(stop)
+        lo, hi = requests_of(first, end)
+        cuts = [first, *starts[lo + 1 : hi], end]
+        rows = tuple(b - a for a, b in pairwise(cuts))
+        keys = tuple(int(row_ends[cut - 1]) for cut in cuts[1:])
+        launches.append(TopkLaunch(first, end, lo, hi, rows, keys))
+        done = stop
+    return tuple(launches)
 
 
 def _key_buffers(rows, dim, dtype, device):

@@ -1954,6 +1954,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ATOM_INDEX_FP8_STREAM_PREFILL, the ids an exact top-k's, in no order. Before
     # that switch and ATOM_INDEX_TOPK_SAMPLED, which keep the bands it does not
     # take. gfx950 with 256 CUs; off by default.
+    # The same switch for a prefill on an FP4 index in the mfma layout at TP 1 and
+    # DCP 1 (index_stream/prefill_topk_fp4.py), a server having one index or the other:
+    # a step's rows in one launch whatever its contexts, off the key pages. Its logits
+    # are AITER's within 2e-6 of a row's largest, so ids may differ among keys that
+    # close to the cut. The logits workspace is then what one launch works in, about
+    # 0.8 GiB for 16K rows.
     "ATOM_INDEX_SCORE_TOPK_PREFILL": lambda: (
         os.getenv("ATOM_INDEX_SCORE_TOPK_PREFILL", "0") == "1"
     ),

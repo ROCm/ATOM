@@ -33,6 +33,8 @@ _EXPORTS = {
     "quantize_query": ".query",
     "quantize_query_rows": ".query",
     "score_topk": ".score",
+    "topk_launches": ".workspace",
+    "topk_rows": ".rows",
 }
 
 __all__ = [
@@ -54,6 +56,8 @@ __all__ = [
     "quantize_query",
     "quantize_query_rows",
     "score_topk",
+    "topk_launches",
+    "topk_rows",
 ]
 
 

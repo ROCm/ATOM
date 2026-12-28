@@ -238,7 +238,15 @@ def _score_paged(
     band_topk=None,
     slots=None,
 ):
-    """Paged rows, band by band into the plane, each band top-k'd at once."""
+    """Paged rows, band by band into the plane, each band top-k'd at once -- or, FP4
+    prefill rows with `launches`, their top-k alone where nothing else is asked for."""
+    if rows.launches:
+        logits_read = on_band is not None or band_topk is not None
+        if not (stable or logits_read) and _score_launches(
+            query, weights, cache, rows, weight_scale, out
+        ):
+            return
+        rows = rows.banded()
     workspace = rows.workspace
     # Without a workspace (rows cut to the logits budget alone), one band's
     # plane for the call, a short band a prefix of it.
@@ -436,6 +444,37 @@ def _stream_topk_prefill(
         prefill_topk.topk_prefill(*rows, out[span], workspace, longest=longest)
         taken += bands
     return taken
+
+
+def _score_launches(query, weights, cache, rows, weight_scale, out) -> bool:
+    """Every row's top-k by `index_stream.prefill_topk_fp4`, a launch of the step's
+    at a time (`ATOM_INDEX_SCORE_TOPK_PREFILL`): it reads the keys where they lie and
+    works in the plane the logits would have filled. False, nothing done, where it
+    does not serve, and why is said once."""
+    from atom.model_ops.index_stream import prefill_topk_fp4
+
+    values, scales = (part.squeeze(1) for part in query)
+    workspace = rows.workspace.packed_logits()
+    calls = []
+    # The order alone counts, so the kernels leave the scale out.
+    why = None if weight_scale > 0 else "head weights scaled by zero or less"
+    for launch, tables, starts, ends in rows.launches:
+        span = slice(launch.first, launch.end)
+        args = (values[span], scales[span], cache.values, cache.scales, weights[span])
+        args += (tables, starts, ends, out[span], workspace)
+        host = {
+            "block_rows": cache.rows_per_block,
+            "request_rows": launch.request_rows,
+            "request_keys": launch.request_keys,
+        }
+        why = why or prefill_topk_fp4.topk_refusal(*args, **host)
+        calls.append((args, host))
+    if why is not None:
+        _say_refused("ATOM_INDEX_SCORE_TOPK_PREFILL", why)
+        return False
+    for args, host in calls:
+        prefill_topk_fp4.topk_prefill_fp4(*args, **host)
+    return True
 
 
 def _sampled_topk_paged(scores, group, row_ends, out, topk) -> bool:

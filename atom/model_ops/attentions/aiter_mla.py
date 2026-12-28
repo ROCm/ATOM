@@ -46,7 +46,10 @@ from atom.kv_transfer.disaggregation.index_staging import (
 from atom.kv_transfer.disaggregation.pd_producer import (
     index_staging_pool_size as _index_staging_pool_size,
 )
-from atom.kv_transfer.disaggregation.pd_producer import mooncake_pd_producer_configured
+from atom.kv_transfer.disaggregation.pd_producer import (
+    mooncake_pd_producer_configured,
+    pd_producer_configured,
+)
 from atom.kv_transfer.disaggregation.sharded_transfer import DCPShardPlan
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_ops import dsa_row_parallel
@@ -88,6 +91,8 @@ from atom.model_ops.indexer import (
     fp4_stage,
     fp8_rows,
     packed_concat_rows,
+    topk_launches,
+    topk_rows,
 )
 from atom.model_ops.indexer.layout import MFMA, fp4_scale_byte
 from atom.model_ops.indexer.schedule import any_layer_skips_index_topk
@@ -95,6 +100,7 @@ from atom.model_ops.indexer.workspace import (
     ConcatKeyWorkspace,
     ConcatPass,
     DcpGather,
+    TopkLaunch,
     aligned_spans,
     concat_passes,
     dcp_gather_index,
@@ -395,18 +401,26 @@ def target_index_cache_layers(hf_config) -> int:
     )
 
 
+# Requests of a step up to which the plane holds `prefill_topk_fp4`'s launch of all
+# its rows: the last few rows of a request take the room of a whole block of them.
+# A step of more requests may take two launches.
+_TOPK_LAUNCH_REQUESTS = 32
+
+
 @dataclass(frozen=True)
 class StagedIndexRows:
     """A prefill's index rows as staged on the host, for the GPU build after
     the upload: `rows` query rows, the widest `width`; FP4 under PCP groups
     them by its own `query_starts` entries; a pooled indexer's `pools`; FP8
-    the passes its keys are gathered and its rows packed in (`ConcatPass`)."""
+    the passes its keys are gathered and its rows packed in (`ConcatPass`); FP4
+    the `launches` that take every row's top-k as they score it, if any do."""
 
     rows: int
     width: int
     query_starts: int | None = None
     pools: int | None = None
     passes: tuple[ConcatPass, ...] | None = None
+    launches: tuple[TopkLaunch, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -520,6 +534,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     # `__init__` decides these; the defaults serve builders assembled field by
     # field, as tests do.
     _indexer_fp4 = False
+    # `index_stream.prefill_topk_fp4` where FP4 prefill rows go to it.
+    _prefill_topk_fp4 = None
     mtp_keeps_selection = False
     kv_format = None
     # True or False once decided; None until the first prefill.
@@ -1104,6 +1120,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # first `capacity` elements: their bands, and the mono indexer's
             # ILOG sized off them, stay a decode plane's.
             fp4_prefill = self._fp4_prefill_plane_capacity()
+            self._prefill_topk_fp4 = self._resolve_prefill_topk_fp4()
+            if self._prefill_topk_fp4 is not None:
+                fp4_prefill = self._prefill_topk_capacity(fp4_prefill)
+                if pd_producer_configured(config):
+                    # Prefill only: a decode step it might still run takes more
+                    # bands, one request's rows in each at least.
+                    one = max_seqlen_qo * self._index_decode_width()
+                    capacity = min(capacity, max(fp4_prefill, one))
             if max(capacity, fp4_prefill):
                 plane = LogitsWorkspace(max(capacity, fp4_prefill), self.device)
                 logger.info(
@@ -3769,6 +3793,64 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         rows = cdiv(self.max_num_batched_tokens, get_pcp_world_size())
         return plane_capacity(rows, self.model_runner.config.max_model_len)
 
+    def _resolve_prefill_topk_fp4(self):
+        """`index_stream.prefill_topk_fp4` where FP4 prefill rows go to it
+        (`ATOM_INDEX_SCORE_TOPK_PREFILL`): it takes a row's top-k as it scores the
+        row and leaves no logits. Else None, and if the switch asked, why."""
+        if not (self._indexer_fp4 and envs.ATOM_INDEX_SCORE_TOPK_PREFILL):
+            return None
+        from atom.model_ops.index_stream import prefill_topk_fp4
+
+        config = self.model_runner.config
+        if self.dcp_world_size > 1:
+            why = "DCP ranks score keys they gather every step"
+        elif config.tensor_parallel_size > 1:
+            why = "TP ranks need equal logits in one order"
+        elif config.index_cache_layout != MFMA:
+            why = f"index layout {config.index_cache_layout}, not {MFMA}"
+        else:
+            why = prefill_topk_fp4.config_refusal(
+                self.index_n_heads,
+                config.hf_config.index_head_dim,
+                self.index_topk,
+                self.model_runner.block_size,
+            )
+        if why is not None:
+            logger.warning(
+                "ATOM_INDEX_SCORE_TOPK_PREFILL: AITER scores the FP4 prefill: %s", why
+            )
+            return None
+        logger.info("FP4 prefill index rows are scored and selected with no logits")
+        return prefill_topk_fp4
+
+    def _prefill_topk_capacity(self, plane: int) -> int:
+        """fp32 elements of the FP4 prefill's plane where `prefill_topk_fp4` takes
+        a step's rows: what one launch of them works in, not the logits' `plane`,
+        which bounds it. A step too small for it still has its logits in bands, so
+        at least a row of the model length."""
+        requests = min(self.max_bs, _TOPK_LAUNCH_REQUESTS)
+        launch = self._prefill_topk_fp4.workspace_elements(
+            self.max_num_batched_tokens, requests
+        )
+        return min(plane, max(launch, self.model_runner.config.max_model_len))
+
+    def _plan_topk_launches(self, row_cu, row_ends, width) -> tuple[TopkLaunch, ...]:
+        """The launches of `prefill_topk_fp4` for a step's rows (request b's from
+        `row_cu[b]` on), none for a step they would not make faster. Bands of logits
+        are as wide as the longest row, `width`, so a step's cost there goes by that
+        area: few keys in all with one long request among them still take many bands."""
+        kernels, rows = self._prefill_topk_fp4, len(row_ends)
+        if rows < kernels.MIN_ROWS or rows * width < kernels.MIN_WORK:
+            return ()
+        return topk_launches(
+            row_cu,
+            row_ends,
+            self.index_prefill_logits_workspace.capacity,
+            kernels.BLOCK_ROWS,
+            kernels.MAX_REQUESTS,
+            kernels.workspace_elements,
+        )
+
     def _plan_concat_passes(self, bs, row_ends, pcp_split, has_cached, group, prefix):
         """The FP8 prefill's passes over the ``prefix`` set's requests (under PCP
         this rank's rows) and its rows' packed offsets, on the host."""
@@ -3956,11 +4038,16 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             passes = self._plan_concat_passes(
                 bs, row_ends, pcp_split, has_cached, group, prefix
             )
+        width, launches = max(int(row_ends.max(initial=0)), 1), ()
+        if self._prefill_topk_fp4 is not None and not pcp_split:
+            row_cu = var[f"{prefix}cu_seqlens_q"].np[: bs + 1]
+            launches = self._plan_topk_launches(row_cu, row_ends, width)
         return StagedIndexRows(
             rows,
-            max(int(row_ends.max(initial=0)), 1),
+            width,
             query_starts=query_starts,
             passes=passes,
+            launches=launches,
         )
 
     def _finish_prefill_index_rows(
@@ -4027,6 +4114,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             cu_seqlens_q,
             attn_metadata.max_seqlen_q,
             split,
+            staged.launches,
         )
 
     def _prefill_fp4_rows(
@@ -4037,24 +4125,31 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         cu_seqlens_q,
         max_seqlen_q,
         split,
+        launches=(),
     ) -> IndexRows:
         """FP4 prefill rows to `ends`, a request's rows scored together over
-        its block-table row -- DCP's indexer table under DCP."""
+        its block-table row -- DCP's indexer table under DCP -- in bands of the
+        plane, or in `launches` that leave no logits there."""
         tables = (
             attn_metadata.dcp_indexer_fp4_block_tables
             if self.dcp_world_size > 1
             else attn_metadata.block_tables
         )
-        return fp4_rows(
+        rows = (
             ends,
             width,
             self.index_prefill_logits_workspace,
             Fp4MqaRaggedMetadata(cu_seqlens_q, max_seqlen_q, tables),
+        )
+        banded = functools.partial(
+            fp4_rows,
+            *rows,
             heads=self.index_n_heads,
             page_size=self.model_runner.block_size,
             split=split,
             layout=self.model_runner.config.index_cache_layout,
         )
+        return topk_rows(*rows, launches, banded) if launches else banded()
 
     @staticmethod
     def _pool_row_slices(running_bs: int, rows: int):

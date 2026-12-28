@@ -1311,9 +1311,12 @@ class ModelRunner:
 
             dsa_fold.install(self.device)
         if envs.ATOM_INDEX_SCORE_TOPK_PREFILL:
-            from atom.model_ops.index_stream import prefill_topk
+            from atom.model_ops.index_stream import prefill_topk, prefill_topk_fp4
+            from atom.model_ops.sparse_indexer_fp4 import sparse_indexer_fp4_enabled
 
-            prefill_topk.install(self.device)
+            # A server keeps one index: FP8 keys and FP4 ones each have their launches.
+            fp4 = sparse_indexer_fp4_enabled(config.index_cache_dtype, hf_config)
+            (prefill_topk_fp4 if fp4 else prefill_topk).install(self.device)
         if envs.ATOM_INDEX_TOPK_BYLEN:
             from atom.model_ops.indexer import topk_bylen
 

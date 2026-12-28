@@ -6,6 +6,8 @@
 them. The attention builder binds the first and publishes the second once a
 step (`attn_metadata.index_rows`); a model reads both and computes neither."""
 
+import functools
+from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
 
 import torch
@@ -19,7 +21,7 @@ from atom.model_ops.sparse_indexer_chunk import (
 )
 
 from .layout import MFMA, NATURAL, PRESHUFFLE
-from .workspace import ConcatKeyWorkspace, ConcatPass
+from .workspace import ConcatKeyWorkspace, ConcatPass, TopkLaunch
 
 # ATOM shares a TABLE schedule across V4 layers only for short decode groups.
 # Longer groups keep the config-selected mode; this is not a prefill detector.
@@ -112,6 +114,16 @@ class RowSplit(NamedTuple):
         return self.slot // self.stride if self.stride else 0
 
 
+class TopkRows(NamedTuple):
+    """The rows of one `TopkLaunch` as `index_stream.prefill_topk_fp4` reads them:
+    a table row and a first row for each of its requests, a bound for each row."""
+
+    launch: TopkLaunch
+    block_tables: torch.Tensor
+    query_start_loc: torch.Tensor
+    row_ends: torch.Tensor
+
+
 class IndexRows(NamedTuple):
     """A step's index query rows. Row r sees columns `[0, row_ends[r])` of its
     request's keys and is scored in one of `bands` (row ranges) into a
@@ -129,7 +141,12 @@ class IndexRows(NamedTuple):
     and scored in the key workspace (`ConcatPass`), each with its own bands.
     `split`: the bands are this rank's rows alone (`RowSplit`).
     `workspace`: the plane the bands were cut to (`LogitsWorkspace`, or one
-    that also packs); None, a plane allocated as the rows are scored."""
+    that also packs); None, a plane allocated as the rows are scored.
+
+    `launches`: FP4 prefill rows whose top-k is taken as they are scored, all in
+    these launches (`topk_rows`), which work in `workspace` and leave no logits.
+    There are no `bands` then; `banded()` is the same rows cut into them, for a
+    layer the launches do not serve."""
 
     row_ends: torch.Tensor
     width: int
@@ -142,6 +159,8 @@ class IndexRows(NamedTuple):
     next_n: int = 1
     workspace: LogitsWorkspace | None = None
     passes: tuple[ConcatPass, ...] | None = None
+    launches: tuple[TopkRows, ...] = ()
+    banded: Callable[[], "IndexRows"] | None = None
 
     @property
     def out_rows(self) -> int:
@@ -382,4 +401,33 @@ def fp4_rows(
         fp4_bands=tuple(launches),
         packed_offsets=packed_offsets,
         workspace=workspace,
+    )
+
+
+def topk_rows(
+    row_ends, width, workspace, sequences: Fp4MqaRaggedMetadata, launches, banded
+) -> IndexRows:
+    """Every FP4 prefill row in one of `launches` (`topk_launches`), a sequence's
+    together (`sequences`). `banded` makes the same rows for a plane of logits
+    (`fp4_rows`): asked for by the first layer that needs them, kept for the next."""
+    rows = row_ends.shape[0]
+    taken = []
+    for launch in launches:
+        band = sequences.band(launch.first, launch.end - launch.first, rows)
+        taken.append(
+            TopkRows(
+                launch,
+                band.block_tables[launch.lo : launch.hi],
+                band.query_start_loc[launch.lo : launch.hi + 1],
+                row_ends[launch.first : launch.end],
+            )
+        )
+    return IndexRows(
+        row_ends,
+        width,
+        (),
+        RowSplit.of(rows),
+        workspace=workspace,
+        launches=tuple(taken),
+        banded=functools.cache(banded),
     )
