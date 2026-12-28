@@ -286,16 +286,29 @@ _DRAFT_KV_WRITE_SLOTS_BLOCK = 256
 def _mla_draft_kv_write_slots_kernel(
     kv_indices_ptr,
     kv_indptr_ptr,
+    context_lens_ptr,
     out_ptr,
     num_rows,
     num_real_rows,
+    dcp_world_size,
+    dcp_rank,
+    cp_kv_cache_interleave_size,
+    IS_DCP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """``out[r] = kv_indices[kv_indptr[r + 1] - 1]`` for a real row, -1 (no KV
-    write) for a pad row from ``num_real_rows`` on."""
+    write) for a pad row from ``num_real_rows`` on. Under DCP (``IS_DCP``) a
+    real row whose newest token, at ``context_lens[r] - 1``, another rank
+    owns gets -1 too."""
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = rows < num_rows
     real = live & (rows < num_real_rows)
+    if IS_DCP:
+        ctx = tl.load(context_lens_ptr + rows, mask=real, other=1)
+        owner = ((ctx - 1) // cp_kv_cache_interleave_size) % dcp_world_size
+        # A row this rank does not own may hold no local token at all, so its
+        # `kv_indptr` entry is never read.
+        real = real & (owner == dcp_rank)
     end = tl.load(kv_indptr_ptr + 1 + rows, mask=real, other=1)
     slot = tl.load(kv_indices_ptr + (end - 1), mask=real, other=-1)
     tl.store(out_ptr + rows, slot, mask=live)
@@ -311,31 +324,47 @@ def mla_draft_kv_write_slots(
     kv_indices: torch.Tensor,
     kv_indptr: torch.Tensor,
     out: torch.Tensor,
-    num_rows: int,
+    num_real_rows: int,
+    *,
+    context_lens: torch.Tensor | None = None,
+    dcp_world_size: int = 1,
+    dcp_rank: int = 0,
+    cp_kv_cache_interleave_size: int = 1,
 ) -> torch.Tensor:
-    """KV slot of each row's newest token, written to `out`: the last entry of
-    the row's `kv_indices` range, `kv_indices[kv_indptr[row + 1] - 1]`, as a
-    page-size-1 MLA cache addresses tokens. Rows from `num_rows` on are
-    padding and get -1, which the cache kernels skip.
+    """KV slot of each row's newest token, written to `out` in one launch: the
+    last entry of the row's `kv_indices` range,
+    `kv_indices[kv_indptr[row + 1] - 1]`, as a page-size-1 MLA cache
+    addresses tokens. Rows from `num_real_rows` on are padding and get -1,
+    which the cache kernels skip.
+
+    Under DCP (`dcp_world_size > 1`) a rank holds only the tokens it owns and
+    its `kv_indptr` grew for those alone, so a row writes its slot only on the
+    rank owning the token at `context_lens - 1`, rank
+    `((context_lens - 1) // cp_kv_cache_interleave_size) % dcp_world_size`
+    (interleave 1: round-robin), and -1 on every other rank.
 
     `draft_kv_write_slots` (GDN, MHA) reads the slot off `context_lens` and
     the block table instead; here that is not the same slot: the drafter
     rebases `kv_indptr` by each sequence's rejected tokens and leaves
     `context_lens` at the verify window's end.
-
-    On the GPU one launch; elsewhere (CPU tests) the same arithmetic in torch.
     """
-    rows = out.shape[0]
-    if out.is_cuda:
-        if rows:
-            block = _DRAFT_KV_WRITE_SLOTS_BLOCK
-            _mla_draft_kv_write_slots_launch[((rows + block - 1) // block,)](
-                kv_indices, kv_indptr, out, rows, num_rows, BLOCK=block
-            )
-    else:
-        ends = kv_indptr[1 : num_rows + 1].to(torch.int64) - 1
-        out[:num_rows] = kv_indices[ends].to(out.dtype)
-        out[num_rows:] = -1
+    num_rows = out.shape[0]
+    if num_rows:
+        is_dcp = dcp_world_size > 1
+        block = _DRAFT_KV_WRITE_SLOTS_BLOCK
+        _mla_draft_kv_write_slots_launch[((num_rows + block - 1) // block,)](
+            kv_indices,
+            kv_indptr,
+            context_lens if is_dcp else kv_indptr,  # unread without DCP
+            out,
+            num_rows,
+            num_real_rows,
+            dcp_world_size,
+            dcp_rank,
+            cp_kv_cache_interleave_size,
+            IS_DCP=is_dcp,
+            BLOCK=block,
+        )
     return out
 
 

@@ -4,7 +4,8 @@
 """An MLA mid-step's draft KV write slots in one launch
 (`mla_draft_kv_write_slots`) against the eager derivation it replaced in
 `EagleProposer._propose`: each real row's slot is the last entry of its flat
-`kv_indices` range, a pad row's -1."""
+`kv_indices` range, a pad row's -1, and under DCP -1 on a rank that does not
+own the row's newest token."""
 
 import pytest
 import torch
@@ -91,3 +92,61 @@ def test_slots_launch_through_fast_launch_and_compile_once():
     torch.cuda.synchronize()
     assert again == []
     assert _compiled(_mla_draft_kv_write_slots_kernel) == compiled
+
+
+def _dcp_batch(num_rows: int, dcp_world_size: int, dcp_rank: int, interleave_size: int):
+    """One DCP rank's flat-KV metadata: each row's global context length and,
+    off it, the rank's local tokens (those at `t` with
+    `(t // interleave_size) % dcp_world_size == dcp_rank`), laid out as the
+    rank's `kv_indptr`. A row may hold no local token at all."""
+    gen = torch.Generator().manual_seed(num_rows * 31 + dcp_rank)
+    context_lens = torch.randint(1, 70, (num_rows,), generator=gen, dtype=torch.int32)
+    tokens = torch.arange(int(context_lens.max()))
+    on_rank = (tokens // interleave_size) % dcp_world_size == dcp_rank
+    num_local = torch.stack([on_rank[: int(n)].sum() for n in context_lens])
+    kv_indptr = torch.zeros(num_rows + 1, dtype=torch.int32)
+    kv_indptr[1:] = num_local.cumsum(0)
+    total = int(kv_indptr[-1])
+    kv_indices = (torch.randperm(total + 8, generator=gen) + 1_000_000).to(torch.int32)
+    return kv_indices.cuda(), kv_indptr.cuda(), context_lens.cuda()
+
+
+@pytest.mark.parametrize("interleave_size", [1, 16])
+@pytest.mark.parametrize("dcp_rank", [0, 1])
+@pytest.mark.parametrize(
+    "num_real_rows, num_rows", [(0, 4), (1, 1), (3, 4), (250, 256), (290, 300)]
+)
+def test_dcp2_slots_are_written_on_the_owner_rank_only(
+    num_real_rows, num_rows, dcp_rank, interleave_size
+):
+    """DCP2: a real row writes its slot on the rank owning the token at
+    `context_lens - 1` and -1 on the other; a pad row -1 on both, as the
+    drafter's eager derivation did. `num_real_rows` 0 is a dummy run."""
+    dcp_world_size = 2
+    kv_indices, kv_indptr, context_lens = _dcp_batch(
+        num_rows, dcp_world_size, dcp_rank, interleave_size
+    )
+    buffer = torch.full((num_rows + 5,), UNTOUCHED, dtype=torch.int64, device="cuda")
+    expected = buffer.clone()
+    owned = ((context_lens - 1) // interleave_size) % dcp_world_size == dcp_rank
+    raw_slots = kv_indices[(kv_indptr[1:] - 1).long()].to(torch.int64)
+    expected[:num_rows] = torch.where(owned, raw_slots, -1)
+    expected[num_real_rows:num_rows] = -1
+
+    out = mla_draft_kv_write_slots(
+        kv_indices,
+        kv_indptr,
+        buffer[:num_rows],
+        num_real_rows,
+        context_lens=context_lens,
+        dcp_world_size=dcp_world_size,
+        dcp_rank=dcp_rank,
+        cp_kv_cache_interleave_size=interleave_size,
+    )
+
+    assert out.data_ptr() == buffer.data_ptr()
+    torch.testing.assert_close(buffer, expected, atol=0, rtol=0)
+    assert (buffer[num_rows:] == UNTOUCHED).all()
+    # This rank writes exactly the real rows it owns.
+    if num_real_rows:
+        assert (buffer[:num_real_rows] != -1).sum() == owned[:num_real_rows].sum()

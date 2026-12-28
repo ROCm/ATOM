@@ -165,6 +165,12 @@ def _pack(logits, vocab_start_idx: int, sampling, vocab_size: int) -> torch.Tens
 _ARGMAX_GATHER_BLOCK_ROW = 64
 
 
+@triton.jit
+def _is_nan_fp32(x):
+    """NaN test on fp32 by its bits: exponent all ones, mantissa non-zero."""
+    return (x.to(tl.int32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+
+
 # `num_rows` only bounds the mask and scales the offsets: one compile serves
 # every row count, so a serving step at a new batch size compiles nothing.
 @triton.jit(do_not_specialize=["num_rows"])
@@ -187,12 +193,12 @@ def _argmax_gather_kernel(
     mask = rows < num_rows
     best = tl.load(pairs_ptr + rows * 2, mask=mask, other=0.0)
     best_id = tl.load(pairs_ptr + rows * 2 + 1, mask=mask, other=0.0)
-    best_nan = best != best  # noqa: PLR0124 -- NaN test in Triton
+    best_nan = _is_nan_fp32(best)
     for j in tl.static_range(1, NUM_J):
         base = pairs_ptr + (j * num_rows + rows) * 2
         val = tl.load(base, mask=mask, other=0.0)
         idx = tl.load(base + 1, mask=mask, other=0.0)
-        val_nan = val != val  # noqa: PLR0124
+        val_nan = _is_nan_fp32(val)
         # strict `>`: an equal value keeps the lower j
         take = (~best_nan) & (val_nan | (val > best))
         best = tl.where(take, val, best)

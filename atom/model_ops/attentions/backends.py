@@ -263,9 +263,7 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         Returns per-forward metadata the caller installs on `attn_metadata`;
         `{}` when the backend mutates it in place. A returned `slot_mapping` is
         each row's KV write slot for the step's draft token, `PAD_SLOT_ID` on
-        every row from `bs` on, and is installed as it is. A flat-KV backend
-        that returns none leaves the slots to `EagleProposer._propose` (MLA
-        under DCP).
+        every row from `bs` on, and is installed as it is.
         """
         raise NotImplementedError
 

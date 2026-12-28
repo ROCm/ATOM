@@ -1547,7 +1547,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             given, and ``context_lens += 1`` when ``update_context_lens`` is set.
 
         Returns the step's draft KV write slots under ``slot_mapping`` (-1 on
-        a pad row; ``_draft_kv_write_slots``), except under DCP.
+        a pad row, and under DCP on a row another rank owns;
+        ``_draft_kv_write_slots``).
 
         ``fuse_mtp_decode_position_update`` makes EagleProposer route the
         per-step position/context bumps through here instead of launching them
@@ -1643,9 +1644,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if dcp_local_rebuild:
             # qlen==1 local decode: full build (not cprr; is_cp_round_robin=False),
             # over the just-rebuilt LOCAL kv_indptr / kv_last_page_lens.
-            return self.set_mla_persistent_worker_buffers(
+            result = self.set_mla_persistent_worker_buffers(
                 running_bs, 1, only_update=False, num_reject_tokens=None
             )
+            result["slot_mapping"] = self._draft_kv_write_slots(
+                bs, running_bs, kv_indptr
+            )
+            return result
         if self.is_sparse:
             # The MTP draft's single sparse block reads sparse_kv_indptr, but it
             # reuses the TARGET's work_info buffer, which was built dense. The
@@ -1698,31 +1703,36 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             result = self.set_mla_persistent_worker_buffers(
                 bs, max_seqlen_q, only_update, num_reject_tokens
             )
-        slot_mapping = self._draft_kv_write_slots(bs, running_bs)
-        if slot_mapping is not None:
-            result["slot_mapping"] = slot_mapping
+        result["slot_mapping"] = self._draft_kv_write_slots(bs, running_bs, kv_indptr)
         return result
 
-    def _draft_kv_write_slots(self, bs: int, running_bs: int) -> torch.Tensor | None:
+    def _draft_kv_write_slots(
+        self, bs: int, running_bs: int, kv_indptr: torch.Tensor
+    ) -> torch.Tensor:
         """Where each of the step's `running_bs` rows writes its draft token's
-        KV: `mla_draft_kv_write_slots` over the `kv_indices` / `kv_indptr` this
-        step just advanced, into the step's `slot_mapping` rows, -1 on a pad row.
+        KV: `mla_draft_kv_write_slots` over the `kv_indices` / `kv_indptr`
+        (the step's `running_bs + 1` entries) this step just advanced, into
+        the step's `slot_mapping` rows, -1 on a pad row.
 
-        None under DCP: a rank holds only the tokens it owns, its `kv_indptr`
-        grew for those alone, and a last index would aim the draft at a stale
-        slot. `EagleProposer._propose` derives that rank's slots itself.
+        Under DCP a rank holds only the tokens it owns and its `kv_indptr`
+        grew for those alone: a row's slot is written on the rank owning the
+        token at `context_lens - 1` (as this step bumped it), -1 on the
+        others.
         """
-        if self.dcp_world_size > 1:
-            return None
         var = self.model_runner.forward_vars
         # A dummy run writes nowhere: a warmup's rows are fabricated, and an
         # idle rank's are padding (`draft_kv_write_slots` callers do the same).
         dummy = get_forward_context().context.is_dummy_run
+        is_dcp = self.dcp_world_size > 1
         return mla_draft_kv_write_slots(
             var["kv_indices"].gpu,
-            var["kv_indptr"].gpu[: running_bs + 1],
+            kv_indptr,
             var["slot_mapping"].gpu[:running_bs],
             0 if dummy else bs,
+            context_lens=var["context_lens"].gpu[:running_bs] if is_dcp else None,
+            dcp_world_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )
 
     def sub_pool_specs(self) -> list[SubPoolSpec]:

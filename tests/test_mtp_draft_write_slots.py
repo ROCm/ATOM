@@ -5,14 +5,16 @@
 step 0 hands the mid-steps.
 
 The slots: an MLA builder returns them from ``prepare_mtp_decode``
-(``AiterMLAMetadataBuilder._draft_kv_write_slots``), -1 on a pad row, except
-under DCP, where a rank holds only the tokens it owns and
-``EagleProposer._propose`` derives them. The positions: the real
+(``AiterMLAMetadataBuilder._draft_kv_write_slots``), -1 on a pad row, and
+under DCP -1 on a row whose newest token another rank owns; Qwen4-exp's
+builder blanks its pad rows before its pools exist. The positions: the real
 ``_enter_decode_metadata`` with serving inputs (selected into the mid-step's
 staged buffer) and with warmup inputs (whose positions already are that
 buffer). On a host without a usable AITER (the CPU job) the modules load
-against its stand-ins; the slot arithmetic then runs in torch, the same as the
-GPU launch (tests/gpu/test_mla_draft_kv_write_slots.py).
+against its stand-ins. The slot launch is stubbed here with the kernel's
+arithmetic in torch, as the other launches are; the kernel itself is checked
+against the drafter's eager derivation in
+tests/gpu/test_mla_draft_kv_write_slots.py.
 """
 
 from __future__ import annotations
@@ -33,8 +35,55 @@ def m():
     with atom_without_aiter() as load:
         yield SimpleNamespace(
             aiter_mla=load("atom.model_ops.attentions.aiter_mla"),
+            block_convert=load("atom.utils.block_convert"),
             eagle_proposer=load("atom.spec_decode.eagle_proposer"),
+            qwen4_exp_attn=load("atom.model_ops.attentions.qwen4_exp_attn"),
         )
+
+
+def _draft_kv_write_slots_kernel(
+    kv_indices,
+    kv_indptr,
+    context_lens,
+    out,
+    num_rows,
+    num_real_rows,
+    dcp_world_size,
+    dcp_rank,
+    cp_kv_cache_interleave_size,
+    *,
+    IS_DCP,
+    BLOCK,
+):
+    """`_mla_draft_kv_write_slots_kernel` in torch: a real row's last
+    `kv_indices` entry, -1 on a pad row and, under DCP, on a row whose newest
+    token another rank owns."""
+    writes = torch.arange(num_rows) < num_real_rows
+    if IS_DCP:
+        owner = (
+            (context_lens[:num_rows].long() - 1) // cp_kv_cache_interleave_size
+        ) % dcp_world_size
+        writes &= owner == dcp_rank
+    ends = kv_indptr[1 : num_rows + 1].long() - 1
+    slots = kv_indices[ends.clamp(min=0)].to(out.dtype)
+    out[:num_rows] = torch.where(writes, slots, -1)
+
+
+@pytest.fixture(autouse=True)
+def slot_launch(m, monkeypatch):
+    """The slot launch, stubbed; records each launch's tensors and scalars."""
+    launches = []
+
+    class Launch:
+        def __getitem__(self, grid):
+            def run(*args, **constexprs):
+                launches.append(args)
+                _draft_kv_write_slots_kernel(*args, **constexprs)
+
+            return run
+
+    monkeypatch.setattr(m.block_convert, "_mla_draft_kv_write_slots_launch", Launch())
+    return launches
 
 
 def _buffers(**tensors) -> dict:
@@ -57,14 +106,14 @@ def _flat_kv(num_tokens: list[int], running_bs: int):
     return kv_indices, kv_indptr
 
 
-def _mla_builder(m, var, *, dcp_world_size=1, dcp_rank=0):
+def _mla_builder(m, var, *, dcp_world_size=1, dcp_rank=0, interleave_size=1):
     builder = m.aiter_mla.AiterMLAMetadataBuilder.__new__(
         m.aiter_mla.AiterMLAMetadataBuilder
     )
     builder.model_runner = SimpleNamespace(forward_vars=var)
     builder.dcp_world_size = dcp_world_size
     builder.dcp_rank = dcp_rank
-    builder.cp_kv_cache_interleave_size = 1
+    builder.cp_kv_cache_interleave_size = interleave_size
     return builder
 
 
@@ -80,11 +129,12 @@ def _run_context(monkeypatch, module, *, is_dummy_run=False):
     "num_tokens, running_bs", [([3, 1, 4], 3), ([3, 1, 4], 5), ([2], 4)]
 )
 def test_the_mla_builder_writes_each_rows_last_kv_slot(
-    m, monkeypatch, num_tokens, running_bs
+    m, monkeypatch, slot_launch, num_tokens, running_bs
 ):
     """A real row's slot is the last entry of its `kv_indices` range, a pad
     row's -1 (int64, sign-extended), written into the step's `slot_mapping`
-    rows and returned as those rows; the buffer past them is untouched."""
+    rows and returned as those rows; the buffer past them is untouched. The
+    launch reads the `kv_indptr` view it is handed."""
     bs = len(num_tokens)
     kv_indices, kv_indptr = _flat_kv(num_tokens, running_bs)
     slot_mapping = torch.full((running_bs + 3,), UNTOUCHED, dtype=torch.int64)
@@ -93,8 +143,10 @@ def test_the_mla_builder_writes_each_rows_last_kv_slot(
     )
     _run_context(monkeypatch, m.aiter_mla)
 
-    slots = _mla_builder(m, var)._draft_kv_write_slots(bs, running_bs)
+    slots = _mla_builder(m, var)._draft_kv_write_slots(bs, running_bs, kv_indptr)
 
+    ((_, launched_kv_indptr, *_),) = slot_launch
+    assert launched_kv_indptr is kv_indptr
     assert slots.data_ptr() == slot_mapping.data_ptr()
     assert slots.shape == (running_bs,)
     expected = [int(kv_indices[int(kv_indptr[r + 1]) - 1]) for r in range(bs)]
@@ -112,27 +164,49 @@ def test_a_dummy_run_writes_no_draft_kv(m, monkeypatch):
     )
     _run_context(monkeypatch, m.aiter_mla, is_dummy_run=True)
 
-    _mla_builder(m, var)._draft_kv_write_slots(3, 4)
+    _mla_builder(m, var)._draft_kv_write_slots(3, 4, kv_indptr)
 
     assert slot_mapping.tolist() == [-1] * 4 + [UNTOUCHED] * 2
 
 
+@pytest.mark.parametrize("is_dummy_run", [False, True])
+@pytest.mark.parametrize("interleave_size", [1, 2])
 @pytest.mark.parametrize("dcp_rank", [0, 1])
-def test_an_mla_builder_under_dcp_returns_no_slots(m, monkeypatch, dcp_rank):
+def test_under_dcp2_the_mla_builder_writes_the_slots_its_rank_owns(
+    m, monkeypatch, slot_launch, dcp_rank, interleave_size, is_dummy_run
+):
     """Under DCP a rank's `kv_indptr` grew only for the tokens it owns, so the
-    last index is a stale slot on the others: the builder leaves the slots to
-    the drafter and writes none."""
-    kv_indices, kv_indptr = _flat_kv([3, 1, 4], 4)
-    slot_mapping = torch.full((4,), UNTOUCHED, dtype=torch.int64)
+    last index is a stale slot on the others: a row writes its last
+    `kv_indices` entry on the rank owning the token at `context_lens - 1`,
+    `((ctx - 1) // interleave) % 2`, and -1 on the other; a pad row and a
+    dummy run's rows -1 on both."""
+    kv_indices, kv_indptr = _flat_kv([3, 1, 4, 2], 5)
+    context_lens = torch.tensor([7, 8, 3, 6, 1], dtype=torch.int32)
+    slot_mapping = torch.full((6,), UNTOUCHED, dtype=torch.int64)
     var = _buffers(
-        kv_indices=kv_indices, kv_indptr=kv_indptr, slot_mapping=slot_mapping
+        kv_indices=kv_indices,
+        kv_indptr=kv_indptr,
+        slot_mapping=slot_mapping,
+        context_lens=context_lens,
     )
-    _run_context(monkeypatch, m.aiter_mla)
+    _run_context(monkeypatch, m.aiter_mla, is_dummy_run=is_dummy_run)
+    builder = _mla_builder(
+        m, var, dcp_world_size=2, dcp_rank=dcp_rank, interleave_size=interleave_size
+    )
 
-    builder = _mla_builder(m, var, dcp_world_size=2, dcp_rank=dcp_rank)
+    slots = builder._draft_kv_write_slots(4, 5, kv_indptr)
 
-    assert builder._draft_kv_write_slots(3, 4) is None
-    assert slot_mapping.tolist() == [UNTOUCHED] * 4
+    assert slots.data_ptr() == slot_mapping.data_ptr()
+    ((_, _, launched_context_lens, *_),) = slot_launch
+    assert launched_context_lens.data_ptr() == context_lens.data_ptr()
+    owners = [((c - 1) // interleave_size) % 2 for c in context_lens.tolist()[:4]]
+    expected = [
+        int(kv_indices[int(kv_indptr[r + 1]) - 1]) if owner == dcp_rank else -1
+        for r, owner in enumerate(owners)
+    ]
+    if is_dummy_run:
+        expected = [-1] * 4
+    assert slot_mapping.tolist() == expected + [-1, UNTOUCHED]
 
 
 def _advance_kv_indptr(
@@ -225,6 +299,71 @@ def test_the_mla_builder_writes_the_slots_after_advancing_the_kv_layout(m, monke
     assert positions.tolist() == [41, 51, 31, 1]
 
 
+@pytest.mark.parametrize("dcp_rank", [0, 1])
+def test_under_dcp2_the_mla_builder_reads_the_slots_off_the_local_layout(
+    m, monkeypatch, dcp_rank
+):
+    """Through the real `prepare_mtp_decode` at DCP2 (dense): the step bumps
+    `context_lens`, rebuilds this rank's `kv_indptr` from its local token
+    counts and `kv_indices` from its block table, and only then reads the
+    slots, on the return that skips the dense persistent build. The rank
+    owning a row's newest token writes that token's local slot (the last of
+    the row's local tokens), the other rank -1, a pad row -1 on both."""
+    bs, running_bs = 3, 4
+    context_lens = [5, 6, 4]  # before the step's bump; 6, 7, 5 after it
+    max_ctx = max(context_lens) + 1
+    block_tables = torch.arange(running_bs * max_ctx, dtype=torch.int32).view(
+        running_bs, max_ctx
+    )
+    block_tables = block_tables * 10 + 1_000
+    kv_indptr = torch.zeros(running_bs + 1, dtype=torch.int32)
+    kv_indptr[bs + 1 :] = 999  # a stale pad entry
+    slot_mapping = torch.full((running_bs + 2,), UNTOUCHED, dtype=torch.int64)
+    positions = torch.tensor([40, 50, 30, 0], dtype=torch.int64)
+    var = _buffers(
+        kv_indptr=kv_indptr,
+        cu_seqlens_q=torch.arange(running_bs + 1, dtype=torch.int32),
+        context_lens=torch.tensor(context_lens + [0], dtype=torch.int32),
+        block_tables=block_tables,
+        kv_indices=torch.full((64,), -7, dtype=torch.int32),
+        kv_last_page_lens=torch.zeros(running_bs, dtype=torch.int32),
+        slot_mapping=slot_mapping,
+    )
+    builder = _mla_builder(m, var, dcp_world_size=2, dcp_rank=dcp_rank)
+    builder.is_sparse = False
+    builder.block_size = 1
+    builder.block_ratio = 1
+    builder._publishes_dcp_local_lens = False
+    builder._mtp_fuse_block = 8
+    builder.set_mla_persistent_worker_buffers = lambda *args, **kwargs: {}
+    _run_context(monkeypatch, m.aiter_mla)
+    monkeypatch.setattr(
+        m.aiter_mla,
+        "mtp_prepare_decode_mla_kernel",
+        {(1,): _advance_kv_indptr},
+    )
+    monkeypatch.setattr(m.aiter_mla, "kv_indices_generate_triton", _rebuild_kv_indices)
+
+    out = builder.prepare_mtp_decode(
+        bs,
+        1,
+        max_ctx,
+        positions,
+        update_context_lens=True,
+        positions_out=positions,
+    )
+
+    assert out["slot_mapping"].data_ptr() == slot_mapping.data_ptr()
+    expected = []
+    for r, n in enumerate(context_lens):
+        ctx = n + 1
+        num_local = sum(1 for t in range(ctx) if t % 2 == dcp_rank)
+        owned = (ctx - 1) % 2 == dcp_rank
+        expected.append(int(block_tables[r, num_local - 1]) if owned else -1)
+    assert -1 in expected and any(s != -1 for s in expected)
+    assert slot_mapping.tolist() == expected + [-1, UNTOUCHED, UNTOUCHED]
+
+
 # --- the drafter: `_propose` and `_enter_decode_metadata` ---------------------
 
 _HIDDEN = 4
@@ -286,7 +425,7 @@ _FORWARD = SimpleNamespace()
 def _mla_prepare_mtp_decode(builder, var):
     """`AiterMLAMetadataBuilder.prepare_mtp_decode` without its kernels: the
     fused position / length bump and `kv_indptr += cu_seqlens_q`, then the
-    real `_draft_kv_write_slots`."""
+    real `_draft_kv_write_slots` (the DCP rule included)."""
 
     def prepare(bs, max_seqlen_q, max_seqlen_k, positions, **kwargs):
         running_bs = positions.shape[-1]
@@ -300,8 +439,10 @@ def _mla_prepare_mtp_decode(builder, var):
             var["context_lens"].gpu[:running_bs] += 1
         if kwargs.get("positions_out") is not None:
             kwargs["positions_out"] += 1
-        slots = builder._draft_kv_write_slots(bs, running_bs)
-        return {} if slots is None else {"slot_mapping": slots}
+        slots = builder._draft_kv_write_slots(
+            bs, running_bs, kv_indptr[: running_bs + 1]
+        )
+        return {"slot_mapping": slots}
 
     return prepare
 
@@ -374,10 +515,10 @@ def test_a_mid_step_writes_each_draft_token_where_its_rank_holds_it(
     m, monkeypatch, dcp_world_size, dcp_rank
 ):
     """Three sequences on four rows (one pad row), verify width 2, the second
-    rejecting one token. Without DCP each row writes the last slot of its
-    rebased KV range (the builder's slots, installed as they are); under DCP
-    only the rank owning the token at `context_lens - 1` writes it, the others
-    -1, and a pad row writes nowhere on any rank."""
+    rejecting one token. Each row writes the last slot of its rebased KV range
+    (the builder's slots, installed as they are); under DCP only on the rank
+    owning the token at `context_lens - 1`, the others -1, and a pad row
+    writes nowhere on any rank."""
     scheduled_bs, running_bs, width = 3, 4, 2
     num_tokens = scheduled_bs * width
     context_lens = [5, 7, 4]
@@ -490,3 +631,30 @@ def test_the_draft_warmup_replays_step_0_on_its_own_positions_buffer(m, monkeypa
     assert positions.data_ptr() != staged.data_ptr()
     assert positions.tolist() == [5, 5, 5]
     assert staged.tolist() == [5, 7, 4]
+
+
+@pytest.mark.parametrize("running_bs", [3, 5])
+def test_qwen4_exp_blanks_its_pad_rows_before_its_pools_exist(m, running_bs):
+    """Allocation profiling runs the draft steps before the QSA pools exist
+    (no `qsa_arena`): the builder hands back the step's `slot_mapping` rows,
+    -1 on a pad row, the real rows and the buffer past them as they were."""
+    bs = 3
+    slot_mapping = torch.arange(10, 18, dtype=torch.int64)
+    builder = object.__new__(m.qwen4_exp_attn.Qwen4ExpMetadataBuilder)
+    builder.model_runner = SimpleNamespace(
+        forward_vars=_buffers(slot_mapping=slot_mapping)
+    )
+    builder._refreshed_flydsl_plan = lambda var, running_bs: "plan"
+
+    out = builder.prepare_mtp_decode(
+        bs, 1, 16, torch.zeros(running_bs, dtype=torch.int64)
+    )
+
+    assert out["slot_mapping"].data_ptr() == slot_mapping.data_ptr()
+    assert out["slot_mapping"].shape == (running_bs,)
+    assert out["qsa_metadata"] is None
+    assert slot_mapping.tolist() == (
+        list(range(10, 10 + bs))
+        + [-1] * (running_bs - bs)
+        + list(range(10 + running_bs, 18))
+    )
