@@ -10,11 +10,10 @@ the preload starts at the runner's bind, before its first step's
 ``prepare``: the plan's keys at each decode graph's step (``graph_steps``).
 A start whose entries are on disk loads them without a trace. A key the
 preloader does not hold (an eager width, a failed build) makes its step
-build at its prepare, as without it; ``ATOM_MONO_AOT_PRELOAD=0`` builds
-every step there.
+build at its prepare, as without it.
 """
 
-from atom.models.kimi_k3.mono.config import MAX_QLEN
+from atom.models.kimi_k3.mono.plan import qlen_refusal
 from atom.mono.runtime import aot_keys
 
 # the modules registering the runner's key types (``kernels.builds``): K1's,
@@ -25,26 +24,17 @@ BUILDERS = (
     "atom.mono.dsa_indexer.kernel",
 )
 
-# the sources its builds' JIT keys carry: K3's (``sources.SOURCES``) and the
-# DSA indexer's (``dsa_indexer.build.SOURCE_PATHS``)
-SOURCE_PATHS = ("mono", "models/kimi_k3/mono", "model_ops/indexer/layout.py")
-
-# the variables the sources read beyond ``ROCM_PATH`` and the poll spacing,
-# which aiter's cache keys by name
-# (tests/compile_only/test_mono_runner_aot_builders.py)
-ENV = ()
-
-KERNELS = aot_keys.step_kernels(
-    "Kimi-K3 mono", "atom_k3_mono_runner", SOURCE_PATHS, BUILDERS, ENV
-)
+# filed under the files the builders import (``aot_keys.step_kernels``)
+KERNELS = aot_keys.step_kernels("Kimi-K3 mono", "atom_k3_mono_runner", BUILDERS)
 
 
 def graph_steps(config, max_rows: int) -> list[tuple[int, int]]:
     """The decode graphs' steps within ``max_rows``, as ``plan.step_shape``
-    names them -- ``(rows, query length)``: a verify's draft tokens and one
-    a request, else one (``aot_keys.request_rows``)."""
-    qlen = aot_keys.request_rows(config)
-    if qlen > MAX_QLEN:
+    names them -- ``(rows, query length)``: a request's tokens
+    (``aot_keys.num_tokens_per_req``) -- none at a query length the kernels
+    have no build for (``plan.qlen_refusal``)."""
+    qlen = aot_keys.num_tokens_per_req(config)
+    if qlen_refusal(qlen):
         return []
     return [(rows, qlen) for rows in aot_keys.graph_rows(config) if rows <= max_rows]
 
@@ -54,8 +44,5 @@ def start(plan, max_rows: int):
     (``aot_keys.start``)."""
     from atom.config import get_current_atom_config
 
-    return aot_keys.start(
-        KERNELS,
-        plan.kernels,
-        lambda: graph_steps(get_current_atom_config(), max_rows),
-    )
+    steps = graph_steps(get_current_atom_config(), max_rows)
+    return aot_keys.start(KERNELS, plan.kernels, steps)

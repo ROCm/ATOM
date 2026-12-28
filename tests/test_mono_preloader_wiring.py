@@ -46,7 +46,7 @@ def _record_step_kernels(monkeypatch, module):
 
 @pytest.mark.parametrize("draft_kv,width", [("bf16", 5), ("fp8", 5), ("bf16", 6)])
 @pytest.mark.parametrize("standalone", [False, True])
-def test_v41_install_starts_a_preloader_for_the_target_and_the_draft(
+def test_v41_install_starts_one_preloader_for_the_target_and_the_draft(
     load, monkeypatch, standalone, draft_kv, width
 ):
     module = load("atom.models.deepseek_v41.mono.dispatch")
@@ -56,14 +56,17 @@ def test_v41_install_starts_a_preloader_for_the_target_and_the_draft(
     def plan(name):
         return lambda *args: SimpleNamespace(name=name, tp=2, dp=1)
 
-    started, takes = [], {}
+    started = []
 
-    def start(plan, config, what, rows=None):
-        started.append((plan.name, what))
-        takes[plan.name] = rows
-        return f"{plan.name} preloader"
+    def start(config, runners):
+        started.append(runners)
+        return "preloader"
 
     monkeypatch.setattr(aot, "start", start)
+    # whether a runner's group can read its model's embedding from the peers
+    monkeypatch.setattr(
+        module, "peer_embedding_fits", lambda model, tp, dp: ("fits", model, tp, dp)
+    )
     monkeypatch.setattr(gfx1250, "enabled", lambda: False)
     monkeypatch.setattr(module, "dp_attention_ranks", lambda config: 1)
     monkeypatch.setattr(module, "_standalone_indexer", lambda *args: standalone)
@@ -83,23 +86,60 @@ def test_v41_install_starts_a_preloader_for_the_target_and_the_draft(
     builder = SimpleNamespace(model_runner=SimpleNamespace(forward_vars=staged))
     draft = SimpleNamespace(block_backbone=None, draft_kv_dtype=draft_kv, block_size=5)
     drafter = SimpleNamespace(model=draft, draft_tokens_per_seq=width)
+    model = object()
     decoder = module.install_mono_decode(
-        object(), object(), drafter, metadata_builder=builder
+        model, object(), drafter, metadata_builder=builder
     )
+    [runners] = started
+    (plan_of, fits, serves), *drafted = runners
+    assert plan_of.name == "target" and fits == ("fits", model, 2, 1)
     # the target's widths the native layers take are not preloaded: at TP2,
     # those from 40 rows with the standalone indexer (``layer_rows_supported``)
-    assert takes["target"](39) and takes["target"](40) == (not standalone)
-    assert decoder.kwargs["preloader"] == "target preloader"
+    assert serves(39) and serves(40) == (not standalone)
+    assert decoder.kwargs["preloader"] == "preloader"
     if draft_kv == "fp8" or width != draft.block_size:
         # its blocks stay on the native path (``draft_blocks_served``): an FP8
         # draft KV, or blocks of other than its ``block_size`` rows (the
         # proposer's ``draft_tokens_per_seq``)
-        assert started == [("target", "V4.1 mono")]
+        assert drafted == []
         assert drafter.model.args[3] is None
         return
-    assert started == [("target", "V4.1 mono"), ("draft", "V4.1 mono draft")]
-    assert takes["draft"] is None
-    assert drafter.model.args[3] == "draft preloader"
+    [(plan_of, fits, serves)] = drafted
+    assert plan_of.name == "draft" and fits == ("fits", draft, 2, 1)
+    assert serves is None
+    # the target's preloader, both runners' keys in it
+    assert drafter.model.args[3] == "preloader"
+
+
+@pytest.mark.parametrize(
+    "draft_kv,num_draft", [("bf16", None), ("bf16", 5), ("fp8", None), ("bf16", 6)]
+)
+def test_v41_draft_takes_on_mono_only_the_blocks_its_preload_holds(
+    load, monkeypatch, draft_kv, num_draft
+):
+    """``MonoDraftModel.block_backbone`` runs a block on the mono kernels
+    exactly where the install preloads the draft's (``draft_blocks_served``):
+    blocks of its ``block_size`` rows a request (``num_draft`` None: that
+    size), a BF16 draft KV."""
+    module = load("atom.models.deepseek_v41.mono.dispatch")
+    monkeypatch.setattr(module, "pass_scheduled_tokens_gpu", lambda rows: rows)
+    native = SimpleNamespace(
+        block_size=5,
+        draft_kv_dtype=draft_kv,
+        block_backbone=lambda ids, positions, num_draft: "native",
+    )
+    draft = module.MonoDraftModel(native, SimpleNamespace(max_rows=40, block_rows=5))
+    draft._mono = SimpleNamespace(
+        ready=lambda rows: True,
+        runner=SimpleNamespace(backbone=lambda ids, positions, scheduled: "mono"),
+    )
+    ids = SimpleNamespace(numel=lambda: 2)
+    width = native.block_size if num_draft is None else num_draft
+    served = module.draft_blocks_served(native, width)
+    assert served == (draft_kv == "bf16" and width == 5)
+    assert draft.block_backbone(ids, None, num_draft) == (
+        "mono" if served else "native"
+    )
 
 
 def test_v41_model_routes_the_rows_its_preload_takes(load):
@@ -134,7 +174,6 @@ def test_v41_runners_keep_their_preloader(load, monkeypatch):
     monkeypatch.setattr(target, "_bind_agreed", lambda self, bind: None)
     # the bind (stubbed) sets it
     monkeypatch.setattr(target, "_eplb_follow", None, raising=False)
-    # the class's own None would hide a store dropped
     made = target(None, None, SimpleNamespace(), None, None, preloader="target")
     assert made.preloader == "target"
     plan = SimpleNamespace(block_rows=5)

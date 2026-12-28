@@ -1,29 +1,31 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The V4.1 runners' preloaded keys (``runner_aot.preload_keys``) in their
-build process (``aot_preload._build_main``), which imports
-``runner_aot.BUILDERS`` and unpickles the keys: a key that does not build
-there makes the runner trace its step where it is created, at every start.
-Checked in processes of their own (here every builder is imported already)
-over the fixture config's target and DSpark draft plans, at the GPU plan
-tests' deployments and every width each runs: ``BUILDERS`` alone register a
-builder for every key type, and every key crosses and names its arguments.
-Needs FlyDSL (the builders' imports); the host tests are in
-tests/test_mono_aot_keys.py."""
+"""The V4.1 runners' preloaded keys (``runner_aot.runner_keys`` at the
+plan's widths, ``StepPlan.widths``) in their build process
+(``aot_preload._build_main``), which imports ``runner_aot.BUILDERS`` and
+unpickles the keys: a key that does not build there makes the runner trace
+its step where it is created, at every start. Checked in processes of their
+own (here every builder is imported already) over the fixture config's
+target and DSpark draft plans, at the GPU plan tests' deployments and every
+width each runs: ``BUILDERS`` alone register a builder for every key type,
+and every key crosses and names its arguments. And the cache holds every
+file the builds import, and builds a key into an empty cache
+(tests/mono_aot_cache_checks.py). Needs FlyDSL (the builders' imports); the
+host tests are in tests/test_mono_aot_keys.py."""
 
 import pickle
-import subprocess
-import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from mono_aot_cache_checks import builds, reached_files, run, sources
 
 from atom.config import get_hf_config
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.models.deepseek_v41.mono import build_plan as bp
 from atom.models.deepseek_v41.mono import runner_aot
+from atom.mono.runtime import aot_keys
 
 FIXTURE = Path(__file__).parents[1] / "models" / "deepseek_v41" / "fixtures"
 
@@ -77,21 +79,17 @@ def _kind(key) -> str:
     return f"{type(key).__module__}.{type(key).__qualname__}"
 
 
-def _run(script: str, *args: str, data: bytes = b"") -> list[str]:
-    """``script`` run in a process of its own: the lines it prints."""
-    done = subprocess.run(
-        [sys.executable, "-c", script, *args],
-        input=data,
-        capture_output=True,
-        timeout=900,
-        check=False,
-    )
-    assert done.returncode == 0, done.stderr.decode()[-4000:]
-    return done.stdout.decode().splitlines()
-
-
 def _widths(plan) -> list[int]:
-    return runner_aot.plan_widths(plan, range(1, plan.max_rows + 1))
+    return plan.widths(range(1, plan.max_rows + 1))
+
+
+def _preloaded(plan, widths) -> list:
+    """The keys ``runner_aot.start`` preloads for ``plan`` at ``widths``,
+    with the peer embedding where its group may read it (TP > 1 without DP
+    attention: ``runner.peer_embedding_fits`` of a bf16 vocab-parallel
+    embedding)."""
+    keys_of = runner_aot.runner_keys(plan, plan.tp > 1 and plan.dp == 1)
+    return aot_keys.step_keys(aot_keys._served(keys_of), widths)
 
 
 @pytest.fixture(scope="module")
@@ -122,9 +120,20 @@ def keys(plans) -> list:
     """The preloaders' keys at every deployment and width, each once."""
     held = {}
     for plan in plans:
-        for key in runner_aot.preload_keys(plan, _widths(plan)):
+        for key in _preloaded(plan, _widths(plan)):
             held.setdefault(key, None)
     return list(held)
+
+
+def test_a_plans_widths_are_the_graph_rows_it_runs(plans):
+    """``StepPlan.widths``: the graph rows within the plan's bound, each
+    once, narrowest first; a DSpark draft's (``block_rows``) whole blocks,
+    the widest step past the bound run at it."""
+    target = next(plan for plan in plans if not plan.block_rows)
+    draft = next(plan for plan in plans if plan.block_rows)
+    rows = [96, 48, 12, 6, 6, 3, 0]
+    assert replace(target, max_rows=48).widths(rows) == [3, 6, 12, 48]
+    assert replace(draft, max_rows=40, block_rows=5).widths(rows) == [5, 10, 40]
 
 
 def test_a_bound_runners_keys_are_preloaded(plans):
@@ -134,7 +143,7 @@ def test_a_bound_runners_keys_are_preloaded(plans):
     preloader's at every width: none is left to build at its first step."""
     for plan in plans:
         widths = _widths(plan)
-        held = set(runner_aot.preload_keys(plan, widths))
+        held = set(_preloaded(plan, widths))
         placed = plan.with_scratch_placed()
         bound = (True, False) if plan.tp > 1 and plan.dp == 1 else (False,)
         for peer in bound:
@@ -151,13 +160,32 @@ def test_the_builders_register_every_key_type(keys):
     # its own (``MonoLmHead.prepare``)
     assert "DraftHeadBuild" in names
     assert not names & {"PicksBuild", "RatioHeadBuild"}
-    assert kinds - set(_run(REGISTERED, *runner_aot.BUILDERS)) == set()
+    assert kinds - set(run(REGISTERED, *runner_aot.BUILDERS)) == set()
 
 
 def test_every_key_crosses_to_the_build_process(keys):
     # last, a frozen key no module registers a builder for (a deployment):
     # the process tells it
     job = {"spec": runner_aot.KERNELS, "keys": [*keys, bp.Deploy(tp=1)]}
-    failed = _run(BUILD_PROCESS, data=pickle.dumps(job))
+    failed = run(BUILD_PROCESS, data=pickle.dumps(job))
     assert failed[:-1] == []
     assert failed[-1:] and failed[-1].startswith("Deploy: TypeError")
+
+
+def test_the_cache_holds_every_file_its_builds_import(keys):
+    """A file the builders or their launchers import outside the cache's
+    sources (``build_key.import_closure``) would let an edit there load the
+    stale entry: the index cache layout (``model_ops/indexer/layout.py``,
+    through ``mono/dsa_indexer/plan.py``) among them."""
+    reached = reached_files(runner_aot.KERNELS, runner_aot.BUILDERS, keys)
+    assert any(f.endswith("model_ops/indexer/layout.py") for f in reached)
+    assert reached - sources(runner_aot.KERNELS) == set()
+
+
+def test_the_cache_builds_a_key_into_an_empty_cache(keys, tmp_path, monkeypatch):
+    """The preloader's build process builds a key (a column gather: seconds);
+    a cache missing a variable its sources read would fail it
+    (test_mono_runner_aot_builders.py)."""
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path))
+    gather = next(key for key in keys if type(key).__name__ == "ColGatherBuild")
+    assert builds(runner_aot.KERNELS, gather)

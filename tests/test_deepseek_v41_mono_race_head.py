@@ -40,6 +40,8 @@ def dispatch(monkeypatch):
             stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
             setattr(stub, cls, object)
             setattr(stub, plan_name, lambda *args: None)
+            if mod == "runner":
+                stub.peer_embedding_fits = lambda model, tp, dp: False
             monkeypatch.setitem(sys.modules, stub.__name__, stub)
         yield load("atom.models.deepseek_v41.mono.dispatch")
 

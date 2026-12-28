@@ -448,6 +448,10 @@ def test_fused_layer_op_forwards_width_and_stride_to_the_kernel_not_its_defaults
     captured = {}
 
     class _FakeKernel:
+        # the build the runner's gated table files it under (``_gate_shared``)
+        build_args = ("fused",)
+        launch = None
+
         def __init__(self, weights, samples, **kwargs):
             captured["weights"] = weights
             captured["samples"] = samples
@@ -483,6 +487,7 @@ def test_fused_layer_op_forwards_width_and_stride_to_the_kernel_not_its_defaults
         runtime,
         18,  # launches_per_step -- the fused runtime's own count (full layers)
         attention_weight=AttentionWeight.FP8_PTPC,
+        gated={},
     )
     assert captured["weights"] is weights
     assert captured["samples"] == 8
@@ -517,6 +522,7 @@ def test_fused_layer_op_forwards_width_and_stride_to_the_kernel_not_its_defaults
             runtime,
             18,
             attention_weight=AttentionWeight.BF16_ABSORB_FP8,
+            gated={},
         )
 
 

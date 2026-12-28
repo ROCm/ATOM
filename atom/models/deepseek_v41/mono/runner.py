@@ -185,8 +185,6 @@ class V41MonoDecodeRunner:
     # (None: not served): served on every rank of the group or on none, their
     # builds the plan's where served (``_with_optional_keys``)
     optional_launches = ("lm_head", "engram", "draft_ctx")
-    # the background build of the plan's keys (``runner_aot``): none
-    preloader = None
     # the embedding read from every rank's vocab shard (``_bind_embedding``);
     # None: the module's own
     embed_peer = None
@@ -591,20 +589,14 @@ class V41MonoDecodeRunner:
 
     def _bind_embedding(self, group) -> None:
         """The model's embedding as one gather from every rank's vocab shard
-        (``PeerEmbedding``) where it is vocab-parallel over this runner's
-        group (TP > 1, no DP attention) with bf16 rows; else, or where the
-        ranks refuse the exchange, the module's own. Collective: every rank
-        reaches it alike."""
-        embed = getattr(self.model, "embed", None)
-        if not (
-            isinstance(embed, VocabParallelEmbedding)
-            and embed.tp_size == self.tp > 1
-            and self.dp == 1
-            and embed.weight.dtype == torch.bfloat16
-        ):
+        (``PeerEmbedding``) where this runner's group can read it so
+        (``peer_embedding_fits``); else, or where the ranks refuse the
+        exchange, the module's own. Collective: every rank reaches it
+        alike."""
+        if not peer_embedding_fits(self.model, self.tp, self.dp):
             return
         try:
-            peer = shared_peer_embedding(embed, group)
+            peer = shared_peer_embedding(self.model.embed, group)
         except MonoUnsupported as why:
             # every rank sees the same refusal (``PeerView`` gathers each
             # rank's): every rank keeps the module's embedding, mono serves on
@@ -1678,6 +1670,22 @@ def engine_deploy(
         confidence_schedule=bool(atom_config.dspark.confidence_schedule),
         block_size=atom_config.kv_cache_block_size,
         ratio_spec=ratio_spec,
+    )
+
+
+def peer_embedding_fits(model, tp: int, dp: int) -> bool:
+    """Whether a runner of ``tp`` TP ranks and ``dp`` DP attention ranks can
+    read ``model``'s embedding as one gather from every rank's vocab shard
+    (``PeerEmbedding``): vocab-parallel over its TP > 1 ranks, no DP
+    attention, bf16 rows. The ranks may still refuse the exchange when the
+    runner binds it (``_bind_embedding``); its preload holds both
+    (``runner_aot.runner_keys``)."""
+    embed = getattr(model, "embed", None)
+    return (
+        isinstance(embed, VocabParallelEmbedding)
+        and embed.tp_size == tp > 1
+        and dp == 1
+        and embed.weight.dtype == torch.bfloat16
     )
 
 

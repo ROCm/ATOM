@@ -11,31 +11,23 @@ A step's build is the bound indexers' (``IndexerRunner.key``), so the
 preload starts at the runner's bind, before its first step's ``prepare``:
 its key at each decode graph's step it serves (``graph_steps``). A start
 whose entries are on disk loads them without a trace. A key the preloader
-does not hold makes its step build at its prepare, as without it;
-``ATOM_MONO_AOT_PRELOAD=0`` builds every step there.
+does not hold makes its step build at its prepare, as without it.
 """
 
-from atom.mono.dsa_indexer.build import SOURCE_PATHS
 from atom.mono.runtime import aot_keys
 
 # the module registering the indexer's key type (``build.IxBuild``)
 BUILDERS = ("atom.mono.dsa_indexer.kernel",)
 
-# the variables the sources read beyond ``ROCM_PATH`` and the poll spacing,
-# which aiter's cache keys by name
-# (tests/compile_only/test_mono_runner_aot_builders.py)
-ENV = ()
-
-KERNELS = aot_keys.step_kernels(
-    "DSA indexer mono", "atom_dsa_indexer_mono", SOURCE_PATHS, BUILDERS, ENV
-)
+# filed under the files the builder imports (``aot_keys.step_kernels``)
+KERNELS = aot_keys.step_kernels("DSA indexer mono", "atom_dsa_indexer_mono", BUILDERS)
 
 
 def graph_steps(config) -> list[tuple[int, int]]:
     """The decode graphs' steps, as ``dispatch.decode_qlen`` names them --
-    ``(rows, query length)``: a verify's draft tokens and one a request, else
-    one (``aot_keys.request_rows``)."""
-    qlen = aot_keys.request_rows(config)
+    ``(rows, query length)``: a request's tokens
+    (``aot_keys.num_tokens_per_req``)."""
+    qlen = aot_keys.num_tokens_per_req(config)
     return [(rows, qlen) for rows in aot_keys.graph_rows(config)]
 
 
@@ -45,8 +37,5 @@ def start(runner):
     (``aot_keys.start``)."""
     from atom.config import get_current_atom_config
 
-    return aot_keys.start(
-        KERNELS,
-        lambda step: [runner.key(*step)],
-        lambda: graph_steps(get_current_atom_config()),
-    )
+    steps = graph_steps(get_current_atom_config())
+    return aot_keys.start(KERNELS, lambda step: [runner.key(*step)], steps)

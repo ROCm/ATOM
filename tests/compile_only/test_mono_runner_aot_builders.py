@@ -8,27 +8,36 @@ in a process of their own, register a builder for every key type the
 runner's plan names, and every key crosses to the process and names its
 arguments. The plans' keys over their plan tests' constants; the DSA
 indexer's, the bound indexers' (``dsa_indexer.build.IxBuild``), by type.
-And every runner's cache, V4.1's too, declares each variable its sources
-read: aiter's own check, which the host suite cannot import. Needs FlyDSL
-(the builders' imports); the host tests are in tests/test_mono_aot_keys.py."""
+And their caches and the V4.1 indexer's: each holds every file its builds
+import, and builds a key into an empty cache (tests/mono_aot_cache_checks.py).
+Needs FlyDSL (the builders' imports); the host tests are in
+tests/test_mono_aot_keys.py."""
 
 import pickle
-import subprocess
-import sys
-from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from mono_aot_cache_checks import builds, reached_files, run, sources
 
-from atom.models.deepseek_v41.mono import runner_aot as v41_aot
+from atom.model_ops.indexer.layout import MFMA, PRESHUFFLE
+from atom.models.deepseek_v41.mono import indexer_aot as v41_indexer_aot
+from atom.models.deepseek_v41.mono.indexer_plan import KeyPlan
 from atom.models.kimi_k3.mono import runner_aot as k3_aot
-from atom.models.kimi_k3.mono.build_plan import K3Plan, k1_constants, k2_constants
+from atom.models.kimi_k3.mono.build_plan import (
+    K3Plan,
+    MlaPrepConstants,
+    k1_constants,
+    k2_constants,
+)
 from atom.models.kimi_k3.mono.config import MAX_ROWS, layer_block
 from atom.models.minimax_m3.mono import runner_aot as m3_aot
 from atom.models.minimax_m3.mono.build_plan import M3Plan
 from atom.models.minimax_m3.mono.config import TP, IndexHeads
+from atom.mono.dsa_indexer import build
 from atom.mono.dsa_indexer import runner_aot as dsa_aot
 from atom.mono.dsa_indexer.build import IxBuild
+from atom.mono.dsa_indexer.plan import IndexerShape
 from atom.mono.runtime import aot_keys
 
 # the modules named (argv) imported alone: the key types they register
@@ -58,23 +67,13 @@ def _kind(kind: type) -> str:
     return f"{kind.__module__}.{kind.__qualname__}"
 
 
-def _run(script: str, *args: str, data: bytes = b"") -> list[str]:
-    """``script`` run in a process of its own: the lines it prints."""
-    done = subprocess.run(
-        [sys.executable, "-c", script, *args],
-        input=data,
-        capture_output=True,
-        timeout=900,
-        check=False,
-    )
-    assert done.returncode == 0, done.stderr.decode()[-4000:]
-    return done.stdout.decode().splitlines()
-
-
-def _k3_plan(w8: bool) -> K3Plan:
+def _k3_plan(w8: bool, folds: bool) -> K3Plan:
     """tests/compile_only/models/test_kimi_k3_mono_build_plan.py's: layer 0
     on the production path, every 3rd an MLA layer running K2 alone, the
-    rest KDA layers running both; ``w8`` the dense planes FP8."""
+    rest KDA layers running both; ``w8`` the dense planes FP8. ``folds``: the
+    MLA folds a bound runner adds (``folds.MlaFolds._fold_constants``), an
+    MLA layer's K2 running its attention tail and the layer before it the
+    MLA layer's prep (``kernels/layer_folds.py``)."""
     scale = object() if w8 else None
     plans = []
     for i in range(6):
@@ -100,9 +99,19 @@ def _k3_plan(w8: bool) -> K3Plan:
                 mono=not (mla or i == 0),
             )
         )
+    k2_layers = k2_constants(plans)
+    if folds:
+        k2_layers = tuple(
+            replace(
+                c,
+                mla_post=c.layer_id % 3 == 2,
+                mla_prep=_mla_prep(c.layer_id + 1) if c.layer_id % 3 == 1 else None,
+            )
+            for c in k2_layers
+        )
     return K3Plan(
         k1_layers=k1_constants(plans),
-        k2_layers=k2_constants(plans),
+        k2_layers=k2_layers,
         state_len=3,
         state16=False,
         replay_cap=0,
@@ -112,13 +121,29 @@ def _k3_plan(w8: bool) -> K3Plan:
     )
 
 
+def _mla_prep(layer_id: int) -> MlaPrepConstants:
+    return MlaPrepConstants(
+        nblocks=layer_block(layer_id)[0],
+        eps=1e-5,
+        out_eps=1e-5,
+        qa_eps=1e-6,
+        kva_eps=1e-6,
+        rope_neox=False,
+        rope_maxpos=4096,
+    )
+
+
 def _k3_keys() -> list:
-    """Plain decode and a 3-draft verify, at every width the runner takes."""
+    """Plain decode and a 3-draft verify, at every width the runner takes,
+    with and without the MLA folds."""
     steps = [(rows, q) for q in (1, 4) for rows in range(q, MAX_ROWS + 1, q)]
     return [
         key
         for w8 in (False, True)
-        for key in aot_keys.step_keys(aot_keys._served(_k3_plan(w8).kernels), steps)
+        for folds in (False, True)
+        for key in aot_keys.step_keys(
+            aot_keys._served(_k3_plan(w8, folds).kernels), steps
+        )
     ]
 
 
@@ -164,30 +189,107 @@ def test_the_builders_register_every_key_type(module, keys_of, bound, named):
     keys = keys_of()
     assert {type(key).__qualname__ for key in keys} == named
     kinds = {_kind(type(key)) for key in keys} | {_kind(kind) for kind in bound}
-    assert kinds - set(_run(REGISTERED, *module.BUILDERS)) == set()
+    assert kinds - set(run(REGISTERED, *module.BUILDERS)) == set()
 
 
 @pytest.mark.parametrize("module, keys_of, bound, named", CASES[:2])
 def test_every_key_crosses_to_the_build_process(module, keys_of, bound, named):
     job = {"spec": module.KERNELS, "keys": list(dict.fromkeys(keys_of()))}
-    assert _run(BUILD_PROCESS, data=pickle.dumps(job)) == []
+    assert run(BUILD_PROCESS, data=pickle.dumps(job)) == []
 
 
-RUNNER_CACHES = [v41_aot.KERNELS, k3_aot.KERNELS, m3_aot.KERNELS, dsa_aot.KERNELS]
+def _shape(q_lora=2048, cache="fp8") -> IndexerShape:
+    """tests/test_dsa_indexer_plan.py's indexer shapes."""
+    return IndexerShape(
+        32,
+        128,
+        2048,
+        q_lora,
+        "bf16",
+        cache,
+        64 if cache == "fp4" else 128,
+        64 if q_lora == 2048 else 0,
+        cache_layout=MFMA if cache == "fp4" else PRESHUFFLE,
+    )
 
 
-@pytest.mark.parametrize("cache", RUNNER_CACHES, ids=lambda cache: cache.name)
-def test_a_runner_cache_declares_every_variable_its_sources_read(cache):
-    """aiter's cache refuses to build an entry whose sources read a variable
-    it neither declares nor fingerprints (every build would fall back to the
-    trace, logged): a new read under a runner's sources is declared in its
-    ``runner_aot.ENV``. Here, not in the host suite, which has no aiter: a
-    skip there let an undeclared read through."""
-    from aiter.aot.flydsl import aot_cache
+def _dsa_keys() -> list:
+    """A bound indexer's keys: FP4 over a replicated cache, FP8 over DCP."""
+    return [
+        IxBuild(_shape(1536, "fp4"), 8, 1, 8192, replicated=True),
+        IxBuild(_shape(), 64, 8, 163840),
+    ]
 
-    files = []
-    for source in cache.sources:
-        root = Path(source)
-        files += [root] if root.is_file() else sorted(root.rglob("*.py"))
-    files = [str(f) for f in files]
-    assert aot_cache._undeclared_env(files, cache.env) == []
+
+def _v41_indexer_keys() -> list:
+    """The V4.1 indexer's keys at TP1 (tests/test_deepseek_v41_mono_indexer_aot.py's
+    plan), every kind, at a few widths."""
+    plan = KeyPlan(
+        rows=build.MAX_ROWS,
+        world=1,
+        dpa=False,
+        bound_max=8192,
+        full_ratio=None,
+        local=False,
+        bucketed=False,
+        hidden=5120,
+        query_rank=1280,
+    )
+    return v41_indexer_aot.preload_keys(plan, (1, 8))
+
+
+def _first(keys, kind: str):
+    return next(key for key in keys if type(key).__name__ == kind)
+
+
+# a cache, the modules its builder imports, its keys, and the type of the
+# key built (one of the quickest, seconds)
+CACHES = [
+    pytest.param(k3_aot.KERNELS, k3_aot.BUILDERS, _k3_keys, "K2Build", id="k3"),
+    pytest.param(m3_aot.KERNELS, m3_aot.BUILDERS, _m3_keys, "DensePostBuild", id="m3"),
+    pytest.param(
+        dsa_aot.KERNELS, dsa_aot.BUILDERS, _dsa_keys, "IxBuild", id="dsa_indexer"
+    ),
+    pytest.param(
+        v41_indexer_aot.KERNELS,
+        ("atom.mono.dsa_indexer.kernel",),
+        _v41_indexer_keys,
+        "IndexerBuild",
+        id="v41_indexer",
+    ),
+]
+
+
+@pytest.mark.parametrize("cache, modules, keys_of, built", CACHES)
+def test_a_cache_holds_every_file_its_builds_import(cache, modules, keys_of, built):
+    """A file the builders or their launchers import outside the cache's
+    sources (``build_key.import_closure``) would let an edit there load the
+    stale entry: the constants every mono kernel bakes from ``model_ops``
+    (``mono/device/mx.py``'s) among them, and Kimi-K3's MLA folds, which its
+    K2 builder imports when it builds one."""
+    reached = reached_files(cache, modules, keys_of())
+    assert any(f.endswith("blockscale_kernels/quantization.py") for f in reached)
+    folds = any(f.endswith("kimi_k3/mono/kernels/layer_folds.py") for f in reached)
+    assert folds == (cache is k3_aot.KERNELS)
+    assert reached - sources(cache) == set()
+
+
+@pytest.mark.parametrize("cache, modules, keys_of, built", CACHES)
+def test_a_cache_builds_a_key_into_an_empty_cache(
+    cache, modules, keys_of, built, tmp_path, monkeypatch
+):
+    """The preloader's build process builds a key: aiter refuses one whose
+    sources read a variable the cache does not declare
+    (``test_a_source_reading_an_undeclared_variable_fails_the_build``)."""
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path))
+    assert builds(cache, _first(keys_of(), built))
+
+
+def test_a_source_reading_an_undeclared_variable_fails_the_build(tmp_path, monkeypatch):
+    reads = tmp_path / "reads_env.py"
+    reads.write_text('import os\n\nX = os.environ.get("ATOM_MONO_AOT_UNDECLARED")\n')
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "cache"))
+    cache = replace(m3_aot.KERNELS, sources=(*m3_aot.KERNELS.sources, str(reads)))
+    key = _first(_m3_keys(), "DensePostBuild")
+    assert not builds(cache, key)
+    assert builds(replace(cache, env=(*cache.env, "ATOM_MONO_AOT_UNDECLARED")), key)

@@ -88,6 +88,44 @@ class TestMaxSchedulableDecodeBs:
                     )
 
 
+def _config(capture_sizes, *, max_num_seqs=256, tokens=16384, eager=False):
+    return SimpleNamespace(
+        capture_sizes=capture_sizes,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=tokens,
+        enforce_eager=eager,
+    )
+
+
+class TestCapturedDecodeSizes:
+    """The batch sizes `capture_cudagraph` captures, which the mono runners'
+    AOT preloads build their kernels at too (`aot_keys.graph_rows`)."""
+
+    def test_the_ladder_within_the_schedulable_bound_widest_first(self, model_runner):
+        # mtp_k=3 under a 512-token budget: 128 sequences
+        config = _config([1, 2, 4, 8, 16, 32, 64, 128, 256], tokens=512)
+        assert model_runner.captured_decode_sizes(config, 4) == [
+            128,
+            64,
+            32,
+            16,
+            8,
+            4,
+            2,
+            1,
+        ]
+
+    def test_a_runners_own_ladder_replaces_the_configs(self, model_runner):
+        # (the SP ladder, `split_rows_graph_ladder`)
+        config = _config([1, 2, 4], max_num_seqs=30)
+        sizes = model_runner.captured_decode_sizes(config, 1, [4, 8, 16, 30, 32])
+        assert sizes == [30, 16, 8, 4]
+
+    def test_eager_captures_none(self, model_runner):
+        config = _config([1, 2, 4], eager=True)
+        assert model_runner.captured_decode_sizes(config, 1) == []
+
+
 @pytest.mark.parametrize("sp", [2, 4, 8])
 @pytest.mark.parametrize("max_bs", [1, 2, 6, 12, 250, 512])
 def test_split_rows_graph_ladder_covers_every_schedulable_batch(

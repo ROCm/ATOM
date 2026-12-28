@@ -181,7 +181,7 @@ class _GlmLayerOp:
         attention_weight: AttentionWeight,
         refresh_quantizes_q: bool,
         *,
-        gated: dict | None = None,
+        gated: dict,
     ) -> None:
         from atom.models.glm52.mono.kernels.op import Glm5MonoKernel
 
@@ -283,7 +283,7 @@ class _GlmFusedLayerOp:
         launches_per_step: int,
         *,
         attention_weight: AttentionWeight,
-        gated: dict | None = None,
+        gated: dict,
     ) -> None:
         from atom.models.glm52.mono.kernels.tp4_op import Glm5TP4MonoKernel
 
@@ -335,7 +335,7 @@ def _gate(op) -> None:
         raise
 
 
-def _gate_shared(op, gated: dict | None) -> None:
+def _gate_shared(op, gated: dict) -> None:
     """``op`` held to the gate (``_gate``) once a build: where ``gated`` (the
     runner's launchers that passed it, by ``op.build_args``) holds ``op``'s
     build, ``op`` launches that launcher, with no compile; else ``op``'s own is
@@ -343,12 +343,8 @@ def _gate_shared(op, gated: dict | None) -> None:
     they were 75 compiles of one kernel: FlyDSL traces a launcher at every
     compile, even on a disk-cache hit (~0.6 s each, ~46 s a width at TP8).
     ``gated`` is one runner's: its process's environment, which the build
-    also reads, does not change under it; None (an op outside a runner): its
-    own gated. An op held to a table must name its build: one that did not
-    would compile every layer again."""
-    if gated is None:
-        _gate(op)
-        return
+    also reads, does not change under it. An op held to a table must name its
+    build: one that did not would compile every layer again."""
     build = op.build_args
     launch = gated.get(build)
     if launch is not None:

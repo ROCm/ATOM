@@ -36,6 +36,8 @@ def D():
             setattr(stub, cls, object)
             # the deployment's plan, made at install: its name stands for it
             setattr(stub, plan, lambda *a, name=plan: name)
+            if mod == "runner":
+                stub.peer_embedding_fits = lambda model, tp, dp: False
             mp.setitem(sys.modules, stub.__name__, stub)
         with atom_without_aiter() as load:
             yield load("atom.models.deepseek_v41.mono.hi_dispatch")

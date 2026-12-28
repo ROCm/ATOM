@@ -26,6 +26,14 @@ def width_refusal(rows: int) -> str:
     return ""
 
 
+def qlen_refusal(qlen: int) -> str:
+    """Why the kernels have no build for a step of ``qlen`` tokens a
+    request, or ''."""
+    if not 0 < qlen <= MAX_QLEN:
+        return f"query length {qlen} > {MAX_QLEN}"
+    return ""
+
+
 def kda_metadata(forward_context):
     """This step's KDA (or GDN) metadata, or None."""
     md = forward_context.attn_metadata
@@ -70,8 +78,8 @@ def step_shape(metadata, rows: int) -> tuple[int | None, str]:
     if index.dtype != torch.int32 or index.stride(-1) != 1:
         return None, f"slot table {index.dtype} stride {index.stride(-1)}"
     qlen = index.size(-1)
-    if not 0 < qlen <= MAX_QLEN:
-        return None, f"query length {qlen} > {MAX_QLEN}"
+    if qlen_refusal(qlen):
+        return None, qlen_refusal(qlen)
     if metadata.num_spec_decodes * qlen != rows:
         return None, (
             f"{metadata.num_spec_decodes} requests x {qlen} tokens != {rows} rows"

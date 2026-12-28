@@ -294,6 +294,9 @@ def dispatch_module(monkeypatch):
     def plan(*args):
         return SimpleNamespace(tp=4, dp=1, max_rows=48)
 
+    def peer_embedding_fits(model, tp, dp):
+        return False
+
     runners = (
         ("runner", "V41MonoDecodeRunner", "target_plan"),
         ("draft_runner", "DraftMonoRunner", "draft_plan"),
@@ -303,6 +306,8 @@ def dispatch_module(monkeypatch):
             stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
             setattr(stub, cls, object)
             setattr(stub, plan_name, plan)
+            if mod == "runner":
+                stub.peer_embedding_fits = peer_embedding_fits
             monkeypatch.setitem(sys.modules, stub.__name__, stub)
         dispatch = load("atom.models.deepseek_v41.mono.dispatch")
         # the names dispatch bound at import, whichever runner modules a
@@ -310,6 +315,7 @@ def dispatch_module(monkeypatch):
         for _, cls, plan_name in runners:
             monkeypatch.setattr(dispatch, cls, object)
             monkeypatch.setattr(dispatch, plan_name, plan)
+        monkeypatch.setattr(dispatch, "peer_embedding_fits", peer_embedding_fits)
         yield dispatch
 
 

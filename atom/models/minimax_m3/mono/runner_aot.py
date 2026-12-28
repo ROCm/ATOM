@@ -11,8 +11,7 @@ the runner's bind, before its first step's ``prepare``: the plan's keys at
 each decode graph's width the dispatch routes to mono (``graph_rows``). A
 start whose entries are on disk loads them without a trace. A key the
 preloader does not hold (an eager width, a failed build) makes its step
-build at its prepare, as without it; ``ATOM_MONO_AOT_PRELOAD=0`` builds
-every step there.
+build at its prepare, as without it.
 """
 
 from atom.mono.runtime import aot_keys
@@ -24,17 +23,8 @@ BUILDERS = (
     "atom.models.minimax_m3.mono.kernels.dense_post",
 )
 
-# the sources its builds' JIT keys carry (``sources.SOURCES``)
-SOURCE_PATHS = ("mono", "models/minimax_m3/mono")
-
-# the variables the sources read beyond ``ROCM_PATH`` and the poll spacing,
-# which aiter's cache keys by name
-# (tests/compile_only/test_mono_runner_aot_builders.py)
-ENV = ()
-
-KERNELS = aot_keys.step_kernels(
-    "MiniMax-M3 mono", "atom_m3_mono_runner", SOURCE_PATHS, BUILDERS, ENV
-)
+# filed under the files the builders import (``aot_keys.step_kernels``)
+KERNELS = aot_keys.step_kernels("MiniMax-M3 mono", "atom_m3_mono_runner", BUILDERS)
 
 
 def graph_rows(config, max_rows: int) -> list[int]:
@@ -49,8 +39,5 @@ def start(plan):
     from atom.config import get_current_atom_config
     from atom.models.minimax_m3.mono.dispatch import MONO_MAX_ROWS
 
-    return aot_keys.start(
-        KERNELS,
-        plan.kernels,
-        lambda: graph_rows(get_current_atom_config(), MONO_MAX_ROWS),
-    )
+    rows = graph_rows(get_current_atom_config(), MONO_MAX_ROWS)
+    return aot_keys.start(KERNELS, plan.kernels, rows)

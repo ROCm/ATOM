@@ -17,8 +17,12 @@ keys a helper's source only when its walk reaches it, and it does not reach a
 helper called inside a traced function's dynamic loop or branch (the rewriter
 moves those bodies into nested functions it does not scan) nor one outside the
 kernel's directory -- an edit there kept the old binary.
+
+A kernel loaded from aiter's AOT cache is not traced at all, so its entry is
+filed under every file its builders import (``import_closure``).
 """
 
+import ast
 import enum
 import functools
 import hashlib
@@ -32,12 +36,108 @@ from atom.mono import polling
 _SCALARS = (int, float, bool, str, enum.Enum)
 _ATOM = Path(__file__).resolve().parents[2]
 
+# The packages a kernel module imports for host-side decisions only: the
+# deployment's checks (``atom.config``, ``atom.plugin``,
+# ``atom.model_engine``), the TP group's votes (``atom.distributed``), the
+# environment switches and their scoping (``atom.utils``,
+# ``atom.process_env``). None of them generates kernel code, and through them
+# an import closure reaches the whole engine (the KV transfer, the
+# scheduler): every edit there would rebuild every mono kernel. The ``atom``
+# package itself is one too (its ``__init__`` imports the plugins).
+HOST_PACKAGES = (
+    "atom.config",
+    "atom.distributed",
+    "atom.model_engine",
+    "atom.plugin",
+    "atom.process_env",
+    "atom.utils",
+)
+
+
+def is_host_module(name: str) -> bool:
+    """Whether module ``name`` is the ``atom`` package or in
+    ``HOST_PACKAGES``."""
+    return name == "atom" or any(
+        name == package or name.startswith(package + ".") for package in HOST_PACKAGES
+    )
+
+
+def is_mono_module(name: str) -> bool:
+    """Whether module ``name`` is mono kernel code: ``atom.mono`` or a
+    model's ``mono`` package."""
+    return "mono" in name.split(".")
+
+
+def _module_file(name: str) -> Path | None:
+    """Module ``name``'s file under the ``atom`` package (a package's
+    ``__init__.py``), None where it names none (an attribute)."""
+    path = _ATOM.joinpath(*name.split(".")[1:])
+    for file in (path.with_suffix(".py"), path / "__init__.py"):
+        if file.is_file():
+            return file
+    return None
+
+
+def _imports(name: str, file: Path) -> list[str]:
+    """The ``atom`` modules module ``name`` (at ``file``) imports, read from
+    its text: every one its import statements outside a function body name,
+    and the mono modules (``is_mono_module``) those inside one name -- a
+    builder may import kernel code when it is called (Kimi-K3's K2 builder
+    its ``layer_folds``, which imports the builder's module); a function's
+    other imports are host code's (a deployment check's). ``from m import
+    x`` names ``m`` and ``m.x`` (``x`` may be a submodule)."""
+    package = name if file.name == "__init__.py" else name.rpartition(".")[0]
+    found = []
+    nodes = [(node, False) for node in ast.parse(file.read_bytes()).body]
+    while nodes:
+        node, in_function = nodes.pop()
+        named = []
+        if isinstance(node, ast.Import):
+            named = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = package.rsplit(".", node.level - 1)[0] if node.level else ""
+            module = ".".join(part for part in (base, node.module) if part)
+            named = [module, *(f"{module}.{alias.name}" for alias in node.names)]
+        found += [n for n in named if not in_function or is_mono_module(n)]
+        in_function |= isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        nodes.extend((child, in_function) for child in ast.iter_child_nodes(node))
+    return [n for n in found if n.startswith("atom.")]
+
+
+@functools.cache
+def import_closure(*modules: str) -> tuple[str, ...]:
+    """The files ``modules`` and their builders import, as absolute paths,
+    sorted: each module, its packages' ``__init__``, and the ``atom``
+    modules they import, transitively (``_imports``: read from their text,
+    nothing imported), short of the host modules (``is_host_module``). A
+    kernel those modules build reads nothing else of ATOM's when it is
+    traced (tests/mono_aot_cache_checks.py imports the modules, builds their
+    launchers, and checks the closure holds every module they reach)."""
+    files, seen, todo = set(), set(), list(modules)
+    for name in modules:
+        if _module_file(name) is None:
+            raise ModuleNotFoundError(f"no atom module {name}", name=name)
+    while todo:
+        name = todo.pop()
+        if name in seen or is_host_module(name):
+            continue
+        seen.add(name)
+        file = _module_file(name)
+        if file is None:
+            continue
+        files.add(str(file))
+        parts = name.split(".")
+        todo += [".".join(parts[:i]) for i in range(2, len(parts))]
+        todo += _imports(name, file)
+    return tuple(sorted(files))
+
 
 @functools.cache
 def source_digest(*paths: str) -> str:
     """sha256 of every ``.py`` file under ``paths`` (files or directories,
-    relative to the ``atom`` package), each file's path and contents: one model's
-    kernel sources, so an edit to another model's rebuilds none of these."""
+    relative to the ``atom`` package, or absolute under it), each file's path
+    and contents: one model's kernel sources, so an edit to another model's
+    rebuilds none of these."""
     h = hashlib.sha256()
     for rel in paths:
         root = _ATOM / rel

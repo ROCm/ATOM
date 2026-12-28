@@ -39,7 +39,11 @@ from atom.models.deepseek_v41.mono.config import (
     indexer_enabled,
 )
 from atom.models.deepseek_v41.mono.draft_runner import DraftMonoRunner, draft_plan
-from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner, target_plan
+from atom.models.deepseek_v41.mono.runner import (
+    V41MonoDecodeRunner,
+    peer_embedding_fits,
+    target_plan,
+)
 from atom.models.deepseek_v41.mono.weight_refresh import (
     DerivedWeights,
     draft_of,
@@ -498,25 +502,33 @@ def install_mono_decode(
     if why is not None:
         logger.info("V4.1 mono decode off: %s", why)
         return model
-    # every captured width's runner kernels, built in the background from now
-    # on (``runner_aot``); a runner builds a step it misses where it is created
+    # every captured width's runner kernels, the target's and the draft's,
+    # built in the background from now on in one preloader both take
+    # (``runner_aot``); a runner builds a step it misses where it is created.
+    # The target's not at the steps the native layers take
+    # (``MonoDecodeModel.serves_step``); none of a draft whose blocks stay
+    # native (``draft_blocks_served``)
     from atom.models.deepseek_v41.mono import runner_aot
 
-    preloader = runner_aot.start(
-        plan,
-        atom_config,
-        "V4.1 mono",
-        # not the steps the native layers take (``MonoDecodeModel.serves_step``)
-        lambda rows: layer_rows_supported(plan, rows, standalone),
+    drafts = draft is not None and draft_blocks_served(
+        draft, drafter.draft_tokens_per_seq
     )
-    if draft is not None:
-        # none for a draft whose blocks stay native (``draft_blocks_served``)
-        draft_preloader = (
-            runner_aot.start(drafted, atom_config, "V4.1 mono draft")
-            if draft_blocks_served(draft, drafter.draft_tokens_per_seq)
-            else None
+    runners = [
+        (
+            plan,
+            peer_embedding_fits(model, plan.tp, plan.dp),
+            lambda rows: layer_rows_supported(plan, rows, standalone),
         )
-        draft = drafter.model = MonoDraftModel(draft, drafted, derived, draft_preloader)
+    ]
+    if drafts:
+        runners.append(
+            (drafted, peer_embedding_fits(draft, drafted.tp, drafted.dp), None)
+        )
+    preloader = runner_aot.start(atom_config, runners)
+    if draft is not None:
+        draft = drafter.model = MonoDraftModel(
+            draft, drafted, derived, preloader if drafts else None
+        )
     # the forward's output buffer and the step's staged sampling and input ids
     # (one slot: mono refuses pipeline parallel, whose forward_vars ring would
     # swap them)

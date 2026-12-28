@@ -411,6 +411,8 @@ def dispatch_module(monkeypatch):
         setattr(stub, cls, object)
         # the deployment's plan, made at install: its name stands for it
         setattr(stub, plan, lambda *a, name=plan: name)
+        if mod == "runner":
+            stub.peer_embedding_fits = lambda model, tp, dp: False
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     _drop(name)
     try:
@@ -506,6 +508,8 @@ def hi_dispatch_module(monkeypatch):
         setattr(stub, cls, object)
         # the deployment's plan, made at install: its name stands for it
         setattr(stub, plan, lambda *a, name=plan: name)
+        if mod == "runner":
+            stub.peer_embedding_fits = lambda model, tp, dp: False
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     for name in names:
         _drop(name)

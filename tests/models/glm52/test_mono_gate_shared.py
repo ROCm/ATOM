@@ -68,13 +68,6 @@ def test_a_refused_build_is_not_kept(mono, monkeypatch):
     assert gated == {}
 
 
-def test_without_a_table_every_op_is_gated(mono, gated_ops):
-    built = _op(("S", 1))
-    mono.runner._gate_shared(built, None)
-    mono.runner._gate_shared(built, None)
-    assert gated_ops == [built, built]
-
-
 def test_an_op_naming_no_build_is_not_gated_alone(mono, gated_ops):
     """A kernel that stops naming its build (``Glm5MonoKernel.build_args``)
     fails at its first gate rather than compiling every layer again."""

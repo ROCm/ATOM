@@ -67,6 +67,7 @@ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import (
+    captured_decode_sizes,
     max_schedulable_decode,
     max_schedulable_decode_bs,
 )
@@ -5466,8 +5467,7 @@ class ModelRunner:
         start_time = time.time()
         # Config owns the declared ladder; the runner only narrows it to what
         # this deployment can actually schedule (see the bound below).
-        self.capture_sizes = self.config.capture_sizes
-        self.capture_sizes.sort(reverse=True)
+        ladder = sorted(self.config.capture_sizes, reverse=True)
 
         # Drop any capture size the scheduler could never produce. `schedule_decode`
         # bounds a decode batch two ways: at most `max_num_seqs` sequences, and at
@@ -5495,12 +5495,12 @@ class ModelRunner:
             max_seq_bs, self.config.max_num_batched_tokens, full_q_len
         )
         if tr_hybrid and sp_is_enabled():
-            self.capture_sizes = split_rows_graph_ladder(
-                self.capture_sizes, get_sp_world_size(), max_bs
-            )
-        oversized = [s for s in self.capture_sizes if s > max_bs]
+            ladder = split_rows_graph_ladder(ladder, get_sp_world_size(), max_bs)
+        # The one rule of which batch sizes get a graph, which the mono
+        # runners' AOT preloads read too (`aot_keys.graph_rows`).
+        self.capture_sizes = captured_decode_sizes(self.config, full_q_len, ladder)
+        oversized = [s for s in ladder if s > max_bs]
         if oversized:
-            self.capture_sizes = [s for s in self.capture_sizes if s <= max_bs]
             logger.warning(
                 "cudagraph capture sizes %s exceed the schedulable batch size "
                 "min(max_num_seqs=%d, max_num_batched_tokens=%d // (mtp_k+1)=%d "
