@@ -1294,6 +1294,14 @@ class ModelRunner:
             from atom.model_ops.stream_gemm import install
 
             install(self.device)
+        if envs.ATOM_STREAM_GEMM_NF12:
+            # Before warmup's memory profile, so the KV budget counts what they take.
+            from atom.model_ops.stream_gemm import nf12_weights
+
+            models = {"": self.model}
+            if hasattr(self, "drafter"):
+                models["draft."] = self.drafter.model
+            nf12_weights.install(self.device, models, config)
         if envs.ATOM_K31_SMALL:
             from atom.model_ops import k31_small
 
@@ -4245,12 +4253,15 @@ class ModelRunner:
     def other_weights_refusal(self) -> str | None:
         """Why this rank could not go on once the weights it maps hold other
         values (None: it could), the same on every rank: mono kernels' copies,
-        a post-load hook not declared in place, a drafter it read from disk."""
+        dense weights held in 12 bits, a post-load hook not declared in place,
+        a drafter it read from disk."""
         if envs.ATOM_MONO_ENABLE:
             return (
                 "mono kernels may serve, and keep copies of the weights "
                 "(ATOM_MONO_ENABLE=0 serves without them)"
             )
+        if envs.ATOM_STREAM_GEMM_NF12:
+            return "dense weights are read from 12 bits (ATOM_STREAM_GEMM_NF12)"
         why = post_load_refusal(self.model)
         if why is None and hasattr(self, "drafter"):
             why = post_load_refusal(self.drafter.model)

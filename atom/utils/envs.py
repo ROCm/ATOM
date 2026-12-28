@@ -112,6 +112,14 @@ def _strict_flag_env(name: str, default: bool) -> bool:
     return raw == "1"
 
 
+def _nf12_env() -> int:
+    """0, 1 or 2 (stripped; unset or empty reads as 0); anything else raises."""
+    raw = os.getenv("ATOM_STREAM_GEMM_NF12", "").strip() or "0"
+    if raw not in ("0", "1", "2"):
+        raise ValueError(f"ATOM_STREAM_GEMM_NF12 must be 0, 1 or 2, got {raw!r}")
+    return int(raw)
+
+
 def _profiler_detail_env(name: str) -> bool:
     # Unset or empty falls back to ATOM_PROFILER_MORE, so the per-option flag
     # always wins when given and ATOM_PROFILER_MORE=1 alone still enables all.
@@ -1953,6 +1961,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # run on ATOM's weight-stream kernel instead of AITER's tuned one (gfx950 with
     # 256 CUs; built with hipcc at start-up). Half the rounding error; off by default.
     "ATOM_STREAM_GEMM": lambda: os.getenv("ATOM_STREAM_GEMM", "0") == "1",
+    # With ATOM_STREAM_GEMM: GEMMs of decode rows read the dense weights whose shape is in
+    # model_ops/stream_gemm/nf12.csv in 12 bits a value, each of which decodes to its own
+    # BF16 bits (model_ops/stream_gemm/nf12_weights.py). 1: held beside the BF16, for
+    # three quarters of its memory more; 2, on a decode server of at most 128 rows a
+    # pass: in place of it, for a quarter less. Off by default.
+    "ATOM_STREAM_GEMM_NF12": _nf12_env,
     # Kimi-K3 attention residual at decode rows (<= 128, BF16, 1-8 banks) on
     # model_ops/stream_gemm/attn_res.hip instead of the Triton kernel. The sums are
     # laid out differently: about 0.02 % of the BF16 outputs move by one step.

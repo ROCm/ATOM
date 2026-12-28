@@ -251,6 +251,8 @@ A `load` is refused:
 - for a server started with mono kernels on (`ATOM_MONO_ENABLE`, the
   default): they may keep copies of the weights. Start the servers with
   `ATOM_MONO_ENABLE=0` to use `load`;
+- for a server that reads dense weights in 12 bits
+  (`ATOM_STREAM_GEMM_NF12`), which are made of the weights once, at start;
 - for a server whose model or drafter has a module with a post-load hook
   (`post_load`) that is not declared to make what it keeps again in the
   same memory (`post_load_in_place = True` on the module's class, the word

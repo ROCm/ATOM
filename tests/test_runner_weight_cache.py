@@ -108,6 +108,16 @@ def test_a_runner_takes_other_weights_unless_something_of_its_would_stay(
     assert said is None if why is None else why in said
 
 
+def test_a_runner_with_weights_in_12_bits_takes_no_others(module, monkeypatch):
+    # They are made of the weights once, at start (`stream_gemm.nf12_weights`).
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
+    runner = SimpleNamespace(model=_model())
+    for value, why in (("0", None), ("1", "12 bits"), ("2", "12 bits")):
+        monkeypatch.setenv("ATOM_STREAM_GEMM_NF12", value)
+        said = module.ModelRunner.other_weights_refusal(runner)
+        assert said is None if why is None else why in said
+
+
 def test_a_hook_runs_again_in_place_only_where_its_class_says_so(stack):
     export = stack("atom.model_loader.weight_cache.export")
     inner = torch.nn.Sequential(_Hooked(), _Hooked(), torch.nn.Identity())

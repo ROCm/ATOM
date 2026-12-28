@@ -78,6 +78,16 @@ def test_a_switch_that_changes_the_traced_ops_keys_the_compile_cache(
     assert _hash() != off
 
 
+def test_the_form_a_weight_is_held_in_keeps_the_compile_cache(monkeypatch):
+    """The graph calls the same GEMM on the same parameter, sizes and strides alike."""
+    monkeypatch.setenv("ATOM_STREAM_GEMM", "1")
+    monkeypatch.delenv("ATOM_STREAM_GEMM_NF12", raising=False)
+    off = _hash()
+    for value in ("1", "2"):
+        monkeypatch.setenv("ATOM_STREAM_GEMM_NF12", value)
+        assert _hash() == off
+
+
 def test_the_sums_of_the_residual_banks_key_the_compile_cache(monkeypatch):
     """The residual that closes a block takes the next sites' score weights with it."""
     monkeypatch.delenv("ATOM_KIMI_K3_RES_BANKS", raising=False)

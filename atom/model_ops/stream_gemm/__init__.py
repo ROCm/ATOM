@@ -15,6 +15,8 @@ launches for a shape without a kernel: ``mm_strided`` reads its rows from a colu
 slice of a wider tensor (no copy first), ``gate_up_situ`` applies SiTUv2 to the
 [gate | up] result while it is still in registers. ``fused.py`` folds Kimi-K3's
 router top-16 and routed norm in the same way (``ATOM_KIMI_K3_FUSED_LAUNCHES=1``).
+``nf12_weights.py`` holds dense weights in 12 bits a value for their GEMMs to read
+(``ATOM_STREAM_GEMM_NF12``).
 """
 
 import csv
@@ -39,6 +41,9 @@ _TABLE = Path(__file__).with_name("table.csv")
 MAX_ROWS = 128  # of table.csv and of attn_res.hip, whose cost is by the row
 GATE_ROWS = 112  # the same for a GATE kernel, which has no AITER GEMM beside it
 WORKSPACE_BYTES = 24 << 20  # partial tiles: the largest of table.csv and fused.csv
+
+# The weights ``nf12_weights.py`` holds in 12 bits, by the id of their BF16 storage.
+twelve_bits: dict = {}
 
 
 class Config(NamedTuple):
@@ -118,10 +123,11 @@ def lookup(m: int, n: int, k: int, use: int = PLAIN) -> Config | None:
     return config
 
 
-def served_config(
+def plain_rows(
     A, B, bias=None, otype=None, scale_a=None, scale_b=None, scale_c=None, out=None
-) -> Config | None:
-    """The configuration serving this ``_gemm_a16w16`` call, or None for AITER."""
+) -> int | None:
+    """The rows of a ``_gemm_a16w16`` call that is one BF16 GEMM of whole tensors on the
+    GPU, which is all the kernels here compute; None for any other."""
     if bias is not None or any(s is not None for s in (scale_a, scale_b, scale_c)):
         return None
     if A.dtype != torch.bfloat16 or B.dtype != torch.bfloat16 or B.dim() != 2:
@@ -138,7 +144,13 @@ def served_config(
         out.dtype != torch.bfloat16 or not out.is_contiguous() or out.numel() != m * n
     ):
         return None
-    config = lookup(m, n, k)
+    return m
+
+
+def served_config(A, B, *args, **kwargs) -> Config | None:
+    """The configuration serving this ``_gemm_a16w16`` call, or None for AITER."""
+    m = plain_rows(A, B, *args, **kwargs)
+    config = None if m is None else lookup(m, *B.shape)
     # The LDS DMA moves 16 aligned bytes a lane.
     if config is None or A.data_ptr() % 16 or B.data_ptr() % 16:
         return None
@@ -322,6 +334,12 @@ def install(device: torch.device) -> bool:
 
     @functools.wraps(native)
     def _gemm_a16w16(A, B, *args, **kwargs):
+        if twelve_bits:
+            from . import nf12_weights
+
+            if (served := nf12_weights.mm(A, B, *args, **kwargs)) is not None:
+                return served
+            B = nf12_weights.bf16(B)
         config = served_config(A, B, *args, **kwargs)
         if config is None:
             return native(A, B, *args, **kwargs)
@@ -360,6 +378,7 @@ def _plain_bf16(x: torch.Tensor, weight: torch.Tensor) -> bool:
         and weight.is_contiguous()
         and not getattr(weight, "is_shuffled", False)
         and (x.stride(0) * 2) % 16 == x.data_ptr() % 16 == weight.data_ptr() % 16 == 0
+        and weight.data_ptr() != 0  # null: only its 12 bits are held
     )
 
 
@@ -377,6 +396,11 @@ def _mm_strided_fake(x, weight):
 def mm_strided(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """BF16 ``x @ weight^T`` for an ``x`` [M, K] that is a column slice of a wider
     tensor: read in place by a stream kernel, else copied for AITER's GEMM."""
+    if twelve_bits:
+        from . import nf12_weights
+
+        if (served := nf12_weights.serve(x, weight)) is not None:  # any row stride
+            return served
     config = lookup(x.size(0), *weight.shape, STRIDED) if _installed() else None
     if config is not None and _plain_bf16(x, weight):
         out = _mm_strided_fake(x, weight)
