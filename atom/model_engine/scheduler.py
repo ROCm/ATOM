@@ -5456,8 +5456,8 @@ class Scheduler:
         P/D admission plan (if any) and tell the connector about the
         allocation."""
         if tracepoints.ON:
-            computed = seq.num_tokens - seq.num_cached_tokens
-            tracepoints.note(tracepoints.REQ_ADMIT, seq.id, computed)
+            uncached = seq.num_tokens - seq.num_cached_tokens
+            tracepoints.note(tracepoints.REQ_ADMIT, seq.id, uncached)
         # The hit the request kept, not the one `can_allocate` offered:
         # `allocate` may disown the boundary, and the probe's block count is the
         # pre-disown count. `seq.num_cached_tokens` also gets the unit right
