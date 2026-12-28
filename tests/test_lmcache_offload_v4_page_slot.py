@@ -14,10 +14,20 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from test_lmcache_offload_connector import (
+    _commit_sidecar,
+    _stateful_scheduler,
+    _stateful_seq,
+)
 
+from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
 from atom.kv_transfer.disaggregation.types import (
+    ConnectorCompletion,
+    KVConnectorOutput,
     KVTransferRegion,
+    LoadOperationId,
     SaveOperationId,
+    StateTouchId,
 )
 from atom.kv_transfer.offload._offload_common import ProducerFence
 from atom.kv_transfer.offload.hybrid.dsv4 import connector as connector_module
@@ -35,6 +45,7 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import (
 from atom.kv_transfer.offload.hybrid.dsv4.connector import (
     DSV4_CHECKPOINT_SAVE_CHANNEL,
     DSV4_PAGE_SAVE_CHANNEL,
+    DSV4_SLOT_KEPT_CHANNEL,
     _wait_for_publication,
 )
 from atom.kv_transfer.offload.hybrid.dsv4.connector import (
@@ -520,6 +531,7 @@ def _worker(
     # tests assert on, so it must not be recorded into `order`.
     connector._done_page_save = set()
     connector._failed_page_save = set()
+    connector._connector_completions = set()
     connector._pending_save_ops = {}
     connector._pending_legacy_save_ops = {}
     connector._save_req_locks = {}
@@ -1795,7 +1807,8 @@ def test_a_load_that_runs_after_its_submit_raised_touches_nothing(monkeypatch):
     assert connector._slot_admission.released == [0]
 
 
-def test_a_save_that_runs_after_its_submit_raised_does_nothing(monkeypatch):
+@pytest.mark.parametrize("page", [True, False])
+def test_a_save_that_runs_after_its_submit_raised_does_nothing(monkeypatch, page):
     """Its row is another save's by then: its bytes would be published under this
     save's key, with a valid CRC."""
     order: list[str] = []
@@ -1803,11 +1816,12 @@ def test_a_save_that_runs_after_its_submit_raised_does_nothing(monkeypatch):
     connector = _worker(order)
     connector._save_admission = threading.BoundedSemaphore(2)
     saves = connector._save_executor = _QueuesThenRaisesOnceExecutor(order)
-    connector.start_load_kv(_step(_save_request()))
-    assert connector._failed_sidecar_save == {17} and connector._failed_page_save
+    connector.start_load_kv(_step(_save_request(page=page)))
+    assert connector._failed_sidecar_save == {17}
+    assert connector._failed_page_save == ({17} if page else set())
     assert connector._slot_admission.released == [0]
 
-    later = _save_request()
+    later = _save_request(page=page)
     later.req_id = 18
     connector.start_load_kv(_step(later))
     before = list(order)
@@ -1916,6 +1930,125 @@ def test_a_refusal_says_that_a_save_held_the_row(monkeypatch, caplog):
         "reason=no_staging_row error_type=RuntimeError held_by=saves"
     )
     assert connector._done_sidecar_save == {17}
+
+
+def test_a_refusal_names_both_when_a_load_and_a_save_hold_the_rows(monkeypatch, caplog):
+    order: list[str] = []
+    connector, _ = _deferred_loads(monkeypatch, order, staging_slots=2)
+    saves = connector._save_executor = _DeferredExecutor(order)
+    connector.start_load_kv(_step(_load_request(req_id=23), _save_request()))
+    refused = _save_request()
+    refused.req_id = 18
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        connector.start_load_kv(_step(refused))
+        while saves.calls:
+            _run_next(saves)
+    assert (
+        "req=18 boundary=8 reason=no_staging_row error_type=RuntimeError "
+        "held_by=loads+saves"
+    ) in caplog.text
+
+
+@pytest.mark.parametrize(
+    "end, kept",
+    [
+        ("restored", True),
+        ("no_row", True),
+        ("no_thread", True),
+        ("evicted", False),
+        ("corrupt", False),
+        ("no_page", False),
+        ("unconfirmed", False),
+    ],
+)
+def test_a_slot_load_says_whether_its_sidecar_is_still_there(monkeypatch, end, kept):
+    """Together with its own terminal, however it ends: a rank that left the answer
+    out would leave the other ranks' answers in the aggregator for good."""
+    order: list[str] = []
+    _patch_rpc_cuda(monkeypatch, order)
+    connector = _worker(order, admission_available=end != "no_row")
+    stored = {"evicted": None, "corrupt": _crc_corrupt_sidecar_blob()}
+    connector._slot_store.get_result = stored.get(end, _sidecar_blob())
+    connector._engine.retrieve_complete = end != "no_page"
+    if end == "no_thread":
+        connector._load_executor = _QueuesThenRaisesOnceExecutor(order)
+    if end == "unconfirmed":
+        lost = _FakeTransferStream(order, synchronize_error=RuntimeError("lost"))
+        connector._create_slot_stream = lambda: lost
+    load = _load_request()
+    load.load_operation = LoadOperationId(23, 5)
+    connector.start_load_kv(_step(load))
+
+    output = connector.get_finished()
+    ended = output.finished_loading if end == "restored" else output.failed_loading
+    assert ended == {load.load_operation}
+    assert output.connector_completions == {
+        ConnectorCompletion(DSV4_SLOT_KEPT_CHANNEL, StateTouchId(0x1234, 5), kept)
+    }
+    assert connector.get_finished().is_empty()
+
+
+def test_slot_load_answers_leave_the_aggregators_memory_to_the_saves():
+    """It remembers the last ids of all connector channels together, and drops a
+    late repeat of one: with an id per SLOT load it would forget the saves'."""
+    aggregator = KVOutputAggregator(world_size=2, terminal_tombstone_limit=2)
+    nothing = KVConnectorOutput()
+
+    def report(channel, operation, succeeded):
+        completion = ConnectorCompletion(channel, operation, succeeded)
+        return KVConnectorOutput(connector_completions={completion})
+
+    save = report(DSV4_CHECKPOINT_SAVE_CHANNEL, SaveOperationId(1, 0), True)
+    assert aggregator.aggregate([save, save]).connector_completions
+    for n in range(8):
+        # Rank 0 refuses at once, rank 1 is through with it steps later.
+        refused = report(DSV4_SLOT_KEPT_CHANNEL, StateTouchId(7, n), True)
+        assert aggregator.aggregate([refused, nothing]).is_empty()
+        other = report(DSV4_SLOT_KEPT_CHANNEL, StateTouchId(7, n), n % 2 == 0)
+        [answer] = aggregator.aggregate([nothing, other]).connector_completions
+        assert answer.succeeded is (n % 2 == 0)
+    assert aggregator.aggregate([save, nothing]).is_empty()
+    assert aggregator.pending_count == (0, 0)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_load_refused_for_a_save_leaves_its_boundary_to_the_next_request(
+    monkeypatch, lost
+):
+    """A save holds rank 0's only row. The next request restores the boundary all
+    the same, unless rank 1 found its sidecar gone (`lost`)."""
+    order: list[str] = []
+    _patch_rpc_cuda(monkeypatch, order)
+    ranks = [_worker(order), _worker(order)]
+    saves = ranks[0]._save_executor = _DeferredExecutor(order)
+    ranks[0].start_load_kv(_step(_save_request()))
+    sched = _stateful_scheduler(hit=8192)
+    aggregator = KVOutputAggregator(world_size=2)
+    first, second = (
+        _stateful_seq(req_id=n, num_prompt_tokens=16_384, group=3) for n in (1, 2)
+    )
+    boundary_hash = _commit_sidecar(sched, first, 8192)
+    blob = _sidecar_blob(boundary_tokens=8192, boundary_block_hash=boundary_hash)
+    ranks[0]._slot_store.get_result = blob
+    ranks[1]._slot_store.get_result = None if lost else blob
+
+    def load(seq):
+        sched.get_num_new_matched_tokens(seq)
+        sched.update_state_after_alloc(seq)
+        meta = sched.build_connector_meta()
+        outputs = []
+        for rank in ranks:
+            rank.start_load_kv(meta)
+            outputs.append(rank.get_finished())
+        output = sched.process_completions(aggregator.aggregate(outputs))
+        return [r.slot_load_spec.boundary_tokens for r in meta.requests], output
+
+    boundaries, output = load(first)
+    assert boundaries == [8192] and output.failed_loading == {1}
+    _run_next(saves)  # the row is free again
+    boundaries, output = load(second)
+    assert boundaries == ([] if lost else [8192])
+    assert output.finished_loading == (set() if lost else {2})
 
 
 def test_the_profile_says_how_long_loads_held_the_row(monkeypatch, caplog):

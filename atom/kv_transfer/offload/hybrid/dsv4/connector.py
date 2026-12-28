@@ -51,6 +51,7 @@ from atom.kv_transfer.disaggregation.types import (
     ReqId,
     SaveCompletionId,
     SaveOperationId,
+    StateTouchId,
     req_id_of,
 )
 from atom.kv_transfer.offload import config as offcfg
@@ -108,6 +109,10 @@ DSV4_CHECKPOINT_SAVE_CHANNEL = "atom.dsv4.checkpoint.save"
 # is *emitted*, so with no failure signal it can never learn to take that
 # advance back, and the skipped range becomes a permanent hole in the prefix.
 DSV4_PAGE_SAVE_CHANNEL = "atom.dsv4.page.save"
+# Whether a SLOT load leaves its sidecar in the tier: false once a rank's load
+# failed after it started. ``failed_loading`` alone cannot tell that from a load
+# refused before it touched the tier, whose boundary is still restorable.
+DSV4_SLOT_KEPT_CHANNEL = "atom.dsv4.slot.kept"
 
 
 def _wait_for_publication(
@@ -956,7 +961,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     ) -> None:
         self._finish_slot_load_reservation(req.req_id, reservation, reusable=True)
         self._lookup_unpin(req.req_id)
-        self._complete_load(req, succeeded=False)
+        self._complete_load(req, succeeded=False, refused=True)
         slot_spec = getattr(req, "slot_load_spec", None)
         if slot_spec is not None:
             logger.warning(
@@ -1140,17 +1145,36 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     # harmless: the aggregator is failure-dominant per worker.
                     self._report_page_save_locked(req, succeeded=False)
 
-    def _complete_load_locked(self, req: LMCacheReqMeta, *, succeeded: bool) -> None:
+    def _complete_load_locked(
+        self, req: LMCacheReqMeta, *, succeeded: bool, refused: bool = False
+    ) -> None:
         completion_id = self._load_completion_id(req)
+        slot_spec = getattr(req, "slot_load_spec", None)
+        if slot_spec is not None and isinstance(completion_id, LoadOperationId):
+            # On every rank, for every SLOT load, and with the load's own terminal:
+            # the quorum is there when the load's is. The aggregator remembers no
+            # `StateTouchId`, so these do not push save ids out of its memory.
+            self._connector_completions.add(
+                ConnectorCompletion(
+                    DSV4_SLOT_KEPT_CHANNEL,
+                    StateTouchId(
+                        slot_spec.boundary_block_hash, completion_id.generation
+                    ),
+                    succeeded or refused,
+                )
+            )
         if succeeded and completion_id not in self._failed_load:
             self._done_load.add(completion_id)
             return
         self._done_load.discard(completion_id)
         self._failed_load.add(completion_id)
 
-    def _complete_load(self, req: LMCacheReqMeta, *, succeeded: bool) -> None:
+    def _complete_load(
+        self, req: LMCacheReqMeta, *, succeeded: bool, refused: bool = False
+    ) -> None:
+        """`refused`: the load failed before it touched the tier."""
         with self._lock:
-            self._complete_load_locked(req, succeeded=succeeded)
+            self._complete_load_locked(req, succeeded=succeeded, refused=refused)
 
     def _begin_save_operation(
         self,
@@ -1860,14 +1884,16 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             fps = set(self._failed_page_save)
             self._done_page_save.clear()
             self._failed_page_save.clear()
-        connector_completions = {
+            connector_completions = set(self._connector_completions)
+            self._connector_completions.clear()
+        connector_completions.update(
             ConnectorCompletion(
                 channel=DSV4_CHECKPOINT_SAVE_CHANNEL,
                 operation_id=completion_id,
                 succeeded=True,
             )
             for completion_id in dss
-        }
+        )
         connector_completions.update(
             ConnectorCompletion(
                 channel=DSV4_CHECKPOINT_SAVE_CHANNEL,
@@ -2739,9 +2765,15 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         `release_stalled_save` forward uniformly (the mixin declares it abstract).
         """
 
-    def connector_completion(self, completion: ConnectorCompletion) -> bool:
+    def connector_completion(self, completion: ConnectorCompletion) -> bool | None:
         """Apply one TP-aggregated completion owned by the DSV4 scheduler."""
 
+        if completion.channel == DSV4_SLOT_KEPT_CHANNEL:
+            # `process_completions` ran `load_failed` first, which dropped the
+            # boundary: put it back unless a rank could not restore it.
+            if completion.succeeded:
+                self._committed_sidecar_hashes.add(completion.operation_id.prefix_hash)
+            return None
         if completion.channel == DSV4_PAGE_SAVE_CHANNEL:
             # `process_completions` runs this before `save_finished`, so the
             # watermark is corrected while the operation is still in

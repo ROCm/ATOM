@@ -1168,6 +1168,7 @@ correctness — note the deliberate asymmetry vs a P/D producer:
 | `failed_loading` | This worker failed PAGE or SLOT. Once every rank is terminal, wake to **recompute** into already allocated storage. |
 | `finished_saving` | This exact `SaveOperationId` finished PAGE work; release deferred PAGE blocks only when the composite save is terminal. |
 | `connector_completions[atom.dsv4.checkpoint.save]` | This exact generation published or failed to publish AOS1. `succeeded=False` is failure-dominant across TP ranks; only all-rank success commits the boundary. |
+| `connector_completions[atom.dsv4.slot.kept]` | Sent with every SLOT load's own result: whether its sidecar is still in the tier as far as this rank knows (it restored it, or refused the load before touching the tier). A failed load withdraws the boundary unless all ranks say so. |
 | `finished_sending` | **Never used by standalone offload.** P/D producer semantics free live blocks, so `is_producer = False`. |
 
 Save-generation identity matters because one long prefill can have multiple PAGE
@@ -1574,6 +1575,10 @@ corrupt write:
   fingerprint/TP/boundary/size mismatch and malformed storage objects all take
   the same recompute path. Corrupt keys are invalidated before replacement; if
   removal fails, the key stays fenced and cannot be falsely re-committed.
+- **SLOT load refused before it touches the tier** (no staging row free, or its
+  submit failed) — the request recomputes, and the boundary stays offered to later
+  ones. A load that fails after it started withdraws the boundary, on whichever
+  rank it fails.
 - **SLOT save staging exhausted** — PAGE saving proceeds, but
   a failed `atom.dsv4.checkpoint.save` completion prevents boundary commit.
   Admission never blocks the RPC thread waiting for a row.
@@ -1874,7 +1879,7 @@ Connector-specific tuning (env):
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
 | `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
-| `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
+| `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time; for DSV4 also `[OFFLOAD-SLOT-ROW-PROF]`, how long SLOT loads held a staging row. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per
 transfer are the built-in `BlockGPUConnector` fast path; there are no feature
@@ -2082,13 +2087,13 @@ terminal message distinguishing `SLOT sidecar save published` from
 `SLOT sidecar load failed`. “Published” means the submitted object became
 visible through LMCache `contains` within the bounded policy; it does not claim
 a durable backend flush. PAGE transfer diagnostics remain opt-in with
-`OFFLOAD_PROFILE=1` via `[OFFLOAD-SAVE-PROF]` and `[OFFLOAD-LOAD-PROF]`; with it,
-`[OFFLOAD-SLOT-ROW-PROF]` reports how long SLOT loads held a staging row
-(`held_ms`), and how many loads of how many steps shared it.
+`OFFLOAD_PROFILE=1` via `[OFFLOAD-SAVE-PROF]` and `[OFFLOAD-LOAD-PROF]`.
 These records report payload/group counts, whether batched IDs and asynchronous
 host copies actually ran, and outer store/retrieve wall time; a dense load's also
-its wait for the [producer fence](#producer-fence-for-loads), `fence_ms`. Other
-connector phase and GPU-event timings are not collected.
+its wait for the [producer fence](#producer-fence-for-loads), `fence_ms`. A third
+one, `[OFFLOAD-SLOT-ROW-PROF]`, reports how long SLOT loads held a staging row
+(`held_ms`), and how many loads of how many steps shared it. Other connector
+phase and GPU-event timings are not collected.
 
 Common diagnostics:
 

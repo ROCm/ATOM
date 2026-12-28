@@ -4839,6 +4839,7 @@ def test_worker_load_terminal_paths_report_exact_operation_once():
     conn._done_save = set()
     conn._done_page_save = set()
     conn._failed_page_save = set()
+    conn._connector_completions = set()
     conn._done_sidecar_save = set()
     conn._failed_sidecar_save = set()
     conn._pending_save_ops = {}
