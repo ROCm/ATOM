@@ -32,6 +32,7 @@ TOPK = 2048
 MAX_GROUP_ROWS = 8  # rows of a request, all in a wave's registers
 MAX_ROWS, MAX_REQUESTS = 128, 64
 MAX_KEYS = 1 << 20  # of a request: the sample covers no more
+MAX_GROUPS = (1 << 20) - 1  # of a layer's index: a descriptor has 32 bits for its bytes
 # Entries of the list of a run and row. A request has so many runs that the keys its rows
 # list, 5,800 as a rule and 12,288 at most but once in 10^8, fill a quarter of theirs.
 LIST_ENTRIES = 3072
@@ -180,7 +181,7 @@ def topk_refusal(
         return "block tables of another shape"
     if block_tables.shape[1] * block_rows > MAX_KEYS:
         return f"tables of {block_tables.shape[1]} blocks"
-    if groups * GROUP * DIM // 2 >= 1 << 32:
+    if groups > MAX_GROUPS:
         return "4 GB of keys"
     if workspace.data_ptr() % 16 or kv_cache.data_ptr() % 16 or q.data_ptr() % 16:
         return "an operand off a 16-byte boundary"

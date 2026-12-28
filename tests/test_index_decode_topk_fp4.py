@@ -37,6 +37,7 @@ def mods():
             chunk=load("atom.model_ops.sparse_indexer_chunk"),
             forward=load("atom.model_ops.indexer.indexer_forward"),
             kernels=load("atom.model_ops.index_stream.decode_topk_fp4"),
+            kimi=load("atom.model_ops.attentions.kimi_mla_gdn_attn"),
             layout=load("atom.model_ops.indexer.layout"),
             opus=load(OPUS),
             region_graph=load("atom.utils.region_graph"),
@@ -582,3 +583,38 @@ def test_the_start_line_does_not_promise_a_mono_kernels_steps(
         server.build(mono=mono, hf_config=hf_config)
     assert "scored and selected with no logits: 7 a request" in caplog.text
     assert ("not those the model's mono kernels serve" in caplog.text) == first
+
+
+@pytest.mark.parametrize("kimi", [False, True], ids=["mla", "kimi"])
+def test_an_index_out_of_reach_is_told_when_the_pool_gets_its_size(
+    server, mods, caplog, kimi
+):
+    """That is later than the switch is decided and before a graph is recorded. Each
+    call would be refused, so no step is offered to the launches."""
+    builders = mods.kimi._KimiMLAGDNCommon if kimi else mods.aiter_mla
+    owner = builders if kimi else builders.AiterMLAMetadataBuilder
+    most = mods.kernels.MAX_GROUPS // 2  # blocks of 128 keys
+    rows, sizes = rows_of(CONTEXTS), []
+    pool = SimpleNamespace(allocate=lambda entries, *_, buf: sizes.append(entries))
+    for blocks, reached in ((most, True), (most + 1, False)):
+        builder = server.build()
+        vars(builder).update(
+            block_ratio=128,
+            _declare_kv_pool=lambda: pool,
+            _kv_pool_layers=lambda: 3,
+            _index_cache_layout=lambda: ((0, 1, 2), None),
+            _aligned_index_dim=lambda: 144,
+        )
+        vars(builder.model_runner).update(has_mla_indexer=True, device="cpu")
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="atom"):
+            owner.allocate_kv_cache_tensors(builder, blocks=blocks, buf=None)
+            step = server.step(builder)
+        assert sizes.pop() == blocks and not sizes
+        if reached:
+            assert step.calls == [("config", rows), ("new", rows)]
+            assert caplog.text == ""
+        else:
+            assert step.calls == [("config", rows), ("aiter", rows), ("slots", rows)]
+            assert caplog.text.count(SWITCH) == 1
+            assert f"an index of {blocks * 128} keys a layer" in caplog.text

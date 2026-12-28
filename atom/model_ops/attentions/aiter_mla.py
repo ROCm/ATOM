@@ -2043,6 +2043,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         out: dict = {}
         if runner.has_mla_indexer:
+            self._drop_topk_launches_past(blocks * self._index_rows_per_block())
             index_cache_layer_ids, _ = self._index_cache_layout()
             out["aligned_index_dim"] = aligned_index_cache_dim(hf_config)
             out["index_cache_layer_ids"] = index_cache_layer_ids
@@ -3910,6 +3911,24 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         return (
             envs.ATOM_MONO_ENABLE and bool(archs) and archs[0] in mono_decode_installers
         )
+
+    def _drop_topk_launches_past(self, keys: int) -> None:
+        """Back to the scorer and the top-k, and say so, where the pool holds ``keys``
+        keys a layer and the FP4 launches address fewer. They were decided before it had
+        a size; each of their calls would be refused."""
+        for side in ("prefill", "decode"):
+            kernels = getattr(self, f"_{side}_topk_fp4")
+            if kernels is None or keys <= kernels.MAX_GROUPS * kernels.GROUP:
+                continue
+            logger.warning(
+                "ATOM_INDEX_SCORE_TOPK_%s: %s rows keep their scorer and top-k after "
+                "all: an index of %d keys a layer, the launches address %d",
+                side.upper(),
+                side,
+                keys,
+                kernels.MAX_GROUPS * kernels.GROUP,
+            )
+            setattr(self, f"_{side}_topk_fp4", None)
 
     def _decode_topk_capacity(self, next_n: int) -> int:
         """fp32 elements the launches of `decode_topk_fp4` work in for the largest step

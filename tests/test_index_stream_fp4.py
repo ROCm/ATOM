@@ -120,6 +120,19 @@ def test_what_is_not_taken_is_named(fp4, change, why):
     assert why in call(fp4, **change)
 
 
+def test_a_descriptor_counts_the_bytes_of_the_keys(fp4):
+    """In 32 bits: the largest index taken is the largest whose bytes they hold."""
+    shapes = {"kv_cache": (4, 64, 16), "kv_scale": (2, 32, 4)}
+    planes = lambda groups: {
+        name: torch.empty(groups, *shape, dtype=torch.uint8, device="meta")
+        for name, shape in shapes.items()
+    }
+    most = fp4.MAX_GROUPS
+    assert most * 4096 < 1 << 32 <= (most + 1) * 4096
+    assert call(fp4, **planes(most)) is None
+    assert call(fp4, **planes(most + 1)) == "4 GB of keys"
+
+
 def test_a_launch_has_a_lane_for_each_request(fp4):
     many = fp4.MAX_REQUESTS + 1
     said = {"request_rows": (1,) * many, "request_keys": (300,) * many}

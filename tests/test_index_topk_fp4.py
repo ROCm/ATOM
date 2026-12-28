@@ -253,6 +253,22 @@ def test_a_server_the_launches_do_not_serve_says_so_at_start(
     assert caplog.text == ""
 
 
+def test_an_index_out_of_reach_is_told_when_the_pool_gets_its_size(
+    server, mods, caplog
+):
+    """Later than the switch is decided, and once: each call would be refused."""
+    builder, reach = server.build(), mods.kernels.MAX_GROUPS * 64
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="atom"):
+        builder._drop_topk_launches_past(reach)
+        assert builder._prefill_topk_fp4 is mods.kernels and caplog.text == ""
+        builder._drop_topk_launches_past(reach + 64)
+        old = server.step(builder, (300, 129), (40, 33))
+    assert not old.rows.launches and old.calls == [("config", 73), ("aiter", 73)]
+    assert caplog.text.count(SWITCH) == 1
+    assert f"an index of {reach + 64} keys a layer" in caplog.text
+
+
 def test_a_pcp_rank_keeps_aiters_bands(server, mods, monkeypatch, caplog):
     """It owns every n-th row of a request, whose bounds do not grow by one."""
     monkeypatch.setattr(mods.aiter_mla, "get_pcp_world_size", lambda: 2)

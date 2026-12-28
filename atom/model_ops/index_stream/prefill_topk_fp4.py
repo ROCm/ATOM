@@ -37,6 +37,7 @@ LIST_ENTRIES = 12288
 # topk / 48: with a smaller topk it would cost what the scan does.
 MIN_TOPK, MAX_TOPK = 512, 2048
 MAX_REQUESTS = 64  # a lane each
+MAX_GROUPS = (1 << 20) - 1  # of a layer's index: a descriptor has 32 bits for its bytes
 _PAIRS = BLOCK_ROWS // 2  # lists of a block
 _VECTORS = 4  # of 128 six-bit values and four scales, a row's linear term
 # The sample that gives a request's rows their thresholds: a key in topk / 48, in groups
@@ -208,7 +209,7 @@ def topk_refusal(
         return "block tables of another shape"
     if max(request_keys) > block_tables.shape[1] * block_rows:
         return "rows of more keys than their table names"
-    if groups * GROUP * DIM // 2 >= 1 << 32:
+    if groups > MAX_GROUPS:
         return "4 GB of keys"
     if workspace.data_ptr() % 16 or kv_cache.data_ptr() % 16 or q.data_ptr() % 16:
         return "an operand off a 16-byte boundary"
