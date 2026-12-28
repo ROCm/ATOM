@@ -1149,6 +1149,10 @@ pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
     prefill_tokens: usize,
     decode_charge: DecodeCharge,
+    /// False when the policy that placed the request counts its load itself.
+    owns_load: bool,
+    /// The prefill tokens that policy charges in the guard's stead.
+    ceded_prefill_tokens: usize,
     /// The request in the record of the policy that placed it here; dropped with the
     /// guard, after the load.
     lease: Option<RouteLease>,
@@ -1161,16 +1165,40 @@ impl WorkerLoadGuard {
             worker,
             prefill_tokens: 0,
             decode_charge: DecodeCharge::None,
+            owns_load: true,
+            ceded_prefill_tokens: 0,
             lease: None,
         }
     }
 
     /// Follow the request for the policy that placed it on the worker: the policy
     /// learns of [`Self::prefill_complete`], and that the request left when the guard
-    /// drops.
+    /// drops. A policy that counted the request on the worker at its selection keeps
+    /// counting it: the guard gives up its own load and prefill charge. Call last.
     pub fn with_lease(mut self, lease: Option<RouteLease>) -> Self {
+        if lease.as_ref().is_some_and(RouteLease::counts_load) {
+            self.ceded_prefill_tokens = self.prefill_tokens;
+            self.release_prefill();
+            if std::mem::replace(&mut self.owns_load, false) {
+                self.worker.decrement_load();
+            }
+        }
         self.lease = lease;
         self
+    }
+
+    /// The request is about to be sent to the worker as `request_id`; the policy that
+    /// follows it reads what the engine reports of the request by that id.
+    pub fn sent(&self, request_id: &str) {
+        if let Some(lease) = &self.lease {
+            lease.sent(request_id);
+        }
+    }
+
+    /// The prompt tokens the policy that placed the request expects the worker to
+    /// reuse, if its engine is to be told.
+    pub fn cached_tokens(&self) -> Option<u32> {
+        self.lease.as_ref().and_then(RouteLease::cached_tokens)
     }
 
     /// Also charge `tokens` of prefill to the worker until the guard drops or
@@ -1200,9 +1228,11 @@ impl WorkerLoadGuard {
     }
 
     /// The same load, prefill and decode charge on `worker` instead. The lease stays
-    /// behind: it ends here, as for a prefill that did not finish.
+    /// behind: it ends here, as for a prefill that did not finish, and what its policy
+    /// counted for the guard is the guard's again on `worker`.
     pub fn moved_to(self, worker: Arc<dyn Worker>) -> Self {
-        let (prefill, decode) = (self.prefill_tokens, self.decode_charge);
+        let prefill = self.prefill_tokens + self.ceded_prefill_tokens;
+        let decode = self.decode_charge;
         drop(self);
         let guard = Self::new(worker, None).with_prefill_tokens(prefill);
         match decode {
@@ -1244,7 +1274,9 @@ impl Drop for WorkerLoadGuard {
             DecodeCharge::Tokens(tokens) => self.worker.release_decode_tokens(Some(tokens)),
             DecodeCharge::Untokenized => self.worker.release_decode_tokens(None),
         }
-        self.worker.decrement_load();
+        if self.owns_load {
+            self.worker.decrement_load();
+        }
     }
 }
 

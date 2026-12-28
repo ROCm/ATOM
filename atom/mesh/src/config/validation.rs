@@ -1175,6 +1175,7 @@ mod tests {
             store_chunk_tokens: 256,
             store_min_load_tokens: 512,
             block_tokens,
+            backlog: Default::default(),
         };
         let share_cache = blocks(16);
         assert!(pd(PolicyConfig::Random, Some(share_cache.clone()), None).is_ok());

@@ -28,6 +28,28 @@ pub enum KvEvent {
     Cleared,
 }
 
+/// What an ATOM rank reports beside its blocks, for a router that picks the rank itself
+/// (`ATOM_KV_EVENTS_BACKLOG`, `ATOM_KV_EVENTS_REUSE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutingEvent {
+    /// The rank's prefill backlog, a snapshot that replaces every earlier one: `left`
+    /// prompt tokens still to prefill, of the `ingested` requests it took from its
+    /// input queue so far, the last of them `recent` ([`request_key`]s, oldest first).
+    Backlog {
+        left: u64,
+        ingested: u64,
+        recent: Vec<u64>,
+    },
+    /// The prompt tokens a request ([`request_key`]) reused when its prefill started.
+    Reuse { request: u64, reused: u32 },
+}
+
+/// A request id as routing events name it, and as the policy that placed the request
+/// looks it up.
+pub fn request_key(id: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(id.as_bytes())
+}
+
 /// Why an event was left out, as `/kv_events/sources` counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]

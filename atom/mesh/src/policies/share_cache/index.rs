@@ -471,9 +471,8 @@ impl PrefixIndex {
     /// can back off one block without a miss, and a prefix a request is still producing
     /// is never invalidated. Returns whether anything was stale.
     ///
-    /// The policy does not call it yet: a router learns a request's reuse when its
-    /// response ends, and by then the worker holds the whole prompt again.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The policy calls it with what the worker's rank reports when the request's
+    /// prefill starts (`ATOM_KV_EVENTS_REUSE`).
     pub(crate) fn note_reuse(&mut self, request: RequestId, reused: usize) -> bool {
         let Some((chain, credit, slot)) = self.reuse_pending.remove(&request) else {
             return false;

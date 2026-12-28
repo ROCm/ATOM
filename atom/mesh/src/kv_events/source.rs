@@ -39,6 +39,10 @@ pub struct KvEventSource {
     /// for (`--backend`): the engine does not report it.
     #[serde(skip)]
     pub first_batch_holds_events: bool,
+    /// The kinds of events the stream carries, when not its blocks alone: `blocks`,
+    /// `backlog` (the rank's prefill backlog), `reuse` (each request's prefix reuse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
 }
 
 /// The device pool of a rank whose engine shares it, as ATOM reports its `umbp_pool`
@@ -126,6 +130,19 @@ impl KvEventSource {
     /// Whether the rank copies in what the other pools of its share group hold.
     pub(crate) fn fetches(&self) -> bool {
         (self.kv_pool.as_ref()).is_some_and(|pool| pool.fetch)
+    }
+
+    /// Whether the stream carries the rank's block events, by which its cache is indexed.
+    pub fn carries_blocks(&self) -> bool {
+        self.carries("blocks")
+    }
+
+    /// Whether the stream carries events of `kind`.
+    pub fn carries(&self, kind: &str) -> bool {
+        match &self.events {
+            Some(kinds) => kinds.iter().any(|carried| carried == kind),
+            None => kind == "blocks",
+        }
     }
 
     /// The source as a router reaches it for the worker at `worker_url`.
@@ -386,6 +403,7 @@ mod tests {
             kv_pool: None,
             // A vLLM publisher's first batch holds events; ATOM's is its startup clear.
             first_batch_holds_events: true,
+            events: None,
         };
         assert_eq!(
             found[&0],
@@ -633,5 +651,24 @@ mod tests {
             ("", "")
         );
         assert_eq!(pool_of(json!(null)), None);
+    }
+
+    #[test]
+    fn a_source_names_what_its_stream_carries() {
+        let sources = json!({
+            "0": {"endpoint": "tcp://*:1", "block_size": 16},
+            "1": {"endpoint": "tcp://*:2", "block_size": 16, "events": ["backlog", "reuse"]},
+            "2": {"endpoint": "tcp://*:3", "block_size": 16, "events": ["blocks", "backlog"]},
+        });
+        let sources = parse(serde_json::from_value(sources).unwrap(), "http://h:8000").unwrap();
+        let carries =
+            |rank: u32| ["blocks", "backlog", "reuse"].map(|kind| sources[&rank].carries(kind));
+        // A source that names none carries its blocks, as before the routing events.
+        assert_eq!(carries(0), [true, false, false]);
+        assert_eq!(carries(1), [false, true, true]);
+        assert_eq!(carries(2), [true, true, false]);
+        assert!(sources[&0].carries_blocks() && !sources[&1].carries_blocks());
+        let reported = serde_json::to_value(&sources[&0]).unwrap();
+        assert!(reported.get("events").is_none());
     }
 }
