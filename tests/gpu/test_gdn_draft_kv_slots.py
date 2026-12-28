@@ -3,14 +3,15 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Where an MTP draft mid-step writes its KV on a GDN hybrid (Qwen3.5 / Next).
 
-`EagleProposer._propose` takes the draft's write slots from what
-`prepare_mtp_decode` returns, and falls back to `kv_indices[kv_indptr[1:] - 1]`
-when it returns none. That fallback is a token slot only at page size 1 (MLA).
-The GDN builder used to return none, so at `block_size` 16 the draft wrote its
-K/V at token slot = PAGE id, i.e. into block `id // 16` -- another request's KV
-or the units of a PAGE state checkpoint. A Qwen3.5 checkpoint image overwritten
-that way restores as garbage, and the resumed request answers in one token
-(multi-turn GSM8K, ATOM_GDN_STATE_MIDSTEP=1).
+`EagleProposer._propose` writes the draft's KV at the slots
+`prepare_mtp_decode` returns: every builder with a flat KV returns its own,
+-1 on a pad row. The GDN builder used to return none, and the proposer then
+fell back to `kv_indices[kv_indptr[1:] - 1]`, a token slot only at page size 1
+(MLA). At `block_size` 16 that is a PAGE id, so the draft wrote its K/V into
+block `id // 16` -- another request's KV or the units of a PAGE state
+checkpoint. A Qwen3.5 checkpoint image overwritten that way restores as
+garbage, and the resumed request answers in one token (multi-turn GSM8K,
+ATOM_GDN_STATE_MIDSTEP=1).
 """
 
 from types import SimpleNamespace
