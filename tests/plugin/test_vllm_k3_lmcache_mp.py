@@ -220,13 +220,16 @@ def test_a_save_carries_the_kda_state_at_its_end_and_pins_it():
         ChunkedOffloadSchedulerBase,
     )
     from atom.kv_transfer.offload.metadata import NativeStateTransfer
+    from atom.kv_transfer.offload.mp.token_shipping import TokenShipper
     from atom.plugin.vllm.kv_transfer.ride_mp_scheduler import StateRideMPScheduler
 
     s = StateRideMPScheduler.__new__(StateRideMPScheduler)
     ChunkedOffloadSchedulerBase.__init__(
         s,
         SimpleNamespace(
-            kv_cache_block_size=256, kv_transfer_config={"kv_role": "kv_both"}
+            kv_cache_block_size=256,
+            kv_transfer_config={"kv_role": "kv_both"},
+            offload_min_load_tokens=0,
         ),
         chunk_size=256,
         lookup_client=SimpleNamespace(
@@ -234,6 +237,7 @@ def test_a_save_carries_the_kda_state_at_its_end_and_pins_it():
         ),
     )
     s._init_plugin_state()
+    s._token_shipper = TokenShipper()
     s._mp_adapter = SimpleNamespace(end_session=lambda _session: None)
     s._scheduler_deadline_s = 3600.0
     s._transfer_seen_at = {}
