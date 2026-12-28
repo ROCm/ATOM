@@ -2317,6 +2317,24 @@ def test_pp_head_idle_dispatch_shares_the_drain_throttle(monkeypatch):
     assert head._next_idle_kv_drain == now + engine_core.KV_IDLE_DRAIN_INTERVAL_S
 
 
+def _forwards(head):
+    return [
+        c for c in head.runner_mgr.call_func.call_args_list if c.args[0] == "forward"
+    ]
+
+
+def test_pp_head_step_launch_sends_one_batch_a_step(monkeypatch):
+    """ATOM_PP_HEAD_STEP_LAUNCH: one launch, then the step's completion collect,
+    instead of launching up to the in-flight cap first."""
+    batch = _fake_batch([7], None)
+    batch.produces_output = lambda: False
+    assert len(_forwards(_fake_head(batch, launches=3))) == 3
+    monkeypatch.setenv("ATOM_PP_HEAD_STEP_LAUNCH", "1")
+    head = _fake_head(batch, launches=3)
+    assert len(_forwards(head)) == 1
+    head.pp_transport.recv_completion.assert_called()
+
+
 def test_pp_head_forwards_normal_batch_with_meta():
     """A batch with requests keeps the original path: dispatch, send, forward."""
     meta = _FakeMeta(["load-r1"])
