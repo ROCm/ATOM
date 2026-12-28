@@ -670,6 +670,12 @@ class PageUnitCheckpointStore:
         self.generation += 1
         self._changes.append((self.generation, prefix_hash))
 
+    def _note_changes(self, prefix_hashes: list[int]) -> None:
+        """`_note_change` of each of `prefix_hashes`, in order."""
+        first = self.generation + 1
+        self.generation += len(prefix_hashes)
+        self._changes.extend(zip(range(first, self.generation + 1), prefix_hashes))
+
     def changed_since(self, generation: int) -> set[int] | None:
         """Hashes whose READY state may have changed after ``generation``.
 
@@ -1730,6 +1736,21 @@ class PagedStateCheckpointCoordinator:
         removed = self.store.unindex(h)
         if stale or removed:
             self.checkpoints_orphaned += 1
+
+    @property
+    def names_no_image(self) -> bool:
+        """Whether no hash names an image here, READY, being stored or yet to
+        be: `unindex` of any then only notes the change."""
+        return not (
+            self._pending
+            or self._staged
+            or self.store.hash_to_checkpoint
+            or self.store._pending_by_hash
+        )
+
+    def unindex_unnamed(self, hashes: list[int]) -> None:
+        """`unindex` of each of `hashes` while `names_no_image`."""
+        self.store._note_changes(hashes)
 
     def clear_index(self) -> None:
         """Drop everything, for `/reset_prefix_cache`-style admin calls.

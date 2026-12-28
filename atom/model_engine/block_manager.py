@@ -339,6 +339,10 @@ class BlockManager:
         # Whether asking marks what this rank already holds of the prefix as
         # just used, so the room made for the copy is not taken from it.
         self._refresh_local_prefix = envs.ATOM_POOL_REFRESH_LOCAL_PREFIX
+        # Whole runs of blocks to the pool at a time, for the same outcome.
+        self._block_runs = envs.ATOM_KV_BLOCK_RUNS
+        if self._block_runs:
+            self.kv.report_eviction_runs(self._eviction_run_report)
         self._copy_tail_first = envs.ATOM_POOL_COPY_TAIL_FIRST
         # When each sequence was last asked for, and how long after that
         # admission asks again (`shared_prefix_pending`); 0 asks once.
@@ -831,6 +835,32 @@ class BlockManager:
             else:
                 self._event_log.append(_make_block_removed([h]))
         self._state_checkpoint_cache.unindex(h)
+
+    def _eviction_run_report(self) -> Callable[[list[int]], None] | None:
+        """`_record_evicted_run`, or None while a checkpoint image may hang on
+        one of the hashes: its units go back as its own hash is reported."""
+        paged = self.paged_state_checkpoints
+        if paged is None or not paged.names_no_image:
+            return None
+        return self._record_evicted_run
+
+    def _record_evicted_run(self, hashes: list[int]) -> None:
+        """`_record_evicted` of each of `hashes`, in order, while no checkpoint
+        image is named (`_eviction_run_report`)."""
+        self.total_evicted_blocks += len(hashes)
+        self._index_changes += len(hashes)
+        self._recent_index_changes.extend(hashes)
+        if self._event_log is not None:
+            last = self._event_log[-1] if self._event_log else None
+            if (
+                type(last) is BlockRemoved
+                and last.medium == MEDIUM_GPU
+                and last.group_idx is None
+            ):
+                last.block_hashes.extend(hashes)
+            else:
+                self._event_log.append(_make_block_removed(list(hashes)))
+        self.paged_state_checkpoints.unindex_unnamed(hashes)
 
     def _fresh_block(self) -> int:
         """Take a block for content this step is about to compute.
@@ -2804,6 +2834,12 @@ class BlockManager:
             # Its restore holds what it resumes from now.
             self.state_images.release_admission(seq.id)
         self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
+        if self._block_runs:
+            seq.block_table.extend(
+                self.kv.take_prepared(
+                    self.num_pool_blocks(len(seq)) - len(seq.block_table)
+                )
+            )
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())
         seq.num_cached_tokens = num_cached_blocks * hbs
@@ -4619,23 +4655,26 @@ class BlockManager:
         if h is None:
             return 0
 
-        for i in range(start, num_full):
-            token_ids = self._hash_block_tokens(seq, i)
-            h = self.compute_hash(token_ids, h)
-            block_id = seq.block_table[i]
-            block = self.kv.block(block_id)
-            indexed_block_id = self.kv.lookup(h)
-            if indexed_block_id == -1:
-                self.kv.publish(block_id, h, token_ids)
-                block.received = True
-            else:
-                indexed_block = self.kv.block(indexed_block_id)
-                if indexed_block.token_ids != token_ids:
-                    raise RuntimeError(
-                        "Hash collision while registering received prefix: "
-                        f"seq={seq.id} block={block_id} indexed={indexed_block_id}"
-                    )
-                block.update(h, token_ids)
+        if self._block_runs:
+            self._publish_received_run(seq, start, num_full, h)
+        else:
+            for i in range(start, num_full):
+                token_ids = self._hash_block_tokens(seq, i)
+                h = self.compute_hash(token_ids, h)
+                block_id = seq.block_table[i]
+                block = self.kv.block(block_id)
+                indexed_block_id = self.kv.lookup(h)
+                if indexed_block_id == -1:
+                    self.kv.publish(block_id, h, token_ids)
+                    block.received = True
+                else:
+                    indexed_block = self.kv.block(indexed_block_id)
+                    if indexed_block.token_ids != token_ids:
+                        raise RuntimeError(
+                            "Hash collision while registering received prefix: "
+                            f"seq={seq.id} block={block_id} indexed={indexed_block_id}"
+                        )
+                    block.update(h, token_ids)
 
         seq.num_hashed_tokens = max(seq.num_hashed_tokens, num_full * hbs)
         # The decode consumer has no local prefill postprocess to publish these
@@ -4643,6 +4682,26 @@ class BlockManager:
         # output does not publish the same physical blocks again.
         seq.prefix_hashes_published = True
         return num_full - start
+
+    def _publish_received_run(
+        self, seq: Sequence, start: int, end: int, parent: int
+    ) -> None:
+        """The hash blocks `[start, end)` of `register_received_prefix` in one
+        go. Hashed again here, not read from the chain the frontend shipped:
+        only three links of that one were checked, and a wrong link published
+        here would serve another prompt's KV."""
+        hbs = self.hash_block_size
+        block_ids = seq.block_table[start:end]
+        hashes = chained_block_hashes(seq.token_ids, hbs, start, end, parent)
+        bad = self.kv.publish_received(
+            block_ids, hashes, seq.token_ids, start * hbs, hbs
+        )
+        if bad >= 0:
+            raise RuntimeError(
+                "Hash collision while registering received prefix: "
+                f"seq={seq.id} block={block_ids[bad]} "
+                f"indexed={self.kv.lookup(hashes[bad])}"
+            )
 
     def deallocate_partial(
         self,

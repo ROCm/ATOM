@@ -383,6 +383,12 @@ class UmbpL1Pool(KVBlockPool):
         # Told (block id, hash, tokens) before UMBP's grant destroys indexed
         # content, while the block still holds it (`UmbpBlockPool` keeps it).
         self.on_reclaim: Callable[[int, int, array.array], None] | None = None
+        # ATOM_KV_BLOCK_RUNS: runs of blocks in one pass, and how a grant's
+        # evictions are then reported (`report_eviction_runs`).
+        self.block_runs = envs.ATOM_KV_BLOCK_RUNS
+        self._eviction_reporter: (
+            Callable[[], Callable[[list[int]], None] | None] | None
+        ) = None
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self._hash_to_block_id: dict[int, int] = {}
         # Publication survives index remapping/eviction until this allocation
@@ -410,6 +416,10 @@ class UmbpL1Pool(KVBlockPool):
         self._op_slots: list[int] = []
         self._op_keys: list[bytes] = []
         self.blocks_evicted = 0
+        # Refills whose evictions went in one pass, and block by block, with
+        # ATOM_KV_BLOCK_RUNS=1.
+        self.evict_runs = 0
+        self.evict_runs_by_block = 0
         self.blocks_retired = 0
         self.blocks_fetched = 0
         self.bytes_fetched = 0
@@ -557,6 +567,9 @@ class UmbpL1Pool(KVBlockPool):
             "blocks_indexed": self.num_indexed,
             "blocks_fetched": self.blocks_fetched,
         }
+        if self.block_runs:
+            stats["evict_runs"] = self.evict_runs
+            stats["evict_runs_by_block"] = self.evict_runs_by_block
         if self.carries_unit_images:
             stats["image_units_cached"] = len(self._image_units)
             stats["image_units_spilled"] = self.image_units_spilled
@@ -649,6 +662,44 @@ class UmbpL1Pool(KVBlockPool):
         self._published_hashes[block_id] = h
         self._defer(self._op_publish, block_id, _key(h))
 
+    def publish_received(self, block_ids, hashes, token_ids, start, block_size) -> int:
+        if (
+            (self._asks and not self._probe_only)
+            or self._reservation_for
+            or self._fetch_destinations
+        ):
+            return super().publish_received(
+                block_ids, hashes, token_ids, start, block_size
+            )
+        assert isinstance(token_ids, array.array)  # `Block.update`
+        blocks, index = self.blocks, self._hash_to_block_id
+        published = self._published_hashes
+        for i, (block_id, h) in enumerate(zip(block_ids, hashes, strict=True)):
+            tokens = token_ids[start : start + block_size]
+            start += block_size
+            block = blocks[block_id]
+            indexed = index.get(h)
+            if indexed is not None:
+                if blocks[indexed].token_ids != tokens:
+                    return i
+                block.hash = h
+                block.token_ids = tokens
+                block.received = False
+            elif block.hash != -1 or not block_id or block_id in published:
+                # It names something already, or is the null page.
+                self.publish(block_id, h, tokens)
+                block.received = True
+            else:
+                block.hash = h
+                block.token_ids = tokens
+                block.received = True
+                index[h] = block_id
+                published[block_id] = h
+                self._op_kinds.append(self._op_publish)
+                self._op_slots.append(block_id)
+                self._op_keys.append(_key(h))
+        return -1
+
     def clear_index(self) -> None:
         if self.reservations_enabled:
             self._drain_reservations()
@@ -711,7 +762,44 @@ class UmbpL1Pool(KVBlockPool):
             self._forget(block_id)
         return gone
 
+    def report_eviction_runs(self, reporter) -> None:
+        self._eviction_reporter = reporter
+
+    def _forget_run(self, slots: list[int]) -> list[int]:
+        """`_forget_all`, in one pass with one report where it is KV alone and
+        nobody has to see a block before it goes."""
+        report = self._eviction_reporter and self._eviction_reporter()
+        if report is None or self._image_units or self.on_reclaim is not None:
+            self.evict_runs_by_block += 1
+            return self._forget_all(slots)
+        self.evict_runs += 1
+        blocks, index = self.blocks, self._hash_to_block_id
+        published, released = self._published_hashes, self._released
+        gone: list[int] = []
+        for block_id in slots:
+            block = blocks[block_id]
+            h = block.hash
+            if h != -1:
+                if index.get(h) == block_id:
+                    del index[h]
+                    released.pop(block_id, None)
+                    gone.append(h)
+                block.hash = -1
+            if block.token_ids:
+                block.token_ids = array.array("i")
+            published.pop(block_id, None)
+        if gone:
+            self.index_version += len(gone)
+            self.blocks_evicted += len(gone)
+            self._cached_free -= len(gone)
+            report(gone)
+        return gone
+
     def _check_evicted(self, mine: list[int], theirs: list[bytes]) -> None:
+        # UMBP reports in the order it granted the slots: compare as they come,
+        # and sort only what differs.
+        if self.block_runs and [_key(h) for h in mine] == theirs:
+            return
         if sorted(mine) != sorted(_hash(k) for k in theirs):
             raise RuntimeError(
                 f"UMBP pool {self.pool_id}: local view diverged "
@@ -890,7 +978,8 @@ class UmbpL1Pool(KVBlockPool):
             slots, evicted = self._reserve(count, need)
         else:
             slots, evicted = self._client.allocate(self.pool_id, count, need)
-        self._check_evicted(self._forget_all(slots), evicted)
+        forget = self._forget_run if self.block_runs else self._forget_all
+        self._check_evicted(forget(slots), evicted)
         self._stash.extend(slots)
         return bool(slots)
 
@@ -917,6 +1006,23 @@ class UmbpL1Pool(KVBlockPool):
         block.reset()
         self._used.add(block_id)
         return block
+
+    def take_prepared(self, count: int) -> list[int]:
+        # A stashed block is free and holds nothing, so with one in hand the
+        # caller's `_ensure_page_units(1)` before each `pop` finds a vacant
+        # unit and spends no checkpoint. Not while asks in flight may take
+        # blocks that count as free here (`num_free`).
+        if self._reserving:
+            return []
+        stash, blocks = self._stash, self.blocks
+        # Checked before any leaves the stash: a failed check changes nothing.
+        ids = list(islice(stash, count))
+        assert not any(blocks[block_id].ref_count for block_id in ids)
+        for block_id in ids:
+            stash.popleft()
+            blocks[block_id].reset()
+        self._used.update(ids)
+        return ids
 
     def claim(self, block_id: int) -> Block:
         if self._asks:
@@ -2806,6 +2912,8 @@ class UmbpBlockPool(KVBlockPool):
 
     @property
     def index_get(self):
+        if not self.offset and self.umbp.block_runs:
+            return self.umbp.index_get  # no private part to ask first
         get_private = self.private.index_get
         get_umbp = self.umbp.index_get
         offset = self.offset
@@ -2890,6 +2998,20 @@ class UmbpBlockPool(KVBlockPool):
         ):
             self._demote(block_id, block.hash, block.token_ids)
         return self.private.allocate(block_id)
+
+    # Runs go straight to UMBP's part where it is the whole pool.
+    def report_eviction_runs(self, reporter) -> None:
+        # With a private part, content leaving one part may still be in the
+        # other (`holds`): asked hash by hash.
+        if not self.offset:
+            self.umbp.report_eviction_runs(reporter)
+
+    def take_prepared(self, count: int) -> list[int]:
+        return [] if self.offset else self.umbp.take_prepared(count)
+
+    def publish_received(self, block_ids, hashes, token_ids, start, block_size) -> int:
+        part = super() if self.offset else self.umbp
+        return part.publish_received(block_ids, hashes, token_ids, start, block_size)
 
     def _demote(self, block_id: int, h: int, token_ids: array.array) -> None:
         """Keep the content `block_id` is about to lose in a UMBP block."""
