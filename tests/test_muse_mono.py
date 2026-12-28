@@ -4,11 +4,12 @@
 """CPU unit tests for the Muse Spark mono decode host package and prebuilt abi3
 code-object loader: public dispatch gate, abi3 runtime self-test and ABI struct
 layout assertions, config refusal guards (including ATOM_ENABLE_RELAXED_MTP),
-hipmod load-error and resource gating, full runtime module imports, T > 0 and
-RELAXED_TOP_N verify-head selection, bind_runner error propagation, HostRingWait
-timeout error propagation, MuseSparkDFlash2 / MonoDraftModel fused block
-metadata delegation, and decode-step routing / prepare_step / step-advance
-formula parity guards."""
+hipmod load-error and resource gating, full runtime module imports, T > 0
+verify-head selection, bind_runner error propagation, HostRingWait timeout
+error propagation, MuseSparkDFlash2 / MonoDraftModel fused block metadata
+delegation, decode-step routing / prepare_step guards, and CPU-emulated
+_muse_device_step_advance_kernel parity against _swa_slot_mapping_kernel and
+DraftWindow.context_slots."""
 
 import builtins
 import ctypes
@@ -20,7 +21,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from aiter_stub import atom_without_aiter
+import triton_cpu_emulator as emu
+from aiter_stub import atom_under_stubs, atom_without_aiter
 
 from atom.models.muse_spark.mono import dispatch
 
@@ -246,7 +248,6 @@ def muse_mods():
 
 
 def test_runtime_modules_import_cleanly(muse_mods):
-    assert muse_mods.v2_rings.RING_TIMEOUT_S > 0.0
     assert muse_mods.runner.ForwardVars is not None
     assert muse_mods.v2_runner.MuseV2Runner is not None
     assert muse_mods.draft_weights.DraftPack is not None
@@ -284,9 +285,7 @@ def test_build_verify_head_returns_none_when_mono_head_refuses(monkeypatch, muse
     assert muse_mods._dispatch._build_verify_head(fake_model, SimpleNamespace()) is None
 
 
-def test_verify_head_samples_step_declines_sampled_and_relaxed_mtp(
-    monkeypatch, muse_mods
-):
+def test_verify_head_samples_step_declines_sampled_steps(monkeypatch, muse_mods):
     head = object.__new__(muse_mods.v2_lm_head.MuseV2VerifyHead)
     spec_stub = SimpleNamespace(
         method="dspark",
@@ -320,9 +319,6 @@ def test_verify_head_samples_step_declines_sampled_and_relaxed_mtp(
     monkeypatch.setattr(muse_mods.verify_head, "RELAXED_TOP_N", 1)
     assert head.samples_step(sampled_batch, spec_stub, 8) is False
     assert head.samples_step(greedy_batch, spec_stub, 8) is True
-
-    monkeypatch.setattr(muse_mods.verify_head, "RELAXED_TOP_N", 10)
-    assert head.samples_step(greedy_batch, spec_stub, 8) is False
 
 
 def test_bind_runner_propagates_runtime_construction_error(monkeypatch, muse_mods):
@@ -415,7 +411,6 @@ def test_mono_draft_build_block_metadata_records_buffers_and_arms_ctx_n(muse_mod
         9,
         stage,
     )
-    assert wrapper.fused_block_metadata_ok() is True
     assert flushed == []
     assert wrapper._pending is False
     assert wrapper._armed is True
@@ -478,43 +473,198 @@ def test_decode_step_route_and_prepare_step_contract(muse_mods):
     assert rt.step_override(torch.zeros(8), 1, SimpleNamespace()) is None
 
 
-def test_step_advance_swa_and_ring_slot_formulas_match_owners():
-    """Pin the SWA and DraftWindow ring-slot derivations in
-    ``_muse_device_step_advance_kernel`` against ``AiterAttentionMetadataBuilder``'s
-    expanded ``page_tables_swa`` layout and ``DraftWindow``'s ring-slot rule."""
-    block_size, page_tokens = 64, 16
+@pytest.mark.parametrize(
+    "case",
+    [
+        # Normal decode step inside allocation and inside the draft ring window.
+        {
+            "anchor": 120,
+            "num_acc": 5,
+            "alloc_pages": 8,
+            "bt_cols": 8,
+            "state_slot": 2,
+            "block_size": 64,
+            "page_tokens": 16,
+            "ring_window": 128,
+            "ring_read_page": 64,
+            "ring_lookahead": 8,
+        },
+        # ring_start == 0 (no committed draft state slot): all ring slots -1.
+        {
+            "anchor": 120,
+            "num_acc": 3,
+            "alloc_pages": 8,
+            "bt_cols": 8,
+            "state_slot": -1,
+            "block_size": 64,
+            "page_tokens": 16,
+            "ring_window": 128,
+            "ring_read_page": 64,
+            "ring_lookahead": 8,
+        },
+        # Position below ctx - ring_tokens: lanes below the ring window drop to -1.
+        {
+            "anchor": 20,
+            "num_acc": 0,
+            "alloc_pages": 16,
+            "bt_cols": 16,
+            "state_slot": 1,
+            "block_size": 4,
+            "page_tokens": 2,
+            "ring_window": 2,
+            "ring_read_page": 1,
+            "ring_lookahead": 1,
+        },
+        # Invalid target slots: positions cross alloc_pages * block_size boundary.
+        {
+            "anchor": 60,
+            "num_acc": 7,
+            "alloc_pages": 1,
+            "bt_cols": 4,
+            "state_slot": 0,
+            "block_size": 64,
+            "page_tokens": 16,
+            "ring_window": 128,
+            "ring_read_page": 64,
+            "ring_lookahead": 8,
+        },
+    ],
+    ids=["normal", "ring_start_zero", "below_ring_window", "invalid_target_slot"],
+)
+def test_step_advance_kernel_matches_swa_and_draft_window_owners(monkeypatch, case):
+    """Run the real ``_muse_device_step_advance_kernel`` on CPU via
+    ``triton_cpu_emulator`` and compare its SWA slots against
+    ``aiter_attention._swa_slot_mapping_kernel`` (fed by
+    ``_muse_expand_pages_kernel``) and its draft ring slots against
+    ``DraftWindow.context_slots`` on the same inputs."""
+    from atom.spec_decode.draft_window import DraftWindow
+
+    T = 8
+    block_size = case["block_size"]
+    page_tokens = case["page_tokens"]
     ratio = block_size // page_tokens
-    num_blocks = 128
-    # Simulate AiterAttentionMetadataBuilder's expanded SWA page table:
-    # page_tables_swa[col * ratio + j] = swa_map[block_tables[col]] * ratio + j
-    block_tables = np.arange(10, 10 + num_blocks, dtype=np.int64)
-    swa_map = (block_tables * 7 + 3) % 862
-    page_tables_swa = np.empty(num_blocks * ratio, dtype=np.int64)
-    for col in range(num_blocks):
-        for j in range(ratio):
-            page_tables_swa[col * ratio + j] = swa_map[col] * ratio + j
+    bt_cols = case["bt_cols"]
+    dw = DraftWindow(
+        window=case["ring_window"],
+        read_page=case["ring_read_page"],
+        lookahead=case["ring_lookahead"],
+        block_size=block_size,
+    )
+    assert dw.ring_tokens == dw.ring_blocks * block_size
 
-    for pos in (0, 1, 15, 16, 63, 64, 127, 128, 2047, 2048, num_blocks * 64 - 1):
-        # Owner (AiterAttentionMetadataBuilder) formula
-        owner_swa_slot = int(swa_map[pos // block_size] * block_size + pos % block_size)
-        # _muse_device_step_advance_kernel formula from page_tables_swa
-        swa_p = pos // page_tokens
-        swa_r = pos - swa_p * page_tokens
-        kernel_swa_slot = int(page_tables_swa[swa_p] * page_tokens + swa_r)
-        assert kernel_swa_slot == owner_swa_slot
-
-    # Simulate DraftWindow's ring-slot formula vs _muse_device_step_advance_kernel
-    ring_blocks = 32
-    ring_tokens = ring_blocks * block_size
-    draft_bt = np.arange(100, 100 + ring_blocks, dtype=np.int64)
-    for pos in (0, 1, 63, 64, 2047, 2048, 2049, 8191, 8192, 10000):
-        # DraftWindow ring formula
-        ring_pos = pos % ring_tokens
-        owner_ring_slot = int(
-            draft_bt[ring_pos // block_size] * block_size + ring_pos % block_size
+    with atom_under_stubs() as load:
+        triton_ops = load("atom.models.muse_spark.mono.host.triton_ops")
+        aiter_attn = load("atom.model_ops.attentions.aiter_attention")
+        emu.emulate(monkeypatch, triton_ops, "_muse_device_step_advance_kernel")
+        emu.emulate(
+            monkeypatch,
+            aiter_attn,
+            "_muse_expand_pages_kernel",
+            "_swa_slot_mapping_kernel",
         )
-        # _muse_device_step_advance_kernel formula
-        r_blk = (pos // block_size) % ring_blocks
-        r_off = pos - (pos // block_size) * block_size
-        kernel_ring_slot = int(draft_bt[r_blk] * block_size + r_off)
-        assert kernel_ring_slot == owner_ring_slot
+
+        # Build block table and SWA map, then run the owner's page-expansion kernel.
+        block_tables = torch.arange(3, 3 + bt_cols, dtype=torch.int32).view(1, bt_cols)
+        max_blk = int(block_tables.max().item()) + 2
+        smap = ((torch.arange(max_blk, dtype=torch.int32) * 5 + 7) % 113).to(
+            torch.int32
+        )
+        page_tables = torch.zeros((1, bt_cols * ratio), dtype=torch.int32)
+        page_tables_swa = torch.zeros((1, bt_cols * ratio), dtype=torch.int32)
+        aiter_attn._muse_expand_pages_kernel[(1, 1)](
+            block_tables,
+            page_tables,
+            page_tables_swa,
+            smap,
+            1,
+            bt_cols,
+            bt_cols,
+            bt_cols * ratio,
+            bt_cols * ratio,
+            RATIO=ratio,
+            HAS_SWA=True,
+            BLOCK=max(bt_cols, 16),
+        )
+
+        # Stage step-advance inputs and launch the real _muse_device_step_advance_kernel.
+        num_acc = case["num_acc"]
+        anchor = case["anchor"]
+        old_positions = torch.full((T,), -999, dtype=torch.int64)
+        old_positions[num_acc] = anchor
+        positions = old_positions.clone()
+        spec_status = torch.tensor(
+            [num_acc, T - 1 - num_acc, num_acc], dtype=torch.int32
+        )
+        next_ids = torch.tensor([4242], dtype=torch.int32)
+        tk_drafts = torch.arange(100, 100 + T, dtype=torch.int64)
+        input_ids = torch.zeros(T, dtype=torch.int32)
+        context_lens = torch.zeros(1, dtype=torch.int32)
+        slot_mapping = torch.full((T,), -7, dtype=torch.int64)
+        kv_indptr = torch.full((2,), -7, dtype=torch.int32)
+        slot_swa = torch.full((T,), -7, dtype=torch.int64)
+        ring_slots = torch.full((T,), -7, dtype=torch.int64)
+        alloc_pages = torch.tensor([case["alloc_pages"]], dtype=torch.int32)
+        state_slots = np.array([case["state_slot"]], dtype=np.int64)
+        ring_start_val = int(dw.ring_starts(state_slots)[0])
+        ring_starts = torch.tensor([[ring_start_val, 0]], dtype=torch.int32)
+
+        triton_ops._muse_device_step_advance_kernel[(1,)](
+            spec_status,
+            next_ids,
+            tk_drafts,
+            input_ids,
+            positions,
+            context_lens,
+            slot_mapping,
+            kv_indptr,
+            slot_swa,
+            ring_slots,
+            block_tables,
+            page_tables_swa[0],
+            alloc_pages,
+            ring_starts,
+            bt_cols,
+            bt_cols,
+            2,
+            block_size,
+            page_tokens,
+            dw.ring_blocks,
+            dw.ring_tokens,
+            T=T,
+        )
+
+        # Compare SWA slots against the owner's real _swa_slot_mapping_kernel.
+        owner_swa = torch.full((T,), -7, dtype=torch.int64)
+        aiter_attn._swa_slot_mapping_kernel[(1,)](
+            slot_mapping,
+            owner_swa,
+            smap,
+            T,
+            block_size,
+            BLOCK=T,
+        )
+        assert torch.equal(slot_swa, owner_swa)
+
+        # Compare draft ring slots against the owner's real DraftWindow.context_slots.
+        owner_ring = dw.context_slots(
+            positions.numpy(),
+            np.zeros(T, dtype=np.int64),
+            np.array([int(context_lens[0].item())], dtype=np.int64),
+            state_slots,
+        )
+        assert np.array_equal(ring_slots.numpy(), owner_ring)
+
+        # Pin scalar/ramp outputs and edge-case expectations directly.
+        assert torch.equal(
+            positions, torch.arange(anchor + 1, anchor + 1 + T, dtype=torch.int64)
+        )
+        assert int(context_lens[0].item()) == min(
+            anchor + 1 + T, case["alloc_pages"] * block_size
+        )
+        if case["state_slot"] < 0:
+            assert (ring_slots == -1).all()
+        if case["ring_window"] == 2:
+            assert (ring_slots[:4] == -1).all() and (ring_slots[4:] >= 0).all()
+        if case["alloc_pages"] == 1:
+            assert (slot_mapping[:3] >= 0).all() and (slot_mapping[3:] == -1).all()
+            assert (slot_swa[:3] >= 0).all() and (slot_swa[3:] == -1).all()

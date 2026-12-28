@@ -61,7 +61,7 @@ def output_copy_needed(out: torch.Tensor, dst: torch.Tensor) -> bool:
 
 
 def _ring_timeout(rings, kind: str, seq: int) -> TimeoutError:
-    why = "ring closed" if rings is None or rings.closed else "timeout"
+    why = "ring closed" if rings.closed else "timeout"
     return TimeoutError(
         f"muse_mono: mapped host {kind} ring read returned None at seq {seq} ({why})"
     )

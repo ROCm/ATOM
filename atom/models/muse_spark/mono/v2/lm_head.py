@@ -392,21 +392,14 @@ class MuseV2VerifyHead(VerifyHead):
             or not cond.is_contiguous()
         ):
             return False
-        seed_base = int(verifier.seed_base or 0)
+        seed_base = int(verifier.seed_base)
         return 0 <= seed_base <= 0xFFFFFFFFFFFFFFFF
 
     def _fill_fused_meta_args(self, m, meta_plan, verifier) -> bool:
-        """Fill the LmHeadMetaArgs tail for the unified-step capture from a ``MuseSparkDFlash2.build_block_metadata`` plan (``_stage_block_fused_kernel``), or return False (caller leaves meta.flags == 0 and keeps the separate launches). Host-only; validates the fixed bs=1 / scheduled_bs=1 / T=8 layout and the row pointers produced by the lm-head launch."""
+        """Fill the LmHeadMetaArgs tail for the unified-step capture from a ``MuseSparkDFlash2.build_block_metadata`` plan (``_stage_block_fused_kernel``), or return False (caller leaves meta.flags == 0 and keeps the separate launches). Host-only; the plan's tensors and scalars are validated by the capture's ``draft_plan``, and the row pointers the fused verify tail writes are checked against ``verifier`` here."""
         if not isinstance(meta_plan, dict):
             return False
-        if (
-            int(meta_plan.get("running_bs", 0)) != 1
-            or int(meta_plan.get("scheduled_bs", 0)) != 1
-            or int(meta_plan.get("T", 0)) != 8
-            or int(meta_plan.get("write_ctx_n", 0)) != 1
-        ):
-            return False
-        need = [
+        need = (
             "anchor_positions",
             "block_tables",
             "alloc_dev",
@@ -418,54 +411,12 @@ class MuseV2VerifyHead(VerifyHead):
             "slots",
             "ctx_lens",
             "ctx_n_tensor",
-        ]
-        t = {}
-        for name in need:
-            obj = meta_plan.get(name)
-            if not isinstance(obj, torch.Tensor) or int(obj.data_ptr()) == 0:
-                return False
-            t[name] = obj
-        # explicit dtype contract for every tensor (mirrors the fixed kernel signatures).
-        i64_names = ("anchor_positions", "positions", "block_positions", "slots")
+        )
+        t = {name: meta_plan.get(name) for name in need}
         if any(
-            t[name].dtype != (torch.int64 if name in i64_names else torch.int32)
-            for name in need
+            not isinstance(obj, torch.Tensor) or int(obj.data_ptr()) == 0
+            for obj in t.values()
         ):
-            return False
-        bp, sl = t["block_positions"], t["slots"]
-        if any(
-            tuple(int(d) for d in x.shape) != (1, 8)
-            or (int(x.stride(0)), int(x.stride(1))) != (8, 1)
-            for x in (bp, sl)
-        ):
-            return False
-        bt = t["block_tables"]
-        bt_stride = int(meta_plan.get("block_tables_stride0", -1))
-        cols = int(meta_plan.get("block_tables_cols", 0))
-        entry_tokens = int(meta_plan.get("entry_tokens", 0))
-        vocab_max = int(meta_plan.get("vocab_max", -1))
-        pad_ctx_len = int(meta_plan.get("pad_ctx_len", 0))
-        if (
-            bt.dim() != 2
-            or int(bt.shape[0]) < 1
-            or int(bt.shape[1]) != cols
-            or cols <= 0
-            or int(bt.stride(0)) != bt_stride
-            or bt_stride < cols
-            or int(bt.stride(1)) != 1
-            or entry_tokens <= 0
-            or vocab_max < 0
-        ):
-            return False
-        if (
-            any(
-                int(t[name].numel()) != 1
-                for name in ("anchor_positions", "ctx_lens", "ids_out", "ctx_n_tensor")
-            )
-            or int(t["alloc_dev"].numel()) < 1
-        ):
-            return False
-        if int(t["positions"].numel()) < 8 or int(t["next_ids"].numel()) < 1:
             return False
         # The fused verify tail writes num_acc at spec_status + 8 and next_id at
         # next_ids[0]; the original kernel reads rows[0] / next_ids[0] from these.
@@ -476,19 +427,19 @@ class MuseV2VerifyHead(VerifyHead):
         if int(t["rows"].data_ptr()) != int(verifier.spec_status.data_ptr()) + 8:
             return False
         m.anchor_ptr = int(t["anchor_positions"].data_ptr())
-        m.bt_ptr = int(bt.data_ptr())
+        m.bt_ptr = int(t["block_tables"].data_ptr())
         m.alloc_ptr = int(t["alloc_dev"].data_ptr())
         m.ids_out_ptr = int(t["ids_out"].data_ptr())
-        m.pos_out_ptr = int(bp.data_ptr())
-        m.slot_out_ptr = int(sl.data_ptr())
+        m.pos_out_ptr = int(t["block_positions"].data_ptr())
+        m.slot_out_ptr = int(t["slots"].data_ptr())
         m.ctx_out_ptr = int(t["ctx_lens"].data_ptr())
         m.ctx_n_ptr = int(t["ctx_n_tensor"].data_ptr())
         m.positions_ptr = int(t["positions"].data_ptr())
-        m.bt_stride = bt_stride & 0xFFFFFFFF
-        m.cols = cols & 0xFFFFFFFF
-        m.entry_tokens = entry_tokens & 0xFFFFFFFF
-        m.vocab_max = vocab_max & 0xFFFFFFFF
-        m.pad_ctx_len = pad_ctx_len & 0xFFFFFFFF
+        m.bt_stride = int(meta_plan["block_tables_stride0"]) & 0xFFFFFFFF
+        m.cols = int(meta_plan["block_tables_cols"]) & 0xFFFFFFFF
+        m.entry_tokens = int(meta_plan["entry_tokens"]) & 0xFFFFFFFF
+        m.vocab_max = int(meta_plan["vocab_max"]) & 0xFFFFFFFF
+        m.pad_ctx_len = int(meta_plan["pad_ctx_len"]) & 0xFFFFFFFF
         m.flags = lm_head_abi.META_FLAG_ENABLE | lm_head_abi.META_FLAG_WRITE_CTX_N
         m.scheduled_bs = 1
         return True
@@ -525,7 +476,7 @@ class MuseV2VerifyHead(VerifyHead):
             a.launches = int(verifier.launches.data_ptr())
             cond = verifier.cond_rates
             a.cond_rates = 0 if cond is None else int(cond.data_ptr())
-            a.seed_base = int(verifier.seed_base or 0) & 0xFFFFFFFFFFFFFFFF
+            a.seed_base = int(verifier.seed_base) & 0xFFFFFFFFFFFFFFFF
             self._fused_pub_args = a
             self._fused_pub_verifier = verifier
         a.hidden = int(hidden.data_ptr())
@@ -577,7 +528,7 @@ class MuseV2VerifyHead(VerifyHead):
             a.launches = int(verifier.launches.data_ptr())
             cond = verifier.cond_rates
             a.cond_rates = 0 if cond is None else int(cond.data_ptr())
-            a.seed_base = int(verifier.seed_base or 0) & 0xFFFFFFFFFFFFFFFF
+            a.seed_base = int(verifier.seed_base) & 0xFFFFFFFFFFFFFFFF
             self._verify_pub_args = a
             self._verify_pub_verifier = verifier
         a.input_ids = int(input_ids.data_ptr())

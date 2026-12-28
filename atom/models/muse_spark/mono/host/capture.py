@@ -31,11 +31,11 @@ from .shadows import (
     STEP_GRAPH_KEY,
     capture_attn,
     contig,
-    draft_plan_ok,
     head_input_ids,
     metadata_ptrs_match,
     ok_1d,
     ok_2d,
+    ok_strided,
     v2_decode_skips_kv_indices,
 )
 
@@ -61,8 +61,6 @@ class StepGraphRecorder:
     and SWA slot map the clean graph rewrites) and the clean-step arming state.
     Runtime-owned buffers and callbacks are passed explicitly to the methods
     that need them."""
-
-    _draft_plan_ok = staticmethod(draft_plan_ok)
 
     def __init__(self, runner, target_model, builder, drafter, shadows):
         self.runner = runner
@@ -332,6 +330,7 @@ class StepGraphRecorder:
         vocab_max = int(inner.vocab_size) - 1
         spec_status = verifier.spec_status
         rows_offset = 2 * int(spec_status.stride(0)) * int(spec_status.element_size())
+        lookup = saved.get
         if not (
             ok_2d(block_tables, torch.int32)
             and ok_1d(next_ids, torch.int32, 1)
@@ -346,9 +345,16 @@ class StepGraphRecorder:
             and int(positions.data_ptr())
             == int(forward_vars["positions"].gpu.data_ptr())
             and ok_1d(alloc, torch.int32, 1)
+            and ok_1d(lookup("anchor_positions"), torch.int64, 1)
+            and ok_1d(lookup("ids_out"), torch.int32, 1)
+            and ok_strided(lookup("block_positions"), torch.int64, (1, ROWS), (ROWS, 1))
+            and ok_strided(lookup("slots"), torch.int64, (1, ROWS), (ROWS, 1))
+            and ok_1d(lookup("ctx_lens"), torch.int32, 1)
+            and int(lookup("entry_tokens", 0)) > 0
+            and int(lookup("pad_ctx_len", -1)) >= 0
         ):
             return None
-        plan = {
+        return {
             **saved,
             "next_ids": next_ids,
             "positions": positions,
@@ -357,14 +363,9 @@ class StepGraphRecorder:
             "alloc_dev": alloc,
             "ctx_n_tensor": ctx_n,
             "vocab_max": vocab_max,
-            "running_bs": 1,
-            "scheduled_bs": 1,
-            "T": ROWS,
-            "write_ctx_n": 1,
             "block_tables_stride0": int(block_tables.stride(0)),
             "block_tables_cols": int(block_tables.shape[1]),
         }
-        return plan if self._draft_plan_ok(plan) else None
 
     def draft_outer_sig(self, verifier, head, plan, *, draft_parts):
         """The fixed draft-step tensor signature the recorded draft launches
@@ -449,9 +450,6 @@ class StepGraphRecorder:
             self._adv_warm_refs = refs
         return compiled
 
-    def launch_adv_plan(self, plan) -> None:
-        triton_ops.launch_step_advance(plan, self._adv_runners)
-
     # ------------------------------------------------------------ recording
 
     def _record_graph(self, key, capture_body, positions, meta_plan, adv_plan, head):
@@ -529,7 +527,7 @@ class StepGraphRecorder:
         def _forward_step(positions, meta_plan, adv_plan, *, stage_context):
             runner.h2d_owner.check_sealed()
             if adv_plan is not None:
-                self.launch_adv_plan(adv_plan)
+                triton_ops.launch_step_advance(adv_plan, self._adv_runners)
             out = v2_runner.forward(input_ids_ref[:ROWS], positions)
             dst = outputs[:ROWS]
             if ring_rt.output_copy_needed(out, dst):
@@ -552,7 +550,7 @@ class StepGraphRecorder:
                     mp["slots"],
                     mp["ctx_lens"],
                     mp["alloc_dev"],
-                    mp["scheduled_bs"],
+                    1,
                     mp["entry_tokens"],
                     mp["pad_ctx_len"],
                     stage=(mp["next_ids"], mp["positions"], mp["rows"], mp["ids_out"]),

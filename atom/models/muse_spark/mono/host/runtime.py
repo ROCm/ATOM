@@ -76,16 +76,16 @@ class _ServedMuseStep:
     __slots__ = (
         "batch",
         "head",
-        "host",
         "output_stream",
         "rings",
+        "runtime",
         "seq",
         "spec_status",
         "token_ids",
     )
 
     def __init__(self, runtime, verified, output_stream, batch) -> None:
-        self.host = runtime
+        self.runtime = runtime
         self.batch = batch
         self.token_ids = verified.token_ids
         self.spec_status = verified.spec_status
@@ -105,7 +105,7 @@ class _ServedMuseStep:
             and tuple(self.token_ids.shape) == (1, ROWS)
             and tuple(self.spec_status.shape) == (3, 1)
         ):
-            views = ring_rt.ring_host_views(rings, self.host._ring_cache)
+            views = ring_rt.ring_host_views(rings, self.runtime._ring_cache)
             sampled_host, spec_host = ring_rt.ring_verify_slot(views, self.seq)
             wait = ring_rt.HostRingWait(rings, self.seq, rings.read_verify, "verify")
             attach_host_mirror(tokens, sampled_host, wait)
@@ -113,7 +113,7 @@ class _ServedMuseStep:
         return tokens, spec
 
     def served_draft_ids(self, bs: int):
-        return self.host.served_draft_ids(self.batch, bs)
+        return self.runtime.served_draft_ids(self.batch, bs)
 
 
 class MuseHostRuntime:

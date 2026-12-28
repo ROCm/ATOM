@@ -16,6 +16,7 @@ from .shadows import contig, ok_1d, ok_2d
 # Every kernel below is a single-program scalar metadata update (one row or one
 # request): one warp is enough to cover its lanes and keeps the launch minimal.
 SCALAR_KERNEL_NUM_WARPS = 1
+_MAX_ADV_RUNNERS = 8
 
 ADV_PLAN_VARS = (
     "input_ids",
@@ -36,7 +37,6 @@ ADV_PLAN_VARS = (
         "ring_starts_stride_r",
         "block_size",
         "page_tokens",
-        "entry_tokens",
         "ring_blocks",
         "ring_tokens",
     ],
@@ -77,7 +77,6 @@ def _muse_device_step_advance_kernel(
     ring_starts_stride_r,
     block_size,
     page_tokens,
-    entry_tokens,
     ring_blocks,
     ring_tokens,
     T: tl.constexpr,
@@ -125,13 +124,13 @@ def _muse_device_step_advance_kernel(
     # ---- positions: read the old anchor first, then write the new ramp ---
     anchor = tl.load(positions_ptr + num_acc).to(tl.int64)
     pos = anchor + 1 + lane.to(tl.int64)
+    ctx_i32 = (anchor + (1 + T)).to(tl.int32)
     tl.store(positions_ptr + lane, pos, mask=ms)
 
     # ---- context_lens = min(int32(anchor + 1 + T), alloc_tok) -----------
     alloc_pages = tl.load(alloc_ptr).to(tl.int32)
     safe_pages = tl.maximum(alloc_pages, 1)
-    alloc_tok = (safe_pages * entry_tokens).to(tl.int32)
-    ctx_i32 = (anchor + (1 + T)).to(tl.int32)
+    alloc_tok = (safe_pages * block_size).to(tl.int32)
     ctx = tl.minimum(ctx_i32, alloc_tok)
     tl.store(context_lens_ptr + lane, ctx, mask=lane == 0)
 
@@ -209,7 +208,6 @@ def _adv_scalars(runner, builder):
         int(ring_starts.stride(0)),
         int(runner.block_size),
         int(builder.block_size),
-        int(runner.block_size),
         int(window.ring_blocks),
         int(window.ring_tokens),
     )
@@ -235,11 +233,7 @@ def _adv_tensors(runner, captured, verifier, head, draft_alloc_pages):
     )
 
 
-def make_step_advance_plan(
-    runner, builder, captured, verifier, head, draft_alloc_pages
-):
-    """Frozen step-advance launch plan, or None when a static
-    buffer/layout/scalar is off."""
+def _step_advance_context(runner, builder, captured, verifier, head, draft_alloc_pages):
     if (
         verifier is None
         or head is None
@@ -247,10 +241,21 @@ def make_step_advance_plan(
         or draft_alloc_pages is None
     ):
         return None
-    forward_vars = runner.forward_vars
     owner = builder.state_owner
-    window = owner.window if owner is not None else None
-    if window is None:
+    if owner is None or owner.window is None:
+        return None
+    return runner.forward_vars
+
+
+def make_step_advance_plan(
+    runner, builder, captured, verifier, head, draft_alloc_pages
+):
+    """Frozen step-advance launch plan, or None when a static
+    buffer/layout/scalar is off."""
+    forward_vars = _step_advance_context(
+        runner, builder, captured, verifier, head, draft_alloc_pages
+    )
+    if forward_vars is None:
         return None
     if any(name not in forward_vars for name in ADV_PLAN_VARS):
         return None
@@ -294,14 +299,11 @@ def make_step_advance_plan(
 
 def step_advance_sig_now(runner, builder, captured, verifier, head, draft_alloc_pages):
     if (
-        verifier is None
-        or head is None
-        or captured is None
-        or draft_alloc_pages is None
+        _step_advance_context(
+            runner, builder, captured, verifier, head, draft_alloc_pages
+        )
+        is None
     ):
-        return None
-    owner = builder.state_owner
-    if owner is None or owner.window is None:
         return None
     tensors = _adv_tensors(runner, captured, verifier, head, draft_alloc_pages)
     if any(t is None for t in tensors):
@@ -322,8 +324,6 @@ def adv_compile_key(plan):
 def warm_step_advance(plan, device, runners):
     """Compile the step-advance kernel on safe scratch buffers before graph
     capture (never a JIT compile inside a capture); returns (compiled, refs)."""
-    if plan is None:
-        return None, None
     key = adv_compile_key(plan)
     if key in runners:
         return runners[key], None
@@ -332,12 +332,9 @@ def warm_step_advance(plan, device, runners):
         return torch.zeros(n, dtype=dtype, device=device)
 
     scalars_list = [int(a) for a in plan["args"][14:]]
-    real_bt_cols = scalars_list[1] if len(scalars_list) > 1 else 2
-    scratch_bt_cols = max(2, real_bt_cols, 16)
-    if scalars_list:
-        scalars_list[0] = scratch_bt_cols
-    if len(scalars_list) > 1:
-        scalars_list[1] = scratch_bt_cols
+    scratch_bt_cols = max(2, scalars_list[1], 16)
+    scalars_list[0] = scratch_bt_cols
+    scalars_list[1] = scratch_bt_cols
     scratch_args = (
         _z(3, torch.int32),
         _z(1, torch.int32),
@@ -357,7 +354,7 @@ def warm_step_advance(plan, device, runners):
     grid = tuple(int(x) for x in plan["grid"])
     compiled = plan["kernel"][grid](*scratch_args, **plan["kwargs"])
     if compiled is not None:
-        if len(runners) >= 8:
+        if len(runners) >= _MAX_ADV_RUNNERS:
             runners.clear()
         runners[key] = compiled
         return compiled, scratch_args
@@ -365,8 +362,6 @@ def warm_step_advance(plan, device, runners):
 
 
 def launch_step_advance(plan, runners) -> None:
-    if plan is None:
-        return
     key = adv_compile_key(plan)
     grid = tuple(int(x) for x in plan["grid"])
     compiled = runners.get(key)

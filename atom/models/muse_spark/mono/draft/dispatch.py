@@ -10,10 +10,11 @@ weights are packed for the kernel there (``weights.DraftPack``), before warmup's
 memory profile. A block is routed when it is one request's block of ``T`` rows
 over a bound pool; it runs as one launch of ``k_muse_draft``, between the stock
 embedding and the stock candidate-selector head. The context rows
-(``write_context_kv``) of a one-request decode step are staged and written by
-the next launch (``MuseDraftRunner.stage``); a pass that will not run the kernel
-writes them the stock way first (``_flush``) in ``build_block_metadata`` (or
-``prepare_paged_block`` on the fallback path).
+(``write_context_kv``) of a one-request decode step are staged
+(``MuseDraftRunner.stage``) and written by the next block pass, which arms
+``ctx_n`` in ``build_block_metadata``'s launch (or in ``prepare_paged_block`` on
+the fallback path); a pass that will not run the kernel writes them the stock
+way first (``_flush``).
 """
 
 from __future__ import annotations
@@ -139,10 +140,6 @@ class MonoDraftModel(nn.Module):
         wrote, or None."""
         return self._block_meta_buffers
 
-    def fused_block_metadata_ok(self) -> bool:
-        """Whether the draft builds the block's metadata in one launch."""
-        return self.model.fused_block_metadata_ok()
-
     def take_graph_step(self) -> bool:
         """Hand the staged context rows to a recorded step graph: validate the
         fixed direct pointers the graph bakes (``MuseDraftRunner.prepare_step_for_graph``)
@@ -218,15 +215,6 @@ class MonoDraftModel(nn.Module):
             return "no KV pool bound"
         return None
 
-    def _ctx_n_deferred(self) -> bool:
-        """Whether ``ctx_n = 8`` is armed by the launch that consumes the staged
-        rows instead of an eager fill in ``stage``. Always true:
-        ``MuseSparkDFlash2.fused_block_metadata_ok()`` is True, so every block
-        pass takes ``build_block_metadata``, which writes ``ctx_n`` inside its
-        own launch (``prepare_paged_block``, the non-fused fallback, arms it
-        before its launch)."""
-        return True
-
     def _declined(self, why: str) -> None:
         if why not in self._declines:
             self._declines.add(why)
@@ -296,13 +284,9 @@ class MonoDraftModel(nn.Module):
         self._ctx_n_armed = False
         self._ctx_n_deferred_pending = False
         if stage:
-            deferred = self._ctx_n_deferred()
-            if deferred:
-                # the consuming block pass arms ctx_n = 8: build_block_metadata
-                # in its launch, prepare_paged_block on the fallback path
-                ok = runner.stage(taps, positions, slot_mapping, arm_ctx_n=False)
-            else:
-                ok = runner.stage(taps, positions, slot_mapping)
+            # the consuming block pass arms ctx_n = 8: build_block_metadata in
+            # its launch, prepare_paged_block on the fallback path
+            ok = runner.stage(taps, positions, slot_mapping)
             if ok is False:
                 # a recorded DraftGraph baked direct pointers that do not match: stock-write now
                 runner.disarm()
@@ -310,8 +294,8 @@ class MonoDraftModel(nn.Module):
                 self.counts["context:stock"] += 1
                 return self.model.write_context_kv(taps, positions, slot_mapping)
             self._pending = True
-            self._ctx_n_armed = not deferred
-            self._ctx_n_deferred_pending = deferred
+            self._ctx_n_armed = False
+            self._ctx_n_deferred_pending = True
             self.counts["context:staged"] += 1
             return
         self.counts["context:stock"] += 1

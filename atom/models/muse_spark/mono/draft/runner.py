@@ -9,10 +9,10 @@ weights in the kernel's layout, packed once at install before the memory
 profile. ``MuseDraftRunner`` is created by the wrapper
 (``dispatch.MonoDraftModel``) on the first routed block outside a capture:
 it checks the loaded draft and its pool, builds the kernel, opens the peer
-arenas (collective); ``stage`` stages one step's 8 context rows and arms the
-next launch to write their KV, ``backbone`` launches the block. A draft or
-pool the kernel does not compute is refused (``MonoUnsupported``), agreed
-over the TP group.
+arenas (collective); ``stage`` stages one step's 8 context rows and the next
+block pass arms its launch to write their KV, ``backbone`` launches the block.
+A draft or pool the kernel does not compute is refused (``MonoUnsupported``),
+agreed over the TP group.
 """
 
 from __future__ import annotations
@@ -436,10 +436,8 @@ class MuseDraftRunner:
         taps,
         positions: torch.Tensor,
         slots: torch.Tensor,
-        *,
-        arm_ctx_n: bool = True,
     ) -> bool:
-        """One step's 8 context rows into the buffers the next launch reads, and that launch armed to write their KV (``ctx_n`` = 8).
+        """One step's 8 context rows into the buffers the next launch reads; the consuming block pass arms that launch to write their KV (``build_block_metadata`` in its launch, ``prepare_paged_block`` on the fallback path).
 
         The 5 taps and context positions/slots are used directly (zero copy) when they are contiguous bf16/int64 at the target's static pointers; otherwise they are copied into ``self.taps`` / ``self.meta``. A cached direct-pointer match skips revalidation on the steady unified step. Returns False (without touching state) when a recorded DraftGraph baked a direct pointer that this step's source does not match: the caller writes the rows the stock way and leaves ``ctx_n`` disarmed.
         """
@@ -452,8 +450,6 @@ class MuseDraftRunner:
             self._staged_pos = positions.reshape(-1)
             self._ctx_slot_cur = self._ctx_slot_src
             self._staged_slots = slots.reshape(-1)
-            if arm_ctx_n:
-                self.arm_ctx_n()
             return True
         if cache is not None:
             self._stage_direct_cache = None
@@ -526,8 +522,6 @@ class MuseDraftRunner:
             self.meta[draft_abi.NCTX :].copy_(slots.reshape(-1))
             self._ctx_slot_cur = self.meta.data_ptr() + 8 * draft_abi.NCTX
             self._staged_slots = None
-        if arm_ctx_n:
-            self.arm_ctx_n()
         if match_taps and match_pos and match_slot and ckey is not None:
             self._stage_direct_cache = ckey
         return True

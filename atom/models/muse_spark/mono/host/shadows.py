@@ -193,49 +193,6 @@ def meta_fused_ok(blocks, table, pages_table, slot_swa, ratio, block_size, page_
     )
 
 
-def draft_plan_ok(plan) -> bool:
-    """Whether a draft block-metadata plan has the fixed bs=1 layout and the
-    metadata tensors the recorded draft launches read."""
-    if not isinstance(plan, dict):
-        return False
-    if (
-        int(plan.get("running_bs", 0)) != 1
-        or int(plan.get("scheduled_bs", 0)) != 1
-        or int(plan.get("T", 0)) != ROWS
-        or int(plan.get("write_ctx_n", 0)) != 1
-        or int(plan.get("entry_tokens", 0)) <= 0
-        or int(plan.get("vocab_max", -1)) < 0
-    ):
-        return False
-    anchor_positions = plan.get("anchor_positions")
-    block_tables = plan.get("block_tables")
-    alloc_dev = plan.get("alloc_dev")
-    next_ids = plan.get("next_ids")
-    positions = plan.get("positions")
-    rows = plan.get("rows")
-    ids_out = plan.get("ids_out")
-    block_positions = plan.get("block_positions")
-    slots = plan.get("slots")
-    ctx_lens = plan.get("ctx_lens")
-    ctx_n = plan.get("ctx_n_tensor")
-    return (
-        ok_1d(anchor_positions, torch.int64, 1)
-        and ok_2d(block_tables, torch.int32)
-        and int(plan.get("block_tables_stride0", -1)) == int(block_tables.stride(0))
-        and int(plan.get("block_tables_cols", 0)) == int(block_tables.shape[1])
-        and ok_1d(alloc_dev, torch.int32, 1)
-        and ok_1d(next_ids, torch.int32, 1)
-        and ok_1d(positions, torch.int64, 1)
-        and (ok_1d(rows, torch.int32, 1) or ok_1d(rows, torch.int64, 1))
-        and ok_1d(ids_out, torch.int32, 1)
-        and ok_strided(block_positions, torch.int64, (1, ROWS), (ROWS, 1))
-        and ok_strided(slots, torch.int64, (1, ROWS), (ROWS, 1))
-        and ok_1d(ctx_lens, torch.int32, 1)
-        and contig(ctx_n, torch.int32, 1)
-        and int(ctx_n.numel()) == 1
-    )
-
-
 def rows_step_ok(
     running_bs,
     running_tokens,
