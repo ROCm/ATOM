@@ -270,6 +270,15 @@ impl ConfigValidator {
                 });
             }
             PolicyConfig::DpSticky { .. } => {}
+            PolicyConfig::KvAware(cost) => {
+                if let Err((field, value)) = cost.validate() {
+                    return Err(ConfigError::InvalidValue {
+                        field: format!("kv_aware.{field}"),
+                        value: value.to_string(),
+                        reason: "Must be a finite number >= 0".to_string(),
+                    });
+                }
+            }
             PolicyConfig::Agentic {
                 request_token_equivalent: _,
                 eviction_interval_secs,
@@ -664,6 +673,20 @@ impl ConfigValidator {
             }
         }
 
+        // kv_aware credits what the KV tiers hold: without them it would place by load
+        // alone. The decode pool is not named: the pools above refuse it there.
+        let credits_kv = [
+            config.mode.get_prefill_policy(&config.policy),
+            config.mode.get_encode_policy(&config.policy),
+        ]
+        .iter()
+        .any(|policy| matches!(policy, PolicyConfig::KvAware(_)));
+        if credits_kv && !config.kv_events {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "kv_aware places by the KV event index: set --kv-events".to_string(),
+            });
+        }
+
         Ok(())
     }
 
@@ -787,7 +810,7 @@ impl ConfigValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::ConnectionMode;
+    use crate::{core::ConnectionMode, policies::KvAwareCost};
 
     #[test]
     fn prepare_pool_validation_is_independent_of_ext_proc() {
@@ -1134,6 +1157,31 @@ mod tests {
         };
         assert!(!regular.mode.is_pd_mode() && regular.prefill_on_decode_rank());
         assert!(ConfigValidator::validate_compatibility(&regular).is_ok());
+    }
+
+    #[test]
+    fn test_validate_kv_aware_needs_kv_events_and_finite_weights() {
+        let config = |cost, kv_events| RouterConfig {
+            mode: RoutingMode::Regular {
+                worker_urls: vec!["http://w:8000".to_string()],
+            },
+            policy: PolicyConfig::KvAware(cost),
+            kv_events,
+            ..Default::default()
+        };
+        let cost = KvAwareCost::default();
+        assert!(ConfigValidator::validate(&config(cost, true)).is_ok());
+        let error = ConfigValidator::validate(&config(cost, false)).unwrap_err();
+        assert!(error.to_string().contains("--kv-events"), "{error}");
+        let negative = KvAwareCost {
+            overlap_credit: -1.0,
+            ..cost
+        };
+        let error = ConfigValidator::validate(&config(negative, true)).unwrap_err();
+        assert!(
+            error.to_string().contains("kv_aware.overlap_credit"),
+            "{error}"
+        );
     }
 
     #[test]

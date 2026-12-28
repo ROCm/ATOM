@@ -3152,7 +3152,7 @@ mod i_route_metrics {
     use crate::core::Worker;
     use crate::policies::{LeastLoadPolicy, LoadBalancingPolicy, PolicyFactory};
 
-    const POLICIES: [&str; 8] = [
+    const POLICIES: [&str; 9] = [
         "random",
         "round_robin",
         "dp_sticky",
@@ -3160,6 +3160,7 @@ mod i_route_metrics {
         "cache_aware",
         "prefix_hash",
         "agentic",
+        "kv_aware",
         "least_load",
     ];
 
