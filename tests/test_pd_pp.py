@@ -1623,6 +1623,7 @@ def _make_transfer_connector(prefill_data, captured):
         or True
     )
     conn._send_write_done = lambda *_args, **_kwargs: None
+    conn._send_phase_metrics = MagicMock()
     return conn
 
 
@@ -3556,6 +3557,7 @@ def _matched_rail_producer():
     conn.transfer_engine.batch_transfer_sync_write.return_value = 0
     conn.transfer_engine.get_first_buffer_address.return_value = 1
     conn._rail_pool = None
+    conn._send_phase_metrics = MagicMock()
     return conn
 
 

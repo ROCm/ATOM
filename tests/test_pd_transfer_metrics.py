@@ -271,7 +271,7 @@ def test_a_producer_binds_its_series_to_its_own_ranks(monkeypatch, role):
     if role == "kv_producer":
         assert conn._send_phase_metrics.ranks == RANKS
     else:
-        assert conn._send_phase_metrics is None
+        assert not hasattr(conn, "_send_phase_metrics")
 
 
 def test_a_send_process_connector_records_under_its_stages_ranks():

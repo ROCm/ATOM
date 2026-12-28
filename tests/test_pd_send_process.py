@@ -238,6 +238,7 @@ def prepare(
         del c._notify_transfer_result  # the protocol fixture's mock
         c._transfer_refcount, c._transfer_refcount_lock = {}, threading.Lock()
         c._completed_prefills = saved
+        c._send_phase_metrics = MagicMock()
         c._kv_cache_ready_events["xfer-a"] = h.event
     done, ready_sink = [], c._send_on_socket
 

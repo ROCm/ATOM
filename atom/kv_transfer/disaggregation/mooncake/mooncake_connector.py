@@ -1381,9 +1381,6 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
-    # Bound where a producer's ranks are known (`__init__`, the send process);
-    # an instance built without either records no send phases.
-    _send_phase_metrics: PDSendMetrics | None = None
 
     def __init__(self, config: Config) -> None:
         self.tp_rank = get_tp_group().rank_in_group
@@ -3400,8 +3397,7 @@ class MooncakeConnector(KVConnectorBase):
                 )
         finally:
             self._send_transfer.posted = True
-            if self._send_phase_metrics is not None:
-                self._send_phase_metrics.record(timer, ok=notified)
+            self._send_phase_metrics.record(timer, ok=notified)
 
     def _acquire_chunked_reader(
         self, state: ChunkedPrefill, request_data: dict
