@@ -2004,14 +2004,24 @@ class MLAAttention(nn.Module):
             # the (B, N*V) view o_proj takes needs no transpose copy.
             _aiter_triton_bf16_bmm(x, W_V, YQ=output.transpose(0, 1))
         elif not k31_small.mla_v(x, W_V, W_V_scale, output):
-            _aiter_triton_fp8_bmm(
+            # K3.1 hook vgate: the model's DSA output gate, applied in the V-up's
+            # epilogue (KimiFullAttention._gated_core sets it for this call).
+            kw = {}
+            if _k31_kern.vgate and W_V is self.W_V:  # own heads, not DCP's W_V_dcp
+                gate, self.k31_gate = getattr(self, "k31_gate", None), None
+                if gate is not None:
+                    kw["gate"] = gate.view(output.shape)
+            if x.element_size() == 1:  # hook ofp8: smla's fp8 o and its scales
+                kw["x_scale"], self.k31_o_scale = self.k31_o_scale, None
+            _k31_kern.kvb_bmm(
+                _aiter_triton_fp8_bmm,
                 x,
                 W_V,
                 W_V_scale,
                 group_size=128,
                 YQ=output,
                 transpose_bm=True,
-                **_k31_kern.kvb_kw(x, W_V),
+                **kw,
             )
         return output
 
@@ -2020,6 +2030,21 @@ class MLAAttention(nn.Module):
         x = self._v_up_proj(x)
         # Convert from (B, N, V) to (B, N * V)
         return self.o_proj(x.reshape(-1, self.num_heads * self.v_head_dim))
+
+    def _k31_fp8_absorb(self, use_qrep, dtype_q):
+        """K3.1 hook kvbq: the fp8 K-up (kup_k31) stores q_out's nope half
+        itself, after the rope op (which then reads a stand-in, not a bf16
+        q_nope), or with a NoPE model the rope half too, in place of the op."""
+        return (
+            not use_qrep
+            and self.W_K_scale is not None
+            and self._q_scale is self.one_scale  # the K-up's fp8 cast is unscaled
+            and dtype_q == dtypes.fp8
+            and not self.kv_shuffled
+            and not self.use_seg_mla
+            and self.dcp_world_size <= 1
+            and not is_rocm_aiter_fp4bmm_enabled()
+        )
 
     def _absorb_into_q_out(self, kv_cache, dtype_q):
         return (
@@ -2088,13 +2113,13 @@ class MLAAttention(nn.Module):
         else:
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L), Convert from (N, B, L) to (B, N, L)
             # ql_nope = torch.bmm(q_nope, self.W_UK_T).transpose(0, 1)
-            ql_nope = _aiter_triton_fp8_bmm(
+            ql_nope = _k31_kern.kvb_bmm(
+                _aiter_triton_fp8_bmm,
                 q_nope,
                 W_K,
                 W_K_scale,
                 group_size=128,
                 transpose_bm=True,
-                **_k31_kern.kvb_kw(q_nope, W_K),
             )
         return ql_nope, q_pe
 
@@ -2987,6 +3012,20 @@ class MLAAttention(nn.Module):
                     raise RuntimeError(
                         "K3.1 sparse MLA prefill: unsupported call (fp8 KV, no LSE, no head groups)"
                     )
+                o_kw = {}
+                if (  # the V-up then takes the fp8 W_V branch, which hands it the scales
+                    _k31_kern.ofp8
+                    and o.shape[1] == num_heads_q  # padded heads: the scales stay uncut
+                    and self.W_V_scale is not None
+                    and not is_rocm_aiter_fp4bmm_enabled()
+                ):
+                    # Hook ofp8: o leaves the kernel in fp8 with the V-up's
+                    # per-128 group scales (the V-up's own quant, same bits);
+                    # _v_up_proj takes the scales.
+                    kernel_o = o = torch.empty_like(o, dtype=dtypes.fp8)
+                    o_kw["o_scale"] = self.k31_o_scale = torch.empty(
+                        *o.shape[:2], 4, dtype=torch.float32, device=o.device
+                    )
                 _k31_kern.mla(
                     kernel_q,
                     kv_c_and_k_pe_cache,
@@ -2996,6 +3035,7 @@ class MLAAttention(nn.Module):
                     self.scale,
                     self._q_scale,
                     self._k_scale,
+                    **o_kw,
                 )
             else:
                 _, final_lse = mla_decode_fwd(
@@ -4011,6 +4051,17 @@ class MLAAttention(nn.Module):
                     self.rotary_emb.sin_cache,
                     is_neox=self.rotary_emb.is_neox_style,
                 )
+            elif (
+                absorb_into_q_out
+                and not use_qrep
+                and isinstance(self.rotary_emb, NoPositionalRotaryEmbedding)
+            ):
+                # _k31_fp8_absorb on a NoPE model: the rope op would only cast
+                # q_pe, which the K-up kernel stores too; k takes the plain writer.
+                self._write_kv(kv_cache, k_nope, k_rope, write_slot_mapping)
+                _k31_kern.kup(
+                    q_nope, self.W_K, self.W_K_scale, q_out_write, q_pe=q_rope
+                )
             else:
                 # DCP: q_out is head all-gathered, so every rank must compute
                 # Q RoPE for all tokens (incl. slot=-1 non-owned). Non-DCP
@@ -4049,7 +4100,9 @@ class MLAAttention(nn.Module):
                     is_nope_first=True,
                     compute_all_q_rope=self.dcp_world_size > 1,
                 )
-                if absorb_into_q_out:
+                if absorb_into_q_out and not use_qrep:  # _k31_fp8_absorb
+                    _k31_kern.kup(q_nope, self.W_K, self.W_K_scale, q_out_write)
+                elif absorb_into_q_out:
                     fused_bf16_bmm_cat_quant_pad_mla(
                         q_nope.transpose(0, 1),
                         self.W_K_qrep.transpose(1, 2),
@@ -4177,6 +4230,11 @@ class MLAAttention(nn.Module):
                 use_qrep
                 and context.is_prefill
                 and self._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
+            ) or (
+                _k31_kern.kvbq
+                and context.is_prefill
+                and kv_cache.numel() > 0
+                and self._k31_fp8_absorb(use_qrep, attn_metadata.dtype_q)
             )
             # Sparse prefill: decode q writers run only from decode_q_out, on
             # decode steps.

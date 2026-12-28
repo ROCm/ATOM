@@ -340,6 +340,7 @@ def test_default_and_decode_steps_do_not_call_the_absorb_gate(qrep, prefill, cal
         "context": SimpleNamespace(is_prefill=prefill),
         "kv_cache": object(),
         "attn_metadata": SimpleNamespace(dtype_q=torch.float8_e4m3fn),
+        "_k31_kern": SimpleNamespace(kvbq=False),
     }
     _run(assignments, ns)
     assert bool(calls) is called and ns["absorb_into_q_out"] is called

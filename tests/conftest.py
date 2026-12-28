@@ -461,6 +461,7 @@ def projection(monkeypatch):
         "forward_impl",
         "decode_q_out",
         "_write_q_out",
+        "_k31_fp8_absorb",
     }
     methods = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in method_names
@@ -481,6 +482,9 @@ def projection(monkeypatch):
         "pcp_is_enabled": lambda: False,
         "_MLA_Q_OUT_PADDED_DIM": 16,
         "AttentionMetaData": object,
+        # The K3.1 kernel hooks, unset (ATOM_K31_KERN_DIR unset).
+        "_k31_kern": SimpleNamespace(kvbq=False),
+        "NoPositionalRotaryEmbedding": type("NoPositionalRotaryEmbedding", (), {}),
     }
     exec(  # noqa: S102 - checked-in production bodies, following the V-up CPU test
         compile(
