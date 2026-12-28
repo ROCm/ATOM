@@ -2356,6 +2356,10 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
             max_seqlen_k=self.model_runner.config.max_model_len,
             **ctx_pa_ps,
         )
+        # The kernel-page tables the full-attention layers read when a scheduler
+        # block spans several pages: the buffer every decode step refreshes.
+        if self._muse_page_tables is not None:
+            attn_metadata.page_tables = self._muse_page_tables[:bs]
 
         attn_metadata.gdn_metadata = self._build_gdn_capture_metadata(bs)
 
