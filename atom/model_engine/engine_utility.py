@@ -330,8 +330,8 @@ class EngineUtilityHandler:
         The fence goes up with a sync's first update and comes down at its
         FINISH. After a sync failed or was abandoned the weights are not whole
         (``engine._rl_weights_inconsistent``), and then the runners refuse to
-        complete a sync that leaves any parameter as it was, so only one that
-        rewrites them all takes the fence down.
+        complete a sync that leaves any parameter the model takes in one as it
+        was, so only one that rewrites them all takes the fence down.
         """
         if not engine._has_pending_utility:
             return
