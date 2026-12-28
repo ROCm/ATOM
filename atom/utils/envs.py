@@ -329,7 +329,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
-    # MoRIIO P/D: how long a request waits for the handshake with its peer.
+    # MoRIIO P/D: how long a request waits for the handshake with its peer
+    # (and, under moriio_backend fabric, how long an incompatible peer is
+    # cached before retrying).
     "ATOM_MORIIO_HANDSHAKE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_HANDSHAKE_TIMEOUT_S", "300")
     ),
@@ -338,8 +340,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
-    # MoRIIO P/D: log the layers a receive left unchanged (debugging).
+    # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
+    # moriio_backend fabric (set on both prefill and decode): compare a digest
+    # of every PAGE region's blocks and every SLOT region's slot between the
+    # producer's source and the consumer's destination.
     "ATOM_MORIIO_VERIFY": lambda: _flag_env("ATOM_MORIIO_VERIFY", "0"),
+    # MoRIIO P/D with moriio_backend fabric: one INFO line per request push on
+    # the prefill with its size and timings.
+    "ATOM_MORIIO_TRANSFER_STATS": lambda: _flag_env("ATOM_MORIIO_TRANSFER_STATS"),
     # Protect reused KV prefixes from one-off prefill scans. Opt-in.
     "ATOM_PREFIX_CACHE_POLICY": lambda: os.getenv("ATOM_PREFIX_CACHE_POLICY", "lru"),
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
