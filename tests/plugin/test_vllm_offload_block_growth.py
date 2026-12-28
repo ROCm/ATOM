@@ -63,6 +63,7 @@ def _adapter(monkeypatch, dcp=1, *, block_size=BLOCK, chunk_size=CHUNK):
         kv_cache_block_size=block_size,
         decode_context_parallel_size=dcp,
         tensor_parallel_size=WORLD,
+        offload_min_load_tokens=0,
     )
     adapter = object.__new__(connector_mod.AtomLMCacheOffloadConnector)
     adapter._scheduler = PluginDenseScheduler(config)

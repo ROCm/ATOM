@@ -54,6 +54,7 @@ from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.step_kernels import StepKernels
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -425,9 +426,13 @@ class MonoArgmaxVerifyHead(VerifyHead):
 
     samples = ids_agree = True
     scheduled_rows_only = True
+    supports_lm_head_graph = False
 
     def __init__(self, head: MonoLmHead, fallback: ArgmaxVerifyHead) -> None:
         self.head, self.fallback = head, fallback
+        self.supports_lm_head_graph = bool(
+            getattr(head, "tp_size", None) == 1 or envs.ATOM_USE_CUSTOM_ALL_GATHER
+        )
 
     def samples_top_p(self, num_tokens: int) -> bool:
         return self.head.serves(num_tokens)

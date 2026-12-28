@@ -44,6 +44,7 @@ from types import SimpleNamespace
 
 import flydsl.expr as fx
 import torch
+from aiter.ops.flydsl.moe_common import GateMode
 from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -73,9 +74,9 @@ from atom.models.qwen38.mono.kernels.program import PlanError, Region, Scenario,
 from atom.models.qwen38.mono.kernels.target import MI355X
 from atom.models.qwen38.mono.kernels.weights.aiter_moe import (
     expert_address,
-    gate_then_up_row_group,
     scale_k_stored,
     scale_slot_bytes,
+    separated_row_group,
 )
 
 WAVES = MI355X.waves
@@ -88,10 +89,6 @@ INT_MIN = -(2**31)
 
 
 MXFP4 = "mxfp4"  # aiter's A8W4 experts: MXFP4 weights, E8M0 codes per row and 32 K
-# ATOM's own MXFP4 experts read in place (``weights.native_experts``): ``MXFP4`` tensors with the intermediate
-# unpadded and gate / up as two halves (``Experts.is_gate_then_up``). A format of the program (``LineMoE``'s ``wfmt``),
-# not of a tensor: its ``Experts`` are ``MXFP4`` with ``is_gate_then_up``.
-MXFP4_ATOM = "mxfp4_atom"
 FP8BLK = "fp8blk"  # aiter's block-FP8 experts: E4M3 weights, an fp32 scale per 128 rows x 128 K
 BLK = 128  # the block-FP8 scale block (rows and K)
 ZERO_CODE = 127  # E8M0 code of 1.0: the block-FP8 weights' MFMA scale (the fp32 block scale multiplies after)
@@ -100,16 +97,18 @@ BS_FLOOR = 2.0**-60  # the smallest block scale ``_mma`` divides by
 
 @dataclass(frozen=True)
 class Experts:
-    """Expert weights read in place, in one of two aiter layouts (``fmt``):
+    """Expert weights read in place, in one of two aiter tensor formats (``fmt``) and, for gate_up, one of aiter's two
+    gate / up layouts (``gate_mode``, aiter's ``GateMode``):
 
     - ``MXFP4``: aiter's A8W4 MoE layout, ``w`` [slots, n_stored, k_stored / 2] (fp4x2) and ``s`` [slots * n_stored,
-      ks_stored / 32] (E8M0; ``ks_stored``: ``aiter_moe.scale_k_stored``); gate_up either gate / up interleaved per
-      16-row block (Mono's own padded copy) or ATOM's own gate-then-up halves of ``n_stored / 2`` rows each
-      (``is_gate_then_up``; ``aiter_moe.expert_address`` maps a unit's row group to its stored one);
+      ks_stored / 32] (E8M0; ``ks_stored``: ``aiter_moe.scale_k_stored``); gate_up either ``GateMode.INTERLEAVE``,
+      gate / up interleaved per 16-row block (Mono's own padded copy), or ``GateMode.SEPARATED``, ATOM's own gate
+      rows then up rows of ``n_stored / 2`` each (``aiter_moe.expert_address`` maps a unit's row group to its stored
+      one);
     - ``FP8BLK``: ATOM's block-FP8 experts (``Fp8MoEMethod`` per_1x128), ``w`` [slots, n_stored, k_stored] E4M3 in
       aiter's ``shuffle_weight(layout=(16, 16))`` (a 16 x 128 unit is 2 KiB, two 1 KiB halves of K 64: ``gemv``'s
-      MXFP8 A-operand units, read unchanged) and ``s`` [slots, n_stored / 128, k_stored / 128] fp32 (row-major); gate
-      rows ``0 .. n / 2``, up rows ``n / 2 .. n`` (not interleaved).
+      MXFP8 A-operand units, read unchanged) and ``s`` [slots, n_stored / 128, k_stored / 128] fp32 (row-major); gate_up
+      ``GateMode.SEPARATED``: gate rows ``0 .. n / 2``, up rows ``n / 2 .. n``.
 
     ``n`` x ``k`` is the used weight of an expert (``gate_up``: 2 x inter rows; the padding is zero and never read).
     """
@@ -123,22 +122,32 @@ class Experts:
     k_stored: int
     gate_up: bool
     fmt: str = MXFP4
-    # MXFP4 gate_up only. False: gate / up interleaved per 16-row block (Mono's own copy). True: ATOM's own
-    # (unpadded) tensors, gate rows then up rows, ``n_stored / 2`` each.
-    is_gate_then_up: bool = False
+    # gate_up's layout (aiter's ``GateMode``); None for the down projection, which has no gate / up (aiter's
+    # ``moe_shuffle_weight`` ignores ``is_guinterleave`` without ``gate_up``: both layouts are the same bytes)
+    gate_mode: GateMode | None = None
 
     def __post_init__(self):
+        if self.gate_up != (self.gate_mode is not None):
+            raise ValueError(f"{self}: gate_up takes a gate_mode, down none")
+        if self.gate_up and self.gate_mode not in (
+            GateMode.INTERLEAVE,
+            GateMode.SEPARATED,
+        ):
+            raise ValueError(
+                f"{self}: gate_up takes GateMode.INTERLEAVE or SEPARATED, the layouts the addressing reads"
+            )
+        sep = self.gate_mode == GateMode.SEPARATED
         if self.fmt == FP8BLK:
             if (
                 self.n != self.n_stored
                 or self.k != self.k_stored
                 or self.n % BLK
                 or self.k % BLK
-                or (self.gate_up and (self.n // 2) % BLK)
-                or self.is_gate_then_up
+                or (self.gate_up and ((self.n // 2) % BLK or not sep))
             ):
                 raise ValueError(
-                    f"{self}: block-FP8 experts are unpadded, n and k (and the gate / up halves) multiples of {BLK}"
+                    f"{self}: block-FP8 experts are unpadded, n and k (and the gate / up halves) multiples of {BLK}, "
+                    "gate_up GateMode.SEPARATED"
                 )
             return
         if self.fmt != MXFP4:
@@ -147,11 +156,13 @@ class Experts:
             raise ValueError(
                 f"{self}: n % 16, k % 128, n_stored % 32 and k_stored % 128 must be 0"
             )
-        if self.gate_up and not self.is_gate_then_up and self.k_stored % 256:
-            raise ValueError(f"{self}: an interleaved slot needs k_stored % 256 == 0")
-        if self.is_gate_then_up and (not self.gate_up or self.n_stored % 64):
+        if self.gate_up and not sep and self.k_stored % 256:
             raise ValueError(
-                f"{self}: gate-then-up halves need gate_up and n_stored % 64 == 0 (halves of whole row-group pairs)"
+                f"{self}: a GateMode.INTERLEAVE slot needs k_stored % 256 == 0"
+            )
+        if sep and self.n_stored % 64:
+            raise ValueError(
+                f"{self}: GateMode.SEPARATED halves need n_stored % 64 == 0 (halves of whole row-group pairs)"
             )
         if self.n > self.n_stored or self.k > self.k_stored:
             raise ValueError(
@@ -269,9 +280,9 @@ class _GPlan:
     rows_all: int = 0  # the step's rows (chunks of ``rows``; 0: one chunk)
     kind: str = "swiglu"  # linear._items' epilogue kind (gate_up)
     wfmt: str = MXFP4  # the experts' format (``Experts.fmt``)
-    # gate_up stored as gate-then-up halves (FP8BLK, or ATOM's own MXFP4 tensors: ``Experts.is_gate_then_up``); the
-    # unit's row groups interleave them
-    is_gate_then_up: bool = False
+    # gate_up's layout (``Experts.gate_mode``, aiter's ``GateMode``; None: down). ``GateMode.SEPARATED`` (FP8BLK, or
+    # ATOM's own MXFP4 tensors): the unit's row groups interleave the stored halves
+    gate_mode: GateMode | None = None
 
     @property
     def fp8(self):
@@ -591,20 +602,20 @@ def _tensor_rsrc(k, p):
 
 def _phys_rg(p, rg):
     """FP8BLK's block scales (``_bs_issue``; MXFP4 addresses go through ``aiter_moe.expert_address``): the stored
-    row group of the unit's row group ``rg``: itself when gate / up are interleaved per 16-row block; in gate-then-up
-    halves (``p.is_gate_then_up``: FP8BLK gate_up) the units interleave them
-    (even: gate block ``rg / 2``, odd: up block ``rg / 2``): ``gate_then_up_row_group(rg, n_stored / 2)``. Ints,
+    row group of the unit's row group ``rg``: itself for the down projection; in ``GateMode.SEPARATED`` halves
+    (FP8BLK gate_up) the units interleave them
+    (even: gate block ``rg / 2``, odd: up block ``rg / 2``): ``separated_row_group(rg, n_stored / 2)``. Ints,
     tensors or traced values.
     """
-    if not p.is_gate_then_up:
+    if p.gate_mode != GateMode.SEPARATED:
         return rg
-    return gate_then_up_row_group(rg, p.n_stored // 2)
+    return separated_row_group(rg, p.n_stored // 2)
 
 
 def _addr(p, rg, st):
     """(unit, lane 0's scale dword, code byte) of the unit's row group ``rg``, K step ``st`` in one expert slot:
     ``aiter_moe.expert_address``, the one addressing the CPU tests check."""
-    return expert_address(rg, st, p.n_stored, p.k_stored, p.is_gate_then_up)
+    return expert_address(rg, st, p.n_stored, p.k_stored, p.gate_mode)
 
 
 def _w_issue(p, r_w, e, rg, st, lane, valid, cm=gemv.CM_NT):
@@ -1128,12 +1139,14 @@ def moe_blocks(
     knobs: dict | None = None,
     base: int = 0,
     wfmt: str = MXFP4,
+    *,
+    gate_mode: GateMode,
 ) -> list[Block]:
     """The target's MoE: the Router's GEMV (from ``x_bf16``, BF16) -> ``moe_line.LineMoE`` (the routing selected in
     every line CTA from the Router's partials; gate_up with the fused shared expert, SwiGLU, down and the weighted
     combine into ``out.hc``; experts from ``x_mx``, MXFP8, the same rows). ``knobs``: ``router`` / ``line``
-    constructor knobs; the Router's and the line's CTAs from ``base``; ``wfmt``: the experts' format
-    (``Experts.fmt``)."""
+    constructor knobs; the Router's and the line's CTAs from ``base``; ``wfmt`` / ``gate_mode``: the experts' format
+    and gate / up layout (``Experts.fmt`` / ``Experts.gate_mode``)."""
     from atom.models.qwen38.mono.kernels.blocks.moe_line import LineMoE
 
     knobs = knobs or {}
@@ -1163,6 +1176,6 @@ def moe_blocks(
             router.source,
             out.hc,
             args,
-            **{"base": base, **knobs["line"], "wfmt": wfmt},
+            **{"base": base, **knobs["line"], "wfmt": wfmt, "gate_mode": gate_mode},
         ),
     ]

@@ -446,6 +446,7 @@ class DSparkLossless:
             q_store=self.q_store,
             q_row_base=self.q_row_base.gpu,
             seed=self.seed.gpu,
+            position_stride=self.q_row_base.gpu.shape[0] * vocab_size,
             work=work,
             temperatures=forward_vars["temperatures"].gpu,
             top_k=forward_vars["top_ks"].gpu,

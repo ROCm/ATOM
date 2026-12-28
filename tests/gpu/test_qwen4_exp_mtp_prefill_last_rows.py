@@ -63,6 +63,9 @@ def _attention(qkv_weight, caches):
     indexer.index_head_dim, indexer.token_topk = INDEX_HEAD_DIM, 2048
     indexer.compress_ratio = RATIO
     indexer.rotary_emb = _rope(INDEX_HEAD_DIM)
+    indexer.is_norm_rope_fused = qsa_attention.qsa_norm_rope_supported(
+        indexer.rotary_emb
+    )
     for name in ("q_layernorm", "k_layernorm"):
         norm = GemmaRMSNorm(INDEX_HEAD_DIM).to(device=DEVICE, dtype=torch.bfloat16)
         setattr(indexer, name, norm)
@@ -83,10 +86,9 @@ def _attention(qkv_weight, caches):
     layer.rotary_emb = _rope(HEAD_DIM)
     layer._unit_scale = torch.ones(1, dtype=torch.float32, device=DEVICE)
     layer.may_take_region = False
-    layer.rope_position_cache = None
-    layer.k_scale_cache = layer.v_scale_cache = layer.compressed_key_scale = None
-    for name, cache in zip(CACHES, caches):
-        setattr(layer, name, cache.clone())
+    # Bind as the runner does: `bind_caches` also fixes the page size and
+    # raw-key window the selection reads (#4726).
+    layer.bind_caches(*(cache.clone() for cache in caches))
     return layer
 
 

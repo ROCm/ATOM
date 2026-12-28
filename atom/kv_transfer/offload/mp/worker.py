@@ -58,7 +58,7 @@ from atom.kv_transfer.offload.mp.native_state_layout import (
     stores_state_images,
 )
 from atom.kv_transfer.offload.mp.page_views import _build_cache_views
-from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens, token_list
+from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens
 from atom.kv_transfer.offload.mp.transfer import (
     _chunk_ranges,
     _enforce_transfer_deadline,
@@ -638,7 +638,7 @@ class LMCacheMPConnector(KVConnectorBase):
                 "token_ids": [],
                 "chunk_hashes": req.token_ids.prefix(end, int(self.chunk_size)),
             }
-        return {"token_ids": token_list(req.token_ids)}
+        return {"token_ids": req.token_ids.toarray()}
 
     def _submit_load(self, req: MPReqMeta, event: Any) -> None:
         assert req.load_spec is not None

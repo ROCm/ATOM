@@ -18,8 +18,9 @@ where a narrower one's busiest CU moves fewer bytes, by the CTAs a CU holds
 (`balanced_cta_grid`). A lane holds `LANE_IDS` ids of a token on either wave, and so
 the W2 rows' registers ``markov_rank / 2`` VGPRs. A group's ``W1[prev]`` rows
 (the MFMAs' B operand, every wave's), its base logits (the MFMAs'
-accumulators' first value; a token's CTA tiles one copy through the token's
-own resource, whatever the token stride, the tokens shared out over the
+accumulators' first value; raw DMA for in-bounds copies in gfx1250 planes
+builds with that route enabled, or a buffer resource for each token's CTA
+tiles, the tokens shared out over the
 waves as the W1 rows are: the first two groups' over every wave, a later
 group's over the older wave of each SIMD, the younger's GEMV beside its
 copies, `_num_copy_waves`) and its tokens' temperatures (the epilogue's
@@ -47,9 +48,10 @@ A build is a dtype each of the base logits (bf16, fp16 or fp32,
 of the tables' dtype, the base widened to fp32 exactly, so l is fp32 in every
 build and everything past the GEMV reads it alike. Tables of
 `TABLE_OFFSET_BYTES` or more are read from 64-bit bases
-(``tables_int64_base``), not at 32-bit offsets from the table's: a W1 row's
-copy and a tile's W2 rows through their own resources, a streamed group's
-``W1[prev]`` quads by each lane's global loads (`b_quad`). The lanes' ids
+(``tables_int64_base``). A W1 copy uses its row address directly where raw
+DMA is enabled and the row is whole and contiguous, or through its own
+resource otherwise. A tile's W2 rows use their own resource, and a streamed
+group's ``W1[prev]`` quads use per-lane global loads (`b_quad`). The lanes' ids
 and K columns are `markov_tile_gemv`'s.
 
 Per (token, id), each ``[num_tokens, plane_ids]`` int16 (`plane_ids` the
@@ -146,7 +148,9 @@ from atom.mono.device.ops import (
     launcher,
     lds_bytes,
     lds_dma,
+    lds_dma_landed,
     lds_reads_returned,
+    lds_struct,
     mma_layout,
     permlane_swap,
     pin_s,
@@ -160,7 +164,7 @@ from atom.mono.device.ops import (
     wave_of,
     xred,
 )
-from atom.mono.device.pointers import scalar_load
+from atom.mono.device.pointers import global_lds_dma, ld128, scalar_load, st128
 from atom.mono.runtime.abi import kernarg_fields, python_signature
 from atom.mono.runtime.code_objects import compute_units, launcher_ctas_per_cu
 
@@ -217,6 +221,68 @@ KERNEL_ARGS = (
     "run_max_keys",
 )
 _CURRENT_STREAM = fx.Stream(None)
+
+
+@functools.cache
+def _use_async_copy(has_planes: bool) -> bool:
+    """Raw DMA is available for gfx1250 plane builds with the async route."""
+    return has_planes and target.arch() == "gfx1250"
+
+
+#: Words past a staged plane row (a token's CTA ids of one plane) in LDS: a
+#: lane group's quad stores of 16 tokens' rows meet the banks apart.
+STAGE_ROW_SKEW = 4
+
+
+def _is_staged(markov_rank: int, num_waves: int, use_async_copy: bool) -> bool:
+    """Whether a build's planes stage through LDS (`_stage_words`): its
+    epilogue's key and low quads land in a group's rows of the CTA's ids,
+    a token a row, and the CTA stores each row whole a trip later
+    (`flush`) -- in place of each wave's 32-byte pieces of 16 rows, partial
+    lines the memory merges slowly. A pipelined build (its trips' barrier
+    publishes the rows) on a target with async copies."""
+    return use_async_copy and _is_pipelined(markov_rank, num_waves)
+
+
+def _stage_row_words(num_waves: int) -> int:
+    """A staged plane row: the CTA's ids of a token, 16 bits each, then
+    `STAGE_ROW_SKEW`."""
+    return num_waves * tile_ids() // 2 + STAGE_ROW_SKEW
+
+
+def _stage_stat_row_words(num_waves: int) -> int:
+    """A staged statistics row: a token's statistics of the CTA's tiles, then
+    `STAGE_ROW_SKEW`."""
+    return num_waves * STAT_WORDS + STAGE_ROW_SKEW
+
+
+def _stage_row(token_in_group):
+    """Keep inactive lanes' LDS accesses inside the stage's token rows."""
+    return fx.min(token_in_group, GROUP_TOKENS - 1)
+
+
+def _stage_plane_word(num_waves: int, plane_index, row, word_in_row):
+    """The word offset of a plane entry in an in-range stage row."""
+    return (plane_index * GROUP_TOKENS + row) * _stage_row_words(
+        num_waves
+    ) + word_in_row
+
+
+def _stage_stat_word(num_waves: int, row, cta_tile):
+    """The word offset of a tile's statistics in an in-range stage row."""
+    return (
+        2 * GROUP_TOKENS * _stage_row_words(num_waves)
+        + row * _stage_stat_row_words(num_waves)
+        + cta_tile * STAT_WORDS
+    )
+
+
+def _stage_words(num_waves: int) -> int:
+    """A group's stage: its keys, then lows, then statistics, `GROUP_TOKENS`
+    rows each."""
+    return GROUP_TOKENS * (
+        2 * _stage_row_words(num_waves) + _stage_stat_row_words(num_waves)
+    )
 
 
 def max_cta_waves(markov_rank: int) -> int:
@@ -307,7 +373,14 @@ def _group_token(group, num_tokens, *offsets):
 
 
 def _copy_prev_ids(
-    sources, group, destination, lane, wave, num_copy_waves: int, tables: Tables
+    sources,
+    group,
+    destination,
+    lane,
+    wave,
+    num_copy_waves: int,
+    tables: Tables,
+    use_async_copy: bool,
 ):
     """The previous ids of this wave's tokens of group ``group``, its share
     of them over ``num_copy_waves`` waves (`_num_copy_waves`), into its LDS
@@ -325,12 +398,11 @@ def _copy_prev_ids(
         token_idx = _group_token(
             group, num_tokens, num_copy_waves * (lane % tokens_per_wave), wave
         )
-        lds_dma(
-            rsrc(prev_ids),
-            prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4,
-            destination,
-            4,
-        )
+        byte = prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4
+        if const_expr(use_async_copy):
+            global_lds_dma(prev_ids + fx.Uint32(byte).to(Int64), destination, 4)
+        else:
+            lds_dma(rsrc(prev_ids), byte, destination, 4)
 
 
 def _first_prev_ids(sources, group, wave, num_waves: int, tables: Tables) -> list:
@@ -342,8 +414,9 @@ def _first_prev_ids(sources, group, wave, num_waves: int, tables: Tables) -> lis
     ids = []
     for j in range_constexpr(_w1_rows(tables.markov_rank, tables.layout, num_waves)):
         token_idx = _group_token(group, num_tokens, num_waves * j, wave)
-        word_offset = prev_id_words(token_idx, prev_ids_stride, int64_prev_ids)
-        ids.append(scalar_load(prev_ids + Int64(word_offset * 4), Int32))
+        # Packed and ordinary views both use an unsigned byte displacement.
+        byte = prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4
+        ids.append(scalar_load(prev_ids + fx.Uint32(byte).to(Int64), Int32))
     # the scheduler moves nothing across: one scalar wait for all, where
     # they are read
     rocdl.sched_barrier(0)
@@ -370,29 +443,30 @@ def _copy_w1(
     wave,
     num_copy_waves: int,
     is_unrolled: bool,
+    use_async_copy: bool,
 ):
     """This wave's ``W1[prev]`` rows of a group, its share of them over
     ``num_copy_waves`` waves (``lane_prev_ids`` their ids, a token a lane,
     `_copy_prev_ids`), into the LDS rows ``embedding_buffer`` by async
     copies (`_w1_copies`), a word a lane, row by row: unrolled where
     ``is_unrolled`` (copies a later trip reads), else a runtime loop (copies
-    the barrier right behind them waits for); each row's id read off its
-    lane as the copy's scalar offset; where the last copy runs past the row,
-    or the rows are strided, the table bounds the resource (``w1_rows``
-    rows); from 64-bit bases (``tables.tables_int64_base``) each row's own
-    resource bounds it."""
+    the barrier right behind them waits for). Each row's id comes from its
+    lane. Whole contiguous rows use raw DMA when enabled on gfx1250. The
+    buffer path uses the row id for its offset, with table bounds for
+    ragged or strided rows and a per-row resource for 64-bit bases."""
+    whole = (
+        tables.layout == "c"
+        and 2 * wave_of(None) * _w1_copies(tables.markov_rank) == tables.markov_rank
+    )
+    has_async_rows = use_async_copy and whole
     w1_rsrc = None
-    if const_expr(not tables.tables_int64_base):
-        whole = (
-            tables.layout == "c"
-            and 2 * wave_of(None) * _w1_copies(tables.markov_rank) == tables.markov_rank
-        )
+    if const_expr(not tables.tables_int64_base and not has_async_rows):
         w1_rsrc = (
             rsrc(w1)
             if whole
             else rsrc(w1, tables.table_bytes(w1_rows, tables.w1_stride))
         )
-    copy_sources = (w1, w1_rsrc, lane_prev_ids, embedding_buffer)
+    copy_sources = (w1, w1_rsrc, lane_prev_ids, embedding_buffer, has_async_rows)
     rows_per_wave = _w1_rows(tables.markov_rank, tables.layout, num_copy_waves)
     if const_expr(is_unrolled):
         # copies the next trip reads: nothing waits right behind them
@@ -409,17 +483,24 @@ def _copy_w1(
 
 def _copy_wave_w1_row(copy_sources, j, tables: Tables, lane, wave, num_copy_waves: int):
     """`_copy_w1`'s row ``j`` of this wave (slot ``num_copy_waves j +
-    wave``), its id lane ``j`` of ``lane_prev_ids``, by `copy_w1_row`:
-    through the table's resource ``w1_rsrc``, its id's row the copies'
-    scalar offset, or from 64-bit bases through its own resource."""
-    w1, w1_rsrc, lane_prev_ids, embedding_buffer = copy_sources
+    wave``), its id lane ``j`` of ``lane_prev_ids``. Copy directly from the
+    row address when raw DMA is enabled, or use `copy_w1_row` with the
+    table's resource or a per-row resource for 64-bit bases."""
+    w1, w1_rsrc, lane_prev_ids, embedding_buffer, has_async_rows = copy_sources
     copies = _w1_copies(tables.markov_rank)
     lane_byte_offset = lane * 4
     prev_id = readlane(lane_prev_ids, j)
     embedding_slot = embedding_buffer + (
         num_copy_waves * j + wave
     ) * _embedding_row_lds_words(tables.markov_rank)
-    if const_expr(tables.tables_int64_base):
+    if const_expr(has_async_rows):
+        row_address = w1 + Int64(prev_id) * Int64(tables.w1_stride) * 2
+        lane_address = row_address + Int64(lane_byte_offset)
+        for copy_idx in range_constexpr(copies):
+            global_lds_dma(
+                lane_address, embedding_slot, 4, offset=4 * wave_of(None) * copy_idx
+            )
+    elif const_expr(tables.tables_int64_base):
         w1_row_start = w1 + Int64(prev_id) * Int64(tables.w1_stride) * 2
         w1_row_rsrc = rsrc(w1_row_start, tables.table_bytes(1, tables.w1_stride))
         copy_w1_row(w1_row_rsrc, 0, embedding_slot, lane_byte_offset, copies)
@@ -457,10 +538,11 @@ def _base_token_words(num_waves: int, logits: LogitFormat) -> int:
 
 
 #: The bytes a lane's async copy moves at most (a dword quad); a piece it
-#: does not divide moves a dword a copy (no copy of two dwords exists).
+#: does not divide uses dword copies in this kernel.
 _DMA_PIECE = 16
 
 
+@traced
 def _copy_token_base_logits(
     sources,
     group,
@@ -470,6 +552,7 @@ def _copy_token_base_logits(
     lane,
     num_waves: int,
     logits: LogitFormat,
+    use_async_copy: bool,
 ):
     """`_copy_base_logits`' token ``slot`` of group ``group``: its base
     logits of the CTA's ``num_waves`` tiles into its slot of
@@ -480,22 +563,43 @@ def _copy_token_base_logits(
     piece = num_waves * tile_ids() * logits.bytes // wave_size
     lane_copy_bytes = _DMA_PIECE if piece % _DMA_PIECE == 0 else 4
     token_idx = GROUP_TOKENS * group + slot
-    base_rsrc = shard_resource(
-        group_base_address + Int64(slot) * Int64(base_stride_bytes),
-        (token_idx < num_tokens).select(vocab_size - cta_first_id, 0),
-        logits,
-    )
+    address = group_base_address + Int64(slot) * Int64(base_stride_bytes)
     destination_slot = base_buffer + slot * _base_token_words(num_waves, logits)
-    # a token of fewer bytes than a dword a lane (one bf16 tile a CTA) copies a
-    # dword a lane, its tail into the token's skew
-    for piece_idx in range_constexpr(max(piece // lane_copy_bytes, 1)):
-        lds_dma(
-            base_rsrc,
-            lane * lane_copy_bytes,
-            destination_slot,
-            lane_copy_bytes,
-            offset=wave_size * lane_copy_bytes * piece_idx,
+    num_copies = max(piece // lane_copy_bytes, 1)
+    copy_bytes = wave_size * lane_copy_bytes
+
+    def copy_from_buffer():
+        base_rsrc = shard_resource(
+            address,
+            (token_idx < num_tokens).select(vocab_size - cta_first_id, 0),
+            logits,
         )
+        for piece_idx in range_constexpr(num_copies):
+            lds_dma(
+                base_rsrc,
+                lane * lane_copy_bytes,
+                destination_slot,
+                lane_copy_bytes,
+                offset=copy_bytes * piece_idx,
+            )
+
+    if const_expr(use_async_copy):
+        # Every lane must stay in bounds. The buffer path also zero-fills
+        # a partial vocabulary tile or a token past the end of the batch.
+        last_id = cta_first_id + num_copies * copy_bytes // logits.bytes
+        if (token_idx < num_tokens) & (last_id <= vocab_size):
+            lane_address = address + Int64(lane * lane_copy_bytes)
+            for piece_idx in range_constexpr(num_copies):
+                global_lds_dma(
+                    lane_address,
+                    destination_slot,
+                    lane_copy_bytes,
+                    offset=copy_bytes * piece_idx,
+                )
+        else:
+            copy_from_buffer()
+    else:
+        copy_from_buffer()
 
 
 def _copy_base_logits(
@@ -507,15 +611,17 @@ def _copy_base_logits(
     num_waves: int,
     num_copy_waves: int,
     logits: LogitFormat,
+    use_async_copy: bool,
 ):
     """Group ``group``'s base logits into the LDS buffer ``base_buffer`` by
     async copies: each of this wave's tokens of the group, its share of them
     over ``num_copy_waves`` waves (``16 group + num_copy_waves j + wave``),
     a copy of the CTA's ``num_waves`` tiles of it, every lane a piece (in
     copies of `_DMA_PIECE` bytes a lane, or of a dword where the piece is 8
-    bytes), through the token's own resource from the CTA's first id
-    (`logits.shard_resource`), so no offset grows with the batch, and every
-    wave reads it. The group's first token's address is one 64-bit product a
+    bytes). On gfx1250, a wholly in-bounds copy can use raw DMA. The buffer
+    path uses the token's own resource from the CTA's first id
+    (`logits.shard_resource`) and zero-fills tails. Every wave reads the
+    result. The group's first token's address is one 64-bit product a
     group, a token's another past it, of the row stride in bytes, a 32-bit
     argument (`launch_args` holds it under 2^31). Tokens past the batch read
     0, ids past the vocabulary 0. Through LDS, not registers: a register
@@ -537,16 +643,22 @@ def _copy_base_logits(
             lane,
             num_waves,
             logits,
+            use_async_copy,
         )
 
 
-def _copy_temperatures(sources, group, temperature_buffer, lane):
+def _copy_temperatures(sources, group, temperature_buffer, lane, use_async_copy: bool):
     """Group ``group``'s temperatures into the LDS buffer
     ``temperature_buffer`` by one async copy, a token a lane (past the
     batch the last token's): one copy a group, every wave reading it."""
     _, _, temperatures, num_tokens, _, _ = sources
     temperature_token_idx = _group_token(group, num_tokens, lane)
-    lds_dma(rsrc(temperatures), temperature_token_idx * 4, temperature_buffer, 4)
+    if const_expr(use_async_copy):
+        global_lds_dma(
+            temperatures + Int64(temperature_token_idx) * 4, temperature_buffer, 4
+        )
+    else:
+        lds_dma(rsrc(temperatures), temperature_token_idx * 4, temperature_buffer, 4)
 
 
 def _w2_loads_past_copies(markov_rank: int, layout: str) -> int:
@@ -562,9 +674,9 @@ def _w2_loads_past_copies(markov_rank: int, layout: str) -> int:
 def _w2_head_steps(markov_rank: int) -> int:
     """The K steps of the W2 stream issued ahead of the first group's W1
     copies, in flight while the copies' scalar-loaded ids land
-    (`_first_prev_ids`): the first half. vmcnt retires in order, so the
-    barrier past the copies waits for them too; the rest, behind the copies,
-    the first group's MFMAs follow as it lands."""
+    (`_first_prev_ids`): the first half. The prologue's vector-memory wait
+    leaves the later W2 loads in flight. Raw DMA, where enabled, has its
+    own wait before the barrier."""
     return k_steps(markov_rank) // 2
 
 
@@ -843,7 +955,40 @@ def _run_max_word(keys, lane):
     return byte_perm(odd_word, even_word, selector), word_index
 
 
-def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
+class Staging(NamedTuple):
+    """A group's LDS stage and the wave's slice of its rows."""
+
+    stage: object
+    wave: object
+    num_waves: int
+
+
+def _group_output_layout(group, num_tokens, num_tiles):
+    """The group's first token, live token count, and row widths in words."""
+    first_token = GROUP_TOKENS * group
+    tokens_in_group = fx.min(num_tokens - first_token, GROUP_TOKENS)
+    plane_words_per_token = num_tiles * (tile_ids() // 2)
+    stats_words_per_token = num_tiles * STAT_WORDS
+    return first_token, tokens_in_group, plane_words_per_token, stats_words_per_token
+
+
+def _group_output_resource(output, first_token, tokens_in_group, words_per_token):
+    """A buffer resource for this group's live rows and its extent in words."""
+    num_words = tokens_in_group * words_per_token
+    return (
+        rsrc(output + Int64(first_token) * Int64(words_per_token * 4), num_words * 4),
+        num_words,
+    )
+
+
+def _epilogue(
+    lane_logits,
+    lane_top,
+    epilogue_context,
+    outputs,
+    fixed: bool,
+    staging: Staging | None = None,
+):
     """The lane's logits of the group (``lane_logits``, `lane_values`;
     ``lane_top`` their `max_of_lane_values`): its plane words (none where
     ``outputs``' planes are None, at build time), its run maxima' word
@@ -853,7 +998,8 @@ def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
     vocabulary's last tile, ids past it to -inf
     (`nan_and_past_vocab_as_neg_inf`) -- the
     rare path, taken where a lane's max is NaN or the tile ends in the
-    vocabulary."""
+    vocabulary. A staged build writes the planes and statistics into its
+    LDS stage for the CTA's subsequent flush."""
     (
         group,
         token_in_group,
@@ -866,11 +1012,13 @@ def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
         tile_first_global_id,
     ) = epilogue_context
     keys_out, lows_out, run_max_keys, stats, num_tiles = outputs
-    # a token's plane words: two ids a word of the tiles' (`plane_ids`)
-    plane_words_per_token = num_tiles * (tile_ids() // 2)
-    first_token = GROUP_TOKENS * group
-    tokens_in_group = fx.min(num_tokens - first_token, GROUP_TOKENS)
+    first_token, tokens_in_group, plane_words_per_token, _ = _group_output_layout(
+        group, num_tokens, num_tiles
+    )
     live = token_in_group < tokens_in_group
+    if const_expr(staging is not None):
+        stage, wave, num_waves = staging
+        row = _stage_row(token_in_group)
     lane_id_offsets = _lane_tile_id_offsets(lane)
     if fixed:
         # the bound pinned in this arm: its id compares stay here, not masks
@@ -885,32 +1033,36 @@ def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
     )
     if const_expr(keys_out is not None):
         keys, lows = lane_plane_words(lane_logits)
-        # a plane's words of the group's tokens, one resource: past them the
-        # hardware drops the stores
-        num_plane_words = tokens_in_group * plane_words_per_token
-        word_offset = (
-            token_in_group * plane_words_per_token
-            + (tile_first_id + 8 * (lane // 16)) // 2
-        )
         run = tile_ids() // 4
-        for plane, half in ((keys_out, keys), (lows_out, lows)):
-            plane_rsrc = rsrc(
-                plane + Int64(first_token) * Int64(plane_words_per_token * 4),
-                num_plane_words * 4,
+        if const_expr(staging is not None):
+            word_in_row = (wave * tile_ids() + 8 * (lane // 16)) // 2
+            for plane_idx, half in enumerate((keys, lows)):
+                for j in range_constexpr(2):
+                    quad = fx.Vector.from_elements(half[4 * j : 4 * j + 4], fx.Int32)
+                    word = _stage_plane_word(
+                        num_waves, plane_idx, row, word_in_row + run * j
+                    )
+                    st128(stage + 4 * word, quad)
+        else:
+            word_offset = (
+                token_in_group * plane_words_per_token
+                + (tile_first_id + 8 * (lane // 16)) // 2
             )
-            for j in range_constexpr(2):
-                quad = fx.Vector.from_elements(half[4 * j : 4 * j + 4], fx.Int32)
-                store_kept(
-                    quad, plane_rsrc, num_plane_words, word_offset + run * j, live
+            for plane, half in ((keys_out, keys), (lows_out, lows)):
+                plane_rsrc, num_plane_words = _group_output_resource(
+                    plane, first_token, tokens_in_group, plane_words_per_token
                 )
+                for j in range_constexpr(2):
+                    quad = fx.Vector.from_elements(half[4 * j : 4 * j + 4], fx.Int32)
+                    store_kept(
+                        quad, plane_rsrc, num_plane_words, word_offset + run * j, live
+                    )
         if const_expr(run_max_keys is not None):
             run_max, run_max_index = _run_max_word(keys, lane)
             # two run maxima a word: a token's plane_ids / RUN_IDS / 2 words
             run_max_words = num_tiles * (tile_ids() // (2 * RUN_IDS))
-            num_run_max_words = tokens_in_group * run_max_words
-            run_max_rsrc = rsrc(
-                run_max_keys + Int64(first_token) * Int64(run_max_words * 4),
-                num_run_max_words * 4,
+            run_max_rsrc, num_run_max_words = _group_output_resource(
+                run_max_keys, first_token, tokens_in_group, run_max_words
             )
             store_kept(
                 run_max,
@@ -924,19 +1076,25 @@ def _epilogue(lane_logits, lane_top, epilogue_context, outputs, fixed: bool):
     stat = fx.Vector.from_elements(
         [top.bitcast(Int32), total.bitcast(Int32), best, Int32(0)], fx.Int32
     )
-    num_stats_words = tokens_in_group * num_tiles * STAT_WORDS
-    stats_rsrc = rsrc(
-        stats + Int64(first_token) * Int64(num_tiles * STAT_WORDS * 4),
-        num_stats_words * 4,
-    )
-    lead = live & (lane < 16)
-    store_kept(
-        stat,
-        stats_rsrc,
-        num_stats_words,
-        (token_in_group * num_tiles + tile) * STAT_WORDS,
-        lead,
-    )
+    if const_expr(staging is not None):
+        word = _stage_stat_word(num_waves, row, wave)
+        st128(stage + 4 * word, stat)
+    else:
+        # Keep the direct store's original extent expression so LLVM can
+        # merge the common and rare paths' statistics stores on CDNA.
+        num_stats_words = tokens_in_group * num_tiles * STAT_WORDS
+        stats_rsrc = rsrc(
+            stats + Int64(first_token) * Int64(num_tiles * STAT_WORDS * 4),
+            num_stats_words * 4,
+        )
+        lead = live & (lane < 16)
+        store_kept(
+            stat,
+            stats_rsrc,
+            num_stats_words,
+            (token_in_group * num_tiles + tile) * STAT_WORDS,
+            lead,
+        )
 
 
 def _buffer_words(
@@ -953,11 +1111,18 @@ def _buffer_words(
     return embedding_buffer_words, GROUP_TOKENS * _base_token_words(num_waves, logits)
 
 
-def _lds_layout(markov_rank: int, layout: str, logits: LogitFormat, num_waves: int):
+def _lds_layout(
+    markov_rank: int,
+    layout: str,
+    logits: LogitFormat,
+    num_waves: int,
+    use_async_copy: bool,
+):
     """A build's LDS, an ``fx.struct`` (`ops.lds_bytes` its bytes): two
     buffers each of a group's ``W1[prev]`` rows and base logits
     (`_buffer_words`), its temperatures (one slot, every wave's) and the
-    waves' previous ids."""
+    waves' previous ids. The staged full-planes build also holds two
+    groups' output rows."""
     wave_size = wave_of(None)
     embedding_buffer_words, base_buffer_words = _buffer_words(
         markov_rank, layout, logits, num_waves
@@ -967,18 +1132,19 @@ def _lds_layout(markov_rank: int, layout: str, logits: LogitFormat, num_waves: i
     # each wave's previous ids of a group, a slot a buffer (none streamed)
     id_words = 2 * num_waves * wave_size if embedding_buffer_words else 1
 
-    @fx.struct
-    class LdsLayout:
-        embedding_buffer: fx.Array[Int32, embedding_array_words, 16]
-        base_buffer: fx.Array[Int32, 2 * base_buffer_words, 16]
-        temperature_buffer: fx.Array[Int32, 2 * wave_size, 16]
-        ids: fx.Array[Int32, id_words, 16]
-
-    return LdsLayout
+    fields = {
+        "embedding_buffer": fx.Array[Int32, embedding_array_words, 16],
+        "base_buffer": fx.Array[Int32, 2 * base_buffer_words, 16],
+        "temperature_buffer": fx.Array[Int32, 2 * wave_size, 16],
+        "ids": fx.Array[Int32, id_words, 16],
+    }
+    if _is_staged(markov_rank, num_waves, use_async_copy):
+        fields["stage"] = fx.Array[Int32, 2 * _stage_words(num_waves), 16]
+    return lds_struct("LdsLayout", fields)
 
 
 def _fitting_wave_counts(
-    markov_rank: int, layout: str, logits: LogitFormat
+    markov_rank: int, layout: str, logits: LogitFormat, use_async_copy: bool = False
 ) -> tuple[int, ...]:
     """The CTA wave counts a build takes on the target, widest first: those
     of `_cta_wave_counts` whose LDS (`_lds_layout`) a CTA holds
@@ -986,7 +1152,9 @@ def _fitting_wave_counts(
     wave_counts = tuple(
         num_waves
         for num_waves in _cta_wave_counts(markov_rank)
-        if lds_bytes(_lds_layout(markov_rank, layout, logits, num_waves))
+        if lds_bytes(
+            _lds_layout(markov_rank, layout, logits, num_waves, use_async_copy)
+        )
         <= target.cta_lds_bytes()
     )
     assert wave_counts, (markov_rank, layout, logits.name)
@@ -1004,6 +1172,9 @@ def build_tile_stats(
     num_waves: int,
     has_run_maxima: bool,
     has_planes: bool,
+    *,
+    use_async_copy: bool,
+    direct_singleton: bool = False,
 ):
     """The launcher for a Markov rank ``markov_rank`` (any: `resident`, else
     streamed), int64 previous ids where ``int64_prev_ids``; ``layout`` the
@@ -1012,11 +1183,14 @@ def build_tile_stats(
     the tables read from 64-bit bases (`TABLE_OFFSET_BYTES`); ``num_waves`` a
     CTA's waves, a tile each (`balanced_cta_grid`); ``has_run_maxima``: it stores
     ``run_max_keys`` too; ``has_planes``: it stores the key and low planes
-    (else the statistics alone, and no run maxima)."""
+    (else the statistics alone, and no run maxima). ``direct_singleton``
+    uses buffer inputs and direct output stores without LDS staging."""
     assert markov_rank >= 1 and layout in ROW_LAYOUTS, (markov_rank, layout)
     assert table_dtype in TABLE_DTYPES.values(), table_dtype
     assert has_planes or not has_run_maxima
-    assert num_waves in _fitting_wave_counts(markov_rank, layout, logits), (
+    assert num_waves in _fitting_wave_counts(
+        markov_rank, layout, logits, use_async_copy
+    ), (
         markov_rank,
         num_waves,
     )
@@ -1030,7 +1204,7 @@ def build_tile_stats(
     embedding_buffer_words, base_buffer_words = _buffer_words(
         markov_rank, layout, logits, num_waves
     )
-    lds_struct = _lds_layout(markov_rank, layout, logits, num_waves)
+    lds_struct = _lds_layout(markov_rank, layout, logits, num_waves, use_async_copy)
 
     name = logits_and_tile_stats_symbol(
         markov_rank,
@@ -1042,8 +1216,10 @@ def build_tile_stats(
         num_waves,
         has_run_maxima,
         has_planes,
+        direct_singleton=direct_singleton,
     )
     epilogue_stores = _epilogue_stores(has_planes, has_run_maxima)
+    is_staged = _is_staged(markov_rank, num_waves, use_async_copy)
 
     @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
     def kernel(
@@ -1123,7 +1299,8 @@ def build_tile_stats(
             tables_int64_base,
         )
         tail = k_tail_masks(lane, markov_rank)
-        tile = uniform(fx.block_idx.x * num_waves + wave)
+        cta_first_tile = fx.block_idx.x * num_waves
+        tile = uniform(cta_first_tile + wave)
         lds = fx.SharedAllocator().allocate(lds_struct).peek()
         # a tile past the vocabulary reads tile 0's W2 rows and stores
         # nothing
@@ -1139,7 +1316,7 @@ def build_tile_stats(
         first_group = uniform(fx.block_idx.y * groups_per_cta)
         end_group = fx.min(first_group + groups_per_cta, num_groups)
         last_group = end_group - 1
-        cta_first_id = fx.block_idx.x * (num_waves * tile_width)
+        cta_first_id = cta_first_tile * tile_width
         sources = (
             base,
             base_stride * logits.bytes,
@@ -1196,6 +1373,7 @@ def build_tile_stats(
                 lane,
                 *share,
                 tables,
+                use_async_copy,
             )
 
         def copy_next(group, lane_prev_ids, is_pipelined_trip: bool):
@@ -1207,7 +1385,8 @@ def build_tile_stats(
             ``group``'s were read from; the temperature wave's, its
             temperatures. Every wave reads them past the next trip's barrier,
             which the issuing wave enters only after its own copies landed
-            (its ``vector_memory_landed`` ahead of it), as every wave reads
+            (``lds_dma_landed`` on the raw DMA path, ``vector_memory_landed``
+            on the buffer-only path), as every wave reads
             every token's tiles. ``is_pipelined_trip``: a pipelined trip's, the
             SIMD's younger wave's GEMV beside them -- a copy wave's share
             alone (`_num_copy_waves`); else every wave's share, as the copies
@@ -1227,6 +1406,7 @@ def build_tile_stats(
                         num_waves,
                         share[1],
                         logits,
+                        use_async_copy,
                     )
                     if const_expr(embedding_buffer_words):
                         _copy_w1(
@@ -1238,6 +1418,7 @@ def build_tile_stats(
                             lane,
                             *share,
                             is_unrolled=True,
+                            use_async_copy=use_async_copy,
                         )
 
             if const_expr(not is_pipelined_trip):
@@ -1247,7 +1428,9 @@ def build_tile_stats(
                     copy_inputs()
                 copy_ids(group + 2, copy_wave_share)
             if has_next & is_temperature_wave:
-                _copy_temperatures(sources, group + 1, temperature_buffer, lane)
+                _copy_temperatures(
+                    sources, group + 1, temperature_buffer, lane, use_async_copy
+                )
             close_dma_group()
 
         def gemv(group):
@@ -1331,23 +1514,100 @@ def build_tile_stats(
             )
             # bound ahead of the branch, so the rewriter carries its
             # rebinding in every arm out as the branch's results
+            staging = staging_of(group - 1)
             accumulators = previous
             if rare:
                 accumulators = gemv(group)
-                _epilogue(lane_logits, top, epilogue_context, outputs, True)
+                _epilogue(lane_logits, top, epilogue_context, outputs, True, staging)
             else:
                 accumulators = gemv(group)
-                _epilogue(lane_logits, top, epilogue_context, outputs, False)
+                _epilogue(lane_logits, top, epilogue_context, outputs, False, staging)
             # A branch's results come out as plain values: typed again.
             return [fx.Vector(value) for value in accumulators]
+
+        def stage_of(group):
+            """Group ``group``'s stage (`_is_staged`), one of two: its LDS byte
+            address."""
+            stage_bytes = 4 * _stage_words(num_waves)
+            return fx.Int32(fx.ptrtoint(lds.stage.ptr)) + (group % 2) * stage_bytes
+
+        def staging_of(group):
+            """`_epilogue`'s staging of group ``group``: its stage, where the
+            build stages its planes."""
+            if const_expr(is_staged):
+                return Staging(stage_of(group), wave, num_waves)
+            return None
+
+        def flush(group):
+            """Group ``group``'s staged rows (its stage published by a
+            barrier past its epilogue) to the planes: this wave's tokens of
+            the group: each store covers one token row at eight waves and
+            two at four waves. A lane stores a quad of eight IDs. Stores
+            outside the batch or plane extent are dropped."""
+            stage = stage_of(group)
+            (
+                first_token,
+                tokens_in_group,
+                plane_words_per_token,
+                stats_words_per_token,
+            ) = _group_output_layout(group, num_tokens, num_tiles)
+            # a row's quads (8 ids each), a lane each: a store covers
+            # ``wave_size / quads_per_row`` rows
+            quads_per_row = num_waves * tile_ids() // 8
+            rows_per_store = wave_of(None) // quads_per_row
+            quad = lane % quads_per_row
+            lane_live = cta_first_id + 8 * quad < num_tiles * tile_ids()
+            for plane_idx in range_constexpr(2):
+                plane = (keys_out, lows_out)[plane_idx]
+                plane_rsrc, num_plane_words = _group_output_resource(
+                    plane, first_token, tokens_in_group, plane_words_per_token
+                )
+                for k in range_constexpr(GROUP_TOKENS // num_waves // rows_per_store):
+                    token = (
+                        num_waves * (rows_per_store * k + lane // quads_per_row) + wave
+                    )
+                    word = _stage_plane_word(num_waves, plane_idx, token, 4 * quad)
+                    words = ld128(stage + 4 * word)
+                    store_kept(
+                        words,
+                        plane_rsrc,
+                        num_plane_words,
+                        token * plane_words_per_token + cta_first_id // 2 + 4 * quad,
+                        lane_live & (token < tokens_in_group),
+                    )
+            # the statistics: a row a token, a lane a tile of it (lane
+            # ``num_waves i + c`` this wave's token i, the CTA's tile c)
+            tokens_per_wave = GROUP_TOKENS // num_waves
+            stat_token = num_waves * (lane // num_waves) + wave
+            cta_tile = lane % num_waves
+            word = _stage_stat_word(num_waves, _stage_row(stat_token), cta_tile)
+            stat = ld128(stage + 4 * word)
+            stats_rsrc, num_stats_words = _group_output_resource(
+                stats, first_token, tokens_in_group, stats_words_per_token
+            )
+            store_kept(
+                stat,
+                stats_rsrc,
+                num_stats_words,
+                (stat_token * num_tiles + cta_first_tile + cta_tile) * STAT_WORDS,
+                (lane // num_waves < tokens_per_wave)
+                & (stat_token < tokens_in_group)
+                & (cta_first_tile + cta_tile < num_tiles),
+            )
+
+        def flush_previous_trip(next_group, trip):
+            # This trip's barrier published the stage written in the preceding trip.
+            if fx.Int32(trip) > 0:
+                flush(next_group - 2)
 
         # the first group's base logits and the next group's ids (every
         # wave's share) and temperatures, the first group's ids by scalar
         # loads (`_first_prev_ids`), the W2 stream's head
         # (`_w2_head_steps`) while they land, its W1 rows' copies, then the
-        # rest of the stream: vmcnt retires in order, so the barrier waits for
-        # the copies and the head alone, and the first group's MFMAs follow
-        # the rest as it lands
+        # rest of the stream. The vector-memory wait leaves the W2 tail in
+        # flight. On combined-counter targets it covers the buffer copies
+        # too. On gfx1250 the raw copies have a separate async counter and
+        # wait before the barrier.
         embedding_buffer, base_buffer, temperature_buffer = buffers(first_group)
         _copy_base_logits(
             sources,
@@ -1358,9 +1618,12 @@ def build_tile_stats(
             num_waves,
             num_waves,
             logits,
+            use_async_copy,
         )
         if is_temperature_wave:
-            _copy_temperatures(sources, first_group, temperature_buffer, lane)
+            _copy_temperatures(
+                sources, first_group, temperature_buffer, lane, use_async_copy
+            )
         copy_ids(first_group + 1, every_wave_share)
         close_dma_group()
         if const_expr(embedding_buffer_words):
@@ -1382,6 +1645,7 @@ def build_tile_stats(
                 wave,
                 num_waves,
                 is_unrolled=False,
+                use_async_copy=use_async_copy,
             )
             close_dma_group()
             rest_steps = range(len(head_steps), k_steps(markov_rank))
@@ -1393,6 +1657,8 @@ def build_tile_stats(
                 w1, w2, w2_rows, vocab_start + tile_first_id, tables
             )
         vector_memory_landed(_w2_loads_past_copies(markov_rank, layout))
+        if const_expr(use_async_copy):
+            lds_dma_landed()
         intrinsic_ordered_barrier()
 
         # the first group: its GEMV on every path into the loop, so no path
@@ -1416,7 +1682,9 @@ def build_tile_stats(
                 # group ``next_group``'s copies and the ids after them landed:
                 # past the first trip, the stores of the epilogue issued
                 # behind them, if this wave's tile stored any
-                if tile_live & (fx.Int32(trip) > 0):
+                if const_expr(use_async_copy):
+                    lds_dma_landed()
+                elif tile_live & (fx.Int32(trip) > 0):
                     vector_memory_landed(0, epilogue_stores)
                 else:
                     vector_memory_landed(0)
@@ -1426,6 +1694,8 @@ def build_tile_stats(
                 lane_prev_ids = lane_prev_ids_of(next_group + 1)
                 intrinsic_ordered_barrier()
                 copy_next(next_group, lane_prev_ids, True)
+                if const_expr(is_staged):
+                    flush_previous_trip(next_group, trip)
                 carried = yield gemv_beside_epilogue(
                     next_group, [fx.Vector(value) for value in held], held_scale
                 )
@@ -1436,10 +1706,22 @@ def build_tile_stats(
                 [fx.Vector(value) for value in carried],
                 group_scale(last_group),
             )
+
+            staging = staging_of(last_group)
+            if const_expr(is_staged):
+                # Finish reading the stage before the final epilogue reuses it.
+                lds_reads_returned()
+                intrinsic_ordered_barrier()
             if rare:
-                _epilogue(lane_logits, top, epilogue_context, outputs, True)
+                _epilogue(lane_logits, top, epilogue_context, outputs, True, staging)
             else:
-                _epilogue(lane_logits, top, epilogue_context, outputs, False)
+                _epilogue(lane_logits, top, epilogue_context, outputs, False, staging)
+            if const_expr(is_staged):
+                lds_reads_returned()
+                intrinsic_ordered_barrier()
+                if last_group > first_group:
+                    flush(last_group - 1)
+                flush(last_group)
         else:
             if tile_live & (first_group < end_group):
                 epilogue(first_group, accumulators)
@@ -1447,7 +1729,9 @@ def build_tile_stats(
                 # group ``group``'s copies and group ``group + 1``'s ids
                 # landed: only the last group's stores, if this wave's tile
                 # stored any, are issued behind them
-                if tile_live:
+                if const_expr(use_async_copy):
+                    lds_dma_landed()
+                elif tile_live:
                     vector_memory_landed(0, epilogue_stores)
                 else:
                     vector_memory_landed(0)
@@ -1577,6 +1861,8 @@ def cta_grid(
     num_compute_units: int,
     logits: LogitFormat,
     layout: str,
+    *,
+    use_async_copy: bool = False,
 ) -> tuple[int, int, int]:
     """(groups a CTA, its waves, token CTAs) for ``num_tokens`` tokens of
     ``logits`` base logits and ``layout`` tables (`ROW_LAYOUTS`): of the CTA
@@ -1589,7 +1875,7 @@ def cta_grid(
     kernel's launch takes it, or a narrower width where that balances the
     busiest CU's bytes (`balanced_cta_grid`)."""
     num_groups = triton.cdiv(num_tokens, GROUP_TOKENS)
-    wave_counts = _fitting_wave_counts(markov_rank, layout, logits)
+    wave_counts = _fitting_wave_counts(markov_rank, layout, logits, use_async_copy)
     best = None
     for num_waves in wave_counts:
         tile_ctas = triton.cdiv(num_tiles, num_waves)
@@ -1652,6 +1938,7 @@ def _narrower_grids(
     num_compute_units: int,
     logits: LogitFormat,
     layout: str,
+    use_async_copy: bool,
 ) -> tuple[tuple[int, int, int], int, tuple[_NarrowerGrid, ...]]:
     """`cta_grid`'s grid, its CTAs on its busiest CU (`_num_busiest_cu_ctas`)
     and, where it takes the widest fitting width (`_fitting_wave_counts`),
@@ -1659,13 +1946,19 @@ def _narrower_grids(
     (`_cta_bytes`), a token CTA a group, fewest bytes first, a tie to the
     wider; none where it takes a narrower width already."""
     grid = cta_grid(
-        num_tokens, num_tiles, markov_rank, num_compute_units, logits, layout
+        num_tokens,
+        num_tiles,
+        markov_rank,
+        num_compute_units,
+        logits,
+        layout,
+        use_async_copy=use_async_copy,
     )
     groups_per_cta, widest, token_ctas = grid
     num_busiest_cu_ctas = _num_busiest_cu_ctas(
         num_tiles, widest, token_ctas, num_compute_units
     )
-    wave_counts = _fitting_wave_counts(markov_rank, layout, logits)
+    wave_counts = _fitting_wave_counts(markov_rank, layout, logits, use_async_copy)
     if widest != wave_counts[0]:
         return grid, num_busiest_cu_ctas, ()
     num_groups = triton.cdiv(num_tokens, GROUP_TOKENS)
@@ -1679,7 +1972,9 @@ def _narrower_grids(
             markov_rank, layout, logits.bytes, num_waves, 1
         )
         if busiest_cu_bytes < num_busiest_cu_ctas * widest_cta_bytes:
-            cta_lds = lds_bytes(_lds_layout(markov_rank, layout, logits, num_waves))
+            cta_lds = lds_bytes(
+                _lds_layout(markov_rank, layout, logits, num_waves, use_async_copy)
+            )
             narrower_grid = _NarrowerGrid(
                 num_waves, ctas, target.cta_lds_bytes() // cta_lds
             )
@@ -1699,6 +1994,8 @@ def balanced_cta_grid(
     logits: LogitFormat,
     layout: str,
     ctas_per_cu,
+    *,
+    use_async_copy: bool = False,
 ) -> tuple[int, int, int]:
     """(groups a CTA, its waves, token CTAs) of this kernel's launch over
     ``num_tokens`` tokens: `cta_grid`'s, or, where it takes the widest width
@@ -1720,7 +2017,13 @@ def balanced_cta_grid(
     cannot be taken. A wave a tile whatever the width, so every width's
     planes and statistics are alike, bit for bit."""
     grid, num_busiest_cu_ctas, narrower = _narrower_grids(
-        num_tokens, num_tiles, markov_rank, num_compute_units, logits, layout
+        num_tokens,
+        num_tiles,
+        markov_rank,
+        num_compute_units,
+        logits,
+        layout,
+        use_async_copy,
     )
     if not narrower:
         return grid
@@ -1745,7 +2048,16 @@ def balanced_cta_grid(
 
 
 def tile_stats_launcher(
-    markov_w1, markov_w2, id_dtype, logits, num_waves, has_run_maxima, has_planes
+    markov_w1,
+    markov_w2,
+    id_dtype,
+    logits,
+    num_waves,
+    has_run_maxima,
+    has_planes,
+    *,
+    use_async_copy: bool = False,
+    direct_singleton=False,
 ):
     """Construct the same specialization for occupancy, precompile and launch."""
     rank = markov_w2.shape[1]
@@ -1759,6 +2071,8 @@ def tile_stats_launcher(
         num_waves,
         has_run_maxima,
         has_planes,
+        use_async_copy=use_async_copy,
+        direct_singleton=direct_singleton,
     )
 
 
@@ -1795,6 +2109,11 @@ def launch_args(
     assert base_logits.stride(1) == 1
     has_planes = keys is not None
     has_run_maxima = run_max_keys is not None
+    # The rank-256 singleton is faster with direct stores. The measured
+    # rank-512 singleton benefits from the async and staged path.
+    capable = _use_async_copy(has_planes)
+    direct_singleton = num_tokens == 1 and markov_rank == 256 and capable
+    use_async_copy = capable and not direct_singleton
     assert (lows is not None) == has_planes and (has_planes or not has_run_maxima)
     planes = [(keys, num_plane_ids), (lows, num_plane_ids)] if has_planes else []
     if has_run_maxima:
@@ -1822,11 +2141,13 @@ def launch_args(
                 num_waves,
                 has_run_maxima,
                 has_planes,
+                use_async_copy=use_async_copy,
+                direct_singleton=direct_singleton,
             ),
             base_logits.data_ptr(),
             base_logits.stride(0),
             prev_ids.data_ptr(),
-            prev_ids.stride(0),
+            prev_ids.stride(0) if num_tokens > 1 else 0,
             markov_w1.data_ptr(),
             markov_w2.data_ptr(),
             markov_w2.shape[0],
@@ -1858,6 +2179,7 @@ def launch_args(
             logits,
             layout,
             ctas_per_cu,
+            use_async_copy=use_async_copy,
         )
     )
 
@@ -1876,7 +2198,8 @@ def markov_logits_and_tile_stats(
 ) -> None:
     """Launch over ``base_logits`` ``[num_tokens, vocab_size]`` (`LOGIT_DTYPES`,
     ids ``vocab_start`` on of W2) into ``keys``, ``lows``, ``run_max_keys``
-    and ``stats`` (`launch_args`)."""
+    and ``stats`` (`launch_args`). The caller keeps the live previous IDs
+    within the sampled op's 4 GiB byte-offset limit."""
     _run_compiled(
         *launch_args(
             base_logits,

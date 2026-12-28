@@ -37,7 +37,7 @@ for the decode CUDAGraph path (padding rows sentinel-filled). See
 
 import functools
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -64,19 +64,24 @@ class CompressPlan:
     key_rope_positions_gpu: torch.Tensor | None = None  # [≥num_compress] int64 or None
 
 
-def _prepare_key_rope_positions(plan_buffers, ratio, compress_buffer, count, publish):
-    """Where RoPE rotates each boundary's key, or None if nobody asked.
+def _stage_key_rope_positions(plan_buffers, ratio, compress_buffer, count):
+    """Where RoPE rotates each boundary's key, the first `count` compress rows',
+    into the ratio's `key_rope` buffer: that buffer, or None if nobody asked.
 
     Read back from the compress buffer AFTER its sentinel tail is filled, so
     sentinel rows get the same arithmetic the live ones do rather than a
     constant that would have to be kept in agreement with it.
     """
     buffer = plan_buffers[ratio].get("key_rope")
-    if buffer is None:
-        return None
-    if count:
+    if buffer is not None and count:
         buffer.np[:count] = (compress_buffer.np[:count, 2] // ratio) * ratio
-    return publish(buffer, count)
+    return buffer
+
+
+def _prepare_key_rope_positions(plan_buffers, ratio, compress_buffer, count, publish):
+    """`_stage_key_rope_positions`'s buffer published, or None if nobody asked."""
+    buffer = _stage_key_rope_positions(plan_buffers, ratio, compress_buffer, count)
+    return None if buffer is None else publish(buffer, count)
 
 
 @functools.lru_cache(maxsize=256)
@@ -123,6 +128,55 @@ def plan_context_lens(
     """
     bs = len(extend_lens)
     return (positions[cu_seqlens_q[:bs]] + extend_lens).astype(np.int32)
+
+
+def _boundary_rows(rows, positions, ratio, write_from=None, batch_ids=None):
+    """Completed groups in token order, excluding any already in the cache."""
+    if ratio == 1 and write_from is None:
+        return rows
+    mask = (positions + 1) % ratio == 0
+    if write_from is not None:
+        mask &= positions >= write_from[batch_ids]
+    return rows[mask]
+
+
+def move_compress_plans(plans, plan_buffers, positions, write_from=None):
+    """A verify step's `plans`, staged and not yet published, with their
+    sequences moved to `positions` (every token's, in token order): what
+    `make_compress_plans` stages at those positions.
+
+    A verify's plans move in place, its tokens keeping their rows: its write
+    plan holds every token (`K_pool + extra_write` covers its query width),
+    and its compress slice, `running_bs` / `max_q_len`'s, every boundary of
+    spans no longer than `max_q_len` wherever they start. What a position
+    does decide is restaged in them: each write row's position, which rows
+    close a group (the compress plan, sentinel past them) and where their
+    keys rotate. A plan that cannot move in place is refused: a write plan
+    without a row a token, or more boundaries than its compress slice holds.
+    """
+    moved = {}
+    for ratio, plan in plans.items():
+        if plan.num_write != len(positions):
+            raise ValueError(
+                f"ratio {ratio}: a {plan.num_write}-row write plan cannot move "
+                f"{len(positions)} tokens in place"
+            )
+        buffers = plan_buffers[ratio]
+        rows = buffers["write"].np[: len(positions)]
+        rows[:, 2] = positions
+        boundaries = _boundary_rows(rows, positions, ratio, write_from, rows[:, 1])
+        count, capacity = len(boundaries), plan.compress_plan_gpu.shape[0]
+        if count > capacity:
+            raise ValueError(
+                f"ratio {ratio}: {count} boundaries past a {capacity}-row "
+                "compress slice"
+            )
+        compress = buffers["compress"]
+        compress.np[:count] = boundaries
+        compress.np[count:capacity].fill(-1)
+        _stage_key_rope_positions(plan_buffers, ratio, compress, capacity)
+        moved[ratio] = replace(plan, num_compress=count)
+    return moved
 
 
 def make_compress_plans(
@@ -330,15 +384,9 @@ def make_compress_plans(
         # Number of leading K-loop iterations that go to state cache.
         plan_rows[:, 3] = _window_lens(extend_key, K)
 
-        # compress: token at a compression boundary -- every token at ratio 1
-        if ratio == 1 and write_from is None:
-            compress_plan = plan_rows
-        else:
-            compress_mask = (positions + 1) % ratio == 0
-            if write_from is not None:
-                # a group the cache already holds whole is not compressed again
-                compress_mask &= positions >= write_from[batch_ids]
-            compress_plan = plan_rows[compress_mask]
+        compress_plan = _boundary_rows(
+            plan_rows, positions, ratio, write_from, batch_ids
+        )
 
         # write: tokens whose absolute position falls in the per-seq
         # "last STATE_SIZE positions" window (see `_ring_slots`).

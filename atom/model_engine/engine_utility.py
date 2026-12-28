@@ -12,6 +12,7 @@ from typing import ClassVar
 import numpy as np
 
 from atom.model_engine.capabilities import (
+    CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE,
     KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELEASE_FEATURE,
@@ -107,6 +108,22 @@ def physical_block_count(tables: Iterable[BlockTable], num_blocks: int) -> int:
     for table in tables:
         seen[np.frombuffer(table, dtype=np.int32)] = True
     return int(seen.sum())
+
+
+def is_checkpoint_format_update(cmd: str, args: dict) -> bool:
+    """Whether *cmd* carries the checkpoint's own tensors: an IPC bucket sent
+    with ``is_checkpoint_format``. Other updates do not read the flag."""
+    return cmd == "update_weights_ipc" and bool(args.get("is_checkpoint_format"))
+
+
+def weight_sync_feature(cmd: str, args: dict) -> str:
+    """The capability the runners need to take the update *cmd*: an RDMA
+    stream, a checkpoint-format IPC bucket, or else a full-precision reload."""
+    if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
+        return RDMA_WEIGHT_RECEIVE_FEATURE
+    if is_checkpoint_format_update(cmd, args):
+        return CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE
+    return WEIGHT_RELOAD_FEATURE
 
 
 def completes_weight_sync(cmd: str, args: dict) -> bool:
@@ -505,9 +522,7 @@ class EngineUtilityHandler:
             cmd, args
         ):
             return None
-        if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
-            return self._runner_capabilities.get(RDMA_WEIGHT_RECEIVE_FEATURE)
-        return self._runner_capabilities.get(WEIGHT_RELOAD_FEATURE)
+        return self._runner_capabilities.get(weight_sync_feature(cmd, args))
 
     def _prepare_engine(self, engine, cmd: str, change: str | None, args) -> str | None:
         """Ready *engine* for *cmd*; return why it cannot be, or None.
@@ -977,6 +992,9 @@ class EngineUtilityHandler:
 
         When ``ipc_handles`` (per-GPU dict) is present, each ModelRunner
         opens only its own GPU's handle — always same-GPU IPC, safe on ROCm.
+
+        ``is_checkpoint_format`` marks buckets that carry the checkpoint's own
+        tensors (`atom.rollout.checkpoint_sync`).
         """
         reply = self._update_on_every_rank(
             "update_weights_ipc",
@@ -987,6 +1005,13 @@ class EngineUtilityHandler:
             args.get("is_last", True),
             args.get("ipc_handles"),
             barrier=True,
+            # Only a checkpoint-format bucket says so: a full-precision one
+            # reaches the runners as before.
+            call_kwargs=(
+                {"is_checkpoint_format": True}
+                if is_checkpoint_format_update("update_weights_ipc", args)
+                else None
+            ),
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
@@ -1528,6 +1553,10 @@ class EngineUtilityHandler:
                     "kv_blocks_deferred_free": physical_block_count(
                         (seq.block_table for seq in deferred_free),
                         kv_pool.num_blocks,
+                    ),
+                    "state_slots_deferred_free": sum(
+                        len(getattr(seq, "state_slots", None) or ())
+                        for seq in deferred_free
                     ),
                 }
 

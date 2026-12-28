@@ -212,6 +212,7 @@ def dspark_markov_sample(
                               logits, rows at any stride.
         prev_ids:     [num_tokens]
                               ids of the previously sampled token x_{k-1}.
+                              The live view must span less than 4 GiB.
         markov_w1:    [vocab_size, markov_rank]
                               bf16 or fp16, the table the bias row is
                               gathered from.
@@ -263,7 +264,13 @@ def dspark_markov_sample(
     global RNG, which TP ranks do not share, and the drafts would fork.
     """
     check_markov_inputs(
-        "dspark_markov_sample", base_logits, prev_ids, markov_w1, markov_w2, out
+        "dspark_markov_sample",
+        base_logits,
+        prev_ids,
+        markov_w1,
+        markov_w2,
+        out,
+        sampled=True,
     )
     if sample_peer_bases.numel() != 1:
         raise ValueError(
@@ -346,28 +353,21 @@ def dspark_markov_sample_tp(
     unsharded op's too, and so is everything it stores and samples. Where a
     boundary tile is split over two ranks, its two halves' statistics make Z
     round otherwise than the unsharded op's, and a token's top-p cut may keep
-    or drop the one key group at its edge otherwise.
+    or drop the one key group at its edge otherwise. As in the unsharded
+    op, the live ``prev_ids`` view must span less than 4 GiB.
     """
-    if base_logits.dim() != 2 or markov_w1.dim() != 2 or markov_w2.dim() != 2:
-        raise ValueError("dspark_markov_sample_tp expects 2-D base_logits/w1/w2")
-    num_tokens, vocab_shard_size = base_logits.shape
     tp_size = sample_peer_bases.numel()
+    check_markov_inputs(
+        "dspark_markov_sample_tp",
+        base_logits,
+        prev_ids,
+        markov_w1,
+        markov_w2,
+        out,
+        tp_size=tp_size,
+        sampled=True,
+    )
     vocab_size = markov_w2.shape[0]
-    if vocab_shard_size * tp_size != vocab_size or markov_w1.shape != markov_w2.shape:
-        raise ValueError(
-            f"base_logits holds {vocab_shard_size} of {vocab_size} ids on each of "
-            f"{tp_size} ranks, or markov_w1 {tuple(markov_w1.shape)} does "
-            f"not match markov_w2 {tuple(markov_w2.shape)}"
-        )
-    for name, ids in (("prev_ids", prev_ids), ("out", out)):
-        if ids.shape != (num_tokens,) or ids.dtype not in (
-            torch.int32,
-            torch.int64,
-        ):
-            raise ValueError(
-                f"{name} {tuple(ids.shape)} {ids.dtype} is not a [{num_tokens}] "
-                "int32 or int64 id column"
-            )
     _checked_logits_and_sample(
         "dspark_markov_sample_tp",
         (base_logits, prev_ids, markov_w1, markov_w2),
