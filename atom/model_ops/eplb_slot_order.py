@@ -11,15 +11,17 @@ expert there, GEMM1 claims the m-tiles in slot order and waits for a claimed
 tile's rows. Two things then decide the time:
 
 - a hot expert has many m-tiles, so it should start early: claimed late, its
-  tiles end the GEMMs;
+  tiles end the GEMMs. At decode size, where every row is sent before the
+  GEMMs start, this one decides;
 - a GPU that holds a replica sends that expert's rows to itself, so an expert
   with a replica on most GPUs gets its rows from its own GPU alone. In front,
   GEMM1 waits for that one sender while the other GPUs' rows are already there.
 
-``"remote_first"`` covers both: the slots by the rows the other GPUs send
-them, most first. Without replicas that is the per-replica load, the order
-`naive` writes. That a GPU's slot order is worth choosing for this kernel is
-from ROCm/ATOM#4770.
+``"remote_first"`` weighs both: the slots by per-replica load, the rows a GPU
+sends itself counted as a part, most first. An expert on every GPU so counts
+for a half (two GPUs) to a third (many) of its load, so not last either.
+Without replicas that is the per-replica load, the order `naive` writes. That a
+GPU's slot order is worth choosing for this kernel is from ROCm/ATOM#4770.
 
 `SlotOrderPolicy` wraps a policy. Which GPU holds an expert, the replica counts
 and the routing stay the policy's. A layer whose GPUs keep the same experts
@@ -42,8 +44,10 @@ logger = logging.getLogger("atom")
 def remote_first_order(
     row: list[int], load: list[float], count: list[int], per_gpu: int
 ) -> list[int]:
-    """The slots of one layer, each GPU's by the rows the other GPUs send
-    them, most first (ties: by per-replica load, then as in ``row``).
+    """The slots of one layer, each GPU's by per-replica load times
+    ``num_gpus / 2`` + the GPUs without a replica (they are the senders of its
+    rows; a GPU with a replica keeps its own), most first. Ties: by per-replica
+    load, then as in ``row``.
 
     ``row[slot]`` is the slot's expert, ``load`` and ``count`` the experts'
     load and replica counts. A GPU sends an expert's rows to its own replica if
@@ -57,7 +61,8 @@ def remote_first_order(
     def key(slot: int) -> tuple[float, float]:
         e = row[slot]
         replica_load = load[e] / max(count[e], 1)
-        return -replica_load * (num_gpus - len(held[e])), -replica_load
+        senders = num_gpus - len(held[e])
+        return -replica_load * (num_gpus + 2 * senders), -replica_load
 
     order: list[int] = []
     for start in range(0, len(row), per_gpu):

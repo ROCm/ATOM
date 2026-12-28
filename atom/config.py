@@ -1977,9 +1977,10 @@ class EPLBConfig:
     # The order of each GPU's slots, on top of the placement policy (which GPU
     # holds an expert and its replicas do not change):
     #   "none"       -> the policy's own order
-    #   "remote_first" -> by the rows the other GPUs send a slot, most first,
-    #                     for MegaMoE's large-input kernel, which takes a
-    #                     GPU's experts in slot order (`eplb_slot_order`)
+    #   "remote_first" -> by load, most first, an expert whose rows its own GPU
+    #                     sends counted for less, for MegaMoE's large-input
+    #                     kernel, which takes a GPU's experts in slot order
+    #                     (`eplb_slot_order`)
     slot_order: str = "none"
     # Also place the drafter's MoE layers (DSpark / MTP): a placement of
     # their own (`ExpertPlacement`) on their own load window and count, at

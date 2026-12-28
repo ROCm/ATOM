@@ -1075,8 +1075,9 @@ class EngineArgs:
                 "gains).\n"
                 '  - "slot_order": "none"|"remote_first" (default "none"), '
                 "the order of each GPU's slots on top of any policy: "
-                "'remote_first' puts them by the rows the other GPUs send "
-                "them, most first, for MegaMoE's large-input kernel.\n"
+                "'remote_first' puts them by load, an expert with a replica "
+                "on most GPUs counted for less, for MegaMoE's large-input "
+                "kernel (useful with redundant experts).\n"
                 '  - "include_draft_layers": bool (default false), also '
                 "place the drafter's MoE layers (DSpark / MTP) on their own "
                 "load, by the same schedule: a permutation of the draft's "

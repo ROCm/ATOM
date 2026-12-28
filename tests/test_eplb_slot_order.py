@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 # `EPLBConfig.slot_order` (atom/model_ops/eplb_slot_order.py, CPU): each GPU's
-# slots by the rows the other GPUs send them, on top of any placement policy.
+# slots by load and the GPUs that send its rows, on top of any placement policy.
 
 from types import SimpleNamespace
 
@@ -109,31 +109,32 @@ def _per_gpu(row, gpus=GPUS):
     return [sorted(row[g * per : (g + 1) * per]) for g in range(gpus)]
 
 
-def _remote_rows(row, load, cnt, gpus=GPUS):
-    """Each slot's rows from the GPUs that hold no replica of its expert."""
+def _keys(row, load, cnt, gpus=GPUS):
+    """Each slot's per-replica load, by the GPUs without a replica."""
     per = len(row) // gpus
     out = []
     for e in row:
         without = sum(e not in row[g * per : (g + 1) * per] for g in range(gpus))
-        out.append(load[e] / cnt[e] * without)
+        out.append(load[e] / cnt[e] * (gpus + 2 * without))
     return out
 
 
 def _assert_remote_first(row, load, cnt, gpus=GPUS):
-    rows, per = _remote_rows(row, load, cnt, gpus), len(row) // gpus
+    keys, per = _keys(row, load, cnt, gpus), len(row) // gpus
     for g in range(gpus):
-        own = rows[g * per : (g + 1) * per]
+        own = keys[g * per : (g + 1) * per]
         assert own == sorted(own, reverse=True)
 
 
 def test_remote_first_order():
     # Two GPUs of four slots. Expert 0 is on both: no other GPU sends its rows,
-    # so it goes last however hot; the rest go by load, a tie as in the row.
+    # so it counts for half of an expert on one GPU: behind expert 2 though its
+    # replicas have more load, before the colder ones. A tie is as in the row.
     row = [0, 1, 2, 3, 4, 0, 5, 6]
-    load = [1000.0, 10.0, 30.0, 10.0, 5.0, 7.0, 9.0]
+    load = [100.0, 10.0, 30.0, 10.0, 5.0, 7.0, 9.0]
     count = [2, 1, 1, 1, 1, 1, 1]
     order = slot_order.remote_first_order(row, load, count, 4)
-    assert [row[s] for s in order] == [2, 1, 3, 0, 6, 5, 4, 0]
+    assert [row[s] for s in order] == [2, 0, 1, 3, 0, 6, 5, 4]
 
 
 @pytest.mark.parametrize("policy", ("naive", "biased"))

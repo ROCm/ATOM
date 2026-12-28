@@ -24,8 +24,7 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 |---|---|---|
 | `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
 | `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
-| `slot_order` | `"none"` | The order of each GPU's slots on top of any policy: `none` (the policy's) or `hot_middle` (below). |
-| `slot_order_min_rows` | `0` | With `slot_order`: order from this many mean rows a rank a forward instead of where the MoE kernel takes its large-input route. |
+| `slot_order` | `"none"` | The order of each GPU's slots on top of any policy: `none` (the policy's) or `remote_first` (below). |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
 | `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
@@ -104,41 +103,46 @@ Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
 
 A policy decides which experts a GPU holds and how many replicas each has; the
 order of a GPU's slots is free, and AITER's MegaMoEV2 large-input kernel
-(gfx950) reads it: its dispatch sends a destination's rows by their lowest
-local expert, and GEMM1 claims the m-tiles in expert order, so the experts in
-the first slots are complete first and the last ones end the GEMMs.
-`"slot_order": "hot_middle"` (first proposed in ROCm/ATOM#4770) orders each
-GPU's slots by per-replica load, the hottest in the middle and the lightest at
-both ends: light experts in front start GEMM1 while the hot experts' rows are
-still arriving, and no hot expert is left for last.
+(gfx950) reads it: a rank sends a destination's rows by their lowest expert
+there, and GEMM1 claims the m-tiles in slot order and waits for a claimed
+tile's rows. Two things decide the time:
 
-- It wraps any policy (`naive`, `biased`, `swap`, and the draft placement of
-  `include_draft_layers`): which GPU holds an expert, the replica counts and
-  the routing stay the policy's. The load is the plan's own (`swap`: its
-  sampled decode counts, or prefill where it saw none).
-- It orders only where the forwards' mean rows a rank since the last plan
-  reach the large-input route of the layer's MoE kernel (asked of the
-  MegaMoEV2 instance; on V4.1-Flash EP8 A8W4 from 384 rows a rank, ROCm/aiter
-  #10130); `slot_order_min_rows` > 0 replaces that threshold. With a kernel
-  that does not answer (any other MoE backend, whatever
-  `slot_order_min_rows` says) or below the threshold, the policy's order
-  stands. Only the layers EPLB places are ordered.
+- A hot expert has many m-tiles. Claimed late, they end the GEMMs. At decode
+  size, where every row is sent before the GEMMs start, this one decides.
+- A GPU that holds a replica sends that expert's rows to itself. An expert with
+  a replica on most GPUs so gets its rows from its own GPU alone; in the first
+  slots, GEMM1 waits for that one sender while the other GPUs' rows are there.
+
+`"slot_order": "remote_first"` weighs both: it sorts each GPU's slots by
+per-replica load times `GPUs / 2` + the GPUs without a replica, most first. An
+expert on every GPU counts for a half (two GPUs) to a third (many) of its load.
+That a GPU's slot order is worth choosing was first proposed in ROCm/ATOM#4770.
+
+- It wraps any policy: which GPU holds an expert, the replica counts and the
+  routing stay the policy's. The load is the plan's own (`swap`: its sampled
+  decode counts, or prefill where it saw none). Only the layers EPLB places are
+  ordered. A draft placement (`include_draft_layers`) has no replicas, and
+  `naive` already writes it in this order.
+- Without replicas the order is `naive`'s own, so there it changes nothing.
+- One order serves prefill and decode, so a server that runs both needs no
+  threshold.
 - A layer whose GPUs keep the same experts keeps its live order, so a load
   change moves no expert within a GPU; a layer not yet ordered is ordered
   once, by local copies only (no P2P).
-- `"none"` (the default) is the policy itself: no pass observer and no extra
-  all-reduce.
-- Use it on prefill instances, with `"slot_order_min_rows": 2048`, so it
-  orders only prefill-sized forwards. Measured on MI355X, V4.1-Flash:
-  - P 4x DEP2 on one node, A8W4, `naive` with 32 redundant experts learned
-    once, prefill-only load (unique prompts, ISL 8k-64k, 64 in flight,
-    900 s an arm, arms back to back on the same node): prefill throughput
-    +1.5%, TTFT P90 -3.4%, TTFT P50 unchanged (+0.1%).
-  - Kernel replay of the MoE layer alone, EP8, 4096 and 8192 rows a rank:
-    3.4-4.7% faster under `naive` r32 for both A8W4 and A4W4, with
-    bit-identical outputs.
-  - Decode-sized inputs (EP8 A4W4, 512-720 rows a rank) were 1.3-2.7%
-    slower in the same replay, so leave it off on decode instances.
+
+Measured on MI355X with V4.1-Flash, the MoE layer alone (recorded decode
+popularity, A4W4 and A8W4, AITER `012376cd0`): the change of the layer's time
+from the policy's own order, with bit-identical outputs.
+
+| Placement | EP8, 512-1024 rows a rank | EP8, 1536-8192 | EP2, 512-1024 | EP2, 1536-8192 |
+|---|---|---|---|---|
+| `naive`, 8 redundant | -0.8% to +0.1% | -0.2% to +0.2% | -1.0% to -8.5% | -8.4% to -11.9% |
+| `naive`, 32 redundant | -0.8% to +0.1% | -2.4% to -5.7% | -0.2% to -2.5% | -3.1% to -5.2% |
+| `biased`, 8 redundant | -2.5% to +0.1%, but +1.7% at 512 rows with A4W4 | -5.4% to -9.4% | -1.2% to -8.8% | -7.9% to -11.8% |
+
+The exception is a decode size at which `biased`'s own order, its replicated
+experts first, is the faster one; the same order costs 5% at 4096 rows. Other
+MoE backends were not measured.
 
 ## Which policy where
 
@@ -146,7 +150,7 @@ still arriving, and no hot expert is left for last.
 |---|---|---|
 | One node, DP attention over EP, aggregated serving | `naive`, `{"num_redundant_experts":0,"rebalance_interval":512,"load_window_size":128}` | No extra memory; measured +2.5% in the V4.1-Flash case below. |
 | Same, stopping on its own | `swap`, `{"num_redundant_experts":0,"rebalance_interval":200,"load_window_size":200}` | Converges early and freezes, no rebalance count to tune; +1.5% P90 interactivity over `naive` at the same interval in the V4.1-Flash case below. With interval 800 it did not converge within a 900 s run. |
-| Prefill instance of a P/D pair | same `naive` setting, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`); optionally `"slot_order":"hot_middle","slot_order_min_rows":2048` | Balances on early traffic, then keeps that placement and pays no further migrations. The slot order gave +1.5% prefill throughput (see [Slot order within a GPU](#slot-order-within-a-gpu)). |
+| Prefill instance of a P/D pair | same `naive` setting, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`); `"slot_order":"remote_first"` with redundant experts | Balances on early traffic, then keeps that placement and pays no further migrations. The slot order makes the MoE layer faster at prefill sizes (see [Slot order within a GPU](#slot-order-within-a-gpu)). |
 | Decode instance of a P/D pair | `naive` with redundant experts (the case below: `num_redundant_experts` 8), `ATOM_EPLB_DECODE_STATS=1`, `ATOM_EPLB_MAX_REBALANCES=1` and an arm point | Learns once on serving decode load: +12.0% P90 interactivity and +3.7% throughput in the V4.1-Flash P/D case below. Re-placing without redundant slots had no effect on the D step there. |
 | Several nodes, or hot-expert replicas | `naive` or `biased` with `num_redundant_experts > 0` | Replicas spread or copy the hot experts; see the V4-Pro case below. |
 | Short or prefill-light runs | any policy with a small `rebalance_interval` (e.g. `200`) | Without decode statistics the clock only counts prefill steps; a large interval is never reached. |
