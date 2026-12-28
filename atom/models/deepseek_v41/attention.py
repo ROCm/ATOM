@@ -40,6 +40,7 @@ from atom.model_ops.attentions.deepseek_v41.packed_attention import (
     packed_prefill,
 )
 from atom.model_ops.attentions.deepseek_v41.score_planner import score_layout
+from atom.model_ops.blockscale import quantize_fp8
 from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE, FP8_DTYPE
 from atom.model_ops.deepseek_v41.compressor import Compressor
 from atom.model_ops.deepseek_v41.paged_scoring import (
@@ -55,6 +56,7 @@ from atom.model_ops.layernorm import (
     DualRMSNormMXFP8,
     DualRMSNormPerToken,
     RMSNorm,
+    rmsnorm2d_fwd_,
 )
 from atom.model_ops.linear import (
     ColumnParallelLinear,
@@ -292,6 +294,20 @@ class Indexer(nn.Module):
             step.candidates[self.spec.layer_id] = chosen
 
 
+class _SplitLatentNorm(DualRMSNormMXFP8):
+    """Expose both RMSNorms and the MXFP8 conversion in eager traces."""
+
+    def __call__(self, q, kv):
+        q = rmsnorm2d_fwd_(
+            q.contiguous(), self.q_norm.weight, self.q_norm.eps, q.shape[-1]
+        )
+        kv = rmsnorm2d_fwd_(
+            kv.contiguous(), self.k_norm.weight, self.k_norm.eps, kv.shape[-1]
+        )
+        q8, scale = quantize_fp8(q)
+        return q8, scale, kv
+
+
 class Attention(nn.Module):
     def __init__(self, config, spec, *, compress_stream=None, index_stream=None):
         super().__init__()
@@ -334,6 +350,7 @@ class Attention(nn.Module):
         # Q in the format wq_b and indexer.wq_b take, quantized once for both:
         # per token for per-channel GEMMs; for native group32 ones MXFP8, or
         # BF16 where those run in BF16.
+        self.profile_split = envs.ATOM_DSV41_PROFILE_SPLIT
         name = f"layers.{spec.layer_id}.qk_norm"
         if self.wq_b.quant_type.value == QuantType.per_Token.value:
             self.qk_norm = DualRMSNormPerToken(
@@ -342,7 +359,8 @@ class Attention(nn.Module):
         elif self.wq_b.runs_bf16:
             self.qk_norm = DualRMSNormBF16(self.q_norm, self.kv_norm, name)
         else:
-            self.qk_norm = DualRMSNormMXFP8(
+            norm = _SplitLatentNorm if self.profile_split else DualRMSNormMXFP8
+            self.qk_norm = norm(
                 self.q_norm, self.kv_norm, name, amax_floor=AMAX_FLOOR_VALUE
             )
         # wo_a: grouped LoRA, FP8 + 32x32 e8m0 block scale in the checkpoint.
@@ -368,8 +386,10 @@ class Attention(nn.Module):
         fused_norm = grouped_quantized_out and isinstance(
             self.qk_norm, DualRMSNormMXFP8
         )
-        self.fused_attn = fused_norm and fused_attention_available(
-            self.heads, self.head_dim
+        self.fused_attn = (
+            not self.profile_split
+            and fused_norm
+            and fused_attention_available(self.heads, self.head_dim)
         )
         self._fused_attention_support = None
         self._norm_rope_a8w4 = fused_norm and envs.ATOM_DSV41_A8W4_NORM_ROPE
@@ -439,6 +459,10 @@ class Attention(nn.Module):
         not ship those symbols leaves them unset. Either case stays on the
         unfused path. The loader calls this hook; the parent block does not.
         """
+        if self.profile_split:
+            self._fuse_woa_quant = False
+            _log_woa_quant_path(False, "split profiling")
+            return
         if batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported is None:
             self._fuse_woa_quant = False
             _log_woa_quant_path(False, "aiter has no fused epilogue")
@@ -489,6 +513,16 @@ class Attention(nn.Module):
             )
             torch.bmm(x.transpose(0, 1), w.transpose(1, 2), out=y.transpose(0, 1))
             return self.wo_b(y.view(*output.shape[:-2], -1))
+        if getattr(self, "profile_split", False):
+            rotated = rope(
+                output.reshape(1, rows, self.heads, self.head_dim).contiguous(),
+                positions.flatten(),
+                inverse=True,
+            )
+            x_fp8, x_scale = quantize_fp8(rotated.reshape(rows, self.groups, -1))
+            return self._project_quantized_out(
+                x_fp8, x_scale, output.shape[:-2], output.dtype
+            )
         x_fp8, x_scale = inverse_rope_group_quant(
             output.reshape(rows, self.heads, self.head_dim),
             positions.flatten(),
@@ -928,3 +962,24 @@ class Attention(nn.Module):
             # Preserve the prior ring until every query has consumed its prefix.
             cache.write_window(self.spec.layer_id, window_kv, step)
         return None if fused else output
+
+
+class SplitProfileAttention(Attention):
+    """Eager native FP8 diagnostic. Leave the shared attention path intact."""
+
+    def _attention_inputs(self, query, kv_normed, cache, step, rope, queries, *, a8w4):
+        if a8w4 or cache.query_fp8(query) is None:
+            return super()._attention_inputs(
+                query, kv_normed, cache, step, rope, queries, a8w4=a8w4
+            )
+        # Use the existing KV-only writer so prefill still snapshots its
+        # ring before overwriting it. Queries can be just the final rows.
+        kv, window_kv = cache.rope_quant_window(
+            self.spec.layer_id, None, kv_normed, rope, step
+        )
+        positions = cache.rope_positions(step) if queries is None else queries.positions
+        rotated = rope(
+            query.contiguous().view(1, -1, self.heads, self.head_dim),
+            positions.flatten(),
+        ).view_as(query)
+        return False, quantize_fp8(rotated), kv, window_kv
