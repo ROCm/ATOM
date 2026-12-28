@@ -721,10 +721,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             and index.can_store
         ):
             dp_size = self._config.parallel_config.data_parallel_size
-            if dp_size > 1 and not (
-                envs.ATOM_STORE_STATE_DROP_SUPERSEDED_DP
-                and envs.ATOM_DP_SESSION_AFFINITY
-            ):
+            if dp_size > 1 and not envs.ATOM_DP_SESSION_AFFINITY:
                 # Every DP rank reads and writes the same image keys, and the
                 # policy sees only this engine's resumes: an image another
                 # rank resumes from would not count as shared. Session affinity
@@ -734,7 +731,6 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
                     "Mooncake Store state tier: ATOM_STORE_STATE_DROP_SUPERSEDED "
                     "is off: %d DP ranks share the Store namespace, and the "
                     "policy counts only this engine's resumes; "
-                    "ATOM_STORE_STATE_DROP_SUPERSEDED_DP=1 with "
                     "ATOM_DP_SESSION_AFFINITY=1 turns it on",
                     dp_size,
                 )

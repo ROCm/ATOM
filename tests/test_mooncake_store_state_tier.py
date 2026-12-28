@@ -1554,6 +1554,7 @@ def test_superseded_images_stay_off_when_dp_ranks_share_the_store(
     import logging
 
     monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    monkeypatch.delenv("ATOM_DP_SESSION_AFFINITY", raising=False)
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
         scheduler._config.parallel_config = SimpleNamespace(data_parallel_size=2)
@@ -1566,19 +1567,13 @@ def test_superseded_images_stay_off_when_dp_ranks_share_the_store(
 
 
 @pytest.mark.parametrize(
-    "ranks, switch, affinity, on",
-    [
-        (8, "1", "1", True),
-        (8, "1", "0", False),
-        (8, "0", "1", False),
-        (1, "1", "1", True),
-    ],
+    "ranks, affinity, on",
+    [(8, "1", True), (8, "0", False), (1, "1", True), (1, "0", True)],
 )
 def test_dp_ranks_drop_superseded_images_only_with_session_affinity(
-    cluster, monkeypatch, caplog, ranks, switch, affinity, on
+    cluster, monkeypatch, caplog, ranks, affinity, on
 ):
     monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
-    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED_DP", switch)
     monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", affinity)
     monkeypatch.setenv("ATOM_STORE_STATE_SUCCESSOR_FRESH_S", "600")
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
@@ -1587,7 +1582,7 @@ def test_dp_ranks_drop_superseded_images_only_with_session_affinity(
         with caplog.at_level("INFO", logger="atom"):
             index = _bind_state(scheduler)
         assert (index.retention is not None) is on
-        assert ("DP ranks share the Store namespace" in caplog.text) is not on
+        assert ("ATOM_DP_SESSION_AFFINITY=1 turns it on" in caplog.text) is not on
         # The ranks' start-up line names what affinity needs of a request.
         for name in ("X-Session-ID", "dp_session_id"):
             assert (name in caplog.text) is (on and ranks > 1)
@@ -1599,9 +1594,8 @@ def test_dp_ranks_drop_superseded_images_only_with_session_affinity(
 
 
 @pytest.mark.parametrize("ranks", [1, 8])
-def test_the_dp_switch_alone_turns_nothing_on(cluster, monkeypatch, ranks):
+def test_session_affinity_alone_turns_nothing_on(cluster, monkeypatch, ranks):
     monkeypatch.delenv("ATOM_STORE_STATE_DROP_SUPERSEDED", raising=False)
-    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED_DP", "1")
     monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
