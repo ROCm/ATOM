@@ -269,6 +269,7 @@ examples:
       MODEL_PATH: "{data_root}/models/Qwen3-30B-A3B-Base"
       ATOMRL_FP32_MOE_ROUTER: "0"
       ATOM_FORCE_ATTN_TRITON: "1"
+      HSA_USERPTR_FOR_PAGED_MEM: "1"  # as GRPOPerf's B2
     requires: *moe
     smoke:
       config: configs/dapo_qwen3moe_a3b_ray_atom_bf16_longrun.yaml

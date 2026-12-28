@@ -262,7 +262,9 @@ def test_cases_that_sync_between_hosts_over_rdma_keep_userptr_memory() -> None:
     """At 0, ATOM's default for its model runners, RCCL cannot register its buffers with the NIC."""
     runner = Runner(CATALOG, _site(8), Options(dry_run=True), None)
     synced = set()
-    for ex in _GRPOPERF:
+    for ex in CATALOG.examples:
+        if ex not in _GRPOPERF and "atom_rdma" not in ex.needs:
+            continue
         image = runner.image(ex.image)
         ctx = runner.context(ex, ex.smoke, image, "/data/logs/x.log", 10)
         config = yaml.safe_load((ATOMRL_DIR / ex.smoke.config).read_text())
@@ -270,10 +272,14 @@ def test_cases_that_sync_between_hosts_over_rdma_keep_userptr_memory() -> None:
         if "weight_sync.backend=rdma" in ctx["overrides"]:
             backend = "rdma"
         if ex.nodes > 1 and backend == "rdma":
-            synced.add(ex.aliases[0])
+            synced.add(ex.aliases[0] if ex.aliases else ex.id)
             env = runner.env(ex, ex.smoke, image, ctx, 10)
             assert env.get("HSA_USERPTR_FOR_PAGED_MEM") == "1", ex.id
     assert {"B2", "F2-12P4", "Q32-OFF-MX", "Q235-ON-SEP8-MX"} <= synced
+    assert {
+        "grpo-qwen3moe-atom-2node",
+        "dapo-qwen3moe-fully-async-atom-2node",
+    } <= synced
     assert "Q32-ON-MX" not in synced  # colocated: over CUDA IPC, on each host
 
 
