@@ -43,6 +43,7 @@ def step(monkeypatch):
         taken.append(len(args[0]))
         return launch(*args, **host)
 
+    monkeypatch.setattr(aiter_mla, "get_pcp_world_size", lambda: 1)
     monkeypatch.setattr(kernels, "topk_prefill_fp4", checked)
     monkeypatch.setattr(kernels, "MIN_ROWS", 1)
     monkeypatch.setattr(kernels, "MIN_WORK", 0)

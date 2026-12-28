@@ -120,6 +120,7 @@ def server(mods, monkeypatch):
     for module in (mods.stream, kernels, mods.opus):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(mods.stream, "prefill_topk_fp4", kernels, raising=False)
+    monkeypatch.setattr(mods.aiter_mla, "get_pcp_world_size", lambda: 1)
 
     def new(*args, **host):
         reference.check_call(elements_of, *args, **host)
@@ -311,6 +312,14 @@ def test_a_server_the_launches_do_not_serve_says_so_at_start(
         assert server.build(False, **change)._prefill_topk_fp4 is None
         assert server.build(_indexer_fp4=False)._prefill_topk_fp4 is None
     assert caplog.text == ""
+
+
+def test_a_pcp_rank_keeps_aiters_bands(server, mods, monkeypatch, caplog):
+    """It owns every n-th row of a request, whose bounds do not grow by one."""
+    monkeypatch.setattr(mods.aiter_mla, "get_pcp_world_size", lambda: 2)
+    with caplog.at_level("WARNING", logger="atom"):
+        assert server.build()._prefill_topk_fp4 is None
+    assert f"{SWITCH}: AITER scores the FP4 prefill: PCP ranks" in caplog.text
 
 
 @pytest.mark.parametrize("least, step", [("MIN_ROWS", 73), ("MIN_WORK", 73 * 300)])

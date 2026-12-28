@@ -144,7 +144,7 @@ class _Buffer:
         pass
 
 
-def _init_planes(monkeypatch, max_bs, **settings):
+def _init_planes(monkeypatch, max_bs, pcp_world=1, **settings):
     """Run AiterMLAMetadataBuilder.__init__ for an FP4 index cache at DCP 1
     up to the layer wiring after the logits plane. The base builder's
     __init__ pins host buffers, which a CPU runner cannot; AITER's work
@@ -162,7 +162,7 @@ def _init_planes(monkeypatch, max_bs, **settings):
     for name, value in {
         "get_dcp_world_size": lambda: 1,
         "get_dcp_rank": lambda: 0,
-        "get_pcp_world_size": lambda: 1,
+        "get_pcp_world_size": lambda: pcp_world,
         "mla_dense_min_query_heads": lambda *a: 16,
         "mla_dcp_persistent_width": lambda *a, **k: None,
         "mla_dcp_sparse_prefill_uses_nonps": lambda *a: False,
@@ -310,3 +310,13 @@ def test_the_plane_stays_where_the_launches_do_not_serve(monkeypatch, launches, 
     builder, made = _served(monkeypatch, 4, PRODUCER, **settings)
     assert made == [INIT_TOKENS * INIT_MODEL_LEN]
     assert builder.index_logits_workspace.capacity == 4 * INIT_MODEL_LEN
+
+
+def test_a_pcp_rank_bands_against_a_plane_of_its_rows(monkeypatch, launches):
+    """The launches do not take a PCP rank's rows, so its plane must hold as many of
+    them as it does without the switch, not what one launch works in."""
+    launches(elements=lambda rows, requests: 2 * INIT_MODEL_LEN)
+    builder, made = _served(monkeypatch, 4, PRODUCER, pcp_world=2)
+    assert builder._prefill_topk_fp4 is None
+    assert made == [INIT_TOKENS // 2 * INIT_MODEL_LEN]
+    assert _served(monkeypatch, 4, PRODUCER)[1] == [2 * INIT_MODEL_LEN]

@@ -3806,6 +3806,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             why = "DCP ranks score keys they gather every step"
         elif config.tensor_parallel_size > 1:
             why = "TP ranks need equal logits in one order"
+        elif get_pcp_world_size() > 1:
+            why = "PCP ranks own every n-th row of a request, not rows in a run"
         elif config.index_cache_layout != MFMA:
             why = f"index layout {config.index_cache_layout}, not {MFMA}"
         else:
