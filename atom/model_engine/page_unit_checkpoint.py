@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections import OrderedDict, deque
 from collections.abc import Container, Hashable, Iterator, Mapping
 from dataclasses import dataclass, replace
@@ -1502,7 +1501,7 @@ class PagedStateCheckpointCoordinator:
         # prefill benchmark's chained warm-up anchors survive until their measured requests restore them.
         if (
             predecessor not in (-1, h)
-            and os.environ.get("ATOM_BENCH_KEEP_PREDECESSOR", "0") != "1"
+            and not envs.ATOM_BENCH_KEEP_PREDECESSOR
             and self.store.demote(predecessor)
         ):
             self.checkpoints_demoted += 1

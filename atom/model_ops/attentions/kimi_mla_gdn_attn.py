@@ -3,7 +3,6 @@
 
 import functools
 import math
-import os
 
 import numpy as np
 import torch
@@ -141,7 +140,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             and not (
                 backend == "mooncake" and disaggregated_kv_role(cfg) == "kv_producer"
             )
-            and os.environ.get("ATOM_BENCH_DSPARK_RING_PP", "0") != "1"
+            and not envs.ATOM_BENCH_DSPARK_RING_PP
         ):
             problems.append(f"PP {cfg.pipeline_parallel_size} without a P/D producer")
         if cfg.prefill_context_parallel_size != 1:

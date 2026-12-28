@@ -349,6 +349,20 @@ def test_the_deployments_that_may_keep_the_ring(runner, refusal):
             b._check_window_ring()
 
 
+@pytest.mark.parametrize(
+    "runner, refusal",
+    [
+        (_runner(pp=8), None),
+        (_runner(pp=8, pcp=2), "PCP 2"),
+        (_runner(pp=8, connector="moriio", role="kv_consumer"), "P/D over moriio"),
+    ],
+)
+def test_the_bench_switch_admits_pp_alone(monkeypatch, runner, refusal):
+    """ATOM_BENCH_DSPARK_RING_PP lifts only the PP refusal."""
+    monkeypatch.setenv("ATOM_BENCH_DSPARK_RING_PP", "1")
+    test_the_deployments_that_may_keep_the_ring(runner, refusal)
+
+
 @pytest.mark.parametrize("drafter", [False, True])
 def test_a_stage_without_the_drafter_keeps_no_ring(monkeypatch, drafter):
     """`__init__` settles it before anything is sized; the draft's rows are

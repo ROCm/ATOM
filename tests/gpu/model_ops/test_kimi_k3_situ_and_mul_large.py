@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """situ_and_mul past 2^31 input elements: the K3.1 dense layer (2 x 33792
 columns) at a 32K-token PP pass. With int32 row offsets the kernel read and
 wrote out of bounds (GPU memory access fault on stage 0)."""
