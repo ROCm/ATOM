@@ -113,12 +113,14 @@ def _config():
         # exists" and would keep that run's bytes.
         model=f"mooncake-store-e2e-{uuid.uuid4().hex}",
         kv_cache_dtype="fp8",
+        kv_progress_doorbell_addr=None,
         speculative_config=None,
     )
 
 
-def _kv_caches(device):
-    """Two GLM-5.2-like layers: 576-byte MLA rows and 144-byte indexer rows."""
+def _kv_caches(device, index_bytes=144, scale_bytes=0):
+    """Two GLM-5.2-like layers: 576-byte MLA rows and 144-byte indexer rows; with an
+    FP4 index 64 bytes a row and 4 of scales, which make no whole pages."""
     return {
         f"layer_{layer}": KVCacheTensor(
             layer_num=layer,
@@ -126,7 +128,22 @@ def _kv_caches(device):
                 0, 256, (NUM_BLOCKS * BLOCK, 1, 576), dtype=torch.uint8, device=device
             ),
             index_cache=torch.randint(
-                0, 256, (NUM_BLOCKS, BLOCK, 144), dtype=torch.uint8, device=device
+                0,
+                256,
+                (NUM_BLOCKS, BLOCK, index_bytes),
+                dtype=torch.uint8,
+                device=device,
+            ),
+            index_scale=(
+                torch.randint(
+                    0,
+                    256,
+                    (NUM_BLOCKS, BLOCK, scale_bytes),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                if scale_bytes
+                else None
             ),
         )
         for layer in range(2)
@@ -149,7 +166,7 @@ def _drain(worker, until, *, timeout_s=60.0):
     raise AssertionError(f"worker reports incomplete after {timeout_s}s: {collected}")
 
 
-@pytest.mark.parametrize("layout", ["dense", "m3"])
+@pytest.mark.parametrize("layout", ["dense", "dense-fp4-index", "m3"])
 def test_kv_round_trip_through_the_store(monkeypatch, layout):
     if _RDMA_DEVICE:
         monkeypatch.setenv("MC_NUM_QP_PER_EP", "1")
@@ -159,7 +176,8 @@ def test_kv_round_trip_through_the_store(monkeypatch, layout):
         lambda: SimpleNamespace(world_size=1, rank_in_group=0),
     )
     device = torch.device("cuda", torch.cuda.current_device())
-    kv_caches = _kv_caches(device)
+    padded = layout == "dense-fp4-index"
+    kv_caches = _kv_caches(device, *((64, 4) if padded else ()))
     if layout == "m3":
         # Include target, draft and replicated index bytes. Opaque PAGEs must
         # preserve every plane, regardless of their different widths.
@@ -221,6 +239,13 @@ def test_kv_round_trip_through_the_store(monkeypatch, layout):
         )
         if layout == "m3":
             assert isinstance(worker._codec, DSV4PageSlotCodec)
+        if padded:
+            assert worker._pool.slot_stride > worker._chunk_bytes
+            # A TCP Store's slots are pinned host memory, which is staged.
+            if not worker._pool.PINNED_HOST:
+                # Neither way through the block GPU connector's staging buffers.
+                for staged in ("batched_from_gpu", "batched_to_gpu"):
+                    monkeypatch.delattr(type(worker._gpu_connector), staged)
         for cache in all_caches.values():
             for tensor in vars(cache).values():
                 if isinstance(tensor, torch.Tensor) and tensor.numel():

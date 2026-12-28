@@ -180,6 +180,24 @@ def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):
         }
 
 
+def test_a_chunks_padding_reaches_the_kernels_and_the_size_check(staging):
+    """Two chunks of 5 bytes, 3 apart: the second starts at 8, so the buffer needs 13
+    bytes and none behind the last chunk. Without padding the kernels get 0."""
+    module = staging.module
+    segments = [_tensor(range(n), dtype=torch.uint8) for n in (8, 12)]
+    prepared = module.prepare_chunk_major_groups(
+        segments, [2, 3], [((1, 1), (0, 1))], torch.device("cuda:0")
+    )
+    run = _tensor(range(13), dtype=torch.uint8)
+    module.fused_pack_chunk_major_prepared(prepared, 0, run, chunk_pad=3)
+    module.fused_unpack_chunk_major_prepared(prepared, 0, run, chunk_pad=3)
+    module.fused_pack_chunk_major_prepared(prepared, 0, run)
+    assert [args[10] for _, _, args, _ in staging.launches] == [3, 3, 0]
+    for pad in (4, -1):
+        with pytest.raises(ValueError):
+            module.fused_pack_chunk_major_prepared(prepared, 0, run, chunk_pad=pad)
+
+
 @pytest.mark.parametrize(
     ("counts", "block_ids"),
     [((2,), (0,)), ((-1,), ()), ((1,), (0, 1))],

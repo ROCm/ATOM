@@ -612,10 +612,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # the codec fills or drains with one kernel; the block GPU connector
         # instead stages it 48 MB at a time, with a copy per chunk and a
         # stream handshake per group, each a GIL round trip against the
-        # forward thread. A codec with ``supports_strided_restore`` (the
-        # DSV4/M3 PAGE codec) also restores a run of padded slots in place;
-        # saves into padded slots still stage. The fused kernel exists only on
-        # the GPU.
+        # forward thread. A chunk that is no whole number of pages leaves
+        # padding between the slots: a codec with ``supports_strided_restore``
+        # restores such a run in place, one with ``supports_strided_save`` (the
+        # dense codec) also fills it; the DSV4/M3 PAGE codec's saves still
+        # stage there. The fused kernel exists only on the GPU.
         self._in_place = (
             not pool.PINNED_HOST and self._codec.has_fused_chunk_major_staging
         )
@@ -950,7 +951,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     if failure is not None:
                         break
                     continue
-                run = pool.contiguous_view(slots) if self._in_place else None
+                run, chunk_stride_bytes = self._slot_run(pool, slots, save=True)
                 t_pack0 = time.perf_counter()
                 try:
                     if run is not None:
@@ -960,6 +961,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                             req.block_ids,
                             pack=True,
                             producer_event=producer_event,
+                            chunk_stride_bytes=chunk_stride_bytes,
                         )
                     else:
                         with gpu_connector.track_save_source(req.save_operation):
@@ -1246,12 +1248,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     loaded_chunks += len(window)
                     unpack_ahead_windows += 1
                     continue
-            run = pool.contiguous_view(slots) if self._in_place else None
-            chunk_stride_bytes = None
-            if run is None and self._in_place and self._codec.supports_strided_restore:
-                run = pool.strided_view(slots)
-                if run is not None:
-                    chunk_stride_bytes = pool.slot_stride
+            run, chunk_stride_bytes = self._slot_run(pool, slots, save=False)
             t_unpack0 = time.perf_counter()
             try:
                 if run is not None:
@@ -1481,6 +1478,26 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         happens between transfers."""
         self._in_place_tls.pinned = self._forward_stream
 
+    def _slot_run(
+        self, pool: TransferSlotPool, slots: list[Slot], *, save: bool
+    ) -> tuple[torch.Tensor | None, int | None]:
+        """``slots`` as one buffer to copy in place, or None where they are none,
+        and the stride of its chunks where padding lies between them."""
+        if not self._in_place:
+            return None, None
+        run = pool.contiguous_view(slots)
+        if run is not None:
+            return run, None
+        codec = self._codec
+        if not (
+            getattr(codec, "supports_strided_save", False)
+            if save
+            else codec.supports_strided_restore
+        ):
+            return None, None
+        run = pool.strided_view(slots)
+        return run, None if run is None else pool.slot_stride
+
     def _copy_in_place(
         self,
         run: torch.Tensor,
@@ -1492,8 +1509,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         chunk_stride_bytes: int | None = None,
     ) -> None:
         """Pack ``window``'s KV blocks into ``run``, or unpack it into them.
-        With ``chunk_stride_bytes``, ``run`` holds padded Store slots and is
-        unpacked in place; each slot's padding is skipped, not read.
+        With ``chunk_stride_bytes``, ``run`` holds padded Store slots; each
+        slot's padding is skipped, neither written nor read.
 
         Returns once the copy is done. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
@@ -1520,7 +1537,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             [groups], device=codec.device, stream=stream
         )
         if chunk_stride_bytes is not None:
-            codec.chunk_major_strided_buffer_to_gpu_prepared(
+            copy = (
+                codec.gpu_to_chunk_major_strided_buffer_prepared
+                if pack
+                else codec.chunk_major_strided_buffer_to_gpu_prepared
+            )
+            copy(
                 run,
                 owner,
                 0,
