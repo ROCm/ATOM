@@ -226,7 +226,7 @@ def prepare(
     h.recv.pool.zero_()  # only what lands is compared
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", ",".join(map(str, h.partition)))
     deadline = None if deadline_s is None else time.monotonic() + deadline_s
-    h.req.update(src_block_ids=list(SRC), _deadline=deadline)
+    h.req.update(src_block_ids=list(SRC), _received_at=0.0, _deadline=deadline)
     prefill = {"block_ids": list(SRC), "slot_index": -1, "swa_block_ids": []}
     # Only a TP-TP stage keeps saved prefills; a PP stage writes from the request.
     saved = {"xfer-a": prefill} if len(h.partition) == 1 else {}

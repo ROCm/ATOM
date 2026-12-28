@@ -73,17 +73,16 @@ _SEND_PHASE_SECONDS = _send_phase_histogram(None)
 class SendTimer:
     """One write request's phase boundaries on the monotonic clock.
 
-    ``received_at`` is the listener's receipt; without it the queue phase is 0.
+    ``received_at`` is the listener's receipt.
     Construction ends the queue phase and each `mark` ends the next one."""
 
     def __init__(
         self,
-        received_at: float | None,
+        received_at: float,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clock = clock
-        now = clock()
-        self._marks = [now if received_at is None else received_at, now]
+        self._marks = [received_at, clock()]
 
     def mark(self) -> None:
         """End the next phase now."""

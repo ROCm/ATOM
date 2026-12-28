@@ -5,6 +5,7 @@
 `SendTimer`, recorded per rank, and through `MooncakeConnector._execute_transfer`."""
 
 import functools
+import importlib
 import logging
 import threading
 import time
@@ -101,15 +102,6 @@ def test_a_failed_send_keeps_the_phases_it_ended_and_totals_to_the_failure():
     assert clock.done
 
 
-def test_without_a_receipt_the_queue_is_empty():
-    timer = SendTimer(None, clock=_Clock(4.0, 4.5))
-    timer.mark()
-
-    assert timer.phases(ok=True) == pytest.approx(
-        {"queue": 0.0, "lookup": 0.5, "total": 0.5}
-    )
-
-
 def test_a_rank_records_its_series_by_phase_and_outcome():
     registry = CollectorRegistry()
     metrics = _metrics(registry)
@@ -154,7 +146,7 @@ def test_a_recording_failure_never_reaches_the_send(caplog):
 
 
 def _producer(monkeypatch, clock, registry):
-    mc = pytest.importorskip(MC)
+    mc = importlib.import_module(MC)
     conn = _make_transfer_connector(
         {"block_ids": [3], "slot_index": 3, "swa_block_ids": [3]}, []
     )
@@ -181,7 +173,7 @@ def test_a_sent_request_records_every_phase_from_its_receipt(monkeypatch):
 
 
 def test_the_write_listener_stamps_a_requests_receipt(monkeypatch):
-    mc = pytest.importorskip(MC)
+    mc = importlib.import_module(MC)
     conn = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
     conn._side_channel_port = 1
     conn._listener_bound, conn._listener_error = threading.Event(), None
@@ -246,7 +238,7 @@ def test_a_lookup_that_raises_records_only_the_queue_and_total(monkeypatch):
 
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
 def test_a_producer_binds_its_series_to_its_own_ranks(monkeypatch, role):
-    mc = pytest.importorskip(MC)
+    mc = importlib.import_module(MC)
     monkeypatch.setattr(
         mc, "get_tp_group", lambda: SimpleNamespace(rank_in_group=3, world_size=4)
     )
@@ -283,7 +275,9 @@ def test_a_producer_binds_its_series_to_its_own_ranks(monkeypatch, role):
 
 
 def test_a_send_process_connector_records_under_its_stages_ranks():
-    sp = pytest.importorskip("atom.kv_transfer.disaggregation.mooncake.send_process")
+    sp = importlib.import_module(
+        "atom.kv_transfer.disaggregation.mooncake.send_process"
+    )
     state = {"_per_block_bytes_list": [], "dp_rank": 1, "pp_rank": 2, "tp_rank": 3}
 
     conn = sp._connector_class().create(state, {}, lambda _transfer_id: None)

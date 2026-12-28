@@ -3164,7 +3164,7 @@ class MooncakeConnector(KVConnectorBase):
         """Compute offsets and perform RDMA write for a single request."""
         self._send_transfer.posted = False
         notified = False
-        timer = SendTimer(request_data.get("_received_at"))
+        timer = SendTimer(request_data["_received_at"])
         try:
             req_id = request_data["request_id"]
             transfer_id = request_data.get("transfer_id", req_id)

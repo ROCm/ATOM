@@ -1637,6 +1637,7 @@ def _stateful_write_request(**overrides):
         "notify_port": 42001,
         "consumer_tp_size": 1,
         "write_nonce": 1,
+        "_received_at": 0.0,
         "has_slot_regions": True,
         "src_slot_index": 7,
         "src_swa_block_ids": [7],
@@ -3567,6 +3568,7 @@ def _matched_rail_request(name, device):
         "consumer_ib_device": device,
         "consumer_dp_rank": 6,
         "dst_block_ids": [2],
+        "_received_at": 0.0,
     }
 
 
