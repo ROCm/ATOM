@@ -54,9 +54,9 @@ def flydsl_scope_active() -> bool:
 
 def _flydsl_available(n: int, k: int) -> tuple[bool, str]:
     try:
-        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        gfx = get_gfx()
+        gfx = get_gfx_runtime()
         if gfx != "gfx950":
             return (
                 False,

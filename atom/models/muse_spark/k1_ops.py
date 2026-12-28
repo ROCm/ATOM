@@ -31,9 +31,9 @@ def k1_decision(
     that falls back to the stock Inductor chains (wrong chip, FlyDSL missing or failing to import,
     other shapes) is visible in the server log."""
     try:
-        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        gfx = get_gfx()
+        gfx = get_gfx_runtime()
         if gfx != "gfx950":
             return False, f"chip is {gfx}, the fused kernels are gfx950-only"
         import flydsl  # noqa: F401

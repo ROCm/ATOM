@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Exercise the production dispatch functions without importing GPU kernels."""
 
 import ast
@@ -24,7 +26,7 @@ def _dispatch(kind, kernel, gfx="gfx1250", **overrides):
     namespace = {
         "torch": torch,
         "envs": SimpleNamespace(ATOM_FORCE_ATTN_TRITON=False),
-        "get_gfx": lambda: gfx,
+        "get_gfx_runtime": lambda: gfx,
         "is_gfx1250_family": lambda arch: arch.removesuffix("-strict") == "gfx1250",
         "is_gfx1250_asm_supported": lambda: True,
         "_HAS_OPUS": False,

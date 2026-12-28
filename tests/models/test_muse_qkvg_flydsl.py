@@ -183,7 +183,7 @@ def test_process_weights_after_loading_strict_scope_builds_shuffled_buffer(
     codes = torch.empty((16, 8), dtype=torch.float8_e4m3fn)
     scales = torch.empty((16, 1), dtype=torch.float32)
     monkeypatch.setattr(fixed, "encode_rows", lambda w: (codes, scales))
-    monkeypatch.setattr(spark, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(spark, "get_gfx_runtime", lambda: "gfx950")
     marker = torch.empty((8, 8))
     seen = []
     monkeypatch.setattr(fly, "_flydsl_available", lambda n, k: (True, "stub"))
@@ -214,7 +214,7 @@ def test_process_weights_after_loading_strict_scope_failure_is_fail_loud(
     codes = torch.empty((16, 8), dtype=torch.float8_e4m3fn)
     scales = torch.empty((16, 1), dtype=torch.float32)
     monkeypatch.setattr(fixed, "encode_rows", lambda w: (codes, scales))
-    monkeypatch.setattr(spark, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(spark, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(fly, "_flydsl_available", lambda n, k: (False, "no FlyDSL"))
     monkeypatch.setattr(fly, "flydsl_scope_active", lambda: True)
     monkeypatch.setattr(fly, "_decision_logged_key", None)
@@ -232,7 +232,7 @@ def test_process_weights_after_loading_non_strict_keeps_dev_arm(stack, monkeypat
     codes = torch.empty((16, 8), dtype=torch.float8_e4m3fn)
     scales = torch.empty((16, 1), dtype=torch.float32)
     monkeypatch.setattr(fixed, "encode_rows", lambda w: (codes, scales))
-    monkeypatch.setattr(spark, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(spark, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(
         fly, "_flydsl_available", lambda n, k: (False, "strict scope inactive")
     )
