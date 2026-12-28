@@ -10,7 +10,11 @@ from __future__ import annotations
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from itertools import count
+from math import inf
 
+from atom.kv_transfer.disaggregation.types import StateTouchId
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 
 # Requests, successors and retired images remembered at once.
@@ -18,9 +22,17 @@ _RETENTION_CAP = 1 << 14
 # Seconds from an image's retirement to its removal. The Store refuses to remove
 # a key under a read lease, and one may be on the image: the releasing request's
 # own if it ran under 10 s, or the next turn's, whose lookup asked for the image
-# too before its load or touch of the newer one retired it. The margin covers a
-# lookup, touch or load that was already on its way.
+# too before its load of the newer one retired it. The margin covers a lookup,
+# touch or load that was already on its way.
 _REMOVE_DELAY_S = store_client.READ_LEASE_S + 1.0
+
+
+@dataclass(frozen=True)
+class StateProbeId(StateTouchId):
+    """One question whether an image is in the Store. It goes to the workers and
+    comes back as a touch does, but they ask it without a read lease."""
+
+    asked_at: float
 
 
 class SupersededImages:
@@ -33,14 +45,18 @@ class SupersededImages:
     and H only holds Store capacity the KV chunks could use. H is retired --
     dropped from the index, kept out of discovery, and removed (non-force) by
     every holder `_REMOVE_DELAY_S` later -- once the Store is known to have a
-    successor: its store or a load of it landed, or every worker's touch of it
-    was answered present, within the index's verified window. A prompt-end image
-    lands before its request decodes, often longer ago than that, so the release
-    touches it, and H goes when the answers are in. An unanswered touch says
-    nothing: H waits for the next evidence, and with a successor found gone it
-    stays. Until then H is the fallback, so a resume normally has one of the two.
-    Not always: the Store may evict the successor between that evidence and the
-    next turn, which only a missed load or touch of it shows.
+    successor: its store or a load of it landed, or every worker found it when
+    asked, within the index's verified window. A prompt-end image lands before
+    its request decodes, often longer ago than that, so the release asks for it
+    (`take_questions`), and H goes when the answers are in. An unanswered
+    question says nothing: H waits for the next evidence, and with a successor
+    found gone it stays. Until then H is the fallback, so a resume normally has
+    one of the two. Not always: the Store may evict the successor between that
+    evidence and the next turn, which only a missed load or touch of it shows.
+
+    The question grants no read lease. Mooncake evicts the oldest lease first, so
+    an image leased at every release would move behind the KV chunks of other
+    conversations, and the Store would evict those chunks in its place.
 
     An image more than one request resumed from -- HBM restores (`restored`) and
     Store loads (`load_landed`) counted together, as they happen -- is a shared
@@ -57,8 +73,11 @@ class SupersededImages:
         self._waiting: OrderedDict[int, tuple[set[int], Callable]] = OrderedDict()
         self._by_successor: dict[int, set[int]] = {}
         # Store residency evidence of this policy's own: landed stores and loads,
-        # and touches answered present on every worker.
+        # and questions every worker answered with the image present.
         self._fresh: OrderedDict[int, float] = OrderedDict()
+        # Images to ask the Store for with the next metadata.
+        self._questions: OrderedDict[int, None] = OrderedDict()
+        self._generation = count()
         self.retired: OrderedDict[int, None] = OrderedDict()
         # retired image -> `time.monotonic()` its removal is due, soonest first
         self._pending: OrderedDict[int, float] = OrderedDict()
@@ -108,16 +127,10 @@ class SupersededImages:
             self._by_successor.setdefault(h, set()).add(resumed)
         while len(self._waiting) > _RETENTION_CAP:
             self._drop_waiting(next(iter(self._waiting)))
-        # Ask the Store (`refreshed`) for the deepest that landed only: the next
-        # turn resumes from it, and a touch also puts off an image's eviction,
-        # which the shallower ones have no use for.
+        # Ask the Store for the deepest that landed: the next turn resumes from it.
         landed = next((h for h in reversed(newer) if h in index.hashes), None)
         if landed is not None:
-            index.want_touch(landed)
-
-    def refreshed(self, index, h: int) -> None:
-        """A touch of `h` was answered present on every worker."""
-        self._resident(index, h)
+            self._questions[landed] = None
 
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line."""
@@ -127,6 +140,28 @@ class SupersededImages:
         # Out of the index: earlier residency evidence no longer holds, and a
         # later discovery (`note_stored(found=True)`) does not restore it.
         self._fresh.pop(h, None)
+
+    # -- questions ---------------------------------------------------------
+    def take_questions(self) -> list[StateProbeId]:
+        """What to ask the Store with this step, each handed over once."""
+        if not self._questions:
+            return []
+        now = time.monotonic()
+        probes = [StateProbeId(h, next(self._generation), now) for h in self._questions]
+        self._questions.clear()
+        return probes
+
+    def present(self, index, probe: StateProbeId) -> None:
+        """Every worker found the image."""
+        self._resident(index, probe.prefix_hash)
+
+    def gone(self, index, probe: StateProbeId) -> None:
+        """A worker did not: the image leaves the index, unless it was stored or
+        loaded after the question went out."""
+        h = probe.prefix_hash
+        if h in index.hashes and self._fresh.get(h, -inf) <= probe.asked_at:
+            index.touch_misses += 1
+            index.forget(h)
 
     # -- removals ----------------------------------------------------------
     def store_enqueued(self, hashes: Iterable[int]) -> None:

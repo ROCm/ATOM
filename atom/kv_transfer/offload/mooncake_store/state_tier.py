@@ -23,10 +23,12 @@ from concurrent.futures import Future
 
 import torch
 
+from atom.kv_transfer.disaggregation.types import ConnectorCompletion
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import _SAVE_ABANDON_MARGIN_S
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
     _SAVE_STALL_DEFAULT_S,
+    STATE_TOUCH_CHANNEL,
     STATE_TOUCH_REFRESH_CHANNEL,
     KimiK3OffloadConnector,
     KimiK3StateScheduling,
@@ -40,7 +42,10 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
     monotonic_clock_id,
 )
-from atom.kv_transfer.offload.mooncake_store.superseded_images import SupersededImages
+from atom.kv_transfer.offload.mooncake_store.superseded_images import (
+    StateProbeId,
+    SupersededImages,
+)
 from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
 )
@@ -330,14 +335,20 @@ class StoreStateCodec:
         return self.touch_many([h])[0]
 
     def touch_many(self, hashes) -> list[TouchResult]:
+        # `exists` grants a read lease, which also moves the image back in the
+        # Store's eviction order (oldest lease first).
         found = self._client.exists([self.key(h) for h in hashes])
+        return [self._touch_result(code) for code in found]
+
+    def probe_many(self, hashes) -> list[TouchResult]:
+        """`touch_many` without the lease. An image found reads as refreshed too:
+        on that channel it means answered."""
+        found = self._client.probe([self.key(h) for h in hashes])
         return [self._touch_result(code) for code in found]
 
     @staticmethod
     def _touch_result(code: int) -> TouchResult:
         if code > 0:
-            # `exists` grants a read lease, which also moves the image back in
-            # the Store's eviction order (oldest lease first).
             return TouchResult.REFRESHED
         # A negative code (`RPC_FAIL`) is unanswered: kept, as a raising touch.
         return TouchResult.GONE if code == 0 else TouchResult.PRESENT
@@ -388,6 +399,9 @@ class NullStateCodec:
     def touch_many(self, hashes) -> list[TouchResult]:
         # Never PRESENT: one stage's unanswered touch is the whole image's.
         return [TouchResult.REFRESHED] * len(hashes)
+
+    def probe_many(self, hashes) -> list[TouchResult]:
+        return self.touch_many(hashes)
 
     def remove_many(self, hashes) -> list[int]:
         return [0] * len(hashes)
@@ -501,18 +515,19 @@ class MooncakeStoreStateConnector(
         each is a master round trip with no timeout, not a dict move as on
         LMCache. Touches made while one batch is out ride the next, one per
         hash: another for a queued hash is answered as a failed touch is, kept
-        unrefreshed, so a hung master cannot grow the queue."""
+        unrefreshed, so a hung master cannot grow the queue. The retention
+        policy's questions (`StateProbeId`) go the same way, in one `probe`."""
         self._remove_states(metadata)
         touches = getattr(metadata, "state_touches", None)
         if not touches or self._state_tier is None:
             super()._touch_states(metadata)
             return
-        queued = {touch.prefix_hash for touch in self._touch_queue}
+        queued = {(type(touch), touch.prefix_hash) for touch in self._touch_queue}
         for touch in touches:
-            if touch.prefix_hash in queued:
+            if (type(touch), touch.prefix_hash) in queued:
                 self._touch_verdicts[touch] = TouchResult.PRESENT
             else:
-                queued.add(touch.prefix_hash)
+                queued.add((type(touch), touch.prefix_hash))
                 self._touch_queue.append(touch)
         self._send_touches()
 
@@ -592,11 +607,17 @@ class MooncakeStoreStateConnector(
     def _send_touches(self) -> None:
         if self._touch_inflight is not None or not self._touch_queue:
             return
-        touches, self._touch_queue = self._touch_queue, []
-        hashes = [touch.prefix_hash for touch in touches]
-        codec = self._state_tier.codec
-        future = self._touch_executor.submit(codec.touch_many, hashes)
-        self._touch_inflight = (touches, future)
+        # One kind a batch, the touches first: an admission may wait for one, and
+        # they neither wait for the policy's questions nor fail with them.
+        probes = [t for t in self._touch_queue if isinstance(t, StateProbeId)]
+        batch = [t for t in self._touch_queue if not isinstance(t, StateProbeId)]
+        ask = self._state_tier.codec.touch_many
+        if not batch:
+            batch, probes = probes, []
+            ask = self._state_tier.codec.probe_many
+        self._touch_queue = probes
+        future = self._touch_executor.submit(ask, [t.prefix_hash for t in batch])
+        self._touch_inflight = (batch, future)
 
     def _emit_touch_verdicts(self, out) -> None:
         """Also the verdicts of a touch batch that finished since the last
@@ -661,12 +682,6 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     # ATOM_STORE_STATE_DROP_SUPERSEDED's policy (`bind_block_manager`).
     _superseded: SupersededImages | None = None
 
-    def __init__(self, config) -> None:
-        super().__init__(config)
-        # Hashes whose touch no worker left unanswered since the last
-        # `take_state_touch_verdicts`.
-        self._state_touches_refreshed: set[int] = set()
-
     def can_partially_deallocate_state(self, seq) -> bool:
         """A finished request's state slot is not a source of anything queued.
 
@@ -704,24 +719,29 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             self._superseded.store_enqueued(op.prefix_hash for op, _units in stores)
         return super().enqueue_state_stores(stores)
 
-    def connector_completion(self, completion) -> bool | None:
-        if completion.channel == STATE_TOUCH_REFRESH_CHANNEL and completion.succeeded:
-            self._state_touches_refreshed.add(completion.operation_id.prefix_hash)
-        return super().connector_completion(completion)
+    def process_completions(self, output):
+        if self._superseded is not None:
+            self._take_answers(output.connector_completions)
+        return super().process_completions(output)
 
-    def take_state_touch_verdicts(self) -> dict[int, bool]:
-        """Also tells the retention policy which images a touch was answered
-        present for on every worker: both channels report a touch once all of them
-        have, in one output, and it takes both, as an image found gone is not
-        reported unrefreshed."""
-        verdicts = super().take_state_touch_verdicts()
-        refreshed, self._state_touches_refreshed = self._state_touches_refreshed, set()
-        policy = self._superseded
-        if policy is not None:
-            for h in refreshed:
-                if verdicts.get(h):
-                    policy.refreshed(self._block_manager.state_offload, h)
-        return verdicts
+    def _take_answers(self, completions: set) -> None:
+        """Take the answers to the retention policy's questions out of a step's
+        completions. Both touch channels report one once every worker has, in the
+        same output; an image a worker found gone is not reported unrefreshed."""
+        answers = {c for c in completions if isinstance(c.operation_id, StateProbeId)}
+        completions.difference_update(answers)
+        index = self._block_manager.state_offload
+        for answer in answers:
+            if answer.channel != STATE_TOUCH_CHANNEL:
+                continue
+            probe = answer.operation_id
+            answered = ConnectorCompletion(STATE_TOUCH_REFRESH_CHANNEL, probe, True)
+            if not answer.succeeded:
+                self._superseded.gone(index, probe)
+            elif answered in answers:
+                self._superseded.present(index, probe)
+            else:
+                self._state_touches_unrefreshed += 1
 
     def has_pending_work(self) -> bool:
         policy = self._superseded
@@ -734,6 +754,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         policy = self._superseded
         if policy is not None:
             meta.state_removes = policy.take_removes()
+            meta.state_touches += policy.take_questions()
         if meta.state_stores or meta.state_loads:
             meta.state_dispatched_at = self._state_dispatched_at
             meta.state_dispatch_clock = monotonic_clock_id()

@@ -1356,7 +1356,55 @@ def test_an_image_stored_again_while_its_removal_is_held_stays(
         scheduler.close()
 
 
-class _AnsweredTouches:
+def _step(scheduler, index, workers, connector=None) -> list[KVConnectorOutput]:
+    """A step's touches and questions, and what each worker reports for them."""
+    index.publish_touches(connector or scheduler)
+    meta = scheduler.build_connector_meta()
+    outputs = []
+    for worker in workers:
+        outputs.append(KVConnectorOutput())
+        worker._touch_states(meta)
+        while worker._touch_inflight is not None:
+            wait_until(worker._touch_inflight[1].done, "the Store's answer")
+            worker._emit_touch_verdicts(outputs[-1])
+    return outputs
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_retiring_an_image_leaves_the_eviction_order_as_it_was(
+    cluster, k3_worker, monkeypatch, offload_clock, remove_clock, switch
+):
+    """The Store evicts the oldest lease first. A lease on the newer image at the
+    release would move it behind the KV chunks other conversations put after it,
+    and the Store would evict one of those in its place."""
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", switch)
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        index = _bind_state(scheduler, verified_for_s=5.0)
+        worker, _backend, store = k3_worker()
+        codec = worker._state_tier.codec
+        for h in (4, 9):
+            assert codec.put(h, [0, 1])
+            index.note_stored(h)
+        cluster.now = 5.0
+        for chunk in ("kv0", "kv1"):
+            store.objects[chunk], store.leases[chunk] = b"kv", cluster.now
+        cluster.now = 30.0
+        offload_clock[0] += 30.0
+        remove_clock.now += 30.0
+        index.on_release("r1", 4, (9,), lambda h: False, lambda: (9,))
+        [output] = _step(scheduler, index, [worker])
+        scheduler.process_completions(output)
+        index.collect_touch_verdicts(scheduler)
+        assert index.could_serve(4) is (switch == "0")  # retired, not yet removed
+        assert cluster.evict(MASTER, 2) == {codec.key(4), codec.key(9)}
+        asked = [call for call in store.calls if call[0] == "probe"]
+        assert asked == ([("probe", [codec.key(9)])] if switch == "1" else [])
+    finally:
+        scheduler.close()
+
+
+class _AskedStore:
     """A Store scheduler with the policy, over workers with a Store client each.
     Image 4 was superseded by 9, which landed long before the release."""
 
@@ -1373,28 +1421,18 @@ class _AnsweredTouches:
         advance(60.0)
         self.index.on_release("r1", 4, (9,), lambda h: False, lambda: (9,))
 
-    def touch(self, connector=None) -> list[KVConnectorOutput]:
-        """The next step's touches; what each worker then reports."""
-        connector = connector or self.scheduler
-        self.index.publish_touches(connector)
-        meta = self.scheduler.build_connector_meta()
-        assert [touch.prefix_hash for touch in meta.state_touches] == [9]
-        outputs = []
-        for worker in self.workers:
-            worker._touch_states(meta)
-            wait_until(worker._touch_inflight[1].done, "the touch")
-            outputs.append(KVConnectorOutput())
-            worker._emit_touch_verdicts(outputs[-1])
-        return outputs
+    def step(self, connector=None) -> list[KVConnectorOutput]:
+        return _step(self.scheduler, self.index, self.workers, connector)
 
     def report(self, outputs, connector=None) -> None:
+        connector = connector or self.scheduler
         merged = self.aggregator.aggregate(outputs)
-        self.scheduler.process_completions(merged)
-        self.index.collect_touch_verdicts(connector or self.scheduler)
+        assert not connector.process_completions(merged).connector_completions
+        self.index.collect_touch_verdicts(connector)
 
 
 @pytest.fixture
-def answered_touches(cluster, k3_worker, monkeypatch, offload_clock, remove_clock):
+def asked_store(cluster, k3_worker, monkeypatch, offload_clock, remove_clock):
     monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
     built = []
 
@@ -1403,7 +1441,7 @@ def answered_touches(cluster, k3_worker, monkeypatch, offload_clock, remove_cloc
         remove_clock.now += seconds
 
     def build(**kwargs):
-        built.append(_AnsweredTouches(k3_worker, advance, **kwargs))
+        built.append(_AskedStore(k3_worker, advance, **kwargs))
         return built[-1]
 
     yield build
@@ -1418,66 +1456,102 @@ def answered_touches(cluster, k3_worker, monkeypatch, offload_clock, remove_cloc
         ((1, store_client.RPC_FAIL), [], 1),
         ((store_client.RPC_FAIL, store_client.RPC_FAIL), [], 1),
         ((1, 0), [], 0),
-        ((0, store_client.RPC_FAIL), [], 1),
+        ((0, store_client.RPC_FAIL), [], 0),
     ],
 )
 def test_the_old_image_goes_once_every_rank_has_the_newer_one(
-    answered_touches, codes, retired, unrefreshed
+    asked_store, codes, retired, unrefreshed
 ):
-    engine = answered_touches()
+    engine = asked_store()
     key = engine.workers[0]._state_tier.codec.key(9)
     for store, code in zip(engine.stores, codes):
         store.exist_codes[key] = code
-    # It goes out with the next step; an idle engine does not poll for it.
+    # The question goes out with the next step; an idle engine does not poll.
     assert not engine.scheduler.has_pending_work()
-    first, second = engine.touch()
-    for store in engine.stores:
-        assert store.calls.count(("exists", [key])) == 1
+    first, second = engine.step()
+    for store in engine.stores:  # one question, and no lease
+        assert store.calls.count(("probe", [key])) == 1
+        assert ("exists", [key]) not in store.calls and key not in store.leases
     engine.report([first, KVConnectorOutput()])  # one rank's answer is none
     assert not engine.index.retention.retired
     engine.report([KVConnectorOutput(), second])
     assert list(engine.index.retention.retired) == retired
     assert engine.index.could_serve(4) is (not retired)
-    # Gone on one rank is gone; an unanswered touch says nothing.
+    # Gone on one rank is gone; an unanswered question says nothing.
     assert engine.index.could_serve(9) is (0 not in codes)
+    assert engine.index.touch_misses == (0 in codes)
     stats = engine.scheduler.get_statistics()
     assert stats["state_touches_unrefreshed"] == unrefreshed
+    # Asked once per release, whatever the answer.
+    assert engine.scheduler.build_connector_meta().state_touches == []
 
 
-def test_a_raising_touch_leaves_the_old_image_waiting(answered_touches):
-    engine = answered_touches()
+def test_a_raising_question_leaves_the_old_image_waiting(asked_store):
+    """As with a Store package that has no `batch_probe_key`."""
+    engine = asked_store()
     assert engine.workers[0]._state_tier.codec.put(9, [0, 1])
-    engine.stores[1].raise_on = "exists"
-    engine.report(engine.touch())
+    engine.stores[1].raise_on = "probe"
+    engine.report(engine.step())
     assert engine.index.could_serve(4) and engine.index.could_serve(9)
-    # The next one answered, whoever asked for it, retires the old image.
+    # A later release asks again, for every image that waits.
     engine.stores[1].raise_on = None
-    engine.advance(1.0)
-    engine.index.want_touch(9)
-    engine.report(engine.touch())
-    assert list(engine.index.retention.retired) == [4]
-    # An answer counts once: not for a later touch that gets none.
     engine.index.note_stored(5)
     engine.advance(60.0)
     engine.index.on_release("r2", 5, (9,), lambda h: False, lambda: (9,))
-    engine.stores[1].raise_on = "exists"
-    engine.report(engine.touch())
-    assert engine.index.could_serve(5)
+    engine.report(engine.step())
+    assert sorted(engine.index.retention.retired) == [4, 5]
 
 
-def test_a_stage_holding_no_state_answers_for_the_newer_image(answered_touches):
-    engine = answered_touches(backends=(None, EmptyBackend()))
+def test_a_failed_question_costs_an_admissions_touch_nothing(asked_store):
+    """Both for the same image in one step: a batch each, the touch first."""
+    engine = asked_store()
+    codec = engine.workers[0]._state_tier.codec
+    assert codec.put(9, [0, 1])
+    for store in engine.stores:
+        store.calls.clear()
+        store.raise_on = "probe"
+    engine.index.want_touch(9)
+    engine.report(engine.step())
+    for store in engine.stores:
+        assert store.calls == [("exists", [codec.key(9)]), ("probe", [codec.key(9)])]
+    assert engine.index.could_serve(4)  # the touch is no answer to the question
+    assert engine.scheduler.get_statistics()["state_touches_unrefreshed"] == 1
+
+
+def test_a_question_and_a_touch_of_one_image_queue_beside_each_other(
+    k3_worker, monkeypatch
+):
+    """While `exists` hangs: a touch the question replaced would grant no lease."""
+    worker, _backend, _store = k3_worker()
+    master = threading.Event()
+
+    def touch_many(hashes):
+        master.wait(timeout=WAIT_S)
+        return [TouchResult.REFRESHED] * len(hashes)
+
+    monkeypatch.setattr(worker._state_tier.codec, "touch_many", touch_many)
+    probe = superseded_images.StateProbeId(9, 0, 0.0)
+    for touch in (StateTouchId(1, 0), probe, StateTouchId(9, 1), StateTouchId(9, 2)):
+        worker._touch_states(
+            SimpleNamespace(state_touches=[touch], state_removes=[], state_stores=[])
+        )
+    assert worker._touch_queue == [probe, StateTouchId(9, 1)]
+    master.set()
+
+
+def test_a_stage_holding_no_state_answers_for_the_newer_image(asked_store):
+    engine = asked_store(backends=(None, EmptyBackend()))
     assert engine.workers[0]._state_tier.codec.put(9, [0, 1])
-    engine.report(engine.touch())
+    engine.report(engine.step())
     assert list(engine.index.retention.retired) == [4]
 
 
-def test_the_answer_reaches_the_policy_through_multi(answered_touches):
-    engine = answered_touches()
+def test_the_answer_reaches_the_policy_through_multi(asked_store):
+    engine = asked_store()
     multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
     multi._connectors = [SimpleNamespace(), engine.scheduler]
     assert engine.workers[0]._state_tier.codec.put(9, [0, 1])
-    engine.report(engine.touch(multi), multi)
+    engine.report(engine.step(multi), multi)
     assert list(engine.index.retention.retired) == [4]
 
 

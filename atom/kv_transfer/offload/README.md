@@ -169,11 +169,13 @@ their own, which does not block the step. The read lease it grants also moves th
 image back in the Store's eviction order (oldest lease first), so only a touch
 that was not answered counts in `state_touches_unrefreshed`. Its verdict arrives
 at a later `get_finished`, and a confirmed image is trusted for the fixed floor
-`_TIER_VERIFIED_MIN_S`. A state store or load stops at the window its KV saves
-stop at, counted from the scheduler's stamp (`state_dispatched_at`): past it the
-engine may have handed the store's units, or an aborted request's load slot, to
-another request. A joint park waits the Store's `save_abandon_timeout_s`, past
-every load's deadline.
+`_TIER_VERIFIED_MIN_S`. The questions of `ATOM_STORE_STATE_DROP_SUPERSEDED` go the
+same way, and count there too when unanswered, but as one `probe`, which grants no
+lease. A state store or load stops at the window its KV saves stop at, counted
+from the scheduler's stamp (`state_dispatched_at`): past it the engine may have
+handed the store's units, or an aborted request's load slot, to another request.
+A joint park waits the Store's `save_abandon_timeout_s`, past every load's
+deadline.
 
 ## LMCache Multiprocess (`lmcache_mp`)
 
@@ -1814,7 +1816,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
-| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once the Store is known to have a newer image of its prompt: a store or load of it landed in the last 5 s, or every worker's touch of it was answered present. A request that ran longer touches the newest of its images when it is released; unanswered, or with that image gone, the old one stays. The Store may still evict the newer image between the answer and the next turn, which then resumes from an older one or recomputes. Shared prefixes stay. The removal goes out once, about 11 s after the image is retired, past the 10 s read lease its last reader may hold (`--default_kv_lease_ttl=10000`; under a longer one it is refused). With more than one DP rank on the namespace it needs `ATOM_DP_SESSION_AFFINITY=1` and is off, with a warning, without it. Affinity keeps a conversation on one rank only if its requests carry `X-Dynamo-Session-ID`, `X-Session-ID` or `X-Correlation-ID` (`dp_session_id` over gRPC); others are balanced as usual and may move between ranks. An image another rank still wants may go; its load then fails and the request recomputes, and never reads wrong bytes. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
+| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once the Store is known to have a newer image of its prompt: a store or load of it landed in the last 5 s, or every worker found it when asked. A request that ran longer asks for the newest of its images when it is released, without a read lease (`batch_probe_key`), so that the Store's eviction order stays as it was; unanswered, or with that image gone, the old one stays. The Store may still evict the newer image between the answer and the next turn, which then resumes from an older one or recomputes. A next turn whose prompt no longer contains the newer image's prefix, because the client dropped or rewrote earlier turns, could have used only the old image, and recomputes. Shared prefixes stay. The removal goes out once, about 11 s after the image is retired, past the 10 s read lease its last reader may hold (`--default_kv_lease_ttl=10000`; under a longer one it is refused). With more than one DP rank on the namespace it needs `ATOM_DP_SESSION_AFFINITY=1` and is off, with a warning, without it. Affinity keeps a conversation on one rank only if its requests carry `X-Dynamo-Session-ID`, `X-Session-ID` or `X-Correlation-ID` (`dp_session_id` over gRPC); others are balanced as usual and may move between ranks. An image another rank still wants may go; its load then fails and the request recomputes, and never reads wrong bytes. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per
