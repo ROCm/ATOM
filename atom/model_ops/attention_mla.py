@@ -87,7 +87,6 @@ from atom.model_ops.dcp_ops import (
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.layernorm import RMSNorm
-from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 from atom.model_ops.linear import use_triton_gemm
 from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
 from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding

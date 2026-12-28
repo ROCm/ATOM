@@ -525,4 +525,8 @@ def test_k31_ofp8_v_up_takes_smla_fp8_o_and_its_scales(projection):
     x = torch.zeros(tokens, heads, rank, dtype=torch.float8_e4m3fn)
     attn._v_up_proj(x)
     assert seen["x_scale"] is scales and attn.k31_o_scale is None
-    assert seen["x"].dtype == torch.float8_e4m3fn and seen["x"].shape == (heads, tokens, rank)
+    assert seen["x"].dtype == torch.float8_e4m3fn and seen["x"].shape == (
+        heads,
+        tokens,
+        rank,
+    )

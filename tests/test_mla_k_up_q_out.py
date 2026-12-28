@@ -181,7 +181,9 @@ def test_k31_kvbq_prefill_writes_the_fp8_k_up_into_q_out(projection, nope):
     x = torch.zeros(tokens, 18, dtype=torch.bfloat16)
     q_out = layer.forward_impl(x, torch.zeros(tokens, 8), torch.zeros(tokens, 1, 2))
     q_nope, w, ws, out, q_pe = seen["kup"]
-    assert w is layer.W_K and ws is layer.W_K_scale and out.data_ptr() == q_out.data_ptr()
+    assert (
+        w is layer.W_K and ws is layer.W_K_scale and out.data_ptr() == q_out.data_ptr()
+    )
     assert q_nope.shape == (tokens, 3, 4) and out.shape == (tokens, 3, 10)
     if nope:
         assert order == ["kv", "k_up"] and q_pe.shape == (tokens, 3, 2)

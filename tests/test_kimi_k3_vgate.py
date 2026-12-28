@@ -18,9 +18,15 @@ def _gated_core(**names):
         for n in ast.parse(path.read_text(encoding="utf-8")).body
         if isinstance(n, ast.ClassDef) and n.name == "KimiFullAttention"
     )
-    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_gated_core")
+    fn = next(
+        n
+        for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_gated_core"
+    )
     ns = dict(names, torch=torch)
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns)  # noqa: S102
+    exec(
+        compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns
+    )  # noqa: S102
     return ns["_gated_core"]
 
 
