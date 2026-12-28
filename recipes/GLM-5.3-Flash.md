@@ -13,10 +13,15 @@ python -m atom.examples.simple_inference --model /models/GLM-5.3-Flash -tp 4 \
     --kv_cache_dtype bf16 --max-tokens 64
 ```
 
-Needs an aiter with `chunk_kimi_delta_attn` and `mla_decode_fwd(causal=...)` —
-`rocm/atom-dev:nightly_202608270231` or newer. Earlier images fail with
-`No module named 'aiter.ops.triton.kimi_delta_attn'` or
-`mla_decode_fwd() got an unexpected keyword argument 'causal'`.
+This model needs an aiter that includes
+[ROCm/aiter#8043](https://github.com/ROCm/aiter/pull/8043) (`85f4f667f`,
+December 2026), which also brings ROCm/aiter#3803's tile conv and
+ROCm/aiter#5754's `chunk_kimi_delta_attn` keywords. An aiter from August to
+November 2026 builds the model, then fails at the first prefill with
+`TypeError: chunk_kimi_delta_attn() got an unexpected keyword argument 'out'`
+(or `'cu_seqlens_cpu'`). An older one fails at model construction with
+`ModuleNotFoundError`: there is no tile conv before ROCm/aiter#3803 and no
+`kimi_delta_attn` before ROCm/aiter#4568.
 
 [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) is a natively
 multimodal MoE model from Z.ai — 320B total / 18B active, 1M context, FP8 weights,

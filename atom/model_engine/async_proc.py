@@ -869,7 +869,7 @@ class AsyncIOProcManager:
             ]
 
         logger.debug(
-            f"{self.label}: collective_rpc {func_name} id={payload.request_id}"
+            "%s: collective_rpc %s id=%s", self.label, func_name, payload.request_id
         )
         with self._rpc_lock:
             barrier = getattr(self, "all_ranks_barrier", None)
@@ -912,6 +912,7 @@ class AsyncIOProcManager:
         procs: list,
     ) -> RpcResult:
         """Wait for one rank's reply, or synthesise the reason there is none."""
+        unanswered = False
         while True:
             remaining = deadline - time.monotonic()
             try:
@@ -945,6 +946,7 @@ class AsyncIOProcManager:
                     error = f"timed out waiting for {func_name!r} on TP rank {rank}"
                 else:
                     continue
+                unanswered = True  # each reason above is why no answer came
             else:
                 if isinstance(reply, _RpcReceiveError):
                     if reply.request_id != payload.request_id:
@@ -979,7 +981,9 @@ class AsyncIOProcManager:
                     )
                 else:
                     return reply
-            return RpcResult(payload.request_id, rank, error=error)
+            return RpcResult(
+                payload.request_id, rank, error=error, unanswered=unanswered
+            )
 
     def _break_barrier_for_dead_ranks(self, procs: list) -> None:
         """Release the ranks waiting at the barrier once one can never arrive.
@@ -1009,7 +1013,8 @@ class AsyncIOProcManager:
 
     def call_func(self, func_name: str, *args, wait_out: bool = False):
         """Standard RPC call for non-KV operations."""
-        logger.debug(f"{self.label}: call_func {func_name} {args}")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"{self.label}: call_func {func_name} {args}")
         args = self._block_table_encoder.encode_rpc(func_name, args)
         msg = (func_name, *args)
         self.rpc_broadcast_mq.enqueue(msg)
@@ -1078,7 +1083,8 @@ class AsyncIOProcManager:
         if self.kv_output_aggregator is None:
             self.kv_output_aggregator = KVOutputAggregator(world_size=self.proc_num)
 
-        logger.debug(f"{self.label}: call_func_with_aggregation {func_name} {args}")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"{self.label}: call_func_with_aggregation {func_name} {args}")
         pending = self._pending_kv_aggregation
         if pending is None:
             pending = self._start_kv_aggregation(func_name, args)
@@ -1118,7 +1124,8 @@ class AsyncIOProcManager:
         # snapshot while EngineCore processes the completed one and executes
         # the following forward. This still leaves exactly one outstanding RPC.
         self._start_kv_aggregation(func_name, args)
-        logger.debug(f"Aggregated KV output: {kv_output}")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"Aggregated KV output: {kv_output}")
         return kv_output
 
     def monitor_procs(self):

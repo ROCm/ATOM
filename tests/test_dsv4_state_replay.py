@@ -29,6 +29,7 @@ from atom.model_engine.scheduler import (
 from atom.model_engine.sequence import Replay, Sequence, SequenceStatus
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
 from atom.model_ops.attentions.deepseek_v4_replay import state_replay_tokens
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 BLOCK = 4
 REPLAY = 3 + 2 * 2
@@ -198,6 +199,7 @@ def test_a_dspark_draft_counts_as_one_more_layer(monkeypatch):
         # blocks it reads; LMCache MP offload alone is the one that knows.
         {"kv_transfer_config": {"kv_connector": "moriio", "kv_role": "kv_both"}},
         {"kv_transfer_config": {"kv_connector": "lmcache_offload"}},
+        {"kv_transfer_config": {"kv_connector": HOST_FRAMEWORK_CONNECTOR}},
         # P/D plus LMCache MP offload: the P/D leg's loads do not know either.
         {
             "kv_transfer_config": {
@@ -411,10 +413,12 @@ def test_the_pending_work_probe_counts_a_replay_wider_than_the_budget():
 
 def test_the_cost_estimate_starts_a_replayed_head_where_admission_does():
     engine, _ = _engine_with_a_replayed_head(budget=64)
-    # 15 rows from the replay's start (25), not 8 from the hit (32).
-    assert engine._estimate_prefill_chunk_cost(
-        limits=engine._prefill_limits()
-    ) == engine._chunk_cost(32 - REPLAY, 15)
+    # From the replay's start (25), not from the hit (32), and the rows
+    # admission then schedules.
+    cost = engine._estimate_prefill_chunk_cost(limits=engine._prefill_limits())
+    batch, _ = engine.schedule()
+    (rows,) = batch.num_scheduled_tokens
+    assert cost == engine._chunk_cost(32 - REPLAY, int(rows))
 
 
 def test_a_late_publish_keeps_to_the_replay_it_was_scheduled_with():
@@ -626,7 +630,9 @@ def test_a_finished_load_is_sized_as_a_resume_without_rewalking_its_hit():
     seq.offload_loaded_tokens = 36
     seq.offload_load_start_tokens = None
     engine.waiting.append(seq)
-    engine.kv_connector = SimpleNamespace(is_offload=True)
+    engine.kv_connector = SimpleNamespace(
+        is_offload=True, admission_ready=lambda seq: True
+    )
     engine.finished_recving_kv_req_ids = [seq.id]
 
     walks = []

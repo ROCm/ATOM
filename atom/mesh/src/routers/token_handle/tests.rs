@@ -266,6 +266,44 @@ mod b_engine_error {
             .source()
             .is_none());
     }
+
+    #[test]
+    fn a_server_failure_is_an_error_a_route_answers_with_a_server_error() {
+        /// The worker's own error, answered with `status`.
+        fn worker_s(status: u16) -> EngineError {
+            EngineError::Http {
+                status: http::StatusCode::from_u16(status).unwrap(),
+                message: "engine".to_string(),
+            }
+        }
+        // Each error, and whether it is the worker's failure: all but a request that
+        // could not be built and a worker's own client error.
+        let errors: [(fn() -> EngineError, bool); 12] = [
+            (
+                || EngineError::Transport(tonic::Status::unavailable("gone")),
+                true,
+            ),
+            (|| EngineError::Prefill("p".to_string()), true),
+            (|| EngineError::DecodeError("d".to_string()), true),
+            (|| EngineError::PrefillEarlyClose, true),
+            (|| EngineError::DecodeIncomplete, true),
+            (
+                || EngineError::ConnectionAcquireFailed("c".to_string()),
+                true,
+            ),
+            (|| EngineError::RequestBuildFailed("b".to_string()), false),
+            (|| worker_s(400), false),
+            (|| worker_s(429), false),
+            (|| worker_s(500), true),
+            (|| worker_s(502), true),
+            (|| worker_s(504), true),
+        ];
+        for (error, failure) in errors {
+            assert_eq!(error().is_server_failure(), failure, "{}", error());
+            let answered = axum::response::Response::from(error()).status();
+            assert_eq!(answered.is_server_error(), failure, "{}", error());
+        }
+    }
 }
 
 mod c_token_handle {

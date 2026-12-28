@@ -160,7 +160,13 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
         # ZMQ lookup server so the scheduler process can query our hit counts.
         try:
-            from lmcache.v1.lookup_client.factory import LookupClientFactory
+            from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+            LookupClientFactory = import_inprocess(
+                "lmcache.v1.lookup_client.factory",
+                "lmcache.inprocess.v1.lookup_client.factory",
+                "LookupClientFactory",
+            )
 
             self._lookup_server = LookupClientFactory.create_lookup_server(
                 self._engine, meta
@@ -505,7 +511,13 @@ class DenseOffloadScheduler(ChunkedOffloadSchedulerBase):
         meta = offcfg.build_lmcache_metadata(config, cfg, world, 0)
         lookup_client = None
         try:
-            from lmcache.v1.lookup_client.factory import LookupClientFactory
+            from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+            LookupClientFactory = import_inprocess(
+                "lmcache.v1.lookup_client.factory",
+                "lmcache.inprocess.v1.lookup_client.factory",
+                "LookupClientFactory",
+            )
 
             lookup_client = LookupClientFactory.create_lookup_client(cfg, meta)
             logger.info(

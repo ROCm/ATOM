@@ -1,8 +1,10 @@
+import hashlib
 import logging
 
 import torch
 from transformers import AutoConfig, PretrainedConfig
 
+from atom import extensions
 from atom.plugin.prepare import _set_framework_backbone
 from atom.plugin.vllm.spec_decode_patch import apply_vllm_spec_decode_patch
 from atom.utils import envs
@@ -443,12 +445,45 @@ def _patch_vllm_harmony_parser_manager() -> None:
     ParserManager.get_parser = classmethod(get_parser)
 
 
+_PATCHED_VLLM_HASH_CLS: type | None = None
+
+
+def _install_vllm_compile_hash_patch() -> None:
+    """Fold ``atom.extensions.compile_cache_key()`` into ``VllmConfig.compute_hash``
+    without modifying vLLM's source. Installed only when at least one extension
+    loaded, so flag-off runs leave ``VllmConfig`` untouched."""
+    global _PATCHED_VLLM_HASH_CLS
+    from functools import wraps
+
+    from vllm.config import VllmConfig
+
+    if _PATCHED_VLLM_HASH_CLS is VllmConfig:
+        return
+
+    original_compute_hash = VllmConfig.compute_hash
+
+    @wraps(original_compute_hash)
+    def compute_hash_with_extensions(self, *args, **kwargs) -> str:
+        base_hash = original_compute_hash(self, *args, **kwargs)
+        ext_key = extensions.compile_cache_key()
+        return hashlib.md5(
+            str((base_hash, ("extensions", ext_key))).encode(),
+            usedforsecurity=False,
+        ).hexdigest()[:10]
+
+    VllmConfig.compute_hash = compute_hash_with_extensions
+    _PATCHED_VLLM_HASH_CLS = VllmConfig
+
+
 def register_model() -> None:
     if disable_vllm_plugin:
         logger.info("Disable ATOM model register")
         return
 
     _set_plugin_mode()
+    extensions.load_extensions()
+    if extensions.loaded_extensions():
+        _install_vllm_compile_hash_patch()
     # Before anything imports vllm.models.kimi_k3: its KDA kernels name an
     # autotune key that is not an argument, which Triton 3.8 rejects at import.
     # vLLM's model-inspection subprocess runs this hook too.

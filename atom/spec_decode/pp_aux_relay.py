@@ -22,7 +22,6 @@ from aiter.dist.parallel_state import get_pp_group
 from atom.models.utils import PPMissingLayer
 from atom.spec_decode.drafter import (
     AuxCaptureSpec,
-    _aux_hook,
     _resolve_decoder_layers,
     install_aux_taps,
     tap_is_resident,
@@ -100,7 +99,7 @@ class PPAuxRelay:
             target_model,
             self.spec,
             self.own_ids,
-            lambda lid, extract: _aux_hook(extract, self._capture_into(lid)),
+            self._capture_into,
         )
         logger.info(
             "PPAuxRelay: capturing target layers %s, relaying %s forward",

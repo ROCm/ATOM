@@ -236,12 +236,20 @@ class KimiK3Parser(ToolCallParser):
 
     @classmethod
     def tool_call_grammar(
-        cls, functions: list[dict], *, required: bool, starts_in_reasoning: bool
+        cls,
+        functions: list[dict],
+        *,
+        required: bool,
+        starts_in_reasoning: bool,
+        answer: str | None = None,
     ) -> str | None:
-        """Hold every call in the tools section to its tool's schema
-        (`kimi_k3_grammar.py`)."""
+        """Hold every call in the tools section to its tool's schema, and the
+        response to ``answer`` (`kimi_k3_grammar.py`)."""
         return build_tool_call_grammar(
-            functions, required=required, starts_in_reasoning=starts_in_reasoning
+            functions,
+            required=required,
+            starts_in_reasoning=starts_in_reasoning,
+            answer=answer,
         )
 
     @classmethod

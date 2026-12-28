@@ -58,20 +58,18 @@ class _Logits:
         return hidden_states + 1
 
 
-class _Head:
-    """A verify head standing for every step, giving ``verified``; its ids not
-    the same on every rank (``ids_agree``)."""
+def _graph_head(runner_module, verified=None):
+    """Read the in-graph output at its captured width."""
 
-    ids_agree = False
+    class Head(runner_module.VerifyHead):
+        def samples_step(self, batch, spec, rows):
+            return rows == verified.token_ids.numel()
 
-    def __init__(self, verified=None):
-        self.verified = verified
+        def sample_token_ids(self, hidden):
+            assert hidden.shape[0] == verified.token_ids.numel()
+            return verified
 
-    def samples_step(self, batch, spec, rows):
-        return True
-
-    def sample_token_ids(self, hidden):
-        return self.verified
+    return Head()
 
 
 def _runner(runner_module, model):
@@ -92,7 +90,7 @@ def test_a_model_without_a_verify_head_binds_none(runner_module):
 
 def test_the_models_own_verify_head_is_bound(runner_module):
     model = _Logits()
-    model.verify_head = _Head()
+    model.verify_head = _graph_head(runner_module)
     assert _runner(runner_module, model).verify_head is model.verify_head
 
 
@@ -122,6 +120,7 @@ def test_postprocess_takes_the_verify_and_the_broadcast_ids(
     next forward's ids, the drafter's anchors) is taken from the broadcast ids, at the spec status's accepted counts,
     as on every other step."""
     spec = SimpleNamespace(
+        num_spec_steps=5,
         bonus_logits_indices=torch.tensor([5, 11]),
         target_logits_indices=torch.arange(10),
     )
@@ -159,7 +158,9 @@ def test_postprocess_takes_the_verify_and_the_broadcast_ids(
         raise Stop
 
     model = _Logits()
-    model.verify_head = _Head(SimpleNamespace(token_ids=out, spec_status=spec_status))
+    model.verify_head = _graph_head(
+        runner_module, SimpleNamespace(token_ids=out, spec_status=spec_status)
+    )
     runner = _runner(runner_module, model)
     runner.tokenID_processor = SimpleNamespace(
         is_deferred_out=True,
@@ -185,15 +186,13 @@ def test_postprocess_takes_the_verify_and_the_broadcast_ids(
         structured_requests={},
         required_channel=None,
     )
-    hidden = torch.zeros(12, 4)
+    hidden = torch.zeros(nb * 6, 4)
+    sampling = runner_module._step_sampling(batch, None, None, None, True, False)
     with pytest.raises(Stop):
         runner.postprocess(
             batch,
-            None,
-            None,
-            None,
-            True,
-            runner.run_lm_head(batch, hidden, True),
+            sampling,
+            runner.run_lm_head(batch, hidden, sampling),
             hidden_states=hidden,
         )
     assert len(broadcasts) == 1 and broadcasts[0].shape == (bs, 6)

@@ -9,6 +9,7 @@ from atom.mono.runtime.deployment import (
     _takes_weight_updates,
     common_refusals,
     first_refusal,
+    fixed_grid_refusals,
 )
 from atom.utils import envs
 
@@ -104,60 +105,65 @@ def config_refusal(atom_config, *, supported_dpa=SUPPORTED_DPA) -> str | None:
     # updates: the mono path registers what it derives from the weights and
     # audits its weight pointers at bind (``weight_refresh``), so such a runner
     # is refused there, by a path whose audit fails, not here
-    checks += common_refusals(
-        atom_config, Dims, SUPPORTED_TP, supported_dpa, refuse_weight_updates=False
-    ) + [
-        # the kernels read the native 32x32 FP8 dense weights
-        (not hf.fp4ptpc, "an FP4PTPC checkpoint's per-channel FP8 linears"),
-        (
-            atom_config.kv_cache_dtype in ("bf16", "fp8"),
-            f"kv cache {atom_config.kv_cache_dtype}",
-        ),
-        (
-            atom_config.index_cache_dtype in ("fp8", "fp4"),
-            f"index cache {atom_config.index_cache_dtype}",
-        ),
-        # no drafter, or DSpark, whose aux taps the kernels write: another
-        # drafter's hooks on the target layers would never fire under mono
-        (method == "dspark" or spec is None, f"speculative method {method}"),
-        # a side-stream compressor would run beside the persistent kernels and
-        # contend for their CUs
-        (envs.ATOM_DSV41_SIDE_STREAMS == 0, "ATOM_DSV41_SIDE_STREAMS"),
-        # EPLB on decode load counts every decode step's routed experts; the
-        # mono MoE (either path) routes in its kernel and records none, so the
-        # steps it serves would commit empty load and the learned placement
-        # would never see them
-        (
-            not (atom_config.eplb_enable and envs.ATOM_EPLB_DECODE_STATS),
+    checks += (
+        common_refusals(
+            atom_config, Dims, SUPPORTED_TP, supported_dpa, refuse_weight_updates=False
+        )
+        + fixed_grid_refusals(atom_config)
+        + [
+            # the kernels read the native 32x32 FP8 dense weights
+            (not hf.fp4ptpc, "an FP4PTPC checkpoint's per-channel FP8 linears"),
             (
-                "EPLB decode statistics (ATOM_EPLB_DECODE_STATS: the mono MoE "
-                "records no expert load)"
-            ),
-        ),
-        # EPLB on the draft's MoE layers moves the draft's experts between
-        # slots; the mono draft MoE routes to them in load order
-        (
-            not (
-                atom_config.eplb_enable and atom_config.eplb_config.include_draft_layers
-            ),
-            "EPLB on the draft's MoE layers (eplb include_draft_layers)",
-        ),
-        # a runner that takes weight updates also sleeps: unless the weights
-        # and the KV pool stay resident (with graphs), a sleep reallocates
-        # both under the addresses the mono launches hold
-        (
-            not _takes_weight_updates(atom_config)
-            or (
-                getattr(atom_config, "sleep_keeps_memory_resident", False)
-                and not getattr(atom_config, "enforce_eager", True)
+                atom_config.kv_cache_dtype in ("bf16", "fp8"),
+                f"kv cache {atom_config.kv_cache_dtype}",
             ),
             (
-                "rollout weight updates without sleep_keeps_memory_resident "
-                "and CUDA graphs (enforce_eager off): a sleep would move the "
-                "weights and the KV pool mono binds"
+                atom_config.index_cache_dtype in ("fp8", "fp4"),
+                f"index cache {atom_config.index_cache_dtype}",
             ),
-        ),
-    ]
+            # no drafter, or DSpark, whose aux taps the kernels write: another
+            # drafter's hooks on the target layers would never fire under mono
+            (method == "dspark" or spec is None, f"speculative method {method}"),
+            # a side-stream compressor would run beside the persistent kernels and
+            # contend for their CUs
+            (envs.ATOM_DSV41_SIDE_STREAMS == 0, "ATOM_DSV41_SIDE_STREAMS"),
+            # EPLB on decode load counts every decode step's routed experts; the
+            # mono MoE (either path) routes in its kernel and records none, so the
+            # steps it serves would commit empty load and the learned placement
+            # would never see them
+            (
+                not (atom_config.eplb_enable and envs.ATOM_EPLB_DECODE_STATS),
+                (
+                    "EPLB decode statistics (ATOM_EPLB_DECODE_STATS: the mono MoE "
+                    "records no expert load)"
+                ),
+            ),
+            # EPLB on the draft's MoE layers moves the draft's experts between
+            # slots; the mono draft MoE routes to them in load order
+            (
+                not (
+                    atom_config.eplb_enable
+                    and atom_config.eplb_config.include_draft_layers
+                ),
+                "EPLB on the draft's MoE layers (eplb include_draft_layers)",
+            ),
+            # a runner that takes weight updates also sleeps: unless the weights
+            # and the KV pool stay resident (with graphs), a sleep reallocates
+            # both under the addresses the mono launches hold
+            (
+                not _takes_weight_updates(atom_config)
+                or (
+                    getattr(atom_config, "sleep_keeps_memory_resident", False)
+                    and not getattr(atom_config, "enforce_eager", True)
+                ),
+                (
+                    "rollout weight updates without sleep_keeps_memory_resident "
+                    "and CUDA graphs (enforce_eager off): a sleep would move the "
+                    "weights and the KV pool mono binds"
+                ),
+            ),
+        ]
+    )
     return first_refusal(checks)
 
 

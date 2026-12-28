@@ -313,9 +313,3 @@ class KimiK25ForConditionalGeneration(ATOMForConditionalGeneration):
             return "<|kimi_k25_video_placeholder|>"
 
         raise ValueError(f"Unsupported modality: {modality}")
-
-    def load_weights(
-        self,
-        weights: Iterable[tuple[str, torch.Tensor]],
-    ) -> set[str]:
-        return self.model.load_weights(weights)

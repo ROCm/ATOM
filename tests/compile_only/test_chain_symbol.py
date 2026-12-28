@@ -14,7 +14,7 @@ from atom.model_ops.spec_sampling.verify.layout import BF16, F16, F32, TILE
 from atom.model_ops.spec_sampling.verify.logits import LogitShards
 
 #: Vocabularies the verify serves, cut into each TP's shards.
-VOCABS = (129280, 151936, 163840)
+VOCABS = (129280, 151936, 163840, 200064)
 NUM_VOCAB_SHARDS = (1, 2, 4, 8)
 #: Slots a request past a wave's lanes, and q candidate counts off the
 #: threads' multiples.

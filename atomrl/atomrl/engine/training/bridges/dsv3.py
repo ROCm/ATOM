@@ -156,10 +156,11 @@ def build_dsv3_config(
 ) -> Any:
     """Build the ``MLATransformerConfig`` for a DeepSeek-V3-class model.
 
-    Mirrors the generic path in ``megatron_native_engine`` field for field --
-    dtypes, variable_seq_lengths, the token dispatcher and recompute -- so a DSv3
-    run keeps everything a Qwen3-MoE run gets, and only the MLA and routing
-    differences come from here.
+    Mirrors the generic path in ``megatron_native_engine`` for dtypes,
+    variable_seq_lengths, the token dispatcher and recompute, and only the MLA
+    and routing differences come from here. It does not take the generic path's
+    uneven pipeline stage sizes or its RoPE and SwiGLU fusions: the engine warns
+    that the stage sizes go unused and refuses the fusions for this family.
     """
     from megatron.core.transformer.transformer_config import MLATransformerConfig
 

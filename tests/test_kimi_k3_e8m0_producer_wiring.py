@@ -8,6 +8,7 @@ import ast
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -309,3 +310,245 @@ def test_situ_launch_passes_inf_as_nan(monkeypatch, saturates):
     activations.situ_and_mul_fp8_e8m0_quant(torch.zeros(4, 512), 4.0, 25.0, True)
     (launch,) = kernel.launches
     assert launch["INF_AS_NAN"] is saturates
+
+
+# decode on gfx1250 takes the Gluon kernel; prefill, and decode elsewhere (no
+# Gluon module), the bf16 norm then o_proj's own quant
+@pytest.mark.parametrize("transpose_scale", [True, False])
+@pytest.mark.parametrize("is_prefill", [False, True])
+@pytest.mark.parametrize("gfx1250", [True, False])
+def test_kda_o_norm_e8m0_takes_gluon_in_decode_else_norm_then_quant(
+    monkeypatch, is_prefill, transpose_scale, gfx1250
+):
+    calls = []
+    x, gate, weight = torch.zeros(2, 3, 128), torch.zeros(2, 3, 128), torch.ones(128)
+
+    def gluon_norm(x_, w, g, eps, dtype, transpose):
+        assert x_ is x and w is weight and g is gate
+        assert eps == 1e-6 and dtype == activations.dtypes.fp8
+        calls.append(("gluon", transpose))
+
+    gluon = SimpleNamespace(rmsnorm_gated_e8m0=gluon_norm)
+    monkeypatch.setattr(
+        activations, "_onorm_gluon_module", lambda: gluon if gfx1250 else None
+    )
+    norm = activations.rmsnorm_gated
+
+    # the unfused fallback: the bf16 norm (prefill's multirow kernel kept), then
+    # o_proj's own quant of its [tokens, heads * 128] input
+    def bf16_norm(x_, w, g, eps, is_prefill=False):
+        assert x_ is x and w is weight and g is gate and eps == 1e-6
+        assert is_prefill == prefill
+        return torch.zeros(2, 3, 128)
+
+    def quant(y, dtype, transpose):
+        assert tuple(y.shape) == (2, 3 * 128) and dtype == activations.dtypes.fp8
+        calls.append(("quant", transpose))
+
+    prefill = is_prefill
+    monkeypatch.setattr(activations, "rmsnorm_gated", bf16_norm)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_ops.linear",
+        SimpleNamespace(per_1x128_e8m0_quant=quant),
+    )
+    norm(
+        x,
+        weight,
+        gate,
+        1e-6,
+        quant_type=activations.QuantType.per_1x128,
+        quant_dtype=activations.dtypes.fp8,
+        is_prefill=is_prefill,
+        e8m0_scale=True,
+        transpose_scale=transpose_scale,
+    )
+    took = "gluon" if gfx1250 and not is_prefill else "quant"
+    assert calls == [(took, transpose_scale)]
+
+
+def test_kda_o_norm_gets_the_o_proj_e8m0_switch():
+    init = _method("KimiKDAAttention", "__init__")
+    (norm,) = _calls(init, "KimiRMSNormGated")
+    switch = _keyword(norm, "e8m0_scale")
+    assert isinstance(switch, ast.Name)
+    assert any(
+        isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == switch.id for t in n.targets)
+        and _calls(n.value, "_is_e8m0_blockscale")
+        for n in ast.walk(init)
+    )
+    sets = {
+        t.attr: n.value
+        for n in ast.walk(_method("KimiRMSNormGated", "__init__"))
+        if isinstance(n, ast.Assign)
+        for t in n.targets
+        if isinstance(t, ast.Attribute)
+    }
+    assert isinstance(sets["e8m0_scale"], ast.Name)
+    assert sets["e8m0_scale"].id == "e8m0_scale"
+    (call,) = _calls(_method("KimiRMSNormGated", "forward"), "rmsnorm_gated")
+    assert _is_self_attr(_keyword(call, "e8m0_scale"), "e8m0_scale")
+
+
+@pytest.mark.parametrize("live, takes_gluon", [("gfx950", False), ("gfx1250", True)])
+def test_kda_o_norm_gluon_follows_the_live_gpu(monkeypatch, live, takes_gluon):
+    chip_info = types.ModuleType("aiter.jit.utils.chip_info")
+    chip_info.get_gfx_runtime = lambda: live
+    monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip_info)
+    package = types.ModuleType("atom.model_ops.kimi_k3")
+    package.rmsnorm_gated_gluon = gluon = object()
+    monkeypatch.setitem(sys.modules, "atom.model_ops.kimi_k3", package)
+    activations._onorm_gluon_module.cache_clear()
+    try:
+        assert activations._onorm_gluon_module() is (gluon if takes_gluon else None)
+    finally:
+        activations._onorm_gluon_module.cache_clear()
+
+
+def test_kda_o_norm_fuses_for_an_e8m0_o_proj_with_128_wide_heads():
+    init = _method("KimiKDAAttention", "__init__")
+    assigned = {
+        t.id: n.value
+        for n in ast.walk(init)
+        if isinstance(n, ast.Assign)
+        for t in n.targets
+        if isinstance(t, ast.Name)
+    }
+    # o_e8m0: an E8M0 o_proj, and a head is one 128-wide quant group
+    o_e8m0 = assigned["o_e8m0"]
+    assert _calls(o_e8m0, "_is_e8m0_blockscale")
+    assert any(
+        isinstance(n, ast.Compare)
+        and _is_self_attr(n.left, "head_dim")
+        and isinstance(n.ops[0], ast.Eq)
+        and getattr(n.comparators[0], "value", None) == 128
+        for n in ast.walk(o_e8m0)
+    )
+    # the norm fuses for it, beside per-token FP8
+    fuses = assigned["o_norm_fuses_quant"]
+    assert any(
+        isinstance(n, ast.BoolOp)
+        and isinstance(n.op, ast.Or)
+        and any(isinstance(v, ast.Name) and v.id == "o_e8m0" for v in n.values)
+        for n in ast.walk(fuses)
+    )
+    (norm,) = _calls(init, "KimiRMSNormGated")
+    for kw in ("quant_type", "quant_dtype"):
+        test = _keyword(norm, kw)
+        assert isinstance(test, ast.IfExp)
+        assert isinstance(test.test, ast.Name)
+        assert test.test.id == "o_norm_fuses_quant"
+
+
+# plugin mode: another import's QuantType member, equal only by value
+def test_kda_o_norm_per_token_dispatches_a_foreign_quant_type_by_value(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        activations,
+        "_rmsnorm_gated_per_token_quant",
+        lambda x, w, g, eps, dtype: calls.append("per_token"),
+    )
+    foreign = SimpleNamespace(value=activations.QuantType.per_Token.value)
+    assert foreign != activations.QuantType.per_Token
+    x = torch.zeros(2, 3, 128)
+    activations.rmsnorm_gated(
+        x,
+        torch.ones(128),
+        x,
+        1e-6,
+        quant_type=foreign,
+        quant_dtype=activations.dtypes.fp8,
+    )
+    assert calls == ["per_token"]
+
+
+def test_kda_o_norm_e8m0_dispatches_a_foreign_quant_type_by_value(monkeypatch):
+    calls = []
+    x, gate, weight = torch.zeros(2, 3, 128), torch.zeros(2, 3, 128), torch.ones(128)
+
+    def gluon_norm(x_, w, g, eps, dtype, transpose):
+        assert x_ is x and w is weight and g is gate
+        assert eps == 1e-6 and dtype == activations.dtypes.fp8
+        calls.append("gluon")
+
+    gluon = SimpleNamespace(rmsnorm_gated_e8m0=gluon_norm)
+    monkeypatch.setattr(activations, "_onorm_gluon_module", lambda: gluon)
+    foreign = SimpleNamespace(value=activations.QuantType.per_1x128.value)
+    assert foreign != activations.QuantType.per_1x128
+    activations.rmsnorm_gated(
+        x,
+        weight,
+        gate,
+        1e-6,
+        quant_type=foreign,
+        quant_dtype=activations.dtypes.fp8,
+        e8m0_scale=True,
+    )
+    assert calls == ["gluon"]
+
+
+# a 0-token step (a dummy run) on the unfused path: empty outputs, no launch
+def test_kda_o_norm_e8m0_takes_zero_tokens(monkeypatch):
+    monkeypatch.setattr(activations, "_onorm_gluon_module", lambda: None)
+    x = torch.zeros(0, 3, 128)
+    q, s = activations.rmsnorm_gated(
+        x,
+        torch.ones(128),
+        x,
+        1e-6,
+        quant_type=activations.QuantType.per_1x128,
+        quant_dtype=activations.dtypes.fp8,
+        e8m0_scale=True,
+    )
+    assert tuple(q.shape) == (0, 3 * 128) and tuple(s.shape) == (0, 3)
+
+
+# KimiRMSNormGated binds the E8M0 scale's layout at init (column-major for a
+# preshuffled o_proj) and hands it to rmsnorm_gated
+@pytest.mark.parametrize("preshuffle", [True, False])
+@pytest.mark.parametrize("e8m0_scale", [True, False])
+def test_kda_o_norm_binds_the_e8m0_scale_layout(monkeypatch, e8m0_scale, preshuffle):
+    monkeypatch.setattr(
+        kimi,
+        "envs",
+        types.SimpleNamespace(ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE=preshuffle),
+    )
+    norm = kimi.KimiRMSNormGated(128, 1e-6, e8m0_scale=e8m0_scale)
+    assert norm.transpose_scale == (e8m0_scale and preshuffle)
+    calls = []
+    # forward imports it from the package at call time
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_ops.kimi_k3",
+        types.SimpleNamespace(rmsnorm_gated=lambda *a, **kw: calls.append(kw)),
+    )
+    x = torch.zeros(2, 3, 128)
+    norm(x, x)
+    assert calls[0]["e8m0_scale"] == e8m0_scale
+    assert calls[0]["transpose_scale"] == norm.transpose_scale
+
+
+# per_1x128 FP8 without e8m0_scale (FP32 scales) is no fused scheme: it asserts,
+# rather than writing E8M0 bytes, and launches nothing
+def test_kda_o_norm_per_1x128_without_e8m0_asserts(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        activations, "_onorm_gluon_module", lambda: calls.append("gluon")
+    )
+    monkeypatch.setattr(
+        activations,
+        "_rmsnorm_gated_per_token_quant",
+        lambda *a: calls.append("per_token"),
+    )
+    x = torch.zeros(2, 3, 128)
+    with pytest.raises(AssertionError):
+        activations.rmsnorm_gated(
+            x,
+            torch.ones(128),
+            x,
+            1e-6,
+            quant_type=activations.QuantType.per_1x128,
+            quant_dtype=activations.dtypes.fp8,
+        )
+    assert calls == []

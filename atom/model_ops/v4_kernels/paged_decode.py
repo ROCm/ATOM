@@ -54,6 +54,8 @@ import os
 import torch
 import triton
 import triton.language as tl
+from aiter.jit.utils.asm_guard import is_gfx1250_asm_supported
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.triton.attention.pa_decode_sparse import pa_decode_sparse
 from aiter.ops.triton.utils.device_info import get_num_sms
@@ -1238,7 +1240,8 @@ def sparse_attn_v4_paged_decode(
             and q_packed_in is not None
             and q_packed_in.shape[1] == 128
             and empty_kv_indptr is not None
-            and get_gfx() == "gfx1250"
+            and is_gfx1250_family(get_gfx())
+            and is_gfx1250_asm_supported()
         ):
             return _sparse_attn_v4_paged_decode_prefill_asm(
                 unified_kv,
@@ -1290,7 +1293,7 @@ def sparse_attn_v4_paged_decode(
             out=out,
         )
     gfx = get_gfx()
-    if gfx == "gfx1250" or gfx.startswith("gfx94"):
+    if is_gfx1250_family(gfx) or gfx.startswith("gfx94"):
         return pa_decode_sparse(
             q,
             unified_kv,

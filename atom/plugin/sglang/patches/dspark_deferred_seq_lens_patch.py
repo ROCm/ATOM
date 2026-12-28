@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""DeepSeek-V4.1 DSpark on the ATOM plugin under SGLang 0.5.22's overlap
+"""DeepSeek-V4.1 DSpark on the ATOM plugin under SGLang 0.5.23's overlap
 schedule: resolve a decode round's host ``seq_lens`` after its draft block is
 launched instead of before.
 
@@ -62,7 +62,7 @@ other batch takes anyway, so no code stays alive for the switch alone. Shape
 guard: the function shapes checked below; where they differ, and under
 SGLang's CI consume-once asserts or forward-pass metrics (which read the host
 lengths at the forward), upstream's resolve stays and one line logs why. The
-plugin runs on SGLang 0.5.22 only (`sglang_version_guard` refuses any other at
+plugin runs on SGLang 0.5.23 only (`sglang_version_guard` refuses any other at
 launch, before this installs).
 """
 
@@ -286,10 +286,13 @@ def install_dspark_deferred_seq_lens_patch() -> bool:
     original_resolve = future_map_cls.resolve_seq_lens_cpu
 
     @wraps(original_resolve)
-    def resolve_seq_lens_cpu(self, batch):
-        if _is_v41_dspark_decode(self, batch):
+    def resolve_seq_lens_cpu(self, batch, *args, **kwargs):
+        # SGLang 0.5.23 added `stream_ordered` (the scheduler passes True on HIP
+        # when needs_cpu_seq_lens is False). Forward every extra argument to
+        # upstream; only the plain one-argument call can be deferred.
+        if not args and not kwargs and _is_v41_dspark_decode(self, batch):
             return resolve_seq_lens_deferred(self, batch)
-        return original_resolve(self, batch)
+        return original_resolve(self, batch, *args, **kwargs)
 
     def _late(original):
         # `run_non_compact`: the verify staging takes the copy
