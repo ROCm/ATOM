@@ -2249,6 +2249,22 @@ class UmbpL1Pool(KVBlockPool):
             self._ask_executor.shutdown(wait=False, cancel_futures=True)
 
 
+class _ServerOrdinals:
+    """The L1 client for a process that sees only its own GPUs: `attach` names
+    the GPU by its place in the UMBP server's list."""
+
+    def __init__(self, client, offset: int) -> None:
+        self._client, self._offset = client, offset
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def attach(self, pool_id, group, device, *args, **kwargs):
+        return self._client.attach(
+            pool_id, group, device + self._offset, *args, **kwargs
+        )
+
+
 class UmbpPoolMemory(KVPoolMemory):
     """Adapt the runner's KV allocation and `[P, N)` layout to UMBP.
 
@@ -2279,11 +2295,6 @@ class UmbpPoolMemory(KVPoolMemory):
         num_parts: int = 1,
         layout: str = "partitioned",
     ):
-        if transport == "fabric" and device_offset:
-            raise ValueError(
-                "UMBP FABRIC requires device_offset=0: the worker and L1 "
-                "service must use the same GPU ordering"
-            )
         self._client = client
         self.pool_id = pool_id
         self.group = group
@@ -2297,7 +2308,8 @@ class UmbpPoolMemory(KVPoolMemory):
         if transport == "fabric":
             NativeL1Memory, _ = _load_native_l1_helpers()
             kwargs = {"part": part, "num_parts": num_parts} if num_parts > 1 else {}
-            self._native_memory = NativeL1Memory(client, pool_id, group, **kwargs)
+            native = _ServerOrdinals(client, device_offset) if device_offset else client
+            self._native_memory = NativeL1Memory(native, pool_id, group, **kwargs)
         self._device = None
         # Where UMBP's part was adopted from; None until `bind_layout`.
         self._mapped_base: int | None = None

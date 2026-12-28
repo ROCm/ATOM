@@ -19,11 +19,34 @@ from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 ADDRESS = "unix:///unused-umbp-l1.sock"
 
 
-def test_fabric_rejects_a_different_service_gpu_order():
-    with pytest.raises(ValueError, match="device_offset=0"):
-        UmbpPoolMemory(
-            Mock(), "owner", "group", 1.0, device_offset=1, transport="fabric"
-        )
+def test_fabric_attach_names_the_gpu_by_its_place_in_the_servers_list(monkeypatch):
+    """A second engine on one server: it sees one GPU (ordinal 0), which is the
+    server's third. Export stays on its own ordinal; detach and layout pass."""
+    seen = []
+    constructor = Mock(
+        side_effect=lambda client, *a, **k: seen.append(client) or Mock()
+    )
+    monkeypatch.setattr(
+        umbp_pool, "_load_native_l1_helpers", lambda: (constructor, Mock())
+    )
+    client = Mock()
+    UmbpPoolMemory(
+        client, "t:p2:dp0:tp0", "g", 1.0, device_offset=2, transport="fabric"
+    )
+    UmbpPoolMemory(client, "t:p:dp1:tp0", "g", 1.0, transport="fabric")
+    assert seen[1] is client
+    seen[0].attach(
+        "t:p2:dp0:tp0", "g", 0, 4096, external_handle=b"h", external_offset=0
+    )
+    client.attach.assert_called_once_with(
+        "t:p2:dp0:tp0", "g", 2, 4096, external_handle=b"h", external_offset=0
+    )
+    seen[0].bind_layout("t:p2:dp0:tp0", 8, [(0, 64)], identities=["a"])
+    client.bind_layout.assert_called_once_with(
+        "t:p2:dp0:tp0", 8, [(0, 64)], identities=["a"]
+    )
+    seen[0].detach("t:p2:dp0:tp0")
+    client.detach.assert_called_once_with("t:p2:dp0:tp0")
 
 
 def transfer(**extra):
