@@ -25,6 +25,7 @@ from atom.models.deepseek_v41.mono import (
     dispatch,
     draft_ctx_launch,
     engram_launch,
+    runner_aot,
 )
 from atom.models.deepseek_v41.mono import config as mono_config
 from atom.models.deepseek_v41.mono import runner as mono_runner
@@ -302,7 +303,7 @@ def test_plugin_mode_is_refused(native, monkeypatch):
 
 # the deployment's plan as ``step_supported`` reads it: its widest step, DP
 # attention's ranks (``build_plan.StepPlan``)
-_PLAN = SimpleNamespace(max_rows=48, dp=1)
+_PLAN = SimpleNamespace(max_rows=48, tp=4, dp=1)
 
 
 def _context(monkeypatch, *, prefill=False, ubatch=None, **step_fields):
@@ -485,10 +486,17 @@ def test_refused_deployment_is_not_wrapped(native, monkeypatch):
     builder = SimpleNamespace(model_runner=SimpleNamespace(forward_vars=staged))
     # the deployment's plan, made once at install (``runner.target_plan``)
     monkeypatch.setattr(dispatch, "target_plan", lambda *a: _PLAN)
+    # the runners' preloader, started at install over that plan
+    start = Mock(return_value=object())
+    monkeypatch.setattr(runner_aot, "start", start)
+    config = _atom_config()
     wrapped = dispatch.install_mono_decode(
-        model, _atom_config(), None, metadata_builder=builder
+        model, config, None, metadata_builder=builder
     )
     assert isinstance(wrapped, dispatch.MonoDecodeModel)
+    start.assert_called_once()
+    assert start.call_args.args[0] is config
+    assert [runner[0] for runner in start.call_args.args[1]] == [_PLAN]
     # attributes the runner never overrides pass through to the wrapped model
     assert wrapped.in_features == 2
 
