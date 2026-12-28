@@ -797,21 +797,23 @@ def test_pp_a_stage_that_does_not_answer_is_asked_again(pp):
     pp.assert_reclaimed(seq)
 
 
-def test_pp_a_later_stage_behind_the_abort_answers_once_its_save_came(pp, monkeypatch):
-    """Stage 1 runs a step behind: stage 0 retires the aborted source before
-    stage 1 took its save. Stage 1 answers only once it holds the source, so
-    its save cannot make it serve pages stage 0 freed."""
+@pytest.mark.parametrize("how", ["abort", "release"])
+def test_pp_a_later_stage_behind_stage_0_never_takes_a_freed_source(
+    pp, monkeypatch, how
+):
+    """Stage 1 runs behind: stage 0 frees the source (on the abort, or on
+    decode's releases) before stage 1 took its save. Stage 1 lets it go at
+    once, and its save that comes later does not take it."""
     pp.stage1_behind = True
     seq = pp.finish_prefill()
-    assert pp.sched.abort_request(seq.id) is True
-    pp.dispatch()
-    pp.poll()
-    pp.assert_held(seq)  # no answer from stage 1 yet
-    pp.catch_up()  # its save, then the abort's step
-    pp.advance(mc.PP_RETIRE_ASK_INTERVAL_S)
-    pp.poll()
+    if how == "abort":
+        assert pp.sched.abort_request(seq.id) is True
+        pp.dispatch()
+    else:
+        pp.worker._record_release(seq.id, 1)
     pp.poll()
     pp.assert_reclaimed(seq)
+    pp.catch_up()  # its save, then the later steps
     pp.assert_forgotten()
     assert _served_by(pp, monkeypatch, seq) == []
 
@@ -892,6 +894,13 @@ def test_pp_a_reissued_id_is_reclaimed_like_a_new_one(pp, monkeypatch, how):
     pp.worker._record_release(seq.id, 1)
     pp.poll()
     pp.assert_reclaimed(seq)
+    # An id comes round only after 2**24 requests, long after the ids each
+    # stage let go have moved past it: here one more source with a cap of 1.
+    monkeypatch.setattr(mc, "RETIRED_SEND_LIMIT", 1)
+    other = pp.finish_prefill()
+    pp.worker._record_release(other.id, 1)
+    pp.poll()
+    pp.assert_reclaimed(other)
 
     pp.worker.start_load_kv(save)  # the later request's save under the id
     pp.stage1.start_load_kv(save)
@@ -1030,13 +1039,22 @@ def test_pp_a_lost_answer_is_sent_again(pp, monkeypatch):
     pp.poll()
     assert failed
     pp.assert_held(seq)
-    pp.advance(mc.PP_RETIRE_ASK_INTERVAL_S)
-    pp.poll()  # asked again: stage 1 let it go already, so this gets no answer
-    pp.assert_held(seq)
     pp.stage1._resend_stage_messages()  # its write listener's next loop
     pp.poll()
     pp.assert_reclaimed(seq)
     pp.assert_forgotten()
+
+
+def test_pp_a_stage_asked_again_answers_again(pp, monkeypatch):
+    seq = pp.finish_prefill()
+    _fail_once(pp, monkeypatch, pp.stage1, mc.MSG_SOURCE_RETIRED)
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    pp.stage1._unpulled.outbox.clear()  # lost for good
+    pp.advance(mc.PP_RETIRE_ASK_INTERVAL_S)
+    pp.poll()
+    pp.poll()
+    pp.assert_reclaimed(seq)
 
 
 def test_pp_a_lost_release_notice_is_sent_again(pp, monkeypatch):

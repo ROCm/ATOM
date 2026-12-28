@@ -2442,6 +2442,10 @@ class MooncakeConnector(KVConnectorBase):
         state = self._unpulled
         with self._completed_prefills_cv:
             for transfer_id in transfer_ids:
+                if transfer_id in state.retired:
+                    # A later stage's own save, behind stage 0's word that the
+                    # source is freed (`_on_retire_source`): it is not held.
+                    continue
                 state.held.add(transfer_id)
                 if self.pp_rank == 0:
                     state.idle_since[transfer_id] = now
@@ -2498,19 +2502,16 @@ class MooncakeConnector(KVConnectorBase):
             self._send_to_stage(pp_rank, parts)
 
     def _on_retire_source(self, transfer_id: TransferId, answer: bool = True) -> None:
-        """A later PP stage: stage 0 frees ``transfer_id``. Stop holding it, so
-        its write requests are refused from now on, and answer once no write
-        of it runs here. A source whose save has not reached this stage yet
-        (stage 0 retires an aborted source at once, and this stage may run a
-        step behind) gets no answer: stage 0 asks again, and the save will
-        have come by then. A source already let go gets none either: its
-        answer was sent (`_send_to_stage` sends it again if that raised)."""
+        """A later PP stage: stage 0 frees ``transfer_id``. Let it go, so its
+        write requests are refused from now on, and answer once no write of
+        it runs here. A source whose save has not reached this stage yet (this
+        stage may run behind stage 0) is let go too, so that save does not
+        take it (`_await_release`); no write of it can run here."""
         state = self._unpulled
         with self._completed_prefills_lock:
-            if transfer_id not in state.held:
-                return
+            held = transfer_id in state.held
             state.let_go(transfer_id, time.monotonic())
-            if answer and state.active.get(transfer_id):
+            if held and answer and state.active.get(transfer_id):
                 state.answer_when_idle.add(transfer_id)
                 return
         if answer:
