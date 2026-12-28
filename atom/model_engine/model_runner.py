@@ -1016,7 +1016,8 @@ class ModelRunner:
     # Set with the cap of an eager server (`cap_torch_allocator`).
     torch_early_limit: int | None = None
     # Last PP stage under the IPC boundary: return before the sampled ids
-    # reach the host, once the stage loop asks (`set_pp_async_out`).
+    # reach the host, once the stage loop asks and unless a drafter needs the
+    # step's end (`set_pp_async_out`).
     _pp_last_async_out = False
     # A deferred P/D producer with state transfer slots: each final chunk's
     # forward by request (None otherwise), and the side stream its state copy
@@ -4537,12 +4538,14 @@ class ModelRunner:
         self.forward_done_event.record(
             None if self._served is None else self._served.output_stream
         )
-        if (
-            self._pp_last_async_out
-            and not need_logprobs
-            and constraints is None
-            and not hasattr(self, "drafter")
-        ):
+        if self._pp_last_async_out and not need_logprobs and constraints is None:
+            if hasattr(self, "drafter"):
+                # It wrote its context behind the forward and proposes nothing:
+                # what is left of its step reads no sampled id. Before the ids'
+                # copy, so that a reported batch has committed too.
+                self._draft_or_commit(
+                    batch, hidden_states, None, num_reject_tokens, anchors
+                )
             return self._defer_pp_last_output(batch, sampled_tokens)
         # The ids about to leave must belong to a step the model still stands behind (a step that timed out raises here).
         if self._settle_outputs is not None:
@@ -4646,8 +4649,26 @@ class ModelRunner:
         return PP_OUTPUT_PENDING
 
     def set_pp_async_out(self) -> bool:
-        """The last stage's engine loop runs: defer sampled ids from now on."""
-        self._pp_last_async_out = True
+        """The last stage's engine loop runs: defer sampled ids from now on.
+
+        With a drafter only on a P/D producer that skips propose
+        (`Drafter.context_kv_only`), where ATOM_PP_LAST_STAGE_AHEAD asks for it:
+        nothing there reads the ids on the host. A drafter that proposes sends
+        its drafts to the head with the ids, at the end of their step.
+        """
+        drafter = getattr(self, "drafter", None)
+        if drafter is None:
+            self._pp_last_async_out = True
+        elif envs.ATOM_PP_LAST_STAGE_AHEAD:
+            self._pp_last_async_out = drafter.context_kv_only
+            logger.info(
+                "ATOM_PP_LAST_STAGE_AHEAD: the last stage "
+                + (
+                    "launches a batch before it reads the ids of the one before"
+                    if drafter.context_kv_only
+                    else "still waits for each batch, its drafter proposes tokens"
+                )
+            )
         return True
 
     def pp_collect_output(self) -> ScheduledBatchOutput:

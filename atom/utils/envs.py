@@ -2271,6 +2271,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_LAUNCH_LEAD": lambda: (
         _optional_int_env("ATOM_PP_LAUNCH_LEAD", min_value=0) or 0
     ),
+    # The last pipeline stage launches a batch before it reads back the sampled ids
+    # of the one before, also with a drafter that only writes context K/V
+    # (`ModelRunner.set_pp_async_out`). Over the IPC boundary below, where a last
+    # stage without a drafter always does. Default off.
+    "ATOM_PP_LAST_STAGE_AHEAD": lambda: _flag_env("ATOM_PP_LAST_STAGE_AHEAD"),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",
