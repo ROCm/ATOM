@@ -19,7 +19,7 @@
 #define SGPR_GAP "s_nop 4\n\t"
 #include "topk_select.h"
 #ifndef EXPECT
-#define EXPECT 32    // of a row's K best keys, those in the sample its threshold is guessed from
+#define EXPECT 48    // of a row's K best keys, those in the sample its threshold is guessed from
 #endif
 #ifndef SAMPLES
 #define SAMPLES 16384  // keys in a request's sample, at most
@@ -224,7 +224,7 @@ D_ void ask_step(Step& x, v4i rk, v4i rs, uint32_t v16, uint32_t v4, uint32_t kv
 D_ void step_landed(Step& x) { sfor<0, 2>([&](auto j) { landed(x.k[j][0]); landed(x.k[j][1]); }); landed(x.s); }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- threshold
-// Of the sample's logits a lane computes for a pair of rows it keeps the largest, in order: 32 lanes a row. The threshold is the 63rd best of all or so, two a lane.
+// Of the sample's logits a lane computes for a pair of rows it keeps the largest, in order: 32 lanes a row. The threshold is the 85th best of all or so, not three a lane.
 constexpr int KEEP = 4, MERGED = 6;  // values a lane keeps in a task, and of all tasks of a block
 #define DOWN(I, J) "v_med3_f32 %" J ", %" I ", %" J ", %[v]\n\t"  // place J of the ordered list once v is in: v ranks among places I and J, or passes them by
 D_ void insert(float (&a)[4], float v) { asm volatile(DOWN("2", "3") DOWN("1", "2") DOWN("0", "1") "v_max_f32_e32 %0, %0, %[v]" : "+v"(a[0]), "+v"(a[1]), "+v"(a[2]), "+v"(a[3]) : [v] "v"(v)); }

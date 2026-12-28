@@ -32,15 +32,17 @@ BLOCK_ROWS = 8
 MIN_ROWS, MIN_WORK = 128, 3 << 25
 # Entries of the list two rows share.
 LIST_ENTRIES = 12288
-# The sample that gives a threshold holds 32 of a row's best keys, one key in
-# topk / 32: with a smaller topk it would cost what the scan does.
+# The sample that gives a threshold holds 48 of a row's best keys, one key in
+# topk / 48: with a smaller topk it would cost what the scan does.
 MIN_TOPK, MAX_TOPK = 512, 2048
 MAX_REQUESTS = 64  # a lane each
 _PAIRS = BLOCK_ROWS // 2  # lists of a block
 _VECTORS = 4  # of 128 six-bit values and four scales, a row's linear term
-# The sample that gives a request's rows their thresholds: a key in topk / 32, in groups
+# The sample that gives a request's rows their thresholds: a key in topk / 48, in groups
 # of 64 with their scales, cut into tasks so that every place of a wave gets about three.
-_SAMPLED_BEST, _SAMPLE_GROUPS = 32, 256
+# Rows of a request are alike and share its luck, so a list must hold what a bad sample
+# lets through for all of them: a mean of 7,300 entries, with a spread of 680.
+_SAMPLED_BEST, _SAMPLE_GROUPS = 48, 256
 _SAMPLE_TASKS, _TASK_GROUPS = 3, (6, 32)
 _WORKERS, _RETRY_GROUPS = 2048, 256
 _KERNELS = ("prepare", "threshold", "scan", "final", "retry")
