@@ -999,7 +999,7 @@ def _pp_stage_step(method):
 
     @wraps(method)
     def wrapped(self, batch, *args, **kwargs):
-        metrics = getattr(self, "pp_stage_metrics", None)
+        metrics = self.pp_stage_metrics
         if metrics is None:
             return method(self, batch, *args, **kwargs)
         metrics.step_begin(batch)
@@ -1016,7 +1016,7 @@ def _pp_stage_part(part):
     def decorate(method):
         @wraps(method)
         def wrapped(self, *args, **kwargs):
-            metrics = getattr(self, "pp_stage_metrics", None)
+            metrics = self.pp_stage_metrics
             if metrics is None:
                 return method(self, *args, **kwargs)
             with metrics.timed(part):
@@ -1081,6 +1081,9 @@ class ModelRunner:
     # head output; whether this step deferred the previous verify's status
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
+    # A PP stage's step time by part (`PPStageMetrics.for_runner`), None through
+    # the warmup of `__init__`.
+    pp_stage_metrics: PPStageMetrics | None = None
     spec_status_deferred = False
     # ``StepOverrideModel`` state bound once at init; class defaults keep a runner built without ``__init__`` (tests)
     # safe: no step override, no step preparation hook, no served step, no output settle.
@@ -1396,7 +1399,6 @@ class ModelRunner:
         # Install after initialization warmup, which is not request traffic.
         # Graph capture runs later via RPC and bypasses run_model, so its
         # timing decorator does not run during capture.
-        engine_role = worker_engine_role(config)
         timing_event = (
             (lambda: torch.cuda.Event(enable_timing=True))
             if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER
@@ -1409,18 +1411,12 @@ class ModelRunner:
                 dp_rank=config.parallel_config.data_parallel_rank,
                 pp_rank=config.parallel_config.pipeline_parallel_rank,
                 tp_rank=self.rank,
-                engine_role=engine_role,
+                engine_role=worker_engine_role(config),
             )
-        # A PP stage's step time by part, on its TP rank 0; device parts need
-        # the timer. PP runs eager, so no mark lands in a captured graph.
-        self.pp_stage_metrics = None
-        if config.pipeline_parallel_size > 1 and self.rank == 0:
-            self.pp_stage_metrics = PPStageMetrics(
-                config.parallel_config.pipeline_parallel_rank,
-                timing_event,
-                dp_rank=config.parallel_config.data_parallel_rank,
-                engine_role=engine_role,
-            )
+        # PP runs eager, so no mark lands in a captured graph.
+        self.pp_stage_metrics = PPStageMetrics.for_runner(
+            config, self.rank, timing_event
+        )
 
     def _init_dp_argmax_head(self):
         """Under `ATOM_DP_LM_HEAD_MODE=argmax`, check for the model's one
@@ -4119,7 +4115,7 @@ class ModelRunner:
                 pp_metrics = None
                 if pp_enabled:
                     self._setup_pp_shared_indexer()
-                    pp_metrics = getattr(self, "pp_stage_metrics", None)
+                    pp_metrics = self.pp_stage_metrics
 
                 intermediate_tensors = recv_aux = None
                 if pp_enabled and not pp_group.is_first_rank:
@@ -4786,7 +4782,7 @@ class ModelRunner:
     def pp_collect_output(self) -> ScheduledBatchOutput:
         """The oldest deferred last-stage output, once its copy has landed."""
         req_ids, cpu, done, errors = self._pp_pending_out.pop(0)
-        metrics = getattr(self, "pp_stage_metrics", None)
+        metrics = self.pp_stage_metrics
         with metrics.timed("out_wait") if metrics is not None else nullcontext():
             done.synchronize()
         bs = len(req_ids)

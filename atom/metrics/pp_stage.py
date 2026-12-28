@@ -119,6 +119,20 @@ class PPStageMetrics:
         self._pending = deque()
         self._free = []
 
+    @classmethod
+    def for_runner(cls, config, tp_rank, event_factory, **kwargs):
+        """A runner's metrics on TP rank 0 of a pipeline stage, else None."""
+        if config.pipeline_parallel_size <= 1 or tp_rank != 0:
+            return None
+        parallel_config = config.parallel_config
+        return cls(
+            parallel_config.pipeline_parallel_rank,
+            event_factory,
+            dp_rank=parallel_config.data_parallel_rank,
+            engine_role=worker_engine_role(config),
+            **kwargs,
+        )
+
     def step_begin(self, batch) -> None:
         self.poll()
         if self._events is not None:

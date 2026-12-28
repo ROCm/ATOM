@@ -147,6 +147,7 @@ def _run(
             tick=-1,
             events=[],
             gate_charge_stops=[],
+            idle_gate_charge_stops=[],
             pending=[],
             _report_backlog=False,
             _idle_when_blocked=False,
@@ -295,9 +296,9 @@ def _run(
             block_manager=SimpleNamespace(
                 complete_previous_checkpoint_batch=lambda: None
             ),
-            stop_charging_admission_gates=lambda e=engine: e.gate_charge_stops.append(
-                e.tick
-            ),
+            stop_charging_admission_gates=lambda unless_waiting=False, e=engine: (
+                e.idle_gate_charge_stops if unless_waiting else e.gate_charge_stops
+            ).append(e.tick),
             publish_kv_events=lambda: None,
             shutdown_kv_events=lambda e=engine: setattr(e, "cleaned", True),
             close_kv_connector=lambda: None,
@@ -489,6 +490,9 @@ def test_idle_then_new_work_restarts_with_a_sync():
     for engine in engines:
         assert ("state", 4) in engine.events and ("forward", 4) in engine.events
         assert ("state", 20) in engine.events and ("forward", 20) in engine.events
+        # Idle rounds run no pass: each settles the gates, the working ones do not.
+        assert {0, 3, 12, 19} <= set(engine.idle_gate_charge_stops)
+        assert not {4, 9, 20, 23} & set(engine.idle_gate_charge_stops)
 
 
 def test_shutdown_drains_existing_work_with_sync_on_every_remaining_round():

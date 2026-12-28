@@ -327,6 +327,7 @@ def test_budget_and_serving_prime_the_same_sequence(
         pool_plan=SimpleNamespace(paged_entries=1024),
         warmup_max_tokens=lambda: 64,
         gpu_forward_metrics=None,
+        pp_stage_metrics=None,
         tokenID_processor=SimpleNamespace(clean=clean, is_pd_producer=False),
         attn_metadata_builder=SimpleNamespace(
             temporary_profile_cache=temporary_pool,

@@ -155,6 +155,66 @@ def test_worker_engine_role(rapidserve, decode, role):
     assert worker_engine_role(config) == role
 
 
+def _config(pp_size, pp_rank=1):
+    return SimpleNamespace(
+        pipeline_parallel_size=pp_size,
+        tensor_parallel_size=1,
+        enable_rapidserve=False,
+        kv_transfer_config={},
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_rank=pp_rank,
+            data_parallel_rank=3,
+            pp_meta_addrs=[],
+            pp_token_addr="",
+        ),
+    )
+
+
+def test_a_pp_stages_tp_rank_0_alone_builds_runner_metrics():
+    registry = CollectorRegistry()
+    build = PPStageMetrics.for_runner
+    assert build(_config(1), 0, None, registry=registry) is None
+    assert build(_config(2), 1, None, registry=registry) is None
+    assert values(registry) == {}
+    assert build(_config(2), 0, None, registry=registry) is not None
+    labels = [s.labels for f in registry.collect() for s in f.samples]
+    assert {(x["pp_rank"], x["dp_rank"], x["engine_role"]) for x in labels} == {
+        ("1", "3", "default")
+    }
+
+
+def test_the_runners_poll_reads_the_last_forwards_device_parts():
+    gpu = FakeGpu(0.0, 1.0, 3.0)
+    metrics, clock, registry = stage_metrics(gpu=gpu)
+    run_step(metrics, clock, [0.0] * 5)
+    assert values(registry)["gpu_forward"] == 0.0
+    gpu.reached = 3.0
+    runner = SimpleNamespace(gpu_forward_metrics=None, pp_stage_metrics=metrics)
+    runner_module.ModelRunner.poll_forward_metrics(runner)
+    assert values(registry)["gpu_forward"] == 2.0
+
+
+@pytest.mark.parametrize("pp_rank", [0, 1])
+def test_a_downstream_stages_engine_core_builds_loop_metrics(monkeypatch, pp_rank):
+    def engine_core_init(self, config, input_address, output_address):
+        self.label = "pp"
+        self.scheduler = SimpleNamespace(
+            block_manager=SimpleNamespace(enable_prefix_caching=False)
+        )
+
+    built = []
+    core = pp_core_module.PPEngineCoreProc
+    monkeypatch.setenv("ATOM_PP_IPC", "0")
+    monkeypatch.setattr(core.__bases__[0], "__init__", engine_core_init)
+    monkeypatch.setattr(pp_core_module, "PPStageTransport", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pp_core_module, "PPLoopMetrics", lambda *a, **k: built.append((a, k)) or "loop"
+    )
+    stage = core(_config(2, pp_rank), "in", "out")
+    assert stage.pp_loop_metrics == (None if pp_rank == 0 else "loop")
+    assert built == [((1,), {"dp_rank": 3, "engine_role": "default"})] * pp_rank
+
+
 def test_a_middle_stage_splits_its_forward_into_host_parts():
     metrics, clock, registry = stage_metrics()
     run_step(metrics, clock, (1.0, 3.0, 0.5, 1.5, 0.25))
@@ -452,7 +512,8 @@ def test_connector_dispatch_is_a_runner_part(monkeypatch):
     monkeypatch.setattr(runner_module, "get_kvconnector", lambda: connector)
     runner = SimpleNamespace(pp_stage_metrics=metrics)
     runner_module.ModelRunner.process_kvconnector_output(runner, object())
-    runner_module.ModelRunner.process_kvconnector_output(SimpleNamespace(), object())
+    runner.pp_stage_metrics = None
+    runner_module.ModelRunner.process_kvconnector_output(runner, object())
     assert values(registry)["connector"] == 0.25
 
 

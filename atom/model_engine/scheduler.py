@@ -3197,12 +3197,15 @@ class Scheduler:
         """`deferred_free_blocks` by the connector leg holding each request;
         one leg each, so the counts sum to the set's size."""
         counts = dict.fromkeys(DEFERRED_FREE_LEGS, 0)
-        legs_of = getattr(self.kv_connector, "deferring_legs", None)
         for seq in self.deferred_free_blocks.values():
             if getattr(seq, "_awaiting_aborted_load_cleanup", False):
                 counts["load"] += 1
                 continue
-            legs = legs_of(seq) if callable(legs_of) else ()
+            legs = (
+                self.kv_connector.deferring_legs(seq)
+                if self.kv_connector is not None
+                else ()
+            )
             send, save = "send" in legs, "save" in legs
             if send and save:
                 counts["send_save"] += 1
@@ -3215,13 +3218,8 @@ class Scheduler:
     def sample_deferred_legs(self, force: bool = False) -> None:
         """Charge the held requests' legs up to now and sample them again
         (`SchedulerMetrics.sample_deferred_legs`)."""
-        # Doubles built without __init__ have no metrics.
-        metrics = getattr(self, "metrics", None)
-        if metrics is None or not (
-            self.deferred_free_blocks or metrics.charging_deferred_free
-        ):
-            return
-        metrics.sample_deferred_legs(self.deferred_free_by_leg, force=force)
+        if self.deferred_free_blocks or self.metrics.charging_deferred_free:
+            self.metrics.sample_deferred_legs(self.deferred_free_by_leg, force=force)
 
     def _save_abandon_timeout_s(self) -> float:
         """Seconds a deferred save may sit before reclamation, or 0 to disable.
@@ -4180,7 +4178,10 @@ class Scheduler:
 
         # Admission is complete; decode spends the pages protected above.
         self.block_manager.reserved_decode_blocks = 0
-        counted = self._count_admission_stop(stop_reason, set_aside_reasons)
+        # One look for a waiter left behind, before the parked loads come back.
+        behind = self._waiting_head(self.waiting)
+        counted = self._count_admission_stop(stop_reason, behind, set_aside_reasons)
+        head = self._waiting_head(prefix_waiters) or behind
         if skipped_waiting_requests:
             logger.debug(
                 "Re-adding %d skipped requests back to waiting queue.",
@@ -4191,8 +4192,7 @@ class Scheduler:
             # Keep deferred requests in arrival order while bounded lookahead
             # admits independent work without extending their deadlines.
             self.waiting.extendleft(reversed(prefix_waiters))
-        # After the re-adds, so a pass that set every waiter aside closes gates.
-        self._report_gates(self._waiting_head(), (counted, *set_aside_reasons))
+        self._report_gates(head, (counted, *set_aside_reasons))
 
         if self._num_parked_remote_kv > 0 and self._schedule_tick % 1000 == 0:
             logger.info(
@@ -4489,11 +4489,14 @@ class Scheduler:
         return "prefill_delay" if self.delay_factor > 0 else "other"
 
     def _count_admission_stop(
-        self, stop_reason: str | None, set_aside_reasons: Iterable[str]
+        self,
+        stop_reason: str | None,
+        behind: Sequence | None,
+        set_aside_reasons: Iterable[str],
     ) -> str | None:
         """One stop for a pass that leaves a request waiting: where it stopped if
-        a request still waits behind that, else the first set-aside reason."""
-        if stop_reason is None or self._waiting_head() is None:
+        a request still waits `behind` that, else the first set-aside reason."""
+        if stop_reason is None or behind is None:
             stop_reason = next(iter(set_aside_reasons), None)
         if stop_reason is not None:
             self.metrics.record_admission_stop(stop_reason)
@@ -4502,23 +4505,26 @@ class Scheduler:
     def count_pp_inflight_stop(self) -> None:
         """A PP head pass skipped at the in-flight cap: a `pp_inflight` stop if a
         request waits."""
-        head = self._waiting_head()
+        head = self._waiting_head(self.waiting)
         if head is not None:
             self.metrics.record_admission_stop("pp_inflight")
         self._report_gates(head, ("pp_inflight",))
 
-    def stop_charging_admission_gates(self) -> None:
+    def stop_charging_admission_gates(self, unless_waiting: bool = False) -> None:
         """No pass runs from here (held, idle, or waiting ended outside a pass):
-        the time until the next one is charged to no gate."""
+        the time until the next one is charged to no gate. `unless_waiting`: an
+        idle rank whose blocked request still waits keeps its gates."""
+        if unless_waiting and self._waiting_head(self.waiting) is not None:
+            return
         self.metrics.report_gates(())
 
-    def _waiting_head(self) -> Sequence | None:
-        """The first request in `waiting` still waiting for admission; a parked
+    def _waiting_head(self, seqs: Iterable[Sequence]) -> Sequence | None:
+        """The first of `seqs` still waiting for admission; a parked
         load was admitted already, and a drain's end is no gate (`_held_back`)."""
         return next(
             (
                 seq
-                for seq in self.waiting
+                for seq in seqs
                 if seq.status == SequenceStatus.WAITING and not self._held_back(seq)
             ),
             None,
@@ -8041,7 +8047,7 @@ class PrefillScheduler:
         # No-op: the decode process owns the KV connector's scheduler side.
         pass
 
-    def stop_charging_admission_gates(self) -> None:
+    def stop_charging_admission_gates(self, unless_waiting: bool = False) -> None:
         # No-op: its own loop counts no admission gates (`Scheduler`'s do).
         pass
 

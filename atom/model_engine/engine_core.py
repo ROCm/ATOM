@@ -1563,6 +1563,7 @@ class DPEngineCoreProc(EngineCore):
                     # Global, not local: a locally idle rank reaching the pair
                     # below is running a dummy for its peers, which is work.
                     self.scheduler.engine_stats.note_idle(now)
+                    self.scheduler.stop_charging_admission_gates(unless_waiting=True)
                     if self.scheduler.prefill_delayer is not None:
                         self.scheduler.prefill_delayer.notify_idle()
                     # The PAGE checkpoint copies the last batch issued complete

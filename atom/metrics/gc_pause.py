@@ -90,8 +90,8 @@ def install_gc_pause_metrics(process: str) -> GCPauseMetrics | None:
             daemon=True,
         ).start()
         gc.callbacks.append(metrics)
-    except Exception as e:  # noqa: BLE001 - never fail startup over a metric
-        logger.warning(f"{process}: GC pause metrics off: {e}")
+    except Exception:  # never fail startup over a metric
+        logger.warning(f"{process}: GC pause metrics off", exc_info=True)
         return None
     _installed = metrics
     return metrics

@@ -74,6 +74,11 @@ class TimeIntegral:
         self._keys: tuple[str, ...] = ()
         self._since: float | None = None
 
+    @property
+    def charging(self) -> bool:
+        """Whether the last report named a key, still charged until the next."""
+        return bool(self._keys)
+
     def report(self, keys: Iterable[str], now: float) -> dict[str, float]:
         """Hold `keys` from `now`; return the seconds charged to each key held
         until then."""
@@ -250,6 +255,8 @@ class SchedulerMetrics:
         """The admission gates closed now, none when no request waits; the time
         since the last report goes to each gate closed then."""
         closed = tuple(closed)
+        if not closed and not self._gate_integral.charging:
+            return
         now = time.perf_counter()
         unflushed = self._unflushed_gate_seconds
         for gate, seconds in self._gate_integral.report(closed, now).items():

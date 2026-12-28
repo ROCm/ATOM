@@ -378,7 +378,7 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
         torch.cuda.empty_cache()
         fixed = torch.cuda.memory_allocated()
         metrics = runner.gpu_forward_metrics
-        stage_metrics = getattr(runner, "pp_stage_metrics", None)
+        stage_metrics = runner.pp_stage_metrics
         runner.gpu_forward_metrics = runner.pp_stage_metrics = None
         try:
             for phase, long_context, sequence in sequences:
@@ -495,7 +495,7 @@ def warmup_mixed_cache(runner) -> bool:
         )
         return False
     metrics = runner.gpu_forward_metrics
-    stage_metrics = getattr(runner, "pp_stage_metrics", None)
+    stage_metrics = runner.pp_stage_metrics
     runner.gpu_forward_metrics = runner.pp_stage_metrics = None
     cuda = torch.cuda
     cuda.synchronize()

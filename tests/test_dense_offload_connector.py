@@ -5,6 +5,7 @@
 import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -92,6 +93,7 @@ def _arm_load(scheduler, seq, *, hbm=0, lmcache=8):
 
 def _engine_scheduler(connector):
     scheduler = Scheduler.__new__(Scheduler)
+    scheduler.metrics = MagicMock()
     scheduler._early_load = EarlyLoadState()
     scheduler.kv_connector = connector
     scheduler.finished_recving_kv_req_ids = []

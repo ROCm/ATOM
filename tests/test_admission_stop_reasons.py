@@ -482,6 +482,25 @@ def test_a_waiter_kept_behind_a_long_prompt_in_progress_is_other():
 # -- where no pass runs ----------------------------------------------------
 
 
+def test_an_idle_dp_rank_keeps_the_gate_of_a_blocked_request_only(clock):
+    """A DP rank's idle branch runs no pass: a waiter that is still blocked keeps
+    its gate, one that only a drain holds back is charged to none."""
+    sched, registry = _sched(max_num_seqs=1)
+    first = _seq(8)
+    sched.add(first)
+    _run(sched, [first])
+    sched.add(_seq(8))
+    sched.schedule()
+    clock[0] += 1.0
+    sched.stop_charging_admission_gates(unless_waiting=True)
+    clock[0] += 1.0
+    sched.admission_closed = True
+    sched.stop_charging_admission_gates(unless_waiting=True)
+    clock[0] += 300.0
+    sched.stop_charging_admission_gates()
+    assert _gates(registry) == {"max_num_seqs": 2.0}
+
+
 def test_waiting_ended_outside_a_pass_charges_the_idle_span_to_no_gate(clock):
     from aiter_stub import stubbed_aiter
 

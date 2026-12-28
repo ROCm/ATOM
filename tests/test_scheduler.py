@@ -524,6 +524,7 @@ class TestSchedule:
             _counted_as_inflight_load=True,
         )
         sched = Scheduler.__new__(Scheduler)
+        sched.metrics = mock.MagicMock()
         sched._early_load = EarlyLoadState()
         sched._rejected = []
         sched._inflight_prefix_wait = {}
@@ -653,6 +654,7 @@ class TestSchedule:
                 events.append(("source_blocks_released", value.id))
 
         sched = Scheduler.__new__(Scheduler)
+        sched.metrics = mock.MagicMock()
 
         sched._early_load = EarlyLoadState()
         sched.waiting = deque()
@@ -1116,6 +1118,7 @@ class TestSchedule:
 
     def test_ready_remote_kv_waiter_is_promoted_ahead_of_fresh_head(self):
         sched = Scheduler.__new__(Scheduler)
+        sched.metrics = mock.MagicMock()
         sched._early_load = EarlyLoadState()
         fresh = SimpleNamespace(id=1, status=SequenceStatus.WAITING)
         ready = SimpleNamespace(id=2, status=SequenceStatus.WAITING_FOR_REMOTE_KVS)
@@ -1530,6 +1533,7 @@ class TestSchedule:
                 return seq.id == 2
 
         sched = Scheduler.__new__(Scheduler)
+        sched.metrics = mock.MagicMock()
 
         sched._early_load = EarlyLoadState()
         sched.kv_connector = _Connector()
@@ -4466,6 +4470,7 @@ class TestStalledOffloadSaveReclaim:
             connector = SimpleNamespace(save_abandon_timeout_s=lambda: 100.0)
         s.kv_connector = connector
         freed: list[int] = []
+        s.metrics = mock.MagicMock()
         s.block_manager = SimpleNamespace(deallocate=lambda q: freed.append(q.id))
         return s, freed
 

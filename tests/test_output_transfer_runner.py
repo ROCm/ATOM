@@ -567,7 +567,9 @@ def test_last_pp_stage_defers_ids_and_collects_them_in_order(monkeypatch):
     """Over the IPC boundary the last stage returns PP_OUTPUT_PENDING first."""
     done = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
     monkeypatch.setattr(runner_module.torch.cuda, "Event", lambda: done)
-    runner = SimpleNamespace(_pp_pending_out=[], structured_output=None)
+    runner = SimpleNamespace(
+        _pp_pending_out=[], structured_output=None, pp_stage_metrics=None
+    )
     defer = runner_module.ModelRunner._defer_pp_last_output
     for ids, tokens in (([7, 9], [11, 12]), ([8], [13])):
         pending = defer(runner, SimpleNamespace(req_ids=ids), torch.tensor(tokens))
@@ -606,6 +608,7 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     )
     runner = SimpleNamespace(
         config=SimpleNamespace(prefill_context_parallel_size=1),
+        pp_stage_metrics=None,
         sp_mega_moe=None,
         _step_override=None,
         _detailed_label_suffix=lambda batch: "",
