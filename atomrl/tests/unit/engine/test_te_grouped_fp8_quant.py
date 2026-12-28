@@ -135,6 +135,8 @@ def test_non_finite_and_tiny_splits_match_te(fp8, dtype, pow2):
     x = x / x.abs().max()
     for i, value in enumerate((float("inf"), float("-inf"), float("nan"))):
         x[40 * i + 33, 17] = value
+        # finite, and over both formats' maximum at a scale of 1
+        x[40 * i + 34, 18] = -1e5
     x[40 * 3 + 5, 200] = float("inf")
     x[40 * 3 + 6, 201] = float("nan")
     x[40 * 4 : 40 * 5] = float("nan")

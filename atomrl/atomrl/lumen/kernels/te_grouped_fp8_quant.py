@@ -135,6 +135,7 @@ if triton is not None:
         out_t_ptr,
         K,
         FP8: tl.constexpr,
+        FP8_INF: tl.constexpr,
         TRANSPOSE: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -156,7 +157,12 @@ if triton is not None:
             cols = k0 + tl.arange(0, BLOCK_K)
             mask = row_ok[:, None] & (cols[None, :] < K)
             x = tl.load(x_ptr + rows64 * K + cols[None, :], mask=mask, other=0.0)
-            q = (x.to(tl.float32) * scale).to(FP8).to(tl.uint8, bitcast=True)
+            v = x.to(tl.float32) * scale
+            q = v.to(FP8).to(tl.uint8, bitcast=True)
+            # Triton's cast saturates an infinity, which TE keeps: it must stay visible
+            # to whatever looks for non-finite gradients.
+            special = tl.where(v < 0.0, FP8_INF + 128, FP8_INF).to(tl.uint8)
+            q = tl.where(tl.abs(v) == float("inf"), special, q)
             tl.store(out_ptr + rows64 * K + cols[None, :], q, mask=mask)
             if TRANSPOSE:
                 # Split ``seg``'s transpose is a [K, m] block starting at K * start.
@@ -167,6 +173,10 @@ if triton is not None:
                     + (rows64 - start)
                 )
                 tl.store(dst, q, mask=mask)
+
+
+# The byte TE writes for +inf: E5M2's infinity, and E4M3's NaN, as E4M3 has no infinity.
+_FP8_INF = {torch.float8_e4m3fn: 0x7F, torch.float8_e5m2: 0x7C}
 
 
 def _triton_fp8(torch_dtype: torch.dtype):
@@ -343,6 +353,7 @@ class _Fused:
                 data_t,
                 K,
                 FP8=_triton_fp8(fp8),
+                FP8_INF=_FP8_INF[fp8],
                 TRANSPOSE=transpose,
                 **blocks,
             )
