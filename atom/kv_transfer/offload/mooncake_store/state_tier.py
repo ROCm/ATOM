@@ -748,8 +748,9 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
                         "Mooncake Store state tier: superseded state images are "
                         "dropped over %d DP ranks; a conversation stays on one "
                         "rank only if its requests carry X-Dynamo-Session-ID, "
-                        "X-Session-ID or X-Correlation-ID, and without one a turn "
-                        "may find its image removed, fail the load and recompute",
+                        "X-Session-ID or X-Correlation-ID (`dp_session_id` over "
+                        "gRPC), and without one a turn may find its image removed, "
+                        "fail the load and recompute",
                         dp_size,
                     )
         if coordinator is None or index is None or not index.can_load:

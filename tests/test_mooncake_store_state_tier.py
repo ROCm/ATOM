@@ -1588,8 +1588,9 @@ def test_dp_ranks_drop_superseded_images_only_with_session_affinity(
             index = _bind_state(scheduler)
         assert (index.retention is not None) is on
         assert ("DP ranks share the Store namespace" in caplog.text) is not on
-        # The ranks' start-up line names the headers affinity needs.
-        assert ("X-Session-ID" in caplog.text) is (on and ranks > 1)
+        # The ranks' start-up line names what affinity needs of a request.
+        for name in ("X-Session-ID", "dp_session_id"):
+            assert (name in caplog.text) is (on and ranks > 1)
         if on:
             assert index.retention is scheduler._superseded
             assert index.retention._fresh_s == 600
