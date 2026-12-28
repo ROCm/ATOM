@@ -4690,14 +4690,13 @@ class Scheduler:
         # when the connector queued that retirement (not for a chunked source,
         # or a backend without one).
         seq = self._deferred_sequence(req_id)
-        if (
-            seq is not None
-            and not getattr(seq, "_awaiting_aborted_load_cleanup", False)
-            and self._connector_should_defer_free(seq)
+        if seq is not None and not getattr(
+            seq, "_awaiting_aborted_load_cleanup", False
         ):
             # Only a connector defers a free, and every scheduler connector
-            # has the hook (`KVConnectorSchedulerBase`).
-            return bool(self.kv_connector.abort_advertised_send(seq))
+            # has the hook (`KVConnectorSchedulerBase`), which answers whether
+            # it still claims the source.
+            return self.kv_connector.abort_advertised_send(seq)
         return False
 
     def abort_waiting(self, reason: str) -> int:

@@ -1108,6 +1108,11 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
         state, dict(enumerate(h.src_views)), released.append
     )
     c._send_worker_stream = lambda: h.stream  # the GPU's streams, on CPU
+    # A PP stage reaches the other stages' listeners from these (`_stage_listener_path`).
+    assert (c.dp_size, c.base_handshake_port) == (
+        state["dp_size"],
+        state["base_handshake_port"],
+    )
 
     def notify(addr, parts, repeat=1):
         if parts[0] == mc.MSG_WRITE_DONE:

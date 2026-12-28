@@ -32,8 +32,7 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-READY, SAVED, ABORTED, STOP = "ready", "saved", "aborted", "stop"
-AWAITED = "awaited"
+READY, SAVED, AWAITED, ABORTED, STOP = "ready", "saved", "awaited", "aborted", "stop"
 BOUND, DONE, FATAL = "bound", "done", "fatal"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
@@ -45,6 +44,7 @@ SEND_PROCESS_RESERVE_BYTES = 1 << 30
 # `_init_transfer_state`'s, as in the stage.
 STATE_KEYS = (
     "tp_rank", "tp_size", "dp_rank", "dp_size", "pp_rank", "pp_size", "num_hidden_layers",
+    "base_handshake_port",
     "block_size", "dcp_size", "_start_layer", "_num_local_layers", "local_ip",
     "protocol", "ib_devices", "_side_channel_port", "num_blocks", "block_len",
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",

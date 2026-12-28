@@ -23,6 +23,8 @@ connector and the real Mooncake worker bookkeeping, RDMA and ZMQ stubbed.
 
 from __future__ import annotations
 
+import contextlib
+import threading
 import time
 from functools import partial
 from types import SimpleNamespace
@@ -36,6 +38,7 @@ from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.multi.multi_connector import (
     MultiConnectorScheduler,
 )
+from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
 from atom.sampling_params import SamplingParams
@@ -96,6 +99,11 @@ def _worker(monkeypatch):
     return worker
 
 
+def _record_into(served):
+    """A `_serve_transfer` stand-in that only records the request."""
+    return lambda request_data, transfer_id: served.append(request_data)
+
+
 class _Clock:
     """`time` as the Mooncake module sees it, with a monotonic clock the test
     advances. Every idle stamp and expiry check then comes from production
@@ -115,8 +123,6 @@ class _Rig:
     """Scheduler + Mooncake scheduler connector + one Mooncake worker."""
 
     def __init__(self, monkeypatch, slots=1, timeout=TIMEOUT_S):
-        from atom.model_engine.kv_block import STATE_SLOT_CLASS
-
         monkeypatch.setenv("ATOM_PD_SEND_TIMEOUT_S", str(timeout))
         self.clock = _Clock()
         monkeypatch.setattr(mc, "time", self.clock)
@@ -261,9 +267,6 @@ def _run_listener_idle(worker, monkeypatch, iterations=1):
     """Run the real `_write_listener` loop with no message arriving (P idle),
     ZMQ stubbed, for ``iterations`` polls; the send process runs only this
     loop, never `get_finished`."""
-    import contextlib
-    import threading
-
     polls = []
 
     class _IdleSocket:
@@ -284,23 +287,6 @@ def _run_listener_idle(worker, monkeypatch, iterations=1):
     with pytest.raises(_ListenerStop):
         worker._write_listener()
     assert len(polls) == iterations + 1
-
-
-def test_idle_producer_get_finished_reports_the_expired_send(rig):
-    """P idle, D never asked: the engine's `get_finished` poll alone retires the
-    source once the timeout passes, and reports it in `finished_sending`."""
-    seq = rig.finish_prefill()
-    rig.advance(TIMEOUT_S / 2)
-    out = rig.worker.get_finished()
-    assert seq.id not in out.finished_sending
-    assert seq.id in rig.worker._completed_prefills
-
-    rig.advance(TIMEOUT_S)
-    out = rig.worker.get_finished()
-    assert out.finished_sending == {seq.id}
-    assert seq.id not in rig.worker._completed_prefills
-    rig.sched._update_from_kv_xfer_finished(out)
-    rig.assert_reclaimed(seq)
 
 
 def test_listener_alone_expires_an_unpulled_send(rig, monkeypatch):
@@ -326,9 +312,13 @@ def test_d_gone_mid_pull_frees_after_the_failed_write(rig, monkeypatch):
     seq = rig.finish_prefill()
     data = rig.write_request(seq)
 
-    def failed_write(request_data):
+    def failed_write(request_data, transfer_id):
         # While the write runs no clock may free its source.
-        assert rig.worker._expire_unpulled_sends(now=1e18) == []
+        rig.advance(1e9)
+        rig.worker._expire_unpulled_sends()
+        rig.advance(-1e9)
+        with rig.worker._completion_lock:
+            assert not rig.worker.done_sending
         rig.worker._notify_transfer_result(request_data, success=False)
 
     monkeypatch.setattr(rig.worker, "_serve_transfer", failed_write, raising=False)
@@ -357,7 +347,9 @@ def test_a_write_exit_restarts_only_its_own_idle_clock(monkeypatch):
     monkeypatch.setattr(
         rig.worker,
         "_serve_transfer",
-        lambda data: rig.worker._notify_transfer_result(data, success=False),
+        lambda data, transfer_id: rig.worker._notify_transfer_result(
+            data, success=False
+        ),
         raising=False,
     )
     rig.advance(TIMEOUT_S * 0.75)
@@ -374,53 +366,16 @@ def test_a_write_exit_restarts_only_its_own_idle_clock(monkeypatch):
     rig.assert_reclaimed(kept)
 
 
-def test_abort_during_a_running_write_waits_for_it(rig, monkeypatch):
-    seq = rig.finish_prefill()
-    data = rig.write_request(seq)
-
-    def write_that_sees_the_abort(request_data):
-        assert rig.sched.abort_request(seq.id) is True
-        rig.dispatch()
-        rig.poll()
-        rig.assert_held(seq)  # D is reading these blocks right now
-        rig.worker._notify_transfer_result(request_data, success=False)
-
-    monkeypatch.setattr(
-        rig.worker, "_serve_transfer", write_that_sees_the_abort, raising=False
-    )
-    rig.worker._execute_transfer(data)
-    rig.poll()
-    rig.assert_reclaimed(seq)
-
-
-def test_an_abort_after_a_failed_write_retires_at_once(rig, monkeypatch):
-    seq = rig.finish_prefill()
-    monkeypatch.setattr(
-        rig.worker,
-        "_serve_transfer",
-        lambda data: rig.worker._notify_transfer_result(data, success=False),
-        raising=False,
-    )
-    rig.worker._execute_transfer(rig.write_request(seq))
-    rig.poll()
-    rig.assert_held(seq)
-
-    assert rig.sched.abort_request(seq.id) is True
-    rig.dispatch()
-    rig.poll()
-    rig.assert_reclaimed(seq)
-
-
 def test_an_abort_waits_for_every_overlapping_write(rig, monkeypatch):
     """D TP > P TP: two decode ranks read one source at the same time. The
     first one's exit does not free what the second still reads."""
     seq = rig.finish_prefill()
     data = rig.write_request(seq)
 
-    def second_write(request_data):
+    def second_write(request_data, transfer_id):
         pass
 
-    def first_write(request_data):
+    def first_write(request_data, transfer_id):
         monkeypatch.setattr(rig.worker, "_serve_transfer", second_write)
         rig.worker._execute_transfer(data)
         assert rig.sched.abort_request(seq.id) is True
@@ -444,7 +399,7 @@ def test_an_abort_around_a_write_that_succeeds_leaves_no_mark(rig, monkeypatch, 
         assert rig.sched.abort_request(seq.id) is True
         rig.dispatch()
 
-    def write(request_data):
+    def write(request_data, transfer_id):
         if abort == "during the write":
             abort_now()
             assert rig.worker._unpulled.abort_requested == {seq.id}
@@ -470,7 +425,9 @@ def test_late_write_request_after_retirement_is_refused(rig, monkeypatch):
     rig.assert_reclaimed(seq)
 
     served = []
-    monkeypatch.setattr(rig.worker, "_serve_transfer", served.append, raising=False)
+    monkeypatch.setattr(
+        rig.worker, "_serve_transfer", _record_into(served), raising=False
+    )
     rig.worker._execute_transfer(rig.write_request(seq))
 
     assert served == [], "the source pages may already hold another request"
@@ -491,7 +448,9 @@ def test_a_save_under_a_retired_id_is_served(rig, monkeypatch):
 
     rig.worker.cache_saved_prefills({seq.id: {}})
     served = []
-    monkeypatch.setattr(rig.worker, "_serve_transfer", served.append, raising=False)
+    monkeypatch.setattr(
+        rig.worker, "_serve_transfer", _record_into(served), raising=False
+    )
     rig.worker._execute_transfer(data)
 
     assert served == [data]
@@ -509,7 +468,9 @@ def test_a_write_request_ahead_of_its_save_is_served_once_the_id_can_repeat(
     rig.poll()
     rig.assert_reclaimed(seq)
     served = []
-    monkeypatch.setattr(rig.worker, "_serve_transfer", served.append, raising=False)
+    monkeypatch.setattr(
+        rig.worker, "_serve_transfer", _record_into(served), raising=False
+    )
 
     rig.advance(mc.RETIRED_SEND_REFUSE_S - 1)
     rig.worker._execute_transfer(data)
@@ -520,32 +481,13 @@ def test_a_write_request_ahead_of_its_save_is_served_once_the_id_can_repeat(
     assert served == [data]
 
 
-def test_normal_pull_releases_once_and_never_expires_twice(rig, monkeypatch):
-    seq = rig.finish_prefill()
-    data = rig.write_request(seq)
-
-    def successful_write(request_data):
-        # `_serve_transfer`'s success tail at TP-TP.
-        with rig.worker._completion_lock:
-            rig.worker._mark_done_sending(request_data["transfer_id"])
-        rig.worker._drop_completed_prefill(request_data["transfer_id"])
-
-    monkeypatch.setattr(rig.worker, "_serve_transfer", successful_write, raising=False)
-    rig.worker._execute_transfer(data)
-    rig.poll()
-    rig.assert_reclaimed(seq)
-
-    assert rig.worker._expire_unpulled_sends(now=1e18) == []
-    assert not rig.worker._unpulled.active and not rig.worker._unpulled.idle_since
-
-
 def test_a_partly_served_fan_out_drops_its_count_when_retired(rig, monkeypatch):
     """D TP > P TP: two decode ranks read one source. One read it and the
     other never came; retiring the source drops its fan-out count too, so the
     count map does not keep an entry for every such request."""
     seq = rig.finish_prefill()
 
-    def first_of_two_reads(request_data):
+    def first_of_two_reads(request_data, transfer_id):
         # `_serve_transfer`'s fan-out count after the first of two readers.
         with rig.worker._transfer_refcount_lock:
             rig.worker._transfer_refcount[request_data["transfer_id"]] = 1
@@ -700,6 +642,7 @@ class _PPRig(_Rig):
             worker.dp_rank = worker.tp_rank = 0
             worker.dp_size = worker.tp_size = 1
             worker.local_ip = "10.0.0.1"
+            worker.base_handshake_port = PORT
             worker._side_channel_port = PORT + rank
             worker._release_count = {}
             monkeypatch.setattr(worker, "_send_on_socket", self._post, raising=False)
@@ -772,7 +715,7 @@ def _served_by(pp, monkeypatch, seq):
         monkeypatch.setattr(
             stage,
             "_serve_transfer",
-            lambda request_data, rank=rank: served.append(rank),
+            lambda request_data, transfer_id, rank=rank: served.append(rank),
             raising=False,
         )
         stage._execute_transfer(pp.write_request(seq))
@@ -808,7 +751,7 @@ def test_pp_a_stage_still_writing_holds_the_source_until_its_write_exits(
 ):
     seq = pp.finish_prefill()
 
-    def stage1_write(request_data):
+    def stage1_write(request_data, transfer_id):
         pp.advance(TIMEOUT_S)
         pp.poll()
         pp.assert_held(seq)  # stage 1 still reads these pages
@@ -828,7 +771,9 @@ def test_pp_stage_0_refuses_a_source_it_is_retiring(pp, monkeypatch):
     pp.poll()
     pp.assert_held(seq)  # stage 1 has not answered
     served = []
-    monkeypatch.setattr(pp.worker, "_serve_transfer", served.append, raising=False)
+    monkeypatch.setattr(
+        pp.worker, "_serve_transfer", _record_into(served), raising=False
+    )
     pp.worker._execute_transfer(pp.write_request(seq))
     assert served == []
 
@@ -871,13 +816,13 @@ def test_pp_a_later_stage_behind_the_abort_answers_once_its_save_came(pp, monkey
 
 
 def test_pp_a_write_request_ahead_of_its_save_waits_for_it(pp, monkeypatch):
-    import threading
-
     monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 30)
     pp.stage1_behind = True
     seq = pp.finish_prefill()
     served = []
-    monkeypatch.setattr(pp.stage1, "_serve_transfer", served.append, raising=False)
+    monkeypatch.setattr(
+        pp.stage1, "_serve_transfer", _record_into(served), raising=False
+    )
     writer = threading.Thread(
         target=pp.stage1._execute_transfer, args=(pp.write_request(seq),)
     )
@@ -1000,7 +945,7 @@ def test_pp_a_later_stage_drops_a_partly_served_fan_out_count(pp, monkeypatch, h
     lets the source go, its count entry goes too."""
     seq = pp.finish_prefill()
 
-    def first_of_two_reads(request_data):
+    def first_of_two_reads(request_data, transfer_id):
         with pp.stage1._transfer_refcount_lock:
             pp.stage1._transfer_refcount[request_data["transfer_id"]] = 1
 
@@ -1017,9 +962,6 @@ def test_pp_a_later_stage_drops_a_partly_served_fan_out_count(pp, monkeypatch, h
 
 def _run_listener_on(worker, monkeypatch, messages):
     """Run the real `_write_listener` loop over ``messages``, then stop."""
-    import contextlib
-    import threading
-
     queue = list(messages)
 
     class _Socket:

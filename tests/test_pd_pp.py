@@ -169,7 +169,6 @@ def test_producer_advertises_remote_pp_size():
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     sched = object.__new__(mc.MooncakeConnectorScheduler)
-    sched._aborted_sends = set()
     sched.pp_size = 4
     sched.tp_size = 1
     sched.hash_block_size = 64
@@ -218,7 +217,6 @@ def test_producer_publishes_only_the_prompt_blocks(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     sched = object.__new__(mc.MooncakeConnectorScheduler)
-    sched._aborted_sends = set()
     sched.pp_size = 1
     sched.tp_size = 1
     sched.hash_block_size = 16
@@ -260,7 +258,6 @@ def test_finished_block_ids_are_lists_of_their_own(is_producer):
     from atom.model_engine.sequence import new_block_table
 
     sched = object.__new__(mc.MooncakeConnectorScheduler)
-    sched._aborted_sends = set()
     sched.pp_size = 1
     sched.tp_size = 1
     sched.hash_block_size = 16
@@ -878,7 +875,6 @@ def _queue_only_consumer():
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     conn = object.__new__(mc.MooncakeConnector)
-    conn._unpulled = mc._UnpulledSends()
     conn.is_producer = False
     conn._cuda_device = 0
     conn._write_queue = []
@@ -1517,7 +1513,6 @@ def test_explicit_region_map_supports_compact_index_group():
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     conn = object.__new__(mc.MooncakeConnector)
-    conn._unpulled = mc._UnpulledSends()
     # PP stage 1 owns target layers [18, 38). In this synthetic IndexShare
     # schedule only global layers 18, 22, 26, 30, and 34 own index caches.
     explicit = list(range(18, 38)) + [83, 84, 85, 86, 87]
@@ -1557,7 +1552,6 @@ def test_explicit_region_map_rejects_length_mismatch():
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     conn = object.__new__(mc.MooncakeConnector)
-    conn._unpulled = mc._UnpulledSends()
 
     with pytest.raises(ValueError, match="length does not match"):
         conn._consumer_region_map(3, 2, explicit_indices=[0, 1])
@@ -2053,7 +2047,6 @@ def test_no_rdma_attempt_starts_past_the_transfer_deadline():
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     conn = object.__new__(mc.MooncakeConnector)
-    conn._unpulled = mc._UnpulledSends()
     engine = MagicMock()
     engine.batch_transfer_sync_write.return_value = 0
     args = ("consumer:1", [1], [2], [3], "r", "block")
@@ -2070,7 +2063,6 @@ def test_a_failed_rdma_write_is_not_retried(monkeypatch, caplog, timed_out):
     )
     monkeypatch.setattr(mc, "_mc_transfer_timeout_s", lambda: 0.0 if timed_out else 1e9)
     conn = object.__new__(mc.MooncakeConnector)
-    conn._unpulled = mc._UnpulledSends()
     engine = MagicMock()
     engine.batch_transfer_sync_write.side_effect = [-1, 0]
     with caplog.at_level(logging.WARNING, logger="atom"):
@@ -2531,7 +2523,6 @@ def test_dcp_block_descriptors_are_streamed_in_bounded_batches():
     from atom.kv_transfer.disaggregation.types import MLA_KV_ROLE
 
     connector = object.__new__(mc.MooncakeConnector)
-    connector._unpulled = mc._UnpulledSends()
     connector.dcp_size = 1
     connector.block_size = 64
     connector.kv_caches_base_addr = [1_000_000, 2_000_000]
@@ -2635,7 +2626,6 @@ def _pp_stage_connector(mc, nic, *, tp_size=1, tp_rank=0, ssm_segments=True):
     from atom.kv_transfer.disaggregation.types import MLA_KV_ROLE
 
     connector = object.__new__(mc.MooncakeConnector)
-    connector._unpulled = mc._UnpulledSends()
     connector.dcp_size = 1
     connector.block_size = _BLOCK
     connector.tp_size = tp_size
@@ -3190,7 +3180,6 @@ def test_dcp_index_staging_waits_for_request_ready_event(monkeypatch):
     monkeypatch.setattr(mc.torch.cuda, "stream", on_stream)
 
     connector = object.__new__(mc.MooncakeConnector)
-    connector._unpulled = mc._UnpulledSends()
     connector.dcp_size = 1
     connector.block_size = 16
     connector.kv_caches_base_addr = [1_000_000, 2_000_000]
@@ -3262,7 +3251,6 @@ def test_dcp_index_staging_rejects_missing_request_ready_event():
     from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
 
     connector = object.__new__(mc.MooncakeConnector)
-    connector._unpulled = mc._UnpulledSends()
     connector.dcp_size = 1
     connector.block_size = 16
     connector.kv_caches_base_addr = [1_000_000, 2_000_000]
@@ -3304,7 +3292,6 @@ def test_mooncake_records_one_ready_event_for_a_prefill_batch(monkeypatch):
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     connector = object.__new__(mc.MooncakeConnector)
-    connector._unpulled = mc._UnpulledSends()
     connector.is_producer = True
     connector._index_staging_pool_size = 1
     connector._cuda_device = 3
@@ -3330,7 +3317,6 @@ def test_mooncake_records_one_ready_event_for_a_prefill_batch(monkeypatch):
 
 def _ready_event_producer(mc, monkeypatch):
     connector = object.__new__(mc.MooncakeConnector)
-    connector._unpulled = mc._UnpulledSends()
     connector.is_producer = True
     connector._index_staging_pool_size = 1
     connector._cuda_device = 0
@@ -3740,7 +3726,6 @@ def test_mooncake_refuses_per_request_state_it_cannot_move():
     pages = [PageRegion(KVTransferRegion(1 << 20, 64, 16))]
     transfer = KVTransferTensors(pages=pages, slot_regions=[], num_slots=0)
     conn = object.__new__(mc.MooncakeConnector)
-    conn._unpulled = mc._UnpulledSends()
     state = SimpleNamespace(per_request_state=True)
     with pytest.raises(NotImplementedError, match="moriio"):
         conn.register_kv_caches({"gdn": state}, transfer_tensors=transfer)
