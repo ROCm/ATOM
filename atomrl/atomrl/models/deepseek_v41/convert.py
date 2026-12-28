@@ -297,8 +297,9 @@ def write_slice_checkpoint(src_dir: str, dst_dir: str, keep: list[int]) -> dict:
     (what ATOM loads): kept layers renamed to their new positions, other layers and the draft
     layers left out, everything else (embedding, head, vision) as it is. A shard none of whose
     tensors changes name is symlinked, not copied -- for a slice that keeps layers 0 and 1 in
-    place that is the 98 GB Engram table of layer 1. Other non-weight files (tokenizer, ...) are
-    symlinked too."""
+    place that is the 98 GB Engram table of layer 1. Other non-weight files (tokenizer, ...) and
+    directories (`encoding/`, the chat encoder ATOM loads) are symlinked too, hidden directories
+    (`.git`, `.cache`) not."""
     from safetensors import safe_open
     from safetensors.torch import save_file
 
@@ -346,6 +347,7 @@ def write_slice_checkpoint(src_dir: str, dst_dir: str, keep: list[int]) -> dict:
     rewritten = {"config.json", "model.safetensors.index.json", *by_shard}
     for entry in sorted(os.listdir(src)):
         path = os.path.join(src, entry)
-        if os.path.isfile(path) and entry not in rewritten:
+        linked_dir = os.path.isdir(path) and not entry.startswith(".")
+        if (os.path.isfile(path) or linked_dir) and entry not in rewritten:
             os.symlink(os.path.realpath(path), os.path.join(dst, entry))
     return {"tensors": len(new_map), "linked_shards": linked, "written_shards": written}

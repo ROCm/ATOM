@@ -13,7 +13,8 @@ import torch.nn.functional as F
 from atomrl.models.deepseek_v41 import ops
 from atomrl.models.deepseek_v41.model import Block
 
-from tests.unit.models.deepseek_v41.test_lora import _ids, _model
+from tests.unit.models.deepseek_v41.test_lora import SEQLEN, _ids, _model
+from tests.unit.models.deepseek_v41.test_stage import _RecordingFFN
 
 NORM_EPS = 1e-2  # not the tiny config's, which is `hc_eps` too
 
@@ -101,6 +102,26 @@ def test_the_log_prob_forward_through_the_seams_is_the_reference_bit_for_bit(
         calls == [False, True] * layers
     )  # the attention's post folds into the FFN's seam
     assert torch.equal(got, want)
+
+
+def test_the_seams_hand_every_layers_ffn_its_own_routes(seams):
+    """Else the log-prob forward picks its own experts while the update replays the rollout's."""
+    calls, _ = seams
+    model, given = _model(), {}
+    for i, block in model.layers.items():
+        ffn = _RecordingFFN(model.cfg.dim, given.setdefault(int(i), []))
+        block.ffn = ffn.bfloat16()
+    layers = len(model.layers)
+    generator = torch.Generator().manual_seed(9)
+    routes = torch.randint(0, 8, (2, SEQLEN, layers, 6), generator=generator)
+
+    with torch.no_grad(), ops.forward_only(True):
+        model(_ids(3), routes=routes)
+
+    assert calls == [False, True] * layers
+    assert sorted(given) == list(range(layers))
+    for i, (got,) in given.items():
+        assert torch.equal(got, routes[:, :, i]), i
 
 
 @pytest.mark.parametrize(

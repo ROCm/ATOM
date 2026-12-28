@@ -447,6 +447,9 @@ def test_the_hf_config_helper_is_the_tiny_config():
 def test_a_sliced_checkpoint_loads_as_the_slice_of_the_release(released, tmp_path):
     model, src = released
     keep = [0, 1, 2, 4, 5, 6, 7]
+    for name in ("encoding", ".cache"):
+        (src / name).mkdir()
+        (src / name / "encoding.py").write_text("")
 
     report = write_slice_checkpoint(str(src), str(tmp_path / "slice"), keep)
 
@@ -478,6 +481,8 @@ def test_a_sliced_checkpoint_loads_as_the_slice_of_the_release(released, tmp_pat
         and not (dst / "d-mtp.safetensors").exists()
     )
     assert (dst / "tokenizer.json").is_symlink()
+    assert (dst / "encoding" / "encoding.py").is_file()
+    assert not (dst / ".cache").exists()
     assert report["linked_shards"] == 2 and report["written_shards"] == 1
 
     token_map = torch.tensor(_token_map())

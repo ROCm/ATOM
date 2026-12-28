@@ -4,9 +4,12 @@
 
 import dataclasses
 import gc
+import importlib.util
+import shutil
 import sys
 import types
 import weakref
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -159,6 +162,61 @@ def test_routes_drive_the_routers_replay_for_that_call_only():
         assert seen[1][0] is None
     finally:
         RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.parametrize(
+    "earlier", [False, True], ids=["fresh", "patched-by-earlier-version"]
+)
+def test_an_underflowing_score_leaves_the_patched_routers_gradients_finite(
+    tmp_path, earlier
+):
+    """softplus is exactly 0 below about -104, where the gradient of a bare sqrt is NaN even for
+    an expert that is not picked. Here on Megatron's functions, after the patches."""
+    installed = pytest.importorskip(
+        "megatron.core.transformer.moe.moe_utils", exc_type=ImportError
+    )
+    from atomrl.lumen.patches.source import dsv4
+
+    root = Path(installed.__file__).parents[4]
+    for name in (
+        "models/gpt/gpt_model.py",
+        "transformer/transformer_block.py",
+        "transformer/transformer_config.py",
+        "transformer/transformer_layer.py",
+        "transformer/moe/moe_layer.py",
+        "transformer/moe/moe_utils.py",
+        "transformer/moe/router.py",
+    ):
+        path = tmp_path / "megatron/core" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / "megatron/core" / name, path)
+    path = tmp_path / "megatron/core/transformer/moe/moe_utils.py"
+
+    def apply():
+        dsv4.patch_moe_sqrtsoftplus(str(tmp_path))
+        dsv4.patch_dsv4_hash_routing(str(tmp_path))
+        return path.read_text()
+
+    patched, clamp = apply(), ".clamp_min(torch.finfo(torch.float32).tiny)"
+    assert patched.count(clamp) == 2
+    if earlier:
+        path.write_text(patched.replace(clamp, ""))
+    assert apply() == patched
+    spec = importlib.util.spec_from_file_location(installed.__name__, path)
+    moe_utils = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(moe_utils)
+
+    logits = torch.tensor([[1.0, -200.0, 2.0, 0.5]], requires_grad=True)
+    probs, picked = moe_utils.topk_routing_with_score_function(
+        logits, 2, score_function="sqrtsoftplus", expert_bias=torch.zeros(4)
+    )
+    assert picked.tolist() == [[True, False, True, False]]
+    _, scores = moe_utils.compute_routing_scores_for_aux_loss(
+        logits, 2, score_function="sqrtsoftplus"
+    )
+    for out in (probs, scores):
+        (grad,) = torch.autograd.grad(out[0, 0], logits)
+        assert torch.isfinite(grad).all() and grad.any()
 
 
 def test_unnormalized_topk_weights_are_refused():
