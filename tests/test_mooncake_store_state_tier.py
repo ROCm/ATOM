@@ -1290,7 +1290,7 @@ def test_retired_images_ride_the_metadata_once_and_leave_discovery(
         seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
         chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)
         index.note_stored(chain[5])
-        index.on_release("r1", chain[5], (chain[7],), lambda h: False)
+        index.on_release("r1", chain[5], (chain[7],), lambda h: False, lambda: chain)
         assert not scheduler.has_pending_work()
         index.note_stored(chain[7])
         # Held until its readers' lease is over, and no idle engine polls for it.
@@ -1324,7 +1324,7 @@ def test_an_image_stored_again_while_its_removal_is_held_stays(
         index = _bind_state(scheduler)
         for old in (4, 5, 6):
             index.note_stored(old)
-            index.on_release(f"r{old}", old, (9,), lambda h: False)
+            index.on_release(f"r{old}", old, (9,), lambda h: False, lambda: (9,))
         index.note_stored(9)
         assert list(index.retention.retired) == [4, 5, 6]
         remove_clock.now += superseded_images._REMOVE_DELAY_S
@@ -1333,7 +1333,7 @@ def test_an_image_stored_again_while_its_removal_is_held_stays(
         assert scheduler.build_connector_meta().state_removes == [6]
         assert not scheduler.has_pending_work()
         # Retired once more: held anew from there.
-        index.on_release("r5", 5, (9,), lambda h: False)
+        index.on_release("r5", 5, (9,), lambda h: False, lambda: (9,))
         index.note_stored(9)
         assert not scheduler.has_pending_work()
         remove_clock.now += superseded_images._REMOVE_DELAY_S
@@ -1522,7 +1522,8 @@ def test_images_a_lookup_finds_are_no_store_events_for_retention(
         chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)
         old, new = chain[5], chain[7]
         index.note_stored(old)
-        index.on_release("r1", old, (new,), lambda h: False)  # old waits on new
+        # old waits on new
+        index.on_release("r1", old, (new,), lambda h: False, lambda: chain)
         # Another server stored both images; this engine's lookup finds them.
         assert codec.put(old, [0, 1]) and codec.put(new, [2, 3])
         _completed_match(scheduler, seq)
@@ -1615,7 +1616,7 @@ def test_retention_counters_reach_the_stats_lines(k3_worker, caplog, monkeypatch
     index = state_offload.StateOffloadIndex()
     policy = index.retention = store_k3.SupersededImages()
     index.note_stored(4)
-    index.on_release("r1", 4, (9,), lambda h: False)
+    index.on_release("r1", 4, (9,), lambda h: False, lambda: (9,))
     index.note_stored(9)
     assert index.stats()["images_retired"] == 1  # the `state checkpoints:` line
     assert list(policy.retired) == [4]
@@ -1705,7 +1706,7 @@ def test_a_step_whose_only_work_is_a_retired_image_reaches_the_worker(
     try:
         index = _bind_state(scheduler)
         index.note_stored(4)
-        index.on_release("r1", 4, (9,), lambda h: False)
+        index.on_release("r1", 4, (9,), lambda h: False, lambda: (9,))
         index.note_stored(9)  # 4 retired: the only pending work
         remove_clock.now += superseded_images._REMOVE_DELAY_S
         meta = scheduler.build_connector_meta()

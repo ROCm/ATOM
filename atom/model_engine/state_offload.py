@@ -371,15 +371,17 @@ class StateOffloadIndex:
         if self.retention is not None:
             self.retention.restored(self, int(h))
 
-    def on_release(self, req_id, resumed: int, stored, is_shared) -> None:
+    def on_release(self, req_id, resumed: int, stored, is_shared, prompt_chain) -> None:
         """`req_id`'s blocks are released: `resumed` is the HBM image it
-        resumed from (-1 for none), `stored` the images of its prompt it queued
-        for storing (some may never have landed, or HBM may have evicted them; a
-        decode boundary's is not one), and `is_shared(h)` whether HBM saw `h`
-        restored by more than one request.
+        resumed from (-1 for none), `stored` the images it queued for storing
+        (some may never have landed, or HBM may have evicted them),
+        `is_shared(h)` whether HBM saw `h` restored by more than one request,
+        and `prompt_chain()` its prompt's prefix hashes, hashed only if asked.
         Passed on to the tier's retention policy, if it has one."""
         if self.retention is not None:
-            self.retention.released(self, req_id, resumed, stored, is_shared)
+            self.retention.released(
+                self, req_id, resumed, stored, is_shared, prompt_chain
+            )
 
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line.

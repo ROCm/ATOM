@@ -45,6 +45,11 @@ def _shared(*hashes):
     return lambda h: h in hashes
 
 
+def _prompt():
+    """A prompt whose chain holds every image a test stores."""
+    return range(200)
+
+
 def _index(verified_for_s=5.0):
     index = StateOffloadIndex(verified_for_s=verified_for_s)
     policy = index.retention = superseded_images.SupersededImages()
@@ -61,14 +66,14 @@ def test_an_index_without_a_policy_is_unchanged():
     index = StateOffloadIndex()
     _resumed_from_tier(index)
     index.note_stored(9)
-    index.on_release("r1", -1, (9,), _shared())
+    index.on_release("r1", -1, (9,), _shared(), _prompt)
     assert index.could_serve(3) and index.could_serve(9)
 
 
 def test_a_tier_resume_retires_the_old_image_once_the_newer_is_stored():
     index, policy = _index()
     _resumed_from_tier(index)
-    index.on_release("r1", -1, (9,), _shared())
+    index.on_release("r1", -1, (9,), _shared(), _prompt)
     # The newer image is in HBM only: the old one stays the tier's fallback.
     assert index.could_serve(3) and policy.take_removes() == []
     index.note_stored(9)
@@ -80,7 +85,7 @@ def test_a_freshly_verified_successor_retires_the_old_image_at_once():
     index, policy = _index(verified_for_s=5.0)
     index.note_stored(4)
     index.note_stored(9)  # a store landing is fresh residency evidence
-    index.on_release("r1", 4, (4, 9), _shared())
+    index.on_release("r1", 4, (4, 9), _shared(), _prompt)
     assert not index.could_serve(4) and index.could_serve(9)
     assert policy.take_removes() == [4]
 
@@ -91,7 +96,7 @@ def test_a_successor_dropped_from_the_index_is_no_evidence():
     index.note_stored(9)
     assert index.request_load("r0", 9)
     index.fail_load("r0")  # 9 is gone from the Store after all
-    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
     assert index.could_serve(4) and policy.take_removes() == []
 
 
@@ -102,7 +107,7 @@ def test_a_successor_known_only_by_membership_waits_for_its_store(monkeypatch):
     index.note_stored(4)
     index.note_stored(9)
     clock[0] += 60.0  # N may have been evicted since: membership is optimistic
-    index.on_release("r1", 4, (4, 9), _shared())
+    index.on_release("r1", 4, (4, 9), _shared(), _prompt)
     assert index.could_serve(4) and policy.take_removes() == []
     index.note_stored(9)
     assert policy.take_removes() == [4]
@@ -119,7 +124,7 @@ def test_a_successor_stored_before_a_long_answer_retires_at_release(monkeypatch)
         index.note_stored(4)
         index.note_stored(9)
         clock[0] += age
-        index.on_release("r1", 4, (9,), _shared())
+        index.on_release("r1", 4, (9,), _shared(), _prompt)
         assert policy.take_removes() == retired
 
 
@@ -127,7 +132,7 @@ def test_sharing_is_checked_again_when_a_deferred_retirement_comes_due():
     index, policy = _index()
     index.note_stored(4)
     shared = set()
-    index.on_release("r1", 4, (9,), lambda h: h in shared)
+    index.on_release("r1", 4, (9,), lambda h: h in shared, _prompt)
     shared.add(4)  # another request restored 4 before 9's store landed
     index.note_stored(9)
     assert index.could_serve(4) and policy.take_removes() == []
@@ -136,7 +141,7 @@ def test_sharing_is_checked_again_when_a_deferred_retirement_comes_due():
 def test_one_release_with_two_successors_retires_once():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)
-    index.on_release("r1", 4, (8, 9), _shared())
+    index.on_release("r1", 4, (8, 9), _shared(), _prompt)
     index.note_stored(8)
     index.note_stored(9)
     assert policy.take_removes() == [4] and policy.images_retired == 1
@@ -148,7 +153,7 @@ def test_an_image_two_requests_loaded_from_the_store_is_shared():
     for req in ("r1", "r2"):  # HBM had evicted it: both load it from the Store
         assert index.request_load(req, 4)
         index.complete_load(req)
-    index.on_release("r1", -1, (9,), _shared())
+    index.on_release("r1", -1, (9,), _shared(), _prompt)
     index.note_stored(9)
     assert index.could_serve(4) and policy.take_removes() == []
 
@@ -160,7 +165,7 @@ def test_an_hbm_restore_and_a_store_load_together_make_an_image_shared():
     assert index.request_load("rB", 4)  # request B loads 4 from the Store
     index.complete_load("rB")
     # HBM's own record is gone (is_shared answers False): the counts decide.
-    index.on_release("rA", 4, (9,), _shared())
+    index.on_release("rA", 4, (9,), _shared(), _prompt)
     index.note_stored(9)
     assert index.could_serve(4) and policy.take_removes() == []
 
@@ -169,8 +174,8 @@ def test_two_predecessors_of_one_successor_are_both_retired():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)
     index.note_stored(5)
-    index.on_release("r1", 4, (9,), _shared())
-    index.on_release("r2", 5, (9,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
+    index.on_release("r2", 5, (9,), _shared(), _prompt)
     index.note_stored(9)
     assert sorted(policy.take_removes()) == [4, 5]
 
@@ -178,7 +183,7 @@ def test_two_predecessors_of_one_successor_are_both_retired():
 def test_a_landed_load_of_the_successor_resolves_a_deferred_retirement():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)
-    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
     index.hashes.add(9)  # known, not freshly stored
     assert index.request_load("r2", 9)
     index.complete_load("r2")
@@ -188,7 +193,7 @@ def test_a_landed_load_of_the_successor_resolves_a_deferred_retirement():
 def test_a_touch_verdict_is_no_residency_evidence():
     index, policy = _index()
     index.note_stored(4)
-    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
     index.apply_touch_verdict(9, True)  # an unanswered touch reads as present
     assert index.could_serve(4) and policy.take_removes() == []
 
@@ -196,7 +201,7 @@ def test_a_touch_verdict_is_no_residency_evidence():
 def test_a_stale_pending_retirement_never_hits_a_restored_image():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)
-    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
     index.note_stored(4)  # stored again before 9 landed: live
     index.note_stored(9)
     assert index.could_serve(4) and policy.take_removes() == []
@@ -206,7 +211,7 @@ def test_a_restore_cancels_an_unsent_removal():
     index, policy = _index()
     index.note_stored(4)
     index.note_stored(9)
-    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
     index.note_stored(4)  # stored again before the removal was sent
     assert policy.take_removes() == [] and index.could_serve(4)
 
@@ -214,7 +219,7 @@ def test_a_restore_cancels_an_unsent_removal():
 def _retire(index, *olds, by=9):
     for old in olds:
         index.note_stored(old)
-        index.on_release(f"r{old}", old, (by,), _shared())
+        index.on_release(f"r{old}", old, (by,), _shared(), _prompt)
     index.note_stored(by)
 
 
@@ -277,7 +282,7 @@ def test_a_retired_image_no_longer_remembered_is_not_removed(held, monkeypatch):
 def test_a_lookup_finding_images_is_no_store_event():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)
-    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
     index.note_stored(9, found=True)  # a cached lookup answer, not a store
     index.note_stored(4, found=True)  # nor does finding 4 cancel its retirement
     assert policy.take_removes() == []
@@ -292,14 +297,14 @@ def test_a_forgotten_successor_rediscovered_is_no_evidence():
     assert index.request_load("r0", 9)
     index.fail_load("r0")  # forgotten: gone from the Store
     index.note_stored(9, found=True)  # a cached lookup answer re-adds it
-    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
     assert index.could_serve(4) and policy.take_removes() == []
 
 
 def test_a_retired_image_is_live_again_once_stored_again():
     index, policy = _index()
     index.note_stored(4)
-    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
     index.note_stored(9)
     assert 4 in policy.retired and not index.could_serve(4)
     index.note_stored(4)  # a new store of the same prefix
@@ -318,9 +323,31 @@ def test_a_retired_image_is_live_again_once_stored_again():
 def test_nothing_is_retired_without_a_superseding_image(resumed, stored, shared):
     index, policy = _index()
     index.note_stored(4)
-    index.on_release("r1", resumed, stored, _shared(*shared))
+    index.on_release("r1", resumed, stored, _shared(*shared), _prompt)
     index.note_stored(9)
     assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_only_an_image_of_the_requests_own_prompt_supersedes():
+    index, policy = _index()
+    for h in (4, 9, 300):
+        index.note_stored(h)
+    index.on_release("r1", 4, (300,), _shared(), _prompt)  # past the prompt
+    index.note_stored(300)
+    assert index.could_serve(4) and not policy.retired
+    index.on_release("r2", 4, (9, 300), _shared(), _prompt)
+    assert policy.take_removes() == [4]
+
+
+@pytest.mark.parametrize(
+    "resumed, stored, shared",
+    [(-1, (9,), ()), (4, (), ()), (4, (4,), ()), (4, (9,), (4,))],
+)
+def test_the_prompt_chain_is_read_only_for_a_candidate(resumed, stored, shared):
+    index, _policy = _index()
+    index.on_release(
+        "r1", resumed, stored, _shared(*shared), lambda: pytest.fail("read")
+    )
 
 
 def test_the_policy_maps_are_bounded(monkeypatch):
@@ -328,7 +355,7 @@ def test_the_policy_maps_are_bounded(monkeypatch):
     index, policy = _index()
     for i in range(3):
         index.note_stored(i)
-        index.on_release(f"r{i}", i, (100 + i,), _shared())
+        index.on_release(f"r{i}", i, (100 + i,), _shared(), _prompt)
     index.note_stored(100)  # its entry was the oldest, trimmed
     index.note_stored(102)
     assert policy.take_removes() == [2]
@@ -345,7 +372,7 @@ def test_every_policy_map_is_bounded(monkeypatch):
     assert len(policy._fresh) == 2
     for i in range(3):  # three retirements of distinct images
         index.note_stored(30 + i)
-        index.on_release(f"x{i}", 30 + i, (40 + i,), _shared())
+        index.on_release(f"x{i}", 30 + i, (40 + i,), _shared(), _prompt)
         index.note_stored(40 + i)
     assert len(policy._uses) == 2
     assert len(policy._resumed_from) == 2
@@ -356,10 +383,10 @@ def test_a_retired_image_is_no_evidence_for_the_images_waiting_on_it():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)
     index.note_stored(9)
-    index.on_release("r1", 4, (9,), _shared())  # 4 waits on 9
+    index.on_release("r1", 4, (9,), _shared(), _prompt)  # 4 waits on 9
     index.on_restore(9)
     assert index.request_load("r3", 9)  # a Store load of 9, still in flight
-    index.on_release("r4", 9, (12,), _shared())
+    index.on_release("r4", 9, (12,), _shared(), _prompt)
     index.note_stored(12)  # 9 is retired
     index.complete_load("r3")  # the load of the retired 9 lands
     assert index.could_serve(4)
@@ -370,7 +397,7 @@ def test_a_landed_load_of_a_successor_forgotten_meanwhile_is_no_evidence():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)
     index.note_stored(9)
-    index.on_release("r1", 4, (9,), _shared())  # 4 waits on 9
+    index.on_release("r1", 4, (9,), _shared(), _prompt)  # 4 waits on 9
     assert index.request_load("a", 9) and index.request_load("b", 9)
     index.fail_load("a")  # forgets 9
     index.complete_load("b")  # the overlapping load lands
@@ -381,8 +408,8 @@ def test_a_retired_successor_stored_again_retires_the_images_waiting_on_it():
     index, policy = _index(verified_for_s=None)
     index.note_stored(4)
     index.note_stored(9)
-    index.on_release("r1", 4, (9,), _shared())  # 4 waits on 9
-    index.on_release("r2", 9, (12,), _shared())
+    index.on_release("r1", 4, (9,), _shared(), _prompt)  # 4 waits on 9
+    index.on_release("r2", 9, (12,), _shared(), _prompt)
     index.note_stored(12)
     assert policy.take_removes() == [9]  # 9 retired; 4 still waits
     index.note_stored(9)  # 9 stored again: live, a fallback for 4's turn
@@ -400,7 +427,7 @@ def test_a_shared_image_is_kept_when_its_successor_is_already_fresh(why):
         shared = _shared()
     else:
         shared = _shared(4)
-    index.on_release("r1", 4, (9,), shared)
+    index.on_release("r1", 4, (9,), shared, _prompt)
     assert index.could_serve(4) and policy.take_removes() == []
 
 

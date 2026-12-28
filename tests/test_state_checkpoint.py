@@ -1549,15 +1549,13 @@ class TestPagedCopyCheckpoint:
         assert index.could_serve(h1) and not policy.retired
 
     def test_a_release_without_retention_reads_no_prompt_chain(self, monkeypatch):
-        """With ATOM_STORE_STATE_DROP_SUPERSEDED off a release does no more
-        than before the policy existed."""
+        """With ATOM_STORE_STATE_DROP_SUPERSEDED off a release hashes no prompt."""
         bm, index, _policy, seq, _h1 = self._resumed_under_retention()
         index.retention = None
         bm.hash_blocks(seq, bm.checkpoint_limit(seq) - seq.num_cached_tokens)
         bm.take_state_maintenance_ops()
         bm.complete_previous_state_batch()
         monkeypatch.setattr(bm, "full_prompt_chain", lambda seq: pytest.fail("read"))
-        monkeypatch.setattr(index, "on_release", lambda *a: pytest.fail("called"))
         bm.deallocate(seq)
         assert index.hashes
 
@@ -1672,8 +1670,6 @@ class TestPagedCopyCheckpoint:
     class _TierIndex:
         """The engine-side index, reduced to what `_attach_state_slots` reads."""
 
-        retention = None
-
         def __init__(self, *hashes):
             self.hashes = set(hashes)
             self.pending_loads = {}
@@ -1683,6 +1679,9 @@ class TestPagedCopyCheckpoint:
             return h in self.hashes
 
         def want_touch(self, h):
+            pass
+
+        def on_release(self, req_id, resumed, stored, is_shared, prompt_chain):
             pass
 
         def on_restore(self, h):
@@ -5325,8 +5324,6 @@ class TestPagedAllocateAimsTheStateLegAtTheJointBoundary:
     """
 
     class _TierIndex:
-        retention = None
-
         def __init__(self, *hashes):
             self.hashes = set(hashes)
             self.pending_loads = {}
@@ -5338,6 +5335,9 @@ class TestPagedAllocateAimsTheStateLegAtTheJointBoundary:
             return self.can_load and h in self.hashes
 
         def want_touch(self, h):
+            pass
+
+        def on_release(self, req_id, resumed, stored, is_shared, prompt_chain):
             pass
 
         def on_restore(self, h):

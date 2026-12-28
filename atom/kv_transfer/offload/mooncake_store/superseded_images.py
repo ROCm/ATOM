@@ -81,12 +81,19 @@ class SupersededImages:
         self._drop_waiting(h)
         self._resident(index, h)
 
-    def released(self, index, req_id, resumed: int, stored, is_shared) -> None:
+    def released(
+        self, index, req_id, resumed: int, stored, is_shared, prompt_chain
+    ) -> None:
         loaded = self._resumed_from.pop(req_id, -1)
         if resumed == -1:
             resumed = loaded
         newer = {int(h) for h in stored if h != resumed}
         if resumed == -1 or not newer or self._shared(resumed, is_shared):
+            return
+        # Prompt images only: a decode boundary's prefix holds sampled tokens,
+        # which the next turn need not repeat.
+        newer.intersection_update(prompt_chain())
+        if not newer:
             return
         resumed = int(resumed)
         if any(self._is_fresh(index, h) for h in newer):
