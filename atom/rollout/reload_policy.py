@@ -7,6 +7,8 @@ formats a reload can rewrite."""
 
 import torch
 
+from atom.model_ops.fused_moe.expert_layout import is_expert_parallel
+from atom.rollout.checkpoint_sync import layout_refusal
 from atom.rollout.weight_sync_record import is_calibrated
 
 
@@ -44,6 +46,24 @@ def _requantise_per_token(module, weight: torch.Tensor, fp8_dtype):
     return (weight / scale).to(fp8_dtype), scale
 
 
+def _requantise_per_1x32(module, weight: torch.Tensor, fp8_dtype):
+    """MXFP8: an E8M0 scale per 1x32 block, (N, K // 32), quantised as the
+    load-time online quantization does. A preshuffled weight's scale is
+    returned in the layout the load gives it; the weight's own shuffle is the
+    updater's post-processing (``_post_process_fp8_weight``)."""
+    from aiter import QuantType
+
+    from atom.model_ops.linear import native_1x32_scale_layout
+    from atom.quantization.quark.utils import quant_weight_online
+
+    # The load quantises the checkpoint's BF16 weight; a sync sends BF16 too,
+    # widened to FP32 on the way, so narrowing it back is exact.
+    q_weight, scale = quant_weight_online(
+        weight.to(torch.bfloat16), QuantType.per_1x32, fp8_dtype
+    )
+    return q_weight, native_1x32_scale_layout(module, scale)
+
+
 # How a full-precision weight is requantised into an FP8 quant type, by the
 # type's name, so that asking which parameters a reload can rewrite needs no
 # aiter. A type missing here is one a reload refuses.
@@ -51,11 +71,29 @@ FP8_REQUANTISERS = {
     "per_1x128": _requantise_per_1x128,
     "per_Tensor": _requantise_per_tensor,
     "per_Token": _requantise_per_token,
+    "per_1x32": _requantise_per_1x32,
 }
 
 
-# The fused buffers a sync requantizes when their MoE can (`requantizes_synced_experts`).
-REQUANTIZED_EXPERT_BUFFERS = frozenset({"w13_weight", "w2_weight"})
+def requantises_in_place(module: torch.nn.Module, quant_type: str | None) -> bool:
+    """Whether a full-precision write into this module's FP8 weight goes
+    through ``FP8_REQUANTISERS``. ``per_1x32`` there is MXFP8 on a linear held
+    as native 1x32 FP8 (``native_a8_group_rows == 1``). An MoE with that quant
+    type keeps its experts gate/up-interleaved with shuffled scales, which its
+    own path rewrites (``requantizes_synced_experts``); MXFP4's ``per_1x32``
+    packs two values a byte, which no whole-tensor requantisation produces."""
+    if quant_type not in FP8_REQUANTISERS:
+        return False
+    return (
+        quant_type != "per_1x32" or getattr(module, "native_a8_group_rows", None) == 1
+    )
+
+
+# The fused buffers a sync requantizes when their MoE can (`requantizes_synced_experts`),
+# and their scales: no sender sends those, and MXFP8's are one-byte E8M0.
+REQUANTIZED_EXPERT_BUFFERS = frozenset(
+    {"w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"}
+)
 
 
 def requantizes_synced_experts(module: torch.nn.Module) -> bool:
@@ -72,12 +110,6 @@ def synced_experts_refusal(module: torch.nn.Module) -> str | None:
     return ask() if callable(ask) else None
 
 
-def is_expert_parallel(module: torch.nn.Module) -> bool:
-    return getattr(module, "expert_map", None) is not None or bool(
-        getattr(module, "num_redundant_experts", 0)
-    )
-
-
 class ReloadPolicyMixin:
     """What a weight updater asks before a sync's first write. Its host, a
     ModelRunner, gives it the model (``_sync_target_model``), ``config`` and
@@ -87,8 +119,10 @@ class ReloadPolicyMixin:
         """Parameters a full-precision write cannot rewrite in place.
 
         A floating-point parameter of two bytes or more is written as sent,
-        and an FP8 one is requantised if ``FP8_REQUANTISERS`` has its quant
-        type, or if it is the expert buffer of an MoE that requantizes them.
+        and an FP8 one is requantised if ``requantises_in_place`` says so (its
+        quant type has an ``FP8_REQUANTISERS`` entry, and per_1x32 only on a
+        native 1x32 linear), or if it is the expert buffer or scale of an MoE
+        that requantizes them.
         Anything else -- FP4 or MXFP4 packed bytes, integer quantisation, FP8
         of another scheme -- is cast into garbage where the shapes agree.
         A module that writes its weights itself (``sync_weight``) knows their
@@ -159,5 +193,42 @@ class ReloadPolicyMixin:
                 f"a format a full-precision write cannot produce: FP4 or MXFP4 "
                 f"packed bytes, integer quantisation, or FP8 of a scheme the "
                 f"updater does not requantise"
+            )
+        return None
+
+    def _checkpoint_format_refusal(self) -> str | None:
+        """Why this model cannot take a sync in its checkpoint's own format
+        (`atom.rollout.checkpoint_sync`), if it cannot.
+
+        Asked for the capability report and before such a sync's first write.
+        `CheckpointFormatSync` refuses the layouts again itself, and a
+        checkpoint with a tensor routed to a missing parameter.
+        """
+        from atom.model_loader.weight_iterator import has_safetensors
+        from atom.model_loader.weight_utils import local_model_dir
+
+        pcp = self.config.prefill_context_parallel_size
+        if pcp > 1:
+            return (
+                f"prefill_context_parallel_size={pcp}: the per-GPU IPC buffers "
+                f"are indexed by DP replica and TP rank, but a worker's rank "
+                f"also counts the prefill-context ranks, so some workers' index "
+                f"would not name their own GPU's buffer"
+            )
+        pp = self.config.pipeline_parallel_size
+        if pp > 1:
+            return (
+                f"pipeline_parallel_size={pp}: each stage holds only its own "
+                f"layers, so the checkpoint tensors of the other stages route "
+                f"to parameters this stage does not have"
+            )
+        refusal = layout_refusal(self._sync_target_model())
+        if refusal is not None:
+            return refusal
+        model_dir = local_model_dir(self.config.model)
+        if not has_safetensors(model_dir):
+            return (
+                f"no safetensors checkpoint in {model_dir}: the sync checks "
+                f"every tensor it is sent against one"
             )
         return None

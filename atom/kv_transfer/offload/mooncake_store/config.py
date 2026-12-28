@@ -18,6 +18,7 @@ from numbers import Real
 from typing import Any, NamedTuple
 
 from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
 
@@ -54,6 +55,11 @@ class MooncakeStoreOffloadConfig:
     load_pool_mib: int
     save_pool_mib: int
     save_abandon_timeout_s: float
+    # With DP session affinity, a session moves off its owner once the owner
+    # holds max(1, margin x mean) requests above the per-rank mean and another
+    # rank is as far below it, and loads its history from the Store; None
+    # keeps sessions pinned.
+    session_migrate_margin: float | None = None
 
     @property
     def load_pool_bytes(self) -> int:
@@ -147,7 +153,7 @@ def parse_mooncake_store_config(
                 "mooncake_store.metadata, or mooncake_store.pools"
             )
         master = _address("mooncake_store.master", master)
-        metadata = _text("mooncake_store.metadata", metadata)
+        metadata = offcfg._strict_text("mooncake_store.metadata", metadata)
 
     local_hostname = values.get("local_hostname")
     if local_hostname is None:
@@ -166,7 +172,9 @@ def parse_mooncake_store_config(
             "mooncake_store.rdma_devices", values.get("rdma_devices", "")
         ),
         protocol=protocol,
-        local_hostname=_text("mooncake_store.local_hostname", local_hostname),
+        local_hostname=offcfg._strict_text(
+            "mooncake_store.local_hostname", local_hostname
+        ),
         chunk_tokens=offcfg.connector_integer(
             extra, "mooncake_store.chunk_tokens", 256
         ),
@@ -176,11 +184,30 @@ def parse_mooncake_store_config(
         save_pool_mib=offcfg._strict_integer(
             "mooncake_store.save_pool_mib", values.get("save_pool_mib", 256), minimum=1
         ),
-        save_abandon_timeout_s=_positive_seconds(
+        save_abandon_timeout_s=offcfg._positive_seconds(
             "mooncake_store.save_abandon_timeout_s",
             values.get("save_abandon_timeout_s", 300.0),
         ),
+        session_migrate_margin=_margin(
+            "mooncake_store.session_migrate_margin",
+            values.get("session_migrate_margin"),
+        ),
     )
+
+
+def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """What DP routing may count on (`KVConnectorFactory.pool_sharing`): every
+    rank loads from the one Store, so a session may move off a crowded owner
+    once a margin is set. None without one, which leaves routing as it was.
+    The role and the shared pool are the factory's to check, as for any
+    offload tier it loads from (`KVConnectorFactory.offload_tier`)."""
+    margin = parse_mooncake_store_config(kv_transfer_config).session_migrate_margin
+    if margin is None:
+        return None
+    return {
+        "session_migrate_margin": margin,
+        "margin_key": "mooncake_store.session_migrate_margin",
+    }
 
 
 def store_state_tier(config: Any) -> bool:
@@ -194,7 +221,23 @@ def store_state_tier(config: Any) -> bool:
 
 def store_worker_class(config: Any) -> type:
     """The Store's worker connector class for `config`: the state tier's for a
-    layout whose state the Store keeps."""
+    layout whose state the Store keeps. Muse Spark's hybrid KV layout
+    (`model_engine/swa_window.py`) has its own, which also move the SWA tails
+    (`offload/muse_swa.py`), with the state tier's where the Store keeps the
+    draft's rings."""
+    from atom.model_engine.swa_window import swa_hybrid_enabled
+
+    if swa_hybrid_enabled(config):
+        from atom.kv_transfer.offload.muse_swa import (
+            MuseSwaMooncakeConnector,
+            MuseSwaStateConnector,
+        )
+
+        return (
+            MuseSwaStateConnector
+            if store_state_tier(config)
+            else MuseSwaMooncakeConnector
+        )
     if store_state_tier(config):
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
             MooncakeStoreStateConnector,
@@ -210,6 +253,15 @@ def store_worker_class(config: Any) -> type:
 
 def store_scheduler_class(config: Any) -> type:
     """The Store's scheduler connector class for `config`, as `store_worker_class`."""
+    from atom.model_engine.swa_window import swa_hybrid_enabled
+
+    if swa_hybrid_enabled(config):
+        from atom.kv_transfer.offload.muse_swa import (
+            MuseSwaScheduler,
+            MuseSwaStateScheduler,
+        )
+
+        return MuseSwaStateScheduler if store_state_tier(config) else MuseSwaScheduler
     if store_state_tier(config):
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
             MooncakeStoreStateScheduler,
@@ -224,36 +276,29 @@ def store_scheduler_class(config: Any) -> type:
 
 
 def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> None:
-    """Accept dense, M3 PAGE, V4.1 replay PAGEs and Kimi-K3; refuse other
-    layouts and DCP.
+    """Accept dense, M3 PAGE, V4.1 replay PAGEs, Kimi-K3 and Muse Spark's draft
+    ring; refuse other layouts and DCP.
 
     M3 uses complete PAGE regions, including its NSA index cache. V4.1's PAGE
     regions are stored the same way and its request state is rebuilt by replay.
     That V4.1 on the Store needs bounded replay is the model's own runtime gate
     (`deepseek_v41.config.validate_runtime_config`). Kimi-K3 stores its KDA
-    state images beside its dense KV (`mooncake_store.state_tier`). Other hybrid
+    state images beside its dense KV (`mooncake_store.state_tier`), and so does
+    a Muse Spark draft ring beside the target's PAGEs. Other hybrid
     layouts need a state tier this connector does not carry. A DCP rank's pages
     cover a virtual block that the chunk keys do not name.
 
     Raises:
-        ValueError: The model is not dense, M3, V4.1 or Kimi-K3, DCP > 1, or
-            the chunk is not a whole number of KV blocks.
+        ValueError: The model is not one of dense, M3, V4.1, Kimi-K3 or Muse
+            Spark, DCP > 1, or the chunk is not a whole number of KV blocks.
     """
     require_mooncake_layout(offcfg.select_offload_layout(config))
-    dcp = int(getattr(config, "decode_context_parallel_size", 1) or 1)
-    if dcp > 1:
-        raise ValueError(
-            "the Mooncake Store offload does not support decode context "
-            f"parallelism (decode_context_parallel_size={dcp})"
-        )
-    block_size = offcfg._strict_integer(
-        "KV cache block size", config.kv_cache_block_size, minimum=1
+    check_store_engine(
+        config,
+        cfg.chunk_tokens,
+        offload="the Mooncake Store offload",
+        chunk_setting="mooncake_store.chunk_tokens",
     )
-    if cfg.chunk_tokens % block_size:
-        raise ValueError(
-            f"mooncake_store.chunk_tokens={cfg.chunk_tokens} must be a multiple "
-            f"of the KV cache block size {block_size}"
-        )
 
 
 # Every bad setting is a ValueError, whatever is wrong with it, as
@@ -261,15 +306,9 @@ def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> 
 # should not need to know which of them were type errors.
 
 
-def _text(name: str, value: Any) -> str:
-    if not isinstance(value, str) or not value.strip() or value != value.strip():
-        raise ValueError(f"{name} must be a non-empty string without spaces")
-    return value
-
-
 def _address(name: str, value: Any) -> str:
     """A ``host:port`` RPC address."""
-    text = _text(name, value)
+    text = offcfg._strict_text(name, value)
     host, _, port = text.rpartition(":")
     if not host or not port.isdigit() or not 0 < int(port) < 65536:
         raise ValueError(f"{name} must be host:port, got {value!r}")
@@ -297,9 +336,9 @@ def _pools(value: Any) -> dict[str, StorePool]:
             raise ValueError(  # noqa: TRY004
                 f'{name} must be {{"master": "host:port", "metadata": "<url>"}}'
             )
-        pools[_text(name, device)] = StorePool(
+        pools[offcfg._strict_text(name, device)] = StorePool(
             _address(f"{name}.master", pool.get("master")),
-            _text(f"{name}.metadata", pool.get("metadata")),
+            offcfg._strict_text(f"{name}.metadata", pool.get("metadata")),
         )
     return pools
 
@@ -310,11 +349,13 @@ def _choice(name: str, value: Any, choices: tuple[str, ...]) -> str:
     return value
 
 
-def _positive_seconds(name: str, value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, Real):
-        raise ValueError(f"{name} must be a number of seconds")  # noqa: TRY004
-    seconds = float(value)
-    # 0 would switch off every leak reclaimer of the engine, not just this one.
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError(f"{name} must be finite and > 0, got {value!r}")
-    return seconds
+def _margin(name: str, value: Any) -> float | None:
+    if value is None:
+        return None
+    number = isinstance(value, Real) and not isinstance(value, bool)
+    if not number:
+        raise ValueError(f"{name} must be a number")
+    margin = float(value)
+    if not math.isfinite(margin) or margin < 0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return margin

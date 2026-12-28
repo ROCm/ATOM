@@ -12,6 +12,8 @@ pub mod recorder;
 pub mod routes;
 pub mod schema;
 
+pub(crate) mod prometheus_text;
+
 pub use config::PrometheusConfig;
 pub use recorder::{MeshMetrics, StreamingMetricsParams};
 pub use routes::MetricsRouteFactory;

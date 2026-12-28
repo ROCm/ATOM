@@ -7,20 +7,19 @@
 ulp, a weight made of MXFP4 values does not survive its own round trip and
 ``pack_mxfp4_exact`` rejects it. The scales below cover the ranges where the old fp32
 ``torch.ldexp`` build of the value was one ulp low on gfx950 (torch 2.10 / ROCm 7.2.4),
-plus a few ordinary ones. The tests run on the CPU and, when there is one, on the GPU;
-``pack_mxfp4_exact`` is FlyDSL module code whose imports need the GPU stack, so its test
-skips where that stack cannot run.
+plus a few ordinary ones. The tests here run on the CPU;
+tests/gpu/test_deepseek_v41_mono_hi_mx.py runs the codec tests on the GPU, and
+``pack_mxfp4_exact`` (FlyDSL module code) on both.
 """
 
 import math
 
 import pytest
 import torch
-from conftest import require_gpu_stack
 
 from atom.models.deepseek_v41.mono.hi.weights import mx
 
-DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+DEVICES = ["cpu"]
 # scales 2^e: the ranges holding the exponents the old fp32 torch.ldexp was not exact
 # at on the GPU, the single one above them, and a few ordinary ones
 EXPONENTS = list(range(-46, -33)) + list(range(16, 33)) + [49] + [-20, -8, -1, 0, 1, 7]
@@ -74,16 +73,6 @@ def test_mxfp8_round_trip_is_exact_at_every_scale(device):
     want = torch.tensor([e + 127 for e in EXPONENTS]).repeat_interleave(4)
     assert torch.equal(codes.cpu().long(), want[:, None].expand(-1, 2))
     assert torch.equal(mx.dequantize_mxfp8(values, codes), w)
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_pack_mxfp4_exact_accepts_mxfp4_weights_at_every_scale(device):
-    require_gpu_stack("flydsl")
-    from atom.models.deepseek_v41.mono.hi.blocks.gfx950.hc import pack_mxfp4_exact
-
-    w = _mxfp4_weight(device)
-    packed, codes = pack_mxfp4_exact(w)
-    assert torch.equal(mx.dequantize_mxfp4(packed, codes), w.float())
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.float32])

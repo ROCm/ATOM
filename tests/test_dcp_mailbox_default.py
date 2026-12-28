@@ -1,26 +1,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""``dcp.comm_backend="auto"`` (the default): which backend it resolves to, and
-the post-capture check that every rank captured the same mailbox merges."""
+# Copyright (c) 2026 ATOM Project Contributors
+"""``dcp.comm_backend="auto"`` (the default): which backend it resolves to. The
+post-capture check that every rank captured the same mailbox merges reads
+`atom.model_ops.dcp_ops`, which imports Triton: it is checked in
+tests/compile_only/test_dcp_mailbox_default.py."""
 
 import sys
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 from atom import config as atom_config
 from atom.config import Config
-
-try:
-    from atom.model_ops import dcp_ops
-except ImportError as _e:
-    dcp_ops, _DCP_OPS_ERR = None, _e
-else:
-    _DCP_OPS_ERR = None
-needs_dcp_ops = pytest.mark.skipif(
-    _DCP_OPS_ERR is not None, reason=f"requires full atom import env: {_DCP_OPS_ERR}"
-)
 
 
 def _resolve(monkeypatch, backend, dcp=4, plugin=False, tbo=False, gfx="gfx950"):
@@ -75,59 +67,3 @@ def test_an_explicit_mailbox_is_refused_next_to_decode_tbo(monkeypatch):
         _resolve(monkeypatch, "mailbox", tbo=True)
     assert _resolve(monkeypatch, "mailbox", tbo=False) == "mailbox"
     assert _resolve(monkeypatch, "a2a", tbo=True) == "a2a"
-
-
-def _peer_vote(peer_count):
-    """all_reduce stub: one peer that captured `peer_count` merges."""
-
-    def all_reduce(t, op, group):
-        assert op == torch.distributed.ReduceOp.MIN
-        assert group == "gloo", "the vote must cross the workspace's CPU group"
-        t.copy_(torch.minimum(t, torch.tensor([peer_count, -peer_count])))
-
-    return all_reduce
-
-
-@needs_dcp_ops
-@pytest.mark.parametrize("peer, ok", [(5, True), (6, False), (4, False)])
-def test_ranks_that_captured_different_mailbox_merges_refuse_to_serve(
-    monkeypatch, peer, ok
-):
-    key = ("g", 4, 128)
-    other = ("g", 4, 512)  # a layout whose mapping fell back: not voted on
-    monkeypatch.setattr(
-        dcp_ops,
-        "_MAILBOX_WORKSPACES",
-        {key: SimpleNamespace(group="gloo"), other: None},
-    )
-    monkeypatch.setattr(dcp_ops, "_MAILBOX_LAUNCHES", {key: 5})
-    monkeypatch.setattr(torch.distributed, "all_reduce", _peer_vote(peer))
-    if ok:
-        dcp_ops.check_dcp_mailbox_launches()
-    else:
-        with pytest.raises(RuntimeError, match="captured between"):
-            dcp_ops.check_dcp_mailbox_launches()
-
-
-@needs_dcp_ops
-def test_only_a_merge_that_takes_the_mailbox_is_counted(monkeypatch):
-    group = SimpleNamespace(world_size=4, rank_in_group=0)
-    key = dcp_ops._mailbox_key(group, 4, 128)
-    monkeypatch.setitem(dcp_ops._MAILBOX_WORKSPACES, key, SimpleNamespace(max_tokens=8))
-    monkeypatch.setattr(dcp_ops, "_MAILBOX_LAUNCHES", {})
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    monkeypatch.setattr(dcp_ops, "cp_lse_a2a", lambda *a, **k: "a2a")
-    monkeypatch.setitem(
-        sys.modules,
-        "aiter.ops.flydsl.dcp_mailbox",
-        SimpleNamespace(dcp_lse_combine=lambda ws, o, l, base_e, row_counts=None: o),
-    )
-    lse = torch.zeros(16, 16)
-    dcp_ops.dcp_lse_merge(
-        torch.zeros(2, 16, 128, dtype=torch.bfloat16), lse[:2], group, backend="mailbox"
-    )
-    # Over capacity: a2a, not counted.
-    dcp_ops.dcp_lse_merge(
-        torch.zeros(9, 16, 128, dtype=torch.bfloat16), lse[:9], group, backend="mailbox"
-    )
-    assert dcp_ops._MAILBOX_LAUNCHES == {key: 1}

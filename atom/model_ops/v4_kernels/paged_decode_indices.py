@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """V4 paged-decode index scatter — two Triton kernels, one per half of the job.
 
@@ -73,7 +74,7 @@ def hca_compress_paged_offsets(
 
     ``entry_idx`` / ``bid_per_entry`` are int arrays of equal length; returns an
     int32 array of the same length. Shared by ``_attach_v4_paged_decode_meta`` and
-    covered by ``tests/test_decode_indices_paged.py`` so the packing stays correct
+    covered by ``tests/gpu/test_decode_indices_paged.py`` so the packing stays correct
     for V4 ``block_size=256`` (``hca_rows_per_block=2``).
     """
     blk = entry_idx // hca_rows_per_block

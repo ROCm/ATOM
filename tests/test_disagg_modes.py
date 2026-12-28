@@ -251,19 +251,21 @@ def test_decode_schedule_records_throughput_when_log_stats_on(seq_factory):
 def _aggregate(*snapshots):
     """Run the real aggregator over hand-built rank snapshots.
 
-    `get_metrics_statistics` only reads `core_mgr.latest_metrics`, so a stub
-    with that attribute exercises the actual aggregation code without an
+    `get_metrics_statistics` reads `core_mgr.latest_metrics` and `_recapture`, so a stub
+    with those attributes exercises the actual aggregation code without an
     engine, GPUs, or a running EngineCore.
     """
     from types import SimpleNamespace
 
     from atom.model_engine.llm_engine import LLMEngine
+    from atom.model_engine.recapture import EngineRecapture
 
     engine = SimpleNamespace(
+        _recapture=EngineRecapture(),
         core_mgr=SimpleNamespace(
             latest_metrics=dict(enumerate(snapshots)),
             get_dp_router_statistics=dict,
-        )
+        ),
     )
     return LLMEngine.get_metrics_statistics(engine)
 

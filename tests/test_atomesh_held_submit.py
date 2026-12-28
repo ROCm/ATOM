@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 import yaml
+from wait_helpers import WAIT_S, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 HELD = ROOT / ".github/scripts/atomesh/pd_held_submit.sh"
@@ -71,7 +72,9 @@ case "$1" in
   --spur-worker)
     echo "worker ${FAKE_HOST} rank=${SPUR_TASK_OFFSET} peers=${SPUR_PEER_NODES} nodes=${SPUR_NODELIST} cell=${ATOMESH_CELL_ID} extra=${CELL_EXTRA} pid=$$ secret=${HF_TOKEN:-unset} token=${ATOMESH_RUN_TOKEN:+set}"
     [[ "${FAIL_RANK:-}" == "${SPUR_TASK_OFFSET}" ]] && exit 7
-    sleep "${WORKER_SECONDS:-0}"
+    if [[ -n "${WORKER_UNTIL_STOPPED:-}" ]]; then
+      until grep -qs " pkill " "${NODE_CALLS}"; do sleep 0.05; done
+    fi
     exit 0 ;;
 esac
 """
@@ -160,17 +163,20 @@ class HeldSubmitTest(unittest.TestCase):
                 stdout=log,
                 stderr=log,
             )
-            deadline = time.monotonic() + 60
-            while not when() and time.monotonic() < deadline:
-                time.sleep(0.1)
+            wait_until(when, "the cell to reach the point it is cancelled at")
             proc.send_signal(signal.SIGTERM)
-            proc.wait(timeout=30)
+            proc.wait(timeout=WAIT_S)
+        # The cleanup the cancel detaches opens its log in the run directory
+        # after the submitter is gone; a file created there while the test's
+        # directory is removed fails the removal.
+        wait_until(
+            lambda: any((self.tmp / "logs").rglob("held-cleanup.log")),
+            "the detached cleanup's log",
+        )
         return proc.returncode, (self.tmp / "driver.log").read_text()
 
-    def wait_for(self, done, seconds=30):
-        deadline = time.monotonic() + seconds
-        while not done() and time.monotonic() < deadline:
-            time.sleep(0.2)
+    def workers_started(self):
+        return len(list((self.tmp / "logs").glob("slurm_job-*/held-rank-*.pid"))) == 2
 
     def gpool_calls(self):
         return [line.split()[0] for line in self.calls.read_text().splitlines()]
@@ -210,7 +216,7 @@ class HeldSubmitTest(unittest.TestCase):
         self.assertEqual(self.env_files(), [])
 
     def test_a_failed_rank_fails_the_cell_and_the_lease_is_released(self):
-        result = self.run_held(FAIL_RANK="1", WORKER_SECONDS="3")
+        result = self.run_held(FAIL_RANK="1", WORKER_UNTIL_STOPPED="1")
         self.assertIn("RESULT rc=0 state=FAILED job_rc=7", result.stdout, result.stderr)
         self.assertEqual(self.gpool_calls()[-1], "release")
         self.assertEqual(self.env_files(), [])
@@ -236,16 +242,21 @@ class HeldSubmitTest(unittest.TestCase):
         gpool = self.bin / "gpool"
         gpool.write_text(gpool.read_text().replace("exit 0 ;;", "sleep 2; exit 0 ;;"))
         rc, log = self.cancel_held(
-            lambda: "touch" in self.gpool_calls(),
-            WORKER_SECONDS="15",
+            self.workers_started,
+            WORKER_UNTIL_STOPPED="1",
             # The runner kills what carries this when the job ends.
             RUNNER_TRACKING_ID="github_test",
         )
         self.assertEqual(rc, 143, log)
-        self.wait_for(lambda: "release" in self.gpool_calls())
+        # gpool logs the call first, then records its environment.
+        release_env = Path(f"{self.calls}.release-env")
+        wait_until(
+            lambda: release_env.exists() and release_env.read_text(),
+            "the lease's release",
+        )
         self.assertEqual(self.gpool_calls()[-1], "release")
         self.assertIn("--note interrupted", self.calls.read_text().splitlines()[-1])
-        released_with = Path(f"{self.calls}.release-env").read_text()
+        released_with = release_env.read_text()
         self.assertEqual(released_with.strip(), "tracking=none")
         self.assertTrue(any(" pkill -TERM -F " in call for call in self.stop_calls()))
         self.assertEqual(self.env_files(), [])
@@ -256,19 +267,34 @@ class HeldSubmitTest(unittest.TestCase):
         # The workers are done and the pool refuses the release while GPU
         # memory frees: a cancel in the retry wait must not keep the lease,
         # and must not sit the wait out (the runner kills the step's process
-        # tree some ten seconds after the cancel).
+        # tree some ten seconds after the cancel). The wait outlasts the bound
+        # below, so sitting it out fails however loaded the host is.
         Path(f"{self.calls}.refusals").write_text("1\n")
+        # The retry sleeps on the PATH's `sleep`: this one says when the wait
+        # has begun, the window the cancel must land in. A cancel sent once
+        # gpool logs the refused call lands while gpool still runs, before it.
+        retry_s = str(int(2 * WAIT_S))
+        sleeping = self.tmp / "retry.sleeping"
+        sleep = self.bin / "sleep"
+        sleep.write_text(
+            "#!/usr/bin/env bash\n"
+            f'[[ "$1" == {retry_s} ]] && touch "{sleeping}"\n'
+            'exec /bin/sleep "$@"\n'
+        )
+        sleep.chmod(0o755)
         cancelled = []
 
         def refused():
-            if "release" in self.gpool_calls():
+            if sleeping.exists():
                 cancelled.append(time.monotonic())
             return bool(cancelled)
 
-        rc, log = self.cancel_held(refused, ATOMESH_HELD_RELEASE_RETRY_SECONDS="45")
+        rc, log = self.cancel_held(refused, ATOMESH_HELD_RELEASE_RETRY_SECONDS=retry_s)
         self.assertEqual(rc, 143, log)
-        self.assertLess(time.monotonic() - cancelled[0], 10, log)
-        self.wait_for(lambda: self.gpool_calls().count("release") >= 2)
+        self.assertLess(time.monotonic() - cancelled[0], WAIT_S, log)
+        wait_until(
+            lambda: self.gpool_calls().count("release") >= 2, "the second release"
+        )
         calls = self.calls.read_text().splitlines()
         self.assertEqual(self.gpool_calls().count("release"), 2, calls)
         self.assertIn("--note interrupted", calls[-1])
@@ -276,7 +302,8 @@ class HeldSubmitTest(unittest.TestCase):
 
     def test_a_cell_cancelled_in_the_queue_withdraws_its_request(self):
         # gpool withdraws a waiting request when its acquire gets TERM. The
-        # request is queued once its TERM trap is in, and not before.
+        # request is queued once its TERM trap is in, and not before. It
+        # stays queued longer than the bound below.
         gpool = self.bin / "gpool"
         queued = Path(f"{self.calls}.queued")
         gpool.write_text(
@@ -284,14 +311,21 @@ class HeldSubmitTest(unittest.TestCase):
                 "acquire) [[",
                 'acquire) [[ "${GPOOL_QUEUE:-0}" == 1 ]] && '
                 '{ trap "echo withdrawn >> ${GPOOL_CALLS}; exit 130" TERM; '
-                'touch "${GPOOL_CALLS}.queued"; sleep 60 & wait; }\n           [[',
+                f'touch "${{GPOOL_CALLS}}.queued"; sleep {int(2 * WAIT_S)} & wait; }}'
+                "\n           [[",
             )
         )
-        started = time.monotonic()
-        rc, log = self.cancel_held(queued.exists, GPOOL_QUEUE="1")
+        cancelled = []
+
+        def queued_now():
+            if queued.exists():
+                cancelled.append(time.monotonic())
+            return bool(cancelled)
+
+        rc, log = self.cancel_held(queued_now, GPOOL_QUEUE="1")
         self.assertEqual(rc, 143, log)
-        self.assertLess(time.monotonic() - started, 30)
-        self.wait_for(lambda: "withdrawn" in self.gpool_calls(), seconds=10)
+        self.assertLess(time.monotonic() - cancelled[0], WAIT_S, log)
+        wait_until(lambda: "withdrawn" in self.gpool_calls(), "the withdrawal")
         self.assertEqual(self.gpool_calls(), ["status", "acquire", "withdrawn"])
         self.assertEqual(self.stop_calls(), [])
 

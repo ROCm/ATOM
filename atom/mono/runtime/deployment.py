@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Whether a deployment can run a mono decode at all: the refusals every model
 shares (one TP group on one node, decode steps in the model's own graph), which
-a model's own list extends."""
+a model's own list extends. Resident launches also check process masks and
+RapidServe streams. Fixed grids require the full CU count."""
+
+import os
 
 from atom.config import CompilationLevel
 from atom.model_engine.capabilities import pcp_group_size_of
@@ -10,6 +14,23 @@ from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.shard import shard_refusal
 from atom.plugin.prepare import is_sglang, is_vllm
 from atom.utils import resolve_obj_by_qualname
+
+CU_MASK_VARIABLES = ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK")
+
+
+def cu_mask_variables() -> list[tuple[str, str]]:
+    """``(name, value)`` of every CU-mask variable this process's environment
+    sets (non-empty). A device masked this way still reports all its CUs, so a
+    launch that needs a number of them asks here."""
+    return [
+        (name, os.environ[name]) for name in CU_MASK_VARIABLES if os.environ.get(name)
+    ]
+
+
+def _fabric_supported() -> bool:
+    from atom.mono.runtime.hip_fabric import fabric_supported
+
+    return fabric_supported()
 
 
 def _gfx() -> str:
@@ -83,12 +104,24 @@ def dp_attention_ranks(atom_config) -> int:
     return dp if dpa and dp > 1 else 0
 
 
-def peer_memory_refusals(atom_config) -> list[tuple[bool, str]]:
+def peer_memory_refusals(
+    atom_config, fabric_buffers: bool = False
+) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of any launch that maps its TP group's peer
-    buffers (HIP IPC): a model's mono kernels and the shared mono LM head
-    alike. HIP IPC cannot reach a GPU on another node."""
+    buffers: a model's mono kernels and the shared mono LM head alike. HIP IPC
+    cannot reach a GPU on another node, so a TP group spanning nodes is refused
+    unless the caller's peer buffers all take the fabric path
+    (``fabric_buffers``: ``SymmetricPeerBuffer`` / ``PeerView``) and the HIP
+    runtime has the fabric-handle API."""
+    if not atom_config.is_multinode_tp:
+        return [(True, "")]
+    if not fabric_buffers:
+        return [(False, "TP group spans nodes (HIP IPC peer memory)")]
     return [
-        (not atom_config.is_multinode_tp, "TP group spans nodes (HIP IPC peer memory)")
+        (
+            _fabric_supported(),
+            "TP group spans nodes and the HIP runtime has no fabric-handle API",
+        )
     ]
 
 
@@ -102,6 +135,7 @@ def common_refusals(
     refuse_decode_cp: bool = True,
     refuse_prefill_tbo: bool = True,
     refuse_weight_updates: bool = True,
+    fabric_peer_buffers: bool = False,
 ) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of the conditions every mono model needs: ``dims``
     (the model's ``Dims``) shards at this TP, which is one of ``supported_tp``,
@@ -109,6 +143,9 @@ def common_refusals(
     ``supported_dpa`` ranks with the MoE expert parallel (``dims(1, ranks)``)
     or TP (``dims(ranks)``) over them; no pipeline or context parallelism, no
     TBO, not a plugin.
+
+    ``fabric_peer_buffers``: the model's peer buffers all take the fabric path, so a
+    TP group across nodes is not refused (``peer_memory_refusals``).
 
     ``refuse_tr_hybrid`` gates one more check: no TR_HYBRID graph mode.
     MiniMax-M3 and DeepSeek-V4.1 mono wraps the *compiled* inner model, so a
@@ -173,7 +210,7 @@ def common_refusals(
             "decode CP",
         ),
         (pcp_group_size_of(atom_config) == 1, "prefill CP or Ulysses SP"),
-        *peer_memory_refusals(atom_config),
+        *peer_memory_refusals(atom_config, fabric_peer_buffers),
         (not atom_config.enable_tbo_decode, "decode TBO"),
         (not (refuse_prefill_tbo and atom_config.enable_tbo), "prefill TBO"),
         (not (is_vllm() or is_sglang()), "plugin mode"),
@@ -216,15 +253,52 @@ def _cu_count() -> int | None:
     ).multi_processor_count
 
 
+def resident_stream_refusals(atom_config) -> list[tuple[bool, str]]:
+    """A resident launch must have the CUs on which its occupancy was sized."""
+    masks = cu_mask_variables()
+    constrained = getattr(atom_config, "enable_rapidserve", False) and getattr(
+        atom_config, "disagg_constrained", False
+    )
+    return [
+        (
+            not masks,
+            "masked device ("
+            + ", ".join(f"{name}={value}" for name, value in masks)
+            + ")",
+        ),
+        (not constrained, "RapidServe uses CU-masked streams"),
+    ]
+
+
+def fixed_grid_refusals(atom_config) -> list[tuple[bool, str]]:
+    """One CTA per CU. A spin wait only progresses while the other CTA runs."""
+    num_compute_units = _cu_count()
+    return [
+        (
+            num_compute_units in (None, BLOCKS),
+            f"{num_compute_units} CUs, the kernels need {BLOCKS}",
+        ),
+        *resident_stream_refusals(atom_config),
+    ]
+
+
 def resident_grid_refusals(atom_config, connectors=()) -> list[tuple[bool, str]]:
-    """``(holds, why not)`` of a kernel whose CTAs, one a CU, are all resident
-    and spin on each other (``plan.execution.BLOCKS``). ``connectors``: the KV
-    connectors a model admits anyway. A copy kernel beside these kernels can
-    still wedge them (``tools/mono_mailbox_copy_repro.md``); the polling backoff
-    only mitigates that, see ROCm/ATOM#3369."""
+    """Return (holds, reason for refusal) pairs for a fixed resident grid.
+
+    The model permits the KV backends in connectors. A concurrent copy
+    can hold CUs even with polling backoff (ROCm/ATOM#3369, see
+    tools/mono_mailbox_copy_repro.md).
+    """
+    return [
+        *fixed_grid_refusals(atom_config),
+        _connector_check(atom_config, connectors),
+    ]
+
+
+def _connector_check(atom_config, connectors) -> tuple[bool, str]:
+    """Accept an empty configuration or a connector the model allows."""
     from atom.kv_transfer.disaggregation import KVConnectorFactory
 
-    cus = _cu_count()
     kv = getattr(atom_config, "kv_transfer_config", None)
     connector = kv.get("kv_connector") if isinstance(kv, dict) else None
     # The name the factory builds: any casing or padding, or a registered alias.
@@ -232,15 +306,8 @@ def resident_grid_refusals(atom_config, connectors=()) -> list[tuple[bool, str]]
         name = KVConnectorFactory.canonical_name(connector)
     except (TypeError, ValueError):
         name = None
-    return [
-        # a spin wait on another CTA only makes progress while that CTA runs
-        (cus in (None, BLOCKS), f"{cus} CUs, the kernels need {BLOCKS}"),
-        # a connector's copy kernels run on another stream and can hold CUs,
-        # which wedges a kernel that waits on every one of them. The field is a
-        # dict that defaults to empty, so this is a truthiness test, as every
-        # other reader of it in ATOM does: `is None` refuses every deployment.
-        (not kv or name in connectors, f"KV connector {connector}"),
-    ]
+    # kv_transfer_config defaults to {}. An identity check would reject it.
+    return not kv or name in connectors, f"KV connector {connector}"
 
 
 def first_refusal(checks) -> str | None:

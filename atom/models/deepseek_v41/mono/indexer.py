@@ -1,0 +1,566 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""V4.1 decode indexer, independent of the layer's attention and FFN path.
+
+It serves the decode steps the mono layers do not take, on the native
+layers: the MXFP8 projection, tail RoPE, query quantization, scoring and the
+paged selections in one launch. Prefill and unsupported decode widths
+continue through Indexer.project/score.
+"""
+
+import logging
+import time
+from types import SimpleNamespace
+
+import torch
+import triton
+import triton.language as tl
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+from atom.model_ops.deepseek_v41.candidate_table import bind_candidates
+from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
+from atom.model_ops.engram.device.staging import EngramStagedRows
+from atom.models.deepseek_v41.mono.indexer_plan import PAD_RATIOS, KeyPlan
+from atom.mono.dsa_indexer import build, kernel
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer import tp_plan as tp
+from atom.mono.dsa_indexer.metadata import KMETA, write_step_meta
+from atom.mono.plan.execution import BLOCKS
+from atom.mono.runtime.code_objects import COMPILED_CODE
+from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
+from atom.mono.runtime.lifecycle import owned_peer_buffer
+from atom.mono.runtime.mailboxes import StepMailboxes
+from atom.mono.runtime.step_begin import FENCE_BYTES
+from atom.mono.runtime.step_kernels import StepKernels
+
+logger = logging.getLogger("atom")
+
+
+@triton.jit
+def _pad_rows_kernel(
+    batch, pos, v0, v1, v2, pbatch, ppos, pvis, live, n, vstride,
+    NV: tl.constexpr, BLOCK: tl.constexpr,
+):  # fmt: skip
+    """A step's ``live`` rows of token map, positions and visible bounds, then
+    pads to ``n``: batch id -1 (what a graph's padding carries), position 0,
+    bound 0 (nothing scored)."""
+    i = tl.arange(0, BLOCK)
+    m = i < n
+    keep = i < live
+    tl.store(pbatch + i, tl.load(batch + i, mask=keep, other=-1), mask=m)
+    tl.store(ppos + i, tl.load(pos + i, mask=keep, other=0), mask=m)
+    if NV > 0:
+        tl.store(pvis + i, tl.load(v0 + i, mask=keep, other=0), mask=m)
+    if NV > 1:
+        tl.store(pvis + vstride + i, tl.load(v1 + i, mask=keep, other=0), mask=m)
+    if NV > 2:
+        tl.store(pvis + 2 * vstride + i, tl.load(v2 + i, mask=keep, other=0), mask=m)
+
+
+class MonoIndexer:
+    """The deployment's standalone indexer (``plan``: ``indexer_plan.KeyPlan``,
+    its rows, ranks and build keys), serving a native-layer decode step's
+    selecting layers through ``BatchStep.indexer``, which the wrapper that
+    routed the step (``indexer_dispatch.MonoIndexerModel``) sets for it."""
+
+    # the FP4 index cache in the MFMA layout (``dispatch._standalone_indexer``)
+    fp4, layout = True, FP4_MFMA
+
+    def __init__(
+        self, model, plan: KeyPlan, group=None, *, workspace, precompile=(),
+        preloader=None,
+    ):  # fmt: skip
+        self.plan = plan
+        # replicated (the TP group's keys split over its ranks), or a DP
+        # attention rank's own (world 1, DP_MAX_ROWS rows): ``plan``'s; wider
+        # steps run the native indexer (``prepare``)
+        self._replicated = not plan.dpa
+        self.max_rows, self.bound_max = plan.rows, plan.bound_max
+        self.workspace = workspace
+        self.model = model
+        self.world = plan.world
+        if self.world > 1:
+            assert torch.distributed.get_world_size(group) == self.world, self.world
+        self.rank = torch.distributed.get_rank(group) if self.world > 1 else 0
+        self.peer_plain = plan.peer_plain
+        self.local_scratch = None
+        self.full_scratch = None
+        bind_agreed(self._bind, group)
+        if self.world > 1:
+            self.peers, self._finalizer = owned_peer_buffer(
+                self,
+                self.peer_plain - FENCE_BYTES,
+                group,
+                self.rank,
+                self.world,
+                self.scratch.device,
+                tp.layout_bytes(tp.plain_layout(self.max_rows)),
+            )
+            self.mailboxes = StepMailboxes(self.peers)
+        # a step's builds (``StepKernels``, ``kernel.build_indexer`` a key): a
+        # width, or the precompile's widths at once. Replicated, the TP ranks
+        # build them together (every rank creates the indexer at one step);
+        # under DP attention a rank's indexer is its own: no collective. The
+        # kernels built and loaded in the background since the install
+        # (``preloader``: ``indexer_aot.preloader``) are taken where it holds
+        # a step's; None: every step built here
+        self.builds = StepKernels(
+            self._step_keys,
+            group if self._replicated else None,
+            "V4.1 Mono indexer",
+            COMPILED_CODE,
+            preloader,
+        )
+        # every held width's launchers, by build key
+        self._launchers = {}
+        self._held = set()
+        # the step's Engram rows, staged on the side (``begin_step``), joined
+        # before its first launch
+        self.engram_staged = None
+        self._frozen = False
+        self._precompile(precompile)
+
+    def _precompile(self, widths) -> None:
+        """Every width a step may take (the decode graphs' row counts) built,
+        compiled and loaded now, before serving: a width's first build at a
+        serving step stalls every rank for its JIT -- under DP attention the
+        others spinning in the MoE's EP kernels -- and, with a group, is a
+        collective a rank at another width never joins. Past here a width not
+        built runs the native indexer instead (``prepare``)."""
+        widths = sorted({self.width(w) for w in widths if 0 < w <= self.max_rows})
+        if not widths:
+            return
+        start = time.monotonic()
+        # every width's kernels as one step: the ranks compile their shares
+        # of all of them side by side (``StepKernels._share``), then each
+        # loads the rest from FlyDSL's disk cache; where that is refused, width
+        # by width (a width that does not build keeps the others)
+        if self._hold(tuple(widths)):
+            ready = widths
+        else:
+            ready = [w for w in widths if self._hold(w)]
+        self._frozen = True
+        logger.info(
+            "V4.1 Mono indexer: %d of %d widths precompiled in %.0f s (%s)",
+            len(ready),
+            len(widths),
+            time.monotonic() - start,
+            ",".join(map(str, ready)),
+        )
+
+    def _join_staging(self):
+        # The native backbone starts this fork after the outer wrapper's
+        # begin_step. Join it immediately before the first all-CU launch.
+        if isinstance(self.engram_staged, EngramStagedRows):
+            self.engram_staged.join()
+        self.engram_staged = None
+
+    def _bind(self):
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        if "gfx950" not in props.gcnArchName or props.multi_processor_count != BLOCKS:
+            raise MonoUnsupported("V4.1 indexer requires 256 gfx950 CUs")
+        self.weights = {}
+        for block in self.model.layers:
+            indexer = block.attn.indexer
+            if indexer is None:
+                continue
+            if (
+                indexer.heads,
+                indexer.head_dim,
+                indexer.topk,
+                indexer.block_size,
+                indexer.topk_blocks,
+            ) != (ip.HEADS, ip.DIM, ip.TOPK, ip.BLOCK_ROWS, ip.TOPK_BLOCKS):
+                raise MonoUnsupported("V4.1 indexer geometry")
+            expected = (
+                (indexer.wq_b.weight, (4096, 1280), torch.float8_e4m3fn),
+                (indexer.wq_b.weight_scale, (128, 40), torch.float8_e8m0fnu),
+                (indexer.weights_proj.weight, (32, 5120), torch.bfloat16),
+            )
+            if not getattr(indexer.wq_b.weight, "is_shuffled", False):
+                raise MonoUnsupported(
+                    "V4.1 indexer requires (16,16) shuffled MXFP8 weights"
+                )
+            for value, shape, dtype in expected:
+                if (
+                    value.shape != shape
+                    or value.dtype != dtype
+                    or not value.is_contiguous()
+                ):
+                    raise MonoUnsupported(
+                        f"V4.1 index weight {value.shape}, {value.dtype}"
+                    )
+            self.weights[indexer.spec.layer_id] = tuple(v for v, _, _ in expected)
+        if not self.weights:
+            raise MonoUnsupported("no V4.1 indexers")
+        for rope in (self.model.global_rope, self.model.window_rope):
+            if any(
+                t.dtype != torch.bfloat16 or t.shape[-1] != 32 or not t.is_contiguous()
+                for t in (rope.cos_cache, rope.sin_cache)
+            ):
+                raise MonoUnsupported("V4.1 indexer RoPE table")
+        dev = torch.device("cuda", torch.cuda.current_device())
+        if any(t.device != dev for values in self.weights.values() for t in values):
+            raise MonoUnsupported("V4.1 index weights must be on this rank's GPU")
+        if any(
+            t.device != dev
+            for rope in (self.model.global_rope, self.model.window_rope)
+            for t in (rope.cos_cache, rope.sin_cache)
+        ):
+            raise MonoUnsupported("V4.1 indexer RoPE must be on this rank's GPU")
+        s = self.max_rows
+        workspace = self.workspace
+        if workspace.rows < s:
+            raise MonoUnsupported(
+                f"V4.1 indexer workspace holds {workspace.rows} rows, not {s}"
+            )
+        self.scratch, self.local_scratch, self.full_scratch = (
+            workspace.scratch,
+            workspace.local_scratch,
+            workspace.full_scratch,
+        )
+        # All paths share the uncached producer/consumer projection rows.
+        self.iq, self.iqs, self.iw = workspace.iq, workspace.iqs, workspace.iw
+        self.ilog, self.ibmax, self.selected = (
+            workspace.ilog,
+            workspace.ibmax,
+            workspace.selected,
+        )
+        self.irow = torch.empty(s, ip.TOPK, device=dev, dtype=torch.int32)
+        self.candidates = torch.empty(s, ip.TOPK_BLOCKS, device=dev, dtype=torch.int32)
+        self.ring_rel = torch.empty(s, device=dev, dtype=torch.int32)
+        self.kmeta = torch.empty(s, KMETA, device=dev, dtype=torch.int32)
+        # a padded step's per-row metadata (``begin_step``; a bucketed plan's
+        # model has at most PAD_RATIOS ratios)
+        self.pad_ratios = sorted(
+            {
+                b.attn.indexer.spec.ratio
+                for b in self.model.layers
+                if b.attn.indexer is not None
+            }
+        )
+        self.pbatch = torch.full((s,), -1, device=dev, dtype=torch.int32)
+        self.ppos = torch.zeros(s, device=dev, dtype=torch.int64)
+        self.pvis = torch.zeros(
+            max(len(self.pad_ratios), 1), s, device=dev, dtype=torch.int32
+        )
+        self.walk_plans = {
+            # (rows BLOCKS .. 3 BLOCKS: the rank-local FULL binary's plan)
+            r: torch.zeros(3 * BLOCKS, 4, device=dev, dtype=torch.int32)
+            for r in sorted(
+                {
+                    b.attn.spec.ratio
+                    for b in self.model.layers
+                    if b.attn.indexer is not None
+                    and b.attn.spec.candidate_source is None
+                }
+            )
+        }
+        # TP: each walk ratio's rows, their request group and work on this
+        # rank (``tp_plan.IX_WORDS`` a row, ``metadata._row_work``)
+        self.ix_meta = {
+            r: torch.zeros(s, tp.IX_WORDS, device=dev, dtype=torch.int32)
+            for r in self.walk_plans
+        }
+
+    def width(self, rows):
+        """The build width a ``rows``-row step runs at."""
+        return self.plan.width(rows)
+
+    def _key(self, rows):
+        return self.plan.key(rows)
+
+    def _full_key(self, rows):
+        return self.plan.kind_key("full", rows)
+
+    def _width_keys(self, rows):
+        """A width's builds (``KeyPlan.width_keys``): the producer and
+        selecting one, the local REINDEX and the FULL one the model needs."""
+        if not 0 < rows <= self.max_rows:
+            raise MonoUnsupported(f"V4.1 indexer: {rows} rows")
+        return self.plan.width_keys(rows)
+
+    def _step_keys(self, step):
+        """``StepKernels``' keys of a step: a width's, or every width's of a
+        tuple of them (the precompile's)."""
+        widths = step if isinstance(step, tuple) else (step,)
+        return [key for rows in widths for key in self._width_keys(rows)]
+
+    def _hold(self, step) -> bool:
+        """Whether every rank holds ``step``'s kernels (``_step_keys``), each
+        then kept by its key: preloaded or built (``StepKernels``)."""
+        if not self.builds.prepare(step):
+            return False
+        self._launchers.update(self.builds[step])
+        self._held.update(step if isinstance(step, tuple) else (step,))
+        return True
+
+    def prepare(self, rows):
+        rows = self.width(rows) if 0 < rows <= self.max_rows else rows
+        if self._frozen:
+            # no build past the precompile (``_precompile``)
+            return rows in self._held
+        return 0 < rows <= self.max_rows and self._hold(rows)
+
+    def _launch_context(self, spec, rows):
+        key = self._key(rows)
+        if self.local_scratch is not None and spec.candidate_source is not None:
+            return self._launchers[build.reindex_build(key)], self.local_scratch
+        if (
+            self.full_scratch is not None
+            and spec.candidate_source is None
+            and not spec.produces_candidates
+        ):
+            return self._launchers[self._full_key(rows)], self.full_scratch
+        return self._launchers[key], self.scratch
+
+    def begin_step(self, rows, cache, step, engram=None):
+        """A ``rows``-row step's metadata; ``engram`` its Engram rows
+        (``AttentionMetaData.engram_embeddings``), joined before its first
+        launch."""
+        self.engram_staged = engram
+        self.rows = live = rows
+        self.span = rows = self.width(live)
+        self.padded = rows > live
+        self.bound_candidates = {}
+        meta_step = step
+        if self.padded:
+            vis = [step.visible[r] for r in self.pad_ratios]
+            vis += [self.pvis] * (PAD_RATIOS - len(vis))
+            _pad_rows_kernel[(1,)](
+                step.batch_ids, step.positions, *vis[:PAD_RATIOS],
+                self.pbatch, self.ppos, self.pvis, live, rows, self.pvis.stride(0),
+                NV=len(self.pad_ratios), BLOCK=triton.next_power_of_2(rows),
+            )  # fmt: skip
+            meta_step = SimpleNamespace(
+                batch_ids=self.pbatch[:rows],
+                slots=step.slots,
+                positions=self.ppos[:rows],
+                block_tables=step.block_tables,
+            )
+        key = self._key(rows)
+        world = key.world
+        layout = build.scratch_layout(key)
+        resets = tuple(
+            self.scratch[off : off + n].view(torch.int32)
+            for name, (off, n) in layout.items()
+            if name in ("qdone", "qready", "isf", "irdy", "ix_fenced")
+            or "ready" in name
+            or (not self.fp4 and name in ("iq", "iw"))
+        )
+        if self.local_scratch is not None:
+            local_layout = build.scratch_layout(build.reindex_build(self._key(rows)))
+            resets += tuple(
+                self.local_scratch[off : off + n].view(torch.int32)
+                for name, (off, n) in local_layout.items()
+                if name in ("qdone", "qready", "isf", "irdy") or "ready" in name
+            )
+        if self.full_scratch is not None:
+            full_layout = build.scratch_layout(self._full_key(rows))
+            resets += tuple(
+                self.full_scratch[off : off + n].view(torch.int32)
+                for name, (off, n) in full_layout.items()
+                if name in ("qdone", "qready", "isf", "irdy", "ix_fenced")
+                or "ready" in name
+            )
+        write_step_meta(
+            meta_step,
+            cache.geometry,
+            cache.geometry.window(0, cache.num_pages),
+            self.ring_rel[:rows],
+            self.kmeta[:rows],
+            self.walk_plans,
+            (0, rows),
+            resets,
+            parallel_plans=True,
+            ix_meta=(
+                {r: m[:rows] for r, m in self.ix_meta.items()} if world > 1 else None
+            ),
+            tp_world=world,
+            tp_rank=self.rank if world > 1 else 0,
+            peer_reset=(
+                self.peers.bytes[: tp.layout_bytes(tp.peer_layout(rows, world))].view(
+                    torch.int32
+                )
+                if world > 1
+                else None
+            ),
+            split_reset_buffers=tuple(
+                self.scratch[off : off + n].view(torch.int32)
+                for name, (off, n) in layout.items()
+                if name == "ix_rowhist"
+            ),
+            peer_nonsplit_bytes=(
+                tp.peer_layout(rows, world)["ix_hist"][0] if world > 1 else None
+            ),
+        )
+
+    def run(self, indexer, hidden, qr, qr_scale, cache, step, rope):
+        """Return False before any launch if this layer's inputs do not fit."""
+        rows, spec, geometry = self.rows, indexer.spec, cache.geometry
+        if not (
+            hidden.shape == (1, rows, 5120)
+            and hidden.dtype == torch.bfloat16
+            and hidden.is_contiguous()
+            and qr.shape == (1, rows, 1280)
+            and qr.dtype == torch.float8_e4m3fn
+            and qr.is_contiguous()
+            and qr_scale.shape == (1, rows, 40)
+            and qr_scale.dtype == torch.float8_e8m0fnu
+            and qr_scale.is_contiguous()
+            and step.batch_ids.dtype == torch.int32
+            and step.batch_ids.is_contiguous()
+            and step.positions.dtype == torch.int64
+            and step.positions.is_contiguous()
+            and not cache.packed
+        ):
+            return False
+        units = cache.index_units[spec.kv_owner]
+        if geometry.index_fp4 != self.fp4 or (self.fp4 and units.layout != self.layout):
+            return False
+        reindex = spec.candidate_source is not None
+        # the build's width: a padded step's rows past ``live`` are pads
+        live, rows = rows, self.span
+        launcher, scratch = self._launch_context(spec, rows)
+        world = self._key(rows).world
+        shift = 0
+        positions = cache.rope_positions(step)
+        batch_ids = step.batch_ids
+        if self.padded:
+            if positions is not step.positions:
+                return False
+            positions, batch_ids = self.ppos[:rows], self.pbatch[:rows]
+            visible = self.pvis[self.pad_ratios.index(spec.ratio)][:rows]
+        else:
+            visible = step.visible[spec.ratio]
+        if reindex:
+            candidates = step.candidates[spec.candidate_source]
+            if self.padded:
+                # the producer's padded rows are this runner's own
+                if candidates.data_ptr() != self.candidates.data_ptr():
+                    return False
+                candidates = self.candidates[:rows]
+                bound_candidates = self.bound_candidates.get(spec.candidate_source)
+                if bound_candidates is None:
+                    bound_candidates = self.bound_candidates[spec.candidate_source] = (
+                        bind_candidates(
+                            candidates,
+                            step.block_tables,
+                            batch_ids,
+                            geometry.index_blocks_per_page(spec.ratio),
+                            visible,
+                            rows_per_block=geometry.index_block_rows,
+                        )
+                    )
+            else:
+                bound_candidates = cache.candidate_blocks(
+                    step, spec.candidate_source, spec.ratio
+                )
+            table, bound = bound_candidates.table, bound_candidates.context
+        else:
+            per_page = geometry.index_blocks_per_page(spec.ratio)
+            if per_page & (per_page - 1):
+                return False
+            shift = per_page.bit_length() - 1
+            table, bound = step.block_tables, visible
+            candidates = self.candidates[:rows]
+        inputs = (
+            hidden,
+            qr,
+            qr_scale,
+            table,
+            bound,
+            batch_ids,
+            positions,
+            units.values,
+            units.scales,
+            rope.cos_cache,
+            rope.sin_cache,
+        )
+        if (
+            any(t.device != self.iq.device for t in inputs)
+            or table.ndim != 2
+            or table.dtype != torch.int32
+            or table.stride(1) != 1
+            or table.shape[1] == 0
+            or bound.shape != (rows,)
+            or bound.dtype != torch.int32
+            or not bound.is_contiguous()
+            or batch_ids.shape != (rows,)
+            or positions.shape != (rows,)
+            or positions.dtype != torch.int64
+            or not positions.is_contiguous()
+            or not units.values.is_contiguous()
+            or not units.scales.is_contiguous()
+        ):
+            return False
+        p = torch.Tensor.data_ptr
+        iq_w, iq_ws, iw_w = self.weights[spec.layer_id]
+        selected = self.selected[spec.layer_id][:rows]
+        # the arguments of the builder `kernel` registers for an `IndexerBuild`
+        # (`kernel.build_indexer`, the launchers `StepKernels` holds)
+        args = kernel.INDEXER_ABI.pack(
+            {
+                "hidden": p(hidden),
+                "qr": p(qr),
+                "qr_scale": p(qr_scale),
+                "iq_w": p(iq_w),
+                "iq_ws": p(iq_ws),
+                "iw_w": p(iw_w),
+                "pos": p(positions),
+                "cos": p(rope.cos_cache),
+                "sin": p(rope.sin_cache),
+                "iq": p(self.iq),
+                "iqs": p(self.iqs),
+                "iw": p(self.iw),
+                "plane": p(units.values),
+                "pscale": p(units.scales),
+                "iplan": (p(self.walk_plans[spec.ratio]) if not reindex else 0),
+                "itab": p(table),
+                "itab_stride": table.stride(0),
+                "itab_len": table.shape[1],
+                "ibatch": p(batch_ids),
+                "ishift": shift,
+                "ibound": p(bound),
+                "ilog": p(self.ilog),
+                "lstride": self.ilog.shape[1],
+                "isel": p(selected),
+                "icand": p(candidates),
+                "ilift": int(reindex),
+                "iprod": int(spec.produces_candidates),
+                "ibmax": p(self.ibmax),
+                "bstride": self.ibmax.shape[1],
+                "icout": p(self.candidates),
+                "irow": p(self.irow),
+                "kmeta": p(self.kmeta),
+                "table": p(step.block_tables),
+                "rows_per_page": geometry.rows_per_page(spec.ratio),
+                "page_rows": (
+                    geometry.rows_per_page(spec.ratio)
+                    if cache.kv_fp8
+                    else geometry.page_bytes // geometry.row_bytes
+                ),
+                "main_off": geometry.main_offset(spec.kv_owner),
+                "scratch": p(scratch),
+                "layer": spec.layer_id,
+                "peers": self.peers.addresses.data_ptr() if world > 1 else 0,
+                "rank": self.rank,
+                # a TP launch is a FULL layer's or the producer's (a REINDEX
+                # build is rank-local): a walk ratio's rows
+                "ix_meta": (
+                    p(self.ix_meta[spec.ratio]) if world > 1 and not reindex else 0
+                ),
+                "step_state": self.mailboxes._state.data_ptr() if world > 1 else 0,
+                "step_fence": int(world > 1 and spec.layer_id == min(self.weights)),
+                "irows": live,
+            }
+        )
+        self._join_staging()
+        _run_compiled(launcher, *args, torch.cuda.current_stream())
+        indexer._publish(
+            selected[:live],
+            self.candidates[:live] if spec.produces_candidates else None,
+            step,
+        )
+        return True

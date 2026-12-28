@@ -42,7 +42,10 @@ hit ratio, reconciled with the cached tokens the engine reports.
 
 - Prefill and regular pools only: configuration rejects `agentic` for decode,
   including `--policy agentic` in P/D mode without `--decode-policy`.
-- DP engines need `--dp-aware` for their KV events to be followed. Messages and
+- DP engines need `--dp-aware` for their KV events to be followed. With
+  `--dp-aware-pools` (say `prefill`) an engine of a pool left out stays one worker and
+  places requests on its own ranks: where it has several, none of their KV events is
+  followed (a worker follows one rank; an engine of a single rank still is). Messages and
   Responses requests carry `data_parallel_rank` only with the `mesh.apis` label;
   otherwise the engine picks a rank and the router charges `agentic`'s choice.
 - Token routing wants `--prepare-max-tokenize-bytes` around 4 MiB and

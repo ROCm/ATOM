@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The opt-in save pipeline on the real worker, pool and Store client (CPU fakes)."""
 
@@ -9,8 +10,10 @@ import threading
 import time
 from types import SimpleNamespace
 
+import kv_store_test_support
 import pytest
 import test_mooncake_store_offload as offload
+from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.offload.chunked_scheduler import (
     DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL,
@@ -35,11 +38,16 @@ def _hung(*_):
 
 @pytest.fixture(autouse=True)
 def pipeline_chunks(monkeypatch):
-    monkeypatch.setattr(offload, "CHUNK", KEYS)
-    monkeypatch.setattr(offload, "CHUNK_BYTES", 1024)
+    # The mooncake_store test module's own settings and the shared helpers
+    # its requests and completions come from (`kv_store_test_support`).
+    for module in (offload, kv_store_test_support):
+        monkeypatch.setattr(module, "CHUNK", KEYS)
+        monkeypatch.setattr(module, "CHUNK_BYTES", 1024)
     monkeypatch.setenv("ATOM_STORE_SAVE_BATCH_CHUNKS", "1")
     previous = signal.signal(signal.SIGALRM, _hung)
-    signal.alarm(20)
+    # The last resort for a call with no bound of its own: past every bounded
+    # wait in a test, so those fail first and name what they waited for.
+    signal.alarm(int(2 * WAIT_S))
     yield
     signal.alarm(0)
     signal.signal(signal.SIGALRM, previous)
@@ -144,7 +152,7 @@ def _block_native_put(monkeypatch, worker):
 
     def blocked(*args, **kwargs):
         entered.set()
-        assert release.wait(5), "test did not release the native put"
+        assert release.wait(WAIT_S), "test did not release the native put"
         return put(*args, **kwargs)
 
     monkeypatch.setattr(store, "batch_put_from", blocked)
@@ -155,7 +163,7 @@ def test_two_credits_bound_preparation_while_a_put_runs(monkeypatch, make_worker
     worker, sender, req = _sender_of(make_worker, "credits")
     entered, release = _block_native_put(monkeypatch, worker)
     _submit(worker, req)
-    assert entered.wait(1)
+    assert entered.wait(WAIT_S)
     _submit(worker, req, first=2)
     acquired = threading.Event()
 
@@ -170,7 +178,7 @@ def test_two_credits_bound_preparation_while_a_put_runs(monkeypatch, make_worker
         assert not acquired.wait(0.05) and sender.pending == 2
     finally:
         release.set()
-        thread.join(2)
+        thread.join(WAIT_S)
     assert acquired.is_set()
     result = sender.drain_request(req)
     assert (result.stored_chunks, result.problem, sender.pending) == (4, None, 0)
@@ -226,7 +234,7 @@ def test_a_batch_behind_a_failed_put_is_released_not_put(
     worker, sender, req = _sender_of(make_worker, "behind-failed")
     entered, release = _block_native_put(monkeypatch, worker)
     _submit(worker, req)
-    assert entered.wait(1)
+    assert entered.wait(WAIT_S)
     behind = _submit(worker, req, first=2)
     worker._client._store.raise_on = "put"
     release.set()
@@ -243,7 +251,7 @@ def test_a_batch_preparing_during_close_is_still_put(make_worker):
     slots = worker._pool.acquire("save", 2)
     assert not sender.close(timeout=0.05), "close left a batch preparing behind"
     sender.submit(req, range(2), worker._window_keys(req, range(2)), slots)
-    assert sender.drain_request(req).stored_chunks == 2 and sender.close(timeout=2)
+    assert sender.drain_request(req).stored_chunks == 2 and sender.close(timeout=WAIT_S)
 
 
 @pytest.mark.parametrize("stop", ["source_read_deadline", "pool_exhausted"])
@@ -271,7 +279,7 @@ def test_a_break_after_reserve_returns_its_credit(monkeypatch, make_worker, stop
     req = offload._save_req("after", 2 * KEYS)
     worker._do_save_req(req)  # blocks in `reserve` if a credit leaked
     assert offload._store(req.save_operation, True) in _channels(worker)
-    assert sender.pending == 0 and sender.close(timeout=2)
+    assert sender.pending == 0 and sender.close(timeout=WAIT_S)
 
 
 def test_reserve_checks_stop_after_taking_a_credit(make_worker):
@@ -303,21 +311,31 @@ def test_close_waits_for_a_queued_lookup(monkeypatch, make_worker):
 
     def blocked(keys):
         entered.set()
-        assert release.wait(5), "test did not release the lookup"
+        assert release.wait(WAIT_S), "test did not release the lookup"
         return exists(keys)
 
     monkeypatch.setattr(worker._client, "exists", blocked)
     lookup = sender.start_lookup(["k"])
-    assert entered.wait(1)
-    assert not sender.close(timeout=0.05), "close must wait for the lookup"
+    assert entered.wait(WAIT_S)
+    # On a clock that moves only when close sleeps: it gives up at its own
+    # timeout, not later, whatever the host's load.
+    clock = SimpleNamespace(now=0.0)
+    fake_time = SimpleNamespace(
+        monotonic=lambda: clock.now,
+        sleep=lambda s: setattr(clock, "now", clock.now + s),
+    )
+    with monkeypatch.context() as m:
+        m.setattr(save_pipeline, "time", fake_time)
+        assert not sender.close(timeout=0.05), "close must wait for the lookup"
+    assert 0.05 <= clock.now < 0.06, clock.now
     release.set()
     sender.finish_lookup(lookup)
-    assert sender.close(timeout=2)
+    assert sender.close(timeout=WAIT_S)
 
 
 def test_a_closed_sender_queues_no_lookup(make_worker):
     _, sender, _ = _sender_of(make_worker, "closed-lookup")
-    assert sender.close(timeout=1)
+    assert sender.close(timeout=WAIT_S)
     # A lookup queued behind the stop sentinel would never run, and a later
     # close would wait for it forever.
     with pytest.raises(StreamStopped):
@@ -400,7 +418,7 @@ def test_a_stopped_sender_is_not_a_lookup_failure(make_worker, caplog):
     worker, gpu = make_worker(save_slots=32)
     sender = worker._sender
     req = offload._save_req("stopped", 3 * KEYS)
-    assert sender.close(timeout=1)
+    assert sender.close(timeout=WAIT_S)
     worker._do_save_req(req)
     assert gpu.calls == []
     assert offload._store(req.save_operation, False) in _channels(worker)
@@ -496,7 +514,7 @@ def test_copy_failure_drains_native_before_the_terminal(
 
     def fail_second_copy(*args, **kwargs):
         if gpu.calls and not copy_failed.is_set():
-            assert entered.wait(2)
+            assert entered.wait(WAIT_S)
             copy_failed.set()
             raise raised
         return copy(*args, **kwargs)
@@ -526,14 +544,14 @@ def test_copy_failure_drains_native_before_the_terminal(
     thread = threading.Thread(target=save)
     thread.start()
     try:
-        assert copy_failed.wait(2) and draining.wait(2)
+        assert copy_failed.wait(WAIT_S) and draining.wait(WAIT_S)
         thread.join(0.1)  # a save that skipped the drain ends meanwhile
         before = _channels(worker)
         assert before == {offload._safe(req.save_operation, i) for i in range(4, 8)}
         assert thread.is_alive() and worker._sender.pending > 0
     finally:
         release.set()
-        thread.join(5)
+        thread.join(WAIT_S)
     sender = worker._sender
     if isinstance(raised, Fatal):
         assert errors == [raised] and not sender.results and sender.pending == 0
@@ -579,7 +597,7 @@ def test_an_earlier_put_failure_stops_preparation_and_reports_every_chunk_once(
                     sender.condition.wait_for(
                         lambda: sender.results[request.save_operation].problem
                         is not None,
-                        timeout=2,
+                        timeout=WAIT_S,
                     )
                 )
         return reserve(request)
@@ -618,7 +636,7 @@ def test_next_window_lookup_does_not_wait_behind_the_current_put(
     def blocked_put(*args, **kwargs):
         events.append("put")
         entered.set()
-        assert release.wait(5), "test did not release the native put"
+        assert release.wait(WAIT_S), "test did not release the native put"
         return put(*args, **kwargs)
 
     def logged_copy(*args, **kwargs):
@@ -635,15 +653,13 @@ def test_next_window_lookup_does_not_wait_behind_the_current_put(
     thread = threading.Thread(target=worker._do_save_req, args=(req,))
     thread.start()
     try:
-        assert entered.wait(2)
-        deadline = time.monotonic() + 2
-        while events.count("pack") < 2 and time.monotonic() < deadline:
-            time.sleep(0.005)
-        assert not release.is_set() and events.count("pack") >= 2, events
+        assert entered.wait(WAIT_S)
+        wait_until(lambda: events.count("pack") >= 2, "two packs behind the put")
+        assert not release.is_set(), events
         assert events[: events.index("put")].count("exists") == 2, events
     finally:
         release.set()
-        thread.join(5)
+        thread.join(WAIT_S)
     assert not thread.is_alive()
     assert offload._store(req.save_operation) in _channels(worker)
 
@@ -667,7 +683,7 @@ def test_close_keeps_the_owners_while_a_lookahead_lookup_is_blocked(
     def blocking(keys):
         if keys == lowest:
             entered.set()
-            assert release.wait(5), "test did not release the lookup"
+            assert release.wait(WAIT_S), "test did not release the lookup"
         return exists(keys)
 
     monkeypatch.setattr(worker._client, "exists", blocking)
@@ -681,7 +697,7 @@ def test_close_keeps_the_owners_while_a_lookahead_lookup_is_blocked(
         return future
 
     def held_then_raising(*args, **kwargs):
-        waited.append(queued.wait(2))
+        waited.append(queued.wait(WAIT_S))
         raise RuntimeError("put blew up")
 
     monkeypatch.setattr(worker._sender, "start_lookup", noting)
@@ -691,10 +707,11 @@ def test_close_keeps_the_owners_while_a_lookahead_lookup_is_blocked(
     worker._do_save_req(req)  # stopped at its next batch, its puts drained
     assert waited == [True]  # one put ran, after the lowest lookup was queued
     assert offload._store(req.save_operation, False) in _channels(worker)
-    assert entered.wait(1)
-    started = time.monotonic()
-    worker.close()  # the one close the exit path makes
-    assert time.monotonic() - started < 1, "close must give up, not wait"
+    assert entered.wait(WAIT_S)
+    # The one close the exit path makes: it returns with the lookup still held.
+    closing = threading.Thread(target=worker.close, daemon=True)
+    closing.start()
+    wait_until(lambda: not closing.is_alive(), "close to give up on the held lookup")
     assert worker._pool is pool and worker._client is client
     assert not gpu.closed and not store.closed
     with pytest.raises(RuntimeError, match="shutdown"):
@@ -719,7 +736,7 @@ def test_close_joins_a_save_that_waits_on_its_put(monkeypatch, cluster, make_wor
         return worker._sender.drain_request(req)
 
     future = worker._save_executor.submit(save)
-    assert entered.wait(1)
+    assert entered.wait(WAIT_S)
     threading.Timer(0.2, release.set).start()
     worker.close()
     # The executor was joined: no save thread outlives close.
@@ -749,7 +766,7 @@ def test_close_returns_true_when_the_last_put_returns_just_before_the_deadline(
     worker, sender, req = _sender_of(make_worker, "late-drain")
     entered, release = _block_native_put(monkeypatch, worker)
     _submit(worker, req)
-    assert entered.wait(1)
+    assert entered.wait(WAIT_S)
     now, gate = [0.0], threading.Event()
     task_done = sender.jobs.task_done
 
@@ -807,7 +824,7 @@ def test_drain_waits_for_the_last_put_despite_a_wakeup(make_worker, monkeypatch)
     worker, sender, req = _sender_of(make_worker, "drain-wakeup")
     entered, release = _block_native_put(monkeypatch, worker)
     _submit(worker, req)
-    assert entered.wait(2)
+    assert entered.wait(WAIT_S)
     returned = threading.Event()
 
     def drain():
@@ -823,7 +840,7 @@ def test_drain_waits_for_the_last_put_despite_a_wakeup(make_worker, monkeypatch)
         assert not returned.wait(0.1), "drain returned with a put still running"
     finally:
         release.set()
-        thread.join(5)
+        thread.join(WAIT_S)
     assert returned.is_set()
     assert sender.results[req.save_operation].outstanding == 0
 
@@ -859,7 +876,7 @@ def test_a_later_batch_keeps_the_first_put_failure_kind(monkeypatch, make_worker
 
     monkeypatch.setattr(store, "batch_put_from", raising)
     _submit(worker, req, first=0)
-    assert entered.wait(1)
+    assert entered.wait(WAIT_S)
     _submit(worker, req, first=2)  # queued behind the put that will raise
     release.set()
     result = sender.drain_request(req)
@@ -966,10 +983,7 @@ def test_recovery_never_quarantines_a_slot_the_next_batch_leased(
     monkeypatch.setattr(worker, "_settle_put", hook)
     _submit(worker, req, n=2)
     assert sender.drain_request(req).problem == "partial settlement"
-    deadline = time.monotonic() + 2
-    while not taken:
-        assert time.monotonic() < deadline, "the next batch never got its slot"
-        time.sleep(0.01)
+    wait_until(lambda: taken, "the next batch's slot")
     [slot] = taken
     assert slot.leased, "the next batch's slot was quarantined"
     assert pool.quarantined("save") == 1

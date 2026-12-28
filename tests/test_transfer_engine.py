@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Advanced tests for the MoRIIO-based KV connector.
@@ -16,12 +17,12 @@ References vLLM's test_moriio_connector.py patterns.
 from __future__ import annotations
 
 import threading
-import time
 from unittest.mock import MagicMock, patch
 
 import msgpack
 import pytest
 import zmq
+from wait_helpers import WAIT_S, wait_until
 
 # The kv_transfer_engine module was split into the moriio subpackage in #690;
 # these imports are stale (KVConnectorScheduler -> base.py, the rest ->
@@ -215,7 +216,7 @@ class TestZMQHandshake:
 
         t = threading.Thread(target=listener, daemon=True)
         t.start()
-        ready_event.wait(timeout=5)
+        ready_event.wait(timeout=WAIT_S)
 
         # Client side
         ctx = zmq.Context()
@@ -240,14 +241,13 @@ class TestZMQHandshake:
             received_layer_meta = msgpack.loads(frame2[1])
             expected_keys = {"layer0", "layer1"}
             actual_keys = {
-                k if isinstance(k, str) else k.decode()
-                for k in received_layer_meta.keys()
+                k if isinstance(k, str) else k.decode() for k in received_layer_meta
             }
             assert actual_keys == expected_keys
         finally:
             sock.close(linger=0)
             ctx.term()
-            t.join(timeout=2)
+            t.join(timeout=WAIT_S)
 
     def test_pop_done_recv_roundtrip(self):
         """POP_DONE_RECV message should be received by the handshake listener."""
@@ -272,7 +272,7 @@ class TestZMQHandshake:
 
         t = threading.Thread(target=listener, daemon=True)
         t.start()
-        ready_event.wait(timeout=5)
+        ready_event.wait(timeout=WAIT_S)
 
         ctx = zmq.Context()
         sock = ctx.socket(zmq.DEALER)
@@ -280,11 +280,12 @@ class TestZMQHandshake:
         try:
             sock.send_multipart([MoRIIOConstants.POP_DONE_RECV, b"42"])
             sock.send_multipart([MoRIIOConstants.POP_DONE_RECV, b"99"])
-            time.sleep(0.3)
+            # Closed with linger 0, the socket drops what it has not sent yet.
+            wait_until(lambda: len(received_ids) == 2, "both messages received")
         finally:
             sock.close(linger=0)
             ctx.term()
-            t.join(timeout=2)
+            t.join(timeout=WAIT_S)
 
         assert sorted(received_ids) == [42, 99]
 
@@ -310,15 +311,15 @@ class TestZMQHandshake:
 
         t = threading.Thread(target=listener, daemon=True)
         t.start()
-        ready_event.wait(timeout=5)
+        ready_event.wait(timeout=WAIT_S)
 
         wrapper = MoRIIOWrapper()
         try:
             wrapper.send_notify(["req-1", "req-2"], "127.0.0.1", port)
-            time.sleep(0.3)
+            wait_until(lambda: len(received) == 2, "both notifications received")
         finally:
             wrapper.shutdown()
-            t.join(timeout=2)
+            t.join(timeout=WAIT_S)
 
         assert sorted(received) == ["req-1", "req-2"]
 
@@ -423,7 +424,7 @@ class TestSchedulerLifecycle:
             seqs.append(seq)
 
         for seq in seqs:
-            n, load = sched.get_num_new_matched_tokens(seq)
+            _, load = sched.get_num_new_matched_tokens(seq)
             assert load is True
 
         for seq in seqs:

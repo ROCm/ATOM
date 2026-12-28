@@ -17,8 +17,8 @@ channel:
 
   * hold / release / publish are applied locally at once and sent to UMBP in
     order, in a batch, before the next call that needs a decision from it;
-  * `pop` (which block next, what gets evicted) and `fetch` (what other pools
-    hold) are decided by UMBP.
+  * `pop` (which block next, what gets evicted) and `fetch` (what the group's
+    pools or the store under them can supply) are decided by UMBP.
 
 UMBP owns the free list, eviction and the content index of that part. Pools of
 one group share the index, so a prefix another engine instance (another DP
@@ -57,9 +57,10 @@ from collections.abc import Callable, Hashable, Iterable, Sequence
 from itertools import islice, pairwise
 from typing import Any
 
+from atom.distributed.kv_events import MEDIUM_CPU
 from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 from atom.model_engine.block_pool import BlockPool
-from atom.model_engine.kv_block import Block
+from atom.model_engine.kv_block import Block, pack_tokens
 from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 
 logger = logging.getLogger("atom")
@@ -203,7 +204,7 @@ class UmbpL1Pool(KVBlockPool):
         self._on_remap = on_remap
         # Told (block id, hash, tokens) before UMBP's grant destroys indexed
         # content, while the block still holds it (`UmbpBlockPool` keeps it).
-        self.on_reclaim: Callable[[int, int, array.array], None] | None = None
+        self.on_reclaim: Callable[[int, int, bytes], None] | None = None
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self._hash_to_block_id: dict[int, int] = {}
         self.index_version = 0
@@ -228,6 +229,11 @@ class UmbpL1Pool(KVBlockPool):
         # owner -> (future, block ids, hashes, tokens_of, start, generation) of a copy
         # into held blocks (`fetch_async`).
         self._fetches: dict = {}
+        # With a backing store under the pools (`store` setting): the first
+        # hash of each probe that no pool of the group could supply to this
+        # rank and the store did not report holding.
+        self.reports_misses = False
+        self._fetch_misses: list[int] = []
         self._executor = None
         # Bumped by `clear_index`: a copy started before a clear (a weight
         # update, a cache reset) must not be indexed after it.
@@ -290,7 +296,7 @@ class UmbpL1Pool(KVBlockPool):
         h = self.blocks[block_id].hash
         return h != -1 and self._hash_to_block_id.get(h) == block_id
 
-    def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
+    def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
         block = self.blocks[block_id]
         index = self._hash_to_block_id
         old = block.hash
@@ -322,7 +328,7 @@ class UmbpL1Pool(KVBlockPool):
         for block in self.blocks:
             if block.ref_count == 0:
                 block.hash = -1
-                block.token_ids = array.array("i")
+                block.token_bytes = b""
         self._cached_free = 0
 
     def _forget(self, block_id: int) -> int:
@@ -335,7 +341,7 @@ class UmbpL1Pool(KVBlockPool):
         if self._indexed(block_id):
             gone = block.hash
             if self.on_reclaim is not None:
-                self.on_reclaim(block_id, gone, block.token_ids)
+                self.on_reclaim(block_id, gone, block.token_bytes)
             del self._hash_to_block_id[gone]
             self.index_version += 1
             self.blocks_evicted += 1
@@ -343,7 +349,7 @@ class UmbpL1Pool(KVBlockPool):
             if self._on_evict is not None:
                 self._on_evict(gone)
         block.hash = -1
-        block.token_ids = array.array("i")
+        block.token_bytes = b""
         return gone
 
     def _check_evicted(self, mine: list[int], theirs: list[bytes]) -> None:
@@ -497,7 +503,7 @@ class UmbpL1Pool(KVBlockPool):
                 )
             block = self.blocks[block_id]
             block.hash = h
-            block.token_ids = tokens_of(i)
+            block.token_bytes = pack_tokens(tokens_of(i))
             index[h] = block_id
             self._cached_free += 1
         elapsed = time.perf_counter() - started
@@ -506,8 +512,8 @@ class UmbpL1Pool(KVBlockPool):
         self.fetch_seconds += elapsed
         if copied:
             logger.info(
-                "UMBP pool %s: fetched %d of %d blocks from peer pools "
-                "(%.1f MiB in %.1f ms)",
+                "UMBP pool %s: fetched %d of %d blocks from the group's pools or "
+                "the store under them (%.1f MiB in %.1f ms)",
                 self.pool_id,
                 copied,
                 len(hashes),
@@ -530,7 +536,8 @@ class UmbpL1Pool(KVBlockPool):
         hashes: Sequence[int],
         tokens_of: Callable[[int], array.array],
     ) -> bool:
-        """Start copying in the leading run of `hashes` other pools hold.
+        """Start copying in the leading run of `hashes` from the group's pools
+        or the store under them.
 
         True while a copy for `owner` is in flight (`fetch_pending`); its
         blocks are indexed by `poll_fetches` once it lands.
@@ -542,6 +549,13 @@ class UmbpL1Pool(KVBlockPool):
             return False
         keys = [_key(h) for h in hashes]
         *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        # One UMBP server (`ipc`; the settings refuse a store with `fabric`)
+        # counts the leading run of keys it could load here (mori's
+        # `PoolManager::Fetch`, probe only): the first key it does not count
+        # is a block no pool of the group could supply to this rank and the
+        # store did not report holding.
+        if self.reports_misses and available < len(hashes):
+            self._fetch_misses.append(hashes[available])
         room = self.num_free - len(self._stash) - len(self._granted)
         n = min(available, room)
         if n <= 0:
@@ -571,15 +585,23 @@ class UmbpL1Pool(KVBlockPool):
         self._check_fetch_state()
         return owner in self._fetches
 
+    def take_removals(self) -> list[tuple[str, list[int]]]:
+        """The first hash each probe since the last call did not count
+        (`fetch_async`), handed back for the backing store's tier in the event
+        stream, `CPU`."""
+        misses, self._fetch_misses = self._fetch_misses, []
+        return [(MEDIUM_CPU, misses)] if misses else []
+
     def _check_fetch_state(self) -> None:
         if self._fetch_error is not None:
             raise self._fetch_error
 
-    def poll_fetches(self) -> None:
+    def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
         """Index what finished copies brought in; release the rest."""
         self._check_fetch_state()
         if not self._fetches:
-            return
+            return []
+        finished = []
         done = [o for o, entry in self._fetches.items() if entry[0].done()]
         for owner in done:
             future, ids, hashes, tokens_of, started, generation = self._fetches[owner]
@@ -608,31 +630,34 @@ class UmbpL1Pool(KVBlockPool):
             # Content from before a clear is not indexed again.
             landed = len(slots) if generation == self._clear_generation else 0
             index = self._hash_to_block_id
-            published = 0
+            indexed = []
             for i, block_id in enumerate(ids):
                 h = hashes[i]
                 # Computed here meanwhile: keep that copy, drop this one.
                 if i < landed and h not in index:
                     self.publish(block_id, h, tokens_of(i))
-                    published += 1
+                    indexed.append(i)
                 self.free(block_id)
-            if published:
+            if indexed:
                 # A memoised walk stops at a miss it rereads; make it reread.
                 self.index_version += 1
+            finished.append((owner, indexed))
             elapsed = time.perf_counter() - started
             self.blocks_fetched += copied
             self.bytes_fetched += copied_bytes
             self.fetch_seconds += elapsed
             if copied:
                 logger.info(
-                    "UMBP pool %s: fetched %d of %d blocks from peer pools in the "
-                    "background (%.1f MiB, %.1f ms until indexed)",
+                    "UMBP pool %s: fetched %d of %d blocks from the group's pools "
+                    "or the store under them in the background (%.1f MiB, %.1f ms "
+                    "until indexed)",
                     self.pool_id,
                     copied,
                     len(ids),
                     copied_bytes / (1 << 20),
                     elapsed * 1e3,
                 )
+        return finished
 
     def _fetch_executor(self):
         if self._executor is None:
@@ -884,6 +909,7 @@ def make_umbp_l1_pool(
         transport=settings.transport,
     )
     pool.shares_content = settings.fetch
+    pool.reports_misses = settings.has_store
     return pool
 
 
@@ -944,11 +970,11 @@ class UmbpBlockPool(KVBlockPool):
         self._copies: list[tuple[int, int]] = []
         # Demoted UMBP slots whose copy is not yet in a taken batch, and
         # those whose batch was taken and awaits its postprocess.
-        self._unissued: list[tuple[int, int, array.array, int]] = []
-        self._issued: list[tuple[int, int, array.array, int]] = []
+        self._unissued: list[tuple[int, int, bytes, int]] = []
+        self._issued: list[tuple[int, int, bytes, int]] = []
         # The same for UMBP blocks kept in private blocks (shared first).
-        self._kept_unissued: list[tuple[int, int, array.array, int]] = []
-        self._kept_issued: list[tuple[int, int, array.array, int]] = []
+        self._kept_unissued: list[tuple[int, int, bytes, int]] = []
+        self._kept_issued: list[tuple[int, int, bytes, int]] = []
         self.blocks_kept = 0
         self._version = 0
         # Bumped by `clear_index`; a move recorded before it publishes nothing.
@@ -1084,7 +1110,7 @@ class UmbpBlockPool(KVBlockPool):
     def count_used(self, block_ids: list[int], n: int) -> int:
         return sum(1 for block_id in block_ids[:n] if self.is_used(block_id))
 
-    def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
+    def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
         if self._is_umbp(block_id):
             self.umbp.publish(block_id - self.offset, h, token_ids)
         else:
@@ -1092,7 +1118,9 @@ class UmbpBlockPool(KVBlockPool):
             if self.write_through:
                 self._write_through(block_id, h, token_ids)
 
-    def _write_through(self, block_id: int, h: int, token_ids: array.array) -> None:
+    def _write_through(
+        self, block_id: int, h: int, token_ids: array.array | bytes
+    ) -> None:
         """Copy private block `block_id` (content `h`) into a UMBP block."""
         if self.umbp.lookup(h) != -1 or any(e[1] == h for e in self._unissued):
             return
@@ -1100,9 +1128,7 @@ class UmbpBlockPool(KVBlockPool):
         if slot is None:
             return
         self._copies.append((block_id, slot + self.offset))
-        self._unissued.append(
-            (slot, h, array.array("i", token_ids), self._clear_generation)
-        )
+        self._unissued.append((slot, h, pack_tokens(token_ids), self._clear_generation))
         self.blocks_written_through += 1
 
     def clear_index(self) -> None:
@@ -1142,10 +1168,10 @@ class UmbpBlockPool(KVBlockPool):
             and block.hash != -1
             and self.private.lookup(block.hash) == block_id
         ):
-            self._demote(block_id, block.hash, block.token_ids)
+            self._demote(block_id, block.hash, block.token_bytes)
         return self.private.allocate(block_id)
 
-    def _demote(self, block_id: int, h: int, token_ids: array.array) -> None:
+    def _demote(self, block_id: int, h: int, token_ids: bytes) -> None:
         """Keep the content `block_id` is about to lose in a UMBP block."""
         if self.umbp.lookup(h) != -1:
             return  # already in the UMBP part
@@ -1153,9 +1179,7 @@ class UmbpBlockPool(KVBlockPool):
         if slot is None:
             return
         self._copies.append((block_id, slot + self.offset))
-        self._unissued.append(
-            (slot, h, array.array("i", token_ids), self._clear_generation)
-        )
+        self._unissued.append((slot, h, pack_tokens(token_ids), self._clear_generation))
         self.blocks_demoted += 1
 
     def _take_umbp_slot(self) -> int | None:
@@ -1171,7 +1195,7 @@ class UmbpBlockPool(KVBlockPool):
         self.umbp.allocate(slot)
         return slot
 
-    def _keep(self, slot: int, h: int, token_ids: array.array) -> None:
+    def _keep(self, slot: int, h: int, token_ids: bytes) -> None:
         """UMBP is reclaiming UMBP block `slot`: keep its content `h` in a
         private block, for this rank alone (shared first)."""
         if self.private.lookup(h) != -1 or not self.private.num_free:
@@ -1180,7 +1204,7 @@ class UmbpBlockPool(KVBlockPool):
         self.private.allocate(block_id)
         self._copies.append((slot + self.offset, block_id))
         self._kept_unissued.append(
-            (block_id, h, array.array("i", token_ids), self._clear_generation)
+            (block_id, h, pack_tokens(token_ids), self._clear_generation)
         )
         self.blocks_kept += 1
 
@@ -1280,8 +1304,11 @@ class UmbpBlockPool(KVBlockPool):
     def fetch_pending(self, owner: Hashable) -> bool:
         return self.umbp.fetch_pending(owner)
 
-    def poll_fetches(self) -> None:
-        self.umbp.poll_fetches()
+    def take_removals(self) -> list[tuple[str, list[int]]]:
+        return self.umbp.take_removals()
+
+    def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
+        return self.umbp.poll_fetches()
 
     def flush(self) -> None:
         self.umbp.flush()

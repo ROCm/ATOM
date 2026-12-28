@@ -105,6 +105,7 @@ def _rtp_spec_conv1d_update(
     gdn_metadata,
     num_accepted_tokens,
     use_replayssm,
+    gating=None,
 ):
     block_map = getattr(gdn_metadata, "rtp_target_verify_block_map", None)
     if block_map is None:
@@ -116,6 +117,14 @@ def _rtp_spec_conv1d_update(
             gdn_metadata,
             num_accepted_tokens,
             use_replayssm,
+            gating=gating,
+        )
+    if gating is not None:
+        # RTP-LLM's block-mapped conv update computes no gates; the native
+        # layer asks for them only on a ReplaySSM step, which RTP-LLM never runs.
+        raise ValueError(
+            "the RTP-LLM target-verify conv update (block map) does not take "
+            "`gating`"
         )
 
     from rtp_llm.models_py.triton_kernels.causal_conv1d.causal_conv1d import (

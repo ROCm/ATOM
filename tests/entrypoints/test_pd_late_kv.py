@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from starlette.requests import Request
+from wait_helpers import WAIT_S, wait_until
 
 from atom.entrypoints.openai import api_server
 from atom.entrypoints.openai.protocol import ChatCompletionRequest
@@ -115,7 +116,7 @@ def _post(chunks, events=None, gap_s=0.05):
                 headers={"content-type": "application/json"},
             )
 
-    return asyncio.run(asyncio.wait_for(post(), 10))
+    return asyncio.run(asyncio.wait_for(post(), WAIT_S))
 
 
 def test_flag_off_route_is_404_so_the_router_falls_back(server, monkeypatch):
@@ -255,16 +256,12 @@ def test_chunked_http_body_through_uvicorn(server):
     thread = threading.Thread(target=srv.run, daemon=True)
     thread.start()
     try:
-        for _ in range(200):
-            if srv.started:
-                break
-            threading.Event().wait(0.02)
-        assert srv.started
+        wait_until(lambda: srv.started, "uvicorn to start")
 
         async def body():
             yield _head()
             # The KV line goes out once the server thread has the first one.
-            assert await asyncio.to_thread(server.validated.wait, 5)
+            assert await asyncio.to_thread(server.validated.wait, WAIT_S)
             server.events.append("kv_sent")
             yield _kv_line()
 
@@ -272,7 +269,7 @@ def test_chunked_http_body_through_uvicorn(server):
             async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as c:
                 return await c.post(PATH, content=body())
 
-        response = asyncio.run(asyncio.wait_for(post(), 10))
+        response = asyncio.run(asyncio.wait_for(post(), WAIT_S))
         assert response.status_code == 200, response.text
         assert server.events == ["validated", "kv_sent", "enqueue"]
         assert server.generate[0][1]["kv_transfer_params"] == KV

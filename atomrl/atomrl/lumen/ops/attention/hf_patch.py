@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -19,6 +20,28 @@ _active_mode = None
 _min_seq = 1024
 _stats = {"routed": 0, "stock": 0}
 _sdpa_calls = 0
+
+_BACKEND_ALIASES = {
+    "": "auto",
+    "auto": "auto",
+    "csrc": "aiter_csrc",
+    "aiter_csrc": "aiter_csrc",
+    "opus": "aiter_opus",
+    "aiter_opus": "aiter_opus",
+    "triton": "aiter_triton",
+    "aiter_triton": "aiter_triton",
+}
+
+
+def _resolve_backend() -> str:
+    raw = os.environ.get("LUMEN_ATTN_BACKEND", "").strip().lower()
+    backend = _BACKEND_ALIASES.get(raw)
+    if backend is None:
+        raise ValueError(
+            f"LUMEN_ATTN_BACKEND={raw!r} is not one of "
+            f"{sorted(set(_BACKEND_ALIASES) - {''})}"
+        )
+    return backend
 
 
 def _claim_mode(mode: str) -> bool:
@@ -42,6 +65,8 @@ def patch_sdpa() -> None:
         return
     from atomrl.lumen.ops.attention import attention as lumen_attention
 
+    backend = _resolve_backend()
+
     def _lumen_sdpa(
         query: torch.Tensor,
         key: torch.Tensor,
@@ -62,11 +87,15 @@ def patch_sdpa() -> None:
             softmax_scale=scale,
             causal=is_causal,
             bias=attn_mask,
+            backend_type=backend,
         )
         return output.transpose(1, 2)
 
     F.scaled_dot_product_attention = _lumen_sdpa
-    logger.info("Patched SDPA with the general Lumen/AITER attention route")
+    logger.info(
+        "Patched SDPA with the general Lumen/AITER attention route (backend=%s)",
+        backend,
+    )
 
 
 def get_sdpa_patch_calls() -> int:

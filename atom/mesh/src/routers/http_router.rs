@@ -13,6 +13,7 @@ use crate::{
     app_context::AppContext,
     config::types::RetryConfig,
     core::{
+        backend_profile::RankCarrier,
         is_retryable_status,
         placement::{
             registry_adapters::PolicyRegistryAdapter,
@@ -33,6 +34,7 @@ use crate::{
             metrics_utils::{error_type_from_status, route_to_endpoint},
             placement_response::placement_err_to_response,
         },
+        ingress::{DpRanked, DP_RANK_HEADER},
         RouterTrait,
     },
 };
@@ -42,6 +44,8 @@ pub struct Router {
     policies: Arc<PolicyRegistryAdapter>,
     client: Client,
     retry_config: RetryConfig,
+    /// Where the backend takes a `url@rank` worker's rank.
+    rank_carrier: RankCarrier,
 }
 
 impl std::fmt::Debug for Router {
@@ -61,6 +65,7 @@ impl Router {
             policies: Arc::new(PolicyRegistryAdapter::new(ctx.policy_registry.clone())),
             client: ctx.client.clone(),
             retry_config: ctx.router_config.effective_retry_config(),
+            rank_carrier: ctx.backend_profile.rank,
         })
     }
 
@@ -97,7 +102,7 @@ impl Router {
         );
         let load = WorkerLoadGuard::new(worker.clone(), Some(&request.headers))
             .with_prefill_tokens(prefill_tokens);
-        let headers = match header_utils::inference_request_headers(
+        let mut headers = match header_utils::inference_request_headers(
             &request.headers,
             metadata.route,
             worker.api_key().as_deref(),
@@ -109,6 +114,25 @@ impl Router {
                 policy.on_request_complete(worker.url(), false);
                 return err.response(metadata.route);
             }
+        };
+        let ranked = match super::ingress::dp_ranked(
+            self.rank_carrier,
+            worker.as_ref(),
+            metadata.route,
+            request.dp_rank_body.as_ref(),
+            &request.body,
+        ) {
+            Ok(ranked) => ranked,
+            Err(err) => return err.response(metadata.route),
+        };
+        let ranked_body = match ranked {
+            DpRanked::Body(body) => Some(body),
+            // The rank goes beside the body, which is forwarded as it came.
+            DpRanked::Header(rank) => {
+                headers.insert(DP_RANK_HEADER, rank);
+                None
+            }
+            DpRanked::Unranked => None,
         };
         let mut builder = self
             .client
@@ -122,16 +146,11 @@ impl Router {
                 ),
             )
             .headers(headers);
-        builder = match super::ingress::dp_ranked_body(
-            worker.as_ref(),
-            metadata.route,
-            request.dp_rank_body.as_ref(),
-            &request.body,
-        ) {
-            Ok(Some(body)) => builder
+        builder = match ranked_body {
+            Some(body) => builder
                 .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
                 .body(body),
-            Ok(None) => builder
+            None => builder
                 .header(
                     CONTENT_TYPE,
                     request
@@ -141,7 +160,6 @@ impl Router {
                         .unwrap_or_else(|| HeaderValue::from_static("application/json")),
                 )
                 .body(request.body.clone()),
-            Err(err) => return err.response(metadata.route),
         };
         policy.on_dispatch(
             metrics_labels::WORKER_REGULAR,
@@ -630,6 +648,7 @@ mod tests {
             policies: Arc::new(PolicyRegistryAdapter::new(policy_registry)),
             client: Client::new(),
             retry_config: RetryConfig::default(),
+            rank_carrier: RankCarrier::Body,
         }
     }
 
@@ -697,6 +716,7 @@ mod tests {
             policies: Arc::new(PolicyRegistryAdapter::new(policy_registry)),
             client: Client::new(),
             retry_config: RetryConfig::default(),
+            rank_carrier: RankCarrier::Body,
         };
         let result = router.select_first_worker();
         assert!(result.is_err());

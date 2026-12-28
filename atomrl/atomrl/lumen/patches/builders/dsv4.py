@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from atomrl.lumen.models.utils import safe_add_argument
+from atomrl.lumen.patches.builders.megatron_args import add_moe_training_args
 from atomrl.lumen.patches.registry import PatchPhase, register_patch
 
 
@@ -15,10 +16,17 @@ from atomrl.lumen.patches.registry import PatchPhase, register_patch
     PatchPhase.CONFIG_BUILD,
     description="Enable dsv4_mode and set unpadded vocab_size for hash routing",
     tags=frozenset({"dsv4", "builder"}),
-    config_fields=("dsv4_mode", "vocab_size"),
+    config_fields=("dsv4_mode", "vocab_size", "hetereogenous_dist_checkpoint"),
 )
 def mutate_dsv4_config_core(config, args) -> None:
     config.dsv4_mode = True
+    # DSV4 layers are not alike: the compressor exists only where the compress ratio is non-zero
+    # and its shapes depend on the ratio, the indexer only in C4 layers, tid2eid only in the hash
+    # layers and expert_bias only in the others. Megatron's default checkpoint stacks a layer's
+    # tensors along a layer axis, which then has holes and mismatched shapes and fails validation
+    # ("Invalid access pattern for ShardedTensor(key='decoder.layers.mlp.router.tid2eid'...)");
+    # this flag makes TransformerBlock key each layer by its global index with no layer axis.
+    config.hetereogenous_dist_checkpoint = True
     # ROCm Megatron's TransformerConfig predates unpadded vocab_size. tid2eid is
     # [vocab_size, topk] in the checkpoint even though embeddings use padded size.
     config.vocab_size = int(args.vocab_size)
@@ -27,17 +35,19 @@ def mutate_dsv4_config_core(config, args) -> None:
 @register_patch(
     "dsv4_config_pipeline",
     PatchPhase.CONFIG_BUILD,
-    description="PP settings and mHC 4-D P2P shape exchange for DSV4",
+    description="PP settings, mHC 4-D P2P shape exchange and PP-consistent aux-loss names for DSV4",
     tags=frozenset({"dsv4", "builder"}),
     config_fields=("variable_seq_lengths", "batch_p2p_comm"),
 )
 def mutate_dsv4_config_pipeline(config, args) -> None:
     if getattr(args, "pipeline_model_parallel_size", 1) > 1:
         from atomrl.lumen.models.dsv4.megatron.pipeline import (
+            install_dsv4_aux_loss_names_across_pp,
             install_dsv4_pipeline_shape_exchange,
         )
 
         install_dsv4_pipeline_shape_exchange()
+        install_dsv4_aux_loss_names_across_pp()
         config.variable_seq_lengths = True
         config.batch_p2p_comm = False
 
@@ -62,6 +72,7 @@ def mutate_dsv4_spec_config(config, args) -> None:
 )
 def _register_dsv4_pretrain_args(parser):
     """Register DSV4-specific Megatron CLI flags."""
+    add_moe_training_args(parser)
     group = parser.add_argument_group(title="dsv4 pretrain")
     safe_add_argument(
         group,
@@ -103,6 +114,39 @@ def _register_dsv4_pretrain_args(parser):
         dest="activation_func_clamp_shared_expert",
         default=True,
         help="Skip activation clamp inside shared expert MLP.",
+    )
+    safe_add_argument(
+        group,
+        "--dsv4-tid2eid-checkpoint",
+        type=str,
+        default=None,
+        help="HF DSV4 checkpoint dir to copy the hash-routing tables (layers.<i>.ffn.gate.tid2eid) "
+        "from; required when training from random init.",
+    )
+    safe_add_argument(
+        group,
+        "--dsv4-node-local-checkpoint",
+        action="store_true",
+        help="Store the MTP embedding on its own stage for node-local shards. "
+        "Keep the same pipeline layout when loading. Leave unset on shared storage.",
+    )
+    safe_add_argument(
+        group,
+        "--dsv4-mtp-loss-scaling-factor-after-lr-decay",
+        type=float,
+        default=None,
+        help="MTP loss weight once the lr leaves its peak (end of warmup, WSD anneal start); "
+        "--mtp-loss-scaling-factor applies before. Unset keeps --mtp-loss-scaling-factor.",
+    )
+    safe_add_argument(
+        group,
+        "--dsv4-csa-mode",
+        type=str,
+        default="sparse",
+        choices=["dense", "warmup", "sparse"],
+        help="C4 attention: dense (every visible compressed row, indexer frozen), warmup (dense, "
+        "only the indexer trained on the KL, --dsa-indexer-loss-coeff > 0) or sparse (the indexer's "
+        "top-k; trained on the KL over the selected rows when --dsa-indexer-loss-coeff > 0).",
     )
     return parser
 

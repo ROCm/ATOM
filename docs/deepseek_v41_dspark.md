@@ -84,9 +84,9 @@ request's window; `validate_runtime --graph` is what asserts it does not.
 - Preemption replays only finalized host token IDs, excluding deferred output and
   draft placeholders. A replayed prefill discards stale deferred results for the
   same request ID. Output timing likewise counts finalized tokens only.
-- Greedy verification matches target argmax. Stochastic verification draws from
+- Greedy verification matches target argmax. Stochastic verification samples from
   each request's target distribution with independent noise per row, accepts
-  matching proposals, and stops at the first mismatch. Draws are broadcast before
+  matching proposals, and stops at the first mismatch. Samples are broadcast before
   rejection so all TP ranks commit the same prefix. This preserves the target
   sampling distribution; it is not probability-ratio rejection sampling and
   does not promise the latter's acceptance rate.
@@ -146,7 +146,12 @@ cancellation, slot reuse, output limits and stop/EOS inside accepted blocks.
 Restore and accepted-prefix assertions must remain enabled.
 
 Automated coverage lives in `tests/models/deepseek_v41/` and
-`tests/attentions/deepseek_v41/`. Request-state checks are separate from
+`tests/attentions/deepseek_v41/` (the CPU suite), in their compile-only
+counterparts under `tests/compile_only/`, which hold the tests that reach
+AITER or Triton but no GPU (`.github/scripts/run_compile_only_unit_tests.sh`),
+and in their GPU-suite counterparts `tests/gpu/models/deepseek_v41/` and
+`tests/gpu/attentions/deepseek_v41/`, which hold the tests that need a GPU
+(`.github/scripts/run_gpu_unit_tests.sh`). Request-state checks are separate from
 generation-quality and throughput evaluation.
 
 ## Current limitations

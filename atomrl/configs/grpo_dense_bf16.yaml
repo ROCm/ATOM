@@ -36,8 +36,6 @@ moe:
     enabled: false
 
 reward:
-  type: function
-  function: math_reward
   dataset: nvidia/OpenMathInstruct-2
 
 checkpointing:

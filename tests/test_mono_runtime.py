@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The mono framework's host mechanisms that need no GPU: TP agreement, kernel
-argument tables, compile-only builds, and the framework's dependency rules."""
+"""The mono framework's host mechanisms that need neither a GPU nor FlyDSL: TP
+agreement, kernel argument tables, compile-only builds, and the framework's
+dependency rules. The ones that read FlyDSL (code objects, source locations,
+a peer buffer's step fence) are in ``tests/compile_only/test_mono_runtime.py``."""
 
 import ast
-import importlib
 import os
 import pathlib
 import tempfile
@@ -14,6 +15,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from mono_runtime_helpers import CompiledLauncher
 
 from atom.distributed.group_agreement import group_agree, group_min_each
 from atom.mono.runtime.abi import KernelAbi
@@ -29,8 +31,6 @@ from atom.mono.runtime.peer_memory import PeerBuffer
 
 # FlyDSL's compile-only switch, which compile_only() sets
 COMPILE_ONLY = "COMPILE_ONLY"
-# FlyDSL's location depth, which srcloc.scoped() sets
-DEPTH_ENV = "FLYDSL_DEBUG_MAX_LOC_DEPTH"
 FRAMEWORK = pathlib.Path(__file__).resolve().parents[1] / "atom" / "mono"
 
 
@@ -205,44 +205,6 @@ def test_bind_agreed_converts_other_failures_to_refusal():
         bind_agreed(oom, None)
 
 
-class _CompiledLauncher:
-    """A compiled launcher's complete MLIR module and synthetic metadata:
-    ``value`` its private segment, ``vgpr_spill`` its VGPR spill count (None:
-    a code object without one)."""
-
-    def __init__(
-        self,
-        value: bytes,
-        name: bytes = b"k_s6",
-        object_format="bin",
-        vgpr_spill: bytes | None = b"\x01",
-    ):
-        spill = b"" if vgpr_spill is None else b"\xb1.vgpr_spill_count" + vgpr_spill
-        self.elf = (
-            b"\x7fELF\x02\x01"
-            + b"\x9b.private_segment_fixed_size"
-            + value
-            + spill
-            + b"\xa7.symbol"
-            + bytes([0xA0 | len(name) + 3])
-            + name
-            + b".kd\x00"
-        )
-        escaped = "".join(f"\\{byte:02X}" for byte in self.elf)
-        prefix = "bin = " if object_format == "bin" else ""
-        self.object_text = (
-            f'#gpu.object<#rocdl.target<chip = "gfx950">, {prefix}"{escaped}">'
-        )
-        self.module_text = f"module {{ gpu.binary @m [{self.object_text}] }}"
-        self._last_compiled = (
-            "key",
-            type("Artifact", (), {"_ir_text": self.module_text})(),
-        )
-
-    def __call__(self, *args):  # already compiled: the compile-only call is a no-op
-        pass
-
-
 def _launcher_elfs(launcher) -> list[bytes]:
     """A synthetic launcher's code objects, read as
     ``code_objects.launcher_code_objects`` reads a compiled one: none (a
@@ -280,7 +242,7 @@ def compiled_launcher():
     spills is LLVM's orphan spill slot."""
 
     def make(value: bytes, name: bytes = b"k_s6", vgpr_spill: bytes | None = b"\x01"):
-        return _CompiledLauncher(value, name, vgpr_spill=vgpr_spill)
+        return CompiledLauncher(value, name, vgpr_spill=vgpr_spill)
 
     return make
 
@@ -296,14 +258,6 @@ def no_scratch(compiled_launcher):
     return compiled_launcher(b"\x00")
 
 
-def _code_objects_module():
-    """``runtime.code_objects``, which reads a compiled module through
-    FlyDSL's MLIR bindings: the current pre-checks unit-tests job does not
-    install FlyDSL, so a test of it skips in CI and runs where FlyDSL is."""
-    pytest.importorskip("flydsl")
-    return importlib.import_module("atom.mono.runtime.code_objects")
-
-
 @pytest.mark.parametrize(
     "value, size",
     [(b"\x00", 0), (b"\x24", 36), (b"\xcc\x90", 144), (b"\xcd\x14\x8c", 5260)],
@@ -314,21 +268,6 @@ def test_scratch_bytes_reads_the_code_objects_private_segment(
     elf = compiled_launcher(value).elf
     assert scratch_bytes(elf) == size
     assert kernel_name(elf) == "k_s6"
-
-
-@pytest.mark.parametrize(
-    "value, size",
-    [(b"\x00", 0), (b"\x24", 36), (b"\xcc\x90", 144), (b"\xcd\x14\x8c", 5260)],
-)
-@pytest.mark.parametrize("object_format", ["bin", "fatbin"])
-def test_used_scratch_bytes_reads_the_compiled_modules_code_object(
-    object_format, value, size
-):
-    co = _code_objects_module()
-    launcher = _CompiledLauncher(value, object_format=object_format)
-    assert co.code_objects(launcher.module_text) == [launcher.elf]
-    assert co.used_scratch_bytes(launcher) == size
-    assert co.kernel_names(launcher) == ["k_s6"]
 
 
 @pytest.mark.parametrize(
@@ -349,21 +288,6 @@ def test_scratch_counts_a_private_segment_only_with_vgprs_spilled(
 ):
     launcher = compiled_launcher(private, vgpr_spill=vgpr_spill)
     assert scratch_bytes(launcher.elf) == counted
-
-
-@pytest.mark.parametrize("object_format", ["bin", "fatbin"])
-def test_code_objects_reads_every_binary_and_every_object(object_format):
-    co = _code_objects_module()
-    first = _CompiledLauncher(b"\x00", b"first", object_format)
-    other_target = _CompiledLauncher(b"\x24", b"other_target", object_format)
-    other_binary = _CompiledLauncher(b"\x34", b"other_binary", object_format)
-    text = (
-        "module {"
-        f" gpu.binary @a [{first.object_text}, {other_target.object_text}]"
-        f" gpu.binary @b [{other_binary.object_text}]"
-        " }"
-    )
-    assert co.code_objects(text) == [first.elf, other_target.elf, other_binary.elf]
 
 
 def _note(key: bytes, value: bytes) -> bytes:
@@ -392,30 +316,6 @@ def test_kernel_resources_reads_name_registers_scratch_lds_and_spills(symbol, na
         "name": name, "vgpr": 157, "sgpr": 106, "scratch": 0, "lds": 99488,
         "vgpr_spill": None, "sgpr_spill": 141,
     }  # fmt: skip
-
-
-def test_used_scratch_bytes_refuses_a_launcher_without_a_binary():
-    co = _code_objects_module()
-    launcher = type("Uncompiled", (), {"_last_compiled": None})()
-    with pytest.raises(RuntimeError, match="no compiled binary"):
-        co.used_scratch_bytes(launcher)
-
-
-def test_a_launchers_binary_is_its_last_compiles_alone(monkeypatch):
-    """A launcher holding two specializations: its code is the one the
-    compile just before compiled (FlyDSL's ``_last_compiled``), not every
-    artifact of its cache, so a check reads only what it checks."""
-    co = _code_objects_module()
-    texts = {"old": [b"\x7fELF old"], "new": [b"\x7fELF new"]}
-    monkeypatch.setattr(co, "code_objects", texts.__getitem__)
-    old, new = (type("Artifact", (), {"_ir_text": t})() for t in ("old", "new"))
-    launcher = type(
-        "Compiled",
-        (),
-        {"_mem_cache": {"a": old, "b": new}, "_last_compiled": ("b", new)},
-    )()
-    assert co.compiled_artifact(launcher) is new
-    assert co.launcher_code_objects(launcher) == [b"\x7fELF new"]
 
 
 @dataclass(frozen=True)
@@ -685,6 +585,18 @@ def test_a_spilled_kernel_refuses_its_step_without_a_rebuild(
     assert "kernels built" not in caplog.text
 
 
+def test_a_key_type_may_name_each_keys_abi():
+    @dataclass(frozen=True)
+    class Wide:
+        wide: bool
+
+    narrow_abi, wide_abi = KernelAbi(("x",)), KernelAbi(("x", "y"))
+    of_key = kernels.AbiOfKey(lambda key: wide_abi if key.wide else narrow_abi)
+    kernels.builds(Wide, of_key)(lambda key: None)
+    assert kernels.abi(Wide(True)) is wide_abi
+    assert kernels.abi(Wide(False)) is narrow_abi
+
+
 def test_a_refused_launch_beside_the_layers_refuses_its_step(
     caplog, compiled_launcher, no_scratch
 ):
@@ -952,49 +864,6 @@ def test_bind_aux_taps_refuses_an_extract_the_kernels_do_not_compute():
     assert bind_aux_taps(_aux_drafter(aux_extract=other), 8).extract is other
 
 
-@pytest.mark.parametrize("before", [None, "7"])
-def test_srcloc_scoped_keeps_depth_frames_then_flydsls_own_setting(monkeypatch, before):
-    pytest.importorskip("flydsl")
-    from atom.mono.runtime import srcloc
-
-    if before is None:
-        monkeypatch.delenv(DEPTH_ENV, raising=False)
-    else:
-        monkeypatch.setenv(DEPTH_ENV, before)
-    with srcloc.scoped():
-        assert os.environ[DEPTH_ENV] == str(srcloc.DEPTH)
-    assert os.environ.get(DEPTH_ENV) == before
-
-
-def test_srcloc_unlocated_captures_no_location_in_any_holder(monkeypatch):
-    pytest.importorskip("flydsl")
-    from atom.mono.runtime import srcloc
-
-    monkeypatch.delenv("FLYDSL_DEBUG_ENABLE_DEBUG_INFO", raising=False)
-    before = [mod.capture_user_location for mod in srcloc._HOLDERS]
-    # restored on an error too
-    with pytest.raises(KeyError), srcloc.unlocated():
-        for mod in srcloc._HOLDERS:
-            assert mod.capture_user_location is srcloc._unknown_location
-        raise KeyError
-    assert [mod.capture_user_location for mod in srcloc._HOLDERS] == before
-
-
-def test_srcloc_unlocated_keeps_locations_when_debug_info_is_on(monkeypatch):
-    """With debug info the locations are in the binary: ``scoped()``'s
-    locations, not none."""
-    pytest.importorskip("flydsl")
-    from atom.mono.runtime import srcloc
-
-    monkeypatch.setenv("FLYDSL_DEBUG_ENABLE_DEBUG_INFO", "1")
-    monkeypatch.delenv(DEPTH_ENV, raising=False)
-    before = [mod.capture_user_location for mod in srcloc._HOLDERS]
-    with srcloc.unlocated():
-        assert [mod.capture_user_location for mod in srcloc._HOLDERS] == before
-        assert os.environ[DEPTH_ENV] == str(srcloc.DEPTH)
-    assert DEPTH_ENV not in os.environ
-
-
 class _FakeHip:
     """The HIP calls ``allocate_uncached`` makes, recorded in order."""
 
@@ -1029,43 +898,6 @@ def test_uncached_allocation_returns_once_its_zeros_landed():
     hip = _FakeHip()
     assert HipRuntime(hip).allocate_uncached(100) == 0x10000
     assert hip.calls == ["hipExtMallocWithFlags", "hipMemset", "hipDeviceSynchronize"]
-
-
-@pytest.mark.parametrize("fails_here", [True, False])
-def test_a_peer_buffer_allocation_failing_on_a_rank_is_agreed_before_the_exchange(
-    monkeypatch, fails_here
-):
-    """A rank whose allocation or handle export failed votes the buffer down
-    before any rank enters the handle exchange, which would otherwise wait
-    for it for ever: every rank refuses (``MonoUnsupported``)."""
-    pytest.importorskip("flydsl", reason="the step fence's size is step_begin's")
-    from atom.mono.runtime import peer_memory
-
-    votes = []
-
-    def alloc(nbytes):
-        if fails_here:
-            raise RuntimeError("hipExtMallocWithFlags: out of memory")
-        return 0x10000
-
-    class Heap:
-        def get_mem_handle_bytes(self, address):
-            return b"handle"
-
-        def gather_object_list_via_broadcast(self, group, handle):
-            raise AssertionError("the exchange entered after a failed allocation")
-
-    def agree(ok, group):
-        votes.append(ok)
-        return False  # this rank's or another's failure
-
-    monkeypatch.setattr(peer_memory, "alloc_uncached", alloc)
-    monkeypatch.setattr(peer_memory, "DeviceBytes", lambda at, n: torch.zeros(0))
-    monkeypatch.setattr(peer_memory, "ipc_heap", Heap)
-    monkeypatch.setattr(peer_memory, "group_agree", agree)
-    with pytest.raises(MonoUnsupported, match="allocation failed"):
-        PeerBuffer(64, object(), 0, 2, torch.device("cpu"))
-    assert votes == [not fails_here]
 
 
 def _peers_of(ranks: int) -> PeerBuffer:

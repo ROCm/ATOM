@@ -159,8 +159,6 @@ moe:
     replay_mode: hard_assignment
 
 reward:
-  type: function
-  function: atomrl.rewards.math_reward.dapo_math_reward
   dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-30b-a3b-maxprompt1024/dapo-math-17k.filtered.parquet"
   shuffle: true
   shuffle_seed: 10086

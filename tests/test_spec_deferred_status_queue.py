@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -34,7 +37,7 @@ def test_postprocess_keeps_its_profiler_stage():
         ),
         pytest.raises(RuntimeError, match="stop before sampling"),
     ):
-        ModelRunner.postprocess(runner, None, None, None, None, None, False, None)
+        ModelRunner.postprocess(runner, None, None, None, None)
     span.assert_called_once_with("ATOM::postprocess")
 
 
@@ -159,7 +162,10 @@ def test_detects_remote_prefill_producer(kv_config, expected):
 def _processor_for(*, kv_config: dict, family: Family) -> tokenIDProcessor:
     runner = SimpleNamespace(
         config=SimpleNamespace(
-            pipeline_parallel_size=1, kv_transfer_config=kv_config, max_num_seqs=8
+            pipeline_parallel_size=1,
+            kv_transfer_config=kv_config,
+            max_num_seqs=8,
+            enable_dwdp=False,
         ),
         attn_family=family,
         device="cuda",
@@ -173,14 +179,27 @@ def _processor_for(*, kv_config: dict, family: Family) -> tokenIDProcessor:
 
 
 @pytest.mark.parametrize("pp_size", [1, 2])
-def test_the_scheduler_resolves_the_runners_deferral(pp_size):
-    """The scheduler has no runner, and must land where the runner does for a
-    recurrent-state producer: deferred unless under PP, like every role."""
+def test_the_scheduler_resolves_the_runners_deferral(pp_size, monkeypatch):
+    """The scheduler has no runner: it reads the family off the config, and
+    must land where the runner does for a recurrent-state producer --
+    undeferred by default, deferred under `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`
+    unless under PP."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", raising=False)
     config = SimpleNamespace(
         pipeline_parallel_size=pp_size,
         kv_transfer_config={"kv_role": "kv_producer"},
+        hf_config=object(),
+        enable_dwdp=False,
     )
-    assert defers_output(config) is (pp_size == 1)
+    with (
+        mock.patch("atom.model_engine.scheduler.get_hf_text_config"),
+        mock.patch(
+            "atom.model_engine.scheduler.attn_family", return_value=Family.KIMI_MLA
+        ),
+    ):
+        assert defers_output(config) is False
+        monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", "1")
+        assert defers_output(config) is (pp_size == 1)
     config.kv_transfer_config = {}
     assert defers_output(config) is (pp_size == 1)
 
@@ -210,10 +229,22 @@ _FAMILIES = [
 
 
 @pytest.mark.parametrize("family", _FAMILIES)
-def test_every_producer_keeps_deferred_output(family):
-    """A producer with recurrent state defers too: the scheduler holds each
-    handoff request for its T0 instead of decoding it, so the consumer applies
-    T0 to the prompt-end state exactly once."""
+def test_a_producer_defers_unless_it_keeps_recurrent_state(family, monkeypatch):
+    """By default a producer with recurrent state runs undeferred; a paged
+    one defers."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", raising=False)
+    processor = _processor_for(kv_config={"kv_role": "kv_producer"}, family=family)
+    assert processor.is_deferred_out is (not family.has_recurrent_state)
+    assert processor.is_pd_producer is True
+
+
+@pytest.mark.parametrize("family", _FAMILIES)
+def test_the_flag_makes_every_producer_keep_deferred_output(family, monkeypatch):
+    """`ATOM_PD_PRODUCER_DEFER_OUTPUT=1`: a producer with recurrent state
+    defers too: the scheduler holds each handoff request for its T0 instead of
+    decoding it, so the consumer applies T0 to the prompt-end state exactly
+    once."""
+    monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", "1")
     processor = _processor_for(kv_config={"kv_role": "kv_producer"}, family=family)
     assert processor.is_deferred_out is True
     assert processor.is_pd_producer is True
@@ -436,6 +467,7 @@ def _deferred_processor(cu_seqlens_q: np.ndarray, new_curr: list[int]):
     forward_vars = {"cu_seqlens_q": SimpleNamespace(np=cu_seqlens_q, gpu=cu_seqlens_q)}
     processor.runner = SimpleNamespace(
         enforce_eager=True,
+        graphs_off=True,
         capture_sizes=[],
         forward_vars=forward_vars,
         h2d_groups={"input_ids": input_ids_group},

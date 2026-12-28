@@ -15,9 +15,14 @@ setup_dsv4_container_env() {
     elif [[ -d /bootstrap && -f /bootstrap/.ready ]]; then
         unset MEGATRON_PATH PYTHONPATH
         export BOOTSTRAP_DIR=/bootstrap
+        if [[ "${LUMEN_DSV4_PRETRAIN:-0}" == 1 && -d /opt/dsv4-megatron-src ]]; then
+            # Use a writable copy before bootstrap_env sets PYTHONPATH.
+            # shellcheck source=examples/dsv4/fp8_pretrain/pretrain_common.sh
+            source examples/dsv4/fp8_pretrain/pretrain_common.sh
+            copy_megatron_modules /opt/dsv4-megatron-src
+        fi
         # shellcheck source=examples/dsv4/bootstrap_env.sh
         source examples/dsv4/bootstrap_env.sh
-        export MEGATRON_PATH=/bootstrap/Megatron-LM
     else
         export MEGATRON_PATH="${MEGATRON_PATH:-/root/Megatron-LM}"
     fi

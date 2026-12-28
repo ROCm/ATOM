@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The V4.1 mono hi hook's cache bridge, free of ATOM / aiter imports (the CPU
-tests run the bridge kernels in the Triton interpreter:
-``tests/models/deepseek_v41/test_mono_hi_bridge.py``); which layers it serves is
-``hi_plan``'s.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The V4.1 mono hi hook's cache bridge, free of ATOM / aiter imports; which
+layers it serves is ``hi_plan``'s.
 
 **Cache bridge.** ATOM's pool stays the source of truth (prefill, the draft,
 any step the hook does not serve, and ATOM's own layers read it). The owners'
@@ -359,7 +358,7 @@ def _draft_begin_kernel(anchor, noise, h_in, anchor_positions, pos, step, hidden
 #
 # ``_begin_step_kernel`` / ``_end_step_kernel``: one launch each for what would be 6 / 8 separate launches (every small
 # launch costs ~4.5-5 us in a replayed graph, launch-bound). A 1-D grid split into segments, each running one of the
-# bodies above (the CPU tests run each body alone as a reference). The segments touch disjoint data (the ring import and
+# bodies above. The segments touch disjoint data (the ring import and
 # request words / the embedding expand; the ring export / taps / gates), so their order inside the launch is free.
 # Up to 3 taps (t0 / t1 / t2; layers 37-39).
 

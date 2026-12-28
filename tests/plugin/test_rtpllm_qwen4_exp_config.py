@@ -381,7 +381,7 @@ def test_qwen4_exp_mtp_spec_conv_uses_rtp_block_map(monkeypatch):
     states = torch.empty(1)
     weights = torch.empty(1)
     q, k, v = _rtp_spec_conv1d_update(
-        gdn, mixed, states, weights, metadata, None, False
+        gdn, mixed, states, weights, metadata, None, False, gating=None
     )
 
     assert seen["inputs"].shape == (2, 8, 3)

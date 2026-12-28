@@ -54,7 +54,7 @@ impl GrpcPDRouter {
         let pipeline = Pipeline::new_pd(
             worker_registry.clone(),
             ctx.policy_registry.clone(),
-            ctx.router_config.grpc_prefill_on_decode_rank(),
+            ctx.router_config.prefill_on_decode_rank(),
         );
         let pipeline = {
             let pairs = AtomPairs::new(worker_registry.clone(), mapping);

@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """NVFP4 sparse attention glue: what is checkable without a GPU. The row layout the
 prefill kernel is handed (request and causal key count of each row) is pinned against
 a loop; the kernels themselves are covered by aiter's op tests and the GPU tests of
-the writer / reader in this directory."""
+the writer / reader, and the index scorer record by
+tests/compile_only/test_minimax_m3_nvfp4_attention.py."""
 
 import pytest
 import torch
@@ -27,29 +30,3 @@ def test_prefill_rows_are_request_and_position_plus_one(qlens, prefix):
     want_kv = [prefix[b] + i + 1 for b, n in enumerate(qlens) for i in range(n)]
     assert req.dtype == kv.dtype == torch.int32
     assert req.tolist() == want_req and kv.tolist() == want_kv
-
-
-@pytest.mark.parametrize("nvfp4", [False, True])
-def test_the_index_scorer_record_picks_its_fp4_page_views_and_scorers(
-    monkeypatch, nvfp4
-):
-    index_topk = pytest.importorskip("atom.model_ops.minimax_m3.index_topk")
-    from atom.model_ops.minimax_m3.index_buffers import IndexScoreBuffers
-
-    names = (
-        "minimax_m3_index_score_prefill_nvfp4_flydsl",
-        "minimax_m3_index_score_nvfp4_flydsl",
-        "minimax_m3_index_score_prefill_fp4_flydsl",
-        "minimax_m3_index_score_fp4_flydsl",
-    )
-    ops = type("Ops", (), {n: n for n in names})
-    monkeypatch.setattr(index_topk, "flydsl_ops", lambda: ops)
-    views, prefill, decode = index_topk._fp4_index_ops(
-        IndexScoreBuffers(scores=None, nvfp4=nvfp4)
-    )
-    kind = "nvfp4" if nvfp4 else "fp4"
-    assert (prefill, decode) == (
-        f"minimax_m3_index_score_prefill_{kind}_flydsl",
-        f"minimax_m3_index_score_{kind}_flydsl",
-    )
-    assert (views is index_topk.nvfp4_page_views) == nvfp4

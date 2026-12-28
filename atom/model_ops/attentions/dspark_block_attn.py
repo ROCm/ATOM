@@ -34,15 +34,22 @@ aiter's answer there is False and q stays bf16.
 from __future__ import annotations
 
 import logging
+import weakref
 
 import torch
 from aiter.ops.triton.attention import unified_attention as ua
+
+from atom.spec_decode.dspark_fused_prep import ring_block_launch, ring_block_meta
+from atom.spec_decode.dspark_window_ring import window_table_cols
 
 logger = logging.getLogger("atom")
 
 
 def gluon_takes_pool_dtype_q(
-    head_size: int, block_size: int, kv_dtype: torch.dtype
+    head_size: int,
+    block_size: int,
+    kv_dtype: torch.dtype,
+    window_left: int = -1,
 ) -> bool:
     """Whether aiter's Gluon gate accepts this read with q in ``kv_dtype``.
 
@@ -50,8 +57,9 @@ def gluon_takes_pool_dtype_q(
     (``unified_attention_gluon_supported``) with what the read fixes, as
     `DSparkGQABlockAttention.__call__` passes it: q and the pool in
     ``kv_dtype``, the pool's head and entry sizes, a FLASH-layout (unshuffled)
-    pool, one query row per sequence, and no softcap, ALiBi slopes or qq bias.
-    An aiter without the gate leaves q uncast and says so.
+    pool, one query row per sequence, a sliding window where the read has one
+    (``window_left >= 0``), and no softcap, ALiBi slopes or qq bias. An aiter
+    without the gate leaves q uncast and says so.
     """
     supported = getattr(ua, "unified_attention_gluon_supported", None)
     if supported is None:
@@ -60,20 +68,38 @@ def gluon_takes_pool_dtype_q(
             "the DSpark block read keeps q in bf16 over an fp8 pool"
         )
         return False
-    return bool(
-        supported(
-            q_dtype=kv_dtype,
-            kv_cache_dtype=kv_dtype,
-            head_size=head_size,
-            block_size=block_size,
-            head_size_v=head_size,
-            shuffled_kv_cache=False,
-            softcap=0.0,
-            use_alibi_slopes=False,
-            use_qq_bias=False,
-            all_decode=True,
-        )
-    )
+    kwargs = {
+        "q_dtype": kv_dtype,
+        "kv_cache_dtype": kv_dtype,
+        "head_size": head_size,
+        "block_size": block_size,
+        "head_size_v": head_size,
+        "shuffled_kv_cache": False,
+        "softcap": 0.0,
+        "use_alibi_slopes": False,
+        "use_qq_bias": False,
+        "all_decode": True,
+    }
+    if window_left >= 0:
+        kwargs["sliding_window"] = True
+    try:
+        return bool(supported(**kwargs))
+    except TypeError:
+        if "sliding_window" not in kwargs:
+            raise
+        kwargs.pop("sliding_window")
+        return bool(supported(**kwargs))
+
+
+def _check_pool(read, k_cache, v_cache) -> None:
+    built = (read.block_size, read.num_kv_heads, read.head_size)
+    for name, cache in (("K", k_cache), ("V", v_cache)):
+        if (tuple(cache.shape[1:]), cache.dtype) != (built, read.kv_dtype):
+            raise ValueError(
+                f"the DSpark block read was built for [entries, *{built}] in "
+                f"{read.kv_dtype}, but is bound to a {name} cache of "
+                f"{tuple(cache.shape)} in {cache.dtype}"
+            )
 
 
 def fold_block_queries(
@@ -117,6 +143,8 @@ class DSparkGQABlockAttention:
     Built once per deployment, for the pool it reads: ``num_kv_heads`` K and
     V heads per rank of ``head_size``, entries of ``block_size`` tokens,
     stored in ``kv_dtype``. The folded block comes with each call's q.
+    ``window_left`` (default -1) limits each row to keys no earlier than that
+    many positions before it, for a sliding-window draft.
     """
 
     def __init__(
@@ -129,6 +157,7 @@ class DSparkGQABlockAttention:
         block_size: int,
         kv_dtype: torch.dtype,
         softmax_scale: float,
+        window_left: int = -1,
     ):
         self._ua = ua.unified_attention
         # What aiter picks its kernel and split config from. A heuristic, not a
@@ -140,9 +169,10 @@ class DSparkGQABlockAttention:
         self.block_size = block_size
         self.kv_dtype = kv_dtype
         self.softmax_scale = softmax_scale
+        self.window_left = window_left
         # Whether a read casts q to the pool's dtype.
         self.casts_q = kv_dtype.itemsize == 1 and gluon_takes_pool_dtype_q(
-            head_size, block_size, kv_dtype
+            head_size, block_size, kv_dtype, window_left
         )
         # q's descale when it is cast: the cast is a plain one, so 1.0.
         self._q_descale = torch.ones(1, dtype=torch.float32, device=device)
@@ -154,14 +184,7 @@ class DSparkGQABlockAttention:
         """Refuse a pool other than the one this read was built for: the q cast
         was decided for its geometry and dtype, and the read takes both off the
         cache it is handed."""
-        built = (self.block_size, self.num_kv_heads, self.head_size)
-        for name, cache in (("K", k_cache), ("V", v_cache)):
-            if (tuple(cache.shape[1:]), cache.dtype) != (built, self.kv_dtype):
-                raise ValueError(
-                    f"the DSpark block read was built for [entries, *{built}] in "
-                    f"{self.kv_dtype}, but is bound to a {name} cache of "
-                    f"{tuple(cache.shape)} in {cache.dtype}"
-                )
+        _check_pool(self, k_cache, v_cache)
 
     def __call__(
         self,
@@ -197,7 +220,7 @@ class DSparkGQABlockAttention:
             max_seqlen_k=self.max_model_len,
             softmax_scale=self.softmax_scale,
             causal=True,
-            window_size=(-1, -1),
+            window_size=((-1, -1) if self.window_left < 0 else (self.window_left, 0)),
             block_table=block_tables,
             softcap=0,
             q_descale=self._q_descale if quantized else None,
@@ -205,3 +228,122 @@ class DSparkGQABlockAttention:
             v_descale=v_descale,
         )
         return unfold_block_output(of, q.new_empty(q.shape), hkv)
+
+
+class DSparkGQAWindowBlockAttention:
+    """aiter ``unified_attention`` on each block row as its own causal query
+    over a ``window``-key sliding window of the draft's window ring.
+
+    Built once per deployment like `DSparkGQABlockAttention`. `prepare_ring`,
+    run outside any recording, writes the rows' ring page tables and key
+    counts into buffers sized for ``max_bs`` requests of ``block_rows`` rows,
+    which every call only slices, so a replay reads that step's rows. A row's
+    table spans at most ``window_table_cols`` pages, so the key bound handed
+    to aiter is that span whatever the context length. q is never cast: the
+    draft attends in bf16 over a bf16 or fp8 ring.
+    """
+
+    def __init__(
+        self,
+        device,
+        max_bs: int,
+        num_kv_heads: int,
+        block_rows: int,
+        head_size: int,
+        page_tokens: int,
+        kv_dtype: torch.dtype,
+        softmax_scale: float,
+        window: int,
+    ):
+        self._ua = ua.unified_attention
+        self.window = window
+        self.num_kv_heads = num_kv_heads
+        self.head_size = head_size
+        self.block_size = page_tokens
+        self.kv_dtype = kv_dtype
+        self.softmax_scale = softmax_scale
+        cols = window_table_cols(window, page_tokens)
+        self.max_seqlen_k = cols * page_tokens
+        rows = max_bs * block_rows
+        self._cu_seqlens_q = torch.arange(rows + 1, dtype=torch.int32, device=device)
+        # Page 0 and one key until the first `prepare_ring`: a read before it
+        # stays inside the ring.
+        self._row_tables = torch.zeros(rows, cols, dtype=torch.int32, device=device)
+        self._row_lens = torch.ones(rows, dtype=torch.int32, device=device)
+        self.block_rows = block_rows
+        # (the tag store, weakly; `ring_block_launch`'s) for the ring this
+        # read met last.
+        self._ring_launch = (lambda: None, None)
+
+    def check_cache(self, k_cache, v_cache) -> None:
+        """Refuse a ring other than the one this read was built for."""
+        _check_pool(self, k_cache, v_cache)
+
+    def prepare_ring(
+        self,
+        row_slots,  # [bs] each request's state slot, -1 for none
+        anchors,  # [bs] each request's last context position
+        block_positions,  # [bs, T]
+        slots,  # [bs, T] out: the block rows' ring slots
+        scheduled_bs: int,
+        tags,  # [state slots, R] int32
+        tag_store,  # tags' flat storage, one dump element past them
+    ) -> None:
+        """The block rows' ring slots, their tags cleared (a block row is not
+        a context row), and each row's page table and key count, cut to what
+        its request's ring holds (`ring_block_meta`, one launch)."""
+        bound, launch = self._ring_launch
+        if bound() is not tag_store:
+            launch = ring_block_launch(
+                self.block_rows,
+                tags,
+                tag_store,
+                self.window,
+                self.block_size,
+                self._row_tables,
+                self._row_lens,
+            )
+            self._ring_launch = (weakref.ref(tag_store), launch)
+        ring_block_meta(
+            row_slots,
+            anchors,
+            block_positions,
+            slots,
+            scheduled_bs,
+            tag_store,
+            self._row_tables,
+            self._row_lens,
+            launch,
+        )
+
+    def __call__(
+        self,
+        q,  # [bs * T, HQ, D] bf16, request-major
+        k_cache,  # [pages, E, HKV, D] the ring's K plane
+        v_cache,  # [pages, E, HKV, D] the ring's V plane
+        k_descale,  # [1] fp32, the ring's per-tensor scale
+        v_descale,  # [1] fp32
+    ) -> torch.Tensor:
+        """Returns the block's attention output, ``[bs * T, HQ, D]`` in q's dtype."""
+        rows = q.shape[0]
+        q = q.contiguous()
+        out = q.new_empty(q.shape)
+        self._ua(
+            q=q,
+            k=k_cache,
+            v=v_cache,
+            out=out,
+            cu_seqlens_q=self._cu_seqlens_q[: rows + 1],
+            max_seqlen_q=1,
+            seqused_k=self._row_lens[:rows],
+            max_seqlen_k=self.max_seqlen_k,
+            softmax_scale=self.softmax_scale,
+            causal=True,
+            window_size=(self.window - 1, 0),
+            block_table=self._row_tables[:rows],
+            softcap=0,
+            q_descale=None,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+        return out

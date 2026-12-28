@@ -158,8 +158,6 @@ moe:
     replay_mode: hard_assignment
 
 reward:
-  type: function
-  function: atomrl.rewards.math_reward.dapo_math_reward
   dataset: "${oc.env:DATA_ROOT}/data/dsv4-flash/dapo-math-17k/dapo-math-17k.jsonl"
   shuffle: true
   shuffle_seed: 10086

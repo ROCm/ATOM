@@ -28,6 +28,7 @@ def m():
         yield SimpleNamespace(
             ops=load("atom.model_ops.dspark_markov_argmax"),
             dspark=load("atom.models.minimax_m3.dspark"),
+            persistent=load("atom.model_ops.dspark_markov_persistent"),
         )
 
 
@@ -208,9 +209,7 @@ def test_head_and_sample_sharded_calls_the_one_block_op(monkeypatch, m):
     monkeypatch.setattr(m.dspark, "sp_is_enabled", lambda: False)
     monkeypatch.setattr(m.dspark, "markov_weights_unsupported", lambda w1, w2: None)
     monkeypatch.setattr(m.dspark, "get_tp_group", lambda: group)
-    monkeypatch.setattr(
-        m.dspark, "tgemm", SimpleNamespace(mm=lambda x, w: torch.zeros(bs * T, 8))
-    )
+    monkeypatch.setattr(m.dspark, "tgemm", SimpleNamespace(mm=lambda x, w: x @ w.T))
     monkeypatch.setattr(
         m.dspark,
         "dspark_markov_block_argmax_tp",
@@ -218,12 +217,15 @@ def test_head_and_sample_sharded_calls_the_one_block_op(monkeypatch, m):
     )
     model = _model(m)
     model.confidence_head = lambda *a: pytest.fail("no confidence on this path")
+    model.lm_head.weight = torch.randn(8, 2)
+    hidden = torch.randn(bs * T, 2)
     anchors = torch.zeros(bs, dtype=torch.int64)
-    ids, confidence = model.head_and_sample(torch.zeros(bs * T, 2), anchors, T)
+    ids, confidence = model.head_and_sample(hidden, anchors, T)
     assert confidence is None
     assert len(calls) == 1
     args, kw = calls[0]
-    assert args[0].shape == (bs, T, 8) and args[1] is anchors
+    logits = (hidden @ model.lm_head.weight.T).view(bs, T, 8)
+    assert torch.equal(args[0], logits) and args[1] is anchors
     assert args[2] is model.markov_head.markov_w1.weight
     assert args[3] is model.markov_head.markov_w2.weight
     assert args[4] is ids and ids.shape == (bs, T)
@@ -234,13 +236,11 @@ def test_head_and_sample_sharded_calls_the_one_block_op(monkeypatch, m):
 
 
 @pytest.mark.parametrize("world, T_", [(8, 7), (2, 7), (1, 7), (4, 9)])
-def test_the_persistent_block_is_built_only_at_tp4(world, T_):
+def test_the_persistent_block_is_built_only_at_tp4(m, world, T_):
     """Outside TP4 (e.g. MiniMax-M3 TP8) or past 8 positions nothing is built,
     no collective runs, and the per-position path stays."""
-    with atom_without_aiter() as load:
-        mp = load("atom.model_ops.dspark_markov_persistent")
     group = SimpleNamespace(world_size=world, rank_in_group=0, cpu_group=None)
-    assert mp.MarkovPersistent.build(T_, group, "cpu") is None
+    assert m.persistent.MarkovPersistent.build(T_, group, "cpu") is None
 
 
 @pytest.mark.parametrize("flag", [True, False])

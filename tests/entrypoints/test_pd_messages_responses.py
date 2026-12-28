@@ -411,8 +411,8 @@ class TestNotCut:
             raise TemplateError("Tool names may not contain '::'.")
 
         reply = self._with_mid_system(server, monkeypatch, fail)
-        # Not the retry-on-fold 400: folding would fail the same way.
-        assert reply.status_code == 500
+        # Not the retry-on-fold wording: folding would fail the same way.
+        assert reply.status_code == 400
         assert json.loads(reply.body)["error"]["message"] == (
             "Tool names may not contain '::'."
         )
@@ -435,7 +435,7 @@ class TestNotCut:
             system="top",
             messages=[AnthropicMessage(role="user", content="hi")],
         )
-        assert reply.status_code == 500
+        assert reply.status_code == 400
         assert json.loads(reply.body)["error"]["message"] == "System role not supported"
 
     def test_a_failing_re_render_keeps_the_original_error(self, server, monkeypatch):
@@ -445,7 +445,7 @@ class TestNotCut:
             raise ValueError("something unrelated")
 
         reply = self._with_mid_system(server, monkeypatch, refuse_then_raise)
-        assert reply.status_code == 500
+        assert reply.status_code == 400
         assert json.loads(reply.body)["error"]["message"] == (
             "System message must be at the beginning."
         )

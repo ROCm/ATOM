@@ -13,8 +13,10 @@ __all__ = ["moe_fused_router"]
 
 def apply_import_patches(*, default_only: bool = True, dry_run: bool = False):
     """Apply registered IMPORT-phase Megatron monkey-patches."""
-    import atomrl.lumen.patches.runtime.megatron_import  # noqa: F401
-    from atomrl.lumen.patches import PatchPhase, apply_patches
+    from atomrl.lumen.patches import PatchPhase, PatchRegistry, apply_patches
+
+    PatchRegistry.ensure_module("runtime.moe_fused_router", "moe_fused_router")
+    PatchRegistry.ensure_module("runtime.megatron_import", "fused_layer_norm")
 
     return apply_patches(
         PatchPhase.IMPORT,

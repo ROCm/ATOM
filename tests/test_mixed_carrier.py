@@ -2,7 +2,9 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The mixed decode view's row checks, and the one mixed carrier both builders use."""
+"""The mixed decode view's row checks, and the one mixed carrier both builders use.
+The DSpark context writer fed the carrier on the GPU is in
+tests/gpu/test_mixed_carrier.py."""
 
 from types import SimpleNamespace
 
@@ -63,108 +65,6 @@ def test_carrier_has_whole_batch_spans_and_state_slots():
     assert merged.decode_attn_metadata is decode
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="writes draft KV on GPU")
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-@pytest.mark.parametrize(
-    "prefill_lengths,decode_lengths,running_bs",
-    [([5, 4], [8, 8], 8), ([5] * 24, [8], 32), ([5, 4], [1, 3], 4)],
-)
-def test_dspark_context_writer_consumes_padded_mixed_carrier(
-    monkeypatch, fp8, prefill_lengths, decode_lengths, running_bs
-):
-    from aiter import dtypes
-
-    from atom.model_ops.attentions.pool_layout.v4_pool_geometry import (
-        DENSE_RATIO,
-        UnifiedPoolGeometry,
-    )
-    from atom.model_ops.v4_kernels.state_writes import swa_write_reference
-    from atom.models.deepseek_v4_dspark import DSparkLayer
-    from atom.utils import forward_context
-
-    lengths = prefill_lengths + decode_lengths
-    n_p, n_d = len(prefill_lengths), len(decode_lengths)
-    slots = list(range(len(lengths), 0, -1))
-
-    def meta(counts, request_slots, state):
-        cu = torch.tensor([0, *counts], device="cuda", dtype=torch.int32).cumsum(
-            0, dtype=torch.int32
-        )
-        return SimpleNamespace(
-            cu_seqlens_q=cu,
-            state_slot_out=torch.tensor(
-                request_slots, device="cuda", dtype=torch.int32
-            ),
-            max_seqlen_q=max(counts),
-            max_seqlen_k=128,
-            has_cached=True,
-            total_kv=0,
-            state=state,
-            swa_dest_rows=None,
-        )
-
-    carrier = _mixed_carrier(
-        meta(prefill_lengths, slots[:n_p], AttnState.PREFILL_PREFIX),
-        meta(decode_lengths, slots[n_p:], AttnState.DECODE),
-        n_p,
-        n_d,
-        sum(prefill_lengths),
-        sum(decode_lengths),
-        running_bs,
-    )
-    monkeypatch.setattr(
-        forward_context,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            context=SimpleNamespace(running_bs=running_bs), attn_metadata=carrier
-        ),
-    )
-    geometry = UnifiedPoolGeometry(
-        [DENSE_RATIO],
-        num_blocks=2,
-        num_slots=len(lengths) + 1,
-        ring_slots=11,
-        block_size=256,
-    )
-    window = geometry.window_params(DENSE_RATIO)
-    positions = torch.cat(
-        [torch.arange(20 * i, 20 * i + count) for i, count in enumerate(lengths)]
-    ).to(device="cuda", dtype=torch.int64)
-    dims = [512, 64] if fp8 else [576]
-    types = [dtypes.fp8, torch.bfloat16] if fp8 else [torch.bfloat16]
-    rows = tuple(
-        (torch.arange(sum(lengths) * dim, device="cuda").reshape(-1, dim) % 17).to(
-            dtype
-        )
-        for dim, dtype in zip(dims, types)
-    )
-    planes = [
-        torch.full((geometry.plane_rows, dim), -1, device="cuda", dtype=dtype)
-        for dim, dtype in zip(dims, types)
-    ]
-    expected = [plane.clone() for plane in planes]
-    real_cu = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(
-        0, dtype=torch.int32
-    )
-    real_slots = torch.tensor(slots, device="cuda", dtype=torch.int32)
-    for row, reference in zip(rows, expected):
-        swa_write_reference(row, positions, real_cu, real_slots, reference, window, 11)
-    layer = SimpleNamespace(
-        attn=SimpleNamespace(
-            swa_plane=planes[0],
-            swa_plane_rope=planes[1] if fp8 else None,
-            swa_window=window,
-            layer_name="draft",
-        ),
-        write_per_batch=11,
-    )
-    DSparkLayer.write_context_kv_rows(layer, rows, positions)
-    torch.cuda.synchronize()
-    for actual, reference in zip(planes, expected):
-        # Check the whole plane, including slot 0 shared by all padded rows.
-        torch.testing.assert_close(actual.float(), reference.float(), rtol=0, atol=0)
-
-
 @pytest.mark.parametrize("decode_width", [0, 1, 3])
 def test_lm_head_selects_prefill_ends_and_all_decode_tokens(monkeypatch, decode_width):
     from atom.distributed import ulysses_sp
@@ -203,13 +103,14 @@ def test_lm_head_selects_prefill_ends_and_all_decode_tokens(monkeypatch, decode_
     head.gather_logits = embed_head.ParallelLMHead.gather_logits.__get__(head)
     hidden = torch.arange((9 + 2 * decode_width) * 2).float().reshape(-1, 2)
     actual = embed_head.ParallelLMHead.forward(head, hidden)
-    expected = torch.cat((hidden[[4, 8]], hidden[9:]))
+    expected = torch.cat((hidden[[4, 8]], hidden[9:])).unsqueeze(1)
     torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("num_spec_step", [0, 1])
+@pytest.mark.parametrize("split", [False, True])
 def test_prepare_mixed_calls_both_halves_with_their_real_signatures(
-    monkeypatch, num_spec_step
+    monkeypatch, num_spec_step, split
 ):
     """Drives `prepare_mixed` with the two halves stubbed, each binding its
     arguments against the real method. A builder signature change that the
@@ -221,12 +122,22 @@ def test_prepare_mixed_calls_both_halves_with_their_real_signatures(
     import numpy as np
 
     from atom.model_ops.attentions import deepseek_v4_attn as v4
+    from atom.utils.tbo.ubatch_splitting import split_mixed_token_midpoint
 
     builder_cls = v4.DeepseekV4AttentionMetadataBuilder
     n_p, n_d, p_tokens = 2, 3, 16
     batch = _batch(n_p=n_p, n_d=n_d, num_spec_step=num_spec_step)
     batch.total_seqs_num_prefill = n_p
     batch.num_scheduled_tokens = np.array([8, 8, 1, 1, 1], dtype=np.int32)
+    slices = (
+        split_mixed_token_midpoint(5, n_p, p_tokens, batch.num_scheduled_tokens)
+        if split
+        else None
+    )
+    prefill = _meta([0, 8, 16], [7, 8], 8)
+    decode = _meta([0, 1, 2, 3], [4, 5, 6], 1)
+    children = (_meta([0, 8, 9], [7, 8], 8), _meta([0, 7], [8], 7))
+    prefill.ubatches = children if split else None
     calls = {}
 
     def _stub(name, positions, metadata):
@@ -257,16 +168,16 @@ def test_prepare_mixed_calls_both_halves_with_their_real_signatures(
     monkeypatch.setattr(
         builder_cls,
         "prepare_prefill",
-        _stub("prepare_prefill", torch.arange(16), _meta([0, 8, 16], [7, 8], 8)),
+        _stub("prepare_prefill", torch.arange(16), prefill),
     )
     monkeypatch.setattr(
         builder_cls,
         "stage_decode",
-        _stub("stage_decode", torch.arange(3), _meta([0, 1, 2, 3], [4, 5, 6], 1)),
+        _stub("stage_decode", torch.arange(3), decode),
     )
     monkeypatch.setattr(builder_cls, "finish_decode", lambda *a: None)
 
-    merged, positions = builder.prepare_mixed(batch, n_p + n_d, p_tokens + n_d)
+    merged, positions = builder.prepare_mixed(batch, n_p + n_d, p_tokens + n_d, slices)
 
     pre = calls["prepare_prefill"]
     assert (pre["running_bs"], pre["running_tokens"]) == (n_p, p_tokens)
@@ -288,6 +199,32 @@ def test_prepare_mixed_calls_both_halves_with_their_real_signatures(
     assert merged.cu_seqlens_q.tolist() == [0, 8, 16, 17, 18, 19]
     assert merged.sampled_token_indices.tolist() == [7, 15, 16, 17, 18]
     assert merged.state_slot_out.tolist() == [7, 8, 4, 5, 6]
+    assert merged.prefill_attn_metadata is prefill
+    assert merged.decode_attn_metadata is decode
+    if split:
+        clipped = pre["ubatch_slices"]
+        assert [s.request_slice for s in clipped] == [slice(0, 2), slice(1, 2)]
+        assert [s.token_slice for s in clipped] == [slice(0, 9), slice(9, 16)]
+        assert [s.scheduled_token_slice for s in clipped] == [slice(0, 9), slice(9, 16)]
+        assert [s.running_bs for s in clipped] == [2, 1]
+        assert all(s.num_prefill_tokens is s.num_prefill_seqs is None for s in clipped)
+        # Only the last child gains decode; neither the parent nor the source
+        # prefill children are overwritten while assembling that carrier.
+        assert len(merged.ubatches) == 2 and merged.ubatches[0] is children[0]
+        tail = merged.ubatches[1]
+        assert tail.prefill_attn_metadata is children[1]
+        assert tail.decode_attn_metadata is decode
+        assert (tail.num_prefill_tokens, tail.num_decode_tokens) == (7, 3)
+        assert tail.cu_seqlens_q.tolist() == [0, 7, 8, 9, 10]
+        assert tail.state_slot_out.tolist() == [8, 4, 5, 6]
+        assert tail.sampled_token_indices.tolist() == [6, 7, 8, 9]
+        assert prefill.ubatches is children
+        assert children[1].cu_seqlens_q.tolist() == [0, 7]
+        assert children[1].state_slot_out.tolist() == [8]
+        assert slices[-1].request_slice == slice(1, 5)
+        assert slices[-1].token_slice == slice(9, 19)
+    else:
+        assert pre["ubatch_slices"] is None
 
 
 def test_mixed_prefill_banks_exist_before_the_first_mixed_step(monkeypatch):
@@ -362,6 +299,7 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
         max_model_len=16,
         quant_config=Mock(),
         enable_tbo=False,
+        enable_dwdp=False,
         enable_mixed_prefill_decode=mixed,
     )
     monkeypatch.setattr(mr, "set_current_atom_config", lambda _: None)
@@ -423,6 +361,9 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
 
         def _maybe_warmup(self):
             assert self.h2d_groups == {}
+            # No profiled activation peak yet: the torch cap's room (a
+            # RapidServe decode runner never profiles one).
+            assert self.profiled_activation_bytes == 0
             if mixed:
                 bank, owner, groups = (
                     self.attn_metadata_builder._get_mixed_prefill_bank()
@@ -454,6 +395,8 @@ def test_prefill_bank_clones_only_its_writers_and_preserves_live_bindings(
         "v4_state": "v4_state",
         "plans": "v4_plans",
         "indexer": "v4_indexer",
+        "ub_inputs": "ub0_metadata",
+        "ub_plans": "ub1_metadata",
         "batch_id_per_q_token": None,
         "input_ids": "input_ids",
         "sampling": "sampling",
