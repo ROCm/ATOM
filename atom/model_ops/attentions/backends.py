@@ -23,6 +23,7 @@ from atom.model_engine.page_unit_checkpoint import (
     CheckpointRestoreOp,
     CheckpointStoreOp,
     checkpoint_copy_ops_per_batch,
+    checkpoint_step_buffers,
 )
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_engine.state_runtime import StateTransfer
@@ -488,7 +489,8 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         storing one of them from the wrong slot besides; the two constraints
         have the same owner and move together.
 
-        Slot 0 serves `build()`; each other descriptor slot is a separate,
+        Slot 0 serves `build()`, on a pipeline stage from more than one buffer in
+        turn (`checkpoint_step_buffers`); each other descriptor slot is a separate,
         separately fenced buffer (see `DescriptorStaging`).
         """
         staging = getattr(self, "_checkpoint_staging_cache", None)
@@ -499,8 +501,11 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
                 self.model_runner.config.max_num_seqs
             )
             staging = self._checkpoint_staging_cache = DescriptorStaging(
-                max_ops * plan.num_spans, self._checkpoint_descriptor_device()
+                max_ops * plan.num_spans,
+                self._checkpoint_descriptor_device(),
+                step_buffers=checkpoint_step_buffers(self.model_runner.config),
             )
+            staging.reserve((0,))
         return staging
 
     def warmup_per_req_cache(self) -> None:

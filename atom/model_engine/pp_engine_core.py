@@ -14,6 +14,7 @@ from collections import deque
 from atom.distributed.pp_ipc import pp_ipc_enabled
 from atom.distributed.pp_transport import (
     PPStageTransport,
+    stages_load_ahead,
     stages_push_load_terminals,
 )
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
@@ -27,6 +28,7 @@ from atom.model_engine.engine_core import (
     publish_idle_state_work,
     yield_gil,
 )
+from atom.model_engine.pp_load_ahead import LoadAhead
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.observability import tracing
 from atom.utils import envs
@@ -36,12 +38,27 @@ logger = logging.getLogger("atom")
 # Collect poll timeout when the step made no other progress: bounds both
 # new-request admission latency and busy-spinning while batches are in flight.
 _PP_IDLE_POLL_MS = 1
+# What a prefill batch costs a stage besides its tokens, in tokens: reading twelve
+# layers of expert weights once takes a K3.1 stage 34 ms, a token 14 us.
+PP_BATCH_TOKENS = 2400
 
 
 def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
     """ATOM_PP_MAX_INFLIGHT, else the stage count, or twice it over the IPC
     stage boundary (`pp_ipc`), whose transfers overlap compute."""
     return envs.ATOM_PP_MAX_INFLIGHT or (2 * pp_size if ipc_boundary else pp_size)
+
+
+def pipeline_has_room(head) -> bool:
+    """Whether the head may launch another batch: by the number in flight, and with
+    ATOM_PP_INFLIGHT_TOKENS by the work they hold too."""
+    count, tokens = len(head._in_flight), getattr(head, "pp_inflight_tokens", 0)
+    if count >= head.pp_max_inflight:
+        return False
+    if not tokens or count < head.pp_size:
+        return True
+    held = sum(batch.total_tokens_num for batch, _, _ in head._in_flight)
+    return held + count * PP_BATCH_TOKENS < tokens
 
 
 class PPEngineCoreProc(EngineCore):
@@ -57,6 +74,7 @@ class PPEngineCoreProc(EngineCore):
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
         self.pp_max_inflight = pp_max_inflight(self.pp_size, ipc)
+        self.pp_inflight_tokens = envs.ATOM_PP_INFLIGHT_TOKENS
         # Over the IPC boundary the last stage collects a batch's sampled ids
         # after launching the next forward (`_downstream_busy_loop`).
         self.pp_last_async_out = self.is_last and ipc
@@ -71,6 +89,8 @@ class PPEngineCoreProc(EngineCore):
         self._in_flight: deque = deque()
         # Stage load terminals land any time: the head also polls between launches.
         self._stages_push_load_terminals = stages_push_load_terminals(config)
+        # A later stage starts tier loads ahead of the passes queued before them.
+        self._load_ahead = not self.is_head and stages_load_ahead(config)
         self._pending_prefix_hash: deque = deque()
         bm = self.scheduler.block_manager
         # Deferring used to be off under SWA: the sliding window published its
@@ -88,7 +108,8 @@ class PPEngineCoreProc(EngineCore):
         logger.info(
             f"{self.label}: PP stage {self.pp_rank}/{self.pp_size} "
             f"(head={self.is_head}, last={self.is_last}, "
-            f"max_inflight={self.pp_max_inflight}) ready"
+            f"max_inflight={self.pp_max_inflight}, "
+            f"inflight_tokens={self.pp_inflight_tokens}) ready"
         )
 
     def busy_loop(self):
@@ -219,7 +240,7 @@ class PPEngineCoreProc(EngineCore):
 
     def _pp_head_step(self):
         launched = 0
-        while len(self._in_flight) < self.pp_max_inflight:
+        while pipeline_has_room(self):
             result = self.scheduler.schedule()
 
             rejected = self.scheduler.take_rejected()
@@ -262,9 +283,7 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.mark_pp_inflight(scheduled_batch)
             self._in_flight.append((scheduled_batch, seqs, needs_output))
             launched += 1
-            if self._stages_push_load_terminals and (
-                len(self._in_flight) < self.pp_max_inflight
-            ):
+            if self._stages_push_load_terminals and pipeline_has_room(self):
                 # Before the next schedule(): take the reports that landed during
                 # the forward RPC, so a request loaded meanwhile can join.
                 self._poll_kv_transfer_progress()
@@ -535,6 +554,15 @@ class PPEngineCoreProc(EngineCore):
         if async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
         unreported: deque = deque()
+        ahead = None
+        if getattr(self, "_load_ahead", False):
+            ahead = LoadAhead(
+                self.pp_transport,
+                self.runner_mgr.send_side_kv,
+                block_tokens=self.scheduler.block_manager.block_size,
+                rank=self.pp_rank,
+                held=self._is_engine_held,
+            )
         try:
             while True:
                 self.utility_handler.process_queue(self.utility_queue, self)
@@ -555,7 +583,8 @@ class PPEngineCoreProc(EngineCore):
                         self._poll_and_send_kv_status()
                     time.sleep(HELD_POLL_S)
                     continue
-                batch = self.pp_transport.recv_metadata(
+                source = self.pp_transport if ahead is None else ahead
+                batch = source.recv_metadata(
                     timeout_ms=0 if unreported else metadata_poll_ms
                 )
                 if batch is None and unreported:
@@ -576,15 +605,17 @@ class PPEngineCoreProc(EngineCore):
                         batch.connector_meta_output,
                     )
 
-                if len(batch.req_ids) == 0:
-                    if self.kv_transfer_enabled:
-                        self._poll_and_send_kv_status()
-                    continue
-
-                fwd_out = self.runner_mgr.call_func("forward", batch, wait_out=True)
+                fwd_out = None
+                if len(batch.req_ids) > 0:
+                    fwd_out = self.runner_mgr.call_func("forward", batch, wait_out=True)
+                if ahead is not None:
+                    ahead.launched()
 
                 if self.kv_transfer_enabled:
                     self._poll_and_send_kv_status()
+
+                if len(batch.req_ids) == 0:
+                    continue
 
                 if async_last:
                     # Older batches first (FIFO), now that this one is launched.
@@ -598,6 +629,8 @@ class PPEngineCoreProc(EngineCore):
                     elif batch.pp_completion_ack:
                         self.pp_transport.send_completion(batch.req_ids)
         finally:
+            if ahead is not None:
+                ahead.close()
             try:
                 if unreported:
                     self._report_last_stage(unreported)

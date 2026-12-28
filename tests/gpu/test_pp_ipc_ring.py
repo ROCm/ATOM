@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The IPC PP boundary (`atom.distributed.pp_ipc`) between two processes on one
-or two GPUs: bit-exact transfers, and replaced events destroyed, not piled up."""
+or two GPUs: bit-exact transfers, and replaced events destroyed, not piled up; with
+flags in device memory no event at all."""
 
 import importlib
 import os
@@ -11,6 +12,7 @@ import sys
 import time
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 H, AUX = 256, 3 * 256
@@ -69,7 +71,8 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     dist.barrier()
     shm0 = _shm_counts()
     if rank == 1:
-        end = pp_ipc.PPIpcReceiver(MAX_ROWS, H, torch.bfloat16, AUX)
+        layout = [("hidden_states", (H,)), ("residual", (H,))]
+        end = pp_ipc.PPIpcReceiver(MAX_ROWS, layout, torch.bfloat16, AUX)
     else:
         end = pp_ipc.PPIpcSender()
     bad = torch.zeros((), dtype=torch.long, device="cuda")
@@ -117,6 +120,7 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     created = (
         end.consumed.created if rank == 1 else end.ready.created + end.aux_ready.created
     )
+    assert isinstance(end.ready, pp_ipc._Flags) == pp_ipc.envs.ATOM_PP_IPC_FLAGS
     line = (
         f"rank={rank} transfers={n_transfers} bad={int(bad)} created={created} "
         f"max_retired={max_retired} hip_maps={'/'.join(map(str, maps))} "
@@ -129,7 +133,8 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     dist.destroy_process_group()
 
 
-def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path):
+@pytest.mark.parametrize("flags", [False, True])
+def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path, flags):
     n = int(os.environ.get("PP_IPC_RING_TRANSFERS", "1500"))
     result = tmp_path / "result.txt"
     proc = subprocess.run(
@@ -138,6 +143,7 @@ def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path):
         text=True,
         timeout=600 + n // 500,
         check=False,
+        env={**os.environ, "ATOM_PP_IPC_FLAGS": str(int(flags))},
     )
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     lines = result.read_text().splitlines()
@@ -146,6 +152,11 @@ def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path):
     for line in lines:
         fields = dict(kv.split("=", 1) for kv in line.split())
         assert fields["bad"] == "0", line
+        if flags:  # no event, so no page of /dev/shm registered with the GPU
+            assert fields["created"] == fields["max_retired"] == "0", line
+            assert set(fields["hip_maps"].split("/")) == {"0"}, line
+            assert fields["shm_hip"] == "0->0->0", line
+            continue
         # Each slot's events are replaced every EVENT_USES records ...
         assert int(fields["created"]) > n // 16, line
         # ... and destroyed once fenced, so few wait at a time and the

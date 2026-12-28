@@ -52,7 +52,6 @@ from atom.utils import (
     init_exit_handler,
     make_zmq_socket,
     set_process_title,
-    torch_reserved_cap,
 )
 from atom.utils.distributed.utils import (
     stateless_destroy_torch_distributed_process_group,
@@ -315,7 +314,7 @@ class EngineCore:
             elif config.enforce_eager:
                 # Eager mode has no graph capture to finish startup priming.
                 self.runner_mgr.call_func("warmup_kv_cache", wait_out=True)
-                torch_reserved_cap.warn_unapplied("eager mode captures no CUDA graphs")
+                self.runner_mgr.call_func("cap_torch_allocator", wait_out=True)
             # Fixed once the model is loaded, so asked once.
             runner_capabilities = (
                 ask_what_runners_cannot_take(self.runner_mgr, self.label)

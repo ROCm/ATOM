@@ -124,17 +124,25 @@ def test_apply_counts_the_primed_cache(monkeypatch):
     assert torch_reserved_cap.apply(24.0, room=10 * GIB, cached=10 * GIB) is None
 
 
-@pytest.mark.parametrize("headroom, warned", [(None, False), ("6", True)])
-def test_a_set_switch_that_is_never_applied_warns(
-    monkeypatch, caplog, headroom, warned
-):
-    if headroom is None:
-        monkeypatch.delenv("ATOM_TORCH_CAP_HEADROOM_GIB", raising=False)
-    else:
-        monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", headroom)
-    with caplog.at_level("WARNING", logger="atom"):
-        torch_reserved_cap.warn_unapplied("eager mode captures no CUDA graphs")
-    assert any("no torch cap" in r.message for r in caplog.records) is warned
+def test_an_eager_server_is_capped_after_its_warm_up():
+    """It captures no graph, and its launches run ahead of the GPU: the cache
+    that needs the cap most. Read from the source: the engine's start needs a GPU."""
+    import ast
+    import inspect
+    from pathlib import Path
+
+    import atom
+
+    source = Path(inspect.getfile(atom)).parent / "model_engine" / "engine_core.py"
+    calls = [
+        node.args[0].value
+        for node in ast.walk(ast.parse(source.read_text()))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "attr", "") == "call_func"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+    ]
+    assert calls.index("cap_torch_allocator") == calls.index("warmup_kv_cache") + 1
 
 
 @pytest.mark.parametrize("headroom, lifted", [(None, []), ("6", [1.0])])
@@ -154,3 +162,111 @@ def test_a_capture_lifts_an_earlier_cap(monkeypatch, headroom, lifted):
     )
     torch_reserved_cap.lift()
     assert seen == lifted
+
+
+def test_an_eager_server_gives_its_cache_back_before_the_cap(monkeypatch):
+    """Past the early limit `forward` empties the cache after its launch, so the
+    allocator never has to in the middle of one; below it, and without a cap,
+    nothing is given back."""
+    from types import SimpleNamespace
+
+    import torch
+
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device=None: (34 * GIB, 288 * GIB)
+    )
+    monkeypatch.setattr(envs, "ATOM_TORCH_CAP_EARLY_GIB", 2.5, raising=False)
+    limit = torch_reserved_cap.early_limit(270 / 288)
+    assert limit == pytest.approx(267.5 * GIB)
+    assert torch_reserved_cap.early_limit(None) is None
+
+    held = {"reserved": 0}
+    trace = []
+    monkeypatch.setattr(
+        torch.cuda, "memory_reserved", lambda device=None: held["reserved"]
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: trace.append("empty"))
+
+    @torch_reserved_cap.gives_unused_cache_back
+    def forward(self, batch):
+        trace.append(batch)
+        return batch
+
+    runner = SimpleNamespace(torch_early_limit=limit)
+    for held["reserved"], batch in ((267 * GIB, "a"), (268 * GIB, "b")):
+        assert forward(runner, batch) == batch
+    assert trace == ["a", "b", "empty"]
+    assert forward(SimpleNamespace(torch_early_limit=None), "c") == "c"
+    assert trace[-1] == "c"
+
+
+@pytest.mark.parametrize("free_gib", [34, 1646])
+def test_an_absolute_cap_does_not_ask_what_is_free(monkeypatch, free_gib):
+    """1,646 GiB free on a 288 GiB device is what a prefill stage read beside a host
+    pool: the headroom's cap ends 17 GiB higher there, the absolute one does not move.
+    """
+    import torch
+
+    seen = []
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device=None: (free_gib * GIB, 288 * GIB)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 190 * GIB)
+    monkeypatch.setattr(
+        torch.cuda,
+        "set_per_process_memory_fraction",
+        lambda fraction, device=None: seen.append(fraction),
+    )
+    monkeypatch.setenv("ATOM_TORCH_CAP_GIB", "270.7")
+    monkeypatch.setenv("ATOM_TORCH_CAP_EARLY_GIB", "2.5")
+    fraction = torch_reserved_cap.apply_absolute(envs.ATOM_TORCH_CAP_GIB)
+    assert seen == [fraction] == [pytest.approx(270.7 / 288)]
+    early = torch_reserved_cap.early_limit(fraction)
+    assert early == pytest.approx(268.2 * GIB, rel=1e-6)
+
+
+def test_an_absolute_cap_above_the_device_is_refused(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device=None: (34 * GIB, 288 * GIB)
+    )
+    with pytest.raises(ValueError, match="more than the device"):
+        torch_reserved_cap.apply_absolute(300.0)
+
+
+@pytest.mark.parametrize("absolute, cap_gib", [("0", 252.0), ("270.7", 270.7)])
+def test_an_eager_server_takes_the_absolute_cap_if_one_is_set(
+    monkeypatch, absolute, cap_gib
+):
+    """`ModelRunner.cap_torch_allocator` sets one of the two caps, and the early
+    limit lies below that one."""
+    from types import SimpleNamespace
+
+    import torch
+    from aiter_stub import atom_under_stubs
+
+    seen = []
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device=None: (34 * GIB, 288 * GIB)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 190 * GIB)
+    monkeypatch.setattr(
+        torch.cuda,
+        "set_per_process_memory_fraction",
+        lambda fraction, device=None: seen.append(("absolute", fraction * 288)),
+    )
+    monkeypatch.setenv("ATOM_TORCH_CAP_GIB", absolute)
+    monkeypatch.setenv("ATOM_TORCH_CAP_EARLY_GIB", "2.5")
+
+    def headroom_cap():
+        seen.append(("headroom", 252.0))
+        return 252 / 288
+
+    runner = SimpleNamespace(_cap_torch_allocator=headroom_cap)
+    with atom_under_stubs() as load:
+        model_runner = load("atom.model_engine.model_runner")
+        assert model_runner.ModelRunner.cap_torch_allocator(runner) is True
+    which = "headroom" if absolute == "0" else "absolute"
+    assert seen == [(which, pytest.approx(cap_gib))]
+    assert runner.torch_early_limit == pytest.approx((cap_gib - 2.5) * GIB)

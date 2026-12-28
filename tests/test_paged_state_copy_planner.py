@@ -11,10 +11,13 @@ backwards, which is what a restore is. The descriptor kernel issuing a plan
 is tested in ``tests/gpu/test_paged_state_copy_planner.py``.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
+from atom.model_engine.page_unit_checkpoint import checkpoint_step_buffers
 from atom.model_ops.attentions.pool_layout.paged_state_copy import (
     DescriptorStaging,
     plan_segmented_copy,
@@ -226,6 +229,71 @@ def test_descriptor_slots_have_independent_staging():
     assert staging.upload(1, 2).tolist() == [[5, 5, 5], [5, 5, 5]]
     with pytest.raises(ValueError, match="non-negative"):
         staging.rows(-1)
+
+
+def _fenced_staging(step_buffers):
+    """A staging on the CPU whose uploads leave a trace: (what, buffer)."""
+    log = []
+
+    class Event:
+        def __init__(self, key):
+            self.key = key
+
+        def record(self):
+            log.append(("record", self.key))
+
+        def synchronize(self):
+            log.append(("synchronize", self.key))
+
+    staging = DescriptorStaging(2, "cpu", step_buffers=step_buffers)
+    staging.reserve((0, 1))
+    for key, (host, device, _) in staging._slots.items():
+        staging._slots[key] = (host, device, Event(key))
+    return staging, log
+
+
+def test_steps_take_their_buffers_in_turn():
+    """With two buffers a step's rows wait for the step before the last, not for
+    the last one, whose descriptor stays as it was; other slots keep their own."""
+    staging, log = _fenced_staging(2)
+    assert sorted(staging._slots) == [-1, 0, 1]
+    staging.rows()[:] = 1
+    first = staging.upload(0, 2)
+    staging.rows()[:] = 2
+    second = staging.upload(0, 2)
+    staging.rows(1)[:] = 9
+    staging.upload(1, 1)
+    assert log == [("record", 0), ("record", -1), ("record", 1)]
+    assert first.tolist() == [[1] * 3] * 2 and second.tolist() == [[2] * 3] * 2
+    staging.rows()[:] = 3
+    assert staging.rows()[0, 0] == 3  # the same buffer until it is uploaded
+    assert log[3:] == [("synchronize", 0)]
+    staging.upload(0, 1)
+    staging.rows()
+    assert log[4:] == [("record", 0), ("synchronize", -1)]
+
+
+def test_one_step_buffer_waits_for_the_step_before():
+    staging, log = _fenced_staging(1)
+    for _ in range(2):
+        staging.rows()
+        staging.upload(0, 1)
+    assert log == [("record", 0), ("synchronize", 0), ("record", 0)]
+    with pytest.raises(ValueError, match="step_buffers"):
+        DescriptorStaging(2, "cpu", step_buffers=0)
+
+
+@pytest.mark.parametrize(
+    ("stages", "value", "buffers"),
+    [(8, None, 1), (8, "2", 2), (1, "2", 1)],
+)
+def test_step_buffers_are_for_pipeline_stages(monkeypatch, stages, value, buffers):
+    if value is None:
+        monkeypatch.delenv("ATOM_PP_STATE_COPY_BUFFERS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_PP_STATE_COPY_BUFFERS", value)
+    config = SimpleNamespace(pipeline_parallel_size=stages)
+    assert checkpoint_step_buffers(config) == buffers
 
 
 def test_descriptor_staging_waits_for_its_last_upload_before_reuse(monkeypatch):

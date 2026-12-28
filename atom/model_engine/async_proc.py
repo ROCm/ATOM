@@ -31,6 +31,7 @@ import zmq.asyncio
 from aiter.dist.shm_broadcast import MessageQueue
 
 from atom.config import fly_ar_pull_default, local_device_index, quick_reduce_int4
+from atom.distributed.pp_transport import stages_load_ahead
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
 from atom.model_engine.block_table_codec import (
     FORWARD_RPC,
@@ -543,7 +544,9 @@ class AsyncIOProcManager:
         # A channel each worker reads while it runs a forward. Local workers
         # only: a remote rank takes every call through the broadcast queue.
         side_kv_addrs = [None] * self.local_proc_num
-        if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD and not n_remote:
+        if not n_remote and (
+            envs.ATOM_OFFLOAD_MIDFORWARD_LOAD or stages_load_ahead(args[0])
+        ):
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
 
         worker_env = gpu_worker_env(dwdp=args[0].enable_dwdp)

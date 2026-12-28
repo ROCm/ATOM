@@ -741,9 +741,9 @@ def _startup_runners(monkeypatch, core, eager):
 
 
 @pytest.mark.parametrize("eager", [False, True])
-def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eager):
-    # Set, the torch cap warns where no capture will apply it.
-    monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
+def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, eager):
+    """Without a capture the engine asks for the warm-up, then for the torch cap,
+    which the capture applies otherwise."""
     with atom_without_aiter() as load:
         core = load("atom.model_engine.engine_core")
         config, _, calls = _startup_runners(monkeypatch, core, eager)
@@ -755,13 +755,13 @@ def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eage
             raise Initialized
 
         monkeypatch.setattr(core, "ask_what_runners_cannot_take", done)
-        with pytest.raises(Initialized), caplog.at_level("WARNING", logger="atom"):
+        with pytest.raises(Initialized):
             core.EngineCore(config, "unused", "unused")
-        assert any("no torch cap" in r.message for r in caplog.records) is eager
+        last = ["warmup_kv_cache", "cap_torch_allocator"]
         assert calls == [
             "get_num_blocks",
             "allocate_kv_cache",
-            "warmup_kv_cache" if eager else "capture_cudagraph",
+            *(last if eager else ["capture_cudagraph"]),
         ]
 
 

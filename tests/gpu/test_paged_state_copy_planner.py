@@ -9,9 +9,11 @@ plan's cuts themselves are tested without a GPU in
 """
 
 import numpy as np
+import pytest
 import torch
 
 from atom.model_ops.attentions.pool_layout.paged_state_copy import (
+    DescriptorStaging,
     launch_copy_descriptor,
     plan_segmented_copy,
 )
@@ -80,3 +82,55 @@ def test_several_copies_ride_in_one_descriptor():
     torch.cuda.synchronize()
     for src, image in zip(sources, images, strict=True):
         assert torch.equal(image[:5_000], src)
+
+
+@pytest.mark.parametrize("step_buffers", [1, 2])
+def test_steps_staged_behind_a_busy_stream_copy_their_own_bytes(step_buffers):
+    """Every step's copy reads its own rows however late the GPU gets to them, and
+    with a second buffer the host stages a second step before the GPU is through
+    what came before the first."""
+    device = torch.device("cuda")
+    sources = [
+        torch.randint(0, 256, (5_000,), dtype=torch.uint8, device=device)
+        for _ in range(7)
+    ]
+    images = [torch.zeros(6_000, dtype=torch.uint8, device=device) for _ in sources]
+    plan = plan_segmented_copy([5_000], [2_048, 2_048, 1_904], 5_000)
+    staging = DescriptorStaging(plan.num_spans, device, step_buffers=step_buffers)
+    staging.reserve((0,))
+    work = torch.randn(8_192, 8_192, device=device)
+
+    def keep_busy():
+        nonlocal work
+        for _ in range(60):
+            work = (work @ work).clamp_(-1, 1)
+
+    def copy(src, image):
+        rows = staging.rows()
+        ahead = not before.query()
+        base = image.data_ptr()
+        plan.write_descriptor(
+            rows[: plan.num_spans],
+            np.array([[src.data_ptr()]], dtype=np.int64),
+            np.array([[base, base + 2_048, base + 4_096]], dtype=np.int64),
+            forward=True,
+        )
+        launch_copy_descriptor(staging.upload(0, plan.num_spans), plan)
+        keep_busy()
+        return ahead
+
+    before = torch.cuda.Event()
+    before.record()
+    for _ in range(2):  # the kernels are built and loaded before any is timed
+        copy(sources[0], images[-1])
+        torch.cuda.synchronize()
+    keep_busy()
+    before.record()
+    ahead = [copy(*pair) for pair in zip(sources, images, strict=True)]
+    torch.cuda.synchronize()
+    for src, image in zip(sources, images, strict=True):
+        assert torch.equal(image[:5_000], src)
+        assert not image[5_000:].any()
+    # The first step always finds its buffer free, the second one only if there
+    # is another; the step after that waits for the first one's upload.
+    assert ahead[:2] == [True, step_buffers == 2] and not any(ahead[2:])

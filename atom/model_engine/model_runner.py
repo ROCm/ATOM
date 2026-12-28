@@ -1013,6 +1013,8 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # Set with the cap of an eager server (`cap_torch_allocator`).
+    torch_early_limit: int | None = None
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
@@ -1284,6 +1286,27 @@ class ModelRunner:
         # run any kernel: the reference every later point is compared with.
         # Written by every rank itself, so pipeline stages are covered too.
         self._diag_point("post_load")
+        if envs.ATOM_STREAM_GEMM:
+            # Before warmup: the kernels are built and loaded outside a capture.
+            from atom.model_ops.stream_gemm import install
+
+            install(self.device)
+        if envs.ATOM_K31_SMALL:
+            from atom.model_ops import k31_small
+
+            k31_small.install(self.device)
+        if envs.ATOM_K31_DSA_FOLD:
+            from atom.model_ops import dsa_fold
+
+            dsa_fold.install(self.device)
+        if envs.ATOM_INDEX_SCORE_TOPK_PREFILL:
+            from atom.model_ops.index_stream import prefill_topk
+
+            prefill_topk.install(self.device)
+        if envs.ATOM_INDEX_TOPK_BYLEN:
+            from atom.model_ops.indexer import topk_bylen
+
+            topk_bylen.install(self.device)
         self._maybe_warmup()
         self._diag_point("post_warmup")
 
@@ -4162,11 +4185,18 @@ class ModelRunner:
             aux_cols = 0
             if relay is not None and relay.incoming_ids:
                 aux_cols = len(relay.incoming_ids) * relay.spec.hidden_size
+            # This stage's input keys and per-row shapes, as the model builds them.
+            empty = self.model.make_empty_intermediate_tensors(
+                1, self.config.torch_dtype, self.device
+            )
+            layout = [(k, t.shape[1:]) for k, t in empty.tensors.items()]
+            bank_blocks = getattr(self.model, "pp_ipc_bank_blocks", None)
             self._pp_ipc_rx = PPIpcReceiver(
                 self.config.max_num_batched_tokens,
-                self.hf_text_config.hidden_size,
+                layout,
                 self.config.torch_dtype,
                 aux_cols,
+                bank_blocks=0 if bank_blocks is None else bank_blocks(),
             )
         return self._pp_ipc_rx
 
@@ -4497,11 +4527,18 @@ class ModelRunner:
         draft_token_ids: np.ndarray | None = None
         next_token_ids = None
         if hasattr(self, "drafter"):
-            next_token_ids = torch.gather(
-                sampled_tokens.view(bs, batch.num_spec_step + 1),
-                1,
-                next_token_locs.view(-1, 1),
-            ).view(bs)
+            # A lone rank's: elsewhere the ids may have been another rank's since.
+            if (
+                envs.ATOM_K31_TAIL
+                and get_tp_group().world_size == get_pcp_world_size() == 1
+            ):
+                next_token_ids = self.rejection_sampler.next_ids_of(sampled_tokens)
+            if next_token_ids is None:
+                next_token_ids = torch.gather(
+                    sampled_tokens.view(bs, batch.num_spec_step + 1),
+                    1,
+                    next_token_locs.view(-1, 1),
+                ).view(bs)
         if self.tokenID_processor.is_deferred_out:
             if hasattr(self, "drafter"):
                 prev_rejected_num = self.tokenID_processor.prev_rejected_num
@@ -4650,6 +4687,7 @@ class ModelRunner:
             ctx = get_forward_context().context
             ctx.target_pcp_split = bool(ctx.pcp_split) and pcp_is_enabled()
 
+    @torch_reserved_cap.gives_unused_cache_back
     @_profile_runner_stage
     @torch.inference_mode()
     @with_eplb_forward_monitor
@@ -5693,6 +5731,18 @@ class ModelRunner:
             room=self.profiled_activation_bytes,
             cached=primed_cache,
         )
+
+    def cap_torch_allocator(self) -> bool:
+        """The cap of an eager server, which captures no graph to set it behind:
+        its launches run ahead of the GPU, so temporaries of two forwards are
+        cached in sizes neither can reuse. `ATOM_TORCH_CAP_GIB` sets it outright.
+        Returns True for `call_func`."""
+        if envs.ATOM_TORCH_CAP_GIB > 0:
+            fraction = torch_reserved_cap.apply_absolute(envs.ATOM_TORCH_CAP_GIB)
+        else:
+            fraction = self._cap_torch_allocator()
+        self.torch_early_limit = torch_reserved_cap.early_limit(fraction)
+        return True
 
     def warmup_kv_cache(self) -> bool:
         """Prime allocator cache after KV binding; False is a completed no-op.

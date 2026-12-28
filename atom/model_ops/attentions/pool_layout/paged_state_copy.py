@@ -272,12 +272,25 @@ class DescriptorStaging:
     out-of-band restore never shares staging with a step. Buffers are reused
     because allocating pinned memory synchronizes; `reserve` allocates them
     before serving.
+
+    ``step_buffers`` buffers take slot 0 in turn. With one, preparing a step
+    waits until the device has reached the upload of the step before, so a
+    pipeline stage never launches more than one forward ahead, however many the
+    engine has sent it; one per pipeline stage, as `forward_vars` has, lifts that.
     """
 
-    def __init__(self, rows: int, device: torch.device | str) -> None:
+    def __init__(
+        self, rows: int, device: torch.device | str, step_buffers: int = 1
+    ) -> None:
+        if step_buffers < 1:
+            raise ValueError(f"step_buffers must be positive, got {step_buffers}")
         self._rows = rows
         self._device = torch.device(device)
-        # slot -> (pinned host rows, device rows, upload fence)
+        # Slot 0's buffer of the coming upload, of `step_buffers`; kept under
+        # the keys 0, -1, -2, ... beside the other slots' own numbers.
+        self._step_buffers = step_buffers
+        self._step = 0
+        # key -> (pinned host rows, device rows, upload fence)
         self._slots: dict[
             int, tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None]
         ] = {}
@@ -285,35 +298,45 @@ class DescriptorStaging:
 
     def reserve(self, slots: Sequence[int]) -> None:
         for slot in slots:
-            self._slot(slot)
+            keys = range(0, -self._step_buffers, -1) if slot == 0 else (slot,)
+            for key in keys:
+                self._buffer(key)
 
     def rows(self, slot: int = 0) -> np.ndarray:
         """This slot's host rows, safe to overwrite."""
-        host, _, uploaded = self._slot(slot)
-        if slot in self._pending:
+        key = self._key(slot)
+        host, _, uploaded = self._buffer(key)
+        if key in self._pending:
             uploaded.synchronize()
-            self._pending.discard(slot)
+            self._pending.discard(key)
         return host.numpy()
 
     def upload(self, slot: int, count: int) -> torch.Tensor:
-        """Copy the first ``count`` rows to the device on the current stream."""
-        host, device, uploaded = self._slot(slot)
+        """Copy the first ``count`` rows to the device on the current stream.
+        The next step's rows are the next buffer's."""
+        key = self._key(slot)
+        host, device, uploaded = self._buffer(key)
         descriptor = device[:count].copy_(host[:count], non_blocking=True)
         if uploaded is not None:
             uploaded.record()
-            self._pending.add(slot)
+            self._pending.add(key)
+        if slot == 0:
+            self._step = (self._step + 1) % self._step_buffers
         return descriptor
 
-    def _slot(
-        self, slot: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None]:
+    def _key(self, slot: int) -> int:
         if slot < 0:
             raise ValueError("checkpoint descriptor slot must be non-negative")
-        entry = self._slots.get(slot)
+        return slot or -self._step
+
+    def _buffer(
+        self, key: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None]:
+        entry = self._slots.get(key)
         if entry is None:
             cuda = self._device.type == "cuda"
             host = torch.zeros(self._rows, 3, dtype=torch.int64, pin_memory=cuda)
-            entry = self._slots[slot] = (
+            entry = self._slots[key] = (
                 host,
                 torch.zeros_like(host, device=self._device),
                 torch.cuda.Event() if cuda else None,

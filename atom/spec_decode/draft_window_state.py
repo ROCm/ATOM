@@ -14,7 +14,10 @@ import numpy as np
 import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.page_unit_checkpoint import checkpoint_copy_ops_per_batch
+from atom.model_engine.page_unit_checkpoint import (
+    checkpoint_copy_ops_per_batch,
+    checkpoint_step_buffers,
+)
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_ops.attentions.pool_layout.layer_major_page_unit_geometry import (
     layer_major_page_unit_bases,
@@ -302,8 +305,11 @@ class DraftWindowStateBuilder(DraftKvBuilder):
                 self.model_runner.config.max_num_seqs
             )
             self._staging = DescriptorStaging(
-                max_ops * self._copy_plan().num_spans, self.model_runner.device
+                max_ops * self._copy_plan().num_spans,
+                self.model_runner.device,
+                step_buffers=checkpoint_step_buffers(self.model_runner.config),
             )
+            self._staging.reserve((0,))
         return self._staging
 
     def reserve_checkpoint_descriptors(self, descriptor_slots) -> None:
