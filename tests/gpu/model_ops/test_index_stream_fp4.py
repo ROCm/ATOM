@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""index_stream.prefill_topk_fp4 on the GPU: its ids against an exact top-K of the
-logits in fp64, for requests from one row to thousands and from one key to 60,000 in
-one launch. Pages and keys no row may see hold values that would win."""
+"""index_stream's FP4 launches on the GPU, prefill_topk_fp4's and decode_topk_fp4's: their
+ids against an exact top-K of the logits in fp64. Prefill: requests from one row to
+thousands and from one key to 60,000 in one launch. Decode: a few rows each, up to
+250,000 keys. Pages and keys no row may see hold values that would win."""
 
 import pytest
 import torch
 
 from atom.model_ops import stream_gemm
+from atom.model_ops.index_stream import decode_topk_fp4 as decode
 from atom.model_ops.index_stream import prefill_topk_fp4 as fp4
 
 pytestmark = pytest.mark.arch("gfx950")
@@ -169,3 +171,127 @@ def test_the_first_step_loads_nothing(monkeypatch):
     assert len(loaded) == len(fp4._KERNELS)
     Step(128, ((9000, 20),)).ids()
     assert len(loaded) == len(fp4._KERNELS)
+
+
+GROUP = 7
+# Decode steps' contexts: at most K keys, just more, so few that a row lists them all,
+# the first that are sampled, usual ones and one that takes most of the scan.
+CONTEXTS = (GROUP, 2048, 2053, 5100, 5140, 16000, 60000, 250000)
+
+
+class DecodeStep(Step):
+    """Requests of ``group`` rows each, and what a recorded step holds for them."""
+
+    def __init__(self, contexts, block=128, group=GROUP, seed=0):
+        super().__init__(block, tuple((n - group, group) for n in contexts), seed)
+        self.group = group
+        rows, cuda = sum(self.rows), {"device": "cuda", "dtype": torch.int32}
+        self.out = torch.full((rows, TOPK), -7, **cuda)
+        self.first = torch.tensor([0, *contexts], **cuda).cumsum(0).int()
+        self.slots = torch.randperm(sum(contexts), **cuda)
+        request = torch.arange(len(contexts), **cuda).repeat_interleave(group)
+        place = torch.arange(rows + 1, **cuda) * TOPK
+        self.chosen = torch.full((rows * TOPK,), -7, **cuda)
+        self.maps = (self.slots, self.first, request, place, self.chosen)
+        elements = decode.workspace_elements(rows)
+        self.workspace = torch.full((elements,), torch.nan, device="cuda")
+
+    def run(self):
+        call = (self.q, self.q_scale, self.kv_cache, self.kv_scale, self.weights)
+        call += (self.tables, self.row_ends, self.out, self.workspace)
+        said = {"group": self.group, "block_rows": self.block, "slots": self.maps}
+        assert decode.topk_refusal(*call, **said) is None
+        return decode.topk_decode_fp4(*call, **said)
+
+    def check(self, ids=None, tolerance=2e-6):
+        ids = self.out if ids is None else ids
+        super().check(ids, tolerance)
+        first = self.first[:-1].repeat_interleave(self.group)[:, None]
+        slots = self.slots[(first + ids.clamp(min=0)).long()]
+        assert torch.equal(self.chosen.view_as(ids), slots.where(ids >= 0, 0))
+
+
+@pytest.mark.parametrize("block", [64, 128])
+@pytest.mark.parametrize("group", [1, 2, 5, 7, 8])
+def test_a_decode_steps_best_keys_and_their_slots(group, block):
+    contexts = [max(context, group) for context in CONTEXTS]
+    step = DecodeStep(contexts, block, group)
+    step.run()
+    step.check()
+
+
+def test_as_many_requests_as_a_step_has_rows_for():
+    contexts = [9000 + 517 * request for request in range(decode.MAX_ROWS // GROUP)]
+    step = DecodeStep(contexts)
+    step.run()
+    step.check()
+
+
+def test_a_recorded_step_follows_its_requests():
+    """A graph recorded with one step's requests serves another's: their lengths,
+    their pages and which of them has no key at all are read at every replay."""
+    old = DecodeStep((40000, 2100, 700, 90000))
+    new = DecodeStep((3000, 150000, 16000, 8), seed=1)
+    pages = max(len(old.kv_cache), len(new.kv_cache))
+    width = max(old.tables.shape[1], new.tables.shape[1])
+    held = DecodeStep((40000, 2100, 700, 90000))
+    held.kv_cache = torch.empty(
+        pages, *old.kv_cache.shape[1:], dtype=torch.uint8
+    ).cuda()
+    held.kv_scale = torch.empty(
+        pages, *old.kv_scale.shape[1:], dtype=torch.uint8
+    ).cuda()
+    held.tables = torch.zeros(4, width, dtype=torch.int32, device="cuda")
+    room = max(len(old.slots), len(new.slots))
+    held.slots = torch.empty(room, dtype=torch.int32, device="cuda")
+    held.maps = (held.slots, *held.maps[1:])
+    names = ["q", "q_scale", "kv_cache", "kv_scale", "weights"]
+    names += ["row_ends", "slots", "first"]
+
+    def load(step):
+        for name in names:
+            values = getattr(step, name)
+            getattr(held, name)[: len(values)] = values
+        held.tables[:, : step.tables.shape[1]] = step.tables
+        held.out.fill_(-7)
+        held.keys, held.query = step.keys, step.query
+
+    load(old)
+    held.run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        held.run()
+    for step in (new, old):
+        load(step)
+        graph.replay()
+        held.check()
+    padding = slice(GROUP, 2 * GROUP)  # a request that has no key
+    held.row_ends[padding] = 0
+    held.out.fill_(-7)
+    graph.replay()
+    assert (held.out[padding] == -1).all()
+    held.row_ends[padding], held.out[padding, 0] = 1, 0  # what `Step.check` can take
+    Step.check(held, held.out)
+
+
+def test_decode_rows_whose_threshold_says_nothing_are_scored_again():
+    """All logits of a row without weights are equal, and every key reaches them."""
+    step = DecodeStep((40000, 9000), seed=1)
+    step.weights[::4] = 0
+    step.run()
+    step.check()
+
+
+def test_a_scale_that_is_none_harms_its_decode_row_or_key_only():
+    step = DecodeStep((30000, 9000), seed=2)
+    step.q_scale[3, 1, 7, 0] = 255
+    group = int(step.tables[0, 11]) * 2
+    step.kv_scale[group, 0, 3, 1] = 255  # dims 0-31 of the group's key 35
+    lost = 11 * 128 + 35
+    ids = step.run()
+    assert not (ids[:GROUP][torch.arange(GROUP) != 3] == lost).any()
+    assert ((ids[3] >= 0) & (ids[3] < int(step.row_ends[3]))).all()
+    assert len(ids[3].unique()) == TOPK
+    step.weights[3], step.query[3] = 0, 0
+    step.keys[0][lost] = 0
+    step.check()
