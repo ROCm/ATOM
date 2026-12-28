@@ -1032,6 +1032,10 @@ class Scheduler:
         self._balance_token_weight = envs.ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT
         self._balance_slack = envs.ATOM_DP_PREFILL_BALANCE_SLACK
         self._balance_min_tokens = envs.ATOM_DP_PREFILL_BALANCE_MIN_TOKENS
+        # What admission may fill past the target cost (0: nothing).
+        self._balance_admit_tokens = (
+            self._balance_min_tokens if envs.ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS else 0
+        )
         # This tick's prefill cost limit and what admission has spent of it;
         # see `_prefill_room`.
         self._tick_cost_limit = math.inf
@@ -3423,7 +3427,13 @@ class Scheduler:
             and self.waiting
             and num_seqs_prefill < self.max_num_seqs
             and num_batched_tokens < prefill_budget
-            and self._tick_cost < self._tick_cost_limit
+            # Past the target cost, ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS still
+            # fills the step to the balancing floor, as `_prefill_room` does
+            # within one request.
+            and (
+                self._tick_cost < self._tick_cost_limit
+                or num_batched_tokens < self._balance_admit_tokens
+            )
         ):
             # Every load lane is held (`_parked_load_limit`). Read each turn: an
             # admission may take a lane, an abort or a take-back free one.
