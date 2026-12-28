@@ -22,7 +22,8 @@
 #
 # The objects moved here (ScheduledBatch, ScheduledBatchOutput, KVConnectorOutput)
 # are the same ones already pickled to broadcast to workers, so no bespoke wire
-# format is needed — pickle round-trips them verbatim.
+# format is needed — pickle round-trips them verbatim. With the tracepoints armed
+# the head sends a batch's number beside it, as a second frame.
 #
 # Bind/connect convention: the RECEIVER binds, the SENDER connects (PUSH/PULL,
 # so connect-before-bind is fine; ZMQ queues at the sender).

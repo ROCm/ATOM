@@ -25,11 +25,13 @@ chunked or early handoff the string the request came with.
 
 Kinds (readers store the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
-  REQ_ADMIT      EngineCore: seq.id, tokens above its HBM prefix hit (allocated):
-                 the first admission of a P/D request on D receives them, any
-                 other computes them, less what an offload load brings in. Noted
-                 again when an admission is taken back or the request preempted:
-                 the last one ran
+  REQ_ADMIT      EngineCore: seq.id, num_tokens - num_cached_tokens (allocated):
+                 the tokens above its HBM prefix hit, or above the chunk floor
+                 below it that a joint offload load starts from. The first
+                 admission of a P/D request on D receives them, any other
+                 computes them, less what an offload load brings in. Noted again
+                 when an admission is taken back or the request preempted: the
+                 last one ran
   PP_BATCH       P head: batch seq, rows (before the metadata goes to the stages)
   PP_STAGE_RECV  P stage k: batch seq, k
   PP_STAGE_DONE  P stage k: batch seq (its forward RPC answered: the forward is
