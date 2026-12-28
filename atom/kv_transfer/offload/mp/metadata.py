@@ -6,14 +6,15 @@
 from dataclasses import dataclass
 
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
+from atom.kv_transfer.offload.mp.chunk_hashes import HashedPrompt
 from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens, TokenPrefix
 
 
 @dataclass
 class MPReqMeta(LMCacheReqMeta):
-    """Tokens are shipped incrementally, then resolved before transfer submission."""
+    """Tokens are shipped incrementally (or as chunk hashes) before submission."""
 
-    token_ids: list[int] | ShippedTokens | TokenPrefix
+    token_ids: list[int] | ShippedTokens | TokenPrefix | HashedPrompt
 
 
 class MPOffloadMetadata(LMCacheOffloadMetadata):

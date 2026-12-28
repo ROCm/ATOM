@@ -146,7 +146,14 @@ class StateByteCodec:
         process, so a restart would silently orphan every prior entry.
         """
         import xxhash
-        from lmcache.utils import CacheEngineKey
+
+        from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+        CacheEngineKey = import_inprocess(
+            "lmcache.utils",
+            "lmcache.inprocess.utils",
+            "CacheEngineKey",
+        )
 
         digest = xxhash.xxh64()
         # Unsigned, and it must be: an ATOM block hash spans the full

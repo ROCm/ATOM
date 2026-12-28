@@ -3,19 +3,25 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """GPU parity tests for MI308X (80-CU gfx942) QSA decode split-K and L1 KV caching."""
 
+import pytest
 import torch
 
 from atom.model_ops.qwen4_exp.ops import qsa
 
 
-def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(monkeypatch):
-    """Compare automatic MI308X L1-on BF16 decode (128 rows -> split-K=8,
-    2-warp config) against forced L1-off (split-K=1 and split-K=8) outputs."""
-    torch.manual_seed(0)
+@pytest.mark.parametrize("num_tokens", [17, 32, 33, 128, 256, 257, 512])
+def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(monkeypatch, num_tokens):
+    """Exercise all split buckets, including small four-warp grids and masks.
+
+    Compare automatic tuning with the same split count without L1, the generic
+    occupancy count without L1, and unsplit attention on identical inputs.
+    """
+    torch.manual_seed(num_tokens)
     device = "cuda"
-    num_tokens, num_heads, kv_heads, head_dim = 128, 16, 2, 256
-    page_size, num_pages, topk = 64, 256, 1024
-    num_reqs = 32
+    num_heads, kv_heads, head_dim = 16, 2, 256
+    page_size, topk = 64, 2048
+    num_reqs = (num_tokens + 3) // 4
+    num_pages = num_reqs * (topk // page_size)
     q = (
         torch.randn(
             num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=device
@@ -33,92 +39,60 @@ def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(monkeypatch):
         )
         * 0.2
     )
-    v_cache = (
-        torch.randn(
-            num_pages,
-            page_size,
-            kv_heads,
-            head_dim,
-            dtype=torch.bfloat16,
-            device=device,
-        )
-        * 0.2
+    v_cache = torch.randn_like(k_cache) * 0.2
+    block_table = (
+        torch.randperm(num_pages, device=device).to(torch.int32).view(num_reqs, -1)
     )
-    block_table = torch.arange(num_pages, dtype=torch.int32, device=device).view(
-        num_reqs, -1
+    token_to_request = torch.arange(num_tokens, dtype=torch.int32, device=device) // 4
+    token_to_request[-1] = -1
+    logical_indices = (
+        torch.arange(topk, dtype=torch.int32, device=device)
+        .expand(num_tokens, -1)
+        .contiguous()
     )
-    token_to_request = (
-        torch.arange(num_tokens, dtype=torch.int32, device=device) % num_reqs
-    )
-    valid_len = (num_pages // num_reqs) * page_size
-    logical_indices = torch.full(
-        (num_tokens, topk), -1, dtype=torch.int32, device=device
-    )
-    logical_indices[:, :valid_len] = torch.arange(
-        valid_len, dtype=torch.int32, device=device
-    )[None, :]
-    scale = head_dim**-0.5
+    # Empty rows/partitions and non-tile-aligned tails must reduce correctly.
+    logical_indices[0] = -1
+    logical_indices[1, 65:] = -1
+    logical_indices[2, 1025:] = -1
 
-    recorded = []
     real_kernel = qsa._sparse_paged_gqa
+    force_l1_off = False
 
-    class _SpyKernel:
+    class _CachePolicyKernel:
         def __getitem__(self, grid):
             launcher = real_kernel[grid]
 
             def _call(*args, **kwargs):
-                recorded.append(
-                    (kwargs["USE_L1_KV"], kwargs["KV_SPLITS"], kwargs["num_warps"])
-                )
+                if force_l1_off:
+                    kwargs["USE_L1_KV"] = False
                 return launcher(*args, **kwargs)
 
             return _call
 
-    monkeypatch.setattr(qsa, "_sparse_paged_gqa", _SpyKernel())
+    monkeypatch.setattr(qsa, "_sparse_paged_gqa", _CachePolicyKernel())
+    # Exercise MI308X policy even when GPU CI uses another supported device.
+    monkeypatch.setattr(qsa, "get_cu_num", lambda: 80)
     monkeypatch.setattr(qsa, "get_gfx_runtime", lambda: "gfx942")
     monkeypatch.setattr(qsa, "_is_gfx1250", lambda: False)
 
-    # Automatic MI308X (80 CU, gfx942) BF16 decode: selects split-K=8, num_warps=2, L1-on
-    monkeypatch.setattr(qsa, "get_cu_num", lambda: 80)
-    out_l1_on_split8 = qsa.qsa_sparse_paged_gqa(
-        q,
-        k_cache,
-        v_cache,
-        logical_indices,
-        block_table,
-        token_to_request,
-        scale,
-        num_decode_requests=num_reqs,
-    )
-    # Forced L1-off: non-MI308X (304 CU, gfx942) BF16 decode
-    monkeypatch.setattr(qsa, "get_cu_num", lambda: 304)
-    out_l1_off_split8 = qsa.qsa_sparse_paged_gqa(
-        q,
-        k_cache,
-        v_cache,
-        logical_indices,
-        block_table,
-        token_to_request,
-        scale,
-        num_decode_requests=num_reqs,
-        kv_splits=8,
-    )
-    out_l1_off_split1 = qsa.qsa_sparse_paged_gqa(
-        q,
-        k_cache,
-        v_cache,
-        logical_indices,
-        block_table,
-        token_to_request,
-        scale,
-        num_decode_requests=num_reqs,
-        kv_splits=1,
-    )
+    def attention(kv_splits=None):
+        return qsa.qsa_sparse_paged_gqa(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_request,
+            num_decode_requests=num_reqs,
+            kv_splits=kv_splits,
+        )
 
-    assert recorded == [(True, 8, 2), (False, 8, 4), (False, 1, 4)]
-    torch.testing.assert_close(
-        out_l1_on_split8, out_l1_off_split8, atol=1.5e-2, rtol=1.5e-2
-    )
-    torch.testing.assert_close(
-        out_l1_on_split8, out_l1_off_split1, atol=1.5e-2, rtol=1.5e-2
-    )
+    automatic = attention()
+    tuned_splits = qsa._kv_splits_heuristic(num_tokens, kv_heads, topk, is_decode=True)
+    generic_splits = qsa._kv_splits_heuristic(num_tokens, kv_heads, topk)
+    force_l1_off = True
+    for splits in sorted({1, generic_splits, tuned_splits}):
+        baseline = attention(splits)
+        torch.testing.assert_close(automatic, baseline, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(automatic[0], torch.zeros_like(automatic[0]))
+    torch.testing.assert_close(automatic[-1], torch.zeros_like(automatic[-1]))

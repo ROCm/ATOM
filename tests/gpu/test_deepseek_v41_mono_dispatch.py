@@ -195,7 +195,9 @@ def test_unsupported_deployment_is_refused(native, overrides, reason):
             {
                 **_DPA,
                 "eplb_enable": True,
-                "eplb_config": SimpleNamespace(num_redundant_experts=8),
+                "eplb_config": SimpleNamespace(
+                    num_redundant_experts=8, include_draft_layers=False
+                ),
             },
             "EPLB with redundant experts",
         ),
@@ -239,7 +241,9 @@ def test_eplb_without_redundant_experts_is_served(native):
     config = _atom_config(
         **_DPA,
         eplb_enable=True,
-        eplb_config=SimpleNamespace(num_redundant_experts=0),
+        eplb_config=SimpleNamespace(
+            num_redundant_experts=0, include_draft_layers=False
+        ),
     )
     assert mono_config.config_refusal(config) is None
     assert mono_config.atom_refusal(config) is None

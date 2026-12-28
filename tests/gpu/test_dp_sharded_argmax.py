@@ -7,9 +7,9 @@ imports the Triton/AITER runtime, so the module is in the GPU suite.
 Two things need no kernel launch and no real process group:
   - the gate `_can_use_dp_sharded_argmax` is pure predicate logic, and must be
     TOTAL (return False, never raise) outside a DP-reduced pure-DP draft;
-  - the argmax exchange's offset arithmetic (`start = dp_rank * max_rows` and the
-    rank-major `.view(dp_size, dp_size * max_rows, 2)` unpack) must slice back
-    exactly this rank's own rows.
+  - the argmax exchange's offset arithmetic (`start = dp_rank * max_num_tokens`
+    and the rank-major `.view(dp_size, dp_size * max_num_tokens, 2)` unpack) must
+    slice back exactly this rank's own tokens.
 """
 
 import pytest
@@ -137,24 +137,27 @@ def test_gate_is_total_when_dp_group_absent(monkeypatch):
 # Offset arithmetic in the argmax exchange
 # --------------------------------------------------------------------------- #
 def test_argmax_exchange_slices_each_rank_own_rows(monkeypatch):
-    """Every rank runs the sampler over EVERY rank's rows, then must return only
-    its own `local_rows` block at `dp_rank * max_rows`. Drive `_dp_sharded_logits`
-    for both ranks of a dp=2 step and check each gets the right ids."""
-    dp_size, max_rows, local_rows, vshard = 2, 3, 2, 4
-    V = dp_size * vshard
+    """Every rank runs the sampler over EVERY rank's tokens, then must return
+    only its own `num_local_tokens` block at `dp_rank * max_num_tokens`. Drive
+    `_dp_sharded_logits` for both ranks of a dp=2 step and check each gets the
+    right ids."""
+    dp_size, max_num_tokens, num_local_tokens, vocab_shard_size = 2, 3, 2, 4
+    vocab_size = dp_size * vocab_shard_size
 
-    # Reference: a full-vocab logits per row for the Σ = dp_size * max_rows rows.
+    # Reference: full-vocab logits, (dp_size * max_num_tokens, vocab_size).
     torch.manual_seed(0)
-    full_logits = torch.randn(dp_size * max_rows, V)
-    ref_ids = full_logits.argmax(dim=-1)  # [Σrows] the replicated answer
+    full_logits = torch.randn(dp_size * max_num_tokens, vocab_size)
+    ref_ids = full_logits.argmax(dim=-1)  # the replicated answer
 
-    # Each shard sees the same rows but only its V/dp columns; pack (max, gidx).
+    # Each shard sees every token but only its vocab_shard_size columns; pack
+    # (max, global id).
     def _shard_pack(shard):
-        cols = slice(shard * vshard, (shard + 1) * vshard)
+        cols = slice(shard * vocab_shard_size, (shard + 1) * vocab_shard_size)
         val, loc = full_logits[:, cols].max(dim=-1)
-        return torch.stack([val, (loc + shard * vshard).float()], dim=-1)
+        return torch.stack([val, (loc + shard * vocab_shard_size).float()], dim=-1)
 
-    packs = [_shard_pack(s) for s in range(dp_size)]  # each [Σrows, 2]
+    # Each (dp_size * max_num_tokens, 2).
+    packs = [_shard_pack(s) for s in range(dp_size)]
 
     monkeypatch.setattr(embed_head.envs, "ATOM_USE_CUSTOM_ALL_GATHER", False)
     # tgemm.mm / lm_head_argmax_pack are the GPU steps; on CPU we feed this rank's
@@ -182,12 +185,13 @@ def test_argmax_exchange_slices_each_rank_own_rows(monkeypatch):
             embed_head,
             "get_forward_context",
             lambda: _FwdCtx(
-                dp_metadata=object(), context=_Ctx(running_tokens=max_rows)
+                dp_metadata=object(), context=_Ctx(running_tokens=max_num_tokens)
             ),
         )
-        head = _head(num_embeddings=V)
-        x = torch.empty(local_rows, 4)  # [local_rows, dim]; contents unused
+        head = _head(num_embeddings=vocab_size)
+        # (num_local_tokens, hidden_size); contents unused
+        x = torch.empty(num_local_tokens, 4)
         got = head._dp_sharded_logits(x, "argmax")
 
-        start = rank * max_rows
-        assert got.tolist() == ref_ids[start : start + local_rows].tolist()
+        start = rank * max_num_tokens
+        assert got.tolist() == ref_ids[start : start + num_local_tokens].tolist()

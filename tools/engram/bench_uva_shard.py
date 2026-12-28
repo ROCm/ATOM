@@ -6,18 +6,27 @@
 Loads the checkpoint's Engram tables (the same shared read-only mapping the
 server uses, `weights.shared_tensor`), page-locks this rank's head range of
 each, and reports per-rank time, memory, decode-sized gather latency and
-whether the gathered rows match the host path, as one JSON line. Run one
-process per rank at once to reproduce a TP job's contention:
+whether the gathered rows match the host path, as one JSON line. The tool
+starts outside ATOM's worker launcher. To benchmark TP shards with GTT
+backing, set both ROCr switches to `0` and run one process per rank:
 
     for r in 0 1; do HIP_VISIBLE_DEVICES=$r \\
+        HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0 \\
         python tools/engram/bench_uva_shard.py --model DIR --tp 2 --rank $r & done
 
-or a DP-attention job's, where every rank holds the whole tables, one copy of
-them on the node (`host_memory.NodeShare`, its ranks in a gloo group on
-`--port`):
+For DP attention, the ranks share one copy of each table per node
+(`host_memory.NodeShare`, its ranks in a gloo group on `--port`). The
+default is userptr-backed memfd even with both ROCr switches at `0`:
 
     for r in 0 1 2 3; do HIP_VISIBLE_DEVICES=$r \\
+        HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0 \\
+        ATOM_ENGRAM_DP_IPC=0 \\
         python tools/engram/bench_uva_shard.py --model DIR --dp 4 --rank $r & done
+
+Change `ATOM_ENGRAM_DP_IPC` to `1` for every rank in the DP example to
+attempt GTT-backed ROCr IPC. For each table, confirm that the log starts with
+`engram: the node's DP tables shared through ROCr IPC,` after the log prefix.
+See `docs/environment_variables.md`.
 
 A TP rank's shard is copied into page-locked memory, as the server does
 (`host_memory.pin_rows`). `--cold` drops the engram shards from the page cache

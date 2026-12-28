@@ -1,26 +1,38 @@
-# slime + AtomRL plugin
+# slime + AtomRL plugin: Qwen3-30B-A3B DAPO
 
-AtomRL provides slime-native rollout outputs, Megatron/Lumen hooks, public ATOM
-manager lifecycle, and rank-zero checkpoint reload.
+slime `8ec3d9edd9d19ac08e989770dad502f9e3d4db89` trains Qwen3-30B-A3B-Base with
+AtomRL's Megatron model provider and generates with ATOM, wired in through
+slime's `--custom-*-path` hooks without modifying slime. The recipe ports
+`examples/DAPO/configs/dapo_qwen3moe_a3b_ray_vllm_verlref_4k_smoke.yaml`.
 
-The validated source revision is:
+## What is plugged in
 
-```text
-https://github.com/THUDM/slime
-79aa41a884ab0bf65222c94418f6357d3c31192b
-```
+| Piece | slime argument | AtomRL code |
+|---|---|---|
+| Actor | `--custom-model-provider-path`, `--custom-megatron-before-{train-step,log-prob}-hook-path` | `atomrl.plugin.slime.hooks` model provider and Lumen FP8 resets |
+| ATOM startup | `--custom-megatron-init-path` | rank 0 starts the colocated ATOM service (one TP=1 replica per GPU) |
+| Rollout | `--rollout-function-path` | one ATOM request per prompt group, DAPO oversampling |
+| Reward | `--custom-reward-post-process-path`, `--dynamic-sampling-filter-path` | `atomrl.plugin.dapo_reward` overlong penalty; slime's `check_reward_nonzero_std` |
+| Weight sync | `MegatronTrainRayActor.update_weights`, patched at import by `atomrl.plugin._host_import_hook` | slime's HF disk export, then rank-0 ATOM reload |
 
-Lumen-RL did not provide a slime training example, so this directory contains
-an installation/import contract smoke rather than an invented training recipe.
-From the ATOM repository root:
+slime's own SGLang engines are disabled (`--colocate --rollout-num-gpus 0`).
+
+## Run
+
+Needs `$DATA_ROOT/models/Qwen3-30B-A3B-Base` and
+`$DATA_ROOT/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet`.
 
 ```bash
+# From the ATOM repository root
 docker build -f atomrl/examples/plugin/Dockerfile.plugin \
   --target slime-test -t atomrl-plugin-test-slime .
 
-docker run --rm atomrl-plugin-test-slime \
-  bash atomrl/examples/plugin/slime/run.sh
+docker run --rm --network=host --ipc=host \
+  --device /dev/kfd --device /dev/dri --group-add video --group-add render \
+  -v $DATA_ROOT:/data -e DATA_ROOT=/data -e STEPS=3 \
+  atomrl-plugin-test-slime \
+  bash -c 'cd /workspace/ATOM/atomrl && bash examples/plugin/slime/run.sh'
 ```
 
-Use the pinned slime documentation when wiring these hooks into a real training
-launcher. A training result is not claimed until such a launcher is run.
+Set `ATOMRL_PLUGIN_TRAIN_FP8=1` for Lumen FP8 training. The launcher is shared with vime and
+miles: `examples/plugin/megatron_dapo_atom_smoke.sh`.

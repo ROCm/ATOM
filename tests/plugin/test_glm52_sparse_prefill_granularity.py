@@ -32,7 +32,7 @@ def bridge():
     import atom.plugin
     import atom.utils.forward_context
 
-    utils_mod = ModuleType("sglang.kernels.ops.attention.utils")
+    utils_mod = ModuleType("sglang.kernels.ops.attention.kv_indices")
     utils_mod.create_flashinfer_kv_indices_triton = lambda *args, **kwargs: None
     resolver_mod = ModuleType("atom.plugin.sglang.runtime.attention_backend_resolver")
     resolver_mod.resolve_sglang_runtime = lambda forward_batch: None
@@ -43,7 +43,7 @@ def bridge():
         "sglang.kernels": _package("sglang.kernels"),
         "sglang.kernels.ops": _package("sglang.kernels.ops"),
         "sglang.kernels.ops.attention": _package("sglang.kernels.ops.attention"),
-        "sglang.kernels.ops.attention.utils": utils_mod,
+        "sglang.kernels.ops.attention.kv_indices": utils_mod,
         "atom.plugin.sglang": _package("atom.plugin.sglang"),
         "atom.plugin.sglang.runtime": _package("atom.plugin.sglang.runtime"),
         "atom.plugin.sglang.runtime.attention_backend_resolver": resolver_mod,

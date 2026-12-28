@@ -48,6 +48,7 @@ def _make_block(monkeypatch, mode, tp, hidden):
         enable_dp_attention=False,
         enable_expert_parallel=False,
         enable_tbo=False,
+        enable_dwdp=False,
         moe_all2all_backend="none",
     )
     monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
@@ -62,6 +63,7 @@ def _make_block(monkeypatch, mode, tp, hidden):
         # both custom-op boundaries, routing, and method.apply unmodified.
         layer = object.__new__(moe.FusedMoE)
         torch.nn.Module.__init__(layer)
+        layer.expert_pass = layer._run_experts
         layer.moe_parallel_config = SimpleNamespace(
             tp_size=tp,
             tp_rank=0,
@@ -293,6 +295,9 @@ def test_gpu_sglang_moe_forward_and_padded_graph(monkeypatch, mode, tp):
         runner._replay_graph_key = SimpleNamespace(size=4)
         runner._replay_attn_backend = lambda: None
         runner._resolve_shared_read_ends = lambda *_: None
+        # SGLang 0.5.23 enters ``get_model().override(...)`` here, which needs
+        # a published runtime context the one-MoE harness does not have.
+        runner.model_context = nullcontext
 
         def replay(_key, _batch):
             graph.replay()

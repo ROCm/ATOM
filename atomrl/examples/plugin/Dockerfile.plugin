@@ -5,86 +5,131 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 # Plugin-only validation layers. Nothing installed here enters public images.
-ARG BASE_IMAGE=rocm/atom-dev:vllm-latest@sha256:effdfba286199b916331e7a7b7396485110296d01730da0cd7cfb353c4c1629c
-ARG SGLANG_BASE_IMAGE=rocm/atom-dev:sglang-latest@sha256:d68905e4bdb62e9782953fc37f8ea421c43e4dd648855271eec34d91df1fe0ac
+# Every target layers its framework on the AtomRL DAPO image, so ATOM rollout
+# and the AtomRL/Lumen Megatron actor come from the same runtime the DAPO
+# recipes are measured on; the frameworks' own SGLang/vLLM engines stay unused.
+ARG BASE_IMAGE=rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
 FROM ${BASE_IMAGE} AS plugin-base
 
 WORKDIR /workspace
 RUN git --version
 
+# Only AtomRL is overlaid from this checkout. ATOM itself stays the base
+# image's build, which is compiled against the base image's AITER; ATOM main
+# can require AITER kernels newer than the base provides.
 COPY . /workspace/ATOM
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --no-build-isolation --no-deps -e /workspace/ATOM && \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl && \
     pip install --no-cache-dir pytest pyyaml safetensors \
         omegaconf==2.3.0 pylatexenc==2.10 "ray[default]==2.60.1" \
+        torch_memory_saver==0.0.10 \
         "tomli>=2.0; python_version < '3.11'"
-ENV PYTHONPATH="/workspace/ATOM:/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
+ENV PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
     PYTHONDONTWRITEBYTECODE=1
+# The base entrypoint prepends its baked AtomRL to PYTHONPATH; put this
+# checkout back in front of it. Replacing ENTRYPOINT drops the inherited CMD.
+ENTRYPOINT ["/opt/atomrl/entrypoint.sh", "bash", "-c", \
+    "PYTHONPATH=/workspace/ATOM/atomrl:$PYTHONPATH exec \"$@\"", "atomrl-plugin"]
+CMD ["sleep", "infinity"]
+# Ray binds actor methods when it loads the class, so the Megatron hosts' weight
+# sync is patched in at import time by a hook every interpreter loads.
+RUN python -m atomrl.plugin._host_import_hook
+# Host requirements install against the base runtime, never over it. The base
+# torch wheel declares a triton pin that differs from the installed ROCm triton,
+# so pip cannot resolve anything that depends on torch; uv overrides pin the
+# whole runtime stack to what is installed instead.
+RUN pip install --no-cache-dir uv && \
+    pip freeze | grep -iE '^(torch|torchvision|torchaudio|triton|transformers|tokenizers|ray|vllm|numpy|safetensors|huggingface.hub|megatron.core)==' \
+        > /workspace/runtime-overrides.txt && \
+    printf '%s\n' '#!/bin/bash' 'set -euo pipefail' \
+        'exec uv pip install --python "$(command -v python)" --overrides /workspace/runtime-overrides.txt "$@"' \
+        > /usr/local/bin/pip-keep-stack && \
+    printf '%s\n' '#!/bin/bash' 'set -euo pipefail' \
+        'grep -viE "^(transformers|ray|torch|torchft|nvidia-resiliency|ring_flash_attn|sglang|vllm)" "$1" > /tmp/host-requirements.txt' \
+        'pip-keep-stack -r /tmp/host-requirements.txt' \
+        > /usr/local/bin/install-host-requirements && \
+    chmod +x /usr/local/bin/pip-keep-stack /usr/local/bin/install-host-requirements
 
 
-FROM ${SGLANG_BASE_IMAGE} AS plugin-sglang-base
-
-WORKDIR /workspace
-RUN git --version
-
-COPY . /workspace/ATOM
+FROM plugin-base AS plugin-sglang-shim
+# miles and slime import sglang's constants and router helpers even when no
+# SGLang engine runs; the pure-Python package covers those imports.
+ARG SGLANG_VERSION=0.5.9
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --no-build-isolation --no-deps -e /workspace/ATOM && \
-    pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl && \
-    pip install --no-cache-dir pytest pyyaml safetensors \
-        omegaconf==2.3.0 pylatexenc==2.10 "ray[default]==2.60.1" \
-        "tomli>=2.0; python_version < '3.11'"
-ENV PYTHONPATH="/workspace/ATOM:/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
-    PYTHONDONTWRITEBYTECODE=1
+    pip install --no-deps "sglang==${SGLANG_VERSION}" "sglang-router>=0.3.0" && \
+    pip install ipython orjson && \
+    python -c "import sglang.srt.constants; from sglang.srt.server_args import ServerArgs"
 
 
 FROM plugin-base AS verl-test
-ARG VERL_VERSION=0.9.1
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --no-deps \
+ARG VERL_VERSION=0.10.0
+RUN --mount=type=cache,target=/root/.cache/uv \
+    pip-keep-stack \
         "verl==${VERL_VERSION}" \
+        "TransferQueue==0.1.12" \
         "tensordict==0.10.0" \
-        "pyvers==0.1.0" \
-        "codetiming==1.4.0" \
-        "hydra-core==1.3.2" \
-        "pylatexenc==2.10" \
         "torchdata==0.11.0" \
-        "transformers==5.10.2" \
-        "tokenizers==0.22.1" \
-        "orjson==3.11.4" \
-        "tensorboard==2.20.0" && \
-    pip install "math_verify[antlr4_9_3]==0.9.0" && \
-    python -c "import torch; assert torch.version.hip is not None"
+        pyzmq msgspec "math_verify[antlr4_9_3]==0.9.0" && \
+    python -c "import torch, transfer_queue, verl; assert torch.version.hip is not None"
 RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters.py -q && \
     python /workspace/ATOM/atomrl/examples/plugin/verify_installed_plugin.py verl
 
 
 FROM plugin-base AS vime-test
 ARG VIME_REPOSITORY=https://github.com/vllm-project/vime.git
-ARG VIME_REF=8707a5a7156223ce1d92c65279e2eed748addb82
-RUN --mount=type=cache,target=/root/.cache/pip \
+ARG VIME_REF=a29de73749b3f3a9da521b4db0789c7b73c5b735
+# vime builds vllm-router from source; its argument parser only needs RouterArgs,
+# and ATOM serves the rollouts, so the published wheel is enough here.
+ARG VLLM_ROUTER_VERSION=0.1.18.1
+RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.cache/uv \
     git init /workspace/vime && \
     git -C /workspace/vime remote add origin "${VIME_REPOSITORY}" && \
     git -C /workspace/vime fetch --depth 1 origin "${VIME_REF}" && \
     git -C /workspace/vime checkout --detach FETCH_HEAD && \
     pip install --no-deps -e /workspace/vime && \
+    install-host-requirements /workspace/vime/requirements.txt && \
+    pip-keep-stack "vllm-router==${VLLM_ROUTER_VERSION}" && \
     python -c "import torch; assert torch.version.hip is not None"
 ENV VIME_ROOT=/workspace/vime
+# vime's vLLM pin keeps the serve CLI arguments in vllm.entrypoints.common; the
+# base image's vLLM still has them in vllm.entrypoints.launchers.
+RUN python - <<'PY'
+import importlib.util
+import os
+
+import vllm.entrypoints as entrypoints
+
+if importlib.util.find_spec("vllm.entrypoints.common") is None:
+    root = os.path.join(os.path.dirname(entrypoints.__file__), "common")
+    os.makedirs(root)
+    open(os.path.join(root, "__init__.py"), "w").close()
+    with open(os.path.join(root, "cli_args.py"), "w") as f:
+        f.write(
+            "from vllm.entrypoints.launchers.cli_args import *  # noqa: F401,F403\n"
+            "from vllm.entrypoints.launchers.cli_args import (  # noqa: F401\n"
+            "    FrontendArgs,\n"
+            "    make_arg_parser,\n"
+            "    validate_parsed_serve_args,\n"
+            ")\n"
+        )
+PY
 RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters.py -q && \
     python /workspace/ATOM/atomrl/examples/plugin/verify_installed_plugin.py vime
 
 
-FROM plugin-sglang-base AS miles-test
+FROM plugin-sglang-shim AS miles-test
 ARG MILES_REPOSITORY=https://github.com/radixark/miles.git
-ARG MILES_REF=fe7037f561910f26ac4eccf9082bc5f4410488f8
+ARG MILES_REF=54279916cbd05d4e914fc4c2b2adde21eaae8b83
 ARG MILES_MEGATRON_REPOSITORY=https://github.com/radixark/Megatron-LM.git
-ARG MILES_MEGATRON_REF=8e43d38528aac22fef29d30db7a709041bf257cc
+ARG MILES_MEGATRON_REF=e82afba
+# miles validates SGLang arguments that first appear in sglang 0.5.23
+# (--attn-dp-size); 1.0.0 is the release miles' own ROCm image builds on.
+ARG MILES_SGLANG_VERSION=1.0.0
 RUN --mount=type=cache,target=/root/.cache/pip \
-    git init /workspace/Megatron-LM && \
-    git -C /workspace/Megatron-LM remote add origin "${MILES_MEGATRON_REPOSITORY}" && \
-    git -C /workspace/Megatron-LM fetch --depth 1 origin "${MILES_MEGATRON_REF}" && \
-    git -C /workspace/Megatron-LM checkout --detach FETCH_HEAD && \
+    pip install --no-deps "sglang==${MILES_SGLANG_VERSION}"
+RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.cache/uv \
+    git clone --filter=blob:none --branch miles-main "${MILES_MEGATRON_REPOSITORY}" /workspace/Megatron-LM && \
+    git -C /workspace/Megatron-LM checkout --detach "${MILES_MEGATRON_REF}" && \
     pip install --no-deps -e /workspace/Megatron-LM && \
     git init /workspace/miles && \
     git -C /workspace/miles remote add origin "${MILES_REPOSITORY}" && \
@@ -92,24 +137,27 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     git -C /workspace/miles checkout --detach FETCH_HEAD && \
     git -C /workspace/miles submodule update --init --recursive --depth 1 && \
     pip install --no-deps -e /workspace/miles && \
-    pip install --no-deps "sglang-router==0.2.3" && \
-    python -c "import sglang, torch; assert torch.version.hip is not None"
+    install-host-requirements /workspace/miles/requirements.txt && \
+    pip install --no-deps mbridge && \
+    python -c "import torch; assert torch.version.hip is not None"
 ENV MILES_ROOT=/workspace/miles \
-    PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM:/workspace/ATOM/atomrl:${PYTHONPATH:-}"
+    PYTHONPATH="/workspace/Megatron-LM:${PYTHONPATH:-}"
 RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters.py -q && \
     python /workspace/ATOM/atomrl/examples/plugin/verify_installed_plugin.py miles
 
 
-FROM plugin-sglang-base AS slime-test
+FROM plugin-sglang-shim AS slime-test
 ARG SLIME_REPOSITORY=https://github.com/THUDM/slime.git
-ARG SLIME_REF=79aa41a884ab0bf65222c94418f6357d3c31192b
-RUN --mount=type=cache,target=/root/.cache/pip \
+ARG SLIME_REF=8ec3d9edd9d19ac08e989770dad502f9e3d4db89
+RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.cache/uv \
     git init /workspace/slime && \
     git -C /workspace/slime remote add origin "${SLIME_REPOSITORY}" && \
     git -C /workspace/slime fetch --depth 1 origin "${SLIME_REF}" && \
     git -C /workspace/slime checkout --detach FETCH_HEAD && \
     git -C /workspace/slime submodule update --init --recursive --depth 1 && \
     pip install --no-deps -e /workspace/slime && \
-    python -c "import sglang, torch; assert torch.version.hip is not None"
+    install-host-requirements /workspace/slime/requirements.txt && \
+    python -c "import torch; assert torch.version.hip is not None"
+ENV SLIME_ROOT=/workspace/slime
 RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters.py -q && \
     python /workspace/ATOM/atomrl/examples/plugin/verify_installed_plugin.py slime

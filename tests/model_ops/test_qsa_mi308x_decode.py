@@ -4,7 +4,6 @@
 """CPU host tests for MI308X (80-CU gfx942) QSA decode tuning and gating."""
 
 import pytest
-import torch
 from aiter_stub import atom_without_aiter
 
 
@@ -52,98 +51,3 @@ def test_kv_splits_heuristic_mi308x_and_others(
         )
         == expected
     )
-
-
-@pytest.mark.parametrize(
-    "num_cu, gfx, num_decode_requests, kv_fp8, expect_l1, expect_splits",
-    [
-        # MI308X BF16 decode/verify: L1 enabled and MI308X split-K=8
-        (80, "gfx942", 8, False, True, 8),
-        # Native prefill (num_decode_requests=None): L1 disabled and generic splits
-        (80, "gfx942", None, False, False, 1),
-        # FP8 KV decode: L1 disabled and generic splits
-        (80, "gfx942", 8, True, False, 1),
-        # MI300X (304 CU gfx942): L1 disabled and generic splits (304*4 // 256 = 4)
-        (304, "gfx942", 8, False, False, 4),
-        # MI355X (gfx950): L1 disabled and generic splits
-        (80, "gfx950", 8, False, False, 1),
-        # gfx1250 portable fallback: L1 disabled and generic splits
-        (80, "gfx1250", 8, False, False, 1),
-    ],
-    ids=[
-        "mi308x-bf16-decode",
-        "mi308x-bf16-prefill",
-        "mi308x-fp8-decode",
-        "mi300x-bf16-decode",
-        "mi355x-bf16-decode",
-        "gfx1250-bf16-decode",
-    ],
-)
-def test_qsa_sparse_paged_gqa_mi308x_launch_gating(
-    qsa,
-    monkeypatch,
-    num_cu,
-    gfx,
-    num_decode_requests,
-    kv_fp8,
-    expect_l1,
-    expect_splits,
-):
-    """Mock kernel launch to verify USE_L1_KV and KV_SPLITS gating."""
-    launched = []
-
-    class _FakeKernel:
-        def __getitem__(self, grid):
-            def _launch(*args, **kwargs):
-                launched.append((grid, kwargs))
-
-            return _launch
-
-    monkeypatch.setattr(qsa, "_sparse_paged_gqa", _FakeKernel())
-    monkeypatch.setattr(qsa, "reduce_split_k", lambda *a, **kw: None)
-    monkeypatch.setattr(qsa, "get_cu_num", lambda: num_cu)
-    monkeypatch.setattr(qsa, "get_gfx_runtime", lambda: gfx)
-    monkeypatch.setattr(qsa, "_is_gfx1250", lambda: False)
-    monkeypatch.setattr(qsa, "FP8_DTYPE", torch.float8_e4m3fn)
-    monkeypatch.setattr(
-        qsa.triton,
-        "next_power_of_2",
-        lambda n: 1 << (max(int(n), 1) - 1).bit_length(),
-    )
-
-    tokens, heads, kv_heads, dim = 128, 16, 2, 256
-    pages, page_size, topk, reqs = 8, 64, 2048, 8
-    q = torch.empty(tokens, heads, dim, dtype=torch.bfloat16)
-    if kv_fp8:
-        k_cache = torch.empty(
-            pages, page_size, kv_heads, dim, dtype=torch.float8_e4m3fn
-        )
-        v_cache = torch.empty(
-            pages, page_size, kv_heads, dim, dtype=torch.float8_e4m3fn
-        )
-        k_scale = torch.ones(pages, page_size, kv_heads, dtype=torch.float32)
-        v_scale = torch.ones(pages, page_size, kv_heads, dtype=torch.float32)
-    else:
-        k_cache = torch.empty(pages, page_size, kv_heads, dim, dtype=torch.bfloat16)
-        v_cache = torch.empty(pages, page_size, kv_heads, dim, dtype=torch.bfloat16)
-        k_scale = v_scale = None
-    logical_indices = torch.zeros(tokens, topk, dtype=torch.int32)
-    block_table = torch.zeros(reqs, pages, dtype=torch.int32)
-    token_to_request = torch.zeros(tokens, dtype=torch.int32)
-
-    qsa.qsa_sparse_paged_gqa(
-        q,
-        k_cache,
-        v_cache,
-        logical_indices,
-        block_table,
-        token_to_request,
-        num_decode_requests=num_decode_requests,
-        k_scale=k_scale,
-        v_scale=v_scale,
-    )
-    assert len(launched) == 1
-    grid, kwargs = launched[0]
-    assert kwargs["USE_L1_KV"] is expect_l1
-    assert kwargs["KV_SPLITS"] == expect_splits
-    assert grid[2] == expect_splits

@@ -63,6 +63,9 @@ pub struct BackendProfile {
     pub request_unit: Option<isize>,
     pub dp_size: DpSizeSource,
     pub block_size: BlockSizeSource,
+    /// Whether seq 0 of a KV event stream holds events. A vLLM publisher's does; an
+    /// ATOM publisher's is a lone startup clear.
+    pub first_kv_batch_holds_events: bool,
     pub rank: RankCarrier,
 }
 
@@ -75,6 +78,7 @@ impl BackendProfile {
                 request_unit: None,
                 dp_size: DpSizeSource::AtomKvTransferInfo,
                 block_size: BlockSizeSource::Reported,
+                first_kv_batch_holds_events: false,
                 rank: RankCarrier::Body,
             },
             BackendType::Atom => Self {
@@ -83,6 +87,7 @@ impl BackendProfile {
                 request_unit: Some(1),
                 dp_size: DpSizeSource::AtomKvTransferInfo,
                 block_size: BlockSizeSource::Reported,
+                first_kv_batch_holds_events: false,
                 rank: RankCarrier::Body,
             },
             BackendType::Vllm => Self {
@@ -91,6 +96,7 @@ impl BackendProfile {
                 request_unit: Some(VLLM_REQUEST_UNIT),
                 dp_size: DpSizeSource::VllmMetrics,
                 block_size: BlockSizeSource::VllmMetrics,
+                first_kv_batch_holds_events: true,
                 rank: RankCarrier::Header,
             },
         }
@@ -121,6 +127,7 @@ mod tests {
         assert_eq!(sglang.request_unit, None);
         assert_eq!(sglang.dp_size, DpSizeSource::AtomKvTransferInfo);
         assert_eq!(sglang.block_size, BlockSizeSource::Reported);
+        assert!(!sglang.first_kv_batch_holds_events);
         assert_eq!(sglang.rank, RankCarrier::Body);
 
         let atom = BackendProfile::of(BackendType::Atom);
@@ -128,6 +135,7 @@ mod tests {
         assert_eq!(atom.request_unit, Some(1));
         assert_eq!(atom.dp_size, DpSizeSource::AtomKvTransferInfo);
         assert_eq!(atom.block_size, BlockSizeSource::Reported);
+        assert!(!atom.first_kv_batch_holds_events);
         assert_eq!(atom.rank, RankCarrier::Body);
 
         let vllm = BackendProfile::of(BackendType::Vllm);
@@ -135,6 +143,7 @@ mod tests {
         assert_eq!(vllm.request_unit, Some(1000));
         assert_eq!(vllm.dp_size, DpSizeSource::VllmMetrics);
         assert_eq!(vllm.block_size, BlockSizeSource::VllmMetrics);
+        assert!(vllm.first_kv_batch_holds_events);
         assert_eq!(vllm.rank, RankCarrier::Header);
     }
 }

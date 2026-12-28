@@ -6,14 +6,15 @@
 
 After the target graph a verify step runs, on ATOM's path, the verdict (the rejection sampler on the logits' rows)
 and Engram's cursor commit (``TentativeState.commit``: ``_commit_cursors``). On a served step both read only device
-state: the head's id a row (the hook's verify head, greedy or one draw a sampled row) and the tentative staging plane.
-The hook launches them as one kernel (``_post_verify_kernel``, a program a request, each request's rows at once) at the
+state: the head's id a token (the hook's verify head, greedy or one sample a sampled token) and the tentative staging
+plane. The hook launches them as one kernel (``_post_verify_kernel``, a program a request, each request's tokens at
+once) at the
 end of its forward (``HiLayers.end_step``), so a captured graph replays it:
 
 - the verdict on the head's ids (ATOM's greedy / synthetic rejection kernels' arithmetic), the width's verify / bonus
-  rows and draft counts laid out as the served step lays them (B requests of ``rq`` rows: ``rq - 1`` drafts and a bonus
-  row each), into persistent outputs a width (the output ids [B, rq] and the verdict [3, B], as the rejection sampler
-  lays them out); under forced acceptance the uniforms are seeded from the hook's launch-tag step (bumped by every
+  tokens and draft counts laid out as the served step lays them (``batch_size`` requests of ``num_tokens_per_req``
+  tokens: ``num_tokens_per_req - 1`` drafts and a bonus token each), into persistent outputs a width (the output ids
+  [batch_size, num_tokens_per_req] and the verdict [3, batch_size], as the rejection sampler lays them out); under forced acceptance the uniforms are seeded from the hook's launch-tag step (bumped by every
   forward: the same on every TP rank);
 - the commit: each live request's accepted prefix's candidate cursor (ATOM's tentative staging plane, written on
   the device on served steps) into its slot's Engram cursor (a padding request of a bs-B graph commits nothing: its
@@ -51,7 +52,7 @@ logger = logging.getLogger("atom")
 
 @triton.jit(do_not_specialize=["num_spec_steps", "seed_base"])
 def _post_verify_kernel(
-    out_ptr, verdict_ptr, cu_ptr, input_ids_ptr, target_idx_ptr, bonus_idx_ptr, head_ids_ptr, cond_rates_ptr,
+    out_ptr, verify_outcome_ptr, cu_ptr, input_ids_ptr, target_idx_ptr, bonus_idx_ptr, head_ids_ptr, cond_rates_ptr,
     step_ptr, used_seed_ptr, cursor_ptr, cursor_stride, staging_ptr, staging_req_stride, staging_row_stride, starts_ptr,
     slots_ptr, live_ptr, num_spec_steps, seed_base,
     WIDTH: tl.constexpr, BLOCK: tl.constexpr, SP: tl.constexpr, SYNTHETIC: tl.constexpr, SHADOW: tl.constexpr,
@@ -67,7 +68,7 @@ def _post_verify_kernel(
     if b == 0:
         tl.store(used_seed_ptr, seed)
     anchor = _verify_by_ids(
-        out_ptr, verdict_ptr, cu_ptr, input_ids_ptr, target_idx_ptr, bonus_idx_ptr,
+        out_ptr, verify_outcome_ptr, cu_ptr, input_ids_ptr, target_idx_ptr, bonus_idx_ptr,
         head_ids_ptr, cond_rates_ptr, seed, b, num_spec_steps,
         SP=SP, SYNTHETIC=SYNTHETIC,
     )  # fmt: skip
@@ -89,7 +90,7 @@ def _post_verify_kernel(
 
 
 class PostVerify:
-    """The hook's in-graph post-verify (module docstring): a width's persistent outputs and constant row layout, its
+    """The hook's in-graph post-verify (module docstring): a width's persistent outputs and constant token layout, its
     launch from the hook's forward, its outputs as the forward's head output and the commit's skip.
     """
 
@@ -98,15 +99,17 @@ class PostVerify:
         self.seed_base = _SYNTHETIC_RNG_BASE_SEED
         self.used_seed = torch.zeros(1, dtype=torch.int64, device=device)
         self.launched = set()
-        # a width's row layout and outputs (its own kernel launches them)
-        self.bufs = {rows: IdVerifier(*split[rows], device) for rows in widths}
+        # a width's token layout and outputs (its own kernel launches them)
+        self.bufs = {
+            num_tokens: IdVerifier(*split[num_tokens], device) for num_tokens in widths
+        }
 
-    def launch(self, hook, cache, step, rows: int) -> None:
+    def launch(self, hook, cache, step, num_tokens: int) -> None:
         """At the end of a served forward (``HiLayers.end_step``; a capture records it): the kernel on this
         width's fixed buffers. Every input is a fixed address of this width: the head's ids, the step's input ids,
         query starts and slots, ATOM's cursor and tentative staging plane."""
-        nb, rq = self.split[rows]
-        bufs = self.bufs[rows]
+        batch_size, num_tokens_per_req = self.split[num_tokens]
+        bufs = self.bufs[num_tokens]
         sampler = (
             getattr(hook.runner, "rejection_sampler", None)
             if hook.runner is not None
@@ -123,18 +126,18 @@ class PostVerify:
             else bufs.out
         )
         staging, cursor = cache.tentative_staging.gpu, cache.cursor
-        self.launched.add(rows)
-        _post_verify_kernel[(nb,)](
+        self.launched.add(num_tokens)
+        _post_verify_kernel[(batch_size,)](
             bufs.out, bufs.spec_status, bufs.cu, hook.step_ids, bufs.target, bufs.bonus, hook.head_ids,
             cond, hook.step, self.used_seed, cursor, cursor.stride(0), staging, staging.stride(0), staging.stride(1),
-            step.cu_seqlens_q, step.slots, hook.req[REQ_LIVE:], rq - 1, self.seed_base, WIDTH=cache.cursor.shape[1],
-            BLOCK=triton.next_power_of_2(cache.cursor.shape[1]), SP=triton.next_power_of_2(rq),
-            SYNTHETIC=rates is not None, SHADOW=False, num_warps=1,
+            step.cu_seqlens_q, step.slots, hook.req[REQ_LIVE:], num_tokens_per_req - 1, self.seed_base,
+            WIDTH=cache.cursor.shape[1], BLOCK=triton.next_power_of_2(cache.cursor.shape[1]),
+            SP=triton.next_power_of_2(num_tokens_per_req), SYNTHETIC=rates is not None, SHADOW=False, num_warps=1,
         )  # fmt: skip
 
-    def output(self, rows: int) -> VerifyOutput:
-        """Width ``rows``' verify (``HiLayers.token_ids``)."""
-        b = self.bufs[rows]
+    def output(self, num_tokens: int) -> VerifyOutput:
+        """The verify of a step of ``num_tokens`` tokens (``HiLayers.token_ids``)."""
+        b = self.bufs[num_tokens]
         return VerifyOutput(b.out, b.spec_status)
 
     def committed(self, metadata, anchors) -> bool:
@@ -148,7 +151,8 @@ class PostVerify:
             return False
         ptr = anchors.data_ptr()
         if not any(
-            ptr == self.bufs[rows].spec_status[2].data_ptr() for rows in self.launched
+            ptr == self.bufs[num_tokens].spec_status[2].data_ptr()
+            for num_tokens in self.launched
         ):
             return False
         if pending.step is not metadata.step:

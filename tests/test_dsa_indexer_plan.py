@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DSA ownership, admission, selection and FP4 layout oracles on pure CPU.
 
 No Torch, AITER or FlyDSL imports: planning coverage runs without the GPU stack.
 """
 
 import math
+import re
 from dataclasses import replace
 from itertools import pairwise
 
@@ -302,6 +304,15 @@ def test_kernel_symbols_keep_boolean_and_negative_parameter_rendering():
     )
 
 
+def test_kernel_symbols_render_a_decimal_point_as_a_word_character():
+    """A float such as eps 1e-4 renders ``0.0001``; ``launcher`` reads the name
+    back as one word."""
+    stem = "norm_e0_0001_t1e_06"
+    symbol = kernel_symbol("norm", e=1e-4, t=1e-6)
+    assert symbol == f"_ZN4atom{len(stem)}{stem}E"
+    assert re.fullmatch(r"_ZN4atom\d+(\w+)E", symbol)[1] == stem
+
+
 def test_score_grid_builds_have_distinct_symbol_parameters():
     single = IxBuild(_shape(1536), 256, 8, 163840)
     dual = replace(single, score_blocks=2 * BLOCKS)
@@ -310,20 +321,17 @@ def test_score_grid_builds_have_distinct_symbol_parameters():
 
 
 @pytest.mark.parametrize(
-    "vgpr,lds,scratch,expected",
+    "ctas_per_cu,scratch,expected",
     [
-        (128, 81920, 0, True),
-        (129, 63840, 0, False),
-        (119, 81921, 0, False),
-        (119, 63840, 4, False),
+        (2, 0, True),
+        (3, 0, True),
+        (1, 0, False),
+        (2, 4, False),
     ],
 )
-def test_dual_cta_resource_limits(vgpr, lds, scratch, expected):
-    assert (
-        dual_score_resources_fit([{"vgpr": vgpr, "lds": lds, "scratch": scratch}])
-        == expected
-    )
-    assert not dual_score_resources_fit([])
+def test_dual_cta_resource_limits(ctas_per_cu, scratch, expected):
+    assert dual_score_resources_fit(ctas_per_cu, [{"scratch": scratch}]) == expected
+    assert not dual_score_resources_fit(2, [])
 
 
 def test_no_silent_reinterpretation_of_legacy_fp4():

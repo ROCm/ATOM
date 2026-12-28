@@ -191,7 +191,7 @@ MI355X, TP4 + EAGLE3, MXFP4, `--gpu-memory-utilization 0.95`, explicit cudagraph
 | 40 | ✅ | ✅ | 53,437 | 73.0 | 83.1% | 22.5 M | 97.1% |
 | 48 | ✅ | ✅ | 55,516 | 44.9 | 70.2% | 41.0 M | 94.9% |
 
-> The 1c and 2c rows complete only 270 and 431 requests in the hour, so their input-length mix is drawn from a much smaller sample than the rest of the ladder and skews long (ISL 272K and 182K against ~150K above 8c). Read them as operating points, not as points on the same corpus.
+> The 1c and 2c rows complete only 270 and 431 requests in the hour, so their input-length mix comes from a much smaller sample than the rest of the ladder and skews long (ISL 272K and 182K against ~150K above 8c). Read them as operating points, not as points on the same corpus.
 
 Peak throughput is at 48c, but 40c is the point worth quoting: **+18.6% throughput over 32c at essentially the same interactivity** (73.0 against 74.4). Past it, 48c buys 3.9% more throughput for 38.5% less interactivity.
 
