@@ -8,8 +8,8 @@
 # four 1-step off, Qwen3-235B-A22B (Q235-*) four or eight. `run.sh prepare <id>` fetches
 # the models and builds the data on the first host. The enforced checks hold
 # perf/throughput (NeMo-RL's Tokens/s/GPU) at step 8 to the measured mean of steps 3-8
-# (README.md), B2-12P4 to the measured step 8; B2, F1, F2, F2-12P4 and the Q32 and Q235
-# cases only record it. metrics.py applies NeMo-RL's gate.
+# (README.md); B2, B2-12P4, F1, F2, F2-12P4 and the Q32 and Q235 cases only record it.
+# metrics.py applies NeMo-RL's gate.
 
 defaults:
   image: release
