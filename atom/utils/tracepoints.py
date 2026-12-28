@@ -26,8 +26,10 @@ early handoff the string the request came with.
 Kinds (readers store the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
   REQ_ADMIT      EngineCore: seq.id, tokens above its HBM prefix hit (allocated):
-                 it computes them, less what an offload load brings in; D
-                 receives them
+                 a first admission on D receives them, any other computes them,
+                 less what an offload load brings in. Noted again when an
+                 admission is taken back or the request preempted: the last one
+                 ran
   PP_BATCH       P head: batch seq, rows (before the metadata goes to the stages)
   PP_STAGE_RECV  P stage k: batch seq, k
   PP_STAGE_DONE  P stage k: batch seq (its forward RPC answered)
@@ -56,8 +58,10 @@ Kinds (readers store the number: never renumber one). a, b:
   LOAD_IDENTITY_UNSUPPORTED  either: the kind of a load note whose request id is
                  not an int64, 0
 A load generation is `LoadOperationId.generation`, -1 for a load without one.
-A chunked or early handoff notes PD_SUBMIT and D_RECV only: its send runs along
-the prefill, so there is no prefill -> send -> landing chain to time.
+A chunked or early handoff notes no PD_HANDOFF, PD_EXEC or PD_DONE: its send runs
+along the prefill, so there is no prefill -> send -> landing chain to time.
+The Mooncake connector alone notes the PD_* kinds and D_RECV, and the base
+`Scheduler` alone REQ_ADMIT and D_FIRST (not in-process P/D's `DecodeScheduler`).
 The batch seq is the number an armed PP head sends beside each batch with
 requests (`PPStageTransport.batch_seq`, from 1); 0 while the head is not armed.
 """
