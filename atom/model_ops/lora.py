@@ -120,7 +120,8 @@ class Placement:
 
 def _factor_weight(*shape, dtype) -> nn.Parameter:
     weight = nn.Parameter(torch.zeros(*shape, dtype=dtype), requires_grad=False)
-    weight.zero_until_synced = True  # no load writes it (`model_loader`)
+    # A checkpoint without it leaves it zero, and is not reported as incomplete.
+    weight.zero_until_synced = True
     return weight
 
 

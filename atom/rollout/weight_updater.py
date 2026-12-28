@@ -1400,7 +1400,8 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     f"{self.label}: the weights are not whole after an earlier "
                     f"failed sync, and this one left {len(missing)} "
                     f"parameter(s) as they were ({missing[:20]}); only a sync "
-                    f"that rewrites every parameter makes them whole again"
+                    f"that rewrites every parameter this model takes in one "
+                    f"makes them whole again"
                 )
 
     def _after_weight_update(self) -> None:
