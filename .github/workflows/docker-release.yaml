@@ -173,6 +173,33 @@ jobs:
           -f docker/atom_release.dockerfile .
           docker inspect "${CI_IMAGE}"
 
+      # Before the labels, so the native, vLLM and SGLang images all get it. A wheel that
+      # does not match today's ATOM leaves the image as it was, and the nightly still ships.
+      - name: Add the atom-mono wheel
+        timeout-minutes: 20
+        env:
+          V41_CONFIG_URL: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/resolve/main/config.json
+        run: |
+          set -uo pipefail
+          . docker/atom_mono.env
+          if [ -z "${ATOM_MONO_WHEEL}" ]; then echo "No atom-mono wheel configured."; exit 0; fi
+          add_mono() {
+            local ctx url
+            ctx=$(mktemp -d) && cp docker/check_atom_mono.py "${ctx}/" || return 1
+            url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ATOM_MONO_TAG}/${ATOM_MONO_WHEEL//+/%2B}"
+            curl -fsSL --retry 3 -o "${ctx}/${ATOM_MONO_WHEEL}" "${url}" || return 1
+            echo "${ATOM_MONO_SHA256}  ${ctx}/${ATOM_MONO_WHEEL}" | sha256sum -c - || return 1
+            curl -fsSL --retry 3 -o "${ctx}/config.json" "${V41_CONFIG_URL}" || return 1
+            DOCKER_BUILDKIT=1 docker build -t "${CI_IMAGE}-mono" --build-arg BASE="${CI_IMAGE}" \
+              -f docker/atom_mono.dockerfile "${ctx}" || return 1
+            docker tag "${CI_IMAGE}-mono" "${CI_IMAGE}" && docker rmi "${CI_IMAGE}-mono"
+          }
+          if add_mono; then
+            echo "atom-mono ${ATOM_MONO_WHEEL} is enabled in this image" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "::warning::atom-mono was not added: ${ATOM_MONO_WHEEL} is missing or does not match this ATOM. Rebuild the wheel and update docker/atom_mono.env."
+          fi
+
       # Label the image with the stack versions read from it.
       - name: Read the image's versions and stamp them on it
         run: |
