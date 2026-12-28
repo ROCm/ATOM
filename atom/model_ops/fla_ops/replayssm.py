@@ -2709,6 +2709,9 @@ def replayssm_gated_delta_rule(
             USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
             # Two waves favor measured non-flush cost across T1..4/BH16/32/64.
             # BH64 spills are measured; no spill-free/every-step speedup is claimed.
+            # MI308X/80-CU two-wave stage1/2 sweep: T1..4 x BH16/32/64,
+            # flush/non-flush, N*HV=128. Reset+launch medians differ by <0.64%
+            # with identical spill counts; retain stage2, not a per-tile policy.
             num_warps=2,
             num_stages=2,
         )

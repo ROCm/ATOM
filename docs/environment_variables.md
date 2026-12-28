@@ -266,6 +266,20 @@ GDN backend selection is owned by `atom/model_ops/fla_ops/gdn_flydsl.py`. `ATOM_
 | **ATOM_ENABLE_GDN_DECODE_LOSSY_FAST** | bool | 0 (false) | Set to `1` to run decode-only GDN batches with no speculative tokens, when ReplaySSM is off, through `gdn_decode_update_lossy_fast`: one Triton kernel that fuses the gating into the recurrent update, instead of `fused_gdn_gating` followed by `fused_recurrent_gated_delta_rule`. It is approximate: the state update can differ from that path at BF16 scale (#838 reports GSM8K on par on Qwen3.5-35B-A3B-FP8). Applies to ATOM's GDN layer (Qwen3-Next, Qwen3.5, Qwen3.8-Flash-Next) in native ATOM and the SGLang plugin; where it applies, FlyDSL decode does not run. The RTP-LLM plugin does not support it: Qwen3.5 there runs the plugin's patched GDN forward, which ignores it, and Qwen3.8-Flash-Next keeps each slot's conv state next to its SSM state, so the state is never contiguous and the kernel raises. |
 | **ATOM_ENABLE_GDN_PREFILL_FRONT** | bool | 0 (false) | SGLang plugin: set to `1` to run the GDN prefill's causal conv, SiLU, q/k/v split and q/k L2 norm in one aiter FlyDSL launch (`flydsl_gdn_prefill_front`) instead of the Triton conv; the chunked recurrence then skips its own q/k normalization. Only eager extend batches whose lengths the scheduler has on the host run it; native ATOM, CUDA-graph capture, layers with a conv bias and shapes `gdn_prefill_front_supported` rejects (the front runs on gfx942 only, BF16, the Qwen3.8 head counts at TP1 and TP2) keep the Triton conv, and a rejected layer logs a warning once. Read when each GDN layer is built. |
 
+ReplaySSM factorized launch tuning: on one physical MI308X/gfx942/80-CU device,
+the two-wave launch was compared at stages 1 and 2 for T=1..4, BH=16/32/64,
+N=16/HV=8, with both flush and non-flush history (24 paired cases, plus serial).
+All 72 rows matched serial outputs, checkpoint and complete history buffers at
+`atol=rtol=0.015`. Medians of nine samples, each timing a graph of 32 reset+launch
+steps, put stage2 versus stage1 between -0.631% and +0.495% (median +0.040%).
+Both stages used 348/368/512 registers and 0/0/30 spills for BH16/32/64.
+Keep `num_warps=2, num_stages=2`: neither stage had a consistent measured
+advantage, and a per-tile stage policy is not warranted. The warp choice has a
+separate 96-row two/four-wave calibration. Reset-only graph baselines were
+reported separately; these are restored-hot operator graph totals, not
+standalone kernel latency or full-model gains. Flush still regresses against
+serial, and explicit support outside the automatic shape is not a speedup claim.
+
 ### GLM-5.3
 
 | Variable | Type | Default | Description |
