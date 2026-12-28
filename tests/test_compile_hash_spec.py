@@ -3,6 +3,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from atom.config import Config
 
 
@@ -53,3 +55,32 @@ def test_acceptance_length_does_not_key_the_compile_cache():
     assert _hash(_spec(synthetic_acceptance_length=3.01)) == _hash(
         _spec(synthetic_acceptance_length=3.77)
     )
+
+
+@pytest.mark.parametrize(
+    "switch, value",
+    [
+        ("ATOM_STREAM_GEMM", "1"),
+        ("ATOM_KIMI_K3_FUSED_LAUNCHES", "1"),
+        ("ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE", "1"),
+        ("ATOM_K31_DSA_FOLD", "front"),
+        ("ATOM_K31_SMALL", "q,situ"),
+    ],
+)
+def test_a_switch_that_changes_the_traced_ops_keys_the_compile_cache(
+    monkeypatch, switch, value
+):
+    monkeypatch.delenv(switch, raising=False)
+    off = _hash()
+    monkeypatch.setenv(switch, "0" if value == "1" else "")
+    assert _hash() == off
+    monkeypatch.setenv(switch, value)
+    assert _hash() != off
+
+
+def test_the_sums_of_the_residual_banks_key_the_compile_cache(monkeypatch):
+    """The residual that closes a block takes the next sites' score weights with it."""
+    monkeypatch.delenv("ATOM_KIMI_K3_RES_BANKS", raising=False)
+    off = _hash()
+    monkeypatch.setenv("ATOM_KIMI_K3_RES_BANKS", "1")
+    assert _hash() != off

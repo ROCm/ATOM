@@ -277,8 +277,8 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
         captured.update(kwargs)
         return "route"
 
-    def fake_run(_layer, _hidden, _weights, _ids, *, route):
-        assert route == "route"
+    def fake_run(_layer, _hidden, _weights, _ids, *, route, local_rows):
+        assert route == "route" and local_rows is None
         return "output"
 
     monkeypatch.setattr(mega_module, "mega_route", fake_route)
@@ -411,7 +411,7 @@ def test_m31_mega_combines_over_a_bf16_wire_with_swiglu_oai(monkeypatch):
         lambda _layer, **kwargs: captured.update(kwargs) or "route",
     )
     monkeypatch.setattr(
-        mega_module, "run_mega_moe", lambda _layer, hidden, *_args, route: hidden
+        mega_module, "run_mega_moe", lambda _layer, hidden, *_args, **_kwargs: hidden
     )
     experts._mega_w1 = torch.empty(4, 1)
     experts.local_num_experts = 4

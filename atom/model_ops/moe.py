@@ -598,6 +598,9 @@ def _select_logical(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The layer's routing over `num_routing_experts` logical experts,
     `num_fused_shared_experts` shared columns widened in."""
+    ahead = layer.__dict__.pop("routes_ahead", None)
+    if ahead is not None and ahead[0].data_ptr() == router_logits.data_ptr():
+        return ahead[1], ahead[2]
     return FusedMoE.select_experts(
         hidden_states=x,
         router_logits=router_logits,
@@ -2977,6 +2980,9 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         layer.w2_weight.data = torch.empty(
             0, dtype=layer.w2_weight.dtype, device=layer.w2_weight.device
         )
+        if envs.ATOM_MEGA_FREE_RAW_SCALES:
+            for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+                scale.data = torch.empty(0, dtype=scale.dtype, device=scale.device)
         logger.info("Prepared MegaMoE weights for fused MoE layer")
 
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -3947,6 +3953,10 @@ class FusedMoE(torch.nn.Module):
     fused_route: (
         Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None] | None
     ) = None
+    # (router logits, weights, ids) of a step the model has routed already, in the
+    # launch that made the logits (Kimi-K3's `_fused_front`): `_select_logical` takes
+    # them off the layer and returns them for those logits.
+    routes_ahead: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     # A shared expert the routed call also computes, its output then routed +
     # shared (MegaMoE's shared_in, `attach_mega_shared_expert`); the model's
     # forward then neither runs it nor adds a shared output.

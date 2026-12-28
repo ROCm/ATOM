@@ -216,7 +216,10 @@ def runtime(monkeypatch):
             global_num_experts=experts,
         )
 
-    stub_module("aiter", ActivationType=SimpleNamespace(Silu="silu", Swiglu="swiglu"))
+    stub_module(
+        "aiter",
+        ActivationType=SimpleNamespace(Silu="silu", Swiglu="swiglu", Situv2="situv2"),
+    )
 
     state.run = run
     state.forward = forward
@@ -664,3 +667,66 @@ def test_a_moe_method_asks_its_fused_experts_for_the_decode_tile(runtime):
     runtime.forward(method.fused_experts, _context(64))
     assert method.decode_m_tile(64, dp_size=8) == 64
     assert _events(runtime, "m_tile") == [(LARGE_CAPACITY, 64, 64)]
+
+
+def _row_tail_call(backend, num_rows, local_rows):
+    return backend(
+        hidden_states=torch.zeros(num_rows, 8, dtype=torch.bfloat16),
+        topk_weights=torch.ones(num_rows, 6, dtype=torch.float32),
+        topk_ids=torch.zeros(num_rows, 6, dtype=torch.int64),
+        global_num_experts=384,
+        local_rows=local_rows,
+    )
+
+
+def test_row_tail_builds_a_ranks_capacity_and_hints_its_rows(runtime):
+    # Kimi-K3's row tail (one DP rank): a rank holds ceil(16384 / 8) = 2048 rows
+    # at most, and every rank hints the rows a rank, not the step's. The last
+    # rank may hold fewer rows than it hints.
+    backend = _backend(_layer())
+    runtime.forward_context.context = _context(800)
+    _row_tail_call(backend, 100, 100)
+    _row_tail_call(backend, 993, 1000)
+
+    assert _built(runtime) == [2048]
+    assert _forwarded(runtime) == [2048, 2048]
+    assert _events(runtime, "hint") == [100, 1000]
+
+
+def test_a_row_tail_route_refuses_a_call_without_local_rows(runtime):
+    backend = _backend(_layer())
+    runtime.forward_context.context = _context(64)
+    _row_tail_call(backend, 64, 64)
+    with pytest.raises(RuntimeError, match="row tail"):
+        runtime.forward(backend, _context(64))
+
+
+def test_row_tail_switch_refuses_every_other_call(runtime, monkeypatch):
+    monkeypatch.setenv("ATOM_MEGA_ROW_TAIL", "1")
+    with pytest.raises(RuntimeError, match="ATOM_MEGA_ROW_TAIL"):
+        runtime.forward(_backend(_layer()), _context(64))
+    _row_tail_call(_backend(_layer()), 64, 64)
+
+
+def test_situv2_layers_build_with_their_betas(runtime):
+    layer = _layer()
+    layer.activation = "situv2"
+    layer.activation_situ_beta, layer.activation_situ_linear_beta = 4.0, 25.0
+    runtime.forward(_backend(layer), _context(64))
+    runtime.forward(_backend(_layer()), _context(64))
+
+    situ, silu = (m.kwargs for m in mega._MEGA_CACHE.values())
+    assert (situ["act"], situ["situ_beta"], situ["situ_linear_beta"]) == (
+        "situv2",
+        4.0,
+        25.0,
+    )
+    # The other activations' build is unchanged.
+    assert silu["act"] == "silu" and not {"situ_beta", "situ_linear_beta"} & set(silu)
+
+
+def test_a_situv2_layer_without_betas_is_refused(runtime):
+    layer = _layer()
+    layer.activation = "situv2"
+    with pytest.raises(AttributeError, match="activation_situ_beta"):
+        runtime.forward(_backend(layer), _context(64))

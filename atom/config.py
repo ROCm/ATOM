@@ -3237,7 +3237,13 @@ class Config:
         # MegaMoE returns each rank the full routed sum of its own rows. Under TP
         # attention every rank holds the same rows, and the MoE's TP all-reduce
         # would add that sum once per rank.
-        if self.tensor_parallel_size > 1 and not self.enable_dp_attention:
+        # ATOM_MEGA_ROW_TAIL: the Kimi-K3 row tail hands each rank its own
+        # rows; MegaFusedExperts raises on any call outside it.
+        if (
+            self.tensor_parallel_size > 1
+            and not self.enable_dp_attention
+            and not envs.ATOM_MEGA_ROW_TAIL
+        ):
             raise ValueError(
                 "moe_backend='mega' needs distinct rows on each expert-parallel "
                 "rank; pass --enable-dp-attention with -tp > 1"
@@ -4571,6 +4577,30 @@ class Config:
         # between runs would otherwise show up only as a cold compile, with no
         # error; logged at debug so two runs can be diffed.
         logger.debug("Compile cache HF architecture factor: %s", architecture_factor)
+        # ATOM_K31_TAIL lays the taps of a drafter that asks for it side by side in one
+        # buffer (`Drafter.arm_aux_capture`): other inputs for the same graph, by the
+        # drafter's class. Nothing is appended without it, so a run without the switch
+        # keeps its key.
+        if envs.ATOM_K31_TAIL:
+            draft = getattr(spec, "draft_model_hf_config", None)
+            names = tuple(getattr(draft, "architectures", None) or ())
+            factors.append(("k31_tail", names))
+        # ATOM_KIMI_K3_RES_BANKS hands the residual that closes a block the score weights
+        # of the sites behind it (`stream_gemm/res_banks.py`): inputs the graph does not
+        # have without it.
+        if envs.ATOM_KIMI_K3_RES_BANKS:
+            factors.append("k3_res_banks")
+        # Switches under which the traced graph calls other ops: the dense MLP's one
+        # launch, the MoE front and the MLA half inside opaque ops, the SiTU gate.
+        ops = (
+            envs.ATOM_STREAM_GEMM,
+            envs.ATOM_KIMI_K3_FUSED_LAUNCHES
+            or envs.ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE,
+            envs.ATOM_K31_DSA_FOLD not in ("", "0"),
+            "situ" in envs.ATOM_K31_SMALL.replace(" ", "").split(","),
+        )
+        if any(ops):
+            factors.append(("k3_ops", ops))
         # Loaded extensions and the factors they supply (`atom.extensions`); nothing
         # is appended without either, so a run without extensions keeps its key.
         from atom import extensions
