@@ -268,7 +268,8 @@ impl Pipeline {
         ctx: &ResponseContext,
     ) -> Result<TokenHandle, Response> {
         let placement = self.plan_for(payload, ctx).await?;
-        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref())
+            .with_decode_kv_tokens(payload.token_ids.len());
         self.engine
             .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
             .await

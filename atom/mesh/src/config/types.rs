@@ -497,6 +497,11 @@ pub enum PolicyConfig {
         rebalance_slack: u64,
     },
 
+    /// A DP-attention decode's rank per session (`--dp-aware`), kept while the rank
+    /// has room for the request; new sessions go to the least loaded rank with room.
+    #[serde(rename = "dp_session")]
+    DpSession,
+
     #[serde(rename = "cache_aware")]
     CacheAware {
         cache_threshold: f32,
@@ -584,6 +589,7 @@ impl PolicyConfig {
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
             PolicyConfig::DpSticky { .. } => "dp_sticky",
+            PolicyConfig::DpSession => "dp_session",
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",

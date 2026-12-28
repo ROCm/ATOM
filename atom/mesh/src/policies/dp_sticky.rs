@@ -31,10 +31,19 @@
 //! inherited moves at its next request to the least-loaded worker when its
 //! worker's prefill load exceeds `least load * factor + slack`; the move costs
 //! its prefix cache, so it is off by default.
+//!
+//! `dp_session` is the same table around [`RankRoomPolicy`] for a DP-attention
+//! decode's ranks (`--dp-aware`), keyed as ATOM keys its DP sessions
+//! (`atom_worker::dp_session_id`: `x-dynamo-session-id`, `x-session-id`, then
+//! aiperf's `x-correlation-id`). A session keeps its rank while the rank has room
+//! for the request within the capacity its engine reports (`max_num_seqs`,
+//! `max_pool_tokens` labels, from DP discovery); a full rank moves the session to
+//! the least loaded rank with room (`full`), and with none it stays (`overflow`).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rand::seq::IteratorRandom;
 
 use super::{
     agentic::{AgenticCost, Candidate},
@@ -43,7 +52,14 @@ use super::{
     LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, DEFAULT_REQUEST_TOKEN_EQUIVALENT,
     NO_HEALTHY_WORKERS, TEXT_BYTES_PER_TOKEN,
 };
-use crate::core::Worker;
+use crate::{
+    core::{
+        steps::worker::local::{MAX_NUM_SEQS_LABEL, MAX_POOL_TOKENS_LABEL},
+        Worker,
+    },
+    observability::metrics::metrics_labels::AFFINITY_OVERFLOW,
+    routers::{atom_worker::dp_session_id, comm::header_utils::extract_sticky_routing_key},
+};
 
 const NO_SESSION: &str = "no_session";
 
@@ -106,6 +122,22 @@ impl SessionAffinityPolicy {
                 result_as_branch: true,
                 inherit_parent: true,
                 prefill: None,
+                key: extract_sticky_routing_key,
+            },
+        )
+    }
+
+    /// `dp_session`: a session keeps its DP rank while the rank has room; with none
+    /// anywhere (`overflow`) the rank's engine admits the request once room frees.
+    pub(crate) fn dp_session() -> Self {
+        Self::new(
+            Arc::new(RankRoomPolicy),
+            SessionProfile {
+                name: "dp_session",
+                result_as_branch: true,
+                inherit_parent: true,
+                prefill: None,
+                key: dp_session_id,
             },
         )
     }
@@ -128,6 +160,7 @@ impl SessionAffinityPolicy {
                     rebalance_factor: config.rebalance_factor,
                     rebalance_slack: config.rebalance_slack,
                 }),
+                key: extract_sticky_routing_key,
             },
         )
     }
@@ -215,6 +248,79 @@ impl LoadBalancingPolicy for LeastSessionsPolicy {
 
     fn name(&self) -> &'static str {
         "least_sessions"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// The healthy rank with room with the fewest requests, then prompt tokens, in flight:
+/// room is within the rank's reported `max_num_seqs` and `max_pool_tokens`; a rank
+/// that reports neither is unbounded.
+#[derive(Debug, Default)]
+pub(crate) struct RankRoomPolicy;
+
+impl RankRoomPolicy {
+    fn capacity(worker: &dyn Worker, label: &str) -> Option<usize> {
+        worker.metadata().labels.get(label)?.parse().ok()
+    }
+
+    fn admits(worker: &dyn Worker, prompt_tokens: usize) -> bool {
+        Self::capacity(worker, MAX_NUM_SEQS_LABEL).is_none_or(|seats| worker.load() < seats)
+            && Self::capacity(worker, MAX_POOL_TOKENS_LABEL)
+                .is_none_or(|pool| worker.kv_tokens() + prompt_tokens <= pool)
+    }
+
+    fn prompt_tokens(info: &SelectWorkerInfo<'_>) -> usize {
+        info.tokens.map_or(0, <[u32]>::len)
+    }
+}
+
+#[async_trait]
+impl LoadBalancingPolicy for RankRoomPolicy {
+    async fn select_with_decision(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        let need = Self::prompt_tokens(info);
+        let healthy = get_healthy_worker_indices(workers);
+        let open: Vec<usize> = healthy
+            .iter()
+            .copied()
+            .filter(|&index| Self::admits(workers[index].as_ref(), need))
+            .collect();
+        let (candidates, branch) = if open.is_empty() {
+            (healthy, AFFINITY_OVERFLOW)
+        } else {
+            (open, NO_SESSION)
+        };
+        // Loads are read once: they are live counters.
+        let loads: Vec<_> = candidates
+            .iter()
+            .map(|&index| (index, (workers[index].load(), workers[index].kv_tokens())))
+            .collect();
+        let least = loads.iter().map(|&(_, load)| load).min();
+        let selected = loads
+            .into_iter()
+            .filter(|&(_, load)| Some(load) == least)
+            .map(|(index, _)| index)
+            .choose(&mut rand::rng());
+        let branch = if selected.is_some() {
+            branch
+        } else {
+            NO_HEALTHY_WORKERS
+        };
+        (selected, RouteDecision::branch(branch))
+    }
+
+    fn has_room(&self, worker: &dyn Worker, info: &SelectWorkerInfo<'_>) -> bool {
+        Self::admits(worker, Self::prompt_tokens(info))
+    }
+
+    fn name(&self) -> &'static str {
+        "rank_room"
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1357,5 +1463,227 @@ mod tests {
             .select_worker(&workers, &SelectWorkerInfo::default())
             .await;
         assert_eq!(selected, Some(1));
+    }
+
+    /// Ranks of one DP-attention decode, each with `seats` request slots and a KV
+    /// pool of `pool` tokens, as the decode's `/server_info` reports them.
+    fn decode_ranks(count: usize, seats: usize, pool: usize) -> Vec<Arc<dyn Worker>> {
+        let labels: std::collections::HashMap<_, _> = [
+            (MAX_NUM_SEQS_LABEL.to_string(), seats.to_string()),
+            (MAX_POOL_TOKENS_LABEL.to_string(), pool.to_string()),
+        ]
+        .into();
+        (0..count)
+            .map(|rank| {
+                let worker = DPAwareWorkerBuilder::new("grpc://decode:8000", rank, count)
+                    .worker_type(WorkerType::Decode)
+                    .labels(labels.clone())
+                    .build();
+                Arc::new(worker) as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    /// A request of `session` with a `prompt`-token prompt, as aiperf sends it: the
+    /// session in `X-Correlation-ID`.
+    async fn place_session(
+        policy: &SessionAffinityPolicy,
+        ranks: &[Arc<dyn Worker>],
+        session: &str,
+        prompt: usize,
+    ) -> (Option<usize>, &'static str) {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("X-Correlation-ID", session.parse().unwrap());
+        let tokens = vec![0u32; prompt];
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let (selected, decision) = policy.select_with_decision(ranks, &info).await;
+        (selected, decision.branch)
+    }
+
+    /// Takes a request of `prompt` tokens on `rank`, as the router's load guard does.
+    fn run(rank: &Arc<dyn Worker>, prompt: usize) -> crate::core::WorkerLoadGuard {
+        crate::core::WorkerLoadGuard::new(rank.clone(), None).with_kv_tokens(prompt)
+    }
+
+    #[tokio::test]
+    async fn dp_session_keeps_a_session_on_its_rank_while_the_rank_has_room() {
+        let policy = SessionAffinityPolicy::dp_session();
+        let ranks = decode_ranks(4, 8, 1_000);
+        let (rank, branch) = place_session(&policy, &ranks, "s", 100).await;
+        assert_eq!(branch, "new");
+        let rank = rank.unwrap();
+        // The rank carries more than the others, but has room: the session stays.
+        let _held: Vec<_> = (0..3).map(|_| run(&ranks[rank], 200)).collect();
+        for _ in 0..3 {
+            assert_eq!(
+                place_session(&policy, &ranks, "s", 300).await,
+                (Some(rank), "hit")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dp_session_places_a_new_session_on_the_least_loaded_rank_with_room() {
+        let policy = SessionAffinityPolicy::dp_session();
+        let ranks = decode_ranks(3, 4, 1_000);
+        let _held = [
+            run(&ranks[0], 100),
+            run(&ranks[0], 100),
+            run(&ranks[1], 900),
+            run(&ranks[2], 500),
+        ];
+        // Rank 1 has the fewest requests with rank 2, but no KV room for 200 tokens.
+        assert_eq!(
+            place_session(&policy, &ranks, "a", 200).await,
+            (Some(2), "new")
+        );
+        // Fewer requests first, though rank 1 holds the most prompt tokens.
+        let _more = run(&ranks[2], 0);
+        assert_eq!(
+            place_session(&policy, &ranks, "b", 50).await,
+            (Some(1), "new")
+        );
+        // Then fewer prompt tokens.
+        let _even = run(&ranks[1], 0);
+        assert_eq!(
+            place_session(&policy, &ranks, "c", 50).await,
+            (Some(0), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn dp_session_moves_a_session_off_a_full_rank() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = SessionAffinityPolicy::dp_session();
+        let ranks = decode_ranks(2, 2, 1_000);
+        let (first, _) = place_session(&policy, &ranks, "s", 100).await;
+        let first = first.unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-correlation-id", "s".parse().unwrap());
+        policy.on_dispatch("decode", Some(&headers), &ranks[first]);
+        // Its rank's slots fill up: the next turn moves, and the session with it.
+        let _held = [run(&ranks[first], 100), run(&ranks[first], 100)];
+        let other = 1 - first;
+        assert_eq!(
+            place_session(&policy, &ranks, "s", 100).await,
+            (Some(other), "full")
+        );
+        policy.on_dispatch("decode", Some(&headers), &ranks[other]);
+        assert_eq!(
+            place_session(&policy, &ranks, "s", 100).await,
+            (Some(other), "hit")
+        );
+        // A rank whose KV pool cannot take the prompt is full too.
+        let _kv = run(&ranks[other], 950);
+        assert_eq!(
+            place_session(&policy, &ranks, "t", 100).await,
+            (Some(other), "overflow")
+        );
+        assert_eq!(
+            worker_changes(&handle.render()),
+            [r#"mesh_session_worker_change_total{pool="decode",reason="full"} 1"#]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_dispatches_count_an_overflowing_rebind_and_skip_sessionless_requests() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = SessionAffinityPolicy::dp_session();
+        let ranks = decode_ranks(2, 1, 1_000);
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-correlation-id", "s".parse().unwrap());
+        let (first, _) = place_session(&policy, &ranks, "s", 100).await;
+        let first = first.unwrap();
+        policy.on_dispatch("decode", Some(&headers), &ranks[first]);
+        // Its rank leaves and the other is full: the retry moves under `overflow`.
+        ranks[first].set_healthy(false);
+        let other = 1 - first;
+        let _held = run(&ranks[other], 100);
+        assert_eq!(
+            place_session(&policy, &ranks, "s", 100).await,
+            (Some(other), "overflow")
+        );
+        policy.on_dispatch("decode", Some(&headers), &ranks[other]);
+        // A request without a session overflows too, and is no session dispatch.
+        let info = SelectWorkerInfo::default();
+        let (sessionless, decision) = policy.select_with_decision(&ranks, &info).await;
+        assert_eq!(decision.branch, "overflow");
+        policy.on_dispatch("decode", None, &ranks[sessionless.unwrap()]);
+
+        let rendered = handle.render();
+        assert_eq!(
+            worker_changes(&rendered),
+            [r#"mesh_session_worker_change_total{pool="decode",reason="rebind"} 1"#]
+        );
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == r#"mesh_session_dispatch_total{pool="decode"} 2"#),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dp_session_leaves_a_request_no_rank_has_room_for_to_its_rank_s_engine() {
+        let policy = SessionAffinityPolicy::dp_session();
+        let ranks = decode_ranks(2, 1, 1_000);
+        let (rank, _) = place_session(&policy, &ranks, "s", 100).await;
+        let rank = rank.unwrap();
+        let held = [run(&ranks[0], 100), run(&ranks[1], 100)];
+        // Every rank is full: the session keeps its rank, whose engine admits the
+        // request when it frees room, and a new session still gets a rank.
+        assert_eq!(
+            place_session(&policy, &ranks, "s", 100).await,
+            (Some(rank), "overflow")
+        );
+        assert_eq!(place_session(&policy, &ranks, "s", 100).await.1, "overflow");
+        assert_eq!(
+            place_session(&policy, &ranks, "new", 100).await.1,
+            "overflow"
+        );
+        // Room again: the session is still on its rank.
+        drop(held);
+        assert_eq!(
+            place_session(&policy, &ranks, "s", 100).await,
+            (Some(rank), "hit")
+        );
+    }
+
+    #[tokio::test]
+    async fn dp_session_keys_a_session_as_atom_does() {
+        let policy = SessionAffinityPolicy::dp_session();
+        let ranks = decode_ranks(8, 8, 1_000);
+        let (rank, _) = place_session(&policy, &ranks, "s", 1).await;
+        // x-dynamo-session-id, then x-session-id, then x-correlation-id name it.
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-correlation-id", "other".parse().unwrap());
+        headers.insert("x-dynamo-session-id", "s".parse().unwrap());
+        assert_eq!(route_with(&policy, &ranks, &headers).await, (rank, "hit"));
+        assert_eq!(dp_session_id(Some(&headers)), Some("s"));
+    }
+
+    #[tokio::test]
+    async fn dp_session_bounds_no_rank_that_reports_no_capacity() {
+        let policy = SessionAffinityPolicy::dp_session();
+        let ranks = dp_workers();
+        let (rank, _) = place_session(&policy, &ranks, "s", 1_000_000).await;
+        let rank = rank.unwrap();
+        let _held: Vec<_> = (0..64).map(|_| run(&ranks[rank], 1_000_000)).collect();
+        assert_eq!(
+            place_session(&policy, &ranks, "s", 1_000_000).await,
+            (Some(rank), "hit")
+        );
+        assert_eq!(
+            place_session(&policy, &ranks, "t", 1).await,
+            (Some(1 - rank), "new")
+        );
     }
 }

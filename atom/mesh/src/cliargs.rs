@@ -367,10 +367,12 @@ pub struct CliArgs {
     )]
     pub prefill_policy: Option<String>,
 
-    /// Specific policy for decode nodes in PD mode
+    /// Specific policy for decode nodes in PD mode; dp_session pins a session to one
+    /// rank of a DP-attention decode (with --dp-aware) while the rank has room (its
+    /// KV bound, max_pool_tokens, counts only on the gRPC P/D pipeline)
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "dp_session", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
@@ -665,6 +667,7 @@ impl CliArgs {
                 rebalance_factor: self.dp_sticky_rebalance_factor,
                 rebalance_slack: self.dp_sticky_rebalance_slack,
             },
+            "dp_session" => PolicyConfig::DpSession,
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
                 balance_abs_threshold: self.balance_abs_threshold,

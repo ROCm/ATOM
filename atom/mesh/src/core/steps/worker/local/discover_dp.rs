@@ -25,6 +25,11 @@ use crate::{
     },
 };
 
+/// The label of a DP rank's request slots (`max_num_seqs`).
+pub const MAX_NUM_SEQS_LABEL: &str = "max_num_seqs";
+/// The label of a DP rank's KV pool in tokens (`max_pool_tokens`).
+pub const MAX_POOL_TOKENS_LABEL: &str = "max_pool_tokens";
+
 static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
         .timeout(Duration::from_secs(10))
@@ -37,6 +42,11 @@ static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
 pub struct DpInfo {
     pub dp_size: usize,
     pub model_id: String,
+    /// A rank's capacity, where the server reports it: request slots, KV pool tokens.
+    #[serde(default)]
+    pub max_num_seqs: Option<usize>,
+    #[serde(default)]
+    pub max_pool_tokens: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,9 +119,13 @@ async fn get_vllm_grpc_dp_info(url: &str, timeout_secs: u64) -> Result<DpInfo, S
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or_else(|| UNKNOWN_MODEL_ID.to_string());
+    // 0: a servicer that does not report it.
+    let reported = |value: i64| (value > 0).then_some(value as usize);
     Ok(DpInfo {
         dp_size: server.data_parallel_size.max(1) as usize,
         model_id,
+        max_num_seqs: reported(server.max_num_seqs.into()),
+        max_pool_tokens: reported(server.max_pool_tokens.try_into().unwrap_or(i64::MAX)),
     })
 }
 
@@ -169,8 +183,14 @@ pub async fn get_dp_info(
         let dp_size = info
             .dp_size
             .ok_or_else(|| format!("No dp_size in GetServerInfo from {}", url))?;
+        let (max_num_seqs, max_pool_tokens) = (info.max_num_seqs, info.max_pool_tokens);
         let model_id = server_info_model_id(info).unwrap_or_else(|| UNKNOWN_MODEL_ID.to_string());
-        return Ok(DpInfo { dp_size, model_id });
+        return Ok(DpInfo {
+            dp_size,
+            model_id,
+            max_num_seqs,
+            max_pool_tokens,
+        });
     }
 
     let info = match get_server_info(url, api_key).await {
@@ -204,6 +224,10 @@ pub async fn get_dp_info(
         }
     };
 
+    let capacity = info
+        .as_ref()
+        .map(|info| (info.max_num_seqs, info.max_pool_tokens));
+    let (max_num_seqs, max_pool_tokens) = capacity.unwrap_or_default();
     let model_id = if let Some(model_id) = info.and_then(server_info_model_id) {
         model_id
     } else {
@@ -212,7 +236,12 @@ pub async fn get_dp_info(
             .unwrap_or_else(|_| UNKNOWN_MODEL_ID.to_string())
     };
 
-    Ok(DpInfo { dp_size, model_id })
+    Ok(DpInfo {
+        dp_size,
+        model_id,
+        max_num_seqs,
+        max_pool_tokens,
+    })
 }
 
 /// Step 2b: Discover DP (Data Parallel) information (only for DP-aware workers).
@@ -248,21 +277,90 @@ impl StepExecutor<LocalWorkerWorkflowData> for DiscoverDPInfoStep {
         } else {
             get_dp_info(&config.url, config.api_key.as_deref(), atom_grpc_timeout).await
         }
-            .map_err(|e| WorkflowError::StepFailed {
-                step_id: StepId::new("discover_dp_info"),
-                message: format!("Failed to get DP info: {}", e),
-            })?;
+        .map_err(|e| WorkflowError::StepFailed {
+            step_id: StepId::new("discover_dp_info"),
+            message: format!("Failed to get DP info: {}", e),
+        })?;
 
         debug!(
             "Discovered DP size {} for {} (model: {})",
             dp_info.dp_size, config.url, dp_info.model_id
         );
 
+        // Each rank's capacity, which the dp_session policy bounds a rank by.
+        let capacity = [
+            (MAX_NUM_SEQS_LABEL, dp_info.max_num_seqs),
+            (MAX_POOL_TOKENS_LABEL, dp_info.max_pool_tokens),
+        ];
+        for (label, value) in capacity {
+            if let Some(value) = value {
+                let labels = &mut context.data.discovered_labels;
+                labels.insert(label.to_string(), value.to_string());
+            }
+        }
         context.data.dp_info = Some(dp_info);
         Ok(StepResult::Success)
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tonic::{Request, Response, Status};
+
+    use super::get_vllm_grpc_dp_info;
+    use crate::routers::grpc::engine::vllm_engine::proto::{
+        self,
+        vllm_engine_server::{VllmEngine, VllmEngineServer},
+    };
+
+    struct ReportingVllm(proto::GetServerInfoResponse);
+
+    #[tonic::async_trait]
+    impl VllmEngine for ReportingVllm {
+        async fn get_server_info(
+            &self,
+            _: Request<proto::GetServerInfoRequest>,
+        ) -> Result<Response<proto::GetServerInfoResponse>, Status> {
+            Ok(Response::new(self.0.clone()))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<proto::GetModelInfoRequest>,
+        ) -> Result<Response<proto::GetModelInfoResponse>, Status> {
+            Ok(Response::new(proto::GetModelInfoResponse {
+                served_model_name: "m".into(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    /// A vLLM DP server's GetServerInfo carries a rank's capacity, which dp_session bounds
+    /// a rank by; a servicer that reports none (0) leaves it unknown.
+    #[tokio::test]
+    async fn a_vllm_dp_server_reports_its_ranks_capacity() {
+        for (seats, pool, expected) in [(16, 1_000, (Some(16), Some(1_000))), (0, 0, (None, None))]
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("grpc://{}", listener.local_addr().unwrap());
+            let server = VllmEngineServer::new(ReportingVllm(proto::GetServerInfoResponse {
+                data_parallel_size: 2,
+                max_num_seqs: seats,
+                max_pool_tokens: pool,
+                ..Default::default()
+            }));
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(server)
+                    .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+            );
+            let info = get_vllm_grpc_dp_info(&url, 10).await.unwrap();
+            assert_eq!((info.dp_size, info.model_id.as_str()), (2, "m"));
+            assert_eq!((info.max_num_seqs, info.max_pool_tokens), expected);
+        }
     }
 }

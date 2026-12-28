@@ -4466,6 +4466,9 @@ def server_info_body() -> dict:
         "served_model_name": model_name,
         "tp_size": cfg.tensor_parallel_size,
         "dp_size": cfg.parallel_config.data_parallel_size,
+        # Each DP rank's capacity, which a router's dp_session policy bounds a rank by.
+        "max_num_seqs": cfg.max_num_seqs,
+        "max_pool_tokens": _get_engine_max_pool_tokens(),
     }
 
 

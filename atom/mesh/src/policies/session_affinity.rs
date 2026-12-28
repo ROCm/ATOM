@@ -19,6 +19,9 @@
 //! that was not inherited is also placed again (`rebalance`) when its worker's
 //! prefill load exceeds the least load among the workers it may move to times
 //! the factor, plus the slack.
+//!
+//! A session stays on its worker while the inner policy's `has_room` admits the
+//! request; else it moves to one with room (`full`), or stays when none has (`overflow`).
 
 use std::{
     collections::HashMap,
@@ -37,12 +40,12 @@ use crate::{
     core::Worker,
     observability::metrics::{
         metrics_labels::{
-            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_INHERIT, AFFINITY_NEW, AFFINITY_REBALANCE,
-            AFFINITY_REBIND, WORKER_CHANGE_RANK_MAPPING,
+            AFFINITY_EXPIRED, AFFINITY_FULL, AFFINITY_HIT, AFFINITY_INHERIT, AFFINITY_NEW,
+            AFFINITY_OVERFLOW, AFFINITY_REBALANCE, AFFINITY_REBIND, WORKER_CHANGE_RANK_MAPPING,
         },
         MeshMetrics,
     },
-    routers::comm::header_utils::{extract_parent_session_id, extract_sticky_routing_key},
+    routers::comm::header_utils::extract_parent_session_id,
 };
 
 const SESSION_REASSIGNMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120 * 60);
@@ -293,6 +296,8 @@ pub(crate) struct SessionProfile {
     pub inherit_parent: bool,
     /// A PD prefill pool's charging and rebalancing; `None` elsewhere.
     pub prefill: Option<PrefillProfile>,
+    /// The header value that names a request's session.
+    pub key: fn(Option<&http::HeaderMap>) -> Option<&str>,
 }
 
 /// How the table charges and moves sessions in a PD prefill pool: a placement
@@ -346,22 +351,25 @@ impl SessionAffinityPolicy {
 
     /// The table key for a request.
     fn binding_key<'a>(&self, headers: Option<&'a http::HeaderMap>) -> Option<&'a str> {
-        extract_sticky_routing_key(headers)
+        (self.profile.key)(headers)
     }
 
     /// The worker of a new session's parent session, when the parent is bound
-    /// to a usable candidate that is within the live-session bound: at most
+    /// to a usable candidate with room that is within the live-session bound: at most
     /// the fewest live sessions any usable candidate holds, plus
     /// `max(1, 10% of their mean)`. A self-referencing parent finds none: a new
     /// session is not bound yet while the caller holds `assign_lock`.
     fn parent_index(
         &self,
-        headers: Option<&http::HeaderMap>,
+        info: &SelectWorkerInfo<'_>,
         workers: &[Arc<dyn Worker>],
         now: Instant,
     ) -> Option<usize> {
-        let parent = extract_parent_session_id(headers)?;
+        let parent = extract_parent_session_id(info.headers)?;
         let index = self.table.bound_index(parent, workers, now)?;
+        if !self.inner.has_room(workers[index].as_ref(), info) {
+            return None;
+        }
         let counts = self.table.counts_for(workers, now);
         let usable: Vec<usize> = (0..workers.len())
             .filter(|&candidate| workers[candidate].is_available())
@@ -467,7 +475,8 @@ impl SessionAffinityPolicy {
             false,
             prompt,
         );
-        let decision = if self.profile.result_as_branch {
+        // A placement no candidate had room for keeps the inner policy's `overflow`.
+        let decision = if self.profile.result_as_branch && decision.branch != AFFINITY_OVERFLOW {
             RouteDecision {
                 prefill_tokens: decision.prefill_tokens,
                 ..RouteDecision::branch(result)
@@ -476,6 +485,30 @@ impl SessionAffinityPolicy {
             decision
         };
         (Some(selected), decision)
+    }
+
+    /// `key`'s worker `bound` has no room: move the session to a usable worker with
+    /// room (`full`), or keep it when none has (`overflow`). Caller holds `assign_lock`.
+    async fn relieve(
+        &self,
+        key: &str,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        now: Instant,
+        bound: usize,
+        prompt: Option<usize>,
+    ) -> (Option<usize>, RouteDecision) {
+        let room = |index: usize| {
+            index != bound
+                && workers[index].is_available()
+                && self.inner.has_room(workers[index].as_ref(), info)
+        };
+        if !(0..workers.len()).any(room) {
+            return (Some(bound), RouteDecision::branch(AFFINITY_OVERFLOW));
+        }
+        let full = [WorkerIdentity::from_worker(&workers[bound])];
+        self.place(key, workers, info, now, AFFINITY_FULL, &full, prompt, None)
+            .await
     }
 }
 
@@ -529,8 +562,9 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         } else {
             Vec::new()
         };
+        let room = |index: usize| self.inner.has_room(workers[index].as_ref(), info);
         if let Lookup::Hit(index) = self.table.lookup(key, workers, now) {
-            if !self.should_rebalance(key, workers, index, &avoided) {
+            if room(index) && !self.should_rebalance(key, workers, index, &avoided) {
                 return self.hit(key, index, prompt);
             }
         }
@@ -550,10 +584,11 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                 )
                 .await
             }
-            Lookup::Hit(index) => self.hit(key, index, prompt),
+            Lookup::Hit(index) if room(index) => self.hit(key, index, prompt),
+            Lookup::Hit(index) => self.relieve(key, workers, info, now, index, prompt).await,
             Lookup::Miss { result, avoid } => {
                 if result == AFFINITY_NEW && self.profile.inherit_parent {
-                    if let Some(index) = self.parent_index(info.headers, workers, now) {
+                    if let Some(index) = self.parent_index(info, workers, now) {
                         self.table.bind(
                             key,
                             WorkerIdentity::from_worker(&workers[index]),
@@ -577,6 +612,10 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         self.inner.on_request_complete(worker_url, success);
     }
 
+    fn has_room(&self, worker: &dyn Worker, info: &SelectWorkerInfo<'_>) -> bool {
+        self.inner.has_room(worker, info)
+    }
+
     fn on_dispatch(
         &self,
         pool: &'static str,
@@ -587,6 +626,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         let Some(key) = self.binding_key(headers) else {
             return;
         };
+        MeshMetrics::record_session_dispatch(pool);
         if let Some(reason) = self
             .table
             .record_dispatch(key, WorkerIdentity::from_worker(worker))
@@ -643,7 +683,9 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::BasicWorkerBuilder;
+    use crate::{
+        core::BasicWorkerBuilder, routers::comm::header_utils::extract_sticky_routing_key,
+    };
 
     /// Records each trait call the session layer forwards to it.
     #[derive(Debug, Default)]
@@ -673,6 +715,11 @@ mod tests {
 
         fn on_request_complete(&self, _worker_url: &str, _success: bool) {
             self.record("on_request_complete");
+        }
+
+        fn has_room(&self, _worker: &dyn Worker, _info: &SelectWorkerInfo<'_>) -> bool {
+            self.record("has_room");
+            true
         }
 
         fn on_dispatch(
@@ -753,6 +800,7 @@ mod tests {
                     result_as_branch: true,
                     inherit_parent,
                     prefill: None,
+                    key: extract_sticky_routing_key,
                 },
             );
             let parent = request("parent", None);
@@ -786,6 +834,7 @@ mod tests {
                 result_as_branch: false,
                 inherit_parent: false,
                 prefill: None,
+                key: extract_sticky_routing_key,
             },
         );
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w:8000").build());
@@ -800,6 +849,7 @@ mod tests {
         let (selected, decision) = policy.select_with_decision(&workers, &info).await;
         assert_eq!((selected, decision.branch), (Some(0), "inner"));
         policy.on_request_complete(worker.url(), true);
+        policy.has_room(worker.as_ref(), &info);
         policy.on_dispatch("regular", Some(&headers), &worker);
         policy.on_dispatch_failed(Some(&headers), &worker);
         policy.needs_request_text();
@@ -813,6 +863,7 @@ mod tests {
             [
                 "select_with_decision",
                 "on_request_complete",
+                "has_room",
                 "on_dispatch",
                 "on_dispatch_failed",
                 "needs_request_text",

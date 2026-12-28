@@ -110,6 +110,12 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for stateless policies
     }
 
+    /// Whether `worker` can take the request `info` describes within its capacity.
+    /// The session layer keeps a session on its worker only while it can.
+    fn has_room(&self, _worker: &dyn Worker, _info: &SelectWorkerInfo<'_>) -> bool {
+        true
+    }
+
     /// Called when a request is sent to `worker` in `pool`, not when the worker
     /// is selected or reserved. DP rank mapping runs after selection, so it can
     /// differ from the selected worker.

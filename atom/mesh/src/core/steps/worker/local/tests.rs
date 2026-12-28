@@ -92,8 +92,12 @@ impl AtomEngine for FakeAtom {
         _: Request<GetServerInfoRequest>,
     ) -> Result<Response<GetServerInfoResponse>, Status> {
         // As ATOM's /server_info body names them.
-        let server_info =
-            json!({ "model_id": self.info.served_model_name, "dp_size": self.dp_size });
+        let server_info = json!({
+            "model_id": self.info.served_model_name,
+            "dp_size": self.dp_size,
+            "max_num_seqs": 24,
+            "max_pool_tokens": 2_684_096,
+        });
         Ok(Response::new(GetServerInfoResponse {
             server_info_json: server_info.to_string(),
             ..Default::default()
@@ -822,6 +826,10 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
         let worker = worker.unwrap_or_else(|| panic!("no worker {url}@{rank}"));
         assert_eq!(worker.metadata().runtime_type, RuntimeType::Atom);
         assert_eq!((worker.dp_rank(), worker.dp_size()), (Some(rank), Some(4)));
+        // Each rank's capacity, which dp_session bounds it by.
+        let labels = &worker.metadata().labels;
+        let capacity = ["max_num_seqs", "max_pool_tokens"].map(|label| labels[label].as_str());
+        assert_eq!(capacity, ["24", "2684096"]);
 
         // Through the gRPC engine, as the router sends a request to the worker it chose.
         let plan = PlacementPlan::Single {

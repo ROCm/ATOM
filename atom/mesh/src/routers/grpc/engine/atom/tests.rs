@@ -621,6 +621,82 @@ async fn a_pairs_unstreamed_e2e_latency_includes_the_wait_for_the_complete() {
     assert_e2e_latency_at_least_300_ms(response).await;
 }
 
+/// The pipeline charges D's rank the prompt's KV while the pair runs: a second
+/// prompt no longer fits that rank under dp_session, and fits again once D ends.
+#[tokio::test]
+async fn a_running_pair_holds_its_prompt_on_the_decode_rank_s_kv() {
+    use crate::core::steps::worker::local::{MAX_NUM_SEQS_LABEL, MAX_POOL_TOKENS_LABEL};
+    use crate::policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy};
+
+    let mut prefill_done = complete(&[], "eos");
+    if let Some(generate_response::Response::Complete(c)) = prefill_done.response.as_mut() {
+        c.kv_transfer_params_json = Some("{}".into());
+    }
+    let prefill = Arc::new(FakeAtom {
+        scripts: Mutex::new(vec![vec![prefill_done]].into()),
+        kv_transfer_info: Some(r#"{"tp_size":1,"kv_role":"kv_producer"}"#.into()),
+        ..Default::default()
+    });
+    let decode = Arc::new(FakeAtom {
+        scripts: Mutex::new(vec![Vec::new()].into()),
+        hold: true,
+        ..Default::default()
+    });
+    // Room for one 3-token prompt [7, 8, 9] and no more.
+    let labels: std::collections::HashMap<_, _> = [
+        (MAX_NUM_SEQS_LABEL.to_string(), "8".to_string()),
+        (MAX_POOL_TOKENS_LABEL.to_string(), "5".to_string()),
+    ]
+    .into();
+    let decode_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(serve(decode.clone()).await)
+            .connection_mode(ConnectionMode::Grpc { port: None })
+            .runtime_type(RuntimeType::Atom)
+            .labels(labels)
+            .build(),
+    );
+    let planner = test_mocks::MockPdPlanner::repeat_pair(
+        atom_worker(&serve(prefill).await),
+        decode_worker.clone(),
+        "random",
+        "random",
+    );
+    let pairs = super::pair::AtomPairs::new(
+        Arc::new(crate::core::WorkerRegistry::new()),
+        crate::config::types::AtomPdRankMappingPolicy::Idx2Idx,
+    );
+    let engine = GrpcEngine::with_atom_pairs(pairs);
+    let request = tokio::spawn(async move {
+        let response = route_planned_generate(planner, engine, true, None).await;
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+    });
+    let sender = loop {
+        if let Some(sender) = decode.held.lock().unwrap().take() {
+            break sender;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    let policy = SessionAffinityPolicy::dp_session();
+    let prompt = [7u32, 8, 9];
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        ..Default::default()
+    };
+    assert_eq!((decode_worker.load(), decode_worker.kv_tokens()), (1, 3));
+    assert!(!policy.has_room(decode_worker.as_ref(), &info));
+
+    drop(sender);
+    tokio::time::timeout(Duration::from_secs(60), request)
+        .await
+        .expect("the pair did not end")
+        .unwrap();
+    assert_eq!((decode_worker.load(), decode_worker.kv_tokens()), (0, 0));
+    assert!(policy.has_room(decode_worker.as_ref(), &info));
+}
+
 /// Without `AtomPairs`, an ATOM pair is refused before either call: the dual dispatch
 /// would send both legs one GenerateRequest.
 #[tokio::test]
