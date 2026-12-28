@@ -305,13 +305,14 @@ def test_run_model_skips_dummy_empty_and_override_served_steps(
         (False, False, ["a"], True, False),
     ],
 )
+@pytest.mark.parametrize("is_prefill", [False, True])
 def test_one_draft_proposal_is_counted_once(
-    modules, monkeypatch, align_only, dummy, req_ids, served, counted
+    modules, monkeypatch, align_only, dummy, req_ids, served, counted, is_prefill
 ):
     runner_module = modules.runner
     fc = types.SimpleNamespace(
         context=types.SimpleNamespace(
-            is_prefill=False, running_bs=4, positions=torch.arange(1)
+            is_prefill=is_prefill, running_bs=4, positions=torch.arange(1)
         )
     )
     monkeypatch.setattr(runner_module, "get_forward_context", lambda: fc)
@@ -337,10 +338,33 @@ def test_one_draft_proposal_is_counted_once(
         runner, batch, None, None, torch.zeros(1), None, None, align_only=align_only
     )
     if counted:
-        runner.dispatch_metrics.record.assert_called_once_with("draft", False, True)
+        runner.dispatch_metrics.record.assert_called_once_with(
+            "draft", is_prefill, True
+        )
         drafter.draft_replays.assert_called_once_with(4)
     else:
         runner.dispatch_metrics.record.assert_not_called()
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_only_tp_rank_zero_gets_a_recorder(modules, monkeypatch, rank):
+    """One recorder per DP rank and PP stage, so a count is steps, not steps
+    times TP ranks."""
+    runner_module = modules.runner
+    monkeypatch.setattr(
+        runner_module, "ForwardDispatchMetrics", lambda **labels: labels
+    )
+    config = types.SimpleNamespace(
+        enable_rapidserve=True,
+        disagg_is_decode=True,
+        parallel_config=types.SimpleNamespace(
+            data_parallel_rank=2, pipeline_parallel_rank=1
+        ),
+    )
+    expected = {"dp_rank": 2, "pp_rank": 1, "engine_role": "decode"}
+    assert runner_module._dispatch_metrics(config, rank) == (
+        expected if rank == 0 else None
+    )
 
 
 def test_a_hidden_state_extraction_prefill_is_counted(modules, monkeypatch):

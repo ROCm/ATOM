@@ -1041,6 +1041,24 @@ def _step_sampling(
     )
 
 
+def _engine_role(config) -> str:
+    if not config.enable_rapidserve:
+        return "default"
+    return "decode" if config.disagg_is_decode else "prefill"
+
+
+def _dispatch_metrics(config, rank: int) -> ForwardDispatchMetrics | None:
+    """Graph-or-eager per real forward, counted on TP rank 0 only, so a count
+    is steps, not steps times TP ranks."""
+    if rank != 0:
+        return None
+    return ForwardDispatchMetrics(
+        dp_rank=config.parallel_config.data_parallel_rank,
+        pp_rank=config.parallel_config.pipeline_parallel_rank,
+        engine_role=_engine_role(config),
+    )
+
+
 class ModelRunner:
     # Post-forward state stores issued so far: picks their descriptor slot.
     _post_forward_steps = 0
@@ -1049,6 +1067,8 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # Set after the initialization warmup (`__init__`); None until then.
+    dispatch_metrics: ForwardDispatchMetrics | None = None
     # ``StepOverrideModel`` state bound once at init; class defaults keep a runner built without ``__init__`` (tests)
     # safe: no step override, no step preparation hook, no served step, no output settle.
     _step_override = None
@@ -1370,27 +1390,9 @@ class ModelRunner:
                 dp_rank=config.parallel_config.data_parallel_rank,
                 pp_rank=config.parallel_config.pipeline_parallel_rank,
                 tp_rank=self.rank,
-                engine_role=(
-                    ("decode" if config.disagg_is_decode else "prefill")
-                    if config.enable_rapidserve
-                    else "default"
-                ),
+                engine_role=_engine_role(config),
             )
-
-        # Graph-or-eager per real forward, counted on TP rank 0 only.
-        self.dispatch_metrics = (
-            ForwardDispatchMetrics(
-                dp_rank=config.parallel_config.data_parallel_rank,
-                pp_rank=config.parallel_config.pipeline_parallel_rank,
-                engine_role=(
-                    ("decode" if config.disagg_is_decode else "prefill")
-                    if config.enable_rapidserve
-                    else "default"
-                ),
-            )
-            if self.rank == 0
-            else None
-        )
+        self.dispatch_metrics = _dispatch_metrics(config, self.rank)
 
     def _init_dp_argmax_head(self):
         """Under `ATOM_DP_LM_HEAD_MODE=argmax`, check for the model's one
@@ -4208,9 +4210,7 @@ class ModelRunner:
     def _record_target_dispatch(self, batch) -> None:
         """Count a real target forward of the current step in
         `dispatch_metrics` (TP rank 0)."""
-        # Read like `gpu_forward_metrics`: set after the initialization
-        # warmup, and absent on a runner built without `__init__`.
-        dispatch_metrics = getattr(self, "dispatch_metrics", None)
+        dispatch_metrics = self.dispatch_metrics
         if dispatch_metrics is None or batch is None or batch.is_dummy_run:
             return
         context = get_forward_context().context
@@ -5258,14 +5258,14 @@ class ModelRunner:
         # the pass rewrites the buffers the previous step's draft ids may
         # still be read from; a forward later, that copy is long done
         self.tokenID_processor.await_draft_ids_copy(torch.cuda.current_stream())
-        dispatch_metrics = getattr(self, "dispatch_metrics", None)
+        dispatch_metrics = self.dispatch_metrics
         if (
             dispatch_metrics is not None
             and not align_only
             and not batch.is_dummy_run
             and batch.req_ids
             # the whole-step override already drafted; `propose` returns them
-            and getattr(self, "_served", None) is None
+            and self._served is None
         ):
             # Read before `propose`, which retargets the context to the block.
             dispatch_metrics.record(

@@ -617,6 +617,7 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
         _pp_ipc_receiver=lambda: rx,
         _pp_ipc_sender=lambda: SimpleNamespace(send=lambda *sent: seen.append(sent)),
         pp_aux_relay=None,
+        _record_target_dispatch=lambda batch: None,
     )
     if relay:
         runner.pp_aux_relay = SimpleNamespace(

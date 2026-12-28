@@ -8,7 +8,10 @@ pass's own recordings for the drafter); this counts the outcome, so "no eager
 decode steps" is read off the server's /metrics instead of inferred from a
 batch-size histogram and the capture ladder. TP rank 0 of each PP stage
 records, labelled by `pp_rank`, so one stage's count is steps, not steps times
-ranks. A draft observation is one proposal, not one draft pass.
+ranks. A draft observation is one proposal, not one draft pass; its
+`cudagraph="true"` covers only the drafter's declared passes, and draft work
+outside them (`EagleProposer`'s first step with `mtp_k >= 2`,
+`DSparkProposer.compute_draft_kv`) runs eagerly either way.
 """
 
 from prometheus_client import Counter
@@ -23,7 +26,8 @@ class ForwardDispatchMetrics:
         self.steps = Counter(
             "atom:forward_steps",
             "Real forwards by model (target forward, or one draft proposal), "
-            "step phase and whether they replayed a captured CUDA graph; "
+            "step phase and whether they replayed a captured CUDA graph (for a "
+            "draft: every declared pass; undeclared draft work runs eagerly); "
             "excludes dummy DP steps and steps a whole-step override served.",
             ["dp_rank", "pp_rank", "engine_role", "model", "phase", "cudagraph"],
             registry=registry,
