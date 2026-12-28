@@ -929,7 +929,7 @@ def _long(kind, n_chars, seed):
     return "".join(out)
 
 
-def test_chunk_cuts_sit_between_letters_and_n_apart():
+def test_chunk_cuts_sit_between_letters_past_each_multiple_of_n():
     text = _long("all", 20_000, 0)
     n = 512
     cuts = seg_mod._chunk_cuts(text, n)
@@ -1150,6 +1150,34 @@ def test_a_merge_across_the_cut_without_a_regex_split_is_not_chunked(monkeypatch
                             "behavior": "Isolated",
                             "invert": False,
                         },
+                    ],
+                }
+            },
+            False,
+        ),
+        (
+            {
+                "pre_tokenizer": {
+                    "type": "Split",
+                    "pattern": {"Regex": _QWEN_SPLIT},
+                    "behavior": "Isolated",
+                    "invert": True,
+                }
+            },
+            False,
+        ),
+        (
+            {
+                "pre_tokenizer": {
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {
+                            "type": "Split",
+                            "pattern": {"Regex": _QWEN_SPLIT},
+                            "behavior": "Isolated",
+                            "invert": False,
+                        },
+                        {"type": "Digits", "individual_digits": True},
                     ],
                 }
             },
