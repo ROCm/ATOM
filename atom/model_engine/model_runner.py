@@ -1054,6 +1054,9 @@ class ModelRunner:
     # settled it (`_settle_memory_plan`), and its PP head's report channel.
     memory_plan: StagePlan | None = None
     _memory_plan_settled = False
+    # Free blocks of the graph pools, read after every capture under a plan
+    # (`graph_pool_free`); 0 once the graphs are released (`release_cudagraphs`).
+    graph_pool_free_bytes = 0
     _stage_memory_out: PPStageMemoryPusher | None = None
     graphs_off: bool = False
 
@@ -5777,13 +5780,21 @@ class ModelRunner:
         primed_cache = (
             max(self.primed_cache_bytes - _alloc_bytes, 0) if cache_primed else 0
         )
-        self._settle_memory_plan("CUDA graph capture")
-        self._cap_torch_allocator(primed_cache)
+        self._after_capture_memory(primed_cache)
 
         # The verdict: every rank has its graphs, or (told at this vote) none keeps them.
         self.capture_vote()
         self._recapture.mark_capture_succeeded(self, _pool_bytes)
         return time.time() - start_time, self.capture_sizes, _pool_bytes
+
+    def _after_capture_memory(self, primed_cache: int) -> None:
+        """Every capture's end (startup, recapture, rollout wake): the graph
+        pools' free blocks a memory plan's reports count, the plan's startup
+        settle (once), then the torch cap."""
+        if self.memory_plan is not None:
+            self.graph_pool_free_bytes = graph_pool_free()
+        self._settle_memory_plan("CUDA graph capture")
+        self._cap_torch_allocator(primed_cache)
 
     def _cap_torch_allocator(self, primed_cache: int = 0) -> float | None:
         """`ATOM_TORCH_CAP_HEADROOM_GIB` once the graphs are captured: the cap
@@ -5852,8 +5863,8 @@ class ModelRunner:
         # free blocks are credited below; the graph pools' are not, eager steps
         # cannot allocate from them.
         reading = read_device_memory(self.device)
-        plan = self.memory_plan = replace(plan, graph_pool_free=graph_pool_free())
-        cached_free = max(reading.cached_free - plan.graph_pool_free, 0)
+        pool_free = self.graph_pool_free_bytes
+        cached_free = max(reading.cached_free - pool_free, 0)
         used = reading.device_used(plan.non_torch)
         predicted = plan.predicted_peak(used, cached_free)
         shortfall = plan.startup_shortfall(used, cached_free)
@@ -5863,7 +5874,7 @@ class ModelRunner:
             f"planned_peak={plan.planned_peak / gib:.2f}GB, "
             f"device_used={used / gib:.2f}GB, predicted_peak={predicted / gib:.2f}GB, "
             f"margin={plan.margin / gib:.2f}GB, total={plan.total / gib:.2f}GB, "
-            f"graph_pool_free={plan.graph_pool_free / gib:.2f}GB"
+            f"graph_pool_free={pool_free / gib:.2f}GB"
             + ("" if reading.free is not None else " (driver free reading invalid)")
         )
         if shortfall:
@@ -5914,7 +5925,7 @@ class ModelRunner:
             non_torch=reading.non_torch(plan.non_torch),
             alloc_retries=reading.alloc_retries,
             ooms=reading.ooms,
-            graph_pool_free=plan.graph_pool_free,
+            graph_pool_free=self.graph_pool_free_bytes,
         )
 
     def memory_report(self) -> dict:

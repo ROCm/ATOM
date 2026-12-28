@@ -1992,7 +1992,6 @@ def test_the_memory_plan_sizes_the_pool_and_reaches_the_settle_and_report(
             allocated=live,
         ),
     )
-    monkeypatch.setattr(runner_module, "graph_pool_free", lambda: 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
     monkeypatch.setenv("ATOM_STAGE_MEMORY_SLACK_GIB", "0")
     runner._settle_memory_plan("CUDA graph capture")

@@ -39,7 +39,6 @@ def _settling_runner(runner_module, monkeypatch, used, free_valid=True):
         allocated=used - 8 * GIB,
     )
     monkeypatch.setattr(runner_module, "read_device_memory", lambda device: reading)
-    monkeypatch.setattr(runner_module, "graph_pool_free", lambda: 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.device = "cpu"
@@ -104,7 +103,7 @@ def test_a_graph_pool_larger_than_its_estimate_fails_closed(runner_module, monke
     )
     runner = _settling_runner(runner_module, monkeypatch, 240 * GIB)
     monkeypatch.setattr(runner_module, "read_device_memory", lambda device: reading)
-    monkeypatch.setattr(runner_module, "graph_pool_free", lambda: 8 * GIB)
+    runner.graph_pool_free_bytes = 8 * GIB  # read at the end of the capture
     runner.memory_plan = replace(
         runner.memory_plan, workspace=6 * GIB, non_torch=0, planned_peak=270 * GIB
     )
@@ -113,6 +112,20 @@ def test_a_graph_pool_larger_than_its_estimate_fails_closed(runner_module, monke
     report = StageMemoryReport.from_wire(runner.memory_report())
     assert report.graph_pool_free == 8 * GIB
     assert report.next_step_peak == 286 * GIB
+
+
+def test_every_capture_rereads_the_graph_pools_the_report_counts(
+    runner_module, monkeypatch
+):
+    """A recapture (or rollout wake) after the once-only settle changes the
+    pools' free blocks; the report follows it."""
+    runner = _settling_runner(runner_module, monkeypatch, 240 * GIB)
+    monkeypatch.setattr(runner, "_cap_torch_allocator", lambda primed: None)
+    for pool_free in (2 * GIB, 5 * GIB):
+        monkeypatch.setattr(runner_module, "graph_pool_free", lambda n=pool_free: n)
+        runner._after_capture_memory(0)
+        assert runner.memory_report()["graph_pool_free"] == pool_free
+    assert runner._memory_plan_settled
 
 
 def test_a_stage_within_plan_reports_its_live_bytes(runner_module, monkeypatch):

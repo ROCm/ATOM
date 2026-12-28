@@ -99,8 +99,6 @@ class StagePlan:
     non_torch: int
     margin: int
     kv_bytes: int
-    # Free blocks the CUDA graphs' pools keep after startup (`graph_pool_free`).
-    graph_pool_free: int = 0
 
     def predicted_peak(self, device_used: int, cached_free: int) -> int:
         """The stage at its worst step from now: what the device holds plus the

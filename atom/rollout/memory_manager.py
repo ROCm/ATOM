@@ -99,6 +99,7 @@ def release_cudagraphs(runner) -> None:
     # that list belongs to the manual store and is empty under TR_HYBRID, which
     # is how the recapture came to be skipped there along with the release.
     runner._graphs_released_for_sleep = True
+    runner.graph_pool_free_bytes = 0  # no replay fills the memory plan's pools
     logger.info(f"{runner.label}: CUDA graphs released for sleep")
     _warn_if_recapture_will_fault(runner)
 
