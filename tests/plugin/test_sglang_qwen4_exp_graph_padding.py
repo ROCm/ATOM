@@ -1395,8 +1395,11 @@ def test_flydsl_prefill_layout_falls_back_unless_tokens_are_the_extends(
 
 
 def _flydsl_gate_env(monkeypatch, tp=4, arch=True):
-    """Flag on, `tp` ranks, `arch` for a GPU aiter's FlyDSL QSA prefill runs
-    on; returns the layer module."""
+    """Simulate availability independently of the live GPU for Flash layouts.
+
+    The shape verdict covers only this fixture's TP1/2/4/8 inputs; unsupported
+    34Q/2KV remains rejected for the fallback-log test.
+    """
     qsa_attention = pytest.importorskip(
         "atom.model_ops.qwen4_exp.qsa_attention", exc_type=ImportError
     )
@@ -1405,6 +1408,13 @@ def _flydsl_gate_env(monkeypatch, tp=4, arch=True):
     monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
     widths = (1027, 2051, 3075, 4099) if arch else ()
     monkeypatch.setattr(qsa_attention, "qsa_sparse_prefill_widths", lambda: widths)
+    monkeypatch.setattr(
+        qsa_attention,
+        "qsa_sparse_prefill_supports_shape",
+        lambda heads, kv_heads, head_dim: arch
+        and (heads, kv_heads, head_dim)
+        in {(24, 2, 256), (12, 1, 256), (6, 1, 256), (3, 1, 256)},
+    )
     monkeypatch.setattr(
         parallel_state, "get_tensor_model_parallel_world_size", lambda: tp
     )

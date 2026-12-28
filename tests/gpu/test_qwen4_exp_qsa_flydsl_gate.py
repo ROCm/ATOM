@@ -81,6 +81,9 @@ def test_mixed_prefix_batch_reads_full_contexts_through_the_slot_table(monkeypat
         qsa_attention, "qsa_sparse_prefill_widths", lambda: (1027, 2051, 3075, 4099)
     )
     monkeypatch.setattr(
+        qsa_attention, "qsa_sparse_prefill_supports_shape", lambda *shape: True
+    )
+    monkeypatch.setattr(
         qsa_attention, "qsa_sparse_prefill_supports_selection", lambda r, w: True
     )
     monkeypatch.setattr(
