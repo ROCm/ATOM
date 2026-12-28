@@ -65,6 +65,7 @@ from atom.model_ops.linear import (
     mxfp4_k_pad_align,
     splitk_consumer_reduce_supported,
 )
+from atom.model_ops.minimax_m3 import gate_up as fused_gate_up_ops
 from atom.model_ops.minimax_m3 import tp1_prefill
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
@@ -611,6 +612,7 @@ class MiniMaxM3MLP(nn.Module):
         reduce_results: bool = True,
         prefix: str = "",
         hidden_act: str | None = None,
+        fuse_gate_up: bool = True,
     ) -> None:
         super().__init__()
         # An MXFP4 down_proj cannot take an unaligned K (its per-rank
@@ -654,11 +656,35 @@ class MiniMaxM3MLP(nn.Module):
         self.swiglu_quant_supported = swiglu_oai_quant_supported(
             intermediate_size // get_tensor_model_parallel_world_size(), dtypes.fp8
         )
+        # ATOM_MINIMAX_M3_FUSED_GATE_UP: set by `post_load`, with the weight it reads,
+        # where the MLP gets steps long enough for it (`fuse_gate_up`).
+        self.fuse_gate_up, self.fused_gate_up = fuse_gate_up, False
+
+    def post_load(self) -> None:
+        """Once the weights are final (`run_post_load_hooks`): the gate/up weight of the
+        GEMM that applies the activation too, where that serves this MLP."""
+        fused = fused_gate_up_ops.fused_weights(self) if self.fuse_gate_up else None
+        self.fused_gate_up = fused is not None
+        if self.fused_gate_up:
+            # Buffers, so `named_buffers()` (weight manifest, IPC transfer) sees them.
+            for name, tensor in zip(("weight", "scale"), fused):
+                self.register_buffer(f"fused_gate_up_{name}", tensor, persistent=False)
 
     # `tp1_prefill.mlp_forward` mirrors this on TP1 layers: change both.
     def forward(
         self, x: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
+        if self.fused_gate_up and x_scale is not None:
+            activated, activated_scale = torch.ops.aiter.minimax_m3_gate_up_swiglu(
+                x,
+                x_scale,
+                self.gate_up_proj.weight,
+                self.gate_up_proj.weight_scale,
+                self.fused_gate_up_weight,
+                self.fused_gate_up_scale,
+                self.swiglu_limit,
+            )
+            return self.down_proj(activated, x_scale=activated_scale)
         gate_up = self.gate_up_proj(x, x_scale=x_scale)
         reduces_partials = self.gate_up_proj.splitk_consumer_max_m > 0 and (
             _linear_consumes_per_token_fp8(self.gate_up_proj)
