@@ -11,7 +11,7 @@ import logging
 import math
 import os
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial, wraps
@@ -1027,6 +1027,9 @@ class ModelRunner:
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
+    # Pipeline stages with ATOM_PP_LAUNCH_LEAD: when the GPU began each of the
+    # last forwards, the oldest first.
+    _fv_begun: "deque[torch.cuda.Event] | tuple[()]" = ()
     _enforce_eager: bool = False
     graphs_off: bool = False
 
@@ -2032,7 +2035,7 @@ class ModelRunner:
         ``_advance_forward_vars`` / ``_record_forward_vars_event``), bounding
         the CPU's GPU lead to the ring size even when more forwards are in
         flight, or the head runs middle-chunk or DP-sync dummy batches without
-        a GPU sync.
+        a GPU sync. ATOM_PP_LAUNCH_LEAD bounds it closer.
 
         When ``pp_size == 1`` the ring is the single original dict and advance is
         a no-op, so behavior is unchanged.
@@ -2073,7 +2076,12 @@ class ModelRunner:
         # it. Fresh (never-recorded) events synchronize immediately, so the
         # first pass over the ring is unthrottled.
         self._fv_slot_events = [torch.cuda.Event() for _ in range(pp_size)]
-        logger.info(f"forward_vars ring: {pp_size} slots (pipeline parallel)")
+        lead = envs.ATOM_PP_LAUNCH_LEAD
+        self._fv_begun = deque(torch.cuda.Event() for _ in range(lead))
+        logger.info(
+            f"forward_vars ring: {pp_size} slots (pipeline parallel)"
+            + (f", at most {lead} forwards launched ahead of the GPU" if lead else "")
+        )
 
     def _init_h2d_publication(self):
         self.publication_registry = PublicationRegistry()
@@ -2226,9 +2234,16 @@ class ModelRunner:
         their copies are in flight. They must therefore enter this gate and
         record the event just like real forwards.
 
+        A pipeline stage has a slot a stage, so its ring alone lets it launch as
+        many forwards ahead, and temporaries another stream still reads are not
+        reused before the GPU is past them. ATOM_PP_LAUNCH_LEAD bounds that: the
+        forward so many before this one must have begun on the GPU.
+
         The publication owner uses the existing single-slot or PP slot event,
         then opens one ledger epoch before any producer writes host metadata.
         """
+        if self._fv_begun:
+            self._fv_begun[0].synchronize()
         self.h2d_owner.begin()
 
     @_profile_runner_stage
@@ -2241,6 +2256,9 @@ class ModelRunner:
         Independent subsystem uploads retain their own completion protocols.
         """
         self.h2d_owner.finish()
+        if self._fv_begun:
+            self._fv_begun[0].record()
+            self._fv_begun.rotate(-1)
 
     def _record_forward_vars_event(self):
         """Mark the current slot's forward as done on the GPU stream. Paired

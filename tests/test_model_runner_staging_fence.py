@@ -10,7 +10,11 @@ the method AST instead so they remain part of the non-GPU pre-checkin suite.
 from __future__ import annotations
 
 import ast
+from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 MODEL_RUNNER = Path(__file__).resolve().parents[1] / "atom/model_engine/model_runner.py"
 EAGLE_PROPOSER = (
@@ -177,3 +181,98 @@ def test_late_draft_uploads_are_staged_by_prepare_model():
     assert not _attribute_calls(propose, "anchors_to_gpu")
     assert not _attribute_calls(propose, "copy_to_gpu")
     assert not _attribute_calls(compute_draft_kv, "anchors_to_gpu")
+
+
+def _function(name: str, **names):
+    """The method as a function, `names` standing for the module's."""
+    method = _method(name)
+    method.decorator_list = []
+    exec(compile(ast.Module([method], []), str(MODEL_RUNNER), "exec"), names)
+    return names[name]
+
+
+class _Events:
+    """Events that note the forward they were recorded in, and what waits did."""
+
+    def __init__(self):
+        self.now = None
+        self.log = []
+
+    def __call__(self):
+        event = SimpleNamespace(forward=None)
+
+        def record():
+            event.forward = self.now
+            self.log.append((self.now, "record"))
+
+        event.record = record
+        event.synchronize = lambda: self.log.append((self.now, "wait", event.forward))
+        return event
+
+    def note(self, what):
+        return lambda: self.log.append((self.now, what))
+
+
+def _stage(events: _Events, lead: int, pp_size: int = 8) -> SimpleNamespace:
+    runner = SimpleNamespace(
+        config=SimpleNamespace(pipeline_parallel_size=pp_size),
+        enforce_eager=True,
+        forward_vars={},
+        h2d_owner=SimpleNamespace(
+            begin=events.note("begin"), finish=events.note("finish")
+        ),
+        _fv_begun=(),
+    )
+    _function(
+        "_init_forward_vars_ring",
+        CpuGpuBuffer=object,
+        deque=deque,
+        envs=SimpleNamespace(ATOM_PP_LAUNCH_LEAD=lead),
+        logger=SimpleNamespace(info=lambda *_: None),
+        torch=SimpleNamespace(cuda=SimpleNamespace(Event=events)),
+    )(runner)
+    return runner
+
+
+def _launch(runner: SimpleNamespace, events: _Events, forwards: int) -> None:
+    gate = _function("_gate_staging_reuse")
+    mark = _function("_mark_staging_h2d_enqueued")
+    for events.now in range(forwards):
+        gate(runner)
+        mark(runner)
+
+
+@pytest.mark.parametrize("lead", [1, 2, 8])
+def test_launch_lead_bounds_every_forward_of_a_stage(lead):
+    """Forward N waits until the GPU has begun forward N - lead.
+
+    The wait in `DescriptorStaging` covers only forwards that copy a state.
+    With few state images most do not, and a stage launched up to its ring.
+    """
+    events = _Events()
+    _launch(_stage(events, lead), events, 20)
+    waited = [entry[2] for entry in events.log if entry[1] == "wait"]
+    assert waited == [None] * lead + list(range(20 - lead))
+
+
+def test_launch_lead_waits_first_and_records_after_the_uploads():
+    events = _Events()
+    _launch(_stage(events, 1), events, 2)
+    assert events.log == [
+        (0, "wait", None),
+        (0, "begin"),
+        (0, "finish"),
+        (0, "record"),
+        (1, "wait", 0),
+        (1, "begin"),
+        (1, "finish"),
+        (1, "record"),
+    ]
+
+
+@pytest.mark.parametrize(("lead", "pp_size"), [(0, 8), (1, 1)])
+def test_no_launch_lead_without_the_switch_or_the_pipeline(lead, pp_size):
+    """One stage has one slot, whose gate already admits one forward of lead."""
+    events = _Events()
+    _launch(_stage(events, lead, pp_size), events, 3)
+    assert {entry[1] for entry in events.log} == {"begin", "finish"}

@@ -2237,6 +2237,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_STATE_COPY_BUFFERS": lambda: (
         _optional_int_env("ATOM_PP_STATE_COPY_BUFFERS", min_value=1) or 1
     ),
+    # Forwards a pipeline stage launches ahead of the one its GPU has begun
+    # (`ModelRunner._gate_staging_reuse`), whether or not they copy a state.
+    # 0 (default): no such bound.
+    "ATOM_PP_LAUNCH_LEAD": lambda: (
+        _optional_int_env("ATOM_PP_LAUNCH_LEAD", min_value=0) or 0
+    ),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",
