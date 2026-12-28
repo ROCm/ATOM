@@ -1463,12 +1463,16 @@ def _read_safetensors_layout(directory: Path, label: str) -> _SafetensorsLayout:
     largest = 0
     tensor_names: list[str] = []
     for filename in filenames:
-        if not isinstance(filename, str) or Path(filename).name != filename:
-            raise ValueError(f"unsafe {label} safetensors filename {filename!r}")
-        shard_path = (directory / filename).resolve()
-        if not shard_path.is_relative_to(directory.resolve()) or not (
-            shard_path.is_file()
+        if (
+            not isinstance(filename, str)
+            or Path(filename).name != filename
+            or filename in {"", ".", ".."}
         ):
+            raise ValueError(f"unsafe {label} safetensors filename {filename!r}")
+        # A shard may be a symlink (hub snapshots link their blobs); the bare
+        # filename check above already keeps it inside ``directory``.
+        shard_path = directory / filename
+        if not shard_path.is_file():
             raise FileNotFoundError(
                 f"{label} safetensors shard is missing: {shard_path}"
             )

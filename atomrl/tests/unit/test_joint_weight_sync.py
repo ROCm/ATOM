@@ -773,6 +773,34 @@ def test_safetensors_layout_is_shared_by_plain_and_joint_reload(tmp_path):
         _read_safetensors_layout(tmp_path, "reload")
 
 
+def test_safetensors_layout_accepts_symlinked_shards(tmp_path):
+    from atomrl.engine.inference.atom_ray_server import _read_safetensors_layout
+    from safetensors.torch import save_file
+
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    save_file({"a": torch.ones(4)}, str(blobs / "blob-1"))
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    try:
+        (snapshot / "x.safetensors").symlink_to(blobs / "blob-1")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    layout = _read_safetensors_layout(snapshot, "reload")
+    assert layout.filenames == ["x.safetensors"]
+    assert layout.tensor_names == ["a"]
+
+    (snapshot / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": ".."}})
+    )
+    with pytest.raises(ValueError, match="unsafe"):
+        _read_safetensors_layout(snapshot, "reload")
+    (snapshot / "x.safetensors").unlink()
+    (snapshot / "model.safetensors.index.json").unlink()
+    with pytest.raises(FileNotFoundError):
+        _read_safetensors_layout(snapshot, "reload")
+
+
 def test_plain_path_reload_sizes_its_bucket_from_the_shared_layout(tmp_path):
     from safetensors.torch import save_file
 
