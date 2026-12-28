@@ -428,6 +428,29 @@ def test_a_save_under_a_retired_id_is_served(rig, monkeypatch):
     assert served == [data]
 
 
+def test_a_write_request_ahead_of_its_save_is_served_once_the_id_can_repeat(
+    rig, monkeypatch
+):
+    """Decode can ask before the worker holds the new request's save. The
+    refusal of the id's retired owner has run out by the time ids repeat."""
+    seq = rig.finish_prefill()
+    data = rig.write_request(seq)
+    rig.sched.abort_request(seq.id)
+    rig.dispatch()
+    rig.poll()
+    rig.assert_reclaimed(seq)
+    served = []
+    monkeypatch.setattr(rig.worker, "_serve_transfer", served.append, raising=False)
+
+    rig.advance(mc.RETIRED_SEND_REFUSE_S - 1)
+    rig.worker._execute_transfer(data)
+    assert served == [], "still the retired request's late write"
+
+    rig.advance(1)
+    rig.worker._execute_transfer(data)
+    assert served == [data]
+
+
 def test_normal_pull_releases_once_and_never_expires_twice(rig, monkeypatch):
     seq = rig.finish_prefill()
     data = rig.write_request(seq)

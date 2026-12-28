@@ -124,6 +124,10 @@ logger = logging.getLogger("atom")
 # Remember terminal IDs without retaining source blocks. This bounds memory
 # even when a consumer disappears, while rejecting delayed requests promptly.
 CHUNKED_RETIRED_TRANSFER_LIMIT = 65536
+# How long a retired TP-TP send's id refuses write requests. The id is a
+# sequence id, which is issued again after 2**24 requests: hours, not this long.
+# Past it a late write request finds no saved prefill and fails after its wait.
+RETIRED_SEND_REFUSE_S = 1800.0
 
 # ---------------------------------------------------------------------------
 # Mooncake availability check
@@ -1316,7 +1320,8 @@ class _UnpulledSends:
     active: dict = field(default_factory=dict)
     # Cached prefills the scheduler's abort reached.
     abort_requested: set = field(default_factory=set)
-    # Retired transfers, oldest first; their late write requests are refused.
+    # Retired transfers and when, oldest first; their late write requests are
+    # refused for `RETIRED_SEND_REFUSE_S`.
     retired: OrderedDict = field(default_factory=OrderedDict)
     # A lower bound on min(idle_since): until it is a timeout old, no source
     # can be due, so a sweep with no abort queued returns without a scan.
@@ -2380,7 +2385,11 @@ class MooncakeConnector(KVConnectorBase):
         """Count a write of ``transfer_id`` as running; False if it is retired."""
         state = self._unpulled
         with self._completed_prefills_lock:
-            if transfer_id in state.retired:
+            retired_at = state.retired.get(transfer_id)
+            if (
+                retired_at is not None
+                and time.monotonic() - retired_at < RETIRED_SEND_REFUSE_S
+            ):
                 return False
             state.active[transfer_id] = state.active.get(transfer_id, 0) + 1
             return True
@@ -2459,7 +2468,7 @@ class MooncakeConnector(KVConnectorBase):
                 state.abort_requested.discard(transfer_id)
                 self._completed_prefills.pop(transfer_id, None)
                 self._kv_cache_ready_events.pop(transfer_id, None)
-                state.retired[transfer_id] = None
+                state.retired[transfer_id] = now
                 if len(state.retired) > CHUNKED_RETIRED_TRANSFER_LIMIT:
                     state.retired.popitem(last=False)
                 logger.warning(
