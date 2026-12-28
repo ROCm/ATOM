@@ -73,16 +73,33 @@ def test_a_raising_sink_never_reaches_the_site():
 
 
 def test_kinds_and_names_are_the_wire_numbers():
-    assert [tp.NAMES[k] for k in range(1, 23)] == [
-        "req.arrive", "req.admit", "pp.batch", "pp.stage_recv", "pp.stage_done",
-        "rpc.enq", "rpc.deq", "pd.submit", "pd.exec", "pd.done", "d.landed",
-        "d.first", "pd.handoff", "d.recv", "pd.notify", "state.load_ok",
-        "state.load_failed", "load.joint_ok", "load.joint_failed",
-        "load.engine_ok", "load.engine_failed", "load.identity_unsupported",
-    ]  # fmt: skip
+    names = [
+        "req.arrive",
+        "req.admit",
+        "pp.batch",
+        "pp.stage_recv",
+        "pp.stage_done",
+        "rpc.enq",
+        "rpc.deq",
+        "pd.submit",
+        "pd.exec",
+        "pd.done",
+        "d.landed",
+        "d.first",
+        "pd.handoff",
+        "d.recv",
+        "pd.notify",
+        "state.load_ok",
+        "state.load_failed",
+        "load.joint_ok",
+        "load.joint_failed",
+        "load.engine_ok",
+        "load.engine_failed",
+        "load.identity_unsupported",
+    ]
+    assert tp.NAMES == dict(enumerate(names, start=1))
     assert (tp.REQ_ARRIVE, tp.PD_DONE, tp.PD_NOTIFY) == (1, 10, 15)
     assert (tp.STATE_LOAD_OK, tp.LOAD_IDENTITY_UNSUPPORTED) == (16, 22)
-    assert len(tp.NAMES) == 22
 
 
 def test_a_load_note_carries_the_generation_or_names_a_foreign_id(notes):
@@ -215,6 +232,8 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
         plain = seq_factory([6, 7, 8])  # served on D without P/D params
         plain.block_table = new_block_table([9])
         d.update_state_after_alloc(plain)
+        d_seq.append_token(43)
+        d.request_finished(d_seq)  # D's own finish hands nothing off
         # A second producer on the same host: its own handshake port, same seq.id.
         p2 = _connector_scheduler(monkeypatch, is_producer=True, handshake_port=7100)
         p2_seq = seq_factory([1, 2, 3, 4, 5], id=p_seq.id)
@@ -327,18 +346,20 @@ def test_pp_head_numbers_batches_and_stages_note_them():
             head.send_metadata(make_batch())  # unarmed: not numbered
             tp.arm(lambda kind, a, b: notes.append((kind, a, b)))
             head.send_metadata(ScheduledBatch({}, [], 0))  # connector metadata only
-            mixed = make_batch()
-            head.send_metadata(mixed)
-            got = [[s.recv_metadata(timeout_ms=2000) for _ in range(3)] for s in stages]
+            head.send_metadata(make_batch())
+            got = []
+            for stage in stages:
+                for _ in range(3):
+                    batch = stage.recv_metadata(timeout_ms=2000)
+                    got.append((stage.pp_rank, stage.batch_seq, len(batch.req_ids)))
         finally:
             tp.disarm()
             for t in transports:
                 t.close()
             ctx.term()
-    for batches in got:
-        assert [b.trace_seq for b in batches] == [0, 0, 1]
-        assert batches[2].slice_rows(0, 2).trace_seq == 1  # a shared field
-    assert mixed.slice_rows(2, 5).trace_seq == 1
+    assert got == [
+        (s, seq, rows) for s in (1, 2) for seq, rows in ((0, 5), (0, 0), (1, 5))
+    ]
     assert notes == [
         (tp.PP_BATCH, 1, 5),
         (tp.PP_STAGE_RECV, 0, 1),  # the batch sent before the head was armed
@@ -352,7 +373,7 @@ def test_pp_head_notes_a_batch_before_its_first_send():
     events = []
 
     class Sock:
-        def send(self, payload, copy):
+        def send_multipart(self, frames, copy):
             events.append("send")
 
     head = pp_transport.PPStageTransport.__new__(pp_transport.PPStageTransport)
@@ -373,13 +394,11 @@ def test_pp_stage_notes_each_forward_it_runs(notes):
     stage.utility_handler = MagicMock()
     stage.utility_queue = None
     stage._is_engine_held = lambda: False
-    batch = make_batch()
-    batch.trace_seq = 7
-    feed = [ScheduledBatch({}, [], 0), batch]  # the first runs no forward
+    feed = [ScheduledBatch({}, [], 0), make_batch()]  # the first runs no forward
     polls = iter(range(3))
     stage.pull_and_process_input_queue = lambda: next(polls) >= 2
     stage.pp_transport = SimpleNamespace(
-        recv_metadata=lambda timeout_ms: feed.pop(0) if feed else None
+        batch_seq=7, recv_metadata=lambda timeout_ms: feed.pop(0) if feed else None
     )
     stage.runner_mgr = SimpleNamespace(call_func=lambda *args, **kwargs: None)
     stage._downstream_busy_loop()

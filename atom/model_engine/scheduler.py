@@ -444,8 +444,6 @@ class ScheduledBatch:
     # (`Scheduler._inflight_token_block`, deferred): a step of pure middle
     # chunks then hands back the previous step's output.
     flush_prev: bool = False
-    # The PP head's number for the batch while tracepoints are armed, else 0.
-    trace_seq = 0
 
     def __init__(
         self,
@@ -846,7 +844,6 @@ class ScheduledBatch:
             "cu_stream_fraction",
             "swa_assign",
             "flush_prev",
-            "trace_seq",
         )
     )
     _SEGMENT_FIELDS = frozenset(

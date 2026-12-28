@@ -18,13 +18,16 @@ per batch, never per block or token, never in compiled or captured-graph code.
 Ids. `seq.id` is unique within one server launch only, so a note passes it as
 is and a reader qualifies it by the noting process life (`INSTANCE`: host, pid,
 start ticks). An id that crosses processes or nodes is a `key`: a P->D transfer
-is key(producer IP, producer handshake port, transfer_id), transfer_id being the
-producer's seq.id, which P's handoff params carry to D and D echoes in each
-write request (the port tells apart producers sharing a host).
+is key(producer IP, producer handshake port, transfer_id). P's handoff params
+carry transfer_id to D and D echoes it in each write request (the port tells
+apart producers sharing a host). It is the producer's seq.id, or on a chunked or
+early handoff the string the request came with.
 
 Kinds (readers store the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
-  REQ_ADMIT      EngineCore: seq.id, tokens it computes, on D receives (allocated)
+  REQ_ADMIT      EngineCore: seq.id, tokens above its HBM prefix hit (allocated):
+                 it computes them, less what an offload load brings in; D
+                 receives them
   PP_BATCH       P head: batch seq, rows (before the metadata goes to the stages)
   PP_STAGE_RECV  P stage k: batch seq, k
   PP_STAGE_DONE  P stage k: batch seq (its forward RPC answered)
@@ -47,17 +50,21 @@ Kinds (readers store the number: never renumber one). a, b:
   LOAD_JOINT_*   worker: seq.id, load generation (the terminal of an offload load,
                  its KV and state legs together, leaves this rank)
   LOAD_ENGINE_*  EngineCore: seq.id, load generation (every rank reported, and the
-                 scheduler connector accepted the generation)
+                 scheduler connector accepted the generation). A terminal pushed
+                 to the PP head is noted after the push, so its LOAD_JOINT note
+                 can follow this one
   LOAD_IDENTITY_UNSUPPORTED  either: the kind of a load note whose request id is
                  not an int64, 0
 A load generation is `LoadOperationId.generation`, -1 for a load without one.
-The batch seq is `ScheduledBatch.trace_seq`, which an armed PP head stamps on
-each batch with requests before its fan-out (from 1); 0 while the head is not
-armed.
+A chunked or early handoff notes PD_SUBMIT and D_RECV only: its send runs along
+the prefill, so there is no prefill -> send -> landing chain to time.
+The batch seq is the number an armed PP head sends beside each batch with
+requests (`PPStageTransport.batch_seq`, from 1); 0 while the head is not armed.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import zlib
@@ -117,10 +124,8 @@ _sink = None
 
 def note(kind: int, a: int = 0, b: int = 0) -> None:
     """One note through the armed sink; never raises."""
-    try:
+    with contextlib.suppress(Exception):  # disarmed, or the sink refused a / b
         _sink(kind, a or 0, b or 0)
-    except Exception:  # noqa: BLE001, S110 - disarmed, or the sink refused a / b
-        pass
 
 
 def note_load(kind: int, completion) -> None:
@@ -144,12 +149,11 @@ def note_worker_loads(output) -> None:
 def key(*parts) -> int:
     """A signed 64-bit id of `parts` (each as its str(), so 7 and "7" agree),
     the same in every process and run, unlike hash(); 0 if one cannot be made."""
-    try:
+    with contextlib.suppress(Exception):  # a part whose str() raises
         data = "\x1f".join(map(str, parts)).encode()
         k = zlib.crc32(data) << 32 | zlib.crc32(data[::-1])
-    except Exception:  # noqa: BLE001 - a part whose str() raises
-        return 0
-    return k - (1 << 64) if k >> 63 else k
+        return k - (1 << 64) if k >> 63 else k
+    return 0
 
 
 def arm(sink) -> None:

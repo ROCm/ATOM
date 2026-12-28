@@ -583,7 +583,8 @@ class PPEngineCoreProc(EngineCore):
 
                 fwd_out = self.runner_mgr.call_func("forward", batch, wait_out=True)
                 if tracepoints.ON:
-                    tracepoints.note(tracepoints.PP_STAGE_DONE, batch.trace_seq)
+                    batch_seq = self.pp_transport.batch_seq
+                    tracepoints.note(tracepoints.PP_STAGE_DONE, batch_seq)
 
                 if self.kv_transfer_enabled:
                     self._poll_and_send_kv_status()

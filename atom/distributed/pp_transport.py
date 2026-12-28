@@ -58,7 +58,9 @@ class PPStageTransport:
         ctx: optional shared zmq.Context (one is created if omitted).
     """
 
-    _trace_seq = 0  # head: the last `ScheduledBatch.trace_seq` stamped
+    # Tracepoints: the head's number of the last batch it sent armed; downstream,
+    # that of the last batch received, 0 if the head was not armed.
+    batch_seq = 0
 
     def __init__(
         self,
@@ -113,15 +115,14 @@ class PPStageTransport:
     # ---- head side ----------------------------------------------------------
     def send_metadata(self, batch: Any) -> None:
         """Head: broadcast the scheduled batch to every downstream stage."""
-        traced = tracepoints.ON and batch.req_ids
-        if traced:
-            self._trace_seq += 1
-            batch.trace_seq = self._trace_seq
-        payload = pickle.dumps(batch)
-        if traced:  # before the first send, so no stage's receive precedes it
-            tracepoints.note(tracepoints.PP_BATCH, batch.trace_seq, len(batch.req_ids))
+        frames = [pickle.dumps(batch)]
+        if tracepoints.ON and batch.req_ids:
+            self.batch_seq += 1
+            frames.append(b"%d" % self.batch_seq)
+            # Before the first send, so no stage's receive precedes it.
+            tracepoints.note(tracepoints.PP_BATCH, self.batch_seq, len(batch.req_ids))
         for sock in self._meta_send:
-            sock.send(payload, copy=False)
+            sock.send_multipart(frames, copy=False)
 
     def recv_completion(self, timeout_ms: int | None = None) -> Any:
         """Head: block for the last stage's ``(req_ids, output)`` completion.
@@ -153,9 +154,11 @@ class PPStageTransport:
         """Downstream: block for the head's scheduled batch."""
         if timeout_ms is not None and not self._meta_recv.poll(timeout_ms):
             return None
-        batch = pickle.loads(self._meta_recv.recv())
+        payload, *batch_seq = self._meta_recv.recv_multipart()
+        batch = pickle.loads(payload)
+        self.batch_seq = int(batch_seq[0]) if batch_seq else 0
         if tracepoints.ON and batch.req_ids:
-            tracepoints.note(tracepoints.PP_STAGE_RECV, batch.trace_seq, self.pp_rank)
+            tracepoints.note(tracepoints.PP_STAGE_RECV, self.batch_seq, self.pp_rank)
         return batch
 
     def send_kv_status(self, output: Any) -> None:
