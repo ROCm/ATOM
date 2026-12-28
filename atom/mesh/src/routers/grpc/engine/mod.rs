@@ -106,6 +106,17 @@ impl PlanLoads {
         }
     }
 
+    /// D's load also holds the decode cache model's `lease` of the prompt.
+    pub(crate) fn attach_decode_lease(self, lease: Option<crate::policies::CacheLease>) -> Self {
+        match (self, lease) {
+            (Self::Pair { prefill, decode }, Some(lease)) => Self::Pair {
+                prefill,
+                decode: decode.with_lease(Some(lease)),
+            },
+            (loads, _) => loads,
+        }
+    }
+
     /// P's load, for P's leg, and the loads left.
     fn take_prefill(self) -> (Option<WorkerLoadGuard>, Self) {
         match self {
@@ -308,7 +319,7 @@ impl GrpcEngine {
         let (prefill_load, mut loads) = loads.take_prefill();
         let handle = match placement {
             PlacementPlan::Single { worker, .. } => {
-                self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
+                self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx, None)
                     .await
             }
             PlacementPlan::Pair {
@@ -349,7 +360,9 @@ impl GrpcEngine {
                 let decode_opened = tokio::sync::Notify::new();
                 let prefill_leg = async {
                     let role = ProtoErrorRole::Prefill;
-                    let handle = self.dispatch_one(prefill, payload_ref, role, ctx).await?;
+                    let handle = self
+                        .dispatch_one(prefill, payload_ref, role, ctx, None)
+                        .await?;
                     let mut leg = PrefillLeg::new(handle, prefill_load);
                     // D's call may open only with its first token: read P meanwhile, so
                     // P's load ends with P.
@@ -359,9 +372,13 @@ impl GrpcEngine {
                     }
                     Ok::<_, EngineError>(leg)
                 };
+                // D's leg goes out beside P's.
                 let decode_call = async {
                     let role = ProtoErrorRole::Decode;
-                    let stream = self.dispatch_one(decode, payload_ref, role, ctx).await;
+                    let sent = loads.single_mut();
+                    let stream = self
+                        .dispatch_one(decode, payload_ref, role, ctx, sent)
+                        .await;
                     decode_opened.notify_one();
                     stream
                 };
@@ -384,10 +401,17 @@ impl GrpcEngine {
         payload: &GenerationPayload,
         role: ProtoErrorRole,
         ctx: DispatchContext<'_>,
+        load: Option<&mut WorkerLoadGuard>,
     ) -> Result<TokenHandle, EngineError> {
         let mut client = get_grpc_client_from_worker(worker)
             .await
             .map_err(|_| EngineError::ConnectionAcquireFailed(worker.url().to_string()))?;
+        // The request goes out once its call starts below, so its load counts as sent.
+        let sent = || {
+            if let Some(load) = load {
+                load.sent();
+            }
+        };
 
         let proto_request = match &client {
             GrpcClient::Sglang(_) => {
@@ -399,12 +423,14 @@ impl GrpcEngine {
             GrpcClient::Atom(atom_client) => {
                 let request = atom::request::generate_request(payload, worker.as_ref(), ctx)?;
                 let streamed = request.stream;
+                sent();
                 let responses = self.atom_calls.start(worker, atom_client, request).await?;
                 let stream = atom::stream::AtomStream::start(responses, streamed).await?;
                 return Ok(TokenHandle::new(stream));
             }
         };
 
+        sent();
         let stream = client
             .generate(proto_request)
             .await

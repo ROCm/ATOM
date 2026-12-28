@@ -503,6 +503,41 @@ impl MeshMetrics {
         counter!(names::SESSION_DISPATCH_TOTAL, "pool" => pool).increment(1);
     }
 
+    /// The dp_session cache model's state of `rank` of the decode instance `base_url`.
+    pub fn record_decode_cache_rank(
+        base_url: &str,
+        rank: usize,
+        free_units: usize,
+        held_units: usize,
+        horizon_seconds: f64,
+    ) {
+        let worker = intern_string(base_url);
+        let dp_rank = intern_string(&rank.to_string());
+        for (name, value) in [
+            (names::DECODE_CACHE_FREE_UNITS, free_units as f64),
+            (names::DECODE_CACHE_HELD_UNITS, held_units as f64),
+            (names::DECODE_CACHE_HORIZON_SECONDS, horizon_seconds),
+        ] {
+            gauge!(name, "worker" => worker.clone(), "dp_rank" => dp_rank.clone()).set(value);
+        }
+    }
+
+    /// A dp_session decision placed without the cache model: an instance is not trusted yet.
+    pub fn record_decode_cache_untrusted() {
+        counter!(names::DECODE_CACHE_UNTRUSTED_TOTAL).increment(1);
+    }
+
+    pub fn record_decode_cache_reset(base_url: &str) {
+        counter!(names::DECODE_CACHE_RESETS_TOTAL, "worker" => intern_string(base_url))
+            .increment(1);
+    }
+
+    /// Prompt tokens the cache model predicts cached on the chosen decode rank, of `prompt`.
+    pub fn record_decode_cache_prediction(predicted: usize, prompt: usize) {
+        counter!(names::DECODE_CACHE_PREDICTED_TOKENS_TOTAL).increment(predicted as u64);
+        counter!(names::DECODE_CACHE_PROMPT_TOKENS_TOTAL).increment(prompt as u64);
+    }
+
     /// Record the worker and DP rank a request was finally dispatched to.
     pub fn record_selected_dp_rank(pool: &'static str, base_url: &str, dp_rank: Option<usize>) {
         let dp_rank: metrics::SharedString = match dp_rank {

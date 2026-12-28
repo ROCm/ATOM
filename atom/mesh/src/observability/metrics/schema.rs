@@ -213,6 +213,8 @@ pub mod labels {
     pub const AFFINITY_REBALANCE: &str = "rebalance";
     pub const AFFINITY_FULL: &str = "full";
     pub const AFFINITY_OVERFLOW: &str = "overflow";
+    pub const AFFINITY_COLD: &str = "cold";
+    pub const AFFINITY_MOVED: &str = "moved";
     pub const WORKER_CHANGE_RANK_MAPPING: &str = "rank_mapping";
     pub const DP_RANK_NONE: &str = "none";
     pub const CACHE_PROMPT: &str = "prompt";
@@ -284,6 +286,14 @@ pub mod names {
     pub const SESSION_WORKER_CHANGE_TOTAL: &str = "mesh_session_worker_change_total";
     pub const SESSION_DISPATCH_TOTAL: &str = "mesh_session_dispatch_total";
     pub const SELECTED_DP_RANK_TOTAL: &str = "mesh_selected_dp_rank_total";
+    pub const DECODE_CACHE_FREE_UNITS: &str = "mesh_decode_cache_free_units";
+    pub const DECODE_CACHE_HELD_UNITS: &str = "mesh_decode_cache_held_units";
+    pub const DECODE_CACHE_HORIZON_SECONDS: &str = "mesh_decode_cache_horizon_seconds";
+    pub const DECODE_CACHE_PREDICTED_TOKENS_TOTAL: &str =
+        "mesh_decode_cache_predicted_tokens_total";
+    pub const DECODE_CACHE_PROMPT_TOKENS_TOTAL: &str = "mesh_decode_cache_prompt_tokens_total";
+    pub const DECODE_CACHE_RESETS_TOTAL: &str = "mesh_decode_cache_resets_total";
+    pub const DECODE_CACHE_UNTRUSTED_TOTAL: &str = "mesh_decode_cache_untrusted_total";
     pub const ROUTE_CACHE_TOKENS_TOTAL: &str = "mesh_route_cache_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_TOKENS_TOTAL: &str = "mesh_route_cache_estimate_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_ERROR_RATIO: &str = "mesh_route_cache_estimate_error_ratio";
@@ -524,6 +534,48 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::SESSION_DISPATCH_TOTAL,
         kind: MetricKind::Counter,
         help: "Session requests dispatched by dp_sticky or dp_session, by pool: the denominator of the worker change rate",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECODE_CACHE_FREE_UNITS,
+        kind: MetricKind::Gauge,
+        help: "dp_session cache model: free units (never used or evictable) of a decode rank at its last claim, by worker (base URL), dp_rank",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECODE_CACHE_HELD_UNITS,
+        kind: MetricKind::Gauge,
+        help: "dp_session cache model: units in-flight requests hold on a decode rank at its last claim, by worker, dp_rank",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECODE_CACHE_HORIZON_SECONDS,
+        kind: MetricKind::Gauge,
+        help: "dp_session cache model: seconds since the next evicted unit of a decode rank was freed, at its last claim, by worker, dp_rank",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECODE_CACHE_PREDICTED_TOKENS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "dp_session cache model: prompt tokens the model said the chosen decode rank caches, at the final decision",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECODE_CACHE_PROMPT_TOKENS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "dp_session cache model: prompt tokens of the requests placed by the model, at the final decision",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECODE_CACHE_RESETS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "dp_session cache model: decode ranks reset after claims over-committed them past their capacity, by worker",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECODE_CACHE_UNTRUSTED_TOTAL,
+        kind: MetricKind::Counter,
+        help: "dp_session cache model: decisions placed without the model, as a candidate decode instance is not trusted yet (a rank has not claimed its capacity)",
         status: MetricStatus::Active,
     },
     MetricSpec {

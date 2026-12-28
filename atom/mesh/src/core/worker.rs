@@ -1121,6 +1121,8 @@ pub struct WorkerLoadGuard {
     prefill_tokens: usize,
     kv_tokens: usize,
     unsent: bool,
+    /// The decode cache model's claim of the request's prompt, released with the guard.
+    lease: Option<crate::policies::CacheLease>,
 }
 
 impl WorkerLoadGuard {
@@ -1131,7 +1133,14 @@ impl WorkerLoadGuard {
             prefill_tokens: 0,
             kv_tokens: 0,
             unsent: false,
+            lease: None,
         }
+    }
+
+    /// Also hold `lease` until the guard drops.
+    pub(crate) fn with_lease(mut self, lease: Option<crate::policies::CacheLease>) -> Self {
+        self.lease = lease;
+        self
     }
 
     /// Also charge `tokens` of KV to the worker until the guard drops. Call once, on
@@ -1170,20 +1179,31 @@ impl WorkerLoadGuard {
         self.unsent = true;
     }
 
-    /// The request is sent to the worker: it no longer counts as unsent.
+    /// The request is sent to the worker: it no longer counts as unsent, and its decode
+    /// cache claim, if any, now models the worker's cache.
     pub fn sent(&mut self) {
+        if let Some(lease) = self.lease.as_mut() {
+            lease.sent();
+        }
+        self.end_unsent();
+    }
+
+    /// The request no longer counts as unsent (sent, or ended unsent).
+    fn end_unsent(&mut self) {
         if std::mem::take(&mut self.unsent) {
             self.worker.release_unsent(self.kv_tokens);
         }
     }
 
     /// The same load, prefill, KV and unsent charges on `worker` instead.
-    pub fn moved_to(self, worker: Arc<dyn Worker>) -> Self {
+    pub fn moved_to(mut self, worker: Arc<dyn Worker>) -> Self {
         let (tokens, kv_tokens, unsent) = (self.prefill_tokens, self.kv_tokens, self.unsent);
+        let lease = self.lease.take();
         drop(self);
         let moved = Self::new(worker, None)
             .with_prefill_tokens(tokens)
-            .with_kv_tokens(kv_tokens);
+            .with_kv_tokens(kv_tokens)
+            .with_lease(lease);
         if unsent {
             moved.unsent()
         } else {
@@ -1203,7 +1223,7 @@ impl WorkerLoadGuard {
 impl Drop for WorkerLoadGuard {
     fn drop(&mut self) {
         self.release_prefill();
-        self.sent();
+        self.end_unsent();
         if self.kv_tokens > 0 {
             self.worker.release_kv_tokens(self.kv_tokens);
         }
