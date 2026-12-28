@@ -10,10 +10,10 @@ n32k4 scale unit (``SC_UNIT = 1 KiB``), indexed per ``(expert, column)`` by the
 ``ENTRY = 16`` int32 phase table returned from ``iod_locality.lookup``.
 """
 
-import contextlib
-
 import numpy as np
 import torch
+
+from atom.model_ops.eplb import ExpertSlots, collect_expert_views
 
 
 def allow_flydsl_relayout(
@@ -22,39 +22,19 @@ def allow_flydsl_relayout(
     has_inplace_expert_reader: bool,
     preload_mode: str,
     enable_rapidserve: bool,
-    eplb_enable: bool,
-    mori_v2: bool,
-    eplb_use_async: bool = False,
 ) -> bool:
     """Whether AITER may IOD-place a FlyDSL MXFP4 MoE layer's weights.
 
     Mirrors ATOM#3882's in-place reader guards (Triton decode, explicit
     in-place readers such as mono/SGLang compaction, weight-cache preload, and
-    RapidServe), while allowing IOD placement under synchronous EPLB with MoRI
-    v2 where ``eplb_iod`` migrates experts in canonical block order.
+    RapidServe). EPLB is not a guard: it moves slots via ``IodExpertSlots``.
     """
-    if (
+    return not (
         use_triton_decode
         or has_inplace_expert_reader
         or preload_mode != "off"
         or enable_rapidserve
-    ):
-        return False
-    if eplb_enable:
-        return bool(mori_v2) and not bool(eplb_use_async)
-    return True
-
-
-def is_iod_placed(tensor: torch.Tensor) -> bool:
-    """Return whether ``tensor`` holds an AITER IOD-placed weight storage."""
-    try:
-        from atom.model_ops.iod_placement import is_placed
-    except ImportError:
-        try:
-            from aiter.ops.flydsl.iod_locality import is_placed
-        except ImportError:
-            return False
-    return bool(is_placed(tensor))
+    )
 
 
 def shuffle_weight_scale(
@@ -97,15 +77,14 @@ def shuffle_weight_scale(
 
 
 def migration_maps(locality, weight: torch.Tensor, scale: torch.Tensor):
-    """Map canonical per-expert unit blocks to physical IOD blocks.
+    """Physical block order of each expert's canonical unit blocks.
 
     Decodes AITER's ``[E, NC, ENTRY]`` int32 phase table (``iod_locality`` from
     ROCm/aiter#8728) into bijective block permutations for ``weight`` (16 KiB
-    granules) and ``scale`` (1 KiB scale units). Unpacking with ``unpack``
-    places expert ``e``'s units contiguously in slice ``[e]`` in a
-    rank-independent ``(column, k_block)`` order suitable for cross-rank EPLB
-    P2P transfer; repacking with ``pack`` republishes directly into the
-    destination rank's physical IOD layout.
+    granules) and ``scale`` (1 KiB scale units). ``order[e * U + j]`` is the
+    physical block holding expert ``e``'s ``j``-th unit in rank-independent
+    ``(column, k_block)`` order, ``U`` = blocks per expert. Returns
+    ``{data_ptr: (block_bytes, order)}`` for ``weight`` and ``scale``.
     """
     num_experts, num_rows, packed_cols = weight.shape
     depth = packed_cols * 2
@@ -175,36 +154,58 @@ def migration_maps(locality, weight: torch.Tensor, scale: torch.Tensor):
             np.sort(order), np.arange(num_blocks)
         ):
             raise RuntimeError("Invalid IOD expert block permutation")
-        result[tensor.data_ptr()] = (
-            width,
-            torch.from_numpy(order).to(tensor.device),
-            torch.from_numpy(np.argsort(order)).to(tensor.device),
-        )
+        result[tensor.data_ptr()] = (width, torch.from_numpy(order).to(tensor.device))
     return result
 
 
-def reorder(weights, buffers, *, restore: bool, stream) -> None:
-    """Gather into private staging or publish directly in the original IOD layout."""
-    for weight, scratch in zip(weights, buffers, strict=True):
-        mapping = getattr(weight, "_eplb_iod_map", None)
-        if weight.data_ptr() == scratch.data_ptr():
-            raise ValueError("EPLB staging cannot alias serving weights")
-        context = (
-            torch.cuda.stream(stream)
-            if stream is not None
-            else contextlib.nullcontext()
-        )
-        with context, torch.no_grad():
-            if mapping is None:
-                if restore:
-                    weight.copy_(scratch)
-                else:
-                    scratch.copy_(weight)
+class IodExpertSlots(ExpertSlots):
+    """Expert slots whose IOD-placed tensors gather/scatter by block order."""
+
+    def __init__(self, tensors, blocks):
+        super().__init__(tensors)
+        # Per tensor: None, or (all physical blocks, order, blocks per expert).
+        self.blocks = blocks
+
+    def read(self, slot: int) -> list[torch.Tensor]:
+        out = []
+        for w, b in zip(self, self.blocks):
+            if b is None:
+                out.append(w[slot])
                 continue
-            width, unpack, pack = mapping
-            blocks = weight.detach().view(torch.uint8).view(-1, width)
-            temp = scratch.view(torch.uint8).view_as(blocks)
-            if restore:
-                torch.index_select(temp, 0, pack, out=blocks)
-            else:
-                torch.index_select(blocks, 0, unpack, out=temp)
+            blocks, order, units = b
+            rows = blocks.index_select(0, order[slot * units : (slot + 1) * units])
+            out.append(rows.view(w.dtype).view(w.shape[1:]))
+        return out
+
+    def write(self, dst: slice, src: list[torch.Tensor]) -> None:
+        for w, b, s in zip(self, self.blocks, src, strict=True):
+            if b is None:
+                w[dst].copy_(s)
+                continue
+            blocks, order, units = b
+            rows = s.contiguous().view(torch.uint8).view(-1, blocks.shape[1])
+            blocks.index_copy_(0, order[dst.start * units : dst.stop * units], rows)
+
+
+def iod_expert_slots(layer, num_local: int, locality) -> IodExpertSlots | None:
+    """EPLB slots of ``layer`` if AITER IOD-placed its FlyDSL weights, else None."""
+    pairs = [
+        (layer.w13_weight, layer.w13_weight_scale),
+        (layer.w2_weight, layer.w2_weight_scale),
+    ]
+    blocks = {}
+    for weight, scale in pairs:
+        if not locality.is_placed(weight):
+            continue
+        num_experts = int(weight.shape[0])
+        maps = migration_maps(locality, weight, scale)
+        for tensor in (weight, scale):
+            width, order = maps[tensor.data_ptr()]
+            flat = tensor.detach().view(torch.uint8).view(-1, width)
+            blocks[tensor.data_ptr()] = (flat, order, order.numel() // num_experts)
+    if not blocks:
+        return None
+    views = collect_expert_views(layer, num_local)
+    if not blocks.keys() <= {v.data_ptr() for v in views}:
+        raise RuntimeError("EPLB lost an IOD weight or scale view")
+    return IodExpertSlots(views, [blocks.get(v.data_ptr()) for v in views])

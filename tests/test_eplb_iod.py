@@ -5,7 +5,6 @@
 """CPU unit tests for canonical-order EPLB migration of #8728 IOD-local weights."""
 
 from types import SimpleNamespace
-from unittest import mock
 
 import numpy as np
 import pytest
@@ -157,190 +156,181 @@ class _Aiter8728Locality:
         return tab, 1, self.GROUP
 
 
-@pytest.mark.parametrize(
-    "num_experts,num_rows,depth",
-    [
-        # Even columns (NC=4, KA=4): balanced domain runs (E*NC*KA=64, fits 32).
-        (4, 1024, 512),
-        # Odd middle column (NC=5, KA=4 -> cdom=[0,0,-1,1,1]): exercises split column (E*NC*KA=160).
-        (8, 1280, 512),
-        # Real DeepSeek-V4.1-Flash W13 shape (NC=18 -> split tail) at E=2 (E*NC*KA=1440).
-        (2, 4608, 5120),
-        # Real DeepSeek-V4.1-Flash W2 shape (NC=20 -> balanced) at E=4 (E*NC*KA=1440).
-        (4, 5120, 2304),
-    ],
-)
-def test_iod_transfer_8728_layout(num_experts, num_rows, depth):
-    from atom.model_ops import eplb_iod
-
-    original = [
-        torch.randint(256, (num_experts, num_rows, depth // 2), dtype=torch.uint8),
-        torch.randint(256, (num_experts, num_rows // 32, depth), dtype=torch.uint8),
-    ]
-    permutation = [num_experts - 1 - i for i in range(num_experts)]
-
-    src_loc = _Aiter8728Locality()
-    dst_loc = _Aiter8728Locality()
-
-    staged = []
-    dst_pair = None
-    dst_before = None
-    for loc, seed in ((src_loc, 11), (dst_loc, 23)):
-        pair = [tensor.clone() for tensor in original]
-        loc.place(*pair, seed=seed)
-        maps = eplb_iod.migration_maps(loc, *pair)
-        for tensor in pair:
-            tensor._eplb_iod_map = maps[tensor.data_ptr()]
-        buffers = [torch.empty_like(tensor) for tensor in pair]
-        before = [tensor.clone() for tensor in pair]
-        eplb_iod.reorder(pair, buffers, restore=False, stream=None)
-        # Unpacking must never mutate live serving weights.
-        assert all(torch.equal(left, right) for left, right in zip(before, pair))
-        staged.append(buffers)
-        dst_pair = pair
-        dst_before = before
-
-    # Both ranks must produce byte-identical canonical staging buffers despite
-    # independent physical page phases and page offsets.
-    assert all(torch.equal(s, d) for s, d in zip(*staged))
-
-    # Simulate cross-rank expert P2P transfer on canonical staging buffers.
-    for src_buf, dst_buf in zip(*staged):
-        dst_buf.copy_(src_buf[permutation])
-    assert all(torch.equal(left, right) for left, right in zip(dst_before, dst_pair))
-
-    # Republish into destination rank's IOD layout and compare byte-for-byte
-    # against fresh #8728 placement on the permuted raw weights.
-    eplb_iod.reorder(dst_pair, staged[1], restore=True, stream=None)
-    actual = [tensor.clone() for tensor in dst_pair]
-
-    expected = [raw[permutation].clone() for raw in original]
-    _Aiter8728Locality().place(*expected, seed=23)
-    assert all(torch.equal(a, e) for a, e in zip(actual, expected))
+SHAPES = [
+    # Even columns (NC=4, KA=4): balanced domain runs.
+    (4, 1024, 512),
+    # Odd middle column (NC=5, KA=4 -> cdom=[0,0,-1,1,1]): split column.
+    (8, 1280, 512),
+    # DeepSeek-V4.1-Flash W13 shape (NC=18 -> split tail).
+    (2, 4608, 5120),
+    # DeepSeek-V4.1-Flash W2 shape (NC=20 -> balanced).
+    (4, 5120, 2304),
+]
 
 
-def test_reorder_rejects_aliased_staging():
-    from atom.model_ops import eplb_iod
-
-    tensor = torch.zeros((2, 256, 64), dtype=torch.uint8)
-    with pytest.raises(ValueError, match="cannot alias"):
-        eplb_iod.reorder([tensor], [tensor], restore=False, stream=None)
-
-
-def test_migrate_and_commit_chunk_uses_iod_staging():
+def _modules():
     from aiter_stub import stubbed_aiter
 
     with stubbed_aiter():
         from atom.model_ops import eplb, eplb_iod
+    return eplb, eplb_iod
 
+
+def _raw(num_experts, num_rows, depth, seed=0):
+    gen = torch.Generator().manual_seed(seed)
+    weight = torch.randint(
+        256, (num_experts, num_rows, depth // 2), dtype=torch.uint8, generator=gen
+    )
+    scale = torch.randint(
+        256, (num_experts, num_rows // 32, depth), dtype=torch.uint8, generator=gen
+    )
+    return weight, scale
+
+
+def _layer(raw, loc, seed):
+    """A layer whose W13 is IOD-placed by ``loc``; W2 stays a plain layout."""
+    w13, s13 = (t.clone() for t in raw)
+    loc.place(w13, s13, seed=seed)
+    w2 = torch.arange(raw[0].shape[0] * 64, dtype=torch.float32).view(-1, 8, 8)
+    return SimpleNamespace(
+        w13_weight=w13, w13_weight_scale=s13, w2_weight=w2, w2_weight_scale=None
+    )
+
+
+def _placed(raw, perm, seed):
+    expected = [t[perm].clone() for t in raw]
+    _Aiter8728Locality().place(*expected, seed=seed)
+    return expected
+
+
+@pytest.mark.parametrize("num_experts,num_rows,depth", SHAPES)
+def test_iod_slots_move_experts_between_placements(num_experts, num_rows, depth):
+    _, eplb_iod = _modules()
+    raw = _raw(num_experts, num_rows, depth)
+    src_loc, dst_loc = _Aiter8728Locality(), _Aiter8728Locality()
+    src_layer, dst_layer = _layer(raw, src_loc, 11), _layer(raw, dst_loc, 23)
+    src = eplb_iod.iod_expert_slots(src_layer, num_experts, src_loc)
+    dst = eplb_iod.iod_expert_slots(dst_layer, num_experts, dst_loc)
+    before = [t.clone() for t in src]
+
+    # Both placements read every expert in the same canonical form.
+    for slot in range(num_experts):
+        for a, b in zip(src.read(slot), dst.read(slot)):
+            assert torch.equal(a, b)
+    assert all(torch.equal(a, b) for a, b in zip(before, src))
+
+    perm = [num_experts - 1 - i for i in range(num_experts)]
+    for slot, peer in enumerate(perm):
+        dst.write(slice(slot, slot + 1), [t.unsqueeze(0) for t in src.read(peer)])
+
+    w13, s13 = _placed(raw, perm, seed=23)
+    assert torch.equal(dst_layer.w13_weight, w13)
+    assert torch.equal(dst_layer.w13_weight_scale, s13)
+    assert torch.equal(dst_layer.w2_weight, src_layer.w2_weight[perm])
+
+
+def test_iod_slots_write_touches_only_written_slots():
+    _, eplb_iod = _modules()
+    raw = _raw(8, 1280, 512, seed=1)
     loc = _Aiter8728Locality()
-    raw_w = torch.randint(256, (8, 1280, 256), dtype=torch.uint8)
-    raw_s = torch.randint(256, (8, 1280 // 32, 512), dtype=torch.uint8)
-    pair = [raw_w.clone(), raw_s.clone()]
-    loc.place(*pair, seed=17)
-    maps = eplb_iod.migration_maps(loc, *pair)
-    for tensor in pair:
-        tensor._eplb_iod_map = maps[tensor.data_ptr()]
+    layer = _layer(raw, loc, 5)
+    slots = eplb_iod.iod_expert_slots(layer, 8, loc)
+    new = _raw(8, 1280, 512, seed=2)
+    new_loc = _Aiter8728Locality()
+    new_slots = eplb_iod.iod_expert_slots(_layer(new, new_loc, 9), 8, new_loc)
 
-    temp = [torch.empty_like(t) for t in pair]
-    staging = [torch.empty_like(t) for t in pair]
-    live_meta = SimpleNamespace(updated=[])
-    live_meta.update = lambda new_meta, ids: live_meta.updated.append((new_meta, ids))
+    slots.write(
+        slice(2, 4), [torch.stack(t) for t in zip(*map(new_slots.read, (2, 3)))]
+    )
+
+    mixed = [t.clone() for t in raw]
+    for t, n in zip(mixed, new):
+        t[2:4] = n[2:4]
+    _Aiter8728Locality().place(*mixed, seed=5)
+    assert torch.equal(layer.w13_weight, mixed[0])
+    assert torch.equal(layer.w13_weight_scale, mixed[1])
+
+
+class _LocalOnlyCommunicator:
+    needs_recv_rows = False
+
+    def set_stream(self, stream):
+        pass
+
+    def set_transfer_context(self, **kwargs):
+        pass
+
+    def add_send(self, *args):
+        raise AssertionError("single-rank migration must not send")
+
+    def add_recv(self, *args):
+        raise AssertionError("single-rank migration must not receive")
+
+    def execute(self):
+        pass
+
+
+def test_migrate_and_commit_chunk_moves_iod_slots():
+    eplb, eplb_iod = _modules()
+    raw = _raw(8, 1280, 512, seed=3)
+    loc = _Aiter8728Locality()
+    layer = _layer(raw, loc, 17)
+    slots = eplb_iod.iod_expert_slots(layer, 8, loc)
+    w2_before = layer.w2_weight.clone()
     perm = [7, 1, 0, 5, 3, 2, 6, 4]
+    meta = lambda p2l: SimpleNamespace(
+        num_logical_experts=8, physical_to_logical_map=torch.tensor([p2l])
+    )
+    updated = []
+    live_meta = SimpleNamespace(update=lambda new_meta, ids, **kw: updated.append(ids))
 
-    def fake_migrate(**kwargs):
-        layer_id = kwargs["layer_ids"][0]
-        src = kwargs["expert_weights_of_layer"][layer_id]
-        for tb, sb in zip(kwargs["temp_buffers"], src):
-            tb.copy_(sb[perm])
-        return {layer_id: "fake_plan"}
+    eplb.migrate_and_commit_chunk(
+        layer_ids=[0],
+        old_meta=meta(list(range(8))),
+        new_meta=meta(perm),
+        expert_weights_of_layer={0: slots},
+        temp_buffers=[torch.empty_like(t) for t in slots],
+        nnodes=1,
+        rank=0,
+        live_meta=live_meta,
+        communicator=_LocalOnlyCommunicator(),
+    )
 
-    def fake_move_from_buffer(plan, temp_buffers, dest_weights):
-        assert plan == "fake_plan"
-        for dw, tb in zip(dest_weights, temp_buffers):
-            dw.copy_(tb)
-
-    with (
-        mock.patch.object(eplb, "migrate_experts_chunk", side_effect=fake_migrate),
-        mock.patch.object(eplb, "move_from_buffer", side_effect=fake_move_from_buffer),
-    ):
-        eplb.migrate_and_commit_chunk(
-            layer_ids=[0],
-            old_meta="old",
-            new_meta="new",
-            expert_weights_of_layer={0: pair},
-            temp_buffers=temp,
-            nnodes=1,
-            rank=0,
-            live_meta=live_meta,
-            communicator=SimpleNamespace(),
-            iod_staging=staging,
-        )
-
-    assert live_meta.updated == [("new", [0])]
-    expected = [raw_w[perm].clone(), raw_s[perm].clone()]
-    _Aiter8728Locality().place(*expected, seed=17)
-    assert all(torch.equal(a, e) for a, e in zip(pair, expected))
+    assert updated == [[0]]
+    w13, s13 = _placed(raw, perm, seed=17)
+    assert torch.equal(layer.w13_weight, w13)
+    assert torch.equal(layer.w13_weight_scale, s13)
+    assert torch.equal(layer.w2_weight, w2_before[perm])
 
 
-def test_expert_weight_views_refuses_unmapped_iod_weight_and_accepts_mapped():
-    from aiter_stub import stubbed_aiter
+def test_iod_expert_slots_none_when_not_placed():
+    _, eplb_iod = _modules()
+    w13, s13 = _raw(4, 1024, 512)
+    layer = SimpleNamespace(
+        w13_weight=w13, w13_weight_scale=s13, w2_weight=w13, w2_weight_scale=s13
+    )
+    assert eplb_iod.iod_expert_slots(layer, 4, _Aiter8728Locality()) is None
 
-    with stubbed_aiter():
-        from atom.model_ops import eplb, eplb_iod
 
+def test_expert_weight_views_keeps_method_slots():
+    eplb, eplb_iod = _modules()
+    raw = _raw(4, 1024, 512)
     loc = _Aiter8728Locality()
-    w13 = torch.randint(256, (4, 1024, 256), dtype=torch.uint8)
-    s13 = torch.randint(256, (4, 1024 // 32, 512), dtype=torch.uint8)
-    w2 = torch.randint(256, (4, 1024, 256), dtype=torch.uint8)
-    s2 = torch.randint(256, (4, 1024 // 32, 512), dtype=torch.uint8)
-    loc.place(w13, s13, seed=5)
-    loc.place(w2, s2, seed=7)
-
-    class _Layer(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.w13_weight = torch.nn.Parameter(w13, requires_grad=False)
-            self.w13_weight_scale = torch.nn.Parameter(s13, requires_grad=False)
-            self.w2_weight = torch.nn.Parameter(w2, requires_grad=False)
-            self.w2_weight_scale = torch.nn.Parameter(s2, requires_grad=False)
-
-    layer = _Layer()
-    # ATOM#3882 compatibility: placed weights without migration maps must be refused.
-    with mock.patch.object(eplb_iod, "is_iod_placed", side_effect=loc.is_placed):
-        with pytest.raises(RuntimeError, match="cannot migrate IOD-placed"):
-            eplb.EPLBManager.expert_weight_views(layer, 4)
-
-        # Once migration maps are registered, views are returned with maps attached.
-        layer._eplb_iod_maps = {}
-        layer._eplb_iod_maps.update(eplb_iod.migration_maps(loc, w13, s13))
-        layer._eplb_iod_maps.update(eplb_iod.migration_maps(loc, w2, s2))
-        views = eplb.EPLBManager.expert_weight_views(layer, 4)
-        assert len(views) == 4
-        assert all(hasattr(v, "_eplb_iod_map") for v in views)
+    layer = _layer(raw, loc, 7)
+    slots = eplb_iod.iod_expert_slots(layer, 4, loc)
+    layer.quant_method = SimpleNamespace(get_eplb_weight_views=lambda _: slots)
+    assert eplb.EPLBManager.expert_weight_views(layer, 4) is slots
 
 
 def test_allow_flydsl_relayout_policy_guards():
-    from atom.model_ops.eplb_iod import allow_flydsl_relayout
+    _, eplb_iod = _modules()
 
-    def check(
-        *,
-        triton=False,
-        inplace=False,
-        preload="off",
-        rapid=False,
-        eplb=False,
-        mori_v2=True,
-        use_async=False,
-    ):
-        return allow_flydsl_relayout(
+    def check(*, triton=False, inplace=False, preload="off", rapid=False):
+        return eplb_iod.allow_flydsl_relayout(
             use_triton_decode=triton,
             has_inplace_expert_reader=inplace,
             preload_mode=preload,
             enable_rapidserve=rapid,
-            eplb_enable=eplb,
-            mori_v2=mori_v2,
-            eplb_use_async=use_async,
         )
 
     assert check() is True
@@ -348,7 +338,3 @@ def test_allow_flydsl_relayout_policy_guards():
     assert check(inplace=True) is False
     assert check(preload="daemon") is False
     assert check(rapid=True) is False
-    # EPLB: allowed with synchronous MoRI v2, denied without MoRI v2 or with async worker.
-    assert check(eplb=True, mori_v2=True, use_async=False) is True
-    assert check(eplb=True, mori_v2=False, use_async=False) is False
-    assert check(eplb=True, mori_v2=True, use_async=True) is False

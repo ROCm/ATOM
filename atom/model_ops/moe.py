@@ -1680,6 +1680,7 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     apply_takes_out = True
     places_experts = True
+    iod_relayout = False
 
     @property
     def takes_views(self) -> bool:
@@ -1983,7 +1984,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         from atom.model_ops.eplb_iod import allow_flydsl_relayout
 
         config = get_current_atom_config()
-        eplb_cfg = getattr(config, "eplb_config", None)
         return allow_flydsl_relayout(
             use_triton_decode=self.use_triton_decode,
             has_inplace_expert_reader=bool(
@@ -1991,10 +1991,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             ),
             preload_mode=envs.ATOM_PRELOAD,
             enable_rapidserve=bool(getattr(config, "enable_rapidserve", False)),
-            eplb_enable=bool(getattr(config, "eplb_enable", False)),
-            mori_v2=bool(envs.ATOM_MORI_V2),
-            eplb_use_async=bool(getattr(eplb_cfg, "use_async", False)),
         )
+
+    def get_eplb_weight_views(self, layer: torch.nn.Module):
+        """IOD-placed FlyDSL weights move through ``IodExpertSlots``; any other
+        layout uses EPLB's standard collector."""
+        if not self.iod_relayout:
+            return None
+        from aiter.ops.flydsl import iod_locality
+
+        from atom.model_ops.eplb_iod import iod_expert_slots
+
+        return iod_expert_slots(layer, layer.local_num_experts, iod_locality)
 
     def _process_weight_layout_after_loading(self, layer) -> None:
         is_silu = (
@@ -2227,13 +2235,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # interleave + WMMA tile shuffle and optional IOD placement via
         # ROCm/aiter#8728's moe_shuffle_weight_scale; W13 is rebound before W2
         # to release W13's original allocation).
-        from atom.model_ops.eplb_iod import (
-            is_iod_placed,
-            migration_maps,
-            shuffle_weight_scale,
-        )
+        from atom.model_ops.eplb_iod import shuffle_weight_scale
 
         allow_relayout = self.is_gfx1250 and self._allow_flydsl_relayout(layer)
+        self.iod_relayout = allow_relayout
         w13_weight, w13_scale = shuffle_weight_scale(
             layer.w13_weight,
             layer.w13_weight_scale.reshape(-1, layer.w13_weight_scale.shape[-1]),
@@ -2261,30 +2266,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         layer.w2_weight.data = w2_weight
         layer.w2_weight.is_shuffled = True
         layer.w2_weight_scale = atom_parameter(w2_scale)
-
-        if allow_relayout and getattr(get_current_atom_config(), "eplb_enable", False):
-            placed_pairs = [
-                (weight, scale)
-                for weight, scale in (
-                    (layer.w13_weight, layer.w13_weight_scale),
-                    (layer.w2_weight, layer.w2_weight_scale),
-                )
-                if is_iod_placed(weight)
-            ]
-            if placed_pairs:
-                from aiter.ops.flydsl import iod_locality
-
-                layer._eplb_iod_maps = {}
-                for weight, scale in placed_pairs:
-                    layer._eplb_iod_maps.update(
-                        migration_maps(iod_locality, weight, scale)
-                    )
-                logger.info(
-                    "EPLB IOD placed %d/%d stages experts=%d",
-                    len(placed_pairs),
-                    2,
-                    self.num_experts,
-                )
 
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
         """The routed experts' weights and scales the method reads from outside

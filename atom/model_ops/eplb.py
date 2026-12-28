@@ -1142,6 +1142,81 @@ def _compute_recv_rows_by_rank(
     return recv_rows
 
 
+def collect_expert_views(layer: Any, num_local: int) -> list[torch.Tensor]:
+    """Expert-major ``[num_local, ...]`` views of a layer's standard MoE tensors."""
+    names = (
+        "w13_weight",
+        "w2_weight",
+        "w13_weight_scale",
+        "w2_weight_scale",
+        "w13_input_scale",
+        "w2_input_scale",
+        "w13_bias",
+        "w2_bias",
+    )
+    # Infer the per-rank expert count from a reliable per-expert weight tensor
+    # (w13/w2_weight have dim0 == #experts on this rank). Shuffled FP4 scales
+    # are FLATTENED to [#experts * per_expert_rows, K] (expert-contiguous), so
+    # they must be reshaped back to per-expert [#experts, N, K] before per-slot
+    # migration — otherwise `tensor[:num_local]` slices raw rows (a fraction of
+    # one expert) and migration moves the wrong scale bytes → relocated experts
+    # get mismatched scales → wrong FP4 dequant → accuracy loss (no crash).
+    ref_experts = None
+    for _nm in ("w13_weight", "w2_weight"):
+        _t = getattr(layer, _nm, None)
+        if isinstance(_t, torch.Tensor) and _t.dim() > 0:
+            ref_experts = int(_t.shape[0])
+            break
+    tensors: list[torch.Tensor] = []
+    for name in names:
+        tensor = getattr(layer, name, None)
+        if not (isinstance(tensor, torch.Tensor) and tensor.dim() > 0):
+            continue
+        d0 = int(tensor.shape[0])
+        if ref_experts is not None and d0 == ref_experts:
+            per_expert = tensor
+        elif ref_experts is not None and d0 > ref_experts and d0 % ref_experts == 0:
+            if not tensor.is_contiguous():
+                raise RuntimeError(
+                    "EPLB cannot migrate flattened per-expert tensor "
+                    f"{name!r}: expected contiguous storage so the "
+                    "per-expert view aliases the live weight buffer, got "
+                    f"shape={tuple(tensor.shape)} stride={tuple(tensor.stride())}."
+                )
+            # Flattened [#experts * N, ...] -> per-expert view
+            # [#experts, N, ...]. view() is intentional: migration copy_
+            # must update the live tensor storage the kernel reads, not a
+            # reshape-created temporary copy.
+            per_expert = tensor.view(ref_experts, d0 // ref_experts, *tensor.shape[1:])
+        else:
+            # Not per-expert mappable (e.g. global/per-tensor scalar). Skip —
+            # such tensors are not relocated with experts.
+            continue
+        if int(per_expert.shape[0]) >= num_local:
+            tensors.append(per_expert[:num_local])
+    return tensors
+
+
+class ExpertSlots(list):
+    """One layer's live expert-major tensors and how to read/write a slot.
+
+    Migration moves slots in this canonical form; by default slot ``i`` of a
+    tensor is ``tensor[i]``. A quant method whose live layout scatters a slot
+    (e.g. IOD placement) returns a subclass from ``get_eplb_weight_views``.
+    """
+
+    def read(self, slot: int) -> list[torch.Tensor]:
+        return [w[slot] for w in self]
+
+    def write(self, dst: slice, src: list[torch.Tensor]) -> None:
+        for w, s in zip(self, src, strict=True):
+            w[dst].copy_(s)
+
+
+def _as_slots(weights: list[torch.Tensor]) -> ExpertSlots:
+    return weights if isinstance(weights, ExpertSlots) else ExpertSlots(weights)
+
+
 def _migrate_single_layer(
     routed_experts_weights: list[torch.Tensor],
     temp_buffers: list[torch.Tensor],
@@ -1180,10 +1255,12 @@ def _migrate_single_layer(
         torch.cuda.stream(cuda_stream) if cuda_stream is not None else nullcontext()
     )
     # Local copy path (case-2) must run on the same stream as P2P + commit.
+    slots = _as_slots(routed_experts_weights)
     with stream_ctx:
         for action in local_copy_actions:
-            for w, b in zip(routed_experts_weights, temp_buffers):
-                b[action.dst_slot].copy_(w[action.src_slot])
+            for s, b in zip(slots.read(action.src_slot), temp_buffers):
+                b[action.dst_slot].copy_(s)
+        sends = [slots.read(action.local_slot) for action in send_actions]
 
     # P2P (case-4/5).
     recv_rows_by_rank = (
@@ -1200,9 +1277,9 @@ def _migrate_single_layer(
     communicator.set_transfer_context(
         num_logical_experts=num_logical_experts, recv_rows_by_rank=recv_rows_by_rank
     )
-    for action in send_actions:
+    for action, tensors in zip(send_actions, sends):
         communicator.add_send(
-            [w[action.local_slot] for w in routed_experts_weights],
+            tensors,
             action.peer_rank,
             action.logical_expert_id,
             action.local_slot,
@@ -1299,13 +1376,14 @@ def move_from_buffer(
     stream_ctx = (
         torch.cuda.stream(cuda_stream) if cuda_stream is not None else nullcontext()
     )
+    slots = _as_slots(expert_weights)
     with stream_ctx:
         for src_start, dst_start, length in runs:
-            src_end = src_start + length
-            dst_end = dst_start + length
-            for b, w in zip(temp_buffers, expert_weights):
-                # Keep fixed tensor addresses for cudagraph compatibility.
-                w[dst_start:dst_end].copy_(b[src_start:src_end])
+            # Writes in place: fixed tensor addresses for cudagraph compatibility.
+            slots.write(
+                slice(dst_start, dst_start + length),
+                [b[src_start : src_start + length] for b in temp_buffers],
+            )
 
 
 def commit_layer(
@@ -1366,7 +1444,6 @@ def migrate_and_commit_chunk(
     live_meta: Any,
     cuda_stream: torch.cuda.Stream | None = None,
     communicator: EplbCommunicator,
-    iod_staging: list[torch.Tensor] | None = None,
 ) -> None:
     """Explicit upper-layer orchestration: per-layer D migrate -> E commit.
 
@@ -1375,36 +1452,17 @@ def migrate_and_commit_chunk(
     last migrated layer's staged data.
     """
     for layer_id in layer_ids:
-        weights = expert_weights_of_layer[layer_id]
-        transfer = expert_weights_of_layer
-        if any(hasattr(weight, "_eplb_iod_map") for weight in weights):
-            from atom.model_ops.eplb_iod import reorder
-
-            if iod_staging is None:
-                iod_staging = [torch.empty_like(weight) for weight in weights]
-            reorder(weights, iod_staging, restore=False, stream=cuda_stream)
-            transfer = {layer_id: iod_staging}
         plans = migrate_experts_chunk(
             layer_ids=[layer_id],
             old_meta=old_meta,
             new_meta=new_meta,
-            expert_weights_of_layer=transfer,
+            expert_weights_of_layer=expert_weights_of_layer,
             temp_buffers=temp_buffers,
             nnodes=nnodes,
             rank=rank,
             cuda_stream=cuda_stream,
             communicator=communicator,
         )
-        if transfer is not expert_weights_of_layer:
-            with (
-                torch.cuda.stream(cuda_stream)
-                if cuda_stream is not None
-                else nullcontext()
-            ):
-                move_from_buffer(plans[layer_id], temp_buffers, iod_staging)
-                reorder(weights, iod_staging, restore=True, stream=None)
-                live_meta.update(new_meta, [layer_id])
-            continue
         commit_experts_chunk(
             layer_ids=[layer_id],
             plans=plans,
@@ -1869,8 +1927,6 @@ class ExpertPlacement:
         self.weights: dict[int, list[torch.Tensor]] = {}
         # One layer's temp buffers, reused by every layer and rebalance.
         self.temp: list[torch.Tensor] | None = None
-        # Private canonical-order staging buffers for IOD-placed weights.
-        self.iod_staging: list[torch.Tensor] | None = None
         # 1 slot for sync; 2-slot ping-pong ring buffer for async mode.
         self.temp_slots: list[list[torch.Tensor]] = []
         # The migration transport (`create_eplb_communicator`), sized to one
@@ -2560,12 +2616,6 @@ class EPLBManager:
                     for _ in range(num_buffers)
                 ]
                 p.temp = p.temp_slots[0]
-                if any(hasattr(layer, "_eplb_iod_maps") for layer in p.layers.values()):
-                    if self.use_async:
-                        raise RuntimeError(
-                            "Async EPLB worker does not support IOD-placed MoE weights"
-                        )
-                    p.iod_staging = [torch.empty_like(buf) for buf in p.temp]
                 p.monitor.set_load_group(ep, cpu_group=p.communicator.load_cpu_group)
         except BaseException:
             self.close()
@@ -2673,8 +2723,6 @@ class EPLBManager:
             layers = {i: p.layers[i] for i in layer_ids}
             for before, _ in heard:
                 before(layers)
-        if p.iod_staging is not None and torch.cuda.is_available():
-            torch.cuda.synchronize()
         for layer_id in layer_ids:
             migrate_and_commit_chunk(
                 layer_ids=[layer_id],
@@ -2687,13 +2735,8 @@ class EPLBManager:
                 live_meta=p.meta,
                 cuda_stream=None,
                 communicator=p.communicator,
-                iod_staging=p.iod_staging,
             )
             self._committed(layer_id)
-        if p.iod_staging is not None:
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-            p.communicator.barrier()
         if heard:
             p2l = p.meta.physical_to_logical_map
             rows = {i: p2l[i].tolist() for i in layer_ids}
@@ -2726,20 +2769,10 @@ class EPLBManager:
     def expert_weight_views(layer: Any, num_local: int) -> list[torch.Tensor]:
         """``layer``'s live expert weights, expert-major ``[num_local, ...]``
         views a migration copies slots of in place."""
-        from atom.model_ops.eplb_iod import is_iod_placed
-
-        iod_maps = getattr(layer, "_eplb_iod_maps", {})
-        for name in ("w13_weight", "w2_weight"):
-            weight = getattr(layer, name, None)
-            if (
-                isinstance(weight, torch.Tensor)
-                and is_iod_placed(weight)
-                and weight.data_ptr() not in iod_maps
-            ):
-                raise RuntimeError("EPLB cannot migrate IOD-placed MoE weights")
         # Specialized quant methods own their live weight layout. Ask the method
         # for expert-major views so EPLB never needs to know Mega-private fields
-        # or shuffle details. Methods without this hook use the legacy collector.
+        # or shuffle details; a method may return ``ExpertSlots`` to own slot
+        # reads/writes too. Methods without this hook use the legacy collector.
         quant_method = getattr(layer, "quant_method", None)
         provider = getattr(quant_method, "get_eplb_weight_views", None)
         if callable(provider):
@@ -2758,67 +2791,7 @@ class EPLBManager:
                         )
                 return method_views
 
-        names = (
-            "w13_weight",
-            "w2_weight",
-            "w13_weight_scale",
-            "w2_weight_scale",
-            "w13_input_scale",
-            "w2_input_scale",
-            "w13_bias",
-            "w2_bias",
-        )
-        # Infer the per-rank expert count from a reliable per-expert weight tensor
-        # (w13/w2_weight have dim0 == #experts on this rank). Shuffled FP4 scales
-        # are FLATTENED to [#experts * per_expert_rows, K] (expert-contiguous), so
-        # they must be reshaped back to per-expert [#experts, N, K] before per-slot
-        # migration — otherwise `tensor[:num_local]` slices raw rows (a fraction of
-        # one expert) and migration moves the wrong scale bytes → relocated experts
-        # get mismatched scales → wrong FP4 dequant → accuracy loss (no crash).
-        ref_experts = None
-        for _nm in ("w13_weight", "w2_weight"):
-            _t = getattr(layer, _nm, None)
-            if isinstance(_t, torch.Tensor) and _t.dim() > 0:
-                ref_experts = int(_t.shape[0])
-                break
-        tensors: list[torch.Tensor] = []
-        for name in names:
-            tensor = getattr(layer, name, None)
-            if not (isinstance(tensor, torch.Tensor) and tensor.dim() > 0):
-                continue
-            d0 = int(tensor.shape[0])
-            if ref_experts is not None and d0 == ref_experts:
-                per_expert = tensor
-            elif ref_experts is not None and d0 > ref_experts and d0 % ref_experts == 0:
-                if not tensor.is_contiguous():
-                    raise RuntimeError(
-                        "EPLB cannot migrate flattened per-expert tensor "
-                        f"{name!r}: expected contiguous storage so the "
-                        "per-expert view aliases the live weight buffer, got "
-                        f"shape={tuple(tensor.shape)} stride={tuple(tensor.stride())}."
-                    )
-                # Flattened [#experts * N, ...] -> per-expert view
-                # [#experts, N, ...]. view() is intentional: migration copy_
-                # must update the live tensor storage the kernel reads, not a
-                # reshape-created temporary copy.
-                per_expert = tensor.view(
-                    ref_experts, d0 // ref_experts, *tensor.shape[1:]
-                )
-            else:
-                # Not per-expert mappable (e.g. global/per-tensor scalar). Skip —
-                # such tensors are not relocated with experts.
-                continue
-            if int(per_expert.shape[0]) >= num_local:
-                view = per_expert[:num_local]
-                mapping = iod_maps.get(view.data_ptr())
-                if mapping is not None:
-                    if num_local != ref_experts:
-                        raise RuntimeError("IOD migration requires all local slots")
-                    view._eplb_iod_map = mapping
-                tensors.append(view)
-        if iod_maps and not iod_maps.keys() <= {view.data_ptr() for view in tensors}:
-            raise RuntimeError("EPLB lost an IOD weight or scale view")
-        return tensors
+        return collect_expert_views(layer, num_local)
 
     def _bind_layer_expert_maps(self, p: ExpertPlacement) -> None:
         assert p.meta is not None
@@ -2973,7 +2946,6 @@ class EPLBManager:
             # Drop tensor views before freeing the backing VMM/fabric slabs.
             p.temp_slots = []
             p.temp = None
-            p.iod_staging = None
             comm = p.communicator
             p.communicator = None
             if comm is not None:
