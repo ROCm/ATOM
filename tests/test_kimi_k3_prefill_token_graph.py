@@ -1322,8 +1322,8 @@ def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
     """The checkpoint-head path (`_prefill_kda`, a step with `kda_tokens`)
     returns the step's rows and then its heads', which may be fewer than the
     bucket's (here, with no heads, the step's alone): a replay pads them back
-    to the bucket's with zeros, as no kernel writes those rows, its real rows
-    the eager forward's, and writes the same checkpoints."""
+    to the bucket's, its real rows the eager forward's, and writes the same
+    checkpoints."""
     model = _kimi_model()
     rows, bucket = 5, 8
     torch.manual_seed(4)
@@ -1370,7 +1370,6 @@ def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
 
     (recurrence,) = recurrences
     assert recurrence.shape[0] == bucket
-    assert not recurrence[rows:].any()
     assert split.shape == (bucket, HIDDEN)
     torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
     assert len(writes) == 2

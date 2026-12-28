@@ -1949,8 +1949,8 @@ class KimiKDAAttention(nn.Module):
         checkpoints; returns ``(1, num_rows, num_heads, head_dim)``, at most
         ``q``'s rows with the step's first. On the checkpoint-head path
         (`_prefill_kda`) the rows past the step's may be fewer than ``q``'s or
-        the heads' re-run rows; a padded replay's caller appends zero rows up
-        to ``q``'s.
+        the heads' re-run rows; a padded replay's caller appends rows up to
+        ``q``'s.
         ``route`` is the step's `_kda_route`, read once a layer by the caller:
         split and paged run on the pool in place (``initial`` None), main on
         the gathered initial states."""
@@ -2534,10 +2534,10 @@ class KimiKDAAttention(nn.Module):
         short = mixed_qkv.shape[0] - kda_out.shape[0]
         if short > 0:
             # The checkpoint-head path (`_prefill_kda`) may return fewer rows.
-            # No kernel writes the rows appended here, so they are zeros rather
-            # than uninitialized memory; the kernels' own pad rows are
-            # don't-care (`_kda_recurrence`).
-            kda_out = torch.cat((kda_out, kda_out.new_zeros(short, *kda_out.shape[1:])))
+            # The rows appended here are don't-care, like the kernels' own pad
+            # rows: every reader works row by row and the step keeps its real
+            # rows only.
+            kda_out = torch.cat((kda_out, kda_out.new_empty(short, *kda_out.shape[1:])))
         # `_kda_recurrence` returns this tensor itself, and `_project_out`'s
         # o_norm reads it (on a replay, the copy the region's step makes).
         assert kda_out.dtype == mixed_qkv.dtype, (

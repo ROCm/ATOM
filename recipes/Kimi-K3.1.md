@@ -120,7 +120,7 @@ python -m atom.entrypoints.openai_server \
   (bit-identical). Also set `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: their decode
   attention plans small batches as 16-head rows (changes rounding). On MI355X
   at DCP8 with 4 draft tokens the split saved a further 0.12 to 0.46 ms a step
-  at 4 to 8 requests and nothing measurable elsewhere (at c33f244b7). Neither
+  at 4 to 8 requests and nothing measurable elsewhere. Neither
   variable has been run in the P/D topology below.
   With that FP8 KV cache, also set
   `ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=1`: a decode step of fewer than
@@ -128,7 +128,7 @@ python -m atom.entrypoints.openai_server \
   of rebuilding each indexer-owner layer's plan. At DCP8 with
   `--index-cache-dtype fp4 --index-cache-layout mfma`, the step took 12.46 vs
   12.95 ms at 8 rows, 12.70 vs 13.09 at 6 and 14.80 vs 15.17 at 12; GSM8K
-  95.45% vs 95.53% (at b1f002050).
+  95.45% vs 95.53%.
 - With a speculative method (DSpark or MTP), set
   `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1` and, under DCP,
   `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step skips the dense MLA plan
@@ -162,7 +162,7 @@ on or off, and with the DSpark drafter and ReplaySSM above, plus the P/D
 topology in the next section. Also run: TP8 with DCP8, `--kv_cache_dtype fp8`,
 `--index-cache-dtype fp4 --index-cache-layout mfma`, mono on, the released DSpark drafter at 4 draft tokens, with
 `ATOM_MLA_ABSORB_BF16=1` and `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: GSM8K 5-shot
-strict-match 97.12% (1319 questions, 8 concurrent; at c33f244b7), against
+strict-match 97.12% (1319 questions, 8 concurrent), against
 97.88% and 97.04% on two runs of main at its merge base feab9d729.
 PCP is rejected while the model is built (the indexer's projections live in
 the fused q_a projection, and the PCP indexer projects k itself). At startup,

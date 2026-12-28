@@ -649,7 +649,7 @@ IndexShare layer at most 0.8 us slower
 ([#3622](https://github.com/ROCm/ATOM/pull/3622)). `recipes/Kimi-K3.1.md` sets
 the FP8 floor to 1: Kimi-K3.1 decode steps of 6, 8 and 12 FP8 rows measured
 0.4-0.5 ms faster with the template
-([#4579](https://github.com/ROCm/ATOM/pull/4579) at b1f002050). Fewer rows than
+([#4579](https://github.com/ROCm/ATOM/pull/4579)). Fewer rows than
 the floor (BF16 or FP8), other widths (64 included), dtypes and arches keep the
 rebuild. The template uses nonempty
 placeholders and one item per workgroup, then each layer patches its current
