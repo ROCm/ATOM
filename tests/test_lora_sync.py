@@ -269,10 +269,18 @@ def test_a_wrong_shape_is_refused_before_anything_is_written():
     assert not _written(model)
 
 
-def test_a_base_weight_is_refused_before_anything_is_written():
+@pytest.mark.parametrize(
+    "name, shape",
+    [
+        ("layers.0.attn.wq_b.weight", (HEADS, Q_RANK)),
+        # of a layer the engine holds no adapter of
+        ("layers.7.attn.wq_b.lora_A.weight", (RANK, Q_RANK)),
+    ],
+)
+def test_any_other_name_is_refused_before_anything_is_written(name, shape):
     model = _model()
-    sent = {**_adapters(), "layers.0.attn.wq_b.weight": torch.ones(HEADS, Q_RANK)}
-    with pytest.raises(WeightReloadRefused, match="no LoRA adapter"):
+    sent = {**_adapters(), name: torch.ones(shape)}
+    with pytest.raises(WeightReloadRefused, match=f"{name} is no LoRA adapter"):
         _sync(_Runner(model), sent)
     assert not _written(model), "an adapter was written by a refused sync"
 
@@ -308,18 +316,32 @@ def test_a_checkpoint_format_sync_is_refused_on_a_model_with_adapters(monkeypatc
         runner._open_checkpoint_format_sync()
 
 
-def test_sleep_refuses_weights_an_adapter_sync_leaves_as_loaded(monkeypatch):
-    """Before anything is released: a joint sleep keeps its KV cache too."""
+def _sleeper(monkeypatch):
     runner = _Runner(_model())
     runner.config.kv_transfer_config = None
     runner.attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
     monkeypatch.setattr(runner, "_release_kv_cache", Mock(), raising=False)
+    return runner
+
+
+def test_sleep_refuses_weights_an_adapter_sync_leaves_as_loaded(monkeypatch):
+    """Before anything is released: a joint sleep keeps its KV cache too."""
+    runner = _sleeper(monkeypatch)
     with pytest.raises(RuntimeError, match="cannot release the weights"):
         runner.release_memory()
     runner._release_kv_cache.assert_not_called()
     assert all(p.numel() for p in runner.model.parameters())
     runner.model = _model(adapters=False)
     assert weight_release_refusal(runner) is None
+
+
+def test_a_sleep_of_the_kv_cache_alone_takes_adapters(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    runner = _sleeper(monkeypatch)
+    assert runner.release_memory(["kv_cache"]) == {"weights_discarded": False}
+    runner._release_kv_cache.assert_called_once()
+    assert all(p.numel() for p in runner.model.parameters())
 
 
 def test_a_sleep_that_keeps_the_weights_resident_takes_adapters():
