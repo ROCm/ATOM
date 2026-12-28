@@ -1968,8 +1968,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in place of AITER's (`model_ops/k31_kern.py` names the modules it must hold);
     # empty (default): none. ATOM_K31_KERN: a comma list of those to bind: moe (the
     # A4W4 experts' GEMMs), mla (sparse attention), mqa (index scores), kda (conv,
-    # recurrence and output norm), kvb (tile sizes of the absorb GEMMs). Both are
-    # read once, at import.
+    # recurrence and output norm), kvb (tile sizes of the absorb GEMMs); not in the
+    # default list: kvbq (the prefill K-up writes the FP8 q_out), vgate (the DSA
+    # output gate in the V-up) and ofp8 (sparse MLA hands the V-up an FP8 o). Both
+    # are read once, at import.
     "ATOM_K31_KERN_DIR": lambda: os.getenv("ATOM_K31_KERN_DIR", ""),
     "ATOM_K31_KERN": lambda: os.getenv("ATOM_K31_KERN", "moe,mla,mqa,kda,kvb"),
     # Kimi-K3.1 prefill: small kernels to run on model_ops/k31_small (gfx950), a comma
