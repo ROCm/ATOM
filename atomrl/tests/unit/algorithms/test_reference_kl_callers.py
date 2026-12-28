@@ -331,7 +331,7 @@ def test_each_megatron_update_forms_its_row_loss_in_one_method(
     log-probs and the mask."""
     source = " ".join(inspect.getsource(getattr(MegatronEngine, update)).split())
     call = (
-        f"self._row_policy_loss( algo_name, _cfg, {logprobs}, old_lp, adv, "
+        f"self._row_policy_loss( algo_name, _cfg, {logprobs}, old_lp, adv, gspo_metrics=gspo_metrics, "
         "mask=mask, rollout_is_weights=ris, ref_lp=ref_lp, batch_num_tokens=bnt, "
         "dp_size=dp, loss_agg_mode=loss_agg_mode, "
         "global_batch_size=global_batch_size, )"
