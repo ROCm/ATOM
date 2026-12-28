@@ -60,6 +60,10 @@ class _FabricTransferStats(NamedTuple):
     num_segments: int
 
 
+def _vpod_label(mem: Any) -> str:
+    return f"{mem.vpod_ppod_id}/{mem.vpod_id}" if mem.vpod_ppod_id else str(mem.vpod_id)
+
+
 class MoRIIOFabricConnector(MoRIIOConnector):
     """Worker-side MoRIIO connector over the GPU scale-up fabric."""
 
@@ -190,7 +194,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
                 ).view(-1, int(r.unit_bytes))
                 for r in slots
             ]
-            if self._verify_kv and slots
+            if self._verify_kv
             else []
         )
         self.num_blocks = int(tt.num_blocks if num_blocks is None else num_blocks)
@@ -220,7 +224,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         )
         self._start_handshake_listener(metadata)
 
-    def _require_cuda_device(self) -> int:
+    def _registered_cuda_device(self) -> int:
         if self._cuda_device is None:
             raise RuntimeError(
                 "MoRIIOFabricConnector: register_kv_caches must run before "
@@ -237,7 +241,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         if not metadata.reqs_to_recv:
             return
         logger.debug("Starting KV load for %d requests", len(metadata.reqs_to_recv))
-        fence = record_stream_fence(self._require_cuda_device())
+        fence = record_stream_fence(self._registered_cuda_device())
         for req_id, meta in metadata.reqs_to_recv.items():
             self.request_id_to_transfer_id[req_id] = (
                 metadata.request_id_to_transfer_id.get(req_id, meta.transfer_id)
@@ -439,9 +443,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
                 f"{engine_id} advertised no PAGE layout; both ends need "
                 "moriio_backend fabric"
             )
-        regions = self._remote_regions(
-            engine_id, self._page_regions, remote_meta=remote
-        )
+        regions = self._remote_regions(engine_id, self._page_regions, remote)
         if len(remote.page_offsets) != len(regions):
             raise ValueError(
                 f"{engine_id} advertised {len(remote.page_offsets)} page_offsets "
@@ -462,22 +464,14 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             raise RuntimeError(
                 f"{engine_id}'s KV pool has no fabric handle{reason_suffix}"
             )
-        with torch.cuda.device(self._require_cuda_device()):
+        with torch.cuda.device(self._registered_cuda_device()):
             session = self.moriio_wrapper.build_session(local_mem, remote_mem)
         if session is None:
-            r_vpod = (
-                f"{remote_mem.vpod_ppod_id}/{remote_mem.vpod_id}"
-                if remote_mem.vpod_ppod_id
-                else remote_mem.vpod_id
-            )
-            l_vpod = (
-                f"{local_mem.vpod_ppod_id}/{local_mem.vpod_id}"
-                if local_mem.vpod_ppod_id
-                else local_mem.vpod_id
-            )
+            remote_vpod = _vpod_label(remote_mem)
+            local_vpod = _vpod_label(local_mem)
             raise RuntimeError(
                 f"no FABRIC session to {engine_id} "
-                f"(vPOD {r_vpod}, ours {l_vpod}): "
+                f"(vPOD {remote_vpod}, ours {local_vpod}): "
                 "the peer is outside this vPOD or its pool cannot be imported"
             )
         entry = (session, regions, list(remote.page_offsets))
@@ -621,12 +615,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         with self._handshake_lock:
             self._page_sessions.clear()
             self._retired_sessions.clear()
-        for desc in self.moriio_wrapper.local_memory_descs:
-            try:
-                self.moriio_engine.deregister_memory(desc)
-            except Exception:
-                logger.exception("MoRIIO fabric: deregister_memory failed during close")
-        self.moriio_wrapper.local_memory_descs.clear()
+        self.moriio_wrapper.deregister_local_buffers()
         self.moriio_wrapper.shutdown()
         self._slot_views.clear()
         self._page_views.clear()

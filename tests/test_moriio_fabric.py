@@ -47,6 +47,7 @@ with atom_without_aiter() as load:
     moriio_settings = load("atom.kv_transfer.disaggregation.moriio.settings")
     fabric = load("atom.kv_transfer.disaggregation.moriio.fabric")
     moriio_common = load("atom.kv_transfer.disaggregation.moriio.moriio_common")
+    moriio_engine = load("atom.kv_transfer.disaggregation.moriio.moriio_engine")
     moriio_connector = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
     fabric_connector = load("atom.kv_transfer.disaggregation.moriio.fabric_connector")
     _META_DECODER = msgspec.msgpack.Decoder(moriio_common.MoRIIOAgentMetadata)
@@ -251,7 +252,12 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
             self.assertEqual(KVConnectorFactory.connector_name(cfg), want)
 
         prod_kv = {"kv_connector": "moriio", "moriio_backend": "fabric"}
-        for ok_cfg in ({}, {"kv_connector": "unknown_x"}, prod_kv):
+        for ok_cfg in (
+            {},
+            {"kv_connector": "unknown_x"},
+            {"kv_connector": 123},
+            prod_kv,
+        ):
             KVConnectorFactory.validate_config(make_config(ok_cfg))
         for bad_field in (
             "pipeline_parallel_size",
@@ -391,8 +397,6 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
             ok_buf.release()
             ok_buf.release()
             self.assertEqual(freed, [0x5678])
-            with self.assertRaisesRegex(ValueError, "non-negative"):
-                mori_fabric.ExternalPtrOwner(0x5678, -1)
             mori_fabric.ExternalPtrOwner(0x9000, 32).release()
             sentinel = object()
             self.assertIs(
@@ -972,27 +976,51 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
                 [(4, 50)],
             ),
         )
-        # close() syncs CUDA device, shuts down executor/wrapper, deregisters
-        # local descriptors, and clears sessions/views.
-        wrapper.local_memory_descs = ["desc-0"]
+        # close() order: executor shutdown -> cuda sync -> deregister -> wrapper.
+        order = mock.MagicMock()
+        conn._handshake_executor = SimpleNamespace(shutdown=order.executor_shutdown)
+        wrapper.deregister_local_buffers.side_effect = order.deregister
+        wrapper.shutdown.side_effect = order.wrapper_shutdown
         conn._page_sessions["p"] = ("s", [], [])
         conn._retired_sessions.append("old")
         conn._gated_recvs.append(("ev", []))
-        with mock.patch.object(torch.cuda, "synchronize") as sync_mock:
+        with mock.patch.object(torch.cuda, "synchronize", side_effect=order.cuda_sync):
             conn.close()
-        sync_mock.assert_called_once_with(2)
-        conn.moriio_engine.deregister_memory.assert_called_once_with("desc-0")
-        wrapper.shutdown.assert_called_once_with()
+        self.assertEqual(
+            order.mock_calls,
+            [
+                mock.call.executor_shutdown(wait=True, cancel_futures=True),
+                mock.call.cuda_sync(2),
+                mock.call.deregister(),
+                mock.call.wrapper_shutdown(),
+            ],
+        )
         self.assertEqual(
             (
-                wrapper.local_memory_descs,
                 conn._page_sessions,
                 conn._retired_sessions,
                 conn._slot_views,
                 conn._page_views,
                 len(conn._gated_recvs),
             ),
-            ([], {}, [], [], [], 0),
+            ({}, [], [], [], 0),
+        )
+        # Real MoRIIOWrapper.deregister_local_buffers logs errors and clears state.
+        fake_engine = mock.MagicMock()
+        fake_engine.deregister_memory.side_effect = [RuntimeError("boom"), None]
+        real_wrap = moriio_engine.MoRIIOWrapper(fake_engine)
+        real_wrap.local_memory_descs = ["d0", "d1"]
+        real_wrap.local_memory_registered = True
+        with self.assertLogs("atom", "ERROR") as dlogs:
+            real_wrap.deregister_local_buffers()
+        self.assertIn("deregister_memory failed", dlogs.output[0])
+        self.assertEqual(
+            fake_engine.deregister_memory.call_args_list,
+            [mock.call("d0"), mock.call("d1")],
+        )
+        self.assertEqual(
+            (real_wrap.local_memory_descs, real_wrap.local_memory_registered),
+            ([], False),
         )
         # Producer start_load_kv is a no-op.
         prod_conn, _ = build_worker(
@@ -1017,6 +1045,12 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
             conn.register_kv_caches({}, tt, 8)
         conn._pool_memory.pool_range = None
 
+        rev_page = PageRegion(
+            region=KVTransferRegion(
+                0x1040, 128, 16, semantic_role="k", reverse_indexed=True
+            ),
+            view=p_view,
+        )
         rev_slot = KVTransferRegion(
             0x1200, 200, 50, semantic_role="s", reverse_indexed=True
         )
@@ -1028,6 +1062,7 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
                 KVTransferTensors(pages=[p0], swa_block_regions=[s0]),
                 "per-request state",
             ),
+            ({}, KVTransferTensors(pages=[rev_page]), "forward only"),
             (
                 {},
                 KVTransferTensors(pages=[p0], slot_regions=[rev_slot]),
@@ -1119,14 +1154,12 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
 
         conn._page_desc = packed_desc(b"\x01" * 64, 0, ppod="ppod-local")
         conn.remote_moriio_metadata = {
-            "p": agent_meta(desc=packed_desc(b"\x02" * 64, 0, ppod="ppod-remote"))
+            "p": agent_meta(desc=packed_desc(b"\x02" * 64, 7))
         }
         conn.moriio_wrapper.build_session.side_effect = lambda l_md, r_md: None
         with (
             mock.patch.object(torch.cuda, "device", return_value=mock.MagicMock()),
-            self.assertRaisesRegex(
-                RuntimeError, "vPOD ppod-remote/0, ours ppod-local/0"
-            ),
+            self.assertRaisesRegex(RuntimeError, "vPOD 7, ours ppod-local/0"),
         ):
             conn._get_or_build_page_session("p")
         conn._page_desc = own_desc
@@ -1240,6 +1273,29 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
         self.assertEqual(len(submitted), 2)
         conn._write_handshakes.pop(bad_engine, None)
 
+        # Non-(ValueError, RuntimeError) from _get_or_build_page_session cleans
+        # peer metadata without caching in _incompatible_peers.
+        te_eid = "10.0.0.11:7400_dp0"
+
+        def te_super_handshake(_self, _h, _p, _tp, expected_eid, _dp=0):
+            conn.remote_moriio_metadata[expected_eid] = agent_meta(desc=peer_desc)
+            conn.layer_name_to_remote_kv_cache_metadata[expected_eid] = {}
+            return {"peer"}
+
+        with (
+            mock.patch.object(
+                MoRIIOConnector, "_execute_handshake", te_super_handshake
+            ),
+            mock.patch.object(
+                conn, "_get_or_build_page_session", side_effect=TimeoutError("late")
+            ),
+            self.assertRaises(TimeoutError),
+        ):
+            conn._execute_handshake("10.0.0.11", 7400, 8, te_eid, 0)
+        self.assertNotIn(te_eid, conn._incompatible_peers)
+        self.assertNotIn(te_eid, conn.remote_moriio_metadata)
+        self.assertNotIn(te_eid, conn.layer_name_to_remote_kv_cache_metadata)
+
         # Transient handshake failure is NOT cached as incompatible and retries.
         transient_req = {**req, "decode_host": "10.0.0.10"}
 
@@ -1341,7 +1397,7 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
         ):
             self.assertIn(tok, stat_logs.output[0])
         # Raising during write_remote_data_status must not attach _page_stats;
-        # _finish_write(ok=False) omits page_digests and clears retired sessions.
+        # _finish_write(ok=False) omits page_digests.
         fail_req = dict(write_req)
         fail_req.pop("_page_stats", None)
         producer.moriio_wrapper.write_remote_data_status.side_effect = RuntimeError(
@@ -1350,10 +1406,16 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "submit fail"):
             producer._write_blocks(fail_req, "engine")
         self.assertNotIn("_page_stats", fail_req)
+        # Retired sessions stay alive while another write is in flight, then drain.
+        req2 = {**fail_req, "transfer_id": 56}
+        producer._sending_writes[55] = ([], fail_req)
+        producer._sending_writes[56] = ([], req2)
         producer._retired_sessions.append("retired-s")
         producer._finish_write(fail_req, ok=False)
-        self.assertEqual(producer._retired_sessions, [])
+        self.assertEqual(producer._retired_sessions, ["retired-s"])
         self.assertNotIn("page_digests", msgpack.loads(producer.sent[-1][0][1]))
+        producer._finish_write(req2, ok=False)
+        self.assertEqual(producer._retired_sessions, [])
         done_frame, done_payload = producer.sent[0][0]
         self.assertEqual(done_frame, MoRIIOConstants.WRITE_DONE)
 

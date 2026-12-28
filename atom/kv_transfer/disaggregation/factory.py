@@ -418,11 +418,11 @@ class KVConnectorFactory:
         if not isinstance(kv_cfg, dict) or not kv_cfg:
             return
         raw = kv_cfg.get("kv_connector", _DEFAULT_BACKEND)
-        if isinstance(raw, str) and raw.strip().casefold() in cls._internal:
-            cls.canonical_name(raw)
         try:
             cls.canonical_name(raw)
         except ValueError:
+            if isinstance(raw, str) and raw.strip().casefold() in cls._internal:
+                raise
             return
         for name, leaf_config in cls.leaf_connectors(config) or ():
             target = cls._validators.get(name)

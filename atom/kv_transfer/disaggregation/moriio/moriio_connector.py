@@ -543,24 +543,19 @@ class MoRIIOConnector(KVConnectorBase):
         self,
         engine_id: EngineId,
         local: list[_Region],
-        remote_meta: MoRIIOAgentMetadata | None = None,
+        remote_meta: MoRIIOAgentMetadata,
     ) -> list[_Region]:
         """The peer's regions, checked against ``local``."""
-        meta = (
-            remote_meta
-            if remote_meta is not None
-            else self.remote_moriio_metadata[engine_id]
-        )
-        if not meta.region_layout:
+        if not remote_meta.region_layout:
             raise ValueError(
                 f"{engine_id} registered per-layer KV caches but this rank "
                 "registered transfer regions; P and D must run the same model"
             )
-        remote = [_Region.from_layout(e) for e in json.loads(meta.region_layout)]
+        remote = [_Region.from_layout(e) for e in json.loads(remote_meta.region_layout)]
         if [r.shape() for r in remote] != [r.shape() for r in local]:
             raise ValueError(
                 f"transfer regions differ from {engine_id}: local "
-                f"{[r.layout() for r in local]} vs remote {meta.region_layout}"
+                f"{[r.layout() for r in local]} vs remote {remote_meta.region_layout}"
             )
         return remote
 
@@ -601,7 +596,9 @@ class MoRIIOConnector(KVConnectorBase):
         src = [int(b) for b in request["src_block_ids"]]
         src_slot = int(request.get("src_slot_index", -1))
         dst_slot = int(request.get("dst_slot_index", -1))
-        remote = self._remote_regions(engine_id, self._regions)
+        remote = self._remote_regions(
+            engine_id, self._regions, self.remote_moriio_metadata[engine_id]
+        )
         plan: list[tuple[Any, list[int], list[int], list[int]]] = []
         for ri, (local, peer) in enumerate(zip(self._regions, remote)):
             if local.kind == "page":

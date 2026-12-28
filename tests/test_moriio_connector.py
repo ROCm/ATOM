@@ -608,8 +608,11 @@ class RegionPlanTest(unittest.TestCase):
 
     def test_rejects_a_different_region_unit(self):
         other = self.Region("page.0.kv", "page", 0, 80, 20, False, 40)
+        conn = self.make([other, self.local[1]])
         with self.assertRaises(ValueError):
-            self.make([other, self.local[1]])._remote_regions("decode", self.local)
+            conn._remote_regions(
+                "decode", self.local, conn.remote_moriio_metadata["decode"]
+            )
 
     def test_of_keeps_each_unit_inside_one_chunk(self):
         import types

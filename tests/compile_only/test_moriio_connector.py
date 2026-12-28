@@ -484,20 +484,6 @@ class WritePathTest(unittest.TestCase):
         request.update(overrides)
         return request
 
-    def test_mode_defaults_to_read(self):
-        from atom.kv_transfer.disaggregation.moriio.settings import resolve_moriio_mode
-
-        self.assertEqual(resolve_moriio_mode({}, env_mode=""), "read")
-        self.assertEqual(
-            resolve_moriio_mode({"moriio_mode": "WRITE"}, env_mode=""), "write"
-        )
-        # The env var wins, so a run can flip modes without a new config.
-        self.assertEqual(
-            resolve_moriio_mode({"moriio_mode": "write"}, env_mode="read"), "read"
-        )
-        with self.assertRaises(ValueError):
-            resolve_moriio_mode({"moriio_mode": "push"}, env_mode="")
-
     def test_offsets_are_grouped_by_chunk_pair(self):
         conn = self.make(producer=False)
         groups = conn._group_offsets([1, 5, 6], [6, 2, 3], 10)

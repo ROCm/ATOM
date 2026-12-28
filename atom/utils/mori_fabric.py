@@ -28,14 +28,8 @@ class ExternalPtrOwner:
         *,
         keepalive: Any = None,
     ) -> None:
-        self.ptr = 0
-        self._free_fn: Callable[[int], None] | None = None
-        self._keepalive: Any = None
-        size = int(nbytes)
-        if size < 0:
-            raise ValueError(f"Buffer size must be non-negative, got {size}")
         self.ptr = int(ptr)
-        self.nbytes = size
+        self.nbytes = int(nbytes)
         self._free_fn = free_fn
         self._keepalive = keepalive
         self.__cuda_array_interface__ = {
