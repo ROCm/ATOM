@@ -3888,12 +3888,28 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         self._decode_topk_groups = frozenset(groups)
         logger.info(
             "FP4 decode index rows are scored and selected with no logits: %d a "
-            "request, steps of up to %d rows and %d requests",
+            "request, steps of up to %d rows and %d requests%s",
             next_n,
             decode_topk_fp4.MAX_ROWS,
             decode_topk_fp4.MAX_REQUESTS,
+            (
+                "; not those the model's mono kernels serve (ATOM_MONO_ENABLE=1)"
+                if self._has_mono_decode()
+                else ""
+            ),
         )
         return decode_topk_fp4
+
+    def _has_mono_decode(self) -> bool:
+        """Whether mono kernels may be bound to the model, which happens after this
+        builder is made: a decode step they serve selects in them and makes none of the
+        launches of the indexer's own forward."""
+        from atom.models.registry import mono_decode_installers
+
+        archs = getattr(self.model_runner.config.hf_config, "architectures", None)
+        return (
+            envs.ATOM_MONO_ENABLE and bool(archs) and archs[0] in mono_decode_installers
+        )
 
     def _decode_topk_capacity(self, next_n: int) -> int:
         """fp32 elements the launches of `decode_topk_fp4` work in for the largest step

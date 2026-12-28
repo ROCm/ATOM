@@ -2009,8 +2009,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # are written (index_stream/decode_topk_fp4.py): three launches a layer, recorded
     # with the step, before AITER's scorer and ATOM_INDEX_TOPK_BYLEN, which keep what
     # it does not take. For requests of equally many rows, 8 at most, and steps of at
-    # most 128 rows. Ids as ATOM_INDEX_SCORE_TOPK_PREFILL's on an FP4 index: exact but
-    # for keys that close to the cut, in no order. gfx950 with 256 CUs; off by default.
+    # most 128 rows; not for a step that mono kernels serve (ATOM_MONO_ENABLE). Ids as
+    # ATOM_INDEX_SCORE_TOPK_PREFILL's on an FP4 index: exact but for keys that close to
+    # the cut, in no order. gfx950 with 256 CUs; off by default.
     "ATOM_INDEX_SCORE_TOPK_DECODE": lambda: (
         os.getenv("ATOM_INDEX_SCORE_TOPK_DECODE", "0") == "1"
     ),

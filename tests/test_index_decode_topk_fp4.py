@@ -102,20 +102,23 @@ def server(mods, monkeypatch):
     )
     score._say_refused.cache_clear()
 
-    def switch(on, budget_mb=2048):
+    def switch(on, budget_mb=2048, mono=False):
         env = SimpleNamespace(
             ATOM_INDEX_SCORE_TOPK_DECODE=on,
             ATOM_INDEX_SCORE_TOPK_PREFILL=False,
             ATOM_INDEX_TOPK_BYLEN=False,
             ATOM_INDEX_TOPK_SAMPLED=False,
+            ATOM_MONO_ENABLE=mono,
             ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB=budget_mb,
         )
         for module in (score, forward, mods.aiter_mla, mods.chunk):
             monkeypatch.setattr(module, "envs", env)
         installed.clear()
 
-    def build(on=True, *, block=128, next_n=GROUP, budget_mb=2048, **change):
-        switch(on, budget_mb)
+    def build(
+        on=True, *, block=128, next_n=GROUP, budget_mb=2048, mono=False, **change
+    ):
+        switch(on, budget_mb, mono)
         return reference.decode_builder(
             mods.aiter_mla,
             mods.chunk,
@@ -558,3 +561,24 @@ def test_kernels_are_loaded_for_the_rows_of_the_target_and_an_mtp_draft(server, 
     assert sorted(server.installed) == [1, GROUP]
     one = server.step(builder, (3000, 5), next_n=1)
     assert one.metadata.index_rows.launches[0].next_n == 1 and taken(server) == [2]
+
+
+@pytest.mark.parametrize(
+    "mono, arch, first",
+    [
+        (True, "GlmMoeDsaForCausalLM", True),
+        (True, "KimiK3ForConditionalGeneration", True),
+        (True, "DeepseekV32ForCausalLM", False),  # no mono kernels for it
+        (False, "GlmMoeDsaForCausalLM", False),
+    ],
+)
+def test_the_start_line_does_not_promise_a_mono_kernels_steps(
+    server, caplog, mono, arch, first
+):
+    """They are bound to the model after its builder is made. A step they serve selects
+    in them, and none of the launches is made."""
+    hf_config = SimpleNamespace(index_head_dim=128, architectures=[arch])
+    with caplog.at_level("INFO", logger="atom"):
+        server.build(mono=mono, hf_config=hf_config)
+    assert "scored and selected with no logits: 7 a request" in caplog.text
+    assert ("not those the model's mono kernels serve" in caplog.text) == first
