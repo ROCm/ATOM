@@ -180,6 +180,8 @@ class EngineCore:
     # loop does not (the P/D and PP cores) gets none, nor the KV progress
     # doorbell only a hook consumes.
     runs_step_hooks = True
+    # Whether its runner sums a PP stage's metrics, which its metrics push writes.
+    has_pp_stage_metrics = False
     # The KV progress doorbell's channel this engine serves its workers
     # (`progress_doorbell.serve`), closed by `exit`; None: it serves none.
     kv_progress_doorbell: progress_doorbell.DoorbellChannel | None = None
@@ -367,9 +369,7 @@ class EngineCore:
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
 
-        self._init_utility_handler(
-            runner_capabilities, config.pipeline_parallel_size > 1
-        )
+        self._init_utility_handler(runner_capabilities)
 
         # KV cache allocated, graphs captured, BlockPool built: everything this
         # process holds for its lifetime exists, and the next thing is traffic.
@@ -439,14 +439,14 @@ class EngineCore:
         maybe_attach_gc_debug_callback(name)
         install_gc_pause_metrics(name)
 
-    def _init_utility_handler(self, runner_capabilities, has_pp_stage_metrics=False):
+    def _init_utility_handler(self, runner_capabilities):
         self.utility_handler = EngineUtilityHandler(
             self.runner_mgr,
             self.output_queue,
             label=self.label,
             scheduler=self.scheduler,
             runner_capabilities=runner_capabilities,
-            has_pp_stage_metrics=has_pp_stage_metrics,
+            has_pp_stage_metrics=self.has_pp_stage_metrics,
         )
 
     def _send_ready_signal(self):

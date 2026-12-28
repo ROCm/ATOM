@@ -4159,7 +4159,7 @@ class Scheduler:
                 "other"
                 if heads_left <= 0
                 else self._loop_exit_reason(
-                    delayer_allows and not tiny_resume_only,
+                    (delayer_allows and not tiny_resume_only) or no_prefill_only,
                     num_seqs_prefill,
                     num_batched_tokens,
                     prefill_budget,
@@ -4468,14 +4468,14 @@ class Scheduler:
 
     def _loop_exit_reason(
         self,
-        allows_prefill: bool,
+        looks_at_heads: bool,
         num_seqs_prefill: int,
         num_batched_tokens: int,
         prefill_budget: int,
     ) -> str:
         """The Phase 2 loop condition that ended admission with requests left,
         checked in the loop's order (`_passed_delay` is not asked twice)."""
-        if not allows_prefill:
+        if not looks_at_heads:
             return "prefill_delay"
         if num_seqs_prefill >= self.max_num_seqs:
             return "max_num_seqs"

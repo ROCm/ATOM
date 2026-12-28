@@ -355,6 +355,43 @@ def test_the_shortest_first_order_stops_at_full_seats(monkeypatch):
     assert _stops(registry) == {"max_num_seqs": 1}
 
 
+def test_a_declined_lookup_detach_stops_admission_as_other(monkeypatch):
+    sched, registry = _sched()
+    connector = _Connector()
+    connector.detach_lookup = lambda seq, tokens: False
+    sched.kv_connector = connector
+    probe = sched._admission_probe
+    monkeypatch.setattr(sched, "_admission_probe", lambda seq: (*probe(seq)[:2], True))
+    monkeypatch.setattr(sched, "_decline_lookup_detach", lambda seq: None)
+    seq = _seq(8)
+    sched.add(seq)
+    sched.schedule()
+    assert seq in sched.waiting
+    assert _stops(registry) == {"other": 1}
+
+
+def test_a_failed_disown_stops_admission_as_other(monkeypatch):
+    sched, registry = _sched()
+    allocate = sched._allocate_admitted_prefill
+
+    def allocate_at_a_joint_boundary(seq, *args):
+        allocated = allocate(seq, *args)
+        seq.offload_joint.boundary_tokens = 4
+        return allocated
+
+    monkeypatch.setattr(
+        sched, "_allocate_admitted_prefill", allocate_at_a_joint_boundary
+    )
+    bm = sched.block_manager
+    monkeypatch.setattr(bm, "retreat_joint_to_hbm", lambda seq: False)
+    monkeypatch.setattr(bm, "disown_claimed_prefix", lambda seq: False)
+    seq = _seq(8)
+    sched.add(seq)
+    sched.schedule()
+    assert seq in sched.waiting
+    assert _stops(registry) == {"other": 1}
+
+
 def test_a_failed_take_back_stops_admission_as_other(monkeypatch):
     sched, registry = _sched()
     monkeypatch.setattr(
@@ -414,6 +451,15 @@ def test_a_pass_that_sets_every_waiter_aside_charges_its_gate(clock, monkeypatch
     assert seq in sched.waiting
     assert _stops(registry) == {"inflight_prefix_wait": 2}
     assert _gates(registry) == {"inflight_prefix_wait": 2.0}
+
+
+def test_a_running_producers_prefix_sets_a_waiter_aside(monkeypatch):
+    sched, registry = _sched()
+    sched._local_prefill_coalescing = True
+    monkeypatch.setattr(sched, "_wait_for_inflight_prefix", lambda seq, cached: True)
+    sched.add(_seq(8))
+    sched.schedule()
+    assert _stops(registry) == {"inflight_prefix_wait": 1}
 
 
 def test_an_unanswered_tier_lookup_sets_a_waiter_aside(monkeypatch):
@@ -549,6 +595,34 @@ def test_a_held_tick_that_admits_only_receives_is_prefill_delay(monkeypatch):
     sched.add(_seq(8))
     sched.schedule()
     assert _stops(registry) == {"prefill_delay": 1}
+
+
+def _hold_prefill(sched, monkeypatch):
+    """A tick the delayer holds, where a receive may still be admitted."""
+    sched.kv_connector = _Connector()
+    sched.kv_connector.runs_no_prefill = lambda seq: True
+    held = SimpleNamespace(allow=False, prefillable_ranks=1)
+    monkeypatch.setattr("atom.model_engine.scheduler.PrefillDecision", lambda **k: held)
+
+
+def test_a_receive_with_nothing_to_load_on_a_held_tick_is_prefill_delay(monkeypatch):
+    sched, registry = _sched()
+    _hold_prefill(sched, monkeypatch)
+    monkeypatch.setattr(
+        sched, "_query_connector_prefill_match", lambda seq, skip: False
+    )
+    sched.add(_seq(8))
+    sched.schedule()
+    assert _stops(registry) == {"prefill_delay": 1}
+
+
+def test_a_held_tick_without_budget_for_a_receive_is_decode_reserve(monkeypatch):
+    sched, registry = _sched(enable_mixed_prefill_decode=True)
+    _hold_prefill(sched, monkeypatch)
+    monkeypatch.setattr(sched, "_budget_for_decodes", lambda *a, **k: 0)
+    sched.add(_seq(8))
+    sched.schedule()
+    assert _stops(registry) == {"decode_reserve": 1}
 
 
 def test_a_drain_holds_a_waiter_back_at_no_gate(clock):

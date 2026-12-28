@@ -48,6 +48,7 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
 class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
+    has_pp_stage_metrics = True
     _pending_wake: tuple[str, tuple[str, ...]] | None = None
 
     def __init__(self, config, input_address, output_address):

@@ -198,14 +198,15 @@ includes the work between two passes, such as a forward). A held or idle
 engine, and one that ends its waiting requests outside a pass, charges no gate
 for that time; an idle DP rank whose blocked request still waits keeps its
 gates. Stops and seconds are summed in the scheduler and written at most once
-a second, and at once when no gate is charged: up to 1 s can be unflushed at
-a scrape.
+a second, and at once when no gate is charged. A scrape can miss up to the last
+second of them, and an idle DP rank's blocked request adds nothing until that
+rank's next pass.
 
 Only the base `Scheduler` exports these series, every reason from zero. The
 disaggregated `PrefillScheduler` and `DecodeScheduler` run their own loops and
 export none; a PP stage past the head exports zeros, as only the head admits.
-Each pass costs a few assignments, up to two scans of `waiting` to its first
-waiting request (longer on a decode with parked loads ahead of it).
+Each pass costs a few assignments and one scan of `waiting` to its first waiting
+request (longer on a decode with parked loads ahead of it).
 
 ### GPU forward timing
 

@@ -5,6 +5,7 @@
 device events: host parts split a stage's forward, device parts are read only
 once complete, loop parts split a downstream engine loop's wall time."""
 
+import functools
 import inspect
 import logging
 import math
@@ -197,6 +198,31 @@ def test_the_runners_poll_reads_the_last_forwards_device_parts():
     runner = SimpleNamespace(gpu_forward_metrics=None, pp_stage_metrics=metrics)
     runner_module.ModelRunner.poll_forward_metrics(runner)
     assert values(registry)["gpu_forward"] == 2.0
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_a_runner_installs_its_stages_metrics(monkeypatch, pp_size):
+    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "0")
+    built = functools.partial(PPStageMetrics.for_runner, registry=CollectorRegistry())
+    monkeypatch.setattr(
+        runner_module, "PPStageMetrics", SimpleNamespace(for_runner=built)
+    )
+    runner = SimpleNamespace(rank=0)
+    runner_module.ModelRunner._init_forward_metrics(runner, _config(pp_size))
+    assert isinstance(runner.pp_stage_metrics, PPStageMetrics) == (pp_size > 1)
+
+
+@pytest.mark.parametrize("is_pp", [False, True])
+def test_a_pp_stages_metrics_push_polls_its_runner(monkeypatch, is_pp):
+    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "0")
+    core = pp_core_module.PPEngineCoreProc
+    core = object.__new__(core if is_pp else core.__bases__[0])
+    calls = []
+    core.runner_mgr = SimpleNamespace(call_func=calls.append)
+    core.output_queue, core.label, core.scheduler = None, "pp", None
+    core._init_utility_handler({})
+    core.utility_handler.push_metrics(scheduler_metrics=False)
+    assert calls == ["poll_forward_metrics"] * is_pp
 
 
 @pytest.mark.parametrize("pp_rank", [0, 1])

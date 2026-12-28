@@ -1396,6 +1396,9 @@ class ModelRunner:
                     self.drafter.model, fullgraph=True, backend="eager"
                 )
 
+        self._init_forward_metrics(config)
+
+    def _init_forward_metrics(self, config: Config) -> None:
         # Install after initialization warmup, which is not request traffic.
         # Graph capture runs later via RPC and bypasses run_model, so its
         # timing decorator does not run during capture.
