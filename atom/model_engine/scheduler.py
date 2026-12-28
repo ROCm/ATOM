@@ -4976,9 +4976,9 @@ class Scheduler:
 
     def _schedule_first_decode_after_remote_kv(self, seq: Sequence) -> None:
         """P/D path: a remote prefill completed, so schedule first decode."""
-        if tracepoints.ON:  # b: this decode's own prefix hit << 32 | prompt tokens
-            hit = seq.num_cached_tokens << 32 | seq.num_prompt_tokens
-            tracepoints.note(tracepoints.D_LANDED, seq.id, hit)
+        if tracepoints.ON:  # b: this decode's own kept prefix << 32 | prompt tokens
+            kept = seq.num_cached_tokens << 32 | seq.num_prompt_tokens
+            tracepoints.note(tracepoints.D_LANDED, seq.id, kept)
         # num_cached_tokens still describes this consumer's pre-existing prefix.
         # Received suffix blocks and the producer's inherited API hit are not
         # local hits. Record before appending the producer's first output token.

@@ -25,13 +25,13 @@ chunked or early handoff the string the request came with.
 
 Kinds (readers store the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
-  REQ_ADMIT      EngineCore: seq.id, num_tokens - num_cached_tokens (allocated):
-                 the tokens above its HBM prefix hit, or above the chunk floor
-                 below it that a joint offload load starts from. Not the tokens
-                 its forwards compute: a P/D receive or an offload load brings
-                 some in, and a replayed hit or a refused load recomputes some
-                 or all of the hit. Noted again when an admission is taken back or the
-                 request preempted: the last one ran
+  REQ_ADMIT      EngineCore: seq.id, num_tokens - num_cached_tokens, noted once
+                 the blocks are allocated: the tokens past the cached prefix the
+                 allocation kept, which can be shorter than the HBM hit. Not the
+                 tokens its forwards compute: a P/D receive or an offload load
+                 brings some in, and a replay or a refused load recomputes some
+                 or all of that prefix. Noted again when an admission is taken
+                 back or the request preempted: the last one ran
   PP_BATCH       P head: batch seq, rows (before the metadata goes to the stages)
   PP_STAGE_RECV  P stage k: batch seq, k
   PP_STAGE_DONE  P stage k: batch seq (its forward RPC answered: the forward is
@@ -45,7 +45,8 @@ Kinds (readers store the number: never renumber one). a, b:
                  took it)
   PD_DONE        P stage / pd-send: xfer key, ctp << 32 | ok (written, write-done
                  sent)
-  D_LANDED       D: seq.id, own prefix hit tokens << 32 | prompt tokens
+  D_LANDED       D: seq.id, num_cached_tokens << 32 | prompt tokens (the cached
+                 prefix of its own that the receive's allocation kept)
   D_FIRST        EngineCore: seq.id (first token; on the P head: the prefill's)
   PD_HANDOFF     P head: seq.id, xfer key (prefill done, handoff params built)
   D_RECV         D: xfer key, seq.id (blocks allocated for the receive; again
