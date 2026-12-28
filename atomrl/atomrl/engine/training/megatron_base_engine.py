@@ -38,7 +38,7 @@ from atomrl.engine.training.base_engine import BaseEngine
 from atomrl.engine.training.bridges.gpt import GPTDims
 from atomrl.engine.training.packing import (
     sampled_token_log_softmax,
-    sampled_vocab_is_masked,
+    sampled_vocab_mask_from,
     selected_log_probs,
 )
 
@@ -581,10 +581,15 @@ class MegatronBaseEngine(BaseEngine):
         targets: torch.Tensor,
         want_entropy: bool,
         temperature: float = 1.0,
+        owned: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """No-grad per-token log-prob (+ optional entropy) of ``softmax(logits / T)``,
         chunked over the sequence. Takes the model's bf16 logits: each ``[chunk, V]``
-        slice is upcast to fp32 and temperature-scaled here, so no full fp32 copy."""
+        slice is upcast to fp32 and temperature-scaled here, so no full fp32 copy.
+
+        ``owned``: ``logits`` is a private buffer the caller is done with, so a
+        masked run may blank the padded tail in it instead of cloning each chunk.
+        Without it, fp32 logits are the caller's own and are never written."""
         cs = (
             self._logprob_chunk_size
             if (self._logprob_chunk_size and self._logprob_chunk_size > 0)
@@ -602,14 +607,16 @@ class MegatronBaseEngine(BaseEngine):
             lsm = sampled_token_log_softmax(
                 chunk.float(),
                 temperature=temperature,
-                owned=chunk.dtype != torch.float32,
+                owned=owned or chunk.dtype != torch.float32,
             )
             lps.append(lsm.gather(-1, targets[s : s + cs].view(-1, 1)).squeeze(-1))
             if want_entropy:
                 term = lsm.exp().mul_(lsm)
-                if sampled_vocab_is_masked(lsm.shape[-1]):
+                mask_from = sampled_vocab_mask_from(lsm.shape[-1])
+                if mask_from:
                     # A blanked column has probability 0: its 0 * -inf is 0.
-                    term.nan_to_num_(nan=0.0)
+                    # Only those columns, so a NaN logit elsewhere still shows.
+                    term[..., mask_from:] = 0.0
                 ents.append(-term.sum(-1))
         lp = torch.cat(lps, dim=0)
         ent = torch.cat(ents, dim=0) if want_entropy else None

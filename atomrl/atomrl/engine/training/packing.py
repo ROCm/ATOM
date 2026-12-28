@@ -346,9 +346,9 @@ def sampled_token_log_softmax(
     return F.log_softmax(values, dim=-1)
 
 
-def sampled_vocab_is_masked(logits_width: int) -> bool:
-    """Whether scoring over ``logits_width`` columns blanks a padded tail."""
-    return _sampled_logprob_settings(logits_width)[2]
+def sampled_vocab_mask_from(logits_width: int) -> int:
+    """First blanked column when scoring over ``logits_width`` columns, else 0."""
+    return _sampled_logprob_settings(logits_width)[1]
 
 
 def sampled_token_log_probs(

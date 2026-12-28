@@ -652,3 +652,50 @@ def test_megatron_no_grad_entropy_is_unchanged_without_a_mask(monkeypatch):
         torch.testing.assert_close(ent, -(lsm.exp() * lsm).sum(-1))
     finally:
         packing.reset_env_cache()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("owned", [False, True])
+def test_megatron_no_grad_masked_scoring_and_the_callers_logits(
+    monkeypatch, dtype, owned
+):
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+
+    monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+    packing.reset_env_cache()
+    try:
+        torch.manual_seed(0)
+        logits = torch.randn(4, 8).to(dtype)
+        ids = torch.tensor([0, 1, 2, 4])
+        scored = logits.clone() if owned else logits
+        before = logits.clone()
+        engine = SimpleNamespace(_logprob_chunk_size=3)
+        lp, ent = MegatronBaseEngine._logprob_entropy_nograd(
+            engine, scored, ids, True, owned=owned
+        )
+        lsm = torch.log_softmax(logits[:, :5].float(), -1)
+        torch.testing.assert_close(lp, lsm.gather(-1, ids[:, None])[:, 0])
+        torch.testing.assert_close(ent, -(lsm.exp() * lsm).sum(-1))
+        if not owned:
+            # Neither the model's bf16 logits nor fp32 train-step logits saved
+            # for backward may be written.
+            assert torch.equal(logits, before)
+    finally:
+        packing.reset_env_cache()
+
+
+def test_megatron_no_grad_masked_entropy_still_shows_a_nan_logit(monkeypatch):
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+
+    monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+    packing.reset_env_cache()
+    try:
+        logits = torch.randn(2, 8)
+        logits[1, 2] = float("nan")
+        engine = SimpleNamespace(_logprob_chunk_size=0)
+        _, ent = MegatronBaseEngine._logprob_entropy_nograd(
+            engine, logits, torch.tensor([0, 1]), True
+        )
+        assert torch.isfinite(ent[0]) and torch.isnan(ent[1])
+    finally:
+        packing.reset_env_cache()

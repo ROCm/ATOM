@@ -4770,8 +4770,9 @@ class RLTrainer:
         """Per-token log-probs, one sequence row at a time and each row chunked.
 
         The fp32 workspace is a few thousand rows of the vocabulary at a time,
-        never a whole batch (a row of up to 4096 tokens is one chunk). Scores over the vocabulary rollout sampled
-        from (the full one when the rollout did not blank a padded tail).
+        never a whole batch (a row of up to 4096 tokens is one chunk). Scores
+        over the vocabulary rollout sampled from (the full one when the rollout
+        did not blank a padded tail).
         """
         from atomrl.engine.training.packing import chunked_sampled_token_log_probs
 
