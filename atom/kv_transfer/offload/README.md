@@ -589,7 +589,10 @@ reverse).
   model and layout on one Store master share the namespace too, and nothing
   detects that. `ATOM_STATE_TIER_DROP_SUPERSEDED_S` is another rule for the same
   images, later and for fewer of them (the switch table has it); an engine
-  refuses to start with both. A request that waits for KV
+  refuses to start with both. The lookups' own leases stand in that rule's way:
+  they cover every image of a prompt, superseded ones included, and a leased
+  object is not removed. `ATOM_STATE_TIER_DROP_RETRY_S` keeps those images out
+  of the lookups and asks again for a refused one. A request that waits for KV
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
@@ -1814,6 +1817,7 @@ Connector-specific tuning (env):
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
 | `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. Not together with `ATOM_STATE_TIER_DROP_SUPERSEDED_S`. |
 | `ATOM_STATE_TIER_DROP_SUPERSEDED_S` | -1 (off) | Mooncake Store state tier only: another rule for the same images. A prompt-end image is removed (non-force) this many seconds after a turn resumed from its successor, not once the successor is stored; an image resumed from more than once, or placed by a ladder or demand rung, stays. It counts only this engine's resumes too: for a namespace one engine uses. The engine refuses to start with both rules. |
+| `ATOM_STATE_TIER_DROP_RETRY_S` | -1 (off) | With `ATOM_STATE_TIER_DROP_SUPERSEDED_S` only: no lookup asks for (and so leases) a superseded image, and a part the Store refuses to remove is asked for again after this many seconds, four times in all, never forced. A little above the Store's read lease: `11`. Off, a refused image stays until eviction. |
 | `ATOM_STORE_SAVE_SIDE_STREAM` | 0 | KV stores only: a save's in-place packs run on a stream of the save thread's own once their pass is done, instead of behind every pass launched since on the forward's stream; a finished request gives its blocks and its state slot back that much sooner. The staging tables of saves and loads (8 bytes for each KiB moved) are then also uploaded on a stream of their own, so a long load does not hold the launch of the next pass. The loads' unpacks stay on the forward's stream, whose order protects what they write over. Not for a server whose forward runs persistent kernels (MiniMax-M3's and DeepSeek-V4.1's mono decode). |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 

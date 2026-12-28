@@ -350,6 +350,94 @@ class TestSupersededImages:
         assert len(s._ends) == len(s._resumes) == 8
         assert len(s._predecessor) <= 8
 
+    # ``retire``: ATOM_STATE_TIER_DROP_RETRY_S
+
+    def test_a_superseded_image_leaves_the_lookups_before_the_tier(self, clock):
+        s, off = so.SupersededImages(15.0, retire=True), so.SupersededImages(15.0)
+        for rule in (s, off):
+            self._conversation(rule, 1, 2)
+        assert not s.retired  # 1 is what the next turn may still fall back to
+        assert not s.resumed(2) and not off.resumed(2)
+        # From now on the next turns' lookups would only renew its lease.
+        assert 1 in s.retired and not off.retired
+        clock[0] += 15
+        assert s.take_due() == off.take_due() == [1]
+        # Gone or not: what an earlier lookup found of it is not to be believed.
+        assert 1 in s.retired and not off.retired
+
+    @pytest.mark.parametrize("use", ["resumed", "ended", "storing"])
+    def test_an_image_used_again_in_the_delay_is_live(self, clock, use):
+        s = so.SupersededImages(15.0, retire=True)
+        self._conversation(s, 1, 2, 3)
+        assert 1 in s.retired
+        assert not {
+            "resumed": lambda: s.resumed(1),
+            "ended": lambda: s.ended(1, -1),
+            "storing": lambda: s.storing(1),
+        }[use]()
+        assert 1 not in s.retired
+        clock[0] += 60
+        assert s.take_due() == []
+
+    @pytest.mark.parametrize("use", ["resumed", "ended"])
+    def test_an_image_on_its_way_out_needs_another_store(self, clock, use):
+        s = so.SupersededImages(15.0, retire=True)
+        self._conversation(s, 1, 2, 3)
+        clock[0] += 15
+        assert s.take_due() == [1]
+        # A worker may have removed its part already: using HBM's copy does not
+        # bring the tier's back, a store does, once all of it has landed.
+        assert s.resumed(1) if use == "resumed" else s.ended(1, -1)
+        assert 1 in s.retired
+        s.storing(1)
+        assert 1 in s.retired and not s.resumed(1), "one store is enough"
+        assert s.stored(1) and 1 not in s.retired
+
+    def test_a_shared_image_is_not_retired(self, clock):
+        s = so.SupersededImages(0.0, retire=True)
+        s.ended(1, -1)
+        s.resumed(1)  # a branch
+        self._conversation(s, 1, 2, 3)
+        assert not s.retired and s.take_due() == []
+
+    def test_the_retired_table_is_bounded(self, clock, monkeypatch):
+        monkeypatch.setattr(so.SupersededImages, "CAP", 8)
+        s = so.SupersededImages(1e9, retire=True)
+        self._conversation(s, *range(1, 100))
+        assert list(s.retired) == list(range(90, 98))
+
+
+def test_a_store_that_lands_behind_its_removal_is_not_indexed():
+    """The report of a store the workers ran before the removal: they have the
+    image no more."""
+    idx = StateOffloadIndex()
+    idx.superseded = s = so.SupersededImages(0.0, retire=True)
+    connector = SimpleNamespace(enqueue_state_drops=lambda hashes: True)
+    s.storing(1)
+    s.ended(1, -1), s.resumed(1), s.ended(2, 1), s.resumed(2)
+    idx.publish_drops(connector)
+    idx.note_stored(1)
+    assert 1 not in idx.hashes and 1 in s.retired
+    s.storing(1)  # handed out behind the removal
+    idx.note_stored(1)
+    assert 1 in idx.hashes and 1 not in s.retired
+
+
+@pytest.mark.parametrize(
+    ("rule", "retry", "want"),
+    [(None, None, -1.0), ("15", None, -1.0), ("15", "11", 11.0), (None, "11", -1.0)],
+)
+def test_a_removal_is_retried_only_under_its_rule(monkeypatch, rule, retry, want):
+    for name, value in (
+        ("ATOM_STATE_TIER_DROP_SUPERSEDED_S", rule),
+        ("ATOM_STATE_TIER_DROP_RETRY_S", retry),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert so.state_drop_retry_s() == want
+
 
 def test_due_images_go_to_the_connector_and_leave_the_index(monkeypatch):
     idx = StateOffloadIndex()

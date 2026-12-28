@@ -819,6 +819,13 @@ class PageUnitCheckpointStore:
                 self._offload_ready.popleft()
                 self.offload_nominations_dropped += 1
 
+    def offload_again(self, prefix_hash: int) -> None:
+        """Nominate the READY image of `prefix_hash` once more: requests use it
+        again while the tier is losing its copy."""
+        checkpoint_id = self.lookup(prefix_hash)
+        if checkpoint_id >= 0:
+            self._queue_offload_store(checkpoint_id, self.records[checkpoint_id])
+
     @property
     def store_backlog(self) -> deque:
         """Nominations waiting for an in-flight slot. A gauge for the log."""
@@ -1492,8 +1499,8 @@ class PagedStateCheckpointCoordinator:
         predecessor = self.store.take_predecessor(h)
         if predecessor not in (-1, h) and self.store.demote(predecessor):
             self.checkpoints_demoted += 1
-        if self.superseded is not None:
-            self.superseded.resumed(h)
+        if self.superseded is not None and self.superseded.resumed(h):
+            self.store.offload_again(h)
         return True
 
     def resume_from_tier(self, h: int, seq: Sequence) -> None:
@@ -1516,9 +1523,13 @@ class PagedStateCheckpointCoordinator:
         """
         resumed = self._resumed_from.pop(id(seq), -1)
         stored = self._stored_by.pop(id(seq), ())
-        if self.superseded is not None and stored:
+        if (
+            self.superseded is not None
+            and stored
             # In position order, so the last one is the prompt's end.
-            self.superseded.ended(stored[-1], resumed)
+            and self.superseded.ended(stored[-1], resumed)
+        ):
+            self.store.offload_again(stored[-1])
         stored = [h for h in stored if self.store.contains(h)]
         for h in stored:
             self.store.touch(h)

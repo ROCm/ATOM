@@ -564,7 +564,11 @@ class BlockManager:
         # Class names already warned about in `state_checkpoint_fates`. See
         # there for why the warning latches.
         self._warned_no_checkpoint_fates: set[str] = set()
-        from atom.model_engine.state_offload import StateOffloadIndex, SupersededImages
+        from atom.model_engine.state_offload import (
+            StateOffloadIndex,
+            SupersededImages,
+            state_drop_retry_s,
+        )
 
         # Joint boundaries, split by what the state leg cost: `hbm` forked a
         # resident checkpoint, `tier` paid an entry-sized H2D and a park. Almost
@@ -668,7 +672,9 @@ class BlockManager:
                             "removing the same state images from the Mooncake "
                             "Store; set one of them"
                         )
-                    superseded = SupersededImages(drop_s)
+                    superseded = SupersededImages(
+                        drop_s, retire=state_drop_retry_s() >= 0
+                    )
                     self.state_offload.superseded = superseded
                     self.paged_state_checkpoints.superseded = superseded
         # The demand funnel: recorded at admission, cut for when a prefill
@@ -2811,7 +2817,7 @@ class BlockManager:
             # report the worker's save half will never produce.
             return []
         out = self.paged_state_checkpoints.take_offload_stores(max_inflight)
-        self.state_offload.stores_attempted += len(out)
+        self.state_offload.note_storing([op.prefix_hash for op, _units in out])
         return out
 
     def settle_state_store(self, op, ok: bool, attempted: bool = True) -> None:

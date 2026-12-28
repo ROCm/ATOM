@@ -264,7 +264,8 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         # from the Store (`ATOM_STORE_STATE_DROP_SUPERSEDED`); no report back.
         self.state_removes: list[int] = []
         # The same under `ATOM_STATE_TIER_DROP_SUPERSEDED_S`, the other rule for
-        # which images those are. An engine runs at most one of the two.
+        # which images those are. An engine runs at most one of the two. With
+        # `ATOM_STATE_TIER_DROP_RETRY_S` this rule's go in `state_removes` too.
         self.state_drops: list[int] = []
 
     def add_request(self, meta: LMCacheReqMeta) -> None:

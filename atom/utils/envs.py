@@ -850,6 +850,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_TIER_DROP_SUPERSEDED_S": lambda: float(
         os.getenv("ATOM_STATE_TIER_DROP_SUPERSEDED_S", "-1")
     ),
+    # With it: no lookup asks for (and so leases) an image the conversation has moved
+    # past, and a part of one the Store refuses to remove is asked for again this many
+    # seconds later, a few times at most, never forced. Longer than the Store's read
+    # lease (10 s by default). Negative: refused parts are left to eviction.
+    "ATOM_STATE_TIER_DROP_RETRY_S": lambda: float(
+        os.getenv("ATOM_STATE_TIER_DROP_RETRY_S", "-1")
+    ),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the

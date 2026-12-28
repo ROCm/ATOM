@@ -5430,10 +5430,11 @@ class TestSupersededTierImages:
         return now
 
     @staticmethod
-    def _bm(monkeypatch, delay_s=None, retention=None):
+    def _bm(monkeypatch, delay_s=None, retention=None, retry_s=None):
         for name, value in (
             ("ATOM_STATE_TIER_DROP_SUPERSEDED_S", delay_s),
             ("ATOM_STORE_STATE_DROP_SUPERSEDED", retention),
+            ("ATOM_STATE_TIER_DROP_RETRY_S", retry_s),
         ):
             if value is None:
                 monkeypatch.delenv(name, raising=False)
@@ -5512,6 +5513,39 @@ class TestSupersededTierImages:
         assert index.could_serve(second) and index.could_serve(third)
         fates = bm.paged_state_checkpoints.checkpoint_fates()
         assert fates["state_offload_images_dropped"] == 1
+
+    @pytest.mark.parametrize("retry_s", [None, "11"])
+    @pytest.mark.parametrize("use", ["resumed", "ended"])
+    def test_hbms_image_is_stored_again_when_the_tier_is_losing_it(
+        self, monkeypatch, clock, use, retry_s
+    ):
+        """A request resumes from an old turn's image, or its own prompt ends there,
+        after the removal was handed out: asked for until it is gone, the image
+        would be left in HBM alone."""
+        bm = self._bm(monkeypatch, delay_s="15", retry_s=retry_s)
+        index, images = bm.state_offload, bm.paged_state_checkpoints
+        seq = stateful_seq(list(range(44 if use == "resumed" else 40)))
+        if use == "ended":  # admitted before anything of its prompt is there
+            bm.allocate(seq, bm.can_allocate(seq))
+        first = self._turn(bm, 40)[1]
+        self._turn(bm, 56), self._turn(bm, 72)
+        assert (first in index.superseded.retired) == (retry_s is not None)
+        clock[0] += 15.0
+        index.publish_drops(SimpleNamespace(enqueue_state_drops=lambda hashes: True))
+        assert images.contains(first) and not index.could_serve(first)
+        if use == "resumed":
+            bm.allocate(seq, bm.can_allocate(seq))
+            assert images._resumed_from[id(seq)] == first
+        forward_on_the_ladder(bm, seq)
+        bm.take_state_maintenance_ops()
+        bm.deallocate(seq)
+        again = [op for op, _units in bm.take_state_stores(8)]
+        assert [op.prefix_hash for op in again] == [first] * (retry_s is not None)
+        if retry_s is not None:
+            assert not index.could_serve(first)
+            bm.settle_state_store(again[0], ok=True)
+            assert index.could_serve(first)
+            assert first not in index.superseded.retired
 
     def test_the_switch_off_keeps_every_image(self, monkeypatch, clock):
         bm = self._bm(monkeypatch)

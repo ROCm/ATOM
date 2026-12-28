@@ -13,7 +13,7 @@ aggregator's quorum -- without it a partial store pins the hash forever.
 import logging
 import threading
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
@@ -158,6 +158,11 @@ class StateOffloadTier:
                 self._loads_unreported.discard(req_id)
             raise
         self._register(future)
+
+    def submit_remove(self, hashes: list[int]) -> Future:
+        """Remove images from the tier, on the store thread: a removal and a store of
+        one image run in the order the engine handed them out."""
+        return self._store_executor.submit(self.codec.remove_many, hashes)
 
     def loads_unreported(self) -> set[str]:
         """The requests whose state load is still to report: not lost."""

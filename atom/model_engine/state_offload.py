@@ -32,6 +32,10 @@ _TIER_VERIFIED_MAX_S = 60.0
 #: A hash voted on every scheduling pass is touched at most this often.
 _TIER_TOUCH_INTERVAL_S = 0.5
 
+#: Where a retired image is (`SupersededImages.retired`): in the delay before its
+#: removal, handed out for removal, and stored again after that.
+_WAITING, _LEAVING, _RETURNING = range(3)
+
 
 class SupersededImages:
     """``ATOM_STATE_TIER_DROP_SUPERSEDED_S``: which stored images a conversation
@@ -53,17 +57,29 @@ class SupersededImages:
     `mooncake_store.state_tier.SupersededImages`): there an image goes once its
     successor is stored, here once a turn has resumed from the successor.
     `BlockManager` refuses to start with both.
+
+    With ``retire`` (``ATOM_STATE_TIER_DROP_RETRY_S``) no lookup asks for a
+    superseded image (`retired`). A lookup asks for every image of its prompt and
+    leases what it finds, so a conversation's next turns kept the images they had
+    moved past leased, and the Store removes no leased object. Until the removal is
+    handed out the index still offers the image, and a request that resumes from it,
+    ends at it or stores it makes it live again. After that a part of it may be gone
+    on one worker and not on another: only a store handed out later, once it landed
+    on all of them, brings the image back.
     """
 
     #: Images remembered; the oldest is forgotten (and left to eviction) beyond.
     CAP = 1 << 18
 
-    def __init__(self, delay_s: float) -> None:
+    def __init__(self, delay_s: float, retire: bool = False) -> None:
         self.delay_s = float(delay_s)
         self._ends: OrderedDict[int, bool] = OrderedDict()
         self._resumes: OrderedDict[int, int] = OrderedDict()
         self._predecessor: OrderedDict[int, int] = OrderedDict()
         self._due: deque[tuple[float, int]] = deque()
+        self._retire = bool(retire)
+        #: Images kept out of the lookups, and where each is (`_WAITING`, ...).
+        self.retired: OrderedDict[int, int] = OrderedDict()
 
     def _keep(self, table: OrderedDict, h: int, value) -> None:
         table[h] = value
@@ -71,30 +87,61 @@ class SupersededImages:
         while len(table) > self.CAP:
             table.popitem(last=False)
 
-    def resumed(self, h: int) -> None:
-        """A request resumes from image `h`, wherever it was held."""
+    def resumed(self, h: int) -> bool:
+        """A request resumes from image `h`, wherever it was held. Returns what
+        `_wanted` does."""
         self._keep(self._resumes, h, self._resumes.get(h, 0) + 1)
         predecessor = self._predecessor.pop(h, None)
         if predecessor is not None:
             self._due.append((monotonic() + self.delay_s, predecessor))
+            if self._retire and self._resumes.get(predecessor, 0) <= 1:
+                where = self.retired.get(predecessor, _WAITING)
+                self._keep(self.retired, predecessor, where)
+        return self._wanted(h)
 
-    def ended(self, h: int, resumed_from: int) -> None:
+    def ended(self, h: int, resumed_from: int) -> bool:
         """A request that resumed from `resumed_from` (-1: from nothing) stored
-        `h` at its prompt's end."""
+        `h` at its prompt's end. Returns what `_wanted` does."""
         self._keep(self._ends, h, True)
         if resumed_from != h and resumed_from in self._ends:
             self._keep(self._predecessor, h, resumed_from)
+        return self._wanted(h)
+
+    def _wanted(self, h: int) -> bool:
+        """`h` is live again. True when its removal is handed out already: HBM's
+        image, if there is one, has to be stored again."""
+        if self.retired.get(h) == _WAITING:
+            del self.retired[h]
+        return self.retired.get(h) == _LEAVING
+
+    def storing(self, h: int) -> None:
+        """A store of `h` is handed out: behind any removal of it handed out before,
+        and the workers ask for no other."""
+        if self._wanted(h):
+            self.retired[h] = _RETURNING
+
+    def stored(self, h: int) -> bool:
+        """A store of `h` landed on every worker. False when its removal was handed
+        out behind that store: the image is not there."""
+        if self.retired.get(h) == _RETURNING:
+            del self.retired[h]
+        return self.retired.get(h) != _LEAVING
 
     def take_due(self) -> list[int]:
         """The images to remove now, each once."""
         now, out = monotonic(), []
         while self._due and self._due[0][0] <= now:
             h = self._due.popleft()[1]
-            if self._resumes.get(h, 0) <= 1:
-                self._resumes.pop(h, None)
-                self._predecessor.pop(h, None)
-                self._ends.pop(h, None)
-                out.append(h)
+            if self._resumes.get(h, 0) > 1:
+                continue
+            if self._retire:
+                if self.retired.get(h) != _WAITING:
+                    continue  # live again
+                self.retired[h] = _LEAVING
+            self._resumes.pop(h, None)
+            self._predecessor.pop(h, None)
+            self._ends.pop(h, None)
+            out.append(h)
         return out
 
 
@@ -200,6 +247,13 @@ class StateOffloadIndex:
         self.retention = None
 
     # ------------------------------- stores -------------------------------- #
+    def note_storing(self, hashes: list[int]) -> None:
+        """Stores of these images are handed out."""
+        self.stores_attempted += len(hashes)
+        if self.superseded is not None:
+            for h in hashes:
+                self.superseded.storing(h)
+
     def note_stored(self, h: int, *, found: bool = False) -> None:
         """A store landed in LMCache and the hash is now worth voting for.
 
@@ -210,6 +264,8 @@ class StateOffloadIndex:
         is no store event for the tier's retention policy.
         """
         h = int(h)
+        if not found and self.superseded is not None and not self.superseded.stored(h):
+            return
         self.hashes.add(h)
         # Reinsert at the young end whether or not it was already present, so a
         # re-stored prefix is treated as freshly used, then trim the cold end.
@@ -830,6 +886,15 @@ def state_tier_chunk_tokens(config) -> int:
             exc_info=True,
         )
         return 0
+
+
+def state_drop_retry_s() -> float:
+    """Seconds after which a refused removal of a superseded image is asked for
+    again, negative for never (`ATOM_STATE_TIER_DROP_RETRY_S`; it only goes with
+    `ATOM_STATE_TIER_DROP_SUPERSEDED_S`)."""
+    if envs.ATOM_STATE_TIER_DROP_SUPERSEDED_S < 0:
+        return -1.0
+    return envs.ATOM_STATE_TIER_DROP_RETRY_S
 
 
 def state_tier_verified_for_s(config) -> float:
