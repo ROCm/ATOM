@@ -15,10 +15,7 @@ from atom.model_ops.indexer.rows import IndexCache
 from atom.model_ops.indexer.score import score_topk
 from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace
 
-TOPK, WEIGHT_SCALE = 2048, 0.015625
-# How far below a row's K-th best an id may lie, in the row's largest logit: FP32 sums
-# on both sides, and what the launches' linear term leaves out.
-CLOSE = 2e-6
+TOPK, WEIGHT_SCALE = 2048, reference.WEIGHT_SCALE
 STEPS = {
     "a prefix before it": ((60000,), (1500,)),
     "requests of any length": (
@@ -79,36 +76,6 @@ def step(monkeypatch):
     return run
 
 
-def check_ids(rows, pages, ids, contexts, counts, block):
-    """Each row holds as many different keys of its own as there are, up to K, -1 behind
-    them, and none whose exact logit is below the K-th best by more than `CLOSE`."""
-    (q, q_scale, weights), (kv_cache, kv_scale, tables) = rows, pages
-    column, first = torch.arange(TOPK, device="cuda"), 0
-    for table, context, count in zip(tables, contexts, counts, strict=True):
-        span = slice(first, first + count)
-        logits = reference.exact_logits(
-            reference.query_values(q[span], q_scale[span]),
-            weights[span],
-            reference.request_keys_of(kv_cache, kv_scale, table, context, block),
-        )
-        ends = torch.arange(context - count, context, device="cuda") + 1
-        seen = torch.arange(context, device="cuda") < ends[:, None]
-        largest = (logits * seen).abs().amax(1, keepdim=True)
-        logits.masked_fill_(~seen, -torch.inf)
-        held = column < ends.clamp(max=TOPK)[:, None]
-        mine = ids[span].long()
-        assert (mine[~held] == -1).all() and (mine[held] >= 0).all()
-        assert (mine < ends[:, None]).all()
-        distinct = torch.where(held, mine, -1 - column).sort(1).values
-        assert (distinct[:, 1:] != distinct[:, :-1]).all()
-        best = logits.topk(min(TOPK, context), 1).values
-        last = ends.clamp(max=best.shape[1])[:, None] - 1
-        picked = logits.gather(1, mine.clamp_min(0))
-        below = torch.where(held, best.gather(1, last) - picked, 0.0)
-        assert (below <= CLOSE * largest).all(), float((below / largest).max())
-        first += count
-
-
 @pytest.mark.parametrize("launches", [True, False], ids=["launches", "bands"])
 @pytest.mark.parametrize("block", [64, 128])
 @pytest.mark.parametrize("name", STEPS)
@@ -116,7 +83,7 @@ def test_a_step_selects_the_best_keys(step, name, block, launches):
     contexts, counts = STEPS[name]
     rows, pages, ids, taken = step(launches, contexts, counts, block)
     assert taken == [sum(counts)] * launches
-    check_ids(rows, pages, ids, contexts, counts, block)
+    reference.check_ids(rows, pages, ids, contexts, counts, block)
 
 
 @pytest.mark.parametrize("block", [64, 128])
@@ -125,4 +92,4 @@ def test_a_step_in_several_launches_selects_the_best_keys(step, block):
     room = kernels.workspace_elements(20 * kernels.BLOCK_ROWS, 1)
     rows, pages, ids, taken = step(True, contexts, counts, block, room)
     assert len(taken) >= 3 and sum(taken) == sum(counts)
-    check_ids(rows, pages, ids, contexts, counts, block)
+    reference.check_ids(rows, pages, ids, contexts, counts, block)

@@ -8,6 +8,8 @@ FP4 rows and key pages to call them with, laid out as the gfx950 index writer la
 out. The metadata builder as far as it plans such rows. And AITER's scorer, its top-k
 and the launch behind it, for a CPU test to compare with."""
 
+import functools
+import importlib
 from itertools import accumulate, pairwise
 from types import SimpleNamespace
 
@@ -17,6 +19,9 @@ import torch
 HEADS, DIM, GROUP = 32, 128, 64  # a group: the keys the "mfma" layout permutes together
 LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 WEIGHT_SCALE = 0.015625
+# How far below a row's K-th best an id may lie, in the row's largest logit: FP32 sums
+# on both sides, and what the launches' linear term leaves out.
+CLOSE = 2e-6
 
 
 def dequantize(values, scales):
@@ -59,6 +64,37 @@ def exact_logits(query, weights, keys):
         dots = (query[:, head] @ keys.T).clamp_(min=0)
         total += dots.mul_(weights[:, head, None].double())
     return total
+
+
+def check_ids(rows, pages, ids, contexts, counts, block):
+    """Each row holds as many different keys of its own as there are, up to K, -1 behind
+    them, and none whose exact logit is below the K-th best by more than `CLOSE`."""
+    (q, q_scale, weights), (kv_cache, kv_scale, tables) = rows, pages
+    topk, device = ids.shape[1], ids.device
+    column, first = torch.arange(topk, device=device), 0
+    for table, context, count in zip(tables, contexts, counts, strict=True):
+        span = slice(first, first + count)
+        logits = exact_logits(
+            query_values(q[span], q_scale[span]),
+            weights[span],
+            request_keys_of(kv_cache, kv_scale, table, context, block),
+        )
+        ends = torch.arange(context - count, context, device=device) + 1
+        seen = torch.arange(context, device=device) < ends[:, None]
+        largest = (logits * seen).abs().amax(1, keepdim=True)
+        logits.masked_fill_(~seen, -torch.inf)
+        held = column < ends.clamp(max=topk)[:, None]
+        mine = ids[span].long()
+        assert (mine[~held] == -1).all() and (mine[held] >= 0).all()
+        assert (mine < ends[:, None]).all()
+        distinct = torch.where(held, mine, -1 - column).sort(1).values
+        assert (distinct[:, 1:] != distinct[:, :-1]).all()
+        best = logits.topk(min(topk, context), 1).values
+        last = ends.clamp(max=best.shape[1])[:, None] - 1
+        picked = logits.gather(1, mine.clamp_min(0))
+        below = torch.where(held, best.gather(1, last) - picked, 0.0)
+        assert (below <= CLOSE * largest).all(), float((below / largest).max())
+        first += count
 
 
 def check_call(
@@ -400,10 +436,11 @@ def decode_metadata(aiter_mla, builder, contexts, tables, next_n, *, running_bs=
     return metadata
 
 
-def run_indexer(forward, monkeypatch, builder, metadata, query, pages):
-    """`_sparse_attn_indexer_body` on a decode step's `metadata`, as a layer of a model
-    calls it; the launch that would quantize the layer's query hands out `query`, the
-    `(values, scales, weights)` of the running rows. The selection is in `metadata`."""
+def indexer_layer(forward, monkeypatch, builder, metadata, query, pages):
+    """A layer's indexer on a decode step's `metadata`: a call of the production body
+    (`_sparse_attn_indexer_body`), to run or to record. The launch that would quantize
+    the layer's query hands out `query`, the `(values, scales, weights)` of the running
+    rows; the slots go to `metadata`. `forward`: the module of the body."""
     q, q_scale, weights = query
     kv_cache, kv_scale = pages
 
@@ -425,6 +462,9 @@ def run_indexer(forward, monkeypatch, builder, metadata, query, pages):
     )
     context = SimpleNamespace(is_prefill=False, is_dummy_run=False)
     step = SimpleNamespace(context=context, attn_metadata=metadata, tr_graph=None)
+    # The recorder and a region's live arguments ask the module itself.
+    live = importlib.import_module("atom.utils.forward_context")
+    monkeypatch.setattr(live, "get_forward_context", lambda: step)
     for name, value in {
         "get_current_atom_config": lambda: config,
         "get_forward_context": lambda: step,
@@ -435,7 +475,8 @@ def run_indexer(forward, monkeypatch, builder, metadata, query, pages):
         monkeypatch.setattr(forward, name, value)
     none = torch.empty(0, dtype=torch.int32, device=q.device)
     rows = q.shape[0]
-    forward._sparse_attn_indexer_body(
+    return functools.partial(
+        forward._sparse_attn_indexer_body,
         hidden_states=q,
         k_cache_prefix="layer.k_cache",
         kv_cache=kv_cache,
@@ -463,6 +504,140 @@ def run_indexer(forward, monkeypatch, builder, metadata, query, pages):
         stable_topk=False,
         kv_cache_scale=kv_scale,
     )
+
+
+class DecodeServer:
+    """The buffers a server holds for its decode steps of up to `max_bs` requests, and
+    the indexer of a layer over them. `load` writes a step there, padded to `max_bs`, as
+    its uploads do: what a graph has recorded of `layer` then serves that step.
+    `modules`: the `aiter_mla`, `sparse_indexer_chunk` and `indexer_forward` under test.
+    """
+
+    def __init__(self, modules, monkeypatch, *, max_bs, block_rows, next_n, **change):
+        self.aiter_mla, chunk, self.forward = modules
+        self.monkeypatch = monkeypatch
+        self.max_bs, self.block, self.next_n = max_bs, block_rows, next_n
+        self.builder = decode_builder(
+            self.aiter_mla,
+            chunk,
+            topk=2048,
+            block_rows=block_rows,
+            next_n=next_n,
+            max_bs=max_bs,
+            **change,
+        )
+        self.held = self.query = self.pages = self.contexts = self.ids = None
+        select = self.forward.score_topk
+
+        def score_topk(*args, **kwargs):
+            self.ids = select(*args, **kwargs)
+            return self.ids
+
+        monkeypatch.setattr(self.forward, "score_topk", score_topk)
+
+    @property
+    def row_ends(self):
+        return self.builder.model_runner.forward_vars["index_row_ends"].gpu
+
+    def _hold(self, step, query, pages):
+        """The first step's buffers, and room for the longest steps of all."""
+        keys = self.max_bs * self.builder._index_decode_width()
+        groups = keys // GROUP + self.max_bs * self.block // GROUP + 6
+        self.held = SimpleNamespace(**vars(step))
+        self.held.kv_indices = step.kv_indices.new_zeros(keys)
+        self.query = [part.clone() for part in query]
+        self.pages = [part.new_zeros(groups, *part.shape[1:]) for part in pages]
+
+    def load(self, contexts, seed=0):
+        """The step of requests of `contexts` keys, its rows and pages from `seed`."""
+        generator, device = torch.Generator().manual_seed(seed), self.builder.device
+        *pages, tables = key_pages(contexts, self.block, generator, behind=0)
+        width = -(-self.builder._index_decode_width() // self.block)
+        tables = torch.nn.functional.pad(tables, (0, width - tables.shape[1]))
+        step = decode_metadata(
+            self.aiter_mla,
+            self.builder,
+            contexts,
+            tables.to(device),
+            self.next_n,
+            running_bs=self.max_bs,
+        )
+        query = query_rows(self.max_bs * self.next_n, generator)
+        if self.held is None:
+            move = lambda parts: [part.to(device) for part in parts]
+            self._hold(step, move(query), move(pages))
+        for held, new in zip((*self.query, *self.pages), (*query, *pages), strict=True):
+            held[: len(new)] = new.to(device)
+        for name, new in vars(step).items():
+            if isinstance(new, torch.Tensor):
+                getattr(self.held, name)[: len(new)] = new
+        self.contexts = contexts
+        self._publish(len(contexts))
+
+    def _publish(self, bs):
+        """The step's rows over the buffers, as the builder makes them for one."""
+        self.held.index_rows = self.builder._decode_index_rows(
+            self.held, bs, self.next_n, bs * self.next_n
+        )
+
+    def load_capture_layout(self):
+        """What a capture runs over: one key for each request and row, in slot 0."""
+        rows, held = self.max_bs * self.next_n, self.held
+        if held is None:
+            self.load((self.next_n,) * self.max_bs)
+            held = self.held
+        held.kv_indptr.copy_(torch.arange(self.max_bs + 1))
+        held.cu_seqlens_q.copy_(torch.arange(self.max_bs + 1) * self.next_n)
+        held.sparse_kv_indptr.copy_(torch.arange(rows + 1))
+        request = torch.arange(self.max_bs).repeat_interleave(self.next_n)
+        held.batch_id_per_q_token.copy_(request)
+        held.kv_indices.zero_(), held.block_tables.zero_()
+        held.sparse_kv_indices[:rows] = 0
+        self.row_ends[:rows] = 1
+        self._publish(self.max_bs)
+
+    def load_padding(self):
+        """The step of a rank that has no request while its peers decode."""
+        held = self.held
+        held.batch_id_per_q_token.fill_(-1)
+        for tensor in (held.kv_indptr, held.sparse_kv_indptr, held.cu_seqlens_q):
+            tensor.zero_()
+        self.row_ends.zero_()
+        held.sparse_kv_indices.fill_(-9)
+        self.contexts = ()
+
+    @property
+    def layer(self):
+        return indexer_layer(
+            self.forward,
+            self.monkeypatch,
+            self.builder,
+            self.held,
+            self.query,
+            self.pages,
+        )
+
+    def check(self, running_bs=None):
+        """The ids of the step's rows, none for the padding among the `running_bs`
+        requests that ran, and the slots: each id's, in the row's own room."""
+        count, held = len(self.contexts) * self.next_n, self.held
+        ids = self.ids[: (running_bs or self.max_bs) * self.next_n]
+        assert (ids[count:] == -1).all()
+        check_ids(
+            [part[:count] for part in self.query],
+            (*self.pages, held.block_tables[: len(self.contexts)]),
+            ids[:count],
+            self.contexts,
+            [self.next_n] * len(self.contexts),
+            self.block,
+        )
+        place = held.sparse_kv_indptr.tolist()
+        for row in range(count):
+            first = int(held.kv_indptr[row // self.next_n])
+            mine = ids[row, : place[row + 1] - place[row]].long()
+            slots = held.sparse_kv_indices[place[row] : place[row + 1]]
+            assert torch.equal(slots, held.kv_indices[first + mine])
+        assert (held.sparse_kv_indices[place[-1] :] == -9).all()
 
 
 def aiter_config(calls, device, **bounds):

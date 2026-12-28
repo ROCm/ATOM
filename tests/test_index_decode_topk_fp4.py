@@ -7,6 +7,8 @@ others, and that a layer selects the cache slots it selected before. The indexer
 body runs over a torch reference of the launches that checks every call, and over numpy
 ones of AITER's scorer, its top-k and the slot launch (`index_topk_fp4_reference`)."""
 
+import contextlib
+import functools
 import sys
 from itertools import pairwise
 from types import SimpleNamespace
@@ -37,6 +39,7 @@ def mods():
             kernels=load("atom.model_ops.index_stream.decode_topk_fp4"),
             layout=load("atom.model_ops.indexer.layout"),
             opus=load(OPUS),
+            region_graph=load("atom.utils.region_graph"),
             score=load("atom.model_ops.indexer.score"),
             stream=load("atom.model_ops.index_stream"),
         )
@@ -99,7 +102,7 @@ def server(mods, monkeypatch):
     )
     score._say_refused.cache_clear()
 
-    def build(on=True, *, block=128, next_n=GROUP, budget_mb=2048, **change):
+    def switch(on, budget_mb=2048):
         env = SimpleNamespace(
             ATOM_INDEX_SCORE_TOPK_DECODE=on,
             ATOM_INDEX_SCORE_TOPK_PREFILL=False,
@@ -110,6 +113,9 @@ def server(mods, monkeypatch):
         for module in (score, forward, mods.aiter_mla, mods.chunk):
             monkeypatch.setattr(module, "envs", env)
         installed.clear()
+
+    def build(on=True, *, block=128, next_n=GROUP, budget_mb=2048, **change):
+        switch(on, budget_mb)
         return reference.decode_builder(
             mods.aiter_mla,
             mods.chunk,
@@ -133,16 +139,32 @@ def server(mods, monkeypatch):
         rows, selected = len(metadata.slot_mapping), []
         for _ in range(layers):
             query = reference.query_rows(rows, generator)
-            reference.run_indexer(forward, monkeypatch, builder, metadata, query, pages)
+            reference.indexer_layer(
+                forward, monkeypatch, builder, metadata, query, pages
+            )()
             place = metadata.sparse_kv_indptr.tolist()
             slots = metadata.sparse_kv_indices.clone()
             assert (slots[place[-1] :] == -9).all()  # a row's room and no more
             selected.append([set(slots[a:b].tolist()) for a, b in pairwise(place)])
         return SimpleNamespace(slots=selected, calls=list(calls), metadata=metadata)
 
+    def hold(on, max_bs):
+        """The buffers of a server of `max_bs` requests, and a layer over them."""
+        switch(on)
+        return reference.DecodeServer(
+            (mods.aiter_mla, mods.chunk, forward),
+            monkeypatch,
+            max_bs=max_bs,
+            block_rows=128,
+            next_n=GROUP,
+            max_model_len=MODEL_LEN,
+            device="cpu",
+        )
+
     return SimpleNamespace(
         build=build,
         step=step,
+        hold=hold,
         refusal=refusal,
         calls=calls,
         handed=handed,
@@ -291,13 +313,107 @@ def test_the_layout_a_capture_runs_over_is_theirs_too(server, mods, monkeypatch)
     generator = torch.Generator().manual_seed(1)
     *pages, _ = reference.key_pages((1,), 128, generator)
     query = reference.query_rows(rows, generator)
-    reference.run_indexer(mods.forward, monkeypatch, builder, metadata, query, pages)
+    reference.indexer_layer(
+        mods.forward, monkeypatch, builder, metadata, query, pages
+    )()
     ((args, _),) = server.handed
     ids = args[7]
     assert ids[:, 0].tolist() == ([-1] * (GROUP - 1) + [0]) * bs
     assert (ids[:, 1:] == -1).all()
     assert metadata.sparse_kv_indices[:rows].tolist() == [0] * rows
     assert (metadata.sparse_kv_indices[rows:] == -9).all()
+
+
+class Recording:
+    """`torch.cuda.CUDAGraph` without a GPU: the launches made while it is open, in
+    order. `replay` makes them again with the tensors they were recorded with, whatever
+    those hold now."""
+
+    open = None
+
+    def __init__(self):
+        self.made = []
+
+    def capture_begin(self, **how):
+        Recording.open = self
+
+    def capture_end(self):
+        Recording.open = None
+
+    def replay(self):
+        for launch in self.made:
+            launch()
+
+
+@pytest.fixture
+def capture(mods, monkeypatch):
+    """`capture(graph, step)`: a layer over the buffers of `step` recorded into a graph
+    of the runner's by the runner's recorder, over a capture's layout and after a run.
+    """
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Recording)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+
+    def watch(module, name):
+        launch = getattr(module, name)
+
+        def made(*args, **kwargs):
+            if Recording.open is not None:
+                call = functools.partial(launch, *args, **kwargs)
+                Recording.open.made.append(call)
+            return launch(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, made)
+
+    def record(graph, step):
+        step.load_capture_layout()
+        layer = step.layer
+        layer()
+        watch(mods.forward, "indexer_qk_rope_quant_and_cache")
+        watch(mods.kernels, "topk_decode_fp4")
+        watch(mods.opus, "mqa_logits_mxfp4")
+        watch(mods.score, "top_k_per_row_decode")
+        watch(mods.forward, "triton_gather_kv_indices_sparse")
+        with mods.region_graph.retain_eager_cache(True):
+            graph.record(layer, key="step")
+        segments, *_ = graph._buckets[None, "step"]
+        return segments
+
+    return record
+
+
+@pytest.mark.parametrize(
+    "kind, on, refused, segments",
+    [
+        ("ReqGraph", True, None, 1),
+        ("ReqGraph", False, None, 1),
+        # AITER's scorer in a graph although the launches would take the later steps.
+        ("ReqGraph", True, "a test's refusal", 1),
+        # A token graph does not fix a step's requests: AITER's scorer runs between two
+        # segments, on the plan of the step at hand.
+        ("TokenGraph", True, None, 1),
+        ("TokenGraph", False, None, 2),
+        ("TokenGraph", True, "a test's refusal", 2),
+    ],
+)
+def test_a_recorded_step_follows_its_requests(
+    server, mods, capture, kind, on, refused, segments
+):
+    """Recorded over the layout of a capture, a layer serves every later step of up to
+    as many requests from what the step writes into the server's buffers."""
+    step = server.hold(on, max_bs=4)
+    server.refusal["call"] = refused
+    graph = getattr(mods.region_graph, kind)()
+    assert capture(graph, step).num_segments == segments
+    for seed, contexts in enumerate(((3000, 60), (2500, TOPK, 900, 40), (TOPK + 3,))):
+        step.load(contexts, seed)
+        graph.replay(key="step")
+        step.check()
+    step.load_padding()
+    graph.replay(key="step")
+    assert (step.ids == -1).all() and (step.held.sparse_kv_indices == -9).all()
 
 
 # ---- who scores what the launches do not take
