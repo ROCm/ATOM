@@ -803,20 +803,6 @@ class Attention(nn.Module):
 
     def _attention_inputs(self, query, kv_normed, cache, step, rope, queries, *, a8w4):
         query_fp8 = cache.query_fp8(query, a8w4=a8w4)
-        if getattr(self, "profile_split", False) and query_fp8 is not None and not a8w4:
-            # Use the existing KV-only writer so prefill still snapshots its
-            # ring before overwriting it. Queries can be just the final rows.
-            kv, window_kv = cache.rope_quant_window(
-                self.spec.layer_id, None, kv_normed, rope, step
-            )
-            positions = (
-                cache.rope_positions(step) if queries is None else queries.positions
-            )
-            rotated = rope(
-                query.contiguous().view(1, -1, self.heads, self.head_dim),
-                positions.flatten(),
-            ).view_as(query)
-            return False, quantize_fp8(rotated), kv, window_kv
         if queries is None:
             kv, window_kv = cache.rope_quant_window(
                 self.spec.layer_id, query, kv_normed, rope, step, query_fp8, a8w4=a8w4
@@ -976,3 +962,24 @@ class Attention(nn.Module):
             # Preserve the prior ring until every query has consumed its prefix.
             cache.write_window(self.spec.layer_id, window_kv, step)
         return None if fused else output
+
+
+class SplitProfileAttention(Attention):
+    """Eager native FP8 diagnostic. Leave the shared attention path intact."""
+
+    def _attention_inputs(self, query, kv_normed, cache, step, rope, queries, *, a8w4):
+        if a8w4 or cache.query_fp8(query) is None:
+            return super()._attention_inputs(
+                query, kv_normed, cache, step, rope, queries, a8w4=a8w4
+            )
+        # Use the existing KV-only writer so prefill still snapshots its
+        # ring before overwriting it. Queries can be just the final rows.
+        kv, window_kv = cache.rope_quant_window(
+            self.spec.layer_id, None, kv_normed, rope, step
+        )
+        positions = cache.rope_positions(step) if queries is None else queries.positions
+        rotated = rope(
+            query.contiguous().view(1, -1, self.heads, self.head_dim),
+            positions.flatten(),
+        ).view_as(query)
+        return False, quantize_fp8(rotated), kv, window_kv
