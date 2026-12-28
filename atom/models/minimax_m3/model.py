@@ -107,6 +107,7 @@ from atom.models.minimax_m3.index_schedule import (
 )
 from atom.models.minimax_m3 import dense_mf
 from atom.models.minimax_m3.mono.dispatch import MonoDecode
+from atom.models.minimax_m3.mono.gfx1250 import gemma_norm
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
@@ -2785,6 +2786,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.prev_tp_small_block: tuple[nn.Module] | None = None
         # Fixed at construction, so the arch probe stays out of the graph.
         self.input_ar_mxfp8, self.post_attention_ar_mxfp8 = self._fused_ar_mxfp8()
+        # ATOM_MINIMAX_M3_FLY_NORM: both TP 1 norms on one kernel (mono/gfx1250/gemma_norm).
+        self.fly_norm = gemma_norm.served(self.input_layernorm.weight)
         # Stage O (C4 decode, gfx1250 TP4): the name of this layer's
         # post-attention op (`launch_a.minimax_m3_attn_tail`), or None. Fixed at
         # construction, so the traced forward keeps one branch; the op picks the
@@ -3016,6 +3019,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
                     self.input_layernorm.variance_epsilon,
                 )
             )
+        elif self.fly_norm and input_ar_quant == _MXFP8_QUANT:
+            hidden_states, hidden_states_scale, residual = (
+                torch.ops.aiter.minimax_m3_norm_mxfp8(
+                    hidden_states,
+                    residual,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                )
+            )
         elif input_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
@@ -3080,7 +3092,17 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states_scale=hidden_states_scale,
         )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
-        if post_attention_ar_quant is not None:
+        if self.fly_norm and post_attention_ar_quant == _MXFP8_QUANT:
+            hidden_states, hidden_states_scale, residual = (
+                torch.ops.aiter.minimax_m3_norm_mxfp8(
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                )
+            )
+            hidden_states = ffn(hidden_states, x_scale=hidden_states_scale)
+        elif post_attention_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
                     hidden_states,
@@ -3100,10 +3122,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 ffn.prefix,
             )
         elif post_attention_norm_shared_mxfp8:
+            norm = self.post_attention_layernorm
             shared_x, shared_x_scale, hidden_states, residual = (
-                gemma_rms_norm_bf16_and_mxfp8(
-                    hidden_states, residual, self.post_attention_layernorm
+                torch.ops.aiter.minimax_m3_norm_bf16_mxfp8(
+                    hidden_states, residual, norm.weight, norm.variance_epsilon
                 )
+                if self.fly_norm
+                else gemma_rms_norm_bf16_and_mxfp8(hidden_states, residual, norm)
             )
             hidden_states = ffn(
                 hidden_states, shared_x=shared_x, shared_x_scale=shared_x_scale
