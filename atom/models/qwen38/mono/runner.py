@@ -18,15 +18,11 @@
 import logging
 
 import torch
+from aiter.ops.flydsl.moe_common import GateMode
 
 from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
 from atom.models.qwen38.mono.config import BATCHES, KV_BLOCK, SPEC
-from atom.models.qwen38.mono.kernels.blocks.moe import (
-    FP8BLK,
-    MXFP4,
-    MXFP4_ATOM,
-    MoEArgs,
-)
+from atom.models.qwen38.mono.kernels.blocks.moe import MoEArgs
 from atom.models.qwen38.mono.kernels.layer import LayerKernel
 from atom.models.qwen38.mono.kernels.prep import VerifyPrep, fused_puts
 from atom.models.qwen38.mono.kernels.program import Scenario
@@ -34,7 +30,7 @@ from atom.models.qwen38.mono.kernels.recipe import (
     FP8BLOCK,
     QUARK,
     compose_layer,
-    experts_fmt,
+    experts_gate_mode,
     rope_tables,
 )
 from atom.models.qwen38.mono.kernels.weights.source import InPlace, Packed, bind
@@ -81,13 +77,14 @@ class Kernels:
         device="cuda",
         replay: int = 0,
         family: str = QUARK,
-        wfmt: str | None = None,
+        gate_mode: GateMode | None = None,
     ):
         self.name, self.kinds, self.geo = name, kinds, geo
-        self.family = family  # the checkpoint family (``recipe.FAMILIES``)
-        # the target experts' format every program of these kernels is planned for (``recipe.experts_fmt``: Quark's
-        # ``moe.MXFP4`` own copy or ``MXFP4_ATOM`` in place; ``FP8BLK``), fixed for their lifetime
-        self.wfmt = experts_fmt(family, wfmt)
+        self.family = family  # the checkpoint family (``recipe.FAMILIES``: the experts' format, ``experts_fmt``)
+        # the target experts' gate / up layout every program of these kernels is planned for, fixed for their
+        # lifetime: ``recipe.experts_gate_mode`` (aiter's ``GateMode``: Quark ``INTERLEAVE``, Mono's own copy, or
+        # ``SEPARATED``, ATOM's MXFP4 tensors in place; block-FP8 ``SEPARATED``)
+        self.gate_mode = experts_gate_mode(family, gate_mode)
         self.replay = replay  # the GDN verify's ReplaySSM record capacity (0: classic)
         self.device = torch.device(device)
         self.kernels = {}  # (kind, batch, spec, width) -> (LayerKernel, Buffers)
@@ -121,7 +118,7 @@ class Kernels:
                 table_width=width,
                 family=self.family,
                 replay=self.replay,
-                wfmt=self.wfmt,
+                gate_mode=self.gate_mode,
                 raw_rows_per_page=self.raw_rows_per_page,
             )
             lk = LayerKernel(program, blocks)
@@ -366,23 +363,24 @@ class TargetRunner:
                 "Qwen mono: dual-copy mailboxes %s",
                 "available" if dual.available() else "unavailable",
             )
-            # The experts' format, decided once from layer 0 and fixed on the kernels (one layout per program). Quark:
-            # ATOM's own MXFP4 tensors read in place (``MXFP4_ATOM``) when layer 0 holds them in that layout
-            # (``weights.native_experts``), else Mono's own copy for every layer (``MXFP4``). The block-FP8 family
-            # reads ATOM's experts in place through its own layout (``FP8BLK``, ``fp8_experts_in_place``).
+            # The experts' gate / up layout (aiter's ``GateMode``), decided once from layer 0 and fixed on the kernels
+            # (one layout per program). Quark: ATOM's own MXFP4 tensors read in place (``GateMode.SEPARATED``) when
+            # layer 0 holds them in that layout (``weights.native_experts``), else Mono's own copy for every layer
+            # (``GateMode.INTERLEAVE``). The block-FP8 family reads ATOM's experts in place (``FP8BLK``,
+            # ``fp8_experts_in_place``), in its one layout (None: ``recipe.experts_gate_mode``'s ``SEPARATED``).
             if fp8:
-                first, why, fmt = None, "", FP8BLK
+                first, why, gate_mode = None, "", None
             else:
                 first, why = native_experts(layers[0], 0, geo, MoEArgs())
-                fmt = MXFP4 if first is None else MXFP4_ATOM
-            native = fmt == MXFP4_ATOM
+                gate_mode = GateMode.INTERLEAVE if first is None else GateMode.SEPARATED
+            native = first is not None
             self.kernels = Kernels(
                 "Qwen mono",
                 ("delta", "qsa"),
                 geo,
                 replay=replay,
                 family=family,
-                wfmt=fmt,
+                gate_mode=gate_mode,
             )
             logger.info(
                 "Qwen mono: GDN verify %s; checkpoint family %s",

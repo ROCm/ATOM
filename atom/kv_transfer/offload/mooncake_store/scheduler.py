@@ -170,6 +170,11 @@ class _StoreLookup(StoreLookupBase):
         # (`state_tier.StoreImageProbe`), found ones kept by lookup id.
         self.image_probe = None
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
+        # An engine with the SWA tails of Muse Spark's hybrid layout asks for
+        # the tails the Store holds the same way (`muse_swa.StoreTailProbe`),
+        # found ones kept by lookup id.
+        self.window_probe = None
+        self._found_windows: OrderedDict[str, list[bytes]] = OrderedDict()
         self._found_lock = threading.Lock()
         # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
         self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
@@ -214,10 +219,19 @@ class _StoreLookup(StoreLookupBase):
             return self._lookup_coevict(
                 hashes, chunks, keys, images, image_keys, lookup_id, started
             )
-        merged = self._ask(keys + image_keys)
+        window_probe = self.window_probe
+        windows, window_keys = (
+            window_probe.keys(hashes, chunks) if window_probe is not None else ([], [])
+        )
+        merged = self._ask(keys + image_keys + window_keys)
         if merged is None:
             return None
-        merged, image_codes = merged[: len(keys)], merged[len(keys) :]
+        image_end = len(keys) + len(image_keys)
+        merged, image_codes, window_codes = (
+            merged[: len(keys)],
+            merged[len(keys) : image_end],
+            merged[image_end:],
+        )
         decided = self._hit_chunks(merged, chunks, lookup_id)
         if decided is None:
             return None
@@ -235,6 +249,10 @@ class _StoreLookup(StoreLookupBase):
             )
         if probe is not None and lookup_id is not None:
             self._keep_found_images(lookup_id, probe.present(images, image_codes))
+        if window_probe is not None and lookup_id is not None:
+            self._keep_found_windows(
+                lookup_id, window_probe.present(windows, window_codes)
+            )
         return hit
 
     def _hit_chunks(
@@ -269,6 +287,13 @@ class _StoreLookup(StoreLookupBase):
             while len(self._found_images) > _FOUND_IMAGES_CAP:
                 self._found_images.popitem(last=False)
 
+    def _keep_found_windows(self, lookup_id: str, found: list[bytes]) -> None:
+        with self._found_lock:
+            self._found_windows[lookup_id] = found
+            self._found_windows.move_to_end(lookup_id)
+            while len(self._found_windows) > _FOUND_IMAGES_CAP:
+                self._found_windows.popitem(last=False)
+
     # -- ATOM_STORE_COEVICT_ORPHANS ----------------------------------------
     def _lookup_coevict(
         self,
@@ -287,7 +312,8 @@ class _StoreLookup(StoreLookupBase):
            and no lease mode, which leaves the keys' lease deadlines -- the
            master's eviction order -- as they were. The hit is computed from
            that answer exactly as `lookup` does. Then only every rank's chunks
-           ``[0, hit)`` (and the state images) are asked with the leasing
+           ``[0, hit)`` (and the state images, and the SWA tails at the chunk
+           boundaries up to the hit) are asked with the leasing
            ``batch_is_exist``, which grants the read lease the load relies
            on; a chunk lost between the two calls shortens the hit, never
            lengthens it. A chunk past the first hole of any rank is never
@@ -331,21 +357,30 @@ class _StoreLookup(StoreLookupBase):
         if decided is None:
             return None
         probe_hit, held = decided
-        # Lease what the load reads: every rank's chunks [0, hit), and the
-        # state images.
+        # Lease what the load reads: every rank's chunks [0, hit), the state
+        # images, and the SWA tails at the chunk boundaries up to the hit.
         hit_chunks = probe_hit
-        lease_keys = self._rank_keys(hashes, 0, hit_chunks) + image_keys
+        window_probe = self.window_probe
+        windows, window_keys = (
+            window_probe.keys(hashes, hit_chunks)
+            if window_probe is not None
+            else ([], [])
+        )
+        chunk_keys = self._rank_keys(hashes, 0, hit_chunks)
+        lease_keys = chunk_keys + image_keys + window_keys
         leased = self._ask(lease_keys) if lease_keys else []
         if leased is None:
             return None
         if hit_chunks:
-            decided = self._hit_chunks(
-                leased[: len(lease_keys) - len(image_keys)], hit_chunks, lookup_id
-            )
+            decided = self._hit_chunks(leased[: len(chunk_keys)], hit_chunks, lookup_id)
             if decided is None:
                 return None
             hit_chunks = decided[0]
-        image_codes = leased[len(lease_keys) - len(image_keys) :]
+        image_end = len(chunk_keys) + len(image_keys)
+        image_codes, window_codes = (
+            leased[len(chunk_keys) : image_end],
+            leased[image_end:],
+        )
         self._count_lookup(sum(present - probe_hit for present in held))
         # Every configured pool answered every key: a pool not asked, or one
         # that erred on a key, may hold what the merge calls absent.
@@ -376,6 +411,10 @@ class _StoreLookup(StoreLookupBase):
         probe = self.image_probe
         if probe is not None and lookup_id is not None:
             self._keep_found_images(lookup_id, probe.present(images, image_codes))
+        if window_probe is not None and lookup_id is not None:
+            self._keep_found_windows(
+                lookup_id, window_probe.present(windows, window_codes)
+            )
         return hit
 
     def _coevict_orphans(
@@ -515,6 +554,11 @@ class _StoreLookup(StoreLookupBase):
         """The state images `lookup_id`'s last lookup found, once."""
         with self._found_lock:
             return self._found_images.pop(lookup_id, [])
+
+    def take_found_windows(self, lookup_id: str) -> list[bytes]:
+        """The digests of the SWA tails `lookup_id`'s last lookup found, once."""
+        with self._found_lock:
+            return self._found_windows.pop(lookup_id, [])
 
     def renew(self, seq: Any, start: int, end: int) -> int:
         """Renew the read leases of every rank's chunks in tokens ``[start, end)``.

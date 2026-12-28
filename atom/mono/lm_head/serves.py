@@ -17,13 +17,17 @@ from atom.utils import envs
 ARCH = "gfx950"
 SERVED_TPS = (2, 4, 8)
 
-# The widest verify step (rows) the launch is measured to beat ATOM's picks on,
-# by (TP, vocab shard rows, hidden, rows a request) on ARCH; any other shape is
-# not capped. TP4 [50016, 6144], 8 rows a request (MiniMax-M3.1, DSpark k=7,
-# ctx 240K; LM head per greedy step, launch vs ATOM's picks): 16 rows 108 vs
-# ~138 us, 32 rows 118 vs ~147 us, 64 rows 136 vs ~117 us; 40-56 rows not
-# measured.
-MEASURED_MAX_ROWS = {(4, 50016, 6144, 8): 32}
+# The widest verify step (rows) the launch beats ATOM's picks on, by
+# (TP, vocab shard rows, hidden, rows a request) on ARCH; any other shape is
+# not capped (``head.bind_verify_head``).
+#
+# TP4 [50016, 6144], 8 rows a request (MiniMax-M3.1, DSpark k=7, ctx 240K; LM
+# head per greedy step): the crossover is 32 rows.
+#
+# TP4 [50512, 8192], 8 rows a request (Muse-Spark-Open, DSpark k=7): the
+# crossover is 32 rows (4 requests); the launch wins through 32 and loses from
+# 40, widening with the batch.
+MEASURED_MAX_ROWS = {(4, 50016, 6144, 8): 32, (4, 50512, 8192, 8): 32}
 
 
 def measured_max_rows(tp: int, vocab: int, hidden: int, rq: int) -> int | None:

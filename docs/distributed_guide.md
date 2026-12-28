@@ -324,13 +324,13 @@ The compressed prefix index stores consecutive chained-hash intervals, retaining
 
 With one routable engine, pipeline parallelism or RapidServe, `prefix_spread` and `share_cache` have no effect and their routing requirements are not enforced. LMCache MP requires the configured chunk to match the server when this router is active; PAGE-only single-engine runs use the server's chunk. Native-state transfers retain their own chunk-matching requirement.
 
-When `prefix_spread` or `share_cache` is active, Mooncake Store must expose one shared `(master, metadata)` pair to all DP ranks. Per-NIC aliases in `mooncake_store.pools` are accepted only when every alias names that same pair. Distinct per-NIC pools are rejected at router startup because a worker can load only from its selected NIC's pool; a scheduler lookup across pools does not make those prefixes transferable. Distinct pools remain available with other routing policies, or when neither router is active.
+When `prefix_spread` or `share_cache` is active, Mooncake Store must expose one shared `(master, metadata)` pair to all DP ranks. Per-NIC aliases in `mooncake_store.pools` are accepted only when every alias names that same pair. Distinct per-NIC pools are rejected at router startup because a worker can load only from its selected NIC's pool; a scheduler lookup across pools does not make those prefixes transferable. A set `mooncake_store.session_migrate_margin` with `kv_role` `offload` or `kv_both` has the same requirement and refuses distinct pools at startup under any routing policy: a moved session loads its history from the pool its new rank reads (with another role the margin is ignored, with a warning). Distinct pools remain available when neither router is active and no such margin is set.
 
 Choose `OFFLOAD_MIN_LOAD_TOKENS` for the model and backend. It measures the aligned missing prefix, so an owner with 16384 tokens and an idle target with 13312 tokens still sends the request to the target when the 3072-token difference is below the minimum; the target recomputes that difference. A warmed Qwen3-0.6B DP2/TP1 LMCache MP probe on MI355X, with a 512-token chunk and 13312 local tokens, favored recomputation at an 8192-token difference (median TTFT 102.2 ms versus 134.7 ms with loading), was near break-even at 12288, and favored loading at 16384 (150.6 ms versus 198.2 ms). Each arm used four samples. For that configuration, 16384 is a conservative minimum; it is not a measured default for other models, backends or decode load. Include restoration, replay and prefill scheduling in the comparison, rather than timing the copy alone.
 
 For Mooncake Store, routing and the connector share `mooncake_store.chunk_tokens`: only complete chunks beyond the local prefix are credited, and the minimum load applies to that aligned remainder. An unaligned head and tail remain prefill work. The index records execution history, not current HBM residency or completed Store publication. Admission performs an authoritative lookup and falls back to recomputation on a miss; placement estimates and `dp_prefix_moved_tokens` can still overestimate cache reuse after eviction or while a save is pending.
 
-A model whose per-request state is the request's history (Kimi-K3's KDA, Qwen GDN, DeepSeek-V4 without bounded replay) resumes a cached prefix, local or loaded, only at a state checkpoint. Each engine reports at READY what its `BlockManager` needs for that (`BlockManager.prefix_resume`), and both routers credit by it (`OffloadTierProfile.with_prefix_resume`), as does session affinity (`ATOM_DP_SESSION_AFFINITY`, a returning session and one following a prefix owner) through the local-hit rule below. Every rank must report the same, or startup fails. With checkpointing off (`--state-checkpoint-interval-tokens` resolving to 0) no prefix a rank holds is credited, and no tier load either unless the state is rebuilt on the load (a DSpark draft window on the Store, credited up to the ring's length before the prompt's end, where that lies past the rank's own HBM hit); `prefix_spread` placement still keeps a request on its prefix's rank, so without such a rebuild prefer `least_tokens` there (`share_cache` then places by backlog and requests in flight). Otherwise a hit, local or loaded, is credited up to its producer's prompt-end anchor: the hit backed off by the anchor's step-back (a hash block, or the largest of the widest state class's successor room, `min_final_prefill_rows` and `ATOM_STATE_CHECKPOINT_END_MARGIN`, plus a readable forward's midstep snap) and floored to the anchor grid (a local hit only once it reaches one grid step: the engine leaves an anchor under one step on its hash block; a tier load always needs whole chunks). The anchor grid is the one the engine floors anchors to: a Store state tier's chunk, or with `ATOM_SCHED_ANCHOR_TIER_CHUNK=1` the LMCache MP server's. A tier whose chunk grid the anchors are still off (LMCache MP without that switch, which saves a state image only at a chunk boundary holding a checkpoint) never stores an anchor, so its credit floors to the interval rung, and to nothing with `--state-checkpoint-interval-tokens -1`. With checkpointing on, a rebuilt state's tier credit is the larger of the anchor bound and the rebuild bound; its local credit follows the checkpoint rules. A replayed state (DeepSeek-V4.1's replay state transfer, DeepSeek-V4's bounded replay) needs no checkpoint, but its prefill starts below the hit (`BlockManager.replay_start`): a hash block, or `state_replay_tokens`, is taken off every hit, local or loaded. A bounded replay's tier load brings KV alone and is refused at an HBM hit off the chunk grid of a tier that keeps the hit (LMCache MP): such a rank is credited its own hit less the replay. Known gap: a hit that ends where two prompts diverge (a shared system prompt fanned out), not where a prompt ended, has no anchor and can still be over-credited.
+A model whose per-request state is the request's history (Kimi-K3's KDA, Qwen GDN, DeepSeek-V4 without bounded replay) resumes a cached prefix, local or loaded, only at a state checkpoint. Each engine reports at READY what its `BlockManager` needs for that (`BlockManager.prefix_resume`), and both routers credit by it (`OffloadTierProfile.with_prefix_resume`), as does session affinity (`ATOM_DP_SESSION_AFFINITY`, a returning session and one following a prefix owner) through the local-hit rule below, and a session moved off a crowded owner (`mooncake_store.session_migrate_margin`) through the tier rule too. Every rank must report the same, or startup fails. With checkpointing off (`--state-checkpoint-interval-tokens` resolving to 0) no prefix a rank holds is credited, and no tier load either unless the state is rebuilt on the load (a DSpark draft window on the Store, credited up to the ring's length before the prompt's end, where that lies past the rank's own HBM hit); `prefix_spread` placement still keeps a request on its prefix's rank, so without such a rebuild prefer `least_tokens` there (`share_cache` then places by backlog and requests in flight). Otherwise a hit, local or loaded, is credited up to its producer's prompt-end anchor: the hit backed off by the anchor's step-back (a hash block, or the largest of the widest state class's successor room, `min_final_prefill_rows` and `ATOM_STATE_CHECKPOINT_END_MARGIN`, plus a readable forward's midstep snap) and floored to the anchor grid (a local hit only once it reaches one grid step: the engine leaves an anchor under one step on its hash block; a tier load always needs whole chunks). The anchor grid is the one the engine floors anchors to: a Store state tier's chunk, or with `ATOM_SCHED_ANCHOR_TIER_CHUNK=1` the LMCache MP server's. A tier whose chunk grid the anchors are still off (LMCache MP without that switch, which saves a state image only at a chunk boundary holding a checkpoint) never stores an anchor, so its credit floors to the interval rung, and to nothing with `--state-checkpoint-interval-tokens -1`. With checkpointing on, a rebuilt state's tier credit is the larger of the anchor bound and the rebuild bound; its local credit follows the checkpoint rules. A replayed state (DeepSeek-V4.1's replay state transfer, DeepSeek-V4's bounded replay) needs no checkpoint, but its prefill starts below the hit (`BlockManager.replay_start`): a hash block, or `state_replay_tokens`, is taken off every hit, local or loaded. A bounded replay's tier load brings KV alone and is refused at an HBM hit off the chunk grid of a tier that keeps the hit (LMCache MP): such a rank is credited its own hit less the replay. Known gap: a hit that ends where two prompts diverge (a shared system prompt fanned out), not where a prompt ended, has no anchor and can still be over-credited.
 
 For V4.1, use the [native Mooncake Store recipe](../recipes/DeepSeek-V4.1-Prefix-Spread-Store.md)
 to recover shared PAGEs without LMCache MP. Local HBM hits remain local. V4.1
@@ -355,15 +355,35 @@ instead to the rank whose completed prefills cover the longest prefix of its
 prompt, where that rank holds enough more of it and is not too loaded
 (`docs/environment_variables.md`); for a model whose state resumes only at a
 checkpoint or replays below the hit, a prefix counts only up to where a resume
-can restore it (see the
-prefix-resume paragraph above). That owner is then immutable for the
-life of the process, so a busy owner never causes a later turn to lose its
-prefix-cache locality. Child correlation IDs are independent sessions and do
-not inherit the parent's rank. For an established session, load accounting
-charges only positive prompt-length growth rather than repeatedly charging the
-complete cached conversation; for a state resumed only at a checkpoint, or
-replayed below the hit, it also charges what a resume cannot restore of the
-previous prompt (the prefix-resume paragraph above).
+can restore it (see the prefix-resume paragraph above). That owner is then
+kept for the life of the process, so a busy owner never causes a later turn to lose its
+prefix-cache locality. The exception is a KV connector whose ranks share a pool
+and that sets `session_migrate_margin` (`umbp_pool`, or `mooncake_store` as
+`mooncake_store.session_migrate_margin`, see the offload README's settings
+table): the session's history follows it, so a session may move off a crowded
+owner to the emptiest rank. Child correlation IDs are independent sessions and do
+not inherit the parent's rank. A later turn is credited the part of the old
+prompt the new one still starts with, compared by prompt hash chain (the last
+chain of the most recent sessions is kept): when it only grows the old prompt,
+that is the old prompt, so only the growth is charged; a compacted or
+rewritten prompt is charged what no longer matches, and one whose media cache
+seed changed (other images, for example) is charged in full; without chains, a prompt
+shorter than the last one counts as rewritten and is credited none. On the
+owner, with or without a margin and whatever the connector, that credit is
+all; for a state resumed only at a checkpoint, or replayed below the hit, only
+the part of it a resume can restore (the prefix-resume paragraph above). A
+moved session is charged on its new rank its prompt less an estimate of what
+that rank need not prefill: the prefix the rank already holds where the router
+knows it (its prefix index, with `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`), and
+that matching history, each up to where a resume can restore it. With
+`umbp_pool` all of that history is credited, a routing estimate: only blocks
+that reached the shared part of the pool can be copied, and blocks still in the
+old owner's private part are recomputed. With `mooncake_store` it is credited
+as the Store tier loads it: whole chunks past the rank's own prefix, at least
+`OFFLOAD_MIN_LOAD_TOKENS`, and only up to where the load can restore the
+request's state, as shared-prefix routing credits a tier hit (with
+checkpointing off on a checkpoint-only state, nothing beyond a rebuild on the
+load).
 
 The OpenAI server reads the session ID from `X-Dynamo-Session-ID`, falling back
 to `X-Correlation-ID`; `X-Dynamo-Parent-Session-ID` is retained for routing
@@ -395,7 +415,8 @@ drained and warns if it is invoked while requests are still charged.
 - Env: `ATOM_DP_LB_REQ_EQUIV` (int, default `512`): token-equivalent cost of one in-flight request for `least_tokens`, for new-session placement under `ATOM_DP_SESSION_AFFINITY`, and for the `share_cache` backlog rule (`SharedWorkPlacement`: tiers other than a loading Mooncake Store, and P/D engines). The `share_cache` lockstep rule (loading Mooncake Store, aggregated engine) does not read it.
 - Env: `ATOM_DP_DISPATCH_DEPTH` (int, default `0`): per-rank in-flight cap for lazy dispatch of an offline batch (`LLMEngine.generate` / `generate_multimodal`). Online API admission is unchanged. While it is positive, that offline routing balances on in-flight request count and ignores `round_robin` and `least_tokens`; init warns when `dp_load_balance` is not `least_requests`. Under `prefix_spread` and `share_cache` the depth is ignored (init warns). A failed send returns the requests to the pending pool. `abort_request` removes a request that has not been sent yet.
 - Env: `ATOM_DP_SESSION_AFFINITY` (bool, default `0`): load-place each new
-  session once, then keep all later turns on its cache owner without spill.
+  session once, then keep all later turns on its cache owner; it spills only
+  when the KV connector sets `session_migrate_margin` (see above).
 
 ## Expert Parallelism (EP)
 
@@ -498,7 +519,7 @@ The block configuration adapts to the batch type: prefill uses `block_num=128, w
 | `ATOM_DP_MASTER_IP` | str | `127.0.0.1` | IP address for DP Gloo rendezvous |
 | `ATOM_DP_MASTER_PORT` | int | `29500` | Port for DP Gloo rendezvous |
 | `ATOM_DP_LB_REQ_EQUIV` | int | `512` | Token-equivalent cost of one in-flight request for the `least_tokens` DP load-balance strategy, new-session placement under `ATOM_DP_SESSION_AFFINITY`, and the `share_cache` backlog rule (the default); not read by the opt-in `share_cache` lockstep rule (`--dp-share-cache-lockstep`) |
-| `ATOM_DP_SESSION_AFFINITY` | bool | `0` | Load-place a new session, then keep later turns on its immutable prefix-cache owner |
+| `ATOM_DP_SESSION_AFFINITY` | bool | `0` | Load-place a new session, then keep later turns on its prefix-cache owner (moved off a crowded owner only when the KV connector sets `session_migrate_margin`) |
 | ~~`ATOM_ENFORCE_EAGER`~~ | | | Removed. Use CLI flag `--enforce-eager` instead. |
 | `ATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION` | bool | `False` | Fuse QK-norm + RoPE + cache quant for Qwen3 dense and MoE models |
 

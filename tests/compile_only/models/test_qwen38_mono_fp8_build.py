@@ -3,8 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8-Flash-Next mono's block-FP8 family at compile time: its delta (GDN + MoE) and QSA layer programs build for
 every served verify batch through the startup resource gate, with no more VGPR spill or scratch than the Quark MXFP4
-family's; the Quark delta program with ATOM's own MXFP4 experts read in place (``moe.MXFP4_ATOM``) builds with no
-more than Mono's own copy, and ``Kernels`` composes every program for its expert format; ``TargetRunner`` wires each
+family's; the Quark delta program with ATOM's own MXFP4 experts read in place (aiter's ``GateMode.SEPARATED``) builds
+with no more than Mono's own copy, and ``Kernels`` composes every program for its expert layout; ``TargetRunner`` wires each
 family's weights (the block-FP8 one binds ATOM's experts in place and packs every
 layer at construction); and the one-row draft fallback leaves the block-FP8 checkpoint's drafter experts to ATOM's
 MoE. Compiles on CPU (gfx950 AOT) but needs FlyDSL and
@@ -15,13 +15,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter.ops.flydsl.moe_common import GateMode
 
 from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
 from atom.models.qwen38.mono.config import BATCHES, KV_BLOCK, SPEC
 from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels import dual, recipe
 from atom.models.qwen38.mono.kernels.blocks import moe_line
-from atom.models.qwen38.mono.kernels.blocks.moe import FP8BLK, MXFP4, MXFP4_ATOM
+from atom.models.qwen38.mono.kernels.blocks.moe import FP8BLK, MXFP4
 from atom.models.qwen38.mono.kernels.compile import (
     ResourceError,
     compile_traced,
@@ -36,10 +37,10 @@ from atom.mono.runtime.consensus import MonoUnsupported
 REPLAY = 16  # ReplaySSM's default record cap (ATOM_REPLAYSSM_CACHE_LEN)
 
 
-def _resources(kind, batch, family, wfmt=None):
+def _resources(kind, batch, family, gate_mode=None):
     """Every compiled resource entry of the program MI355X builds, each through the startup resource gate
-    (``MonoKernel``), and the program's blocks. ``wfmt``: the target experts' format (``recipe.experts_fmt``; None:
-    the family's default)."""
+    (``MonoKernel``), and the program's blocks. ``gate_mode``: the target experts' gate / up layout
+    (``recipe.experts_gate_mode``; None: the family's default)."""
     blocks, prog = recipe.compose_layer(
         kind,
         Scenario(batch, SPEC),
@@ -47,7 +48,7 @@ def _resources(kind, batch, family, wfmt=None):
         table_width=4096,
         family=family,
         replay=REPLAY,
-        wfmt=wfmt,
+        gate_mode=gate_mode,
         raw_rows_per_page=qsa_raw_rows_per_page(KV_BLOCK, G.index_compress, SPEC - 1),
     )
     plan(prog)
@@ -137,35 +138,38 @@ def _lines(blocks):
 def test_atoms_own_experts_build_with_no_more_spill_than_the_copy(
     batch, tmp_path, monkeypatch
 ):
-    """The Quark delta program (GDN + MoE) with ATOM's own MXFP4 experts read in place (``moe.MXFP4_ATOM``,
-    ``weights.native_experts``: intermediate unpadded, gate-then-up halves) passes the startup gate with no more VGPR
-    spill or scratch than with Mono's own interleaved copy, and binds the experts in ATOM's layout. The addressing
-    the kernel reads them through (``aiter_moe.expert_address``) is tested on CPU in tests/test_qwen38_mono.py.
+    """The Quark delta program (GDN + MoE) with ATOM's own MXFP4 experts read in place (``GateMode.SEPARATED``,
+    ``weights.native_experts``: intermediate unpadded, gate rows then up rows) passes the startup gate with no more
+    VGPR spill or scratch than with Mono's own ``GateMode.INTERLEAVE`` copy, and binds the experts in ATOM's layout.
+    The addressing the kernel reads them through (``aiter_moe.expert_address``) is tested on CPU in
+    tests/test_qwen38_mono.py.
     """
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(dual, "available", lambda device=None: True)
-    nat, nat_problems, blocks = _resources("delta", batch, QUARK, MXFP4_ATOM)
-    own, own_problems, _ = _resources("delta", batch, QUARK, MXFP4)
+    nat, nat_problems, blocks = _resources("delta", batch, QUARK, GateMode.SEPARATED)
+    own, own_problems, _ = _resources("delta", batch, QUARK, GateMode.INTERLEAVE)
     if ("delta", batch) in _CPU_AOT_SPILLS:
         assert nat_problems == own_problems
     else:
         assert not nat_problems and not own_problems
     for a, b in zip(nat, own, strict=True):
         assert a["vgpr_spill"] <= b["vgpr_spill"] and a["scratch"] <= b["scratch"]
-    # the in-place build binds ATOM's layout: gate-then-up halves, intermediate and down K unpadded
+    # the in-place build binds ATOM's layout: GateMode.SEPARATED, intermediate and down K unpadded
     lines = _lines(blocks)
     assert lines
     for line in lines:
-        assert line.w13.is_gate_then_up and line.w13.n_stored == 2 * G.moe.inter
-        assert not line.w2.is_gate_then_up and line.w2.k_stored == G.moe.inter
+        assert line.w13.gate_mode == GateMode.SEPARATED
+        assert line.w13.fmt == MXFP4 and line.w13.n_stored == 2 * G.moe.inter
+        assert line.w2.gate_mode is None and line.w2.k_stored == G.moe.inter
 
 
-@pytest.mark.parametrize("wfmt", [MXFP4, MXFP4_ATOM])
-def test_kernels_compose_every_program_for_their_expert_format(
-    wfmt, tmp_path, monkeypatch
+@pytest.mark.parametrize("kind", ["delta", "qsa"])
+@pytest.mark.parametrize("gate_mode", [GateMode.INTERLEAVE, GateMode.SEPARATED])
+def test_kernels_compose_every_program_for_their_expert_layout(
+    gate_mode, kind, tmp_path, monkeypatch
 ):
     # the real ``Kernels.kernel``, the one the runner's programs come from (the runner wiring tests stand in for
-    # ``Kernels``): its expert format must reach ``compose_layer``, else the in-place experts are bound to programs
+    # ``Kernels``): its gate / up layout must reach ``compose_layer``, else the in-place experts are bound to programs
     # planned for Mono's padded, interleaved copy
     from atom.models.qwen38.mono import runner
 
@@ -182,20 +186,26 @@ def test_kernels_compose_every_program_for_their_expert_format(
     # (no device here: nothing captures)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     kernels = runner.Kernels(
-        "Qwen mono", ("delta",), G, device="cpu", replay=REPLAY, family=QUARK, wfmt=wfmt
+        "Qwen mono",
+        (kind,),
+        G,
+        device="cpu",
+        replay=REPLAY,
+        family=QUARK,
+        gate_mode=gate_mode,
     )
-    kernels.kernel("delta", BATCHES[0], SPEC, 4096)
+    kernels.kernel(kind, BATCHES[0], SPEC, 4096)
     (blocks,) = composed
     lines = _lines(blocks)
     assert lines
     for line in lines:
-        if wfmt == MXFP4_ATOM:
-            assert line.w13.is_gate_then_up
+        assert line.w13.fmt == MXFP4 and line.w13.gate_mode == gate_mode
+        if gate_mode == GateMode.SEPARATED:
             assert line.w13.n_stored == 2 * G.moe.inter
             assert line.w2.k_stored == G.moe.inter
         else:
-            assert not line.w13.is_gate_then_up
             assert line.w13.n_stored > 2 * G.moe.inter
+            assert line.w2.k_stored > G.moe.inter
 
 
 class _Wiring:
@@ -212,14 +222,17 @@ class _Wiring:
         wiring = self
 
         class Kernels:
-            def __init__(self, name, kinds, geo, replay=0, family=QUARK, wfmt=None):
+            def __init__(
+                self, name, kinds, geo, replay=0, family=QUARK, gate_mode=None
+            ):
                 self.family, self.io, self.served = family, set(), set()
-                self.wfmt = recipe.experts_fmt(family, wfmt)
+                self.gate_mode = recipe.experts_gate_mode(family, gate_mode)
 
             def build(self, batch, spec, width):
                 wiring.events.append(("build", batch, spec, width))
-                # the expert format this shape's programs are composed for (``compose_layer(wfmt=)``)
-                wiring.layouts.append(self.wfmt)
+                # the expert format and gate / up layout this shape's programs are composed for
+                # (``compose_layer(family=, gate_mode=)``)
+                wiring.layouts.append((recipe.experts_fmt(self.family), self.gate_mode))
                 self.served.add((batch, spec, width))
 
             def kernel(self, kind, batch, spec, width):
@@ -327,8 +340,8 @@ def test_the_quark_runner_keeps_mains_wiring(monkeypatch):
     assert not [e for e in w.events if e[0] in ("fp8_experts_in_place", "bind")]
     # layer 0 out of ATOM's layout: every program plans Mono's own padded copy
     assert [e for e in w.events if e[0] == "native_experts"] == [("native_experts", 0)]
-    assert w.runner.kernels.wfmt == MXFP4
-    assert w.layouts == [MXFP4] * len(BATCHES)
+    assert w.runner.kernels.gate_mode == GateMode.INTERLEAVE
+    assert w.layouts == [(MXFP4, GateMode.INTERLEAVE)] * len(BATCHES)
 
 
 def test_the_quark_runner_reads_atoms_experts_in_place_with_matching_programs(
@@ -343,9 +356,10 @@ def test_the_quark_runner_reads_atoms_experts_in_place_with_matching_programs(
     assert [layer.experts for layer in w.runner.layers] == [
         {"w13": i} for i in range(n)
     ]
-    # the kernels carry ATOM's gate-then-up, unpadded layout, and every served shape is composed for it (``LineMoE``)
-    assert w.runner.kernels.wfmt == MXFP4_ATOM
-    assert w.layouts == [MXFP4_ATOM] * len(BATCHES)
+    # the kernels carry ATOM's GateMode.SEPARATED, unpadded layout, and every served shape is composed for it
+    # (``LineMoE``)
+    assert w.runner.kernels.gate_mode == GateMode.SEPARATED
+    assert w.layouts == [(MXFP4, GateMode.SEPARATED)] * len(BATCHES)
 
 
 def test_a_later_layer_out_of_atoms_layout_turns_mono_off(monkeypatch):
@@ -357,18 +371,22 @@ def test_a_later_layer_out_of_atoms_layout_turns_mono_off(monkeypatch):
 def test_the_block_fp8_runner_never_plans_atoms_mxfp4_layout(monkeypatch):
     w = _Wiring(monkeypatch, FP8BLOCK, native=range(4))
     assert not [e for e in w.events if e[0] == "native_experts"]
-    assert w.layouts == [FP8BLK] * len(BATCHES)
+    assert w.layouts == [(FP8BLK, GateMode.SEPARATED)] * len(BATCHES)
 
 
 @pytest.mark.parametrize("family", [QUARK, FP8BLOCK])
 def test_kernels_built_outside_the_runner_plan_the_familys_default_experts(family):
-    # (``Kernels`` holds the format it is built with: nothing set by an earlier runner reaches it)
+    # (``Kernels`` holds the layout it is built with: nothing set by an earlier runner reaches it)
     from atom.models.qwen38.mono import runner
 
     kernels = runner.Kernels("Qwen mono", ("delta",), G, family=family)
-    assert kernels.wfmt == (FP8BLK if family == FP8BLOCK else MXFP4)
-    with pytest.raises(ValueError, match="expert format"):
-        runner.Kernels("Qwen mono", ("delta",), G, family=FP8BLOCK, wfmt=MXFP4_ATOM)
+    assert kernels.gate_mode == (
+        GateMode.SEPARATED if family == FP8BLOCK else GateMode.INTERLEAVE
+    )
+    with pytest.raises(ValueError, match="expert gate mode"):
+        runner.Kernels(
+            "Qwen mono", ("delta",), G, family=FP8BLOCK, gate_mode=GateMode.INTERLEAVE
+        )
 
 
 def test_a_fused_shared_expert_is_refused_on_the_block_fp8_checkpoint(monkeypatch):
