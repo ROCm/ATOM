@@ -10,6 +10,9 @@ all five by default. Without a directory nothing is imported and every hook stay
 the callers then run the kernels they always ran.
 Opt-in, outside the default list: kvbq, the sparse-prefill K-up writes the FP8 q_out itself
 (``attn/kup_k31.py``; one rounding instead of BF16 then FP8).
+Also opt-in: vgate, the DSA output gate sigmoid(g_proj) * attn in the V-up epilogue (the
+snapshot's ``kv_b_bmm``; same bits; needs kvb), and ofp8, sparse MLA writes o in FP8 with the
+V-up's group scales (same bits; needs mla and kvb).
 """
 
 import logging
@@ -42,6 +45,8 @@ mqa = (
 kvb = None  # kv_b_config(M, W): tile config for the kv_b fp8 bmm, None = aiter's json
 kvbq = False  # sparse-prefill K-up straight into the fp8 q_out (MLAAttention._k31_fp8_absorb)
 kup = None  # kup_fp8(q_nope, W_K, W_K_scale, q_out, q_pe=None): that K-up
+vgate = False  # the V-up applies the DSA output gate (KimiFullAttention._gated_core)
+ofp8 = False  # smla hands the V-up an fp8 o + group scales (MLAAttention._forward_prefill_mla)
 kvb_split = None  # kv_b_bmm(bmm, x, W, W_scale, **kw): M-even launch + tail (snapshots that have it)
 
 
@@ -55,7 +60,7 @@ def kvb_bmm(bmm, x, w, ws, **kw):
 
 def install() -> None:
     """Idempotent: put the directory on sys.path, route the MoE GEMMs, bind the other hooks."""
-    global _done, mla, mqa, kda, kvb, kvb_split, kvbq, kup
+    global _done, mla, mqa, kda, kvb, kvb_split, kvbq, kup, vgate, ofp8
     if _done or not _ON:
         return
     _done = True
@@ -81,6 +86,8 @@ def install() -> None:
 
         kvb = kv_b_k31.kv_b_config
         kvb_split = getattr(kv_b_k31, "kv_b_bmm", None)
+        vgate = "vgate" in _ON and kvb_split is not None
+        ofp8 = "ofp8" in _ON and kvb_split is not None and mla is not None
     if "kvbq" in _ON:
         from kup_k31 import kup_fp8
 

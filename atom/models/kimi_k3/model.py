@@ -70,7 +70,10 @@ from atom.model_ops.module_dispatch_ops import (
 )
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
-from atom.model_ops.triton_fused_sigmoid_mul_quant import fused_sigmoid_mul_maybe_quant
+from atom.model_ops.triton_fused_sigmoid_mul_quant import (
+    fused_sigmoid_mul_maybe_quant,
+    sigmoid_mul,
+)
 from atom.model_ops.utils import atom_parameter
 from atom.models.deepseek_v2 import (
     FusedIndexerProjection,
@@ -1521,6 +1524,14 @@ class KimiFullAttention(nn.Module):
             core = self._folded_core(positions, hidden_states, q, q_scale, kv, k_rope)
             if core is not None:
                 return core, None
+        if _k31_kern.vgate and not (self.fuse_sigmoid_mul_quant and fuse_o_quant):
+            # K3.1 hook vgate: the sparse-prefill V-up applies the gate itself
+            # (same bits); any path without that V-up leaves it for sigmoid_mul.
+            impl = self.attn.impl
+            impl.k31_gate = gate = self.g_proj(hidden_states, hidden_states_scale)
+            attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
+            applied, impl.k31_gate = impl.k31_gate is None, None
+            return (attn_out if applied else sigmoid_mul(attn_out, gate)), None
         attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
         return self._gate(attn_out, hidden_states, hidden_states_scale, fuse_o_quant)
 

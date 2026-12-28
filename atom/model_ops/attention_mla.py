@@ -2005,6 +2005,15 @@ class MLAAttention(nn.Module):
             # the (B, N*V) view o_proj takes needs no transpose copy.
             _aiter_triton_bf16_bmm(x, W_V, YQ=output.transpose(0, 1))
         elif not k31_small.mla_v(x, W_V, W_V_scale, output):
+            # K3.1 hook vgate: the model's DSA output gate, applied in the V-up's
+            # epilogue (KimiFullAttention._gated_core sets it for this call).
+            kw = {}
+            if W_V is self.W_V:  # this layer's own heads (not DCP's W_V_dcp)
+                gate, self.k31_gate = getattr(self, "k31_gate", None), None
+                if gate is not None:
+                    kw["gate"] = gate.view(output.shape)
+            if x.element_size() == 1:  # hook ofp8: smla's fp8 o and its scales
+                kw["x_scale"], self.k31_o_scale = self.k31_o_scale, None
             _k31_kern.kvb_bmm(
                 _aiter_triton_fp8_bmm,
                 x,
@@ -2013,6 +2022,7 @@ class MLAAttention(nn.Module):
                 group_size=128,
                 YQ=output,
                 transpose_bm=True,
+                **kw,
             )
         return output
 
@@ -3003,6 +3013,15 @@ class MLAAttention(nn.Module):
                     raise RuntimeError(
                         "K3.1 sparse MLA prefill: unsupported call (fp8 KV, no LSE, no head groups)"
                     )
+                o_kw = {}
+                if _k31_kern.ofp8:
+                    # Hook ofp8: o leaves the kernel in fp8 with the V-up's
+                    # per-128 group scales (the V-up's own quant, same bits);
+                    # _v_up_proj takes the scales.
+                    kernel_o = o = torch.empty_like(o, dtype=dtypes.fp8)
+                    o_kw["o_scale"] = self.k31_o_scale = torch.empty(
+                        *o.shape[:2], 4, dtype=torch.float32, device=o.device
+                    )
                 _k31_kern.mla(
                     kernel_q,
                     kv_c_and_k_pe_cache,
@@ -3012,6 +3031,7 @@ class MLAAttention(nn.Module):
                     self.scale,
                     self._q_scale,
                     self._k_scale,
+                    **o_kw,
                 )
             else:
                 _, final_lse = mla_decode_fwd(

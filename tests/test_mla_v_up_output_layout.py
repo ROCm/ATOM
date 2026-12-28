@@ -474,3 +474,55 @@ def test_head_major_exchange_preserves_partials_and_fp32_lse(
         assert torch.equal(
             out_lse, torch.logsumexp(expected_lse, dim=0)[:, :local_heads]
         )
+
+
+@pytest.mark.parametrize("own_heads", [True, False])
+def test_k31_vgate_hands_the_gate_to_the_own_heads_v_up_once(projection, own_heads):
+    """KimiFullAttention._gated_core (hook vgate) parks g_proj's output on the
+    layer; the fp8 V-up of the layer's own heads takes it (as [T, H, V]) and
+    clears it, a DCP W_V_dcp projection leaves it."""
+    attn, namespace = projection
+    tokens, heads, rank, v_dim = 5, attn.num_heads, attn.kv_lora_rank, attn.v_head_dim
+    x, weights = _inputs(tokens, heads, rank, v_dim)
+    attn.W_V, attn.W_V_scale = weights, torch.ones(heads)
+    gate = torch.randn(tokens, heads * v_dim)
+    attn.k31_gate = gate
+    seen = {}
+
+    def kvb_bmm(bmm, x, w, ws, *, group_size, YQ, transpose_bm, **kw):
+        seen.update(kw)
+        return YQ
+
+    namespace["_k31_kern"] = SimpleNamespace(kvb_bmm=kvb_bmm)
+    namespace["_aiter_triton_fp8_bmm"] = "fp8_bmm"
+    namespace["is_rocm_aiter_fp4bmm_enabled"] = lambda: False
+    if own_heads:
+        out = attn._v_up_proj(x)
+        assert seen["gate"].shape == out.shape == (tokens, heads, v_dim)
+        assert seen["gate"].data_ptr() == gate.data_ptr() and attn.k31_gate is None
+    else:
+        attn._v_up_proj(x, W_V=weights.clone(), W_V_scale=torch.ones(heads))
+        assert "gate" not in seen and attn.k31_gate is gate
+
+
+def test_k31_ofp8_v_up_takes_smla_fp8_o_and_its_scales(projection):
+    """Hook ofp8: smla left o in fp8 and its group scales on the layer; the
+    V-up hands both to the kernel hook and clears the scales."""
+    attn, namespace = projection
+    tokens, heads, rank, v_dim = 5, attn.num_heads, attn.kv_lora_rank, attn.v_head_dim
+    attn.W_V, attn.W_V_scale = torch.ones(heads, v_dim, rank), torch.ones(1)
+    scales = torch.ones(tokens, heads, 4)
+    attn.k31_o_scale = scales
+    seen = {}
+
+    def kvb_bmm(bmm, x, w, ws, *, group_size, YQ, transpose_bm, **kw):
+        seen.update(kw, x=x)
+        return YQ
+
+    namespace["_k31_kern"] = SimpleNamespace(kvb_bmm=kvb_bmm)
+    namespace["_aiter_triton_fp8_bmm"] = "fp8_bmm"
+    namespace["is_rocm_aiter_fp4bmm_enabled"] = lambda: False
+    x = torch.zeros(tokens, heads, rank, dtype=torch.float8_e4m3fn)
+    attn._v_up_proj(x)
+    assert seen["x_scale"] is scales and attn.k31_o_scale is None
+    assert seen["x"].dtype == torch.float8_e4m3fn and seen["x"].shape == (heads, tokens, rank)
