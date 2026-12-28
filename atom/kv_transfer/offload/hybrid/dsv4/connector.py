@@ -20,6 +20,9 @@ Design:
   then publish it without reading the live SLOT again. Saves serialize per request
   while different requests can use the configured worker pool in parallel;
   completions are polled in ``get_finished``.
+* **Producer fence for loads** — the load thread waits for the forwards enqueued
+  before its dispatch (``producer_fence``) before it writes PAGE or SLOT: the
+  previous owner of either may still have one running.
 * **Cross-process hit lookup** — scheduler (EngineCore process) queries worker hits
   via LMCache's ZMQ ``LookupClient``/``LookupServer`` (no homegrown mirror).
 """
@@ -63,6 +66,7 @@ from atom.kv_transfer.offload._offload_common import (
     tier_lookup_kwargs,
     tokens_to_tensor,
     validated_kv_role,
+    wait_producer_fence,
 )
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     HEADER_BYTES,
@@ -614,6 +618,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     def start_load_kv(self, metadata) -> None:
         if not isinstance(metadata, LMCacheOffloadMetadata):
             return
+        self.producer_fence.reset()
         load_requests = [
             req
             for req in metadata.requests
@@ -680,6 +685,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     self._do_load_req,
                     req,
                     reservation,
+                    self.producer_fence.record(),
                 )
             except Exception:
                 logger.exception(
@@ -688,7 +694,6 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 )
                 self._finish_rejected_load(req, reservation)
 
-        save_ready_event = None
         for req in metadata.requests:
             if (
                 getattr(req, "save_spec", None) is not None
@@ -724,26 +729,12 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     producer_event is None
                     and getattr(req, "save_spec", None) is not None
                 ):
-                    if save_ready_event is None:
-                        # PAGE-only and SLOT-admission-failure saves still need
-                        # the forward producer fence before asynchronous store.
-                        try:
-                            candidate_event = torch.cuda.Event()
-                            candidate_event.record(torch.cuda.current_stream())
-                            save_ready_event = candidate_event
-                        except Exception:
-                            logger.exception(
-                                "LMCache offload: PAGE save fence creation failed "
-                                "req=%s",
-                                req.req_id,
-                            )
-                            self._finish_rejected_save(
-                                req,
-                                None,
-                                slot_snapshot,
-                            )
-                            continue
-                    producer_event = save_ready_event
+                    # PAGE-only and SLOT-admission-failure saves still need the
+                    # forward producer fence before asynchronous store.
+                    producer_event = self.producer_fence.record()
+                    if producer_event is None:
+                        self._finish_rejected_save(req, None, slot_snapshot)
+                        continue
                 try:
                     self._save_executor.submit(
                         self._run_save_req,
@@ -1381,7 +1372,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     def _do_load_req(
         self,
         req: LMCacheReqMeta,
-        slot_reservation: _SlotLoadBatchReservation | None = None,
+        slot_reservation: _SlotLoadBatchReservation | None,
+        producer_event,
     ) -> None:
         loaded = False
         staging_reusable = True
@@ -1393,6 +1385,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 load_failure_reason = "staging_unavailable"
                 loaded = False
             else:
+                # One wait covers both writes: the PAGE blocks and the SLOT.
+                wait_producer_fence(producer_event, "load")
                 loaded = self._load_page(req)
                 if loaded:
                     loaded = self._load_slot(req, slot_reservation)

@@ -111,6 +111,7 @@ from atom.kv_transfer.disaggregation.types import (
     pair_units,
     produced_no_handoff,
 )
+from atom.kv_transfer.disaggregation.write_fence import record_stream_fence
 from atom.metrics.pd_transfer import PDSendMetrics, SendTimer
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
@@ -2697,9 +2698,7 @@ class MooncakeConnector(KVConnectorBase):
         """
         if not envs.ATOM_PD_WRITE_EVENT_FENCE:
             return None
-        event = torch.cuda.Event()
-        event.record(torch.cuda.current_stream(self._cuda_device))
-        return event
+        return record_stream_fence(self._cuda_device)
 
     def _enqueue_write_requests(
         self, write_requests: list, fence: torch.cuda.Event | None = None

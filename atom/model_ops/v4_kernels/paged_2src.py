@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Sparse attention with two KV sources: paged `unified_kv` and a flat `kv`
 of rows, each token's keys drawn from both.
@@ -75,7 +76,7 @@ except ImportError:
     mla_sparse_prefill_fp8_asm = None
     _HAS_PREFILL_ASM = False
 
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse
 
 # Local head count the aiter asm fp8 prefill kernel ships for; anything else
@@ -969,7 +970,7 @@ def sparse_attn_v4_paged_2src(
             )
         except RuntimeError:
             pass
-    if is_gfx1250_family(get_gfx()):
+    if is_gfx1250_family(get_gfx_runtime()):
         return pa_prefill_sparse(
             q,
             unified_kv,
