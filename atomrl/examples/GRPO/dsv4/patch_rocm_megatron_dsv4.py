@@ -215,7 +215,17 @@ def patch_moe_router_score_function(megatron_root: str) -> bool:
     path, content, function_start, function_end = definition
     function_source = content[function_start:function_end]
     if 'elif score_function in ("sigmoid", "sqrtsoftplus"):' in function_source:
-        return False
+        # A tree an earlier version patched has the score without its clamp.
+        clamped = function_source.replace(
+            "softplus(logits.float()).sqrt()",
+            "softplus(logits.float())"
+            ".clamp_min(torch.finfo(torch.float32).tiny).sqrt()",
+        )
+        if clamped == function_source:
+            return False
+        with open(path, "w") as f:
+            f.write(content[:function_start] + clamped + content[function_end:])
+        return True
 
     branch = re.search(
         r'(?m)^(?P<indent>[ \t]*)elif score_function == ["\']sigmoid["\']:\s*$',

@@ -2519,6 +2519,23 @@ def test_main_validates_required_patches_and_reports_actual_router_source(
     assert "transformer/moe/moe_utils.py" in second_output
 
 
+def test_main_clamps_the_router_score_of_a_tree_an_earlier_version_patched(
+    tmp_path, monkeypatch
+) -> None:
+    _disable_optional_patchers(monkeypatch)
+    _, moe_utils, _ = _write_required_main_fixtures(tmp_path)
+    patcher.main(str(tmp_path))
+    patched = moe_utils.read_text()
+    clamp = ".clamp_min(torch.finfo(torch.float32).tiny)"
+    assert patched.count(clamp) == 1
+    moe_utils.write_text(patched.replace(clamp, ""))
+
+    patcher.main(str(tmp_path))
+
+    assert moe_utils.read_text() == patched
+    assert not patcher.patch_moe_router_score_function(str(tmp_path))
+
+
 def test_main_registers_streamed_adam_between_foreach_and_sgd(
     tmp_path, monkeypatch
 ) -> None:
