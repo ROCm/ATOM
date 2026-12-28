@@ -461,7 +461,7 @@ def test_the_compiled_hc_split_is_the_eager_one_and_so_is_its_gradient(monkeypat
     import torch._dynamo
     from torch._dynamo.utils import counters
 
-    # as the launchers leave a process: the variable set, Dynamo's config read from it
+    # the variable set, as the launchers leave a process, and Dynamo off in its config as well
     monkeypatch.setenv("TORCHDYNAMO_DISABLE", "1")
     monkeypatch.setattr(torch._dynamo.config, "disable", True)
     monkeypatch.setattr(ops, "_HC_SPLIT_COMPILED", None)

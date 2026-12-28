@@ -353,7 +353,8 @@ def compile_hc_split(enabled: bool) -> None:
     import torch._dynamo
 
     # The launchers set TORCHDYNAMO_DISABLE=1 process-wide, which FSDP2 actors need and this one does
-    # not. Dynamo reads it into its config at import and again when torch.compile wraps a function.
+    # not: torch.compile reads it when it wraps a function. Dynamo's own `disable` is read at import,
+    # from TORCH_COMPILE_DISABLE.
     torch._dynamo.config.disable = False
     previous = os.environ.get("TORCHDYNAMO_DISABLE")
     os.environ["TORCHDYNAMO_DISABLE"] = "0"
