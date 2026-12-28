@@ -411,10 +411,11 @@ def test_state_tier_notes_each_codec_load(notes):
             raise RuntimeError("store gone")
         return h == 1
 
+    forwards_done = SimpleNamespace(synchronize=lambda: None)
     tier = StateOffloadTier(SimpleNamespace(get=get, close=lambda: None))
     try:
         for req_id, h in ((7, 1), (8, 2), (9, 3)):
-            tier.submit_load(req_id, h, 0)
+            tier.submit_load(req_id, h, 0, forwards_done)
             tier.drain()
     finally:
         tier.shutdown()
