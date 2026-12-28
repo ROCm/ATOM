@@ -149,8 +149,8 @@ def test_the_hip_runtime_is_torchs_on_the_device():
             for line in maps
             if os.path.basename(line.split()[-1]).startswith("libamdhip64.so")
         }
-    host_memory._hip_runtime.cache_clear()
-    hip = host_memory._hip_runtime()
+    host_memory.hip_runtime.hip_runtime.cache_clear()
+    hip = host_memory.hip_runtime.hip_runtime()
     assert hip is not None and hip._name in loaded
 
 

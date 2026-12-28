@@ -53,6 +53,8 @@ class RLHFModelRunner(
     def __init__(self, rank: int, config):
         if config.sequence_parallel_size > 1:
             raise ValueError("RLHF rollout does not support Ulysses SP (-sp).")
+        if not config.weight_sync_runner:
+            raise ValueError("RLHFModelRunner requires weight_sync_runner=True")
         # 0 -- the default -- means "this checkpoint's vocabulary is not
         # padded", which is the right answer for almost every model and costs
         # one comparison per step.

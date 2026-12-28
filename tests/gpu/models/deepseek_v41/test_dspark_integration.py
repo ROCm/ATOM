@@ -42,6 +42,7 @@ def test_capture_builder_uses_full_query_width_and_serving_storage(width):
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry = V41PoolGeometry(
         1, ((0, 2),), 32, 128, 128, 32, speculative_tokens=5
     )
@@ -365,6 +366,7 @@ def test_decode_positions_use_accepted_prefix_and_full_reservation():
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry = V41PoolGeometry(
         1, ((0, 2),), 32, 128, 128, 32, speculative_tokens=5
     )
@@ -418,6 +420,7 @@ def test_draft_graph_replay_reads_serving_slots_after_reorder(monkeypatch, two_s
 
     monkeypatch.setenv("ATOM_DRAFT_CUDAGRAPH", "1")
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry = V41PoolGeometry(1, (), 16, 4, 512, 32, speculative_tokens=5)
     builder.model_runner = SimpleNamespace(
         forward_vars=metadata_buffers(4, 24, 2, "cuda", geometry=builder.geometry)
@@ -536,6 +539,7 @@ def test_engram_rows_carry_live_tokens_and_dead_flags():
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry = V41PoolGeometry(1, ((0, 2),), 32, 128, 128, 32)
     builder.cache = PagedAttentionCache(builder.geometry, 16, 2, "cpu")
     builder.block_size, builder.device = 16, "cpu"

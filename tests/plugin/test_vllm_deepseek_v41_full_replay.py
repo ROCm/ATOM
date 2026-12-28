@@ -74,6 +74,7 @@ def _builder(
         index_topk=4,
     )
     builder = VllmDeepseekV41MetadataBuilder.__new__(VllmDeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry = geometry
     builder.cache = (
         PagedAttentionCache(

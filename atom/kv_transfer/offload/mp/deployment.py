@@ -13,7 +13,8 @@ import functools
 import hashlib
 import json
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
+from types import SimpleNamespace
 from typing import Any
 
 from atom.kv_transfer.offload import config as offcfg
@@ -321,6 +322,69 @@ def _server_urls(config: Any) -> list[str]:
     return urls
 
 
+def _mp_storage_config(config: Any) -> Any:
+    """Storage config for MP namespace / chunk checks without requiring
+    in-process ``lmcache.v1.config`` on LMCache >= 0.5.9."""
+    storage_kvc = _storage_kv_transfer_config(config)
+    try:
+        return offcfg.build_lmcache_config(storage_kvc)
+    except ModuleNotFoundError as exc:
+        if not (exc.name and exc.name.startswith("lmcache.")):
+            raise
+        return SimpleNamespace(chunk_size=offcfg.lmcache_chunk_tokens(storage_kvc))
+
+
+def _client_chunk_hashes_option(config: Any) -> bool:
+    """Whether ``lmcache.mp.client_chunk_hashes`` is enabled in extra config."""
+    configured = _extra_config(config).get("lmcache.mp.client_chunk_hashes", False)
+    if type(configured) is not bool:
+        raise TypeError("lmcache.mp.client_chunk_hashes must be a boolean")
+    return configured
+
+
+def _uses_server_tp_replication() -> bool:
+    """Whether the installed LMCache handles TP replication via EngineGroupInfo.
+
+    LMCache >= 0.5.9 (#6125) removed ``IPCCacheServerKey.num_kv_readers`` and
+    deduplicates TP replicas on the server from ``EngineGroupInfo.tp_replicas``.
+    """
+    try:
+        import lmcache.integration.atom as atom_mod
+
+        # Test stubs replace ``lmcache.integration.atom`` with a minimal module
+        # carrying only ``AtomMPParallelConfig``.
+        if not hasattr(atom_mod, "AtomMPSchedulerAdapter"):
+            return False
+        from lmcache.v1.common.custom_types import IPCCacheServerKey
+        from lmcache.v1.multiprocess.group_view import EngineGroupInfo
+    except ImportError:
+        return False
+    if is_dataclass(IPCCacheServerKey):
+        key_fields = {f.name for f in fields(IPCCacheServerKey)}
+        if "num_kv_readers" in key_fields:
+            return False
+    elif hasattr(IPCCacheServerKey, "num_kv_readers"):
+        return False
+    group_fields = getattr(EngineGroupInfo, "__struct_fields__", ())
+    return "tp_replicas" in group_fields
+
+
+def engine_group_replication_kwargs(
+    config: Any, requested_replication: int
+) -> dict[str, int]:
+    """Extra ``EngineGroupInfo`` fields for server-side TP replication."""
+    if not _uses_server_tp_replication():
+        return {}
+    dcp_size = int(getattr(config, "decode_context_parallel_size", 1) or 1)
+    if requested_replication <= 1 and dcp_size <= 1:
+        return {}
+    tp_size, _ = _validate_mp_config(config)
+    return {
+        "tp_replicas": tp_size if dcp_size > 1 else requested_replication,
+        "dcp_shards": dcp_size,
+    }
+
+
 def _model_namespace(
     config: Any, *, checkpoint_spec: Any = None, images: bool = True
 ) -> str:
@@ -331,7 +395,7 @@ def _model_namespace(
     disagree about images find nothing rather than each other's objects.
     """
 
-    cfg = offcfg.build_lmcache_config(_storage_kv_transfer_config(config))
+    cfg = _mp_storage_config(config)
     world_size = offcfg.lmcache_replica_world_size(config)
     page_namespace = offcfg.build_page_namespace(
         config,
@@ -368,6 +432,12 @@ def _parallel_strategy(config: Any, worker_id: int) -> Any:
         raise ValueError(
             f"LMCache MP worker rank {worker_id} is outside [0, {tp_size})"
         )
+    if _uses_server_tp_replication():
+        return AtomMPParallelConfig(
+            world_size=tp_size * pp_size,
+            worker_id=worker_id,
+            tp_size=tp_size,
+        )
     replication_factor = _tp_replication_factor(config)
     return AtomMPParallelConfig(
         world_size=tp_size * pp_size // replication_factor,
@@ -383,6 +453,7 @@ def _make_scheduler_adapter(
     from lmcache.integration.atom import AtomMPSchedulerAdapter
 
     num_kv_readers = _tp_replication_factor(config)
+    client_chunk_hashes = _client_chunk_hashes_option(config)
 
     class _SaltedSchedulerAdapter(AtomMPSchedulerAdapter):
         """Salt a session's keys with its prompt's media, and reserve one
@@ -395,7 +466,8 @@ def _make_scheduler_adapter(
 
         def _create_key(self, *args: Any, **kwargs: Any) -> Any:
             key = super()._create_key(*args, **kwargs)
-            key = replace(key, num_kv_readers=num_kv_readers)
+            if hasattr(key, "num_kv_readers"):
+                key = replace(key, num_kv_readers=num_kv_readers)
             salt = self.cache_salts.get(key.request_id)
             return replace(key, cache_salt=salt) if salt else key
 
@@ -407,16 +479,19 @@ def _make_scheduler_adapter(
             super().end_session(request_id)
 
     extra = _extra_config(config)
-    return _SaltedSchedulerAdapter(
-        server_url=_server_urls(config)[0],
-        context=zmq.Context.instance(),
-        model_name=_model_namespace(
+    kwargs: dict[str, Any] = {
+        "server_url": _server_urls(config)[0],
+        "context": zmq.Context.instance(),
+        "model_name": _model_namespace(
             config, checkpoint_spec=checkpoint_spec, images=images
         ),
-        block_size=_logical_block_size(config),
-        parallel_config=_parallel_strategy(config, 0),
-        mq_timeout=float(extra.get("lmcache.mp.mq_timeout", 300.0)),
-    )
+        "block_size": _logical_block_size(config),
+        "parallel_config": _parallel_strategy(config, 0),
+        "mq_timeout": float(extra.get("lmcache.mp.mq_timeout", 300.0)),
+    }
+    if client_chunk_hashes:
+        kwargs["client_chunk_hashes"] = True
+    return _SaltedSchedulerAdapter(**kwargs)
 
 
 def _make_worker_adapter(
@@ -425,26 +500,32 @@ def _make_worker_adapter(
     import zmq
     from lmcache.integration.atom import AtomMPWorkerAdapter
 
+    client_chunk_hashes = _client_chunk_hashes_option(config)
+
     class _SaltedWorkerAdapter(AtomMPWorkerAdapter):
         """Salt a transfer's keys with its prompt's media (`transfer_spec`)."""
 
         def _create_key(self, request_id: str, spec: Any) -> Any:
             key = super()._create_key(request_id, spec)
-            return replace(key, cache_salt=spec.cache_salt)
+            salt = getattr(spec, "cache_salt", "")
+            return replace(key, cache_salt=salt) if salt else key
 
     extra = _extra_config(config)
-    return _SaltedWorkerAdapter(
-        server_url=_server_urls(config)[0],
-        context=zmq.Context.instance(),
-        model_name=_model_namespace(
+    kwargs: dict[str, Any] = {
+        "server_url": _server_urls(config)[0],
+        "context": zmq.Context.instance(),
+        "model_name": _model_namespace(
             config, checkpoint_spec=checkpoint_spec, images=images
         ),
-        block_size=_logical_block_size(config),
-        parallel_config=_parallel_strategy(config, rank),
-        mq_timeout=float(extra.get("lmcache.mp.mq_timeout", 300.0)),
-        heartbeat_interval=float(extra.get("lmcache.mp.heartbeat_interval", 10.0)),
-        transfer_mode=_transfer_mode(config),
-    )
+        "block_size": _logical_block_size(config),
+        "parallel_config": _parallel_strategy(config, rank),
+        "mq_timeout": float(extra.get("lmcache.mp.mq_timeout", 300.0)),
+        "heartbeat_interval": float(extra.get("lmcache.mp.heartbeat_interval", 10.0)),
+        "transfer_mode": _transfer_mode(config),
+    }
+    if client_chunk_hashes:
+        kwargs["client_chunk_hashes"] = True
+    return _SaltedWorkerAdapter(**kwargs)
 
 
 def transfer_spec(**fields: Any) -> Any:
@@ -458,6 +539,9 @@ def transfer_spec(**fields: Any) -> Any:
 
 @functools.cache
 def _salted_transfer_spec(base: type) -> type:
+    if is_dataclass(base) and any(f.name == "cache_salt" for f in fields(base)):
+        return base
+
     @dataclass
     class TransferSpec(base):
         cache_salt: str = ""
@@ -467,9 +551,7 @@ def _salted_transfer_spec(base: type) -> type:
 
 def require_native_state_server(adapter: Any, config: Any) -> None:
     """Validate native transfer geometry shared with the LMCache server."""
-    configured_chunk = int(
-        offcfg.build_lmcache_config(_storage_kv_transfer_config(config)).chunk_size
-    )
+    configured_chunk = int(_mp_storage_config(config).chunk_size)
     if configured_chunk != int(adapter.lmcache_tokens_per_chunk):
         raise ValueError(
             "Native-state LMCache configured chunk size must match the MP server: "

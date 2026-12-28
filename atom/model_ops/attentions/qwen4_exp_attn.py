@@ -43,12 +43,14 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
 )
 from atom.model_ops.qwen4_exp.qsa_attention import records_token_graphs
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
+    GDN_STATE_DTYPES,
     QSA_DRAFT_ROWS,
     QSA_ROWS,
     QSA_SIDE_PLANES,
     qsa_cache_formats,
     qsa_caches_rope_positions,
     qsa_paged_layout_id,
+    qsa_raw_rows_per_page,
 )
 from atom.model_ops.qwen4_exp.qsa_kv_transfer import (
     check_kv_transfer,
@@ -448,7 +450,13 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
                 EntryField(
                     f"index_raw{sfx}",
                     layers,
-                    (block, 1, self._index_head_dim),
+                    (
+                        qsa_raw_rows_per_page(
+                            block, self._compress_ratio, self.num_spec
+                        ),
+                        1,
+                        self._index_head_dim,
+                    ),
                     torch.bfloat16,
                 ),
                 EntryField(
@@ -484,10 +492,9 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         requested = getattr(
             self.model_runner.config.hf_config, "mamba_ssm_dtype", "float32"
         )
-        types = {"float32": torch.float32, "bfloat16": torch.bfloat16}
-        if requested not in types:
+        if requested not in GDN_STATE_DTYPES:
             raise ValueError(f"unsupported mamba_ssm_dtype: {requested}")
-        return self.model_runner.config.torch_dtype, types[requested]
+        return self.model_runner.config.torch_dtype, GDN_STATE_DTYPES[requested]
 
     def _ple_state_spec(self) -> SubPoolSpec | None:
         """Both PLE windows share one state slot; absent when there is no PLE."""

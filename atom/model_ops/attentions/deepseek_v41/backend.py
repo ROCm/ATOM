@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.model_hooks import DecodeRound
+from atom.model_engine.model_hooks import CaptureBatch, DecodeRound
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_loader.weight_utils import local_model_dir
 from atom.model_ops.attentions.backends import (
@@ -24,6 +24,7 @@ from atom.model_ops.attentions.backends import (
 from atom.model_ops.attentions.deepseek_v4_attn import (
     DeepseekV4AttentionMetadataBuilder,
 )
+from atom.model_ops.attentions.deepseek_v41.prefill_tile import _prefill_query_tile
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_pool, state_pool
 from atom.model_ops.deepseek_v41.score_workspace import ScoreWorkspace
 from atom.model_ops.engram.device.hashing import (
@@ -55,6 +56,7 @@ from atom.utils.forward_context import (
 )
 from atom.utils.tbo import NUM_TBO_UBATCHES
 
+from .a8w4_attention import configured_a8w4_attention
 from .cache import PagedAttentionCache
 from .checkpoints import StateCopies
 from .metadata import (
@@ -66,6 +68,18 @@ from .metadata import (
 from .score_planner import ScorePlanner
 
 logger = logging.getLogger("atom")
+
+
+def _single_step_planned(model_runner) -> bool:
+    """Whether the gfx1250 single-launch decode step will wrap this runner's
+    model (``mono.gfx1250``). Taken once, here: its install, right after this
+    builder is made, reads the builder's copy."""
+    from atom.models.deepseek_v41.mono import gfx1250
+
+    return gfx1250.single_step_planned(
+        model_runner.config, getattr(model_runner, "drafter", None)
+    )
+
 
 # the forward_vars buffer of Engram's live count and dead flags (``EngramStep``)
 ENGRAM_ROWS = "v41_engram_rows"
@@ -107,6 +121,16 @@ class DeepseekV41Backend(AttentionBackend):
     @staticmethod
     def get_builder_cls():
         return DeepseekV41MetadataBuilder
+
+
+# Where the fused SWA window producer was measured (`_prefill_window_fusion`).
+_WINDOW_FUSION_ARCHES = ("gfx950", "gfx1250")
+
+
+def _gfx_runtime():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
 
 
 class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
@@ -205,6 +229,19 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.max_num_batched_tokens,
             )
             self.add_step_planner(score_planner)
+        # Producer-side SWA window fusion for FP8 KV and A8W4 (FP4 KV) prefill,
+        # TP or DP attention, decoder bounded replay on or off, on the arches it
+        # was measured on. Plugins publish their own steps, and TBO and
+        # disaggregated decode were not measured: those keep the plain snapshot
+        # and the deferred commit.
+        fp8 = self.geometry.kv_dtype == "fp8"
+        self._prefill_window_fusion = (
+            model_runner.config.plugin_config is None
+            and not model_runner.config.disagg_is_decode
+            and not model_runner.config.enable_tbo
+            and _gfx_runtime() in _WINDOW_FUSION_ARCHES
+            and (fp8 or configured_a8w4_attention(model_runner.config, self.device))
+        )
         # Prefill TBO microbatches publish their steps into `ub{i}_` copies of
         # the step buffers, owned by the runner like every other builder's
         # (V4, MLA, MHA): one set per microbatch. Reuse is fenced twice. The
@@ -284,6 +321,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if score_planner is not None:
             score_planner.workspace = self.score_workspace
+        # the single-launch decode step's one verdict: the Engram staging below
+        # and the step's install (``install_single_step``) both read it
+        self.single_step_planned = _single_step_planned(model_runner)
         self.cache = self.copies = self.engram = None
         self.dummy_weights = bool(model_runner.config.load_dummy)
         if not self.dummy_weights and self.config.engram_layer_ids:
@@ -292,6 +332,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.config,
                 self.max_num_batched_tokens,
                 self.device,
+                # a persistent single-launch decode step (gfx1250 mono) cannot
+                # share the GPU with a side-stream collective: decided here,
+                # before the staging's storage and IPC registration
+                side_stream_collective=not self.single_step_planned,
             )
 
     step_planners = ()
@@ -638,6 +682,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     def warmup_per_req_cache(self):
         self.copies.warmup()
 
+    @property
+    def kv_release_refusal(self) -> str | None:
+        return (
+            "DeepSeek-V4.1's arena and runner-held buffers sit outside what "
+            "a release frees"
+        )
+
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and
         # ubatch indptrs are persistent, already counted in the KV budget.
@@ -861,7 +912,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             publication_group=group,
             query_prefix_ready=True,
         )
+        step.prefill_window_fusion = self._prefill_window_fusion and is_prefill
         step.request_resumes = resumes
+        if not step.decode:
+            step.query_tile = _prefill_query_tile(running_bs)
         ubatch_slices = ubatch_slices or ()
         ubatch_groups = tuple(
             f"ub{i}_prefill_metadata" for i in range(len(ubatch_slices))
@@ -1016,6 +1070,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             group.publish()
         tail.request_floors = tail.request_positions.astype(np.int32)
         tail.request_cached_until = np.zeros(len(spans), np.int32)
+        # The tile the whole step took: the tail's last layer queries one row a
+        # request of ``running_bs``, not of the finishing requests alone.
+        tail.query_tile = step.query_tile
         # This tail runs prefill attention, but bypasses cache.begin_step().
         # Bind the same reserved source before eager execution or graph capture.
         cache._reserve_prefill_window(tail)
@@ -1281,6 +1338,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if cache.workspace is not None:
             step.tile_workspace = cache.workspace.tile_slice(ts)
+        step.query_tile = parent.query_tile
         step.prefill_window_staging = self._ubatch_prefill_window_staging[ubatch_idx]
         step.plans = make_compress_plans(
             np.asarray([span.length for span in spans], dtype=np.int32),
@@ -1547,7 +1605,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         geometry = self.cache.geometry
         start = geometry.window_size
         pages = -(-(start + max_q_len) // self.block_size)
-        batch = SimpleNamespace(
+        batch = CaptureBatch(
             is_dummy_run=False,
             req_ids=tuple(range(bs)),
             num_scheduled_tokens=(max_q_len,) * bs,
@@ -1638,7 +1696,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             raise RuntimeError("Allocate the serving cache before graph capture")
         count, tokens = len(lengths), sum(lengths)
         pages = -(-max(lengths) // self.block_size)
-        batch = SimpleNamespace(
+        batch = CaptureBatch(
             is_dummy_run=False,
             req_ids=tuple(range(count)),
             num_scheduled_tokens=lengths,

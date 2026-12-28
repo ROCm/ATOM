@@ -30,7 +30,7 @@ class Case:
     padded_heads: int = 0
 
 
-def exercise_case(case, *, replay=False):
+def exercise_case(case, *, replay=False, kv_replays=0):
     from aiter.ops.triton.fusions.fused_kv_cache import fused_qk_rope_cat_and_cache_mla
     from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import batched_gemm_bf16
 
@@ -101,14 +101,14 @@ def exercise_case(case, *, replay=False):
             q_nope_prestored=True,
         )
 
-    def candidate():
+    def candidate(weights=wk, cache=new_k):
         kup_qpe_fused(
             qn.transpose(0, 1),
-            wk,
+            weights,
             qp,
             kn,
             kp,
-            new_k,
+            cache,
             slots,
             positions,
             cos,
@@ -129,6 +129,23 @@ def exercise_case(case, *, replay=False):
     baseline()
     candidate()
     compare()
+    if kv_replays:
+        # Cycle through a model's worth of weight addresses to exercise cold
+        # TDM loads. Keep each layer's KV write so a later launch cannot hide
+        # an intermittent error. The reference is independent of W_K.
+        layers = 61
+        weights = wk.repeat(layers, 1, 1, 1)
+        caches = torch.empty((layers, *new_k.shape), device=device, dtype=torch.uint8)
+        expected = ref_k.view(torch.uint8).expand_as(caches)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for w, cache in zip(weights, caches.view(dtype)):
+                candidate(w, cache)
+        for step in range(kv_replays):
+            caches.fill_(0x55)
+            graph.replay()
+            assert torch.equal(caches, expected), f"KV mismatch on replay {step}: {c}"
+
     if replay:
         # Capture with warmed kernels, then change values and sentinel masks
         # in place. This tests descriptor lifetime and padded graph replay.
@@ -171,6 +188,12 @@ def test_production_bytes(m, scale, neox):
 )
 def test_supported_shapes_compile_and_match(l, p, r):
     exercise_case(Case(m=65, l=l, p=p, r=r))
+
+
+def test_kv_only_partitions():
+    # R1 with DP attention. At M=64 the second M partition has no GEMM
+    # tile. It owns rows 16:32 and 48:64 and writes only their valid slots.
+    exercise_case(Case(m=64, h=128, neox=False, scale=1.0), kv_replays=512)
 
 
 @pytest.mark.parametrize("m", [64, 65, 128, 512, 1512])

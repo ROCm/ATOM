@@ -24,6 +24,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import NonCallableMock
 
+# Before torch: rocprofiler-sdk exports this path when HIP initializes, and an
+# xdist worker inherits it. rocprofiler-register takes it as a request to load the
+# SDK at once, while torch is still being imported and its profiler tool cannot be
+# found yet; torch.profiler then records no HIP event in that process. Remove once
+# the image has ROCm/rocm-systems#17494.
+os.environ.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+os.environ.pop("HSA_TOOLS_ROCPROFILER_V1_TOOLS", None)
+
 import pytest
 import torch
 import unit_test_shard

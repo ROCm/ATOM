@@ -993,6 +993,7 @@ def _middle_chunk_runner(runner_mod, processor, monkeypatch):
         "_settle_target_pcp_split",
         "_finish_pp_aux",
         "_kv_after_forward",
+        "_run_post_forward_state_stores",
         "_record_forward_vars_event",
     ):
         setattr(runner, name, lambda *a: None)

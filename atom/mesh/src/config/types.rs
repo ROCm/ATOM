@@ -332,6 +332,10 @@ pub struct RouterConfig {
     /// device; 0 asks no store.
     #[serde(default)]
     pub kv_storage_weight: f64,
+    /// What a token a worker copies in from its share group counts for in routing, against
+    /// one on its device; 0, the default, ignores share groups.
+    #[serde(default)]
+    pub kv_share_weight: f64,
     pub api_key: Option<String>,
     pub metrics: Option<MetricsConfig>,
     pub log_dir: Option<String>,
@@ -531,6 +535,9 @@ impl Default for TokenizerCacheConfig {
 }
 
 /// Routing mode configuration
+// Built once at startup and read by reference: boxing the PD variant's
+// policies would add an indirection to save nothing that is copied.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum RoutingMode {
@@ -672,6 +679,11 @@ pub enum PolicyConfig {
         /// least-loaded one (default: unset, never)
         #[serde(default)]
         migrate_gap: Option<usize>,
+        /// With `migrate_gap`: every this many tokens of the prefix a session's
+        /// worker caches (the longest prompt the session has sent to it) raise
+        /// that session's gap by one (default: unset, one gap for every session)
+        #[serde(default)]
+        migrate_prefix_tokens: Option<std::num::NonZeroU32>,
     },
 
     #[serde(rename = "cache_aware")]
@@ -766,6 +778,24 @@ impl PolicyConfig {
             rebalance_factor: defaults.rebalance_factor,
             rebalance_slack: defaults.rebalance_slack,
             migrate_gap: None,
+            migrate_prefix_tokens: None,
+        }
+    }
+
+    /// When a `dp_sticky` moves an established session of a decode or regular
+    /// pool: its migrate gap with the prefix weight. None without a gap, or
+    /// for another policy.
+    pub(crate) fn dp_sticky_migration(&self) -> Option<crate::policies::DpStickyMigration> {
+        match self {
+            PolicyConfig::DpSticky {
+                migrate_gap,
+                migrate_prefix_tokens,
+                ..
+            } => migrate_gap.map(|gap| crate::policies::DpStickyMigration {
+                gap,
+                prefix_tokens: *migrate_prefix_tokens,
+            }),
+            _ => None,
         }
     }
 
@@ -929,6 +959,7 @@ impl Default for RouterConfig {
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
             kv_storage_weight: 0.0,
+            kv_share_weight: 0.0,
             api_key: None,
             metrics: None,
             log_dir: None,
@@ -1139,10 +1170,11 @@ impl RouterConfig {
         matches!(self.backend, BackendType::Atom) && self.atom_pd_concurrent
     }
 
-    /// What `kv_storage_weight` counts the tier below a worker's device cache for, as
-    /// the `KvTiers` of the context built from this config hold it.
+    /// What `kv_share_weight` and `kv_storage_weight` count the tiers below a worker's
+    /// device cache for, as the `KvTiers` of the context built from this config hold them.
     pub fn kv_tier_weights(&self) -> TierWeights {
         TierWeights {
+            shared: self.kv_share_weight,
             stored: self.kv_storage_weight,
         }
     }
@@ -1613,7 +1645,7 @@ mod tests {
         let json = serde_json::to_string(&dp_sticky).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0,"migrate_gap":null}"#
+            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0,"migrate_gap":null,"migrate_prefix_tokens":null}"#
         );
         // A config written before dp_sticky had settings takes their defaults.
         let parsed: PolicyConfig = serde_json::from_str(r#"{"type":"dp_sticky"}"#).unwrap();

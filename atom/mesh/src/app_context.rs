@@ -581,7 +581,7 @@ mod tests {
             monitor.on_routed(routed, worker.as_ref());
         }
         let on_device = || {
-            let hits = monitor.tiered_hits(&tokens, &workers);
+            let hits = monitor.tiered_hits(&tokens, &workers, &Default::default());
             hits.iter()
                 .map(|hit| hit.map(|hit| hit.device))
                 .collect::<Vec<_>>()

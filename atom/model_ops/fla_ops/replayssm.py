@@ -1461,21 +1461,26 @@ def _replayssm_ut_fwd_kernel(
 # with (I + A)^-1 = (I - A)(I + A^2) exactly (A strictly lower, T <= 4); U and
 # O - P come out of one [16, 16] x [16, V] product (k rows: (I + A)^-1, q rows:
 # M (I + A)^-1).  The record products are `_replay_dot` mode 2 (bf16 hi/lo on
-# the fp32 side; k_j and u_j are bf16 and exact); the fp32 checkpoint and the
-# 16x16 products run as fp32 dots.  The small loads are issued before the
+# the fp32 side; k_j and u_j are bf16 and exact); an fp32 checkpoint and the
+# 16x16 products run as fp32 dots, a BF16 checkpoint as mode 2 too.  The small loads are issued before the
 # [K, V] checkpoint tile (vector-memory counters retire in order) and the window
 # algebra runs while that tile is in flight.  One program owns a whole
 # (sequence, v-head) state, so no cross-program record ownership is needed.
 #
 # Route "mm", which `resolve_replayssm_route` picks for "auto" on the measured
-# shape only (`_mm_verify_fits`): gfx950, Qwen3.8 TP1 H=16 HV=48 K=V=128, T=4,
-# fp32 checkpoint, BF16 records, 16-record ring; native ATOM serving (the
-# SGLang plugin takes it only when asked for).  MI355X, 36 layers of distinct
+# shape only (`_mm_verify_fits`): gfx950, GDN H=16 HV=48 per rank K=V=128, T=4,
+# fp32 or BF16 checkpoint, BF16 records, 16-record ring; native ATOM serving (the
+# SGLang plugin takes it only when asked for).  Deployments with that shape, MTP 3
+# TP1: Qwen3.8-Flash-Next (fp32 state, or BF16 by --hf-overrides) and the
+# Qwen3.5-architecture 27B models (Qwen3.5 / 3.6 / 3.8-27B: BF16 state, the model
+# dtype of the base GDN builder).  Timed on Qwen3.8: MI355X, 36 layers of distinct
 # cold state, a third of the slots flushing, CUDA graph, us per call, serial route
 # (`_serial_launch_config`) -> this: N=3 14.1 -> 12.9, N=4 17.9 -> 14.1, N=8
 # 22.4 -> 19.7, N=16 35.5 -> 30.0, N=34 75.0 -> 49.4, N=48 91.5 -> 62.5, N=80
-# 134.3 -> 99.3.  N=2 is 12.0 -> 12.4 and N=1 even, so fewer than 3 sequences
-# run the serial kernel (`MM_MIN_SEQS`).
+# 134.3 -> 99.3; a BF16 checkpoint (36 layers in one CUDA graph): N=4 16.4 ->
+# 10.3, N=16 33.5 -> 21.2, N=34 57.6 -> 35.1, N=80 105.0 -> 70.9.  N=2 is 12.0 ->
+# 12.4 and N=1 even, so fewer than 3 sequences run the serial kernel
+# (`MM_MIN_SEQS`).
 
 #: Fewest sequences the "mm" route runs `_replayssm_mm3_fwd_kernel` for.
 MM_MIN_SEQS = 3
@@ -1631,10 +1636,15 @@ def _replayssm_mm3_fwd_kernel(
     p_r = _replay_dot(xr, b_ru, True, 2)
 
     # ---- P = X S_h = e^C X S_0 + ((X K^T) * w) U
-    p = tl.dot(x, b_s0, input_precision="ieee") * e_c + p_r
+    if b_s0.dtype == tl.bfloat16:
+        # A BF16 checkpoint (mamba_ssm_dtype=bfloat16) is exact in BF16: split
+        # only the fp32 side, two BF16 MFMAs, instead of an fp32 product.
+        p = _replay_dot(x, b_s0, True, 2) * e_c + p_r
+    else:
+        p = tl.dot(x, b_s0, input_precision="ieee") * e_c + p_r
     if do_flush:
         kw = b_rk.to(tl.float32) * b_w[:, None]
-        b_h = b_s0 * e_c + _replay_dot(tl.trans(kw), b_ru, True, 2)
+        b_h = b_s0.to(tl.float32) * e_c + _replay_dot(tl.trans(kw), b_ru, True, 2)
         tl.store(p_ckpt, b_h.to(p_ckpt.dtype.element_ty))
 
     b_b = tl.where(is_k[:, None], b_beta[:, None] * (b_vt - p), 0.0)
@@ -1695,16 +1705,19 @@ def _mm_verify_fits(
     """Whether the "mm" verify (`_replayssm_mm3_fwd_kernel`) takes this layer.
 
     Only the shape it was measured on: gfx950, a scalar gate (GDN) with
-    per-head beta, a 4-token window (MTP 3), 48 v-heads per rank (Qwen3.8
-    TP1), K = V = 128, an fp32 checkpoint, BF16 k / u records (the record
-    products split only the fp32 side) and the default 16-record ring (the
+    per-head beta, a 4-token window (MTP 3), 48 v-heads per rank (TP1 of
+    Qwen3.8-Flash-Next and of the Qwen3.5 / 3.6 / 3.8-27B models), K = V =
+    128, an fp32 or BF16 checkpoint, BF16 k / u records (the
+    record products split only the fp32 side) and the default 16-record ring (the
     kernel's record tile is sized from it).  (I + A)^-1 = (I - A)(I + A^2) is
     exact only up to 4 tokens.
 
     Precondition, not checked here: ``beta`` is one scalar per head, shape
     ``[T, HV]`` (``beta.ndim != v.ndim``); the kernel has no per-channel
     (``IS_BETA_HEADWISE``) path.  Every ATOM GDN layer passes that form, from
-    `fused_gdn_gating`, and the route is fixed before any beta is seen.
+    `fused_gdn_gating` or, on a fused-gate verify step (ATOM_GDN_FUSED_GATE),
+    from the conv launch (`causal_conv1d_update(gating=...)`), which yields
+    the same ``[T, HV]`` beta; the route is fixed before any beta is seen.
     """
     return (
         not is_kda
@@ -1713,7 +1726,7 @@ def _mm_verify_fits(
         and head_k_dim == 128
         and head_v_dim == 128
         and cache_len == 16
-        and ckpt_dtype == torch.float32
+        and ckpt_dtype in (torch.float32, torch.bfloat16)
         and record_dtype == torch.bfloat16
         and get_gfx_runtime() == "gfx950"
     )
@@ -1761,8 +1774,8 @@ def resolve_replayssm_route(
         if not fits:
             raise ValueError(
                 "replayssm route='mm' needs gfx950, GDN with per-head beta, a "
-                "4-token window, 48 v-heads per rank, K = V = 128, an fp32 "
-                "checkpoint, BF16 records and a 16-record ring"
+                "4-token window, 48 v-heads per rank, K = V = 128, an fp32 or "
+                "BF16 checkpoint, BF16 records and a 16-record ring"
             )
         return "mm"
     return "mm" if fits and auto_mm else "auto"

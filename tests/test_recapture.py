@@ -29,6 +29,7 @@ from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S, RECAPTURE_CMD
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
+from atom.utils.h2d import PublicationOwner
 
 
 @pytest.fixture(scope="module")
@@ -436,6 +437,13 @@ class _FakeRunner:
         self.__dict__.update(kw)
 
 
+class _OwnerState(SimpleNamespace):
+    """An H2D publication owner reduced to its state; whether it can begin
+    again is the owner's own answer."""
+
+    can_begin = PublicationOwner.can_begin
+
+
 def _runner(
     model_runner,
     monkeypatch,
@@ -470,7 +478,7 @@ def _runner(
         enforce_eager=enforce_eager,
         graphs_off=enforce_eager,
         kv_cache=object(),
-        h2d_owner=SimpleNamespace(_state="sealed"),
+        h2d_owner=_OwnerState(_state="sealed"),
         sp_mega_moe=None,
         req_graph=_Buckets(1, 2),
         # what a failed capture is cleaned up with
@@ -1378,7 +1386,7 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
     state.owns_shared_kv_pool = True
     runner = SimpleNamespace(
         kv_cache=object(),
-        h2d_owner=SimpleNamespace(_state="sealed"),
+        h2d_owner=_OwnerState(_state="sealed"),
         attn_metadata_builder=SimpleNamespace(recapture_block_reason=lambda: None),
     )
     # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
@@ -1917,6 +1925,9 @@ def test_tr_hybrid_skip_token_bucket_agrees_across_tp_ranks_during_recapture(
         model_runner, "get_dp_group", lambda: SimpleNamespace(world_size=1)
     )
     monkeypatch.setattr(
+        model_runner, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(
         model_runner, "get_pcp_group", lambda: SimpleNamespace(world_size=1)
     )
     free_by_rank = {0: 80 << 30, 1: 1 << 30}
@@ -1989,7 +2000,7 @@ def test_post_drop_broken_agreement_and_dwdp_refusal_and_preflight_poisoned_h2d(
             runner_h2d = _runner(
                 model_runner, monkeypatch, enforce_eager=eager, world=_World()
             )
-            runner_h2d.h2d_owner = SimpleNamespace(_state=poisoned_state)
+            runner_h2d.h2d_owner = _OwnerState(_state=poisoned_state)
             runner_h2d._recapture.check_can_recapture = types.MethodType(
                 recapture_mod.RunnerRecapture.check_can_recapture, runner_h2d._recapture
             )

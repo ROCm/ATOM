@@ -18,6 +18,13 @@ from atom.config import EPLBConfig
 with atom_without_aiter() as _load:
     eplb = _load("atom.model_ops.eplb")
     eplb_swap = _load("atom.model_ops.eplb_swap")
+    eplb_comm = _load("atom.model_ops.eplb_comm")
+
+
+def _sync_communicator():
+    """The migration transport of a manager whose migration is faked."""
+    groups = eplb_comm.EplbGroups(main=None, runtime=None)
+    return eplb_comm.RcclEplbCommunicator(groups=groups, p2p_batch_chunk_size=32)
 
 
 class _FakeMegaMethod:
@@ -204,6 +211,7 @@ def test_counts_fold_through_the_old_placement_before_a_chunk_commits(monkeypatc
         ep_rank=0,
         device=torch.device("cpu"),
     )
+    mgr.target.communicator = _sync_communicator()
     mgr.policy.start(monitor, mgr.live_metadata)
     _pass(monitor, [[1, 2, 3, 4], [1, 1, 1, 1]], prefill=5)
     new = torch.tensor([[3, 2, 1, 0], [3, 2, 1, 0]], dtype=torch.int32)
@@ -254,6 +262,7 @@ def _swap_manager(monkeypatch, prefill, decode, samples, tile=32):
         for i in range(layers)
     }
     mgr._ep_group = object()
+    mgr.target.communicator = _sync_communicator()
     mgr.replica_spread = (4, 0)
     mgr.policy.start(monitor, mgr.live_metadata)
     loads = {"value": (prefill, decode, 100 * samples, samples)}
@@ -1070,6 +1079,7 @@ def test_naive_through_the_manager_migrates_every_layer_to_a_consistent_map(
         i: types.SimpleNamespace(num_expert_group=None) for i in range(2)
     }
     mgr._ep_group = object()
+    mgr.target.communicator = _sync_communicator()
     mgr._rebalance_layers_per_chunk = 1
     load = torch.tensor([[8, 8, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 8, 8]])
     monkeypatch.setattr(monitor, "dump_global_logical_load", lambda: load)
@@ -1123,6 +1133,7 @@ def test_a_pass_run_between_a_chunk_yield_and_its_commit_folds_through_the_old_m
         device=torch.device("cpu"),
     )
     mgr._rebalance_layers_per_chunk = 1
+    mgr.target.communicator = _sync_communicator()
     mgr.policy.start(monitor, mgr.live_metadata)
     new = torch.tensor([[3, 2, 1, 0], [3, 2, 1, 0]], dtype=torch.int32)
 

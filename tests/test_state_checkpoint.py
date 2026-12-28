@@ -2185,6 +2185,32 @@ class TestPagedCopyCheckpoint:
         with pytest.raises(AssertionError, match="No PAGE unit available"):
             bm.allocate(second, probe.num_cached_blocks)
 
+    def test_a_joint_must_fit_beside_what_an_admission_walk_took(self):
+        """A joint that fits the pool is skipped once a walk has taken the
+        room for the requests ahead."""
+        bm = self._joint_bm()
+        first, _ = self._prompt_with_a_rung_at(bm, 8)
+        bm.deallocate(first)
+        seq = stateful_seq(PROMPT)
+        decision = JointBoundaryDecision(
+            claim_tokens=0,
+            boundary_tokens=8 * BLOCK,
+            boundary_hash=bm._chain_to(seq, [], 8)[7],
+            state_from_hbm=True,
+        )
+        probe = AdmissionProbe(0, [], 1)
+        room = 1
+        while bm._has_page_units(room + 1, decision.boundary_hash):
+            room += 1
+        assert bm._fit_joint(decision, probe) == decision
+        other = Sequence([1] * BLOCK, BLOCK)
+        for taken, fits in ((room - 1, True), (room, False)):
+            with bm.admission_walk():
+                bm.take_for_walk(other, AdmissionProbe(0, [], taken))
+                fitted = bm._fit_joint(decision, probe)
+            assert (fitted == decision) is fits
+        assert fitted.skip_reason == "state_hbm_no_room"
+
     def test_a_joint_without_probe_demand_is_skipped_not_committed(self):
         """No demand means the joint never passed the fit: fail closed.
 
@@ -5619,6 +5645,12 @@ class _OffloadConnector:
     is_offload = True
     supports_early_load = False
 
+    def admission_ready(self, seq):
+        return True  # no admission gate, as `KVConnectorSchedulerBase`
+
+    def take_aborted_waiting(self):
+        return []  # as `KVConnectorSchedulerBase`
+
     def update_state_after_alloc(self, seq):
         pass
 
@@ -5727,3 +5759,417 @@ def test_an_abort_after_a_failed_load_and_repark_waits_for_the_new_load():
     assert seq.id not in sched.deferred_free_blocks
     assert seq.id not in sched.finished_recving_kv_req_ids
     assert sched._num_parked_remote_kv == 0
+
+
+class TestPrefixResume:
+    """`BlockManager.prefix_resume`, what DP routing credits a cached prefix by
+    (`OffloadTierProfile.with_prefix_resume`), against the gates it reports."""
+
+    def test_checkpointing_off_resumes_no_local_prefix(self):
+        """Interval 0: a stateful request resumes nothing even from blocks
+        still in HBM, where a stateless one reuses them all."""
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=0),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.prefix_resume.needs_checkpoint
+        assert bm.prefix_resume.checkpoint_interval == 0
+        tokens = list(range(40))
+        run_prompt(bm, stateful_seq(tokens))
+        assert bm.can_allocate(stateful_seq(tokens + [99] * 8)) == 0
+        stateless = Sequence(tokens + [99] * 8, BLOCK)
+        assert bm.can_allocate(stateless) == 40 // BLOCK
+
+    @pytest.mark.parametrize("interval,reported", [(0, 0), (2, 0), (8, 8), (-1, -1)])
+    def test_reports_the_snapped_interval(self, interval, reported):
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=interval),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.prefix_resume.checkpoint_interval == reported
+
+    def test_anchor_backoff_covers_the_successor_room(self):
+        """A fork class's anchor sits its room below the prompt end; PAGE's a
+        hash block below the last full one."""
+        fork = make_block_manager(ckpt_config(state_checkpoint_interval_tokens=8))
+        assert fork.prefix_resume.anchor_backoff_tokens == MIN_FORK
+        paged = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=8),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert paged.prefix_resume.anchor_backoff_tokens == BLOCK
+        # No state tier hosted: anchors stay on the hash-block grid.
+        assert paged.prefix_resume.anchor_grid_tokens == BLOCK
+
+    def test_anchor_backoff_covers_the_widest_class_room(self, monkeypatch):
+        """A resume needs every class's checkpoint, so the class leaving the
+        most room behind its anchor bounds the back-off."""
+        monkeypatch.delenv("ATOM_STATE_CHECKPOINT_END_MARGIN", raising=False)
+        bm = make_block_manager(ckpt_config(state_checkpoint_interval_tokens=8))
+        bm.state_caches = (*bm.state_caches, StubStateCache(successor_room=13))
+        assert bm.prefix_resume.anchor_backoff_tokens == 4 * BLOCK
+
+    def test_anchor_backoff_covers_the_end_margin(self, monkeypatch):
+        """`ATOM_STATE_CHECKPOINT_END_MARGIN` wider than the room moves the
+        anchor back too (`anchor_room`)."""
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_END_MARGIN", "13")
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=8),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.prefix_resume.anchor_backoff_tokens == 4 * BLOCK
+
+    @staticmethod
+    def _rebuild_bm():
+        """A state tier hosted through the config (Kimi-K3's layout on a
+        Mooncake Store with 2-block chunks) and a state a prefill rebuilds, as
+        a draft window declares one."""
+        config = paged_copy_config(
+            state_checkpoint_interval_tokens=8,
+            state_rebuild=StateRebuild(tokens=12, resume_read_tokens=4),
+            hf_config=SimpleNamespace(model_type="kimi_linear", num_hidden_layers=4),
+            kv_transfer_config={
+                "kv_connector": "mooncake_store",
+                "kv_role": "offload",
+                "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 2 * BLOCK},
+            },
+        )
+        bm = make_block_manager(config, state_runtime=PAGED_COPY_RUNTIME)
+        assert bm.state_offload is not None
+        return bm
+
+    def test_reports_a_rebuild_and_the_state_tier_chunk(self):
+        bm = self._rebuild_bm()
+        assert bm.prefix_resume.rebuild_tail_tokens == 12
+        assert bm.prefix_resume.anchor_grid_tokens == 2 * BLOCK
+
+    def test_a_rebuild_resumes_only_past_the_hbm_hit(self):
+        """`_rebuild_boundary`: 12 tokens before the end of 40, on the 8-token
+        chunk, so 24 tokens (6 blocks); at most `cap` blocks, and nothing where
+        the HBM hit already reaches it."""
+        bm = self._rebuild_bm()
+        seq = stateful_seq(list(range(40)))
+        assert bm._rebuild_boundary(seq, 10, 5) == 6
+        assert bm._rebuild_boundary(seq, 4, 0) == 4
+        assert bm._rebuild_boundary(seq, 10, 6) == 0
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_reports_no_rebuild_without_a_joint_chunk(self, monkeypatch, hosted):
+        """No state tier, or one whose chunk could not be read
+        (`state_tier_chunk_tokens` returns 0): `_rebuild_boundary` rebuilds
+        nothing, so no rebuild tail is reported."""
+        from atom.model_engine import state_offload
+
+        monkeypatch.setattr(state_offload, "state_tier_chunk_tokens", lambda _c: 0)
+        tier = {}
+        if hosted:
+            tier = {
+                "hf_config": SimpleNamespace(
+                    model_type="kimi_linear", num_hidden_layers=4
+                ),
+                "kv_transfer_config": {
+                    "kv_connector": "mooncake_store",
+                    "kv_role": "offload",
+                },
+            }
+        config = paged_copy_config(
+            state_rebuild=StateRebuild(tokens=12, resume_read_tokens=4), **tier
+        )
+        bm = make_block_manager(config, state_runtime=PAGED_COPY_RUNTIME)
+        assert (bm.state_offload is not None) is hosted
+        assert bm.prefix_resume.rebuild_tail_tokens == 0
+
+    def test_reports_the_tier_chunk_an_lmcache_mp_scheduler_floors_anchors_to(self):
+        """`align_anchor_to_tier_chunk`, as the native-state scheduler calls it
+        when it binds (`ATOM_SCHED_ANCHOR_TIER_CHUNK`), before READY."""
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=8),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.prefix_resume.anchor_grid_tokens == BLOCK
+        assert bm.align_anchor_to_tier_chunk(2 * BLOCK)
+        assert bm.prefix_resume.anchor_grid_tokens == 2 * BLOCK
+
+    def test_a_state_no_class_can_checkpoint_reports_no_interval(self):
+        """`StateTransfer.none()` keeps no checkpoint (`successor_room` inf):
+        whatever interval is configured, a resume finds none."""
+        bm = make_block_manager(
+            ckpt_config(state_checkpoint_interval_tokens=8),
+            state_runtime=StateRuntime(),
+        )
+        resume = bm.prefix_resume
+        assert resume.needs_checkpoint
+        assert (resume.checkpoint_interval, resume.anchor_backoff_tokens) == (0, BLOCK)
+
+    def test_a_bounded_replay_needs_no_checkpoint(self):
+        """DeepSeek-V4's bounded replay keeps PAGE checkpoints, yet a hit
+        without one replays rather than recomputes (`_replay_hit`)."""
+        bm = make_block_manager(
+            paged_copy_config(state_replay_tokens=4 * BLOCK),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.paged_state_checkpoints is not None
+        assert not bm.prefix_resume.needs_checkpoint
+        assert bm.prefix_resume.kv_only_replay
+        assert bm.prefix_resume.replay_backoff_tokens == 4 * BLOCK
+
+    def test_a_replay_transfer_backs_off_one_hash_block(self):
+        """DeepSeek-V4.1's replay transfer replays the hash block below a hit
+        (`replay_start`), with a tier load that is not KV-only."""
+        bm = make_block_manager(
+            ckpt_config(pool_entries={"state": 4}),
+            state_runtime=StateRuntime(transfer=StateTransfer.replay()),
+        )
+        resume = bm.prefix_resume
+        assert (resume.replay_backoff_tokens, resume.kv_only_replay) == (BLOCK, False)
+
+    def test_no_per_request_state_reports_no_replay(self):
+        """Without state slots there is nothing to replay, whatever the
+        transfer declares."""
+        bm = make_block_manager(
+            ckpt_config(pool_entries={}),
+            state_runtime=StateRuntime(transfer=StateTransfer.replay()),
+        )
+        assert bm.prefix_resume.replay_backoff_tokens == 0
+
+    def test_anchor_backoff_covers_a_midstep_snap(self):
+        """A readable forward on a 4-block grid files the anchor up to three
+        blocks lower (`snap_midstep_position`)."""
+        readable = StateRuntime(
+            transfer=StateTransfer.copy(
+                PAGED_COPY_SPEC.layout_id,
+                readable_midstep=True,
+                midstep_grid=4 * BLOCK,
+                midstep_min_offset=3,
+            ),
+            checkpoint_spec=PAGED_COPY_SPEC,
+        )
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=8),
+            state_runtime=readable,
+        )
+        assert bm.prefix_resume.anchor_backoff_tokens == 4 * BLOCK
+
+    @pytest.mark.parametrize(
+        "grid,block", [(16, 4), (64, 16), (12, 8), (64, 64), (1, 4)]
+    )
+    def test_the_midstep_bound_is_the_largest_snap(self, grid, block):
+        """`midstep_snap_bound` against the engine's own snap: exactly the most
+        it moves a position on the hash-block grid back, in a forward that
+        starts on that grid."""
+        from atom.kv_transfer.offload.load_math import midstep_snap_bound
+        from atom.model_engine.state_runtime import snap_midstep_position
+
+        span = 4 * grid * block
+        moved = max(
+            pos - snap_midstep_position(pos, start, pos + block, grid)
+            for start in range(0, span, block)
+            for pos in range(start + block, start + span, block)
+        )
+        assert moved == midstep_snap_bound(grid, block)
+
+    @pytest.mark.parametrize(
+        "runtime,pool_entries,needs",
+        [
+            (PAGED_COPY_RUNTIME, {"state": 4}, True),
+            (DEFAULT_STATE_RUNTIME, {"state": 4}, True),
+            # Rebuilt by replay from the PAGE below any hit (V4.1).
+            (StateRuntime(transfer=StateTransfer.replay()), {"state": 4}, False),
+            (DEFAULT_STATE_RUNTIME, {}, False),
+        ],
+    )
+    def test_reports_whether_a_resume_needs_a_checkpoint(
+        self, runtime, pool_entries, needs
+    ):
+        bm = make_block_manager(
+            ckpt_config(pool_entries=pool_entries), state_runtime=runtime
+        )
+        assert bm.prefix_resume.needs_checkpoint is needs
+
+
+class TestRouterCreditContract:
+    """DP routing's credit, from `prefix_resume` alone, against what the same
+    BlockManager resumes a continuation at: never above it. Guards the two
+    halves (`OffloadTierProfile.with_prefix_resume`, `_record_checkpoint_end`)
+    from drifting apart. Block 16, a 64-token chunk."""
+
+    BLOCK = 16
+    CHUNK = 64
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        monkeypatch.delenv("ATOM_STATE_CHECKPOINT_DEMAND", raising=False)
+        self._monkeypatch = monkeypatch
+        self._next_token = iter(range(1000, 10**7))
+
+    def _fresh(self, n):
+        return [next(self._next_token) for _ in range(n)]
+
+    def _bm(self, runtime, *, margin=0, interval=-1, grid=None, pool=None, **fields):
+        self._monkeypatch.setenv("ATOM_STATE_CHECKPOINT_END_MARGIN", str(margin))
+        tier = {}
+        if grid == "joint":
+            # A Store state tier hosted through the config (Kimi-K3's layout):
+            # anchors floored to its chunk for the joint load.
+            tier = {
+                "hf_config": SimpleNamespace(
+                    model_type="kimi_linear", num_hidden_layers=4
+                ),
+                "kv_transfer_config": {
+                    "kv_connector": "mooncake_store",
+                    "kv_role": "offload",
+                    "kv_connector_extra_config": {
+                        "mooncake_store.chunk_tokens": self.CHUNK
+                    },
+                },
+            }
+        bm = make_block_manager(
+            ckpt_config(
+                kv_cache_block_size=self.BLOCK,
+                num_kvcache_blocks=600,
+                max_num_batched_tokens=4096,
+                max_model_len=4096,
+                pool_entries={"state": 8} if pool is None else pool,
+                state_checkpoint_interval_tokens=interval,
+                state_checkpoint_demand=False,
+                **tier,
+                **fields,
+            ),
+            state_runtime=runtime,
+        )
+        if grid == "joint":
+            assert bm.state_offload is not None
+        elif grid == "tier":
+            # As an LMCache MP native-state scheduler sets it when it binds
+            # (`ATOM_SCHED_ANCHOR_TIER_CHUNK`).
+            assert bm.align_anchor_to_tier_chunk(self.CHUNK)
+        return bm
+
+    def _run(self, bm, tokens, stateful):
+        """Admit, prefill on the checkpoint cuts, finish; where the prefill
+        starts (`replay_start` of the resumed hit)."""
+        seq = Sequence(tokens, self.BLOCK, has_per_req_cache=stateful)
+        hit = bm.can_allocate(seq)
+        assert hit >= 0
+        assert bm.allocate(seq, hit)
+        start = seq.num_cached_tokens
+        resumed = bm.replay_start(seq, start, hit=start > 0)
+        while seq.num_cached_tokens < seq.num_prompt_tokens:
+            start = seq.num_cached_tokens
+            target = bm.checkpoint_cut(seq, start, seq.num_prompt_tokens)
+            chunk = (target or seq.num_prompt_tokens) - start
+            bm.hash_blocks(seq, chunk, start_tokens=start)
+            seq.num_cached_tokens = start + chunk
+            bm.take_state_maintenance_ops()
+            bm.complete_previous_state_batch()
+        bm.deallocate(seq)
+        return resumed
+
+    def _credits(self, bm, prompt, resident=0):
+        """(local, tier) credit for resending `prompt` and continuing it, the
+        tier's on a rank holding `resident` tokens of it."""
+        from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+        profile = OffloadTierProfile(True, 0, self.CHUNK, True).with_prefix_resume(
+            bm.prefix_resume
+        )
+        hit = len(prompt) // self.BLOCK * self.BLOCK
+        held = profile.resumable_local(resident)
+        loaded = profile.loadable_tokens(held, hit, len(prompt) + 80, resident=resident)
+        tier = profile.credited_tokens(held, loaded, resident=resident)
+        return profile.resumable_local(hit), tier
+
+    @pytest.mark.parametrize("length", range(64, 64 + 2 * 64 + 1, 7))
+    @pytest.mark.parametrize("margin", [0, 5, 20])
+    @pytest.mark.parametrize(
+        "interval,grid",
+        [(-1, None), (-1, "joint"), (32, "joint"), (-1, "tier"), (32, "tier")],
+    )
+    def test_a_continuation_is_credited_no_more_than_it_resumes(
+        self, length, margin, interval, grid
+    ):
+        bm = self._bm(PAGED_COPY_RUNTIME, margin=margin, interval=interval, grid=grid)
+        prompt = self._fresh(length)
+        self._run(bm, prompt, True)
+        resumed = self._run(bm, prompt + self._fresh(80), True)
+        local, tier = self._credits(bm, prompt)
+        assert max(local, tier) <= resumed, (local, tier, resumed)
+
+    @pytest.mark.parametrize("length", range(64, 64 + 2 * 64 + 1, 7))
+    def test_a_stateless_continuation_is_credited_its_whole_hit(self, length):
+        bm = self._bm(DEFAULT_STATE_RUNTIME, pool={})
+        prompt = self._fresh(length)
+        self._run(bm, prompt, False)
+        resumed = self._run(bm, prompt + self._fresh(80), False)
+        local, tier = self._credits(bm, prompt)
+        assert local == resumed == len(prompt) // self.BLOCK * self.BLOCK
+        assert tier <= resumed
+
+    @pytest.mark.parametrize(
+        "blocks,margin",
+        [(b, 0) for b in (2, 3, 4)]
+        + [(b, 5) for b in (2, 3, 4)]
+        + [(b, 20) for b in (2, 3, 4, 5)],
+    )
+    @pytest.mark.parametrize("grid", ["joint", "tier"])
+    def test_a_continuation_under_one_chunk_is_credited_its_anchor(
+        self, blocks, margin, grid
+    ):
+        """A producer prompt shorter than one chunk plus the back-off anchors
+        below the chunk, which `_record_checkpoint_end` leaves off the grid:
+        the local credit reaches it exactly."""
+        bm = self._bm(PAGED_COPY_RUNTIME, margin=margin, grid=grid)
+        prompt = self._fresh(blocks * self.BLOCK)
+        assert len(prompt) < self.CHUNK + bm.prefix_resume.anchor_backoff_tokens
+        self._run(bm, prompt, True)
+        resumed = self._run(bm, prompt + self._fresh(80), True)
+        local, _tier = self._credits(bm, prompt)
+        assert local == resumed, (local, resumed)
+
+    @pytest.mark.parametrize("length", range(64, 64 + 2 * 64 + 1, 7))
+    @pytest.mark.parametrize("replay", ["transfer", "bounded"])
+    def test_a_replayed_continuation_is_credited_up_to_its_replay(self, length, replay):
+        """DeepSeek-V4.1's replay transfer starts a hash block below the hit,
+        DeepSeek-V4's bounded replay `state_replay_tokens` below it (or at a
+        checkpoint above that)."""
+        if replay == "transfer":
+            bm = self._bm(StateRuntime(transfer=StateTransfer.replay()))
+        else:
+            bm = self._bm(PAGED_COPY_RUNTIME, state_replay_tokens=2 * self.BLOCK)
+        prompt = self._fresh(length)
+        self._run(bm, prompt, True)
+        resumed = self._run(bm, prompt + self._fresh(80), True)
+        local, tier = self._credits(bm, prompt)
+        assert max(local, tier) <= resumed, (local, tier, resumed)
+        if replay == "transfer":
+            assert local == resumed
+
+    def test_a_rebuild_is_credited_nothing_on_a_rank_already_holding_it(self):
+        """A rebuilt state (a draft window) with checkpointing off: a rank whose
+        HBM holds the producer's prompt resumes nothing (`_rebuild_boundary`
+        rebuilds only past it), and is credited nothing."""
+        bm = self._bm(
+            PAGED_COPY_RUNTIME,
+            interval=0,
+            grid="joint",
+            state_rebuild=StateRebuild(tokens=self.BLOCK, resume_read_tokens=4),
+        )
+        assert bm.prefix_resume.rebuild_tail_tokens == self.BLOCK
+        prompt = self._fresh(4 * self.CHUNK)
+        self._run(bm, prompt, True)
+        resumed = self._run(bm, prompt + self._fresh(80), True)
+        local, tier = self._credits(bm, prompt, resident=len(prompt))
+        assert (local, tier, resumed) == (0, 0, 0)
+
+    def test_known_gap_a_fork_point_hit_is_over_credited(self):
+        """KNOWN GAP, not a contract: two prompts sharing a 101-token head
+        part inside its seventh block, so the router's hit, 96, is no prompt's
+        end and has no anchor. With no interval and no demand rung nothing
+        below it is checkpointed either: the second resumes at 0, credited 80.
+        Fixing it needs the index to know where a prompt ended."""
+        bm = self._bm(PAGED_COPY_RUNTIME)
+        shared = self._fresh(6 * self.BLOCK + 5)
+        self._run(bm, shared + self._fresh(40), True)
+        resumed = self._run(bm, shared + self._fresh(40), True)
+        local, _tier = self._credits(bm, shared)
+        assert (local, resumed) == (5 * self.BLOCK, 0)

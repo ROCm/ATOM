@@ -309,6 +309,7 @@ def test_a_replayed_history_marks_image_positions_dead(image):
     from tests.model_ops.engram.test_hash_bounds import build, tiny_config
 
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     mapping = build(tiny_config())
     builder.engram = SimpleNamespace(mapping=mapping)
     builder.geometry = SimpleNamespace(history_size=mapping.config.max_ngram_size - 1)

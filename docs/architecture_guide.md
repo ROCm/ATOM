@@ -76,7 +76,7 @@ A request flows through the system in ten steps:
 7. **`ModelRunner.forward()`** — executes the three-phase forward pass:
    - `prepare_model()` — assembles input IDs (handling deferred output from previous steps), builds attention metadata, and gathers sampling temperatures.
    - `run_model()` — runs the model forward. Prefill and large batches run eagerly; decode batches replay captured CUDA graphs. Returns the hidden states.
-   - `run_lm_head()` — the LM head on the forward's stream: a verify head's ids where they stand for the step, else the logits (`compute_logits()`).
+   - `run_lm_head()` — the LM head on the forward's stream: a verify head's ids where they stand for the step, or its verify by the probability ratio where it verifies a lossless drafter's sampled step itself, else the logits (`compute_logits()`).
    - `postprocess()` — samples tokens from the head's output (or runs rejection sampling for speculative decoding), prepares deferred output via `tokenIDProcessor`, and optionally proposes draft tokens through `EagleProposer`.
 
 8. **`Scheduler.postprocess()`** — appends sampled tokens to each `Sequence`, records `first_token_time`, checks stop conditions (EOS, stop token IDs, stop token sequences, `max_tokens`), and moves finished sequences out of the running queue. The `BlockManager` deallocates blocks for finished sequences.
@@ -127,25 +127,29 @@ is specific to one model, and a model that uses neither runs exactly as before.
   model's own `verify_head`, else for a drafted model whose logits are its
   `ParallelLMHead` the shared mono LM head launch, `atom/mono/lm_head`, in
   front of ATOM's Triton `ArgmaxVerifyHead` on the steps it does not serve)
-  picks each row's id itself and
-  verifies the drafts on them: `sample_token_ids(hidden_states)` gives a
-  speculative verify's output token ids `[requests, num_spec_steps + 1]` and
-  spec status `[3, requests]` (accepted, rejected, anchor row: the rejection
-  sampler's layout; `verify_ids.VerifyOutput`), or None where it serves no
-  such step. `run_lm_head` asks it only where its ids stand for the step
-  (`VerifyHead.samples_step`: nothing reads the logits but each row's pick --
+  handles the scheduled requests in `VerifyHead.verify_step`. It returns
+  `verify_ids.VerifyOutput` with token ids of shape `[requests, num_spec_steps + 1]`
+  and status of shape `[3, requests]` (accepted, rejected, anchor row), or None
+  to request logits. For sample-and-match it calls `sample_token_ids` only
+  when `VerifyHead.samples_step` accepts the step. This requires
   no logprobs, structured output or required channel, exact or forced
-  acceptance -- every request verifies the full draft span, and the rows are
-  all greedy or all sampled the ways the head samples, `samples` /
+  acceptance, a full draft span per request, and rows that are
+  all greedy or all sampled in a supported mode (`samples` /
   `samples_top_p(rows)`: the mono LM head samples a row within its top-p in the
-  launch, `atom/mono/lm_head/top_p*.py`) and
-  no lossless drafter verifies a sampled step by the probability ratio;
-  otherwise, or where it gives None, the logits (`ModelRunner.compute_logits`,
+  launch, `atom/mono/lm_head/top_p*.py`).
+  A sampled step with a lossless draft requires ratio verification.
+  The V4.1 mono head can fuse verification when
+  only the verifier reads the logits, every request has its full draft span,
+  and the draft ids agree across ranks. Both picks and fused verification
+  run on the scheduled requests' rows. A head reading an in-graph result
+  uses the captured width. Both ratio paths use `DSparkLossless.verify_inputs`
+  for the same conditional rates under forced acceptance. When the head does
+  not serve the step or returns None, the logits (`ModelRunner.compute_logits`,
   which an RLHF rollout masks past the true vocabulary, binding no verify head),
   the sampler and the rejection sampler run as before. As on every other step,
   the output ids are broadcast over TP unless the head's agree
   (`VerifyHead.ids_agree`) or the step was verified by the probability ratio
-  with a TP-sharded DSpark draft (`DSparkLossless.ids_agree`; never under
+  with a TP-sharded DSpark draft (`DSparkLossless.ratio_spec.ids_agree`; never under
   PCP/SP), and each request's next id (the next forward's
   ids, the drafter's anchor) is gathered from those ids (rank 0's where
   broadcast).
@@ -321,6 +325,42 @@ every rank refused before writing, or that never reached a rank, leaves the
 fence and the prefix cache as they were when the sync began. Weights a sleep
 discards are not whole either: the engine stays fenced until a sync that
 rewrites every parameter.
+
+An IPC update sent with ``is_checkpoint_format=True`` carries the checkpoint's
+own tensors -- FP8 weights with their scales, under the checkpoint's names --
+and is written without requantizing (``atom.rollout.checkpoint_sync``). The
+runners report it as its own capability, ``checkpoint_format_weight_update``,
+which CoreManager and each engine check as they check a full-precision reload.
+A runner leaves the capability out of its report, and refuses such a sync
+before writing, under prefill context parallelism or pipeline parallelism, when
+a layer cannot restore its load-time layout after it, or when the checkpoint
+directory holds no safetensors. It also refuses one before writing when a
+checkpoint tensor routes to a parameter the model does not have, and an update
+in the other format than the sync it is writing, either way round. A
+checkpoint-format sync completes only once every checkpoint tensor the load
+read was resent; after a failed one, a new sync has to resend them all before
+the fence lifts.
+
+The runners also report which resources sleep can free. Before preemption,
+each engine rejects a release during a weight sync or one that would free KV
+storage held by a connector or a builder such as DeepSeek-V4.1. Level 2 checks
+all stages and replicas before sending the joint release. If any would discard
+weights it cannot reload, neither resource is released. Resident sleep keeps
+the allocations and invalidates cached prefixes. It resets the shared KV
+buffer and DeepSeek-V4 pools in place. The DeepSeek-V4.1 backend retains
+its arena and initializes slots as they are reused.
+
+Requests wait for the resources to return, for every pipeline stage to confirm
+wake and for any required full weight reload to commit. A lost release reply
+requires a reload only if weights might have been discarded. If the workers
+agree that restoration failed, they drop rebuilt pools and retain their sizes
+for retry. During token graph capture, the ranks use the minimum free memory
+across their data, tensor and prefill context parallel groups to decide which
+buckets fit. Restart the engine if a pipeline wake misses a stage or its
+workers, the distributed vote fails or distributed graph recapture fails.
+A single worker can discard partial recordings, reset the cache and continue eagerly
+after an ordinary capture error. If host-to-device publication failed or
+remains unfinished, even eager execution requires an engine restart.
 
 An RDMA stream is decided by the runners. Each waits for every broadcast for
 at most its weight group's ``timeout_s``, and the group is built to abort its
