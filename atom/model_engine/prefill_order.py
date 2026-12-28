@@ -27,7 +27,7 @@ cap are not its to change.
 
 `ShortestFirstOrder` (ATOM_PREFILL_SHORTEST_FIRST_CREDIT) orders the waiting
 requests and the prompts in progress together, by the prefill each has left less
-a credit for its wait, and gives out seats, state slots, blocks and tier loads by
+a credit for its wait (ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S bounds the wait), and gives out seats, state slots, blocks and tier loads by
 the same key. It is for a P/D producer with a KV tier, which
 `ShortestFirstAdmission` refuses. A server runs one of these orders: startup
 refuses the switches of two.
@@ -569,7 +569,10 @@ class ShortestFirstOrder(ArrivalOrder):
 
     The key is the tokens left less `credit` tokens for every second since
     arrival, so a long prompt goes before later short ones in the end; until then
-    it runs in what they leave of a step. "Left" is what follows the prefix the
+    it runs in what they leave of a step. With `max_wait` a request that has waited
+    longer than that many seconds goes before everybody who has not, the oldest
+    first, whatever its size: the credit sets how soon a long prompt catches up,
+    the bound how long it can wait at most. "Left" is what follows the prefix the
     request resumes from: a finished tier load's, or the HBM hit once the tier has
     answered that it holds nothing longer. Without that answer there is no such
     number, and with a longer tier hit the request needs no tokens yet. Answers are
@@ -605,8 +608,20 @@ class ShortestFirstOrder(ArrivalOrder):
     # Tokens a new answer has to be able to save.
     WORTH = 1024
 
-    def __init__(self, credit: float, ahead: int = 0, stale: float = 2.0) -> None:
+    # The key of a request past `max_wait`, less its wait: below the key of every
+    # request under the bound (tokens left less credit times wait stays far above
+    # it), the oldest lowest, a second apart at this size.
+    AGED = -1e15
+
+    def __init__(
+        self,
+        credit: float,
+        ahead: int = 0,
+        stale: float = 2.0,
+        max_wait: float | None = None,
+    ) -> None:
         self.credit = credit
+        self.max_wait = max_wait
         self.ahead = ahead
         self.stale = stale
         # When the tier's answer for each request of `waiting` was read.
@@ -621,7 +636,10 @@ class ShortestFirstOrder(ArrivalOrder):
         self._asks = 0
 
     def _key(self, seq: Sequence, left: int) -> float:
-        return left - self.credit * max(0.0, self._now - seq.arrive_time)
+        waited = max(0.0, self._now - seq.arrive_time)
+        if self.max_wait is not None and waited > self.max_wait:
+            return self.AGED - waited
+        return left - self.credit * waited
 
     def resume(
         self,
@@ -847,6 +865,13 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
     reserve_tokens = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
     credit = envs.ATOM_PREFILL_SHORTEST_FIRST_CREDIT
+    max_wait = envs.ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S
+    if max_wait is not None and credit is None:
+        # A bound of the order below, which nothing else would read.
+        raise ValueError(
+            "ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S needs "
+            "ATOM_PREFILL_SHORTEST_FIRST_CREDIT"
+        )
     switches = [
         name
         for name, value in (
@@ -883,6 +908,7 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             credit,
             envs.ATOM_PREFILL_LOAD_AHEAD_TOKENS,
             envs.ATOM_PREFILL_LOOKUP_STALE_S,
+            max_wait,
         )
     elif rows == 0:
         # Refused where it has not been run: it was measured only with DP=1

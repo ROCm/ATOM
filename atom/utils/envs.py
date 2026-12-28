@@ -265,6 +265,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if os.getenv("ATOM_PREFILL_SHORTEST_FIRST_CREDIT")
         else None
     ),
+    # With it: a request that has waited longer than this many seconds goes before
+    # every request that has not, the oldest first, so no prompt waits past it for
+    # shorter ones. Unset: no bound.
+    "ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S": lambda: (
+        _finite_float_env(
+            "ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S", 0.0, allow_zero=False
+        )
+        if os.getenv("ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S")
+        else None
+    ),
     # With it: a waiting request's tier load starts once less than this many tokens of
     # prefill go before it, on an answer of the tier not older than the seconds below.
     # 0: as soon as its lookup answers.
