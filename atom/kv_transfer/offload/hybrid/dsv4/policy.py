@@ -75,6 +75,12 @@ class DSV4StagingAdmission:
         with self._lock:
             return len(self._free_ids)
 
+    @property
+    def num_held(self) -> int:
+        """Rows acquired and not yet given back; a quarantined one is neither."""
+        with self._lock:
+            return sum(self._acquired)
+
     def try_acquire(self) -> int | None:
         """Return the smallest available row ID, or ``None`` when full."""
         with self._lock:

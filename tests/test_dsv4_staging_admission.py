@@ -43,9 +43,10 @@ def test_admission_quarantine_permanently_removes_acquired_id():
     admission = DSV4StagingAdmission(1)
     slot_id = admission.try_acquire()
 
+    assert admission.num_held == 1
     admission.quarantine(slot_id)
 
-    assert admission.num_free == 0
+    assert admission.num_free == admission.num_held == 0
     assert admission.try_acquire() is None
     with pytest.raises(ValueError, match="quarantined"):
         admission.release(slot_id)

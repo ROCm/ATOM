@@ -149,36 +149,35 @@ class _SlotSaveSnapshot:
     ready_event: object | None
     snapshot_ok: bool
     source_completion_uncertain: bool = False
+    # Set when no staging row was free: who held them.
+    rows_held_by: str | None = None
 
 
 class _SlotStagingSyncError(RuntimeError):
     """GPU completion was not confirmed, so the staging row is unsafe."""
 
 
-class _SlotLoadBatchReservation:
-    """One staging row shared by serial SLOT loads in a worker batch."""
+class _SlotLoadReservation:
+    """One staging row and the SLOT loads, of one or more steps, that hold it.
 
-    def __init__(self, staging_id: int, users: int) -> None:
+    Everything but ``staging_id`` changes under the connector's ``_lock``.
+    """
+
+    def __init__(self, staging_id: int) -> None:
         self.staging_id = staging_id
-        self._remaining = users
-        self._reusable = True
-        self._lock = threading.Lock()
+        # False once a restore's GPU completion was not confirmed.
+        self.reusable = True
+        # `id` of every load not yet terminal, each taken out once. A count would
+        # go wrong when `submit` raises after it queued the load, which then runs.
+        self.pending: set[int] = set()
+        self.reserved_at = time.monotonic()
+        self.num_steps = 0
+        self.num_loads = 0
 
-    @property
-    def reusable(self) -> bool:
-        with self._lock:
-            return self._reusable
-
-    def finish(self, reusable: bool) -> str | None:
-        """Retire one user and return the last-user cleanup action."""
-        with self._lock:
-            if self._remaining <= 0:
-                raise RuntimeError("SLOT load batch reservation already retired")
-            self._reusable = self._reusable and reusable
-            self._remaining -= 1
-            if self._remaining:
-                return None
-            return "release" if self._reusable else "quarantine"
+    def join(self, loads: list[LMCacheReqMeta]) -> None:
+        self.pending.update(id(req) for req in loads)
+        self.num_steps += 1
+        self.num_loads += len(loads)
 
 
 # =====================================================================
@@ -190,6 +189,10 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     # finished_sending (the scheduler frees blocks on finished_sending — a P/D
     # producer semantic that would wrongly deallocate live offload blocks).
     is_producer = False
+
+    # The rows SLOT loads hold, under `_lock`. A second one only while the first,
+    # not reusable any more, waits for its last load.
+    _slot_load_rows: tuple[_SlotLoadReservation, ...] = ()
 
     def __init__(self, config) -> None:
         self._config = config
@@ -215,8 +218,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         # The ATOM LMCache GPU connector owns per-thread staging streams.
         # OFFLOAD_COPY_WORKERS tunes the SAVE pool only.
         n_save_workers = envs.OFFLOAD_COPY_WORKERS
-        # The SLOT load path is *not* thread-safe against itself: a worker batch
-        # shares one staging row across its loads (`_SlotLoadBatchReservation`)
+        # The SLOT load path is *not* thread-safe against itself: the loads of
+        # consecutive steps share one staging row (`_reserve_slot_load_row`)
         # precisely because the load executor runs them in submission order. A
         # second load thread would run two loads through the same staging row
         # concurrently and corrupt both. OFFLOAD_LOAD_WORKERS therefore does not
@@ -225,8 +228,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         if n_load_env != 1:
             logger.warning(
                 "ATOM DSV4 offload: ignoring OFFLOAD_LOAD_WORKERS=%d; the SLOT "
-                "load path shares one staging row per worker batch and requires "
-                "a serial load executor",
+                "load path shares one staging row and requires a serial load "
+                "executor",
                 n_load_env,
             )
         self._max_pending_saves = max_pending_saves(kvc, n_save_workers)
@@ -633,9 +636,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             if str(lookup_id) not in loading_lookup_ids:
                 self._lookup_unpin(lookup_id)
 
-        # The load executor is serial, so one row can serve every SLOT load in
-        # submission order. Keep it reserved across the batch so saves cannot
-        # steal it, and release it only after the last terminal load.
+        # Reserved before this step's saves can take it, and for every SLOT load
+        # of the step at once.
         slot_loads = [
             req
             for req in load_requests
@@ -643,27 +645,12 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         ]
         load_reservation = None
         if slot_loads:
-            staging_id = None
-            try:
-                _, _, admission = self._require_slot_components()
-                staging_id = admission.try_acquire()
-            except Exception:
-                logger.debug(
-                    "LMCache offload: SLOT load staging reservation failed",
-                    exc_info=True,
-                )
-            if staging_id is None:
+            load_reservation, held_by = self._reserve_slot_load_row(slot_loads)
+            if load_reservation is None:
                 for req in slot_loads:
-                    self._finish_rejected_load(req, None)
-            else:
-                load_reservation = _SlotLoadBatchReservation(
-                    staging_id,
-                    len(slot_loads),
-                )
+                    self._finish_rejected_load(req, None, held_by=held_by)
 
-        reserved_loads: list[
-            tuple[LMCacheReqMeta, _SlotLoadBatchReservation | None]
-        ] = []
+        reserved_loads: list[tuple[LMCacheReqMeta, _SlotLoadReservation | None]] = []
         for req in load_requests:
             if (
                 getattr(req, "slot_load_spec", None) is not None
@@ -850,48 +837,99 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             )
             return False
 
+    def _slot_rows_held_by_locked(self) -> str:
+        """Who holds the staging rows, for the log line of a refusal: `loads`,
+        `saves`, `loads+saves`, or `none` (quarantined, or just given back)."""
+        loads = len(self._slot_load_rows)
+        saves = self._slot_admission.num_held - loads
+        holders = [name for name, n in (("loads", loads), ("saves", saves)) if n > 0]
+        return "+".join(holders) or "none"
+
+    def _reserve_slot_load_row(
+        self, loads: list[LMCacheReqMeta]
+    ) -> tuple[_SlotLoadReservation | None, str]:
+        """The staging row for a step's SLOT loads, or None and who holds them.
+
+        The loads join the row that loads of earlier steps still hold, if there
+        is one. That is safe only because one thread runs every SLOT load, in
+        submission order (`load_workers=1` in `__init__`), and each load has seen
+        its restore complete on the GPU before the next one overwrites the row:
+        a second load thread would need a row of its own.
+
+        One lock over the join and over the last load's release
+        (`_finish_slot_load_reservation`): the row is either still held, and
+        joined, or free again, and taken.
+        """
+        with self._lock:
+            for reservation in self._slot_load_rows:
+                if reservation.reusable:
+                    reservation.join(loads)
+                    return reservation, "none"
+            try:
+                _, _, admission = self._require_slot_components()
+                staging_id = admission.try_acquire()
+                if staging_id is None:
+                    return None, self._slot_rows_held_by_locked()
+            except Exception:
+                logger.debug(
+                    "LMCache offload: SLOT load staging reservation failed",
+                    exc_info=True,
+                )
+                return None, "none"
+            reservation = _SlotLoadReservation(staging_id)
+            reservation.join(loads)
+            self._slot_load_rows += (reservation,)
+            return reservation, "none"
+
     def _finish_slot_load_reservation(
         self,
-        req_id,
-        reservation: _SlotLoadBatchReservation | None,
+        req: LMCacheReqMeta,
+        reservation: _SlotLoadReservation | None,
         *,
         reusable: bool,
     ) -> bool:
+        """Take the terminal `req` off its row; the last load gives the row back."""
         if reservation is None:
             return reusable
-        try:
-            action = reservation.finish(reusable)
-        except Exception:
-            logger.exception(
-                "LMCache offload: SLOT load reservation accounting failed req=%s",
-                req_id,
+        with self._lock:
+            reservation.pending.remove(id(req))
+            reservation.reusable = reservation.reusable and reusable
+            if reservation.pending:
+                return reusable
+            self._slot_load_rows = tuple(
+                row for row in self._slot_load_rows if row is not reservation
             )
-            return False
-        if action == "release":
-            return self._release_slot_staging(
-                req_id,
-                reservation.staging_id,
-                operation="load batch",
+            if reservation.reusable:
+                released = self._release_slot_staging(
+                    req.req_id,
+                    reservation.staging_id,
+                    operation="load",
+                )
+            else:
+                self._quarantine_slot_staging(
+                    req.req_id,
+                    reservation.staging_id,
+                    operation="load",
+                )
+                released = False
+        if self._profile_enabled():
+            logger.info(
+                "[OFFLOAD-SLOT-ROW-PROF] rank=%s loads=%d steps=%d held_ms=%.2f",
+                getattr(self, "_rank", "?"),
+                reservation.num_loads,
+                reservation.num_steps,
+                (time.monotonic() - reservation.reserved_at) * 1000,
             )
-        if action == "quarantine":
-            self._quarantine_slot_staging(
-                req_id,
-                reservation.staging_id,
-                operation="load batch",
-            )
-            return False
-        return reusable
+        return released
 
     def _finish_rejected_load(
         self,
         req: LMCacheReqMeta,
-        reservation: _SlotLoadBatchReservation | None,
+        reservation: _SlotLoadReservation | None,
+        *,
+        held_by: str = "none",
     ) -> None:
-        self._finish_slot_load_reservation(
-            req.req_id,
-            reservation,
-            reusable=True,
-        )
+        self._finish_slot_load_reservation(req, reservation, reusable=True)
         self._lookup_unpin(req.req_id)
         self._complete_load(req, succeeded=False)
         slot_spec = getattr(req, "slot_load_spec", None)
@@ -899,10 +937,11 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             logger.warning(
                 "LMCache offload: SLOT sidecar load failed rank=%s "
                 "req=%s boundary=%d reason=staging_or_submission "
-                "error_type=none",
+                "error_type=none held_by=%s",
                 getattr(self, "_rank", "?"),
                 req.req_id,
                 slot_spec.boundary_tokens,
+                held_by,
             )
 
     def _finish_rejected_save(
@@ -965,23 +1004,28 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         spec = getattr(req, "slot_save_spec", None)
         if spec is None:
             return None
-        staging_id = self._reserve_slot_staging()
+        staging_id, held_by = self._reserve_slot_staging()
         if staging_id is None:
-            return _SlotSaveSnapshot(None, None, False)
+            return _SlotSaveSnapshot(None, None, False, rows_held_by=held_by)
         return self._snapshot_reserved_slot_save(
             req,
             source_group=int(spec.source_group),
             staging_id=staging_id,
         )
 
-    def _reserve_slot_staging(self) -> int | None:
-        """Reserve one connector-owned row without issuing a GPU copy yet."""
+    def _reserve_slot_staging(self) -> tuple[int | None, str]:
+        """Reserve one connector-owned row for a save without issuing a GPU copy
+        yet, or None and who holds them."""
 
-        try:
-            _, _, admission = self._require_slot_components()
-            return admission.try_acquire()
-        except Exception:  # noqa: BLE001
-            return None
+        with self._lock:
+            try:
+                _, _, admission = self._require_slot_components()
+                staging_id = admission.try_acquire()
+                if staging_id is None:
+                    return None, self._slot_rows_held_by_locked()
+                return staging_id, "none"
+            except Exception:  # noqa: BLE001
+                return None, "none"
 
     def _snapshot_reserved_slot_save(
         self,
@@ -1322,7 +1366,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     def _load_slot(
         self,
         req: LMCacheReqMeta,
-        reservation: _SlotLoadBatchReservation | None,
+        reservation: _SlotLoadReservation | None,
     ) -> bool:
         spec = getattr(req, "slot_load_spec", None)
         if spec is None:
@@ -1372,9 +1416,15 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     def _do_load_req(
         self,
         req: LMCacheReqMeta,
-        slot_reservation: _SlotLoadBatchReservation | None,
+        slot_reservation: _SlotLoadReservation | None,
         producer_event,
     ) -> None:
+        if slot_reservation is not None:
+            with self._lock:
+                if id(req) not in slot_reservation.pending:
+                    # `submit` raised after it queued this load: it was reported
+                    # failed there, and may hold neither the row nor its blocks.
+                    return
         loaded = False
         staging_reusable = True
         slot_spec = getattr(req, "slot_load_spec", None)
@@ -1417,7 +1467,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             loaded = False
         finally:
             if not self._finish_slot_load_reservation(
-                req.req_id,
+                req,
                 slot_reservation,
                 reusable=staging_reusable,
             ):
@@ -1489,6 +1539,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         staging_terminalized = False
         slot_blob = None
         slot_preparation_error: Exception | None = None
+        rows_held_by = None if slot_snapshot is None else slot_snapshot.rows_held_by
         page_plan = None
         page_stored = False
         t_total0 = time.perf_counter()
@@ -1625,6 +1676,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 page_stored = True
 
                 if slot_preparation_error is not None:
+                    if rows_held_by is not None:
+                        save_failure_reason = "no_staging_row"
                     raise slot_preparation_error
                 _, slot_store, _ = self._require_slot_components()
                 checkpoint_codec = self._require_checkpoint_codec()
@@ -1729,12 +1782,13 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 else:
                     logger.warning(
                         "LMCache offload: SLOT sidecar save failed rank=%s "
-                        "req=%s boundary=%d reason=%s error_type=%s",
+                        "req=%s boundary=%d reason=%s error_type=%s held_by=%s",
                         getattr(self, "_rank", "?"),
                         req.req_id,
                         slot_spec.boundary_tokens,
                         save_failure_reason,
                         save_error_type,
+                        rows_held_by or "none",
                     )
 
         if page_plan is not None and self._profile_enabled():
