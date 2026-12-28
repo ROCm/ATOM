@@ -638,13 +638,22 @@ class _ClientStreamingResponse(StreamingResponse):
     Starlette cancels the response when the client leaves. While a frame is being
     sent, the generator is not running but suspended at its `yield`, so the
     cancel does not reach it, and nothing closes it: the request would run on
-    in the engine until a garbage collection finds the generator."""
+    in the engine until a garbage collection finds the generator.
+
+    A client that left while its request was being set up is seen before the
+    stream is first read. A generator that never started has no `finally` to
+    run, so the request is ended here (`_end_unread_stream`)."""
+
+    def __init__(self, content, request_id: str, **kwargs) -> None:
+        super().__init__(content, **kwargs)
+        self.request_id = request_id
 
     async def __call__(self, scope, receive, send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
             await self.body_iterator.aclose()
+            _end_unread_stream(self.request_id)
 
 
 # ============================================================================
@@ -2044,6 +2053,17 @@ def cleanup_request(request_id: str) -> None:
     _request_start_times.pop(request_id, None)
 
 
+def _end_unread_stream(request_id: str) -> None:
+    """Abort a request whose stream ended without its generator ever running;
+    nothing to do for one that did, whose own ``finally`` was here first."""
+    if request_id not in _stream_loops:
+        return
+    for seq_id, owner in list(_seq_id_to_request_id.items()):
+        if owner == request_id:
+            cleanup_stream(seq_id, aborted=True)
+    cleanup_request(request_id)
+
+
 class _ClientDisconnected(Exception):
     """Raised when a non-streaming client hangs up mid-generation."""
 
@@ -3012,6 +3032,7 @@ async def _chat_completions(
                 )
             return _ClientStreamingResponse(
                 _client_stream(gen, request_id),
+                request_id,
                 media_type="text/event-stream",
             )
 
@@ -3423,6 +3444,7 @@ async def _completions(
                 )
             return _ClientStreamingResponse(
                 _client_stream(gen, request_id),
+                request_id,
                 media_type="text/event-stream",
             )
 
@@ -3803,6 +3825,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
 
             return _ClientStreamingResponse(
                 _client_stream(generate_anthropic_stream(), request_id),
+                request_id,
                 media_type="text/event-stream",
                 headers={
                     "anthropic-version": "2023-06-01",
@@ -4190,6 +4213,7 @@ async def responses_create(raw_request: Request):
 
             return _ClientStreamingResponse(
                 _client_stream(generate_responses_stream(), request_id),
+                request_id,
                 media_type="text/event-stream",
                 headers={"x-request-id": request_id},
             )
