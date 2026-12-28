@@ -757,6 +757,9 @@ def test_pp_a_stage_still_writing_holds_the_source_until_its_write_exits(
         pp.poll()
         pp.assert_held(seq)  # stage 1 still reads these pages
         assert pp.worker._unpulled.retiring
+        pp.advance(mc.PP_RETIRE_ASK_INTERVAL_S)
+        pp.poll()  # asked again while the write still runs
+        pp.assert_held(seq)
 
     monkeypatch.setattr(pp.stage1, "_serve_transfer", stage1_write, raising=False)
     pp.stage1._execute_transfer(pp.write_request(seq))

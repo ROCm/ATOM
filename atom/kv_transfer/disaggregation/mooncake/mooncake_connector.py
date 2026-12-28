@@ -2509,9 +2509,10 @@ class MooncakeConnector(KVConnectorBase):
         take it (`_await_release`); no write of it can run here."""
         state = self._unpulled
         with self._completed_prefills_lock:
-            held = transfer_id in state.held
             state.let_go(transfer_id, time.monotonic())
-            if held and answer and state.active.get(transfer_id):
+            # Asked again while a write it already refuses still runs: the
+            # answer waits for that write here too.
+            if answer and state.active.get(transfer_id):
                 state.answer_when_idle.add(transfer_id)
                 return
         if answer:
