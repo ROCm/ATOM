@@ -30,11 +30,11 @@ def test_mp_metadata_roundtrip_and_drops_only_work():
     copies = WorkerTokens()
     copies.resolve(wire)
     assert isinstance(wire.requests[0].token_ids, TokenPrefix)
-    assert wire.requests[0].token_ids.tolist() == [11, 12, 13]
+    assert wire.requests[0].token_ids.toarray().tolist() == [11, 12, 13]
     later = MPOffloadMetadata()
     later.add_request(MPReqMeta(7, ShippedTokens(3, 4, array.array("i", [14])), []))
     copies.resolve(pickle.loads(pickle.dumps(later)))
-    assert wire.requests[0].token_ids.tolist() == [11, 12, 13]
+    assert wire.requests[0].token_ids.toarray().tolist() == [11, 12, 13]
     drop = MPOffloadMetadata()
     drop.token_drops = (7,)
     assert drop.has_work()
@@ -61,7 +61,7 @@ def test_a_worker_that_missed_a_shipment_refuses_instead_of_resolving_wrong_toke
     for wire, end in ((first, 100), (second, 200), (third, 300)):
         resolved = pickle.loads(wire)
         current.resolve(resolved)
-        assert resolved.requests[0].token_ids.tolist() == list(range(end))
+        assert resolved.requests[0].token_ids.toarray().tolist() == list(range(end))
     behind.resolve(pickle.loads(first))  # never receives `second`
     with pytest.raises(RuntimeError, match="holds 100 tokens, the scheduler shipped"):
         behind.resolve(pickle.loads(third))
