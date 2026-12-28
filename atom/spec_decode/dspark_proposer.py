@@ -205,17 +205,13 @@ class DSparkProposer(Drafter):
             and self._bound_draft_k_cache(forward_context) is not None
         )
 
-    def _make_lossless_state(self) -> DSparkLossless | None:
-        """Construct this block drafter's sampled-state flavor."""
-        return DSparkLossless.arm(self)
-
     def _arm_lossless_draft(self) -> DSparkLossless | None:
         """Allocates only; the runner binds the loaded draft model
         (`bind_target`, which allocates the sampled op's work for the head
         the draft shares) before any warmup or capture, since ``block``'s
         sampler branches on that binding in python and whichever side is
         bound is recorded."""
-        return self._make_lossless_state()
+        return DSparkLossless.arm(self)
 
     def _declare_draft_graphs(self):
         """The block pass, in whichever flavor this drafter is.
@@ -1848,16 +1844,12 @@ class DFlash2Proposer(DSparkProposer):
             next_token_ids,
         )
 
-    def _make_lossless_state(self):
+    def _arm_lossless_draft(self):
         from atom.spec_decode.dflash2_lossless import DFlash2Lossless
 
         return DFlash2Lossless.arm(self)
 
-    def _block_head(
-        self, out, running_bs, *, anchor_ids, anchor_positions=None, **kwargs
-    ):
-        if anchor_positions is None:
-            raise RuntimeError("DFlash2 block sampling requires anchor positions.")
+    def _block_head(self, out, running_bs, *, anchor_ids, anchor_positions, **kwargs):
         self.model.stage_dflash2_draw_counter_positions(
             anchor_positions[:running_bs], self.draft_tokens_per_seq
         )
