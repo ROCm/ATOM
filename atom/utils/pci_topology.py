@@ -94,6 +94,14 @@ def rail_rdma_device(
     return closest[0]
 
 
+def has_active_rdma_device(ib_root: Path = IB_SYSFS_ROOT) -> bool:
+    """Whether this node has an RDMA device with an ACTIVE port."""
+    try:
+        return any(_has_active_port(device) for device in ib_root.iterdir())
+    except OSError:
+        return False
+
+
 def _shared_depth(a: tuple[str, ...], b: tuple[str, ...]) -> int:
     shared = 0
     for a_part, b_part in zip(a, b):

@@ -720,6 +720,11 @@ the whole group. Conflating the two is the classic multi-node bug — global ran
 drive process groups and expert sharding, local ranks drive GPU index, NUMA
 binding, and MoRI's `gpu_per_node`.
 
+Collectives between nodes go through RCCL, with MoRI too. Where a node has an
+active RDMA NIC its workers therefore keep userptr-backed pinned memory: the NIC
+cannot register ATOM's single-node default, which avoids GPU queue evictions
+([`HSA_USERPTR_FOR_PAGED_MEM`](environment_variables.md#worker-placement-numa)).
+
 ### DP state sync interval
 
 `ATOM_DP_SYNC_INTERVAL=N` reduces CPU Gloo state synchronization to once per
@@ -863,4 +868,5 @@ the whole group.
 - Mono decode is refused (its peer memory is HIP IPC, which cannot reach another
   node), and so are barrier RPCs (the TP barrier is a local multiprocessing one).
 - The custom all-reduce is node-local, so collectives between nodes go through
-  RCCL. On gfx950 also set `ATOM_USE_CUSTOM_ALL_GATHER=0`.
+  RCCL. On gfx950 also set `ATOM_USE_CUSTOM_ALL_GATHER=0`. With an active RDMA
+  NIC the workers keep userptr-backed pinned memory, as in section 8.

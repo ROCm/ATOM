@@ -11,16 +11,18 @@ import os
 import pickle
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch.distributed as dist
 
+from atom.config import Config
 from atom.diffusion.config import DiffusionConfig
 from atom.diffusion.engine import core_manager
 from atom.model_engine import tp_multinode
 from atom.model_engine.arg_utils import EngineArgs
 from atom.process_env import gpu_worker_env, pageable_copy_env, scoped_env
+from atom.utils import pci_topology
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiter_stub import stubbed_aiter
@@ -79,6 +81,7 @@ class _Recorder:
         self.log_level_at_start = []
         self.sdma_at_start = []
         self.queues_at_start = []
+        self.host_backing_at_start = []
 
     def Process(self, *args, **kwargs):
         recorder = self
@@ -92,7 +95,9 @@ class _Recorder:
                 recorder.queues_at_start.append(os.environ.get(QUEUES_VAR))
                 recorder.xfer_at_start.append(os.environ.get(XFER))
                 recorder.log_level_at_start.append(os.environ.get("ATOM_LOG_LEVEL"))
-                assert os.environ[USERPTR_VAR] == os.environ[SVM_VAR] == "0"
+                recorder.host_backing_at_start.append(
+                    (os.environ.get(USERPTR_VAR), os.environ.get(SVM_VAR))
+                )
                 assert [_c_getenv(name) for name in ROCPROF_VARS] == [None, None]
 
             def is_alive(self):
@@ -102,6 +107,28 @@ class _Recorder:
 
     def Barrier(self, parties):
         return None
+
+
+GTT, USERPTR = ("0", "0"), ("1", None)
+
+
+@pytest.fixture
+def rdma_nic(monkeypatch):
+    """Sets whether this node has an RDMA NIC RCCL may use, and its GPU."""
+    for name in ("NCCL_IB_DISABLE", "NCCL_NET"):
+        monkeypatch.delenv(name, raising=False)
+
+    chip_info = ModuleType("aiter.jit.utils.chip_info")
+    for name in ("aiter", "aiter.jit", "aiter.jit.utils"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, chip_info.__name__, chip_info)
+
+    def set_nic(present, gfx="gfx950"):
+        monkeypatch.setattr(pci_topology, "has_active_rdma_device", lambda: present)
+        chip_info.get_gfx_runtime = lambda: gfx
+
+    set_nic(True)
+    return set_nic
 
 
 # -- gpu_worker_env -----------------------------------------------------
@@ -156,6 +183,51 @@ def test_pageable_copy_env_keeps_the_launchers_value(monkeypatch):
     assert gpu_worker_env()[XFER] == "1"
 
 
+def _host_backing(**kwargs):
+    env = gpu_worker_env(**kwargs)
+    return env.get(USERPTR_VAR), env.get(SVM_VAR)
+
+
+def test_workers_whose_rccl_may_cross_nodes_over_rdma_keep_userptr(rdma_nic):
+    """GTT cannot be registered with the NIC."""
+    assert _host_backing(rccl_spans_nodes=True) == USERPTR
+    assert _host_backing() == GTT
+    rdma_nic(False)
+    assert _host_backing(rccl_spans_nodes=True) == GTT
+    rdma_nic(True, gfx="gfx1250")
+    assert _host_backing(rccl_spans_nodes=True) == GTT
+
+
+@pytest.mark.parametrize(
+    "name, value", [("NCCL_IB_DISABLE", "1"), ("NCCL_NET", "Socket")]
+)
+def test_workers_whose_rccl_is_kept_off_the_nic_select_gtt(
+    monkeypatch, rdma_nic, name, value
+):
+    monkeypatch.setenv(name, value)
+    assert _host_backing(rccl_spans_nodes=True) == GTT
+
+
+@pytest.mark.parametrize(
+    "name, value, backing",
+    [(USERPTR_VAR, "0", GTT), (SVM_VAR, "0", (None, "0")), (USERPTR_VAR, "1", USERPTR)],
+)
+def test_the_launchers_host_backing_wins_across_nodes(
+    monkeypatch, rdma_nic, name, value, backing
+):
+    monkeypatch.setenv(name, value)
+    assert _host_backing(rccl_spans_nodes=True) == backing
+
+
+@pytest.mark.parametrize("state, active", [("4: ACTIVE", True), ("1: DOWN", False)])
+def test_an_rdma_device_counts_with_an_active_port(tmp_path, state, active):
+    assert not pci_topology.has_active_rdma_device(tmp_path / "none")
+    port = tmp_path / "mlx5_0" / "ports" / "1"
+    port.mkdir(parents=True)
+    (port / "state").write_text(f"{state}\n")
+    assert pci_topology.has_active_rdma_device(tmp_path) is active
+
+
 def test_gpu_worker_env_scoped_around_a_spawn():
     with scoped_env(**gpu_worker_env()):
         assert os.environ[XFER] == XFER_NEVER
@@ -194,15 +266,16 @@ def test_gpu_worker_spawns_without_the_rocprofiler_registration():
 
 
 @pytest.mark.parametrize(
-    "dwdp,launcher,sdma,queues",
+    "dwdp,launcher,sdma,queues,spans,backing",
     [
-        (False, {}, None, None),
-        (True, {}, "1", "9"),
-        (True, {SDMA_VAR: "0", QUEUES_VAR: "many"}, "0", "many"),
+        (False, {}, None, None, False, GTT),
+        (True, {}, "1", "9", False, GTT),
+        (True, {SDMA_VAR: "0", QUEUES_VAR: "many"}, "0", "many", False, GTT),
+        (False, {}, None, None, True, USERPTR),
     ],
 )
 def test_model_runner_workers_start_with_the_gpu_worker_env(
-    monkeypatch, dwdp, launcher, sdma, queues
+    monkeypatch, rdma_nic, dwdp, launcher, sdma, queues, spans, backing
 ):
     """And, under DWDP, with the SDMA engine and hardware queues of its pulls,
     or the launcher's own values as they are."""
@@ -231,13 +304,16 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
         monkeypatch.setattr(manager_cls, name, lambda *a, **k: None)
     monkeypatch.setattr(manager_cls, "_reply_addr", lambda self, i, host: f"ipc://{i}")
     config = SimpleNamespace(
-        enable_dwdp=dwdp, parallel_config=SimpleNamespace(data_parallel_size=8)
+        enable_dwdp=dwdp,
+        rccl_spans_nodes=spans,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
     )
     manager = manager_cls(None, 2, "pkg.ModelRunner", config)
     try:
         assert recorder.sdma_at_start == [sdma, sdma]
         assert recorder.queues_at_start == [queues, queues]
         assert recorder.xfer_at_start == [XFER_NEVER] * 2
+        assert recorder.host_backing_at_start == [backing] * 2
         for name in (SDMA_VAR, QUEUES_VAR, XFER):
             assert os.environ.get(name) == launcher.get(name)
     finally:
@@ -245,10 +321,36 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
             sock.close(linger=0)
 
 
+@pytest.mark.parametrize(
+    "tp_spans, dp_size, dp_local, dp_rank, plugin, spans",
+    [
+        (True, 1, 1, 0, None, True),
+        (False, 1, 1, 0, None, False),
+        (False, 8, 4, 0, None, True),
+        (False, 8, 4, 4, None, True),
+        (False, 8, 8, 3, None, False),  # rank 3 of a single node's group
+        (False, 8, 4, 0, "vllm", False),
+    ],
+)
+def test_config_says_whether_rccl_spans_nodes(
+    tp_spans, dp_size, dp_local, dp_rank, plugin, spans
+):
+    config = SimpleNamespace(
+        is_multinode_tp=tp_spans,
+        plugin_config=plugin,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=dp_size,
+            data_parallel_size_local=dp_local,
+            data_parallel_rank=dp_rank,
+        ),
+    )
+    assert Config.rccl_spans_nodes.fget(config) is spans
+
+
 # -- tp_multinode, a worker node's TP ranks -------------------------------
 
 
-def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(monkeypatch):
+def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(monkeypatch, rdma_nic):
     import atom.config
 
     store = dist.TCPStore("127.0.0.1", 0, is_master=True)
@@ -280,6 +382,7 @@ def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(monkeypatch):
     with stubbed_aiter():
         assert tp_multinode.serve_remote_tp_ranks(args) == 0
     assert recorder.xfer_at_start == [XFER_NEVER] * 4
+    assert recorder.host_backing_at_start == [USERPTR] * 4
     assert XFER not in os.environ
 
 
@@ -307,5 +410,6 @@ def test_diffusion_workers_start_with_the_gpu_worker_env(monkeypatch):
             socket.close(linger=0)
         manager.ctx.term()
     assert recorder.xfer_at_start == [XFER_NEVER] * 2
+    assert recorder.host_backing_at_start == [GTT] * 2
     # the worker's log level still reaches it beside the GPU environment
     assert recorder.log_level_at_start == ["DEBUG", "DEBUG"]

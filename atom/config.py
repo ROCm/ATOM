@@ -2989,6 +2989,19 @@ class Config:
     def is_multinode_tp(self) -> bool:
         return self.tp_size_local < self.tp_world_size or self.tp_rank_start > 0
 
+    @property
+    def rccl_spans_nodes(self) -> bool:
+        """Whether this engine's workers run RCCL collectives with another
+        node's: a TP or a DP group over several nodes. With MoRI too, which
+        takes the experts' tokens only: the start-up barrier, the LM head's
+        exchange and EPLB's moves stay on RCCL. By the ranks this node runs,
+        not `is_multinode_dp`, which is also true of a worker's own rank > 0.
+        A plugin's host framework starts its workers itself."""
+        pc = self.parallel_config
+        return self.plugin_config is None and (
+            self.is_multinode_tp or pc.data_parallel_size_local < pc.data_parallel_size
+        )
+
     def _check_multinode_tp(self) -> None:
         if self._tp_node_slice() == (None, 0):
             return
