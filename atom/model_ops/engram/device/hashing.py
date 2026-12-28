@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Engram n-gram row indices and cursor rows, computed where the tokens are.
+"""Engram n-gram row indices and cursor rows, computed where the tokens are,
+and on an inline lookup the rows those indices name, read in the same launch
+(`engram_snapshot`'s ``gather``).
 
 The table lookup has been on the device since UVA; what stayed on the host was
 the integer arithmetic naming the rows, and its two inputs are this forward's
@@ -18,6 +20,12 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
+
+from atom.model_ops.engram.device.uva import (
+    SHARD_ALIGN,
+    uva_rows,
+    uva_table,
+)
 
 
 @dataclass(frozen=True)
@@ -88,6 +96,14 @@ def _hash_step(rolling, blocked, source, multiplier, PAD: tl.constexpr):
 
 
 @triton.jit
+def _row_id(rolling, head_sizes, head_offsets, head, valid):
+    """Head ``head``'s table row for hash ``rolling``: the head's offset in the
+    stacked table plus the hash modulo its size."""
+    size = tl.load(head_sizes + head, valid, 1)
+    return rolling % size + tl.load(head_offsets + head, valid, 0)
+
+
+@triton.jit
 def _engram_hash_kernel(
     compressed,
     batch_ids,
@@ -139,17 +155,30 @@ def _engram_hash_kernel(
         )
         if shift:
             column = (shift - 1) * NHEADS + heads
-            size = tl.load(head_sizes + column, mask=live, other=1)
-            offset = tl.load(head_offsets + column, mask=live, other=0)
-            tl.store(out + token * out_stride + column, rolling % size + offset, live)
+            tl.store(
+                out + token * out_stride + column,
+                _row_id(rolling, head_sizes, head_offsets, column, live),
+                live,
+            )
 
 
 @triton.jit
 def _lookback(
-    compressed, input_ids, lookup, dead_mask, history, token, local, row, live,
-    shift, history_stride, NGRAM: tl.constexpr, COMPRESS: tl.constexpr,
+    compressed,
+    input_ids,
+    lookup,
+    dead_mask,
+    history,
+    token,
+    local,
+    row,
+    live,
+    shift,
+    history_stride,
+    NGRAM: tl.constexpr,
+    COMPRESS: tl.constexpr,
     HAS_MASK: tl.constexpr,
-):  # fmt: skip
+):
     """Lookback ``shift`` of ``token``: this request's compressed id inside the
     step (``COMPRESS``: compressed here from the raw ids, as ``_compress_kernel``
     does), past its start the committed history; -1 off ``live``."""
@@ -170,6 +199,17 @@ def _lookback(
             history + row * history_stride + NGRAM - 1 + back, live & (back < 0), -1
         ),
     )
+
+
+@triton.jit
+def _token_context(token, tokens, batch_ids, cu_seqlens, history_index):
+    """Tokens ``token``'s liveness (below ``tokens``), request, offset in it
+    and history row."""
+    live = token < tokens
+    batch = tl.load(batch_ids + token, live, 0)
+    local = token - tl.load(cu_seqlens + batch, live, 0)
+    row = tl.load(history_index + batch, live, 0)
+    return live, batch, local, row
 
 
 @triton.jit
@@ -199,6 +239,9 @@ def _engram_snapshot_kernel(
     head_stride,
     row_layer_stride,
     row_token_stride,
+    shards,
+    values,
+    values_layer_stride,
     NGRAM: tl.constexpr,
     BLOCK: tl.constexpr,
     STAGE_CURSOR: tl.constexpr,
@@ -209,6 +252,16 @@ def _engram_snapshot_kernel(
     PAD: tl.constexpr,
     NHEADS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    GATHER: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    LOCAL_HEADS: tl.constexpr,
+    HEADS_PER_PROGRAM: tl.constexpr,
+    NUM_HEAD_PROGRAMS: tl.constexpr,
+    TOTAL_HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    QUANT_BLOCK: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+    WEIGHT: tl.constexpr,
 ):
     """A block of tokens (``program_id(0)``) x a layer (``program_id(1)``).
     Layer 0's program: the tokens' frozen lookbacks (``out`` [token][NGRAM],
@@ -218,24 +271,39 @@ def _engram_snapshot_kernel(
     ``LAYERS`` stacked layers, every program also hashes its layer's row ids
     from the lookbacks into ``row_ids`` [layer][token][heads] (-1 a padding
     row), as ``_engram_hash_kernel`` hashes a token: the layers' int64
-    modulos on their own programs."""
+    modulos on their own programs. ``GATHER``: instead of storing them, a
+    lane a (token, head) row, it reads this rank's ``LOCAL_HEADS`` heads from
+    ``HEAD_START`` from the layer's UVA shard (``shards``, `uva_rows`) into
+    ``values``, as `UvaGather` reads them from the row ids, a layer's
+    ``NUM_HEAD_PROGRAMS`` programs a share of the heads each."""
     if COUNTED:
         tokens = tl.load(live_count)
     token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    layer = tl.program_id(1)
-    live = token < tokens
-    batch = tl.load(batch_ids + token, live, 0)
-    local = token - tl.load(cu_seqlens + batch, live, 0)
-    row = tl.load(history_index + batch, live, 0)
-    if layer == 0:
+    layer = tl.program_id(1) // NUM_HEAD_PROGRAMS
+    live, batch, local, row = _token_context(
+        token, tokens, batch_ids, cu_seqlens, history_index
+    )
+    if tl.program_id(1) == 0:
         if COMPRESS:
             own = _compressed(input_ids, lookup, dead_mask, token, live, HAS_MASK)
             tl.store(compressed + token, own, live)
         for shift in tl.static_range(NGRAM):
             source = _lookback(
-                compressed, input_ids, lookup, dead_mask, history, token, local,
-                row, live, shift, history_stride, NGRAM, COMPRESS, HAS_MASK,
-            )  # fmt: skip
+                compressed,
+                input_ids,
+                lookup,
+                dead_mask,
+                history,
+                token,
+                local,
+                row,
+                live,
+                shift,
+                history_stride,
+                NGRAM,
+                COMPRESS,
+                HAS_MASK,
+            )
             # -1 is a real DEAD token; -2 marks padding with no table read.
             tl.store(
                 out + token * NGRAM + shift,
@@ -263,41 +331,95 @@ def _engram_snapshot_kernel(
                 live,
             )
     if LAYERS:
-        heads = tl.arange(0, BLOCK_H)
-        own_heads = heads < NHEADS
-        stored = (token < padded_tokens)[:, None] & own_heads[None, :]
-        rolling = tl.zeros((BLOCK,), dtype=tl.int64)
-        blocked = tl.zeros((BLOCK,), dtype=tl.int1)
+        if GATHER:
+            # a lane a (token, head) row: the block's tokens, each for every
+            # head of this program's share
+            pair = tl.arange(0, BLOCK * HEADS_PER_PROGRAM)
+            slot = (
+                tl.program_id(1) % NUM_HEAD_PROGRAMS * HEADS_PER_PROGRAM
+                + pair % HEADS_PER_PROGRAM
+            )
+            head = HEAD_START + slot
+            token = tl.program_id(0) * BLOCK + pair // HEADS_PER_PROGRAM
+            live, _, local, row = _token_context(
+                token, tokens, batch_ids, cu_seqlens, history_index
+            )
+            head_hash = tl.zeros(token.shape, dtype=tl.int64)
+        else:
+            heads = tl.arange(0, BLOCK_H)
+            own_heads = heads < NHEADS
+            stored = (token < padded_tokens)[:, None] & own_heads[None, :]
+        head_sizes += layer * head_stride
+        head_offsets += layer * head_stride
+        rolling = tl.zeros(token.shape, dtype=tl.int64)
+        blocked = tl.zeros(token.shape, dtype=tl.int1)
         for shift in tl.static_range(NGRAM):
             source = _lookback(
-                compressed, input_ids, lookup, dead_mask, history, token, local,
-                row, live, shift, history_stride, NGRAM, COMPRESS, HAS_MASK,
-            )  # fmt: skip
-            rolling, blocked = _hash_step(
-                rolling, blocked, source,
-                tl.load(multipliers + layer * multiplier_stride + shift), PAD,
-            )  # fmt: skip
-            if shift:
+                compressed,
+                input_ids,
+                lookup,
+                dead_mask,
+                history,
+                token,
+                local,
+                row,
+                live,
+                shift,
+                history_stride,
+                NGRAM,
+                COMPRESS,
+                HAS_MASK,
+            )
+            multiplier = tl.load(multipliers + layer * multiplier_stride + shift)
+            rolling, blocked = _hash_step(rolling, blocked, source, multiplier, PAD)
+            if shift and GATHER:
+                head_hash = tl.where(head // NHEADS == shift - 1, rolling, head_hash)
+            elif shift:
                 column = (shift - 1) * NHEADS + heads
-                size = tl.load(head_sizes + layer * head_stride + column, own_heads, 1)
-                offset = tl.load(
-                    head_offsets + layer * head_stride + column, own_heads, 0
-                )
                 result = tl.where(
                     live[:, None],
-                    rolling[:, None] % size[None, :] + offset[None, :],
+                    _row_id(
+                        rolling[:, None],
+                        head_sizes,
+                        head_offsets,
+                        column[None, :],
+                        own_heads[None, :],
+                    ),
                     -1,
                 )
                 tl.store(
-                    row_ids + layer * row_layer_stride
-                    + token[:, None] * row_token_stride + column[None, :],
+                    row_ids
+                    + layer * row_layer_stride
+                    + token[:, None] * row_token_stride
+                    + column[None, :],
                     result,
                     stored,
-                )  # fmt: skip
+                )
+        if GATHER:
+            owned = (slot < LOCAL_HEADS) & (head < TOTAL_HEADS)
+            rows = uva_rows(
+                uva_table(shards, layer, WEIGHT, _SNAPSHOT_WEIGHT_ALIGN),
+                _row_id(head_hash, head_sizes, head_offsets, head, owned),
+                live & owned,
+                DIM,
+                QUANT_BLOCK,
+                HAS_SCALE,
+            )
+            values += layer * values_layer_stride
+            place = (token * LOCAL_HEADS + slot) * DIM
+            tl.store(
+                values + place[:, None] + tl.arange(0, DIM)[None, :],
+                rows,
+                ((token < padded_tokens) & (slot < LOCAL_HEADS))[:, None],
+            )
 
 
 SNAPSHOT_BLOCK = 128  # tokens a snapshot program
 SNAPSHOT_HASH_BLOCK = 16  # tokens a program that also hashes its layer
+# a shard's weight address taken as `SHARD_ALIGN`-aligned (`UvaGather` checks
+# it), so a gathering lane reads that much of a row at once (a narrower read
+# spills the kernel's scalar registers)
+_SNAPSHOT_WEIGHT_ALIGN = tl.constexpr(SHARD_ALIGN)
 
 
 def engram_snapshot(
@@ -309,17 +431,22 @@ def engram_snapshot(
     cursor_out=None,
     live=None,
     compress=None,
-    rows=None,
+    row_ids=None,
+    gather=None,
 ):
     """Freeze lookbacks before the committed cursor advances.
 
     `live`: the live leading tokens on the device; without it every token of
     `batch.batch_ids` is. `compress`: `(input_ids, dead_mask)`, the step's
     compressed ids made in the launch into `batch.compressed`
-    (`engram_compress`'s) instead of read from it. `rows`: `(layer_ids,
-    row_ids)`, every layer's row ids hashed in the launch too, into `row_ids`
+    (`engram_compress`'s) instead of read from it. `row_ids`: `(layer_ids,
+    buffer)`, every layer's row ids hashed in the launch too, into `buffer`
     [layers, out rows, heads] (consecutive layers of the stacked tables,
     `EngramHashTables.run`); padding rows -1, so the UVA gather reads zeros.
+    `gather`: `(uva_gather, values)`, the rows the ids of `uva_gather`'s
+    layers name read in the launch instead (no `row_ids`), as that
+    `UvaGather` reads them from the ids, split as it says: its heads into
+    `values` (`UvaGather.check_out`'s layout).
     """
     _check_plane(batch.history, tables)
     tokens = batch.batch_ids.numel()
@@ -344,21 +471,32 @@ def engram_snapshot(
         ):
             raise ValueError("Engram snapshot cursor candidates must not alias history")
     input_ids, dead_mask = compress if compress is not None else (None, None)
-    layers, row_ids, stacked = 0, None, (None, None, None)
-    if rows is not None:
-        layer_ids, row_ids = rows
-        layers = len(layer_ids)
+    if row_ids is not None and gather is not None:
+        raise ValueError("Engram snapshot hashes the row ids or gathers the rows")
+    layer_ids, buffer, uva_gather, values = None, None, None, None
+    if row_ids is not None:
+        layer_ids, buffer = row_ids
         if (
-            row_ids.shape != (layers, out.shape[0], tables.heads)
-            or row_ids.stride(-1) != 1
+            buffer.shape != (len(layer_ids), out.shape[0], tables.heads)
+            or buffer.stride(-1) != 1
         ):
             raise ValueError("Invalid Engram row buffer")
-        stacked = tables.run(layer_ids)
+    if gather is not None:
+        uva_gather, values = gather
+        layer_ids = uva_gather.layer_ids
+        uva_gather.check_out(values, out.shape[0])
+    layers = 0 if layer_ids is None else len(layer_ids)
+    stacked = (None, None, None) if layer_ids is None else tables.run(layer_ids)
     heads = tables.heads // tables.width
     # tokens a program: fewer where it hashes, its int64 modulos the cost
     block = SNAPSHOT_HASH_BLOCK if layers else SNAPSHOT_BLOCK
+    num_head_programs = 1
+    if uva_gather is not None:
+        block = uva_gather.tokens_per_program
+        num_head_programs = uva_gather.num_head_programs
     if out.shape[0]:
-        _engram_snapshot_kernel[(triton.cdiv(out.shape[0], block), max(layers, 1))](
+        grid = (triton.cdiv(out.shape[0], block), max(layers, 1) * num_head_programs)
+        _engram_snapshot_kernel[grid](
             batch.compressed,
             input_ids,
             tables.lookup,
@@ -377,11 +515,14 @@ def engram_snapshot(
             cursor_out.stride(1) if stage_cursor else 0,
             live,
             *stacked,
-            row_ids,
+            buffer,
             stacked[0].stride(0) if layers else 0,
             stacked[1].stride(0) if layers else 0,
-            row_ids.stride(0) if layers else 0,
-            row_ids.stride(1) if layers else 0,
+            buffer.stride(0) if buffer is not None else 0,
+            buffer.stride(1) if buffer is not None else 0,
+            None if uva_gather is None else uva_gather.rows,
+            values,
+            0 if values is None else values.stride(0),
             NGRAM=tables.ngram,
             BLOCK=block,
             STAGE_CURSOR=stage_cursor,
@@ -392,6 +533,18 @@ def engram_snapshot(
             PAD=tables.pad_id,
             NHEADS=heads,
             BLOCK_H=triton.next_power_of_2(heads),
+            GATHER=uva_gather is not None,
+            HEAD_START=0 if uva_gather is None else uva_gather.head_start,
+            LOCAL_HEADS=0 if uva_gather is None else uva_gather.local_heads,
+            HEADS_PER_PROGRAM=(
+                1 if uva_gather is None else uva_gather.heads_per_program
+            ),
+            NUM_HEAD_PROGRAMS=num_head_programs,
+            TOTAL_HEADS=tables.heads,
+            DIM=1 if uva_gather is None else uva_gather.head_dim,
+            QUANT_BLOCK=1 if uva_gather is None else uva_gather.quant_block,
+            HAS_SCALE=uva_gather is not None and uva_gather.quantized,
+            WEIGHT=None if uva_gather is None else uva_gather.weight_dtype,
         )
     return out
 

@@ -355,7 +355,7 @@ class SingleStepRunner(StepInputs):
             raise MonoUnsupported(f"pointer catalog out of date: {miss[:4]}")
         self.scratch = {
             n: torch.zeros(b, dtype=torch.uint8, device=self.device)
-            for n, b in buffers.scratch_bytes(self.K, NL + NDR).items()
+            for n, b in buffers.scratch_bytes(NL + NDR).items()
         }
         # the verify's outputs for the host (sample: outh, outsl's 2-slot pair) in pinned host memory, each slot readable
         # after its event (``verify_outputs``): ModelRunner reads sampled ids and spec status there instead of copying

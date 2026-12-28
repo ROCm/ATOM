@@ -105,7 +105,7 @@ def config_unsupported_reason(atom_config) -> str | None:
     """Why this engine configuration can never take the row-sharded path (the first failing
     condition), or None. Known at construction, before the weights load."""
     from aiter.dist.parallel_state import get_pp_group
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
     from atom.plugin.prepare import is_plugin_mode
 
@@ -113,7 +113,7 @@ def config_unsupported_reason(atom_config) -> str | None:
     checks = (
         (_tp().world_size > 1, "tensor-parallel size is 1"),
         (not is_plugin_mode(), "plugin mode"),
-        (get_gfx() != "gfx1250", "gfx1250"),
+        (get_gfx_runtime() != "gfx1250", "gfx1250"),
         (
             getattr(atom_config, "enable_expert_parallel", False),
             "expert parallel is off",
