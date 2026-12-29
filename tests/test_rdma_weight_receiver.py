@@ -1343,14 +1343,7 @@ def test_a_trainer_gone_mid_stream_breaks_it_off_at_the_timeout(monkeypatch):
     assert worker.destroyed == [group] and not worker._rdma_groups
 
 
-@pytest.mark.parametrize("userptr, hinted", [("0", True), ("1", False)])
-def test_a_peer_whose_broadcast_failed_leaves_the_group_too(
-    monkeypatch, caplog, userptr, hinted
-):
-    """And the log names the switch under which no NIC takes its buffers."""
-    monkeypatch.setattr(receiver.logger, "propagate", True)
-    monkeypatch.setenv("HSA_USERPTR_FOR_PAGED_MEM", userptr)
-
+def test_a_peer_whose_broadcast_failed_leaves_the_group_too(monkeypatch):
     def peer_left(tensor, src=0, group=None, async_op=False):
         raise RuntimeError("peer left the broadcast")
 
@@ -1359,7 +1352,6 @@ def test_a_peer_whose_broadcast_failed_leaves_the_group_too(
     with pytest.raises(receiver.RDMAStreamOutOfStep, match="peer left"):
         worker.receive_weights_rdma("g", 1)
     assert len(worker.destroyed) == 1 and not worker._rdma_groups
-    assert ("HSA_USERPTR_FOR_PAGED_MEM=0" in caplog.text) is hinted
 
 
 # ── joining the group ──────────────────────────────────────────────────────
@@ -1447,6 +1439,49 @@ def test_a_repeated_init_reuses_its_group_only_for_the_same_join(monkeypatch):
     worker.destroy_rdma_weight_group("g")
     assert worker.init_rdma_weight_group("10.0.0.2", 29500, **join) is True
     assert [j["master"] for j in joined] == ["10.0.0.1:29500", "10.0.0.2:29500"]
+
+
+@pytest.mark.parametrize(
+    "userptr, nic, master, warned",
+    [
+        ("0", True, "192.0.2.1", True),
+        ("0", True, "127.0.0.1", False),  # the trainer is on this node
+        ("0", False, "192.0.2.1", False),  # RCCL has no NIC to use
+        ("1", True, "192.0.2.1", False),
+        (None, True, "192.0.2.1", False),
+    ],
+)
+def test_joining_a_trainer_on_another_node_warns_where_no_nic_takes_the_buffers(
+    monkeypatch, caplog, userptr, nic, master, warned
+):
+    """The join succeeds and the first stream fails, on every rejoin too: only
+    a relaunch changes the switch. 192.0.2.1 is no node's (RFC 5737)."""
+    joined = _joins(monkeypatch)
+    monkeypatch.setattr(receiver.logger, "propagate", True)
+    monkeypatch.setattr(receiver, "rccl_may_use_rdma", lambda: nic)
+    if userptr is None:
+        monkeypatch.delenv("HSA_USERPTR_FOR_PAGED_MEM", raising=False)
+    else:
+        monkeypatch.setenv("HSA_USERPTR_FOR_PAGED_MEM", userptr)
+
+    worker = _Worker()
+    join = {"base_rank": 1, "world_size": 2, "group_name": "g"}
+    assert worker.init_rdma_weight_group(master, 29500, **join) is True
+    assert len(joined) == 1
+    assert ("HSA_USERPTR_FOR_PAGED_MEM=1" in caplog.text) is warned
+
+
+def test_an_address_is_local_only_if_this_node_holds_it(monkeypatch):
+    from atom.utils import network
+
+    assert network.is_local_address("127.0.0.1")
+    assert not network.is_local_address("192.0.2.1")
+
+    def unresolved(*args, **kwargs):
+        raise network.socket.gaierror
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", unresolved)
+    assert not network.is_local_address("trainer")
 
 
 def _voting_worker(outcome):

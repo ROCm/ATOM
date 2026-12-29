@@ -168,7 +168,7 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
-def _rccl_may_use_rdma() -> bool:
+def rccl_may_use_rdma() -> bool:
     """Whether RCCL can pick an RDMA NIC on this node. It picks its transport
     when a communicator is built, long after a worker's environment is fixed,
     so this reads what the choice depends on: an ACTIVE device, and no setting
@@ -217,7 +217,7 @@ def gpu_worker_env(
     # Select GTT by default and when the launcher only disables userptr.
     # With an explicit SVM setting alone, keep ROCr's userptr default:
     # injecting userptr=0 can select SVM pointers that KFD rejects for AQL.
-    over_rdma = rccl_spans_nodes and _rccl_may_use_rdma()
+    over_rdma = rccl_spans_nodes and rccl_may_use_rdma()
     if svm is None and userptr is None and over_rdma and not keep_gtt:
         userptr = "1"
     elif svm is None and userptr in (None, "0"):

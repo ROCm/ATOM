@@ -41,11 +41,12 @@ from aiter.dist.parallel_state import get_world_group
 
 from atom.distributed.group_agreement import group_min_each
 from atom.model_engine.collective_rpc import WeightReloadRefused
-from atom.process_env import scoped_env
+from atom.process_env import rccl_may_use_rdma, scoped_env
 from atom.rollout import rdma_protocol
 from atom.rollout.weight_bucket import decode_bucket
 from atom.rollout.weight_updater import _discard_sync_state_on_error, _one_update
 from atom.utils.distributed import utils as dist_utils
+from atom.utils.network import is_local_address
 
 logger = logging.getLogger("atom")
 
@@ -594,6 +595,25 @@ class RDMAWeightReceiverMixin:
             )
             return False
 
+        # The worker started before anyone knew of this group, and ROCr reads the
+        # switch once per process: only a relaunch changes it. Not refused: RCCL
+        # may still take another way to the trainer.
+        if (
+            os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+            and rccl_may_use_rdma()
+            and not is_local_address(master_addr)
+        ):
+            logger.warning(
+                "%s: RDMA weight group %s has its trainer on another node (%s), and "
+                "this worker started with HSA_USERPTR_FOR_PAGED_MEM=0: an RDMA NIC "
+                "cannot register its pinned memory, and the first weight stream "
+                "over one fails. Relaunch ATOM with HSA_USERPTR_FOR_PAGED_MEM=1; "
+                "joining again does not help.",
+                self.label,
+                group_name,
+                master_addr,
+            )
+
         timeout = timedelta(seconds=int(timeout_s))
         with _aborted_not_ended_on_timeout():
             group = dist_utils.stateless_init_torch_distributed_process_group(
@@ -674,19 +694,11 @@ class RDMAWeightReceiverMixin:
                 refusal=None if refusal is None else WeightReloadRefused(refusal),
             )
         except RDMAStreamOutOfStep as exc:
-            hint = ""
-            if os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0":
-                hint = (
-                    " (a NIC cannot register this worker's buffers at "
-                    "HSA_USERPTR_FOR_PAGED_MEM=0: for a trainer on another node "
-                    "start ATOM with 1)"
-                )
             logger.error(
-                "%s: left RDMA weight group %s, which has to be joined again: %s%s",
+                "%s: left RDMA weight group %s, which has to be joined again: %s",
                 self.label,
                 group_name,
                 exc,
-                hint,
             )
             raise
         weight_group.pending_version = version

@@ -790,11 +790,13 @@ multi-node EP group automatically. Requirements:
 - **Set `--data-parallel-size-local` correctly.** It reaches MoRI as
   `gpu_per_node` via `FusedMoEParallelConfig.local_ep_size`. A wrong value
   describes the wrong node topology to the all-to-all kernels.
-- **Set `--all2all-backend rccl`**, the backend that has run over nodes. MoRI, the
-  default, has a kernel for them but did not get through warm-up (see the status
-  below). RCCL's backend runs without TBO (`--enable-tbo` is turned off with a
-  warning) and is refused with `--moe-backend mega`. The FlyDSL backend raises on
-  internode.
+- **Choose the all-to-all backend.** MoRI, the default, runs over nodes in the
+  ATOMesh DPA16 + EP16 cells, whose launcher sets `MORI_ENABLE_HOST_PROXY=1` on
+  every node of such a worker; without that setting it did not get through
+  warm-up on two MI355X hosts (see the status below). `--all2all-backend rccl`
+  ran on those two hosts. It is experimental, runs without TBO (`--enable-tbo` is
+  turned off with a warning) and is refused with `--moe-backend mega`. The FlyDSL
+  backend raises on internode.
 - Kernel selection follows aiter's shared-memory topology probe
   (`all2all_manager.internode`): `IntraNode` within a node, `InterNodeV1` with
   RDMA across nodes. Both the synchronous prefill handle and the TBO decode path
@@ -807,8 +809,10 @@ multi-node EP group automatically. Requirements:
 > **Multi-node DP has run over two hosts with RCCL over RDMA: a dense model
 > (Qwen3-8B, DP4), and wide EP with `--all2all-backend rccl` (Qwen3-30B-A3B, DP4).
 > The default MoRI path (`InterNodeV1`) did NOT get through warm-up on the same two
-> MI355X hosts: use `--all2all-backend rccl` for EP over nodes.** Validate in your
-> cluster before production use.
+> MI355X hosts, where `MORI_ENABLE_HOST_PROXY` was not set. With it set to 1, MoRI
+> serves the two-node DPA16 + EP16 workers of the ATOMesh accuracy cells
+> (`.github/benchmark/models_atomesh.yaml`).** Validate in your cluster before
+> production use.
 
 What *is* verified: single-node behavior is unchanged (global == local, IPC
 sockets, coordinator path), and the rank arithmetic, port planning, routing, and
