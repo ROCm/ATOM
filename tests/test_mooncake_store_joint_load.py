@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """A joint load on the Mooncake Store's state tier: its KV leg and its state
-image leave the engine in one metadata, whatever builds it."""
+image leave the engine in one metadata, whatever builds it, also when the load
+starts early (ATOM_STORE_STATE_EARLY_LOAD)."""
 
 from __future__ import annotations
 
@@ -18,6 +19,9 @@ from test_state_checkpoint import (
     stateful_seq,
 )
 
+from atom.kv_transfer import progress_doorbell
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import StateOffloadTier
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store.state_tier import (
@@ -117,3 +121,65 @@ def test_a_build_leaves_other_state_loads_for_the_publish(
 
     assert [rid for rid, _h, _slot in meta.state_loads] == [seq.id]
     assert engine.block_manager.take_state_loads() == [("other", 0x123, 7)]
+
+
+@pytest.mark.parametrize("switch", ["1", None])
+def test_the_switch_reads_alike_on_the_config_and_the_connector(
+    cluster, monkeypatch, switch
+):
+    """The engine and its workers decide from the config, before either builds a
+    connector; the scheduler asks the connector."""
+    if switch is None:
+        monkeypatch.delenv("ATOM_STORE_STATE_EARLY_LOAD", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_STORE_STATE_EARLY_LOAD", switch)
+    config = state_tier._k3_config()
+    tier = MooncakeStoreStateScheduler(config)
+    try:
+        assert KVConnectorFactory.loads_early(config) is bool(switch)
+        assert tier.supports_early_load is bool(switch)
+    finally:
+        tier.close()
+
+
+@pytest.mark.parametrize("image", [True, False])
+def test_an_early_load_takes_both_legs_or_none(
+    cluster, state_engine, monkeypatch, image
+):
+    """Without its image a stateful request cannot resume from the KV alone: the
+    early admission is taken back and nothing leaves."""
+    monkeypatch.setenv("ATOM_STORE_STATE_EARLY_LOAD", "1")
+    engine, tier = state_engine.engine, state_engine.tier
+    seq = stateful_seq(list(range(PROMPT)))
+    h = _tier_holds(cluster, tier, seq, chunks=5)
+    if image:
+        state_engine.index.note_stored(h)
+    engine.add(seq)
+    offload._await_store_lookup(tier, seq)
+
+    parked = engine._early_load_tier_prefixes()
+
+    engine._publish_state_loads()
+    meta = tier.build_connector_meta()
+    kv_legs = [r.req_id for r in meta.requests if r.load_spec is not None]
+    state_legs = [(rid, int(hh)) for rid, hh, _slot in meta.state_loads]
+    assert seq in engine.waiting
+    if image:
+        assert parked == 1 and seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+        assert kv_legs == [seq.id] and state_legs == [(seq.id, h)]
+    else:
+        assert seq.status == SequenceStatus.WAITING and not seq.block_table
+        assert kv_legs == [] and state_legs == []
+
+
+def test_a_state_load_rings_the_doorbell_once_it_has_reported(monkeypatch):
+    """A joint load ends with its last leg: an engine that holds its step for it
+    must wake for the state leg too."""
+    seen = []
+    tier = StateOffloadTier(SimpleNamespace(get=lambda *_a, **_k: True, close=list))
+    monkeypatch.setattr(
+        progress_doorbell, "ring", lambda: seen.append(tier.get_finished())
+    )
+    tier.submit_load("7", 123, 0, SimpleNamespace(synchronize=lambda: None))
+    tier.shutdown()
+    assert seen == [({"7"}, set())]

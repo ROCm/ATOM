@@ -786,13 +786,23 @@ class MooncakeStoreStateConnector(
         )
 
 
+class _StateEarlyLoad:
+    """`supports_early_load` off ATOM_STORE_STATE_EARLY_LOAD, readable on the class
+    too: `KVConnectorFactory.loads_early` decides before a connector is built."""
+
+    def __get__(self, _scheduler, _cls) -> bool:
+        return envs.ATOM_STORE_STATE_EARLY_LOAD
+
+
 class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadScheduler):
     """The state tier over the Store's chunked KV scheduling."""
 
     # `multi` routes the state face to the sub that says it hosts the tier.
     has_state_tier = True
-    # Neither has run under a joint KV-and-state load.
-    supports_early_load = False
+    # An early joint load's legs leave in one metadata, as admission's do
+    # (`_take_state_loads_of_kv_legs`); the workers' joint park holds the request.
+    supports_early_load = _StateEarlyLoad()
+    # Has not run under a joint KV-and-state load.
     _supports_early_block_release = False
     # A parked renewal would hold the KV leg while the state leg lands.
     supports_async_renew = False
