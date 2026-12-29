@@ -338,6 +338,11 @@ class TokenLocations(NamedTuple):
 
 
 class tokenIDProcessor:
+    # The previous step's drafts were received before this step's draft launch
+    # (`take_prev_draft_ids`, early output): `prepare_draft_ids` then only
+    # queues this step's copy.
+    _prev_drafts_taken = False
+
     def __init__(
         self,
         runner: "ModelRunner",
@@ -519,6 +524,7 @@ class tokenIDProcessor:
         # (`prepare_input_ids`' `defer_spec_status`), owed until
         # `take_deferred_spec_status`.
         self.spec_status_owed = False
+        self._prev_drafts_taken = False
 
     def verify_ctx_lens(
         self, context_lens: np.ndarray, num_rejected: np.ndarray | None = None
@@ -930,6 +936,12 @@ class tokenIDProcessor:
         else:
             self.draft_token_ids = draft_token_ids
             self.pre_num_decode_token_per_seq = self.num_spec_tokens + 1
+            if self._prev_drafts_taken:
+                # Early output: the previous step's drafts already left with
+                # its output (`take_prev_draft_ids`); queue this step's only.
+                self._prev_drafts_taken = False
+                self.send_draft_token_ids_to_cpu(draft_token_ids)
+                return None
             token_ids = self.recv_draft_token_ids()
             self.send_draft_token_ids_to_cpu(draft_token_ids)
             ret = (
@@ -938,6 +950,17 @@ class tokenIDProcessor:
                 else np.array([], dtype=np.int32)
             )
         return ret
+
+    def take_prev_draft_ids(self) -> np.ndarray:
+        """What `prepare_draft_ids` returns for the previous step, taken before
+        this step's draft launch (early output). The copy was queued a step
+        ago, so the wait is for the previous draft pass, which the GPU runs
+        before this step's verify. The next `prepare_draft_ids` only queues."""
+        token_ids = self.recv_draft_token_ids()
+        self._prev_drafts_taken = True
+        if self.prev_req_ids is None:
+            return np.array([], dtype=np.int32)
+        return token_ids
 
 
 def _profile_runner_stage(method):
@@ -1055,6 +1078,11 @@ class ModelRunner:
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
+    # Early output: where `postprocess` hands a deferred step's output before
+    # it launches the step's draft (rank 0's primary channel, armed by
+    # `AsyncIOProc` per forward where `early_output_blocker` is None); None:
+    # the output is returned.
+    _early_output_sink = None
     # A deferred P/D producer with state transfer slots: each final chunk's
     # forward by request (None otherwise), and the side stream its state copy
     # runs on (`_relocate_behind_final_chunks`). Finished requests' entries
@@ -4458,7 +4486,7 @@ class ModelRunner:
         lm_head_output: LmHeadOutput,
         # the forward's (`run_model`): the drafter's input
         hidden_states: torch.Tensor | None,
-    ) -> ScheduledBatchOutput:
+    ) -> ScheduledBatchOutput | None:
         spec_decode_metadata = get_forward_context().spec_decode_metadata
         bs = batch.total_seqs_num
         verified, logits = lm_head_output
@@ -4639,6 +4667,40 @@ class ModelRunner:
                     spec_counts, ready=self.forward_done_event
                 )
                 self.tokenID_processor.prev_token_ids = next_token_ids
+                if (
+                    self._early_output_sink is not None
+                    and constraints is None
+                    and self.structured_output is None
+                    and not need_logprobs
+                    and not getattr(batch, "is_dummy_run", False)
+                    # a served step's own drafts bypass `prepare_draft_ids`
+                    and getattr(self._served, "served_draft_ids", None) is None
+                ):
+                    # Early output: everything this step returns (the previous
+                    # step's ids, drafts and counts) is known now. Hand it out
+                    # before this step's draft launch; the launch order on
+                    # every rank, hence the GPU's, is unchanged.
+                    self._early_output_sink(
+                        self._step_output(
+                            req_ids_out,
+                            token_ids_out,
+                            self.tokenID_processor.take_prev_draft_ids(),
+                            prev_rejected_num,
+                            prev_bonus_num,
+                            logprobs_map,
+                        )
+                    )
+                    # An error from here on leaves this worker after its
+                    # output was sent: the engine sees the dead rank at its
+                    # next call (`AsyncIOProcManager.monitor_procs`).
+                    self._draft_or_commit(
+                        batch, hidden_states, next_token_ids, num_reject_tokens, anchors
+                    )
+                    if self.tokenID_processor._prev_drafts_taken:
+                        raise RuntimeError(
+                            "early output: this step's draft ids were not queued"
+                        )
+                    return None
                 # A producer that skips propose keeps the bookkeeping above:
                 # its next step reads `prev_token_ids` like any other's.
                 draft_token_ids = self._draft_or_commit(
@@ -4668,6 +4730,26 @@ class ModelRunner:
                     batch, hidden_states, next_token_ids, num_reject_tokens, anchors
                 )
 
+        return self._step_output(
+            req_ids_out,
+            token_ids_out,
+            draft_token_ids,
+            prev_rejected_num,
+            prev_bonus_num,
+            logprobs_map,
+        )
+
+    def _step_output(
+        self,
+        req_ids_out,
+        token_ids_out,
+        draft_token_ids,
+        prev_rejected_num,
+        prev_bonus_num,
+        logprobs_map,
+    ) -> ScheduledBatchOutput:
+        """`postprocess`' output, after the step's draft launch or, for an
+        early output, before it (`_early_output_sink`)."""
         # DSpark Phase 2: carry this step's per-request ell back to the scheduler
         # as a {req_id: ell} dict (req_id-keyed avoids any output/draft batch
         # ordering ambiguity). The worker already fired this map in propose() via
@@ -4689,6 +4771,31 @@ class ModelRunner:
             dspark_ell=dspark_ell,
             constraint_errors=constraint_errors(self),
         )
+
+    def early_output_blocker(self) -> str | None:
+        """Why `postprocess` may not hand a step's output to
+        `_early_output_sink` before the step's draft launch, or None when it
+        may: deferred output with a drafter that proposes, on a TP-only rank
+        (no PP, PCP or DP), no DSpark verify scheduler (its ell is read after
+        propose), no KV transfer."""
+        processor = self.tokenID_processor
+        drafter = getattr(self, "drafter", None)
+        checks = (
+            (processor.is_deferred_out, "output not deferred"),
+            (drafter is not None, "no drafter"),
+            (drafter is None or not drafter.context_kv_only, "context-only drafter"),
+            (getattr(drafter, "verify_scheduler", None) is None, "DSpark"),
+            (not processor.is_pipeline_parallel, "PP"),
+            (not processor.is_pd_producer, "P/D producer"),
+            (
+                not (getattr(self.config, "kv_transfer_config", None) or {}),
+                "KV transfer",
+            ),
+            (get_pp_group().world_size == 1, "PP group"),
+            (get_pcp_world_size() == 1, "PCP"),
+            (self.config.parallel_config.data_parallel_size <= 1, "DP"),
+        )
+        return next((reason for ok, reason in checks if not ok), None)
 
     def _defer_pp_last_output(self, batch: ScheduledBatch, sampled_tokens):
         """Last PP stage: queue the sampled ids' D2H copy and return at once;
