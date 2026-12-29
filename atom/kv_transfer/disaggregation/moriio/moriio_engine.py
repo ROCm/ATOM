@@ -401,6 +401,6 @@ class MoRIIOWrapper:
         for (_, path), sock in self._sockets.items():
             try:
                 sock.close(linger=0)
-            except Exception as e:
+            except zmq.ZMQError as e:
                 logger.warning("Error closing socket for %s: %s", path, e)
         self._sockets.clear()
