@@ -838,6 +838,23 @@ def test_what_the_others_leave_goes_back_to_it(monkeypatch, seq_factory):
     assert _step(sched) == [(a, 192), (b, 64)]
 
 
+def test_aged_prompts_share_one_share(monkeypatch, seq_factory):
+    """Two prompts past the bound share 64 tokens, the oldest first, and the gate
+    counts them as 64 together: a load starting 100 tokens ahead starts behind them
+    (64 each would be 128)."""
+    monkeypatch.setenv(AHEAD, "100")
+    sched = _aged_sched(monkeypatch, "64", max_num_batched_tokens=512)
+    old = _add(sched, seq_factory, 1000, 1000, age=20.0)
+    young = _add(sched, seq_factory, 5000, 1000, age=10.0)
+    assert _step(sched) == [(old, 512)]
+    # `young` waits ready: `old` takes the share, `young` the rest (its first chunk).
+    assert _step(sched) == [(old, 64), (young, 448)]
+    b = _add(sched, seq_factory, 20_000, 1064, hit=1000)
+    shorts = [_add(sched, seq_factory, 30_000 + 1000 * i, 256) for i in range(2)]
+    assert _step(sched) == [(old, 64), (shorts[0], 256), (shorts[1], 192)]
+    assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
 def test_alone_an_aged_prompt_takes_the_whole_step(monkeypatch, seq_factory):
     sched = _aged_sched(monkeypatch, "64")
     a = _add(sched, seq_factory, 1000, 2000, age=10.0)

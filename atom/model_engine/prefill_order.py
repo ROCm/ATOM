@@ -603,10 +603,10 @@ class ShortestFirstOrder(ArrivalOrder):
     is older than `stale` seconds is asked about once more first, loads and cold
     prompts alike.
 
-    With `share` a prompt in progress past `max_wait` takes at most that many new
-    tokens of a step while somebody else is ready to compute in it (`_resume_aged`),
-    and `ahead` counts a request past the bound as that many tokens, not its whole
-    remainder: one long prompt past the bound would otherwise take every step alone
+    With `share` the prompts in progress past `max_wait` take at most that many new
+    tokens of a step together while somebody else is ready to compute in it
+    (`_resume_aged`), and `ahead` counts the requests past the bound as that many
+    tokens together, not their whole remainders: one long prompt past the bound would otherwise take every step alone
     and hold back every load behind it."""
 
     SCAN = 256
@@ -652,11 +652,6 @@ class ShortestFirstOrder(ArrivalOrder):
         if self.max_wait is not None and waited > self.max_wait:
             return self.AGED - waited
         return left - self.credit * waited
-
-    def _counted(self, key: float, left: int) -> int:
-        """The tokens of a request of `key` with `left` to compute that go before
-        those behind it in a step: `share` at most past the bound."""
-        return min(left, self.share) if self.share and key < self.AGED else left
 
     def resume(
         self,
@@ -717,20 +712,21 @@ class ShortestFirstOrder(ArrivalOrder):
         counts: tuple[int, int],
         budget: int,
     ) -> tuple[int, int]:
-        """The prompts in progress past the bound, the oldest first, while others are
-        ready: `share` tokens each, never less than one chunk unit so each moves on
-        every step, and the oldest also what the others will not take of the step
-        (the prompts in progress `partials` and the waiting requests with a place)."""
-        unit = sched._chunk_alignment()
+        """The prompts in progress past the bound while others are ready: `share`
+        tokens for all of them together, never less than one chunk unit so the oldest
+        moves on every step, plus what the others will not take of the step (the
+        prompts in progress `partials` and the waiting requests with a place); the
+        oldest first."""
+        share = max(self.share, sched._chunk_alignment())
         need = sum(left for _, _, left, _ in partials) + self._placed_tokens
-        extra = max(0, budget - counts[1] - need - self.share * len(aged))
-        for _, _, _, seq in aged:
-            limit = counts[1] + max(self.share, unit) + extra
-            counts = sched._resume_partial_prefills(
-                [seq], scheduled_seqs, num_scheduled_tokens, *counts, min(budget, limit)
-            )
-            extra = 0
-        return counts
+        limit = counts[1] + share + max(0, budget - counts[1] - need - share)
+        return sched._resume_partial_prefills(
+            [seq for _, _, _, seq in aged],
+            scheduled_seqs,
+            num_scheduled_tokens,
+            *counts,
+            min(budget, limit),
+        )
 
     def _partials(self, sched: Scheduler) -> list[tuple[float, int, int, Sequence]]:
         """The prompts in progress that may run, the best key first: each with its
@@ -910,9 +906,21 @@ class ShortestFirstOrder(ArrivalOrder):
             else []
         )
         done = before = 0
+        # The requests past the bound go before those behind them with `share`
+        # tokens at most, all of them together.
+        aged_share = self.share
+
+        def counted(key: float, left: int) -> int:
+            nonlocal aged_share
+            if not self.share or key >= self.AGED:
+                return left
+            left = min(left, aged_share)
+            aged_share -= left
+            return left
+
         for key, i, left, load, seq in takers:
             while done < len(work) and work[done][0] < key:
-                before += self._counted(work[done][0], work[done][2])
+                before += counted(work[done][0], work[done][2])
                 done += 1
             near = before < self.ahead
             if near and self._ask_again(sched, seq, left):
@@ -927,7 +935,7 @@ class ShortestFirstOrder(ArrivalOrder):
                 starts.append(seq)  # takes no tokens: before those that do
             else:
                 runs.append((key, i, left, seq))
-            before += self._counted(key, left)
+            before += counted(key, left)
         runs.sort(key=lambda entry: (entry[0], entry[-1].arrive_time, entry[-1].id))
         first = [entry for entry in runs if partial is None or entry[0] < partial]
         order = ended + starts + [entry[3] for entry in first] + ask
