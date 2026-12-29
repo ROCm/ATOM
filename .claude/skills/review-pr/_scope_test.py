@@ -59,7 +59,9 @@ def test_no_round_is_counted_when_gh_names_no_login(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
     GH_LOGIN.cache_clear()
     try:
-        with pytest.raises(_scope.ScopeError, match="gh named no login for the reviewer"):
+        with pytest.raises(
+            _scope.ScopeError, match="gh named no login for the reviewer"
+        ):
             GH_LOGIN()
     finally:
         GH_LOGIN.cache_clear()
@@ -154,12 +156,21 @@ def test_head_images_passes_over_a_submodule_pin(pr):
     scope(root, work)
 
     def g(*args, stdin=None):
-        return subprocess.run(
-            ["git", "-C", str(root), *args], input=stdin, check=True, capture_output=True
-        ).stdout.decode().strip()
+        return (
+            subprocess.run(
+                ["git", "-C", str(root), *args],
+                input=stdin,
+                check=True,
+                capture_output=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
 
     tree = g("mktree", stdin=f"160000 commit {'1' * 40}\tsub\n".encode())
-    head = g("-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree, "-m", "pin")
+    head = g(
+        "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree, "-m", "pin"
+    )
     kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
     pin = {"status": "M", "additions": 1, "deletions": 1, "from": None}
     kept.update(head=head, files={"sub": pin})

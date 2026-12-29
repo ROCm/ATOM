@@ -3,6 +3,7 @@
 """applies_check (_fetch_lib.sh) maps git merge-tree's exit code to applies.json and
 applies.txt: 0 applies with the merged tree, 1 is STALE with no tree, and a commit git
 cannot read or a missing merge base is UNKNOWN (2), never an answer."""
+
 import json
 import pathlib
 import subprocess
@@ -23,7 +24,11 @@ ENV = {
 
 def git(repo, *args):
     return subprocess.run(
-        ["git", "-C", str(repo), *args], env=ENV, check=True, capture_output=True, text=True
+        ["git", "-C", str(repo), *args],
+        env=ENV,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
 
 
@@ -78,7 +83,11 @@ def test_a_conflict_is_stale_with_no_tree(tmp_path, repo):
     r, mbase, base, _, clash = repo
     facts, out = applies(tmp_path, r, base, clash, mbase)
     assert facts == {
-        "base": base, "head": clash, "applies": False, "git_rc": 1, "merged_tree": None
+        "base": base,
+        "head": clash,
+        "applies": False,
+        "git_rc": 1,
+        "merged_tree": None,
     }
     assert out.startswith("STALE:") and "a.txt" in out
 
@@ -86,7 +95,11 @@ def test_a_conflict_is_stale_with_no_tree(tmp_path, repo):
 def test_a_commit_git_cannot_read_is_no_answer(tmp_path, repo):
     r, mbase, base, _, _ = repo
     facts, out = applies(tmp_path, r, base, "0" * 40, mbase)
-    assert facts["applies"] is None and facts["git_rc"] == 2 and facts["merged_tree"] is None
+    assert (
+        facts["applies"] is None
+        and facts["git_rc"] == 2
+        and facts["merged_tree"] is None
+    )
     assert out.startswith("UNKNOWN:")
 
 
@@ -98,7 +111,9 @@ def test_no_merge_base_is_no_answer(tmp_path, repo):
 
 
 @pytest.mark.parametrize("where", ["global", "clone"])
-def test_an_attributes_file_outside_the_merge_base_changes_nothing(tmp_path, repo, where):
+def test_an_attributes_file_outside_the_merge_base_changes_nothing(
+    tmp_path, repo, where
+):
     """core.attributesFile, the user's or the clone's, is not the merge base's
     .gitattributes: its `merge=union` does not make a conflicting PR apply."""
     r, mbase, base, _, clash = repo
@@ -118,7 +133,9 @@ def test_an_attributes_file_outside_the_merge_base_changes_nothing(tmp_path, rep
         f"WORK={work} PROJECT_ROOT={r} BASE_SHA={base} HEAD_SHA={clash} ATTR_SOURCE={mbase}\n"
         "applies_check\n"
     )
-    subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["bash", "-c", step], env=env, check=True, capture_output=True, text=True
+    )
     facts = json.loads((work / "applies.json").read_text())
     assert facts["applies"] is False and facts["git_rc"] == 1
 
@@ -137,7 +154,9 @@ def test_a_callers_git_dir_does_not_move_the_check(tmp_path, repo):
         "applies_check\n"
     )
     env = dict(ENV, GIT_DIR=str(other))
-    subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["bash", "-c", step], env=env, check=True, capture_output=True, text=True
+    )
     facts = json.loads((work / "applies.json").read_text())
     assert facts["applies"] is False and facts["git_rc"] == 1
 
@@ -156,7 +175,9 @@ def test_a_callers_git_dir_does_not_lose_the_merged_tree(tmp_path, repo):
         "applies_check\n"
     )
     env = dict(ENV, GIT_DIR=str(other))
-    subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["bash", "-c", step], env=env, check=True, capture_output=True, text=True
+    )
     facts = json.loads((work / "applies.json").read_text())
     want = git(r, "merge-tree", "--write-tree", base, clean).splitlines()[0]
     assert facts["applies"] is True and facts["merged_tree"] == want
@@ -168,7 +189,9 @@ def test_the_merged_tree_needs_no_gnu_head(tmp_path, repo):
     r, mbase, base, clean, _ = repo
     shim = tmp_path / "bin"
     shim.mkdir()
-    (shim / "head").write_text("#!/bin/sh\necho 'head: illegal option -- z' >&2\nexit 1\n")
+    (shim / "head").write_text(
+        "#!/bin/sh\necho 'head: illegal option -- z' >&2\nexit 1\n"
+    )
     (shim / "head").chmod(0o755)
     work = tmp_path / "work"
     work.mkdir()
@@ -178,7 +201,9 @@ def test_the_merged_tree_needs_no_gnu_head(tmp_path, repo):
         "applies_check\n"
     )
     env = dict(ENV, PATH=f"{shim}:{ENV['PATH']}")
-    subprocess.run(["bash", "-c", step], env=env, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["bash", "-c", step], env=env, check=True, capture_output=True, text=True
+    )
     facts = json.loads((work / "applies.json").read_text())
     want = git(r, "merge-tree", "--write-tree", base, clean).splitlines()[0]
     assert facts["applies"] is True and facts["merged_tree"] == want
@@ -194,6 +219,6 @@ def test_git_attr_pins_what_scope_pins():
     import _scope
 
     text = (HERE / "_fetch_lib.sh").read_text()
-    block = re.search(r"GIT_ATTR_PINNED=\((.*?)\)", text, re.S)[1].split()
+    block = re.search(r"GIT_ATTR_PINNED=\((.*?)\)", text, re.DOTALL)[1].split()
     want = [a.replace(os.devnull, "/dev/null") for a in _scope.PINNED_CONFIG]
     assert block == want

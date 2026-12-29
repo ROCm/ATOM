@@ -3,6 +3,7 @@
 """head_images (_fetch_lib.sh) maps `_scope.py head-images`' exit to the fetch's: 0 goes
 on, 4 (git could not name the PR's files) goes on with a note and no head images, and
 any other exit (a write that failed) stops the fetch."""
+
 import pathlib
 import subprocess
 
@@ -15,7 +16,9 @@ def head_images(tmp_path, exit_code):
     """head_images run against a _scope.py that only exits `exit_code`."""
     skills = tmp_path / "skills"
     (skills / "review-pr").mkdir(parents=True)
-    (skills / "review-pr" / "_scope.py").write_text(f"import sys\nsys.exit({exit_code})\n")
+    (skills / "review-pr" / "_scope.py").write_text(
+        f"import sys\nsys.exit({exit_code})\n"
+    )
     work = tmp_path / "work"
     work.mkdir()
     step = (
@@ -23,14 +26,20 @@ def head_images(tmp_path, exit_code):
         f"WORK={work} SKILLS_ROOT={skills}\n"
         "head_images\n"
     )
-    return subprocess.run(["bash", "-c", step], capture_output=True, text=True)
+    return subprocess.run(
+        ["bash", "-c", step], check=False, capture_output=True, text=True
+    )
 
 
 @pytest.mark.parametrize(
     "exit_code, rc, said",
     [
         (0, 0, ""),
-        (4, 0, "note: git could not name the PR's files; no head images for the agents"),
+        (
+            4,
+            0,
+            "note: git could not name the PR's files; no head images for the agents",
+        ),
         (1, 1, "head images could not be written (exit 1)"),
         (3, 1, "head images could not be written (exit 3)"),
     ],

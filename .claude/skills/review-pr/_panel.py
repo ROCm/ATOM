@@ -843,7 +843,8 @@ class Round:
         """site's answer, asked of git: the lines of the file `side`'s tree lists at
         `path`, or None where it lists no file there. A symbolic link is a file with
         no lines: its text is a path, no source, so a finding there names no line. So is
-        a submodule's gitlink (a `commit` entry): a pin bump's place is the path alone."""
+        a submodule's gitlink (a `commit` entry): a pin bump's place is the path alone.
+        """
         try:
             found = tree_entry(self.root, self.trees[side], path)
             if found is not None and found[1] == "commit":
