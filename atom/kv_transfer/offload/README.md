@@ -681,7 +681,10 @@ reverse).
   on disk only once a disk replica was seen in this Store. A get that succeeds asks nothing, and one
   that failed because the owner could not read its disk posted nothing. The
   answer is later than the get: a chunk promoted to memory since still shows its
-  disk replica, but one that lost it in between does not.
+  disk replica, but one that lost it in between does not. Nor does the answer say
+  which replica the get read, and with `enable_offload` Mooncake copies every
+  object to disk by default: there a failed get whose chunks pass one round
+  together costs their slots also when it read them from memory.
 - A put that quarantines its slot may also still write the owner memory it was
   given, and that memory is no longer the put's. Mooncake revokes a failed put
   before the call returns (`FinalizeBatchPut` sends `BatchPutRevoke`), and the

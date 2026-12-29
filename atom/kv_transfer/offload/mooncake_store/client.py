@@ -433,8 +433,10 @@ class MooncakeStoreClient:
         not list counts as on disk too; before, it is one whose owner died, if
         the master says that it is gone. Without an answer it may be on disk.
 
-        The answer is later than the get: a key promoted to memory since still
-        shows its disk replica, and one that lost it in between does not.
+        The answer does not say which replica the get read. A key in memory with
+        a copy on disk, which Mooncake makes of every object by default where
+        owners have one, is judged as read from disk. And the answer is later: a
+        key that lost its disk replica in between is not.
         """
         failed = [
             key
