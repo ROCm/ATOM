@@ -74,9 +74,12 @@ from atom.models.muse_spark.math_ops import (
     residual_gate_coeffs,
 )
 from atom.models.muse_spark.slots import (
+    has_native_slot_rows_ep,
     has_native_slots,
+    has_native_slots_ep,
     muse_native_slots,
     muse_native_slots_ep,
+    muse_native_slots_ep_combine,
 )
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.plugin.prepare import is_plugin_mode
@@ -638,8 +641,23 @@ class MuseSparkMoE(nn.Module):
                 self.experts.quant_method.moe
             )
         method = self.experts.quant_method
+        # Plain EP on gfx1250: the expert call takes the top-k ids directly
+        # ("" keeps the paths below).
+        self.ep_slots = self._ep_slots_kind(method)
+        # MXFP4 EP slots straight into the FlyDSL combine, without the gather.
+        if (
+            self.ep_slots == "mxfp4"
+            and self.use_muse_flydsl
+            and has_native_slot_rows_ep()
+        ):
+            self.ep_slots = "mxfp4-rows"
+        if self.ep_slots == "bf16":
+            from atom.models.muse_spark.bf16 import muse_bf16_slots_ep
+
+            self._bf16_slots_ep = muse_bf16_slots_ep
         self.use_native_slots = (
-            get_gfx_runtime() == "gfx1250"
+            not self.ep_slots
+            and get_gfx_runtime() == "gfx1250"
             and self.top_k == 8
             and self.expert_dim == 4096
             and (self.experts.use_ep or self.experts.tp_size == 4)
@@ -665,6 +683,24 @@ class MuseSparkMoE(nn.Module):
                 f"inter={getattr(method, 'intermediate_size', None)}",
                 flush=True,
             )
+        if self.experts.use_ep and prefix.rsplit(".", 2)[-2] in {"0", "1", "61"}:
+            ex = self.experts
+            owned = torch.where(ex.expert_map >= 0)[0].tolist()
+            logger.info(
+                "Muse EP placement %s rank=%d/%d expert_tp=%d owned=%d ids=%d..%d "
+                "w13=%s w2=%s method=%s ep_slots=%s",
+                prefix,
+                ex.ep_rank,
+                ex.ep_size,
+                ex.tp_size,
+                len(owned),
+                owned[0],
+                owned[-1],
+                tuple(ex.w13_weight.shape),
+                tuple(ex.w2_weight.shape),
+                type(ex.quant_method).__name__,
+                self.ep_slots or ("native" if self.use_native_slots else "expanded"),
+            )
         unsupported = _slot_moe_unsupported(self.experts, atom_config)
         if unsupported:
             raise NotImplementedError(unsupported)
@@ -675,6 +711,44 @@ class MuseSparkMoE(nn.Module):
             quant_config=atom_config.quant_config,
             prefix=f"{prefix}.post_expert_proj",
         )
+    def _ep_slots_kind(self, method) -> str:
+        """Which EP expert call takes the top-k ids directly, or "" for none.
+
+        Plain EP on gfx1250 only: experts whole on each rank (expert TP 1), no
+        DP and no all-to-all kernel, the FlyDSL / grouped GEMM paths rather
+        than the Triton MoE."""
+        ex = self.experts
+        if (
+            get_gfx_runtime() != "gfx1250"
+            or self.top_k != 8
+            or not ex.use_ep
+            or ex.tp_size != 1
+            or ex.dp_size != 1
+            or ex.expert_map is None
+            or ex.has_bias
+            or getattr(method, "fused_experts", None) is not None
+        ):
+            return ""
+        from atom.models.muse_spark.bf16 import MuseSparkBF16MoEMethod
+
+        if isinstance(method, MuseSparkBF16MoEMethod):
+            return "bf16"
+        if (
+            isinstance(method, Mxfp4MoEMethod)
+            and ex.expert_mask is not None
+            and method.quant_type.value == QuantType.per_1x32.value
+            and not method.intermediate_pad
+            and not method.static_input_scales
+            and not method.fp8_activations
+            and method.is_guinterleave
+            and not getattr(method, "use_triton", False)
+            and not getattr(method, "use_triton_ep", False)
+            and not getattr(method, "use_triton_decode", False)
+            and not getattr(method, "use_flydsl_herd", False)
+            and has_native_slots_ep()
+        ):
+            return "mxfp4"
+        return ""
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.use_k2_route and self.gate.g1_w2 is not None:
@@ -758,7 +832,35 @@ class MuseSparkMoE(nn.Module):
         else:
             h = self.pre_expert_norm(h).to(x.dtype)
         ex = self.experts
-        if self.use_native_slots:
+        if self.ep_slots == "mxfp4-rows" and h.dtype == torch.bfloat16:
+            out = muse_native_slots_ep_combine(
+                h,
+                ids.to(torch.int32),
+                scores.float().contiguous(),
+                ex.w13_weight,
+                ex.w2_weight,
+                ex.w13_weight_scale,
+                ex.w2_weight_scale,
+                ex.expert_mask,
+                self.post_expert_norm.effective_weight,
+                self.post_norm_eps,
+            )
+            return self.post_expert_proj(tensor_model_parallel_all_reduce(out))
+        if self.ep_slots.startswith("mxfp4"):
+            y = muse_native_slots_ep(
+                h,
+                ids.to(torch.int32),
+                ex.w13_weight,
+                ex.w2_weight,
+                ex.w13_weight_scale,
+                ex.w2_weight_scale,
+                ex.expert_mask,
+            )
+        elif self.ep_slots == "bf16":
+            y = self._bf16_slots_ep(
+                h, ids.to(torch.int32), ex.w13_weight, ex.w2_weight, ex.expert_map
+            )
+        elif self.use_native_slots:
             args = (
                 h,
                 ids,
