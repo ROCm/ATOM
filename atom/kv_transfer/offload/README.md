@@ -588,7 +588,10 @@ reverse).
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
-  their leases right before the get. The load goes ahead whatever that
+  their leases right before the get. The same call asks for what else the load
+  reads: the joint load's state image, every holder's key, and Muse Spark's
+  window tail at the load's boundary. A state image loaded without KV (HBM still
+  holds it) is asked for in a call of its own. The load goes ahead whatever that
   answers -- the engine parked the request when it admitted it, and only the
   load's report wakes it -- so a prefix evicted meanwhile fails the get like
   any other miss. With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the

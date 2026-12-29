@@ -34,6 +34,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     _seq,
     aiter_arch,
     cluster,
+    scheduler_clock,
 )
 from test_offload_load_fence import PendingForward
 from wait_helpers import WAIT_S, wait_until
@@ -56,7 +57,7 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import StateOffloadTier
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
-from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
+from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LoadSpec
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
@@ -260,6 +261,7 @@ def test_the_state_tier_renews_synchronously(cluster, monkeypatch, caplog):
 def test_state_stores_loads_and_touches_ride_the_store_metadata(cluster):
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
+        _bind_state(scheduler)
         assert scheduler.enqueue_state_stores([("op", [1, 2])])
         assert scheduler.enqueue_state_loads([("7", 11, 0)])
         assert scheduler.has_pending_work()
@@ -343,6 +345,80 @@ def test_an_image_is_found_in_the_kv_lookups_rpc(cluster, k3_worker):
         ]
         image_keys = [codec.key(h) for h in chain[1::2]]
         assert rpc == [keys.STORE_TAINT_KEY, *kv, *image_keys]
+    finally:
+        scheduler.close()
+
+
+def _exists_calls(cluster) -> list[list[str]]:
+    return [c[1] for st in cluster.stores for c in st.calls if c[0] == "exists"]
+
+
+def _image_keys(scheduler, h) -> list[str]:
+    prefix, _group = store_k3.state_key_prefixes(scheduler._namespace, 0, 1, LAYOUT_ID)
+    return [f"{prefix}/{h:016x}"]
+
+
+@pytest.mark.parametrize("load_hash", [123, -1])
+def test_a_loads_renewal_asks_for_its_state_image_too(cluster, load_hash):
+    """In the RPC that renews its KV chunks. A KV-only load (-1) has no image."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        _bind_state(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=load_hash)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        image = _image_keys(scheduler, 123) if load_hash == 123 else []
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(kv, b"x"))
+        # An image the Store lost does not stop the load, and does not count.
+        spec = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=40)
+        assert scheduler._ensure_lookup_pin(seq, "1", spec)
+        assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *kv, *image]]
+        backend = scheduler._lookup_client.backend
+        assert backend.renew(seq, 0, 40, *image) == len(kv)
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("age", [0.0, 3.0])
+def test_a_state_load_without_a_kv_leg_renews_its_image(
+    cluster, scheduler_clock, monkeypatch, age
+):
+    """HBM still holds the KV, so no KV leg's renewal asks for the image: the build
+    that sends the load does, unless a lookup asked within the last second."""
+    monkeypatch.setattr(
+        store_k3, "time", SimpleNamespace(monotonic=lambda: scheduler_clock.now)
+    )
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        _bind_state(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        found = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)[7]
+        other = 123  # known to this engine, asked for by no lookup
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        cluster.objects.setdefault(MASTER, {}).update(
+            dict.fromkeys([*kv, *_image_keys(scheduler, found)], b"x")
+        )
+        _completed_match(scheduler, seq)
+        asked = len(_exists_calls(cluster))
+        scheduler_clock.now += age
+        scheduler.enqueue_state_loads([(1, found, 0), (2, other, 1)])
+
+        meta = scheduler.build_connector_meta()
+
+        assert meta.requests == [] and len(meta.state_loads) == 2
+        stale = [found, other] if age else [other]
+        assert _exists_calls(cluster)[asked:] == [
+            [keys.STORE_TAINT_KEY]
+            + [key for h in stale for key in _image_keys(scheduler, h)]
+        ]
     finally:
         scheduler.close()
 
@@ -725,6 +801,7 @@ def test_a_store_waiting_past_its_deadline_for_a_lane_returns_it_unread(
 def test_the_scheduler_stamps_a_steps_state_transfers_where_they_start(cluster):
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
+        _bind_state(scheduler)
         assert scheduler.build_connector_meta().state_dispatched_at is None
         before = time.monotonic()
         assert scheduler.enqueue_state_stores([(StateStoreOperationId(1, 0), [0])])

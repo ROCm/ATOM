@@ -353,9 +353,9 @@ class AsyncStoreLookup(LookupClient):
             hits, self.discarded_hits = self.discarded_hits, {}
             return hits
 
-    def _renew(self, seq, start, end):
+    def _renew(self, seq, start, end, *others):
         with self.backend_slot.take(renewal=True):
-            return self.backend.renew(seq, start, end)
+            return self.backend.renew(seq, start, end, *others)
 
     def _renew_keys(self, keys):
         with self.backend_slot.take(renewal=True):
@@ -364,8 +364,17 @@ class AsyncStoreLookup(LookupClient):
     def _renewal_done(self, _future) -> None:
         self._renewing = False
 
-    def renew(self, seq, start, end):
-        """Renew the read leases of tokens ``[start, end)``; 0 if it is not done in time.
+    def renew(self, seq, start, end, *others):
+        """Renew the read leases of tokens ``[start, end)``, and of the keys
+        ``others`` in the same call; 0 if it is not done in time."""
+        return self._renew_now(f"seq={seq.id}", self._renew, seq, start, end, *others)
+
+    def renew_images(self, keys):
+        """`renew` for state images whose loads read no chunks."""
+        return self._renew_now("state images", self._renew_keys, keys)
+
+    def _renew_now(self, what, renew, *args):
+        """``renew(*args)`` on the renewal executor; 0 if it is not done in time.
 
         Runs on the renewal executor, ahead of any queued lookup. The scheduler
         thread waits at most `RENEW_TIMEOUT_S` for it, and skips renewal while
@@ -377,16 +386,16 @@ class AsyncStoreLookup(LookupClient):
         if self._renewing:
             return 0
         self._renewing = True
-        future = self.renew_executor.submit(self._renew, seq, start, end)
+        future = self.renew_executor.submit(renew, *args)
         future.add_done_callback(self._renewal_done)
         try:
             return future.result(timeout=RENEW_TIMEOUT_S)
         except FutureTimeout:
             future.cancel()
             logger.warning(
-                "Mooncake Store lease renewal for seq=%s did not finish in %.1fs; "
+                "Mooncake Store lease renewal for %s did not finish in %.1fs; "
                 "the load is dispatched without it",
-                seq.id,
+                what,
                 RENEW_TIMEOUT_S,
             )
             return 0

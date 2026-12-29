@@ -182,9 +182,12 @@ class StoreTailProbe:
             for d in (chunk_digest(hashes, i) for i in range(chunks))
             if d and not self._skip(d)
         ]
-        return digests, [
-            tail_keys(self._namespace, rank, self._world, d, 1)[0]
-            for d in digests
+        return digests, [key for d in digests for key in self.tail(d)]
+
+    def tail(self, digest: bytes) -> list[str]:
+        """Every rank's first object of one tail; its group is evicted whole, by the lease its members share."""
+        return [
+            tail_keys(self._namespace, rank, self._world, digest, 1)[0]
             for rank in range(self._world)
         ]
 
@@ -1293,6 +1296,17 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         return meta
 
     # -- loads -------------------------------------------------------------------------------------------------------------------------
+    def _keys_beside_chunks(self, seq, spec) -> list[str]:
+        """The tail at the load's boundary, whose lease its renewal renews too: the lookup asks for no tail this process already knows."""
+        keys = super()._keys_beside_chunks(seq, spec)
+        if self._swa_on:
+            digest = self._digest(
+                prompt_chunk_hashes(seq, self.chunk_size),
+                int(spec.lmcache_cached_tokens),
+            )
+            keys += self._lookup_client.backend.window_probe.tail(digest)
+        return keys
+
     def _build_load_request(self, seq, load_spec, load_operation, transfer_end):
         req = super()._build_load_request(seq, load_spec, load_operation, transfer_end)
         if not self._swa_on:

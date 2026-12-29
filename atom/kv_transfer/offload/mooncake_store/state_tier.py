@@ -37,6 +37,7 @@ from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.async_lookup import DaemonExecutor
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
+    _LOOKUP_REUSE_S,
     MooncakeStoreOffloadScheduler,
     monotonic_clock_id,
 )
@@ -272,7 +273,11 @@ class StoreImageProbe:
         # runs on the lookup thread.
         chain = chained_block_hashes(seq.token_ids, hbs, 0, last, seq.cache_seed)
         hashes = [h for h in chain[step - 1 :: step] if h not in self.skip]
-        return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
+        return hashes, [key for h in hashes for key in self.image_keys(h)]
+
+    def image_keys(self, h: int) -> list[str]:
+        """Every holder's key of the image at prefix hash ``h``."""
+        return [_image_key(p, h) for p in self._prefixes]
 
     def present(self, hashes: list[int], codes: list) -> list[int]:
         """The hashes every holder's key is present for."""
@@ -802,6 +807,11 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     # ATOM_STORE_STATE_DROP_SUPERSEDED's policy (`bind_block_manager`).
     _superseded: SupersededImages | None = None
 
+    def __init__(self, config) -> None:
+        super().__init__(config)
+        # Image -> when the last lookup that found it asked the Store.
+        self._images_asked_at: dict[int, float] = {}
+
     def can_partially_deallocate_state(self, seq) -> bool:
         """A finished request's state slot is not a source of anything queued.
 
@@ -845,6 +855,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def build_connector_meta(self):
         meta = super().build_connector_meta()
+        if meta.state_loads:
+            self._renew_lone_images(meta)
         policy = self._superseded
         if policy is not None:
             meta.state_removes = policy.take_removes()
@@ -901,11 +913,43 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         if self._superseded is not None:
             probe.skip = self._superseded.retired
 
+    def _keys_beside_chunks(self, seq, spec) -> list[str]:
+        """The joint load's image: only its lookup's or last touch's lease kept it
+        from eviction while the request waited for blocks, as with the chunks."""
+        keys = super()._keys_beside_chunks(seq, spec)
+        h = seq.offload_joint.load_hash
+        if h != -1:
+            keys += self._lookup_client.backend.image_probe.image_keys(h)
+        return keys
+
+    def _renew_lone_images(self, meta) -> None:
+        """Renew the images of the state loads in `meta` that have no KV leg (HBM
+        still holds the KV), whose renewal would have asked for them, except where
+        a lookup asked within `_LOOKUP_REUSE_S`."""
+        stale = time.monotonic() - _LOOKUP_REUSE_S
+        kv_legs = {req.req_id for req in meta.requests if req.load_spec is not None}
+        keys = [
+            key
+            for req_id, h, _slot in meta.state_loads
+            if req_id not in kv_legs and self._images_asked_at.get(h, 0.0) < stale
+            for key in self._lookup_client.backend.image_probe.image_keys(h)
+        ]
+        if keys:
+            self._lookup_client.renew_images(keys)
+
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)
         # The lookup's found images, indexed before admission weighs them.
         policy = self._superseded
-        for h in self._lookup_client.backend.take_found_images(str(seq.id)):
+        sid = str(seq.id)
+        found = self._lookup_client.backend.take_found_images(sid)
+        if found:
+            # Older ones are asked again anyway (`_renew_lone_images`).
+            stale = time.monotonic() - _LOOKUP_REUSE_S
+            asked = {h: at for h, at in self._images_asked_at.items() if at >= stale}
+            asked.update(dict.fromkeys(found, self._looked_up_at.get(sid, 0.0)))
+            self._images_asked_at = asked
+        for h in found:
             if policy is None or h not in policy.retired:
                 # Adopted, not stored: no residency evidence for the
                 # retention policy and no revival of a pending retirement.

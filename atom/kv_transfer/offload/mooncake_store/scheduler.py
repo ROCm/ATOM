@@ -560,13 +560,14 @@ class _StoreLookup(StoreLookupBase):
         with self._found_lock:
             return self._found_windows.pop(lookup_id, [])
 
-    def renew(self, seq: Any, start: int, end: int) -> int:
-        """Renew the read leases of every rank's chunks in tokens ``[start, end)``.
+    def renew(self, seq: Any, start: int, end: int, *others: str) -> int:
+        """Renew the read leases of every rank's chunks in tokens ``[start, end)``,
+        and of the keys ``others`` the same load reads, in the same call.
 
         Right before a load reads them: the leases of the lookup behind it may
         have run out while the request waited for KV blocks. Returns how many
-        of those objects some pool holds; the load goes ahead whatever the
-        answer, and its all-or-nothing get fails on a chunk the Store lost.
+        of the chunk objects some pool holds; the load goes ahead whatever the
+        answer, and its gets fail on an object the Store lost.
         A pool that fails is paused as after a lookup.
         """
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
@@ -576,17 +577,20 @@ class _StoreLookup(StoreLookupBase):
         if not pools:
             return 0
         keys = self._rank_keys(hashes, first, last)
-        answers = [a for a in self._exists_on(pools, keys) if a is not None]
-        return sum(1 for codes in zip(*answers) if 1 in codes)
+        answers = [a for a in self._exists_on(pools, [*keys, *others]) if a is not None]
+        held = [1 in codes for codes in zip(*answers)]
+        return sum(held[: len(keys)])
 
     # The two below serve only the asynchronous renewal (ATOM_STORE_ASYNC_RENEW).
-    def renew_key_snapshot(self, seq: Any, start: int, end: int) -> tuple[str, ...]:
+    def renew_key_snapshot(
+        self, seq: Any, start: int, end: int, *others: str
+    ) -> tuple[str, ...]:
         """Snapshot keys on the scheduler thread before background renewal."""
         # `renew`'s range math, repeated so that `renew` stays main's code.
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
         first = int(start) // self._chunk_tokens
         last = min(int(end) // self._chunk_tokens, len(hashes) // DIGEST_BYTES)
-        return tuple(self._rank_keys(hashes, first, last))
+        return (*self._rank_keys(hashes, first, last), *others)
 
     def renew_keys(self, keys: tuple[str, ...]) -> int:
         answers = self._ask(list(keys)) if keys else None
@@ -870,15 +874,22 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             if spec.transfer_end_tokens is None
             else spec.transfer_end_tokens
         )
-        return self._renew_before_load(seq, sid, start, end)
+        others = self._keys_beside_chunks(seq, spec)
+        return self._renew_before_load(seq, sid, start, end, *others)
 
-    def _renew_before_load(self, seq: Any, sid: str, start: int, end: int) -> bool:
+    def _keys_beside_chunks(self, seq: Any, spec: LoadSpec) -> list[str]:
+        """The keys of what else ``seq``'s load reads: `renew` asks for them too."""
+        return []
+
+    def _renew_before_load(
+        self, seq: Any, sid: str, start: int, end: int, *others: str
+    ) -> bool:
         """Renew the leases of tokens ``[start, end)`` now, on this thread.
 
         With ``ATOM_STORE_ASYNC_RENEW`` ``__init__`` binds
         ``_renew_before_load_async`` instead.
         """
-        held = self._lookup_client.renew(seq, start, end)
+        held = self._lookup_client.renew(seq, start, end, *others)
         logger.debug(
             "[OFFLOAD-LOOKUP] seq=%s renewed the leases of tokens [%d, %d): the "
             "Store holds %d of their objects; dispatched whatever it holds",
@@ -894,7 +905,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         self._looked_up_at.pop(sid, None)
 
     def _renew_before_load_async(
-        self, seq: Any, sid: str, start: int, end: int
+        self, seq: Any, sid: str, start: int, end: int, *others: str
     ) -> bool | LookupPinStatus:
         """`_renew_before_load` with ``ATOM_STORE_ASYNC_RENEW`` (bound in ``__init__``).
 
@@ -922,7 +933,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             sid,
             (start, end),
             functools.partial(
-                self._lookup_client.backend.renew_key_snapshot, seq, start, end
+                self._lookup_client.backend.renew_key_snapshot, seq, start, end, *others
             ),
         )
         if state == "pending":

@@ -17,8 +17,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
+    BLOCK,
     CHUNK,
     _config,
+    _seq,
     aiter_arch,
     cluster,
 )
@@ -28,16 +30,20 @@ from test_mooncake_store_state_tier import (  # noqa: F401  # fixtures
     _store_kvc,
     k3_worker,
 )
+from wait_helpers import wait_until
 
 from atom.kv_transfer.disaggregation.page_region import page_region
 from atom.kv_transfer.disaggregation.types import KVTransferRegion, KVTransferTensors
 from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload import muse_swa
 from atom.kv_transfer.offload.dense.kv_byte_codec import DenseKVByteCodec
 from atom.kv_transfer.offload.hybrid.dsv4.codec import DSV4PageSlotCodec
 from atom.kv_transfer.offload.kv_store.layouts import (
     DENSE_CODEC_ID,
     MUSE_STATE_CODEC_ID,
 )
+from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
+from atom.kv_transfer.offload.metadata import LoadSpec
 from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_tier
 from atom.kv_transfer.offload.mooncake_store.config import (
@@ -306,3 +312,64 @@ def test_an_image_another_process_stored_is_found_only_whole():
     # Every holder has hash 11's part, but rank 3 never stored 22's: 22 is no hit.
     assert probe.present(hashes, [1] * 4 + [1, 1, 1, 0]) == [11]
     assert probe.present(hashes, [0] * 8) == []
+
+
+@pytest.mark.parametrize(
+    "scheduler_class, async_renew",
+    [
+        (muse_swa.MuseSwaScheduler, False),
+        (muse_swa.MuseSwaScheduler, True),
+        (muse_swa.MuseSwaStateScheduler, False),
+    ],
+)
+def test_a_loads_renewal_asks_for_its_window_tail_too(
+    cluster, monkeypatch, scheduler_class, async_renew
+):
+    """Every rank's first object of the tail at the load's boundary, in the RPC that
+    renews the chunks, and the ring's image where the load has one."""
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    monkeypatch.setenv("ATOM_STORE_ASYNC_RENEW", str(int(async_renew)))
+    ring = scheduler_class is muse_swa.MuseSwaStateScheduler
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = scheduler_class(_muse(ring=ring, tp=2, kv_transfer_config=kvc))
+    try:
+        spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=())
+        scheduler.bind_block_manager(
+            SimpleNamespace(
+                swa=object(),
+                swa_checkpoints=None,
+                paged_state_checkpoints=SimpleNamespace(
+                    store=SimpleNamespace(spec=spec)
+                ),
+                state_offload=state_offload.StateOffloadIndex(),
+                hash_block_size=BLOCK,
+            )
+        )
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=123 if ring else -1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        namespace = scheduler._namespace
+        want = [
+            key
+            for rank in range(2)
+            for key in keys.chunk_keys(namespace, rank, 2, hashes, 1, 4)
+        ]
+        digest = hashes[3 * keys.DIGEST_BYTES : 4 * keys.DIGEST_BYTES]
+        want += [
+            muse_swa.tail_keys(namespace, rank, 2, digest, 1)[0] for rank in range(2)
+        ]
+        if ring:
+            want += [
+                store_tier.state_key_prefixes(namespace, rank, 2, LAYOUT_ID)[0]
+                + f"/{123:016x}"
+                for rank in range(2)
+            ]
+        # Chunks 1-3: the boundary is token 32.
+        load = LoadSpec(hbm_cached_tokens=CHUNK, lmcache_cached_tokens=4 * CHUNK)
+
+        wait_until(lambda: scheduler._ensure_lookup_pin(seq, "1", load), "the renewal")
+
+        asked = [c[1] for st in cluster.stores for c in st.calls if c[0] == "exists"]
+        assert [rpc for rpc in asked if rpc[1:]] == [[keys.STORE_TAINT_KEY, *want]]
+    finally:
+        scheduler.close()
