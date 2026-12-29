@@ -27,7 +27,7 @@ import numpy as np
 import zmq
 from aiter.dist.parallel_state import get_dp_group, get_tp_group
 
-from atom.config import Config
+from atom.config import Config, _is_minimax_m3_config
 from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
     KVConnectorSchedulerBase,
@@ -2690,12 +2690,14 @@ _POST_FAILED = _PostFailed()
 def _layout_keeps_prefix(config: Config) -> bool:
     """Whether a push may skip the prefix a decode holds, in this cache layout.
 
-    Only what a GPU run has covered: MLA rows, moved layer by layer (Kimi-K3's
-    KDA state beside them goes whole), on a decode without DCP. K and V pools,
-    and pools moved as regions (`_moves_as_regions`: MiniMax-M3's,
-    DeepSeek-V4's), receive every block.
+    Only what a GPU run has covered, on a decode without DCP: MLA rows, moved
+    layer by layer (Kimi-K3's KDA state beside them goes whole), and
+    MiniMax-M3's pool, moved as regions. K and V pools, and other pools moved
+    as regions (`_moves_as_regions`: DeepSeek-V4's), receive every block.
     """
-    covered = attn_family(get_hf_text_config(config.hf_config)).is_mla
+    covered = attn_family(
+        get_hf_text_config(config.hf_config)
+    ).is_mla or _is_minimax_m3_config(config.hf_config)
     return covered and config.decode_context_parallel_size == 1
 
 

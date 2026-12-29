@@ -335,6 +335,7 @@ def _hf(model_type, *, arch="LlamaForCausalLM", latent=None):
 
 KIMI_K3 = _hf("kimi_linear", latent=512)
 DENSE_MLA = _hf("deepseek_v3", latent=512)
+MINIMAX_M3 = _hf("minimax_m3", arch="MiniMaxM3SparseForCausalLM")
 
 
 def _moriio_decode(monkeypatch, moriio, **overrides):
@@ -379,7 +380,10 @@ def _pushed(moriio, meta):
     return request["dst_block_ids"], request["src_block_ids"]
 
 
-@pytest.mark.parametrize("hf_config, stateful", [(KIMI_K3, True), (DENSE_MLA, False)])
+@pytest.mark.parametrize(
+    "hf_config, stateful",
+    [(KIMI_K3, True), (DENSE_MLA, False), (MINIMAX_M3, False)],
+)
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
     monkeypatch, moriio, dcp, hf_config, stateful
@@ -417,11 +421,10 @@ def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
     [
         ({"moriio_mode": "read"}, {}, False),
         ({"moriio_backend": "fabric"}, {}, False),
-        # Layouts no GPU run covers: DCP, a K and V pool, and pools moved as
+        # Layouts no GPU run covers: DCP, a K and V pool, and a pool moved as
         # regions. DeepSeek-V4 has a latent rank too, and is no MLA model.
         ({"dcp": 2}, {"dcp": 2}, False),
         ({"hf_config": _hf("qwen3_moe")}, {}, False),
-        ({"hf_config": _hf("minimax_m3")}, {}, False),
         (
             {"hf_config": _hf("deepseek_v3", arch="DeepseekV4ForCausalLM", latent=512)},
             {},
