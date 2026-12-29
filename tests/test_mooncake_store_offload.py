@@ -170,6 +170,9 @@ class FakeStore:
         self.put_codes: dict[str, int] = {}
         self.get_codes: dict[str, int] = {}
         self.exist_codes: dict[str, int] = {}
+        # Where the master says a key's replicas are, if not in memory alone;
+        # None for a key it does not answer for.
+        self.replicas: dict[str, tuple[str, ...] | None] = {}
         # Put sessions this client started: key -> (size, config).
         self.sessions: dict[str, tuple] = {}
         self.session_codes: dict[str, int] = {}
@@ -261,6 +264,19 @@ class FakeStore:
                     code = len(data)
             codes.append(code)
         return codes
+
+    def batch_get_replica_desc(self, keys):
+        self.calls.append(("replicas", list(keys)))
+        self._maybe_raise("replicas")
+        kinds = {key: self.replicas.get(key, ("memory",)) for key in keys}
+        return {
+            key: [
+                SimpleNamespace(is_memory_replica=lambda kind=kind: kind == "memory")
+                for kind in found
+            ]
+            for key, found in kinds.items()
+            if found is not None
+        }
 
     def batch_put_session_start(self, keys, sizes, config=None):
         self.calls.append(("session_start", list(keys)))
@@ -1241,6 +1257,38 @@ def test_a_client_knows_what_mooncake_posts_in_one_round(
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     assert _client(protocol=protocol).one_round_bytes == one_round
+
+
+@pytest.mark.parametrize(
+    ("protocol", "env", "wait"),
+    [
+        ("rdma", {"MC_TCP_PROGRESS_TIMEOUT_SEC": "5"}, 60),
+        ("tcp", {}, 30),
+        ("tcp", {"MC_TCP_PROGRESS_TIMEOUT_SEC": "5"}, 5),
+        ("tcp", {"MC_TCP_STATUS_TIMEOUT_SEC": "+7s"}, 7),
+        # One set higher leaves the other at 30 s. Mooncake reads what is not a
+        # number above zero as unset.
+        ("tcp", {"MC_TCP_PROGRESS_TIMEOUT_SEC": "120"}, 30),
+        ("tcp", {"MC_TCP_PROGRESS_TIMEOUT_SEC": "0.5"}, 30),
+        ("tcp", {"MC_TCP_STATUS_TIMEOUT_SEC": "-1"}, 30),
+        ("tcp", {"MC_TCP_STATUS_TIMEOUT_SEC": "off"}, 30),
+    ],
+)
+def test_a_put_that_stalled_may_still_write_its_owner(
+    cluster, monkeypatch, protocol, env, wait
+):
+    for name in ("MC_TCP_PROGRESS_TIMEOUT_SEC", "MC_TCP_STATUS_TIMEOUT_SEC"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    client = _client(protocol=protocol)
+    for code in (store_client.TRANSFER_FAIL, -1):
+        assert client.put_settled(code, wait - 0.01, 4096)  # refused or reset
+        assert not client.put_settled(code, wait, 4096)
+        # The buffer itself is no longer read, over TCP.
+        assert client.buffer_settled(code, wait, 4096) is (protocol == "tcp")
+    for code in (0, store_client.ILLEGAL_CLIENT, store_client.NO_AVAILABLE_HANDLE):
+        assert client.put_settled(code, wait, 4096)
 
 
 def test_call_clock_counts_a_wall_clock_step(monkeypatch):
@@ -4014,6 +4062,101 @@ def test_a_late_transfer_never_reaches_a_reused_slot(
     pool.release(reused)
 
 
+def test_a_tcp_put_that_stalled_frees_its_slot_and_taints_the_store(
+    cluster, make_worker, monkeypatch
+):
+    """Mooncake closes the socket after 30 s without progress, but the owner
+    still writes what the kernel had buffered, by then into another key."""
+    monkeypatch.setattr(store_client.CallClock, "seconds", lambda _self: 30.0)
+    worker, _ = make_worker(save_slots=8)
+    worker._do_save_req(_save_req(16, 16))
+    request = _save_req(17, 16, offset=100)
+    worker._client._store.put_codes[_key(request.chunk_hashes, 1)] = (
+        store_client.TRANSFER_FAIL
+    )
+    worker._do_save_req(request)
+    assert worker._pool.quarantined("save") == 0
+    assert keys.STORE_TAINT_KEY in cluster.objects[MASTER]
+    worker.get_finished()
+    load = _load_req(16, hbm=0, lmc=16, block_ids=[8, 9, 10, 11])
+    worker._do_load_req(load)
+    assert worker.get_finished().failed_loading == {load.load_operation}
+
+
+def test_a_tcp_get_that_stalled_frees_its_slot(cluster, make_worker, monkeypatch):
+    monkeypatch.setattr(store_client.CallClock, "seconds", lambda _self: 30.0)
+    worker, _ = make_worker(load_slots=8)
+    worker._do_save_req(_save_req(36, 16))
+    request = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)))
+    worker._client._store.get_codes[_key(request.chunk_hashes, 0)] = (
+        store_client.TRANSFER_FAIL
+    )
+    worker._do_load_req(request)
+    assert worker._pool.quarantined("load") == 0
+    assert keys.STORE_TAINT_KEY not in cluster.objects[MASTER]
+
+
+@pytest.mark.parametrize(
+    ("where", "quarantined"),
+    [
+        (("memory",), 0),
+        (("local_disk",), 2),
+        # Read from disk, and promoted to memory before the question.
+        (("memory", "local_disk"), 2),
+        (None, 2),
+        ("raises", 2),
+    ],
+)
+def test_chunks_read_from_an_owners_disk_are_one_submission(
+    cluster, make_worker, monkeypatch, where, quarantined
+):
+    """Two chunks fit a round each, but not together. A submission of both may
+    fail with the first still posted; one of each may not."""
+    worker, _ = make_worker(load_slots=16)
+    monkeypatch.setattr(worker._client, "one_round_bytes", CHUNK_BYTES)
+    monkeypatch.setattr(worker._pool, "window", lambda region, threads: 4)
+    store = worker._client._store
+    worker._do_save_req(_save_req(36, 16))
+    worker.get_finished()
+    request = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)))
+    # A load that succeeds asks nothing.
+    worker._do_load_req(request)
+    assert worker.get_finished().finished_loading == {request.load_operation}
+    assert not [call for call in store.calls if call[0] == "replicas"]
+    failed = [_key(request.chunk_hashes, i) for i in (0, 1)]
+    for name in failed:
+        store.get_codes[name] = store_client.TRANSFER_FAIL
+    if where == "raises":
+        store.raise_on = "replicas"
+    else:
+        store.replicas[failed[1]] = where
+    again = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)), generation=1)
+    worker._do_load_req(again)
+    assert worker.get_finished().failed_loading == {again.load_operation}
+    assert [call[1] for call in store.calls if call[0] == "replicas"] == [failed]
+    assert worker._pool.quarantined("load") == quarantined
+
+
+def test_the_replicas_are_asked_for_only_where_the_answer_matters(cluster, monkeypatch):
+    client = _client(protocol="rdma")
+    store = cluster.stores[-1]
+    names = ["a", "b", "c"]
+    fail = store_client.TRANSFER_FAIL
+    size = client.one_round_bytes // 2
+    settled = [size, store_client.LEASE_EXPIRED]
+    # Two failures fit a round together; settled ones do not count.
+    assert client.submission_bytes(names[:2], [fail] * 2, size) == size
+    assert client.submission_bytes(names, [fail, *settled], size + 1) == size + 1
+    # One chunk alone takes more than a round.
+    big = client.one_round_bytes + 1
+    assert client.submission_bytes(names, [fail] * 3, big) == big
+    # TCP has no rounds.
+    assert _client().submission_bytes(names, [fail] * 3, big) == big
+    assert not [call for s in cluster.stores for call in s.calls]
+    store.replicas["c"] = ("local_disk",)
+    assert client.submission_bytes(names, [fail] * 3, size) == 3 * size
+
+
 def test_a_finished_put_of_a_key_taken_over_keeps_slot_and_store(
     cluster, make_worker, slow_calls
 ):
@@ -4891,6 +5034,22 @@ def test_a_probe_put_failing_at_once_never_taints_the_store(
         cluster.put_code = None
         worker.register_kv_caches(_kv_caches(), num_blocks=8)
         assert worker._chunk_bytes == 128
+    finally:
+        worker.close()
+
+
+def test_a_probe_put_that_stalled_over_tcp_taints_the_store(
+    cluster, one_rank, monkeypatch
+):
+    monkeypatch.setattr(store_client.CallClock, "seconds", lambda _self: 30.0)
+    cluster.put_code = store_client.TRANSFER_FAIL
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    try:
+        with pytest.raises(RuntimeError, match="TRANSFER_FAIL"):
+            worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        [store] = cluster.stores
+        assert store.closed and store.registered == {}  # its slot is not read
+        assert keys.STORE_TAINT_KEY in cluster.objects[MASTER]
     finally:
         worker.close()
 

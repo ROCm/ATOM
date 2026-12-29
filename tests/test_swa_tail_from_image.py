@@ -922,7 +922,8 @@ def test_a_failing_job_gives_the_lease_back_and_reports_the_tail_not_stored(
 
 @pytest.mark.parametrize("path", ["image", "save", "load"])
 @pytest.mark.parametrize(
-    "case,settled", [("fits", True), ("larger", False), ("clock_step", False)]
+    "case,settled",
+    [("fits", True), ("larger", False), ("clock_step", False), ("on_disk", None)],
 )
 def test_a_failed_tail_transfer_is_judged_by_the_object_not_by_its_larger_slot(
     worker_env, monkeypatch, path, case, settled
@@ -935,15 +936,28 @@ def test_a_failed_tail_transfer_is_judged_by_the_object_not_by_its_larger_slot(
             wall[0] += 61
         return [store_client.TRANSFER_FAIL] * len(keys)
 
-    client = SimpleNamespace(put=fails_at_once, get=fails_at_once)
-    client.buffer_settled = types.MethodType(
-        store_client.MooncakeStoreClient.buffer_settled, client
+    # One get reads the objects an owner holds on its disk in one submission:
+    # they fit a round alone, not together. A put is not asked about.
+    memory = case != "on_disk"
+    settled = path != "load" if settled is None else settled
+    replica = SimpleNamespace(is_memory_replica=lambda: memory)
+    client = SimpleNamespace(
+        put=fails_at_once,
+        get=fails_at_once,
+        put_wait_s=store_client.BATCH_WAIT_S,
+        _store=SimpleNamespace(
+            batch_get_replica_desc=lambda keys: {key: [replica] for key in keys}
+        ),
     )
+    for rule in ("buffer_settled", "put_settled", "submission_bytes"):
+        method = getattr(store_client.MooncakeStoreClient, rule)
+        setattr(client, rule, types.MethodType(method, client))
     w, *_, obj_bytes = make_worker(worker_env, ppo=2, client=client)
     client.one_round_bytes = {
         "fits": obj_bytes,
         "larger": obj_bytes - 1,
         "clock_step": 4 * obj_bytes,
+        "on_disk": obj_bytes,
     }[case]
     w._pool.obj_bytes = 2 * obj_bytes  # the slot, sized for a chunk
     del w._settle_put  # the real one

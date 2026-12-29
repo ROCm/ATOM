@@ -22,7 +22,12 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
   transfer of it has completed or failed, or before one was posted, unless it
   is large enough to be posted in several rounds: a NIC that goes down between
   two fails it at once, with the earlier rounds still posted (see
-  :meth:`MooncakeStoreClient.buffer_settled`).
+  :meth:`MooncakeStoreClient.buffer_settled`). One get reads every key an owner
+  holds only on its disk in one submission, whose rounds count together (see
+  :meth:`MooncakeStoreClient.submission_bytes`).
+* A TCP put that makes no progress for 30 s fails with its socket closed, but
+  the owner still writes what the kernel had buffered (see
+  :meth:`MooncakeStoreClient.put_settled`).
 * The data, lookup, remove and ``setup`` calls release the GIL; ``close`` does
   not. A blocked call spins its thread's CPU core until the transfer is done.
 """
@@ -107,6 +112,10 @@ _ROUND_SLICES = 256
 _SLICE_BYTES = 64 << 10
 # Slices of a round not counted on: one also ends where a registration does.
 _SPARE_SLICES = 16
+# Seconds after which Mooncake closes the socket of a TCP transfer that makes no
+# progress (MC_TCP_PROGRESS_TIMEOUT_SEC), or of a put the owner has not
+# acknowledged once all of it is sent (MC_TCP_STATUS_TIMEOUT_SEC).
+_TCP_STALL_S = 30
 
 # Most keys one `batch_is_exist` call carries.
 _LOOKUP_BATCH_KEYS = 8192
@@ -160,10 +169,16 @@ def describe(rc: int) -> str:
     return f"{name}({rc})" if name is not None else f"rc={rc}"
 
 
+def _ended(rc: int) -> bool:
+    """Whether ``rc`` alone proves that the key's transfer is over."""
+    return int(rc) >= 0 or int(rc) in _SETTLED_FAILURES
+
+
 def _setting(name: str, default: int) -> int:
-    """A Mooncake setting as it parses it (``atoi``), and at most ``default``:
-    the NIC may cap a higher ``MC_MAX_WR``, which nothing here would see."""
-    digits = re.match(r"\s*\d+", os.environ.get(name, ""))
+    """A Mooncake setting as it parses it (``atoi``, the default for what is not
+    above zero), and at most ``default``: the NIC may cap a higher
+    ``MC_MAX_WR``, which nothing here would see."""
+    digits = re.match(r"\s*\+?\d+", os.environ.get(name, ""))
     return min(int(digits[0]) or default, default) if digits else default
 
 
@@ -171,14 +186,22 @@ def _one_round_bytes(protocol: str) -> int:
     """The largest object in an owner's memory Mooncake posts whole or not at all.
 
     A larger one goes to the NIC in several rounds, and fails with the earlier
-    ones posted when the NIC goes down between two. TCP has no rounds, but a
-    gap of its own: a put it fails after 30 s without progress frees its buffer
-    and taints nothing, though the owner may still write what was sent.
+    ones posted when the NIC goes down between two. TCP has no rounds.
     """
     if protocol == "tcp":
         return sys.maxsize
     slices = _setting("MC_MAX_WR", _ROUND_SLICES) - _SPARE_SLICES
     return max(slices, 0) * _setting("MC_SLICE_SIZE", _SLICE_BYTES)
+
+
+def _put_wait_s(protocol: str) -> float:
+    """How long a failed put may have taken with nothing of it left to land."""
+    if protocol != "tcp":
+        return BATCH_WAIT_S
+    return min(
+        _setting("MC_TCP_PROGRESS_TIMEOUT_SEC", _TCP_STALL_S),
+        _setting("MC_TCP_STATUS_TIMEOUT_SEC", _TCP_STALL_S),
+    )
 
 
 class CallClock:
@@ -245,6 +268,7 @@ class MooncakeStoreClient:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
         self.one_round_bytes = _one_round_bytes(protocol)
+        self.put_wait_s = _put_wait_s(protocol)
         self._calls = CallStats()
         store = _new_distributed_store()
         # Positional: pybind requires all seven. global_segment_size=0 mounts
@@ -395,7 +419,8 @@ class MooncakeStoreClient:
         """Whether no NIC access can still reach a buffer whose key returned ``rc``.
 
         ``call_seconds`` is how long the call that returned it took (see
-        :class:`CallClock`), ``nbytes`` the bytes asked for. Mooncake leaves RDMA
+        :class:`CallClock`), ``nbytes`` the bytes asked for, or for a get what
+        :meth:`submission_bytes` says. Mooncake leaves RDMA
         work behind a key in two cases: its batch wait gives up,
         :data:`BATCH_WAIT_S` after posting it, or a submission fails after
         posting part of it, which returns at once but takes more than
@@ -403,15 +428,50 @@ class MooncakeStoreClient:
         success and the ``_SETTLED_FAILURES`` are; TRANSFER_FAIL and any code
         this module does not know are not, since a transfer that did end in
         failure, as one to a dead owner, returns the same.
-
-        Not covered: objects an owner holds only on its disk. One get reads all
-        of them in one submission, so its rounds count over the keys together,
-        and a buffer within one round may still be written.
         """
-        rc = int(rc)
-        if rc >= 0 or rc in _SETTLED_FAILURES:
-            return True
-        return call_seconds < BATCH_WAIT_S and nbytes <= self.one_round_bytes
+        return _ended(rc) or (
+            call_seconds < BATCH_WAIT_S and nbytes <= self.one_round_bytes
+        )
+
+    def put_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
+        """Whether a put that returned ``rc`` can no longer write its owner.
+
+        As :meth:`buffer_settled` over RDMA. Over TCP Mooncake fails a stalled
+        put after ``put_wait_s`` and closes the socket. Its buffer is no longer
+        read, but the kernel still delivers what it had copied, and the owner
+        writes that to memory the Store has since given to another key. A put
+        that fails sooner got no connection, or the owner refused or reset it.
+        """
+        return self.buffer_settled(rc, call_seconds, nbytes) and (
+            _ended(rc) or call_seconds < self.put_wait_s
+        )
+
+    def submission_bytes(self, keys: list[str], codes: list[int], nbytes: int) -> int:
+        """The most a submission of a get that returned ``codes`` can have held.
+
+        An object in an owner's memory is a submission of its own, of
+        ``nbytes``. All the keys an owner holds only on its disk are one, which
+        fails as a whole: then it is the bytes of every key that failed. Which
+        it was makes a difference only when those pass ``one_round_bytes`` and
+        one key does not. The master is asked then, and only an answer that has
+        every replica of every such key in memory counts as the first.
+
+        The answer is later than the get. A key read from disk and promoted to
+        memory since still shows its disk replica. One that lost that replica
+        too in between, and is in memory again, is taken for a memory one.
+        """
+        failed = [key for key, rc in zip(keys, codes) if not _ended(rc)]
+        if not nbytes <= self.one_round_bytes < nbytes * len(failed):
+            return nbytes
+        try:
+            replicas = self._store.batch_get_replica_desc(failed)
+        except Exception:  # noqa: BLE001  # no answer: as on disk
+            replicas = {}
+        in_memory = all(
+            replicas.get(key) and all(r.is_memory_replica() for r in replicas[key])
+            for key in failed
+        )
+        return nbytes if in_memory else nbytes * len(failed)
 
     def put_marker(self, key: str, nbytes: int, *, replicas: int) -> int:
         """Create ``key`` as a hard-pinned object nothing writes; 0 or a negative code.

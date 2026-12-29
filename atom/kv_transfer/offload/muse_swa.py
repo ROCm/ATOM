@@ -793,7 +793,10 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             secs = clock.seconds()
             bad = [c for c in codes if c != obj_bytes]
             if bad:
-                self._settle(pool, slots, codes, secs, nbytes=obj_bytes)
+                nbytes = client.submission_bytes(
+                    [keys[i] for i in idx], codes, obj_bytes
+                )
+                self._settle(pool, slots, codes, secs, nbytes=nbytes)
                 self._warn_rate_limited(
                     "swa:get",
                     "[SWA-HYBRID] tail get failed (%s), req=%s; it is prefilled instead",

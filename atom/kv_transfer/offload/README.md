@@ -636,30 +636,39 @@ reverse).
 - Every load ends in exactly one done or failed, all-or-nothing: any key whose
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
-- A slot returns to the pool only when no GPU or NIC access can still reach it,
-  but for owners that keep objects on disk (below). Mooncake leaves RDMA work
-  posted in two cases: a transfer runs out its hard-coded 60 s wait, or a
-  submission fails after it posted part of its work. The second returns at
-  once: Mooncake posts a submission in rounds of `MC_MAX_WR` (256) slices of
-  `MC_SLICE_SIZE` (64 KiB), and the NIC goes down between two. A chunk in an
-  owner's memory is a submission of its own, so one that fits a round cannot
-  meet it. The worker counts on 240 slices, so 15 MiB, less if either is set
-  lower and no more if it is set higher (TCP has no rounds). A chunk of at most
-  that size frees its slot on any result of a call shorter than 60 s, a
-  `TRANSFER_FAIL` from a dead owner after a second included. In the two cases a
-  `TRANSFER_FAIL`, an `INTERNAL_ERROR` or an unknown code quarantines the slot
-  for good, since nothing bounds how late that work can land (a NIC whose
-  completion queue stalls holds it indefinitely), and so do a call that raised
-  and a GPU copy that failed without a device fence. A failure that Mooncake
-  returns only before a transfer is submitted or after it completed (no space,
-  a missing object, `LEASE_EXPIRED` after a read, `ILLEGAL_CLIENT` after a put
-  whose key another client took over, a failed master RPC) always frees it. The
-  startup probe's put and get are settled the same way. A region with no usable
-  slot left fails its transfers at once (logged once as an error), and a pool
-  with a quarantined or still-leased slot stays registered and allocated after
+- A slot returns to the pool only when no GPU or NIC access can still reach it.
+  Mooncake leaves RDMA work posted in two cases: a transfer runs out its
+  hard-coded 60 s wait, or a submission fails after it posted part of its work.
+  The second returns at once: Mooncake posts a submission in rounds of
+  `MC_MAX_WR` (256) slices of `MC_SLICE_SIZE` (64 KiB), and the NIC goes down
+  between two. A chunk in an owner's memory is a submission of its own, so one
+  that fits a round cannot meet it. The worker counts on 240 slices, so 15 MiB,
+  less if either is set lower and no more if it is set higher (TCP has no
+  rounds). A chunk of at most that size frees its slot on any result of a call
+  shorter than 60 s, a `TRANSFER_FAIL` from a dead owner after a second
+  included. In the two cases a `TRANSFER_FAIL`, an `INTERNAL_ERROR` or an
+  unknown code quarantines the slot for good, since nothing bounds how late
+  that work can land (a NIC whose completion queue stalls holds it
+  indefinitely), and so do a call that raised and a GPU copy that failed
+  without a device fence. A failure that Mooncake returns only before a
+  transfer is submitted or after it completed (no space, a missing object,
+  `LEASE_EXPIRED` after a read, `ILLEGAL_CLIENT` after a put whose key another
+  client took over, a failed master RPC) always frees it. The startup probe's
+  put and get are settled the same way. A region with no usable slot left fails
+  its transfers at once (logged once as an error), and a pool with a
+  quarantined or still-leased slot stays registered and allocated after
   `close()` for the life of the process, while the Store client's teardown ends
   its RDMA work. Re-creating the client after repeated stalls, which would let
   the slots return, is a follow-up.
+- The chunks of one get that an owner holds only on its disk (`enable_offload`)
+  are one submission together, so its rounds count over all of them. When
+  several chunks of a get fail and pass the 15 MiB only together, the worker
+  asks the master where they are (`batch_get_replica_desc`), and settles each
+  by the bytes of all of them unless every replica of every one is in memory.
+  No answer counts as on disk, and a get that succeeds asks nothing. The answer
+  is later than the get: a chunk promoted to memory since still shows its disk
+  replica, but one that lost that replica too in between is taken for one in
+  memory.
 - A put that quarantines its slot may also still write the owner memory it was
   given, and that memory is no longer the put's. Mooncake revokes a failed put
   before the call returns (`FinalizeBatchPut` sends `BatchPutRevoke`), and the
@@ -670,26 +679,22 @@ reverse).
   loads nothing more from the Store, logged once as an error, and marks the
   Store tainted, so no client of it loads from it again: not the engine's other
   workers, not other engines on the same Store, and not an engine restarted
-  against it. Over RDMA, a put of a chunk or a state image above the 15 MiB is
-  one of them whenever it returns `TRANSFER_FAIL`, so there a dead owner taints
-  the Store too. `mooncake_store.chunk_tokens` keeps a rank's chunk below it
-  but does not change a state image: Kimi-K3's is 57.4 MB a rank at TP8 (with
-  an fp32 SSM state), so one put of it to a dead owner taints the Store, and
-  each such failure of a put or a get retires one of the worker's two lanes. A
-  put refused before Mooncake was called (duplicate keys, a `ReplicateConfig`
-  the binding refuses) posts nothing and fails only its save.
-- Two late accesses are not covered:
-  - Rounds count over a whole submission, and in a Store whose owners move
-    objects to disk (`enable_offload`) one get reads all the keys an owner
-    holds only there in one submission. Chunks under the 15 MiB can then fail
-    at once with some of them still posted, and their slots are freed. The
-    atomesh launcher starts no such Store, and the worker cannot tell one: do
-    not point it at one over RDMA.
-  - Over TCP, Mooncake fails a put after 30 s without progress and closes its
-    socket. The kernel still delivers what it had buffered, and the owner
-    writes it to the memory the put was given, which may be another key's by
-    then. Such a put frees its slot, which nothing reads any more, and taints
-    nothing.
+  against it. Over TCP a put can write late too, though its slot is free:
+  Mooncake fails one that makes no progress for 30 s
+  (`MC_TCP_PROGRESS_TIMEOUT_SEC`), or that the owner does not acknowledge for
+  30 s once all is sent (`MC_TCP_STATUS_TIMEOUT_SEC`), and closes the socket,
+  but the kernel still delivers what it had buffered. So a `TRANSFER_FAIL` of a
+  put after 30 s, or the lower of the two if one is set lower, taints the Store
+  as well: the owner hangs, or its host is gone. One whose process died refuses
+  or resets the connection sooner. Over RDMA, a put of a chunk or a state image
+  above the 15 MiB is one of them whenever it returns `TRANSFER_FAIL`, so there
+  a dead owner taints the Store too. `mooncake_store.chunk_tokens` keeps a
+  rank's chunk below it but does not change a state image: Kimi-K3's is 57.4 MB
+  a rank at TP8 (with an fp32 SSM state), so one put of it to a dead owner
+  taints the Store, and each such failure of a put or a get retires one of the
+  worker's two lanes. A put refused before Mooncake was called (duplicate keys,
+  a `ReplicateConfig` the binding refuses) posts nothing and fails only its
+  save.
 - The mark is one object, `atomkv/store-tainted`, outside every namespace.
   The master creates it on its own, through Mooncake's put session (no
   transfer, so it gets there while the fabric is stalled), hard-pinned
@@ -762,9 +767,9 @@ reverse).
 - At startup every worker sends one chunk of random bytes (at most the 15 MiB
   above) through the Store and compares it back: an unregistered pool, an
   unreachable owner or a misrouted NIC fails startup instead of turning every
-  lookup into a miss. A probe put that returns a failure in under 60 s taints
-  no Store (with `MC_MAX_WR` above 16); one that raises, or that runs out the
-  60 s wait, does.
+  lookup into a miss. A probe put that returns a failure in under 60 s
+  (30 s over TCP) taints no Store (with `MC_MAX_WR` above 16); one that raises,
+  or that returns a `TRANSFER_FAIL` later, does.
 
 ### Configuration
 

@@ -20,11 +20,12 @@ block GPU connector's fenced staging copies. This module adds:
 * a slot returns to the pool only once no NIC access can still reach it:
   Mooncake can fail a transfer with its RDMA work still posted, so a slot whose
   transfer is not known to be over is quarantined for good (``_settle``);
-* a put that leaves its slot quarantined may also still write the owner
-  memory the Store took back, inside another key's object: from then on the
-  worker loads nothing from the Store, and marks it tainted so that no client
-  of it does (``_distrust_store``, :mod:`.taint`). Before every get, and
-  after a load's last one, it looks for that mark (``_load_refusal``);
+* a put that leaves its slot quarantined, or that stalled over TCP, may also
+  still write the owner memory the Store took back, inside another key's
+  object: from then on the worker loads nothing from the Store, and marks it
+  tainted so that no client of it does (``_distrust_store``, :mod:`.taint`).
+  Before every get, and after a load's last one, it looks for that mark
+  (``_load_refusal``);
 * a save asks the Store which of its chunks it already holds, one master
   RPC per window (``KVStoreOffloadConnector._save_segments``). The master
   grants each key it finds a read lease, as a scheduler lookup does: only
@@ -218,9 +219,9 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         may still reach stays quarantined when startup gives up.
 
         Of a chunk that Mooncake posts in several rounds, only as much as fits
-        one is sent. A put that returns a failure before the 60 s batch wait
-        runs out, as one to a dead owner does, then has no RDMA work left
-        posted, and does not taint a Store other engines use. With
+        one is sent. A put that returns a failure within the client's
+        ``put_wait_s``, as one to a dead owner does, then has nothing left to
+        land, and does not taint a Store other engines use. With
         ``MC_MAX_WR`` at 16 or less nothing fits a round over RDMA: the whole
         chunk is sent, and such a put does.
         """
@@ -308,8 +309,9 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     ) -> int:
         """Run the probe's put or get on ``slot``, quarantining it if unsettled.
 
-        A quarantined slot leaves ``leased``, the probe's slots still to release,
-        and is reported to ``on_unsettled``, with why, when one is given.
+        A quarantined slot leaves ``leased``, the probe's slots still to release.
+        ``on_unsettled``, given for the put, is told why the owner may still be
+        written.
         """
         clock = store_client.CallClock()
         try:
@@ -322,16 +324,16 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             if on_unsettled is not None:
                 on_unsettled(f"the startup probe's transfer raised {exc!r}")
             raise
-        if not client.buffer_settled(code, clock.seconds(), nbytes):
-            why = (
-                f"a startup probe transfer failed after {clock.seconds():.3f}s "
-                f"({store_client.describe(code)}) with its RDMA work possibly "
-                "still posted"
-            )
+        seconds = clock.seconds()
+        why = (
+            f"a startup probe transfer failed after {seconds:.3f}s "
+            f"({store_client.describe(code)}) and may not be over"
+        )
+        if not client.buffer_settled(code, seconds, nbytes):
             leased.remove(slot)
             pool.quarantine([slot], reason=why)
-            if on_unsettled is not None:
-                on_unsettled(why)
+        if on_unsettled is not None and not client.put_settled(code, seconds, nbytes):
+            on_unsettled(why)
         return code
 
     # -- transfers -----------------------------------------------------------
@@ -365,7 +367,13 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         nbytes: int | None = None,
     ) -> str | None:
         codes, call_seconds = answer
-        unsettled = self._settle(pool, slots, codes, call_seconds, nbytes=nbytes)
+        self._settle(pool, slots, codes, call_seconds, nbytes=nbytes)
+        unsettled = sum(
+            not self._client.put_settled(
+                code, call_seconds, slot.tensor.numel() if nbytes is None else nbytes
+            )
+            for slot, code in zip(slots, codes, strict=True)
+        )
         if unsettled:
             self._distrust_store(
                 f"a put left {unsettled} of {len(slots)} chunks unsettled after "
@@ -384,28 +392,29 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         client: store_client.MooncakeStoreClient,
         keys: list[str],
         slots: list[Slot],
-    ) -> tuple[list[int], float]:
-        """Per key the bytes read or Mooncake's code, and how long it took."""
+    ) -> tuple[list[int], float, list[str]]:
+        """Per key the bytes read or Mooncake's code, how long it took, the keys."""
         clock = store_client.CallClock()
         codes = client.get(
             keys,
             [slot.ptr for slot in slots],
             [self._chunk_bytes] * len(slots),
         )
-        return codes, clock.seconds()
+        return codes, clock.seconds(), keys
 
     def _get_failure(
         self,
         pool: TransferSlotPool,
         slots: list[Slot],
-        answer: tuple[list[int], float],
+        answer: tuple[list[int], float, list[str]],
     ) -> str | None:
-        codes, call_seconds = answer
+        codes, call_seconds, keys = answer
         # An object of another size is another layout.
         bad = [code for code in codes if code != self._chunk_bytes]
         if not bad:
             return None
-        self._settle(pool, slots, codes, call_seconds)
+        nbytes = self._client.submission_bytes(keys, codes, self._chunk_bytes)
+        self._settle(pool, slots, codes, call_seconds, nbytes=nbytes)
         return f"{len(bad)} of {len(codes)} chunks, first " + (
             store_client.describe(bad[0])
             if bad[0] < 0
@@ -421,14 +430,13 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         call_seconds: float,
         *,
         nbytes: int | None = None,
-    ) -> int:
+    ) -> None:
         """Release each slot whose Store transfer is over; quarantine the rest.
 
         ``call_seconds`` is how long the call that returned ``codes`` took: a
         failure is unsettled after Mooncake's batch wait ran out, or at once
         when what it moved takes more than one round to post: ``nbytes`` for
-        each, the whole slot by default. Returns how many slots were
-        quarantined.
+        each, the whole slot by default.
         """
         settled: list[Slot] = []
         unsettled: list[Slot] = []
@@ -447,7 +455,6 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                     "its RDMA work possibly still posted"
                 ),
             )
-        return len(unsettled)
 
     # -- distrust ------------------------------------------------------------
     def _distrust_store(self, why: str) -> None:
@@ -463,7 +470,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         """
         if self._refuse_loads(why):
             logger.error(
-                "Mooncake Store offload: %s, and its RDMA writes may still land "
+                "Mooncake Store offload: %s, and its writes may still land "
                 "in owner memory the Store has since given to other objects. "
                 "This worker loads nothing more from the Store and marks it "
                 "tainted (%s), so no client of it loads from it until it "

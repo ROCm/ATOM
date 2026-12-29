@@ -365,17 +365,16 @@ class StoreStateCodec:
     def _exhausted(self) -> bool:
         return self._retired >= self._lanes.shape[0]
 
-    def _settle(self, lane: int, code: int, seconds: float) -> bool:
+    def _settle(self, lane: int, code: int, seconds: float) -> None:
         """Free `lane` if no NIC access can still reach it, else retire it."""
         if self._client.buffer_settled(code, seconds, self.entry_bytes):
             self._free.put(lane)
-            return True
+            return
         self._retire(
             lane,
             f"a transfer failed after {seconds:.3f}s "
             f"({store_client.describe(code)}) with pending transfers possibly posted",
         )
-        return False
 
     def _distrust(self, why: str) -> None:
         if self._on_unsettled_put is not None:
@@ -439,7 +438,8 @@ class StoreStateCodec:
             self._distrust(f"a state image put raised {exc!r}")
             raise
         seconds = clock.seconds()
-        if not self._settle(lane, code, seconds):
+        self._settle(lane, code, seconds)
+        if not self._client.put_settled(code, seconds, self.entry_bytes):
             self._distrust(f"a state image put was left unsettled after {seconds:.3f}s")
         return code == 0
 

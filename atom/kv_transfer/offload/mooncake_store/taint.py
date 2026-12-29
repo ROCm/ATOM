@@ -4,14 +4,14 @@
 """The mark of a Store that a put Mooncake failed may still write.
 
 Mooncake can fail a put without proving its transfer over
-(``MooncakeStoreClient.buffer_settled``). It revokes a failed put before the
-call returns, and the master frees the owner memory it had given the put at
-once, for the next put that needs as much (``FinalizeBatchPut``,
-``PutRevoke``). An RDMA write left posted can still land there later, with that
-put's bytes, inside another key's object of the same size, and nothing in a
-load would tell. The owners' memory is out of every client's reach, so no
-client of that Store may load from it again: not this worker, not the other
-workers and engines that share the Store, and not one restarted against it.
+(``MooncakeStoreClient.put_settled``). It revokes a failed put before the call
+returns, and the master frees the owner memory it had given the put at once,
+for the next put that needs as much (``FinalizeBatchPut``, ``PutRevoke``). A
+write left under way can still land there later, with that put's bytes, inside
+another key's object of the same size, and nothing in a load would tell. The
+owners' memory is out of every client's reach, so no client of that Store may
+load from it again: not this worker, not the other workers and engines that
+share the Store, and not one restarted against it.
 
 The worker whose put it was creates :data:`STORE_TAINT_KEY` in its Store. The
 object is hard-pinned, so eviction never takes it, carries a replica on every
