@@ -34,7 +34,7 @@ def stack():
 
 @pytest.fixture
 def fixed(stack, monkeypatch):
-    module = stack["muse_fixed_fp8"]
+    module = stack["fixed_fp8"]
     emu.emulate(
         monkeypatch,
         module,
@@ -106,7 +106,7 @@ REDUCE_GUARD_FLIPS = [
 
 @pytest.mark.parametrize("flip", [{}] + REDUCE_GUARD_FLIPS, ids=str)
 def test_reduce_hook_retunes_only_the_sliding_window_verify_reduce(stack, flip):
-    tune = stack["muse_attn_reduce_tune"]
+    tune = stack["attn_reduce_tune"]
     inner = {"num_warps": 4, "BLOCK": 8}
     wrapped, _ = hooked(tune.install_muse_reduce_tune, lambda *a, **k: inner)
     got = wrapped("reduce", params(**flip), backend="triton")
@@ -119,14 +119,14 @@ def test_reduce_hook_retunes_only_the_sliding_window_verify_reduce(stack, flip):
     "name,backend", [("kv_split", "triton"), ("attn_3d", "triton"), ("reduce", "gluon")]
 )
 def test_reduce_hook_leaves_other_configs_alone(stack, name, backend):
-    tune = stack["muse_attn_reduce_tune"]
+    tune = stack["attn_reduce_tune"]
     inner = {"num_warps": 4}
     wrapped, _ = hooked(tune.install_muse_reduce_tune, lambda *a, **k: inner)
     assert wrapped(name, params(), backend=backend) is inner
 
 
 def test_reduce_hook_tolerates_params_without_a_shuffled_flag(stack):
-    tune = stack["muse_attn_reduce_tune"]
+    tune = stack["attn_reduce_tune"]
     wrapped, _ = hooked(tune.install_muse_reduce_tune, lambda *a, **k: {"num_warps": 4})
     flagless = params()
     del flagless.shuffled_kv_cache
@@ -134,7 +134,7 @@ def test_reduce_hook_tolerates_params_without_a_shuffled_flag(stack):
 
 
 def test_reduce_hook_passes_the_arguments_through_to_the_driver(stack):
-    tune = stack["muse_attn_reduce_tune"]
+    tune = stack["attn_reduce_tune"]
     seen = []
 
     def base(name, p, backend="triton", arch=None):
@@ -160,7 +160,7 @@ DRAFT_GUARD_FLIPS = [
 
 @pytest.mark.parametrize("flip", [{}] + DRAFT_GUARD_FLIPS, ids=str)
 def test_draft_split_hook_acts_only_on_the_draft_read(stack, flip):
-    split = stack["muse_attn_split_tune"]
+    split = stack["attn_split_tune"]
     inner = {"TILE_SIZE": 64, "NUM_SEGMENTS": 1, "MFMA_DIM": 32}
     wrapped, _ = hooked(split.install_muse_draft_split, lambda *a, **k: inner)
     got = wrapped("kv_split", draft_params(**flip), backend="gluon")
@@ -175,7 +175,7 @@ def test_draft_split_hook_acts_only_on_the_draft_read(stack, flip):
 def test_draft_split_hook_segment_tiers_follow_the_batch_width(
     stack, num_seqs, segments
 ):
-    split = stack["muse_attn_split_tune"]
+    split = stack["attn_split_tune"]
     wrapped, _ = hooked(
         split.install_muse_draft_split,
         lambda *a, **k: {"TILE_SIZE": 64, "NUM_SEGMENTS": 1},
@@ -207,7 +207,7 @@ def test_draft_split_hook_segment_tiers_follow_the_batch_width(
 def test_draft_split_hook_caps_segments_by_the_tiles_in_the_window(
     stack, max_seqlen_k, tile, segments
 ):
-    split = stack["muse_attn_split_tune"]
+    split = stack["attn_split_tune"]
     wrapped, _ = hooked(
         split.install_muse_draft_split,
         lambda *a, **k: {"TILE_SIZE": tile, "NUM_SEGMENTS": 1},
@@ -229,7 +229,7 @@ def test_draft_split_hook_caps_segments_by_the_tiles_in_the_window(
 def test_draft_split_hook_caps_segments_by_the_window_not_the_context(
     stack, window, tile, segments
 ):
-    split = stack["muse_attn_split_tune"]
+    split = stack["attn_split_tune"]
     wrapped, _ = hooked(
         split.install_muse_draft_split,
         lambda *a, **k: {"TILE_SIZE": tile, "NUM_SEGMENTS": 1},
@@ -254,7 +254,7 @@ def test_draft_split_hook_caps_segments_by_the_window_not_the_context(
 def test_split_segments_counts_the_window_with_its_query_rows(
     stack, q_len, window, max_seqlen_k, segments
 ):
-    split = stack["muse_attn_split_tune"]
+    split = stack["attn_split_tune"]
     got = split._split_segments(
         {"TILE_SIZE": 16},
         params(
@@ -268,7 +268,7 @@ def test_split_segments_counts_the_window_with_its_query_rows(
 
 
 def test_draft_split_hook_takes_the_tile_from_the_config_then_the_page_size(stack):
-    split = stack["muse_attn_split_tune"]
+    split = stack["attn_split_tune"]
     # no TILE_SIZE in the config: the page size is the tile (4 tiles of 64 keys for 256 keys)
     wrapped, _ = hooked(
         split.install_muse_draft_split, lambda *a, **k: {"NUM_SEGMENTS": 1}
@@ -289,7 +289,7 @@ def test_draft_split_hook_takes_the_tile_from_the_config_then_the_page_size(stac
 
 
 def test_draft_split_hook_sets_the_launch_knobs_of_the_3d_kernel(stack):
-    split = stack["muse_attn_split_tune"]
+    split = stack["attn_split_tune"]
     inner = {"MFMA_DIM": 32, "NUM_BUFFERS": 4, "waves_per_eu": 4, "BLOCK_M": 16}
     wrapped, _ = hooked(split.install_muse_draft_split, lambda *a, **k: inner)
     got = wrapped("attn_3d", draft_params(), backend="gluon")
@@ -305,7 +305,7 @@ def test_draft_split_hook_sets_the_launch_knobs_of_the_3d_kernel(stack):
 def test_hooks_install_once_and_stack_in_the_order_the_installer_runs_them(
     stack, monkeypatch
 ):
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
 
     def base(*args, **kwargs):
         return {}
@@ -315,8 +315,8 @@ def test_hooks_install_once_and_stack_in_the_order_the_installer_runs_them(
     first = bindings["get_unified_attention_config"]
     fixed._install_long_context_verify_split(bindings)
     assert bindings["get_unified_attention_config"] is first and first._original is base
-    stack["muse_attn_reduce_tune"].install_muse_reduce_tune(bindings)
-    stack["muse_attn_split_tune"].install_muse_draft_split(bindings)
+    stack["attn_reduce_tune"].install_muse_reduce_tune(bindings)
+    stack["attn_split_tune"].install_muse_draft_split(bindings)
     outer = bindings["get_unified_attention_config"]
     assert outer._muse_draft_split and outer._inner._muse_reduce_tune
     assert outer._inner._inner is first
@@ -336,11 +336,11 @@ def test_hooks_install_once_and_stack_in_the_order_the_installer_runs_them(
     ],
 )
 def test_swa_verify_segments_by_batch_width(stack, num_seqs, default, want):
-    assert stack["muse_fixed_fp8"]._swa_verify_segments(num_seqs, default) == want
+    assert stack["fixed_fp8"]._swa_verify_segments(num_seqs, default) == want
 
 
 def long_ctx_hook(stack, config):
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     wrapped, _ = hooked(
         fixed._install_long_context_verify_split, lambda *a, **k: dict(config)
     )
@@ -446,7 +446,7 @@ def test_sliding_window_verify_leaves_the_3d_kernel_config_alone(stack):
 
 
 def test_unit_scale_layouts_carry_no_scales_and_the_swa_one_a_pool_of_its_own(stack):
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     plain, swa = fixed.MuseUnitScaleLayout, fixed.MuseSwaUnitScaleLayout
     assert plain.tag != swa.tag and issubclass(swa, plain)
     assert plain.scale_fields(plain, 62, 8192, 4) == []
@@ -651,7 +651,7 @@ def test_fused_prologue_verify_hands_the_raw_projection_to_prologue_store(
         calls.append(args)
         return q_back
 
-    monkeypatch.setattr(stack["muse_k1_store"], "prologue_store", prologue_store)
+    monkeypatch.setattr(stack["k1_store"], "prologue_store", prologue_store)
     k_cache, v_cache, _, _ = empty_kv_caches(3, KV_HEADS, DIM, PAGE)
     cos = torch.randn(128, 1, 32).to(torch.bfloat16)
     sin = torch.randn(128, 1, 32).to(torch.bfloat16)
@@ -778,9 +778,7 @@ def test_read_of_a_full_attention_verify_tries_the_balanced_kernel_first(
         seen.append((args, kwargs))
         return True
 
-    monkeypatch.setattr(
-        stack["muse_balanced_attn"], "balanced_verify_attention", balanced
-    )
+    monkeypatch.setattr(stack["balanced_attn"], "balanced_verify_attention", balanced)
     q, (k_cache, v_cache, _, _) = read_inputs(16)
     ctx = read_context(prefill=False, rows=16, caches=(k_cache, v_cache))
     layer = attention(fixed)
@@ -817,7 +815,7 @@ def test_read_of_a_full_attention_prefill_never_tries_the_balanced_kernel(
     fixed, stack, driver, monkeypatch
 ):
     monkeypatch.setattr(
-        stack["muse_balanced_attn"],
+        stack["balanced_attn"],
         "balanced_verify_attention",
         lambda *a, **k: pytest.fail("balanced kernel on a prefill"),
     )
@@ -831,7 +829,7 @@ def test_read_falls_back_to_unified_attention_when_the_balanced_kernel_declines(
     fixed, stack, driver, monkeypatch
 ):
     monkeypatch.setattr(
-        stack["muse_balanced_attn"], "balanced_verify_attention", lambda *a, **k: False
+        stack["balanced_attn"], "balanced_verify_attention", lambda *a, **k: False
     )
     q, (k_cache, v_cache, _, _) = read_inputs(16)
     ctx = read_context(prefill=False, rows=16, caches=(k_cache, v_cache))
@@ -953,7 +951,7 @@ def driver_module(
 
 
 def balanced_call(stack, monkeypatch, *, seqs=3, window=(-1, -1), **driver_options):
-    balanced, gluon = stack["muse_balanced_attn"], stack["muse_gluon"]
+    balanced, gluon = stack["balanced_attn"], stack["gluon"]
     main, reduce = Recorder(), Recorder()
     monkeypatch.setattr(gluon, "_unified_attention_gluon_kernel", main)
     monkeypatch.setattr(balanced, "_d1_reduce_kernel", reduce)
@@ -1090,7 +1088,7 @@ def test_balanced_launch_declines_what_it_does_not_serve(stack, monkeypatch):
 def test_balanced_launch_override_pins_one_target_for_every_batch_width(
     stack, monkeypatch
 ):
-    balanced, gluon = stack["muse_balanced_attn"], stack["muse_gluon"]
+    balanced, gluon = stack["balanced_attn"], stack["gluon"]
     main, reduce = Recorder(), Recorder()
     monkeypatch.setattr(gluon, "_unified_attention_gluon_kernel", main)
     monkeypatch.setattr(balanced, "_d1_reduce_kernel", reduce)
@@ -1147,7 +1145,7 @@ def test_balanced_launch_override_pins_one_target_for_every_batch_width(
 def projection(stack, fixed, monkeypatch):
     """`muse_qkvg_project` with a recorded forward context, and the two GEMMs it picks
     between recorded."""
-    qkvg = stack["muse_qkvg"]
+    qkvg = stack["qkvg"]
     state = SimpleNamespace(prefill=False, fp8_calls=[], bf16_calls=[])
     monkeypatch.setattr(
         qkvg,
@@ -1229,7 +1227,7 @@ def test_projection_hands_the_gemm_per_row_codes_and_scales(projection):
 
 def test_qkvg_project_fake_has_the_shape_and_dtype_of_the_real_op(stack):
     x = torch.zeros(7, 64, dtype=torch.bfloat16)
-    out = stack["muse_qkvg"]._muse_qkvg_project_fake(
+    out = stack["qkvg"]._muse_qkvg_project_fake(
         x,
         torch.zeros(96, 64, dtype=torch.bfloat16),
         torch.zeros(96, 64, dtype=torch.float8_e4m3fn),
@@ -1282,17 +1280,17 @@ def tail_mask_driver(monkeypatch, *, without=()):
 def test_tail_mask_install_rebinds_the_driver_kernels_and_stacks_the_config_hooks(
     stack, monkeypatch
 ):
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     monkeypatch.setattr(fixed, "_tail_mask_installed", False)
     namespace, stock = tail_mask_driver(monkeypatch)
     fixed.install_gfx950_fp8_tail_mask()
     assert (
         namespace["_unified_attention_kernel_gfx950"]
-        is stack["muse_gluon"]._unified_attention_gluon_kernel
+        is stack["gluon"]._unified_attention_gluon_kernel
     )
     assert (
         namespace["kernel_unified_attention"]
-        is stack["muse_triton"].kernel_unified_attention
+        is stack["triton"].kernel_unified_attention
     )
     # the config hooks wrap the driver's in this order: the long-context verify split
     # first, then the reduce launcher, then the draft split outermost
@@ -1316,7 +1314,7 @@ def test_tail_mask_install_rebinds_the_driver_kernels_and_stacks_the_config_hook
 def test_tail_mask_install_refuses_a_driver_without_the_kernels_it_rebinds(
     stack, monkeypatch, missing
 ):
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     monkeypatch.setattr(fixed, "_tail_mask_installed", False)
     namespace, stock = tail_mask_driver(monkeypatch, without=(missing,))
     with pytest.raises(ValueError, match=missing):
@@ -1331,9 +1329,9 @@ def test_tail_mask_install_refuses_a_driver_without_the_kernels_it_rebinds(
 @pytest.mark.parametrize(
     "module,installer",
     [
-        ("muse_attn_reduce_tune", "install_muse_reduce_tune"),
-        ("muse_attn_split_tune", "install_muse_draft_split"),
-        ("muse_fixed_fp8", "_install_long_context_verify_split"),
+        ("attn_reduce_tune", "install_muse_reduce_tune"),
+        ("attn_split_tune", "install_muse_draft_split"),
+        ("fixed_fp8", "_install_long_context_verify_split"),
     ],
 )
 def test_installing_a_config_hook_twice_wraps_the_driver_once(stack, module, installer):
@@ -1357,7 +1355,7 @@ def construct(stack, monkeypatch):
     """``MuseFixedFp8Attention(**kwargs)`` with AITER's base constructor replaced by one
     that sets the three attributes the layer reads from it, and the driver patch (tested
     above) recorded rather than run; returns (build, installs)."""
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     installs = []
     monkeypatch.setattr(
         fixed, "install_gfx950_fp8_tail_mask", lambda: installs.append(True)
@@ -1404,7 +1402,7 @@ def test_constructor_picks_the_swa_pool_layout_only_for_a_sliding_window_layer(
     construct, stack, monkeypatch
 ):
     build, _ = construct
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     config, asked = object(), []
     swa_window = importlib.import_module("atom.model_engine.swa_window")
     monkeypatch.setattr(
@@ -1436,7 +1434,7 @@ def test_constructor_picks_the_swa_pool_layout_only_for_a_sliding_window_layer(
 @pytest.fixture
 def forward_log(stack, monkeypatch):
     """The base ``forward`` and ``torch.ops.muse_k1.attn_out_gate`` as recorders."""
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     log = SimpleNamespace(
         calls=[], state=[], gate_ops=[], applies_gate=False, raises=None, out=object()
     )
@@ -1473,7 +1471,7 @@ def call_forward(layer, *, q_scale, qkv):
 def test_forward_with_a_gate_applies_it_with_the_fallback_op_unless_the_read_did(
     stack, forward_log
 ):
-    fixed = stack["muse_fixed_fp8"]
+    fixed = stack["fixed_fp8"]
     layer = attention(fixed, fused=True)
     gate, qkv = torch.randn(4, 64), torch.zeros(1)
     out = call_forward(layer, q_scale=gate, qkv=qkv)
@@ -1502,7 +1500,7 @@ def test_forward_with_a_gate_applies_it_with_the_fallback_op_unless_the_read_did
 def test_forward_without_all_of_gate_qkv_and_fused_layer_passes_q_scale_through(
     stack, forward_log, fused, has_qkv, has_scale
 ):
-    layer = attention(stack["muse_fixed_fp8"], fused=fused)
+    layer = attention(stack["fixed_fp8"], fused=fused)
     scale = torch.randn(3) if has_scale else None
     qkv = torch.zeros(1) if has_qkv else None
     out = call_forward(layer, q_scale=scale, qkv=qkv)
@@ -1513,7 +1511,7 @@ def test_forward_without_all_of_gate_qkv_and_fused_layer_passes_q_scale_through(
 
 
 def test_forward_clears_its_gate_state_when_the_read_raises(stack, forward_log):
-    layer = attention(stack["muse_fixed_fp8"], fused=True)
+    layer = attention(stack["fixed_fp8"], fused=True)
     forward_log.raises = RuntimeError("kernel failed")
     with pytest.raises(RuntimeError, match="kernel failed"):
         call_forward(layer, q_scale=torch.randn(2), qkv=torch.zeros(1))
@@ -1522,7 +1520,7 @@ def test_forward_clears_its_gate_state_when_the_read_raises(stack, forward_log):
 
 
 def test_dispatch_backend_is_the_fp8_page_read(stack):
-    layer = attention(stack["muse_fixed_fp8"])
+    layer = attention(stack["fixed_fp8"])
     assert layer.dispatch_backend(None, None, None, None) == layer._read_fp8_pages
 
 

@@ -171,3 +171,88 @@ def test_checkpoint_phase_collectives_use_gloo_control_group(monkeypatch) -> Non
     assert new_group_calls == [([0, 1], "gloo")]
     assert phases == [[0, 1]]
     assert collective_groups == [control_group, control_group]
+
+
+@pytest.mark.parametrize("error_type", [ValueError, TypeError])
+def test_checkpoint_phase_propagates_preflight_errors(monkeypatch, error_type) -> None:
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def all_gather_object(output, value, *, group=None):
+        del group
+        output[:] = [value, None]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+
+    def fail() -> None:
+        raise error_type("invalid draft checkpoint")
+
+    with pytest.raises(RuntimeError, match=error_type.__name__) as excinfo:
+        run_checkpoint_phase(0, 2, fail)
+
+    assert isinstance(excinfo.value.__cause__, error_type)
+    assert "invalid draft checkpoint" in str(excinfo.value)
+
+
+def test_checkpoint_phase_propagates_eof_error(monkeypatch) -> None:
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def all_gather_object(output, value, *, group=None):
+        del group
+        output[:] = [value, None]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+
+    def truncated_payload() -> None:
+        raise EOFError("truncated draft payload")
+
+    with pytest.raises(RuntimeError, match="EOFError") as excinfo:
+        run_checkpoint_phase(0, 2, truncated_payload)
+
+    assert isinstance(excinfo.value.__cause__, EOFError)
+    assert "truncated draft payload" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit])
+def test_checkpoint_phase_does_not_catch_base_exceptions(
+    monkeypatch, error_type
+) -> None:
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda *_args, **_kwargs: pytest.fail(
+            "BaseException must escape before the collective"
+        ),
+    )
+
+    def stop() -> None:
+        raise error_type("stop checkpointing")
+
+    with pytest.raises(error_type, match="stop checkpointing"):
+        run_checkpoint_phase(0, 2, stop)
+
+
+@pytest.mark.parametrize("error_type", [ValueError, TypeError])
+def test_checkpoint_phase_propagates_peer_preflight_errors(
+    monkeypatch, error_type
+) -> None:
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def all_gather_object(output, value, *, group=None):
+        del value, group
+        output[:] = [
+            None,
+            {
+                "rank": 1,
+                "type": error_type.__name__,
+                "message": "peer rejected manifest",
+            },
+        ]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+
+    with pytest.raises(RuntimeError, match=error_type.__name__) as excinfo:
+        run_checkpoint_phase(0, 2, lambda: None)
+
+    assert "rank 1" in str(excinfo.value)
+    assert "peer rejected manifest" in str(excinfo.value)

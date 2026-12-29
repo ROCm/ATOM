@@ -738,12 +738,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
     # Mooncake Store state tier: retire the state image a request resumed from
-    # once the newer image it left is fresh in the Store, and have every holder
+    # once the Store is known to have a newer one it left, and have every holder
     # remove it (non-force). An image more than one of this engine's requests
     # resumed from (HBM restores plus Store loads) is a shared prefix and
-    # stays. For a namespace one engine owns: off with more than one DP rank;
-    # servers of one model and layout on one Store master share it undetected.
-    # Off by default.
+    # stays. For a namespace one engine owns; servers of one model and layout on
+    # one Store master share it undetected. DP ranks share it too: with more
+    # than one it is on only under ATOM_DP_SESSION_AFFINITY, which keeps a
+    # conversation's turns on one rank when its requests carry a session id.
+    # Then only an image that ranks share (a common system prompt, a turn that
+    # children on other ranks fork from) can go while another rank wants it;
+    # without an id, an image another rank would resume from can go too. Either
+    # costs that rank a recompute. Needs the batch_probe_key and batch_remove
+    # bindings. Off by default.
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),
@@ -1120,7 +1126,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Lossless speculative sampling: the DSpark draft samples its block from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
-    # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
+    # ATOM_ENABLE_RELAXED_MTP is refused. Muse Spark then also admits each
+    # request's own sampling, and its draft refuses to start where it cannot
+    # arm. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
