@@ -320,12 +320,28 @@ def test_gpu_direct_gets_go_on_however_many_buffers_are_retired(build):
     assert len(mooncake.registered) == num_buffers + MAX_RETIRED_BUFFERS
 
 
+@pytest.fixture(params=["allocate", "register"])
+def out_of_memory(request):
+    """Makes a store unable to get another buffer, for a patch's lifetime."""
+
+    def refuse(_buf):
+        raise RuntimeError("out of memory")
+
+    def apply(patch, store):
+        if request.param == "allocate":
+            patch.setattr(eagle_mooncake_store, "_new_like", refuse)
+        else:
+            patch.setattr(store._store, "register_buffer", lambda *_: -1)
+
+    return apply
+
+
 def test_a_put_without_memory_for_a_new_buffer_goes_on_in_the_same(
-    build, gpu_direct, monkeypatch
+    build, gpu_direct, monkeypatch, out_of_memory
 ):
     store = build(gpu_direct=gpu_direct)
     registered = dict(store._store.registered)
-    monkeypatch.setattr(store._store, "register_buffer", lambda *_: -1)
+    out_of_memory(monkeypatch, store)
     for seed in range(4):
         store._store.failures = [TRANSFER_FAIL]
         _put(store, seed)
@@ -333,14 +349,16 @@ def test_a_put_without_memory_for_a_new_buffer_goes_on_in_the_same(
     assert store._store.registered == registered
 
 
-def test_a_get_without_memory_for_a_new_buffer_uses_host_memory(build, monkeypatch):
+def test_a_get_without_memory_for_a_new_buffer_uses_host_memory(
+    build, monkeypatch, out_of_memory
+):
     store = build(gpu_direct=True)
     mooncake = store._store
     _put(store, 1)
     mooncake.failures = [TRANSFER_FAIL]
     _get(store, 1)
     with monkeypatch.context() as patch:
-        patch.setattr(mooncake, "register_buffer", lambda *_: -1)
+        out_of_memory(patch, store)
         _assert_is_row(_get(store, 1), 1)
     assert mooncake.direct_gets == 1
     _assert_is_row(_get(store, 1), 1)

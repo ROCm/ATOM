@@ -65,11 +65,12 @@ def sync_transfer_timeout_s() -> float:
 
 
 def sync_transfer_give_up_s() -> float:
-    """The shortest call after which a failed synchronous transfer may still be
+    """The shortest call after which work of a synchronous transfer may still be
     posted: ``sync_transfer_timeout_s``, or ``MC_SLICE_TIMEOUT`` if lower.
 
     With that set (it is off by default) Mooncake gives up on a try once one of its
-    slices was posted that long ago, and does not cancel it either.
+    slices was posted that long ago, does not cancel it either, and tries again: the
+    call may then succeed.
     """
     return float(mooncake_setting("MC_SLICE_TIMEOUT", int(sync_transfer_timeout_s())))
 

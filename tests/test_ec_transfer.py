@@ -218,6 +218,7 @@ def test_a_late_read_never_reaches_the_rows_of_the_next(
     )
     assert reader.get(first, 11, torch.bfloat16) is None
     monkeypatch.setattr(engine, "transfer_sync_read", read_in_time)
+    monkeypatch.setattr(mooncake_transfer.CallClock, "seconds", lambda _self: 0.1)
     assert torch.equal(reader.get(second, 12, torch.bfloat16), rows(2))
     assert not late  # it landed, in memory that is still registered
     # The new buffer stays in use.
@@ -300,6 +301,59 @@ def test_a_read_that_took_the_shorter_timeout_retires_the_buffer(
     engines[-1].fail_reads = False
     assert torch.equal(reader.get(params, 11, torch.bfloat16), rows(1))
     assert len(engines[-1].regions) == 2
+
+
+def test_a_read_mooncake_may_have_tried_twice_is_the_last_into_its_buffer(
+    engines, monkeypatch
+):
+    """With MC_SLICE_TIMEOUT Mooncake gives up on a slow try, does not cancel it, and
+    succeeds with the next."""
+    _set_timeouts(monkeypatch, None, "5", 5.0)
+    pool = writer(4096, clock=Clock())
+    reader = ec.MooncakeEcReader(1024, "cpu")
+    first, second = pool.put(11, rows(1)), pool.put(12, rows(2))
+    engine = engines[-1]
+    read = engine.transfer_sync_read
+    tries = []
+    monkeypatch.setattr(
+        engine, "transfer_sync_read", lambda *args: tries.append(args) or read(*args)
+    )
+    assert torch.equal(reader.get(first, 11, torch.bfloat16), rows(1))
+    assert len(reader._retired_buffers) == 1
+
+    def read_in_time(session, dst, src, length):
+        ret = read(session, dst, src, length)
+        if length == ec._SLOT:  # the last read before the rows are copied
+            read(*tries[0])
+        return ret
+
+    monkeypatch.setattr(engine, "transfer_sync_read", read_in_time)
+    monkeypatch.setattr(mooncake_transfer.CallClock, "seconds", lambda _self: 0.1)
+    assert torch.equal(reader.get(second, 12, torch.bfloat16), rows(2))
+    assert len(engine.regions) == 2
+
+
+def test_a_slot_read_that_timed_out_retires_the_buffer_too(engines, monkeypatch):
+    took = {}
+    monkeypatch.setattr(
+        mooncake_transfer.CallClock, "seconds", lambda _self: took["seconds"]
+    )
+    pool = writer(4096, clock=Clock())
+    reader = ec.MooncakeEcReader(1024, "cpu")
+    params = pool.put(11, rows(1))
+    engine = engines[-1]
+    read = engine.transfer_sync_read
+
+    def stall_the_slot(session, dst, src, length):
+        took["seconds"] = 30.0 if length == ec._SLOT else 0.1
+        return -1 if length == ec._SLOT else read(session, dst, src, length)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "transfer_sync_read", stall_the_slot)
+        assert reader.get(params, 11, torch.bfloat16) is None
+    took["seconds"] = 0.1
+    assert torch.equal(reader.get(params, 11, torch.bfloat16), rows(1))
+    assert len(engine.regions) == 2
 
 
 def test_a_retired_buffer_is_replaced_once_memory_allows(
