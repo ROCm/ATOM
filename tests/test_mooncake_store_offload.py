@@ -1185,11 +1185,16 @@ def test_client_refuses_duplicate_keys_and_short_answers(cluster):
 def test_result_codes():
     assert store_client.describe(-704) == "OBJECT_NOT_FOUND(-704)"
     assert store_client.describe(-12345) == "rc=-12345"
-    for code in (0, 4096, -200, -600, -703, -704, -705, -706, -707, -900, -901):
-        assert store_client.buffer_settled(code)
-    # These may leave a transfer posted; no other code may claim it did not.
-    for code in (store_client.TRANSFER_FAIL, store_client.INTERNAL_ERROR, -702):
-        assert not store_client.buffer_settled(code)
+    # Returned only before the transfer is submitted or after it completed.
+    settled = (-10, -200, -400, -600, -601, -700, -702, -703, -704, -705, -706)
+    settled += (-707, -801, -900, -901, -1010, -1200, -1401, -1700, -1701)
+    for code in (0, 4096, *settled):
+        assert store_client.buffer_settled(code), code
+        assert code >= 0 or not store_client.describe(code).startswith("rc=")
+    # TRANSFER_FAIL and INTERNAL_ERROR; FILE_READ_FAIL, which a direct DFS read
+    # returns too; and a code Mooncake does not define.
+    for code in (-800, -1, -1102, -12345):
+        assert not store_client.buffer_settled(code), code
 
 
 def test_call_clock_counts_a_wall_clock_step(monkeypatch):
@@ -3939,14 +3944,44 @@ def test_a_late_transfer_never_reaches_a_reused_slot(
     pool.release(reused)
 
 
-def test_a_lease_that_expired_after_the_read_frees_its_slot(cluster, make_worker):
+def test_a_finished_put_of_a_key_taken_over_keeps_slot_and_store(cluster, make_worker):
+    """The master gives a key whose put takes too long to the next client that
+    puts it. The first put's bytes still arrive, and its end is then refused."""
+    worker, _ = make_worker(save_slots=8)
+    stored = _save_req(16, 16)
+    worker._do_save_req(stored)
+    request = _save_req(17, 16, offset=100)
+    worker._client._store.put_codes[_key(request.chunk_hashes, 1)] = (
+        store_client.ILLEGAL_CLIENT
+    )
+    worker._do_save_req(request)
+    assert _store(request.save_operation, False) in (
+        worker.get_finished().connector_completions
+    )
+    assert worker._pool.quarantined("save") == 0
+    # The Store is not tainted: this worker still loads from it.
+    assert worker._store_distrusted is None
+    assert keys.STORE_TAINT_KEY not in cluster.objects[MASTER]
+    load = _load_req(16, hbm=0, lmc=16, block_ids=[8, 9, 10, 11])
+    worker._do_load_req(load)
+    assert worker.get_finished().finished_loading == {load.load_operation}
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        store_client.INVALID_REPLICA,  # nothing was submitted
+        store_client.LEASE_EXPIRED,  # the bytes had arrived
+    ],
+)
+def test_a_get_that_failed_before_or_after_its_transfer_frees_its_slot(
+    cluster, make_worker, code
+):
     worker, _ = make_worker(load_slots=8)
     worker._do_save_req(_save_req(36, 16))
     worker.get_finished()
     request = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)))
-    worker._client._store.get_codes[_key(request.chunk_hashes, 0)] = (
-        store_client.LEASE_EXPIRED
-    )
+    worker._client._store.get_codes[_key(request.chunk_hashes, 0)] = code
     worker._do_load_req(request)
     assert worker.get_finished().failed_loading == {request.load_operation}
     assert worker._pool.quarantined("load") == 0

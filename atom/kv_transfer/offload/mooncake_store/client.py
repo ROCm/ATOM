@@ -41,31 +41,54 @@ from atom.kv_transfer.offload.kv_store.client import (
 
 logger = logging.getLogger("atom")
 
-# Mooncake Store ErrorCode values (mooncake-store/include/types.h, v0.3.14).
+# Mooncake Store ErrorCode values (mooncake-store/include/types.h, v0.3.14 and
+# the commit the release image builds).
 INTERNAL_ERROR = -1
+BUFFER_OVERFLOW = -10
 NO_AVAILABLE_HANDLE = -200
+INVALID_KEY = -400
 INVALID_PARAMS = -600
+ILLEGAL_CLIENT = -601
+INVALID_WRITE = -700
+INVALID_REPLICA = -702
 REPLICA_IS_NOT_READY = -703
 OBJECT_NOT_FOUND = -704
 OBJECT_ALREADY_EXISTS = -705
 OBJECT_HAS_LEASE = -706
 LEASE_EXPIRED = -707
 TRANSFER_FAIL = -800
+CHECKSUM_MISMATCH = -801
 RPC_FAIL = -900
 RPC_TIMEOUT = -901
+UNAVAILABLE_IN_CURRENT_STATUS = -1010
+BUCKET_NOT_FOUND = -1200
+TASK_PENDING_LIMIT_EXCEEDED = -1401
+TENANT_QUOTA_EXCEEDED = -1700
+TENANT_NOT_REGISTERED = -1701
 
 _ERROR_NAMES = {
     INTERNAL_ERROR: "INTERNAL_ERROR",
+    BUFFER_OVERFLOW: "BUFFER_OVERFLOW",
     NO_AVAILABLE_HANDLE: "NO_AVAILABLE_HANDLE",
+    INVALID_KEY: "INVALID_KEY",
     INVALID_PARAMS: "INVALID_PARAMS",
+    ILLEGAL_CLIENT: "ILLEGAL_CLIENT",
+    INVALID_WRITE: "INVALID_WRITE",
+    INVALID_REPLICA: "INVALID_REPLICA",
     REPLICA_IS_NOT_READY: "REPLICA_IS_NOT_READY",
     OBJECT_NOT_FOUND: "OBJECT_NOT_FOUND",
     OBJECT_ALREADY_EXISTS: "OBJECT_ALREADY_EXISTS",
     OBJECT_HAS_LEASE: "OBJECT_HAS_LEASE",
     LEASE_EXPIRED: "LEASE_EXPIRED",
     TRANSFER_FAIL: "TRANSFER_FAIL",
+    CHECKSUM_MISMATCH: "CHECKSUM_MISMATCH",
     RPC_FAIL: "RPC_FAIL",
     RPC_TIMEOUT: "RPC_TIMEOUT",
+    UNAVAILABLE_IN_CURRENT_STATUS: "UNAVAILABLE_IN_CURRENT_STATUS",
+    BUCKET_NOT_FOUND: "BUCKET_NOT_FOUND",
+    TASK_PENDING_LIMIT_EXCEEDED: "TASK_PENDING_LIMIT_EXCEEDED",
+    TENANT_QUOTA_EXCEEDED: "TENANT_QUOTA_EXCEEDED",
+    TENANT_NOT_REGISTERED: "TENANT_NOT_REGISTERED",
 }
 
 # Most keys one `batch_is_exist` call carries.
@@ -74,20 +97,38 @@ _LOOKUP_BATCH_KEYS = 8192
 _DUPLICATE_KEYS = "a duplicate collapses onto one buffer while both report success"
 
 # Failures after which Mooncake has no transfer outstanding on the key's
-# buffer: it never issued one (no space, missing
-# or unready object, bad arguments, a failed master RPC before the transfer),
-# or the transfer finished and only its result was discarded (LEASE_EXPIRED is
-# decided after the bytes arrived; a failed master RPC after it, as a put's
-# BatchPutEnd, likewise).
+# buffer: every place a get or a put of one memory replica returns the code is
+# before the transfer is submitted or after it completed. A put answers its
+# BatchPutEnd's error only when the transfer succeeded: a failed one keeps its
+# own code. Left out, so quarantined: TRANSFER_FAIL; INTERNAL_ERROR, the
+# catch-all; and the file and DFS errors, which a direct DFS read returns too.
 _SETTLED_FAILURES = frozenset(
     {
+        # The master refused the put's start or the get's query.
         NO_AVAILABLE_HANDLE,
-        INVALID_PARAMS,
-        REPLICA_IS_NOT_READY,
-        OBJECT_NOT_FOUND,
         OBJECT_ALREADY_EXISTS,
-        OBJECT_HAS_LEASE,
+        REPLICA_IS_NOT_READY,
+        TASK_PENDING_LIMIT_EXCEEDED,
+        TENANT_QUOTA_EXCEEDED,
+        TENANT_NOT_REGISTERED,
+        # The client refused the call, or found no complete replica to read.
+        INVALID_PARAMS,
+        INVALID_REPLICA,
+        # An owner could not bring an object back from its disk to be read.
+        BUFFER_OVERFLOW,
+        INVALID_KEY,
+        BUCKET_NOT_FOUND,
+        # The put's bytes arrived, but the master did not take its end: another
+        # client had taken the key over, or it was no longer being written.
+        ILLEGAL_CLIENT,
+        INVALID_WRITE,
+        # The get's bytes arrived, but too late, or not as they were stored.
         LEASE_EXPIRED,
+        OBJECT_HAS_LEASE,
+        CHECKSUM_MISMATCH,
+        # The master, before the transfer or after it.
+        OBJECT_NOT_FOUND,
+        UNAVAILABLE_IN_CURRENT_STATUS,
         RPC_FAIL,
         RPC_TIMEOUT,
     }

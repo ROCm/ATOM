@@ -139,7 +139,7 @@ Four rules carry the module:
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
 | `mooncake_store/pool.py` | `TransferSlotPool` named for the Mooncake Store. |
-| `mooncake_store/taint.py` | The Store's taint marker, placed after a put Mooncake gave up on, which every client of the Store checks before it loads. |
+| `mooncake_store/taint.py` | The Store's taint marker, placed after a put Mooncake failed without proving its transfer over, which every client of the Store checks before it loads. |
 | `umbp_store/config.py` | The settings of `umbp_pool` at `share_ratio` 0, the layouts UMBP moves (dense, M3 PAGE, V4.1 replay PAGE), the `atomumbp1-` key namespace, and the startup refusals. |
 | `umbp_store/client.py` | `mori.umbp.UMBPClient` against one standalone server: bool-per-key answers, one deregister for every region, per-call counters. |
 | `umbp_store/taint.py` | Which servers this process no longer loads from, after a put that raised (UMBP has no pinned object for a shared mark). |
@@ -637,26 +637,27 @@ reverse).
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
 - A slot returns to the pool only when no GPU or NIC access can still reach
-  it. A success, or a failure that proves no transfer is outstanding (no
-  space, a missing object, `LEASE_EXPIRED` after a completed read, a failed
-  master RPC), frees the slot. A `TRANSFER_FAIL`, an `INTERNAL_ERROR` or an
-  unknown code, a call that raised, or a GPU copy that failed without a
-  device fence quarantines its slots for good, however soon the call
-  returned: Mooncake answers `TRANSFER_FAIL` when its hard-coded 60 s wait
-  runs out, but also at once when a status query fails or a submission fails
-  after posting part of its work, and nothing bounds how late that work can
-  land (a NIC whose completion queue stalls holds it indefinitely). The code
-  does not tell those from a transfer that ended in failure, so an owner that
-  dies also costs the slots of the calls it fails. The startup
-  probe's put and get are settled the same way. A region with no usable slot
-  left fails its transfers at once (logged once as an error), and a pool with
-  a quarantined or still-leased slot stays registered and allocated after
+  it. A success, or a failure that Mooncake returns only before a transfer is
+  submitted or after it completed (no space, a missing object, `LEASE_EXPIRED`
+  after a read, `ILLEGAL_CLIENT` after a put whose key another client took
+  over, a failed master RPC), frees the slot. A `TRANSFER_FAIL`, an
+  `INTERNAL_ERROR` or an unknown code, a call that raised, or a GPU copy that
+  failed without a device fence quarantines its slots for good, however soon
+  the call returned: Mooncake answers `TRANSFER_FAIL` when its hard-coded 60 s
+  wait runs out, but also at once when a status query fails or a submission
+  fails after posting part of its work, and nothing bounds how late that work
+  can land (a NIC whose completion queue stalls holds it indefinitely). The
+  code does not tell those from a transfer that ended in failure, so an owner
+  that dies also costs the slots of the calls it fails. The startup probe's
+  put and get are settled the same way. A region with no usable slot left
+  fails its transfers at once (logged once as an error), and a pool with a
+  quarantined or still-leased slot stays registered and allocated after
   `close()` for the life of the process, while the Store client's teardown
   ends its RDMA work. Re-creating the client after repeated stalls, which
   would let the slots return, is a follow-up.
 - A put that quarantines its slot may also still write the owner memory it was
-  given, and that memory is no longer the put's. Mooncake revokes a put it
-  gave up on before the call returns (`FinalizeBatchPut` sends
+  given, and that memory is no longer the put's. Mooncake revokes a failed
+  put before the call returns (`FinalizeBatchPut` sends
   `BatchPutRevoke`), and the master frees the memory at once for the next put
   that needs as much (`PutRevoke`). A late write would land inside another
   key's object of the same size, of any namespace, which a load's size check
@@ -682,7 +683,7 @@ reverse).
   for it with the chunks; a process that has seen it loads nothing from that
   Store for the rest of its life, and a look that gets no answer refuses that
   load or lookup. What no look can catch is a late write that lands, and is
-  read by a load that ends, between Mooncake giving up the put and the mark
+  read by a load that ends, between Mooncake failing the put and the mark
   landing: one master call when the Store takes the mark at once. A worker that cannot tell at startup refuses to start. A load needs
   every rank's chunks, so every load of an engine on a tainted Store fails
   and its request prefills. Saves go on.

@@ -1184,7 +1184,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         get_ms = unpack_ms = 0.0
         host_prepared: list = []
         for window_index, window in enumerate(windows):
-            # Checked before every get: a save thread may give up a put
+            # Checked before every get: a save thread's put may fail unsettled
             # while this load runs, and the store may be marked meanwhile.
             refusal = self._load_refusal(client)
             if refusal is not None:

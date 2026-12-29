@@ -695,8 +695,9 @@ class _StoreLookup(StoreLookupBase):
                 pool.tainted = True
                 logger.error(
                     "Mooncake Store offload: the Store pool at %s carries the "
-                    "taint marker %s: a put a worker gave up on may still write "
-                    "memory the Store has since given to other objects. Lookups "
+                    "taint marker %s: a worker's put failed without its transfer "
+                    "proven over, and may still write memory the Store has since "
+                    "given to other objects. Lookups "
                     "count nothing it holds from now on, so no load reads it; "
                     "restart the Store, then this engine, to load from it again",
                     pool.pool.master,

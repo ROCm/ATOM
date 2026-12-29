@@ -466,8 +466,9 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         if self._refuse_loads(why):
             logger.error(
                 "Mooncake Store offload: the Store at %s carries the taint "
-                "marker %s: a put another client gave up on may still write "
-                "memory the Store has since given to other objects. This worker "
+                "marker %s: a put of another client failed without its transfer "
+                "proven over, and may still write memory the Store has since "
+                "given to other objects. This worker "
                 "loads nothing more from it, and every load of this engine "
                 "prefills instead; restart the Store, then this engine, to load "
                 "from it again",
