@@ -462,6 +462,37 @@ def test_peer_pulls_keep_off_one_sdma_engine(monkeypatch, caplog, hip, default, 
     assert os.environ.get(var) == preset
 
 
+@pytest.mark.parametrize(
+    "engines,queues,warns",
+    [
+        (4, None, False),
+        (4, "4", True),
+        (4, "5", False),
+        (8, "5", True),
+        (8, "9", False),
+        (2, "3", False),
+        (4, "", False),
+        (4, "many", False),
+    ],
+)
+def test_too_few_hardware_queues_for_the_pulls_are_reported(
+    monkeypatch, caplog, engines, queues, warns
+):
+    """The launcher's value is kept (`gpu_worker_env`), so say what it costs. One
+    that is no number is HIP's to read and must not stop the start."""
+    from atom.process_env import gpu_worker_env
+
+    var = "GPU_MAX_HW_QUEUES"
+    monkeypatch.setenv(var, queues or "")
+    if queues is None:
+        monkeypatch.delenv(var)
+    with caplog.at_level("WARNING", logger="atom"):
+        Config._init_dwdp(_dwdp(parallel_config=_pc(engines)))
+    assert (var in caplog.text) is warns
+    if queues is not None:
+        assert gpu_worker_env(dwdp_engines=engines)[var] == queues
+
+
 @pytest.mark.parametrize("dwdp,deferred", [(False, True), (True, False)])
 def test_a_dwdp_engine_reads_sampled_ids_back_each_step(dwdp, deferred):
     """A deferred prefill token needs one more forward to reach the host."""

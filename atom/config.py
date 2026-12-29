@@ -3037,7 +3037,9 @@ class Config:
             disaggregated_kv_role,
         )
         from atom.process_env import (
+            HW_QUEUES_ENV,
             SDMA_ENGINE_ENV,
+            dwdp_hw_queues,
             expandable_segments,
             sdma_engine_default,
         )
@@ -3172,6 +3174,20 @@ class Config:
                 SDMA_ENGINE_ENV,
                 engine,
                 default,
+            )
+        queues = os.environ.get(HW_QUEUES_ENV)
+        try:
+            too_few = int(queues) < dwdp_hw_queues(dp)
+        except (TypeError, ValueError):  # unset, or no number: HIP's to read
+            too_few = False
+        if too_few:
+            logger.warning(
+                "--enable-dwdp: %s=%s with %d engines; the expert pulls and other "
+                "streams then queue behind each other (%d queues avoid it).",
+                HW_QUEUES_ENV,
+                queues,
+                dp,
+                dwdp_hw_queues(dp),
             )
 
     def _init_sequence_parallel(self) -> None:
