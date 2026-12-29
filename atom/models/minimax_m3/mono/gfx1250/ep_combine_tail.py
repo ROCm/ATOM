@@ -15,8 +15,9 @@ epilogue as separate ops. Declined cases:
 With the next decoder layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM, TP1 under DP attention): inside the MoE's
 ``defer_to_next_norm()`` scope a call is recorded instead of launched and its (unwritten) output returned; the next
 layer's input norm then runs it as one launch with the residual add, the Gemma RMSNorm and the MXFP8 quant
-(``ep_tail_input_norm``). A pending call must be taken by that norm before any other MoE layer runs (checked), and
-anything else that finds one runs it plainly first (``materialize``).
+(``ep_tail_input_norm``), with ATOM_MINIMAX_M3_FLY_NORM byte for byte what the two launches write. A pending call must
+be taken by that norm before any other MoE layer runs (checked), and anything else that finds one runs it plainly first
+(``materialize``).
 """
 
 from __future__ import annotations
@@ -27,14 +28,16 @@ import logging
 
 import torch
 
+from . import gemma_norm
+
 logger = logging.getLogger("atom")
 
 #: Poll bound of the barrier spin (traps past it): ~seconds of a missing peer, never a normal skew.
 _MAX_POLLS = 1 << 24
-#: The launch serves decode / verify steps: at most this many tokens a rank. The kernel's buffer resources are
-#: sized to it (32-bit offsets: 2048 x top-4 x a 16 KiB slot = 128 MiB), not to the arena's capacity, which a
-#: prefill-sized arena can take past 2 GiB. Larger calls (prefill, the warm-up's dummy batch) decline, and aiter's
-#: own sync + reduce runs them.
+#: The launch serves decode / verify steps: at most this many tokens a rank, unless ATOM_MINIMAX_M3_EP_TAIL_MAX_ROWS
+#: says otherwise (``tail_max_tokens``). The kernel's buffer resources are sized to it (32-bit offsets: 2048 x top-4
+#: x a 16 KiB slot = 128 MiB; 16384 tokens: 1 GiB), not to the arena's capacity, which a prefill-sized arena can take
+#: past 2 GiB. Larger calls (prefill, the warm-up's dummy batch) decline, and aiter's own sync + reduce runs them.
 TAIL_MAX_TOKENS = 2048
 #: The fewest rows a call defers its tail into the next layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM). The fused
 #: launch takes one workgroup a row, so few rows leave the GPU mostly idle where the plain tail (three workgroups a
@@ -46,6 +49,18 @@ TAIL_NORM_MIN_ROWS = 64
 _RUNS: dict = {}
 _COUNTERS: dict = {}
 _logged: set = set()
+
+
+def tail_max_tokens() -> int:
+    """The most tokens a rank a call may have: ATOM_MINIMAX_M3_EP_TAIL_MAX_ROWS, or TAIL_MAX_TOKENS."""
+    from atom.utils import envs
+
+    return envs.ATOM_MINIMAX_M3_EP_TAIL_MAX_ROWS or TAIL_MAX_TOKENS
+
+
+def _workgroups(rows: int, most: int) -> int:
+    """Workgroups of a launch that takes ``rows`` of its units: ``most``, twice that on a prefill-sized step."""
+    return min(most if rows <= 8 * most else 2 * most, max(1, rows))
 
 
 def _early_push() -> bool:
@@ -90,12 +105,13 @@ def launch_ep_combine_tail(a) -> torch.Tensor | None:
         or int(a.slot_stride) < hidden * 2
     ):
         return _decline(f"slot stride {a.slot_stride} / hidden {hidden}")
-    if n > TAIL_MAX_TOKENS:
-        return _decline(
-            f"more than {TAIL_MAX_TOKENS} tokens a rank (prefill / warm-up batches)"
-        )
-    # the bound the kernel's buffer resources are sized to: the decode bound, or the arena if smaller
-    bound = min(TAIL_MAX_TOKENS, int(a.max_tokens))
+    most = tail_max_tokens()
+    if n > most:
+        return _decline(f"more than {most} tokens a rank (prefill / warm-up batches)")
+    # the bound the kernel's buffer resources are sized to: the largest call, or the arena if smaller
+    bound = min(most, int(a.max_tokens))
+    if bound * int(a.topk) * int(a.slot_stride) >= 1 << 31:
+        return _decline(f"{bound} tokens a rank take the slots past 2 GiB")
     # pointer guards: the host's view of every region the launch touches
     if not 0 <= n <= bound:
         raise ValueError(f"EP combine tail: {n} tokens outside [0, {bound}]")
@@ -264,29 +280,45 @@ def ep_tail_input_norm(
     q = torch.empty((n, h), dtype=torch.float8_e4m3fn, device=dev)
     qs = torch.empty((n, h // 32), dtype=torch.float8_e8m0fnu, device=dev)
     res_out = torch.empty((n, h), dtype=torch.bfloat16, device=dev)
-    _norm_launch(call, residual, weight, float(eps), q, qs, res_out)
+    exact = gemma_norm.served(weight)
+    _norm_launch(call, residual, weight, float(eps), q, qs, res_out, exact=exact)
     return q, qs, res_out
 
 
 def _norm_launch(
-    call: _Call, residual, weight, eps, q, qs, res_out, *, barrier: bool = True
+    call: _Call,
+    residual,
+    weight,
+    eps,
+    q,
+    qs,
+    res_out,
+    *,
+    barrier: bool = True,
+    exact: bool = False,
 ) -> None:
-    from .kernels.ep_combine_tail import MAX_BLOCKS, make_ep_combine_tail_norm
+    """``exact``: with the bytes of the plain tail and the model's own input norm (``kernels/ep_tail_norm.py``)."""
+    # a workgroup a row; one at 0 rows (the barrier still runs)
+    if exact:
+        from .kernels.ep_tail_norm import MAX_BLOCKS
+        from .kernels.ep_tail_norm import make_ep_tail_norm as make
 
-    key = call.key("norm", barrier)
+        blocks = min(MAX_BLOCKS, max(1, call.n))
+    else:
+        from .kernels.ep_combine_tail import MAX_BLOCKS
+        from .kernels.ep_combine_tail import make_ep_combine_tail_norm as make
+
+        blocks = _workgroups(call.n, MAX_BLOCKS)
+
+    key = call.key("norm", barrier, exact)
     run = _RUNS.get(key)
     if run is None:
-        run = _RUNS[key] = make_ep_combine_tail_norm(
-            **call.build_kwargs(), barrier=barrier
-        )
+        run = _RUNS[key] = make(**call.build_kwargs(), barrier=barrier)
 
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
     a, n = call.args, call.n
-    blocks = min(
-        MAX_BLOCKS, max(1, n)
-    )  # a workgroup a row; one at 0 rows (the barrier still runs)
     if a.before is not None:
         a.before()
     _run_compiled(

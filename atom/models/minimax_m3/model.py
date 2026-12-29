@@ -1409,21 +1409,22 @@ class MiniMaxM3MoE(nn.Module):
     def _defer_ep_tail_now(self, hidden_states: torch.Tensor) -> bool:
         """Whether this call's EP combine tail may run in the next layer's input norm
         (ATOM_MINIMAX_M3_EP_TAIL_NORM): that norm is the output's only reader -- a
-        decode-sized call of at least TAIL_NORM_MIN_ROWS rows (fewer ran faster as the
-        plain tail + norm on DP4 / EP4; ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS moves the
-        bound), a next layer that takes it, no hook on this layer (a DSpark tap reads
-        the layer's output) or on the next one, no global module hook."""
+        call of tail_max_tokens() rows at most and TAIL_NORM_MIN_ROWS at least (fewer
+        ran faster as the plain tail + norm on DP4 / EP4;
+        ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS moves the bound), a next layer that takes
+        it, no hook on this layer (a DSpark tap reads the layer's output) or on the next
+        one, no global module hook."""
         if not getattr(self, "_ep_tail_next", False):
             return False
         from torch.nn.modules import module as _nn_module
 
         from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
-            TAIL_MAX_TOKENS,
             TAIL_NORM_MIN_ROWS,
+            tail_max_tokens,
         )
 
         min_rows = getattr(self, "_ep_tail_min_rows", None) or TAIL_NORM_MIN_ROWS
-        if not min_rows <= hidden_states.shape[0] <= TAIL_MAX_TOKENS:
+        if not min_rows <= hidden_states.shape[0] <= tail_max_tokens():
             return False
         if _nn_module._global_forward_hooks or _nn_module._global_forward_pre_hooks:
             return False
@@ -3382,6 +3383,8 @@ def minimax_m3_ep_tail_input_norm(
     flat = hidden_states.view(-1, shape[-1])
     res = residual.view(-1, shape[-1])
     fused = ep_tail_input_norm(flat, res, weight, eps)
+    if fused is None and gemma_norm.served(weight):
+        fused = gemma_norm.minimax_m3_norm_mxfp8(flat, res, weight, eps)
     if fused is None:
         # the TP 1 MXFP8 input norm `fused_allreduce_gemma_rms_norm_quant` runs
         from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
