@@ -101,6 +101,7 @@ def test_a_build_without_a_publish_ships_both_legs(
     engine, tier = state_engine.engine, state_engine.tier
     seq, h = _park_joint_load(cluster, state_engine, monkeypatch)
     asked = state_tier._exists_calls(cluster)
+    monkeypatch.setattr(tier._lookup_client, "renew_images", None)  # never called
 
     meta = tier.build_connector_meta()
 

@@ -583,9 +583,8 @@ class _StoreLookup(StoreLookupBase):
             return self._found_windows.pop(lookup_id, [])
 
     def renew(self, seq: Any, start: int, end: int, *others: str) -> int:
-        """Renew the read leases of every rank's chunks in tokens ``[start, end)``,
-        which may be none, and of the keys ``others`` the same load reads, in the
-        same call.
+        """Renew the read leases of every rank's chunks in tokens ``[start, end)``
+        and of the keys ``others`` the same load reads, in the same call.
 
         Right before a load reads them: the leases of the lookup behind it may
         have run out while the request waited for KV blocks. Returns how many
@@ -596,7 +595,7 @@ class _StoreLookup(StoreLookupBase):
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
         first = int(start) // self._chunk_tokens
         last = min(int(end) // self._chunk_tokens, len(hashes) // DIGEST_BYTES)
-        pools = self._pools_to_ask() if first < last or others else []
+        pools = self._pools_to_ask() if first < last else []
         if not pools:
             return 0
         keys = [*self._rank_keys(hashes, first, last), *others]
