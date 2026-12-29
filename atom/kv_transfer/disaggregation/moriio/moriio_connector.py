@@ -843,19 +843,6 @@ class MoRIIOConnector(KVConnectorBase):
         self._failed_before_read.add(req_id)
         self._notify_producer(req_id, meta)
 
-    def _notify_ports(
-        self, handshake_port: int, dp_rank: int, producer_tp: int
-    ) -> list[int]:
-        """The ports of the producer ranks this rank tells that a request is done:
-        the one its KV comes from, then those a narrower consumer takes no KV from.
-        The producer frees a source once all its ranks have heard or pushed."""
-        producer_tp = producer_tp or self.tp_size
-        ranks = range(self.tp_rank, max(self.tp_rank + 1, producer_tp), self.tp_size)
-        return [
-            handshake_port + get_port_offset(dp_rank, rank, producer_tp)
-            for rank in ranks
-        ]
-
     def _notify_producer(
         self, req_id: ReqId, meta: ReqMeta, pushed: bool = False
     ) -> None:
@@ -880,6 +867,19 @@ class MoRIIOConnector(KVConnectorBase):
                 req_id,
                 exc_info=True,
             )
+
+    def _notify_ports(
+        self, handshake_port: int, dp_rank: int, producer_tp: int
+    ) -> list[int]:
+        """The ports of the producer ranks this rank tells that a request is done:
+        the one its KV comes from, then those a narrower consumer takes no KV from.
+        The producer frees a source once all its ranks have heard or pushed."""
+        producer_tp = producer_tp or self.tp_size
+        ranks = range(self.tp_rank, max(self.tp_rank + 1, producer_tp), self.tp_size)
+        return [
+            handshake_port + get_port_offset(dp_rank, rank, producer_tp)
+            for rank in ranks
+        ]
 
     def _rejects_write_request(
         self,
