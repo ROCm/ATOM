@@ -30,10 +30,10 @@ class ForwardLaunchLog:
     """`ATOM_FORWARD_LAUNCH_LOG`: one log line per timed target forward, written
     once its device events complete."""
 
-    def __init__(self, dp_rank, pp_rank, tp_rank):
-        self.rank = f"dp{dp_rank} pp{pp_rank} tp{tp_rank}"
+    def __init__(self, engine_role, dp_rank, pp_rank, tp_rank):
+        self.rank = f"{engine_role} dp{dp_rank} pp{pp_rank} tp{tp_rank}"
         # Dummy forwards count too: under DP lockstep the same number is the same
-        # pass on every rank.
+        # pass on every rank of one engine role.
         self.passes = 0
         self.launches = deque()  # one per `GPUForwardMetrics.pending` entry
 
@@ -114,7 +114,7 @@ class GPUForwardMetrics:
         self.max_requests = max_requests
         self.requests = OrderedDict()
         self.launch_log = (
-            ForwardLaunchLog(dp_rank, pp_rank, tp_rank)
+            ForwardLaunchLog(engine_role, dp_rank, pp_rank, tp_rank)
             if envs.ATOM_FORWARD_LAUNCH_LOG
             else None
         )

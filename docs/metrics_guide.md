@@ -168,8 +168,9 @@ distinguishable by `engine_role` or the scrape's `role` label. Queries that
 previously filtered GPU steps by `phase` must use the service role instead.
 In a standalone service, all forward modes share the same step distribution.
 These histograms aggregate observations; the report does not retain or display
-individual step timestamps or request records. For those of each forward, set
-`ATOM_FORWARD_LAUNCH_LOG=1` as well: one log line per step on each worker.
+individual step timestamps or request records. For the time and duration of each
+forward, set `ATOM_FORWARD_LAUNCH_LOG=1` as well: one log line per step on each
+worker.
 
 ### Prefix cache and KV reuse
 
