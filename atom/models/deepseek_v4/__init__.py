@@ -2512,7 +2512,8 @@ class DeepseekV4Attention(nn.Module):
 
         Split out of the attention body so it can run one graph piece earlier, in
         the compiled dense piece, via the opaque `v4_qk_norm_rope` op -- its grid is
-        `q.shape[0]`, `batch_id_per_q_token` is `[T]` and only gates the store, and
+        `q.shape[0]`, `swa_batch_ids` (a mixed step's `batch_id_per_q_token`)
+        covers its rows and only gates the store, and
         `swa_dest_rows` is a whole buffer, so a num_tokens-keyed piece holds it.
 
         Running AHEAD of the compressor is safe: nothing here reads what the

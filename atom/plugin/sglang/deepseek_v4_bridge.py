@@ -1455,6 +1455,17 @@ def graph_live_requests(forward_batch, tokens_per_req: int = 1) -> int:
     return live
 
 
+def _stage_swa_batch_ids(bufs, batch_ids: np.ndarray, live_requests: int):
+    """``swa_batch_ids``: ``batch_ids`` with the padding requests at -1, since
+    their rows write nothing. Most steps repeat the last map, which the buffer
+    then still holds (its host and device sides both start at zero)."""
+    ids = np.where(batch_ids < live_requests, batch_ids, -1)
+    buf = bufs.swa_batch_ids
+    if np.array_equal(buf.np[: ids.size], ids):
+        return buf.gpu[: ids.size]
+    return bufs.stage(buf, ids)
+
+
 def _make_decode_graph_compress_plans(extend_lens_cpu, context_lens_cpu, bufs):
     from atom.model_ops.v4_kernels.compress_plan import make_compress_plans
 
@@ -1813,10 +1824,9 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     _stage_graph_state_slots(md, bufs, slot_arr, bs)
     _resolve_v4_pool_geometry(md, proxy_pool, model)
     md.batch_id_per_q_token = bufs.stage(bufs.batch_id, batch_pad, t_pad)
-    # Padding requests write nothing. They still read, under the numbers above:
-    # the attention leaves the output of a row without KV unwritten.
-    swa_batch_pad = np.where(batch_pad < scheduled_bs, batch_pad, -1)
-    md.swa_batch_ids = bufs.stage(bufs.swa_batch_ids, swa_batch_pad, t_pad)
+    # Padding requests still read, under the numbers above: the attention leaves
+    # the output of a row without KV unwritten.
+    md.swa_batch_ids = _stage_swa_batch_ids(bufs, batch_pad, scheduled_bs)
     n_csa = (seq_np // CSA_RATIO).astype(np.int32)
     md.n_committed_csa_per_seq_cpu = n_csa
     md.n_committed_csa_per_seq = bufs.stage(bufs.n_csa, n_csa, bs)
@@ -2182,12 +2192,9 @@ def build_atom_v4_verify_graph_metadata_from_sglang(
         _stage_graph_state_slots(md, bufs, slot_arr, bs)
     _resolve_v4_pool_geometry(md, proxy_pool, model)
     md.batch_id_per_q_token = bufs.stage(bufs.batch_id, batch_np, total)
-    # The padding requests' rows write nothing: the window write drops a -1, and
-    # the compress plans below have no row for them. The map above keeps their
-    # numbers, since the index builders index by it and test for no -1.
-    swa_batch_np = batch_np.copy()
-    swa_batch_np[scheduled_tokens:] = -1
-    md.swa_batch_ids = bufs.stage(bufs.swa_batch_ids, swa_batch_np, total)
+    # The map above keeps the padding requests' numbers, since the index builders
+    # index by it and test for no -1. The compress plans below have no such row.
+    md.swa_batch_ids = _stage_swa_batch_ids(bufs, batch_np, scheduled_bs)
 
     n_csa = (seq_np // CSA_RATIO).astype(np.int32)
     md.n_committed_csa_per_seq_cpu = n_csa

@@ -288,11 +288,11 @@ class AttentionMetaData_DSV4(AttentionMetaData):
     the moment one does."""
     # ----- Per-fwd hoisted (built in `_attach_v4_per_fwd_meta`) -----
     batch_id_per_q_token: torch.Tensor | None = None
-    """[padded_T] int32 GPU — the SINGLE per-token mapping
-    (token_idx → seq_idx). int32 indices are accepted by PyTorch
-    advanced-indexing (used in the indexer); triton kernels (swa_write,
-    csa_translate_pack) and the fused flydsl SWA scatter read int32. Padded
-    tail [T:padded_T] = -1 sentinel; consumer kernels skip on `bid < 0`. All
+    """[padded_T] int32 GPU — the per-token mapping (token_idx → seq_idx) the
+    index builders and the indexer read; a window write reads `swa_batch_ids`.
+    int32 indices are accepted by PyTorch advanced-indexing (used in the
+    indexer); triton kernels (csa_translate_pack) read int32. Padded tail
+    [T:padded_T] = -1 sentinel; consumer kernels skip on `bid < 0`. All
     other per-token quantities resolved as `per_seq_data[batch_id_per_q_token[t]]`
     — no [T] aliases of seq data."""
     swa_batch_ids: torch.Tensor | None = None
