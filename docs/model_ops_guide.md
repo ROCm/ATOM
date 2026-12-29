@@ -230,36 +230,16 @@ Anything else keeps 16, including a bf16 KV cache (not measured), decoding witho
 
 ### Native QSA sparse decode (`qwen4_exp/ops/qsa.py`)
 
-`qsa_sparse_paged_gqa` uses MI308X tuning only for BF16 KV decode/verify
-(`num_decode_requests` supplied, physical `gfx942` with 80 compute units).
-It allows L1 KV caching for reuse between speculative query rows and grouped
-query heads. Prefill, FP8 KV and other devices retain cache-bypassing loads.
-Eligibility reads PyTorch's physical device properties once per explicit device
-index, not AITER's `CU_NUM` override. Calls without an index resolve the current
-device before consulting this cache, so changing the current device does not
-reuse another device's identity. The occupancy override remains uncached and
-still controls generic occupancy and tile selection. The same eligibility gates
-split tuning and L1, including with explicit splits.
-
-For more than 16 query rows and selection width at least 1024, automatic
-split-K uses 8 splits for `64 < rows * kv_heads <= 512`, and 4 above 512,
-bounded by the split limit. Low grids (`rows * kv_heads <= 64`) and other
-calls retain the generic CU-occupancy heuristic; an explicit `kv_splits`
-overrides either policy. The launch geometry still depends on the actual grid
-and Q-head grouping: this policy does not guarantee two warps or a fixed CTA
-range. With one Q-head group per KV head, 17 rows and 2 KV heads use 272 CTAs
-and four warps, while 128 rows and 2 KV heads use 2048 CTAs and two warps.
-
-Host policy boundaries live in `tests/model_ops/test_qsa_mi308x_decode.py`,
-including independent physical identity and occupancy-override inputs.
-`tests/gpu/model_ops/test_qsa_mi308x_decode.py` calls the public operator for
-decode, native prefill, FP8 decode/prefill and excluded hardware identities.
-Only hardware metadata is substituted: attention and reduction kernels execute
-on the real GPU. The tests assert real launch L1 flags, split constexprs, grids
-and partial-buffer shapes against independent expectations, then compare with
-an FP32 paged-attention oracle on representative rows and with unsplit output.
-Decode also has L1-off tuned/generic baselines. Width 2051 covers the production
-selection tail, alongside empty rows, masked partitions and invalid requests.
+`qsa_sparse_paged_gqa` applies MI308X (`aiter.jit.utils.chip_info.is_mi308x()`)
+tuning to BF16 KV decode/verify (`num_decode_requests` supplied) when
+`topk >= 1024` and `rows * kv_heads > 64`. Under that single condition it loads
+K/V through L1 (`cache_modifier=""`) for reuse across overlapping speculative
+selections and grouped query heads, and selects 8 automatic KV splits for
+`rows * kv_heads <= 512` and 4 above 512. Prefill, FP8 KV, smaller grids,
+narrower selections and other devices keep `.cg` K/V loads and the generic
+CU-occupancy heuristic; an explicit `kv_splits` still overrides automatic split
+selection. Host policy and public-entry launch gating are pinned in
+`tests/model_ops/test_qsa_mi308x_decode.py`.
 
 ### Backend abstraction (`attentions/backends.py`)
 

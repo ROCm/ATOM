@@ -23,17 +23,14 @@ Source provenance:
   without changing the other model's implementation.
 """
 
-from functools import cache
-
 import torch
 import triton
 import triton.language as tl
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, is_mi308x
 from aiter.ops.flydsl.kernels.mqa_logits import qsa_flydsl_layout
 from aiter.ops.topk import top_k_per_row_prefill
 from aiter.ops.triton.utils.fast_launch import fast_launch
-from torch.cuda import get_device_properties
 
 from atom.model_ops.qwen4_exp.ops.qsa_gfx1250 import (
     qsa_gfx1250_supports,
@@ -355,30 +352,6 @@ def _table_width_bucket(width: int) -> int:
     return 1 << (max(int(width), 1) - 1).bit_length()
 
 
-@cache
-def _is_mi308x_device(device_index: int) -> bool:
-    """Physical identity is immutable for each explicit process-local device index."""
-    properties = get_device_properties(device_index)
-    return (
-        properties.multi_processor_count == 80
-        and properties.gcnArchName.split(":", 1)[0] == "gfx942"
-    )
-
-
-def _use_l1_kv(
-    *, is_decode: bool, kv_fp8: bool, device: torch.device | None = None
-) -> bool:
-    """Use physical device identity, not the CU_NUM occupancy override."""
-    if not is_decode or kv_fp8:
-        return False
-    device_index = (
-        torch.cuda.current_device()
-        if device is None or device.index is None
-        else device.index
-    )
-    return _is_mi308x_device(device_index)
-
-
 def _kv_splits_heuristic(
     T: int,
     kv_heads: int,
@@ -387,29 +360,16 @@ def _kv_splits_heuristic(
     target_wg_per_cu: float = 4.0,
     max_kv_splits: int = 64,
     *,
-    is_decode: bool = False,
-    kv_fp8: bool = False,
-    device: torch.device | None = None,
+    mi308x_decode: bool = False,
 ) -> int:
     if topk < 512:
         return 1
+    base_ctas = max(1, T * kv_heads)
+    if topk >= 1024 and base_ctas > 64 and mi308x_decode:
+        # MI308X (80 CU) BF16 decode/verify: measured 8/4 split-K buckets.
+        return 8 if base_ctas <= 512 else 4
     if num_cu is None:
         num_cu = get_cu_num()
-    base_ctas = max(1, T * kv_heads)
-    if (
-        _use_l1_kv(
-            is_decode=is_decode,
-            kv_fp8=kv_fp8,
-            device=device,
-        )
-        and T > 16
-        and topk >= 1024
-        and base_ctas > 64
-    ):
-        # Only the measured 8/4-split buckets override generic occupancy.
-        if base_ctas <= 512:
-            return _prev_pow2(min(8, max_kv_splits))
-        return _prev_pow2(min(4, max_kv_splits))
     target_wg = max(1, int(target_wg_per_cu * num_cu))
     if base_ctas >= target_wg:
         return 1
@@ -2528,7 +2488,7 @@ def _qsa_sparse_paged_gqa_kernel(
     KV_SPLITS: tl.constexpr = 1,
     SUB_GROUP: tl.constexpr = 0,
     KV_FP8: tl.constexpr = False,
-    USE_L1_KV: tl.constexpr = False,
+    KV_CACHE_MODIFIER: tl.constexpr = ".cg",
 ) -> None:
     """Apply GQA over arbitrary logical tokens in separate paged BF16 K/V.
 
@@ -2600,30 +2560,26 @@ def _qsa_sparse_paged_gqa_kernel(
         valid &= (physical_page >= 0) & (physical_page < num_cache_pages)
         safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
 
-        k_ptrs = (
+        keys = tl.load(
             k_cache_ptr
             + safe_physical_page[None, :] * stride_k_page
             + page_offset[None, :] * stride_k_token
             + kv_head * stride_k_head
-            + dim_offsets[:, None] * stride_k_dim
+            + dim_offsets[:, None] * stride_k_dim,
+            mask=(dim_offsets[:, None] < HEAD_DIM) & valid[None, :],
+            other=0.0,
+            cache_modifier=KV_CACHE_MODIFIER,
         )
-        k_mask = (dim_offsets[:, None] < HEAD_DIM) & valid[None, :]
-        v_ptrs = (
+        values = tl.load(
             v_cache_ptr
             + safe_physical_page[:, None] * stride_v_page
             + page_offset[:, None] * stride_v_token
             + kv_head * stride_v_head
-            + dim_offsets[None, :] * stride_v_dim
+            + dim_offsets[None, :] * stride_v_dim,
+            mask=valid[:, None] & (dim_offsets[None, :] < HEAD_DIM),
+            other=0.0,
+            cache_modifier=KV_CACHE_MODIFIER,
         )
-        v_mask = valid[:, None] & (dim_offsets[None, :] < HEAD_DIM)
-        if USE_L1_KV:
-            # MI308X (80 CU) BF16 KV: allow L1 caching so adjacent speculative
-            # verify tokens and GQA heads reuse overlapping top-k KV pages.
-            keys = tl.load(k_ptrs, mask=k_mask, other=0.0)
-            values = tl.load(v_ptrs, mask=v_mask, other=0.0)
-        else:
-            keys = tl.load(k_ptrs, mask=k_mask, other=0.0, cache_modifier=".cg")
-            values = tl.load(v_ptrs, mask=v_mask, other=0.0, cache_modifier=".cg")
 
         if KV_FP8:
             scale_offset = (
@@ -2781,6 +2737,13 @@ def qsa_sparse_paged_gqa(
     group_size = q.shape[1] // k_cache.shape[2]
     block_d = max(16, triton.next_power_of_2(q.shape[2]))
     is_decode = num_decode_requests is not None
+    mi308x_decode = (
+        is_decode
+        and not kv_fp8
+        and logical_indices.shape[1] >= 1024
+        and q.shape[0] * k_cache.shape[2] > 64
+        and is_mi308x()
+    )
     if kv_splits is None:
         split_rows = q.shape[0]
         if split_rows <= 0:
@@ -2789,16 +2752,14 @@ def qsa_sparse_paged_gqa(
             split_rows,
             k_cache.shape[2],
             logical_indices.shape[1],
-            is_decode=is_decode,
-            kv_fp8=kv_fp8,
-            device=q.device,
+            mi308x_decode=mi308x_decode,
         )
     if kv_splits < 1 or kv_splits & (kv_splits - 1):
         raise ValueError("kv_splits must be a positive power of two")
     block_n, num_warps, num_stages, waves_per_eu, sub_group = _kernel_config(
         q.shape[0], k_cache.shape[2], kv_splits, group_size
     )
-    override = _GQA_TILES.get((kv_fp8, num_decode_requests is None))
+    override = _GQA_TILES.get((kv_fp8, not is_decode))
     if override is not None:
         block_n, num_warps, num_stages, waves_per_eu = override
     num_head_groups = (group_size + sub_group - 1) // sub_group
@@ -2808,11 +2769,7 @@ def qsa_sparse_paged_gqa(
         return out.zero_()
     target, partial_max, partial_sum, widths = split_k_buffers(out, kv_splits)
     grid_y = k_cache.shape[2] * num_head_groups
-    use_l1_kv = _use_l1_kv(
-        is_decode=is_decode,
-        kv_fp8=kv_fp8,
-        device=q.device,
-    )
+    kv_cache_modifier = "" if mi308x_decode else ".cg"
     _sparse_paged_gqa[(q.shape[0], grid_y, kv_splits)](
         q,
         k_cache,
@@ -2861,7 +2818,7 @@ def qsa_sparse_paged_gqa(
         KV_SPLITS=kv_splits,
         SUB_GROUP=sub_group if sub_group < group_size else 0,
         KV_FP8=kv_fp8,
-        USE_L1_KV=use_l1_kv,
+        KV_CACHE_MODIFIER=kv_cache_modifier,
         num_warps=num_warps,
         num_stages=num_stages,
         waves_per_eu=waves_per_eu,

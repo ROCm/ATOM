@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Real portable QSA launches, physical-identity routing and FP32 attention oracle."""
+"""Real portable QSA launches, MI308X routing and FP32 attention oracle."""
 
 import pytest
 import torch
@@ -9,17 +9,10 @@ import torch
 from atom.model_ops.qwen4_exp.ops import qsa
 
 
-@pytest.fixture(autouse=True)
-def physical_device_cache():
-    qsa._is_mi308x_device.cache_clear()
-    yield
-    qsa._is_mi308x_device.cache_clear()
-
-
-def _make_inputs(num_tokens, *, fp8=False, decode=True):
+def _make_inputs(num_tokens, *, fp8=False, decode=True, topk=2051):
     torch.manual_seed(num_tokens)
     num_heads, kv_heads, head_dim = 16, 2, 256
-    page_size, topk = 64, 2051
+    page_size = 64
     num_reqs = (num_tokens + 3) // 4
     num_pages = num_reqs * ((topk + page_size - 1) // page_size)
     q = torch.randn(
@@ -98,25 +91,16 @@ def _assert_attention_oracle(inputs, output):
         torch.testing.assert_close(output[row].float(), expected, atol=1e-3, rtol=1e-2)
 
 
-def _physical_identity(monkeypatch, *, gfx="gfx942", cu=80, occupancy=80):
+def _device_identity(monkeypatch, *, gfx="gfx942", cu=80):
     """Vary device metadata only; every attention and reduction kernel is real."""
-    physical = torch.cuda.get_device_properties(torch.cuda.current_device())
-
-    class Properties:
-        gcnArchName = gfx
-        multi_processor_count = cu
-
-        def __getattr__(self, name):
-            return getattr(physical, name)
-
-    monkeypatch.setattr(qsa, "get_device_properties", lambda device: Properties())
-    monkeypatch.setattr(qsa, "get_cu_num", lambda: occupancy)
+    monkeypatch.setattr(qsa, "is_mi308x", lambda: gfx == "gfx942" and cu == 80)
+    monkeypatch.setattr(qsa, "get_cu_num", lambda: cu)
     monkeypatch.setattr(qsa, "get_gfx_runtime", lambda: gfx)
     # These tests cover the native portable entry, not the gfx1250 specialization.
     monkeypatch.setattr(qsa, "qsa_gfx1250_supports", lambda *args: False)
 
 
-def _observe_launch(monkeypatch, expected_splits, expected_l1, inputs):
+def _observe_launch(monkeypatch, expected_splits, expected_modifier, inputs):
     real_kernel = qsa._sparse_paged_gqa
     launches = []
 
@@ -125,7 +109,7 @@ def _observe_launch(monkeypatch, expected_splits, expected_l1, inputs):
             launcher = real_kernel[grid]
 
             def call(*args, **kwargs):
-                assert kwargs["USE_L1_KV"] is expected_l1
+                assert kwargs["KV_CACHE_MODIFIER"] == expected_modifier
                 assert kwargs["KV_SPLITS"] == expected_splits
                 assert grid == (inputs["q"].shape[0], 2, expected_splits)
                 target = args[8]
@@ -139,7 +123,7 @@ def _observe_launch(monkeypatch, expected_splits, expected_l1, inputs):
                         256,
                     )
                     assert target.dtype == torch.float32
-                launches.append((grid, kwargs["USE_L1_KV"]))
+                launches.append((grid, kwargs["KV_CACHE_MODIFIER"]))
                 return launcher(*args, **kwargs)
 
             return call
@@ -149,60 +133,58 @@ def _observe_launch(monkeypatch, expected_splits, expected_l1, inputs):
 
 
 @pytest.mark.parametrize(
-    "num_tokens, expected_splits, generic_splits",
+    "num_tokens, expected_splits, generic_splits, expected_modifier",
     [
-        (17, 8, 8),
-        (32, 4, 4),
-        (33, 8, 4),
-        (128, 8, 1),
-        (256, 8, 1),
-        (257, 4, 1),
-        (512, 4, 1),
+        (17, 8, 8, ".cg"),
+        (32, 4, 4, ".cg"),
+        (33, 8, 4, ""),
+        (128, 8, 1, ""),
+        (256, 8, 1, ""),
+        (257, 4, 1, ""),
+        (512, 4, 1, ""),
     ],
 )
 def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(
-    monkeypatch, num_tokens, expected_splits, generic_splits
+    monkeypatch, num_tokens, expected_splits, generic_splits, expected_modifier
 ):
     inputs = _make_inputs(num_tokens)
-    _physical_identity(monkeypatch)
-    launches, real_kernel = _observe_launch(monkeypatch, expected_splits, True, inputs)
+    _device_identity(monkeypatch)
+    launches, real_kernel = _observe_launch(
+        monkeypatch, expected_splits, expected_modifier, inputs
+    )
     automatic = qsa.qsa_sparse_paged_gqa(**inputs)
     assert len(launches) == 1
     _assert_attention_oracle(inputs, automatic)
     monkeypatch.setattr(qsa, "_sparse_paged_gqa", real_kernel)
-    monkeypatch.setattr(qsa, "_use_l1_kv", lambda **kwargs: False)
+    monkeypatch.setattr(qsa, "is_mi308x", lambda: False)
     for splits in sorted({1, generic_splits, expected_splits}):
         baseline = qsa.qsa_sparse_paged_gqa(**inputs, kv_splits=splits)
         torch.testing.assert_close(automatic, baseline, atol=1e-3, rtol=1e-2)
 
 
 @pytest.mark.parametrize(
-    "decode, fp8, gfx, physical_cu, occupancy_cu, expected_splits",
+    "decode, fp8, gfx, cu, expected_splits",
     [
-        (False, False, "gfx942", 80, 80, 1),
-        (True, True, "gfx942", 80, 80, 1),
-        (False, True, "gfx942", 80, 80, 1),
-        (True, False, "gfx942", 304, 304, 4),
-        (True, False, "gfx942", 304, 80, 1),
-        (True, False, "gfx950", 80, 80, 1),
-        (True, False, "gfx1250", 80, 80, 1),
+        (False, False, "gfx942", 80, 1),
+        (True, True, "gfx942", 80, 1),
+        (False, True, "gfx942", 80, 1),
+        (True, False, "gfx942", 304, 4),
+        (True, False, "gfx950", 80, 1),
+        (True, False, "gfx1250", 80, 1),
     ],
     ids=[
         "prefill",
         "fp8-decode",
         "fp8-prefill",
         "mi300x",
-        "cu-override",
         "gfx950",
         "gfx1250-native",
     ],
 )
-def test_public_entry_exclusions(
-    monkeypatch, decode, fp8, gfx, physical_cu, occupancy_cu, expected_splits
-):
+def test_public_entry_exclusions(monkeypatch, decode, fp8, gfx, cu, expected_splits):
     inputs = _make_inputs(128, fp8=fp8, decode=decode)
-    _physical_identity(monkeypatch, gfx=gfx, cu=physical_cu, occupancy=occupancy_cu)
-    launches, real_kernel = _observe_launch(monkeypatch, expected_splits, False, inputs)
+    _device_identity(monkeypatch, gfx=gfx, cu=cu)
+    launches, real_kernel = _observe_launch(monkeypatch, expected_splits, ".cg", inputs)
     output = qsa.qsa_sparse_paged_gqa(**inputs)
     assert len(launches) == 1
     _assert_attention_oracle(inputs, output)
