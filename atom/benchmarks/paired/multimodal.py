@@ -86,7 +86,7 @@ def edits(reference, hypothesis):
     return previous[-1]
 
 
-def answer(text):
+def _choice_answer(text):
     text = text.rsplit("</think>", 1)[-1].split("<think>", 1)[0].strip()
     if not text:
         return ""
@@ -102,7 +102,10 @@ def answer(text):
 
 
 def choice_label(text, labels):
-    for line in (answer(text), answer(text.splitlines()[0]) if text else ""):
+    for line in (
+        _choice_answer(text),
+        _choice_answer(text.splitlines()[0]) if text else "",
+    ):
         match = re.fullmatch(r"\(?([a-zA-Z])\)?[.。]?", line)
         if not match:
             match = re.match(r"^\(?([A-Z])(?:[).、:]|\s*-|\s+is correct\b)", line)
@@ -132,9 +135,11 @@ async def evaluate(chat, payload):
         scores = {"wer": [edits(ref, words(text)), len(ref)]}
         parsed = bool(words(text))
     else:
-        value = (
-            choice_label(text, case["labels"]) if metric == "choice" else answer(text)
-        )
+        if metric == "choice":
+            value = choice_label(text, case["labels"])
+        else:
+            # Choice formatting can be literal answer text, e.g. 2**3 or 选择.
+            value = text.splitlines()[-1].strip() if text else ""
         correct = value.casefold() in {r.strip().casefold() for r in refs}
         scores = {"accuracy": [int(correct and not capped), 1]}
         parsed = bool(value)

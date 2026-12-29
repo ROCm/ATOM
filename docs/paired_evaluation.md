@@ -65,8 +65,10 @@ manifest could contain the following synthetic entries.
   the chat messages. Use a separate manifest for each split you want scored.
 - For direct answers or reasoning prompts, ask for the final answer on its
   own line. Choice scoring accepts a label or a leading labeled option,
-  preferring the final line. Exact match accepts any listed answer after
-  case folding and whitespace trimming. Both count length stops as incorrect.
+  preferring the final line. Exact match compares the last nonempty line
+  with each listed answer after case folding and whitespace trimming. It
+  preserves punctuation, markup and prefixes such as `Answer:`. Both
+  metrics count length stops as incorrect.
   These are generic scorers. Use the benchmark's own evaluator for official
   results. Use `--stream` for SSE with usage, without `--token-ids`.
 - Word error rate (WER) is total edits divided by total reference words,

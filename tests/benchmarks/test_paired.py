@@ -12,11 +12,11 @@ import time
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from atom.benchmarks.paired import deepswe, multimodal
+from atom.benchmarks.paired import automation, deepswe, multimodal
 from atom.benchmarks.paired.__main__ import main
 from atom.benchmarks.paired.agent import interact
 from atom.benchmarks.paired.client import Chat, Reply, _stream
@@ -178,6 +178,26 @@ def test_labels(text, expected):
     assert multimodal.choice_label(text, "ABC") == expected
 
 
+@pytest.mark.parametrize(
+    "text,reference,expected",
+    [
+        ("steps\n  MiXeD  \n", "mixed", 1),
+        ("2**3", "23", 0),
+        ("2**3", "2**3", 1),
+        ("选择", "选择", 1),
+        ("Answer: A", "A", 0),
+    ],
+)
+def test_exact_preserves_literal_answers(tmp_path, text, reference, expected):
+    case = {"id": "x", "metric": "exact", "answers": [reference], "content": ["q"]}
+    path = tmp_path / "manifest"
+    path.write_text(json.dumps(case), encoding="utf-8")
+    _, _, payload = next(multimodal.cases(path))
+    chat = AsyncMock(return_value=Reply({"content": text}, "stop", 4, 2, {}))
+    row = asyncio.run(multimodal.evaluate(chat, payload))
+    assert row["scores"]["accuracy"] == [expected, 1]
+
+
 def test_media_order_and_partial_wer(tmp_path):
     for name in ["a.png", "b.jpg", "c.wav"]:
         (tmp_path / name).write_bytes(name.encode())
@@ -265,6 +285,59 @@ def action(calls, finish="tool_calls"):
     return Reply(
         {"tool_calls": calls}, finish, 20, 3, {"request": "x", "prompt_tokens": 20}
     )
+
+
+def test_automation_keeps_tool_turns_and_grades_the_same_state():
+    prompt = [{"role": "user", "content": "look up two items"}]
+    state = {
+        "tool_defs": [
+            SimpleNamespace(name="lookup", description="lookup", parameters={})
+        ]
+    }
+    calls = [CALL, dict(CALL, id="two")]
+    results = [
+        {"role": "tool", "tool_call_id": call["id"], "content": str(i)}
+        for i, call in enumerate(calls)
+    ]
+    env = SimpleNamespace(
+        setup_state=AsyncMock(return_value=state),
+        env_response=AsyncMock(
+            side_effect=[
+                [SimpleNamespace(model_dump=Mock(return_value=r))] for r in results
+            ]
+        ),
+    )
+    first = action(calls[:1])
+    first.message["content"] = "checking"
+    chat = AsyncMock(
+        side_effect=[
+            first,
+            action(calls[1:]),
+            Reply({"content": "done"}, "stop", 30, 1, {}),
+        ]
+    )
+    grade = Mock(return_value=0.75)
+    modules = {
+        "automationbench.rubric": SimpleNamespace(partial_credit=grade),
+        "verifiers.types": SimpleNamespace(
+            AssistantMessage=SimpleNamespace, ToolCall=SimpleNamespace
+        ),
+    }
+    with patch.dict("sys.modules", modules):
+        row = asyncio.run(automation.evaluate(chat, (env, {"prompt": prompt}), 3))
+    assert chat.await_args.args[0] == [
+        *prompt,
+        {"role": "assistant", "content": "checking", "tool_calls": calls[:1]},
+        results[0],
+        {"role": "assistant", "content": "", "tool_calls": calls[1:]},
+        results[1],
+    ]
+    assert [
+        c.args[0][0].tool_calls[0].id for c in env.env_response.await_args_list
+    ] == ["one", "two"]
+    assert all(c.args[1] is state for c in env.env_response.await_args_list)
+    assert grade.call_args.args[0] is state
+    assert row["scores"] == {"reward": [0.75, 1], "pass": [0, 1]}
 
 
 @pytest.mark.parametrize(
