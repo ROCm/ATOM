@@ -875,7 +875,7 @@ class MoRIIOConnector(KVConnectorBase):
         the one its KV comes from, then those a narrower consumer takes no KV from.
         The producer frees a source once all its ranks have heard or pushed."""
         producer_tp = producer_tp or self.tp_size
-        ranks = range(self.tp_rank, max(self.tp_rank + 1, producer_tp), self.tp_size)
+        ranks = range(self.tp_rank, producer_tp, self.tp_size)
         return [
             handshake_port + get_port_offset(dp_rank, rank, producer_tp)
             for rank in ranks
