@@ -367,12 +367,12 @@ class StoreStateCodec:
 
     def _settle(self, lane: int, code: int, seconds: float) -> bool:
         """Free `lane` if no NIC access can still reach it, else retire it."""
-        if store_client.buffer_settled(code, seconds):
+        if store_client.buffer_settled(code):
             self._free.put(lane)
             return True
         self._retire(
             lane,
-            f"a transfer gave up after {seconds:.0f}s "
+            f"a transfer failed after {seconds:.3f}s "
             f"({store_client.describe(code)}) with pending transfers possibly posted",
         )
         return False
@@ -440,7 +440,7 @@ class StoreStateCodec:
             raise
         seconds = clock.seconds()
         if not self._settle(lane, code, seconds):
-            self._distrust(f"a state image put gave up after {seconds:.0f}s")
+            self._distrust(f"a state image put was left unsettled after {seconds:.3f}s")
         return code == 0
 
     def get(self, h: int, slot, deadline=None) -> bool:

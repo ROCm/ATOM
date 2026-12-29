@@ -18,8 +18,10 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 * There is no per-call timeout. A key's transfer batch waits up to a hard-coded
   60 s after it was posted and then gives up *without cancelling* the RDMA
   work, so a buffer whose key failed that way may still be read or written by
-  the NIC. Sooner, a key fails only once every transfer of it has completed or
-  failed, or before one was posted (see :func:`buffer_settled`).
+  the NIC. A failed status query, or a submission that failed after it posted
+  part of its work, returns the same ``TRANSFER_FAIL`` within milliseconds, so
+  only the result code tells whether a buffer is free (see
+  :func:`buffer_settled`).
 * The data, lookup, remove and ``setup`` calls release the GIL; ``close`` does
   not. A blocked call spins its thread's CPU core until the transfer is done.
 """
@@ -66,18 +68,13 @@ _ERROR_NAMES = {
     RPC_TIMEOUT: "RPC_TIMEOUT",
 }
 
-# Seconds after posting a key's transfer that Mooncake stops waiting for it,
-# leaving the RDMA work it posted running (transfer_task.cpp,
-# wait_for_completion; timed on the wall clock).
-BATCH_WAIT_S = 60.0
-
 # Most keys one `batch_is_exist` call carries.
 _LOOKUP_BATCH_KEYS = 8192
 # Why a batch must not name a key twice.
 _DUPLICATE_KEYS = "a duplicate collapses onto one buffer while both report success"
 
 # Failures after which Mooncake has no transfer outstanding on the key's
-# buffer, however long the call took: it never issued one (no space, missing
+# buffer: it never issued one (no space, missing
 # or unready object, bad arguments, a failed master RPC before the transfer),
 # or the transfer finished and only its result was discarded (LEASE_EXPIRED is
 # decided after the bytes arrived; a failed master RPC after it, as a put's
@@ -104,25 +101,26 @@ def describe(rc: int) -> str:
     return f"{name}({rc})" if name is not None else f"rc={rc}"
 
 
-def buffer_settled(rc: int, call_seconds: float) -> bool:
-    """Whether no NIC access can still reach a buffer whose key returned ``rc``.
+def buffer_settled(rc: int) -> bool:
+    """Whether ``rc`` proves that no transfer can still reach the key's buffer.
 
-    ``call_seconds`` is how long the call that returned it took (see
-    :class:`CallClock`). Mooncake leaves RDMA work behind a key only when its
-    batch wait gives up, :data:`BATCH_WAIT_S` after posting it, so every result
-    of a shorter call is settled. From a longer one, a success and the failures
-    that leave no transfer behind are; TRANSFER_FAIL and any code this module
-    does not know are not.
+    A success and the failures of ``_SETTLED_FAILURES`` do. TRANSFER_FAIL,
+    INTERNAL_ERROR and any code this module does not know do not, however soon
+    the call returned: Mooncake answers TRANSFER_FAIL for a transfer that ended
+    in failure, but also for one it stopped watching -- its batch wait ran out,
+    a status query failed, or a submission failed after posting part of the
+    work -- and the code does not say which.
     """
     rc = int(rc)
-    return call_seconds < BATCH_WAIT_S or rc >= 0 or rc in _SETTLED_FAILURES
+    return rc >= 0 or rc in _SETTLED_FAILURES
 
 
 class CallClock:
-    """Times one Store call at least as long as Mooncake's batch wait counts it.
+    """Times one Store call, for the messages about a transfer left unsettled.
 
-    Mooncake times that wait on the wall clock, which a clock step moves: the
-    longer of the monotonic and the wall-clock span never comes out shorter.
+    Mooncake times its batch wait on the wall clock, which a clock step moves:
+    the longer of the monotonic and the wall-clock span never reads shorter
+    than the wait that ran out.
     """
 
     __slots__ = ("_monotonic", "_wall")

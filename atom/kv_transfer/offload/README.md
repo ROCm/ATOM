@@ -637,33 +637,37 @@ reverse).
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
 - A slot returns to the pool only when no GPU or NIC access can still reach
-  it. Mooncake leaves RDMA work posted only when a batch runs out its
-  hard-coded 60 s wait: any result of a call that returned sooner -- a
-  `TRANSFER_FAIL` from a dead owner after a second included -- frees its
-  slots. A `TRANSFER_FAIL` (or unknown code) from a call that took 60 s, a
-  call that raised, or a GPU copy that failed without a device fence
-  quarantines its slots for good: nothing bounds how late that work can
-  land (a NIC whose completion queue stalls holds it indefinitely, as rdma2
-  of pit2-p03-g23 did for the last 5 minutes of a c56 run). The startup
+  it. A success, or a failure that proves no transfer is outstanding (no
+  space, a missing object, `LEASE_EXPIRED` after a completed read, a failed
+  master RPC), frees the slot. A `TRANSFER_FAIL`, an `INTERNAL_ERROR` or an
+  unknown code, a call that raised, or a GPU copy that failed without a
+  device fence quarantines its slots for good, however soon the call
+  returned: Mooncake answers `TRANSFER_FAIL` when its hard-coded 60 s wait
+  runs out, but also at once when a status query fails or a submission fails
+  after posting part of its work, and nothing bounds how late that work can
+  land (a NIC whose completion queue stalls holds it indefinitely). The code
+  does not tell those from a transfer that ended in failure, so an owner that
+  dies also costs the slots of the calls it fails. The startup
   probe's put and get are settled the same way. A region with no usable slot
   left fails its transfers at once (logged once as an error), and a pool with
   a quarantined or still-leased slot stays registered and allocated after
   `close()` for the life of the process, while the Store client's teardown
   ends its RDMA work. Re-creating the client after repeated stalls, which
   would let the slots return, is a follow-up.
-- A put that quarantines its slot may also still write the owner memory it
-  was given, and that memory is no longer the put's. Mooncake revokes a put
-  it gave up on before the call returns (`FinalizeBatchPut` sends
+- A put that quarantines its slot may also still write the owner memory it was
+  given, and that memory is no longer the put's. Mooncake revokes a put it
+  gave up on before the call returns (`FinalizeBatchPut` sends
   `BatchPutRevoke`), and the master frees the memory at once for the next put
   that needs as much (`PutRevoke`). A late write would land inside another
   key's object of the same size, of any namespace, which a load's size check
-  accepts. After such a put (or a startup probe put that raised or gave up)
-  the worker loads nothing more from the Store, logged once as an error, and
-  marks the Store tainted, so no client of it loads from it again: not the
-  engine's other workers, not other engines on the same Store, and not an
-  engine restarted against it. A put refused before Mooncake was called
-  (duplicate keys, a `ReplicateConfig` the binding refuses) posts nothing
-  and fails only its save.
+  accepts. After such a put (or a startup probe put that raised or was left
+  unsettled) the worker loads nothing more from the Store, logged once as an
+  error, and marks the Store tainted, so no client of it loads from it again:
+  not the engine's other workers, not other engines on the same Store, and not
+  an engine restarted against it. A put whose owner died is one of them: its
+  `TRANSFER_FAIL` reads the same. A put refused before Mooncake was called
+  (duplicate keys, a `ReplicateConfig` the binding refuses) posts nothing and
+  fails only its save.
 - The mark is one object, `atomkv/store-tainted`, outside every namespace.
   The master creates it on its own, through Mooncake's put session (no
   transfer, so it gets there while the fabric is stalled), hard-pinned
