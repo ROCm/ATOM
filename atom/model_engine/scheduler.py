@@ -6308,7 +6308,7 @@ class Scheduler:
             # A ready request preempted before its first batch has discarded
             # its received KV; its subsequent replay is no longer a PD load.
             self.pd_admission.release(seq)
-        _log_preemption(seq, self.total_preemptions, len(self.waiting))
+        _log_preemption(seq, self.total_preemptions, self.get_request_counts()[1])
         return True
 
     def _settle_prefill_chunks(

@@ -9,6 +9,7 @@ import pytest
 from conftest import MockConfig
 
 from atom.model_engine.scheduler import (
+    DecodeScheduler,
     ScheduledBatchOutput,
     Scheduler,
     _log_preemption,
@@ -82,6 +83,23 @@ def test_preemptions_are_logged_the_first_ones_and_every_hundredth(caplog, monke
             caplog.clear()
             _log_preemption(seq, total, 0)
             assert bool(caplog.records) is (total in (16, 100, 200))
+
+
+def test_the_preemption_log_counts_every_queue_of_a_shared_cache_decode(
+    caplog, monkeypatch
+):
+    monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
+    sched = DecodeScheduler(MockConfig(enable_rapidserve=True), disagg_cu_shm_name="")
+    running, *others = [Sequence([1, 2, 3, i], block_size=4) for i in range(4)]
+    for seq in (running, *others):
+        sched.add(seq)
+    assert len(sched.allocate_waiting()) == 4
+    sched.on_prefill_done(running.id, 4, 5)
+    sched.schedule()
+    assert list(sched.prefill_waiting) == [seq.id for seq in others]
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        preempt(sched, running)
+    assert "(preemption 1, 4 waiting)" in caplog.text  # it and the three others
 
 
 def test_preempt_middle_prefill_never_strips_prompt_tokens():
