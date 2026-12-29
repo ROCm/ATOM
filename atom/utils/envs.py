@@ -1315,6 +1315,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode-shaped mxfp8_decode_gemm for the token counts it serves; anything else
     # keeps the linear's tuned GEMM. Opt-in for A/B.
     "ATOM_M3_FAST_OPROJ": lambda: _flag_env("ATOM_M3_FAST_OPROJ"),
+    # MiniMax-M3's sparse attention on gfx1250 with NVFP4 K/V and an NVFP4 index: the
+    # q / k / index norm + RoPE + K / V / index-key insert of a reduced qkv runs on a
+    # FlyDSL kernel (mono/gfx1250/qk_norm_insert.py) instead of aiter's
+    # fused_qknorm_idxrqknorm. Same bytes.
+    "ATOM_MINIMAX_M3_FLY_QK_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_FLY_QK_NORM"),
     # MiniMax-M3 gfx1250 decode graphs under indexer CP, NVFP4 K/V and
     # ATOM_M3_PA_FUSED_REDUCE: one launch of an extension runs the candidate
     # exchange and the sparse attention behind it (minimax_m3/indexer_cp_attention.py;

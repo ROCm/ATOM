@@ -51,6 +51,17 @@ def claim_qkv_splitk_partials(qkv: torch.Tensor | None) -> torch.Tensor | None:
     return splitk_partials(qkv)
 
 
+@cache
+def _fly_qk_norm_insert():
+    """MiniMax-M3's q / k / index norm + RoPE + NVFP4 insert on its own kernel where
+    ATOM_MINIMAX_M3_FLY_QK_NORM is on, else None. Asked once."""
+    if not envs.ATOM_MINIMAX_M3_FLY_QK_NORM:
+        return None
+    from atom.models.minimax_m3.mono.gfx1250.qk_norm_insert import qk_norm_insert
+
+    return qk_norm_insert
+
+
 def aiter_qknorm_takes_partials(qkv: torch.Tensor, partials: torch.Tensor) -> bool:
     """Whether fused_qknorm_idxrqknorm reduces these split-K partials itself
     (it aborts on any it refuses)."""
@@ -2317,6 +2328,34 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 dtype=index_q_dtype,
                 device=qkv.device,
             )
+        if index_fp4_fused and qkv_partials is None and not self.skip_index_topk:
+            fly = _fly_qk_norm_insert()
+            if fly is not None and fly(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.index_q_norm.weight,
+                self.index_k_norm.weight,
+                cos_sin_cache,
+                position,
+                fused_kv_slot_mapping,
+                fused_index_slot_mapping,
+                fused_k_cache,
+                fused_v_cache,
+                fused_k_scale,
+                fused_v_scale,
+                fused_index_cache,
+                fused_index_scale,
+                q_out,
+                index_q,
+                self.q_norm.variance_epsilon,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                num_index_heads=self.num_idx_heads,
+            ):
+                self._stash_index_q(index_q, num_tokens, index_q_dtype, qkv.device)
+                q = q_out.view(-1, self.num_heads, self.head_dim)
+                return q, k, v, k_cache, v_cache, k_scale, v_scale
         aiter.fused_qknorm_idxrqknorm(
             qkv,
             self.q_norm.weight,
