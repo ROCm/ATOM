@@ -4895,6 +4895,45 @@ def test_a_probe_put_failing_at_once_never_taints_the_store(
         worker.close()
 
 
+def test_a_probe_get_failing_at_once_releases_the_pool(cluster, one_rank, monkeypatch):
+    # Judged by the bytes the probe asked for, which fit one round, not by the
+    # chunk's, which do not.
+    monkeypatch.setattr(store_client, "_one_round_bytes", lambda _protocol: 100)
+    monkeypatch.setattr(
+        FakeStore,
+        "batch_get_into",
+        lambda _self, names, _ptrs, _sizes: [store_client.TRANSFER_FAIL] * len(names),
+    )
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    try:
+        with pytest.raises(RuntimeError, match=r"TRANSFER_FAIL.* 100-byte chunk"):
+            worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        [store] = cluster.stores
+        assert store.closed and store.registered == {}
+        assert pool_mod._UNSETTLED_ALLOCATIONS == []
+    finally:
+        worker.close()
+
+
+def test_a_probe_sends_the_whole_chunk_where_nothing_fits_one_round(
+    cluster, one_rank, monkeypatch
+):
+    config = _config(extra=_extra(protocol="rdma", save_pool_mib=1, load_pool_mib=1))
+    monkeypatch.setattr(worker_mod, "_device_index", lambda device: 0)
+    monkeypatch.setattr(worker_mod, "requester_rdma_device", lambda index, cfg: "rdma3")
+    monkeypatch.setenv("MC_NUM_QP_PER_EP", "1")
+    monkeypatch.setenv("MC_MAX_WR", "8")
+    cluster.put_code = store_client.TRANSFER_FAIL
+    worker = MooncakeStoreOffloadConnector(config)
+    try:
+        with pytest.raises(RuntimeError, match=r"put of 128 bytes .*TRANSFER_FAIL"):
+            worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        # Even a put that failed at once may have posted a part of it.
+        assert keys.STORE_TAINT_KEY in cluster.objects[MASTER]
+    finally:
+        worker.close()
+
+
 @pytest.mark.parametrize("failure", ["batch_wait", "raise"])
 def test_a_probe_transfer_left_unsettled_keeps_the_pool(
     cluster, one_rank, monkeypatch, failure
