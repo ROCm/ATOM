@@ -286,9 +286,9 @@ class KVConnectorSchedulerBase(ABC):
         P/D producer, "save" for an offload tier (`should_defer_free`)."""
         if not self.should_defer_free(seq):
             return ()
-        if getattr(self, "is_offload", False):
+        if self.is_offload:
             return ("save",)
-        return ("send",) if getattr(self, "is_producer", False) else ()
+        return ("send",) if self.is_producer else ()
 
     @abstractmethod
     def send_finished(self, req_id: Any) -> None:

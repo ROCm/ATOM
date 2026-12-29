@@ -968,8 +968,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         return tuple(
             leg
             for connector in self._connectors
-            if callable(legs := getattr(connector, "deferring_legs", None))
-            for leg in legs(seq)
+            for leg in connector.deferring_legs(seq)
         )
 
     def protected_block_ids(self, seq: Any):

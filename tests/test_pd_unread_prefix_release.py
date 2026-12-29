@@ -355,6 +355,15 @@ def test_a_retired_send_drops_a_report_only_some_workers_made(retire):
     assert not agg._unread_prefix
     late = agg.aggregate([KVConnectorOutput(), KVConnectorOutput(unread_prefix={7: 2})])
     assert late.unread_prefix == {}
+    assert not agg._unread_prefix
+
+
+def test_the_retired_send_record_is_bounded():
+    agg = KVOutputAggregator(world_size=1, terminal_tombstone_limit=2)
+    for req_id in (1, 2, 3):
+        agg.aggregate([KVConnectorOutput(finished_sending={req_id})])
+
+    assert list(agg._retired_sends) == [2, 3]
 
 
 def test_a_last_report_with_the_send_completion_is_still_emitted():

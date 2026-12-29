@@ -351,6 +351,23 @@ def test_deferring_legs_names_each_sub_that_holds_the_source(send, save, legs):
     assert _sched([pd, offload]).deferring_legs(seq) == legs
 
 
+def test_deferring_legs_raises_for_a_sub_it_cannot_ask():
+    """A sub missing the method or its role must not read as holding nothing."""
+    seq = SimpleNamespace(id=21)
+    pd = _DeferringSub(is_producer=True)
+    pd.holds.add(seq.id)
+    no_method = SimpleNamespace(is_producer=False, is_offload=False)
+    with pytest.raises(AttributeError):
+        _sched([pd, no_method]).deferring_legs(seq)
+    no_role = _DeferringSub()
+    no_role.holds.add(seq.id)
+    del no_role.is_producer  # instance value; the class default stays
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delattr(_InheritingPDSched, "is_producer")
+        with pytest.raises(AttributeError):
+            _sched([pd, no_role]).deferring_legs(seq)
+
+
 def test_base_cancel_undispatched_load_defaults_to_false():
     assert KVConnectorSchedulerBase.cancels_undispatched_loads is False
     pd = _InheritingPDSched((32, True))

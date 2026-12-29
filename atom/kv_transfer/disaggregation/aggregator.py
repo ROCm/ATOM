@@ -141,6 +141,9 @@ class KVOutputAggregator:
         self._received_handoffs: dict[ReqId, dict[int, object]] = {}
         # Each worker's unread source prefix; the smallest once all reported.
         self._unread_prefix: dict[ReqId, dict[int, int]] = {}
+        # Bounded record of retired sends, so a late report is dropped, not kept.
+        self._retired_sends: dict[ReqId, None] = {}
+        self._retired_send_limit = terminal_tombstone_limit
         self._sending = _TPCompletionGroup[ReqId](
             world_size,
             terminal_tombstone_limit,
@@ -189,7 +192,8 @@ class KVOutputAggregator:
             for req_id, handoff in output.received_handoffs.items():
                 self._received_handoffs.setdefault(req_id, {})[worker_idx] = handoff
             for req_id, blocks in output.unread_prefix.items():
-                self._unread_prefix.setdefault(req_id, {})[worker_idx] = blocks
+                if req_id not in self._retired_sends:
+                    self._unread_prefix.setdefault(req_id, {})[worker_idx] = blocks
             self._sending.report_many(
                 worker_idx,
                 output.finished_sending,
@@ -245,6 +249,9 @@ class KVOutputAggregator:
             if key[0] == "pd_source_safe"
         }:
             self._unread_prefix.pop(req_id, None)
+            self._retired_sends[req_id] = None
+        while len(self._retired_sends) > self._retired_send_limit:
+            del self._retired_sends[next(iter(self._retired_sends))]
         connector_completions = {
             ConnectorCompletion(
                 channel=key[0],
@@ -287,6 +294,7 @@ class KVOutputAggregator:
         """Clear all internal tracking state."""
         self._received_handoffs.clear()
         self._unread_prefix.clear()
+        self._retired_sends.clear()
         self._sending.reset()
         self._receiving.reset()
         self._saving.reset()

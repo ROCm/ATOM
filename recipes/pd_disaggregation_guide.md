@@ -18,7 +18,8 @@ and submits P/D requests concurrently. The option defaults to `false`.
 
 PP producers use the same option with `--pipeline-parallel-size N`. Each stage
 publishes its own completed KV; Decode waits for every stage, and source blocks
-remain pinned until all TP/PP readers finish. Existing topology/layout limits
+remain pinned until all TP/PP readers finish, except leading blocks that no
+decode rank reads, which a finished source may return earlier. Existing topology/layout limits
 still apply. See [the implementation and CPU verification notes](../docs/pd_chunked_kv_transfer_zh.md).
 
 ## Decode admission
