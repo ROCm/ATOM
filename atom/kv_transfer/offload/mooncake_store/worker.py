@@ -218,8 +218,9 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         may still reach stays quarantined when startup gives up.
 
         Of a chunk that Mooncake posts in several rounds, only as much as fits
-        one is sent. A put that fails at once, as those faults make it, then has
-        nothing left posted, and does not taint a Store other engines use.
+        one is sent. A put that returns a failure before the 60 s batch wait
+        runs out, as one to a dead owner does, then has no RDMA work left
+        posted, and does not taint a Store other engines use.
         """
         key = probe_key(namespace, rank, uuid.uuid4().hex)
         nbytes = min(pool.chunk_bytes, client.one_round_bytes) or pool.chunk_bytes

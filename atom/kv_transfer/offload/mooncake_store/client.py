@@ -18,10 +18,11 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 * There is no per-call timeout. A key's transfer batch waits up to a hard-coded
   60 s after it was posted and then gives up *without cancelling* the RDMA
   work, so a buffer whose key failed that way may still be read or written by
-  the NIC. Sooner, a key fails only once every transfer of it has completed or
-  failed, or before one was posted, unless it is large enough to be posted in
-  several rounds: a NIC that goes down between two fails it at once, with the
-  earlier rounds still posted (see :meth:`MooncakeStoreClient.buffer_settled`).
+  the NIC. Sooner, a key in an owner's memory fails only once every RDMA
+  transfer of it has completed or failed, or before one was posted, unless it
+  is large enough to be posted in several rounds: a NIC that goes down between
+  two fails it at once, with the earlier rounds still posted (see
+  :meth:`MooncakeStoreClient.buffer_settled`).
 * The data, lookup, remove and ``setup`` calls release the GIL; ``close`` does
   not. A blocked call spins its thread's CPU core until the transfer is done.
 """
@@ -113,11 +114,12 @@ _LOOKUP_BATCH_KEYS = 8192
 _DUPLICATE_KEYS = "a duplicate collapses onto one buffer while both report success"
 
 # Failures after which Mooncake has no transfer outstanding on the key's
-# buffer: every place a get or a put of one memory replica returns the code is
-# before the transfer is submitted or after it completed. A put answers its
-# BatchPutEnd's error only when the transfer succeeded: a failed one keeps its
-# own code. Left out: TRANSFER_FAIL; INTERNAL_ERROR, the catch-all; and the
-# file and DFS errors, which a direct DFS read returns too.
+# buffer: every place a put of one memory replica, or a get of it or of an
+# object on an owner's disk, returns the code is before the transfer is
+# submitted or after it completed. A put answers its BatchPutEnd's error only
+# when the transfer succeeded: a failed one keeps its own code. Left out:
+# TRANSFER_FAIL; INTERNAL_ERROR, the catch-all; and the file and DFS errors,
+# which a direct DFS read returns too.
 _SETTLED_FAILURES = frozenset(
     {
         # The master refused the put's start or the get's query.
@@ -166,10 +168,12 @@ def _setting(name: str, default: int) -> int:
 
 
 def _one_round_bytes(protocol: str) -> int:
-    """The largest transfer Mooncake posts whole or not at all.
+    """The largest object in an owner's memory Mooncake posts whole or not at all.
 
     A larger one goes to the NIC in several rounds, and fails with the earlier
-    ones posted when the NIC goes down between two. TCP has no rounds.
+    ones posted when the NIC goes down between two. TCP has no rounds, but a
+    gap of its own: a put it fails after 30 s without progress frees its buffer
+    and taints nothing, though the owner may still write what was sent.
     """
     if protocol == "tcp":
         return sys.maxsize
@@ -399,6 +403,10 @@ class MooncakeStoreClient:
         success and the ``_SETTLED_FAILURES`` are; TRANSFER_FAIL and any code
         this module does not know are not, since a transfer that did end in
         failure, as one to a dead owner, returns the same.
+
+        Not covered: objects an owner holds only on its disk. One get reads all
+        of them in one submission, so its rounds count over the keys together,
+        and a buffer within one round may still be written.
         """
         rc = int(rc)
         if rc >= 0 or rc in _SETTLED_FAILURES:
