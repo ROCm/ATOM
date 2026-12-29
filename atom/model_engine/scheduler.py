@@ -1083,6 +1083,25 @@ class ScheduledBatchOutput:
         return self._req_id_to_idx.get(req_id)
 
 
+def _log_preemption(seq: Sequence, total: int, num_waiting: int) -> None:
+    """Say that a request gave its KV back; the first 16, then every 100th.
+
+    No other log line names it. On a P/D decode engine the context is then
+    prefilled again on the decode side, less what the prefix cache still holds.
+    """
+    if total > 16 and total % 100:
+        return
+    logger.warning(
+        "Preempted request %s: what the prefix cache does not hold of its %d "
+        "tokens is recomputed when it is scheduled again (preemption %d, "
+        "%d waiting)",
+        seq.id,
+        seq.num_tokens,
+        total,
+        num_waiting,
+    )
+
+
 class Scheduler:
     """Manages the lifecycle of inference requests through prefill and decode.
 
@@ -6293,6 +6312,7 @@ class Scheduler:
             # A ready request preempted before its first batch has discarded
             # its received KV; its subsequent replay is no longer a PD load.
             self.pd_admission.release(seq)
+        _log_preemption(seq, self.total_preemptions, len(self.waiting))
         return True
 
     def _settle_prefill_chunks(
