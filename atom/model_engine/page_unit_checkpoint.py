@@ -317,6 +317,9 @@ class PageUnitCheckpointStore:
         self._inflight_restores: list[int] = []
         self._next_checkpoint_id = 0
         self.evictions = 0
+        # Demoted images, oldest demotion first (`spend_demoted_in_order`);
+        # one restored or touched since is dropped when it comes up.
+        self._demoted: OrderedDict[int, None] = OrderedDict()
         # Checkpoints that reached READY and have not been offered to the CPU
         # tier yet. Candidates only: NOT pinned, so one still counts as free
         # space and `_next_victim` may spend it. The pin is taken later, in
@@ -405,6 +408,51 @@ class PageUnitCheckpointStore:
         eligibility rule three callers share.
         """
         return next(self._evictable(protected), -1)
+
+    def spend_demoted_in_order(self) -> None:
+        """Spend demoted images oldest demotion first.
+
+        `demote` alone puts each image ahead of every other, so the image
+        demoted last goes first: the paths just finished lose theirs while
+        those of conversations long gone stay. Bound once, over the victim
+        order chosen at construction, so a store that was not asked to pays
+        nothing. No-op with queue-aware retention on (`retaining`), where a
+        claim outranks a demotion.
+        """
+        if self.retaining:
+            return
+        self._victim_in_order = self._next_victim
+        self._next_victim = self._next_victim_demoted_first
+        self.demote = self._demote_behind
+
+    def _demote_behind(self, prefix_hash: int) -> bool:
+        """`demote`, behind the images demoted before this one; a repeat
+        keeps its place, unless the image was used since (restored or
+        touched): then it goes behind them all, as a first demotion would."""
+        checkpoint_id = self.lookup(prefix_hash)
+        still_demoted = self._lru.get(checkpoint_id) == float("-inf")
+        if not PageUnitCheckpointStore.demote(self, prefix_hash):
+            return False
+        if still_demoted:
+            self._demoted.setdefault(checkpoint_id, None)
+        else:
+            self._demoted.pop(checkpoint_id, None)
+            self._demoted[checkpoint_id] = None
+        return True
+
+    def _next_victim_demoted_first(self, protected: int = -1) -> int:
+        """The oldest demoted image, else the victim order's choice, which
+        also settles it while that image may not be spent (a restore still
+        reads it)."""
+        demoted = self._demoted
+        while demoted:
+            checkpoint_id = next(iter(demoted))
+            if self._lru.get(checkpoint_id) == float("-inf"):
+                if self._is_evictable(checkpoint_id, protected):
+                    return checkpoint_id
+                break
+            del demoted[checkpoint_id]  # released, or used since
+        return self._victim_in_order(protected)
 
     def _next_victim_by_claim(self, protected: int = -1) -> int:
         """`_next_victim` with queue-aware retention on (`retaining`): a
@@ -651,6 +699,10 @@ class PageUnitCheckpointStore:
         self._lru.move_to_end(checkpoint_id, last=False)
         self._lru[checkpoint_id] = float("-inf")
         return True
+
+    def is_demoted(self, prefix_hash: int) -> bool:
+        """Whether `prefix_hash`'s READY image is demoted and not used since."""
+        return self._lru.get(self.lookup(prefix_hash)) == float("-inf")
 
     def begin_store(self, prefix_hash: int, src_slot: int) -> CheckpointStoreOp | None:
         if self.lookup(prefix_hash) >= 0 or prefix_hash in self._pending_by_hash:
@@ -1174,6 +1226,7 @@ class PageUnitCheckpointStore:
         self.hash_to_checkpoint.clear()
         self._pending_by_hash.clear()
         self._lru.clear()
+        self._demoted.clear()
         inflight_stores = set(self._inflight_stores)
         for checkpoint_id in list(self.records):
             record = self.records[checkpoint_id]
@@ -1197,6 +1250,7 @@ class PageUnitCheckpointStore:
         record = self.records.pop(checkpoint_id)
         self._note_change(record.prefix_hash)
         self._lru.pop(checkpoint_id, None)
+        self._demoted.pop(checkpoint_id, None)
         if self.hash_to_checkpoint.get(record.prefix_hash) == checkpoint_id:
             del self.hash_to_checkpoint[record.prefix_hash]
         if self._pending_by_hash.get(record.prefix_hash) == checkpoint_id:
@@ -1580,6 +1634,11 @@ class PagedStateCheckpointCoordinator:
         prefix was disowned or its boundary restore dropped. Its checkpoints
         are then not that image's children."""
         self._resumed_from.pop(id(seq), None)
+
+    def images_stored_by(self, seq: Sequence) -> tuple[int, ...]:
+        """The images `seq` has filed so far (in HBM, or still being copied
+        there), oldest first; `rerank_checkpoints` forgets them."""
+        return tuple(self._stored_by.get(id(seq), ()))
 
     def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:
         """Re-rank `seq`'s checkpoints as its blocks are released, and return

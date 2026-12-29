@@ -125,6 +125,9 @@ class MockConfig:
             "speculative_config": None,
             # What `Config.__post_init__` declares for a state no prefill rebuilds.
             "state_rebuild": None,
+            # `Config`'s two prefix-retention switches, off unless set.
+            "prefix_cache_prompt_only": None,
+            "state_checkpoints_per_path": None,
             # What `Config` resolves: the env override, else the global default.
             "offload_min_load_tokens": int(
                 os.environ.get("OFFLOAD_MIN_LOAD_TOKENS", "8192")

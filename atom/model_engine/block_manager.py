@@ -43,6 +43,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
     checkpoint_copy_ops_per_batch,
 )
+from atom.model_engine.path_cap import PathImageCap, make_path_cap
 from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import (
     block_hash,
@@ -51,6 +52,7 @@ from atom.model_engine.prefix_hash import (
     hash_block_size_for,
     prompt_fingerprint,
 )
+from atom.model_engine.prompt_only import PromptOnlyPublish, make_publish_cap
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.state_cache import KEEP_NONE, StateCache, StateCheckpointCache
 from atom.model_engine.state_pool import StateSlotPool
@@ -715,6 +717,20 @@ class BlockManager:
         # forward's start for the conv window, or the forward started off the
         # block grid. Each is a checkpoint the cutting ladder would have kept.
         self.midstep_positions_unreadable: int = 0
+        # ATOM_PREFIX_CACHE_PROMPT_ONLY: None unless the switch is on (see
+        # `prompt_only`); bounds publishing in `hash_blocks` and
+        # `hash_decode_blocks`.
+        self._publish_cap: PromptOnlyPublish | None = make_publish_cap(
+            config.prefix_cache_prompt_only
+        )
+        # ATOM_STATE_CHECKPOINTS_PER_PATH: None unless the switch is on (see
+        # `path_cap`); called at teardown (`_release_request_state`).
+        self._path_cap: PathImageCap | None = make_path_cap(
+            self.paged_state_checkpoints,
+            self.state_offload,
+            self.full_prompt_chain,
+            config.state_checkpoints_per_path,
+        )
 
     @classmethod
     def compute_hash(cls, token_ids: array.array, prefix: int = -1):
@@ -785,6 +801,8 @@ class BlockManager:
                 continue
             for k, v in fates_fn().items():
                 totals[k] = totals.get(k, 0) + v
+        if self._path_cap is not None:
+            totals.update(self._path_cap.fates())
         return totals
 
     def _make_swa_checkpoints(self, config) -> SwaWindowCheckpoints | None:
@@ -2989,6 +3007,10 @@ class BlockManager:
         if ok:
             self.state_offload.stores_completed += 1
             self.state_offload.note_stored(int(op.prefix_hash))
+            # After indexing, so the index trims the retired image next: one
+            # image the per-path cap queued (`PathImageCap`) per store that
+            # lands; a no-op with nothing queued.
+            self.state_offload.retire_queued(int(op.prefix_hash))
         elif attempted:
             self.state_offload.stores_failed += 1
         else:
@@ -3185,9 +3207,21 @@ class BlockManager:
         # A finished or preempted seq has had its block table released; the
         # deferred publish paths can still reach it with a stale token count.
         end = min(end, len(seq.block_table))
-        if start >= end and not (
-            seq.replays_hit and until and base + num_new_tokens == until
+        # Prompt-only publish: nothing at or past the prompt's last full
+        # block is published. A forward that ran past that point (decode, or a
+        # preempted request re-prefilling its output) keeps no checkpoint
+        # either: its position is past the last hash it could be filed under.
+        capped = False
+        if self._publish_cap is not None:
+            prompt_end = self._publish_cap.publish_end(seq, hbs)
+            if end > prompt_end:
+                end = prompt_end
+                capped = True
+        if start >= end and (
+            capped or not (seq.replays_hit and until and base + num_new_tokens == until)
         ):
+            if capped:
+                self.commit_midstep(seq)
             return
         h = self._chain_parent_hash(seq, start)
         if h is None:
@@ -3233,7 +3267,7 @@ class BlockManager:
         pos = base + num_new_tokens
         kept = (
             self.checkpointers_at(seq, pos, next_forward_tokens, aimed, snapshot_step)
-            if pos > seq.scheduled_checkpoint_pos
+            if pos > seq.scheduled_checkpoint_pos and not capped
             else []
         )
         for cache in kept:
@@ -3377,6 +3411,16 @@ class BlockManager:
         if not self.enable_prefix_caching:
             return
         base = seq.num_hashed_tokens
+        if self._publish_cap is not None:
+            # Generated blocks are never published (see `hash_blocks`). What
+            # can be left below the cap is a prompt block the prefill did not
+            # name (it forwarded only the tail past a hit): registered here,
+            # never checkpointed, since the state is past that position.
+            hbs = self.hash_block_size
+            prompt_end = self._publish_cap.publish_end(seq, hbs) * hbs
+            if committed_kv_len > prompt_end:
+                committed_kv_len = prompt_end
+                next_forward_tokens = 0
         if committed_kv_len > base:
             self.hash_blocks(
                 seq,
@@ -4702,6 +4746,8 @@ class BlockManager:
         # go back on the free list, so the intent dies with it.
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_pending(seq)
+            path_cap = self._path_cap
+            own_images = path_cap.own_images(seq) if path_cap is not None else None
             resumed, stored = self.paged_state_checkpoints.rerank_checkpoints(seq)
             if self.state_offload is not None:
                 self.state_offload.on_release(
@@ -4711,6 +4757,8 @@ class BlockManager:
                     self.paged_state_checkpoints.restored_more_than_once,
                     functools.partial(self.full_prompt_chain, seq),
                 )
+            if own_images is not None:
+                path_cap.on_teardown(seq, own_images)
         # A midstep reservation is the same intent one step earlier: a slot
         # held for a forward that is now not going to run. Handed back vacant —
         # publishing it would file a hash over bytes nobody wrote. Before the

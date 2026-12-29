@@ -13,6 +13,7 @@ lifetime.
 
 import logging
 import os
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from math import inf
 from time import monotonic
@@ -31,6 +32,13 @@ _TIER_VERIFIED_MAX_S = 60.0
 
 #: A hash voted on every scheduling pass is touched at most this often.
 _TIER_TOUCH_INTERVAL_S = 0.5
+
+#: Images `StateOffloadIndex.queue_retirement` holds at once.
+_RETIRE_QUEUE_CAP = 1 << 13
+
+
+def _not_in_hbm(h: int) -> bool:
+    return False
 
 
 class StateOffloadIndex:
@@ -132,6 +140,13 @@ class StateOffloadIndex:
         # hashes, offered loads and touches that found their image, and asked
         # for its counters (`stats`); None for a tier without one.
         self.retention: StateRetention | None = None
+        # Images a per-path cap (`ATOM_STATE_CHECKPOINTS_PER_PATH`) put past
+        # its limit, oldest first, each demoted by the retention policy when
+        # a later store lands (`retire_queued`). Bounded; an image dropped
+        # from it is just kept.
+        self._retire_queue: OrderedDict[int, None] = OrderedDict()
+        self.path_cap_queued = 0
+        self.path_cap_retired = 0
 
     # ------------------------------- stores -------------------------------- #
     def note_stored(self, h: int, *, found: bool = False) -> None:
@@ -185,6 +200,49 @@ class StateOffloadIndex:
     def move_to_warm_end(self, h: int) -> bool:
         """Make `h` the last the cap trims; False if it is not indexed."""
         return self._eviction.use(h)
+
+    def is_demoted(self, h: int) -> bool:
+        """Whether `h` is queued to be trimmed ahead of the LRU (`demote`)."""
+        return self._eviction.is_demoted(h)
+
+    def queue_retirement(self, h: int) -> bool:
+        """Queue indexed image `h` to be retired when a later store lands
+        (`retire_queued`). Only where the retention policy orders the tier's
+        evictions, and never a shared image or one already queued or
+        demoted."""
+        h = int(h)
+        retention = self.retention
+        if (
+            retention is None
+            or not retention.orders_evictions
+            or h in self._retire_queue
+            or h not in self.hashes
+            or self.is_demoted(h)
+            # HBM's record is consulted when `retire_queued` demotes it.
+            or retention.is_shared(h, _not_in_hbm)
+        ):
+            return False
+        self._retire_queue[h] = None
+        if len(self._retire_queue) > _RETIRE_QUEUE_CAP:
+            self._retire_queue.popitem(last=False)
+        self.path_cap_queued += 1
+        return True
+
+    def retire_queued(self, landed: int) -> int:
+        """A store of `landed` is in the tier: have the retention policy
+        demote the oldest queued image other than `landed` it still accepts
+        (indexed, not shared, no load pending), and return it, or -1. Images
+        it refuses leave the queue."""
+        retention = self.retention
+        if not self._retire_queue or retention is None:
+            return -1
+        landed = int(landed)
+        while self._retire_queue:
+            h, _ = self._retire_queue.popitem(last=False)
+            if h != landed and retention.demote(self, h):
+                self.path_cap_retired += 1
+                return h
+        return -1
 
     def _drop_touch_state(self, h: int) -> None:
         self._touch_wanted.discard(h)
@@ -449,6 +507,17 @@ class StateOffloadIndex:
             "verify_holds_expired": self.verify_holds_expired,
             # The tier's retention policy, if any (`retention.stats`).
             **(self.retention.stats() if self.retention is not None else {}),
+            # Per-path cap (`ATOM_STATE_CHECKPOINTS_PER_PATH`): images queued
+            # past the cap, and those a landing store retired (also counted
+            # in the policy's own demotes).
+            **(
+                {
+                    "path_cap_queued": self.path_cap_queued,
+                    "path_cap_retired": self.path_cap_retired,
+                }
+                if self.path_cap_queued
+                else {}
+            ),
         }
 
 

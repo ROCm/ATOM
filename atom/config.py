@@ -2779,6 +2779,11 @@ class Config:
     # DSA permits an explicit OPUS opt-in; V4/V4.1 follow their scorer backend.
     index_cache_layout: str | None = None
     enable_prefix_caching: bool = True
+    # Engine defaults for ATOM_PREFIX_CACHE_PROMPT_ONLY and
+    # ATOM_STATE_CHECKPOINTS_PER_PATH, which a model may set: the env var, when
+    # set (0 included), overrides them; None and the env unset mean off.
+    prefix_cache_prompt_only: bool | None = None
+    state_checkpoints_per_path: int | None = None
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
     enable_request_context_metrics: bool = False

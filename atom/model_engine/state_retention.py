@@ -68,6 +68,10 @@ class DemotedFirstLRU:
         self._demoted[key] = None
         return True
 
+    def is_demoted(self, key) -> bool:
+        """Whether `key` is demoted and not used or added since."""
+        return key in self._demoted
+
     def discard(self, key) -> bool:
         """Drop `key`; False if absent."""
         if key not in self._lru:
@@ -91,6 +95,10 @@ class StateRetention:
     do nothing here. A tier that evicts by more than recency derives its own
     and installs it when its connector binds the block manager.
     """
+
+    #: Whether this policy orders the tier's evictions (`demote`). A tier
+    #: that evicts on its own leaves it False and ignores demotes.
+    orders_evictions = False
 
     def __init__(self) -> None:
         # Requests and unindexed images remembered at once; a policy's own
@@ -136,6 +144,11 @@ class StateRetention:
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line."""
         return {}
+
+    def demote(self, index, h: int) -> bool:
+        """Have the tier evict `h` before the images not demoted, where this
+        policy orders its evictions (`orders_evictions`); False here."""
+        return False
 
     # -- for the policies --------------------------------------------------
     def resumed_from(self, req_id, resumed: int) -> int:

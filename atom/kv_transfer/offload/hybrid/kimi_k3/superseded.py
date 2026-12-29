@@ -12,6 +12,10 @@ from __future__ import annotations
 from atom.model_engine.state_retention import StateRetention
 
 
+def _no_hbm_record(h: int) -> bool:
+    return False
+
+
 class DemoteSuperseded(StateRetention):
     """The LMCache tier's retention policy on the engine's `StateOffloadIndex`
     (`StateOffloadIndex.retention`, installed by
@@ -41,14 +45,17 @@ class DemoteSuperseded(StateRetention):
     only the engine sees HBM restores and offered loads.
     """
 
+    orders_evictions = True
+
     def __init__(self) -> None:
         super().__init__()
         # hash -> the image its storing request resumed from (`_note_parent`),
         # and the reverse, image -> the hashes whose parent it is.
         self._parent: dict[int, int] = {}
         self._children: dict[int, set[int]] = {}
-        # HBM's record of shared images, as the last release passed it.
-        self._hbm_shared = None
+        # HBM's record of shared images, as the last release passed it; none
+        # before the first release (a path-cap retirement may come first).
+        self._hbm_shared = _no_hbm_record
         # Demoted and not used since (`_undemote`); demotes and rewarms not
         # yet handed to the workers, in the order they were decided.
         self._demoted: set[int] = set()
@@ -203,6 +210,16 @@ class DemoteSuperseded(StateRetention):
             c in hashes and any(g in hashes for g in children.get(c, ()))
             for c in children.get(x, ())
         )
+
+    def demote(self, index, h: int) -> bool:
+        """A path-cap retirement (`StateOffloadIndex.retire_queued`): queue
+        `h` for the index to trim, and for the codecs to evict, after the
+        images demoted before it. Refused while `h` is not indexed, already
+        demoted, shared, or being loaded."""
+        if not self._demotable(index, h) or index.is_loading(h):
+            return False
+        self._queue_demote(index, h)
+        return True
 
     def _demotable(self, index, h: int) -> bool:
         """The O(1) refusals: `h` is not indexed, already demoted, or shared.
