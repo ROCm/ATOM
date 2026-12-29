@@ -310,6 +310,62 @@ def test_ray_checkpoint_stale_step_on_actor_node_storage_does_not_evict_last_com
     assert seen["actor_on_disk"] == [3]
 
 
+@pytest.mark.parametrize("limit", [1, 2])
+def test_ray_checkpoint_leftover_at_another_step_does_not_evict_last_commit(
+    tmp_path, limit
+) -> None:
+    # Step 3 is committed. A save at step 6 crashed, the resumed run now saves
+    # every step, so it saves step 4 next: the leftover step-6 dir is neither the
+    # step being saved nor the tracker's, and step-ordered pruning would keep it
+    # and evict step 3 on the controller and on the actor node alike.
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    controller, actor = tmp_path / "controller", tmp_path / "actor"
+    controller.mkdir()
+    actor.mkdir()
+    for root in (controller, actor):
+        _committed_ray_checkpoint(root, 3)
+        (root / "global_step_6" / "actor" / "partial").mkdir(parents=True)
+    (controller / "latest_checkpointed_iteration.txt").write_text("3")
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    seen: dict[str, list[int]] = {}
+
+    def execute_all_sync(method, *args, **kwargs):
+        if method == "prune_checkpoints":
+            _root, keep = args
+            return worker.prune_checkpoints(str(actor), keep, **kwargs)
+        seen["actor_on_disk"] = _ray_steps(actor)
+        seen["controller_on_disk"] = _ray_steps(controller)
+        return [True]
+
+    actor_wg = Mock()
+    actor_wg.execute_all_sync.side_effect = execute_all_sync
+    trainer = _checkpointed_trainer(_use_ray_controller=True, _actor_wg=actor_wg)
+
+    CheckpointCallback(
+        str(controller), save_interval=1, save_total_limit=limit
+    ).save_now(trainer, 4, {})
+
+    assert 3 in seen["actor_on_disk"]
+    assert 3 in seen["controller_on_disk"]
+
+
+def test_actor_prune_never_removes_the_protected_step(tmp_path) -> None:
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    for step in (3, 5, 6):
+        _committed_ray_checkpoint(tmp_path, step)
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+
+    worker.prune_checkpoints(str(tmp_path), 1, protect_step=3)
+    assert _ray_steps(tmp_path) == [3]
+
+    worker.prune_checkpoints(str(tmp_path), 0, protect_step=3)
+    assert _ray_steps(tmp_path) == [3]
+
+
 def test_actor_prune_without_a_stale_step_counts_every_directory(tmp_path) -> None:
     from atomrl.workers.actor_worker import AtomActorWorker
 

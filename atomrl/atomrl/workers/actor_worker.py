@@ -2031,6 +2031,7 @@ class AtomActorWorker(BaseWorker):
         checkpoint_root: str,
         max_to_keep: int,
         discard_step: int | None = None,
+        protect_step: int | None = None,
     ) -> list[str]:
         """Prune actor shards on the node-local filesystem that owns them.
 
@@ -2038,6 +2039,14 @@ class AtomActorWorker(BaseWorker):
         uncommitted leftover of a crashed save that is about to be written
         again. It is removed first and not counted, so that step-ordered
         pruning cannot keep it and delete the last committed checkpoint.
+
+        ``protect_step`` names the last committed step and is never removed,
+        whatever else is on disk. ``discard_step`` only covers a leftover at
+        the step about to be saved; after a resume with a different save
+        interval a leftover can sit at another step, newer than the committed
+        one, and step-ordered pruning would again evict the commit. A protected
+        directory still counts toward ``max_to_keep``; the oldest unprotected
+        ones go first.
         """
         if int(self.rank) != 0:
             return []
@@ -2058,7 +2067,13 @@ class AtomActorWorker(BaseWorker):
                 checkpoints.append((int(match.group(1)), child))
         checkpoints.sort(key=lambda item: item[0])
         while len(checkpoints) > max(0, int(max_to_keep)):
-            _, old = checkpoints.pop(0)
+            index = next(
+                (i for i, (step, _) in enumerate(checkpoints) if step != protect_step),
+                None,
+            )
+            if index is None:
+                break
+            _, old = checkpoints.pop(index)
             shutil.rmtree(old)
             removed.append(str(old))
             logger.info("Pruned actor-node checkpoint: %s", old)
