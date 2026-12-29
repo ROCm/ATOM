@@ -152,7 +152,10 @@ def _builder(aa, sparse=True, dp=1, sp=1, pcp=1):
             prefill_context_parallel_size=pcp,
             max_num_batched_tokens=_BUDGET,
         ),
-        forward_vars={"positions": SimpleNamespace(gpu=torch.arange(_BUDGET))},
+        forward_vars={
+            "positions": SimpleNamespace(gpu=torch.arange(_BUDGET)),
+            "slot_mapping": SimpleNamespace(gpu=torch.arange(_BUDGET)),
+        },
     )
     return builder
 
@@ -188,6 +191,42 @@ def test_a_bucket_records_on_a_dummy_prefill_of_its_height(aa, tokens):
     buffer = builder.model_runner.forward_vars["positions"].gpu
     assert context.positions.data_ptr() == buffer.data_ptr()
     assert context.positions.shape == (tokens,) and not context.positions.any()
+    # And the persistent slots, every row on the pad slot.
+    slots = builder.model_runner.forward_vars["slot_mapping"].gpu
+    assert attn_metadata.slot_mapping.data_ptr() == slots.data_ptr()
+    assert attn_metadata.slot_mapping.shape == (tokens,)
+    assert bool((attn_metadata.slot_mapping == -1).all())
+    assert bool((slots[tokens:] == torch.arange(tokens, _BUDGET)).all())
+
+
+def test_a_recording_captures_routes_at_the_slots_a_replay_stages(aa, m):
+    """Routed-expert capture inside a token graph: the recording writes the pad
+    row alone, and the same writes land a live step's routes once its slots are
+    staged in the buffer the recording read."""
+    cap = m.load("atom.model_ops.fused_moe.routed_experts_capturer")
+    fc = m.load("atom.utils.forward_context")
+    builder = _builder(aa)
+    attn_metadata, _ = builder.build_for_token_graph_capture(4)
+    capturer = cap.RoutedExpertsCapturer(8, num_layers=1, top_k=2, device="cpu")
+    layer = SimpleNamespace(
+        prefix="mlp.experts",
+        top_k=2,
+        quant_method=SimpleNamespace(select_experts=lambda layer, x, ids: (x, ids)),
+    )
+    capturer.bind(layer, 0)
+    routes = torch.arange(8, dtype=torch.int32).view(4, 2)
+    fc._forward_context = fc.ForwardContext(attn_metadata=attn_metadata)
+    try:
+        layer.quant_method.select_experts(layer, None, routes)
+        assert bool((capturer.buffer[:-1] == cap.UNCAPTURED).all())
+        # The replay's step: three tokens, padded to the bucket.
+        staged = builder.model_runner.forward_vars["slot_mapping"].gpu
+        staged[:4] = torch.tensor([5, 6, 2, -1])
+        layer.quant_method.select_experts(layer, None, routes)
+    finally:
+        fc.reset_forward_context()
+    assert torch.equal(capturer.buffer[[5, 6, 2], 0], routes[:3])
+    assert bool((capturer.buffer[[0, 1, 3, 4, 7]] == cap.UNCAPTURED).all())
 
 
 @pytest.mark.parametrize("tokens", [0, _BUDGET + 1])

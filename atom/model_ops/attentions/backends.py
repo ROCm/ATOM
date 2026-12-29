@@ -1823,7 +1823,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         token-graph bucket. A dummy step: the model's eager regions hand back
         a tensor of their output's shape (Kimi-K3's split regions, zeros) and
         write no KV or state -- a replay runs them on the live step -- and the
-        segments need only its shape."""
+        segments need its shape and, where they capture routed experts, its
+        slots: every row's is the pad slot here, in the buffer a live prefill
+        stages its own in."""
         limit = self.model_runner.config.max_num_batched_tokens
         if not 0 < tokens <= limit:
             raise ValueError(
@@ -1832,6 +1834,8 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             )
         positions = self.model_runner.forward_vars["positions"].gpu[:tokens]
         positions.zero_()
+        slots = self.model_runner.forward_vars["slot_mapping"].gpu[:tokens]
+        slots.fill_(PAD_SLOT_ID)
         context = Context(
             positions=positions,
             is_prefill=True,
@@ -1841,7 +1845,10 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             running_bs=1,
             running_tokens=tokens,
         )
-        return AttentionMetaData(max_seqlen_q=tokens, max_seqlen_k=tokens), context
+        attn_metadata = AttentionMetaData(
+            slot_mapping=slots, max_seqlen_q=tokens, max_seqlen_k=tokens
+        )
+        return attn_metadata, context
 
     # The `running_bs` a prefill's model records some of its layers at as
     # `ReqGraph`s, each on `build_for_req_graph_capture`'s step

@@ -4,9 +4,9 @@
 """GPU e2e: native LLM.generate() routed-expert capture.
 
 Covers tensor-parallel, CUDA-graph decode, a prefix-cache hit, concurrent
-requests in one batch, chunked prefill, and MTP verify on a GDN model. Dummy
-weights keep the run small; tokenizer comes from a real Qwen3 checkpoint so token ids stay
-in-vocab.
+requests in one batch, chunked prefill, MTP verify on a GDN model, and a
+prefill replayed from token graphs. Dummy weights keep the run small; tokenizer
+comes from a real Qwen3 checkpoint so token ids stay in-vocab.
 
 Usage (ATOM Docker image, 2+ GPUs)::
 
@@ -109,6 +109,56 @@ def _write_tiny_qwen3_next(model_dir: Path, vocab_size: int) -> None:
         "tie_word_embeddings": False,
     }
     (model_dir / "config.json").write_text(json.dumps(config, indent=2))
+
+
+_M3_NUM_LAYERS = 3
+
+
+def _write_tiny_minimax_m3(model_dir: Path, vocab_size: int) -> None:
+    """One dense layer then two MoE layers with sparse attention, which has
+    MiniMax-M3 record its prefill as token graphs. Transformers does not know
+    the model type, so the checkpoint brings its config class."""
+    config = {
+        "architectures": ["MiniMaxM3SparseForCausalLM"],
+        "auto_map": {"AutoConfig": "configuration_tiny_m3.TinyM3Config"},
+        "model_type": "minimax_m3",
+        "hidden_act": "swigluoai",
+        "hidden_size": 512,
+        "intermediate_size": 256,
+        "dense_intermediate_size": 1024,
+        "head_dim": 128,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 1,
+        "num_hidden_layers": _M3_NUM_LAYERS,
+        "num_local_experts": _NUM_EXPERTS,
+        "num_experts_per_tok": _TOP_K,
+        "n_shared_experts": 1,
+        "moe_layer_freq": [0, 1, 1],
+        "scoring_func": "sigmoid",
+        "sparse_attention_config": {
+            "use_sparse_attention": True,
+            "sparse_attention_freq": [0, 1, 1],
+            "sparse_block_size": 128,
+            "sparse_num_index_heads": 1,
+            "sparse_index_dim": 128,
+            "sparse_topk_blocks": 16,
+            "sparse_init_block": 0,
+            "sparse_local_block": 1,
+            "sparse_score_type": "max",
+        },
+        "max_position_embeddings": 2048,
+        "rms_norm_eps": 1e-06,
+        "rope_theta": 1000000.0,
+        "torch_dtype": "bfloat16",
+        "vocab_size": vocab_size,
+        "tie_word_embeddings": False,
+    }
+    (model_dir / "config.json").write_text(json.dumps(config, indent=2))
+    (model_dir / "configuration_tiny_m3.py").write_text(
+        "from transformers import PretrainedConfig\n\n\n"
+        "class TinyM3Config(PretrainedConfig):\n"
+        '    model_type = "minimax_m3"\n'
+    )
 
 
 def _generate_tracked(engine, prompts, sampling_params):
@@ -304,5 +354,47 @@ def test_mtp_verify_routes_align_with_a_prefill_of_the_same_tokens(
         assert _route_disagreement(verify[:n_in], ref[:n_in]) <= 0.05
         assert aligned <= 0.1
         assert shifted >= 0.4, "routes must be position-specific for this check"
+    finally:
+        engine.close()
+
+
+def test_token_graph_prefill_routes_match_an_eager_prefill(tmp_path, monkeypatch):
+    """MiniMax-M3 replays a prefill of up to the largest token-graph bucket and
+    runs a longer one eagerly. Two prompts replayed in one padded step must
+    export the routes the eager prefill computes for the same tokens."""
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "256,512")
+    # As the MiniMax-M3 recipe serves it: no asm kernel takes 128-token pages.
+    monkeypatch.setenv("ATOM_FORCE_ATTN_TRITON", "1")
+    engine = _tp_engine(
+        tmp_path,
+        write_model=_write_tiny_minimax_m3,
+        tensor_parallel_size=1,
+        trust_remote_code=True,
+        block_size=128,
+        kv_cache_dtype="fp8",
+        enable_prefix_caching=False,
+        cudagraph_mode="TR_HYBRID",
+        level=3,
+        max_model_len=1024,
+        max_num_batched_tokens=1024,
+    )
+    try:
+        rng = np.random.default_rng(0)
+        long_a, long_b = rng.integers(100, 50000, (2, 700)).tolist()
+        params = _greedy()
+        short, _ = _generate_tracked(engine, [long_a[:300], long_b[:130]], params)
+        for out, long in zip(short, (long_a, long_b)):
+            n_in = out["num_tokens_input"]
+            routes = np.asarray(out["routed_experts"])
+            assert routes.shape == (n_in + _MAX_NEW - 1, _M3_NUM_LAYERS, _TOP_K)
+            assert (routes[:, 0] == -1).all(), "the dense layer routes nothing"
+            assert routes[:, 1:].min() >= 0 and routes[:, 1:].max() < _NUM_EXPERTS
+
+            (eager,), _ = _generate_tracked(engine, [long], params)
+            replayed = routes[:n_in, 1:]
+            reference = np.asarray(eager["routed_experts"])[: n_in + 1, 1:]
+            assert _route_disagreement(replayed, reference[:-1]) <= 0.05
+            shifted = _route_disagreement(replayed, reference[1:])
+            assert shifted >= 0.4, "routes must be position-specific for this check"
     finally:
         engine.close()

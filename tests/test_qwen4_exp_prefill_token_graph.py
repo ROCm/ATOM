@@ -71,6 +71,7 @@ def _builder(m, config=None, mrope=False):
         forward_vars={
             "positions": SimpleNamespace(gpu=torch.arange(1, BUDGET + 1)),
             "input_ids": SimpleNamespace(gpu=torch.arange(1, BUDGET + 1)),
+            "slot_mapping": SimpleNamespace(gpu=torch.arange(1, BUDGET + 1)),
         },
         use_mrope=mrope,
     )
@@ -110,6 +111,9 @@ def test_a_bucket_records_on_a_dummy_prefill_of_its_height(m, tokens):
     assert context.positions.shape == (tokens,) and not context.positions.any()
     assert not var["input_ids"].gpu[:tokens].any()
     assert var["input_ids"].gpu[tokens:].all()
+    slots = attn_metadata.slot_mapping
+    assert slots.data_ptr() == var["slot_mapping"].gpu.data_ptr()
+    assert slots.shape == (tokens,) and bool((slots == -1).all())
 
 
 def test_an_mrope_model_records_on_its_position_plane(m):
