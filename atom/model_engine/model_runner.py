@@ -68,6 +68,7 @@ from atom.kv_transfer.disaggregation import (
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
+from atom.model_engine import pp_prefill_graphs
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -1036,9 +1037,8 @@ class ModelRunner:
     # last forwards, the oldest first.
     _fv_begun: "deque[torch.cuda.Event] | tuple[()]" = ()
     # ATOM_PP_PREFILL_GRAPHS: the forward_vars slot the prefill token graphs read
-    # (`_init_forward_vars_ring`), and whether this forward replays them.
+    # (`_init_forward_vars_ring`).
     _pp_graph_slot: int | None = None
-    _pp_graph_step: bool = False
     _fv_turn: int = 0
     _enforce_eager: bool = False
     graphs_off: bool = False
@@ -2228,38 +2228,26 @@ class ModelRunner:
         event.record()
         return owner, groups
 
-    def _advance_forward_vars(self, batch: ScheduledBatch | None = None):
+    def _advance_forward_vars(self, batch: ScheduledBatch | None = None) -> bool:
         """Rotate to the next in-flight slot before any buffer is written.
 
         Dummy forwards use the same staging buffers as real forwards, so they
         participate in the ring too. No-op when the ring has a single slot.
         A ``batch`` that replays the prefill token graphs
-        (`_replays_pp_prefill_graph`) takes their slot instead.
+        (`pp_prefill_graphs.replays`) takes their slot instead; returns whether
+        it does.
         """
         if len(self._fv_ring) == 1:
-            return
-        self._pp_graph_step = batch is not None and self._replays_pp_prefill_graph(
-            batch
-        )
-        if self._pp_graph_step:
+            return False
+        replays = batch is not None and pp_prefill_graphs.replays(self, batch)
+        if replays:
             self._fv_idx = self._pp_graph_slot
         else:
             # The other slots in turn, whichever forwards replayed in between.
             self._fv_turn = (self._fv_turn + 1) % self._fv_turns
             self._fv_idx = self._fv_turn
         self._select_forward_vars()
-
-    def _replays_pp_prefill_graph(self, batch: ScheduledBatch) -> bool:
-        """Whether ``batch`` replays the prefill token graphs a pipeline stage
-        recorded (ATOM_PP_PREFILL_GRAPHS): a prefill-only pass a bucket holds,
-        the same answer on every stage, as each records the same buckets."""
-        return (
-            self._pp_graph_slot is not None
-            and batch.has_prefill
-            and not batch.is_mixed
-            and not batch.is_dummy_run
-            and TokenGraph.bucket(batch.total_tokens_num, "prefill") is not None
-        )
+        return replays
 
     def _select_forward_vars(self):
         """Make slot ``_fv_idx`` the one this forward stages into."""
@@ -3692,7 +3680,7 @@ class ModelRunner:
         return temperatures, top_ks, top_ps, all_greedy, needs_independent_noise
 
     @_profile_runner_stage
-    def prepare_model(self, batch: ScheduledBatch):
+    def prepare_model(self, batch: ScheduledBatch, replays: bool = False):
         shrunk_q = self._dspark_apply_q_bucket(batch)
         # The step's shape, settled once. Here rather than in prepare_inputs
         # because DSpark under DP needs the reduced query length BEFORE
@@ -3703,8 +3691,9 @@ class ModelRunner:
             batch=batch,
             dp_size=dp_size,
             dp_group=get_dp_group().cpu_group if dp_size > 1 else None,
-            # A pipeline stage's prefill graphs replay under --enforce-eager.
-            enforce_eager=self.graphs_off and not self._pp_graph_step,
+            # A pipeline stage's prefill graphs replay under --enforce-eager
+            # (``replays``: `_advance_forward_vars` staged this step for them).
+            enforce_eager=self.graphs_off and not replays,
             step_needs_eager=self.attn_metadata_builder.step_needs_eager(batch),
             capture_sizes=self.capture_sizes_np,
             is_block_drafter=(
@@ -4844,7 +4833,7 @@ class ModelRunner:
         # buffers. Excluding them here leaves no event between a dummy and the
         # following real forward, allowing that real forward's CPU writes to
         # race the dummy's still-pending H2D copies.
-        self._advance_forward_vars(batch)
+        replays = self._advance_forward_vars(batch)
         self._gate_staging_reuse()
         (
             input_ids,
@@ -4853,7 +4842,7 @@ class ModelRunner:
             top_ps,
             all_greedy,
             needs_independent_noise,
-        ) = self.prepare_model(batch)
+        ) = self.prepare_model(batch, replays)
         self._mark_staging_h2d_enqueued()
         prepare_token_constraints(
             self, batch, get_forward_context().spec_decode_metadata
@@ -5895,58 +5884,12 @@ class ModelRunner:
         Rollout recapture repeats this pass: sleep may release both serving KV
         and its free allocator cache, so the earlier priming cannot be reused.
         A pipeline stage, eager, then records its prefill graphs
-        (ATOM_PP_PREFILL_GRAPHS, `_record_pp_prefill_graphs`).
+        (ATOM_PP_PREFILL_GRAPHS, `pp_prefill_graphs.record`).
         """
         primed = warmup_mixed_cache(self)
         if self._pp_graph_slot is not None:
-            self._record_pp_prefill_graphs(primed)
+            pp_prefill_graphs.record(self, primed)
         return primed
-
-    @torch.inference_mode()
-    def _record_pp_prefill_graphs(self, cache_primed: bool) -> None:
-        """Record the prefill token graphs (`_record_prefill_graphs`) on their
-        forward_vars slot, as `capture_cudagraph` does with no decode buckets,
-        the same buckets on every stage."""
-        if not (
-            self._pp_ipc
-            and self.attn_metadata_builder.prefill_token_graph_sizes is not None
-        ):
-            # The one setup measured (accuracy and the KV reserve): a builder that
-            # declares no buckets records graphs the budget leaves out
-            # (`_prefill_token_graph_overhead`), and the NCCL boundary sends a
-            # replay's outputs by another path.
-            raise RuntimeError(
-                "ATOM_PP_PREFILL_GRAPHS serves Kimi-K3.1 over the PP IPC boundary "
-                "(ATOM_PP_IPC_K3=1, one rank a stage) alone"
-            )
-        turn = self._fv_idx
-        self._fv_idx = self._pp_graph_slot
-        self._select_forward_vars()
-        try:
-            # What the dummy steps stage writes no KV (`blank_cache_write_targets`).
-            self.h2d_owner.begin()
-            self.attn_metadata_builder.blank_cache_write_targets()
-            self.h2d_owner.finish()
-            # No GC during capture: a finalizer's hipModuleUnload aborts it.
-            gc.collect()
-            gc.disable()
-            try:
-                with retain_eager_cache(cache_primed), graph_capture():
-                    self._record_prefill_graphs()
-            finally:
-                gc.enable()
-            self.attn_metadata_builder.reset_cache_after_capture()
-        finally:
-            self._fv_idx = turn
-            self._select_forward_vars()
-        # Every stage pads a pass to the same bucket, or none: what one sends,
-        # the next one replays.
-        pp = get_pp_group()
-        every = [None] * pp.world_size
-        sizes = TokenGraph.captured_sizes("prefill")
-        torch.distributed.all_gather_object(every, sizes, group=pp.cpu_group)
-        if len(set(every)) > 1:
-            raise RuntimeError(f"PP stages recorded unequal prefill buckets: {every}")
 
     def _records_prefill_graphs(self) -> bool:
         """Whether this instance records what a prefill replays: not a decode

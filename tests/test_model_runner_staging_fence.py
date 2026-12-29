@@ -20,20 +20,26 @@ MODEL_RUNNER = Path(__file__).resolve().parents[1] / "atom/model_engine/model_ru
 EAGLE_PROPOSER = (
     Path(__file__).resolve().parents[1] / "atom/spec_decode/eagle_proposer.py"
 )
+PP_GRAPHS = (
+    Path(__file__).resolve().parents[1] / "atom/model_engine/pp_prefill_graphs.py"
+)
 
 
 def _method(
     name: str,
     *,
     path: Path = MODEL_RUNNER,
-    class_name: str = "ModelRunner",
+    class_name: str | None = "ModelRunner",
 ) -> ast.FunctionDef:
+    """``class_name``'s method ``name``, or the module's function with None."""
     module = ast.parse(path.read_text())
-    owner = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.ClassDef) and node.name == class_name
-    )
+    owner = module
+    if class_name is not None:
+        owner = next(
+            node
+            for node in module.body
+            if isinstance(node, ast.ClassDef) and node.name == class_name
+        )
     return next(
         node
         for node in owner.body
@@ -183,11 +189,16 @@ def test_late_draft_uploads_are_staged_by_prepare_model():
     assert not _attribute_calls(compute_draft_kv, "anchors_to_gpu")
 
 
-def _function(name: str, **names):
-    """The method as a function, `names` standing for the module's."""
-    method = _method(name)
+def _function(name: str, *, path: Path = MODEL_RUNNER, **names):
+    """The ModelRunner method, or with ``path`` that module's function, as a
+    function, `names` standing for the module's."""
+    method = _method(
+        name, path=path, class_name="ModelRunner" if path == MODEL_RUNNER else None
+    )
     method.decorator_list = []
-    exec(compile(ast.Module([method], []), str(MODEL_RUNNER), "exec"), names)
+    exec(  # noqa: S102 - checked-in production bodies
+        compile(ast.Module([method], []), str(path), "exec"), names
+    )
     return names[name]
 
 
@@ -300,11 +311,30 @@ def test_a_replaying_pass_stages_into_the_graph_slot_the_rest_in_turn():
     assert (len(runner._fv_ring), runner._pp_graph_slot) == (4, 3)
     picked = []
     runner._select_forward_vars = lambda: picked.append(runner._fv_idx)
-    runner._replays_pp_prefill_graph = lambda replays: replays
-    advance = _function("_advance_forward_vars", ScheduledBatch=object)
-    for replays in (False, True, True, False, False, True, False, False):
-        advance(runner, replays)
+    steps = (False, True, True, False, False, True, False, False)
+    advance = _function(
+        "_advance_forward_vars",
+        ScheduledBatch=object,
+        pp_prefill_graphs=SimpleNamespace(replays=lambda runner, replays: replays),
+    )
+    assert [advance(runner, replays) for replays in steps] == list(steps)
     assert picked == [1, 3, 3, 2, 0, 3, 1, 2]
+
+
+def test_forward_runs_a_step_as_the_slot_it_staged_in():
+    """`forward` hands its batch to `_advance_forward_vars` and the answer,
+    whether the step replays the prefill graphs, to `prepare_model`, which turns
+    them on for that step alone."""
+    forward = _method("forward")
+    (advance,) = _attribute_calls(forward, "_advance_forward_vars")
+    (prepare,) = _attribute_calls(forward, "prepare_model")
+    (answer,) = [
+        node.targets[0].id
+        for node in ast.walk(forward)
+        if isinstance(node, ast.Assign) and node.value is advance
+    ]
+    assert [ast.unparse(arg) for arg in advance.args] == ["batch"]
+    assert [ast.unparse(arg) for arg in prepare.args] == ["batch", answer]
 
 
 @pytest.mark.parametrize(
@@ -319,7 +349,7 @@ def test_a_replaying_pass_stages_into_the_graph_slot_the_rest_in_turn():
     ],
 )
 def test_a_stage_picks_the_graph_slot_on_the_steps_that_replay(tokens, mixed, dummy):
-    """`_replays_pp_prefill_graph` stages a forward in the graphs' slot exactly
+    """`pp_prefill_graphs.replays` stages a forward in the graphs' slot exactly
     where `ForwardMode.decide`, given the graphs (`prepare_model` passes
     enforce_eager off then), replays a prefill bucket: a prefill-only pass that
     fits one. A mixed step or a dummy one stays in the eager slots."""
@@ -348,7 +378,7 @@ def test_a_stage_picks_the_graph_slot_on_the_steps_that_replay(tokens, mixed, du
         "captured_sizes",
         staticmethod(lambda phase=None: buckets if phase == "prefill" else ()),
     ):
-        replays = _function("_replays_pp_prefill_graph", TokenGraph=TokenGraph)(
+        replays = _function("replays", path=PP_GRAPHS, TokenGraph=TokenGraph)(
             SimpleNamespace(_pp_graph_slot=7), batch
         )
         mode = ForwardMode.decide(
@@ -384,8 +414,10 @@ def test_the_graph_slot_is_gated_on_its_uploads_alone():
     assert recorded == [0, 1]
 
 
-def _recording_stage(sizes_here, sizes_everywhere, *, ipc=True, declared=(256,)):
-    """`_record_pp_prefill_graphs` on a stage whose recording records nothing,
+def _recording_stage(
+    sizes_here, sizes_everywhere, *, ipc=True, declared=(256,), weight_sync=False
+):
+    """`pp_prefill_graphs.record` on a stage whose recording records nothing,
     the buckets ``sizes_here`` here and ``sizes_everywhere`` on the stages."""
     import contextlib
 
@@ -396,6 +428,7 @@ def _recording_stage(sizes_here, sizes_everywhere, *, ipc=True, declared=(256,))
         reset_cache_after_capture=lambda: log.append("reset"),
     )
     runner = SimpleNamespace(
+        config=SimpleNamespace(weight_sync_runner=weight_sync),
         _pp_ipc=ipc,
         attn_metadata_builder=builder,
         _fv_idx=1,
@@ -409,7 +442,8 @@ def _recording_stage(sizes_here, sizes_everywhere, *, ipc=True, declared=(256,))
         out[:] = [sizes, *sizes_everywhere]
 
     fn = _function(
-        "_record_pp_prefill_graphs",
+        "record",
+        path=PP_GRAPHS,
         gc=SimpleNamespace(
             collect=lambda: None, disable=lambda: None, enable=lambda: None
         ),
@@ -444,6 +478,15 @@ def test_the_switch_refuses_a_setup_it_was_not_measured_on(ipc, declared):
     graphs the KV budget leaves out): the server does not start."""
     _, log, record = _recording_stage((256,), [(256,)], ipc=ipc, declared=declared)
     with pytest.raises(RuntimeError, match="serves Kimi-K3.1"):
+        record()
+    assert not log
+
+
+def test_the_switch_refuses_a_weight_sync_runner():
+    """Rollout sleep frees the weights and the KV pool the graphs read, and its
+    release and recapture skip an --enforce-eager runner."""
+    _, log, record = _recording_stage((256,), [(256,)], weight_sync=True)
+    with pytest.raises(RuntimeError, match="weight-sync"):
         record()
     assert not log
 

@@ -997,7 +997,7 @@ def _middle_chunk_runner(runner_mod, processor, monkeypatch):
     ):
         setattr(runner, name, lambda *a: None)
     runner._record_kv_cache_ready = lambda batch: None
-    runner.prepare_model = lambda batch: (None,) * 6
+    runner.prepare_model = lambda batch, *_: (None,) * 6
     runner.run_model = lambda input_ids, batch: None
     monkeypatch.setattr(runner_mod, "prepare_token_constraints", lambda *a: None)
     monkeypatch.setattr(

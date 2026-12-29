@@ -119,8 +119,9 @@ def test_bank_publishes_prefill_spans_and_restores_live_owner(monkeypatch, slots
         live_owner.finish()
 
 
+@pytest.mark.parametrize("replays", [False, True])
 @pytest.mark.parametrize("spec", [0, 1])
-def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
+def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec, replays):
     from atom.model_engine import model_runner
 
     batch = make_batch(num_spec_step=spec)
@@ -133,7 +134,13 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
         max_seqlen_q=spec + 1,
         decode_ubatch_slices=None,
     )
-    monkeypatch.setattr(model_runner.ForwardMode, "decide", lambda **kwargs: mode)
+    eager = []
+
+    def decide(**kwargs):
+        eager.append(kwargs["enforce_eager"])
+        return mode
+
+    monkeypatch.setattr(model_runner.ForwardMode, "decide", decide)
     runner.config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=1),
         enable_tbo=False,
@@ -148,7 +155,6 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
     runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
     runner.enforce_eager = True
     runner.graphs_off = True
-    runner._pp_graph_step = False
     runner.capture_sizes_np = np.array([], dtype=np.int32)
     runner.running_tokens_per_dp_rank = None
     runner.tbo_decode_graphs = False
@@ -191,8 +197,10 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
     runner.tokenID_processor = processor
     runner.prepare_inputs = inputs
     runner.h2d_owner.begin()
-    model_runner.ModelRunner.prepare_model(runner, batch)
+    model_runner.ModelRunner.prepare_model(runner, batch, replays)
     assert calls == ["tokens", "attention"]
+    # An eager runner's step that replays a pipeline stage's prefill graphs.
+    assert eager == [not replays]
     ids = runner.forward_vars["batch_id_per_q_token"].gpu[
         : batch.total_tokens_num_decode
     ]

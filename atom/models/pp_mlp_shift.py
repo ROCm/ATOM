@@ -107,7 +107,10 @@ def check_pp_mlp_shift(config) -> None:
     elif split:
         reason = f"it needs one GPU a pipeline stage, not {split}"
     elif not config.enforce_eager:
-        reason = "it needs --enforce-eager, pipeline stages replay no recorded graph"
+        reason = (
+            "it needs --enforce-eager, pipeline stages replay no recorded graph "
+            "(but the prefill graphs of ATOM_PP_PREFILL_GRAPHS)"
+        )
     if reason is not None:
         raise ValueError(f"ATOM_PP_MLP_SHIFT={value!r}: {reason}")
 

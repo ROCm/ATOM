@@ -288,7 +288,7 @@ def _producer_runner(mod, monkeypatch, stream, log, *, proposes):
         "_record_forward_vars_event",
     ):
         setattr(runner, name, lambda *_: None)
-    runner.prepare_model = lambda batch: (None, None, None, None, True, False)
+    runner.prepare_model = lambda batch, *_: (None, None, None, None, True, False)
 
     def run_model(_input_ids, batch):
         log.append(("launch", batch.req_ids[0]))

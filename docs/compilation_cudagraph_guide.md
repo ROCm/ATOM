@@ -239,7 +239,7 @@ Key decisions:
 - **Prefill**: Always eager (variable sequence lengths make CUDA graphs impractical).
 - **Decode with bs <= max captured size**: Replay the pre-captured graph.
 - **Decode with bs > max captured size**: Fall back to eager execution.
-- **enforce_eager=True**: Always eager, regardless of batch size.
+- **enforce_eager=True**: Always eager, regardless of batch size (but a pipeline stage's prefill graphs under `ATOM_PP_PREFILL_GRAPHS`).
 
 ## Piecewise compilation
 
