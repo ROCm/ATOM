@@ -369,6 +369,17 @@
     "_baseline_note": "FP4 M3 tp8. GSM8K 5-shot chat (apply_chat_template + fewshot_as_multiturn, num_concurrent=32, max_gen_toks=16384)"
   },
   {
+    "model_name": "MiniMax-M3-MXFP8",
+    "model_path": "MiniMaxAI/MiniMax-M3-MXFP8",
+    "extraArgs": "--kv_cache_dtype fp8 -tp 8 --trust-remote-code --gpu-memory-utilization 0.8 --block-size 128 --max-model-len 32768 --max-num-seqs 128 --max-num-batched-tokens 32768 --no-enable_prefix_caching",
+    "client_command": "lm_eval --model local-chat-completions --apply_chat_template --fewshot_as_multiturn --model_args model=${MODEL_PATH},base_url=http://localhost:8000/v1/chat/completions,num_concurrent=32,max_retries=3,max_gen_toks=16384,tokenized_requests=False,trust_remote_code=True --tasks gsm8k --num_fewshot 5 --output_path ${OUTPUT_PATH}",
+    "env_vars": "AITER_QUICK_REDUCE_QUANTIZATION=INT4\nATOM_FORCE_ATTN_TRITON=1\nAITER_QUICK_REDUCE_CAST_BF16_TO_FP16=0",
+    "runner": "linux-atom-do-mi350x-8",
+    "test_level": "nightly",
+    "accuracy_threshold": 0.93,
+    "_baseline_note": "Trace host for the m3-mxfp8 perf-trace cell (ROCm/ATOM perf-trace PR); same eval as MiniMax-M3-MXFP4, no baseline recorded yet."
+  },
+  {
     "model_name": "MiniMax-M3-MXFP4 Eagle3",
     "model_path": "amd/MiniMax-M3-MXFP4",
     "extraArgs": "--kv_cache_dtype fp8 -tp 8 --trust-remote-code --gpu-memory-utilization 0.8 --block-size 128 --max-model-len 32768 --max-num-seqs 256 --max-num-batched-tokens 32768 --no-enable_prefix_caching --method eagle3 --draft-model Inferact/MiniMax-M3-EAGLE3 --num-speculative-tokens 3",
