@@ -1085,11 +1085,7 @@ class ScheduledBatchOutput:
 
 def _log_preemption(seq: Sequence, total: int, num_waiting: int) -> None:
     """Say that a request gave its KV back; the first 16, then every 100th.
-
-    No other log line names it. On a P/D decode engine the context is then
-    prefilled again on the decode side, less what the prefix cache still holds
-    or an offload tier loads.
-    """
+    No other log line names it."""
     if total > 16 and total % 100:
         return
     logger.warning(
