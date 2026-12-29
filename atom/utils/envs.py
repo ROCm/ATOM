@@ -91,14 +91,29 @@ def _runs_on_gfx950() -> bool:
         return False
 
 
+# The hardware queues HIP spreads a process's streams over by default.
+HIP_DEFAULT_HW_QUEUES = 4
+
+
+def gpu_max_hw_queues() -> int:
+    """The launcher's GPU_MAX_HW_QUEUES, or HIP's default when it is unset. A
+    value that is not all digits counts as 0, which is what HIP's `atoi` makes
+    of a blank one or a word: every stream then shares one queue."""
+    raw = os.getenv("GPU_MAX_HW_QUEUES")
+    if raw is None:
+        return HIP_DEFAULT_HW_QUEUES
+    raw = raw.strip()
+    return int(raw) if raw.isdigit() else 0
+
+
 def _graph_side_streams_default() -> str:
-    # Off where HIP's pool has more than four hardware queues (HIP's default
-    # is four) on MI355X: there the fifth queue is the first on the launch
-    # queue's command processor pipe (queue ids four apart), and a graph branch
-    # HIP binds to it runs several times slower (`graph_records_single_stream`).
+    # Off where HIP's pool has more than its default four hardware queues on
+    # MI355X: there the fifth queue is the first on the launch queue's command
+    # processor pipe (queue ids four apart), and a graph branch HIP binds to it
+    # runs several times slower (`graph_records_single_stream`).
     # Measured on gfx950 only, so other generations keep their side streams.
-    raw = os.getenv("GPU_MAX_HW_QUEUES", "").strip()
-    return "0" if raw.isdigit() and int(raw) > 4 and _runs_on_gfx950() else "1"
+    many = gpu_max_hw_queues() > HIP_DEFAULT_HW_QUEUES
+    return "0" if many and _runs_on_gfx950() else "1"
 
 
 def _strict_flag_env(name: str, default: bool) -> bool:
