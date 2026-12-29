@@ -150,7 +150,7 @@ def _producer(scores, packed, cache, step, width):
     return _select(plane, lengths, ids), CandidateBlocks(ids, table, lengths, 8)
 
 
-def _rx(q, w, units, bound, workspace, lib=None):
+def _rx(q, w, units, bound, workspace, lib=None, scorer=None):
     from aiter.ops.opus.pa_mqa_logits_mxfp4 import (
         PREFILL,
         _mqa_logits_mxfp4_launch,
@@ -159,44 +159,50 @@ def _rx(q, w, units, bound, workspace, lib=None):
 
     n = len(w)
     scores = workspace.logits(n, 16384)
-    # Split a 256-tile candidate walk into a full resident grid. Past
-    # 128 rows the shallower TDM ring leaves room for more waves.
-    parts = 24 if n <= 256 else 16 if n <= 320 else 8
-    cfg = mqa_logits_mxfp4_config(
-        w.device,
-        heads=32,
-        page_size=8,
-        max_rows=n,
-        max_seqs=n,
-        max_qlen=1,
-        max_seq_len=16384,
-        _instance="h32g_r1w1s3L",
-        _mode="prefill",
-    )
-    _mqa_logits_mxfp4_launch(
-        q[0].squeeze(1),
-        q[1].squeeze(1),
-        units.values,
-        units.scales,
-        w,
-        bound.table,
-        workspace.row_starts(n),
-        bound.context,
-        cfg._empty_i32,
-        scores,
-        cfg._empty_i32,
-        n,
-        n,
-        cfg._instance.id,
-        PREFILL,
-        1.0 / 64,
-        cfg._tpb_shift,
-        1,
-        parts,
-        n * parts,
-    )
+    # Split a 256-tile candidate walk across a resident grid. Keep
+    # the stock OPUS launch as the fallback when headers are absent.
+    if scorer is not None:
+        parts = min(24, 4096 // n) if n <= 320 else 8
+        ix_native.score(
+            scorer, q, w, units, bound.table, bound.context, scores, parts=parts
+        )
+    else:
+        parts = 24 if n <= 256 else 16 if n <= 320 else 8
+        cfg = mqa_logits_mxfp4_config(
+            w.device,
+            heads=32,
+            page_size=8,
+            max_rows=n,
+            max_seqs=n,
+            max_qlen=1,
+            max_seq_len=16384,
+            _instance="h32g_r1w1s3L",
+            _mode="prefill",
+        )
+        _mqa_logits_mxfp4_launch(
+            q[0].squeeze(1),
+            q[1].squeeze(1),
+            units.values,
+            units.scales,
+            w,
+            bound.table,
+            workspace.row_starts(n),
+            bound.context,
+            cfg._empty_i32,
+            scores,
+            cfg._empty_i32,
+            n,
+            n,
+            cfg._instance.id,
+            PREFILL,
+            1.0 / 64,
+            cfg._tpb_shift,
+            1,
+            parts,
+            n * parts,
+        )
     if lib is not None:
-        return ix_native.select(lib, scores, bound.context, bound.ids)[0]
+        return ix_native.select(lib, scores, bound.context, bound.ids)
     return _select(scores, bound.context, bound.ids)
 
 
@@ -213,6 +219,7 @@ def _wq(layer, x, scale, n):
         and scale.is_contiguous()
         and scale.dtype == torch.float8_e8m0fnu
         and layer.weight.shape == (4096, 1280)
+        and layer.weight.device == layer.weight_scale.device == scale.device == x.device
         and layer.weight.dtype == x.dtype
         and layer.weight.is_contiguous()
         and layer.weight_scale.shape == (128, 40)
@@ -264,6 +271,13 @@ class HybridIndexer:
         self.rows = rows
         self.staged = engram
         self.lib = ix_native.load() if self.use_native else None
+        self.scorer = None
+        if (
+            self.lib is not None
+            and rows > 128
+            and os.getenv("ATOM_GFX1250_IX_SCORE", "1") == "1"
+        ):
+            self.scorer = ix_native.load_score()
         self.pair = None
         if (
             rows > _MAX_FUSED_PROJECT_ROWS
@@ -291,6 +305,8 @@ class HybridIndexer:
             or abs(ix.weights_scale - 1 / 64) > 1e-12
             or hidden.shape != (1, n, 5120)
             or hidden.dtype != torch.bfloat16
+            or hidden.device != ix.weights_proj.weight.device
+            or getattr(ix.weights_proj, "bias", None) is not None
             or not hidden.is_contiguous()
             or not ix.weights_proj.weight.is_contiguous()
             or ix.weights_proj.weight.shape != (32, 5120)
@@ -301,6 +317,8 @@ class HybridIndexer:
             or step.block_tables.ndim != 2
             or step.block_tables.stride(1) != 1
             or step.block_tables.dtype != torch.int32
+            or step.block_tables.stride(0) >= 2**31
+            or step.block_tables.device != hidden.device
             or not step.visible[spec.ratio].is_contiguous()
             or step.visible[spec.ratio].numel() != n
             or units.values.shape[1:] != (8, 64)
@@ -346,7 +364,6 @@ class HybridIndexer:
             if (
                 self.pair is not None
                 and ix.fuse_weights_proj
-                and getattr(ix.weights_proj, "bias", None) is None
                 and cs is not None
                 and cs.ndim == 2
                 and cs.shape[1] == 64
@@ -373,6 +390,21 @@ class HybridIndexer:
                     query.view(n, 32, 128), rope, pos, layout=NATURAL
                 )
         lib = self.lib
+        scorer = self.scorer
+        if (
+            not all(
+                t.is_contiguous() and t.device == w.device
+                for t in (*q, w, units.values, units.scales)
+            )
+            or w.dtype != torch.bfloat16
+            or w.shape != (n, 32)
+            or q[0].dtype != torch.uint8
+            or q[1].dtype != torch.uint8
+            or q[0].numel() != n * 32 * 64
+            or q[1].numel() != n * 32 * 4
+            or not units.values.shape[0]
+        ):
+            scorer = None
         ws = cache.workspace
         if (
             spec.candidate_source is not None
@@ -386,9 +418,7 @@ class HybridIndexer:
                 bound.table.shape == (n, 2048)
                 and bound.table.is_contiguous()
                 and bound.table.dtype == torch.int32
-                and bound.context.is_contiguous()
-                and bound.context.shape == (n,)
-                and bound.context.dtype == torch.int32
+                and _i32(bound.context, n, w.device)
                 and bound.ids.shape == (n, 2048)
                 and bound.ids.is_contiguous()
                 and bound.ids.dtype == torch.int32
@@ -398,7 +428,7 @@ class HybridIndexer:
                 == bound.table.device
                 == w.device
             ):
-                ix._publish(_rx(q, w, units, bound, ws, lib), None, step)
+                ix._publish(_rx(q, w, units, bound, ws, lib, scorer), None, step)
                 return True
         producer = spec.produces_candidates and spec.ratio == 1
         full = (
@@ -430,33 +460,55 @@ class HybridIndexer:
                     ix.score(q, w, cache, step)
                     return True
                 width = step.block_tables.size(1) * 128 // spec.ratio
-                cfg = mqa_logits_mxfp4_config(
-                    w.device,
-                    heads=32,
-                    page_size=8,
-                    pages_per_block=16 // spec.ratio,
-                    max_rows=n,
-                    max_seqs=step.cu_seqlens_q.numel() - 1,
-                    max_qlen=step.max_q_len,
-                    max_seq_len=width,
-                )
                 scores = ws.packed_logits()
-                mqa_logits_mxfp4(
-                    q[0].squeeze(1),
-                    q[1].squeeze(1),
-                    units.values,
-                    units.scales,
-                    w,
-                    step.block_tables,
-                    step.cu_seqlens_q,
-                    packed.visible,
-                    cfg=cfg,
-                    weight_scale=1.0 / 64,
-                    out=scores,
-                    out_offsets=packed.offsets,
-                )
+                cu = step.cu_seqlens_q
+                if (
+                    scorer is not None
+                    and step.max_q_len == 6
+                    and 1 < cu.numel() <= 65
+                    and _i32(cu, cu.numel(), w.device)
+                    and step.block_tables.device == w.device
+                    and step.block_tables.shape[0] >= cu.numel() - 1
+                ):
+                    ix_native.score(
+                        scorer,
+                        q,
+                        w,
+                        units,
+                        step.block_tables,
+                        packed.visible,
+                        scores,
+                        offsets=packed.offsets,
+                        cu=cu,
+                        shift=int(spec.ratio == 1),
+                    )
+                else:
+                    cfg = mqa_logits_mxfp4_config(
+                        w.device,
+                        heads=32,
+                        page_size=8,
+                        pages_per_block=16 // spec.ratio,
+                        max_rows=n,
+                        max_seqs=step.cu_seqlens_q.numel() - 1,
+                        max_qlen=step.max_q_len,
+                        max_seq_len=width,
+                    )
+                    mqa_logits_mxfp4(
+                        q[0].squeeze(1),
+                        q[1].squeeze(1),
+                        units.values,
+                        units.scales,
+                        w,
+                        step.block_tables,
+                        step.cu_seqlens_q,
+                        packed.visible,
+                        cfg=cfg,
+                        weight_scale=1.0 / 64,
+                        out=scores,
+                        out_offsets=packed.offsets,
+                    )
                 if full:
-                    selected, _ = ix_native.select(
+                    selected = ix_native.select(
                         lib, scores, packed.visible, offsets=packed.offsets
                     )
                     ix._publish(selected, None, step)
@@ -464,14 +516,8 @@ class HybridIndexer:
                 if lib is None:
                     selected, bound = _producer(scores, packed, cache, step, width)
                 else:
-                    ids = ix_native.blocks(lib, scores, packed, ws.packed_maxima())
-                    selected, bound = ix_native.select(
-                        lib,
-                        scores,
-                        packed.visible,
-                        ids,
-                        offsets=packed.offsets,
-                        step=step,
+                    selected, bound = ix_native.produce(
+                        lib, scores, packed, step, ws.packed_maxima()
                     )
                 ix._publish(selected, bound.ids, step)
                 step.candidate_blocks[spec.layer_id] = bound

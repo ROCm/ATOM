@@ -144,36 +144,64 @@ __device__ __forceinline__ void rescue(const U *x, int n, U *h, U *wave, U *res,
     }
 }
 
+// Rank the boundary bin using the entire ordered float and the actual
+// column as a tie-breaker. This also handles the saturated bins near
+// zero and infinity without re-reading the original row. Both arrays
+// are zero-padded. Every live ordered float has a nonzero key.
+__device__ __forceinline__ void boundary_rank(U *vals, U *idx, U *res, U rank, U count) {
+    const int l = threadIdx.x % 32, w = threadIdx.x / 32;
+    __syncthreads();
+    U v0 = vals[l], v1 = vals[l + 32], i0 = idx[l], i1 = idx[l + 32];
+#pragma unroll
+    for (int j = 0; j < 64; j += 32) {
+        int p = j + w;
+        U v = vals[p], i = idx[p];
+        U greater = __popc(__builtin_amdgcn_ballot_w32(v0 > v || (v0 == v && i0 < i))) +
+                    __popc(__builtin_amdgcn_ballot_w32(v1 > v || (v1 == v && i1 < i)));
+        if (!l && p < count && greater + 1 == rank) {
+            res[0] = v;
+            res[1] = i;
+        }
+    }
+    __syncthreads();
+}
 // In producer mode ids are ascending and the last block is pinned.
 // This makes the only partial block the last one in the compact plane.
 // Emit PAGE bindings while reading those eight-key blocks. Consumers
 // instead have a dense plane of scores already in the same order.
 struct Selection {
     const U *x;
-    const int *ends, *cands, *starts, *batch, *pages;
+    const int *ends;
+    int *cands;
+    const int *starts, *batch, *pages;
     int *out, *table, *lengths;
     int stride;
+    const int *block_starts;
+    float *maxima;
 };
-template <int N, int L, int B, bool Plain> __device__ __forceinline__ void quick(Selection m) {
+template <int N, int L, int B, bool Plain, bool Bind>
+__device__ __forceinline__ void quick(Selection m, U *hist, U *wave, U *res, U *vals, U *win,
+                                      int *ids, V *cache) {
     auto x = m.x;
     auto ends = m.ends;
     auto cands = m.cands;
     auto out = m.out;
-    const bool bind = !Plain && m.table != nullptr;
+    constexpr bool bind = Bind;
 
     int row = blockIdx.x, t = threadIdx.x, l = t % 32, w = t / 32;
     constexpr int W = N / 32;
     x += (Plain || bind) ? m.starts[row] : row * 16384;
     out += row * 512;
-    if constexpr (!Plain) {
+    if constexpr (Bind) {
+        cands = ids;
+    } else if constexpr (!Plain) {
         cands += row * 2048;
     }
     const int end = ends[row];
     const int n = bind ? min(end, 16384 - ((-end) & 7)) : end;
-    __shared__ int ids[Plain ? 1 : 2048];
-    __shared__ U hist[B], wave[32], res[4], vals[64], win[512];
+
     constexpr int F = L / 4;
-    __shared__ V cache[Plain ? 1 : N * (F + 1)];
+
     V v[F];
     if constexpr (Plain) {
 #pragma unroll
@@ -187,7 +215,7 @@ template <int N, int L, int B, bool Plain> __device__ __forceinline__ void quick
         for (int j = 0; j < 2048 / N; j++) {
             int slot = j * N + t;
             int bid = cands[slot];
-            ids[slot] = bid;
+
             bool live = req >= 0 && bid >= 0;
             int page = live ? m.pages[req * m.stride + bid / 16] : 0;
             m.table[row * 2048 + slot] = live ? page * 16 + bid % 16 : 0;
@@ -212,7 +240,7 @@ template <int N, int L, int B, bool Plain> __device__ __forceinline__ void quick
         }
         return;
     }
-    bool flat = !bind;
+    constexpr bool flat = !bind;
     if (!Plain && flat) {
 #pragma unroll
         for (int j = 0; j < F; j++) {
@@ -228,6 +256,7 @@ template <int N, int L, int B, bool Plain> __device__ __forceinline__ void quick
     }
     if (t < 64) {
         vals[t] = 0;
+        win[t] = 0;
     }
     if constexpr (!Plain) {
 #pragma unroll
@@ -249,6 +278,7 @@ template <int N, int L, int B, bool Plain> __device__ __forceinline__ void quick
         U ord = order(v[j / 4][j % 4]);
         bool valid = t * L + j < n;
         a[j] = valid ? ord : 0;
+
         if (valid) {
             atomicAdd(hist + bin<B>(ord), 1u);
         }
@@ -257,7 +287,12 @@ template <int N, int L, int B, bool Plain> __device__ __forceinline__ void quick
     refine<N, B>(hist, wave, res, 512);
     U d = one(res[0]), rank = one(res[1]), many = one(res[2]);
     constexpr int H = B / 2, Shift = 27 - __builtin_ctz(H), Drop = 118 << (23 - Shift);
-    if (many > 64 || d == 0 || d == B - 1 || d == H || d == H - 1) {
+    U high = d < H ? (1u << (31 - Shift)) - H - Drop + d : (1u << (31 - Shift)) + d - H + Drop;
+    // Invert the monotone bin. The bins at the extremes and on either
+    // side of zero also contain the clipped exponents.
+    U lo = d == 0 ? 1u : d == H ? 0x80000000u : (high << Shift);
+    U hi = d == B - 1 ? 0xffffffffu : d == H - 1 ? 0x7fffffffu : (((high + 1) << Shift) - 1);
+    if (many > 64) {
         rescue<N>(x, n, hist, wave, res, (int *)win, flat ? nullptr : ids);
         if (t < 512) {
             int id = win[t];
@@ -265,46 +300,20 @@ template <int N, int L, int B, bool Plain> __device__ __forceinline__ void quick
         }
         return;
     }
-    // With at most 64 keys in this interior bin, the remaining
-    // mantissa bits and the inverted column fit in one 32-bit word.
-    // Compare pairs in parallel, then emit in original column order.
-    static_assert(Shift <= 17 && N * L <= 32768);
-    U high = d < H ? (1u << (31 - Shift)) - H - Drop + d : (1u << (31 - Shift)) + d - H + Drop;
-    U mask = 0, yes = 0;
 #pragma unroll
     for (int j = 0; j < L; j++) {
-        mask |= U((a[j] >> Shift) == high) << j;
-        yes |= U((a[j] >> Shift) > high) << j;
-    }
-    U off = mask ? atomicAdd(res + 3, __popc(mask)) : 0;
-#pragma unroll
-    for (int j = 0; j < L; j++) {
-        if ((mask >> j) & 1) {
-            U dst = off + __popc(mask & ((1u << j) - 1));
-            vals[dst] = ((a[j] << 15) | (32767u - (t * L + j)));
+        if (U(a[j] - lo) <= hi - lo) {
+            U dest = atomicAdd(res + 3, 1u);
+            vals[dest] = a[j];
+            win[dest] = t * L + j;
         }
     }
-    __syncthreads();
-    U other0 = vals[l], other1 = vals[l + 32];
-#pragma unroll
-    for (int i = 0; i < 64; i += W) {
-        int p = w + i;
-        U key = vals[p];
-        U greater = __popc(__builtin_amdgcn_ballot_w32(other0 > key)) +
-                    __popc(__builtin_amdgcn_ballot_w32(other1 > key));
-        if (!l && p < many && greater + 1 == rank) {
-            res[0] = key;
-        }
-    }
-    __syncthreads();
-    U th = one(res[0]);
-    U eq = 0;
+    boundary_rank(vals, win, res, rank, many);
+    U th = one(res[0]), eq = one(res[1]), yes = 0;
 #pragma unroll
     for (int j = 0; j < L; j++) {
-        U key = (a[j] << 15) | (32767u - (t * L + j));
-        eq |= U(key >= th) << j;
+        yes |= U(a[j] > th || (a[j] == th && t * L + j <= eq)) << j;
     }
-    yes |= mask & eq;
     U count = __popc(yes), inc = slot(count, l);
     if (l == 31) {
         wave[w] = inc;
@@ -342,28 +351,36 @@ __device__ __forceinline__ void skim(const U *__restrict__ x, const int *__restr
         return;
     }
     x += starts[row];
-    __shared__ U hist[B], wave[32], res[4], vals[64], win[512], ix[64];
+
+    __shared__ U hist[B], wave[32], res[4], vals[64], win[512];
     __shared__ unsigned short cols[C * W];
     __shared__ V list[C * W];
-    constexpr int S = 4;
     constexpr int SB = 2048;
-    if (n < N * S) {
-        rescue<N>(x, n, hist, wave, res, out);
-        return;
-    }
-    int sid = ((n / 128) * w / W) * 128 + l * 4;
+    // Start each wave on a cache-line boundary. Reuse its first load
+    // while scanning. Short tails take a complete sample elsewhere.
+    const int span = (n + W * 32 - 1) / (W * 32) * 32;
+    const int lo = w * span, hi = min(n, lo + span);
+    bool complete = lo + 128 <= n;
+    int sid = complete ? lo + l * 4 : ((n / 128) * w / W) * 128 + l * 4;
     V v = *reinterpret_cast<const V *>(x + sid);
+    int sid2 = lo + 256 <= n ? lo + 128 + l * 4 : sid;
+    V v2 = *reinterpret_cast<const V *>(x + sid2);
     for (int j = t; j < SB; j += N) {
         hist[j] = 0;
     }
     __syncthreads();
-#pragma unroll
-    for (int j = 0; j < S; j++) {
-        atomicAdd(hist + bin<SB>(order(v[j])), 1u);
-    }
+    // One vote for each pair of sampled vectors. A low estimate can
+    // admit extra candidates. A high estimate must still pass the
+    // full-row count check below before any columns are discarded.
+    float peak = fmaxf(fmaxf(__uint_as_float(v[0]), __uint_as_float(v[1])),
+                       fmaxf(__uint_as_float(v[2]), __uint_as_float(v[3])));
+    float peak2 = fmaxf(fmaxf(__uint_as_float(v2[0]), __uint_as_float(v2[1])),
+                        fmaxf(__uint_as_float(v2[2]), __uint_as_float(v2[3])));
+    peak = fmaxf(peak, peak2);
+    atomicAdd(hist + bin<SB>(order(__float_as_uint(peak))), 1u);
     __syncthreads();
-    float mean = float(512 * N * S) / n;
-    int want = min(int(mean + 4.1f * sqrtf(mean) + 4.f), int(N * S));
+    float mean = float(512 * N * 8) / n;
+    int want = min(int(mean + 4.8f * sqrtf(mean) + 5.f), N);
     refine<N, SB>(hist, wave, res, want);
     U d = one(res[0]);
     constexpr int H = SB / 2, Shift = 27 - __builtin_ctz(H), Drop = 118 << (23 - Shift);
@@ -371,9 +388,8 @@ __device__ __forceinline__ void skim(const U *__restrict__ x, const int *__restr
                           : (d > H ? (1u << (31 - Shift)) + d - H + Drop : 1u << (31 - Shift)))
                        << Shift
                  : 1u);
-    const float threshold = __uint_as_float((bound >> 31) ? (bound ^ 0x80000000u) : ~bound);
-    const int span = (n + W * 4 - 1) / (W * 4) * 4;
-    int lo = w * span, hi = min(n, lo + span);
+    const float threshold =
+        d ? __uint_as_float((bound >> 31) ? (bound ^ 0x80000000u) : ~bound) : -__builtin_inff();
     V *buf = list + C * w;
     auto cx = cols + C * w;
     U hits = 0;
@@ -383,15 +399,18 @@ __device__ __forceinline__ void skim(const U *__restrict__ x, const int *__restr
 #pragma unroll
         for (int j = 0; j < UROLL / 4; j++) {
             int col = pos + j * 128 + l * 4;
-            cand[j] = col < hi ? *reinterpret_cast<const V *>(x + col) : V{};
+            if (pos == lo && j == 0 && complete) {
+                cand[j] = v;
+            } else {
+                cand[j] = col < hi ? *reinterpret_cast<const V *>(x + col) : V{};
+            }
         }
 #pragma unroll
         for (int j = 0; j < UROLL / 4; j++) {
             int col = pos + j * 128 + l * 4;
 
             V v = cand[j];
-            bool ok;
-            ok = false;
+            bool ok = false;
 #pragma unroll
             for (int k = 0; k < 4; k++) {
                 ok |= !(__uint_as_float(v[k]) < threshold);
@@ -417,7 +436,7 @@ __device__ __forceinline__ void skim(const U *__restrict__ x, const int *__restr
     }
     if (t < 64) {
         vals[t] = 0;
-        ix[t] = 0;
+        win[t] = 0;
     }
     __syncthreads();
     U ct = l < W ? wave[l] : 0;
@@ -452,43 +471,20 @@ __device__ __forceinline__ void skim(const U *__restrict__ x, const int *__restr
     __syncthreads();
     refine<N, B>(hist, wave, res, 512);
     U digit = one(res[0]), rank = one(res[1]), many = one(res[2]);
-    if (many <= 64) {
-        U mask = 0;
-#pragma unroll
-        for (int j = 0; j < L; j++) {
-            mask |= U(bins[j] == digit && a[j]) << j;
-        }
-        U off = mask ? atomicAdd(res + 3, __popc(mask)) : 0;
-#pragma unroll
-        for (int j = 0; j < L; j++) {
-            if (mask & (1u << j)) {
-                int dst = off + __popc(mask & ((1u << j) - 1));
-                vals[dst] = a[j];
-                ix[dst] = col[j];
-            }
-        }
-        __syncthreads();
-        U other0 = vals[l], other1 = vals[l + 32], idx0 = ix[l], idx1 = ix[l + 32];
-#pragma unroll
-        for (int i = 0; i < 64; i += W) {
-            int p = w + i;
-            U key = vals[p], id = ix[p];
-            U greater =
-                __popc(__builtin_amdgcn_ballot_w32(other0 > key || (other0 == key && idx0 < id))) +
-                __popc(__builtin_amdgcn_ballot_w32(other1 > key || (other1 == key && idx1 < id)));
-            if (!l && p < many && greater + 1 == rank) {
-                res[0] = key;
-                res[1] = id;
-            }
-        }
-        __syncthreads();
-    } else {
-
+    if (many > 64) {
         rescue<N>(x, n, hist, wave, res, out);
         return;
     }
+#pragma unroll
+    for (int j = 0; j < L; j++) {
+        if (a[j] && bins[j] == digit) {
+            U id = atomicAdd(res + 3, 1u);
+            vals[id] = a[j];
+            win[id] = col[j];
+        }
+    }
+    boundary_rank(vals, win, res, rank, many);
     U th = one(res[0]), eq = one(res[1]);
-
     U keep[L], rank_in_wave[L], tot = 0;
 #pragma unroll
     for (int j = 0; j < L; j++) {
@@ -549,17 +545,18 @@ __device__ __forceinline__ void long_blocks(Blocks a, U *hist, U *wave, U *res) 
         m[i] = __uint_as_float((k >> 31) ? (k ^ 0x80000000u) : ~k);
     }
     __syncthreads();
-    rescue<1024, 2048>(reinterpret_cast<const U *>(m), n, hist, wave, res, a.out + 2048 * row);
+    rescue<1024, 2048>(reinterpret_cast<const U *>(m), n, hist, wave, res, a.out);
 }
 template <int N, int L, int B, int R>
-__device__ __forceinline__ void combined(Blocks a, U *hist, U *wave, U *res, U *vals, U *map) {
+__device__ __forceinline__ void combined(Blocks a, U *hist, U *wave, U *res, U *vals, U *map,
+                                         U *save) {
     const int row = blockIdx.x, t = threadIdx.x, w = t / 32, l = t % 32;
     constexpr int W = N / 32;
     auto x = a.x + a.offsets[row] / 4;
-    auto out = a.out + row * 2048;
+    auto out = a.out;
     int n = (a.ends[row] + 7) / 8;
-    static_assert(N == 1024 && L % 8 == 0 && N * L < 65536);
-    int base = w * 32 * L + l;
+    static_assert(N == 1024 && L == 40 && R == 4);
+
     for (int i = t; i < B; i += N) {
         hist[i] = 0;
     }
@@ -569,22 +566,40 @@ __device__ __forceinline__ void combined(Blocks a, U *hist, U *wave, U *res, U *
     if (t < 128) {
         vals[t] = 0;
     }
-    U keys[L];
+
+    // Use LDS for the first 28 Ki keys. This leaves register room for
+    // two resident rows per CU, including rows requiring all 40 stripes.
+    constexpr int Q = 28;
+
+    U keys[L - Q] = {};
+    auto put = [&](int k, U v) {
+        if (k < Q) {
+            save[k * N + t] = v;
+        } else {
+            keys[k - Q] = v;
+        }
+    };
+    auto get = [&](int k) { return k < Q ? save[k * N + t] : keys[k - Q]; };
     __syncthreads();
 #pragma unroll
     for (int j = 0; j < L; j += R) {
+        if (j * N >= n) {
+            continue;
+        }
         V p[R], q[R];
 #pragma unroll
         for (int u = 0; u < R; u++) {
-            int i = base + (j + u) * 32;
-            p[u] = i < n ? x[i * 2] : V{};
-            q[u] = i < n ? x[i * 2 + 1] : V{};
+            int i = t + (j + u) * N;
+            using X = U __attribute__((ext_vector_type(8)));
+            X data = i < n ? reinterpret_cast<const X *>(x)[i] : X{};
+            p[u] = data.lo;
+            q[u] = data.hi;
         }
 #pragma unroll
         for (int u = 0; u < R; u++) {
-            int i = base + (j + u) * 32;
+            int i = t + (j + u) * N;
             U val = key(p[u], q[u], i, n);
-            keys[j + u] = i < n ? val : 0;
+            put(j + u, i < n ? val : 0);
             if (i < n) {
                 atomicAdd(hist + bin<B>(val), 1u);
             }
@@ -600,17 +615,21 @@ __device__ __forceinline__ void combined(Blocks a, U *hist, U *wave, U *res, U *
         U high = d < H ? (1u << (31 - Shift)) - H - Drop + d : (1u << (31 - Shift)) + d - H + Drop;
 #pragma unroll
         for (int j = 0; j < L; j += 8) {
+            if (j * N >= n) {
+                continue;
+            }
+
             U mask = 0;
 #pragma unroll
             for (int k = 0; k < 8; k++) {
-                mask |= U((keys[j + k] >> Shift) == high) << k;
+                mask |= U((j + k) * N < n && (get(j + k) >> Shift) == high) << k;
             }
             U off = mask ? atomicAdd(res + 3, __popc(mask)) : 0;
 #pragma unroll
             for (int k = 0; k < 8; k++) {
                 if ((mask >> k) & 1) {
                     U dst = off + __popc(mask & ((1u << k) - 1));
-                    vals[dst] = (keys[j + k] << 16) | (65535u - (base + (j + k) * 32));
+                    vals[dst] = (get(j + k) << 16) | (65535u - (t + (j + k) * N));
                 }
             }
         }
@@ -638,10 +657,17 @@ __device__ __forceinline__ void combined(Blocks a, U *hist, U *wave, U *res, U *
     }
 #pragma unroll
     for (int j = 0; j < L; j++) {
-        U id = base + 32 * j;
-        U bits = __builtin_amdgcn_ballot_w32(keys[j] > th || (keys[j] == th && id <= ties));
+        if (j * N >= n) {
+            if (!l) {
+                map[j * 32 + w] = 0;
+            }
+            continue;
+        }
+
+        U id = t + N * j;
+        U bits = __builtin_amdgcn_ballot_w32(get(j) > th || (get(j) == th && id <= ties));
         if (!l) {
-            map[w * L + j] = bits;
+            map[(t + N * j) / 32] = bits;
         }
     }
     __syncthreads();
@@ -679,37 +705,52 @@ __device__ __forceinline__ void combined(Blocks a, U *hist, U *wave, U *res, U *
     out[1024 + t] = hist[1024 + t];
 }
 
-__global__ __launch_bounds__(1024) void select_blocks(Blocks a) {
+// The producer first selects ascending block IDs, then simultaneously
+// binds PAGEs and selects its 512 columns. After the barrier the stripe
+// buffer is reused for the IDs plus a transposed 16K score plane. The
+// ballot map becomes the final 512-column result buffer.
+__global__ __launch_bounds__(1024, 2) void produce(Selection p) {
     __shared__ U hist[8192], wave[32], res[4], vals[128], map[32 * 40];
+    __shared__ __attribute__((aligned(16))) U save[28 * 1024];
+    auto ids = reinterpret_cast<int *>(save);
+    Blocks a{reinterpret_cast<const V *>(p.x), p.starts, p.ends, p.block_starts, ids, p.maxima};
     int row = blockIdx.x, t = threadIdx.x;
-    int n = (a.ends[row] + 7) / 8;
+    int n = (p.ends[row] + 7) / 8;
     if (n <= 2048) {
-        auto out = a.out + row * 2048;
+        auto out = a.out;
         out[t] = t < n ? t : -1;
         out[t + 1024] = t + 1024 < n ? t + 1024 : -1;
-    } else if (n <= 24576) {
-        combined<1024, 24, 8192, 4>(a, hist, wave, res, vals, map);
     } else if (n <= 40960) {
-        combined<1024, 40, 8192, 4>(a, hist, wave, res, vals, map);
+        combined<1024, 40, 8192, 4>(a, hist, wave, res, vals, map, save);
     } else {
         long_blocks(a, hist, wave, res);
     }
+    __syncthreads();
+    p.cands[row * 2048 + t] = ids[t];
+    p.cands[row * 2048 + t + 1024] = ids[1024 + t];
+    quick<1024, 16, 8192, false, true>(p, hist, wave, res, vals, map, ids,
+                                       reinterpret_cast<V *>(save + 2048));
+}
+
+template <int L, int B, bool Plain> __device__ __forceinline__ void dense(Selection a) {
+    __shared__ U hist[B], wave[32], res[4], vals[64], win[512];
+    __shared__ int ids[Plain ? 1 : 2048];
+    __shared__ V cache[Plain ? 1 : 1024 * (L / 4 + 1)];
+    quick<1024, L, B, Plain, false>(a, hist, wave, res, vals, win, ids, cache);
 }
 __global__ __launch_bounds__(1024) void full(Selection a) {
     if (a.ends[blockIdx.x] <= 8192) {
-        quick<1024, 8, 4096, true>(a);
+        dense<8, 4096, true>(a);
     } else {
         skim<1024, 12, 8192, 32>(a.x, a.ends, a.out, a.starts);
     }
 }
-__global__ __launch_bounds__(1024) void compact(Selection a) { quick<1024, 16, 8192, false>(a); }
+__global__ __launch_bounds__(1024) void compact(Selection a) { dense<16, 8192, false>(a); }
 } // namespace
-extern "C" int ix_blocks(const Blocks *a, hipStream_t stream, int rows) {
-    select_blocks<<<rows, 1024, 0, stream>>>(*a);
-    return hipGetLastError();
-}
 extern "C" int ix_select(const Selection *a, hipStream_t stream, int rows) {
-    if (a->cands) {
+    if (a->table) {
+        produce<<<rows, 1024, 0, stream>>>(*a);
+    } else if (a->cands) {
         compact<<<rows, 1024, 0, stream>>>(*a);
     } else {
         full<<<rows, 1024, 0, stream>>>(*a);
