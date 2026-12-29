@@ -286,6 +286,7 @@ class OwnedLMCacheServer:
         self._log = log
         self._reservations = reservations
         self._stopping = False
+        self._stopped = False
         # A child of os.fork() inherits this object (and the atexit hook) but
         # not the server: it must leave the server to its parent.
         self._owner = os.getpid()
@@ -338,7 +339,12 @@ class OwnedLMCacheServer:
             return
         finally:
             started.put(result)
-        rc = proc.wait()
+        try:
+            # Exited, not reaped: its pid, which is its group's id, stays
+            # ours until `stop` has ended the group and reaps it.
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        except ChildProcessError:
+            pass  # `stop` reaped it
         if not self._stopping:
             logger.error(
                 "owned LMCache MP server pid %d on %s:%d exited with rc %s; "
@@ -346,7 +352,7 @@ class OwnedLMCacheServer:
                 proc.pid,
                 self.host,
                 self.port,
-                rc,
+                self.exit_status(),
             )
 
     @property
@@ -373,13 +379,29 @@ class OwnedLMCacheServer:
             lock.close()
         self._reservations = []
 
+    def exit_status(self) -> int | None:
+        """The child's exit status once it has exited (negative: the signal),
+        else None. Does not reap it: until `stop` does, its pid and so its
+        group's id cannot pass to another process."""
+        proc = self.proc
+        if proc.returncode is not None:
+            return proc.returncode
+        try:
+            info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return proc.poll()  # reaped elsewhere (SIGCHLD ignored, say)
+        if info is None:
+            return None
+        return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+
     def _running(self) -> bool:
         # The group, not only the child: a wrapper's server outlives a
-        # wrapper that SIGTERM ends.
-        return self.proc.poll() is None or _group_alive(self.proc.pid)
+        # wrapper that SIGTERM ends. Safe by number only while the child is
+        # unreaped (`exit_status`).
+        return self.exit_status() is None or _group_alive(self.proc.pid)
 
     def stop(self) -> None:
-        if os.getpid() != self._owner:
+        if os.getpid() != self._owner or self._stopped:
             return
         self._stopping = True
         proc = self.proc
@@ -390,15 +412,16 @@ class OwnedLMCacheServer:
                 time.sleep(0.05)
             if self._running():
                 self._signal_group(signal.SIGKILL)
-            proc.wait()
-            deadline = time.monotonic() + _STOP_GRACE_S
-            while _group_alive(proc.pid) and time.monotonic() < deadline:
-                time.sleep(0.05)  # SIGKILLed: only the kernel's teardown left
+                deadline = time.monotonic() + _STOP_GRACE_S
+                while self._running() and time.monotonic() < deadline:
+                    time.sleep(0.05)  # only the kernel's teardown left
             logger.info(
                 "owned LMCache MP server pid %d stopped (rc %s)",
                 proc.pid,
-                proc.returncode,
+                self.exit_status(),
             )
+        proc.wait()  # the group is gone: its id may now be reused
+        self._stopped = True
         self._close_log()
         for lock in self._reservations:
             lock.close()  # after the server is gone: the ports are free
@@ -474,9 +497,10 @@ def _wait_ready(server: OwnedLMCacheServer, timeout: float, log_path) -> None:
     proc, ports = server.proc, (server.port, server.http_port)
     deadline = time.monotonic() + timeout
     while True:
-        if proc.poll() is not None:
+        rc = server.exit_status()
+        if rc is not None:
             raise RuntimeError(
-                f"owned LMCache MP server exited with rc {proc.returncode} before "
+                f"owned LMCache MP server exited with rc {rc} before "
                 f"listening on ports {ports[0]} and {ports[1]}"
                 + (f" (log {log_path})" if log_path else "")
             )
@@ -487,7 +511,7 @@ def _wait_ready(server: OwnedLMCacheServer, timeout: float, log_path) -> None:
                 f"{ports[owners.index(False)]} belongs to another process, not "
                 "the owned LMCache server; refusing it"
             )
-        if all(owners) and proc.poll() is None:
+        if all(owners) and server.exit_status() is None:
             return
         if time.monotonic() > deadline:
             raise TimeoutError(

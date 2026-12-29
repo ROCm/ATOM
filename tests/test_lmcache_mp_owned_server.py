@@ -645,6 +645,31 @@ def test_stop_reaches_a_wrapped_server_that_ignores_sigterm(
     assert not mod._listener_inodes(port) and not mod._listener_inodes(http_port)
 
 
+def test_a_server_that_exited_keeps_its_pid_until_stop_and_stop_runs_once(
+    fake_bin, monkeypatch
+):
+    """Its pid is its group's id, which stop signals: it stays unreaped (a
+    zombie no other process can reuse) until stop has ended the group. Then
+    stop reaps it, and a later stop (the atexit hook's) signals nothing."""
+    server = start_owned_server(_cfg(fake_bin, _free_port(), ["--die-after"]))
+    try:
+        end = time.monotonic() + 10
+        while server.exit_status() is None:
+            assert time.monotonic() < end
+            time.sleep(0.05)
+        time.sleep(0.5)  # the watcher has seen it exit
+        with open(f"/proc/{server.pid}/stat") as f:
+            assert f.read().rsplit(")", 1)[1].split()[0] == "Z"
+        assert server.proc.returncode is None and server.exit_status() == 5
+    finally:
+        server.stop()
+    assert server.proc.returncode == 5
+    signals = []
+    monkeypatch.setattr(mod.os, "killpg", lambda *a: signals.append(a))
+    server.stop()
+    assert signals == []
+
+
 def test_the_last_http_port_counts_as_lmcache_reads_it(fake_bin):
     port, first, last = _free_port(), _free_port(), _free_port()
     args = ["--http-port", str(first), "--http-port", str(last)]
