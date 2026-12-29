@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Matrices of one shape side by side: ``torch.cat(blocks, dim=-1)``'s bytes in
-one launch, a program a row and 4 KB tile that copies the tile of every block."""
+one launch, a program a row and 4 KB tile that copies the tile of every block, of
+every row or of the rows an index names."""
 
 from collections.abc import Sequence
 
@@ -21,11 +22,15 @@ def _join_columns_kernel(
     BLOCKS: tl.constexpr,
     WORDS: tl.constexpr,
     TILE: tl.constexpr,
+    rows_ptr=None,  # [rows] int64: the blocks' row that row i out copies, else its own
 ):  # fmt: skip
     row = tl.program_id(0)
     at = tl.program_id(1) * TILE + tl.arange(0, TILE)
     keep = at < WORDS
-    src = row.to(tl.int64) * WORDS + at
+    from_row = row.to(tl.int64)
+    if rows_ptr is not None:
+        from_row = tl.load(rows_ptr + row).to(tl.int64)
+    src = from_row * WORDS + at
     v0 = tl.load(p0 + src, mask=keep, other=0)
     if BLOCKS > 1:
         v1 = tl.load(p1 + src, mask=keep, other=0)
@@ -78,10 +83,15 @@ def join_columns_refusal(blocks: Sequence[torch.Tensor]) -> str | None:
     return None
 
 
-def join_columns(blocks: Sequence[torch.Tensor]) -> torch.Tensor:
+def join_columns(
+    blocks: Sequence[torch.Tensor], index: torch.Tensor | None = None
+) -> torch.Tensor:
     """The blocks ``[rows, width]`` side by side in a new ``[rows, len(blocks) *
-    width]``. The caller asks ``join_columns_refusal`` first."""
+    width]``; with ``index`` ([n] int64) the rows it names, ``[n, ...]``. The caller
+    asks ``join_columns_refusal`` first."""
     rows, width = blocks[0].shape
+    if index is not None:
+        rows = index.shape[0]
     out = blocks[0].new_empty(rows, len(blocks) * width)
     if rows == 0 or width == 0:
         return out
@@ -90,6 +100,16 @@ def join_columns(blocks: Sequence[torch.Tensor]) -> torch.Tensor:
     ptrs = words + words[:1] * (MAX_BLOCKS - len(words))  # the unread ones: any block
     _join_columns_kernel[(rows, triton.cdiv(n, _TILE))](
         out.view(torch.int64), *ptrs,
-        BLOCKS=len(blocks), WORDS=n, TILE=_TILE, num_warps=4,
+        BLOCKS=len(blocks), WORDS=n, TILE=_TILE, rows_ptr=index, num_warps=4,
     )  # fmt: skip
     return out
+
+
+def join_rows(blocks: Sequence[torch.Tensor], index: torch.Tensor) -> torch.Tensor:
+    """``torch.cat([b.index_select(0, index) for b in blocks], dim=-1)``: in the one
+    launch where `join_columns` takes the blocks, so each row is copied once."""
+    if len(blocks) == 1:
+        return blocks[0].index_select(0, index)
+    if join_columns_refusal(blocks) is None:
+        return join_columns(blocks, index)
+    return torch.cat([b.index_select(0, index) for b in blocks], dim=-1)

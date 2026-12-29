@@ -12,6 +12,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import nullcontext
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -51,6 +52,25 @@ DRAFT_STATE_GROUP = "draft_state"
 _VERIFY_IMAGES = 4096
 _VERIFY_REPORT_BATCHES = 256
 
+# Rows the kept rows of a step are padded to whole multiples of (`RingRows`): the
+# M tile of the context write's GEMMs at a prefill's row counts, which costs the
+# same in part.
+_ROW_TILE = 256
+
+
+class RingRows(NamedTuple):
+    """The rows of a prefill step that go to a ring, for a context write that
+    computes no others (`DraftWindowStateBuilder.ring_rows`)."""
+
+    index: torch.Tensor
+    """``[n]`` int64: the rows, ascending, then the last one again as padding."""
+    positions: torch.Tensor
+    """``[n]`` int64: each row's position."""
+    slots: torch.Tensor
+    """``[n]`` int64: each row's ring slot, -1 for the padding."""
+    step_rows: int
+    """The row count of the whole step."""
+
 
 class DraftWindowStateBuilder(DraftKvBuilder):
     """A draft's KV as per-request rings; `make_pool` None on a stage without
@@ -89,6 +109,8 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._copy_plan_cache = None
         self._staging = None
         self._ring_columns = None  # j % ring_blocks for each table column j
+        # `ring_rows`: the rows staged for this step and those of all of it, or None
+        self._ring_rows: tuple[int, int] | None = None
         # ATOM_STATE_IMAGE_VERIFY (`_verify_copies`): each image's sums by
         # (region, entry) as stored, by prefix hash; on the device, the
         # restores whose ring disagreed; restores of an image never summed
@@ -542,6 +564,11 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         forward_vars["draft_ring_slots"] = CpuGpuBuffer(
             tokens, dtype=torch.int64, **kwargs
         )
+        if envs.ATOM_DSPARK_CTX_RING_ROWS:
+            # `RingRows`' index, positions and slots, one behind the other
+            forward_vars["draft_ring_rows"] = CpuGpuBuffer(
+                3 * tokens, dtype=torch.int64, **kwargs
+            )
         # device-only: the stream orders each step's build after earlier readers
         forward_vars["draft_block_tables"] = torch.zeros(
             rows, cols, dtype=torch.int32, device=device
@@ -582,6 +609,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         )
         ring_slots.np[scheduled:running_tokens] = -1
         group.set_count(ring_slots, running_tokens)
+        self._stage_ring_rows(var, group, scheduled, running_tokens)
         group.publish()
         # Column j of a row holding a ring: start + j % ring_blocks; all 0 without
         # one. On the stream the starts went up on, ahead of the draft reading it.
@@ -589,6 +617,42 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         table = var["draft_block_tables"][:running_bs]
         torch.mul(rows[:, 1:], self._ring_columns, out=table)
         table.add_(rows[:, :1])
+
+    def _stage_ring_rows(self, var, group, scheduled: int, running_tokens: int) -> None:
+        """Count this step's `ring_rows` into ``group``, where leaving the others
+        out saves a tile of rows, from the slots `stage_step` staged."""
+        self._ring_rows = None
+        buffer = var.get("draft_ring_rows")
+        # Only a request of more rows than its ring drops any: no decode step has one.
+        ring = self.window.ring_tokens
+        if buffer is None or scheduled <= ring:
+            return
+        slots = var["draft_ring_slots"].np[:scheduled]
+        kept = np.flatnonzero(slots >= 0)
+        rows = -(-kept.size // _ROW_TILE) * _ROW_TILE
+        # Under a ring's rows (requests that hold no slot) the GEMMs may take kernels
+        # that sum in another order.
+        if kept.size < ring or rows >= running_tokens:
+            return
+        buffer.acquire_write()
+        index, positions, to = buffer.np[: 3 * rows].reshape(3, rows)
+        index[: kept.size] = kept
+        index[kept.size :] = kept[-1]
+        positions[:] = var["positions"].np[index]
+        to[: kept.size] = slots[kept]
+        to[kept.size :] = -1
+        group.set_count(buffer, 3 * rows)
+        self._ring_rows = rows, running_tokens
+
+    def ring_rows(self, step_rows: int) -> RingRows | None:
+        """The rows of the step `stage_step` last staged, of ``step_rows``, that go
+        to a ring; None where its context write takes every row: the switch is off,
+        too few rows drop, or it is not that step's."""
+        if self._ring_rows is None or self._ring_rows[1] != step_rows:
+            return None
+        rows, _ = self._ring_rows
+        staged = self.model_runner.forward_vars["draft_ring_rows"].gpu[: 3 * rows]
+        return RingRows(*staged.view(3, rows), step_rows)
 
 
 def _unit_regions(regions) -> tuple[np.ndarray, np.ndarray]:
@@ -602,4 +666,4 @@ def _unit_regions(regions) -> tuple[np.ndarray, np.ndarray]:
     )
 
 
-__all__ = ["DRAFT_STATE_GROUP", "DraftWindowStateBuilder"]
+__all__ = ["DRAFT_STATE_GROUP", "DraftWindowStateBuilder", "RingRows"]

@@ -1270,6 +1270,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the forward's stream waits ahead of the pass. The same kernels, and the
     # same order of the two K/V writes, so the same bytes. Default off for A/B.
     "ATOM_DSPARK_LATE_CTX_KV_JOIN": lambda: _flag_env("ATOM_DSPARK_LATE_CTX_KV_JOIN"),
+    # MiniMax-M3.1 DSpark draft with its window kept as per-request rings
+    # (`draft_window_state`): a prefill's context K/V is computed for the rows the
+    # rings keep, each request's last ones, not for the prompt in front of them,
+    # which the write drops (`DraftWindowStateBuilder.ring_rows`). The fc keeps the
+    # kernel of the whole step, so the same bytes. Default off for A/B.
+    "ATOM_DSPARK_CTX_RING_ROWS": lambda: _flag_env("ATOM_DSPARK_CTX_RING_ROWS"),
     # MiniMax-M3.1 DSpark draft layers as two launches each around the production
     # paged attention (C4 round 1, `atom/model_ops/dspark_draft_mono.py`): qkv +
     # q/k norm + RoPE + K/V cache write, then gate_up + SwiGLU-OAI + down + the

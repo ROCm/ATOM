@@ -635,6 +635,29 @@ class DSparkProposer(Drafter):
             # ring's table, then prepares it like a pool's.
             self._write_context = self._write_window_state_context
             self._block_tables = self._window_state_block_tables
+        self._ring_rows = self._arm_ring_rows(builder, model)
+
+    @staticmethod
+    def _arm_ring_rows(builder, model):
+        """`DraftWindowStateBuilder.ring_rows` under ATOM_DSPARK_CTX_RING_ROWS for
+        a model that computes those rows of a prefill alone, else None: every row.
+        Logged either way."""
+        name = "ATOM_DSPARK_CTX_RING_ROWS"
+        if not envs.ATOM_DSPARK_CTX_RING_ROWS:
+            return None
+        ring_rows = getattr(builder, "ring_rows", None)
+        if ring_rows is None:
+            why = "the draft's window is no state of its own (draft_window_state)"
+        elif not model.takes_ring_rows:
+            why = f"{type(model).__name__} takes no subset"
+        else:
+            logger.info(
+                f"{name} armed: a prefill computes the context K/V of each "
+                f"request's last {builder.window.ring_tokens} rows"
+            )
+            return ring_rows
+        logger.info(f"{name} declined: every context row is computed, {why}")
+        return None
 
     @property
     def draft_kv_warmable(self) -> bool:
@@ -967,9 +990,15 @@ class DSparkProposer(Drafter):
     ) -> None:
         """`compute_draft_kv`'s write for a draft window kept as per-request
         state (`DraftWindowStateBuilder`): its rows go to the ring's slots,
-        which the builder staged (`draft_ring_slots`)."""
+        which the builder staged (`draft_ring_slots`). Under
+        ATOM_DSPARK_CTX_RING_ROWS the model learns which rows have one, but for a
+        PCP rank's stripe of them (``kw``), which it gathers whole."""
         num_rows = positions.shape[0]
         slot_mapping = self.runner.forward_vars["draft_ring_slots"].gpu[:num_rows]
+        if self._ring_rows is not None and not kw:
+            ring_rows = self._ring_rows(num_rows)
+            if ring_rows is not None:
+                kw = {"ring_rows": ring_rows}
         scheduled_bs = forward_context.context.scheduled_bs
         with record_function(f"draft_kv[bs={scheduled_bs} tok={min(n, num_rows)}]"):
             self.model.write_context_kv(taps, positions, slot_mapping, **kw)
@@ -1526,6 +1555,8 @@ class DSparkProposer(Drafter):
     # default, the window ring's once `_build_draft_model` finds its builder.
     _write_context = _write_pooled_context
     _block_tail = _pooled_block_tail
+    # `DraftWindowStateBuilder.ring_rows` where ATOM_DSPARK_CTX_RING_ROWS serves.
+    _ring_rows = None
 
     @property
     def _paged_pad_ctx_len(self) -> int:

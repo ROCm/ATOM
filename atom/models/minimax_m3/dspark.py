@@ -124,6 +124,7 @@ from atom.utils.forward_context import get_forward_context
 
 if TYPE_CHECKING:
     from atom.config import Config
+    from atom.spec_decode.draft_window_state import RingRows
 
 
 def _next_pow2(n: int) -> int:
@@ -1015,8 +1016,15 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             self.__dict__["_ctx_kv_write"] = built
         return built or None
 
+    takes_ring_rows = True
+
     def write_context_kv(
-        self, taps, positions, slot_mapping=None, pcp_num_tokens=None
+        self,
+        taps,
+        positions,
+        slot_mapping=None,
+        pcp_num_tokens=None,
+        ring_rows: "RingRows | None" = None,
     ) -> None:
         """The context K/V of every layer from one GEMM over one quantized
         ``hidden_norm(fc(taps))`` (see ``_context_kv_weight``).
@@ -1025,7 +1033,15 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         ``super()`` gathers them (``write_split_context_kv``) and calls back
         here with every row and ``pcp_num_tokens=None``, which this GEMM then
         serves. The clause below routes the stripe to that gather; it is not a
-        fallback."""
+        fallback.
+
+        ``ring_rows`` (ATOM_DSPARK_CTX_RING_ROWS): the rows whose slot is not
+        -1. They are then all that is computed, to the bytes they have among
+        every row: the fc keeps the kernel of the whole step (`_fc_rows`), the
+        norm and the cache write work a row at a time, and the K/V GEMM sums a
+        row over K in one order whatever its tiles (it splits K only at far
+        fewer rows than a ring holds). ``super()``'s projection a layer still
+        takes every row."""
         kv_weight = None
         if (
             pcp_num_tokens is None
@@ -1043,17 +1059,20 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         if (
             self._ctx_kv_tail is not None
             and main is None
+            and ring_rows is None
             and self._context_kv_tail(kv_weight, taps, positions, slot_mapping)
         ):
             return
+        if ring_rows is not None:
+            positions, slot_mapping = ring_rows.positions, ring_rows.slots
         if main is None:
-            ctx_rows = self._fc_rows(taps)
+            ctx_rows = self._fc_rows(taps, ring_rows)
         else:
             # ATOM_DSPARK_CTX_FC_FIRST: the FC in order on the forward's stream, ahead of the LM head; the rest
             # of the write stays on this side stream
             side = torch.cuda.current_stream()
             with torch.cuda.stream(main):
-                ctx_rows = self._fc_rows(taps)
+                ctx_rows = self._fc_rows(taps, ring_rows)
             side.wait_stream(main)
             ctx_rows.record_stream(side)
         xq, xs, _ = gemma_rmsnorm_mxfp8(
@@ -1103,16 +1122,24 @@ class MiniMaxM3DSpark(DSparkDraftModel):
 
     # ---- drafting entry points (called by the proposer) --------------------
 
-    def _fc_rows(self, taps) -> torch.Tensor:
+    def _fc_rows(self, taps, ring_rows=None) -> torch.Tensor:
         """``fc(concat(taps))``, every output column. Under ATOM_DSPARK_FC_TP
         ``fc`` is column-parallel: this rank's columns -> the whole row, in rank
         order (the loader gives rank r rows r * hidden / TP on of the weight).
         RCCL: a prefill chunk's rows exceed the custom all-gather's buffer, and
-        this runs eagerly after the target forward, never under capture."""
-        x = self.concat_taps(taps)
-        if self._ctx_fc_shard is not None and x.shape[0] == self._ctx_fc_shard.rows:
-            return self._ctx_fc_shard(x)
-        ctx = linear_out(self.fc(x))
+        this runs eagerly after the target forward, never under capture.
+        ``ring_rows``: those rows alone, by the kernel the tuned table picks for
+        the step's own row count, whose bits they then have."""
+        if ring_rows is None:
+            x = self.concat_taps(taps)
+            if self._ctx_fc_shard is not None and x.shape[0] == self._ctx_fc_shard.rows:
+                return self._ctx_fc_shard(x)
+            ctx = linear_out(self.fc(x))
+        else:
+            from aiter.tuned_gemm import gemm_a16w16_rows_of
+
+            x = self.concat_taps(taps, ring_rows.index)
+            ctx = gemm_a16w16_rows_of(x, self.fc.weight, ring_rows.step_rows)
         if self.fc_column_parallel:
             ctx = tensor_model_parallel_all_gather(ctx, use_custom=False, dim=-1)
         return ctx
