@@ -1523,7 +1523,10 @@ class ModelRunner:
             elapsed_ms = (time.perf_counter() - start) * 1000
             if get_dp_group().rank_in_group != 0 or get_tp_group().rank_in_group:
                 continue
-            points = ", ".join(f"{m}: {s:.0f}/{r:.0f}" for m, s, r in table)
+            points, retimed = (
+                ", ".join(f"{m}: {s:.0f}/{r:.0f}" for m, s, r in rows)
+                for rows in (table, head.dp_head_losses)
+            )
             if bound == ladder[-1]:
                 verdict = f"sharded never lost up to the ladder max, bound {bound}"
             elif bound:
@@ -1538,7 +1541,7 @@ class ModelRunner:
                 f"DP lm_head {head.dp_head_mode} calibration (dp="
                 f"{get_dp_group().world_size}, V={head.num_embeddings}, DP-max us, "
                 f"tokens/rank: sharded/replicated): {points}; {verdict} "
-                f"({elapsed_ms:.0f} ms)"
+                f"({elapsed_ms:.0f} ms); losses timed again: {retimed or 'none'}"
             )
 
     def _kv_budget_extra_reserve(self, total_bytes: int) -> int:
