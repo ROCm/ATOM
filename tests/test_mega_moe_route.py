@@ -205,7 +205,7 @@ def runtime(monkeypatch):
             route=route,
         )
 
-    def forward(backend, context, *, experts=384, topk=6):
+    def forward(backend, context, *, experts=384, topk=6, activation=None):
         """One call of ``backend`` (a `MegaFusedExperts`), rank 0 of 8."""
         state.forward_context.context = context
         rows = context.running_tokens
@@ -214,9 +214,13 @@ def runtime(monkeypatch):
             topk_weights=torch.ones(rows, topk, dtype=torch.float32),
             topk_ids=torch.zeros(rows, topk, dtype=torch.int64),
             global_num_experts=experts,
+            activation=activation,
         )
 
-    stub_module("aiter", ActivationType=SimpleNamespace(Silu="silu", Swiglu="swiglu"))
+    stub_module(
+        "aiter",
+        ActivationType=SimpleNamespace(Silu="silu", Swiglu="swiglu", Situv2="situv2"),
+    )
 
     state.run = run
     state.forward = forward
@@ -595,6 +599,39 @@ def test_cache_key_separates_activations_limits_and_wires(runtime):
         )
         for m in mega._MEGA_CACHE.values()
     ) == sorted(builds)
+
+
+def _situv2_layer(layer_id, beta, linear_beta):
+    layer = _layer(layer_id=layer_id)
+    layer.activation = "situv2"
+    layer.activation_situ_beta = beta
+    layer.activation_situ_linear_beta = linear_beta
+    return layer
+
+
+def test_situv2_experts_build_with_their_betas_and_share_only_on_equal_ones(runtime):
+    # AITER compiles the betas into GEMM1: a layer with other betas needs its
+    # own instance, one with the same betas reuses it.
+    betas = [(4.0, 25.0), (2.0, 25.0), (4.0, 9.0), (4.0, 25.0)]
+    for layer_id, (beta, linear_beta) in enumerate(betas):
+        backend = _backend(_situv2_layer(layer_id, beta, linear_beta))
+        runtime.forward(backend, _context(64), activation="situv2")
+
+    assert [
+        (m.kwargs["act"], m.kwargs["situ_beta"], m.kwargs["situ_linear_beta"])
+        for m in mega._MEGA_CACHE.values()
+    ] == [("situv2", *pair) for pair in betas[:3]]
+
+
+def test_other_activations_build_without_situ_betas(runtime):
+    for layer_id, activation in enumerate(("silu", "swiglu")):
+        layer = _layer(layer_id=layer_id)
+        layer.activation = activation
+        runtime.forward(_backend(layer), _context(64), activation=activation)
+
+    assert [m.kwargs["act"] for m in mega._MEGA_CACHE.values()] == ["silu", "swigluoai"]
+    for m in mega._MEGA_CACHE.values():
+        assert not {"situ_beta", "situ_linear_beta"} & set(m.kwargs)
 
 
 def _backend(layer, **kwargs):

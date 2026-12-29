@@ -4371,8 +4371,12 @@ class FusedMoE(torch.nn.Module):
             isinstance(self.quant_method, MegaMxfp4MoEMethod)
             or self._online_quant_method_cls() is MegaMxfp4MoEMethod
         ):
-            from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
+            from atom.model_ops.fused_moe.flydsl_mega_experts import (
+                refuse_unsupported_situv2,
+                register_mega_layer,
+            )
 
+            refuse_unsupported_situv2(self)
             register_mega_layer(self)
 
         # Interleave the synthetic logits across the token-shard (DP) axis only

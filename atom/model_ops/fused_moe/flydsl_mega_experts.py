@@ -98,12 +98,75 @@ def mega_swiglu_limit(layer) -> float:
 
 def mega_act(layer) -> str:
     """The GEMM1 activation a Mega instance for ``layer`` is built with:
-    ``"swigluoai"`` for SwiGLU-OAI experts, else ``"silu"``."""
+    ``"swigluoai"`` for SwiGLU-OAI experts, ``"situv2"`` for SiTUv2 ones, else
+    ``"silu"``."""
     from aiter import ActivationType
 
-    if getattr(layer, "activation", None) == ActivationType.Swiglu:
+    activation = getattr(layer, "activation", None)
+    if activation == ActivationType.Swiglu:
         return "swigluoai"
+    if activation == ActivationType.Situv2:
+        return "situv2"
     return "silu"
+
+
+def mega_situ_betas(layer) -> tuple[float, float]:
+    """A SiTUv2 layer's ``(beta, linear_beta)``, from its model config. AITER
+    compiles both into GEMM1, so a layer without them is refused rather than
+    run with made-up constants."""
+    beta, linear_beta = layer.activation_situ_beta, layer.activation_situ_linear_beta
+    if beta is None or linear_beta is None:
+        raise ValueError(
+            f"--moe-backend mega: the SiTUv2 experts of {layer.prefix} need "
+            "activation_situ_beta and activation_situ_linear_beta in the model "
+            f"config, got {beta} and {linear_beta}"
+        )
+    return float(beta), float(linear_beta)
+
+
+def refuse_unsupported_situv2(layer) -> None:
+    """Refuse at model construction, before any weight is read, SiTUv2 experts
+    MegaMoE cannot run: no betas, an AITER without the check below, or a
+    layout past the fused kernels' limits (AITER's ``fused_limit_violation``,
+    which it otherwise raises from the first forward). Layers of another
+    activation are not asked about."""
+    if mega_act(layer) != "situv2":
+        return
+    mega_situ_betas(layer)
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    try:
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+            fused_limit_violation,
+        )
+    except ImportError as error:
+        # The same change gave MegaMoEV2 the w1 / w1_scale setters. Without
+        # them every layer would run GEMM1 on the first layer's weights.
+        raise RuntimeError(
+            "--moe-backend mega with SiTUv2 experts needs an AITER with "
+            "ROCm/aiter#9558 (408a2ebfd) or later"
+        ) from error
+
+    from atom.model_ops.moe import MegaMxfp4MoEMethod
+
+    moe = layer.moe_config
+    violation = fused_limit_violation(
+        arch=get_gfx_runtime(),
+        world_size=moe.ep_size,
+        model_dim=layer.hidden_size,
+        inter_dim=layer.intermediate_size_per_partition,
+        experts=moe.num_experts,
+        topk=moe.experts_per_token,
+        quant=MegaMxfp4MoEMethod.mega_quant(moe),
+        swiglu_limit=mega_swiglu_limit(layer),
+        act="situv2",
+        mtpr=moe.max_num_tokens,
+    )
+    if violation is not None:
+        raise ValueError(
+            f"--moe-backend mega cannot run the SiTUv2 experts of {layer.prefix}: "
+            f"{violation} (max_tok_per_rank is --max-num-batched-tokens)"
+        )
 
 
 def mega_combine_wire(layer) -> str:
@@ -414,6 +477,8 @@ def mega_route(
         "act": act,
         "combine_wire": combine_wire,
     }
+    if act == "situv2":
+        key_args["situ_beta"], key_args["situ_linear_beta"] = mega_situ_betas(layer)
     # Built at the first forward, whatever it is (prefill, profiling): the
     # construction has symmetric allocations and barriers, so every rank must
     # build it in the same call.
@@ -522,13 +587,15 @@ def _mega_cache_key(
     swiglu_limit,
     act="silu",
     combine_wire="auto",
+    situ_beta=None,
+    situ_linear_beta=None,
 ):
-    # act, swiglu_limit and combine_wire belong in the key: aiter bakes the
-    # activation and its clamp into the GEMM1 kernel at trace time (gemm_util.py
-    # `if self._swiglu_limit <= 0`) and the wire into the routes it builds, so
-    # two layers that differ in any cannot share one instance. Without them in
-    # the key they would silently reuse whichever was built first -- wrong
-    # numerics, no error.
+    # act (SiTUv2 with its betas), swiglu_limit and combine_wire belong in the
+    # key: aiter bakes the activation, its betas and its clamp into the GEMM1
+    # kernel at trace time (gemm_util.py `if self._swiglu_limit <= 0`) and the
+    # wire into the routes it builds, so two layers that differ in any cannot
+    # share one instance. Without them in the key they would silently reuse
+    # whichever was built first -- wrong numerics, no error.
     return (
         rank,
         world_size,
@@ -541,6 +608,8 @@ def _mega_cache_key(
         swiglu_limit,
         act,
         combine_wire,
+        situ_beta,
+        situ_linear_beta,
     )
 
 
@@ -557,6 +626,8 @@ def get_or_build_mega_moe(
     swiglu_limit,
     act="silu",
     combine_wire="auto",
+    situ_beta=None,
+    situ_linear_beta=None,
     w1,
     w1_scale,
     w2,
@@ -574,6 +645,8 @@ def get_or_build_mega_moe(
         swiglu_limit=swiglu_limit,
         act=act,
         combine_wire=combine_wire,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
     )
     m = _MEGA_CACHE.get(key)
     if m is None:
@@ -584,6 +657,12 @@ def get_or_build_mega_moe(
             )
         from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
+        # Only a SiTUv2 build passes its betas.
+        situ_betas = (
+            {"situ_beta": situ_beta, "situ_linear_beta": situ_linear_beta}
+            if act == "situv2"
+            else {}
+        )
         # MegaMoEV2 picks its fused route and GEMM tiles per call from
         # max_tokens; no gemm2_tile / enable_fused / tune-table args.
         # The per-layer slots cost memory only on a capacity that builds the
@@ -606,6 +685,7 @@ def get_or_build_mega_moe(
                 act=act,
                 large_m_state_slots=_mega_layer_slots(),
                 combine_wire=combine_wire,
+                **situ_betas,
             )
         _MEGA_CACHE[key] = m
         if rank == 0:
@@ -782,10 +862,11 @@ class MegaFusedExperts:
             raise NotImplementedError(
                 "mega does not support apply_router_weight_on_input=True"
             )
-        acts = {ActivationType.Silu: "silu", ActivationType.Swiglu: "swigluoai"}
+        acts = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
         if activation is not None and activation not in acts:
             raise NotImplementedError(
-                f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
+                "mega runs SiLU, SwiGLU-OAI or SiTUv2 gating; got "
+                f"activation={activation}"
             )
         # w1/w2 are the emptied AITER staging buffers -- mega reads layer._mega_*.
         # expert_map is intentionally unused: Mega consumes backend dispatch ids,
