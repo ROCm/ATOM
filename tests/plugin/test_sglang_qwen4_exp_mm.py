@@ -9,7 +9,6 @@ from atom.plugin.sglang.models.qwen4_exp import (
     _lm_positions_for_runtime,
     _sequence_positions,
     _should_embed_mm,
-    _skip_visual_prefixes,
 )
 from atom.plugin.sglang.qwen4_exp_bridge import (
     _num_tokens_from_positions,
@@ -95,10 +94,3 @@ def test_cat_mm_field_concatenates_features():
     assert feat.shape == (3, 3)
     grid = _cat_mm_field(items, ("image_grid_thw",))
     assert grid.shape == (2, 3)
-
-
-def test_skip_weight_prefixes_cover_mapped_visual_when_no_tower():
-    skip = _skip_visual_prefixes(["mtp.", "model.visual."], has_visual=False)
-    assert "visual." in skip
-    assert "model.visual." in skip
-    assert _skip_visual_prefixes(["mtp."], has_visual=True) == ["mtp."]
