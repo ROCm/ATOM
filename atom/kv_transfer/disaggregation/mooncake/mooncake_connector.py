@@ -911,7 +911,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def request_finished(self, seq: Sequence) -> None:
         params = getattr(seq, "kv_transfer_params", None) or {}
         if self.is_producer and params.get("chunked_transfer"):
-            aborted = produced_no_handoff(seq)
+            # One that failed on its first token (`structured_output_error`) has none to
+            # hand off either; the front end reports it as failed.
+            aborted = produced_no_handoff(seq) or not seq.output_tokens
             self._pop_waiting(seq.id)
             self._chunked_ready.discard(seq.id)
             self._source_tables.pop(seq.id, None)

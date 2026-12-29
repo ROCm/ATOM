@@ -19,6 +19,7 @@ from test_prefill_shortest_first import SWITCH
 from test_state_checkpoint import paged_copy_config
 
 from atom.kv_transfer.disaggregation.chunked_prefill import ChunkedPrefill
+from atom.model_engine.scheduler import ScheduledBatchOutput
 
 # Fixtures of those modules, under names pytest finds them by here.
 aiter_arch = store_tests.aiter_arch
@@ -97,6 +98,23 @@ def test_a_request_whose_load_failed_is_sent_from_the_blocks_it_was_computed_int
     _converse(pipe, seed)
     assert failed and changed
     assert len(pipe.decode.complete) == len(pipe.by_transfer) == 40
+    pipe.assert_nothing_left()
+
+
+def test_a_prompt_that_fails_on_its_first_token_is_cancelled(monkeypatch, cluster):
+    """Its grammar refused what was sampled, so there is no first token to hand off."""
+    pipe = _stages(monkeypatch, cluster, 0)
+    made = ScheduledBatchOutput.__init__
+
+    def refused(self, req_ids, *args, **kwargs):
+        made(self, req_ids, *args, **kwargs)
+        self.constraint_errors = dict.fromkeys(req_ids, "no such token")
+
+    monkeypatch.setattr(ScheduledBatchOutput, "__init__", refused)
+    seq = pipe.add(range(1, 60))
+    pipe.settle(5.0)
+    assert seq.leave_reason == "structured_output_error"
+    assert pipe.decode.failed == list(pipe.by_transfer) and not pipe.decode.complete
     pipe.assert_nothing_left()
 
 
