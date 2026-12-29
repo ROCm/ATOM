@@ -75,6 +75,7 @@ def _moriio(is_producer=True):
         MoRIIOConnectorScheduler,
         is_producer,
         _source_expiry={},
+        _source_timeout_s=0.0,
         _receives_to_release={},
     )
 

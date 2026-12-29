@@ -89,14 +89,13 @@ def engine_scheduler(role, **overrides):
     return sched
 
 
+ONE_STATE_SLOT = {"pool_entries": {"state": 1}, "pool_entries_per_req": {"state": 1}}
+
+
 @pytest.fixture
-def prefill():
+def prefill(clock):
     """A prefill with one state slot, so a held source blocks admission."""
-    return engine_scheduler(
-        "kv_producer",
-        pool_entries={"state": 1},
-        pool_entries_per_req={"state": 1},
-    )
+    return engine_scheduler("kv_producer", **ONE_STATE_SLOT)
 
 
 @pytest.fixture
@@ -288,8 +287,23 @@ def test_an_aborted_prefill_names_no_deadline_and_keeps_no_claim(clock, prefill)
     assert not prefill.kv_connector._source_expiry
 
 
-def test_zero_keeps_a_source_until_it_is_released(clock, prefill, monkeypatch):
+@pytest.mark.parametrize("value", ["-1", "inf", "never"])
+def test_a_bad_timeout_fails_the_prefills_start_only(monkeypatch, value):
+    monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", value)
+    with pytest.raises(ValueError, match="ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S"):
+        engine_scheduler("kv_producer")
+    # A decode does not read it, at its start or later.
+    decode = engine_scheduler("kv_consumer").kv_connector
+    decode.request_finished(
+        SimpleNamespace(
+            id=7, block_table=[1], output_tokens=[42], kv_transfer_params=None
+        )
+    )
+
+
+def test_zero_keeps_a_source_until_it_is_released(clock, monkeypatch):
     monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", "0")
+    prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
     seq = prefilled(prefill)
     assert "source_deadline" not in seq.kv_transfer_params_output
     clock.now += 1e6
