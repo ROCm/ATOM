@@ -12,7 +12,9 @@ one request's rows at a time -- and then share a selector. A bf16 / fp8 index ca
 is scored by the Triton kernels here; an FP4 one (``--index-cache-dtype fp4`` for MXFP4,
 ``nvfp4`` for NVFP4) by aiter's FlyDSL scorers, which write the same fp32 block scores
 (see :func:`minimax_m3_index_topk_decode` for their layout). The selector after either
-is this module's Triton one, or aiter's per-row one where it is cheaper.
+is this module's Triton one, or aiter's per-row one where it is cheaper; with
+ATOM_MINIMAX_M3_FLY_BLOCK_TOPK a long gfx1250 prefill runs
+``models/minimax_m3/mono/gfx1250/block_topk.py`` in their place.
 
 Index-K cache layout: ``(num_blocks, 128, idx_head_dim)`` for bf16 / fp8, uint8
 ``(num_blocks, 8704)`` MXFP4 pages or ``(num_blocks, 9216)`` NVFP4 pages otherwise. The
