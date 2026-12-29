@@ -1484,6 +1484,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS": lambda: os.getenv(
         "ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS", ""
     ),
+    # MiniMax-M3's prefill block selection on gfx1250, from 4096 queries at 4 index
+    # heads: one wave a row selects its 16 blocks and writes its row of the block
+    # table (mono/gfx1250/block_topk.py), where aiter's topk_per_row_small_k or the
+    # Triton selector and the table's own launch ran; up to 4096 blocks the scorer +
+    # this selector also run instead of aiter's fused scorer + top-16. The same blocks
+    # in the same order, equal scores included.
+    "ATOM_MINIMAX_M3_FLY_BLOCK_TOPK": lambda: _flag_env(
+        "ATOM_MINIMAX_M3_FLY_BLOCK_TOPK"
+    ),
     # MiniMax-M3 prefill index top-k: the widest tile (blocks, a power of two)
     # the Triton packed selector sorts at once. Same selection at any value.
     # Unset: 256 on gfx1250, else 1024 (`_prefill_topk_block_size_k`).
