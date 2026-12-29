@@ -158,7 +158,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
             lock=threading.Lock(),
             send_notify=lambda transfer_id, host, port: notified.append(transfer_id),
         )
-        conn.tp_rank = 0
+        conn.tp_rank, conn.tp_size = 0, 8
         meta = types.SimpleNamespace(
             num_computed_blocks=0,
             src_block_skip_factor=1,
@@ -747,13 +747,13 @@ class WritePathTest(unittest.TestCase):
         in_flight = FakeStatus("progress")
         conn.request_id_to_transfer_id = {"r": 77}
         conn._recving_transfers = {"r": [FakeStatus("failed"), in_flight]}
-        conn._recving_transfers_callback_addr = {"r": ("10.0.0.1", "7302", "p_dp0")}
+        conn._recving_transfers_callback_addr = {"r": ("10.0.0.1", [7302], "p_dp0")}
         self.assertEqual(conn._pop_done_transfers(), (set(), set()))
         self.assertEqual(conn.notified, [])
 
         in_flight.state = "ok"
         self.assertEqual(conn._pop_done_transfers(), (set(), {"r"}))
-        self.assertEqual(conn.notified, [(77, "10.0.0.1", "7302")])
+        self.assertEqual(conn.notified, [(77, "10.0.0.1", 7302)])
         self.assertEqual(conn._recving_transfers, {})
 
     def test_a_failed_receive_is_held_before_it_is_reported(self):
@@ -863,7 +863,7 @@ class WritePathTest(unittest.TestCase):
 
         def post_one_then_fail(**_kwargs):
             conn._recving_transfers["r"] = [posted]
-            conn._recving_transfers_callback_addr["r"] = ("10.0.0.1", "7302", "p_dp0")
+            conn._recving_transfers_callback_addr["r"] = ("10.0.0.1", [7302], "p_dp0")
             raise RuntimeError("could not post the rest")
 
         conn._read_blocks = post_one_then_fail

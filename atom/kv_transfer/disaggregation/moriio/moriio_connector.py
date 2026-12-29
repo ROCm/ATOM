@@ -259,7 +259,7 @@ class MoRIIOConnector(KVConnectorBase):
         # In-flight receive transfers
         self._recving_transfers: defaultdict[ReqId, list] = defaultdict(list)
         self._recving_transfers_callback_addr: dict[
-            ReqId, tuple[str, str, EngineId]
+            ReqId, tuple[str, list[int], EngineId]
         ] = {}
 
         # Opt-in correctness probe. A transfer that reports success only says
@@ -843,20 +843,37 @@ class MoRIIOConnector(KVConnectorBase):
         self._failed_before_read.add(req_id)
         self._notify_producer(req_id, meta)
 
-    def _notify_producer(self, req_id: ReqId, meta: ReqMeta) -> None:
+    def _notify_ports(
+        self, handshake_port: int, dp_rank: int, producer_tp: int
+    ) -> list[int]:
+        """The ports of the producer ranks this rank tells that a request is done:
+        the one its KV comes from, then those a narrower consumer takes no KV from.
+        The producer frees a source once all its ranks have heard or pushed."""
+        producer_tp = producer_tp or self.tp_size
+        ranks = range(self.tp_rank, max(self.tp_rank + 1, producer_tp), self.tp_size)
+        return [
+            handshake_port + get_port_offset(dp_rank, rank, producer_tp)
+            for rank in ranks
+        ]
+
+    def _notify_producer(
+        self, req_id: ReqId, meta: ReqMeta, pushed: bool = False
+    ) -> None:
         """Best-effort done-notify; the producer holds the source blocks until
-        it hears back. Repeats are harmless."""
+        it hears back. The rank that ``pushed`` the KV has released it already.
+        Repeats are harmless."""
         try:
-            port = int(meta.remote_handshake_port) + get_port_offset(
+            ports = self._notify_ports(
+                int(meta.remote_handshake_port),
                 meta.remote_dp_rank,
-                self.tp_rank,
-                int(meta.tp_size or 0) or self.tp_size,
+                int(meta.tp_size or 0),
             )
-            self.moriio_wrapper.send_notify(
-                self.request_id_to_transfer_id.get(req_id, meta.transfer_id),
-                meta.remote_host,
-                port,
-            )
+            for port in ports[1:] if pushed else ports:
+                self.moriio_wrapper.send_notify(
+                    self.request_id_to_transfer_id.get(req_id, meta.transfer_id),
+                    meta.remote_host,
+                    port,
+                )
         except Exception:
             logger.warning(
                 "req %s: could not tell the producer to release its blocks",
@@ -1399,10 +1416,8 @@ class MoRIIOConnector(KVConnectorBase):
         is_mla, per_block_bytes = self._kv_layout()
         groups = self._group_offsets(local_block_ids, remote_block_ids, per_block_bytes)
 
-        # Notify port = base handshake port + offset(remote_dp_rank, local_tp_rank).
-        # Strided by the *remote* TP size, since the port belongs to the peer.
-        notify_port = remote_handshake_port + get_port_offset(
-            remote_dp_rank, self.tp_rank, remote_tp_size or self.tp_size
+        notify_ports = self._notify_ports(
+            remote_handshake_port, remote_dp_rank, remote_tp_size
         )
 
         layer_names = list(self.layer_name_to_local_kv_cache_metadata.keys())
@@ -1424,7 +1439,7 @@ class MoRIIOConnector(KVConnectorBase):
                     self._recving_transfers[request_id].append(status)
                     self._recving_transfers_callback_addr[request_id] = (
                         remote_host,
-                        str(notify_port),
+                        notify_ports,
                         dp_engine_id,
                     )
 
@@ -1438,13 +1453,13 @@ class MoRIIOConnector(KVConnectorBase):
 
         logger.debug(
             "RDMA read issued for req %s (%d layers, %d chunk groups) "
-            "from %s (dp_rank=%d, notify_port=%d)",
+            "from %s (dp_rank=%d, notify_ports=%s)",
             request_id,
             len(layer_names),
             len(groups),
             dst_engine_id,
             remote_dp_rank,
-            notify_port,
+            notify_ports,
         )
 
     def _kv_layout(self) -> tuple[bool, int]:
@@ -1858,11 +1873,14 @@ class MoRIIOConnector(KVConnectorBase):
         with self._write_reports_lock:
             reports, self._write_reports = self._write_reports, {}
         for req_id, ok in reports.items():
-            if self._awaiting_write.pop(req_id, None) is None:
+            awaited = self._awaiting_write.pop(req_id, None)
+            if awaited is None:
                 if self._verify_kv:
                     self._discard_unawaited_write_digests(req_id)
                 logger.warning("Write report for req %s, which is not waiting", req_id)
                 continue
+            _deadline, meta = awaited
+            self._notify_producer(req_id, meta, pushed=True)
             if ok:
                 done_recving.add(req_id)
             else:
@@ -2154,7 +2172,7 @@ class MoRIIOConnector(KVConnectorBase):
             for req_id, status_list in self._recving_transfers.items():
                 if not all(s.Succeeded() or s.Failed() for s in status_list):
                     continue
-                host, port, peer = self._recving_transfers_callback_addr[req_id]
+                host, ports, peer = self._recving_transfers_callback_addr[req_id]
                 failed = [status for status in status_list if status.Failed()]
                 if failed:
                     logger.error(
@@ -2174,9 +2192,10 @@ class MoRIIOConnector(KVConnectorBase):
                 # it hears back, so a dropped notify leaks them for the run.
                 # the Decode req_id(request_id) ,Prefill req_id(transfer_id)
                 # so we need to use transfer_id to send notify
-                self.moriio_wrapper.send_notify(
-                    self.request_id_to_transfer_id[req_id], host, port
-                )
+                for port in ports:
+                    self.moriio_wrapper.send_notify(
+                        self.request_id_to_transfer_id[req_id], host, port
+                    )
                 to_remove.append(req_id)
             for req_id in to_remove:
                 del self._recving_transfers[req_id]
