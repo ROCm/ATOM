@@ -81,7 +81,7 @@ def scores(rewards):
 
 def collect(result, folder):
     error = result.exception_info.exception_type if result.exception_info else None
-    if error not in (None, "VerifierTimeoutError"):
+    if error not in (None, "AgentTimeoutError", "VerifierTimeoutError"):
         raise RuntimeError("trial failed before scoring")
     artifacts = folder / "artifacts"
     entries = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
@@ -97,15 +97,26 @@ def collect(result, folder):
         or not patch.is_file()
     ):
         raise ValueError("missing or failed patch collection")
-    row = result.agent_result.metadata["evaluation"]
+    metadata = getattr(result.agent_result, "metadata", None)
+    if not metadata or not metadata.get("evaluation"):
+        raise RuntimeError("missing agent evaluation")
+    row = metadata["evaluation"]
     row["counts"]["patch_bytes"] = patch.stat().st_size
-    if error:
+    if error == "VerifierTimeoutError":
         row["scores"] = {name: [0, 1] for name in ("reward", "partial", "f2p", "p2p")}
         row["agent_stop"] = row["stop"]
         row["stop"] = "verifier_timeout"
         row["smoke_ok"] = False
     else:
-        row["scores"] = scores(result.verifier_result.rewards)
+        # Pier still grades the patch on agent timeout. A later verifier
+        # failure can leave the original timeout recorded but no rewards.
+        rewards = getattr(result.verifier_result, "rewards", None)
+        if not rewards:
+            raise RuntimeError("missing verifier rewards")
+        row["scores"] = scores(rewards)
+        if error == "AgentTimeoutError":
+            row["stop"] = "agent_timeout"
+            row["smoke_ok"] = False
     return row
 
 

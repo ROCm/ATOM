@@ -87,6 +87,7 @@ class Reply:
 class Chat:
     def __init__(self, url, model, options, timeout):
         self.url, self.model, self.options, self.timeout = url, model, options, timeout
+        self.first_request = None
 
     async def __call__(self, messages, tools=None):
         body = dict(self.options, messages=messages)
@@ -97,6 +98,8 @@ class Chat:
         identity = {
             "request": digest({k: v for k, v in body.items() if k != "max_tokens"})
         }
+        if self.first_request is None:
+            self.first_request = identity["request"]
         result = await asyncio.to_thread(
             post, self.url, dict(body, model=self.model), self.timeout
         )

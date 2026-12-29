@@ -37,7 +37,7 @@ run_pair "$RUNS/full" multimodal --input "$MANIFEST" --workers 4
 A dry run enumerates tasks and fingerprints inputs without contacting a
 model. The two runs must match in task content, client code, generation
 settings, concurrency and initial request (excluding the model alias).
-Prompt token counts must match. With `--token-ids` both servers must also
+Reported prompt token counts must match. With `--token-ids` both servers must also
 return identical first-turn prompt IDs via `return_token_ids`. After a tool
 call the conversations may diverge. Endpoints must provide token usage.
 
@@ -123,8 +123,14 @@ paired compare "$RUNS/compact/left" "$RUNS/history/left" --policy
 the same endpoint summarizes after a tool turn whose reported input plus
 output reaches the threshold. Leave room for tool results and summary
 generation. Empty, truncated and tool-calling summaries preserve history.
-The agent must commit its edits for collection. Missing patches block
-scoring. A verifier timeout scores zero and fails smoke. Reports include
+The agent must commit its edits for collection. If the agent exhausts its
+task budget, Pier still grades the patch. The run saves that score and the
+partial counters as `agent_timeout`, fails smoke and skips the task on resume.
+If the first reply never arrived, `missing_first_reply` flags the missing
+usage. Pairing then checks the original request hash only. With `--token-ids`,
+comparison rejects that pair because the token IDs cannot be verified.
+Missing patches or missing grades block scoring. A verifier timeout scores
+zero and fails smoke. Reports include
 binary reward, fail-to-pass and pass-to-pass fractions, and the fraction
 of all tests passing per task.
 

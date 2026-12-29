@@ -82,9 +82,30 @@ class PairedAgent(BaseAgent):
             },
             {"role": "user", "content": instruction},
         ]
-        row = await interact(
-            self.chat, prompt, [SHELL], execute, self.turns, self.compact_at
-        )
-        row["counts"].update(command_timeouts=timeouts, invalid_arguments=invalid)
-        row["smoke_ok"] &= not (invalid or timeouts)
-        context.metadata = {"evaluation": row}
+        row = {}
+        try:
+            await interact(
+                self.chat,
+                prompt,
+                [SHELL],
+                execute,
+                self.turns,
+                self.compact_at,
+                progress=row,
+            )
+        except TimeoutError as exc:
+            # Pier's wait_for would otherwise classify a transport timeout as
+            # exhaustion of the task budget. Budget expiry cancels this coroutine.
+            raise RuntimeError("agent request timed out") from exc
+        finally:
+            if row["first"] is None:
+                row["first"] = {
+                    "request": self.chat.first_request,
+                    "prompt_tokens": None,
+                }
+                row["counts"]["missing_first_reply"] = 1
+            row["counts"] = dict(
+                row["counts"], command_timeouts=timeouts, invalid_arguments=invalid
+            )
+            row["smoke_ok"] &= not (invalid or timeouts)
+            context.metadata = {"evaluation": row}

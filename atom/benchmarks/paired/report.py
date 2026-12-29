@@ -19,9 +19,20 @@ def validate(run, *, complete=True):
         raise ValueError("incomplete or unexpected tasks")
     for row in rows.values():
         first = row["first"]
-        if not first["request"] or first["prompt_tokens"] <= 0 or not row["scores"]:
+        if not first["request"] or not row["scores"]:
             raise ValueError("missing first request or score")
-        if plan["options"].get("return_token_ids") and not first.get("tokens"):
+        if first["prompt_tokens"] is None:
+            if not (
+                plan.get("suite") == "deepswe"
+                and row["stop"] == "agent_timeout"
+                and not row["counts"].get("turns")
+                and row["counts"].get("missing_first_reply") == 1
+                and not row["smoke_ok"]
+            ):
+                raise ValueError("missing first prompt usage")
+        elif first["prompt_tokens"] <= 0:
+            raise ValueError("invalid first prompt usage")
+        elif plan["options"].get("return_token_ids") and not first.get("tokens"):
             raise ValueError("missing prompt token fingerprint")
         for name, (num, den) in row["scores"].items():
             if (
@@ -42,8 +53,16 @@ def pairs(left, right):
     for key in sorted(left["rows"]):
         a = left["rows"][key]
         b = right["rows"][key]
+        x, y = a["first"], b["first"]
+        if x["prompt_tokens"] is None or y["prompt_tokens"] is None:
+            # A graded timeout before the first reply has only a request hash.
+            if left["plan"]["options"].get("return_token_ids"):
+                raise ValueError("cannot verify token IDs without a first reply")
+            same_input = x["request"] == y["request"]
+        else:
+            same_input = x == y
         if (
-            a["first"] != b["first"]
+            not same_input
             or a["scores"].keys() != b["scores"].keys()
             or a.get("group") != b.get("group")
             or a.get("stratum") != b.get("stratum")

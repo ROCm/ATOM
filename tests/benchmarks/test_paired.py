@@ -9,7 +9,7 @@ import threading
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -328,6 +328,66 @@ def test_pier_command_propagates_backend_errors():
         asyncio.run(deepswe.run_command(environment, "pwd"))
 
 
+@pytest.fixture
+def pier_run():
+    # Exercise the controller without installing Pier or starting a container.
+    with patch.dict(
+        "sys.modules", {"pier.agents.base": SimpleNamespace(BaseAgent=object)}
+    ):
+        from atom.benchmarks.paired.pier_agent import PairedAgent
+
+    return PairedAgent.run
+
+
+def test_pier_cancellation_retains_partial_progress(pier_run):
+    call = dict(CALL, function={"name": "shell", "arguments": '{"command":"pwd"}'})
+    chat = AsyncMock(side_effect=[action([call]), asyncio.CancelledError()])
+    agent = SimpleNamespace(chat=chat, turns=2, compact_at=0)
+    environment = SimpleNamespace(exec=AsyncMock(side_effect=TimeoutError()))
+    context = SimpleNamespace()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(pier_run(agent, "task", environment, context))
+    row = context.metadata["evaluation"]
+    assert row["first"] == {"request": "x", "prompt_tokens": 20}
+    assert row["counts"]["turns"] == row["counts"]["calls"] == 1
+    assert row["counts"]["command_timeouts"] == 1
+    assert not row["smoke_ok"]
+
+
+def test_pier_transport_timeout_is_not_task_expiry(pier_run):
+    agent = SimpleNamespace(chat=Chat("", "test", {}, 1), turns=1, compact_at=0)
+    with patch("atom.benchmarks.paired.client.post", side_effect=TimeoutError()):
+        with pytest.raises(RuntimeError, match="request timed out"):
+            asyncio.run(pier_run(agent, "task", None, SimpleNamespace()))
+
+
+def test_pier_timeout_before_first_reply(pier_run):
+    agent = SimpleNamespace(chat=Chat("", "test", {}, 1), turns=1, compact_at=0)
+    context = SimpleNamespace()
+    with patch(
+        "atom.benchmarks.paired.client.post", side_effect=asyncio.CancelledError()
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(pier_run(agent, "task", None, context))
+    row = context.metadata["evaluation"]
+    assert row["first"]["request"] and row["first"]["prompt_tokens"] is None
+    assert row["counts"]["missing_first_reply"] == 1
+    row.update(stop="agent_timeout", scores={"reward": [0, 1]})
+    plan = {"options": {}, "suite": "deepswe", "tasks": {"task.0": "hash"}}
+    left = {"plan": plan, "rows": {"task.0": row}}
+    right = deepcopy(left)
+    peer = right["rows"]["task.0"]
+    peer.update(stop="finished", counts={"turns": 1}, smoke_ok=True)
+    peer["first"]["prompt_tokens"] = 20
+    assert compare(left, right, 10)["metrics"]["reward"]["pairs"] == 1
+    peer["first"]["request"] = "different"
+    with pytest.raises(ValueError, match="mismatched"):
+        compare(left, right)
+    plan["options"]["return_token_ids"] = True
+    with pytest.raises(ValueError, match="token IDs"):
+        compare(left, left)
+
+
 def test_verifier_and_collection(tmp_path):
     rewards = {
         "f2p_passed": 1,
@@ -358,6 +418,13 @@ def test_verifier_and_collection(tmp_path):
         deepswe.collect(trial, tmp_path)
     (artifacts / "model.patch").touch()
     assert deepswe.collect(trial, tmp_path)["smoke_ok"]
+    trial.exception_info = SimpleNamespace(exception_type="AgentTimeoutError")
+    result = deepswe.collect(trial, tmp_path)
+    assert not result["smoke_ok"] and result["stop"] == "agent_timeout"
+    assert result["scores"] == deepswe.scores(rewards)
+    trial.verifier_result = None
+    with pytest.raises(RuntimeError, match="missing verifier rewards"):
+        deepswe.collect(trial, tmp_path)
     trial.exception_info = SimpleNamespace(exception_type="VerifierTimeoutError")
     result = deepswe.collect(trial, tmp_path)
     assert not result["smoke_ok"] and result["scores"]["partial"] == [0, 1]

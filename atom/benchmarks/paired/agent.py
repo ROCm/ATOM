@@ -28,15 +28,18 @@ def valid_calls(calls, tools):
     return True
 
 
-async def interact(chat, prompt, tools, execute, turns, compact_at=0):
+async def interact(chat, prompt, tools, execute, turns, compact_at=0, *, progress=None):
     history = list(prompt)
     counts = Counter()
+    # Pier can cancel the loop at any await and still grade the partial patch.
+    if progress is None:
+        progress = {}
+    progress.update(first=None, counts=counts, stop="interrupted", smoke_ok=False)
     stop = "turn_limit"
-    first = None
     for _ in range(turns):
         reply = await chat(history, tools)
-        if first is None:
-            first = reply.identity
+        if progress["first"] is None:
+            progress["first"] = reply.identity
         counts["turns"] += 1
         counts["output_tokens"] += reply.completion
         counts["input_tokens"] += reply.prompt
@@ -91,11 +94,9 @@ async def interact(chat, prompt, tools, execute, turns, compact_at=0):
                 ]
             else:
                 counts["rejected_summaries"] += 1
-    return {
-        "first": first,
-        "stop": stop,
-        "counts": dict(counts),
-        "smoke_ok": bool(
-            stop == "finished" and counts["calls"] and not counts["rejected_summaries"]
-        ),
-    }
+    progress["stop"] = stop
+    progress["smoke_ok"] = bool(
+        stop == "finished" and counts["calls"] and not counts["rejected_summaries"]
+    )
+    progress["counts"] = dict(counts)
+    return progress
