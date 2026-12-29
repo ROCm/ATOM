@@ -83,7 +83,14 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
             return [], 0, len(sos)
         log = None
         top = os.path.realpath(top.strip())
-        every = sorted(set().union(*(p for _, p in modules.values())))
+        # a path outside the checkout would fail the one `git log` for all of them
+        every = sorted(
+            p
+            for p in set().union(*(p for _, p in modules.values()))
+            if p.startswith(top + os.sep)
+        )
+        if not every:
+            return [], 0, len(sos)
         # newest commit time of each path (a file, or a directory: any file under it)
         log = _git(
             root, ["log", "--format=%x00%ct", "--name-only", "--", *every], deadline
@@ -174,8 +181,8 @@ def check_aiter_jit(config, rank):
     for name, built, changed in stale:
         logger.warning(
             "AITER JIT module %s was built %s, before its sources last changed (%s): "
-            "it may run old code. Delete %s.so (or set AITER_REBUILD=1) to rebuild it, "
-            "or use a fresh AITER_JIT_DIR.",
+            "it may run old code. Delete %s.so to rebuild it, or use a fresh "
+            "AITER_JIT_DIR.",
             name,
             utc(built),
             utc(changed),

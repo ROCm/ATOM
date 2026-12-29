@@ -44,7 +44,9 @@ def test_stale_modules(tmp_path):
     for so, t in ((old, 999_999_000), (new, 1_000_001_000), (unknown, 1)):
         so.write_text("")
         os.utime(so, (t, t))
-    srcs = {"module_old": [str(src)], "module_new": [str(src)]}
+    outside = tmp_path / "outside.cu"  # a source outside the checkout is not dated
+    outside.write_text("x")
+    srcs = {"module_old": [str(src), str(outside)], "module_new": [str(src)]}
     found = stale_modules(str(jit), str(root), srcs.get)
     assert [(n, int(c)) for n, _, c in found] == [("module_old", 1_000_000_000)]
     # a change to a header beside a source counts too
