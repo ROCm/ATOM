@@ -493,7 +493,10 @@ def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
     )
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     rates = [0.5, 0.25, 0.0625, 0.0] if forced else None
-    config = SimpleNamespace(synthetic_acceptance_rates=rates)
+    config = SimpleNamespace(
+        synthetic_acceptance_rates=rates,
+        block_drafter_profile=SimpleNamespace(draft_block_has_anchor=False),
+    )
     _, draft = arm(load, monkeypatch, config, k)
     expected = (0.5, 0.5, 0.25, 0.0) if forced else None
     assert draft.ratio_spec.synthetic_rates == expected

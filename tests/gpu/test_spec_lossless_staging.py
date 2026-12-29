@@ -46,7 +46,6 @@ class FakeDraftModel:
     supports_lossless_draft = True
     lossless_block_verify = False
     lossless_unpins_greedy_admission = False
-    draft_block_has_anchor = False
     vocab_size = VOCAB_SIZE
 
     lossless_num_q_candidates = DSparkDraftModel.lossless_num_q_candidates
@@ -99,7 +98,10 @@ def proposer(
             **config,
         },
     )
-    prop.speculative_config = SimpleNamespace(synthetic_acceptance_rates=synthetic)
+    prop.speculative_config = SimpleNamespace(
+        synthetic_acceptance_rates=synthetic,
+        block_drafter_profile=SimpleNamespace(draft_block_has_anchor=False),
+    )
     prop.device = torch.device("cpu")
     prop.runner = SimpleNamespace(rank=1)
     prop.metadata_buffers = {}
