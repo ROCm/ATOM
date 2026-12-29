@@ -828,6 +828,23 @@ class ATOMDeepSeekV4ProxyKVPool(BaseSWAKVPool):
         # ATOM writes the proxy arena through its own bridge metadata.
         pass
 
+    def clear_unaccepted_c128_draft_states(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        accept_lens: torch.Tensor,
+        num_draft_tokens: int,
+    ) -> None:
+        """EAGLE verify calls this when ``isinstance(pool, DeepSeekV4TokenToKVPool)``.
+
+        Upstream clears rejected draft slots in SGLang's offline C128
+        ``CompressStatePool`` ring. ATOM keeps HCA compress state on the native
+        compressor (``score_state`` / ``kv_state`` per request slot) after
+        ``bind_deepseek_v4_proxy_cache_views``, so there is no SGLang ring for
+        the cleanup kernel to touch. No-op keeps the verify ABI.
+        """
+        del req_pool_indices, seq_lens, accept_lens, num_draft_tokens
+
     def get_unified_kv(self, layer_id: int) -> torch.Tensor:
         """Expose ATOM's carved unified plane for SGLang duck-typed readers.
 

@@ -71,3 +71,15 @@ def test_dsv4_proxy_exposes_request_window_memory_none():
     body = text[init:next_def]
     assert "self.request_window = None" in body
     assert "self.request_window_memory = None" in body
+
+
+def test_dsv4_proxy_defines_clear_unaccepted_c128_draft_states():
+    """DeepSeek-V4-Pro MTP3 verify died on a missing clear hook."""
+    path = REPO / "atom" / "plugin" / "sglang" / "deepseek_v4_bridge.py"
+    text = path.read_text(encoding="utf-8")
+    start = text.index("class ATOMDeepSeekV4ProxyKVPool")
+    # Class body until the next top-level def (install_...).
+    end = text.index("\ndef install_deepseek_v4_proxy_pool_patch", start)
+    body = text[start:end]
+    assert "def clear_unaccepted_c128_draft_states(" in body
+    assert "num_draft_tokens: int" in body
