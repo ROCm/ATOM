@@ -659,7 +659,12 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
         threading.Thread(target=watch, name="pd-send-watch", daemon=True).start()
     _follow_stage(connector, from_stage)
     # A write-done handed over before the STOP still reaches its decode.
+    drain_until = time.monotonic() + NOTIFIER_DRAIN_S
     connector._notifier.close(NOTIFIER_DRAIN_S)
+    if not connector._notifier.thread.is_alive():  # no thread uses its sockets now
+        # A send only queued its message; closing with a linger writes it out.
+        linger_ms = max(0, int((drain_until - time.monotonic()) * 1000))
+        connector.zmq_context.destroy(linger=linger_ms)
     os._exit(0)
 
 

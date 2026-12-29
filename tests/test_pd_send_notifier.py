@@ -13,6 +13,7 @@ import msgpack
 import pd_send_children as children
 import pytest
 import test_pd_send_process as send_tests
+import zmq
 from test_mha_landing import LAST, Harness
 from test_pd_send_process import DST, SRC, as_child, mc
 from wait_helpers import wait_until
@@ -121,6 +122,7 @@ def test_stop_still_sends_what_was_handed_over_before_exit(monkeypatch):
             return cls()
 
         def serve(self):
+            self.zmq_context = zmq.Context()
             self._notifier = sp.Notifier(send)
             self._notifier.put("tcp://d:1", [mc.MSG_LANDING_READY])
             self._notifier.put("tcp://d:1", [mc.MSG_WRITE_DONE], 3)
@@ -223,3 +225,30 @@ def test_a_dead_notifier_stops_the_stage(monkeypatch):
             wait_until(lambda: link.poll_done() and False, "the notifier's death")
     finally:
         link.proc.kill()
+
+
+@pytest.mark.usefixtures("spawnable")
+def test_a_stop_flushes_a_write_done_the_decode_listens_for_only_after_it(
+    monkeypatch,
+):
+    """The real `child_main` exits with os._exit, which drops what a ZMQ socket only
+    queued: the STOP must close the notify sockets with a linger first."""
+    monkeypatch.setattr(sp, "child_main", children.notifying_over_zmq)
+    ctx = zmq.Context()
+    decode = ctx.socket(zmq.ROUTER)
+    port = decode.bind_to_random_port("tcp://127.0.0.1")
+    decode.unbind(decode.last_endpoint)  # nobody listens until after the STOP
+    state = {"_cuda_device": 0, "pp_rank": 0, "addr": f"tcp://127.0.0.1:{port}"}
+    link = sp.StageLink(sp.SendProcessSpec(state, b"", [], "pd-send-pp0"))
+    try:
+        stopping = threading.Thread(target=link.close)
+        stopping.start()
+        link.proc.join(0.5)  # an unflushed child is gone by now
+        decode.bind(f"tcp://127.0.0.1:{port}")
+        assert decode.poll(3000), "the write-done was dropped at exit"
+        assert decode.recv_multipart()[1:] == [b"write_done"]
+        stopping.join(10)
+        assert link.proc.exitcode == 0
+    finally:
+        link.proc.kill()
+        ctx.destroy(linger=0)
