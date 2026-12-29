@@ -4796,6 +4796,14 @@ class ModelRunner:
             self._post_forward_descriptor_slots()
         )
 
+    def note_first_tokens(self, tokens: dict[int, int]) -> None:
+        """The last pipeline stage's sampled first tokens, by request, for the P/D
+        connector that hands these requests over (`pp_engine_core.report_batch`).
+        """
+        note = getattr(get_kvconnector(), "note_first_tokens", None)
+        if callable(note):
+            note(tokens)
+
     def _kv_after_forward(self) -> None:
         """Let the KV connector act behind this step's enqueued KV writes.
 

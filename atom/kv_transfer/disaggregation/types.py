@@ -645,6 +645,15 @@ class ReqMeta:
     prefill_handoff: dict | None = None
     prefill_aborted: bool = False
     prompt_digest: str | None = None
+    # A producer's source that comes with the pass that ends its prompt
+    # (ATOM_PD_EARLY_HANDOFF_LAST_PASS): the prompt tokens in front of that pass, whose
+    # KV is there once the passes launched so far are done. None: any other source.
+    num_prefilled_tokens: int | None = None
+    # Its prefix-cache hit, for the last stage's own hand-off.
+    prefill_cache_hit_tokens: int = 0
+    # The producer's last pipeline stage alone sends the hand-off (first token, drafts);
+    # the others end with their last write.
+    handoff_from_last_stage: bool = False
 
 
 @dataclass
@@ -743,6 +752,13 @@ class ConnectorMetadata:
             prefill_handoff=kv_transfer_params.get("prefill_handoff"),
             prefill_aborted=kv_transfer_params.get("prefill_aborted", False),
             prompt_digest=kv_transfer_params.get("prompt_digest"),
+            num_prefilled_tokens=kv_transfer_params.get("num_prefilled_tokens"),
+            prefill_cache_hit_tokens=kv_transfer_params.get(
+                "prefill_cache_hit_tokens", 0
+            ),
+            handoff_from_last_stage=bool(
+                kv_transfer_params.get("handoff_from_last_stage")
+            ),
         )
 
     def add_new_req_to_save(
