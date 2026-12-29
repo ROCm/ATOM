@@ -9,6 +9,7 @@ it saved. The device's streams run nothing before the host waits for them, so a 
 that comes too early shows in what a pass reads, and a wait for too much in what ran."""
 
 import json
+import random
 from types import SimpleNamespace
 
 import pytest
@@ -244,6 +245,33 @@ def test_every_way_a_pass_uses_a_block_counts(make_server, uses):
     server.launch("behind", _pass([3]))
     server.load(_loads(range(100, 110)))
     assert list(server.read) == ["uses"]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_load_waits_up_to_the_last_pass_that_uses_its_blocks(make_server, seed):
+    """Whatever runs: no pass reads what the load brought, and none launched behind
+    the last one that uses a block of the load is waited for."""
+    rnd, server = random.Random(seed), make_server()
+
+    def some(most):
+        return tuple(rnd.sample(range(80, 130), rnd.randint(1, most)))
+
+    passes = []
+    for name in range(12):
+        ops = {}
+        if rnd.random() < 0.3:
+            ops["block_copies"] = (some(1) + some(1),)
+        if rnd.random() < 0.3:
+            ops["checkpoint_restores"] = (CheckpointRestoreOp(0, some(3), 1, "l"),)
+        passes.append(_pass(some(3), **ops))
+        server.launch(name, passes[-1])
+    done = rnd.randrange(12)
+    server.forward.run(done)
+    server.load(_loads(range(100, 110)))
+    uses = [bool({*range(100, 110)} & {*p.used_kv_blocks().tolist()}) for p in passes]
+    last = max((name for name, used in enumerate(uses) if used), default=-1)
+    assert list(server.read) == list(range(max(done, last + 1)))
+    assert all(block is None for blocks in server.read.values() for block in blocks)
 
 
 def test_no_block_is_nobodys(make_server):

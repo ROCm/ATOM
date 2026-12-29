@@ -487,6 +487,19 @@ def test_a_turn_reads_the_answer_starts_the_load_and_makes_it_ready(
     assert _launch(sched) == [(b, 64), (a, 192)]
 
 
+@pytest.mark.parametrize("seats", [4, 32])
+def test_a_turn_starts_the_loads_that_a_pass_would(monkeypatch, seq_factory, seats):
+    """From the same state, as many and in as many blocks: by the step's own room."""
+    held = []
+    for start in (_launch, start_due_loads):
+        sched = _pipeline_sched(monkeypatch, max_num_seqs=seats)
+        seqs = [_add(sched, seq_factory, 10_000 * i, 64, hit=60) for i in range(1, 21)]
+        start(sched)
+        loading = sum(seq.status == LOADING for seq in seqs)
+        held.append((loading, sched.block_manager.kv.num_used))
+    assert held == [(min(seats, 20), min(seats, 20) * 16)] * 2
+
+
 def test_a_turn_sends_lookups_and_heeds_the_gate_of_a_transfer(
     monkeypatch, seq_factory
 ):
