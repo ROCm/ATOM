@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """``lmcache.mp.owned_server``: an LMCache MP server that lives exactly as long as
 the engine that uses it (see the README in ``atom/kv_transfer/offload``)."""
@@ -245,12 +246,13 @@ def _after_fork_in_child() -> None:
 os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
-# The server's first image: SIGKILL it when the thread that started it dies
-# (PR_SET_PDEATHSIG, kept across exec), quit if the engine is already gone (not
-# `getppid() == 1`: the engine is PID 1 in a bare container), then exec it.
+# The server's first image: exit unless PR_SET_PDEATHSIG (kept across exec) will
+# SIGKILL it when the thread that started it dies, or if the engine is already gone
+# (not `getppid() == 1`: the engine is PID 1 in a bare container); then exec it.
 _DIE_WITH_PARENT = (
     "import ctypes, os, sys; "
-    f"ctypes.CDLL(None).prctl({_PR_SET_PDEATHSIG}, {int(signal.SIGKILL)}, 0, 0, 0); "
+    f"ctypes.CDLL(None).prctl({_PR_SET_PDEATHSIG}, {int(signal.SIGKILL)}, 0, 0, 0) "
+    "== 0 or os._exit(1); "
     "os.getppid() == int(sys.argv[1]) or os._exit(1); "
     "os.execvp(sys.argv[2], sys.argv[2:])"
 )

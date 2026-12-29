@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`lmcache.mp.owned_server`: an LMCache MP server that lives exactly as long
 as the engine's front process (CPU only; a fake `lmcache` stands in)."""
 
@@ -397,6 +398,19 @@ def _start_in_thread(cfg):
     t = threading.Thread(target=run, daemon=True)
     t.start()
     return t, box
+
+
+def test_a_failed_prctl_fails_the_start(fake_bin, monkeypatch):
+    """Without PR_SET_PDEATHSIG the server would outlive a killed engine: the
+    shim exits instead of exec'ing it (an invalid option stands in for a denied
+    prctl)."""
+    shim = mod._DIE_WITH_PARENT.replace(".prctl(1, ", ".prctl(-1, ")
+    assert shim != mod._DIE_WITH_PARENT
+    monkeypatch.setattr(mod, "_DIE_WITH_PARENT", shim)
+    port, http_port = _free_port(), _free_port()
+    with pytest.raises(RuntimeError, match="exited with rc 1"):
+        start_owned_server(_cfg(fake_bin, port, http_port=http_port))
+    _ports_free(port, http_port)
 
 
 def test_the_server_outlives_the_thread_that_started_it(fake_bin):
