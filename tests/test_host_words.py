@@ -89,6 +89,32 @@ def test_a_launch_that_never_stored_its_number_is_an_error():
     assert len(waits) == 2
 
 
+@pytest.mark.parametrize("behind", [False, True])
+def test_a_publication_waits_for_the_launch_behind_its_last_upload(behind):
+    """An epoch whose tail promised the word ends without an event and the next one
+    begins with that number; an upload behind the tail takes the event again."""
+    from tests.test_h2d_publication import setup
+
+    owner, a, b, *_ = setup()
+    done = owner.completion = _word()
+    owner.begin()
+    assert done.event.log == ["wait"]
+    a.copy_to_gpu()
+    word, number = done.promise()
+    if behind:
+        b.copy_to_gpu()
+    owner.finish()
+    assert done.event.log == ["wait"] + ["record"] * behind
+    assert not done.query()
+    word.fill_(number)
+    assert done.query() is not behind  # the event has not come
+    owner.begin()
+    assert done.event.log == ["wait"] + ["record", "wait"] * behind
+    a.copy_to_gpu()
+    owner.finish()  # no tail in this epoch: the old number does not stand for it
+    assert done.event.log[-1] == "record" and not done.query()
+
+
 def _words(tag, values):
     return torch.tensor([(tag << 18) | (v + 1) for v in values], dtype=torch.int32)
 
