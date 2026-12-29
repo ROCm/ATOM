@@ -4885,13 +4885,14 @@ class MooncakeConnector(KVConnectorBase):
     ) -> bool | None:
         """Chunked sync writes on the same request-local engine, each tried once.
 
-        Returns True once every chunk was written. Returns False once a chunk
-        failed: its writes may still land, since Mooncake gives up on a sync
-        write at ``MC_TRANSFER_TIMEOUT``, or once posting a part of it fails,
-        without cancelling the work it posted, and a retry that succeeded
-        would hide them. Returns None if
-        ``deadline`` (``time.monotonic()``, the request's
-        ``PD_TRANSFER_DEADLINE_S`` from receipt) passed before a chunk
+        Returns True once every chunk was written. Mooncake may have sent one
+        twice, as it does when a request of it failed; what the first try had
+        posted may then still land, and the call does not say so. Returns False
+        once a chunk failed: its writes may still land, since Mooncake gives up
+        on a sync write at ``MC_TRANSFER_TIMEOUT``, or once posting a part of it
+        fails, without cancelling the work it posted, and a retry that succeeded
+        would hide them. Returns None if ``deadline`` (``time.monotonic()``, the
+        request's ``PD_TRANSFER_DEADLINE_S`` from receipt) passed before a chunk
         started, so no write of this call is still in flight.
         """
         if engine is None:
