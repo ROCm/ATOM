@@ -106,7 +106,8 @@ def test_stream_sink_follows_the_switch(monkeypatch):
 def test_stream_sender_does_not_yield_on_a_step_that_finished_nothing(
     monkeypatch,
 ):
-    # No free follows such a step: a handoff would be a GIL round trip for nothing.
+    # Such a step has no finished output to hand over (an aborted request's
+    # blocks may still be freed): a handoff would be a GIL round trip for nothing.
     yields = []
     monkeypatch.setattr(engine_core, "yield_gil", lambda: yields.append(True))
     out = queue.Queue()

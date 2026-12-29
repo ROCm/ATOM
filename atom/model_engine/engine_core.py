@@ -113,9 +113,10 @@ def yield_gil() -> None:
     time.sleep(0)
 
 
-# How long `StreamSender` waits for the sender to take a finished step's
-# outputs. Past it the free goes ahead and the outputs follow it. A cap on
-# the engine thread's stall, not a measured value.
+# How long `StreamSender` keeps yielding for the sender to take a finished
+# step's outputs; past it the free goes ahead. Not a measured value, and not a
+# cap on the stall: a yield in progress returns only once the GIL is free, which
+# another thread can hold for a switch interval or one long C call.
 STREAM_HANDOFF_TIMEOUT_S = 0.002
 
 
