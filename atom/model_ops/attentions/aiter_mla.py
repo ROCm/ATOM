@@ -2719,9 +2719,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _has_dense_mla_layer(self) -> bool:
         """Whether a layer of `_target_mla_layers` is dense. A cached sparse
         prefill then still builds the dense cached-prefix metadata (that layer
-        takes the dense branch even on a sparse step), and a sparse MTP verify
-        step still plans the dense persistent MLA work. No MLA layer found
-        answers yes."""
+        takes the dense branch even on a sparse step). With
+        ATOM_MLA_SKIP_UNREAD_DENSE_PLAN, a sparse MTP verify step plans the
+        dense persistent MLA work only when this and
+        `_sparse_verify_reads_dense_plan` both hold. No MLA layer found answers
+        yes."""
         impls = self._target_mla_layers
         return not impls or any(not impl.is_sparse_mla for impl in impls)
 
