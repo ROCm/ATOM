@@ -771,6 +771,7 @@ def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypa
         ({"gfx": "gfx950"}, False),
         ({"mono": "0"}, False),
         ({"tensor_parallel_size": 4}, False),
+        ({"tensor_parallel_size": 2}, False),  # a TP the manifest does not hold
         ({"kv_cache_dtype": "fp4"}, False),  # no TP8 objects in this KV format
         ({"index_cache_dtype": "fp8"}, False),  # V4.1's default
         ({"speculative_config": None}, False),

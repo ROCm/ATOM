@@ -792,7 +792,9 @@ multi-node EP group automatically. Requirements:
   describes the wrong node topology to the all-to-all kernels.
 - **Set `--all2all-backend rccl`**, the backend that has run over nodes. MoRI, the
   default, has a kernel for them but did not get through warm-up (see the status
-  below). The FlyDSL backend raises on internode.
+  below). RCCL's backend runs without TBO (`--enable-tbo` is turned off with a
+  warning) and is refused with `--moe-backend mega`. The FlyDSL backend raises on
+  internode.
 - Kernel selection follows aiter's shared-memory topology probe
   (`all2all_manager.internode`): `IntraNode` within a node, `InterNodeV1` with
   RDMA across nodes. Both the synchronous prefill handle and the TBO decode path
