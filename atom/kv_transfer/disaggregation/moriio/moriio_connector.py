@@ -306,6 +306,9 @@ class MoRIIOConnector(KVConnectorBase):
         # _finish_write, so swapped out under the lock.
         self.done_sending: set[int] = set()
         self._done_sending_lock = threading.Lock()
+        # Transfer ids start over with the prefill, and a decode can outlive it: a
+        # release of a source answered before this names another request's.
+        self._started_at = time.time()
 
         # Transfer ID mapping (worker side)
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
@@ -878,9 +881,10 @@ class MoRIIOConnector(KVConnectorBase):
         return True
 
     def _notify_producer(self, req_id: ReqId, meta: ReqMeta) -> None:
-        """Best-effort done-notify; without it the producer holds the source
-        blocks until their deadline (`MoRIIOConnectorScheduler.
-        process_pd_completions`). Repeats are harmless."""
+        """Best-effort done-notify, naming the answer the source came with;
+        without it the producer holds the source blocks until their deadline
+        (`MoRIIOConnectorScheduler.process_pd_completions`). Repeats are
+        harmless."""
         try:
             port = int(meta.remote_handshake_port) + get_port_offset(
                 meta.remote_dp_rank,
@@ -891,6 +895,7 @@ class MoRIIOConnector(KVConnectorBase):
                 self.request_id_to_transfer_id.get(req_id, meta.transfer_id),
                 meta.remote_host,
                 port,
+                meta.answered_at,
             )
         except Exception:
             logger.warning(
@@ -1959,7 +1964,8 @@ class MoRIIOConnector(KVConnectorBase):
 
         Handles four message types:
         - ``GET_META_MSG``: Responds with engine + per-layer KV cache metadata.
-        - ``POP_DONE_RECV``: Records that the consumer finished reading the request.
+        - ``POP_DONE_RECV``: Records that the consumer finished reading the request,
+          or will not; ignored when it names an answer from before this process.
         - ``WRITE_REQ`` (producer): queues a consumer's request for a push.
         - ``WRITE_DONE`` (consumer): records the producer's report on a push.
         """
@@ -1988,6 +1994,13 @@ class MoRIIOConnector(KVConnectorBase):
                     if len(parts) < 3:
                         raise ValueError("POP_DONE_RECV missing request ID")
                     req_id = int(parts[2])
+                    if len(parts) > 3 and float(parts[3]) < self._started_at:
+                        logger.warning(
+                            "Ignoring the release of transfer %d, answered before "
+                            "this prefill started",
+                            req_id,
+                        )
+                        continue
                     with self._done_sending_lock:
                         self.done_sending.add(req_id)
                     logger.debug(
@@ -2554,6 +2567,9 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             "draft_token_ids": draft_token_ids,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
+        if self.is_producer:
+            # The peer returns it with a release (`_handshake_listener`).
+            seq.kv_transfer_params_output["answered_at"] = time.time()
         if self.is_producer and self._source_timeout_s > 0:
             # Wall clock, as the peer reads it: it starts no receive later.
             seq.kv_transfer_params_output["source_deadline"] = (

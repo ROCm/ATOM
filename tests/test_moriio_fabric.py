@@ -530,7 +530,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         conn.sent, conn.writes, conn.notified = [], [], []
         ok_status = SimpleNamespace(Succeeded=lambda: True, Failed=lambda: False)
         wrapper.send_message.side_effect = lambda f, h, p: conn.sent.append((f, h, p))
-        wrapper.send_notify.side_effect = lambda t, h, p: conn.notified.append(
+        wrapper.send_notify.side_effect = lambda t, h, p, _at: conn.notified.append(
             (t, h, p)
         )
         wrapper.write_remote_data_status.side_effect = (
@@ -582,6 +582,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
                 "local_slot_index": -1,
                 "remote_slot_index": -1,
                 "source_deadline": None,
+                "answered_at": None,
                 **extra,
             }
         )

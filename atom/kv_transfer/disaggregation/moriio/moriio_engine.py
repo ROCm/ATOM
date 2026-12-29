@@ -331,8 +331,10 @@ class MoRIIOWrapper:
         req_ids: str | int | list[str | int],
         remote_ip: str,
         remote_port: str | int,
+        answered_at: float | None = None,
     ) -> None:
-        """Notify a remote engine that transfer(s) have completed."""
+        """Notify a remote engine that transfer(s) have completed, and when it
+        answered with their source, if known."""
         if not remote_ip or not remote_port:
             logger.warning("Cannot send notification: missing remote_ip or remote_port")
             return
@@ -345,9 +347,10 @@ class MoRIIOWrapper:
                 if not isinstance(rid_str, str):
                     logger.warning("Skipping non-string req_id of type %s", type(rid))
                     continue
-                sock.send_multipart(
-                    [MoRIIOConstants.POP_DONE_RECV, rid_str.encode("utf-8")]
-                )
+                frames = [MoRIIOConstants.POP_DONE_RECV, rid_str.encode("utf-8")]
+                if answered_at is not None:
+                    frames.append(repr(answered_at).encode())
+                sock.send_multipart(frames)
         except Exception as e:
             logger.error("Failed to send notification to %s: %s", path, e)
             self._sockets.pop(path, None)

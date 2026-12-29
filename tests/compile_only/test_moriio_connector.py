@@ -156,7 +156,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
         conn.request_id_to_transfer_id = {}
         conn.moriio_wrapper = types.SimpleNamespace(
             lock=threading.Lock(),
-            send_notify=lambda transfer_id, host, port: notified.append(transfer_id),
+            send_notify=lambda transfer_id, *_peer: notified.append(transfer_id),
         )
         conn.tp_rank = 0
         meta = types.SimpleNamespace(
@@ -171,6 +171,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
             tp_size=8,
             transfer_id=5,
             source_deadline=None,
+            answered_at=None,
         )
         # No exception: the rank survives and the scheduler hears about it.
         conn._issue_read_for_req("req", meta)
@@ -376,7 +377,7 @@ class WritePathTest(unittest.TestCase):
             send_message=lambda frames, host, port: conn.sent.append(
                 (frames, host, port)
             ),
-            send_notify=lambda transfer_id, host, port: conn.notified.append(
+            send_notify=lambda transfer_id, host, port, _at=None: conn.notified.append(
                 (transfer_id, host, port)
             ),
             write_remote_data_status=write,
@@ -400,6 +401,7 @@ class WritePathTest(unittest.TestCase):
             tp_size=8,
             transfer_id=0,
             source_deadline=None,
+            answered_at=None,
             **extra,
         )
 
