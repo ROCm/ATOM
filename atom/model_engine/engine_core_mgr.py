@@ -65,6 +65,7 @@ from atom.model_engine.dp_routing.share_cache import (
 )
 from atom.model_engine.dp_routing.topology import (
     prefix_spread_enabled,
+    routes_between_ranks,
     shared_prefix_routing_enabled,
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
@@ -543,7 +544,9 @@ class CoreManager:
         self._seq_load = {}
         self._lb_lock = Lock()
         if self._dp_lb_strategy == "least_kv":
-            if self._dp_session_affinity_enabled and self._routable_engine_count > 1:
+            if self._dp_session_affinity_enabled and routes_between_ranks(
+                config, routable_engines=self._routable_engine_count
+            ):
                 # Affinity places every session itself; least_kv would never run.
                 raise ValueError(
                     "--dp-load-balance least_kv and ATOM_DP_SESSION_AFFINITY=1 "
@@ -566,10 +569,10 @@ class CoreManager:
         # should stay >= max_num_seqs so each rank can fill a full running batch.
         # The pending drain always picks the rank with the fewest in-flight
         # requests. That is what lockstep needs. _select_dp_rank_locked cannot
-        # skip ranks already at the cap, so round_robin and least_tokens do
-        # not apply on this path. Admission is offline-only: online requests
-        # have no rank hint either, and a seq waiting here is invisible to the
-        # scheduler until ``offline_backpressure_batch`` lets it in.
+        # skip ranks already at the cap, so round_robin, least_tokens and
+        # least_kv do not apply on this path. Admission is offline-only: online
+        # requests have no rank hint either, and a seq waiting here is invisible
+        # to the scheduler until ``offline_backpressure_batch`` lets it in.
         self._bp_depth = envs.ATOM_DP_DISPATCH_DEPTH
         self._bp_offline_batch = False
         # Set when an add-path send fails, or a refill fails with nothing left
@@ -1588,10 +1591,10 @@ class CoreManager:
         Fills the lightest rank first (fewest in-flight requests), charging each
         seq as it goes, until every rank is at the cap or the pending pool is
         empty. Balancing on request count keeps the lockstep DP ranks in phase.
-        ``round_robin`` and ``least_tokens`` are not consulted here; init warns
-        when one of those is configured alongside a positive depth. The cap
-        leaves work queued so a fast rank can be re-fed on its next completion
-        instead of draining to empty. Returns per-rank sub-batches to send
+        ``round_robin``, ``least_tokens`` and ``least_kv`` are not consulted
+        here; init warns when one of those is configured alongside a positive
+        depth. The cap leaves work queued so a fast rank can be re-fed on its
+        next completion instead of draining to empty. Returns per-rank sub-batches to send
         after the lock is dropped (ZMQ sends must not hold ``_lb_lock``).
         """
         n = self._routable_engine_count

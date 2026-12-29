@@ -512,6 +512,21 @@ def test_least_kv_refuses_session_affinity(monkeypatch):
         _least_kv_mgr(2, max_num_seqs=4)
 
 
+@pytest.mark.parametrize(
+    "setup", [{"pipeline_parallel_size": 2}, {"enable_rapidserve": True}]
+)
+def test_least_kv_with_session_affinity_starts_without_dp_ranks(monkeypatch, setup):
+    # Two engines that are stages of one replica: nothing to route between,
+    # so the affinity refusal must not stop the server.
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
+    mgr = CoreManager.__new__(CoreManager)
+    mgr._init_shared_state(
+        atom_config_double(dp_load_balance="least_kv", max_num_seqs=4, **setup),
+        label="Engine Core Mgr",
+        local_engine_count=2,
+    )
+
+
 def test_invalid_hint_still_supported_via_add_request_validation():
     # _route mimics add_request; out-of-range hints are validated in
     # add_request itself, so here we only assert a valid hint routes exactly.
