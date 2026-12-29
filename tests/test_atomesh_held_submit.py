@@ -166,12 +166,16 @@ class HeldSubmitTest(unittest.TestCase):
             wait_until(when, "the cell to reach the point it is cancelled at")
             proc.send_signal(signal.SIGTERM)
             proc.wait(timeout=WAIT_S)
-        # The cleanup the cancel detaches opens its log in the run directory
-        # after the submitter is gone; a file created there while the test's
-        # directory is removed fails the removal.
+        # The cleanup the cancel detaches outlives the submitter and writes in
+        # the test's directory (its log, gpool's and the nodes' calls) until it
+        # ends; a file created there while the directory is removed fails the
+        # removal.
         wait_until(
-            lambda: any((self.tmp / "logs").rglob("held-cleanup.log")),
-            "the detached cleanup's log",
+            lambda: any(
+                "[held] cleanup finished" in log.read_text()
+                for log in (self.tmp / "logs").rglob("held-cleanup.log")
+            ),
+            "the detached cleanup to finish",
         )
         return proc.returncode, (self.tmp / "driver.log").read_text()
 
@@ -248,15 +252,9 @@ class HeldSubmitTest(unittest.TestCase):
             RUNNER_TRACKING_ID="github_test",
         )
         self.assertEqual(rc, 143, log)
-        # gpool logs the call first, then records its environment.
-        release_env = Path(f"{self.calls}.release-env")
-        wait_until(
-            lambda: release_env.exists() and release_env.read_text(),
-            "the lease's release",
-        )
         self.assertEqual(self.gpool_calls()[-1], "release")
         self.assertIn("--note interrupted", self.calls.read_text().splitlines()[-1])
-        released_with = release_env.read_text()
+        released_with = Path(f"{self.calls}.release-env").read_text()
         self.assertEqual(released_with.strip(), "tracking=none")
         self.assertTrue(any(" pkill -TERM -F " in call for call in self.stop_calls()))
         self.assertEqual(self.env_files(), [])
@@ -292,9 +290,6 @@ class HeldSubmitTest(unittest.TestCase):
         rc, log = self.cancel_held(refused, ATOMESH_HELD_RELEASE_RETRY_SECONDS=retry_s)
         self.assertEqual(rc, 143, log)
         self.assertLess(time.monotonic() - cancelled[0], WAIT_S, log)
-        wait_until(
-            lambda: self.gpool_calls().count("release") >= 2, "the second release"
-        )
         calls = self.calls.read_text().splitlines()
         self.assertEqual(self.gpool_calls().count("release"), 2, calls)
         self.assertIn("--note interrupted", calls[-1])

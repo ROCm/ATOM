@@ -53,7 +53,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -608,11 +608,6 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
 
     block_size = 256
 
-    # Set by a subclass that rotates an index key at its compression group's
-    # first token instead of at its own. V4's rotate at their own, so its
-    # plans carry no such positions and it declares no buffer for them.
-    _publishes_key_rope = False
-
     def __init__(self, model_runner):
         super().__init__(model_runner)
         hf = model_runner.config.hf_config
@@ -691,15 +686,15 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._classical_dtype,
             (self.rope_head_dim, torch.bfloat16) if self._kv_fp8 else None,
         )
-        # FP4 indexer cache (the native single-node default except on gfx942).
-        # When enabled, the CSA Indexer KV is
+        # FP4 indexer cache (the native single-node default except on
+        # `NO_FP4_INDEX_ARCHS`). When enabled, the CSA Indexer KV is
         # stored as packed FP4 E2M1 + per-group(32) e8m0 scale. The writer and
         # scorer use the same architecture/backend layout policy.
         # Explicit fp8 keeps the existing FP8 (+fp32 scale) path byte-identical.
         # `--index_cache_dtype` remains an explicit override. This is the
         # authoritative decision re-asserted onto every Indexer in
         # `build_kv_cache_tensor`.
-        # `warn=True`: the gfx942 fallback message is emitted here only, since the
+        # `warn=True`: the FP8 fallback message is emitted here only, since the
         # builder is constructed once while `Indexer.__init__` runs per CSA layer.
         # Shared predicate (see `fp4_indexer_enabled`) so the builder and
         # `Indexer.__init__` cannot drift apart.
@@ -3778,7 +3773,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             hca_persist.prepare_if_usable(
                 kv_fp8=self._kv_fp8,
                 heads=self._local_heads,
-                gfx=get_gfx(),
+                gfx=get_gfx_runtime(),
                 device=self.device,
             )
 
@@ -4340,8 +4335,6 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         extend_lens_np,
         context_lens_np,
         *,
-        running_bs: int | None = None,
-        max_q_len: int | None = None,
         running_tokens: int | None = None,
         buf_prefix_ubatch: str = "",
         extra_write: int,
@@ -4368,10 +4361,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         stays under `running_tokens // ratio` plus one per sequence there can
         be.
 
-        `running_bs` / `max_q_len`, instead: V4.1's decode (which borrows this
-        method), its capacities `running_bs * per_seq_bound` per ratio.
-
-        Leave all None for eager prefill — the plans are sliced to the actual
+        Leave it None for eager prefill — the plans are sliced to the actual
         `n_compress` / `n_write` (smallest grid, no padding).
         """
         if not self._unique_compress_ratios_overlap:
@@ -4387,17 +4377,13 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             "— passing torch.Tensor here would trigger a hidden D2H sync"
         )
         var = self.model_runner.forward_vars
-        plan_buffers = {}
-        for ratio, _ in self._unique_compress_ratios_overlap:
-            ratio_buffers = {
+        plan_buffers = {
+            ratio: {
                 "compress": var[f"{buf_prefix_ubatch}v4_compress_plan_{ratio}"],
                 "write": var[f"{buf_prefix_ubatch}v4_write_plan_{ratio}"],
             }
-            if self._publishes_key_rope:
-                ratio_buffers["key_rope"] = var[
-                    f"{buf_prefix_ubatch}v41_key_rope_positions_{ratio}"
-                ]
-            plan_buffers[ratio] = ratio_buffers
+            for ratio, _ in self._unique_compress_ratios_overlap
+        }
         token_capacity = None
         if running_tokens is not None:
             sequences = min(running_tokens, self.model_runner.config.max_num_seqs)
@@ -4411,8 +4397,6 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._unique_compress_ratios_overlap,
             plan_buffers=plan_buffers,
             group=group,
-            running_bs=running_bs,
-            max_q_len=max_q_len,
             decode_capacity_per_ratio=token_capacity,
             decode_write_capacity=running_tokens,
             extra_write=extra_write,

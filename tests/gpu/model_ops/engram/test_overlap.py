@@ -10,6 +10,7 @@ collectives.
 
 import mmap
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ from atom.model_ops.engram.device.hashing import (
 from atom.model_ops.engram.device.staging import EngramStaging, EngramStep
 from atom.model_ops.engram.mapping import EngramConfig
 from atom.model_ops.engram.tables import HostEmbeddingTable
+from atom.utils import forward_context
 from gpu.model_ops.engram.test_hashing import case, compress
 from tests.model_ops.engram.test_hash_bounds import V41_FLASH, build, tiny_config
 
@@ -83,7 +85,7 @@ def test_snapshot_keeps_old_history_and_padding(config, lengths, in_launch):
     out = torch.empty(
         len(layers), count + 5, tables.heads, dtype=torch.int64, device="cuda"
     )
-    engram_snapshot(tables, batch, snapshot, compress=compress, rows=(layers, out))
+    engram_snapshot(tables, batch, snapshot, compress=compress, row_ids=(layers, out))
     if in_launch:
         assert torch.equal(batch.compressed, expected_compressed)
     # Emulate prepare advancing the cursor, and release all temporary inputs.
@@ -138,7 +140,7 @@ def test_snapshot_stages_all_cursor_prefixes_without_mutating_history(
             snapshot,
             cursor_positions=positions,
             cursor_out=candidates,
-            rows=(layers, out),
+            row_ids=(layers, out),
         )
 
     prepare()
@@ -426,9 +428,17 @@ def exercise_replay(group=None, verify=False):
             table.disable_uva()
 
 
+def single_stream(inline):
+    """``inline``: `EngramStaging.start` records a graph window kept on one
+    stream, its snapshot looking the rows up; else it forks the lookup."""
+    return patch.object(forward_context, "graph_records_single_stream", lambda: inline)
+
+
 @pytest.mark.parametrize("verify", [False, True])
-def test_uva_graph_replay_uses_each_steps_inputs(verify):
-    exercise_replay(verify=verify)
+@pytest.mark.parametrize("inline", [False, True])
+def test_uva_graph_replay_uses_each_steps_inputs(verify, inline):
+    with single_stream(inline):
+        exercise_replay(verify=verify)
 
 
 if __name__ == "__main__":
@@ -453,11 +463,13 @@ if __name__ == "__main__":
     )
     initialize_model_parallel(tensor_model_parallel_size=size)
     try:
-        exercise_replay(get_tp_group())
+        for inline in (False, True):
+            with single_stream(inline):
+                exercise_replay(get_tp_group())
         if rank == 0:
             print(
                 "PASS: private TP gather + main all-reduce, 2 graph buckets, "
-                "120 changing replays with rank skew"
+                "120 changing replays with rank skew, forked and inline"
             )
     finally:
         destroy_model_parallel()

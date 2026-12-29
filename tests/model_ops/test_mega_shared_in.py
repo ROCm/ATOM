@@ -88,7 +88,7 @@ def env(modules, monkeypatch):
     monkeypatch.setattr("atom.distributed.ulysses_sp.sp_is_enabled", lambda: state.sp)
     # Imported, not reached by attribute: a stub package answers any attribute.
     chip_info = importlib.import_module("aiter.jit.utils.chip_info")
-    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.delenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", raising=False)
     modules.mega._warn_shared_expert_layout.cache_clear()
     yield state
