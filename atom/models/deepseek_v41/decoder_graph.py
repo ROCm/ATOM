@@ -111,7 +111,13 @@ class DecoderGraph:
         graph for."""
         mode = forward.context.forward_mode
         return (
-            self.graph.has(key)
+            # A compact mixed tail can coincidentally have as many live
+            # requests as a smaller recording. Only the DP bucket is safe.
+            (
+                not getattr(forward.attn_metadata, "is_mixed", False)
+                or (mode is not None and mode.uniform_decoder_tail)
+            )
+            and self.graph.has(key)
             and forward.tr_graph != "record"
             and mode is not None
             and mode.req_graphs

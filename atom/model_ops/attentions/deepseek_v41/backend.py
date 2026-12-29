@@ -553,17 +553,15 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
 
     def step_needs_eager(self, batch):
-        """True when the step's rows cannot all be packed at once: a captured
-        graph scores one band, so such a step runs eagerly, in bands. Also for
-        a native mixed extend, or a prefill carrying images: neither has a
-        captured forward.
+        """An image prefill or a step needing several score bands runs eagerly.
+
+        A text mixed extend uses the prefill token graph: its eager attention
+        regions read the live request layout, including the one-token decodes.
 
         A row sees at most its request's context; shared prefixes, counted
         once in the pool, are why the pool-sized buffer can fall short.
         """
-        if getattr(batch, "is_mixed", False) or (
-            batch.total_tokens_num_prefill > 0 and batch.multimodal_data
-        ):
+        if batch.total_tokens_num_prefill > 0 and batch.multimodal_data:
             return True
         return not self.score_workspace.fits(
             batch.num_scheduled_tokens, batch.context_lens
@@ -848,6 +846,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         ubatch_slices=None,
         final_heads=None,
         buffers=None,
+        uniform_decoder_tail=False,
     ):
         """``engram_live`` False: Engram's forward kernels run on no token (a
         capture: they record on serving's buffers, touching none).
@@ -923,6 +922,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             ubatch_slices=ubatch_slices,
             final_heads=final_heads,
             buffers=buffers,
+            uniform_decoder_tail=uniform_decoder_tail,
         )
 
     def _step_group(self, name):
@@ -947,6 +947,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         is_prefill,
         engram_live=True,
         replay_layout=(None, None, None, None),
+        uniform_decoder_tail=False,
         ubatch_slices=None,
         final_heads=None,
         buffers=None,
@@ -1067,7 +1068,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             # Plugin prefills and synthetic capture batches contain only prefills.
             num_prefills = getattr(batch, "total_seqs_num_prefill", len(spans))
             step.decoder = self._publish_decoder(
-                step, rows, cache, running_bs, num_prefills=num_prefills
+                step,
+                rows,
+                cache,
+                running_bs,
+                num_prefills=num_prefills,
+                uniform_decoder_tail=uniform_decoder_tail,
             )
         metadata = self._assemble_metadata(
             cache,
@@ -1149,10 +1155,20 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             )
         step.requests = tuple(spans)
 
-    def _publish_decoder(self, step, rows, cache, running_bs, *, num_prefills=None):
+    def _publish_decoder(
+        self,
+        step,
+        rows,
+        cache,
+        running_bs,
+        *,
+        num_prefills=None,
+        uniform_decoder_tail=False,
+    ):
         """The `ReplayPlan` of finishing prefill tails and appended decode
         rows (`tail_spans`), laid out at their live shape on a native mixed
-        step and at the request bucket on a pure prefill. Both use the
+        step without a decoder recording. A shared recording and pure
+        prefill both use the request bucket. All paths reuse the
         `DECODER_ROWS` buffers -- one set of
         addresses per request bucket, so its recording (`DecoderGraph`) reads
         what every replay publishes. No compress plan: the forward's
@@ -1162,8 +1178,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             num_prefills = len(step.requests)
         picks = tail_spans(step, window, num_prefills)
         lengths = np.asarray([n for _, n, _ in picks], dtype=np.int32)
-        if 0 < num_prefills < len(step.requests):
-            # Native mixed steps vote eager across DP. Only the last window
+        if not uniform_decoder_tail and 0 < num_prefills < len(step.requests):
+            # Without a decoder recording, only the last window
             # of a finishing prompt and each decode's anchor reach the tail.
             running_bs = len(picks)
             width = int(lengths.sum())
@@ -1338,7 +1354,15 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             ubatch_slices=ubatch_slices,
         )
 
-    def prepare_mixed(self, batch, running_bs, running_tokens, ubatch_slices=None):
+    def prepare_mixed(
+        self,
+        batch,
+        running_bs,
+        running_tokens,
+        ubatch_slices=None,
+        *,
+        uniform_decoder_tail=False,
+    ):
         """A decode anchor is a one-token extend of its own committed prefix."""
         if self.geometry.speculative_tokens or (
             batch.total_tokens_num_decode != batch.total_seqs_num_decode
@@ -1378,6 +1402,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             running_tokens,
             is_prefill=True,
             buffers={**buffers, "cu_seqlens_q": cu, "batch_id_per_q_token": ids},
+            uniform_decoder_tail=uniform_decoder_tail,
         )
         metadata.is_mixed = True
         metadata.batch_id_per_q_token = metadata.step.batch_ids
@@ -1385,6 +1410,18 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             metadata.cu_seqlens_q[1 : batch.total_seqs_num + 1] - 1
         )
         return metadata, positions
+
+    def prepare_decoder_peer(self, metadata, running_bs):
+        """Stage a decode-only rank's ordinary rows in the group's recorded
+        decoder tail. Its encoder, compression and sampler keep the local
+        decode layout. Every tail row sees its own committed window."""
+        metadata.step.decoder = self._publish_decoder(
+            metadata.step,
+            metadata.block_table_rows,
+            metadata.cache,
+            running_bs,
+            num_prefills=0,
+        )
 
     # Every launch outside the model's eager regions is sized by the token
     # count alone, so a prefill may pad to a recorded token-graph bucket.

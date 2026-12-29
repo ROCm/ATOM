@@ -678,13 +678,27 @@ def _make_builder_cls():
                 finally:
                     self._sglang_decoder_replays = True
 
-        def _publish_decoder(self, step, rows, cache, running_bs, *, num_prefills=None):
+        def _publish_decoder(
+            self,
+            step,
+            rows,
+            cache,
+            running_bs,
+            *,
+            num_prefills=None,
+            uniform_decoder_tail=False,
+        ):
             if not self._sglang_decoder_replays:
                 # `step.decoder` stays None, so the runtime model's
                 # `replayable` is False and every row runs every layer.
                 return None
             return super()._publish_decoder(
-                step, rows, cache, running_bs, num_prefills=num_prefills
+                step,
+                rows,
+                cache,
+                running_bs,
+                num_prefills=num_prefills,
+                uniform_decoder_tail=uniform_decoder_tail,
             )
 
         def build_for_sglang_capture(self, bs, *, input_ids, slots):

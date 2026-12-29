@@ -1179,6 +1179,7 @@ class ModelRunner:
         # The activation peak `get_num_blocks` profiled, for the torch cap;
         # 0: none profiled (a RapidServe decode runner returns before it).
         self.profiled_activation_bytes = 0
+        self.decoder_peer_graph_sizes: frozenset[int] = frozenset()
         # Whether it recorded every bucket that splits (`decode_bucket_splits`)
         # as a TBO graph, so a decode the DP group splits replays
         # (`ForwardMode.decide`).
@@ -3467,7 +3468,10 @@ class ModelRunner:
             is_prefill=is_prefill,
             ubatch_slices=forward_mode.ubatch_slices,
             pcp_groups=forward_mode.pcp_groups,
+            uniform_decoder_tail=forward_mode.uniform_decoder_tail,
         )
+        if forward_mode.uniform_decoder_tail and not is_prefill:
+            self.attn_metadata_builder.prepare_decoder_peer(attn_metadata, running_bs)
         if spec_decode_indices is not None:
             sampled_ids = (
                 input_ids[attn_metadata.sampled_token_indices]
@@ -3657,6 +3661,7 @@ class ModelRunner:
             graph_shapes=self._producer_graph_shapes(),
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
+            decoder_peer_graph_sizes=getattr(self, "decoder_peer_graph_sizes", ()),
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
         # The step's DP sync, identical on every rank, for readers after the
@@ -6025,6 +6030,14 @@ class ModelRunner:
             torch.cuda.synchronize()
         if sizes and self.rank == 0:
             logger.info("Prefill request graphs recorded for running_bs %s", sizes)
+        self.decoder_peer_graph_sizes = frozenset()
+        if sizes and self.config.enable_mixed_prefill_decode:
+            # Only models with a bounded decoder can stage a decode-only peer
+            # into its prefill graph. Query the recordings, not the requested
+            # sizes: a topology carrying encoder selections cannot record.
+            recorded_sizes = getattr(self.model, "decoder_peer_graph_sizes", None)
+            if recorded_sizes is not None:
+                self.decoder_peer_graph_sizes = recorded_sizes()
 
     def _bucket_ubatches(self, bs: int, max_q_len: int):
         """The decode ubatches a recorded bucket of ``bs`` requests of

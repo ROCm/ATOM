@@ -121,12 +121,12 @@ def replayable(forward, running_tokens: int) -> bool:
     microbatches compute every row.
     """
     context, metadata = forward.context, forward.attn_metadata
-    if (
-        context is None
-        or not context.is_prefill
-        or context.is_draft
-        or forward.ubatch_slices is not None
-    ):
+    if context is None or context.is_draft or forward.ubatch_slices is not None:
+        return False
+    # A decode-only peer keeps its native encoder step. It publishes a
+    # one-row-per-request tail only for a common prefill decoder recording.
+    peer = getattr(context.forward_mode, "uniform_decoder_tail", False)
+    if not context.is_prefill and not peer:
         return False
     # Workers clear ubatch_slices to prevent recursive splitting. Their live
     # TBO context still identifies them, including the child at token offset 0.
@@ -138,7 +138,7 @@ def replayable(forward, running_tokens: int) -> bool:
     return (
         step is not None
         and step.decoder is not None
-        and not step.decode
+        and (not step.decode or peer)
         and running_tokens == step.running_tokens
     )
 
@@ -289,7 +289,8 @@ def decoder_stages(forward, parallel_config, width: int, requests: int, replayin
     """The DP stages of layer 20's FFN through layer 38 and of layer 39, or
     ``(None, None)`` where every MoE layer runs the step's own rows.
 
-    A native mixed rank runs its live tail rows and output queries. Pure
+    A shared recording fixes both widths. Without it a native mixed rank
+    runs its live tail rows and output queries. Pure
     prefill peers use ``width`` and ``requests`` from the common bucket
     (`tail_width`), and a rank still decoding runs its own rows. Every rank
     of a step with no prefill or a TBO-split one runs its own rows, and so does
@@ -305,6 +306,10 @@ def decoder_stages(forward, parallel_config, width: int, requests: int, replayin
         prefill = (context.is_prefill,) * len(across)
     elif mode.sync.tbo_collective_active:
         return None, None
+    elif mode.uniform_decoder_tail:
+        return DPStage.make(parallel_config, [width] * len(across)), DPStage.make(
+            parallel_config, [requests] * len(across)
+        )
     else:
         prefill = mode.sync.prefill_across_dp
     if not any(prefill):

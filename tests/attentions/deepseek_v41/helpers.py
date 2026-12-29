@@ -244,9 +244,14 @@ def decoder_publisher(cache, running_bs, capacity, blocks, device):
         | builder._decoder_layout_buffers()
     )
 
-    def publish(step, block_tables, *, num_prefills=None):
+    def publish(step, block_tables, *, num_prefills=None, uniform_decoder_tail=False):
         step.decoder = builder._publish_decoder(
-            step, block_tables, cache, running_bs, num_prefills=num_prefills
+            step,
+            block_tables,
+            cache,
+            running_bs,
+            num_prefills=num_prefills,
+            uniform_decoder_tail=uniform_decoder_tail,
         )
         return step
 

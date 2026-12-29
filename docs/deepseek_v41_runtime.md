@@ -379,7 +379,7 @@ mixed scheduling off.
 
 The chunked scheduler can append
 ordinary one-token decode requests after the prefill requests in a step. CSA2
-runs one ragged eager extend across these requests. Each request keeps its own
+runs one ragged extend across these requests. Each request keeps its own
 positions, PAGE table, STATE slot, compression boundaries and Engram history.
 The LM head reads the final scheduled row of each request. Encoder and decoder
 SWA bounded replay can both use their defaults. With decoder replay enabled,
@@ -389,13 +389,30 @@ which reads the preceding keys from its committed decoder ring. Prefills that
 continue in a later step contribute no decoder rows. Layer 39 returns one
 output per finishing prefill or decode at its original row in the extend.
 
-A mixed step makes every DP-attention rank run eagerly for that step. Pure
-steps retain their configured graph policy. Startup measures workspace with a
-private pool, then primes the allocator on serving KV before graph capture.
-Both passes seed the committed cursor for each synthetic prefix. Priming
-restores the PAGE and STATE rows it used in place before admitting requests.
-To compare greedy
-generations against serial execution on four Instinct GPUs, run
+For a text mixed step, the model reuses the smallest recorded prefill token
+bucket that fits the largest token count across the DP-attention group. A
+decode-only or idle rank joins the same bucket. Attention and Engram use
+the live request layout between graph segments. Padding rows produce no
+samples or cache updates.
+
+With bounded replay and an FP4 index, the decoder also reuses its recorded
+request bucket. When a DP group contains both a prefill and a decode-only rank,
+the decode-only rank gathers one row per request into the decoder tail. All
+ranks use the recorded tail width for layers 20–38 and the recorded request
+count for layer 39. A group containing a decode-only peer needs a common token
+bucket and a decoder recording for that request count. All ranks replay the
+same recorded collectives. A rank with no tail publishes zero live rows.
+When every rank runs a prefill or mixed extend, it can replay a matching
+decoder request graph even if the encoder has no matching token bucket.
+With an FP8 index the decoder runs its bounded stages directly because its
+score tile tables depend on the live context.
+
+An image prefill or multiple score-workspace bands on any rank make the
+entire group run eagerly. Startup measures
+workspace with a private pool, then primes the allocator on serving KV before
+graph capture. Both passes seed the committed cursor for each synthetic prefix.
+Priming restores the PAGE and STATE rows it used before admitting requests.
+To compare greedy generations against serial execution on four Instinct GPUs, run
 `torchrun --nproc_per_node=4 -m tests.attentions.deepseek_v41.validate_runtime --model /path/to/model --mixed --graph --output mixed.json`.
 
 ## Decoder SWA bounded replay
@@ -468,7 +485,9 @@ uses the group's request bucket and its padded tail width. An idle rank
 joining that prefill uses the same sizes. A pure decode rank keeps its own
 running rows for both stages.
 
-A rank with a native mixed batch runs eagerly. Its first decoder stage uses
+A shared decoder recording overrides these live widths. Each rank then
+publishes its live counts inside the same padded request and tail buckets.
+When that recording is unavailable, a mixed rank uses a compact tail. Its first decoder stage uses
 the last `min(chunk length, W)` rows of each finishing prompt plus one row
 per decode request. The final stage uses one query per finishing prompt or
 decode request. An unfinished prompt contributes zero rows to both stages.

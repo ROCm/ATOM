@@ -911,7 +911,10 @@ def _prefill_runner(model_runner, monkeypatch, *, group, fail_build=None, agree=
         attn_metadata_builder=SimpleNamespace(
             prefill_req_graph_sizes=[2], build_for_req_graph_capture=object()
         ),
-        config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1)),
+        config=SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+            enable_mixed_prefill_decode=False,
+        ),
         running_tokens_per_dp_rank=SimpleNamespace(fill=lambda n: None),
         ran=[],
     )

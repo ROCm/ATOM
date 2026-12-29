@@ -120,6 +120,7 @@ def _forward(lengths, **overrides):
         is_prefill=True,
         is_dummy_run=False,
         is_draft=False,
+        forward_mode=None,
         running_tokens_are_unified=False,
     )
     forward = SimpleNamespace(
@@ -194,7 +195,9 @@ def test_a_row_step_sees_its_rows_image_mask():
 PARALLEL = SimpleNamespace(data_parallel_size=2, data_parallel_rank=0)
 
 
-def _dp_forward(sizes, prefill, *, final=1, tbo=False, is_prefill=True, capture=False):
+def _dp_forward(
+    sizes, prefill, *, final=1, tbo=False, is_prefill=True, capture=False, uniform=False
+):
     """Rank 0's forward context in a DP step whose sync reported ``prefill``
     per rank and ``final`` as its largest finishing-request count."""
     sync = SimpleNamespace(
@@ -209,7 +212,11 @@ def _dp_forward(sizes, prefill, *, final=1, tbo=False, is_prefill=True, capture=
         scheduled_tokens=sizes[0],
         running_tokens_across_dp=tuple(sizes),
         running_tokens_are_unified=False,
-        forward_mode=None if capture else SimpleNamespace(sync=sync),
+        forward_mode=(
+            None
+            if capture
+            else SimpleNamespace(sync=sync, uniform_decoder_tail=uniform)
+        ),
     )
     return ForwardContext(
         context=context,
@@ -265,6 +272,33 @@ def test_mixed_tail_stages_agree_with_pure_prefill_and_decode_peers():
     sync.final_requests_per_dp_rank = np.array([2, 2, 7, 0], dtype=np.int32)
     stages = decoder_stages(forward, PARALLEL, 1024, 8, replaying=True)
     assert _tables(stages) == ((129, 1024, 7, 1024), (2, 8, 7, 8))
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_mixed_decoder_graph_matches_both_recorded_stages_on_every_rank(rank):
+    # A local mixed extend, an ordinary decode, a pure prefill, and an idle
+    # rank following its peers' prefill phase. All replay one recording.
+    phases = (True, False, True, True)
+    parallel = SimpleNamespace(data_parallel_size=4, data_parallel_rank=rank)
+    forward = _dp_forward([512] * 4, phases, is_prefill=phases[rank], uniform=True)
+    recorded = _dp_forward([256] * 4, [True] * 4, capture=True)
+    sync = forward.context.forward_mode.sync
+    sync.backend_rows_per_dp_rank = np.array([1, 0, 0, 0], dtype=np.int32)
+    sync.final_requests_per_dp_rank = np.array([1, 2, 1, 0], dtype=np.int32)
+    actual = decoder_stages(forward, parallel, 256, 2, replaying=True)
+    capture = decoder_stages(recorded, parallel, 256, 2, replaying=True)
+    assert _tables(actual) == _tables(capture) == ((256,) * 4, (2,) * 4)
+    assert (actual[0].local_tokens, actual[1].local_tokens) == (256, 2)
+    local = _forward(
+        [1],
+        **{
+            "ctx.is_prefill": phases[rank],
+            "ctx.forward_mode": forward.context.forward_mode,
+            "step.decode": not phases[rank],
+            "step.running_tokens": 512,
+        },
+    )
+    assert replayable(local, 512)
 
 
 def test_a_decode_capture_runs_every_row():

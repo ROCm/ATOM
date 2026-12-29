@@ -163,6 +163,7 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         is_prefill: bool,
         ubatch_slices: tuple[UBatchSlice, ...] | None = None,
         pcp_groups: "tuple[PcpBalGroup, ...] | None" = None,
+        uniform_decoder_tail: bool = False,
     ):
         raise NotImplementedError
 
@@ -1752,6 +1753,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         is_prefill: bool,
         ubatch_slices: tuple[UBatchSlice, ...] | None = None,
         pcp_groups: "tuple[PcpBalGroup, ...] | None" = None,
+        uniform_decoder_tail: bool = False,
     ):
         """Build this step's metadata at the shape `prepare_inputs` settled.
 
@@ -1794,6 +1796,14 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         if state_ops.block_copies:
             self.copy_paged_blocks(state_ops.block_copies)
         if batch.is_mixed:
+            if uniform_decoder_tail:
+                return self.prepare_mixed(
+                    batch,
+                    running_bs,
+                    running_tokens,
+                    ubatch_slices,
+                    uniform_decoder_tail=True,
+                )
             return self.prepare_mixed(batch, running_bs, running_tokens, ubatch_slices)
         if is_prefill:
             built = self.prepare_prefill(

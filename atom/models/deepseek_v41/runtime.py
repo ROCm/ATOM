@@ -334,6 +334,12 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         it (`Config.min_final_prefill_rows`)."""
         return self.replay
 
+    def decoder_peer_graph_sizes(self) -> frozenset[int]:
+        """Recorded tails a mixed-phase DP group can replay on every rank."""
+        if not self.replay:
+            return frozenset()
+        return frozenset(self.decoder.graph.keys())
+
     @property
     def eplb_layer_end(self) -> int | None:
         """EPLB balances on prefill load, and under replay only the layers
