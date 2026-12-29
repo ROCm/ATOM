@@ -73,8 +73,9 @@ class BlockTableDelta:
     0 makes the row self-contained, which is how a request's first step, and
     every step after a table was disturbed, travel.
 
-    `seq` numbers the encoder's deltas. The rows are relative to the delta
-    before, so a decoder that missed one raises instead of reading stale ids.
+    `seq` numbers the encoder's deltas. A row is relative to the last delta
+    that carried its request, up to `keep` deltas back, so a decoder must
+    read every delta: one that missed one raises instead of reading stale ids.
     `keep` is the encoder's window (`_forget_old`), which the decoder follows.
     """
 

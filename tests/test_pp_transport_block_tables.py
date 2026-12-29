@@ -38,14 +38,17 @@ class _Recorder:
 
 
 @pytest.fixture
-def pipeline():
-    """A head and two downstream stages over IPC sockets."""
+def pipeline(request):
+    """A head and two downstream stages over IPC sockets; the head's
+    `max_inflight` is the indirect parameter (0 when not given)."""
     ctx = zmq.Context()
     with tempfile.TemporaryDirectory() as tmp:
         meta = [f"ipc://{os.path.join(tmp, f'meta{s}')}" for s in range(3)]
         token = f"ipc://{os.path.join(tmp, 'token')}"
         stages = [PPStageTransport(s, 3, meta, token, ctx=ctx) for s in (1, 2)]
-        head = PPStageTransport(0, 3, meta, token, ctx=ctx)
+        head = PPStageTransport(
+            0, 3, meta, token, ctx=ctx, max_inflight=getattr(request, "param", 0)
+        )
         head._meta_send = [_Recorder(sock) for sock in head._meta_send]
         yield head, stages
         for transport in (head, *stages):
@@ -76,6 +79,14 @@ def test_a_grown_table_travels_as_its_appended_ids(pipeline):
             list(b),
             list(c),
         ]
+
+
+@pytest.mark.parametrize("pipeline", [20], indirect=True)
+def test_the_heads_window_follows_its_batches_in_flight(pipeline):
+    head, stages = pipeline
+    got, wire = _fan_out(head, stages, _Batch([1], [BlockTable([1, 2])]))
+    assert wire.block_tables.keep == 21
+    assert [list(batch.block_tables[0]) for batch in got] == [[1, 2], [1, 2]]
 
 
 def test_a_rewritten_table_is_sent_whole(pipeline):

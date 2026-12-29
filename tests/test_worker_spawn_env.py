@@ -220,7 +220,10 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
         lambda *a, **k: SimpleNamespace(export_handle=lambda: None),
     )
     monkeypatch.setattr(async_proc_module, "init_exit_handler", lambda mgr: None)
-    monkeypatch.setattr(async_proc_module, "BlockTableDeltaEncoder", lambda *a: None)
+    encoder_args = []
+    monkeypatch.setattr(
+        async_proc_module, "BlockTableDeltaEncoder", lambda *a: encoder_args.append(a)
+    )
     monkeypatch.setattr("atexit.register", lambda *a, **k: None)
     for name in (
         "process_output_sockets",
@@ -233,8 +236,10 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
     config = SimpleNamespace(
         enable_dwdp=dwdp, parallel_config=SimpleNamespace(data_parallel_size=8)
     )
-    manager = manager_cls(None, 2, "pkg.ModelRunner", config)
+    manager = manager_cls(None, 2, "pkg.ModelRunner", config, max_inflight=20)
     try:
+        # The block-table window follows the batches the engine keeps in flight.
+        assert encoder_args == [(20,)]
         assert recorder.sdma_at_start == [sdma, sdma]
         assert recorder.queues_at_start == [queues, queues]
         assert recorder.xfer_at_start == [XFER_NEVER] * 2
