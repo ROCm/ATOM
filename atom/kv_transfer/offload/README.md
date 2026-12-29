@@ -253,16 +253,16 @@ For a large L1 and a high-concurrency DP-attention deployment, add:
   with many GPU workers stalled the server past the client heartbeat.
 
 `"lmcache.mp.owned_server"` (in `kv_connector_extra_config` or
-`ATOM_KV_OFFLOAD_EXTRA_CONFIG`; not read by the vLLM plugin) makes the engine
-start this server as a child of its front process and stop it on exit. Its
-value is the arguments above without `--host` / `--port`, which come from the
-loopback `lmcache.mp.host` / `lmcache.mp.port`; `--null-block-id -1` and the
-host tier's size are required. The MP and HTTP (`--http-port`, default 8080)
-ports must be free, and the host tier starts empty with each engine. Optional:
-`lmcache.mp.owned_server_bin` (replaces `lmcache` on `PATH`; a wrapper should
-`exec`), `lmcache.mp.owned_server_log`, `lmcache.mp.owned_server_timeout`
-(seconds, default 300). With external DP, give each engine its own ports and
-`--l1-size-gb`, or start one shared server by hand.
+`ATOM_KV_OFFLOAD_EXTRA_CONFIG`; not read by the vLLM plugin) makes the engine start
+this server as a child of its front process and stop it on exit. Its value is the
+arguments above without `--host` / `--port` (from the loopback `lmcache.mp.host` /
+`lmcache.mp.port`); `--null-block-id -1` and the host tier's size are required. The
+MP and HTTP (`--http-port`, default 8080) ports must be free; the host tier starts
+empty. Optional: `lmcache.mp.owned_server_bin` (a command replacing `lmcache` on
+`PATH`; a wrapper should `exec`), `lmcache.mp.owned_server_log`,
+`lmcache.mp.owned_server_timeout` (seconds, default 300). With external DP, give
+each engine its own ports and `--l1-size-gb`, or start one shared server by hand. A
+node running only TP workers (multi-node TP) starts none: start its server by hand.
 
 For example, add the following settings to a DSv4 launch that publishes the
 native-state contract:
