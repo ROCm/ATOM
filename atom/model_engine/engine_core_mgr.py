@@ -356,6 +356,8 @@ class CoreManager:
     reports_dp_rank = True
     # `drained()` is defined for single-stage serving, not the P/D pair.
     supports_drain = True
+    # One engine cannot run without the others, so a death stops them all.
+    engines_depend_on_each_other = False
 
     def _init_shared_state(
         self,
@@ -391,7 +393,9 @@ class CoreManager:
         # A pipeline stage that dies leaves the head waiting on batches no
         # stage will finish, so it stops the whole pipeline too.
         self._stop_all_on_rank_death = (
-            peers_share_memory(config) or config.pipeline_parallel_size > 1
+            peers_share_memory(config)
+            or config.pipeline_parallel_size > 1
+            or self.engines_depend_on_each_other
         )
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
@@ -2907,8 +2911,9 @@ class CoreManager:
 
     def _on_engine_rank_dead(self, dp_rank: int) -> None:
         """Mark the manager unhealthy, then stop the dead rank -- or, where the
-        engines read each other's memory (`peers_share_memory`) or form one
-        pipeline, every rank."""
+        engines read each other's memory (`peers_share_memory`), form one
+        pipeline or depend on each other (`engines_depend_on_each_other`),
+        every rank."""
         self._engine_failed.set()
         if self._closed:
             return  # close() is already stopping every rank
@@ -2921,6 +2926,27 @@ class CoreManager:
         )
         for rank in range(len(self.input_sockets)):
             self._shutdown_engine_core_rank(rank)
+        # An engine reads SHUTDOWN only between steps, and one blocked on its
+        # dead peer never gets there: terminate what still runs after the grace.
+        Thread(
+            target=self._terminate_after_grace, name=f"{self.label}-reap", daemon=True
+        ).start()
+
+    def _terminate_after_grace(self) -> None:
+        deadline = time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S
+        for proc in list(self.engine_core_processes):
+            try:
+                if proc is not None:
+                    proc.join(timeout=max(deadline - time.monotonic(), 0))
+                if self._closed:
+                    return  # close() terminates the rest itself
+                if proc is not None and proc.is_alive():
+                    logger.error(
+                        f"{self.label}: {proc.name} ignored SHUTDOWN; terminating"
+                    )
+                    proc.terminate()
+            except ValueError:  # already closed by close()
+                return
 
     def _start_rank_death_watch(self) -> None:
         """Where one death stops every engine, also catch an EngineCore that
@@ -3058,6 +3084,9 @@ class DisaggCoreManager(CoreManager):
     # Its `add_request` fans out to both halves and records no DP rank.
     reports_dp_rank = False
     supports_drain = False
+    # Decode runs on prefill's weights and KV cache and waits on its
+    # PrefillDone, so neither half runs without the other.
+    engines_depend_on_each_other = True
 
     def _build_prefix_router(self, config) -> None:
         """The prefill/decode pair fans out requests; neither engine is a DP target."""
@@ -3218,6 +3247,7 @@ class DisaggCoreManager(CoreManager):
                 )
                 t.start()
                 self.output_threads.append(t)
+            self._start_rank_death_watch()
 
             if self.finished_procs():
                 raise RuntimeError("DisaggCoreManager: a process failed to start")
