@@ -529,6 +529,7 @@ def test_the_ipc_last_stage_reports_after_the_next_launch(monkeypatch):
         monkeypatch,
         [
             (False, _batch(meta=False)),  # launched; its ids are collected later
+            (False, _batch(meta=False)),  # launched, then the first is reported
             (True, None),  # held with one unreported batch
             (False, _batch(meta=False)),
             (False, None),  # nothing new: report the one left
@@ -538,16 +539,16 @@ def test_the_ipc_last_stage_reports_after_the_next_launch(monkeypatch):
     )
     collect_and_send = 40 + 4
     assert got == {
-        "loop_util": 4,
+        "loop_util": 5,
         # Held with an unreported batch: its report, then the sleep.
         "loop_held": collect_and_send + 7,
-        "loop_meta": 20,
+        "loop_meta": 30,
         "loop_idle": 0,
         "loop_connector": 0,
-        "loop_rpc": 600,
+        "loop_rpc": 900,
         "loop_kv": 0,
-        # A 0 ms poll that found nothing, then the last report.
-        "loop_report": collect_and_send,
+        # After the second launch, and after a 0 ms poll that found nothing.
+        "loop_report": 2 * collect_and_send,
     }
 
 
