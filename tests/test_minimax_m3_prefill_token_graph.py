@@ -39,6 +39,7 @@ def m():
             eagle_proposer=load("atom.spec_decode.eagle_proposer"),
             forward_context=load("atom.utils.forward_context"),
             index_topk=load("atom.model_ops.minimax_m3.index_topk"),
+            region_graph=load("atom.utils.region_graph"),
             sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
         )
 
@@ -406,10 +407,11 @@ def _layers(monkeypatch, m, impls):
     )
 
 
+@pytest.mark.parametrize("direct", [False, True], ids=["copied", "direct"])
 @pytest.mark.parametrize("fp8_out", [False, True], ids=["bf16_out", "fp8_out"])
 @pytest.mark.parametrize("bucket", [5, 8])
 def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
-    monkeypatch, m, bucket, fp8_out
+    monkeypatch, m, bucket, fp8_out, direct
 ):
     """M3's attention regions on a prefill padded to its token-graph bucket,
     against the same prefill unpadded, over a layer that selects its top-k
@@ -417,7 +419,9 @@ def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
     (unit descales) past them, the same KV and index cache. The cache writes
     take the bucket's rows, the pads on -1 slots; the top-k and the attention
     are sized to the rows the metadata covers. The FP8 output is the op's
-    (`unified_attention_fp8`)."""
+    (`unified_attention_fp8`). ``direct``: as in a replay with
+    ATOM_TOKEN_GRAPH_DIRECT_OUTPUT, which hands the region the next segment's
+    buffer: either output is written there."""
     base = m.base
     rows, slots = 5, torch.tensor([9, 2, 7, 4, 11])
     _kernels(monkeypatch, m, slots)
@@ -440,6 +444,11 @@ def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
         q, k, v, _, _ = qkv[:n].split([H * D, D, D, D, D], dim=-1)
         outs = []
         for layer in ("0", "1"):
+            target = None
+            if direct:
+                dtype = base.dtypes.fp8 if fp8_out else q.dtype
+                target = torch.full((n, H * D), 3.0, dtype=dtype)
+            monkeypatch.setattr(m.region_graph._local, "target", target, raising=False)
             if fp8_out:
                 scale = torch.full((n, 1), float("nan"))
                 out = base.unified_attention_fp8(
@@ -447,11 +456,11 @@ def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
                 )
                 outs += [out.float(), scale]
             else:
-                outs.append(
-                    base._attention_region(
-                        q, None, k, v, positions[:n], layer, False, qkv[:n]
-                    )
+                out = base._attention_region(
+                    q, None, k, v, positions[:n], layer, False, qkv[:n]
                 )
+                outs.append(out)
+            assert target is None or out.data_ptr() == target.data_ptr()
         caches = [c for kv in ctx.kv_cache_data.values() for c in vars(kv).values()]
         return outs, [impls[0].index_cache, *caches[:2], *caches[4:6]]
 

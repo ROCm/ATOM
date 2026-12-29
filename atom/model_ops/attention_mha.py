@@ -31,6 +31,7 @@ from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
+from atom.utils.region_graph import region_output
 from atom.utils.tbo.ubatching import tbo_current_ubatch_id
 
 from .attention_mla import MLAModules
@@ -1945,7 +1946,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             output = quantized_output
         else:
             # one output, its rows past the metadata's zero, written in place (as decode)
-            output = torch.empty_like(q, dtype=v.dtype if fp4_kv else None)
+            output = region_output(
+                q.shape, dtype=v.dtype if fp4_kv else q.dtype, device=q.device
+            )
             if rows < q.shape[0]:
                 output[rows:].zero_()
             if self.kv_cache_dtype == "nvfp4":
