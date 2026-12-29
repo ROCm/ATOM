@@ -51,7 +51,8 @@ class PPStageTransport:
             last stage. The head binds a PULL socket; the last stage connects PUSH.
         kv_status_addr: endpoint on which the head RECEIVES KV offload status:
             every downstream stage's, and where stages push, each stage's load
-            terminals (`PPKVStatusPusher`, stage 0's included). The head binds a
+            terminals, and its saves' with ATOM_STORE_PUSH_SAVE_REPORTS
+            (`PPKVStatusPusher`, stage 0's included). The head binds a
             PULL socket; each sender connects a PUSH socket. Empty = disabled.
         ctx: optional shared zmq.Context (one is created if omitted).
     """
@@ -193,7 +194,7 @@ class PPKVStatusPusher:
 
     def __init__(self, pp_rank: int, kv_status_addr: str) -> None:
         self.pp_rank = pp_rank
-        # The load threads share the socket; a zmq socket is not thread-safe.
+        # The load and save threads share the socket; a zmq socket is not thread-safe.
         self._lock = threading.Lock()
         self._sock = zmq.Context.instance().socket(zmq.PUSH)
         self._sock.connect(kv_status_addr)

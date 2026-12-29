@@ -48,6 +48,7 @@ import torch
 from atom.kv_transfer.disaggregation.base import KVConnectorBase
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
+    SaveCompletionId,
     SaveOperationId,
     SaveSourceGroupId,
 )
@@ -276,27 +277,29 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         if getattr(self, "_early_release", False) and isinstance(
             operation, SaveOperationId
         ):
-            with self._lock:
-                # Reported independently of the P/D send: this terminal is
-                # what dispatches the next chunk. The dedicated channel below
-                # carries store success/failure and lease cleanup.
-                self._done_save.add(operation)
-                self._connector_completions.add(
+            # Reported independently of the P/D send: this terminal is
+            # what dispatches the next chunk. The dedicated channel below
+            # carries store success/failure and lease cleanup.
+            completions = {
+                ConnectorCompletion(DENSE_PAGE_STORE_CHANNEL, operation, succeeded)
+            }
+            if succeeded:
+                completions.add(
                     ConnectorCompletion(
-                        DENSE_PAGE_STORE_CHANNEL,
-                        operation,
-                        succeeded,
+                        DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL, operation, True
                     )
                 )
-                if succeeded:
-                    self._connector_completions.add(
-                        ConnectorCompletion(
-                            DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL, operation, True
-                        )
-                    )
+            self._file_save_terminal(operation, completions)
             return
+        self._file_save_terminal(self._save_completion_id(req), set())
+
+    def _file_save_terminal(
+        self, save_id: SaveCompletionId, completions: set[ConnectorCompletion]
+    ) -> None:
+        """Keep a save's terminal for this worker's next poll (`get_finished`)."""
         with self._lock:
-            self._done_save.add(self._save_completion_id(req))
+            self._done_save.add(save_id)
+            self._connector_completions.update(completions)
 
     def _record_save_failure(self, req, *, source_quiescent=False) -> None:
         if (

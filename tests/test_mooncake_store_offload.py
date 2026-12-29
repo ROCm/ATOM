@@ -3759,7 +3759,7 @@ def test_load_of_another_layout_fails(cluster, make_worker):
 
 
 class _Pusher:
-    """Stands in for `PPKVStatusPusher`: what a load thread sent the PP head."""
+    """Stands in for `PPKVStatusPusher`: what a copy thread sent the PP head."""
 
     def __init__(self, takes=True):
         self.takes = takes  # False: the head's pipe is full
@@ -3779,7 +3779,7 @@ def test_a_pushed_load_terminal_is_not_reported_again(cluster, make_worker):
     worker, gpu = make_worker(load_slots=8)
     worker._do_save_req(_save_req(36, 40))
     worker.get_finished()
-    worker._load_terminal_pusher = pusher = _Pusher()
+    worker._terminal_pusher = pusher = _Pusher()
     request = _load_req(36, hbm=0, lmc=40, block_ids=list(range(100, 110)))
     worker._do_load_req(request)
     assert [gpu.kv[block] for block in range(100, 110)] == [
@@ -3794,7 +3794,7 @@ def test_a_pushed_load_terminal_is_not_reported_again(cluster, make_worker):
 @pytest.mark.parametrize("refused", [True, False])
 def test_a_pushed_load_failure_keeps_its_error_blocks(cluster, make_worker, refused):
     worker, _ = make_worker(load_slots=8)
-    worker._load_terminal_pusher = pusher = _Pusher()
+    worker._terminal_pusher = pusher = _Pusher()
     if refused:  # HBM prefix not on a chunk: refused before any get
         request = _load_req(37, hbm=4, lmc=24, block_ids=list(range(8)))
         unfilled = set(range(1, 6))
@@ -3812,7 +3812,7 @@ def test_a_pushed_load_failure_keeps_its_error_blocks(cluster, make_worker, refu
 
 def test_a_load_with_nothing_to_load_is_pushed_too(cluster, make_worker):
     worker, _ = make_worker()
-    worker._load_terminal_pusher = pusher = _Pusher()
+    worker._terminal_pusher = pusher = _Pusher()
     request = _load_req(38, hbm=16, lmc=16, block_ids=[0, 1, 2, 3])
     worker._do_load_req(request)
     assert [o.finished_loading for o in pusher.sent] == [{request.load_operation}]
@@ -3822,7 +3822,7 @@ def test_a_load_with_nothing_to_load_is_pushed_too(cluster, make_worker):
 @pytest.mark.parametrize("ok", [True, False])
 def test_a_terminal_the_head_pipe_refuses_goes_to_the_poll(cluster, make_worker, ok):
     worker, _ = make_worker()
-    worker._load_terminal_pusher = pusher = _Pusher(takes=False)
+    worker._terminal_pusher = pusher = _Pusher(takes=False)
     # Nothing to load, or an HBM prefix not on a chunk: refused before any get.
     request = _load_req(39, hbm=16 if ok else 4, lmc=16 if ok else 24, block_ids=[0])
     worker._do_load_req(request)
@@ -3830,6 +3830,58 @@ def test_a_terminal_the_head_pipe_refuses_goes_to_the_poll(cluster, make_worker,
     output = worker.get_finished()
     assert output.finished_loading == ({request.load_operation} if ok else set())
     assert output.failed_loading == (set() if ok else {request.load_operation})
+
+
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.parametrize("push, takes", [("1", True), ("1", False), (None, True)])
+def test_a_saves_terminal_goes_to_the_pp_head_when_asked(
+    cluster, make_worker, monkeypatch, stored, push, takes
+):
+    """What tells when the source may be reused before the terminal stays on the
+    poll; all of it does where nothing is pushed."""
+    if push is None:
+        monkeypatch.delenv("ATOM_STORE_PUSH_SAVE_REPORTS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_STORE_PUSH_SAVE_REPORTS", push)
+    worker, _ = make_worker()
+    worker._terminal_pusher = pusher = _Pusher(takes=takes)
+    request = _save_req(41, 16)
+    operation = request.save_operation
+    if not stored:
+        worker._client._store.put_codes[_key(request.chunk_hashes, 1)] = (
+            store_client.NO_AVAILABLE_HANDLE
+        )
+    worker._do_save_req(request)
+    terminal = {_store(operation, stored)}
+    polled = {_safe(operation, index) for index in range(2)}
+    (terminal if stored else polled).add(_quiescent(operation))
+    output = worker.get_finished()
+    if push and takes:
+        [sent] = pusher.sent
+        assert sent.finished_saving == {operation}
+        assert sent.connector_completions == terminal
+        assert output.finished_saving == set()
+        assert output.connector_completions == polled
+    else:
+        assert pusher.sent == []
+        assert output.finished_saving == {operation}
+        assert output.connector_completions == terminal | polled
+
+
+def test_a_save_without_early_release_pushes_its_operation_alone(
+    cluster, make_worker, monkeypatch
+):
+    """A state tier's finished request waits for this report, no block lease."""
+    monkeypatch.setenv("ATOM_STORE_PUSH_SAVE_REPORTS", "1")
+    worker, _ = make_worker()
+    worker._early_release = False
+    worker._terminal_pusher = pusher = _Pusher()
+    request = _save_req(42, 16)
+    worker._do_save_req(request)
+    [sent] = pusher.sent
+    assert sent.finished_saving == {request.save_operation}
+    assert sent.connector_completions == set()
+    assert worker.get_finished().finished_saving == set()
 
 
 def test_registration_opens_the_pusher_and_close_closes_it(cluster, one_rank, tmp_path):
@@ -3854,7 +3906,7 @@ def test_registration_opens_the_pusher_and_close_closes_it(cluster, one_rank, tm
     )
     try:
         worker.register_kv_caches(_kv_caches(), num_blocks=8)
-        pusher = worker._load_terminal_pusher
+        pusher = worker._terminal_pusher
         request = _load_req(40, hbm=16, lmc=16, block_ids=[0, 1, 2, 3])
         worker._do_load_req(request)
         got = []
@@ -3869,7 +3921,7 @@ def test_registration_opens_the_pusher_and_close_closes_it(cluster, one_rank, tm
         worker.close()
         head.close()
         ctx.term()
-    assert worker._load_terminal_pusher is None and pusher._sock.closed
+    assert worker._terminal_pusher is None and pusher._sock.closed
 
 
 @pytest.mark.parametrize(
@@ -3881,7 +3933,7 @@ def test_registration_opens_the_pusher_and_close_closes_it(cluster, one_rank, tm
         (2, 1, 2, False),
     ],
 )
-def test_the_load_terminal_pusher_opens_only_for_one_rank_a_stage(
+def test_the_terminal_pusher_opens_only_for_one_rank_a_stage(
     monkeypatch, pp, tp, pcp, opens
 ):
     opened = []
@@ -3901,7 +3953,7 @@ def test_the_load_terminal_pusher_opens_only_for_one_rank_a_stage(
         )
     )
     try:
-        pusher = worker._open_load_terminal_pusher()
+        pusher = worker._open_terminal_pusher()
         assert (pusher is not None) is opens
         assert opened == ([(1, "ipc:///dev/null/kv")] if opens else [])
     finally:

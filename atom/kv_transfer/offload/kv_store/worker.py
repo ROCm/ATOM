@@ -36,6 +36,8 @@ Completion protocol, per worker and operation:
   stages push (``stages_push_load_terminals``), that terminal goes to the PP
   head's kv_status socket as it lands, or to this stage's poll when the head's
   pipe is full; a load that raises still reports through the poll (``_guard``).
+  With ``ATOM_STORE_PUSH_SAVE_REPORTS`` a save's terminal goes there too; its
+  source-safe reports and a failure's quiescent claim stay on the poll.
 * A slot returns to the pool only once no GPU or store access can still reach
   it. One a store transfer or a GPU copy may still reach is quarantined for
   good, and the pool's memory then outlives the worker (``pool.close``).
@@ -307,8 +309,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._gpu_connector: BlockGPUConnector | None = None
         self._namespace: str | None = None
         self._world = 1
-        # Where load terminals go instead of this stage's KV poll, if anywhere.
-        self._load_terminal_pusher: PPKVStatusPusher | None = None
+        # Where load terminals (and a save's, with ATOM_STORE_PUSH_SAVE_REPORTS)
+        # go instead of this stage's KV poll, if anywhere.
+        self._terminal_pusher: PPKVStatusPusher | None = None
+        self._push_save_reports = envs.ATOM_STORE_PUSH_SAVE_REPORTS
         self._chunk_bytes = 0
         self._stats_lock = threading.Lock()
         # Whether one-run windows are copied in place; see `register_kv_caches`.
@@ -511,8 +515,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         reaper, self._load_reaper = self._load_reaper, None
         if reaper is not None and not reaper.close():
             logger.warning("%s: the load slot reaper is still busy", self.LABEL)
-        # The load threads are joined: no terminal is still on its way out.
-        pusher, self._load_terminal_pusher = self._load_terminal_pusher, None
+        # The save and load threads are joined: no terminal is still on its way out.
+        pusher, self._terminal_pusher = self._terminal_pusher, None
         if pusher is not None:
             pusher.close()
         if not drained and not self._sender.close():
@@ -556,7 +560,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         rank, world = pp_aware_rank_and_world(self._config, _tp_group())
         self._rank = rank
         self._world = world
-        self._load_terminal_pusher = self._open_load_terminal_pusher()
+        self._terminal_pusher = self._open_terminal_pusher()
         # Scheduler blocks, threaded from the model runner. MLA stores its KV
         # token-major, so the codec cannot infer the count from shape[0].
         # The dense codec reads kv_caches. M3 and V4.1 read the PAGE region map.
@@ -1083,12 +1087,28 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 SaveSourceGroupId(operation, ((index * chunk, (index + 1) * chunk),))
             )
 
-    def _open_load_terminal_pusher(self) -> PPKVStatusPusher | None:
+    def _open_terminal_pusher(self) -> PPKVStatusPusher | None:
         """A PUSH to the PP head's kv_status socket, where stages push (else None)."""
         if not stages_push_load_terminals(self._config):
             return None
         pc = self._config.parallel_config
         return PPKVStatusPusher(pc.pipeline_parallel_rank, pc.pp_kv_status_addr)
+
+    def _file_save_terminal(self, save_id: Any, completions: set) -> None:
+        """Pushed to the PP head when asked to and its pipe takes it, else kept
+        for this stage's next KV poll."""
+        pusher = self._terminal_pusher
+        if (
+            self._push_save_reports
+            and pusher is not None
+            and pusher.try_send(
+                KVConnectorOutput(
+                    finished_saving={save_id}, connector_completions=completions
+                )
+            )
+        ):
+            return
+        super()._file_save_terminal(save_id, completions)
 
     def _l1_note_load_terminal(self, req: LMCacheReqMeta) -> None:
         """Log-only timing of this load (rank 0): queue wait, thread work, tail to completion."""
@@ -1117,7 +1137,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         with self._lock:
             if not ok:
                 self._record_load_error_blocks(req)
-            pusher = self._load_terminal_pusher
+            pusher = self._terminal_pusher
             if (
                 pusher is not None
                 and self._pushes_load_terminal(completion)
