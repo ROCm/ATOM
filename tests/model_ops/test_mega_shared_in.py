@@ -425,8 +425,7 @@ def test_post_load_check_controls_v4_shared_expert(
     monkeypatch.setattr(modules.mega, "build_mega_weights", lambda layer: None)
     method = layer.quant_method
     method.static_input_scales = False
-    method.hidden_size = layer.hidden_size
-    method.intermediate_size = layer.intermediate_size_per_partition
+    method.pad_align = 32
     env.limits.clear()
     env.weight_violation = violation
     method.process_weights_after_loading(layer)

@@ -2983,9 +2983,8 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         # The shared expert's weights are loaded by now (their own processing
         # keeps their sizes and dtypes): AITER's limits decide whether the
         # routed call computes it.
-        check_mega_shared_expert(
-            layer, model_dim=self.hidden_size, inter_dim=self.intermediate_size
-        )
+        model_dim, inter_dim = self.mega_dims(layer)
+        check_mega_shared_expert(layer, model_dim=model_dim, inter_dim=inter_dim)
 
         # Mega reads only _mega_* weights. Release the raw AITER weight copies
         # and skip the standard shuffle so both layouts are not retained.
