@@ -262,10 +262,9 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
     from unittest.mock import Mock
 
     # The stand-in config has no PP fields; keep the HIP IPC boundary
-    # (ATOM_PP_IPC, on by default) and the check of AITER's JIT modules out of
-    # this runner.
+    # (ATOM_PP_IPC, on by default) out of this runner.
     monkeypatch.setenv("ATOM_PP_IPC", "0")
-    monkeypatch.setenv("ATOM_CHECK_AITER_JIT", "0")
+    monkeypatch.delenv("ATOM_CHECK_AITER_JIT", raising=False)
 
     from atom.model_engine import model_runner as mr
     from atom.model_engine import model_setup
@@ -273,7 +272,7 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
         DeepseekV4AttentionMetadataBuilder as Builder,
     )
     from atom.model_ops.fused_moe import sp_mega_moe
-    from atom.utils import debug_helper
+    from atom.utils import aiter_jit_check, debug_helper
 
     class WarmupReached(Exception):
         pass
@@ -329,6 +328,13 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
     monkeypatch.setattr(torch, "set_default_device", lambda _: None)
     monkeypatch.setattr(torch.cuda, "Stream", lambda *a: None)
     monkeypatch.setattr(torch.cuda, "Event", lambda *a: None)
+    # the AITER JIT check (on by default) runs, and skips this stand-in config
+    jit_checked, check = [], aiter_jit_check.check_aiter_jit
+    monkeypatch.setattr(
+        aiter_jit_check,
+        "check_aiter_jit",
+        lambda c, r: jit_checked.append(check(c, r)),
+    )
 
     class Runner(mr.ModelRunner):
         def _setup_device_and_distributed(self, *args):
@@ -379,6 +385,7 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
 
     with pytest.raises(WarmupReached):
         Runner(0, cfg)
+    assert jit_checked == [[]]
 
 
 @pytest.mark.parametrize("slots", [1, 2])

@@ -845,7 +845,6 @@ def test_the_runner_starts_the_runtime_on_its_built_model_before_warmup(
 
     mr = modules[0]
     monkeypatch.setenv("ATOM_PP_IPC", "0")
-    monkeypatch.setenv("ATOM_CHECK_AITER_JIT", "0")
     events = []
     model = torch.nn.Identity()
 
@@ -962,7 +961,6 @@ def test_a_dwdp_runner_sizes_its_running_tokens_for_itself(
     alone."""
     mr = modules[0]
     monkeypatch.setenv("ATOM_PP_IPC", "0")
-    monkeypatch.setenv("ATOM_CHECK_AITER_JIT", "0")
     cfg = types.SimpleNamespace(
         hf_config=types.SimpleNamespace(
             model_type="deepseek_v4", architectures=["test"]
