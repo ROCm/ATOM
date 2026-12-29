@@ -50,6 +50,7 @@ from atom.kv_transfer.disaggregation.moriio.fabric import (
     slot_batch,
     slot_table,
     unit_batch,
+    unit_batch_arrays,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     _MORIIO_AVAILABLE,
@@ -2337,6 +2338,7 @@ class MoRIIOConnector(KVConnectorBase):
         decode_tp_size = int(request.get("decode_tp_size") or self.tp_size)
         local_regions = [(offset, unit) for offset, unit, _ in self._page_regions]
         plan = None
+        plan_started = time.monotonic()
         if self.pp_size > 1 or decode_tp_size != self.tp_size:
             plan = self._page_plan(
                 engine_id, decode_tp_size, self._consumer_tp_rank(request)
@@ -2349,20 +2351,22 @@ class MoRIIOConnector(KVConnectorBase):
                 local_regions, remote_regions, src, dst, self.num_blocks, remote_blocks
             )
         else:
-            l_offs, r_offs, sizes = unit_batch(
-                local_regions,
-                remote_regions,
-                plan.targets,
-                plan.cuts,
-                src,
-                dst,
-                self.num_blocks,
-                remote_blocks,
-            )
+            tables = (local_regions, remote_regions, plan.targets, plan.cuts)
+            blocks = (src, dst, self.num_blocks, remote_blocks)
+            as_arrays = envs.ATOM_MORIIO_PLAN_ARRAYS
+            batch = (unit_batch_arrays if as_arrays else unit_batch)(*tables, *blocks)
+            l_offs, r_offs, sizes = batch
         slots = self._slot_segments(request, engine_id, decode_tp_size)
         if slots is not None:
             l_offs, r_offs, sizes = merged_batch((l_offs, r_offs, sizes), slots)
             request["_slot_bytes"] = int(slots[2].sum())
+        plan_ms = (time.monotonic() - plan_started) * 1e3
+        if self._verify_kv and plan is not None and as_arrays:
+            if not all(map(np.array_equal, batch, unit_batch(*tables, *blocks))):
+                raise ValueError(
+                    f"transfer {request['transfer_id']}: ATOM_MORIIO_PLAN_ARRAYS "
+                    f"plans other segments than unit_batch for {engine_id}"
+                )
         if self._verify_kv:
             request["_page_src_digest"] = self._page_digests(src)
             request["_page_src"] = list(src)
@@ -2381,6 +2385,13 @@ class MoRIIOConnector(KVConnectorBase):
             len(dst),
             len(sizes),
         )
+        if decode_tp_size != self.tp_size:
+            request["_cut_stats"] = (
+                self._consumer_tp_rank(request),
+                decode_tp_size,
+                plan_ms,
+                time.time(),
+            )
 
         def post(lo: int, hi: int) -> Any:
             return self.moriio_wrapper.write_remote_data_status(
@@ -2522,17 +2533,21 @@ class MoRIIOConnector(KVConnectorBase):
         include up to a step each; with ATOM_MORIIO_WRITE_THREAD, by a thread
         that polls every ``_PUSH_POLL_S``. A push carrying a state slot
         (`_slot_segments`) counts its bytes and segments in ``bytes`` and
-        ``segments`` and ends with ``slot_bytes``, its part of them.
+        ``segments`` and ends with ``slot_bytes``, its part of them. A push cut
+        for a consumer at another TP size ends with that consumer's rank and TP
+        size, ``plan_ms`` (making its segments, a part of ``wait_ms``) and
+        ``posted_at``, the wall clock where ``write_ms`` starts.
         """
         posted, nbytes, blocks, segments = request["_page_stats"]
         accepted = request.get("_accepted_at", posted)
         received = request.get("_received_at", accepted)
         write_ms = (time.monotonic() - posted) * 1e3
         slot_bytes = request.get("_slot_bytes")
+        cut = request.get("_cut_stats")
         logger.info(
             "MoRIIO transfer stats: transfer=%s protocol=fabric-write ok=%s "
             "blocks=%d skipped=%d bytes=%d queue_ms=%.3f wait_ms=%.3f "
-            "write_ms=%.3f GB_per_s=%.1f segments=%d tp=%d%s",
+            "write_ms=%.3f GB_per_s=%.1f segments=%d tp=%d%s%s",
             transfer_id,
             ok,
             blocks,
@@ -2545,6 +2560,7 @@ class MoRIIOConnector(KVConnectorBase):
             segments,
             self.tp_rank,
             "" if slot_bytes is None else f" slot_bytes={slot_bytes}",
+            cut and " to_rank=%d to_tp=%d plan_ms=%.3f posted_at=%.3f" % cut or "",
         )
 
     def _page_digests(self, block_ids: list[int]) -> list[list[int]]:
