@@ -239,7 +239,12 @@ class AsyncStoreLookup(LookupClient):
                 self.asked_at.move_to_end(sid)
                 while len(self.asked_at) > 2 * self.capacity:
                     self.asked_at.popitem(last=False)
-            return self.backend.lookup(seq, lookup_id=sid)
+            hit = self.backend.lookup(seq, lookup_id=sid)
+        with self.lock:
+            is_cleared = sid not in self.asked_at
+        if is_cleared:  # its request ended meanwhile
+            self.backend.clear_lookup_status(sid)
+        return hit
 
     def query_started(self, sid):
         """When the Store query behind `sid`'s answer was sent; None if unknown."""
@@ -340,6 +345,7 @@ class AsyncStoreLookup(LookupClient):
                 f.cancel()
             self.discarded.discard(sid)
             self.discarded_hits.pop(sid, None)
+        self.backend.clear_lookup_status(sid)
 
     def discard(self, sid):
         with self.lock:

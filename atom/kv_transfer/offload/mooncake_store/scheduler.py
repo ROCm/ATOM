@@ -572,10 +572,6 @@ class _StoreLookup(StoreLookupBase):
         with self._found_lock:
             return self._leased_beside.get(lookup_id) or set()
 
-    def forget_leased_beside(self, lookup_id: str) -> None:
-        with self._found_lock:
-            self._leased_beside.pop(lookup_id, None)
-
     def take_found_images(self, lookup_id: str) -> list[int]:
         """The state images `lookup_id`'s last lookup found, once."""
         with self._found_lock:
@@ -622,7 +618,9 @@ class _StoreLookup(StoreLookupBase):
         return sum(1 for code in answers or () if code == 1)
 
     def clear_lookup_status(self, lookup_id: str) -> None:
-        """Nothing to release: a Store read lease expires by itself."""
+        """Forget what the lookup leased; the leases themselves expire."""
+        with self._found_lock:
+            self._leased_beside.pop(lookup_id, None)
 
     def close(self) -> None:
         """Stop the pool workers; one inside a hung RPC is a daemon thread."""
@@ -937,7 +935,6 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     def _clear_pending_load(self, sid: str) -> None:
         super()._clear_pending_load(sid)
         self._looked_up_at.pop(sid, None)
-        self._lookup_client.backend.forget_leased_beside(sid)
 
     def _renew_before_load_async(
         self, seq: Any, sid: str, start: int, end: int, *others: str
@@ -948,8 +945,9 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         (``AsyncStoreLookup.renew_async``). While it has not finished and was
         submitted less than its timeout ago (queued or running) the load stays
         parked and is retried next step (``PENDING``), so its GET goes out one
-        or more steps later than on the synchronous path. A fresh hit (the
-        caller returns before this), a rejected submission, or a new submission while an earlier renewal is
+        or more steps later than on the synchronous path. A fresh hit whose
+        lookup leased all the load reads (the caller returns before this), a
+        rejected submission, or a new submission while an earlier renewal is
         still stuck (``renewal_busy``) dispatches in the same step; a renewal
         already queued behind a hung RPC stays parked until its own timeout.
         ``renew_parked`` counts the polls while parked (the idle drain polls

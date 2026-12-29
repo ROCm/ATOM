@@ -355,6 +355,74 @@ def test_the_bound_lookup_asks_for_the_last_known_tail_and_none_being_saved(
         scheduler.close()
 
 
+@pytest.mark.parametrize("answers_late", [False, True])
+def test_what_a_lookup_leased_is_forgotten_with_a_request_never_matched(
+    cluster, monkeypatch, answers_late
+):
+    """Aborted in the queue, after its arrival lookup answered or during it."""
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        client = scheduler._lookup_client
+        tail = client.backend.window_probe.tail(scheduler._digest(hashes, CHUNK))
+        held = [*tail, *keys.chunk_keys(scheduler._namespace, 0, 2, hashes, 0, 5)]
+        held += keys.chunk_keys(scheduler._namespace, 1, 2, hashes, 0, 5)
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(held, b""))
+        lookup = client.backend.lookup
+
+        def answer(seq, lookup_id):
+            hit = lookup(seq, lookup_id)
+            assert client.backend.leased_beside(lookup_id)
+            if answers_late:
+                scheduler.request_finished(seq)
+            return hit
+
+        monkeypatch.setattr(client.backend, "lookup", answer)
+        assert client._query(seq, "1") == 40
+        if not answers_late:
+            scheduler.request_finished(seq)
+        assert not client.backend._leased_beside
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("second_finds_it", [False, True])
+def test_a_later_lookup_replaces_what_an_earlier_one_leased(
+    cluster, monkeypatch, second_finds_it
+):
+    """A preempted request is looked up again under its id."""
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        backend = scheduler._lookup_client.backend
+        digest = scheduler._digest(hashes, CHUNK)
+        tail = backend.window_probe.tail(digest)
+        held = keys.chunk_keys(scheduler._namespace, 0, 2, hashes, 0, 5)
+        held += keys.chunk_keys(scheduler._namespace, 1, 2, hashes, 0, 5)
+        objects = cluster.objects.setdefault(MASTER, {})
+        objects.update(dict.fromkeys([*held, *tail], b""))
+        backend.lookup(seq, "1")
+        assert backend.leased_beside("1") == {digest}
+        if not second_finds_it:
+            del objects[tail[0]]
+        backend.lookup(seq, "1")
+        assert backend.leased_beside("1") == ({digest} if second_finds_it else set())
+    finally:
+        scheduler.close()
+
+
 @pytest.mark.parametrize("async_renew", [False, True])
 @pytest.mark.parametrize("resumes_at_the_last", [True, False])
 def test_a_fresh_hit_renews_only_the_tail_its_lookup_did_not_lease(
