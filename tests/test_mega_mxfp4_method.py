@@ -26,6 +26,13 @@ def test_mega_method_is_mxfp4_specialization():
     assert issubclass(moe_mod.MegaMxfp4MoEMethod, moe_mod.Mxfp4MoEMethod)
 
 
+def test_only_the_mega_method_reads_the_slot_order():
+    # EPLBConfig.slot_order serves MegaMoE's large-input kernel alone.
+    assert moe_mod.MegaMxfp4MoEMethod.reads_slot_order is True
+    assert moe_mod.Mxfp4MoEMethod.reads_slot_order is False
+    assert moe_mod.FusedMoEMethodBase.reads_slot_order is False
+
+
 @pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("backend_name", ["standard", "mega"])
 def test_mxfp4_method_selection(monkeypatch, backend_name, ep):

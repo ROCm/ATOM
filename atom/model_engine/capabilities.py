@@ -36,6 +36,8 @@ COLLECTIVE_RPC_PROTOCOL_VERSION = 1
 # checkpoint's own format (IPC), written without requantizing.
 WEIGHT_RELOAD_FEATURE = "weight_reload"
 RDMA_WEIGHT_RECEIVE_FEATURE = "rdma_weight_receive"
+# A joint target+draft publication needs the draft to be reloadable too.
+DRAFT_WEIGHT_RELOAD_FEATURE = "draft_weight_reload"
 CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE = "checkpoint_format_weight_update"
 # Releases that free storage. A resident sleep can keep even weights that
 # cannot be reloaded.

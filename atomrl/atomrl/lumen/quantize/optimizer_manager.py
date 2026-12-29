@@ -111,8 +111,11 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
     learning-rate schedulers and hooks work transparently.
     """
 
-    def __init__(self, params, optimizer_cls, **optimizer_kwargs):
+    def __init__(
+        self, params, optimizer_cls, *, zero_nan_grads=False, **optimizer_kwargs
+    ):
         model_params = list(params)
+        self._zero_nan_grads = zero_nan_grads
         self._model_params: list[nn.Parameter] = []
         self._fp32_masters: list[nn.Parameter | None] = []
 
@@ -172,6 +175,33 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
 
     def step_with_grad_norm(self, max_grad_norm: float) -> torch.Tensor:
         """Clip FP32 gradients, update finite steps, and return their norm."""
+        grad_norm = self.clip_grad_norm(max_grad_norm)
+        if torch.isfinite(grad_norm) and grad_norm > 0:
+            self.step_after_grad_norm()
+        elif not torch.isfinite(grad_norm):
+            logger.warning(
+                "FP32MasterWeightOptimizer: skipping non-finite gradient step (%s)",
+                grad_norm,
+            )
+        return grad_norm
+
+    def step_after_grad_norm(self) -> None:
+        """Apply an update after :meth:`clip_grad_norm` prepared master grads."""
+        self._inner.step()
+        self._copy_masters_to_model()
+
+    def clip_grad_norm(self, max_grad_norm: float) -> torch.Tensor:
+        """Populate FP32 master gradients and clip without applying an update."""
+        nan_flags = []
+        if self._zero_nan_grads:
+            # Match the Muon recipe: zero the entire affected tensor before
+            # clipping, so a NaN in one parameter need not skip every update.
+            with torch.no_grad():
+                for param in self._model_params:
+                    if param.grad is not None:
+                        has_nan = torch.isnan(param.grad).any()
+                        param.grad.masked_fill_(has_nan, 0)
+                        nan_flags.append(has_nan)
         self._copy_model_grads_to_masters()
         params = [
             param
@@ -180,14 +210,13 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
             if param.grad is not None
         ]
         grad_norm = torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
-        if torch.isfinite(grad_norm) and grad_norm > 0:
-            self._inner.step()
-            self._copy_masters_to_model()
-        elif not torch.isfinite(grad_norm):
-            logger.warning(
-                "FP32MasterWeightOptimizer: skipping non-finite gradient step (%s)",
-                grad_norm,
-            )
+        if nan_flags:
+            nan_count = torch.stack(nan_flags).sum().item()
+            if nan_count:
+                logger.warning(
+                    "FP32MasterWeightOptimizer: zeroed NaN gradients in %d parameters",
+                    nan_count,
+                )
         return grad_norm
 
     def zero_grad(self, set_to_none=True):
@@ -265,6 +294,13 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
         master_model = self._master_parameter_model(model)
         return get_optimizer_state_dict(master_model, self._inner, options=options)
 
+    def distributed_master_state_dict(self, model, options) -> dict:
+        """Serialize FP32 master values under canonical model parameter names."""
+        from torch.distributed.checkpoint.state_dict import get_model_state_dict
+
+        master_model = self._master_parameter_model(model)
+        return get_model_state_dict(master_model, options=options)
+
     def load_distributed_state_dict(self, model, state_dict: dict, options) -> None:
         """Restore a model-parameter-named FSDP2 optimizer state."""
         from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
@@ -276,4 +312,33 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
             state_dict,
             options=options,
         )
+        self.param_groups = self._inner.param_groups
         self.state = self._inner.state
+
+    def load_distributed_master_state_dict(
+        self, model, state_dict: dict, options
+    ) -> None:
+        """Restore FP32 master values and synchronize their BF16 model shards."""
+        from torch.distributed.checkpoint.state_dict import set_model_state_dict
+
+        master_model = self._master_parameter_model(model)
+        set_model_state_dict(master_model, state_dict, options=options)
+        self._copy_masters_to_model()
+
+    def prepare_distributed_state_dict_load(self) -> None:
+        """Allocate lazy optimizer slots without changing master/model values."""
+        if self.state:
+            return
+        learning_rates = [group["lr"] for group in self.param_groups]
+        try:
+            for group in self.param_groups:
+                group["lr"] = 0.0
+                for parameter in group["params"]:
+                    parameter.grad = torch.zeros_like(parameter)
+            self._inner.step()
+        finally:
+            self._inner.zero_grad(set_to_none=True)
+            for group, learning_rate in zip(
+                self.param_groups, learning_rates, strict=True
+            ):
+                group["lr"] = learning_rate
