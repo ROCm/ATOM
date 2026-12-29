@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The one-launch Gemma RMSNorm of a TP 1 MiniMax-M3 layer (gfx1250, ATOM_MINIMAX_M3_FLY_NORM) writes the bytes of
 the one it replaces: ATOM's ``gemma_rmsnorm_mxfp8`` as a compiled model launches it (an fp64 ``eps``).

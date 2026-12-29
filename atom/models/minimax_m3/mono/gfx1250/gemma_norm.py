@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Host side of the one-launch Gemma RMSNorm (``kernels/gemma_norm.py``), ATOM_MINIMAX_M3_FLY_NORM.
 
 At TP 1 the norm in front of a MiniMax-M3 MXFP8 linear (the QKV projection, a dense layer's gate/up) is a residual

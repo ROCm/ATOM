@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """What a lane of this directory's kernels does to packed bf16, a group-32 MXFP8 quant and LDS."""
 
 import flydsl.expr as fx

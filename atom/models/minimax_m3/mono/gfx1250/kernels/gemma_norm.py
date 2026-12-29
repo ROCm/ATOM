@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The TP 1 Gemma RMSNorm in front of a MiniMax-M3 MXFP8 linear in one launch (gfx1250): residual add, norm and
 group-32 MXFP8 (host side: ``../gemma_norm.py``).
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The arithmetic of ATOM's Triton norm ``gemma_rmsnorm_mxfp8``, operation for operation (gfx1250).
 
 ``gemma_norm.py`` writes that norm's bytes only where it rounds as the norm does. The order below is the original's as
