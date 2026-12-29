@@ -315,8 +315,9 @@ def submit_job(executor, fn, *args) -> Future:
             return
         try:
             job.set_result(fn(*args))
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             job.set_exception(exc)
+            raise
 
     try:
         executor.submit(run, *args)
