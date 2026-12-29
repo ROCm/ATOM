@@ -270,20 +270,18 @@ def test_the_tail_probe_asks_every_rank_for_the_first_object_at_each_boundary():
     from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
     from atom.kv_transfer.offload.muse_swa import StoreTailProbe, tail_keys
 
-    digests = [bytes([i]) * DIGEST_BYTES for i in (1, 2, 3)]
-    known = {digests[1]}
-    probe = StoreTailProbe("ns", 4, lambda d: d in known)
-    asked, keys = probe.keys(b"".join(digests), 3)
-    assert asked == [
-        digests[0],
-        digests[2],
-    ]  # a tail this process knows is not asked for
+    digests = [bytes([i]) * DIGEST_BYTES for i in (1, 2, 3, 4)]
+    known, saving = set(digests[:2]), {digests[3]}
+    probe = StoreTailProbe("ns", 4, known.__contains__, saving.__contains__)
+    asked, keys = probe.keys(b"".join(digests), 4)
+    # of the tails this process knows only the last, and none it is saving
+    assert asked == digests[1:3]
     assert keys == [
         tail_keys("ns", rank, 4, d, 1)[0] for d in asked for rank in range(4)
     ]
     # a tail is found when every rank has its first object
     codes = [1, 1, 1, 1, 1, 1, 0, 1]
-    assert probe.present(asked, codes) == [digests[0]]
+    assert probe.present(asked, codes) == [digests[1]]
 
 
 def test_the_scheduler_adopts_the_tails_a_lookup_found_into_its_index(monkeypatch):

@@ -166,21 +166,23 @@ class StoreTailProbe:
     another process stored, or this one before a restart, are found too. A tail is found when every rank has its first object (the objects of
     one tail share a Mooncake group, evicted whole).
 
-    The lookup runs on the scheduler's lookup thread and `skip` (a read of the scheduler's own index) is only read there: a tail this process
-    knows, or is saving (its first object is there before its last), is not asked for.
+    The lookup runs on the scheduler's lookup thread and `known` and `saving` (reads of the scheduler's own index) are only read there. A tail
+    this process is saving is not asked for (its first object is there before its last), and of those it knows only the prompt's last: the one
+    a load resumes at, so its lease is as fresh as the chunks'.
     """
 
-    def __init__(self, namespace: str, world: int, skip) -> None:
+    def __init__(self, namespace: str, world: int, known, saving) -> None:
         self._namespace = namespace
         self._world = int(world)
-        self._skip = skip
+        self._known = known
+        self._saving = saving
 
     def keys(self, hashes: bytes, chunks: int) -> tuple[list[bytes], list[str]]:
-        """The digests of the boundaries still to ask about, and their keys digest by digest, rank by rank."""
+        """The digests of the boundaries to ask about, and their keys digest by digest, rank by rank."""
+        found = [d for d in (chunk_digest(hashes, i) for i in range(chunks)) if d]
+        last = next((d for d in reversed(found) if self._known(d)), None)
         digests = [
-            d
-            for d in (chunk_digest(hashes, i) for i in range(chunks))
-            if d and not self._skip(d)
+            d for d in found if d == last or not (self._known(d) or self._saving(d))
         ]
         return digests, [key for d in digests for key in self.tail(d)]
 
@@ -915,8 +917,8 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
                 backend.window_probe = StoreTailProbe(
                     self._namespace,
                     offcfg.lmcache_replica_world_size(self._config),
-                    lambda digest: digest in self._swa_tails
-                    or digest in self._swa_inflight,
+                    lambda digest: digest in self._swa_tails,
+                    lambda digest: digest in self._swa_inflight,
                 )
             logger.info(
                 "[SWA-HYBRID] offload scheduler: hit cap by SWA tail index installed (chunk %d)",
@@ -957,9 +959,10 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         backend = getattr(getattr(self, "_lookup_client", None), "backend", None)
         take = getattr(backend, "take_found_windows", None)
         for digest in (take(str(seq.id)) if take is not None else ()):
+            if digest not in self._swa_tails:
+                self.swa_stats["tail_found"] = self.swa_stats.get("tail_found", 0) + 1
             self._swa_tails[digest] = time.monotonic()
             self._swa_tails.move_to_end(digest)
-            self.swa_stats["tail_found"] = self.swa_stats.get("tail_found", 0) + 1
         while len(self._swa_tails) > _TAIL_INDEX_MAX:
             self._swa_tails.popitem(last=False)
 
