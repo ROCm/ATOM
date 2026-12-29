@@ -10,6 +10,12 @@ from atom.utils.h2d import PublicationError, PublicationOwner
 from tests.test_h2d_publication import _publish, buffer, setup
 
 
+@pytest.fixture(autouse=True, params=["0", "1"], ids=["copied", "in_place"])
+def _upload(request, monkeypatch):
+    """Every test with the arena copied to the device and read where it is."""
+    monkeypatch.setenv("ATOM_UPLOAD_IN_PLACE", request.param)
+
+
 def test_mixed_bytes_padding_dynamic_counts_and_graph_replay():
     owner = PublicationOwner("cuda", torch.cuda.Event())
     layouts = [

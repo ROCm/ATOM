@@ -1424,6 +1424,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # go up with the step's metadata, and KV indices that no layer reads are not
     # generated. One launch for ten. Same values. Read at builder construction.
     "ATOM_DECODE_TAIL_ONE_LAUNCH": lambda: _flag_env("ATOM_DECODE_TAIL_ONE_LAUNCH"),
+    # The scatter of a step's packed metadata reads the pinned arena over the bus itself:
+    # one launch an upload, no copy to the device in front of it.
+    "ATOM_UPLOAD_IN_PLACE": lambda: _flag_env("ATOM_UPLOAD_IN_PLACE"),
     # With ATOM_DECODE_TAIL_ONE_LAUNCH: that launch also tells the host that the step's
     # uploads are done, by a number in coherent host memory, in place of an event
     # between it and the decode graph. Pipeline parallel size 1.
