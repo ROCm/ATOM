@@ -640,17 +640,17 @@ class Attention(nn.Module):
             if compressed:
                 torch.cuda.current_stream().wait_stream(self.compress_stream)
             if step.indexer.run(self.indexer, hidden, qr, qr_scale, cache, step, rope):
-                self._publish_indices(publish, cache, step)
+                if publish is not None:
+                    self._publish_indices(publish, cache, step)
                 return
         projected = self.indexer.project(hidden, qr, qr_scale, cache, step, rope)
         if compressed:
             torch.cuda.current_stream().wait_stream(self.compress_stream)
         self.indexer.score(*projected, cache, step)
-        self._publish_indices(publish, cache, step)
+        if publish is not None:
+            self._publish_indices(publish, cache, step)
 
     def _publish_indices(self, publish, cache, step):
-        if publish is None:
-            return
         first = (
             self.spec.index_group_start
             if self.spec.index_group_size > 1

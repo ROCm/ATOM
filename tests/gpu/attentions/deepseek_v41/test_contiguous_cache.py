@@ -501,6 +501,7 @@ def test_a8w4_indptrs_are_owned_by_each_step_and_separate_from_fallback(monkeypa
             running_tokens=3,
             positions=torch.arange(3),
             a8w4_indptrs={},
+            prefill_mla_graph=False,
             indptrs={2: (torch.full((4,), 9), torch.full((4,), 7), 4)},
         )
         for _ in range(2)
