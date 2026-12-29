@@ -3459,7 +3459,7 @@ class ModelRunner:
         running_bs = forward_mode.running_bs
         running_tokens = forward_mode.running_tokens
         spec_decode_metadata = None
-        width = forward_mode.decoder_tail_rows
+        width = getattr(forward_mode, "decoder_tail_rows", 0)
         tail_args = {"decoder_tail_rows": width} if width else {}
         attn_metadata, positions = self.attn_metadata_builder.build(
             batch=batch,

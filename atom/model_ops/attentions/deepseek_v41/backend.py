@@ -1073,6 +1073,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             # A native scheduled batch supplies the prefill/decode boundary.
             # Plugin prefills and synthetic capture batches contain only prefills.
             num_prefills = getattr(batch, "total_seqs_num_prefill", len(spans))
+            # SGLang overrides the legacy publisher and never selects a
+            # native mixed bucket. Keep its request-only call unchanged.
+            tail_args = (
+                {"decoder_tail_rows": decoder_tail_rows} if decoder_tail_rows else {}
+            )
             step.decoder = self._publish_decoder(
                 step,
                 rows,
@@ -1080,7 +1085,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 running_bs,
                 num_prefills=num_prefills,
                 uniform_decoder_tail=uniform_decoder_tail,
-                decoder_tail_rows=decoder_tail_rows,
+                **tail_args,
             )
         metadata = self._assemble_metadata(
             cache,
