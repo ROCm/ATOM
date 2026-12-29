@@ -32,6 +32,16 @@ entries retain a checkpoint copy for the regular loader. A stale direct
 baseline requires a full resync. Restart the sync session when changing
 modes. FP8 sync is unsupported with delta codecs.
 
+For GPU buckets with at least 1,048,576 BF16 elements, `auto`, `index32`
+and `bitmap` use a block count and prefix sum. A second pass emits the
+wire bytes in checkpoint order without materializing an element mask or
+a list of 64-bit indices. One host count read determines the payload size.
+
+Buckets with at least four contiguous, unsharded, non-overlapping direct
+destinations can share one GPU scatter launch. The receiver builds the
+address table locally from the full update and rechecks the layout before
+using it. Mixed buckets and TP splits retain their per-entry loader.
+
 Direct writes can reduce receiver snapshot memory even when latency is
 limited by packing or collective waits. Compare against the same codec
 with direct writes disabled before enabling it for a workload.

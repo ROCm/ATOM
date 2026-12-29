@@ -43,7 +43,7 @@ from atom.distributed.group_agreement import group_min_each
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.process_env import scoped_env
 from atom.rollout import rdma_protocol
-from atom.rollout.sparse_loader import DirectLoader, SparseWrite
+from atom.rollout.sparse_loader import BucketWrite, DirectLoader, SparseWrite
 from atom.rollout.weight_bucket import decode_bucket
 from atom.rollout.weight_updater import _discard_sync_state_on_error, _one_update
 from atom.utils.distributed import utils as dist_utils
@@ -196,7 +196,7 @@ def _recv_header(
 
 def _decode_frame(
     metadata_tensor: torch.Tensor, payload: torch.Tensor, publication=None, direct=None
-) -> list[tuple[str, torch.Tensor | SparseWrite]]:
+) -> list[tuple[str, torch.Tensor | SparseWrite | BucketWrite]]:
     # Through a byte buffer, not tolist(), which builds a Python int per byte
     # of metadata before JSON sees any of it.
     metadata = json.loads(metadata_tensor.cpu().numpy().tobytes().decode("utf-8"))

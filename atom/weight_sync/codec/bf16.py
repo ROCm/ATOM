@@ -71,7 +71,14 @@ def encode(current, previous, profile):
     n = words.numel()
     if previous is None or n > 2**31 - 1:
         return "full", current
-    mask = words != _words(previous)
+    old = _words(previous)
+    if words.shape != old.shape or words.device != old.device:
+        raise ValueError("incompatible BF16 baseline")
+    if words.is_cuda and n >= 1 << 20 and profile in ("auto", "index32", "bitmap"):
+        from .compaction import compact
+
+        return compact(current, previous, profile)
+    mask = words != old
     indices = torch.nonzero(mask, as_tuple=True)[0]
     k = indices.numel()
     if not k:

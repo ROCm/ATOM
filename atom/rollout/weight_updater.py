@@ -24,7 +24,7 @@ from atom.rollout.reload_policy import (
     requantises_in_place,
     requantizes_synced_experts,
 )
-from atom.rollout.sparse_loader import SparseWrite
+from atom.rollout.sparse_loader import BucketWrite, SparseWrite
 from atom.rollout.weight_bucket import bucket_entries, decode_bucket
 from atom.rollout.weight_sync_record import WeightSyncRecord
 
@@ -1583,6 +1583,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         unwritten: list[str] = []
 
         for name, tensor in named_tensors:
+            if isinstance(tensor, BucketWrite):
+                tensor.apply(self, param_to_module)
+                updated += len(tensor.parts)
+                continue
             if isinstance(tensor, SparseWrite):
                 tensor.apply(self, param_to_module)
                 updated += 1

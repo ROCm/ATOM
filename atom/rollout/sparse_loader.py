@@ -173,10 +173,66 @@ class SparseWrite:
 
 
 @dataclass
+class BucketWrite:
+    """A single fenced launch for adjacent, untransformed BF16 weights."""
+
+    parts: list[Shard]
+    table: torch.Tensor
+    positions: torch.Tensor
+    values: torch.Tensor
+    additive: bool
+
+    @torch.no_grad()
+    def apply(self, runner, mapping):
+        params = [mapping[part.name][2] for part in self.parts]
+        for param, part in zip(params, self.parts):
+            if param.device != self.table.device or param.data_ptr() != part.address:
+                raise RuntimeError("sparse destination changed during update")
+        if self.positions.numel():
+            from atom.rollout.sparse_scatter import scatter_many
+
+            with torch.cuda.device(self.table.device):
+                # _await_readers_of fences the entire device. All destinations
+                # are on that device and written in this one kernel.
+                runner._await_readers_of(params[0])
+                scatter_many(self.table, self.positions, self.values, self.additive)
+        for param in params:
+            runner._sync.credit(param)
+
+
+def _build_table(entries, parts, wire, mapping):
+    if not wire.is_cuda or len(parts) < 4:
+        return None
+    spans = []
+    table = []
+    offset = 0
+    for entry, part in zip(entries, parts):
+        if (
+            not isinstance(part, Shard)
+            or part.part is not None
+            or part.width != part.stride
+            or part.width * 2 != entry["nbytes"]
+            or entry["offset"] != offset
+            or mapping[part.name][2].device != wire.device
+        ):
+            return None
+        spans.append((part.address, part.address + entry["nbytes"]))
+        table.append((offset // 2, part.address))
+        offset += entry["nbytes"]
+    spans.sort()
+    if offset != wire.numel() or any(
+        a[1] > b[0] for a, b in zip(spans, spans[1:])
+    ):
+        return None
+    return torch.tensor(table, dtype=torch.int64, device=wire.device)
+
+
+@dataclass
 class ResidentBucket:
     epoch: int
     size: int
     parts: list
+    table: torch.Tensor | None = None
 
 
 class DirectLoader:
@@ -205,6 +261,7 @@ class DirectLoader:
         mode = frame["mode"]
         epoch = self.runner._resident_epoch
         parts = []
+        table = None
         if mode == "full":
             weights = decode_bucket(entries, wire)
             if wire.numel() % 2 or any(e["offset"] % 2 for e in entries):
@@ -213,6 +270,9 @@ class DirectLoader:
             for entry, (_, tensor) in zip(entries, weights):
                 shard = self.plan(entry)
                 parts.append(shard if shard is not None else tensor.clone())
+            table = _build_table(
+                entries, parts, wire, self.runner._get_param_to_module_mapping()
+            )
         else:
             if (
                 self.require_full
@@ -224,6 +284,19 @@ class DirectLoader:
                 raise ValueError("stale direct baseline, full resync required")
             size = previous.size
             pos, values = decode_sparse(mode, wire, size)
+            if previous.table is not None:
+                if previous.table.device != wire.device or any(
+                    self.plan(entry) != part
+                    for entry, part in zip(entries, previous.parts)
+                ):
+                    raise ValueError("sparse layout changed, full resync required")
+                self.direct += len(entries)
+                batch = BucketWrite(
+                    previous.parts, previous.table, pos, values, mode == "gap_delta"
+                )
+                state = ResidentBucket(epoch, size, previous.parts, previous.table)
+                publication.pending.buckets.append((entries, state))
+                return [(entries[0]["name"], batch)]
             # One host transfer for all entry boundaries, no dense bucket.
             bounds = [
                 x for e in entries for x in (e["offset"] // 2, (e["offset"] + e["nbytes"]) // 2)
@@ -257,5 +330,6 @@ class DirectLoader:
         self.shadow_bytes += sum(
             p.numel() * p.element_size() for p in parts if isinstance(p, torch.Tensor)
         )
-        publication.pending.buckets.append((entries, ResidentBucket(epoch, size, parts)))
+        state = ResidentBucket(epoch, size, parts, table)
+        publication.pending.buckets.append((entries, state))
         return weights
