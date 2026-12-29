@@ -1726,6 +1726,7 @@ def _build_kimi_k3_experts(
     moe_backend="mega",
     activation=ActivationType.Situv2,
     betas=(4.0, 25.0),
+    hidden_size=3584,
     intermediate_size=3072,
     online_quant=False,
 ):
@@ -1748,7 +1749,7 @@ def _build_kimi_k3_experts(
         return atom_modules.moe.FusedMoE(
             num_experts=896,
             top_k=16,
-            hidden_size=3584,
+            hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             tp_size=1,
             dp_size=8,
@@ -1831,7 +1832,7 @@ def test_situv2_experts_need_an_aiter_with_the_fused_limits(
 
 @pytest.mark.parametrize(
     ("online_quant", "intermediate_size", "padded"),
-    [(False, 3000, 3072), (True, 3200, 3328)],
+    [(False, 3200, 3200), (True, 3200, 3328)],
 )
 def test_situv2_limits_are_asked_at_the_padded_intermediate_size(
     monkeypatch, atom_modules, fused_limit, online_quant, intermediate_size, padded
@@ -1851,6 +1852,15 @@ def test_situv2_limits_are_asked_at_the_padded_intermediate_size(
     # What `init_prepare_finalize` builds `MegaFusedExperts` with.
     assert isinstance(layer.quant_method, atom_modules.moe.MegaMxfp4MoEMethod)
     assert layer.quant_method.intermediate_size == padded
+
+
+def test_situv2_limits_are_asked_at_the_unpadded_hidden_size(
+    monkeypatch, atom_modules, fused_limit
+):
+    # The rows arrive at this width, and nothing pads them for MegaMoE.
+    layer = _build_kimi_k3_experts(monkeypatch, atom_modules, hidden_size=3500)
+    assert fused_limit.asked[0]["model_dim"] == 3500
+    assert layer.quant_method.hidden_size == 3584
 
 
 @pytest.mark.parametrize(
