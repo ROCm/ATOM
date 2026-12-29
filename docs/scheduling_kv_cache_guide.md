@@ -424,7 +424,7 @@ What it costs:
 - `state` — a [`StateSlotPool`](../atom/model_engine/state_pool.py), owning the Active Slot free list and the fork-checkpoint index. PAGE-copy checkpoints are owned separately by [`PagedStateCheckpointCoordinator`](../atom/model_engine/page_unit_checkpoint.py). Slots are handed out per need rather than in fixed-width groups: a live request takes `state_slots_per_req` of them (1 for a single committed state, `1 + num_speculative_tokens` where a rollback slot per speculated token is kept) while a checkpoint takes exactly one, because a resumed prefix has no speculation to roll back. See **State checkpoints** below.
 - `num_state_slots` — the slots live requests can take (a P/D producer's transfer slots are carved off above them), so callers can tell "all slots busy" (transient) from "the pool can never hold one request" (permanent). Compared against `state_slots_per_req`, not against zero.
 
-The state class costs no paged blocks at admission time: sizing reserves every STATE class's floor before the paged class is sized (see [`sub_pool_spec.py`](../atom/model_ops/attentions/pool_layout/sub_pool_spec.py)), so a sequence only needs a free slot index. Because that floor is exactly `max_num_seqs` requests' worth, the slot pool never binds before `max_num_seqs` does.
+The state class costs no paged blocks at admission time: sizing reserves every STATE class's floor before the paged class is sized (see [`sub_pool_spec.py`](../atom/model_ops/attentions/pool_layout/sub_pool_spec.py)), so a sequence only needs a free slot index. Because that floor is at least `max_num_seqs` requests' worth (exactly that by default; `--max-num-state-seqs` raises it), the slot pool never binds before `max_num_seqs` does.
 
 ### State checkpoints (stateful-attention prefix caching)
 
@@ -539,7 +539,7 @@ A checkpoint the seq resumed from is not released here — it went back to the f
 
 #### P/D producer: state transfer slots
 
-A P/D producer keeps a finished request's KV blocks until the decode takes them, which can be seconds when the decode is full. Without transfer slots it keeps the request's state slots for that time too, and those requests can fill the state pool (`max_num_seqs` x slots per request) and block new prefills.
+A P/D producer keeps a finished request's KV blocks until the decode takes them, which can be seconds when the decode is full. Without transfer slots it keeps the request's state slots for that time too, and those requests can fill the state pool (`--max-num-state-seqs`, by default `max_num_seqs`, x slots per request) and block new prefills.
 
 `"state_transfer_slots": N` in a MoRIIO producer's `--kv-transfer-config` adds N slots at the top of the state pool, which admission never hands out:
 

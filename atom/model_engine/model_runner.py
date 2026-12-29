@@ -2665,7 +2665,7 @@ class ModelRunner:
             old_state = self.state_runtime
             try:
                 # Geometry only; the profiler backs a bounded scratch pool.
-                self.pool_plan = plan_pools(specs, total, config.max_num_seqs)
+                self.pool_plan = plan_pools(specs, total, config.state_pool_seqs)
                 self.state_runtime = self._state_runtime_for_plan(self.pool_plan)
                 mixed_peak, mixed_non_torch = profile_mixed_memory(self)
             finally:
@@ -2726,7 +2726,7 @@ class ModelRunner:
         # publishes the counts, then every consumer looks up the class it
         # declared itself.
         try:
-            plan = plan_pools(specs, available_for_kv, config.max_num_seqs)
+            plan = plan_pools(specs, available_for_kv, config.state_pool_seqs)
         except InsufficientPoolBudget as exc:
             # Minimum gpu_memory_utilization that makes the budget just cover the
             # per-request pools. Rounded UP to the next 0.01 so the printed value
@@ -2735,6 +2735,11 @@ class ModelRunner:
                 non_kv_overhead + extra_reserve + connector_bytes + exc.reserved_bytes
             ) / total
             min_util_hint = math.ceil(min_util * 100) / 100
+            sized_by = (
+                "--max-num-seqs"
+                if config.max_num_state_seqs is None
+                else "--max-num-state-seqs"
+            )
             base_msg = (
                 f"Per-request cache tensor "
                 f"({exc.reserved_bytes / (1 << 30):.2f}GB for "
@@ -2758,20 +2763,20 @@ class ModelRunner:
                     f" Only {free / (1 << 30):.2f}GB is physically free on the GPU "
                     f"({connector_note}other processes may be holding memory); "
                     f"raising --gpu-memory-utilization will NOT help. Free GPU memory "
-                    f"or reduce --max-num-seqs (currently {config.max_num_seqs})."
+                    f"or reduce {sized_by} (currently {config.state_pool_seqs})."
                 )
             elif min_util_hint <= 1.0:
                 fix_msg = (
                     f" Set --gpu-memory-utilization >= {min_util_hint:.2f} "
                     f"(this only zeroes out the deficit; use a higher value for "
-                    f"actual KV capacity) or reduce --max-num-seqs "
-                    f"(currently {config.max_num_seqs})."
+                    f"actual KV capacity) or reduce {sized_by} "
+                    f"(currently {config.state_pool_seqs})."
                 )
             else:
                 fix_msg = (
                     f" Even --gpu-memory-utilization 1.0 is insufficient "
-                    f"(would need {min_util:.2f}); reduce --max-num-seqs "
-                    f"(currently {config.max_num_seqs}) or free GPU memory."
+                    f"(would need {min_util:.2f}); reduce {sized_by} "
+                    f"(currently {config.state_pool_seqs}) or free GPU memory."
                 )
             raise RuntimeError(base_msg + fix_msg) from exc
 

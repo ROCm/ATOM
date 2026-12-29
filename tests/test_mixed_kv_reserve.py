@@ -1780,6 +1780,8 @@ def _budgeted_runner(
         enable_mixed_prefill_decode=True,
         enforce_eager=False,
         max_num_seqs=4,
+        max_num_state_seqs=None,
+        state_pool_seqs=4,
         max_model_len=64,
         gpu_memory_utilization=0.9,
         pipeline_parallel_size=1,
@@ -1884,6 +1886,66 @@ def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(
     agreement = sys.modules[runner_module.agree_kv_budget.__module__]
     monkeypatch.setattr(agreement, "group_min", lambda value, group: min(value, gib))
     with pytest.raises(RuntimeError, match="KV connector"):
+        runner.get_num_blocks()
+
+
+def test_get_num_blocks_sizes_the_state_pools_apart_from_the_seat_cap(
+    monkeypatch, runner_module
+):
+    """The state class, in the mixed profile's scratch plan too, takes
+    `state_pool_seqs` entries (`--max-num-state-seqs`), not `max_num_seqs`."""
+    from atom.model_engine.kv_block import STATE_SLOT_CLASS
+
+    runner, profile = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=True,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.config.max_num_state_seqs = runner.config.state_pool_seqs = 9
+    profiled = []
+    measure = profile.side_effect
+    profile.side_effect = lambda runner: (
+        profiled.append(runner.pool_plan.entries[STATE_SLOT_CLASS]) or measure(runner)
+    )
+    runner.get_num_blocks()
+    assert runner.config.pool_entries[STATE_SLOT_CLASS] == 9
+    assert profiled == [9]
+
+
+@pytest.mark.parametrize(
+    "state_seqs, advice",
+    [
+        (None, r"reduce --max-num-seqs \(currently 4\)"),
+        (9, r"reduce --max-num-state-seqs \(currently 9\)"),
+    ],
+)
+def test_a_state_pool_over_budget_names_the_flag_that_sized_it(
+    monkeypatch, runner_module, state_seqs, advice
+):
+    from atom.model_engine.kv_block import STATE_SLOT_CLASS
+    from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
+        page_pool,
+        state_pool,
+    )
+
+    gib = 1 << 30
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.config.enable_mixed_prefill_decode = False
+    runner.config.max_num_state_seqs = state_seqs
+    runner.config.state_pool_seqs = state_seqs or 4
+    runner._sub_pool_specs = lambda: [
+        page_pool(gib),
+        state_pool(STATE_SLOT_CLASS, 64 * gib, entries_per_req=1),
+    ]
+    with pytest.raises(RuntimeError, match=advice):
         runner.get_num_blocks()
 
 

@@ -765,10 +765,11 @@ class GDNStateMixin(PoolRowsMixin):
 
         Sized for in-flight requests, plus the decode snapshot scratch and a
         P/D producer's transfer slots (`extra_entries`). A retained checkpoint
-        sits in a slot `max_num_seqs` left spare, so how many can be kept is
-        set by concurrency rather than by how much reuse the traffic has —
-        which is why a *lower* max_num_seqs measures a *worse* hit rate on
-        prefix-reusing traffic. Decoupling the two is what the PAGE path does,
+        sits in a slot `Config.state_pool_seqs` left spare, by default
+        `max_num_seqs`, so how many can be kept is set by concurrency rather
+        than by how much reuse the traffic has — which is why a *lower*
+        max_num_seqs measures a *worse* hit rate on prefix-reusing traffic
+        unless `--max-num-state-seqs` holds the slots. Decoupling the two is what the PAGE path does,
         by keeping the image in KV blocks instead of a slot; a flat cushion
         here would buy the same thing for `fork` at the cost of a knob nobody
         can size without measuring, so it is not offered for that.

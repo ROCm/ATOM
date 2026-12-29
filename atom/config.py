@@ -2634,6 +2634,10 @@ class Config:
     # them while every rank can fill one (prefill_delayer.py, "Initial ramp").
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
+    # Size the per-request STATE pools for this many sequences
+    # (`--max-num-state-seqs`, read through `state_pool_seqs`); None:
+    # `max_num_seqs`.
+    max_num_state_seqs: int | None = None
     max_model_len: int | None = None
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
@@ -3720,6 +3724,7 @@ class Config:
                     f"got {num_spec}."
                 )
         self._even_decode_requests()
+        self._check_max_num_state_seqs()
 
         # DeepSeek V4: paper §3.6.1 mandates classical KV cache block_size =
         # a multiple of lcm(m, m'). For V4-Pro / V4-Flash lcm(4, 128) = 128;
@@ -4162,6 +4167,28 @@ class Config:
             )
             self.enable_tbo = False
             self.enable_tbo_decode = False
+
+    @property
+    def state_pool_seqs(self) -> int:
+        """The sequences `plan_pools` sizes every per-request STATE class for:
+        `max_num_state_seqs`, else `max_num_seqs`."""
+        if self.max_num_state_seqs is None:
+            return self.max_num_seqs
+        return self.max_num_state_seqs
+
+    def _check_max_num_state_seqs(self) -> None:
+        """Refuse fewer state slots than requests: a request admitted past them
+        would wait for a slot that `max_num_seqs` says it has. A RapidServe
+        prefill process, which allocates the pool, may admit its own number."""
+        if self.max_num_state_seqs is None:
+            return
+        admitted = max(self.max_num_seqs, self.disagg_prefill_max_num_seqs or 0)
+        if self.max_num_state_seqs < admitted:
+            raise ValueError(
+                f"--max-num-state-seqs ({self.max_num_state_seqs}) must be at "
+                f"least the {admitted} sequences the engine admits "
+                f"(--max-num-seqs, --disagg-prefill-max-num-seqs)."
+            )
 
     def _even_decode_requests(self) -> None:
         """Under decode TBO a decode splits into two halves of as many

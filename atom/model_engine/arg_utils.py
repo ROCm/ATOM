@@ -197,6 +197,7 @@ class EngineArgs:
     scheduler_delay_factor: float = 0.0
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
+    max_num_state_seqs: int | None = None
     gpu_memory_utilization: float = 0.9
     cudagraph_capture_sizes: str = "[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"
     level: int = 3
@@ -881,6 +882,15 @@ class EngineArgs:
             type=int,
             default=512,
             help="Maximum number of sequences to batch together",
+        )
+        parser.add_argument(
+            "--max-num-state-seqs",
+            type=int,
+            default=None,
+            help="Size the per-request state pools (recurrent state, compressor "
+            "rings, draft windows) for this many sequences, at least "
+            "--max-num-seqs. The slots no running request uses keep state "
+            "checkpoints. Default: --max-num-seqs.",
         )
         parser.add_argument(
             "--gpu-memory-utilization",
