@@ -2749,7 +2749,8 @@ class DeepseekV4Attention(nn.Module):
                 positions_full = positions
             # Row for row with `positions_full`. -1 is a padding token, all an
             # idle DP rank has: the window write masks it in the kernel, not by
-            # a branch here, which a recorded prefill would fix.
+            # a branch here, which a recorded prefill would fix. The plugins'
+            # bridges set only `batch_id_per_q_token`.
             batch_ids_full = (
                 attn_md.swa_batch_ids if pcp_on else attn_md.batch_id_per_q_token
             )

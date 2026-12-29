@@ -24,13 +24,14 @@ from atom.model_ops.attentions.pool_layout.v4_pool_geometry import UnifiedPoolGe
 from atom.utils.forward_context import AttnState
 
 RATIOS = [0, 4, 128]
-BLOCKS, SLOTS, WINDOW, RING = 64, 4, 8, 11
-ROWS, H, D, ROPE = 2, 2, 16, 4  # an idle rank under TBO runs two padding tokens
+NUM_BLOCKS, NUM_SLOTS, RING_SLOTS, WINDOW_SIZE = 64, 4, 11, 8
+NUM_TOKENS = 2  # an idle rank under TBO runs two padding tokens
+N_LOCAL_HEADS, HEAD_DIM, ROPE_HEAD_DIM = 2, 16, 4
 
 idle_or_scheduled = pytest.mark.parametrize(
-    "requests", [0, 1], ids=["idle", "scheduled"]
+    "scheduled_bs", [0, 1], ids=["idle", "scheduled"]
 )
-kv_dtypes = pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+kv_dtypes = pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16", "fp8"])
 
 
 @pytest.fixture(scope="module")
@@ -43,9 +44,9 @@ def load():
 def geometry():
     return UnifiedPoolGeometry(
         RATIOS,
-        num_blocks=BLOCKS,
-        num_slots=SLOTS,
-        ring_slots=RING,
+        num_blocks=NUM_BLOCKS,
+        num_slots=NUM_SLOTS,
+        ring_slots=RING_SLOTS,
         block_size=256,
         arena_rows=6,
     )
@@ -54,10 +55,10 @@ def geometry():
 def test_physical_slot_0_overlaps_the_first_kv_blocks(geometry):
     """Why a padding request may not write through slot 0: it lies in the KV
     blocks, and every slot a request can hold lies past them."""
-    block_rows = BLOCKS * geometry.envelope_rows
+    block_rows = NUM_BLOCKS * geometry.envelope_rows
     start, stop = geometry.slot_span(0)
     assert start == 0 and stop <= block_rows
-    lowest = min(geometry.physical_slot(group) for group in range(SLOTS))
+    lowest = min(geometry.physical_slot(group) for group in range(NUM_SLOTS))
     assert geometry.slot_span(lowest)[0] >= block_rows
 
 
@@ -86,21 +87,20 @@ def _builder(load, prefixes):
     return builder
 
 
-def _batch(requests):
+def _batch(scheduled_bs):
     return SimpleNamespace(
-        total_seqs_num=requests,
-        total_seqs_num_prefill=requests,
-        num_scheduled_tokens=np.full(requests, ROWS, dtype=np.int32),
+        total_seqs_num=scheduled_bs,
+        total_seqs_num_prefill=scheduled_bs,
+        num_scheduled_tokens=np.full(scheduled_bs, NUM_TOKENS, dtype=np.int32),
         num_spec_step=0,
         is_mixed=False,
         is_dummy_run=False,
     )
 
 
-@idle_or_scheduled
-def test_the_step_numbers_padding_tokens_minus_one(monkeypatch, load, requests):
-    """Through `ModelRunner.prepare_model`: an idle rank's padding keeps the
-    span of the request it is laid out as, and belongs to none."""
+def _query_layout(monkeypatch, load, scheduled_bs, running_tokens):
+    """The `cu_seqlens_q` and `batch_id_per_q_token` that `prepare_model` stages
+    for a prefill of ``scheduled_bs`` requests, none on an idle rank."""
     module = load("atom.model_engine.model_runner")
     builder = _builder(load, [""])
     builder.step_needs_eager = lambda batch: False
@@ -111,7 +111,7 @@ def test_the_step_numbers_padding_tokens_minus_one(monkeypatch, load, requests):
         sync=None,
         is_prefill=True,
         running_bs=1,
-        running_tokens=ROWS + 1,
+        running_tokens=running_tokens,
         decode_ubatch_slices=None,
         max_seqlen_q=1,
     )
@@ -137,45 +137,54 @@ def test_the_step_numbers_padding_tokens_minus_one(monkeypatch, load, requests):
     runner.prepare_sample = lambda *args: (None, None, None, True, False)
     runner.prepare_inputs = lambda *args, **kwargs: None
 
-    runner.prepare_model(_batch(requests))
+    runner.prepare_model(_batch(scheduled_bs))
 
     var = builder.model_runner.forward_vars
-    span = ROWS if requests else ROWS + 1
-    assert var["cu_seqlens_q"].np[:2].tolist() == [0, span]
-    owned = [0] * ROWS if requests else []
-    assert var["batch_id_per_q_token"].np[: ROWS + 1].tolist() == owned + [-1] * (
-        ROWS + 1 - len(owned)
-    )
+    return var["cu_seqlens_q"].np[:2], var["batch_id_per_q_token"].np[:running_tokens]
 
 
 @idle_or_scheduled
-def test_each_micro_batch_numbers_padding_tokens_minus_one(load, requests):
+def test_the_step_numbers_padding_tokens_minus_one(monkeypatch, load, scheduled_bs):
+    """An idle rank's padding keeps the span of the request it is laid out as,
+    and belongs to none."""
+    cu, ids = _query_layout(monkeypatch, load, scheduled_bs, NUM_TOKENS + 1)
+    if scheduled_bs:
+        assert cu.tolist() == [0, NUM_TOKENS]
+        assert ids.tolist() == [0] * NUM_TOKENS + [-1]
+    else:
+        assert cu.tolist() == [0, NUM_TOKENS + 1]
+        assert ids.tolist() == [-1] * (NUM_TOKENS + 1)
+
+
+@idle_or_scheduled
+def test_each_micro_batch_numbers_padding_tokens_minus_one(load, scheduled_bs):
     base = load("atom.model_ops.attentions.backends").CommonAttentionBuilder
     cut = load("atom.utils.tbo.ubatch_splitting").cut_prefill_ubatches
     builder = _builder(load, ["", "ub0_", "ub1_"])
     builder._stage_prefill_batch = lambda *args: None
-    batch = _batch(requests)
+    batch = _batch(scheduled_bs)
     batch.context_lens = batch.num_scheduled_tokens
-    batch.block_tables = [[0]] * requests
+    batch.block_tables = [[0]] * scheduled_bs
     var = builder.model_runner.forward_vars
-    var["cu_seqlens_q"].np[:2] = 0, ROWS
-    slices = cut(requests, batch.num_scheduled_tokens, ROWS)
+    var["cu_seqlens_q"].np[:2] = 0, NUM_TOKENS
+    slices = cut(scheduled_bs, batch.num_scheduled_tokens, NUM_TOKENS)
     ubatches = base._prefill_ubatches(builder, batch, slices, None)
 
     base.stage_ubatch_prefill(builder, batch, SimpleNamespace(), ubatches, None)
 
     for i in range(2):  # one token each
         assert var[f"ub{i}_cu_seqlens_q"].np[:2].tolist() == [0, 1]
-        assert var[f"ub{i}_batch_id_per_q_token"].np[0] == requests - 1
+        assert var[f"ub{i}_batch_id_per_q_token"].np[0] == scheduled_bs - 1
 
 
 @idle_or_scheduled
 @pytest.mark.parametrize("rank", [0, 1])
 def test_pcp_keeps_the_whole_map_for_the_window_write(
-    monkeypatch, load, rank, requests
+    monkeypatch, load, rank, scheduled_bs
 ):
-    """The queries' map is cut to this rank's rows; the window write runs on
-    every rank's, gathered and padded."""
+    """The builder hands the window write the step's map. PCP then cuts the
+    queries' to this rank's rows, but the write runs on every rank's, gathered
+    and padded, and keeps the whole."""
     v4 = load("atom.model_ops.attentions.deepseek_v4_attn")
     monkeypatch.setattr(v4, "get_pcp_world_size", lambda: 2)
     monkeypatch.setattr(v4, "get_pcp_rank", lambda: rank)
@@ -187,21 +196,25 @@ def test_pcp_keeps_the_whole_map_for_the_window_write(
         "_attach_v4_index_rows",
     ):
         setattr(builder, name, lambda *args, **kwargs: None)
-    scheduled, running = requests * ROWS, ROWS + 1
+    scheduled, running = scheduled_bs * NUM_TOKENS, NUM_TOKENS + 1
     ids = torch.full((running,), -1, dtype=torch.int32)
     ids[:scheduled] = 0
     metadata = SimpleNamespace(
-        batch_id_per_q_token=ids, n_committed_csa_per_seq_cpu=None
+        state=AttnState.PREFILL_NATIVE, n_committed_csa_per_seq_cpu=None
     )
+    builder._attach_v4_per_fwd_meta(
+        metadata, ids, None, scheduled_bs, scheduled, running_tokens=running
+    )
+    assert metadata.swa_batch_ids is ids
 
     builder._apply_pcp_reindex(
         metadata,
         torch.arange(running),
-        requests,
+        scheduled_bs,
         1,
         scheduled,
         running,
-        np.arange(requests + 1) * ROWS,
+        np.arange(scheduled_bs + 1) * NUM_TOKENS,
         cu_q_per_seq_gpu=None,
         block_tables_gpu=None,
     )
@@ -242,87 +255,97 @@ def _reference_swa_write(load):
     return swa_write
 
 
-def _stage(geometry, fc, positions, requests):
-    """A prefill of ``ROWS`` tokens into the step's buffers, in place:
-    ``requests`` of them scheduled, on pool slot 0 and at position 0 on, or an
-    idle rank's padding, as V4's builder stages it."""
+def _stage(monkeypatch, load, geometry, step, scheduled_bs):
+    """A prefill of ``scheduled_bs`` requests into the step's buffers, in place:
+    one request of ``NUM_TOKENS`` tokens, on pool slot 0 from position 0 on, or
+    as many padding tokens on an idle rank."""
+    fc, positions = step
     md = fc.attn_metadata
-    md.cu_seqlens_q.copy_(torch.tensor([0, ROWS]))
-    md.state_slot_out.fill_(geometry.physical_slot(0) if requests else 0)
-    md.swa_batch_ids.fill_(0 if requests else -1)
-    positions.copy_(torch.arange(ROWS) if requests else torch.zeros(ROWS))
+    cu, ids = _query_layout(monkeypatch, load, scheduled_bs, NUM_TOKENS)
+    md.cu_seqlens_q.copy_(torch.from_numpy(cu))
+    md.swa_batch_ids.copy_(torch.from_numpy(ids))
+    md.state_slot_out.fill_(geometry.physical_slot(0) if scheduled_bs else 0)
+    positions.copy_(torch.arange(NUM_TOKENS) * scheduled_bs)
 
 
-def _step(geometry, requests):
+def _step(monkeypatch, load, geometry, scheduled_bs):
     """The step's forward context and positions."""
-    ids = torch.empty(ROWS, dtype=torch.int32)
+    ids = torch.empty(NUM_TOKENS, dtype=torch.int32)
     metadata = SimpleNamespace(
         state=AttnState.PREFILL_NATIVE,
         cu_seqlens_q=torch.empty(2, dtype=torch.int32),
-        max_seqlen_q=ROWS,
+        max_seqlen_q=NUM_TOKENS,
         state_slot_out=torch.empty(1, dtype=torch.int32),
         batch_id_per_q_token=ids,
         swa_batch_ids=ids,
         kv_indices_extend=None,
         kv_indptr_extend=None,
-        **{
-            f"kv_{kind}_prefix_{region}": None
-            for kind in ("indices", "indptr")
-            for region in ("swa", "csa", "hca")
-        },
+        kv_indices_prefix_swa=None,
+        kv_indptr_prefix_swa=None,
+        kv_indices_prefix_csa=None,
+        kv_indptr_prefix_csa=None,
+        kv_indices_prefix_hca=None,
+        kv_indptr_prefix_hca=None,
     )
-    context = SimpleNamespace(is_dummy_run=False, scheduled_bs=requests, running_bs=1)
-    fc = SimpleNamespace(context=context, attn_metadata=metadata)
-    positions = torch.empty(ROWS, dtype=torch.long)
-    _stage(geometry, fc, positions, requests)
-    return fc, positions
+    context = SimpleNamespace(
+        is_dummy_run=False, scheduled_bs=scheduled_bs, running_bs=1
+    )
+    step = (
+        SimpleNamespace(context=context, attn_metadata=metadata),
+        torch.empty(NUM_TOKENS, dtype=torch.long),
+    )
+    _stage(monkeypatch, load, geometry, step, scheduled_bs)
+    return step
 
 
 def _written_rows(planes):
     return torch.cat(planes, 1).ne(0).any(1).nonzero().flatten().tolist()
 
 
-def _expected_rows(geometry, layer, requests):
+def _expected_rows(geometry, layer, scheduled_bs):
     """Plane rows of the scheduled request's window, none on an idle rank."""
-    if not requests:
+    if not scheduled_bs:
         return []
     window = geometry.window_params(RATIOS[layer])
     slot = geometry.physical_slot(0)
     return sorted(
-        geometry.absolute_row(layer, window.index(slot, pos)) for pos in range(ROWS)
+        geometry.absolute_row(layer, window.index(slot, pos))
+        for pos in range(NUM_TOKENS)
     )
 
 
 def _run_target_attention(
-    monkeypatch, load, geometry, step, layer, fp8, swa_write, rows=ROWS
+    monkeypatch, load, geometry, step, layer, kv_fp8, swa_write, num_tokens=NUM_TOKENS
 ):
-    """One target layer's prefill attention over ``rows`` queries: its planes.
+    """One target layer's prefill attention over ``num_tokens`` queries: its planes.
     Its output is the attention kernel's own (all ones here)."""
     model = load("atom.models.deepseek_v4")
     fc, positions = step
     monkeypatch.delenv("ATOM_V4_BYPASS_ATTN", raising=False)
     monkeypatch.setattr(model, "get_forward_context", lambda: fc)
     monkeypatch.setattr(
-        model, "sparse_attn_v4_paged_2src", lambda *a, **k: torch.ones(rows, H, D)
+        model,
+        "sparse_attn_v4_paged_2src",
+        lambda *a, **k: torch.ones(num_tokens, N_LOCAL_HEADS, HEAD_DIM),
     )
     monkeypatch.setattr(model, "swa_write", swa_write)
-    widths = (D - ROPE, ROPE) if fp8 else (D,)
+    widths = (HEAD_DIM - ROPE_HEAD_DIM, ROPE_HEAD_DIM) if kv_fp8 else (HEAD_DIM,)
     planes = [torch.zeros(geometry.plane_rows, width) for width in widths]
     views = [plane[geometry.layer_base_row(layer) :] for plane in planes]
-    q = torch.ones(rows, H, D)
+    q = torch.ones(num_tokens, N_LOCAL_HEADS, HEAD_DIM)
     qkn = (
         model.QKNormRopeOut(
             q_packed=q,
             q_rope=q,
-            k_packed=torch.ones(rows, 1, D - ROPE),
-            k_rope=torch.ones(rows, 1, ROPE),
+            k_packed=torch.ones(num_tokens, 1, HEAD_DIM - ROPE_HEAD_DIM),
+            k_rope=torch.ones(num_tokens, 1, ROPE_HEAD_DIM),
         )
-        if fp8
-        else model.QKNormRopeOut(q_sa=q, kv=torch.ones(rows, D))
+        if kv_fp8
+        else model.QKNormRopeOut(q_sa=q, kv=torch.ones(num_tokens, HEAD_DIM))
     )
     attn = SimpleNamespace(
-        n_local_heads=H,
-        head_dim=D,
+        n_local_heads=N_LOCAL_HEADS,
+        head_dim=HEAD_DIM,
         compress_ratio=RATIOS[layer],
         _join_compressors=lambda: None,
         indexer=None,
@@ -333,39 +356,39 @@ def _run_target_attention(
         softmax_scale=1.0,
         layer_name="test",
         swa_plane=views[0],
-        swa_plane_rope=views[1] if fp8 else None,
+        swa_plane_rope=views[1] if kv_fp8 else None,
         swa_window=geometry.window_params(RATIOS[layer]),
-        window_size=WINDOW,
-        kv_fp8=fp8,
+        window_size=WINDOW_SIZE,
+        kv_fp8=kv_fp8,
     )
 
-    out = model.DeepseekV4Attention._sparse_attention(attn, qkn, positions[:rows])
+    out = model.DeepseekV4Attention._sparse_attention(attn, qkn, positions[:num_tokens])
 
-    assert torch.equal(out, torch.ones(rows, H * D))
+    assert torch.equal(out, torch.ones(num_tokens, N_LOCAL_HEADS * HEAD_DIM))
     return planes
 
 
-def _run_dspark_context(monkeypatch, load, geometry, step, fp8, swa_write):
+def _run_dspark_context(monkeypatch, load, geometry, step, kv_fp8, swa_write):
     """One DSpark stage's context write: its planes."""
     dspark = load("atom.models.deepseek_v4_dspark")
     forward_context = load("atom.utils.forward_context")
     fc, positions = step
     monkeypatch.setattr(forward_context, "get_forward_context", lambda: fc)
     monkeypatch.setattr(dspark, "swa_write", swa_write)
-    dtype = torch.uint8 if fp8 else torch.bfloat16
+    dtype = torch.uint8 if kv_fp8 else torch.bfloat16
     nope, rope = dspark.V4_DIM_QK_PACKED, dspark.V4_DIM_ROPE
-    widths = (nope, rope) if fp8 else (D,)
+    widths = (nope, rope) if kv_fp8 else (HEAD_DIM,)
     planes = [torch.zeros(geometry.plane_rows, width, dtype=dtype) for width in widths]
     layer = SimpleNamespace(
         attn=SimpleNamespace(
             swa_plane=planes[0],
-            swa_plane_rope=planes[1] if fp8 else None,
+            swa_plane_rope=planes[1] if kv_fp8 else None,
             swa_window=geometry.window_params(RATIOS[0]),
             layer_name="test",
         ),
-        write_per_batch=WINDOW,
+        write_per_batch=WINDOW_SIZE,
     )
-    rows = tuple(torch.ones(ROWS, width, dtype=dtype) for width in widths)
+    rows = tuple(torch.ones(NUM_TOKENS, width, dtype=dtype) for width in widths)
 
     dspark.DSparkLayer.write_context_kv_rows(layer, rows, positions)
 
@@ -375,25 +398,27 @@ def _run_dspark_context(monkeypatch, load, geometry, step, fp8, swa_write):
 @idle_or_scheduled
 @kv_dtypes
 @pytest.mark.parametrize("layer", range(len(RATIOS)), ids=["dense", "csa", "hca"])
-def test_target_attention(monkeypatch, load, geometry, layer, fp8, requests):
+def test_target_attention(monkeypatch, load, geometry, layer, kv_fp8, scheduled_bs):
     model = load("atom.models.deepseek_v4")
     monkeypatch.setattr(model, "_pcp_active", lambda: False)
-    step = _step(geometry, requests)
+    step = _step(monkeypatch, load, geometry, scheduled_bs)
     planes = _run_target_attention(
-        monkeypatch, load, geometry, step, layer, fp8, _reference_swa_write(load)
+        monkeypatch, load, geometry, step, layer, kv_fp8, _reference_swa_write(load)
     )
-    assert _written_rows(planes) == _expected_rows(geometry, layer, requests)
+    assert _written_rows(planes) == _expected_rows(geometry, layer, scheduled_bs)
 
 
 @idle_or_scheduled
 @kv_dtypes
 def test_pcp_gathers_on_every_rank_and_masks_the_gathered_rows(
-    monkeypatch, load, geometry, fp8, requests
+    monkeypatch, load, geometry, kv_fp8, scheduled_bs
 ):
-    """An idle rank's peers wait in that all-gather, so it joins and only its
-    write is masked, by the gathered rows' map: this rank's own is shorter."""
+    """The write is masked by the gathered rows' map: this rank's own is shorter.
+    Serving has no idle rank here today, since `llm_engine` refuses PCP with DP
+    attention. That case holds the order for when it does: its peers would wait
+    in the all-gather, so skipping the write must not skip the gather."""
     model = load("atom.models.deepseek_v4")
-    fc, positions = step = _step(geometry, requests)
+    fc, positions = step = _step(monkeypatch, load, geometry, scheduled_bs)
     fc.attn_metadata.batch_id_per_q_token = fc.attn_metadata.swa_batch_ids[::2]
     gathers = []
 
@@ -412,28 +437,28 @@ def test_pcp_gathers_on_every_rank_and_masks_the_gathered_rows(
         geometry,
         step,
         0,
-        fp8,
+        kv_fp8,
         _reference_swa_write(load),
-        rows=ROWS // 2,
+        num_tokens=NUM_TOKENS // 2,
     )
     assert gathers == [2]
-    assert _written_rows(planes) == _expected_rows(geometry, 0, requests)
+    assert _written_rows(planes) == _expected_rows(geometry, 0, scheduled_bs)
 
 
 @idle_or_scheduled
 @kv_dtypes
-def test_dspark_context(monkeypatch, load, geometry, fp8, requests):
-    step = _step(geometry, requests)
+def test_dspark_context(monkeypatch, load, geometry, kv_fp8, scheduled_bs):
+    step = _step(monkeypatch, load, geometry, scheduled_bs)
     planes = _run_dspark_context(
-        monkeypatch, load, geometry, step, fp8, _reference_swa_write(load)
+        monkeypatch, load, geometry, step, kv_fp8, _reference_swa_write(load)
     )
-    assert _written_rows(planes) == _expected_rows(geometry, 0, requests)
+    assert _written_rows(planes) == _expected_rows(geometry, 0, scheduled_bs)
 
 
 @kv_dtypes
 @pytest.mark.parametrize("site", ["target", "dspark"])
 def test_a_write_recorded_with_a_request_writes_nothing_on_an_idle_rank(
-    monkeypatch, load, geometry, site, fp8
+    monkeypatch, load, geometry, site, kv_fp8
 ):
     """A graph records the launches of a step with a request and replays them on
     whatever the buffers hold; no Python of the step runs again. So the same
@@ -447,16 +472,16 @@ def test_a_write_recorded_with_a_request_writes_nothing_on_an_idle_rank(
         recorded.append(partial(swa_write, *args, **kwargs))
         recorded[-1]()
 
-    step = _step(geometry, 1)
+    step = _step(monkeypatch, load, geometry, 1)
     planes = (
-        _run_target_attention(monkeypatch, load, geometry, step, 0, fp8, record)
+        _run_target_attention(monkeypatch, load, geometry, step, 0, kv_fp8, record)
         if site == "target"
-        else _run_dspark_context(monkeypatch, load, geometry, step, fp8, record)
+        else _run_dspark_context(monkeypatch, load, geometry, step, kv_fp8, record)
     )
     assert len(recorded) == 1
-    for requests in (0, 1):
+    for scheduled_bs in (0, 1):
         for plane in planes:
             plane.zero_()
-        _stage(geometry, *step, requests)
+        _stage(monkeypatch, load, geometry, step, scheduled_bs)
         recorded[0]()
-        assert _written_rows(planes) == _expected_rows(geometry, 0, requests)
+        assert _written_rows(planes) == _expected_rows(geometry, 0, scheduled_bs)

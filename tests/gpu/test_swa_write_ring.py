@@ -223,17 +223,19 @@ def test_over_wide_write_is_rejected(written, batch):
         )
 
 
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "2buff"])
+@pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16", "2buff"])
 @pytest.mark.parametrize("ratio", RATIO_IDS)
-def test_a_recorded_write_masks_the_tokens_of_no_request(geometry, batch, ratio, fp8):
+def test_a_recorded_write_masks_the_tokens_of_no_request(
+    geometry, batch, ratio, kv_fp8
+):
     """One recorded write, replayed on new buffer contents: a token's batch id
     decides its row, so tokens of -1 write nothing, one by one or a whole step
     of them -- an idle DP rank's padding, one span of nonzero length on slot 0,
     replayed on a write recorded with requests."""
     params = geometry.window_params(ratio)
     total = batch["kv"].shape[0]
-    dims = [V4_DIM_QK_PACKED, V4_DIM_ROPE] if fp8 else [HEAD_DIM]
-    types = [dtypes.fp8, torch.bfloat16] if fp8 else [torch.bfloat16]
+    dims = [V4_DIM_QK_PACKED, V4_DIM_ROPE] if kv_fp8 else [HEAD_DIM]
+    types = [dtypes.fp8, torch.bfloat16] if kv_fp8 else [torch.bfloat16]
     rows, got = [], []
     for dim, dtype in zip(dims, types):
         rows.append(torch.randint(1, 9, (total, dim), device=DEV).to(dtype))
@@ -242,12 +244,12 @@ def test_a_recorded_write_masks_the_tokens_of_no_request(geometry, batch, ratio,
         batch[name].clone() for name in ("positions", "cu", "slots", "batch_ids")
     )
     planes = (
-        {"k_packed": rows[0], "k_rope": rows[1], "pool_rope": got[1]} if fp8 else {}
+        {"k_packed": rows[0], "k_rope": rows[1], "pool_rope": got[1]} if kv_fp8 else {}
     )
 
     def write():
         swa_write(
-            None if fp8 else rows[0],
+            None if kv_fp8 else rows[0],
             positions,
             cu,
             slots,

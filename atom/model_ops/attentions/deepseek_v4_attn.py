@@ -4444,12 +4444,11 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         one `prepare_decode` uses -- the block slices this to that batch, and a
         Python slice past the end truncates rather than raising, so a narrower
         view would hand the kernel fewer slot rows than query rows. The
-        fabricated tail is 0, as in `prepare_decode`. That is physical slot 0,
-        whose rows are the pool's first KV blocks, so nothing may write through
-        it: `mask_pad_tail` masks a padded draft's rows, a real step's padding
-        is zero long, and a prefill with no request, whose padding is not
-        (`PrefillBatch.padding`), numbers its tokens -1, which `swa_write`
-        masks.
+        fabricated tail is 0, as in `prepare_decode`, and nothing may write
+        through it: a padding token's batch id is -1, which the writers skip.
+        On V4's plane it is physical slot 0, whose rows are the pool's first KV
+        blocks, and there a prefill with no request lays its padding out on it
+        as a request of nonzero length (`PrefillBatch.padding`).
 
         The width moves together with `cu_seqlens_q`: `swa_write` takes
         `bs = state_slot_per_seq.shape[0]` and asserts

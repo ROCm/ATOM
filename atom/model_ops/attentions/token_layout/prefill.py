@@ -36,8 +36,8 @@ class PrefillBatch:
         """A prefill of ``tokens`` padding tokens and no request (an idle DP
         rank's in its peers' prefill), run as one request of its own over no
         page: its metadata describes a request, as every kernel's takes one.
-        Its tokens' batch id is still -1 (`build_query_layout`), so no kernel
-        writes for them."""
+        Its tokens' batch id is still -1 (`build_query_layout`), so V4's window
+        write skips them."""
         lens = np.asarray([tokens], dtype=np.int32)
         return cls(
             context_lens=lens,
