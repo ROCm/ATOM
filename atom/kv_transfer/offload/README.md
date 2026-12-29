@@ -255,8 +255,10 @@ For a large L1 and a high-concurrency DP-attention deployment, add:
 `"lmcache.mp.owned_server"` in `kv_connector_extra_config` makes the engine
 start the server itself and stop it when it exits. Its value is the server's
 arguments without `--host` / `--port` (those come from `lmcache.mp.host` /
-`lmcache.mp.port`, which must be loopback), and they must size the host tier,
-e.g. `"--l1-size-gb 64 --eviction-policy LRU"`. The server is a child of the
+`lmcache.mp.port`, which must be loopback): those of the command above,
+which also size the host tier, e.g.
+`"--chunk-size 256 --null-block-id -1 --separate-object-groups --supported-transfer-mode lmcache_driven --l1-size-gb 64 --eviction-policy LRU"`.
+The server is a child of the
 engine's front process and dies with it; the MP port and LMCache's HTTP port
 (`--http-port`, default 8080) must both be free, and the engine counts the
 server as up only once both listen on its own sockets. Its host tier starts

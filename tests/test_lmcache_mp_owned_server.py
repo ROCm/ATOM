@@ -5,6 +5,7 @@ as the engine's front process (CPU only; a fake `lmcache` stands in)."""
 
 import json
 import os
+import queue
 import random
 import signal
 import socket
@@ -162,27 +163,80 @@ def test_the_connector_name_and_extras_are_read_as_config_reads_them(fake_bin):
     server.stop()
 
 
+def _spy_log_fd(monkeypatch, log_path):
+    """The fds os.open gives for ``log_path``, and every os.close call."""
+    opened, closed = [], []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(path, *a, **k):
+        fd = real_open(path, *a, **k)
+        if str(path) == str(log_path):
+            opened.append(fd)
+        return fd
+
+    def spy_close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(mod.os, "open", spy_open)
+    monkeypatch.setattr(mod.os, "close", spy_close)
+    return opened, closed
+
+
 def test_popen_failure_closes_the_log_and_the_reservations(
     fake_bin, tmp_path, monkeypatch
 ):
-    opened = []
-    real_open = open
-
-    def spy_open(*a, **k):
-        f = real_open(*a, **k)
-        opened.append(f)
-        return f
-
     def boom(*a, **k):
         raise OSError("no exec")
 
-    monkeypatch.setattr(mod, "open", spy_open, raising=False)
+    log_path = tmp_path / "l.log"
+    opened, closed = _spy_log_fd(monkeypatch, log_path)
     monkeypatch.setattr(mod.subprocess, "Popen", boom)
     port, http_port = _free_port(), _free_port()
-    log = {"lmcache.mp.owned_server_log": str(tmp_path / "l.log")}
+    log = {"lmcache.mp.owned_server_log": str(log_path)}
     with pytest.raises(OSError, match="no exec"):
         start_owned_server(_cfg(fake_bin, port, http_port=http_port, **log))
-    assert opened and all(f.closed for f in opened)
+    assert len(opened) == 1 and closed.count(opened[0]) == 1
+    _ports_free(port, http_port)
+
+
+def test_an_interrupt_while_the_child_starts_closes_the_log_once(
+    fake_bin, tmp_path, monkeypatch
+):
+    """Ctrl-C while the engine waits for its child to be created: the child is
+    stopped, the log closed once, and the Ctrl-C (not an EBADF) propagates."""
+
+    class InterruptedQueue:
+        def __init__(self):
+            self._q = queue.SimpleQueue()
+            self._interrupted = False
+
+        def put(self, item):
+            self._q.put(item)
+
+        def get(self):
+            if not self._interrupted:
+                self._interrupted = True
+                raise KeyboardInterrupt
+            return self._q.get()
+
+    stopped = []
+    real_stop = mod.OwnedLMCacheServer.stop
+
+    def spy_stop(self):
+        stopped.append(self.proc.pid)
+        real_stop(self)
+
+    log_path = tmp_path / "l.log"
+    opened, closed = _spy_log_fd(monkeypatch, log_path)
+    monkeypatch.setattr(mod, "queue", SimpleNamespace(SimpleQueue=InterruptedQueue))
+    monkeypatch.setattr(mod.OwnedLMCacheServer, "stop", spy_stop)
+    port, http_port = _free_port(), _free_port()
+    log = {"lmcache.mp.owned_server_log": str(log_path)}
+    with pytest.raises(KeyboardInterrupt):
+        start_owned_server(_cfg(fake_bin, port, http_port=http_port, **log))
+    assert stopped and _wait_dead(stopped[0])
+    assert len(opened) == 1 and closed.count(opened[0]) == 1
     _ports_free(port, http_port)
 
 

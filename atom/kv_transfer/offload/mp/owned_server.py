@@ -247,26 +247,33 @@ class OwnedLMCacheServer:
         # A child of os.fork() inherits this object (and the atexit hook) but
         # not the server: it must leave the server to its parent.
         self._owner = os.getpid()
-        started: queue.SimpleQueue = queue.SimpleQueue()
-        self._watcher = threading.Thread(
-            target=self._run,
-            args=(cmd, started),
-            name=f"lmcache-owned-server-{port}",
-            daemon=True,
-        )
-        self._watcher.start()
+        # This object owns `log`: a start that fails here closes it, once.
+        result = None
         try:
-            result = started.get()
+            started: queue.SimpleQueue = queue.SimpleQueue()
+            self._watcher = threading.Thread(
+                target=self._run,
+                args=(cmd, started),
+                name=f"lmcache-owned-server-{port}",
+                daemon=True,
+            )
+            self._watcher.start()
+            try:
+                result = started.get()
+            except BaseException:
+                result = started.get()  # the thread answers at once
+                raise
+            if isinstance(result, BaseException):
+                raise result
+            if result is None:
+                raise RuntimeError(f"{OWNED_SERVER_KEY}: the server failed to start")
         except BaseException:
-            result = started.get()  # the thread answers at once
             if isinstance(result, subprocess.Popen):
                 self.proc = result
-                self.stop()
+                self.stop()  # the log with it
+            else:
+                self._close_log()
             raise
-        if isinstance(result, BaseException):
-            raise result
-        if result is None:
-            raise RuntimeError(f"{OWNED_SERVER_KEY}: the server failed to start")
         self.proc: subprocess.Popen = result
 
     def _run(self, cmd, started) -> None:
@@ -309,6 +316,11 @@ class OwnedLMCacheServer:
         except ProcessLookupError:
             pass
 
+    def _close_log(self) -> None:
+        if self._log is not None:
+            os.close(self._log)
+            self._log = None
+
     def stop(self) -> None:
         if os.getpid() != self._owner:
             return
@@ -326,9 +338,7 @@ class OwnedLMCacheServer:
                 proc.pid,
                 proc.returncode,
             )
-        if self._log is not None:
-            os.close(self._log)
-            self._log = None
+        self._close_log()
         for lock in self._reservations:
             lock.close()  # after the server is gone: the ports are free
         self._reservations = []
@@ -375,16 +385,12 @@ def _start(
         raise FileNotFoundError(f"{OWNED_SERVER_KEY}: no `lmcache` executable on PATH")
     cmd = [*shlex.split(binary), "server", "--host", host, "--port", str(port), *args]
     log_path = extra.get("lmcache.mp.owned_server_log")
+    logger.info("starting owned LMCache MP server: %s", shlex.join(cmd))
     log = None
     if log_path:
         log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-    logger.info("starting owned LMCache MP server: %s", shlex.join(cmd))
-    try:
-        server = OwnedLMCacheServer(cmd, host, port, http_port, log, reservations)
-    except BaseException:
-        if log is not None:
-            os.close(log)
-        raise
+    # It owns `log` from here, and closes it if it fails to start.
+    server = OwnedLMCacheServer(cmd, host, port, http_port, log, reservations)
     atexit.register(server.stop)
     try:
         _wait_ready(server, timeout, log_path)

@@ -392,9 +392,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # JSON object for that connector's kv_connector_extra_config, e.g.
     # {"lmcache.chunk_size": 256}, {"lmcache.mp.port": 5556} or
     # {"mooncake_store.master": "10.0.0.1:26051", ...}. With lmcache_mp,
-    # {"lmcache.mp.owned_server": "--l1-size-gb 64 --eviction-policy LRU"}
-    # (the `lmcache server` arguments) makes the engine start and stop its own
-    # server on lmcache.mp.host/port (see kv_transfer/offload/mp/owned_server.py).
+    # {"lmcache.mp.owned_server": "<the MP server command's arguments in
+    # kv_transfer/offload/README.md, without --host/--port>"} makes the engine
+    # start and stop its own server on lmcache.mp.host/port (see
+    # kv_transfer/offload/mp/owned_server.py).
     "ATOM_KV_OFFLOAD_EXTRA_CONFIG": lambda: os.getenv(
         "ATOM_KV_OFFLOAD_EXTRA_CONFIG", ""
     ),
