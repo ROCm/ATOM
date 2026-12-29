@@ -68,6 +68,12 @@
 
 ## 🛠️ Installation
 
+ATOM requires AITER with [#10389](https://github.com/ROCm/aiter/pull/10389)
+or newer for `moe_shuffle_weight_scale`, `is_placed` and
+`read_experts` / `write_experts`. If your image or wheel
+predates this revision, update AITER before importing ATOM, even when IOD
+placement is disabled.
+
 ### Option A: Nightly Image (Recommended)
 
 Pre-built image with AITER + ATOM ready to use:

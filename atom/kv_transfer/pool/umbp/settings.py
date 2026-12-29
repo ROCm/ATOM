@@ -64,9 +64,10 @@ Example::
 `node_id`        required for fabric, unique per tray/ATOM instance. Fabric
                  also requires an explicit `group` shared by compatible peers.
 `session_migrate_margin`
-                 with session affinity, move a session off a rank running this
-                 fraction of the mean more requests than the mean (its history
-                 follows through the shared pool). Unset (default): no moves.
+                 with session affinity, move a session off its owner once the
+                 owner runs `max(1, margin * mean)` requests above the per-rank
+                 mean and another rank is as far below it (its history follows
+                 through the shared pool). Unset (default): no moves.
 """
 
 from __future__ import annotations

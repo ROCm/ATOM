@@ -1198,19 +1198,44 @@ def collect_expert_views(layer: Any, num_local: int) -> list[torch.Tensor]:
 
 
 class ExpertSlots(list):
-    """One layer's live expert-major tensors and how to read/write a slot.
+    """One layer's live expert-major tensors and how to copy/write a slot.
 
-    Migration moves slots in this canonical form; by default slot ``i`` of a
-    tensor is ``tensor[i]``. A quant method whose live layout scatters a slot
-    (e.g. IOD placement) returns a subclass from ``get_eplb_weight_views``.
+    Ranks exchange a slot as ``copy`` writes it; by default slot ``i`` of a
+    tensor is ``tensor[i]``, sent as is. A subclass whose live layout scatters
+    a slot (IOD placement) sets ``staged``: it sends a slot from ``staging``,
+    one layer of send buffers ``bind_staging`` gives the placement's layers.
     """
 
-    def read(self, slot: int) -> list[torch.Tensor]:
-        return [w[slot] for w in self]
+    staged = False
+    staging: list[torch.Tensor] | None = None
+
+    def copy(self, slot: int, out: list[torch.Tensor]) -> None:
+        for w, o in zip(self, out, strict=True):
+            o.copy_(w[slot])
+
+    def send(self, slot: int) -> list[torch.Tensor]:
+        """Tensors holding ``slot`` for the communicator, valid until it
+        executes this layer."""
+        if not self.staged:
+            return [w[slot] for w in self]
+        out = [s[slot] for s in self.staging]
+        self.copy(slot, out)
+        return out
 
     def write(self, dst: slice, src: list[torch.Tensor]) -> None:
         for w, s in zip(self, src, strict=True):
             w[dst].copy_(s)
+
+
+def bind_staging(weights: dict[int, ExpertSlots]) -> list[torch.Tensor] | None:
+    """One layer of send buffers shared by the staged layers of a placement
+    (layers migrate one at a time), or None when no layer is staged."""
+    if not any(w.staged for w in weights.values()):
+        return None
+    staging = [torch.empty_like(t) for t in weights[min(weights)]]
+    for w in weights.values():
+        w.staging = staging
+    return staging
 
 
 def _as_slots(weights: list[torch.Tensor]) -> ExpertSlots:
@@ -1256,11 +1281,14 @@ def _migrate_single_layer(
     )
     # Local copy path (case-2) must run on the same stream as P2P + commit.
     slots = _as_slots(routed_experts_weights)
+    sent: dict[int, list[torch.Tensor]] = {}
     with stream_ctx:
         for action in local_copy_actions:
-            for s, b in zip(slots.read(action.src_slot), temp_buffers):
-                b[action.dst_slot].copy_(s)
-        sends = [slots.read(action.local_slot) for action in send_actions]
+            slots.copy(action.src_slot, [b[action.dst_slot] for b in temp_buffers])
+        for action in send_actions:
+            if action.local_slot not in sent:
+                sent[action.local_slot] = slots.send(action.local_slot)
+    sends = [sent[action.local_slot] for action in send_actions]
 
     # P2P (case-4/5).
     recv_rows_by_rank = (
@@ -1924,7 +1952,7 @@ class ExpertPlacement:
         # `ExpertLocationMetadata.from_trivial`'s arguments for the placement
         # a checkpoint load leaves the experts in (`initial_metadata`).
         self.initial: dict = {}
-        self.weights: dict[int, list[torch.Tensor]] = {}
+        self.weights: dict[int, ExpertSlots] = {}
         # One layer's temp buffers, reused by every layer and rebalance.
         self.temp: list[torch.Tensor] | None = None
         # 1 slot for sync; 2-slot ping-pong ring buffer for async mode.
@@ -2616,6 +2644,13 @@ class EPLBManager:
                     for _ in range(num_buffers)
                 ]
                 p.temp = p.temp_slots[0]
+                staging = bind_staging(p.weights)
+                if staging is not None:
+                    logger.info(
+                        "EPLB: %.2f GiB of send buffers for %sstaged layers",
+                        sum(t.nbytes for t in staging) / (1 << 30),
+                        p.label,
+                    )
                 p.monitor.set_load_group(ep, cpu_group=p.communicator.load_cpu_group)
         except BaseException:
             self.close()
@@ -2766,13 +2801,14 @@ class EPLBManager:
         )
 
     @staticmethod
-    def expert_weight_views(layer: Any, num_local: int) -> list[torch.Tensor]:
-        """``layer``'s live expert weights, expert-major ``[num_local, ...]``
-        views a migration copies slots of in place."""
+    def expert_weight_views(layer: Any, num_local: int) -> ExpertSlots:
+        """``layer``'s live expert weights as ``ExpertSlots``: expert-major
+        ``[num_local, ...]`` tensors a migration copies and writes slots of in
+        place, through the slots' ``copy`` / ``write``."""
         # Specialized quant methods own their live weight layout. Ask the method
         # for expert-major views so EPLB never needs to know Mega-private fields
         # or shuffle details; a method may return ``ExpertSlots`` to own slot
-        # reads/writes too. Methods without this hook use the legacy collector.
+        # copies/writes too. Methods without this hook use the legacy collector.
         quant_method = getattr(layer, "quant_method", None)
         provider = getattr(quant_method, "get_eplb_weight_views", None)
         if callable(provider):
@@ -2789,9 +2825,9 @@ class EPLBManager:
                             f"weights with shape[0]={num_local}, got "
                             f"shape={tuple(tensor.shape)}."
                         )
-                return method_views
+                return _as_slots(method_views)
 
-        return collect_expert_views(layer, num_local)
+        return ExpertSlots(collect_expert_views(layer, num_local))
 
     def _bind_layer_expert_maps(self, p: ExpertPlacement) -> None:
         assert p.meta is not None
@@ -2946,6 +2982,8 @@ class EPLBManager:
             # Drop tensor views before freeing the backing VMM/fabric slabs.
             p.temp_slots = []
             p.temp = None
+            for w in p.weights.values():
+                w.staging = None
             comm = p.communicator
             p.communicator = None
             if comm is not None:

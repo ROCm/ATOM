@@ -20,8 +20,10 @@ from atom.utils import forward_context as fc
 with (
     stubbed_aiter(
         "aiter.fused_moe",
+        "aiter.jit.utils.build_targets",
         "aiter.jit.utils.chip_info",
         "aiter.jit.utils.torch_guard",
+        "aiter.ops.flydsl.iod_locality",
         "aiter.ops.flydsl.moe_common",
         "aiter.ops.shuffle",
         "aiter.ops.topk",

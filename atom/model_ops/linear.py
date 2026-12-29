@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import itertools
 import logging
@@ -21,6 +22,7 @@ from aiter import (
 
 # import torch.distributed as dist
 from aiter.dist.parallel_state import get_tp_group
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.quant import per_group_quant_hip
 from aiter.tuned_gemm import tgemm
@@ -86,7 +88,7 @@ def _mxfp4_n32k4_backend() -> bool:
         return False
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx_runtime() == "gfx1250"
+    return is_gfx1250_family(get_gfx_runtime())
 
 
 def uses_mxfp4_n32k4_scale(layer: nn.Module) -> bool:
@@ -315,9 +317,9 @@ def fp8_group32_k_pad_align(quant_config, prefix: str) -> int | None:
     quant_type, quant_dtype = effective_layer_quant(quant_config, prefix)
     if not _is_fp8_group32(quant_type, quant_dtype):
         return None
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         return None
     # a native 32x32 source, as LinearBase reads one (native_a8_group_rows 32)
     cfg = quant_config.get_layer_quant_config(prefix)
@@ -412,7 +414,7 @@ def use_mxfp4_preshuffle_triton_gemm(
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         arch = get_gfx_runtime()
-    return arch == "gfx1250" or (
+    return is_gfx1250_family(arch) or (
         use_triton_gemm() and gemm_afp4wfp4_preshuffle is not None
     )
 
@@ -871,10 +873,10 @@ def weight_is_stored_preshuffled(
             return False
         if needs_preshuffled_weight:
             return True
-        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        gfx = get_gfx()
-        return gfx == "gfx1250" or (
+        gfx = get_gfx_runtime()
+        return is_gfx1250_family(gfx) or (
             envs.ATOM_GROUP32_WEIGHT_PRESHUFFLE and gfx == "gfx950"
         )
     quant_value = quant_type.value

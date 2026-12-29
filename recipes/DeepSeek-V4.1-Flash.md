@@ -51,7 +51,7 @@ for MI308X, [gfx942 (MI308X)](#gfx942-mi308x).
 | Fused decode (mono) for decode and DSpark verify steps and the draft backbone | On by default (`ATOM_MONO_ENABLE`) on the deployments `config.config_refusal` and `config.atom_refusal` admit; see [Fused decode](#fused-decode-mono) |
 | Decoder SWA bounded replay (the decoder on each prompt's last window rows) | On by default (`--no-decoder-swa-bounded-replay`); see [the runtime guide](../docs/deepseek_v41_runtime.md#decoder-swa-bounded-replay) |
 | Encoder SWA bounded replay (no state checkpoints; a hit rebuilds one PAGE) | On by default (`--no-encoder-swa-bounded-replay`); see [the runtime guide](../docs/deepseek_v41_runtime.md#encoder-swa-bounded-replay) |
-| P/D disaggregation (Mooncake) | 1P1D TP2+TP2 validated with DSpark (gsm8k and AgentX c32); MoRI-IO not yet admitted. See [the PD guide](pd_disaggregation_guide.md#deepseek-v41-flash) |
+| P/D disaggregation (Mooncake, MoRIIO fabric) | Mooncake 1P1D TP2+TP2 validated with DSpark (gsm8k and AgentX c32); standalone MoRIIO with `moriio_backend: fabric`, explicit `kv_role`, and consumer `moriio_mode: write` validated on 2-node MI455X 1P1D DEP4+DEP4 (TP1 DP4 EP4 per side, fp4 KV/index, CUDA graphs, `ATOM_MORI_V2=1`, DSpark 5, `ATOM_ENGRAM_UVA=0` to skip memfd page-locking during accuracy validation — not required by fabric; GSM8K 3-shot 0.9227 strict / 0.9227 flexible ± 0.0074; RDMA MoRIIO and `multi` with MoRIIO stay refused). See [the PD guide](pd_disaggregation_guide.md#deepseek-v41-flash) |
 | TP4 with routed experts sharded across TP instead of whole-expert EP | Supported; relative throughput is workload-dependent |
 | TP2 no EP | GPU benchmark completed at level 3 FULL; see the [AgentX recipe](DeepSeek-V4.1-Flash-Agentic.md) for commands and measured points |
 | Other TP sizes | Configuration tests cover TP1/2/4/8 and dimension divisibility; this does not establish GPU or quality validation for TP1. TP8 starts on gfx950 through the shared expert's in-place K pad, 288 -> 320 (`fp8_group32_k_pad_align`; the pad goes away with ROCm/aiter#7967). GSM8K at TP8 (MI355X, 1,319 questions, 64 in flight, real acceptance): 0.9727 strict / 0.9719 flexible on ATOM's path |
@@ -225,6 +225,20 @@ python3 -m atom.entrypoints.openai_server \
 
 `--max-num-seqs` counts per DP rank. If the image's mori loads only
 `libamd_smi.so.<N>`, point `MORI_AMD_SMI_PATH` at it.
+
+For EP4 with DP attention and MXFP4 experts, AITER enables IOD placement
+by default on gfx1250. Leave `AITER_IOD_PLACE`
+unset, including with DSpark. Look for `MXFP4 MoE: IOD placement W13=True W2=True`
+at load time (logged once per observed layout per worker). AITER can decline
+placement for an unsupported shape or page mapping. Set `AITER_IOD_PLACE=0`
+before starting the server to keep the ordinary shuffled layout.
+With `--eplb-enable`, EPLB moves placed experts in the shuffled layout through
+AITER `read_experts` / `write_experts`
+([#10389](https://github.com/ROCm/aiter/pull/10389)), so ranks whose
+placements differ exchange the same bytes. With at least one IOD-placed layer,
+EPLB also allocates one layer of send buffers (one layer's routed experts on
+the rank, about 2.2 GiB for DeepSeek-V4.1-Flash with 128 experts per rank)
+next to its temp buffers, before the KV cache is sized.
 
 DP attention shares Engram tables through memfd by default. These tables
 remain userptr-backed and page migration can still evict GPU queues, even

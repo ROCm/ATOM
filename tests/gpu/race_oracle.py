@@ -50,10 +50,28 @@ import triton
 import triton.language as tl
 
 from atom.model_ops.packed_argmax import EMPTY, EMPTY_K, pack_max_id, unpack_id
-from atom.model_ops.spec_sampling.draft.race_sample import RaceStore, _exp1
+from atom.model_ops.spec_sampling.draft.race_sample import RaceStore
 from atom.model_ops.spec_sampling.peer_buffer import open_sample_peers
 from atom.model_ops.spec_sampling.verify.race_verify import HeadLogits, RenormedRows
 from atom.sampling_params import SAMPLER_EPS
+
+
+@triton.jit
+def _exp1(r):
+    """Exp(1) of a Philox word: U = (r + 1/2) / 2^32, E = -log U, the upper
+    half taken as -log1p(-b), b = 1 - U, so E keeps its relative precision
+    where it is small (the race's far tail)."""
+    ru = r.to(tl.uint32, bitcast=True)
+    hi = ru >= 0x80000000
+    v = (
+        tl.where(hi, 0xFFFFFFFF - ru, ru).to(tl.float32) + 0.5
+    ) * 2.3283064365386963e-10
+    e_lo = -tl.log(v)
+    e_hi = tl.where(
+        v < 0.00390625, v * (1.0 + v * (0.5 + v * 0.3333333333)), -tl.log(1.0 - v)
+    )
+    return tl.where(hi, e_hi, e_lo)
+
 
 BLOCK = 1024
 _EPS = tl.constexpr(SAMPLER_EPS)

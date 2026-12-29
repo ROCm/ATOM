@@ -5,6 +5,8 @@
 and the three places that spawn GPU workers, each driven with a fake process
 that records the environment at ``start()`` instead of spawning one."""
 
+import ctypes
+import multiprocessing
 import os
 import pickle
 import sys
@@ -32,6 +34,23 @@ SVM_VAR = "HSA_SVM_FOR_PAGED_MEM"
 # HIP's threshold for copying pageable host memory by registering its pages.
 XFER = "GPU_PINNED_MIN_XFER_SIZE"
 XFER_NEVER = str(4 * 1024 * 1024)
+# What rocprofiler-register sets through C setenv as HIP initializes.
+ROCPROF_VARS = ("ROCPROFILER_REGISTER_LIBRARY", "HSA_TOOLS_ROCPROFILER_V1_TOOLS")
+
+_libc = ctypes.CDLL(None)
+_libc.getenv.argtypes = [ctypes.c_char_p]
+_libc.getenv.restype = ctypes.c_char_p
+_libc.setenv.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+
+
+def _c_getenv(name):
+    value = _libc.getenv(name.encode())
+    return None if value is None else value.decode()
+
+
+def _c_setenv(name, value):
+    # As rocprofiler-register sets them: os.environ never sees these.
+    assert _libc.setenv(name.encode(), value.encode(), 1) == 0
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +60,13 @@ def _launcher_env(monkeypatch):
     for name in (XFER, USERPTR_VAR, SVM_VAR):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
+    # The API server opened the GPU (``import aiter``) before it spawns.
+    for name in ROCPROF_VARS:
+        _c_setenv(name, "librocprofiler-sdk.so.1")
+    yield
+    for name in ROCPROF_VARS:
+        os.environ.pop(name, None)
+        os.unsetenv(name)
 
 
 class _Recorder:
@@ -64,6 +90,7 @@ class _Recorder:
                 recorder.xfer_at_start.append(os.environ.get(XFER))
                 recorder.log_level_at_start.append(os.environ.get("ATOM_LOG_LEVEL"))
                 assert os.environ[USERPTR_VAR] == os.environ[SVM_VAR] == "0"
+                assert [_c_getenv(name) for name in ROCPROF_VARS] == [None, None]
 
             def is_alive(self):
                 return True
@@ -78,7 +105,12 @@ class _Recorder:
 
 
 def test_gpu_worker_env_stages_pageable_copies_and_selects_gtt():
-    assert gpu_worker_env() == {XFER: XFER_NEVER, USERPTR_VAR: "0", SVM_VAR: "0"}
+    assert gpu_worker_env() == {
+        XFER: XFER_NEVER,
+        USERPTR_VAR: "0",
+        SVM_VAR: "0",
+        **dict.fromkeys(ROCPROF_VARS),
+    }
 
 
 @pytest.mark.parametrize(
@@ -128,6 +160,31 @@ def test_gpu_worker_env_scoped_around_a_spawn():
     assert XFER not in os.environ
     assert USERPTR_VAR not in os.environ
     assert SVM_VAR not in os.environ
+
+
+def _child_rocprofiler_env(queue):
+    queue.put([os.environ.get(name) for name in ROCPROF_VARS])
+
+
+def _spawned_child_rocprofiler_env():
+    ctx = multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    proc = ctx.Process(target=_child_rocprofiler_env, args=(queue,))
+    proc.start()
+    env = queue.get(timeout=120)
+    proc.join(timeout=120)
+    assert proc.exitcode == 0
+    return env
+
+
+def test_gpu_worker_spawns_without_the_rocprofiler_registration():
+    # Set through C setenv, out of os.environ's sight, and still inherited.
+    assert not any(name in os.environ for name in ROCPROF_VARS)
+    assert all(_spawned_child_rocprofiler_env())
+    with scoped_env(**gpu_worker_env()):
+        assert _spawned_child_rocprofiler_env() == [None, None]
+    # Put back on exit, as every scoped_env value is.
+    assert [_c_getenv(name) for name in ROCPROF_VARS] == ["librocprofiler-sdk.so.1"] * 2
 
 
 # -- AsyncIOProcManager --------------------------------------------------

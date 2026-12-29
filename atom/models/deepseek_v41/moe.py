@@ -44,7 +44,28 @@ from atom.model_ops.utils import atom_parameter
 from atom.models.deepseek_v4 import DeepseekV4Args
 from atom.models.deepseek_v4 import MoE as V4MoE
 from atom.models.deepseek_v41.config import FP4PTPC_RECIPE
+from atom.models.deepseek_v41.mono import GFX1250_SUPPORTED_TP
+from atom.plugin.prepare import is_sglang
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
+
+
+def mark_inplace_expert_readers(layers):
+    """Keep shuffled experts for SGLang compaction or a candidate mono step."""
+    if not is_sglang():
+        # Both models use the target's deployment. Importing the single-launch
+        # ABI binds its TP, so don't load it for e.g. EP4 with TP1 attention.
+        try:
+            config = get_current_atom_config()
+        except AssertionError:  # Offline model construction has no serving deployment.
+            return
+        if config.tensor_parallel_size not in GFX1250_SUPPORTED_TP:
+            return
+        from .mono import gfx1250
+
+        if not gfx1250.enabled() or gfx1250.refusal(config) is not None:
+            return
+    for layer in layers:
+        layer.ffn.experts.has_inplace_expert_reader = True
 
 
 @torch_compile_guard(mutates_args=["output"], gen_fake=lambda output: None)
