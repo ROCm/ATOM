@@ -72,6 +72,16 @@ def test_the_m3_tp_small_moe_switch_keys_the_compile_cache(monkeypatch):
     assert _hash(moe_backend="mega") != on
 
 
+def test_the_m3_fly_norm_switch_keys_the_compile_cache(monkeypatch):
+    # The TP 1 MXFP8 norms are another op in the traced graph where it is on.
+    monkeypatch.delenv("ATOM_MINIMAX_M3_FLY_NORM", raising=False)
+    base = _hash(tensor_parallel_size=1)
+    monkeypatch.setenv("ATOM_MINIMAX_M3_FLY_NORM", "1")
+    assert _hash(tensor_parallel_size=1) != base
+    monkeypatch.setenv("ATOM_MINIMAX_M3_FLY_NORM", "0")
+    assert _hash(tensor_parallel_size=1) == base
+
+
 def test_the_moe_backend_keys_the_compile_cache(monkeypatch):
     # TP MegaMoE traces another MoE op and other norms' all-reduces, with the
     # small-M dispatch off too.

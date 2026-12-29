@@ -72,6 +72,7 @@ from atom.model_ops.utils import atom_parameter
 from atom.models.minimax_m3 import sp_prefill
 from atom.models.minimax_m3.config import every_attention_layer_sparse
 from atom.models.minimax_m3.mono.dispatch import MonoDecode
+from atom.models.minimax_m3.mono.gfx1250 import gemma_norm
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
@@ -1234,6 +1235,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.prev_tp_small_block: tuple[nn.Module] | None = None
         # Fixed at construction, so the arch probe stays out of the graph.
         self.input_ar_mxfp8, self.post_attention_ar_mxfp8 = self._fused_ar_mxfp8()
+        # ATOM_MINIMAX_M3_FLY_NORM: the TP 1 MXFP8 norms on one kernel (mono/gfx1250/gemma_norm).
+        self.fly_norm = gemma_norm.served(self.input_layernorm.weight)
 
     def enable_tp1(self, prefix: str) -> None:
         """Run this layer on tp1_prefill's fused ops if its parts allow it: the
@@ -1374,6 +1377,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states, hidden_states_scale, residual = tp_mega_next_norm_mxfp8_op(
                 hidden_states, residual, self.prev_tp_small_block[0].layer_name
             )
+        elif self.fly_norm and input_ar_quant == _MXFP8_QUANT:
+            hidden_states, hidden_states_scale, residual = (
+                torch.ops.aiter.minimax_m3_norm_mxfp8(
+                    hidden_states,
+                    residual,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                )
+            )
         elif input_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
@@ -1412,7 +1424,17 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states_scale=hidden_states_scale,
         )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
-        if post_attention_ar_quant is not None:
+        if self.fly_norm and post_attention_ar_quant == _MXFP8_QUANT:
+            hidden_states, hidden_states_scale, residual = (
+                torch.ops.aiter.minimax_m3_norm_mxfp8(
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                )
+            )
+            hidden_states = ffn(hidden_states, x_scale=hidden_states_scale)
+        elif post_attention_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
                     hidden_states,

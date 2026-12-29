@@ -3,12 +3,13 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3 native MXFP8 fused all-reduce: the gate, the helper, the TP
 wrapper's hand-off to aiter, and the decoder layer's wiring of its two fused
-norms.
+norms and of the TP 1 norm that runs in their place (ATOM_MINIMAX_M3_FLY_NORM).
 
 Loaded through ``atom_without_aiter``, so these run in the CPU job against the
 AITER stand-ins, and on a GPU host against the real modules.
 """
 
+import importlib
 import sys
 import types
 from types import SimpleNamespace
@@ -280,7 +281,9 @@ class _Call:
         return self.out
 
 
-def _layer(model, calls, *, is_moe, input_mxfp8=False, post_mxfp8=False):
+def _layer(
+    model, calls, *, is_moe, input_mxfp8=False, post_mxfp8=False, fly_norm=False
+):
     """A `MiniMaxM3DecoderLayer` without its constructor: norms are names,
     attention / MLP / MoE are recorders, linears plain (not per-token FP8)."""
     layer = model.MiniMaxM3DecoderLayer.__new__(model.MiniMaxM3DecoderLayer)
@@ -293,6 +296,7 @@ def _layer(model, calls, *, is_moe, input_mxfp8=False, post_mxfp8=False):
     else:
         layer.mlp = _Call("mlp", calls, "ffn_out", gate_up_proj=SimpleNamespace())
     layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8 = input_mxfp8, post_mxfp8
+    layer.fly_norm = fly_norm
     layer.tp1 = False
     layer.input_reduced = False  # no TP MegaMoE layer before it
     layer.prev_tp_small_block = None  # nor a TP MegaMoE small-M block
@@ -402,6 +406,107 @@ def test_each_fused_norm_hands_its_quant_to_its_consumer(
 
 
 @pytest.mark.parametrize("is_moe", [False, True])
+def test_the_fly_norm_takes_the_mxfp8_norms(model, monkeypatch, is_moe):
+    """With `fly_norm` the op of mono/gfx1250/gemma_norm.py runs in place of the fused
+    all-reduce + norm (no all-reduce at TP 1); its outputs go where that op's went. A
+    MoE layer's post-attention norm is bf16 and stays."""
+    calls = []
+    monkeypatch.setattr(
+        torch.ops.aiter,
+        "minimax_m3_norm_mxfp8",
+        _Call("fly", calls, ("values", "scale", "residual_out")),
+    )
+    monkeypatch.setattr(
+        model,
+        "fused_allreduce_gemma_rms_norm",
+        _Call("bf16", calls, ("row", "residual_out")),
+    )
+    layer = _layer(
+        model,
+        calls,
+        is_moe=is_moe,
+        input_mxfp8=True,
+        post_mxfp8=not is_moe,
+        fly_norm=True,
+    )
+    layer.input_layernorm = SimpleNamespace(weight="w_in", variance_epsilon=1e-6)
+    post = layer.post_attention_layernorm = SimpleNamespace(
+        weight="w_post", variance_epsilon=1e-5
+    )
+
+    out = layer.forward("positions", "hidden", "residual")
+
+    attn_in = {"hidden_states": "values", "hidden_states_scale": "scale"}
+    want = [
+        ("fly", ("hidden", "residual", "w_in", 1e-6), {}),
+        ("attn", (), {"positions": "positions", **attn_in}),
+    ]
+    if is_moe:
+        want += [
+            ("bf16", ("attn_out", "residual_out", post), {}),
+            ("moe", ("row",), {}),
+        ]
+    else:
+        want += [
+            ("fly", ("attn_out", "residual_out", "w_post", 1e-5), {}),
+            ("mlp", ("values",), {"x_scale": "scale"}),
+        ]
+    assert calls == want
+    assert out == ("ffn_out", "residual_out")
+
+
+def test_the_fly_norm_leaves_another_quant_alone(model, monkeypatch):
+    """A linear with a per-token FP8 input keeps the fused op, `fly_norm` or not."""
+    calls, quant = [], ("per_token", None)
+    monkeypatch.setattr(model, "_fused_ar_rms_quant", lambda linear, mxfp8: quant)
+    monkeypatch.setattr(
+        model,
+        "fused_allreduce_gemma_rms_norm_quant",
+        _Call("quant", calls, ("values", "scale", "residual_out")),
+    )
+    layer = _layer(model, calls, is_moe=False, fly_norm=True)
+
+    layer.forward("positions", "hidden", "residual")
+
+    norms = [args for name, args, _ in calls if name == "quant"]
+    assert norms == [
+        ("hidden", "residual", "input", *quant),
+        ("attn_out", "residual_out", "post", *quant),
+    ]
+
+
+@pytest.mark.parametrize(
+    "change, want",
+    [
+        ({}, True),
+        ({"switch": "0"}, False),
+        ({"tp": 2}, False),
+        ({"gfx": "gfx950"}, False),
+        ({"dtype": torch.float32}, False),
+        ({"hidden": 4096}, False),
+    ],
+)
+def test_the_fly_norm_serves_tp1_of_the_kernels_size(model, monkeypatch, change, want):
+    case = {"switch": "1", "tp": 1, "gfx": "gfx1250", "dtype": torch.bfloat16}
+    case = {**case, "hidden": model.gemma_norm.HIDDEN, **change}
+    monkeypatch.setenv("ATOM_MINIMAX_M3_FLY_NORM", case["switch"])
+    monkeypatch.setattr(
+        importlib.import_module("aiter.dist.parallel_state"),
+        "get_tensor_model_parallel_world_size",
+        lambda: case["tp"],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        importlib.import_module("aiter.jit.utils.chip_info"),
+        "get_gfx_runtime",
+        lambda: case["gfx"],
+        raising=False,
+    )
+    weight = torch.zeros(case["hidden"], dtype=case["dtype"])
+    assert model.gemma_norm.served(weight) is want
+
+
+@pytest.mark.parametrize("is_moe", [False, True])
 @pytest.mark.parametrize("qkv_ok, gate_up_ok", [(True, False), (False, True)])
 def test_the_constructor_stores_each_gate_in_its_own_flag(
     model, monkeypatch, is_moe, qkv_ok, gate_up_ok
@@ -421,7 +526,10 @@ def test_the_constructor_stores_each_gate_in_its_own_flag(
         model, "MiniMaxM3MLP", lambda **kw: SimpleNamespace(gate_up_proj=gate_up)
     )
     monkeypatch.setattr(model, "MiniMaxM3MoE", lambda **kw: SimpleNamespace())
-    monkeypatch.setattr(model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(
+        model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace(weight="weight")
+    )
+    monkeypatch.setattr(model.gemma_norm, "served", lambda weight: weight == "weight")
     monkeypatch.setattr(model, "_is_moe_layer", lambda config, layer_id: is_moe)
     monkeypatch.setattr(model, "_sparse_attention_layer_ids", lambda config: set())
     monkeypatch.setattr(model, "_tp_mega_layer", lambda config, layer_id: False)
@@ -443,6 +551,7 @@ def test_the_constructor_stores_each_gate_in_its_own_flag(
         qkv_ok,
         gate_up_ok and not is_moe,
     )
+    assert layer.fly_norm is True  # its norm weights are what `served` is asked about
 
 
 def test_tbo_keeps_both_norms_bf16(model, monkeypatch):
@@ -458,7 +567,10 @@ def test_tbo_keeps_both_norms_bf16(model, monkeypatch):
     monkeypatch.setattr(
         model, "MiniMaxM3MLP", lambda **kw: SimpleNamespace(gate_up_proj=linear)
     )
-    monkeypatch.setattr(model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(
+        model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace(weight=None)
+    )
+    monkeypatch.setattr(model.gemma_norm, "served", lambda weight: False)
     monkeypatch.setattr(model, "_is_moe_layer", lambda config, layer_id: False)
     monkeypatch.setattr(model, "_sparse_attention_layer_ids", lambda config: set())
     monkeypatch.setattr(model, "_enable_tbo", lambda: True)

@@ -4672,6 +4672,9 @@ class Config:
         # P/D prefill producer (`tp1_prefill.model_enabled`).
         factors.append(envs.ATOM_M3_TP1_PREFILL)
         factors.append(pd_producer_configured(self))
+        # MiniMax-M3's TP 1 MXFP8 norms on one FlyDSL kernel are other ops in the graph.
+        if envs.ATOM_MINIMAX_M3_FLY_NORM:
+            factors.append("minimax_m3_fly_norm")
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.

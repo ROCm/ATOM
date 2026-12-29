@@ -1608,6 +1608,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TP-partial, all-reduced by the next layer's fused AR + RMSNorm, instead
     # of the MegaMoE kernel. "0": MegaMoE on every step.
     "ATOM_M3_TP_SMALL_MOE": lambda: os.getenv("ATOM_M3_TP_SMALL_MOE", "1") == "1",
+    # MiniMax-M3 at TP 1 on gfx1250: the norms in front of the MXFP8 linears (the QKV
+    # projection, a dense layer's gate/up) on one FlyDSL kernel that walks many rows a
+    # workgroup (mono/gfx1250/gemma_norm.py), in place of the Triton one, whose
+    # workgroups take a row each. The same bytes.
+    "ATOM_MINIMAX_M3_FLY_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_FLY_NORM"),
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
