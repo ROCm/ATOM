@@ -1441,8 +1441,8 @@ def graph_live_requests(forward_batch, tokens_per_req: int = 1) -> int:
     """How many of the ``batch_size`` requests a graph runs are live.
 
     A replay pads its batch to the graph's: the requests past these are padding,
-    on state slot 0, which a live request holds, so nothing may be written for
-    them. The replay view names its ``num_padding``, keeps the raw batch's
+    on state slot 0, which a live request may hold, so nothing may be written
+    for them. The replay view names its ``num_padding``, keeps the raw batch's
     ``out_cache_loc`` or both; an idle DP rank has no live request.
     """
     mode = getattr(forward_batch, "actual_forward_mode", forward_batch.forward_mode)
