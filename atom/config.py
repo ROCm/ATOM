@@ -2050,6 +2050,15 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
+    # The order of each GPU's slots, on top of `naive` or `biased`, MegaMoE
+    # only; refused with `swap` and on other MoE backends (which GPU holds an
+    # expert and its replica counts do not change):
+    #   "none"       -> the policy's own order
+    #   "remote_first" -> by load, most first, an expert whose rows its own GPU
+    #                     sends counted for less, for MegaMoE's large-input
+    #                     kernel, which takes a GPU's experts in slot order
+    #                     (`eplb_slot_order`)
+    slot_order: str = "none"
     # Also place the drafter's MoE layers (DSpark / MTP): a placement of
     # their own (`ExpertPlacement`) on their own load window and count, at
     # the target's rebalance points; a permutation of the draft's experts over
@@ -2108,6 +2117,14 @@ class EPLBConfig:
         assert (
             self.placement_policy != "swap" or self.num_redundant_experts == 0
         ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
+        self.slot_order = str(self.slot_order).lower().strip()
+        assert self.slot_order in {
+            "none",
+            "remote_first",
+        }, "eplb.slot_order must be one of {'none','remote_first'}"
+        assert (
+            self.placement_policy != "swap" or self.slot_order == "none"
+        ), "eplb.slot_order needs placement_policy 'naive' or 'biased' ('swap' keeps its own order)"
         if not isinstance(self.include_draft_layers, bool):
             raise TypeError(
                 "eplb.include_draft_layers must be true or false, got "
