@@ -472,15 +472,15 @@ def test_peer_pulls_keep_off_one_sdma_engine(monkeypatch, caplog, hip, default, 
         (8, "5", True),
         (8, "9", False),
         (2, "3", False),
-        (4, "", False),
-        (4, "many", False),
+        (4, "", True),
+        (4, "many", True),
     ],
 )
 def test_too_few_hardware_queues_for_the_pulls_are_reported(
     monkeypatch, caplog, dp, queues, warns
 ):
     """The launcher's value reaches the workers unchanged, so say what it costs.
-    One that is no number is HIP's to read and must not stop the start."""
+    HIP reads one that is no number as 0; it must not stop the start."""
     from atom.model_ops.fused_moe.dwdp import dwdp_worker_env
 
     var = "GPU_MAX_HW_QUEUES"

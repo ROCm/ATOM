@@ -3175,10 +3175,11 @@ class Config:
                 engine,
                 default,
             )
-        queues = envs.gpu_max_hw_queues()
-        if queues is not None and queues < dwdp_hw_queues(dp):
+        # HIP reads a value that is no number, a blank one too, as 0: one queue for all.
+        queues = os.environ.get(HW_QUEUES_ENV)
+        if queues is not None and (envs.gpu_max_hw_queues() or 0) < dwdp_hw_queues(dp):
             logger.warning(
-                "--enable-dwdp: %s=%d with -dp %d; some streams then share a "
+                "--enable-dwdp: %s=%r with -dp %d; some streams may then share a "
                 "hardware queue and wait for each other (%d queues avoid it).",
                 HW_QUEUES_ENV,
                 queues,
