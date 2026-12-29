@@ -239,8 +239,8 @@ def test_pcp_keeps_the_whole_map_for_the_window_write(
 
 
 def _sets(function, field):
-    """Whether ``function`` assigns ``<metadata>.<field>``."""
-    return any(
+    """How often ``function`` assigns ``<metadata>.<field>``."""
+    return sum(
         isinstance(target, ast.Attribute) and target.attr == field
         for node in ast.walk(function)
         if isinstance(node, ast.Assign)
@@ -251,7 +251,7 @@ def _sets(function, field):
 def test_every_v4_producer_of_batch_ids_sets_the_window_write_s():
     """The window writes read `swa_batch_ids` alone, and it is None until set. So a
     function of V4's or its plugins' that sets a step's `batch_id_per_q_token`
-    sets both."""
+    sets both, on each of its branches."""
     producers, missing = [], []
     for path in sorted(Path(atom.__file__).parent.rglob("*.py")):
         name = path.as_posix()
@@ -260,10 +260,11 @@ def test_every_v4_producer_of_batch_ids_sets_the_window_write_s():
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(node, ast.FunctionDef):
                 continue
-            if not _sets(node, "batch_id_per_q_token"):
+            branches = _sets(node, "batch_id_per_q_token")
+            if not branches:
                 continue
             producers.append(node.name)
-            if not _sets(node, "swa_batch_ids"):
+            if _sets(node, "swa_batch_ids") < branches:
                 missing.append(f"{path.name}:{node.name}")
     assert producers and not missing, missing
 
