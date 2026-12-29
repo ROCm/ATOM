@@ -2726,6 +2726,53 @@ def _run_slot_transfer(mc, connector, request_data):
     )
 
 
+@pytest.mark.parametrize("blocks", [[0, 1], []])
+def test_the_send_stats_count_swa_ring_rows_as_slot_state(blocks):
+    """Ring rows go out in the pages' "block" write but count as slot state;
+    a write of ring rows only (the chunked path's final state write) does not
+    make the transfer direct."""
+    from atom.kv_transfer.disaggregation.types import KVTransferRegion
+
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    connector = _pp_stage_connector(mc, _ByteNic())
+    del connector._rdma_write  # the real one, which counts
+    connector.transfer_engine = SimpleNamespace(batch_transfer_sync_write=lambda *a: 0)
+    connector._slot_regions = []
+    connector._slot_region_consumer_indices = None
+    connector._slot_region_tp_segments = connector._slot_region_tp_replicated = None
+    rings = [
+        KVTransferRegion(base_addr=b, total_bytes=64, unit_bytes=16) for b in (0, 64)
+    ]
+    connector._swa_block_regions = rings
+    connector.pp_size, connector._start_layer = 1, 0  # rings map one to one
+    connector._send_transfer.direct = False
+    request = {
+        "consumer_block_base_addrs": _DST_MLA,
+        "consumer_block_bpb": [_BPB, _BPB],
+        "consumer_region_roles": [mc.MLA_KV_ROLE] * 2,
+        "consumer_slot_base_addrs": [],
+        "consumer_slot_bps": [],
+        "consumer_swa_block_regions": [vars(r) for r in rings],
+        "dst_swa_block_ids": [2],
+        "dst_slot_index": -1,
+    }
+    assert mc.MooncakeConnector._execute_block_slot_transfer(
+        connector,
+        request,
+        "consumer:1234",
+        blocks,
+        [b + 1 for b in blocks],
+        {"slot_index": -1, "swa_block_ids": [1]},
+        "req-1",
+    )
+    descriptors = connector._send_stats.descriptors
+    assert descriptors["slot"] == len(rings)
+    assert (descriptors["pages"] > 0) == bool(blocks)
+    assert connector._send_transfer.direct == bool(blocks)
+
+
 def test_pp_stage_relayouts_kv_and_splits_kda_state_for_a_dcp_tp_consumer():
     np = pytest.importorskip("numpy")
     mc = pytest.importorskip(

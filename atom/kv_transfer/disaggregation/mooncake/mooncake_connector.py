@@ -192,7 +192,8 @@ KV_CACHE_READY_EXPIRED_MAX = 1 << 16
 WRITE_FENCE_POLL_S = 0.0002
 # A producer rank's `[PD-SEND]` line comes at most this often.
 SEND_STATS_INTERVAL_S = 30.0
-# `_SendStats` descriptor kinds by `_rdma_write` label; any other label is "pages".
+# `_SendStats` descriptor kinds by `_rdma_write` label; any other label is "pages",
+# except the state rows (SWA ring) a "block" write carries, counted as "slot".
 _WRITE_KINDS = {"landed-kv": "landed", "staged-kv": "staged", "slot": "slot"}
 
 
@@ -201,7 +202,8 @@ class _SendStats:
     write-dones, failed ones, and successful transfers that completed a write
     of KV pages straight from the KV pool (direct); staging slots landed or
     staged-direct and why; RDMA descriptors by kind and total bytes, of write
-    calls that completed (a call that fails counts none of its chunks)."""
+    calls that completed (a call that fails counts none of its chunks); state
+    rows written in the same call as KV pages count as slot state."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -230,6 +232,12 @@ class _SendStats:
         with self._lock:
             self.descriptors[_WRITE_KINDS.get(label, "pages")] += descriptors
             self.bytes += nbytes
+
+    def wrote_state(self, rows: int) -> None:
+        """``rows`` descriptors of a completed "block" write were state rows."""
+        with self._lock:
+            self.descriptors["pages"] -= rows
+            self.descriptors["slot"] += rows
 
     def maybe_log(self, conn: Any) -> None:
         """Once ``SEND_STATS_INTERVAL_S`` passed, restart the counts, logging
@@ -1577,8 +1585,11 @@ class _RdmaBatch:
         self.dst: list[int] = []
         self.size: list[int] = []
         self.count = self.nbytes = 0
+        self.state = 0  # queued descriptors that are state rows, for `_SendStats`
 
-    def add(self, srcs: np.ndarray, dsts: np.ndarray, lens: np.ndarray) -> bool:
+    def add(
+        self, srcs: np.ndarray, dsts: np.ndarray, lens: np.ndarray, state: bool = False
+    ) -> bool:
         if not len(srcs) == len(dsts) == len(lens):
             raise ValueError("RDMA source, destination and size counts disagree")
         start = 0
@@ -1588,6 +1599,7 @@ class _RdmaBatch:
             self.dst.extend(dsts[start:stop].tolist())
             self.size.extend(lens[start:stop].tolist())
             self.count += stop - start
+            self.state += (stop - start) * state
             self.nbytes += int(lens[start:stop].sum())
             start = stop
             if len(self.src) == self._limit and not self.flush():
@@ -1600,6 +1612,7 @@ class _RdmaBatch:
         if not self._write(self.src, self.dst, self.size):
             return False
         self.src, self.dst, self.size = [], [], []
+        self.state = 0
         return True
 
 
@@ -5310,8 +5323,13 @@ class MooncakeConnector(KVConnectorBase):
         staged_index_regions: list[tuple[int, int, int]] = []
         staged_token_regions: list[int] = []
         deadline = request_data.get("_deadline")
-        batch = _RdmaBatch(
-            lambda srcs, dsts, lens: self._rdma_write(
+
+        def write_block(srcs, dsts, lens):
+            # SWA ring rows share the pages' write; `_SendStats` counts them as
+            # slot state, and a write of only those rows is not a direct one.
+            state = batch.state
+            direct = state == len(srcs) and self._send_transfer.direct
+            ok = self._rdma_write(
                 target,
                 srcs,
                 dsts,
@@ -5320,9 +5338,14 @@ class MooncakeConnector(KVConnectorBase):
                 "block",
                 engine=engine,
                 deadline=deadline,
-            ),
-            self._MAX_RDMA_ENTRIES_PER_BATCH,
-        )
+            )
+            if ok and state:
+                self._send_stats.wrote_state(state)
+                if state == len(srcs):
+                    self._send_transfer.direct = direct
+            return ok
+
+        batch = _RdmaBatch(write_block, self._MAX_RDMA_ENTRIES_PER_BATCH)
         src_ids = np.asarray(src_block_ids, dtype=np.int64)
         dst_ids = np.asarray(dst_block_ids, dtype=np.int64)
         block_runs: dict = {}
@@ -5395,6 +5418,7 @@ class MooncakeConnector(KVConnectorBase):
                 np.array([src_region.unit_addr(sb) for sb, _ in live], np.int64),
                 np.array([dst_region.unit_addr(db) for _, db in live], np.int64),
                 np.full(len(live), src_region.unit_bytes, dtype=np.int64),
+                state=True,
             ):
                 logger.error("[PRODUCER] block transfer failed for req %s", req_id)
                 return False
