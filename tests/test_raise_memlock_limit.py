@@ -81,9 +81,14 @@ def test_the_entry_point_raises_the_limit_before_the_server(
 
 
 @pytest.mark.parametrize(
-    "server", ["atom.entrypoints.openai.api_server", "atom.entrypoints.atomesh.server"]
+    "start",
+    [
+        'runpy.run_module("atom.entrypoints.openai.api_server", run_name="__main__")',
+        'runpy.run_module("atom.entrypoints.atomesh.server", run_name="__main__")',
+        "atom.entrypoints.openai.main()",
+    ],
 )
-def test_a_server_started_as_its_own_module_raises_the_limits(server):
+def test_a_server_not_started_through_openai_server_raises_the_limits(start):
     """In a process of its own: a server module sets its metrics up as it loads.
     Its `main` ends in the argument parser, so the limits were raised before it."""
     _, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
@@ -92,11 +97,12 @@ def test_a_server_started_as_its_own_module_raises_the_limits(server):
         pytest.skip(f"the hard limit is {hard}: no room to raise a soft limit")
     code = f"""
 import resource, runpy, sys, types
+import atom.entrypoints.openai
 resource.setrlimit(resource.RLIMIT_MEMLOCK, ({low}, {hard}))
 sys.modules["atomesh_runner"] = types.ModuleType("atomesh_runner")
 sys.argv = ["server", "--help"]
 try:
-    runpy.run_module({server!r}, run_name="__main__")
+    {start}
 except SystemExit:
     assert resource.getrlimit(resource.RLIMIT_MEMLOCK) == ({hard}, {hard})
 else:

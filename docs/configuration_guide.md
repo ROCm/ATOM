@@ -501,12 +501,12 @@ anything else (including unset) as `False`, unless noted otherwise.
 
 ## Process limits the server raises
 
-The OpenAI API server and ATOMesh, however they are started, raise two soft limits before they spawn the engine processes, which inherit them:
+The Python entry points of the OpenAI API server and of ATOMesh raise two soft limits before the server spawns the engine processes, which inherit them:
 
 - `RLIMIT_NOFILE`, to 65535 or the hard limit, whichever is lower, for many concurrent connections (`set_ulimit`).
 - `RLIMIT_MEMLOCK`, to the hard limit, for RDMA registration of the KV pool (`raise_memlock_limit`). It holds for the whole process, not for RDMA alone. DeepSeek-V4.1's Engram tables, which are `mlock`ed while they are registered, are then locked too where the soft limit had refused it (a warning and possible queue stalls under host memory pressure). To cap locked memory, set the hard limit (`--ulimit memlock=<soft>:<hard>`) in a container without `CAP_IPC_LOCK`: a process that has it is not held to the limit.
 
-The diffusion server raises neither, and an engine built in-process (`LLMEngine`, the offline examples) keeps the limits of the process that builds it.
+The `atomesh` binary and the diffusion server raise neither, and an engine built in-process (`LLMEngine`, the offline examples) keeps the limits of the process that builds it.
 
 ## Decision tree — choosing a compilation level
 
