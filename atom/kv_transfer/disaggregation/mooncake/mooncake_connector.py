@@ -2792,7 +2792,7 @@ class MooncakeConnector(KVConnectorBase):
                         self._release_targets[req_id] = (
                             remote_addr,
                             meta.transfer_id,
-                            self.tp_size,
+                            self._release_quorum(meta),
                         )
                 write_requests.append(
                     (
@@ -2831,6 +2831,11 @@ class MooncakeConnector(KVConnectorBase):
         )
         return make_zmq_path("tcp", meta.remote_host, remote_port)
 
+    def _release_quorum(self, meta: ReqMeta) -> int:
+        """How many decode ranks release to the producer rank this one releases
+        to (`_producer_addr`): what that rank waits for."""
+        return len(range(self.tp_rank % meta.tp_size, self.tp_size, meta.tp_size))
+
     def _release_unallocated_receives(self, releases: dict[ReqId, ReqMeta]) -> None:
         """Let each producer release a receive the scheduler ended before
         allocating it. Nothing is reported failed: the scheduler has finished
@@ -2839,8 +2844,7 @@ class MooncakeConnector(KVConnectorBase):
             try:
                 payload = {
                     "transfer_id": meta.transfer_id,
-                    # The decode ranks one producer rank hears from.
-                    "consumer_tp_size": max(1, self.tp_size // meta.tp_size),
+                    "consumer_tp_size": self._release_quorum(meta),
                 }
                 self._send_on_socket(
                     self._producer_addr(meta, 0), [MSG_RELEASE, msgpack.dumps(payload)]
@@ -3296,9 +3300,11 @@ class MooncakeConnector(KVConnectorBase):
     def _record_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
         """Count a consumer-rank release; free the shared page after all ranks.
 
+        ``consumer_tp_size`` is how many decode ranks release to this rank: the
+        whole decode TP for a TP1 prefill, else its share (``_release_quorum``).
         From a PP prefill's decode ranks, each once it has received the KV from
-        every stage, so ``consumer_tp_size`` releases mean all stage×rank writes
-        for this request are done and stage-0 may reuse the page table. And, with
+        every stage, so that many releases mean all stage×rank writes this rank
+        answers for are done and stage-0 may reuse the page table. And, with
         or without PP, from a decode that ended the request before asking for it
         (``_release_unallocated_receives``), when no write was ever asked for.
         Marks the request in ``done_sending`` for the scheduler.

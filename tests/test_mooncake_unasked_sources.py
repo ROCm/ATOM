@@ -27,11 +27,11 @@ import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 
+from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
 from atom.kv_transfer.disaggregation.mooncake import send_process
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
-    ConnectorMetadata,
     KVConnectorOutput,
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
@@ -90,12 +90,25 @@ def rank(*, producer, pp=(0, 1), tp=(0, 1), cls=mc.MooncakeConnector):
     conn.pp_rank, conn.pp_size = pp
     conn.tp_rank, conn.tp_size = tp
     conn.dp_rank = 0
+    conn._side_channel_port = P_PORT + mc._port_offset(0, *tp, *pp, 1)
     conn._landing = None
     conn._index_staging_pool_size = 0
     conn._write_request_error = None
     conn.sent, conn.served = [], []
     conn._send_on_socket = lambda addr, parts, repeat=1: conn.sent.append((addr, parts))
     conn._execute_transfer = conn.served.append
+    return conn
+
+
+def decode_rank(tp=(0, 1)):
+    """A decode rank with what its write requests name."""
+    conn = rank(producer=False, tp=tp)
+    conn.dcp_rank, conn.dcp_size, conn.dcp_interleave_size = 0, 1, 1
+    conn.local_ip, conn.rpc_port, conn.ib_device = "10.0.0.2", 42000, None
+    conn._notification_port = 42001
+    conn._num_local_layers = 0
+    conn._enqueue_write_requests = lambda requests, fence: None
+    conn._record_write_fence = lambda: None
     return conn
 
 
@@ -113,9 +126,9 @@ class _Stop(Exception):
     """Ends `ask`'s run of the write listener."""
 
 
-def ask(conn, transfer_id):
-    """A write request reaches ``conn``'s write listener, which serves it."""
-    frames = [[b"d", mc.MSG_WRITE_REQUEST, msgpack.dumps(write_request(transfer_id))]]
+def hear(conn, parts):
+    """A decode's message reaches ``conn``'s write listener, which handles it."""
+    frames = [[b"d", *parts]]
 
     class Socket:
         def poll(self, timeout):
@@ -130,10 +143,21 @@ def ask(conn, transfer_id):
     def socket(*args, **kwargs):
         yield Socket()
 
-    conn._side_channel_port = P_PORT
     conn._send_executor = SimpleNamespace(submit=lambda fn, *args: fn(*args))
     with mock.patch.object(mc, "zmq_socket_ctx", socket), pytest.raises(_Stop):
         conn._write_listener()
+
+
+def ask(conn, transfer_id):
+    hear(conn, [mc.MSG_WRITE_REQUEST, msgpack.dumps(write_request(transfer_id))])
+
+
+def deliver(sent, ranks):
+    """What a decode rank sent reaches the prefill rank listening there."""
+    for addr, parts in sent:
+        port = int(addr.removeprefix(f"tcp://{P_HOST}:"))
+        (conn,) = (r for r in ranks if r._side_channel_port == port)
+        hear(conn, parts)
 
 
 def prefilled(sched):
@@ -174,15 +198,18 @@ def received(seq, prompt=range(8), **params):
 
 
 def poll(sched, *ranks):
-    """One idle tick of the prefill: its metadata reaches every rank, and what
-    all of them completed reaches the scheduler."""
+    """One idle tick of the prefill: its metadata, if it holds work, reaches
+    every rank, and what all of them completed reaches the scheduler."""
     meta = sched.kv_connector.build_connector_meta()
-    quorum = PPKVAggregator(len(ranks))
-    done = KVConnectorOutput()
+    stages = {}
     for conn in ranks:
-        conn.start_load_kv(meta)
-    for stage, conn in enumerate(ranks):
-        out = conn.get_finished()
+        if meta.has_work():
+            conn.start_load_kv(meta)
+        stages.setdefault(conn.pp_rank, []).append(conn.get_finished())
+    quorum = PPKVAggregator(len(stages))
+    done = KVConnectorOutput()
+    for stage, outs in stages.items():
+        out = KVOutputAggregator(len(outs)).aggregate(outs)
         done.finished_sending |= out.finished_sending
         out.finished_sending = set()
         merged = quorum.ingest(stage, out)
@@ -214,41 +241,56 @@ def test_a_receive_ended_before_allocation_releases_its_source(clock, how, pp_si
 
     d_rank = rank(producer=False)
     d_rank.start_load_kv(meta)
-    # Stage 0, on the port a write request for it would take.
-    ((addr, parts),) = d_rank.sent
-    port = P_PORT + mc._port_offset(0, 0, 1, 0, pp_size, 1)
-    assert addr == f"tcp://{P_HOST}:{port}" and parts[0] == mc.MSG_RELEASE
     assert not d_rank.failed_recving  # the scheduler has finished the request
     assert not decode.kv_connector.has_pending_work()
 
     # It can beat the metadata that tells the prefill's worker of the handoff.
     ranks = [rank(producer=True, pp=(i, pp_size)) for i in range(pp_size)]
-    release = msgpack.loads(parts[1])
-    ranks[0]._record_release(release["transfer_id"], release["consumer_tp_size"])
+    deliver(d_rank.sent, ranks)
+    assert ranks[0].done_sending == {p_seq.id}
     poll(prefill, *ranks)
     assert not p_seq.block_table and admits_another(prefill)
     assert not ranks[0]._completed_prefills
 
 
-def test_each_rank_of_a_wider_decode_releases_its_share():
-    params = {"transfer_id": 9, "remote_host": P_HOST, "tp_size": 2}
-    meta = mc.MooncakeConnectorMetadata()
-    meta.reqs_to_release = {
-        7: ConnectorMetadata._build_req_meta(
-            7, [], {**params, "remote_handshake_port": P_PORT}
-        )
-    }
-    prefill = [rank(producer=True, tp=(r, 2)) for r in range(2)]
-    for d_tp in range(4):
-        conn = rank(producer=False, tp=(d_tp, 4))
-        conn.start_load_kv(meta)
-        ((addr, parts),) = conn.sent
-        p_rank = d_tp % 2
-        assert addr.endswith(str(P_PORT + mc._port_offset(0, p_rank, 2, 0, 1, 1)))
-        release = msgpack.loads(parts[1])
-        assert not prefill[p_rank].done_sending
-        prefill[p_rank]._record_release(9, release["consumer_tp_size"])
-    assert [p.done_sending for p in prefill] == [{9}, {9}]
+@pytest.mark.parametrize("dropped", [False, True])
+@pytest.mark.parametrize("p_tp, d_tp", [(2, 2), (2, 4), (2, 3), (1, 1), (1, 4)])
+def test_every_decode_rank_releases_to_its_prefill_rank(clock, p_tp, d_tp, dropped):
+    """Each prefill rank hears some of the decode ranks and waits for no more:
+    after a receive from every stage, and for a request the decode dropped."""
+    prefill = engine_scheduler(
+        "kv_producer",
+        tensor_parallel_size=p_tp,
+        pipeline_parallel_size=2,
+        **ONE_STATE_SLOT,
+    )
+    ranks = [
+        rank(producer=True, pp=(stage, 2), tp=(r, p_tp))
+        for stage in range(2)
+        for r in range(p_tp)
+    ]
+    p_seq = prefilled(prefill)
+    poll(prefill, *ranks)
+    decode = engine_scheduler("kv_consumer", tensor_parallel_size=d_tp)
+    d_seq = received(p_seq)
+    decode.add(d_seq)
+    if dropped:
+        assert decode.abort_request(d_seq.id)
+    batch, _ = decode.schedule()
+    for r in range(d_tp):
+        # Not before the last decode rank has all of it.
+        assert not all(conn.done_sending for conn in ranks[:p_tp])
+        d_rank = decode_rank(tp=(r, d_tp))
+        d_rank.start_load_kv(batch.connector_meta_output)
+        if not dropped:
+            nonce = d_rank._pending_recv_nonce[d_seq.id]
+            for stage in range(2):
+                assert not d_rank.sent
+                d_rank._record_write_done(d_seq.id, stage, r % p_tp, nonce)
+            assert d_rank.done_recving == {d_seq.id}
+        deliver(d_rank.sent, ranks)
+    poll(prefill, *ranks)
+    assert not p_seq.block_table and admits_another(prefill)
 
 
 def test_an_allocated_receive_is_not_released(clock, prefill):
