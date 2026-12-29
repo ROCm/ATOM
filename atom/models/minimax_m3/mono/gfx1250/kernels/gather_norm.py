@@ -18,7 +18,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_load,
-    buffer_store,
     create_buffer_resource_from_addr,
 )
 from flydsl.expr import const_expr, range_constexpr
@@ -26,11 +25,19 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from . import norm_math as M
-from .lanes import BLOCK, _bf_hi, _bf_lo, _f2bf2, _mxfp8
+from .lanes import (
+    BLOCK,
+    _add_bf16x2,
+    _bf16x2,
+    _bf_pair,
+    _high_mask,
+    _pair,
+    _twice_plus_bf16x2,
+)
 
 HIDDEN = M.HIDDEN
 #: Workgroups of a launch at most: each takes every ``MAX_BLOCKS``-th token. As many as the compute units of an
-#: MI455X hold at once: at 16384 tokens 768 of them take 123 us, 1024 take 138, 2048 take 129.
+#: MI455X hold at once: at 16384 tokens 768 of them take 108 us, 512 take 115, 1024 take 130.
 MAX_BLOCKS = 768
 TOPK = 4
 
@@ -41,6 +48,7 @@ def make_gather_norm(*, max_rows: int, scale: float):
     row_b, map_b = max_rows * row_bytes, max_rows * TOPK * 4
     bits = struct.unpack("<I", struct.pack("<f", float(scale)))[0]
     kname = f"m3_moe_gather_norm_s{bits:08x}"
+    doubled = float(scale) == 2.0  # MiniMax-M3's
 
     @flyc.kernel(name=kname, known_block_size=[BLOCK, 1, 1])
     def gather_norm(
@@ -70,74 +78,56 @@ def make_gather_norm(*, max_rows: int, scale: float):
             a_qs, num_records_bytes=max_rows * (HIDDEN // 32)
         )
         lds = M.words()
-        lane, wave, packs = M.place(fx.Int32(fx.thread_idx.x))
+        tid = fx.Int32(fx.thread_idx.x)
+        lane, wave, packs = M.place(tid)
         gain = M.gains(rs_w, packs)
         eps_pair = M.split(eps)
+        high = _high_mask()
+        zero = Vec.filled(2, 0.0, fx.Float32)
+
+        def four(rs, t):
+            """A token's four entries of a table, in scalar registers."""
+            at = t * fx.Int32(TOPK)
+            return Vec(buffer_load(rs, at, vec_width=4, dtype=T.i32, is_scalar=True))
+
+        def routed(row):
+            live = row >= fx.Int32(0)
+            # A dropped route reads zeros: a descriptor of no bytes.
+            rs_row = create_buffer_resource_from_addr(
+                a_rows + fx.Int64(live.select(row, fx.Int32(0))) * fx.Int64(row_bytes),
+                num_records_bytes=live.select(fx.Int32(row_bytes), fx.Int32(0)),
+            )
+            return M.load_row(rs_row, fx.Int32(0), packs)
 
         t = fx.Int32(fx.block_idx.x)
         while t < n:
-            rows = Vec(buffer_load(rs_map, t * fx.Int32(4), vec_width=4, dtype=T.i32))
-            gw = Vec(
-                buffer_load(rs_gw, t * fx.Int32(4), vec_width=4, dtype=T.i32)
-            ).bitcast(fx.Float32)
-            offs = [
-                (t * fx.Int32(HIDDEN // 8) + packs[j]) * fx.Int32(4)
-                for j in range_constexpr(M.PACKS)
-            ]
-            adds, ress = [], []
-            for j in range_constexpr(M.PACKS):
-                ress.append(Vec(buffer_load(rs_res, offs[j], vec_width=4, dtype=T.i32)))
-                adds.append(Vec(buffer_load(rs_add, offs[j], vec_width=4, dtype=T.i32)))
-            routed = []
-            for k in range_constexpr(TOPK):
-                row = fx.Int32(rows[k])
-                live = row >= fx.Int32(0)
-                # A dropped route reads zeros: a descriptor of no bytes.
-                rs_row = create_buffer_resource_from_addr(
-                    a_rows
-                    + fx.Int64(live.select(row, fx.Int32(0))) * fx.Int64(row_bytes),
-                    num_records_bytes=live.select(fx.Int32(row_bytes), fx.Int32(0)),
-                )
-                routed.append(
-                    [
-                        Vec(
-                            buffer_load(
-                                rs_row,
-                                packs[j] * fx.Int32(4),
-                                vec_width=4,
-                                dtype=T.i32,
-                            )
-                        )
-                        for j in range_constexpr(M.PACKS)
-                    ]
-                )
+            rows, gw = four(rs_map, t), four(rs_gw, t).bitcast(fx.Float32)
+            at = t * fx.Int32(row_bytes)
+            ress, adds = M.load_row(rs_res, at, packs), M.load_row(rs_add, at, packs)
+            r = [routed(fx.Int32(rows[k])) for k in range_constexpr(TOPK)]
+            w = [_pair(gw[k], gw[k]) for k in range_constexpr(TOPK)]
             s = []
             for j in range_constexpr(M.PACKS):
-                lo_ = [fx.Float32(0.0) for _ in range_constexpr(4)]
-                hi_ = [fx.Float32(0.0) for _ in range_constexpr(4)]
-                for k in range_constexpr(TOPK):
-                    wk = fx.Float32(gw[k])
-                    for c in range_constexpr(4):
-                        v = fx.Int32(routed[k][j][c])
-                        lo_[c] = lo_[c] + wk * _bf_lo(v)
-                        hi_[c] = hi_[c] + wk * _bf_hi(v)
                 out = []
                 for c in range_constexpr(4):
-                    o = _f2bf2(lo_[c], hi_[c])
-                    if const_expr(float(scale) != 1.0):
-                        o = _f2bf2(
-                            _bf_lo(o) * fx.Float32(float(scale)),
-                            _bf_hi(o) * fx.Float32(float(scale)),
-                        )
-                    a = fx.Int32(adds[j][c])
-                    out.append(_f2bf2(_bf_lo(o) + _bf_lo(a), _bf_hi(o) + _bf_hi(a)))
+                    # 0 + w * r is one instruction, and +0 where the product is -0
+                    v = fx.math.fma(w[0], _bf_pair(fx.Int32(r[0][j][c]), high), zero)
+                    for k in range_constexpr(1, TOPK):
+                        v = v + w[k] * _bf_pair(fx.Int32(r[k][j][c]), high)
+                    o, a = _bf16x2(v), fx.Int32(adds[j][c])
+                    if const_expr(doubled):
+                        o = _twice_plus_bf16x2(o, a)
+                    else:
+                        if const_expr(float(scale) != 1.0):
+                            by = Vec.filled(2, float(scale), fx.Float32)
+                            o = _bf16x2(_bf_pair(o, high) * by)
+                        o = _add_bf16x2(o, a)
+                    out.append(o)
                 sj, ro = M.add_residual(out, ress[j])
                 s.append(sj)
-                buffer_store(ro.ir_value(), rs_ro, offs[j])
+                M.store_pack(rs_ro, at, packs[j], ro)
             y = M.normed(s, gain, lane, wave, lds, aiter=False, eps=eps_pair)
-            for j in range_constexpr(M.PACKS):
-                q, code, _ = _mxfp8([fx.Int32(y[j][c]) for c in range_constexpr(4)])
-                M.store_mx(rs_q, rs_qs, t, packs[j], lane, q, code, 8)
+            M.store_mx(rs_q, rs_qs, t, tid, y, M.group_tops(y, high), "fp8")
             t = t + blocks
 
     @flyc.jit

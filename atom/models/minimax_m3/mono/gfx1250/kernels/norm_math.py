@@ -36,11 +36,19 @@ from atom.mono.device.ops import traced
 from .lanes import (
     BLOCK,
     WAVE,
+    _add_bf16x2,
+    _bf16x2,
     _bf_hi,
     _bf_lo,
-    _f2bf2,
     _fabs,
+    _fp4_scale,
+    _fp8_scale,
+    _group_tops,
     _lds_barrier,
+    _pair,
+    _scaled,
+    _sum_f32x2,
+    _top,
 )
 
 HIDDEN = 6144
@@ -55,6 +63,9 @@ LDS_WORDS = HIDDEN // 32
 # rest.
 _NEAR = -((0x8000 - 9) << 16)
 _UNSURE = 2.0**-40
+# 1 / 6144 as an fp32 rounded down and what that lacks: ``fma(x, _PART, x * _REST)`` is the fp32 ``x / 6144`` of every
+# ``x`` from 2^-100 up, infinity and NaN too. A smaller sum is nothing next to ``eps``.
+_PART, _REST = float.fromhex("0x1.555554p-13"), float.fromhex("0x1.555556p-37")
 
 
 def _f32(name, *args):
@@ -83,6 +94,11 @@ def _here(v):
     return fx.Float32(
         _llvm.inline_asm(T.f32, [v.ir_value()], "", "=v,0", has_side_effects=True)
     )
+
+
+def _first(v):
+    """``v``, which all lanes of the wave hold, in a scalar register: what is made of it takes scalar instructions."""
+    return _f32("llvm.amdgcn.readfirstlane.f32", v)
 
 
 def _xor(v, k):
@@ -177,6 +193,11 @@ def aiter_total(v, lane):
 # ---- the root and the row
 
 
+def _mean(sq):
+    """``sq / 6144``, rounded once."""
+    return _fma(sq, fx.Float32(_PART), sq * fx.Float32(_REST))
+
+
 def split(eps):
     """The fp64 ``eps`` with its two fp32 halves: what ``normed`` takes for the Triton norm."""
     hi = eps.to(fx.Float32)
@@ -187,7 +208,7 @@ def root_pair(sq, eps):
     """``1 / sqrt(sq / 6144 + eps)`` as two fp32 whose sum is within 2^-45 of it, the first the nearest fp32: a Newton
     step in pairs behind ``v_rsq_f32``."""
     _, e_hi, e_lo = eps
-    mean = sq / fx.Float32(float(HIDDEN))
+    mean = _mean(sq)
     v = mean + e_hi
     b = v - mean
     v_lo = ((mean - (v - b)) + (e_hi - b)) + e_lo
@@ -205,7 +226,7 @@ def root_pair(sq, eps):
 
 def root_fp64(sq, eps):
     """The Triton norm's reciprocal root of the square sum ``sq``, instruction for instruction."""
-    v = fx.Float64(sq / fx.Float32(float(HIDDEN))) + eps
+    v = fx.Float64(_mean(sq)) + eps
     y = _f64("llvm.amdgcn.rsq.f64", v)
     e = _f64("llvm.fma.f64", y * (-v), y, fx.Float64(1.0))
     r = _f64(
@@ -276,20 +297,25 @@ def _where(rare, common, value):
     return out
 
 
+def _row(words, values):
+    """Eight bf16 (four dwords) and, as a fifth, the largest magnitude of ``values``: their fp32, rounded or not."""
+    top = _top(values).bitcast(fx.Int32)
+    return Vec.from_elements([*(fx.Int32(words[c]) for c in range(4)), top], fx.Int32)
+
+
 def scaled_fp64(s, gain, r, r_lo, root):
-    """``bf16(fp64(s) * R * fp64(gain))`` of the eight columns ``s``: four dwords. ``r + r_lo`` is ``root_pair``;
+    """``bf16(fp64(s) * R * fp64(gain))`` of the eight columns ``s``: ``_row``. ``r + r_lo`` is ``root_pair``;
     ``root()`` makes the fp64 ``R``."""
     q = [(a * r) * g for a, g in zip(s, gain, strict=True)]
     near = [(v.bitcast(fx.Int32) + fx.Int32(4)) << fx.Int32(16) for v in q]
     lowest = near[0]
     for n in near[1:]:
         lowest = (n < lowest).select(n, lowest)
-    common = _round(q)
+    common = _row(_round(q), q)
 
     def dwords(b):
-        return Vec.from_elements(
-            [_pack(b[2 * c], b[2 * c + 1]) for c in range(4)], fx.Int32
-        )
+        words = [_pack(b[2 * c], b[2 * c + 1]) for c in range(4)]
+        return _row(words, [_bf_hi(v) for v in b])
 
     def by_pair():
         b, unsure = [], fx.Int32(0)
@@ -314,29 +340,20 @@ def scaled_fp64(s, gain, r, r_lo, root):
 
 def _round(q):
     """The bf16 of eight fp32, nearest even: four dwords."""
-    return Vec.from_elements(
-        [
-            Vec(
-                Vec.from_elements([q[2 * c], q[2 * c + 1]], fx.Float32)
-                .to(fx.BFloat16)
-                .bitcast(fx.Int32)
-            )[0]
-            for c in range(4)
-        ],
-        fx.Int32,
-    )
+    return [_bf16x2(_pair(q[2 * c], q[2 * c + 1])) for c in range(4)]
 
 
 def scaled_fp32(s, gain, r):
-    """``bf16((s * r) * gain)`` of the eight columns ``s``: four dwords."""
-    return _round([(a * r) * g for a, g in zip(s, gain, strict=True)])
+    """``bf16((s * r) * gain)`` of the eight columns ``s``: ``_row``."""
+    q = [(a * r) * g for a, g in zip(s, gain, strict=True)]
+    return _row(_round(q), q)
 
 
 @traced  # its ``if`` over the lane lowers to scf.if as in a kernel body
 def normed(s, gain, lane, wave, lds, *, aiter, eps, columns=None):
-    """The normalised bf16 of the lane's packs (four dwords each). ``s``: their fp32 sums ``x + residual``, ``gain``:
-    their ``w + 1``. aiter's norm (``eps`` fp32, ``columns`` as of ``root_fp32``) or the Triton one (``eps`` of
-    ``split``). ``lds``: the workgroup's ``LDS_WORDS`` fp32, free again when it returns.
+    """The normalised bf16 of the lane's packs, each a ``_row``. ``s``: their fp32 sums ``x + residual``, ``gain``: their
+    ``w + 1``. aiter's norm (``eps`` fp32, ``columns`` as of ``root_fp32``) or the Triton one (``eps`` of ``split``).
+    ``lds``: the workgroup's ``LDS_WORDS`` fp32, free again when it returns.
     """
     out = []
     if const_expr(aiter):
@@ -347,7 +364,7 @@ def normed(s, gain, lane, wave, lds, *, aiter, eps, columns=None):
         at = (lane & fx.Int32(7)) * fx.Int32(4)
         at = (at < fx.Int32(24)).select(at, fx.Int32(0))
         words = [fx.Float32(lds[at + fx.Int32(i)]) for i in range_constexpr(4)]
-        sq = aiter_total(words, lane)
+        sq = _first(aiter_total(words, lane))
         _lds_barrier()  # every wave has read the sums before the next row writes them
         root = root_fp32(sq, eps, columns)
         for j in range_constexpr(PACKS):
@@ -362,7 +379,7 @@ def normed(s, gain, lane, wave, lds, *, aiter, eps, columns=None):
         near = [fx.Float32(lds[at + fx.Int32(i)]) for i in range_constexpr(4)]
         far = (lane < fx.Int32(16)).select(at + fx.Int32(8), fx.Int32(8))
         far = [fx.Float32(lds[far + fx.Int32(i)]) for i in range_constexpr(4)]
-        sq = triton_total(near, far, lane)
+        sq = _first(triton_total(near, far, lane))
         _lds_barrier()
         r, r_lo = root_pair(sq, eps)
 
@@ -407,29 +424,58 @@ def gains(rs_w, packs):
     return out
 
 
+def load_row(rs, at, packs):
+    """The lane's packs (four dwords each) of the row ``at`` bytes into a buffer."""
+    return [
+        Vec(
+            buffer_load(rs, p * fx.Int32(4), vec_width=4, dtype=T.i32, soffset_bytes=at)
+        )
+        for p in packs
+    ]
+
+
+def store_pack(rs, at, pack, words):
+    buffer_store(words.ir_value(), rs, pack * fx.Int32(4), soffset_bytes=at)
+
+
 def add_residual(x, r):
     """``fp32(x) + fp32(r)`` of eight bf16 (four dwords each): the eight sums, and their bf16 (four dwords)."""
     s, out = [], []
     for c in range(4):
         a, b = fx.Int32(x[c]), fx.Int32(r[c])
-        lo, hi = _bf_lo(a) + _bf_lo(b), _bf_hi(a) + _bf_hi(b)
-        s += [lo, hi]
-        out.append(_f2bf2(lo, hi))
+        s += _sum_f32x2(a, b)
+        out.append(_add_bf16x2(a, b))
     return s, Vec.from_elements(out, fx.Int32)
 
 
-def store_mx(rs_data, rs_scale, t, pack, lane, data, code, width):
-    """Row ``t``'s ``pack`` as MX codes (``width`` bytes) and, from its group's first lane, the group's scale."""
+def store_mx(rs_data, rs_scale, t, tid, rows, tops, to):
+    """Row ``t``, the lane's packs of it ``normed``'s ``rows``, as group-32 MX codes (``to``: "fp8", "fp4") with their
+    E8M0 scales. ``tops``: ``group_tops``. A lane has its three groups' scales and stores one: lane ``j`` of the four
+    lanes of a group that of pack ``j``."""
+    fp8 = to == "fp8"
+    width = 8 if fp8 else 4  # bytes a pack
+    scales = [(_fp8_scale if fp8 else _fp4_scale)(top) for top in tops]
+    for j in range(PACKS):
+        buffer_store(
+            _scaled([fx.Int32(rows[j][c]) for c in range(4)], scales[j], to).ir_value(),
+            rs_data,
+            (tid + fx.Int32(j * BLOCK)) * fx.Int32(width),
+            soffset_bytes=t * fx.Int32(HIDDEN // 8 * width),
+            offset_is_bytes=True,
+        )
+    j = tid & fx.Int32(3)
+    mine = (j == fx.Int32(1)).select(scales[1], scales[0])
+    mine = (j == fx.Int32(2)).select(scales[2], mine)
+    at = (tid >> fx.Int32(2)) + j * fx.Int32(BLOCK // 4)
     buffer_store(
-        data.ir_value(),
-        rs_data,
-        t * fx.Int32(HIDDEN // 8 * width) + pack * fx.Int32(width),
-        offset_is_bytes=True,
-    )
-    buffer_store(
-        code.to(fx.Int8).ir_value(),
+        (mine >> fx.Int32(23)).to(fx.Int8).ir_value(),
         rs_scale,
-        t * fx.Int32(HIDDEN // 32) + pack // fx.Int32(4),
-        mask=(lane % fx.Int32(4)) == fx.Int32(0),
+        (j < fx.Int32(PACKS)).select(at, fx.Int32(0x7FFFFFFF)),
+        soffset_bytes=t * fx.Int32(HIDDEN // 32),
         offset_is_bytes=True,
     )
+
+
+def group_tops(rows, high):
+    """The largest magnitude of each pack's MX group, from ``normed``'s ``rows``; ``high``: ``_high_mask``."""
+    return _group_tops([fx.Int32(r[4]).bitcast(fx.Float32) for r in rows], high)

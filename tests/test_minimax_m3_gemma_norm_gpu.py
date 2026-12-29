@@ -89,6 +89,46 @@ def test_writes_the_triton_norms_bytes(n, spread):
     assert_same(ours("triton", x, res, w), triton_norm(x, res, w))
 
 
+def test_zeros_subnormals_and_huge_values():
+    """The Triton norm's bytes where a value, a sum of squares or a whole row is at an end of the range."""
+    x, res, w = make_case(14, seed=3)
+    small = torch.randint(-300, 300, (4, H), device="cuda").float() * 2.0**-133
+    x[0] = res[0] = 0.0
+    x[1] = res[1] = -0.0
+    x[2], res[2] = 0.0, -0.0
+    x[3:6], res[3:6] = small[:3].bfloat16(), 0.0
+    res[4] = small[3].bfloat16()
+    x[6, 32:64] = res[6, 32:64] = 0.0
+    x[6, 40] = 2.0**-133  # the one value of a group
+    x[7, :] = res[7, :] = 0.0
+    x[7, 9] = -1e-39
+    for i, by in enumerate((1e17, 1e19, 1e-20, 1e-30), start=8):
+        x[i] *= by
+        res[i] *= by
+    x[12, 100], res[13, 200] = 3.3e38, -3.3e38
+    assert_same(ours("triton", x, res, w), triton_norm(x, res, w))
+
+
+@pytest.mark.parametrize("kind", ["triton", "aiter"])
+def test_a_nan_or_an_infinity_stays_in_its_row(kind):
+    """A NaN in either input makes every code of its row NaN. An infinity makes the root 0: NaN where it was, zeros
+    elsewhere. A group with a NaN has the scale code 0. The rows around are as without it.
+    """
+    x, res, w = make_case(9, seed=4)
+    want = ours(kind, x, res, w)
+    x[1, 70], res[2, 70] = float("nan"), float("nan")
+    x[4, 70], res[5, 70] = float("inf"), float("-inf")
+    got = ours(kind, x, res, w)
+    clean = [0, 3, 6, 7, 8]
+    assert_same([t[clean] for t in got], [t[clean] for t in want])
+    codes, scales = u8(got[0]), u8(got[1])
+    assert ((codes[1:3] & 0x7F) == 0x7F).all() and (scales[1:3] == 0).all()
+    at = torch.arange(H, device="cuda") == 70
+    assert (((codes[4:6] & 0x7F) == 0x7F) == at).all()
+    assert (codes[4:6][:, ~at] & 0x7F == 0).all()
+    assert ((scales[4:6] == 0) == (torch.arange(H // 32, device="cuda") == 2)).all()
+
+
 @pytest.mark.parametrize("spread", [0, 40])
 @pytest.mark.parametrize("n", [1, 7, 64, 1537, 4096, 16384])
 def test_writes_aiters_bytes(n, spread):

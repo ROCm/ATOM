@@ -71,6 +71,28 @@ def test_same_bytes_as_two_launches(n, scale, dropped):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
+@pytest.mark.parametrize("scale", [1.0, 2.0, 2.5])
+def test_same_bytes_off_the_common_path(scale):
+    """NaN, infinities, zeros of either sign and subnormals, in a routed row, the addend or the residual of a token."""
+    case = make_case(19, dropped=False, seed=3)
+    (rows,), of, _, shared, res, _ = case
+    odd = (float("nan"), float("inf"), float("-inf"), 1e-39, -0.0)
+    for i, v in enumerate(odd):
+        rows[of[i, i % 4].long(), 50 * i] = v
+        shared[5 + i, 50 * i] = v
+        res[10 + i, 50 * i] = v
+    g = torch.Generator(device="cuda").manual_seed(0)
+    small = torch.randint(-9, 9, (8, H), generator=g, device="cuda").float() * 2.0**-133
+    rows[of[15].long()], shared[15], res[15] = -0.0, -0.0, -0.0
+    rows[of[16].long()], shared[16], res[16] = small[:4].bfloat16(), 0.0, 0.0
+    rows[of[17].long()], shared[17] = small[4:].bfloat16(), small[0].bfloat16()
+    two, _ = norm_of_deferred(case, scale, addend=True, fused=False)
+    one, unwritten = norm_of_deferred(case, scale, addend=True, fused=True)
+    assert unwritten
+    for a, b in zip(one, two):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
 def test_without_a_shared_expert_the_gather_reduce_runs():
     case = make_case(300, dropped=False)
     two, _ = norm_of_deferred(case, 1.0, addend=False, fused=False)
