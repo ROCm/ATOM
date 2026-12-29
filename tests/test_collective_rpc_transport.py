@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The generic collective-RPC transport in ``AsyncIOProc``.
 
@@ -17,6 +18,7 @@ So these tests assert that the generic path *always answers*, and that the
 pre-existing non-payload path is left bit-for-bit alone.
 """
 
+import logging
 import pickle
 import queue
 import sys
@@ -35,6 +37,7 @@ from atom.model_engine.collective_rpc import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiter_stub import stubbed_aiter
+from wait_helpers import WAIT_S, wait_until
 
 with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
@@ -47,6 +50,32 @@ with stubbed_aiter():
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_rpc_args_are_formatted_only_for_debug(monkeypatch, caplog, debug):
+    rendered = []
+
+    class Payload:
+        def __repr__(self):
+            rendered.append(True)
+            return "large payload"
+
+    payload = Payload()
+    log = logging.getLogger("atom.test.rpc_args")
+    caplog.set_level(logging.DEBUG if debug else logging.INFO, logger=log.name)
+    monkeypatch.setattr(async_proc_module, "logger", log)
+    sent = []
+    mgr = object.__new__(AsyncIOProcManager)
+    mgr.label = "test"
+    mgr._block_table_encoder = SimpleNamespace(encode_rpc=lambda name, args: args)
+    mgr.rpc_broadcast_mq = SimpleNamespace(enqueue=sent.append)
+    mgr.call_func("process_kvconnector_output", payload)
+    assert sent == [("process_kvconnector_output", payload)]
+    assert rendered == ([True] if debug else [])
+    expected = "test: call_func process_kvconnector_output (large payload,)"
+    messages = [r.getMessage() for r in caplog.records if r.name == log.name]
+    assert messages == ([expected] if debug else [])
 
 
 def test_worker_death_reports_failure_before_blocking_cleanup(monkeypatch):
@@ -110,6 +139,23 @@ class _Runner:
         raise ValueError("boom")
 
 
+class _Sent:
+    """Stand-in for a worker's ``PushSender``: what it sent, in order, through
+    the pickle a real send takes (a multipart's body frame for an RPC reply)."""
+
+    def __init__(self):
+        self.sent = []
+
+    def send(self, result):
+        self.sent.append(pickle.loads(pickle.dumps(result)))
+
+    def send_multipart(self, frames):
+        request_id, body = frames
+        reply = pickle.loads(body)
+        assert request_id == reply.request_id.encode("utf-8")
+        self.sent.append(reply)
+
+
 class _Barrier:
     def __init__(self):
         self.waits = 0
@@ -118,12 +164,10 @@ class _Barrier:
         self.waits += 1
 
 
-def _proc(
-    rank: int = 0, *, runners=None, barrier=None, primary_out=True, rpc_channel=True
-):
+def _proc(rank: int = 0, *, runners=None, barrier=None, primary_out=True):
     """An ``AsyncIOProc`` with only the attributes the dispatch path reads.
 
-    ``__init__`` spawns threads and then calls ``busy_loop`` forever, so it
+    ``__init__`` builds the runner and then calls ``busy_loop`` forever, so it
     cannot be used here; the dispatch logic is what is under test.
     """
     proc = object.__new__(AsyncIOProc)
@@ -131,18 +175,10 @@ def _proc(
     proc.rank = rank
     proc.runners = [_Runner()] if runners is None else runners
     proc.all_ranks_barrier = barrier
-    proc.io_addrs = (None, "ipc:///tmp/fake" if primary_out else None)
-    proc.io_queues = (queue.Queue(), queue.Queue())
-    proc.kv_queue = None
-    proc.rpc_queue = queue.Queue() if rpc_channel else None
+    proc.primary_output = _Sent() if primary_out else None
+    proc.kv_output = None
+    proc.rpc_output = _Sent()
     return proc
-
-
-def _drain(q):
-    out = []
-    while not q.empty():
-        out.append(q.get_nowait())
-    return out
 
 
 def _drive(proc, calls):
@@ -155,8 +191,9 @@ def _drive(proc, calls):
     it = iter(script)
     proc.get_func = lambda: next(it)
     proc.busy_loop()
-    rpc = _drain(proc.rpc_queue) if proc.rpc_queue is not None else []
-    return _drain(proc.io_queues[1]), rpc
+    rpc = proc.rpc_output.sent
+    primary = proc.primary_output.sent if proc.primary_output is not None else []
+    return primary, rpc
 
 
 # ── the three hangs ────────────────────────────────────────────────────────
@@ -241,9 +278,9 @@ def test_aborting_the_real_barrier_releases_a_blocked_party():
 
     waiter = threading.Thread(target=party, daemon=True)
     waiter.start()
-    time.sleep(0.2)  # let it block; an abort before the wait also raises
+    wait_until(lambda: barrier.n_waiting == 1, "the party blocked in the barrier")
     barrier.abort()
-    waiter.join(timeout=5)
+    waiter.join(timeout=WAIT_S)
 
     assert raised == [True]
     assert barrier.broken
@@ -356,16 +393,6 @@ def test_args_and_kwargs_both_reach_the_target():
     # Through busy_loop, which is what unpacks the payload.
     _, rpc = _drive(_proc(), [("returns_value", [payload])])
     assert rpc[0].value == 42
-
-
-def test_without_a_dedicated_channel_it_falls_back_rather_than_discards():
-    """A manager that predates the per-rank channel still gets its reply."""
-    proc = _proc(rpc_channel=False)
-    primary, rpc = _drive(
-        proc, [("returns_value", [RpcPayload("r5b", args=(2,), kwargs={"b": 3})])]
-    )
-    assert rpc == []
-    assert [r.value for r in primary] == [5]
 
 
 def test_kwargs_default_to_empty_when_omitted():
@@ -698,7 +725,9 @@ def test_concurrent_callers_each_get_their_own_replies():
     results = {}
 
     def call(tag):
-        results[tag] = mgr.collective_rpc("m", RpcPayload(request_id=tag), timeout=5)
+        results[tag] = mgr.collective_rpc(
+            "m", RpcPayload(request_id=tag), timeout=WAIT_S
+        )
 
     callers = [threading.Thread(target=call, args=(tag,)) for tag in "abc"]
     for caller in callers:
@@ -908,9 +937,8 @@ def test_a_reply_that_arrived_is_taken_even_after_the_deadline():
     spend all of it before the next rank's turn. That rank answered meanwhile,
     and with no time left the poll still takes what is already queued."""
     mgr = _mgr(2)
-    threading.Timer(
-        0.05, _reply, args=(mgr, 1, "r1"), kwargs={"value": "answered"}
-    ).start()
+    # Queued before rank 0's turn, which then spends the whole deadline.
+    _reply(mgr, 1, "r1", value="answered")
 
     results = mgr.collective_rpc("m", RpcPayload("r1"), timeout=0.3)
 
@@ -1061,7 +1089,7 @@ def test_rpc_output_addr_is_keyword_only_on_the_worker():
     sig = inspect.signature(AsyncIOProc.__init__)
     param = sig.parameters["rpc_output_addr"]
     assert param.kind is inspect.Parameter.KEYWORD_ONLY
-    assert param.default is None
+    assert param.default is inspect.Parameter.empty  # every spawner passes it
 
     # And it must sit after *args, or it would shift the positional contract.
     names = list(sig.parameters)
@@ -1069,3 +1097,16 @@ def test_rpc_output_addr_is_keyword_only_on_the_worker():
         n for n, p in sig.parameters.items() if p.kind is p.VAR_POSITIONAL
     )
     assert names.index("rpc_output_addr") > names.index(var_positional)
+
+
+def test_a_rank_that_gave_no_answer_is_told_apart_from_one_that_answered_an_error():
+    """A caller that must know whether a rank is stuck (a recapture: its engine is
+    wedged) or failed and returned reads `unanswered`, not the error's text."""
+    mgr = _mgr(3, procs=[_Alive(), _Dead(), _Alive()])
+    _reply(mgr, 2, "u1", error="RuntimeError: the capture failed")
+
+    results = mgr.collective_rpc("m", RpcPayload("u1"), timeout=0.3)
+
+    assert "timed out" in results[0].error and results[0].unanswered
+    assert "died" in results[1].error and results[1].unanswered
+    assert "the capture failed" in results[2].error and not results[2].unanswered

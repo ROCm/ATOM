@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """An ``ATOM_MONO_DEBUG`` step's report: the mailbox waits that gave up
 (``atom.mono.device.sync._spin_bounded`` records, one a CTA) and the ranks the
 step fence gave up on (``StepMailboxes.missing_ranks``). Synchronizes: eager only."""
@@ -9,7 +10,7 @@ import zlib
 import torch
 
 from atom.mono.plan.execution import BLOCKS
-from atom.mono.plan.layout import DIAG_WORDS
+from atom.mono.plan.layout import DIAG_WORDS, EPOCH_MASK, STATIC_TAG_BITS
 
 DIAG_BYTES = BLOCKS * DIAG_WORDS * 4
 
@@ -39,9 +40,12 @@ def given_up_waits(diag: torch.Tensor, name_of) -> list[str]:
     records = diag.view(torch.int32).view(BLOCKS, DIAG_WORDS)
     records = records[records[:, 0] != 0].tolist()
     t0 = min((r[6] for r in records), default=0)
+    # a record's tag is the static one (``Mailbox.static_tag``); a seen tag
+    # carries the epoch of the step that wrote it past STATIC_TAG_BITS
+    static = (1 << STATIC_TAG_BITS) - 1
     return [
         f"+{(at - t0) / 100:.0f} us CTA {cta}: {name_of(rid)} pair {idx} waited for"
-        f" tag {tag}, saw {seen}"
+        f" tag {tag}, saw {seen & static} (epoch {(seen >> STATIC_TAG_BITS) & EPOCH_MASK})"
         for _, rid, idx, tag, seen, cta, at, _ in sorted(records, key=lambda r: r[6])
     ]
 

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 as vLLM's DSpark speculator needs it.
 
 ATOM's own drafter reads a target's auxiliary hidden states through forward
 hooks the drafter installs, writing into buffers it owns
-(`set_aux_hidden_state_rows`). vLLM's does not: it unpacks them from the
+(`Drafter.arm_aux_capture`). vLLM's does not: it unpacks them from the
 forward's return value -- `hidden_states, aux_hidden_states = model_output` --
 and asks the target which layers to tap through `get_eagle3_aux_hidden_state_layers`.
 
@@ -132,7 +134,7 @@ class DeepseekV41RuntimeModelVllm(DeepseekV41RuntimeModel):
                 image_mask=image_mask,
             )
             if spec.layer_id + 1 in self.aux_hidden_state_layers:
-                aux_hidden_states.append(state.settle().residual.mean(dim=-2))
+                aux_hidden_states.append(state.stream_mean())
         hidden = state.collapse()
         if aux_hidden_states:
             self._aux_hidden_states = aux_hidden_states

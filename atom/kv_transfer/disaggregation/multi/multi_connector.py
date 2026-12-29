@@ -57,7 +57,8 @@ from __future__ import annotations
 
 import copy
 import logging
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
@@ -69,6 +70,10 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     connector_metadata_has_work,
 )
+
+if TYPE_CHECKING:
+    from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
+    from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 
 logger = logging.getLogger("atom")
 
@@ -91,6 +96,7 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
         )
 
     offload_subs = []
+    written: dict[str, str] = {}
     for i, sub in enumerate(subs):
         if not isinstance(sub, dict) or "kv_connector" not in sub:
             raise ValueError(
@@ -99,11 +105,14 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
             )
         if sub["kv_connector"] == "multi":
             raise ValueError("multi connector cannot nest another 'multi'")
-        name = KVConnectorFactory.canonical_name(
-            sub["kv_connector"], path=f"kv_transfer_config.connectors[{i}]"
+        name = KVConnectorFactory.backend_name(
+            sub, path=f"kv_transfer_config.connectors[{i}]"
         )
         if KVConnectorFactory.is_offload_backend(name):
             offload_subs.append(name)
+            # Errors name the connector the config wrote, not a backend it
+            # resolved to (`umbp_pool` at share_ratio 0).
+            written[name] = sub["kv_connector"]
     # Before any sub is built: an offload scheduler's `process_completions`
     # rewrites the completion sets it is handed, and no completion names the
     # sub it belongs to, so two offload subs would retire each other's saves
@@ -111,7 +120,7 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
     if len(offload_subs) > 1:
         raise ValueError(
             "multi permits at most one offload sub-connector; got "
-            + ", ".join(offload_subs)
+            + ", ".join(written[name] for name in offload_subs)
         )
     # A P/D consumer (decode instance) with an offload tier: the scheduler
     # keys its handling of a completed receive on the connector being an
@@ -124,16 +133,37 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
         sub["kv_connector"]
         for sub in subs
         if not KVConnectorFactory.is_offload_backend(
-            KVConnectorFactory.canonical_name(sub["kv_connector"])
+            KVConnectorFactory.backend_name(sub)
         )
         and sub.get("kv_role", "kv_producer") != "kv_producer"
     ]
     if offload_subs and consumers:
         raise ValueError(
             "multi does not support a P/D consumer with an offload tier ("
-            + ", ".join(consumers + offload_subs)
+            + ", ".join(consumers + [written[name] for name in offload_subs])
             + "): a received prefill would be prefilled again on the decode "
             "instance. Run the decode instance with the P/D connector alone."
+        )
+    # An offload tier registered with `allows_pd_beside=False`: with the
+    # consumer refused above, a P/D transport beside it is a producer
+    # (prefill instance).
+    solo = [
+        name for name in offload_subs if not KVConnectorFactory.allows_pd_beside(name)
+    ]
+    transports = [
+        sub["kv_connector"]
+        for sub in subs
+        if not KVConnectorFactory.is_offload_backend(
+            KVConnectorFactory.backend_name(sub)
+        )
+    ]
+    if solo and transports:
+        raise ValueError(
+            "multi does not support "
+            + ", ".join(written[name] for name in solo)
+            + " beside a P/D connector ("
+            + ", ".join(transports)
+            + "): that offload tier runs on an aggregated instance only."
         )
     return subs
 
@@ -285,6 +315,24 @@ class MultiConnector(KVConnectorBase):
         # resolve, not raise `AttributeError`.
         self._state_tier = None
 
+    def kv_pool_memory(self, config: Any, rank: int) -> KVPoolMemory | None:
+        """The pool memory of whichever sub provides the pool (at most one).
+
+        A `transport_only` memory gives way to the one sub that provides the
+        pool; its connector checks at registration that it can move that pool.
+        """
+        provided = [
+            memory
+            for connector in self._connectors
+            if (memory := connector.kv_pool_memory(config, rank)) is not None
+        ]
+        if len(provided) <= 1:
+            return provided[0] if provided else None
+        owners = [m for m in provided if not m.transport_only]
+        if len(owners) != 1:
+            raise ValueError("at most one sub-connector may provide the KV pool")
+        return owners[0]
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, Any],
@@ -396,8 +444,8 @@ class MultiConnector(KVConnectorBase):
 
         `ModelRunner.exit()` resolves `getattr(connector, "close", None)` on the
         composite under `multi`; without this forwarder it returns None and no
-        sub is joined -- the offload sub's non-daemon `lmc-state-store` /
-        `lmc-state-load` / `offload-save` threads keep copying out of the KV pool
+        sub is joined -- the offload sub's non-daemon `state-store` /
+        `state-load` / `offload-save` threads keep copying out of the KV pool
         that `destroy_dist_env()` is about to release. Guard per sub (`getattr`):
         a producer sub such as moriio need not implement `close`.
         """
@@ -426,6 +474,21 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         return 0 if tier is None else tier.chunk_size
 
     @property
+    def blocked_head_walk(self) -> BlockedHeadWalk | None:
+        """The first sub's walk; None when no sub walks past a blocked head."""
+        walks = (c.blocked_head_walk for c in self._connectors)
+        return next((walk for walk in walks if walk is not None), None)
+
+    @property
+    def runs_no_prefill(self) -> Callable[[Any], bool] | None:
+        """Any sub's answer; None when no sub has one."""
+        hooks = [c.runs_no_prefill for c in self._connectors]
+        hooks = [hook for hook in hooks if hook is not None]
+        if not hooks:
+            return None
+        return lambda seq: any(hook(seq) for hook in hooks)
+
+    @property
     def supports_early_load(self):
         tier = self._prefetch_tier()
         return tier is not None and tier.supports_early_load
@@ -442,6 +505,20 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def held_tier_hit(self, seq):
         tier = self._prefetch_tier()
         return 0 if tier is None else int(tier.held_tier_hit(seq))
+
+    def make_block_pool(
+        self, config: Any, num_blocks: int, **kwargs: Any
+    ) -> KVBlockPool | None:
+        """The block pool of whichever sub provides the pool (at most one)."""
+        provided = [
+            pool
+            for connector in self._connectors
+            if (pool := connector.make_block_pool(config, num_blocks, **kwargs))
+            is not None
+        ]
+        if len(provided) > 1:
+            raise ValueError("at most one sub-connector may provide the KV pool")
+        return provided[0] if provided else None
 
     def bind_block_manager(self, block_manager: Any) -> None:
         """Bind native checkpoint owners before any request can be admitted."""
@@ -511,6 +588,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             if callable(offer):
                 offer(seqs)
 
+    def set_offload_lookups(self, enabled: bool) -> bool:
+        """Switch every sub's tier lookups; True if one took it and none refused."""
+        results = [
+            bool(switch(enabled)) for switch in self._sub_methods("set_offload_lookups")
+        ]
+        return bool(results) and all(results)
+
     def note_scheduled_tokens(
         self, scheduled_seqs: Any, num_scheduled_tokens: Any
     ) -> None:
@@ -528,8 +612,8 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         # Opt into the scheduler's offload suffix-prefill path if any sub is the
         # offload backend (Scheduler._is_offload_connector reads this).
         self.is_offload = any(c.is_offload for c in self._connectors)
-        self.may_receive_suffix_and_state = any(
-            c.may_receive_suffix_and_state for c in self._connectors
+        self.cancels_undispatched_loads = any(
+            c.cancels_undispatched_loads for c in self._connectors
         )
         self.enable_chunked_transfer = any(
             getattr(c, "enable_chunked_transfer", False) and c.is_producer
@@ -537,26 +621,30 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         )
         # The sub that won `get_num_new_matched_tokens` for each in-flight
         # request, keyed by `seq.id`. The load-side decisions
-        # (`should_park_for_load_after_alloc` and the two chunk/partial-prefill
-        # siblings) belong to whichever sub armed the load, not to whichever sub
-        # hosts the state tier -- see `_load_owner` (review round 5, finding 1).
+        # (`should_park_for_load_after_alloc`, the two chunk/partial-prefill
+        # siblings, `cancel_undispatched_load` and `pd_receive_block_offset`)
+        # belong to whichever sub armed the load, not to whichever sub hosts the
+        # state tier -- see `_load_owner` (review round 5, finding 1).
         self._load_winner: dict = {}
 
     def _load_owner(self, seq: Any):
         """The sub that armed this request's KV load, or None.
 
         Recorded at `get_num_new_matched_tokens` time (first-hit-wins, losers
-        cancelled). The three load-side questions below --
+        cancelled). The load-side questions --
         `should_park_for_load_after_alloc`, `adjust_prefill_chunk_after_alloc`,
         `should_park_partial_prefill_for_load` -- ask "is there a load in flight
-        for this sequence, and must the forward wait for it?" That answer is the
-        winner's alone. Routing them through `_state_tier_sub()` instead (an
-        earlier fix) named the tier sub even when a *different* sub won the load
-        -- e.g. moriio winning ahead of `kimi_k3` under `[moriio, kimi_k3]`: the
-        tier sub armed nothing, its `_load_specs.get(sid)` was None, so it
+        for this sequence, and must the forward wait for it?", and
+        `cancel_undispatched_load` asks whether that load can be dropped before
+        any worker owns it. Those answers are the winner's alone. Routing
+        them through `_state_tier_sub()` instead (an earlier fix) named the
+        tier sub even when a *different* sub won the load -- e.g. moriio
+        winning ahead of `kimi_k3` under `[moriio, kimi_k3]`: the tier sub
+        armed nothing, its `_load_specs.get(sid)` was None, so it
         answered "don't park" and the prefill ran over moriio's in-flight KV.
-        The tier sub still owns the state-face forwarders; only these three
-        load-side questions follow the load's owner.
+        The tier sub still owns the state-face forwarders; these four
+        questions and `pd_receive_block_offset` (which reads `_load_winner`
+        directly) follow the load's owner.
         """
         return self._load_winner.get(getattr(seq, "id", None))
 
@@ -606,7 +694,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         Record the winner under `seq.id`: the load-side decisions
         (`should_park_for_load_after_alloc` and siblings) belong to it, not to
         the tier sub (finding 1). Cleared by `request_finished` /
-        `cancel_pending_load`.
+        `cancel_pending_load` / `cancel_undispatched_load`.
         """
         result = (0, False)
         winner = None
@@ -635,11 +723,8 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             and all(c.is_offload for c in self._connectors[1:])
         )
 
-    def receives_suffix_and_state(self, seq) -> bool:
-        # The leg that won this request's lookup moves it; an offload leg never
-        # brings the state.
-        winner = self._load_winner.get(seq.id)
-        return winner is not None and winner.receives_suffix_and_state(seq)
+    def supplies_state(self, seq) -> bool:
+        return any(c.supplies_state(seq) for c in self._connectors)
 
     def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
         winner = self._load_winner.get(seq.id)
@@ -662,9 +747,26 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         for c in self._connectors:
             c.cancel_pending_load(seq)
 
+    def cancel_undispatched_load(self, seq: Any) -> bool:
+        # Only the winning load owner can prove that no worker has started.
+        # An offload loser cannot authorize releasing a P/D owner's blocks.
+        owner = self._load_owner(seq)
+        if owner is None or not owner.cancel_undispatched_load(seq):
+            return False
+        self._load_winner.pop(seq.id, None)
+        return True
+
     def build_connector_meta(self) -> MultiConnectorMetadata:
         return MultiConnectorMetadata(
             metas=[c.build_connector_meta() for c in self._connectors]
+        )
+
+    def build_load_meta(self) -> MultiConnectorMetadata:
+        """The offload tier's queued loads alone (its `build_load_meta`); the
+        other subs build with the step's own metadata."""
+        tier = self._prefetch_tier()
+        return MultiConnectorMetadata(
+            metas=[c.build_load_meta() if c is tier else None for c in self._connectors]
         )
 
     def update_state_after_alloc(self, seq: Any) -> None:
@@ -933,6 +1035,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
 
     def admission_ready(self, seq: Any) -> bool:
         return all(connector.admission_ready(seq) for connector in self._connectors)
+
+    def take_aborted_waiting(self) -> list[Any]:
+        return [
+            seq
+            for connector in self._connectors
+            for seq in connector.take_aborted_waiting()
+        ]
 
     def abort_send(self, seq: Any) -> None:
         for connector in self._connectors:

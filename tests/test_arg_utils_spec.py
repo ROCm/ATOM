@@ -257,6 +257,42 @@ class TestEngineArgsSpeculativeValidation:
         ):
             args._get_engine_kwargs()
 
+    @pytest.mark.parametrize(
+        "kwargs,match",
+        [
+            ({"method": "eagle3"}, "--draft-model is required"),
+            ({"method": "mtp", "draft_model": "/d"}, "not supported with --method mtp"),
+        ],
+    )
+    def test_shared_builder_validates_the_draft_model(self, kwargs, match):
+        """``build_speculative_config`` is what EngineArgs and AtomRL's Ray
+        rollout server both call, so its checks reach both."""
+        from atom.model_engine.arg_utils import build_speculative_config
+
+        with pytest.raises(ValueError, match=match):
+            build_speculative_config(model="/m", num_speculative_tokens=2, **kwargs)
+
+    def test_shared_builder_forwards_the_spec_decode_flags(self):
+        from atom.model_engine.arg_utils import build_speculative_config
+
+        with patch("atom.model_engine.arg_utils.SpeculativeConfig") as mock_cls:
+            build_speculative_config(
+                model="/m",
+                method="dspark",
+                num_speculative_tokens=7,
+                draft_model="/d",
+                kv_cache_dtype="bf16",
+                synthetic_acceptance_length=3.0,
+            )
+        mock_cls.assert_called_once_with(
+            method="dspark",
+            model="/d",
+            num_speculative_tokens=7,
+            kv_cache_dtype="bf16",
+            synthetic_acceptance_rate=None,
+            synthetic_acceptance_length=3.0,
+        )
+
     def test_spec_decode_kv_cache_dtype_has_no_fp4(self, capsys):
         """No draft pool has an FP4 layout, so the flag does not offer one."""
         parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
@@ -348,6 +384,55 @@ class TestKVOffloadEnv:
                 "lmcache.mp.port": 5556,
                 "lmcache.chunk_size": 256,
             },
+        }
+
+    def test_extra_config_expansion_keeps_quotes_and_backslashes(self, monkeypatch):
+        # Expanded after parsing: a quote cannot break the JSON and a backslash stays
+        # literal instead of becoming a JSON escape.
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "lmcache")
+        monkeypatch.setenv("LZ_DIR", 'C:\\tmp\\new "dir"')
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"lmcache.local_disk": "${LZ_DIR}", "n": 3, "l": ["$LZ_DIR"]}',
+        )
+        extra = self._kv()["kv_connector_extra_config"]
+        assert extra["lmcache.local_disk"] == 'C:\\tmp\\new "dir"'
+        assert extra["l"] == ['C:\\tmp\\new "dir"']
+        assert extra["n"] == 3
+
+    def test_extra_config_expands_env_vars(self, monkeypatch):
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+        monkeypatch.setenv("HEAD_NODE_IP", "10.0.0.7")
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"mooncake_store.master": "${HEAD_NODE_IP}:26051", '
+            '"mooncake_store.metadata": "http://$HEAD_NODE_IP:26080/metadata"}',
+        )
+        assert self._kv()["kv_connector_extra_config"] == {
+            "mooncake_store.master": "10.0.0.7:26051",
+            "mooncake_store.metadata": "http://10.0.0.7:26080/metadata",
+        }
+
+    def test_extra_config_without_dollar_is_unchanged(self, monkeypatch):
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+        monkeypatch.setenv("HEAD_NODE_IP", "10.0.0.7")
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"mooncake_store.master": "HEAD_NODE_IP:26051"}',
+        )
+        assert self._kv()["kv_connector_extra_config"] == {
+            "mooncake_store.master": "HEAD_NODE_IP:26051"
+        }
+
+    def test_extra_config_unset_env_var_is_left_literal(self, monkeypatch):
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+        monkeypatch.delenv("ATOM_TEST_UNSET_HEAD_IP", raising=False)
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"mooncake_store.master": "${ATOM_TEST_UNSET_HEAD_IP}:26051"}',
+        )
+        assert self._kv()["kv_connector_extra_config"] == {
+            "mooncake_store.master": "${ATOM_TEST_UNSET_HEAD_IP}:26051"
         }
 
     def test_pd_connector_and_offload_become_multi(self, monkeypatch):

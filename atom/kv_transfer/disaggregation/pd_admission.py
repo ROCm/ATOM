@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.capabilities import pcp_group_size_of
 
 logger = logging.getLogger("atom")
@@ -77,8 +78,13 @@ class PdAdmissionController:
             or pcp_group_size_of(config) != 1
         ):
             raise ValueError("pd_admission requires D PP=1, DCP=1, PCP=1 and SP=1")
-        # Credits are counted in pages, so the paged KV must be the only pool.
-        entry_bytes = list(config.pool_entry_bytes.values())
+        # Credits are counted in pages, so the paged KV must be the only paged
+        # pool. A per-request state class is a slot `can_allocate` admits.
+        entry_bytes = [
+            size
+            for name, size in config.pool_entry_bytes.items()
+            if not config.pool_entries_per_req.get(name)
+        ]
         if len(entry_bytes) != 1 or entry_bytes[0] <= 0:
             raise ValueError("pd_admission requires a single paged KV pool layout")
         block_bytes = entry_bytes[0]
@@ -189,7 +195,10 @@ class PdAdmissionController:
         # With no pending receive, one request may pass the byte budget, so a
         # prompt larger than it is not starved.
         if self.pending and self.max_bytes is not None:
-            receive_blocks = num_blocks - offset - self._charged_hits(probe, offset)
+            # Every block from `offset` on is the receive's own: admission
+            # lowered the hit to it (`Scheduler._lower_hbm_hit_for_receive`),
+            # so no credit already held covers one.
+            receive_blocks = num_blocks - offset
             if self.pending_bytes + receive_blocks * self.block_bytes > self.max_bytes:
                 hit.append("bytes")
         # The reserve is growth room for every admitted request, including
@@ -249,25 +258,13 @@ class PdAdmissionController:
         tokens = max(min(self.reserve_tokens, left), self.first_decode_tokens)
         return max(0, self._block_manager.num_pool_blocks(len(seq) + tokens) - held)
 
-    def _charged_hits(self, probe, offset: int) -> int:
-        """Prefix hits inside the receive range that pending credits already hold.
-
-        Only a full transfer (offset 0) over a local hit writes into hit
-        blocks; fresh and cached-but-free blocks hold no credit.
-        """
-        lookup = self._block_manager.kv.lookup
-        return sum(
-            lookup(h) in self._block_refs
-            for h in probe.block_hashes[offset : probe.num_cached_blocks]
-        )
-
     def commit(self, seq, plan: ReceivePlan) -> None:
         """Charge the range `check` approved, before the receive is published.
 
-        That range is exact only while `allocate` keeps the probe's hit and
-        block count. It does for the layouts `from_config` accepts; supporting
-        per-request state (a joint boundary, a disowned prefix) has to
-        re-measure the receive from `seq.block_table` here.
+        That range is exact while `allocate` keeps the probe's hit and block
+        count, which it does: a receive's hit is KV-only, so no per-request
+        state gate moves it (`KVConnectorSchedulerBase.supplies_state`), and
+        admission already lowered it to the prefix the receive keeps.
         """
         key = str(seq.id)
         if key in self.pending:
@@ -318,3 +315,32 @@ class PdAdmissionController:
                 self._block_refs[block] = refs
             else:
                 del self._block_refs[block]
+
+
+def receives_remote_prefill(seq) -> bool:
+    """A P/D decode request whose prompt was prefilled remotely: it carries
+    the P/D `do_remote_prefill` key (cleared, not removed, once its receive is
+    queued). A request without it (a local prefill fallback) is not one.
+    Admitting one allocates and parks, and a landed one goes to its first
+    decode: neither runs a prefill forward (a P/D consumer's
+    `runs_no_prefill`)."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    params = seq.kv_transfer_params or {}
+    if "do_remote_prefill" not in params:
+        return False
+    return bool(params["do_remote_prefill"]) or (
+        seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    )
+
+
+def set_pd_admission_hooks(connector) -> None:
+    """A P/D transport's scheduler-side admission hooks, by its role
+    (`is_producer`): a prefill server walks past a head it cannot admit yet
+    (`blocked_head_walk`); a decode instance (`kv_both` included) has its
+    receives, which run no prefill forward here, admitted while the prefill
+    delayer holds (`runs_no_prefill`)."""
+    if connector.is_producer:
+        connector.blocked_head_walk = BlockedHeadWalk()
+    else:
+        connector.runs_no_prefill = receives_remote_prefill

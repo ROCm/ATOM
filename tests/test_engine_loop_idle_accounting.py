@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from atom.model_engine.dp_sync_gate import DPSyncGate
 from atom.model_engine.engine_stats import EngineStats
 
 ENGINE_CORE = Path(__file__).resolve().parents[1] / "atom/model_engine/engine_core.py"
@@ -42,11 +43,15 @@ def _extract(class_name: str, method: str):
         if isinstance(node, ast.FunctionDef) and node.name == method
     )
     scope: dict = {
-        "envs": SimpleNamespace(ATOM_METRICS_UPDATE_INTERVAL_S=1e9),
+        "envs": SimpleNamespace(
+            ATOM_METRICS_UPDATE_INTERVAL_S=1e9, ATOM_DP_SYNC_INTERVAL=1
+        ),
+        "DPSyncGate": DPSyncGate,
         "logger": SimpleNamespace(info=lambda *a, **k: None, exception=lambda *a: None),
         "tracing": SimpleNamespace(shutdown=lambda: None),
         "time": SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None),
         "HELD_POLL_S": 0.0,
+        "yield_gil": lambda: None,
     }
     exec(  # noqa: S102 - execute only AST nodes from this repository's source.
         compile(ast.Module([func], []), str(ENGINE_CORE), "exec"), scope
@@ -70,6 +75,11 @@ class _Engine:
     """
 
     _report_backlog = False
+    _idle_when_blocked = False
+    _dp_group_hidden_work = False
+    _complete_last_checkpoint_copies = _extract(
+        "EngineCore", "_complete_last_checkpoint_copies"
+    )[0]
 
     def __init__(self, schedule, interval_steps=INTERVAL_STEPS):
         self._schedule = list(schedule)
@@ -86,6 +96,9 @@ class _Engine:
             heartbeat_throughput=lambda now: None,
             is_finished=lambda: self._state is IDLE,
             prefill_delayer=None,
+            block_manager=SimpleNamespace(
+                complete_previous_checkpoint_batch=lambda: None
+            ),
             publish_kv_events=lambda: None,
             shutdown_kv_events=lambda: None,
             close_kv_connector=lambda: None,
@@ -124,14 +137,19 @@ class _Engine:
     def _report_held_kv_work(self):
         pass
 
-    def _sync_dp_state(self, local_unfinished, shutdown, offloaded):
+    def _sync_dp_state(self, local_unfinished, shutdown, offloaded, hidden=False):
         # Mirrors the real `local_unfinished`: STALLED has requests, so
         # the rank reports unfinished even though no forward will run.
         return (
             self._state in (WORK, STALLED),
             False,
             self._state is OFFLOAD,
+            False,
         )
+
+    def _validate_dp_sync_interval(self, interval):
+        # This single-engine harness has no peer interval to disagree with.
+        return interval
 
     def _process_engine_step(self):
         if self._state is not WORK:
@@ -147,6 +165,9 @@ class _Engine:
 
     def _advance_idle_kv_transfer(self):
         raise AssertionError("no KV work was scripted")
+
+    def _wait_for_input(self):
+        pass
 
     def _drain_kv_work_at_exit(self):
         return None
@@ -259,3 +280,52 @@ def test_time_mode_loops_leave_the_origin_alone(class_name):
     """The default path: every deployment that never sets the step interval."""
     engine = _run(class_name, BURST_IDLE_BURST, interval_steps=0)
     assert engine.stats._throughput_last_log_time == 0.0
+
+
+def test_an_idle_pass_with_kv_work_completes_the_last_checkpoint_copies():
+    """The base loop, idle with KV work pending (a save waiting on a store the
+    last forward began, `ATOM_SCHED_SAVE_PENDING_CKPT`): the last batch's
+    checkpoint copies complete before the idle drain, as on the DP loop. Only
+    a `schedule()` would complete them otherwise, and none runs until the
+    next request."""
+    calls = []
+
+    class _Pending(_Engine):
+        def has_pending_kv_work(self):
+            return self._state is IDLE
+
+        def _advance_idle_kv_transfer(self):
+            calls.append("drain")
+
+    loop, scope = _extract("EngineCore", "busy_loop")
+    engine = _Pending([(0.0, WORK), (1.0, IDLE), (2.0, IDLE)])
+    engine.scheduler.block_manager.complete_previous_checkpoint_batch = (
+        lambda: calls.append("complete")
+    )
+    scope["time"].monotonic = engine.now
+    with pytest.raises(StopIteration):
+        loop(engine)
+    assert calls == ["complete", "drain"] * 2
+
+
+@pytest.mark.parametrize("class_name", ["EngineCore", "DPEngineCoreProc"])
+def test_an_engine_without_a_block_manager_completes_nothing(class_name):
+    """RapidServe's prefill scheduler has no block manager: the idle pass
+    with KV work pending only drains, on both loops (each completes through
+    `_complete_last_checkpoint_copies`)."""
+    calls = []
+
+    class _Pending(_Engine):
+        def has_pending_kv_work(self):
+            return self._state is IDLE
+
+        def _advance_idle_kv_transfer(self):
+            calls.append("drain")
+
+    loop, scope = _extract(class_name, "busy_loop")
+    engine = _Pending([(0.0, WORK), (1.0, IDLE)])
+    engine.scheduler.block_manager = None
+    scope["time"].monotonic = engine.now
+    with pytest.raises(StopIteration):
+        loop(engine)
+    assert calls == ["drain"]

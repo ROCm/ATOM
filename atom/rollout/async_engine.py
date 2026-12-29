@@ -2,8 +2,13 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
+from contextlib import contextmanager
 
-from atom.model_engine.capabilities import EngineCapabilities, WorkerCapabilities
+from atom.model_engine.capabilities import (
+    WEIGHT_RELEASE_FEATURE,
+    EngineCapabilities,
+    WorkerCapabilities,
+)
 from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.engine_utility import (
     PAUSE_GENERATION_CMD,
@@ -12,7 +17,11 @@ from atom.model_engine.engine_utility import (
     WEIGHT_STREAM_TIMEOUT_S,
 )
 from atom.model_engine.llm_engine import LLMEngine
-from atom.rollout.weight_sync import load_weights_via_ipc, load_weights_via_shm
+from atom.rollout.weight_sync import (
+    _abort_weight_sync,
+    load_weights_via_ipc,
+    load_weights_via_shm,
+)
 
 logger = logging.getLogger("atom")
 
@@ -100,6 +109,25 @@ class AsyncLLMEngine(LLMEngine):
         workers = [WorkerCapabilities.from_payload(r.value) for r in replies]
         return EngineCapabilities.from_workers(config=self.config, workers=workers)
 
+    @contextmanager
+    def weight_sync_session(self):
+        """Own one atomic bucketed reload and discard it if its sender fails.
+
+        The engine managers fence generation while applying the buckets. The
+        final bucket commits the new weights; any exception between buckets
+        explicitly discards rank-local scratch so a later reload cannot inherit
+        part of this one.
+        """
+        with self.core_mgr.weight_sync_session():
+            try:
+                yield
+            except BaseException as exc:
+                _abort_weight_sync(
+                    self.core_mgr,
+                    f"weight_sync_session: {type(exc).__name__}",
+                )
+                raise
+
     def sleep(self, level: int = 1):
         """Release GPU resources.
 
@@ -108,18 +136,22 @@ class AsyncLLMEngine(LLMEngine):
         """
         logger.info(f"AsyncLLMEngine sleep: level={level}")
 
-        if level >= 1:
-            self.core_mgr.broadcast_utility_command_sync("clear_kv_cache")
-            logger.info("AsyncLLMEngine sleep: clear_kv_cache done")
-            self.core_mgr.broadcast_utility_command_sync(
-                "release_memory", tags=["kv_cache"]
-            )
-            logger.info("AsyncLLMEngine sleep: release_memory(kv_cache) done")
         if level >= 2:
-            self.core_mgr.broadcast_utility_command_sync(
-                "release_memory", tags=["weights"]
-            )
-            logger.info("AsyncLLMEngine sleep: release_memory(weights) done")
+            # Each engine can refuse the joint release only for itself. Check
+            # every PP stage and DP engine before any of them releases memory.
+            reason = self.core_mgr.runner_refusal(WEIGHT_RELEASE_FEATURE)
+            if reason is not None:
+                raise RuntimeError(
+                    f"sleep(level={level}) refused before releasing anything: "
+                    f"the runners cannot reload discarded weights: {reason}"
+                )
+        if level >= 1:
+            # Let the release reset the pools it owns. A separate clear would
+            # destroy their contents even when a connector prevents release.
+            # Send both resources together so a wake cannot intervene between
+            # the KV and weight releases.
+            tags = ["kv_cache", "weights"] if level >= 2 else ["kv_cache"]
+            self.core_mgr.broadcast_utility_command_sync("release_memory", tags=tags)
 
         logger.info("AsyncLLMEngine sleep: completed")
 
@@ -187,6 +219,7 @@ class AsyncLLMEngine(LLMEngine):
         bucket_size_mb: int = 2048,
         num_gpus: int = 1,
         mode: str = "auto",
+        joint_draft_pending: bool = False,
     ):
         """Load weights into the engine.
 
@@ -196,6 +229,8 @@ class AsyncLLMEngine(LLMEngine):
             num_gpus: Total GPUs (TP * DP). Only used in IPC mode.
             mode: "ipc" for CUDA IPC, "shm" for shared memory,
                   "auto" to pick IPC when CUDA is available.
+            joint_draft_pending: The draft half of the same joint version
+                follows; the engine stays fenced until it commits.
         """
         import torch
 
@@ -203,17 +238,64 @@ class AsyncLLMEngine(LLMEngine):
             mode = "ipc" if torch.cuda.is_available() else "shm"
         if mode == "ipc":
             load_weights_via_ipc(
-                self.core_mgr, weights, bucket_size_mb, num_gpus=num_gpus
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                num_gpus=num_gpus,
+                joint_draft_pending=joint_draft_pending,
             )
         else:
-            load_weights_via_shm(self.core_mgr, weights, bucket_size_mb)
+            load_weights_via_shm(
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                joint_draft_pending=joint_draft_pending,
+            )
+
+    def load_draft_weights(
+        self,
+        weights,
+        *,
+        expected_names,
+        bucket_size_mb: int = 2048,
+        num_gpus: int = 1,
+        mode: str = "auto",
+    ):
+        """Load one complete Qwen3 DSpark private-weight manifest."""
+        import torch
+
+        if mode == "auto":
+            mode = "ipc" if torch.cuda.is_available() else "shm"
+        kwargs = {
+            "scope": "draft",
+            "expected_names": expected_names,
+        }
+        if mode == "ipc":
+            load_weights_via_ipc(
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                num_gpus=num_gpus,
+                **kwargs,
+            )
+        elif mode == "shm":
+            load_weights_via_shm(
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                **kwargs,
+            )
+        else:
+            raise ValueError(f"unsupported draft weight load mode {mode!r}")
 
     def configure_hidden_states(self, aux_layer_ids, mooncake_config):
         """Configure hidden states extraction on all model runners.
 
         Args:
             aux_layer_ids: Layer indices to capture (e.g. ``[1, 15, 28]``).
-            mooncake_config: Dict passed to ``EagleMooncakeStore.__init__``.
+            mooncake_config: Dict with ``store_qualname``, the dotted path of
+                the callable that builds the store, and the connection
+                parameters that callable takes.
         """
         self.core_mgr.broadcast_utility_command_sync(
             "configure_hidden_states",

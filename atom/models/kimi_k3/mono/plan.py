@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Which steps Kimi-K3's mono kernels serve, and how a served step is keyed.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Which steps Kimi-K3's mono kernels serve; the builds a served step runs
+are ``build_plan``'s.
 
 Every decision here is arithmetic over a step's metadata: no kernels, no TP
 group, no GPU. It sits apart from ``runner`` for that reason -- ``runner``
 binds the TP group and the FlyDSL launchers at import, so a test that imported
 it to reach ``step_shape`` could only run on a machine with AITER and FlyDSL,
-and ATOM's only automated test gate (``.github/scripts/run_unit_tests.sh``) is
-CPU-only. DeepSeek-V4.1 splits its per-step decisions out the same way
+which the CPU unit suite (``.github/scripts/run_unit_tests.sh``) does not have.
+DeepSeek-V4.1 splits its per-step decisions out the same way
 (``deepseek_v41/mono/*_plan.py``), each called by both the kernel and its CPU
 test.
 """
@@ -124,13 +126,3 @@ def state_slots(metadata, ones: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
 def step_rows(metadata, rows: int) -> int | None:
     """``step_shape``'s query length alone."""
     return step_shape(metadata, rows)[0]
-
-
-def width_key(rows: int, qlen: int) -> int:
-    """``WidthBuilds``' key for a step: both its rows and its query length pick
-    the kernels, and the two are packed into the one int it keys by."""
-    return rows * (MAX_QLEN + 1) + qlen
-
-
-def _width(key: int) -> tuple[int, int]:
-    return divmod(key, MAX_QLEN + 1)

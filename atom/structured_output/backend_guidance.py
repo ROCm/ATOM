@@ -9,7 +9,7 @@ from llguidance import LLMatcher, LLTokenizer, TokenizerWrapper
 from llguidance.hf import from_tokenizer
 from llguidance.torch import fill_next_token_bitmask
 
-from .dsml_grammar import dsml_grammar
+from .dsml_grammar import _excluding, _regex_literal, dsml_grammar
 from .schema import check_schema_safety, expansion_budget, normalize_schema
 
 
@@ -108,7 +108,8 @@ class GrammarCompiler:
         expansion budget, as a single schema's siblings are.
         """
         if tool_format and json.loads(tool_format).get("kind") == "lark":
-            # A tool-call grammar the parser declared; no response schema.
+            # A grammar the parser declared, holding the response schema if
+            # there is one (`framed_answer_format`).
             grammar = LLMatcher.grammar_from_lark(json.loads(tool_format)["grammar"])
             return self._matcher(grammar)
         budget = expansion_budget()
@@ -138,8 +139,18 @@ class GrammarCompiler:
             q = json.dumps
             if not tool_format:
                 lark = f"start: answer\nanswer: %json {q(value)}\n"
-            lark = lark.replace("start: ", "start: reasoning response\nresponse: ", 1)
-            lark += f"reasoning[suffix={q(reasoning_end)}]: /(.|\\n)*/\n"
+            end = self.tokenizer.tokenize_str(reasoning_end, parse_special=True)
+            if len(end) == 1 and self.tokenizer.is_special_token(end[0]):
+                # The marker is one special token, which a text rule cannot
+                # match: name the token after the reasoning text. That text may
+                # not spell the marker out, where the API would end reasoning.
+                start = f"start: REASONING <[{end[0]}]> response\nresponse: "
+                typed = _excluding([_regex_literal(reasoning_end)])
+                lark += f"REASONING: /(.|\\n)*/ & {typed}\n"
+            else:
+                start = "start: reasoning response\nresponse: "
+                lark += f"reasoning[suffix={q(reasoning_end)}]: /(.|\\n)*/\n"
+            lark = lark.replace("start: ", start, 1)
             grammar = {"grammars": [{"lark_grammar": lark}]}
         return self._matcher(grammar)
 

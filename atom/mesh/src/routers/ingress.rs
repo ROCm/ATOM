@@ -1,6 +1,6 @@
 //! Shared HTTP proxy contract. The routing view never replaces the original payload.
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{Arc, LazyLock},
     time::Instant,
 };
@@ -20,7 +20,9 @@ use tracing::warn;
 use crate::{
     app_context::AppContext,
     core::{
+        backend_profile::{RankCarrier, VLLM_DP_RANK_HEADER},
         placement::{
+            backend::atom::EC_TRANSFER_PARAMS,
             planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
         },
@@ -28,12 +30,21 @@ use crate::{
         ConnectionMode, Worker, WorkerRegistry, WorkerType,
     },
     policies::{LoadBalancingPolicy, PolicyRegistry},
+    protocols::chat::ChatCompletionRequest,
     routers::{
         comm::error::{IngressError, MeshLocalError},
-        prepare::inference::{InferenceMetadata, InferenceRequest, ParsedInference},
+        prepare::{
+            chat_render::{render_chat, ChatControls},
+            chat_template::{render_chat_messages, template_kwargs},
+            fast_tokenizer::TokenizeLimits,
+            inference::{
+                digest_sent_media, InferenceMetadata, InferenceRequest, ParsedInference,
+                RoutingChat,
+            },
+        },
     },
     server::AppState,
-    tokenizer::TokenizerRegistry,
+    tokenizer::{registry::TokenizerEntry, TokenizerRegistry},
 };
 
 /// What a request's policies do with its tokens.
@@ -368,6 +379,64 @@ impl DpRankBody {
     }
 }
 
+/// How a request to `worker` on `route` names the worker's DP rank.
+#[derive(Debug, PartialEq)]
+pub(crate) enum DpRanked {
+    /// It names none: the raw body is forwarded unchanged.
+    Unranked,
+    /// The body with the worker's `data_parallel_rank`, in place of the raw one.
+    Body(Bytes),
+    /// The raw body, unchanged, under [`DP_RANK_HEADER`] with this value.
+    Header(http::HeaderValue),
+}
+
+/// The header of [`DpRanked::Header`].
+pub(crate) const DP_RANK_HEADER: http::HeaderName =
+    http::HeaderName::from_static(VLLM_DP_RANK_HEADER);
+
+/// The rank of a DP-aware `worker`, if a request on `route` names it.
+fn forwarded_dp_rank(worker: &dyn Worker, route: &str) -> Option<usize> {
+    worker.dp_rank().filter(|_| {
+        worker.is_dp_aware()
+            && EndpointSpec::find(route).is_some_and(|endpoint| endpoint.forwards_dp_rank(worker))
+    })
+}
+
+/// The rank `worker` is sent on `route` as the backend's rank header, when the
+/// backend takes it there. The header carries the rank as the worker's instance counts
+/// it ([`Worker::dp_local_rank`]): vLLM's API server takes an index into the engines it
+/// manages, which on a later node of a deployment with an API server per node is not
+/// the engine's rank.
+pub(crate) fn dp_rank_header(
+    carrier: RankCarrier,
+    worker: &dyn Worker,
+    route: &str,
+) -> Option<http::HeaderValue> {
+    (carrier == RankCarrier::Header)
+        .then(|| forwarded_dp_rank(worker, route))
+        .flatten()
+        .and_then(|_| worker.dp_local_rank())
+        .map(|rank| http::HeaderValue::from(rank as u64))
+}
+
+/// What `worker` receives for its DP rank, as its backend takes it: in the body
+/// ([`dp_ranked_body`]) or in a header beside the raw body.
+pub(crate) fn dp_ranked(
+    carrier: RankCarrier,
+    worker: &dyn Worker,
+    route: &str,
+    prepared: Option<&DpRankBody>,
+    raw: &[u8],
+) -> Result<DpRanked, IngressError> {
+    match carrier {
+        RankCarrier::Header => {
+            Ok(dp_rank_header(carrier, worker, route).map_or(DpRanked::Unranked, DpRanked::Header))
+        }
+        RankCarrier::Body => Ok(dp_ranked_body(worker, route, prepared, raw)?
+            .map_or(DpRanked::Unranked, DpRanked::Body)),
+    }
+}
+
 /// The body `worker` receives with its `data_parallel_rank`, or `None` when the
 /// raw body is forwarded unchanged.
 pub(crate) fn dp_ranked_body(
@@ -376,10 +445,7 @@ pub(crate) fn dp_ranked_body(
     prepared: Option<&DpRankBody>,
     raw: &[u8],
 ) -> Result<Option<Bytes>, IngressError> {
-    let Some(rank) = worker.dp_rank().filter(|_| {
-        worker.is_dp_aware()
-            && EndpointSpec::find(route).is_some_and(|endpoint| endpoint.forwards_dp_rank(worker))
-    }) else {
+    let Some(rank) = forwarded_dp_rank(worker, route) else {
         return Ok(None);
     };
     match prepared {
@@ -416,6 +482,14 @@ pub(crate) async fn read_body(body: axum::body::Body, limit: usize) -> Result<By
             }
         }
     })
+}
+
+/// Removes a client's `ec_transfer_params` from a PD body where it enters the
+/// router: only an encode worker's output may reach prefill.
+pub(crate) fn drop_client_encode_output(body: &mut serde_json::Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove(EC_TRANSFER_PARAMS);
+    }
 }
 
 pub struct InferenceEnvelope {
@@ -467,11 +541,10 @@ impl InferenceEnvelope {
             // Build the PD forwarding body during the first CPU job. Serializing
             // the typed routing view would discard backend-specific fields.
             let pd_body = if pd {
-                Some(
-                    serde_json::from_slice(&body).map_err(|error: serde_json::Error| {
-                        IngressError::invalid(error.to_string())
-                    })?,
-                )
+                let mut pd_body = serde_json::from_slice(&body)
+                    .map_err(|error: serde_json::Error| IngressError::invalid(error.to_string()))?;
+                drop_client_encode_output(&mut pd_body);
+                Some(pd_body)
             } else {
                 None
             };
@@ -494,7 +567,13 @@ impl InferenceEnvelope {
             .submit(deadline, move |ctx| -> Result<Self, IngressError> {
                 let mut request = parse()?;
                 if let Some(routing) = routing {
-                    request.routed = Some(routing.prepare(&request.parsed, ctx)?);
+                    let metadata = request.metadata.clone();
+                    request.routed = Some(routing.prepare_from(
+                        &request.parsed,
+                        &request.body,
+                        metadata,
+                        ctx,
+                    )?);
                     request.dp_rank_body = routing.dp_rank_body(&request.metadata, &request.body);
                 }
                 Ok(request)
@@ -539,7 +618,14 @@ impl InferenceEnvelope {
         }
         let routing = routing.clone();
         self.prepare(pool, move |request, ctx| {
-            routing.prepare_text_and_tokens(&request.parsed, tokens, ctx)
+            let media_count = request.metadata.media_count;
+            routing.prepare_text_and_tokens(
+                &request.parsed,
+                &request.body,
+                media_count,
+                tokens,
+                ctx,
+            )
         })
         .await
     }
@@ -631,9 +717,16 @@ pub struct IngressRouting {
     policy_registry: Arc<PolicyRegistry>,
     worker_registry: Arc<WorkerRegistry>,
     tokenizer_registry: Arc<TokenizerRegistry>,
-    chats_without_template: Arc<RwLock<HashSet<String>>>,
+    chat_controls: Arc<RwLock<HashMap<String, ChatControls>>>,
     pd: bool,
-    max_tokenize_bytes: usize,
+    tokenize_limits: TokenizeLimits,
+    /// ATOM backends get a media chat's routing text and templated prompt
+    /// with one digest of the chat up to its last media in front
+    /// ([`RoutingChat::front`]); vLLM and SGLang get only the in-place digests.
+    front_media_digest: bool,
+    prefill_on_decode_rank: bool,
+    /// Where the backend takes a DP rank: no ranked body is prepared for a header.
+    rank_carrier: RankCarrier,
 }
 
 impl IngressRouting {
@@ -642,9 +735,12 @@ impl IngressRouting {
             policy_registry: app.policy_registry.clone(),
             worker_registry: app.worker_registry.clone(),
             tokenizer_registry: app.tokenizer_registry.clone(),
-            chats_without_template: app.chats_without_template.clone(),
+            chat_controls: app.chat_controls.clone(),
             pd: app.router_config.mode.is_pd_mode(),
-            max_tokenize_bytes: app.router_config.resolved_max_tokenize_bytes(),
+            tokenize_limits: app.tokenize_limits,
+            front_media_digest: app.router_config.backend == crate::config::BackendType::Atom,
+            prefill_on_decode_rank: app.router_config.prefill_on_decode_rank(),
+            rank_carrier: app.backend_profile.rank,
         }
     }
 
@@ -687,18 +783,32 @@ impl IngressRouting {
     }
 
     /// Validate the request against this topology and prepare what its policy needs.
+    /// `body` is the request as sent, which an encoder model's chat renders
+    /// from (`chat_render`).
     pub(crate) fn prepare(
         &self,
         parsed: &ParsedInference,
+        body: &[u8],
+        ctx: &JobContext,
+    ) -> Result<RoutingPreparation, IngressError> {
+        self.prepare_from(parsed, body, parsed.metadata_with_text(false), ctx)
+    }
+
+    /// [`Self::prepare`] from `parsed`'s text-free `metadata`, whose media
+    /// count it reuses.
+    fn prepare_from(
+        &self,
+        parsed: &ParsedInference,
+        body: &[u8],
+        metadata: InferenceMetadata,
         ctx: &JobContext,
     ) -> Result<RoutingPreparation, IngressError> {
         ctx.check()?;
-        let metadata = parsed.metadata_with_text(false);
         let (needs_text, tokens) = self.admit(&metadata)?;
         if !needs_text && tokens == Tokens::Unused {
             return Ok((metadata, None));
         }
-        self.prepare_text_and_tokens(parsed, tokens, ctx)
+        self.prepare_text_and_tokens(parsed, body, metadata.media_count, tokens, ctx)
     }
 
     /// Validate the API and topology, then return whether the policy needs
@@ -714,15 +824,20 @@ impl IngressRouting {
     fn prepare_text_and_tokens(
         &self,
         parsed: &ParsedInference,
+        body: &[u8],
+        media_count: usize,
         tokens: Tokens,
         ctx: &JobContext,
     ) -> Result<RoutingPreparation, IngressError> {
-        let metadata = parsed.metadata();
+        let (metadata, routed) = parsed.routing_metadata(media_count, self.front_media_digest);
+        let routed = routed.as_ref();
         let tokens = match tokens {
-            Tokens::Needed { wanted } => Some(self.tokens(parsed, &metadata, ctx, wanted)?),
+            Tokens::Needed { wanted } => {
+                Some(self.tokens(parsed, body, routed, &metadata, ctx, wanted)?)
+            }
             // The index cannot match media, and these APIs have no token-routing template.
             Tokens::Wanted
-                if metadata.carries_media
+                if metadata.carries_media()
                     || matches!(
                         parsed,
                         ParsedInference::Messages(_) | ParsedInference::Responses(_)
@@ -731,7 +846,7 @@ impl IngressRouting {
                 None
             }
             // With the special tokens, as ATOM's `tokenizer.encode(prompt)` stores the blocks.
-            Tokens::Wanted => match self.tokens(parsed, &metadata, ctx, true) {
+            Tokens::Wanted => match self.tokens(parsed, body, routed, &metadata, ctx, true) {
                 Ok(tokens) => Some(tokens),
                 // Routed by its text, unless the job is cancelled or late.
                 Err(error) => {
@@ -753,7 +868,7 @@ impl IngressRouting {
         metadata: &InferenceMetadata,
         raw: &[u8],
     ) -> Option<DpRankBody> {
-        if self.pd {
+        if self.pd || self.rank_carrier != RankCarrier::Body {
             return None;
         }
         let endpoint = EndpointSpec::find(metadata.route)?;
@@ -768,12 +883,16 @@ impl IngressRouting {
             .flatten()
     }
 
-    /// A planner restricted to `candidates`.
+    /// A planner over `candidates`, plus in PD mode the encode workers, which
+    /// serve a request's encode step and never the request itself.
     pub(crate) fn planner(
         &self,
-        candidates: Vec<Arc<dyn Worker>>,
+        mut candidates: Vec<Arc<dyn Worker>>,
         policies: Arc<PolicyRegistryAdapter>,
     ) -> DefaultPlanner {
+        if self.pd {
+            candidates.extend(self.worker_registry.get_encode_workers());
+        }
         DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::with_candidates(
                 self.worker_registry.clone(),
@@ -781,6 +900,7 @@ impl IngressRouting {
             )),
             policies,
         )
+        .with_prefill_on_decode_rank(self.prefill_on_decode_rank)
     }
 
     pub(crate) fn candidates(
@@ -799,7 +919,13 @@ impl IngressRouting {
         workers.retain(|w| matches!(w.connection_mode(), ConnectionMode::Http));
         let configured = !workers.is_empty();
         workers.retain(|w| {
-            endpoint.supports(w.as_ref()) && matches!(w.worker_type(), WorkerType::Regular) != pd
+            let in_topology = match w.worker_type() {
+                WorkerType::Regular => !pd,
+                WorkerType::Prefill { .. } | WorkerType::Decode => pd,
+                // Encode workers serve only the encode step, never a request
+                WorkerType::Encode => false,
+            };
+            in_topology && endpoint.supports(w.as_ref())
         });
         if configured && workers.is_empty() {
             return Err(IngressError::new(
@@ -834,10 +960,13 @@ impl IngressRouting {
     }
 
     /// The request's `input_ids`, or its prompt encoded, with the tokenizer's special tokens
-    /// when `add_special_tokens`.
-    fn tokens(
+    /// when `add_special_tokens`. A chat's prompt is templated over its `routed`
+    /// messages, when it has them, after their `front` digest.
+    pub(crate) fn tokens(
         &self,
         parsed: &ParsedInference,
+        body: &[u8],
+        routed: Option<&RoutingChat>,
         metadata: &InferenceMetadata,
         ctx: &JobContext,
         add_special_tokens: bool,
@@ -867,19 +996,18 @@ impl IngressRouting {
                     "token routing requires input_ids or a model with a registered tokenizer",
                 )
             })?;
-        let limit = self.max_tokenize_bytes;
+        let limit = self.tokenize_limits.of(&*entry.tokenizer);
         if metadata.text.len() > limit {
             return Err(IngressError::tokenizer_input_too_large());
         }
         ctx.check()?;
         let template_started = Instant::now();
         let prompt = if let Some(chat) = parsed.chat() {
-            if self.chats_without_template.read().contains(&entry.id) {
-                return Err(IngressError::new(http::StatusCode::NOT_IMPLEMENTED, "token_routing_unsupported", "this model's chats render with a built-in encoder whose defaults are not the engine's; use a policy that does not require exact tokens"));
+            let mut prompt = self.render_chat(&entry, chat, body, routed)?;
+            if let Some(front) = routed.and_then(|routed| routed.front.as_deref()) {
+                prompt.insert_str(0, front);
             }
-            super::prepare::chat_template::process_chat_messages(chat, &*entry.tokenizer)
-                .map_err(IngressError::invalid)?
-                .text
+            prompt
         } else {
             metadata.text.clone()
         };
@@ -900,8 +1028,38 @@ impl IngressRouting {
             .record(encode_started.elapsed().as_secs_f64());
         Ok(tokens)
     }
+
+    /// The prompt `chat` renders to with `entry`'s tokenizer
+    /// (`chat_render::render_chat`), from its `body` as sent where an encoder
+    /// renders it.
+    pub(crate) fn render_chat(
+        &self,
+        entry: &TokenizerEntry,
+        chat: &ChatCompletionRequest,
+        body: &[u8],
+        routed: Option<&RoutingChat>,
+    ) -> Result<String, IngressError> {
+        let Some(controls) = self.chat_controls.read().get(&entry.id).copied() else {
+            let messages = routed.map_or(&chat.messages, |routed| &routed.messages);
+            return render_chat_messages(chat, messages, &*entry.tokenizer, &template_kwargs(chat))
+                .map(|rendered| rendered.text)
+                .map_err(IngressError::invalid);
+        };
+        let mut sent: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(body).map_err(|e| IngressError::invalid(e.to_string()))?;
+        if let Some(messages) = sent.get_mut("messages").filter(|_| routed.is_some()) {
+            digest_sent_media(messages);
+        }
+        render_chat(chat, Some(&sent), &*entry.tokenizer, Some(controls), None)
+            .map(|(prompt, _)| prompt)
+            .map_err(IngressError::invalid)
+    }
 }
 
 #[cfg(test)]
 #[path = "../../tests/routing/ingress_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/routing/token_parity.rs"]
+mod token_parity;

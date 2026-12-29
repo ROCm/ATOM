@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Configuration for the ATOM diffusion subsystem."""
 
@@ -54,6 +55,14 @@ class DiffusionConfig:
 
     seed: int | None = None
     output_dir: str = "outputs"
+
+    log_level: str | None = None
+    """The workers' atom log level (``ATOM_LOG_LEVEL`` as their interpreter
+    starts); None: the one they inherit."""
+    attention_backend: str | None = None
+    """The workers' packed attention backend
+    (``atom.diffusion.attention.resolve_attention_backend``); None: the one
+    they inherit."""
 
     def __post_init__(self) -> None:
         if self.num_gpus < 1:

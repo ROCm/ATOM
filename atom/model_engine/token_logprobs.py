@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Target-model probabilities for committed ordinary/speculative output tokens."""
 
@@ -81,7 +82,10 @@ def _logprob_rows(batch, metadata, device, width):
 
 
 def capture_token_logits(logits, batch, metadata=None, *, rows=None):
-    """Snapshot only requested, real target/bonus rows before grammar masking."""
+    """Snapshot only requested, real target/bonus rows before constraint
+    masking (both backends mask the logits in place), each token's vocab
+    shards as the LM head lays them (``(num_tokens, num_vocab_shards,
+    vocab_shard_size)``)."""
     if rows is None:
         width = (
             1
@@ -97,14 +101,24 @@ def _score_rows(logits, rows, ids, k):
 
     Inputs have one flat token dimension, independent of draft width and
     optional snapshots. Only compact probabilities/candidates leave scoring.
+    ``logits`` are ``(num_tokens, num_vocab_shards, vocab_shard_size)`` as
+    the LM head lays them (`ParallelLMHead.forward`): id ``i`` lies at
+    ``divmod(i, vocab_shard_size)``, so every token is scored over its vocab
+    shards in place; only the top-k candidates flatten the selected tokens'
+    logits.
     """
     selected = logits[rows].float()
-    normalizer = torch.logsumexp(selected, dim=-1)
-    token_logits = selected.gather(-1, ids[:, None]).squeeze(-1)
-    ranks = (selected > token_logits[:, None]).sum(-1).to(torch.int32) + 1
+    normalizer = torch.logsumexp(selected, dim=(1, 2))
+    vocab_shard_size = selected.shape[2]
+    token_logits = selected[
+        torch.arange(selected.shape[0], device=selected.device),
+        ids // vocab_shard_size,
+        ids % vocab_shard_size,
+    ]
+    ranks = (selected > token_logits[:, None, None]).sum((1, 2)).to(torch.int32) + 1
     values = (token_logits - normalizer)[:, None]
     if k:
-        top_values, top_ids = torch.topk(selected, k, dim=-1)
+        top_values, top_ids = torch.topk(selected.flatten(1), k, dim=-1)
         values = torch.cat((values, top_values - normalizer[:, None]), dim=-1)
         candidates = top_ids.to(torch.int32)
     else:
@@ -134,7 +148,8 @@ def gather_token_logprobs(
     if rows is None:
         rows = _logprob_rows(batch, metadata, logits.device, width)
     counts = getattr(batch, "top_logprobs", [0] * len(batch.return_logprobs))
-    k = min(max((counts[i] for i in requested), default=0), logits.shape[-1])
+    vocab_size = logits.shape[1] * logits.shape[2]
+    k = min(max((counts[i] for i in requested), default=0), vocab_size)
     shape = (len(requested), width)
     selected_ids = ids[rows.requests].clamp(min=0).long()
     if snapshot is None:

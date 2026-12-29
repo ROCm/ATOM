@@ -1,57 +1,36 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which deployments and which steps the MiniMax-M3 mono decode takes."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter, stubbed_flydsl
+from minimax_m3_mono_config import CudagraphMode as _Mode
+from minimax_m3_mono_config import atom_config as _atom_config
 
-pytest.importorskip("aiter")
-
-from atom.models.minimax_m3.mono import dispatch, runner
-from atom.models.minimax_m3.mono.config import HIDDEN, MAX_TOKENS
-from atom.mono.runtime import deployment
-from atom.mono.runtime.consensus import MonoUnsupported
-from atom.mono.runtime.route import LazyRunner
-
-
-class _Mode:
-    def __init__(self, piecewise):
-        self.piecewise = piecewise
-
-    def uses_tr_hybrid(self):
-        return self.piecewise
-
-
-def _atom_config(**overrides):
-    fields = {
-        "tensor_parallel_size": 4,
-        "parallel_config": SimpleNamespace(data_parallel_size=1),
-        "pipeline_parallel_size": 1,
-        "is_multinode_tp": False,
-        "enable_expert_parallel": False,
-        "enable_dp_attention": False,
-        "decode_context_parallel_size": 1,
-        "prefill_context_parallel_size": 1,
-        "kv_cache_dtype": "fp8",
-        "index_cache_dtype": "fp8",
-        "kv_cache_block_size": 128,
-        "max_model_len": 32768,
-        "enable_tbo": False,
-        "enable_tbo_decode": False,
-        "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
-        "speculative_config": None,
-        "compilation_config": SimpleNamespace(cudagraph_mode=_Mode(False)),
-    }
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
+# On the CPU job (no usable AITER / FlyDSL) against stand-ins; a GPU host keeps
+# the real kernels. Nothing here launches a kernel: the runner's FlyDSL kernels
+# are only imported, through `dispatch` -> `runner`.
+with atom_without_aiter() as _load, stubbed_flydsl():
+    dispatch = _load("atom.models.minimax_m3.mono.dispatch")
+    runner = _load("atom.models.minimax_m3.mono.runner")
+    _config = _load("atom.models.minimax_m3.mono.config")
+    deployment = _load("atom.mono.runtime.deployment")
+    MonoUnsupported = _load("atom.mono.runtime.consensus").MonoUnsupported
+    LazyRunner = _load("atom.mono.runtime.route").LazyRunner
+HIDDEN, MAX_TOKENS = _config.HIDDEN, _config.MAX_TOKENS
 
 
 @pytest.fixture
 def native(monkeypatch):
     monkeypatch.setattr(deployment, "is_vllm", lambda: False)
     monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    # the kernels' one arch: a host's own chip (or none, on the CPU job) must
+    # not decide which deployment refusal a test sees
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
 
 
 def test_supported_deployment_has_no_refusal(native):
@@ -99,7 +78,7 @@ def test_nvfp4_caches_are_supported_together_only(native):
         ({"index_cache_dtype": "bf16"}, "index cache"),
         ({"kv_cache_block_size": 16}, "block size"),
         ({"max_model_len": (1 << 20) + 1}, "max_model_len"),
-        ({"enable_tbo_decode": True}, "TBO"),
+        ({"enable_tbo": True, "enable_tbo_decode": True}, "decode TBO"),
         (
             {"compilation_config": SimpleNamespace(cudagraph_mode=_Mode(True))},
             "TR_HYBRID",
@@ -203,10 +182,16 @@ def _step(n, pos_dtype=torch.int64):
     return torch.zeros(n, dtype=torch.long), torch.zeros(n, dtype=pos_dtype)
 
 
-@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 12, 16])
-def test_decode_steps_of_up_to_max_tokens_are_taken(monkeypatch, n):
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 8, 9, 12])
+def test_decode_steps_of_up_to_mono_max_rows_are_taken(monkeypatch, n):
     md = _forward_context(_decode_md(rows=16))
     assert _mono(monkeypatch, md).supports(*_step(n), None, None)
+
+
+@pytest.mark.parametrize("n", [13, 15, 16])
+def test_decode_steps_past_mono_max_rows_take_the_regular_path(monkeypatch, n):
+    md = _forward_context(_decode_md(rows=16))
+    assert not _mono(monkeypatch, md).supports(*_step(n), None, None)
 
 
 def test_a_kernel_no_rank_could_build_is_declined_at_every_width(monkeypatch):
@@ -305,7 +290,9 @@ def test_ragged_dspark_is_refused(native, mode):
     assert dispatch._config_refusal(cfg) == "DSpark confidence schedule / ragged"
 
 
-@pytest.mark.parametrize("q, reqs", [(2, 1), (2, 2), (3, 1), (4, 1), (8, 1), (8, 2)])
+@pytest.mark.parametrize(
+    "q, reqs", [(2, 1), (2, 2), (3, 1), (4, 1), (4, 2), (4, 3), (8, 1)]
+)
 def test_speculative_verify_steps_are_taken(monkeypatch, q, reqs):
     slots = torch.zeros(q * reqs, dtype=torch.int64)
     md = _forward_context(_decode_md(rows=reqs, slots=slots, max_query_len=q))

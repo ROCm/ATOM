@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which Qwen3.8-Flash-Next forwards take the mono path.
 
 ``install_mono_decode`` (``models.registry.mono_decode_installers``) wraps the loaded model after load: a served MTP
@@ -16,8 +17,13 @@ import torch
 from torch import nn
 
 from atom.model_loader.weight_utils import local_model_dir
-from atom.models.qwen38.mono.config import config_refusal, refused_by_switch_only
+from atom.models.qwen38.mono.config import (
+    checkpoint_family,
+    config_refusal,
+    refused_by_switch_only,
+)
 from atom.models.qwen38.mono.kernels.geometry import load_geometry
+from atom.mono.runtime.consensus import MonoUnsupported
 
 logger = logging.getLogger("atom")
 
@@ -57,7 +63,7 @@ def install_mono_decode(
     why = config_refusal(atom_config)
     if why is not None:
         if refused_by_switch_only(atom_config):
-            # (an fp32 GDN state, BF16 draft caches or a record capacity Mono builds)
+            # (BF16 draft caches or a record capacity Mono builds)
             logger.warning(
                 "Qwen mono off: %s; the deployment is otherwise one Mono serves", why
             )
@@ -71,15 +77,33 @@ def install_mono_decode(
 
     # (``--model`` may be a hub id: mono reads the checkpoint's files, so resolve its directory once)
     checkpoint = local_model_dir(atom_config.model)
-    geo = load_geometry(checkpoint)
-    if drafter is not None and isinstance(drafter.model, Qwen4ExpMTP):
-        runner = DraftRunner(drafter.model.model, atom_config, geo, checkpoint)
-        drafter.model = MonoDraftModel(drafter.model, runner)
+    # the state dtype ATOM's pool stores (the checkpoint's, or an --hf-overrides one;
+    # `config_refusal` has checked it)
+    geo = load_geometry(checkpoint, atom_config.hf_config.mamba_ssm_dtype)
     # the GDN verify ATOM picked (ReplaySSM by default under MTP, classic with ATOM_ENABLE_REPLAYSSM=0)
     replay = (
         int(metadata_builder.replayssm_cache_len)
         if getattr(metadata_builder, "replayssm", False)
         else 0
     )
-    target = TargetRunner(model, atom_config, geo, checkpoint, replay=replay)
+    # every part built before any is installed: what only the loaded weights,
+    # aiter's configuration or the compiled heads show refuses mono whole
+    draft = None
+    try:
+        if drafter is not None and isinstance(drafter.model, Qwen4ExpMTP):
+            runner = DraftRunner(drafter.model.model, atom_config, geo, checkpoint)
+            draft = MonoDraftModel(drafter.model, runner)
+        target = TargetRunner(
+            model,
+            atom_config,
+            geo,
+            checkpoint,
+            replay=replay,
+            family=checkpoint_family(atom_config),
+        )
+    except MonoUnsupported as why:
+        logger.warning("Qwen mono off: %s", why)
+        return model
+    if draft is not None:
+        drafter.model = draft
     return MonoTargetModel(model, target)

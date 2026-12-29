@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Debug aid (``ATOM_MONO_CHECK``, eager only): each layer's K1, K2a and K2b
-outputs against the original modules run on the same inputs, logged on rank 0."""
+outputs against the original modules run on the same inputs, and the draft's
+fused race head against race_sample's race (``check_race_head``), logged on
+rank 0."""
 
 import logging
+from typing import NamedTuple
 
 import torch
+from aiter.dist.parallel_state import get_tp_group
 from aiter.ops.batched_gemm_op_a8w8 import batched_gemm_a8w8_mxscale_bpreshuffle
 from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
 
@@ -16,14 +21,14 @@ from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
 from atom.model_ops.deepseek_v41.mhc_pre_delayed import pre_delayed
 from atom.model_ops.deepseek_v41.paged_scoring import quantize_query_rows
 from atom.model_ops.deepseek_v41.rope_window import rope_quant_window
+from atom.model_ops.spec_sampling.draft.race_sample import race_sample_block
+from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.model_ops.v4_kernels.indexer_weights import scale_indexer_weights
 from atom.model_ops.v4_kernels.paged_decode import _sparse_attn_v4_paged_decode_triton
-from atom.models.deepseek_v41.mono import index_plan as ip
-from atom.models.deepseek_v41.mono.kernels import attention as attention_kernel
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
-from atom.models.deepseek_v41.mono.kernels.dims import HEAD_TILE
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.runtime.compare import compare
 
 logger = logging.getLogger("atom")
@@ -273,58 +278,34 @@ def _gather_key_rows(main, window, ids):
 
 
 def _attention_ref(runner, block, keys, cache):
-    """The original sparse decode over the mono attention's keys, ``ORDER_ROWS``
-    rows and a 16-head tile at a time: its reduce order follows the rows and
-    heads of a call (``kernels.attention``), and the mono attention keeps that
-    call's at every width and TP size. A short last call repeats its last row,
-    and a ragged tile's dead heads its last live head, as the mono attention's
-    do. On an FP8 pool the mono attention's QK multiplies the MXFP8 key rows by
-    q quantized to MXFP8, and its PV reads the rows dequantized: the same
-    values as BF16 (exact), so this dequantizes q and a call's key rows (a
-    BF16 pool of their own) and differs from it by the sums' order alone."""
+    """The original sparse decode over the mono attention's keys, as the
+    original path calls it: the mono attention differs from it by the sums'
+    order alone (``kernels.attention``). On an FP8 pool the mono attention's QK
+    multiplies the MXFP8 key rows by q quantized to MXFP8, and its PV reads the
+    rows dequantized: the same values as BF16 (exact), so this dequantizes q
+    and the key rows (a BF16 pool of their own)."""
     prefix, indptr = keys
-    t = attention_kernel.ORDER_ROWS
     q = runner.q.flatten(0, 1)
+    ids, pool = prefix, cache.pool
     if cache.kv_fp8:
         q = quantize_fp8(q, dequantize=True)
-    rows, heads = q.shape[:2]
-    tiles = runner.dims.head_tiles.count
-    padded = torch.arange(tiles * HEAD_TILE, device=q.device).clamp(max=heads - 1)
-    q, sink = q[:, padded], block.attn.attn_sink[padded]
-    bounds = indptr.tolist()
-    out = []
-    for i in range(0, rows, t):
-        n = min(t, rows - i)
-        # the call's rows, the last one repeated up to t
-        picks = [i + min(r, n - 1) for r in range(t)]
-        ids = torch.cat([prefix[bounds[r] : bounds[r + 1]] for r in picks])
-        lens = [bounds[r + 1] - bounds[r] for r in picks]
-        ptr = torch.tensor([0] + lens, device=indptr.device).cumsum(0)
-        pool = cache.pool
-        if cache.kv_fp8:
-            dim = q.shape[-1]
-            main = cache.main_view(block.attn.spec.kv_owner)
-            window = cache.ring_view(block.attn.spec.layer_id)
-            key_rows = _gather_key_rows(main, window, ids)
-            pool = dequantize_rows(
-                key_rows[:, :dim].view(FP8_DTYPE), key_rows[:, dim:]
-            ).bfloat16()
-            ids = torch.arange(ids.numel(), device=ids.device, dtype=ids.dtype)
-        call = [
-            _sparse_attn_v4_paged_decode_triton(
-                q[picks, h : h + HEAD_TILE].contiguous(),
-                pool,
-                ids,
-                ptr.to(indptr.dtype),
-                sink[h : h + HEAD_TILE].contiguous(),
-                block.attn.softmax_scale,
-                block_h=HEAD_TILE,
-                kv_splits=attention_kernel.SPLITS,
-            )
-            for h in range(0, tiles * HEAD_TILE, HEAD_TILE)
-        ]
-        out.append(torch.cat(call, dim=1)[:n])
-    return torch.cat(out)[:, :heads].reshape(runner.q.shape)
+        dim = q.shape[-1]
+        main = cache.main_view(block.attn.spec.kv_owner)
+        window = cache.ring_view(block.attn.spec.layer_id)
+        key_rows = _gather_key_rows(main, window, ids)
+        pool = dequantize_rows(
+            key_rows[:, :dim].view(FP8_DTYPE), key_rows[:, dim:]
+        ).bfloat16()
+        ids = torch.arange(ids.numel(), device=ids.device, dtype=ids.dtype)
+    out = _sparse_attn_v4_paged_decode_triton(
+        q.contiguous(),
+        pool,
+        ids,
+        indptr,
+        block.attn.attn_sink,
+        block.attn.softmax_scale,
+    )
+    return out.reshape(runner.q.shape)
 
 
 def check_post(runner, block, keys, residual, gates, rope, cache, step):
@@ -372,7 +353,7 @@ def check_moe(runner, block):
     # sums, added in part order and rounded to bf16 as ``route`` does
     x = runner.ffn_normed.reshape(-1, runner.ffn_normed.shape[-1])
     # K2b's regions where either launch shape puts them (``layer_post.moe_base``)
-    layout = k2.scratch_layout(runner._post_key(x.shape[0]))
+    layout = k2.scratch_layout(runner.plan.post_key(x.shape[0]))
     off, nbytes = layout["logit"]
     pairs = runner.scratch[off : off + nbytes].view(torch.float32).view(-1, 2)
     parts = pairs[:, 0].view(x.shape[0], -1, k2b.ROUTER_PARTS)
@@ -383,7 +364,7 @@ def check_moe(runner, block):
     # the union U of every token's routed experts: what the step's ug and down read
     off, nbytes = layout["route"]
     route = runner.scratch[off : off + nbytes].view(torch.int32).view(-1, 2)[:, 0]
-    ids = route.view(k2b.ROUTE_COPIES, x.shape[0], 2, runner.topk)[0, :, 0]
+    ids = route.view(k2b.ROUTE_COPIES, x.shape[0], 2, runner.plan.topk)[0, :, 0]
     parts = [
         _diff("ref self", again, ref),
         _diff("logits", logits, block.ffn.router_logits(x)),
@@ -392,6 +373,97 @@ def check_moe(runner, block):
     ]
     if runner.rank == 0:
         logger.info("V4.1 mono check moe %s: %s", block.layer_name, "; ".join(parts))
+
+
+class RaceHeadDiff(NamedTuple):
+    """The fused race head's block against `race_sample_block`'s race of
+    the logits it stored (``race_head_diff``)."""
+
+    #: positions whose id at a race row, or whose q row's id or meta words
+    #: (entry count, the draft's entry), are not the race's
+    num_differing_positions: int
+    #: positions at a race row: the ones compared
+    num_race_positions: int
+    #: the largest |M diff|, |log Z diff| and |q(x) diff| there
+    max_row_max_diff: float
+    max_log_z_diff: float
+    max_q_x_diff: float
+
+
+def race_head_diff(
+    ids, anchor_ids, markov_w1, markov_w2, sampling, vocab_start, tp_group
+) -> RaceHeadDiff:
+    """`race_sample_block` on the Markov logits a fused race head
+    (``DraftMonoRunner.race_head``) stored at its race rows
+    (``has_stored_logits``), into copies of its q store and ``(M, log Z)``,
+    held to the head's ``ids`` [B, width] and stores at its race rows: the
+    same ids and q rows bit for bit, M the same max, log Z and q(x) to fp32
+    rounding (their sums run in another order). Collective over
+    ``tp_group``: every rank runs it."""
+    race = sampling.race
+    store = race.store
+    bs, width = ids.shape
+    q = sampling.q_store
+    ref_q = SparseQStore(*(t.clone() for t in q))
+    ref_stats = store.row_stats.clone()
+    ref_ids = torch.empty_like(ids)
+    race_sample_block(
+        store.logits.new_zeros(1).expand(bs, width, store.logits.shape[1]),
+        anchor_ids,
+        markov_w1,
+        markov_w2,
+        ref_ids,
+        ref_q,
+        sampling.q_row_base[:bs],
+        sampling.temperatures[:bs],
+        sampling.seed,
+        sampling.position_stride,
+        race._replace(store=store._replace(row_stats=ref_stats)),
+        vocab_start,
+        tp_group,
+        has_stored_logits=True,
+    )
+    pos = torch.arange(width, device=ids.device)
+    race_row_base, q_row_base = race.row_base[:bs], sampling.q_row_base[:bs]
+    raced = (race_row_base >= 0)[:, None].expand(bs, width)
+    has_q = raced & (q_row_base >= 0)[:, None]
+    race_rows = (race_row_base[:, None] + pos).clamp(min=0).long()
+    q_rows = (q_row_base[:, None] + pos).clamp(min=0).long()
+    # a q row as the verify reads it: the draft's id, its entry count and
+    # the draft's entry (the meta words)
+    q_id_differs = ref_q.ids[q_rows, 0] != q.ids[q_rows, 0]
+    q_meta_differs = (ref_q.meta[q_rows] != q.meta[q_rows]).any(-1)
+    differs = ((ref_ids != ids) & raced) | ((q_id_differs | q_meta_differs) & has_q)
+    d_stats = (ref_stats[race_rows] - store.row_stats[race_rows]).abs()
+    d_stats = torch.where(raced[..., None], d_stats, 0.0)
+    d_q = (ref_q.probs[q_rows, 0] - q.probs[q_rows, 0]).abs()
+    d_q = torch.where(has_q, d_q, 0.0)
+    return RaceHeadDiff(
+        int(differs.sum()),
+        int(raced.sum()),
+        float(d_stats[..., 0].max()),
+        float(d_stats[..., 1].max()),
+        float(d_q.max()),
+    )
+
+
+def check_race_head(draft, ids, anchor_ids, sampling) -> None:
+    """``race_head_diff`` of a block the draft's fused race head drafted
+    (``MonoDraftModel.head_and_sample``), logged on rank 0. Collective."""
+    markov = draft.mtp[-1].markov_head
+    shard = draft.lossless_sample_shard()
+    tp_group = get_tp_group()
+    diff = race_head_diff(
+        ids,
+        anchor_ids,
+        markov.markov_w1.weight,
+        markov.markov_w2.weight,
+        sampling,
+        shard.vocab_start_idx,
+        tp_group,
+    )
+    if tp_group.rank_in_group == 0:
+        logger.info("V4.1 mono check race head: %s", diff)
 
 
 def check_selection(runner, spec, step):

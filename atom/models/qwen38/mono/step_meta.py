@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A Mono step's host decisions and contracts, without a launch (CPU-testable).
 
 - ``verify_step``: whether a target forward is a served MTP verify step;
@@ -16,7 +17,7 @@ tokens, the conv window is read and rewritten in place in slot ``idx[:, 0]`` fro
 (``valid`` false) gets slots -1 and a context of 0 over a block-table row of -1: the kernels touch no pool for it.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -161,7 +162,8 @@ class GDNPools:
         if self.ssm.dtype != g.state_dtype:
             raise ValueError(
                 f"GDN state pool is {self.ssm.dtype}, mono stores the state as {g.state_dtype}: "
-                "run ATOM with a state pool dtype matching it (the checkpoint's mamba_ssm_dtype)"
+                "run ATOM with a state pool dtype matching it (mamba_ssm_dtype: the checkpoint's, "
+                "or an --hf-overrides one)"
             )
         if self.rec is not None:
             rk, ru, rg = self.rec
@@ -199,9 +201,11 @@ class GDNPools:
 @dataclass
 class QSAPools:
     """One QSA layer's paged caches (one block table): ``k``, ``v`` [blocks, bs, kv_heads, head_dim] (bf16, or fp8
-    with fp32 ``k_scale`` / ``v_scale`` [blocks, bs, kv_heads]), ``index_raw`` [blocks, bs, 1, index_dim],
+    with fp32 ``k_scale`` / ``v_scale`` [blocks, bs, kv_heads]), ``index_raw`` [blocks, raw_rows_per_page, 1, index_dim],
     ``index_cmp`` [blocks, bs / compress, 1, index_dim] (bf16), and with a multimodal config the RoPE positions
-    ``rope_positions`` [blocks, bs, 1, 3] (int64)."""
+    ``rope_positions`` [blocks, bs, 1, 3] (int64). ``raw_rows_per_page`` is the rows a page of ``index_raw`` the kernels
+    address (``Kernels.raw_rows_per_page``, decided once when the runner builds them), so a step reads no environment.
+    """
 
     geo: object  # Geometry
     k: torch.Tensor
@@ -211,6 +215,7 @@ class QSAPools:
     k_scale: torch.Tensor | None = None
     v_scale: torch.Tensor | None = None
     rope_positions: torch.Tensor | None = None
+    raw_rows_per_page: int = field(kw_only=True)
 
     def __post_init__(self):
         g = self.geo
@@ -218,7 +223,7 @@ class QSAPools:
         want = {
             "k": (n, bs, g.kv_heads, g.head_dim),
             "v": (n, bs, g.kv_heads, g.head_dim),
-            "index_raw": (n, bs, 1, g.index_dim),
+            "index_raw": (n, self.raw_rows_per_page, 1, g.index_dim),
             "index_cmp": (n, bs // g.index_compress, 1, g.index_dim),
         }
         fp8 = self.k.dtype in FP8_TABLE
@@ -260,13 +265,22 @@ class QSAPools:
 
 
 def draft_attention_fused(
-    meta, is_prefill: bool, rows: int, rope_position_cache
+    meta, is_prefill: bool, is_draft: bool, rows: int, module
 ) -> bool:
-    """Whether the fallback draft's QSA attention takes its fused path (``draft_fallback.attention``): a decode step
-    of one or ``SPEC`` rows a request, with the three-axis RoPE position cache the fused index preparation reads.
-    Otherwise ATOM's module: a prefill, no QSA metadata, another row count, or a text-only pool (no position cache;
-    ATOM's module rebuilds text positions arithmetically)."""
-    if meta is None or is_prefill or rope_position_cache is None:
+    """Whether the fallback draft's QSA attention ``module`` takes its fused path (``draft_fallback.attention``): a
+    draft pass's decode step of one or ``SPEC`` rows a request, with the three-axis RoPE position cache the fused index
+    preparation reads, over the caches and indexer it is written for (BF16 draft caches: no key scales; an indexer of
+    ratio 4 over 128-dim heads). Otherwise ATOM's module: a prefill, not a draft pass, no QSA metadata, another row
+    count, a text-only pool (no position cache; ATOM's module rebuilds text positions arithmetically), an FP8 draft
+    cache or another indexer."""
+    if meta is None or is_prefill or not is_draft:
+        return False
+    if module.rope_position_cache is None:
+        return False
+    if module.compressed_key_scale is not None or module.k_scale_cache is not None:
+        return False
+    indexer = module.indexer
+    if (indexer.compress_ratio, indexer.index_head_dim) != (4, 128):
         return False
     requests = meta.block_tables.shape[0]
     return rows in (requests, SPEC * requests)

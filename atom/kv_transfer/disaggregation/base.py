@@ -19,9 +19,14 @@ Two roles are defined:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVConnectorOutput
+
+if TYPE_CHECKING:
+    from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
+    from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 
 
 class KVConnectorBase(ABC):
@@ -83,6 +88,13 @@ class KVConnectorBase(ABC):
     def publish_prefill_chunks(self, batch: Any) -> None:
         """Publish completed prefill chunks; no-op without chunked P/D transfer."""
 
+    def note_state_stages(self, stages: dict) -> None:
+        """The runner just copied these (live slot, transfer slot) pairs on this
+        stream. Only handed to a connector with state transfer slots."""
+        raise NotImplementedError(
+            f"{type(self).__name__} has no state transfer slots to stage into"
+        )
+
     def get_finished_recv_blocks(self) -> list[int]:
         """Return block IDs from recently completed receives for GPU memory fence.
 
@@ -91,6 +103,18 @@ class KVConnectorBase(ABC):
         blocks that need a GPU-side read-write cycle to ensure coherence.
         """
         return []
+
+    def kv_pool_memory(self, config: Any, rank: int) -> KVPoolMemory | None:
+        """Provide the paged KV pool's memory, or None to leave it to the runner.
+
+        A connector that takes the pool over (`atom/kv_transfer/pool`) returns a
+        `KVPoolMemory`: where the bytes come from, how they divide into blocks
+        and when the device has finished writing them. A transfer connector that
+        needs exportable backing memory returns one with `transport_only = True`
+        (yielding under `multi` to a pool-owning sub); other transfer and
+        offload connectors return None. Asked once, before the pool is allocated.
+        """
+        return None
 
 
 class KVConnectorSchedulerBase(ABC):
@@ -101,6 +125,9 @@ class KVConnectorSchedulerBase(ABC):
     """
 
     is_offload = False
+    # True only when `cancel_undispatched_load` can return True; the engine
+    # skips the call for an aborted in-flight load unless this is True.
+    cancels_undispatched_loads = False
     is_producer: bool
 
     # Offload-tier hooks the scheduler reads from any connector; one without a
@@ -108,6 +135,14 @@ class KVConnectorSchedulerBase(ABC):
     chunk_size: int = 0
     lowers_hbm_hit_to_chunk: bool = False
     supports_early_load: bool = False
+    # Which requests admitting runs no prefill forward on this engine (their
+    # prompt's KV is computed elsewhere and received), so the scheduler admits
+    # them while the prefill delayer holds prefill. None: every request
+    # prefills here.
+    runs_no_prefill: Callable[[Any], bool] | None = None
+    # What lets admission walk past a waiting request it cannot admit yet and
+    # admit those behind it. None: FIFO admission.
+    blocked_head_walk: BlockedHeadWalk | None = None
 
     def lookup_ready(self, seq: Any) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip."""
@@ -129,6 +164,13 @@ class KVConnectorSchedulerBase(ABC):
     def cancel_pending_load(self, seq: Any) -> None:
         """Forget the load armed for `seq`."""
 
+    def cancel_undispatched_load(self, seq: Any) -> bool:
+        """Cancel a parked load only if no worker owns its destination.
+
+        False preserves the existing terminal-report cleanup contract.
+        """
+        return False
+
     def cancel_preadmission(self, seq: Any) -> None:
         """Take back an admission the scheduler withdraws before any dispatch;
         by default that is cancelling the pending load."""
@@ -138,20 +180,24 @@ class KVConnectorSchedulerBase(ABC):
         """Release threads or sockets the connector holds at engine shutdown."""
 
     supports_pd_admission = False
-    # Whether any receive can skip the local prefix and bring the state whole;
-    # only then is `receives_suffix_and_state` asked.
-    may_receive_suffix_and_state = False
 
-    def receives_suffix_and_state(self, seq: Any) -> bool:
-        """Whether `seq`'s remote prefill receives only the blocks past its local
-        hit, and its per-request state whole (`Sequence.state_from_peer`)."""
-        return False
+    def stage_state_for_send(self, seq: Any, src_slot: int, dst_slot: int) -> None:
+        """Have the workers copy a finished request's state into its transfer
+        slot before its push. Only asked when transfer slots were sized."""
+        raise NotImplementedError(
+            f"{type(self).__name__} has no state transfer slots to stage into"
+        )
 
     def pd_receive_block_offset(
         self, seq: Any, num_blocks: int, num_cached_blocks: int
     ) -> int | None:
         """First destination block for this PD load; None for other loads."""
         return None
+
+    def supplies_state(self, seq: Any) -> bool:
+        """Whether this connector writes `seq`'s per-request state whole into
+        its slot, so admission resumes none of this node's own."""
+        return False
 
     @abstractmethod
     def get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:
@@ -172,6 +218,25 @@ class KVConnectorSchedulerBase(ABC):
         """Update internal state after the scheduler allocates blocks."""
         ...
 
+    def make_block_pool(
+        self,
+        config: Any,
+        num_blocks: int,
+        *,
+        on_evict: Any = None,
+        on_remap: Any = None,
+        cache_policy: str = "lru",
+        protected_ratio: float = 0.5,
+        reserve_null_block: bool = False,
+    ) -> KVBlockPool | None:
+        """Provide the scheduler's block pool, or None for ATOM's own.
+
+        The counterpart of `KVConnectorBase.kv_pool_memory`: a `KVBlockPool`
+        deciding which block a request gets and what is evicted, over memory
+        the worker side provided. Asked once, while `BlockManager` is built.
+        """
+        return None
+
     def process_pd_completions(self, output: KVConnectorOutput) -> KVConnectorOutput:
         """Preserve completions unless the backend consumes chunked P/D metadata."""
         return output
@@ -179,6 +244,11 @@ class KVConnectorSchedulerBase(ABC):
     def admission_ready(self, seq: Any) -> bool:
         """Whether the scheduler may allocate this request and start prefill."""
         return True
+
+    def take_aborted_waiting(self) -> list[Any]:
+        """The requests this connector marked aborted in place since the last
+        call; the scheduler finishes those still waiting at its tick's start."""
+        return []
 
     def drop_cached_kv(self) -> bool:
         """Forget KV computed with weights that are about to change.

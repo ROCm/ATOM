@@ -32,6 +32,10 @@
 
       "mtp_accept_threshold": { "type": "number", "minimum": 0, "maximum": 1 },
       "mtp_per_pos_threshold": { "type": "string" },
+      "output_length_check": {
+        "description": "models_accuracy.json: after lm_eval, report (without failing) a run whose every request ran to max_gen_toks (.github/scripts/output_length_health.py). Only for default GSM8K cases whose outputs normally stop early.",
+        "type": "boolean"
+      },
 
       "accuracy_baseline_model": { "type": "string" },
       "client_command": { "type": "string" },

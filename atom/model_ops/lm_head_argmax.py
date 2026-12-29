@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import torch
 import triton
 import triton.language as tl
@@ -8,33 +11,81 @@ _MAX_BLOCK_M = 131072
 
 
 @triton.jit
+def _gumbel_scores(
+    vals,
+    temperature,
+    key,
+    token_idx,
+    vocab_size,
+    vocab_start_idx,
+    offsets,
+    is_sampling_token,
+):
+    """``vals`` as a sampling token's Gumbel-max scores, logit / T -
+    log(-log U), U uniform under ``key`` at token ``token_idx``'s counters
+    (``vocab_size`` a token, ``offsets`` past the shard's first id); another
+    token's ``vals`` as they are."""
+    if is_sampling_token:
+        u = tl.rand(key, token_idx * vocab_size + vocab_start_idx + offsets)
+        vals = vals / temperature - tl.log(-tl.log(u))
+    return vals
+
+
+@triton.jit
 def _lm_head_argmax_pack_kernel(
     logits_ptr,
     packed_ptr,
     vocab_start_idx,
+    temps_ptr,
+    tag_ptr,
+    seed,
+    num_tokens_per_req,
+    vocab_size,
+    greedy_eps,
     M: tl.constexpr,
     stride_logits_n: tl.constexpr,
     stride_logits_m: tl.constexpr,
     stride_packed_n: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    SAMPLE: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    """Token ``token_idx``'s best (value, global id) of this shard;
+    ``SAMPLE`` (``verify_ids.HeadTemperatureSampling``): a token of
+    temperature T > ``greedy_eps`` by its Gumbel-max scores
+    (``_gumbel_scores``), U uniform under ``seed`` + the step's tag at offset
+    ``token_idx * vocab_size`` + id."""
+    token_idx = tl.program_id(0)
     block_offs = tl.arange(0, BLOCK_M)
     best_val = tl.full((), -float("inf"), dtype=tl.float32)
     invalid_idx = tl.full((), M, dtype=tl.int64)
     best_idx = invalid_idx
+    if SAMPLE:
+        temperature = tl.load(temps_ptr + token_idx // num_tokens_per_req)
+        is_sampling_token = temperature > greedy_eps
+        key = seed + tl.load(tag_ptr)
 
     for block_start in tl.range(0, M, BLOCK_M):
-        offs = block_start + block_offs
-        mask = offs < M
+        offsets = block_start + block_offs
+        mask = offsets < M
         vals = tl.load(
-            logits_ptr + row * stride_logits_n + offs * stride_logits_m,
+            logits_ptr + token_idx * stride_logits_n + offsets * stride_logits_m,
             mask=mask,
             other=-float("inf"),
         ).to(tl.float32)
+        if SAMPLE:
+            vals = _gumbel_scores(
+                vals,
+                temperature,
+                key,
+                token_idx,
+                vocab_size,
+                vocab_start_idx,
+                offsets,
+                is_sampling_token,
+            )
 
         block_max = tl.max(vals, axis=0)
-        idxs = offs.to(tl.int64)
+        idxs = offsets.to(tl.int64)
         block_idx = tl.min(
             tl.where((vals == block_max) & mask, idxs, invalid_idx), axis=0
         )
@@ -45,8 +96,8 @@ def _lm_head_argmax_pack_kernel(
         best_idx = tl.where(take_block, block_idx, best_idx)
 
     global_idx = best_idx + vocab_start_idx
-    tl.store(packed_ptr + row * stride_packed_n, best_val)
-    tl.store(packed_ptr + row * stride_packed_n + 1, global_idx.to(tl.float32))
+    tl.store(packed_ptr + token_idx * stride_packed_n, best_val)
+    tl.store(packed_ptr + token_idx * stride_packed_n + 1, global_idx.to(tl.float32))
 
 
 def _lm_head_argmax_pack_fake(
@@ -59,6 +110,19 @@ def _lm_head_argmax_pack_fake(
 @torch_compile_guard(gen_fake=_lm_head_argmax_pack_fake)
 def lm_head_argmax_pack(logits: torch.Tensor, vocab_start_idx: int) -> torch.Tensor:
     """Reduce and fp32-pack local LM-head argmax in one Triton launch."""
+    return _pack(logits, vocab_start_idx, None, 0)
+
+
+def lm_head_sample_pack(
+    logits: torch.Tensor, vocab_start_idx: int, sampling, vocab_size: int
+) -> torch.Tensor:
+    """``lm_head_argmax_pack`` with ``sampling``'s tokens
+    (``verify_ids.HeadTemperatureSampling``) by their sampling scores over a
+    vocab of ``vocab_size`` ids."""
+    return _pack(logits, vocab_start_idx, sampling, vocab_size)
+
+
+def _pack(logits, vocab_start_idx: int, sampling, vocab_size: int) -> torch.Tensor:
     if logits.dim() != 2:
         raise ValueError("lm_head_argmax_pack expects a 2-D logits tensor")
 
@@ -76,11 +140,18 @@ def lm_head_argmax_pack(logits: torch.Tensor, vocab_start_idx: int) -> torch.Ten
         logits,
         packed,
         vocab_start_idx,
+        packed if sampling is None else sampling.temperatures,
+        packed if sampling is None else sampling.tag,
+        0 if sampling is None else sampling.seed,
+        1 if sampling is None else sampling.num_tokens_per_req,
+        vocab_size,
+        0.0 if sampling is None else sampling.greedy_eps,
         M=M,
         stride_logits_n=logits.stride(0),
         stride_logits_m=logits.stride(1),
         stride_packed_n=packed.stride(0),
         BLOCK_M=block_m,
+        SAMPLE=sampling is not None,
         num_warps=num_warps,
         num_stages=2,
     )

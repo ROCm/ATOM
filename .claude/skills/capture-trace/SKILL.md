@@ -57,8 +57,9 @@ Pull these out of the user's request; everything except `MODEL` has a sensible d
 TRACE_DIR=/app/logs_claude/traces/<run-name>
 mkdir -p "$TRACE_DIR"
 
-# ATOM_PROFILER_MORE on the server env — not the client.
-ATOM_PROFILER_MORE=0 \
+# ATOM_PROFILER_MORE on the server env — not the client. The image sets
+# ROCPROFILER_REGISTER_ENABLED=0, under which the trace has no GPU kernels.
+ROCPROFILER_REGISTER_ENABLED=1 ATOM_PROFILER_MORE=0 \
   bash /app/ATOM/scripts/start_atom_server.sh \
     "$MODEL" "$TP" 8000 \
     --torch-profiler-dir "$TRACE_DIR" \

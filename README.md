@@ -59,6 +59,7 @@
 | [GPT-OSS](https://huggingface.co/openai) | `GptOssForCausalLM` | MoE | Sliding window + attention sinks |
 | [Kimi-K2](https://huggingface.co/moonshotai/Kimi-K2-Thinking) | via `--trust-remote-code` | MoE | See [recipe](recipes/Kimi-K2-Thinking.md) |
 | [MiMo V2/V2.5](https://huggingface.co/XiaomiMiMo) | `MiMoV2ForCausalLM` | MoE | Hybrid full + SWA attention, 3-layer MTP. See [recipe](recipes/MiMo-V2.md) |
+| [Muse Spark Open](https://huggingface.co/amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4) | `MuseSparkForConditionalGeneration` | MoE | Text-only; 816B/A42B, MXFP4 experts, SWA + NoPE full attention, gated attention. See [recipe](recipes/Muse-Spark-Open.md) |
 
 ## 📋 Requirements
 
@@ -196,6 +197,8 @@ python -m atom.benchmarks.benchmark_serving \
 
 #### Collect a Trace
 
+> On ROCm 10.3 the `rocm/atom-dev` images set `ROCPROFILER_REGISTER_ENABLED=0` for decode speed, under which a torch profiler trace has no GPU kernels. Start the server with `ROCPROFILER_REGISTER_ENABLED=1` to profile (see [Environment variables](docs/environment_variables.md)).
+
 Launch the server with `--torch-profiler-dir` and `--mark-trace`:
 
 ```bash
@@ -276,7 +279,8 @@ lm_eval --model local-completions \
 - [Kimi-K2-Thinking](recipes/Kimi-K2-Thinking.md) — MXFP4 MoE on 4 GPUs
 - [GLM-5](recipes/GLM-5.md) — FP8 MoE with MLA on 8 GPUs
 - [GPT-OSS-120B](recipes/GPT-OSS.md) — Single GPU or DP+EP on 2 GPUs
-- [TBO (Two-Batch Overlap)](recipes/TBO.md) — Compute-communication overlap for MoE models with DP attention
+- [Muse Spark Open](recipes/Muse-Spark-Open.md) — MXFP4 MoE, TP4 or TP8 (+EP)
+- [TBO (Two-Batch Overlap)](recipes/TBO.md) — Compute-communication overlap: MoE models with DP attention, and pure-TP prefill
 - [PD Disaggregation (Mooncake)](recipes/pd_disaggregation_guide.md) — Prefill/Decode separation with RDMA KV cache transfer (DeepSeek-R1, DeepSeek-V4-Pro)
 
 **Framework Integration:**

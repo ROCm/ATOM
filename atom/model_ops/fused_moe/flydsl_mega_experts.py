@@ -8,16 +8,11 @@ former out-of-tree FlyDSL ``kernels.mega_moe.MegaMoE`` binding: the kernel now
 lives inside aiter, so there is no ``ATOM_FLYDSL_KERNELS_PATH`` and no
 ``FUSED_MEGA_*`` env var to set.
 
-MegaMoEV2 auto-selects its execution config from the runtime token count and
-``max_tok_per_rank`` (MTPR): MTPR<=255 -> low-latency fixed-slot path,
-MTPR>=256 -> compact path (``FIXED_SLOT_MAX_MTPR``). MTPR must be a positive
-power of two. The configured ``max_num_tokens`` remains the fallback capacity.
-For native ATOM EP8 with 48 experts per rank, DP-unified forwards with at most 128
-padded token rows can use a second, 128-token instance. Target verification
-and draft passes use their own token counts, including MTP and graph padding.
-MTPR also selects the p2p wire format, so the choice must use group-agreed
-metadata, never a rank's local request count. Set ATOM_MEGA_DECODE_FAST_PATH=0
-to retain the configured capacity for all forwards.
+Layers with the same configuration share a ``MegaMoEV2`` instance. Every
+rank passes the same ``max_tokens``, the largest row count across EP ranks
+including padding. AITER uses it to select a fused small- or large-input
+route. ``FusedMoE`` reserves a large-input state slot for each Mega layer
+during model construction, before the loader can quantize layers in parallel.
 
 Weight prep uses aiter's own shuffles (``aiter.ops.shuffle``):
   w1/w1_scale: ``shuffle_weight_a16w4(., 16, gate_up=True)`` /
@@ -27,56 +22,444 @@ Weight prep uses aiter's own shuffles (``aiter.ops.shuffle``):
 Shuffled tensors stay expert-major + contiguous, so EPLB can migrate their
 expert-major views in place.
 
+A target layer whose shared expert runs apart (DeepSeek-V4.1's MXFP8 one, not
+fused into the routed experts) can hand it to the routed call
+(``attach_mega_shared_expert``): with ``shared_in`` (ROCm/aiter#8878) AITER
+computes it inside the fused kernels (a large-input tune may run its dense FP8
+chain ahead of the kernel instead) and the combine adds the routed result to
+it; the call returns ``routed + shared``. A layer whose shared expert is past
+AITER's limits (``shared_in_limit_violation``: at construction, and on its
+loaded weights in ``check_mega_shared_expert``) keeps it apart. A caller that already has the MXFP8 pair of the layer's
+input (V4.1's FFN seam writes it with the norm) passes it through
+``moe_forward_shared_mxfp8``, and the shared expert reads it instead of
+quantizing the rows.
+
 Memory: MegaMoEV2 instances are shared across all MoE layers (process-level
-cache keyed by shape/quant/mtpr); both capacities are built in the same order
-on all ranks before capture. Per-layer weights are swapped in before forward
-(``_s1_w1`` / ``_s1_w1_scale`` / ``w2`` / ``w2_scale`` are runtime pointer args,
+cache keyed by shape/quant/mtpr), built on all ranks at the first forward,
+before capture. Per-layer weights are swapped in before forward
+(``w1`` / ``w1_scale`` / ``w2`` / ``w2_scale`` are runtime pointer args,
 not baked into the kernel).
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
+from typing import NamedTuple
 
 import torch
 
 from atom.plugin import is_plugin_mode
-from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
 _MEGA_CACHE: dict = {}
-_MEGA_ROUTE_ROWS: dict[tuple[torch.device, int], torch.Tensor] = {}
 _MEGA_BUILD_DBG = False
-_MEGA_DECODE_MTPRS = (128, 256, 512, 1024)
-_MEGA_DECODE_MTPR = envs.ATOM_MEGA_DECODE_MTPR
-if _MEGA_DECODE_MTPR not in _MEGA_DECODE_MTPRS:
-    raise ValueError(
-        f"ATOM_MEGA_DECODE_MTPR must be one of {_MEGA_DECODE_MTPRS}, "
-        f"got {_MEGA_DECODE_MTPR}"
-    )
-_MEGA_CAPACITY_LOGGED: set[tuple[bool, int, int]] = set()
+# Layer prefix -> large-input state slot, assigned by FusedMoE.__init__.
+_MEGA_LAYER_SLOTS: dict[str, int] = {}
 
 
 def _os_env(k):
     return os.environ.get(k, "<unset>")
 
 
-def _select_decode_mtpr(mtpr: int, context, *, tbo_active: bool) -> int:
-    """Select from already allocated capacities using the pass's shared shape.
+def _pcp_merged_rows(rows: int, pcp_merge: bool) -> int:
+    """The rows every PCP rank's experts may run: under PCP merge a split pass
+    gathers the PCP shards of the step's rows padded to a PCP multiple."""
+    if not pcp_merge or rows <= 0:
+        return rows
+    from atom.distributed.pcp_utils import pcp_pad_len
 
-    A decode rank can have a prefilling peer. Only ``running_tokens_are_unified``
-    proves that every DP rank agreed on this shape. Do not gate on is_prefill or
-    on whether the rank has requests: a draft pass also runs on idle peers,
-    whose own batch differs. TBO contexts keep the existing capacity. ``running_bs`` counts
-    requests and underestimates MTP verification rows.
+    return pcp_pad_len(rows)
+
+
+def register_mega_layer(layer) -> None:
+    """Reserve the layer's slot in model construction order on all EP ranks.
+
+    AITER indexes peer state by slot. Register target and draft layers here
+    before streaming workers can complete weight loading in rank-local order.
+    Rebuilding a layer with the same prefix reuses its slot.
     """
-    if context is None or not context.running_tokens_are_unified or tbo_active:
+    layer.mega_slot = _MEGA_LAYER_SLOTS.setdefault(layer.prefix, len(_MEGA_LAYER_SLOTS))
+
+
+def _mega_layer_slots() -> int:
+    """Large-input protocol slots of a shared operator: one per Mega MoE layer
+    built (``register_mega_layer``)."""
+    return len(_MEGA_LAYER_SLOTS)
+
+
+def mega_swiglu_limit(layer) -> float:
+    """The SwiGLU clamp a Mega instance for ``layer`` is built with; a model
+    without one sets none on its experts."""
+    return float(getattr(layer, "swiglu_limit", 0.0))
+
+
+def mega_act(layer) -> str:
+    """The GEMM1 activation a Mega instance for ``layer`` is built with:
+    ``"swigluoai"`` for SwiGLU-OAI experts, else ``"silu"``."""
+    from aiter import ActivationType
+
+    if getattr(layer, "activation", None) == ActivationType.Swiglu:
+        return "swigluoai"
+    return "silu"
+
+
+def mega_combine_wire(layer) -> str:
+    """The combine wire a Mega instance for ``layer`` is built with: ``"bf16"``
+    where the model sets it on its experts, else ``"auto"`` (each route's own)."""
+    return getattr(layer, "mega_combine_wire", "auto")
+
+
+def _shared_expert_layout_mismatch(shared_expert) -> str | None:
+    """Why ``shared_expert``'s weights are not what AITER's ``shared_in`` reads,
+    or None if they are, for what AITER cannot see itself: ``gate_up_proj`` and
+    ``w2`` alike must be native 32x32-block FP8 linears (no BF16 fallback, no
+    bias) with their E8M0 scale, the weight held in the (16, 16) preshuffle
+    (``weight_is_stored_preshuffled``, the load's own decision; off under
+    ATOM_GROUP32_WEIGHT_PRESHUFFLE=0). A row-major weight has the shape, size and
+    alignment of a shuffled one, so AITER would read it through the wrong
+    permutation.
+
+    Sizes, dtype width, contiguity and alignment are AITER's
+    (``shared_in_limit_violation``), asked once the weights are loaded
+    (``check_mega_shared_expert``); a call past them raises ValueError."""
+    from atom.model_ops.linear import weight_is_stored_preshuffled
+
+    for name in ("gate_up_proj", "w2"):
+        proj = getattr(shared_expert, name, None)
+        if proj is None:
+            return f"no {name}"
+        if getattr(proj, "native_a8_group_rows", None) != 32:
+            return f"{name} is not a native 32x32-block FP8 linear"
+        if getattr(proj, "runs_bf16", False):
+            return f"{name} runs in BF16"
+        if getattr(proj, "weight_scale", None) is None:
+            return f"{name} has no weight_scale"
+        if getattr(proj, "bias", None) is not None:
+            return f"{name} has a bias"
+        if not weight_is_stored_preshuffled(
+            proj.quant_type,
+            proj.params_dtype,
+            needs_preshuffled_weight=getattr(proj, "needs_preshuffled_weight", False),
+            native_group_rows=32,
+        ):
+            return f"{name}'s weight is row-major, not preshuffled"
+    return None
+
+
+@functools.cache
+def _warn_shared_expert_layout(reason: str) -> None:
+    logger.warning(
+        "MegaMoE: the shared expert stays a dense pass beside the routed call "
+        "(shared_in needs preshuffled 32x32-block FP8 weights within AITER's "
+        "limits): %s",
+        reason,
+    )
+
+
+def _shared_in_limit_violation(layer, *, model_dim, inter_dim, weights=None):
+    """An attached shared expert must work for every call of this layer."""
+    from aiter.ops.flydsl.kernels.mega_moe.weights import shared_in_limit_violation
+
+    quant = layer.quant_method.mega_quant(layer.moe_config)
+    for large_input in (False, True):
+        reason = shared_in_limit_violation(
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            act=mega_act(layer),
+            swiglu_limit=mega_swiglu_limit(layer),
+            large_input=large_input,
+            fp4_rows=not large_input and quant == "a4w4",
+            weights=weights,
+            device=None if weights is None else weights[0].device,
+        )
+        if reason is not None:
+            return reason
+    return None
+
+
+def check_mega_shared_expert(layer, *, model_dim: int, inter_dim: int) -> None:
+    """Once ``layer``'s weights are loaded (``MegaMxfp4MoEMethod``): detach its
+    attached shared expert (``attach_mega_shared_expert``; the model's forward
+    then runs it apart) when its weights are past AITER's limits
+    (``shared_in_limit_violation``), with a warning once per reason."""
+    shared_expert = layer._shared_in_expert
+    if shared_expert is None:
+        return
+    gate_up, down = shared_expert.gate_up_proj, shared_expert.w2
+    reason = _shared_in_limit_violation(
+        layer,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        weights=(gate_up.weight, gate_up.weight_scale, down.weight, down.weight_scale),
+    )
+    if reason is not None:
+        _warn_shared_expert_layout(reason)
+        object.__setattr__(layer, "_shared_in_expert", None)
+
+
+def attach_mega_shared_expert(
+    layer,
+    shared_expert,
+    *,
+    is_draft_layer: bool,
+    tp_size: int,
+    use_dual_stream: bool,
+) -> bool:
+    """Have ``run_mega_moe`` add ``shared_expert`` (its ``gate_up_proj`` / ``w2``
+    hold FP8 weights with 32x32-block scales) into ``layer``'s routed output,
+    by setting ``layer._shared_in_expert``. Every condition is decided here,
+    once, at construction.
+
+    Only for a target layer (a DSpark / MTP draft layer keeps its shared
+    expert) at TP 1 whose shared expert runs on the routed stream, and only
+    where every routed call of the layer reaches ``run_mega_moe`` on this
+    rank's own rows with nothing reduced after it: the Mega method, no
+    comm-fused or sequence-parallel MegaMoE, no reduction after the combine
+    (``FusedMoE.combine_output_is_reduced``); and only for weights in the
+    layout AITER reads and a layer within its limits (a warning, once per
+    reason, where they are not; ``check_mega_shared_expert`` asks again of the
+    loaded weights).
+    Returns whether it did; the caller's forward runs the shared expert itself
+    otherwise.
+    """
+    from atom.distributed.ulysses_sp import sp_is_enabled
+    from atom.model_ops.moe import MegaMxfp4MoEMethod
+
+    if (
+        shared_expert is None
+        or is_draft_layer
+        or tp_size != 1
+        or use_dual_stream
+        or not isinstance(layer.quant_method, MegaMxfp4MoEMethod)
+        or layer._comm_fused_moe is not None
+        or sp_is_enabled()
+        or layer.combine_output_is_reduced()
+    ):
+        return False
+    reason = _shared_expert_layout_mismatch(shared_expert) or (
+        _shared_in_limit_violation(
+            layer,
+            model_dim=layer.hidden_size,
+            inter_dim=layer.intermediate_size_per_partition,
+        )
+    )
+    if reason is not None:
+        _warn_shared_expert_layout(reason)
+        return False
+    # Bypasses nn.Module.__setattr__: registering it as a submodule would
+    # rename the shared expert's parameters, and the instance attribute must
+    # shadow FusedMoE's class default.
+    object.__setattr__(layer, "_shared_in_expert", shared_expert)
+    return True
+
+
+def _shared_expert_input(shared_expert, x: torch.Tensor, x_mxfp8=None):
+    """AITER's ``shared_in`` for this call: x's group-32 MXFP8 pair and the
+    shared expert's FP8 weights with their 32x32-block scales.
+
+    ``x_mxfp8``: the ``(fp8, e8m0)`` pair of ``x`` the caller already has
+    (bit for bit ``quantize_fp8(x)``, `moe_forward_shared_mxfp8`); the fused
+    call reads it, and x is not quantized."""
+    from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+
+    from atom.model_ops.blockscale import quantize_fp8
+
+    gate_up, down = shared_expert.gate_up_proj, shared_expert.w2
+    if x_mxfp8 is not None and x_mxfp8[0].shape[0] != x.shape[0]:
+        x_mxfp8 = None  # not these rows: quantize x as without one
+    x_fp8, x_scale = quantize_fp8(x) if x_mxfp8 is None else x_mxfp8
+    return SharedExpertInput(
+        x_fp8=x_fp8,
+        x_scale=x_scale,
+        gate_up=gate_up.weight,
+        gate_up_scale=gate_up.weight_scale,
+        down=down.weight,
+        down_scale=down.weight_scale,
+    )
+
+
+def _moe_forward_shared_mxfp8(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    from atom.config import get_current_atom_config
+    from atom.utils.tbo.ubatching import tbo_current_ubatch_id
+
+    layer = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    # Bytes across the op boundary: Inductor cannot functionalize a mutating
+    # op that carries an E8M0 tensor (as in linear's per_1x128_e8m0_quant).
+    # Keyed by ubatch: prefill TBO runs two ubatch threads through this layer.
+    pairs = layer.__dict__.get("_mega_shared_x_mxfp8")
+    if pairs is None:
+        pairs = {}
+        object.__setattr__(layer, "_mega_shared_x_mxfp8", pairs)
+    ubatch = tbo_current_ubatch_id()
+    pairs[ubatch] = (
+        x_fp8.view(torch.float8_e4m3fn),
+        x_scale.view(torch.float8_e8m0fnu),
+    )
+    try:
+        return layer.forward_impl(hidden_states, router_logits)
+    finally:
+        pairs.pop(ubatch, None)
+
+
+def _mega_shared_x_mxfp8(layer):
+    """The MXFP8 pair of x that `moe_forward_shared_mxfp8` handed this
+    ubatch's routed call of ``layer``, or None."""
+    pairs = layer.__dict__.get("_mega_shared_x_mxfp8")
+    if not pairs:
+        return None
+    from atom.utils.tbo.ubatching import tbo_current_ubatch_id
+
+    return pairs.get(tbo_current_ubatch_id())
+
+
+def _moe_forward_shared_mxfp8_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+def moe_forward_shared_mxfp8(
+    experts,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+) -> torch.Tensor:
+    """``experts(hidden_states, router_logits)`` (FusedMoE's ``moe_forward``
+    op) on a layer with an attached shared expert, which reads ``x_fp8`` /
+    ``x_scale`` (``hidden_states``' MXFP8 pair, bit for bit
+    ``quantize_fp8(hidden_states)``) instead of quantizing the rows itself."""
+    return _moe_forward_shared_mxfp8_op(
+        hidden_states,
+        experts._routing_logits(hidden_states, router_logits),
+        x_fp8.view(torch.uint8),
+        x_scale.view(torch.uint8),
+        experts.layer_name,
+    )
+
+
+def _register_moe_forward_shared_mxfp8():
+    from atom.utils.custom_register import direct_register_custom_op
+
+    return direct_register_custom_op(
+        op_name="moe_forward_shared_mxfp8",
+        op_func=_moe_forward_shared_mxfp8,
+        mutates_args=["hidden_states"],
+        fake_impl=_moe_forward_shared_mxfp8_fake,
+        tags=(torch.Tag.needs_fixed_stride_order,),
+    )
+
+
+_moe_forward_shared_mxfp8_op = _register_moe_forward_shared_mxfp8()
+
+
+class MegaRoute(NamedTuple):
+    """A MegaMoE layer's static launch terms, fixed at its first forward
+    (`mega_route`); ``run_mega_moe`` and `MegaFusedExperts.decode_m_tile`
+    both read them."""
+
+    mtpr: int
+    # get_or_build_mega_moe's arguments but mtpr and the weights.
+    key_args: dict
+
+
+def mega_route(
+    layer,
+    *,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    mtpr: int,
+    swiglu_limit: float,
+    act: str = "silu",
+    combine_wire: str = "auto",
+    quant: str = "a8w4",
+) -> MegaRoute:
+    """Build ``layer``'s instance and fix its route."""
+    from aiter.dist.parallel_state import get_ep_group
+
+    if not hasattr(layer, "_mega_w1"):
+        raise RuntimeError("MegaMoE weights were not prepared")
+    # Do NOT "simplify" this to get_ep_group().rank_in_group / .world_size.
+    # Reading device_communicator.all2all_manager is load-bearing: that property
+    # lazily constructs the all2all manager, and building MoriAll2AllManager is
+    # what initializes the mori symmetric shmem heap.
+    am = get_ep_group().device_communicator.all2all_manager
+    rank, world = int(am.rank), int(am.world_size)
+    key_args = {
+        "rank": rank,
+        "world_size": world,
+        "model_dim": model_dim,
+        "inter_dim": inter_dim,
+        "experts": experts,
+        "topk": topk,
+        "quant": quant,
+        "swiglu_limit": float(swiglu_limit),
+        "act": act,
+        "combine_wire": combine_wire,
+    }
+    # Built at the first forward, whatever it is (prefill, profiling): the
+    # construction has symmetric allocations and barriers, so every rank must
+    # build it in the same call.
+    get_or_build_mega_moe(
+        mtpr=mtpr,
+        **key_args,
+        w1=layer._mega_w1,
+        w1_scale=layer._mega_w1_scale,
+        w2=layer._mega_w2,
+        w2_scale=layer._mega_w2_scale,
+    )
+    return MegaRoute(mtpr, key_args)
+
+
+def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
+    """This call's max rows over the EP ranks, identical on every rank: the
+    ``max_tokens`` from which AITER picks the fused route.
+
+    The DP group's padded rows (a captured graph's bucket) where the step is
+    unified, else the max of every rank's rows. The route depends on the rows
+    alone, so a graph capture takes the route its eager run takes (small-input
+    up to its capacity, large-input above it) and the eager warmup before a
+    capture compiles the kernels and allocates the workspaces the capture
+    launches.
+
+    A plugin bridge's ``running_tokens`` may count requests rather than rows
+    (``running_tokens_from_bs`` on a prefill), so there the max of every
+    rank's rows, which every bridge hands ``set_forward_context`` from its
+    forward's positions, capped at ``mtpr`` (MRoPE positions count three per
+    row). ``mtpr`` where no row count is known (no context) or
+    every rank's is 0: the capacity bounds every rank's rows.
+    """
+    context = fc.context
+    if context is None:
         return mtpr
-    if 0 < context.running_tokens <= _MEGA_DECODE_MTPR:
-        return _MEGA_DECODE_MTPR
-    return mtpr
+    rows = 0
+    if is_plugin_mode():
+        if context.running_tokens_across_dp:
+            rows = min(max(int(r) for r in context.running_tokens_across_dp), mtpr)
+    elif context.running_tokens_are_unified:
+        rows = int(context.running_tokens)
+    elif context.running_tokens_across_dp:
+        rows = max(int(r) for r in context.running_tokens_across_dp)
+    if rows <= 0:
+        return mtpr
+    return _pcp_merged_rows(rows, pcp_merge)
 
 
 def build_mega_weights(layer) -> None:
@@ -85,9 +468,10 @@ def build_mega_weights(layer) -> None:
     shuffle_weight in process_weights_after_loading (uses raw layout)."""
     from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
-    # a8w4 MegaMoEV2 uses the g1u1 gate-up INTERLEAVE layout for w1/w1_scale
-    # (gate_up=True); w2 has no gate/up split (gate_up=False). This matches the
-    # aiter reference op_tests/multigpu_tests/test_mega_moe_v2.py weight prep.
+    # MegaMoEV2 (a8w4 and a4w4 alike) uses the g1u1 gate-up INTERLEAVE layout
+    # for w1/w1_scale (gate_up=True); w2 has no gate/up split (gate_up=False).
+    # This matches the aiter reference
+    # op_tests/multigpu_tests/test_mega_moe_v2.py weight prep.
     w13 = layer.w13_weight.data  # [E, 2*inter, hidden//2] fp4-packed uint8
     E = int(w13.shape[0])
     expected_local = layer.local_num_experts
@@ -125,6 +509,41 @@ def build_mega_weights(layer) -> None:
         )
 
 
+def _mega_cache_key(
+    *,
+    rank,
+    world_size,
+    model_dim,
+    inter_dim,
+    experts,
+    topk,
+    quant,
+    mtpr,
+    swiglu_limit,
+    act="silu",
+    combine_wire="auto",
+):
+    # act, swiglu_limit and combine_wire belong in the key: aiter bakes the
+    # activation and its clamp into the GEMM1 kernel at trace time (gemm_util.py
+    # `if self._swiglu_limit <= 0`) and the wire into the routes it builds, so
+    # two layers that differ in any cannot share one instance. Without them in
+    # the key they would silently reuse whichever was built first -- wrong
+    # numerics, no error.
+    return (
+        rank,
+        world_size,
+        model_dim,
+        inter_dim,
+        experts,
+        topk,
+        quant,
+        mtpr,
+        swiglu_limit,
+        act,
+        combine_wire,
+    )
+
+
 def get_or_build_mega_moe(
     *,
     rank,
@@ -136,26 +555,25 @@ def get_or_build_mega_moe(
     quant,
     mtpr,
     swiglu_limit,
+    act="silu",
+    combine_wire="auto",
     w1,
     w1_scale,
     w2,
     w2_scale,
 ):
-    # swiglu_limit belongs in the key: aiter bakes the clamp into the GEMM1
-    # kernel at trace time (gemm_util.py `if self._swiglu_limit <= 0`), so two
-    # layers with different limits cannot share one instance. Without it in the
-    # key they would silently reuse whichever limit was built first -- wrong
-    # numerics, no error.
-    key = (
-        rank,
-        world_size,
-        model_dim,
-        inter_dim,
-        experts,
-        topk,
-        quant,
-        mtpr,
-        swiglu_limit,
+    key = _mega_cache_key(
+        rank=rank,
+        world_size=world_size,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=topk,
+        quant=quant,
+        mtpr=mtpr,
+        swiglu_limit=swiglu_limit,
+        act=act,
+        combine_wire=combine_wire,
     )
     m = _MEGA_CACHE.get(key)
     if m is None:
@@ -166,8 +584,10 @@ def get_or_build_mega_moe(
             )
         from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
-        # MegaMoEV2 auto-selects fixed-slot vs compact and its GEMM tiles from
-        # (tokens, mtpr); no gemm2_tile / enable_fused / tune-table args anymore.
+        # MegaMoEV2 picks its fused route and GEMM tiles per call from
+        # max_tokens; no gemm2_tile / enable_fused / tune-table args.
+        # The per-layer slots cost memory only on a capacity that builds the
+        # large-input route.
         with torch.inference_mode(False), torch.no_grad():
             m = MegaMoEV2(
                 rank=rank,
@@ -183,28 +603,35 @@ def get_or_build_mega_moe(
                 w2_scale=w2_scale,
                 max_tok_per_rank=mtpr,
                 swiglu_limit=swiglu_limit,
+                act=act,
+                large_m_state_slots=_mega_layer_slots(),
+                combine_wire=combine_wire,
             )
         _MEGA_CACHE[key] = m
         if rank == 0:
             logger.info(
-                "[MEGA-CAPACITY] built capacity=%d, ep=%d, experts/rank=%d",
+                "[MEGA-CAPACITY] built capacity=%d, ep=%d, experts/rank=%d, "
+                "quant=%s, act=%s, combine_wire=%s",
                 mtpr,
                 world_size,
                 experts // world_size,
+                quant,
+                act,
+                combine_wire,
             )
 
     # Bind this layer's weights on EVERY call, not only on build: the cache key
     # has no weight component, so ONE instance is shared by all MoE layers (they
     # are shape-identical) and a cache hit would otherwise keep running whichever
     # layer happened to build it. The kernels read these as runtime pointer args
-    # -- _s1_w1 / _s1_w1_scale are uint8 views read in _run_fused_stage1, w2 /
-    # w2_scale are read via data_ptr in _run_fused_stage2.
+    # -- w1 / w1_scale are uint8 views and w2 / w2_scale tensors whose
+    # data_ptr each fused launch (small- and large-input) binds.
     # CUDAGraph-safe: capture bakes each layer's own pointer into that layer's
     # launch, and EPLB rebalance mutates the weights in place, so the pointers
     # stay valid across replays. Do not switch these to freshly allocated
     # tensors without revisiting capture.
-    m._s1_w1 = w1.view(torch.uint8)
-    m._s1_w1_scale = w1_scale.view(torch.uint8)
+    m.w1 = w1.view(torch.uint8)
+    m.w1_scale = w1_scale.view(torch.uint8)
     m.w2 = w2
     m.w2_scale = w2_scale
     return m
@@ -215,26 +642,12 @@ def run_mega_moe(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
-    *,
-    model_dim: int,
-    inter_dim: int,
-    experts: int,
-    topk: int,
-    mtpr: int,
-    swiglu_limit: float,
-    quant: str = "a8w4",
+    route: MegaRoute,
 ) -> torch.Tensor:
     """Replace EP experts with MegaMoEV2. x: [tokens, model_dim] bf16 (this rank's
     local tokens, pre-dispatch). topk_ids: global (physical) expert ids. Returns
-    [tokens, model_dim] bf16."""
-    from aiter.dist.parallel_state import get_ep_group
-
-    # Do NOT "simplify" this to get_ep_group().rank_in_group / .world_size.
-    # Reading device_communicator.all2all_manager is load-bearing: that property
-    # lazily constructs the all2all manager, and building MoriAll2AllManager is
-    # what initializes the mori symmetric shmem heap.
-    am = get_ep_group().device_communicator.all2all_manager
-    rank, world = int(am.rank), int(am.world_size)
+    [tokens, model_dim] bf16. ``route``: the layer's `mega_route`."""
+    mtpr = route.mtpr
 
     run_tokens = int(x.shape[0])
     if run_tokens > mtpr:
@@ -243,82 +656,59 @@ def run_mega_moe(
             f"(max_num_tokens); widening mtpr here would diverge the p2p wire "
             f"format across ranks"
         )
-    if not hasattr(layer, "_mega_w1"):
-        raise RuntimeError("MegaMoE weights were not prepared")
 
-    build_args = {
-        "rank": rank,
-        "world_size": world,
-        "model_dim": model_dim,
-        "inter_dim": inter_dim,
-        "experts": experts,
-        "topk": topk,
-        "quant": quant,
-        "swiglu_limit": float(swiglu_limit),
-        "w1": layer._mega_w1,
-        "w1_scale": layer._mega_w1_scale,
-        "w2": layer._mega_w2,
-        "w2_scale": layer._mega_w2_scale,
-    }
-    # Allocate in a fixed order even when the first pass is prefill/profiling.
-    # Mega construction has symmetric allocations and barriers; lazily building
-    # only the locally selected capacity could leave peers in different calls.
-    mega = get_or_build_mega_moe(mtpr=mtpr, **build_args)
-    use_decode_capacity = (
-        envs.ATOM_MEGA_DECODE_FAST_PATH
-        # Plugin bridges do not all publish native ForwardMode's group-agreed
-        # token rows. Some still report request counts for prefill.
-        and not is_plugin_mode()
-        and mtpr > _MEGA_DECODE_MTPR
-        and world == 8
-        and experts == world * 48
+    mega = get_or_build_mega_moe(
+        mtpr=mtpr,
+        **route.key_args,
+        w1=layer._mega_w1,
+        w1_scale=layer._mega_w1_scale,
+        w2=layer._mega_w2,
+        w2_scale=layer._mega_w2_scale,
     )
-    if use_decode_capacity:
-        from atom.utils.tbo.ubatching import tbo_active
+    from atom.utils.forward_context import get_forward_context
+    from atom.utils.tbo.ubatching import tbo_active, tbo_exclusive
 
-        # Do not introduce symmetric workspace allocation from a TBO worker.
-        # The first ordinary forward's warmup will allocate the small instance.
-        use_decode_capacity = not tbo_active()
-    if use_decode_capacity:
-        decode_mega = get_or_build_mega_moe(mtpr=_MEGA_DECODE_MTPR, **build_args)
-        from atom.utils.forward_context import get_forward_context
+    max_tokens = _max_tokens_hint(
+        get_forward_context(),
+        mtpr=mtpr,
+        pcp_merge=layer.moe_parallel_config.pcp_merge,
+    )
+    if mega.large_m_available:
+        # The weights are bound above; select this layer's protocol slot.
+        mega.select_layer_state(layer.mega_slot)
 
-        context = get_forward_context().context
-        selected_mtpr = _select_decode_mtpr(mtpr, context, tbo_active=False)
-        if selected_mtpr != mtpr:
-            # The local tensor is a bound check, not an independent protocol
-            # selector. All peers must choose using the same context metadata.
-            if run_tokens > selected_mtpr:
-                raise ValueError(
-                    f"[mega] run_tokens={run_tokens} exceeds the DP-agreed "
-                    f"decode capacity={selected_mtpr}; "
-                    f"context.running_tokens={context.running_tokens}"
-                )
-            mega = decode_mega
-        if (
-            rank == 0
-            and context is not None
-            and context.running_tokens_are_unified
-            and context.running_tokens > 0
-        ):
-            key = (context.is_draft, context.running_tokens, selected_mtpr)
-            if key not in _MEGA_CAPACITY_LOGGED:
-                _MEGA_CAPACITY_LOGGED.add(key)
-                logger.info(
-                    "[MEGA-CAPACITY] phase=%s tokens=%d capacity=%d",
-                    "draft" if context.is_draft else "target",
-                    context.running_tokens,
-                    selected_mtpr,
-                )
-
+    x = x.contiguous()
     wts = topk_weights.to(torch.float32).contiguous()
     ids = topk_ids.to(torch.int32).contiguous()
-    with torch.inference_mode(False), torch.no_grad():
-        # swiglu_limit is NOT a forward arg -- it is baked into the instance at
-        # construction (see the cache key above). Routing sends a pad row's
-        # slots to -1, which combine must skip rather than sum stale data from.
-        out = mega.forward(x.contiguous(), wts, ids, mask_invalid_slots=True)
-    return out
+    shared_expert = layer._shared_in_expert
+
+    def forward():
+        with torch.inference_mode(False), torch.no_grad():
+            # swiglu_limit is NOT a forward arg -- it is baked into the instance
+            # at construction (see the cache key above). Routing sends a pad
+            # row's slots to -1, which AITER's combine skips.
+            if shared_expert is None:
+                return mega.forward(x, wts, ids, max_tokens=max_tokens)
+            # attach_mega_shared_expert: the output holds the shared expert too.
+            return mega.forward(
+                x,
+                wts,
+                ids,
+                max_tokens=max_tokens,
+                shared_in=_shared_expert_input(
+                    shared_expert, x, _mega_shared_x_mxfp8(layer)
+                ),
+            )
+
+    if not tbo_active():
+        return forward()
+    # The fused kernels keep every CTA resident and wait on the peer ranks, so
+    # under TBO each launch runs alone, with no comm-stream work of the other
+    # micro-batch beside it. The output is a view of the instance's combine
+    # buffer, which the other micro-batch's next call overwrites while this
+    # one may still hold it across a yield (e.g. a PCP reduce-scatter's comm
+    # phase): keep a copy.
+    return tbo_exclusive(forward).clone()
 
 
 class MegaFusedExperts:
@@ -351,11 +741,23 @@ class MegaFusedExperts:
         mtpr: int,
         quant: str = "a8w4",
     ) -> None:
+        # MegaMoEV2's GEMMs take no bias (`build_mega_weights` and
+        # `run_mega_moe` read no w13_bias / w2_bias), so a biased layer would
+        # run with its biases dropped. Refused here, at load, before any build.
+        if getattr(layer, "has_bias", False) or any(
+            getattr(layer, name, None) is not None for name in ("w13_bias", "w2_bias")
+        ):
+            raise NotImplementedError(
+                "mega does not support MoE experts with biases "
+                f"({getattr(layer, 'prefix', '') or type(layer).__name__}); "
+                "pick another --moe-backend"
+            )
         self._layer = layer
         self._model_dim = model_dim
         self._inter_dim = inter_dim
         self._mtpr = mtpr
         self._quant = quant
+        self._route: MegaRoute | None = None
 
     def __call__(
         self,
@@ -380,9 +782,10 @@ class MegaFusedExperts:
             raise NotImplementedError(
                 "mega does not support apply_router_weight_on_input=True"
             )
-        if activation is not None and activation != ActivationType.Silu:
+        acts = {ActivationType.Silu: "silu", ActivationType.Swiglu: "swigluoai"}
+        if activation is not None and activation not in acts:
             raise NotImplementedError(
-                f"mega hardcodes SwiGLU; got activation={activation}"
+                f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
             )
         # w1/w2 are the emptied AITER staging buffers -- mega reads layer._mega_*.
         # expert_map is intentionally unused: Mega consumes backend dispatch ids,
@@ -397,19 +800,40 @@ class MegaFusedExperts:
                 f"expected={self._layer.local_num_experts}"
             )
 
+        route = self._route
+        if route is None:
+            route = self._route = mega_route(
+                self._layer,
+                model_dim=self._model_dim,
+                inter_dim=self._inter_dim,
+                experts=global_num_experts,
+                # Infer top-k from the routing tensors, same as the standard
+                # kernels.
+                topk=int(topk_ids.shape[1]),
+                mtpr=self._mtpr,
+                swiglu_limit=mega_swiglu_limit(self._layer),
+                act=mega_act(self._layer),
+                combine_wire=mega_combine_wire(self._layer),
+                quant=self._quant,
+            )
         return run_mega_moe(
-            self._layer,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            model_dim=self._model_dim,
-            inter_dim=self._inter_dim,
-            experts=global_num_experts,
-            # Infer top-k from the routing tensors, same as the standard kernels.
-            topk=int(topk_ids.shape[1]),
-            # run_mega_moe selects the small instance using this pass's padded
-            # token count; request count alone is insufficient under MTP.
-            mtpr=self._mtpr,
-            swiglu_limit=getattr(self._layer, "swiglu_limit", 0.0),
-            quant=self._quant,
+            self._layer, hidden_states, topk_weights, topk_ids, route=route
         )
+
+    def decode_m_tile(self, rows_per_rank: int, *, dp_size: int) -> int | None:
+        """The GEMM1 m-tile (``MegaMoEV2.m_tile``) a unified decode step of
+        ``rows_per_rank`` rows launches, asked at ``rows_per_rank`` for both
+        its max and run rows. ``dp_size`` is unused: the call size here is
+        this rank's own rows.
+
+        It does not model what a forward may launch otherwise: the DP
+        group's padded max rows or a pcp-merged row count. None for a
+        non-positive row count, before the layer's first forward, or while
+        the instance is not built: the query reads, never builds.
+        """
+        del dp_size
+        route = self._route
+        if route is None or rows_per_rank <= 0:
+            return None
+        mega = _MEGA_CACHE.get(_mega_cache_key(mtpr=route.mtpr, **route.key_args))
+        return None if mega is None else mega.m_tile(rows_per_rank, rows_per_rank)

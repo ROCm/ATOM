@@ -13,13 +13,13 @@ use crate::core::steps::workflow_data::{WorkerList, WorkerRemovalWorkflowData};
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkerRemovalRequest {
     pub url: String,
-    pub dp_aware: bool,
 }
 
 /// Step to find workers to remove based on URL.
 ///
-/// For DP-aware workers, finds all workers with matching URL prefix.
-/// For regular workers, finds the single worker with exact URL match.
+/// Finds everything registered for the URL: the workers at `{url}@`, its DP ranks, and
+/// the worker with exact URL match (a worker registered as one worker, or one rank
+/// addressed as `url@rank`).
 pub struct FindWorkersToRemoveStep;
 
 #[async_trait]
@@ -35,18 +35,12 @@ impl StepExecutor<WorkerRemovalWorkflowData> for FindWorkersToRemoveStep {
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("app_context".to_string()))?;
 
-        let workers_to_remove =
-            find_workers_by_url(&app_context.worker_registry, &request.url, request.dp_aware);
+        let workers_to_remove = find_workers_by_url(&app_context.worker_registry, &request.url);
 
         if workers_to_remove.is_empty() {
-            let error_msg = if request.dp_aware {
-                format!("No workers found with prefix {}@", request.url)
-            } else {
-                format!("Worker {} not found", request.url)
-            };
             return Err(WorkflowError::StepFailed {
                 step_id: StepId::new("find_workers_to_remove"),
-                message: error_msg,
+                message: format!("No worker found at {0} or with prefix {0}@", request.url),
             });
         }
 

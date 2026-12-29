@@ -16,6 +16,7 @@ import torch._inductor.compile_fx
 from torch import fx
 
 from atom.config import Config
+from atom.process_env import set_compile_cache_dirs
 from atom.utils import compilation_counter, is_torch_equal_or_newer
 
 logger = logging.getLogger("atom")
@@ -390,16 +391,13 @@ class InductorAdaptor(CompilerInterface):
         self.base_cache_dir = cache_dir[: -len(prefix)] if prefix else cache_dir
         if disable_cache:
             return
-        # redirect the cache directory to a sub-directory
-        # set flags so that Inductor and Triton store their cache
-        # in the cache_dir, then users only need to copy the cache_dir
-        # to another machine to reuse the cache.
+        # Inductor and Triton keep their caches under cache_dir, so copying
+        # cache_dir to another machine carries them along.
         inductor_cache = os.path.join(self.base_cache_dir, "inductor_cache")
         os.makedirs(inductor_cache, exist_ok=True)
-        os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
         triton_cache = os.path.join(self.base_cache_dir, "triton_cache")
         os.makedirs(triton_cache, exist_ok=True)
-        os.environ["TRITON_CACHE_DIR"] = triton_cache
+        set_compile_cache_dirs(inductor_cache=inductor_cache, triton_cache=triton_cache)
 
     def compile(
         self,

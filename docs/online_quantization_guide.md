@@ -239,6 +239,26 @@ identical to the `--online_quant_config` flag documented in § 2. Omitting it
 leaves weights at their source precision. As with the standalone flag, online
 quantization activates only for a supported source format (see § 1).
 
+When launching `vllm serve` on an **unquantized float (BF16/FP16) checkpoint**
+without `--additional-config '{"online_quant_config": ...}'`, the vLLM plugin
+also bridges vLLM's standard online FP8 flags directly into ATOM's online
+quantizer:
+
+- `--quantization fp8` → `ptpc_fp8`
+- `--quantization fp8_per_channel` → `ptpc_fp8`
+- `--quantization fp8_per_tensor` → `ptpc_fp8`
+
+ATOM's online quantizer does not expose a per-tensor FP8 target, so both `fp8`
+and `fp8_per_tensor` run with finer-grained per-token activation / per-channel
+weight scaling (`ptpc_fp8`), keeping sensitive modules (`lm_head`, embeddings,
+MoE router gates, `conv1d`, separate GDN `a`/`b`/`ba` projections, `*.eh_proj`,
+`mtp.*`, vision towers, and any vLLM `ignored_layers`) in checkpoint precision.
+Pre-quantized checkpoints are unaffected, and an explicit
+`--additional-config '{"online_quant_config": ...}'` (including `null` to opt
+out) always takes precedence. For `per_block_fp8`, `mxfp4`, or custom per-layer
+mixed-precision recipes, pass `online_quant_config` through `--additional-config`
+as shown above.
+
 ## Verifying the result
 
 When online quantization runs, rank 0 writes

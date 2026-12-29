@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The P/D producer's claim on a finished request's source blocks.
 
@@ -17,16 +18,17 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from aiter_stub import atom_without_aiter, stubbed_aiter
+from aiter_stub import importable, stubbed_aiter
 
-# Against the AITER and Triton stand-ins where those cannot run (the CPU lane).
-with atom_without_aiter() as load:
-    MooncakeConnectorScheduler = load(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    ).MooncakeConnectorScheduler
-    MoRIIOConnectorScheduler = load(
-        "atom.kv_transfer.disaggregation.moriio.moriio_connector"
-    ).MoRIIOConnectorScheduler
+# `moriio_connector` reaches `disaggregation.utils`, which imports triton.
+_FAKE_TRITON = () if importable("triton") else ("triton", "triton.language")
+with stubbed_aiter(*_FAKE_TRITON):
+    from atom.kv_transfer.disaggregation.mooncake.mooncake_connector import (
+        MooncakeConnectorScheduler,
+    )
+    from atom.kv_transfer.disaggregation.moriio.moriio_connector import (
+        MoRIIOConnectorScheduler,
+    )
 
 
 def _build(cls, is_producer, **extra):
@@ -63,6 +65,8 @@ def _mooncake(is_producer=True):
         dcp_size=1,
         hash_block_size=16,
         pp_size=1,
+        # Early handoff off: no early-handoff state may be touched.
+        _speculative=False,
     )
 
 
@@ -72,13 +76,14 @@ def _moriio(is_producer=True):
         is_producer,
         block_size=16,
         dcp_size=1,
-        hash_block_size=16,
+        _push_keeps_prefix=False,
     )
 
 
 def _seq(seq_id=7, **params):
     return SimpleNamespace(
         id=seq_id,
+        num_prompt_tokens=40,
         block_table=[1, 2, 3],
         kv_transfer_params=dict(params),
         output_tokens=[42],
@@ -202,6 +207,7 @@ def test_mooncake_preadmission_cancel_cannot_release_a_dispatched_source():
 def test_nonchunked_mooncake_publishes_only_a_completed_prefill():
     sched = _mooncake()
     seq = _seq(do_remote_decode=True)
+    seq.num_prompt_tokens = 60
     seq.output_tokens = []
     sched.update_state_after_alloc(seq)
     assert not sched.build_connector_meta().reqs_to_save
@@ -252,6 +258,7 @@ def test_nonchunked_decode_waits_for_successful_publication(monkeypatch):
     sched.update_state_after_alloc(seq)
     worker = MooncakeConnector.__new__(MooncakeConnector)
     worker.is_producer = True
+    worker.pp_size = 1
     worker._completed_prefills = {}
     worker._completed_prefills_lock = threading.Lock()
     worker._completed_prefills_cv = threading.Condition(worker._completed_prefills_lock)
