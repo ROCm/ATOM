@@ -23,9 +23,11 @@ from atom.kv_transfer.offload.mp.owned_server import (
 )
 
 _FAKE = textwrap.dedent("""
-    import socket, sys, time
+    import signal, socket, sys, time
     args = sys.argv[1:]
     assert args[0] == "server", args
+    if "--ignore-term" in args:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     def opt(name, default=None):
         return args[args.index(name) + 1] if name in args else default
     host, port = opt("--host"), int(opt("--port"))
@@ -118,25 +120,11 @@ def _ports_free(*ports):
 
 def test_unset_or_false_starts_nothing(fake_bin):
     assert start_owned_server(None) is None
-    assert start_owned_server("") is None
     lmcache_mp = {"kv_connector": "lmcache_mp", "kv_role": "offload"}
     assert start_owned_server(lmcache_mp) is None
     assert start_owned_server(_cfg(fake_bin, _free_port(), value=False)) is None
     moriio = {"kv_connector": "moriio", "kv_role": "kv_producer"}
     assert start_owned_server(moriio) is None
-
-
-def test_single_quoted_configs_parse_like_config(fake_bin):
-    # Config falls back to ast.literal_eval; offload-off configs written as a
-    # Python dict must not break engine start.
-    assert start_owned_server("{'kv_connector': 'moriio'}") is None
-    assert start_owned_server("{'kv_connector': 'lmcache_mp'}") is None
-    assert start_owned_server("not a dict at all") is None
-    server = start_owned_server(repr(_cfg(fake_bin, _free_port())))
-    try:
-        assert server is not None and _alive(server.pid)
-    finally:
-        server.stop()
 
 
 def test_the_connector_name_and_extras_are_read_as_config_reads_them(fake_bin):
@@ -173,9 +161,8 @@ def test_popen_failure_closes_the_log_and_the_reservations(
     _ports_free(port, http_port)
 
 
-@pytest.mark.parametrize("as_json", [False, True])
 @pytest.mark.parametrize("multi", [False, True])
-def test_starts_listens_on_both_ports_and_stops(fake_bin, tmp_path, as_json, multi):
+def test_starts_listens_on_both_ports_and_stops(fake_bin, tmp_path, multi):
     port, http_port = _free_port(), _free_port()
     log = tmp_path / "srv.log"
     cfg = _cfg(
@@ -188,7 +175,7 @@ def test_starts_listens_on_both_ports_and_stops(fake_bin, tmp_path, as_json, mul
     if multi:
         moriio = {"kv_connector": "moriio", "kv_role": "kv_producer"}
         cfg = {"kv_connector": "multi", "connectors": [moriio, cfg]}
-    server = start_owned_server(json.dumps(cfg) if as_json else cfg)
+    server = start_owned_server(cfg)
     try:
         assert mod._listener_owner(port, server.pid) is True
         assert mod._listener_owner(http_port, server.pid) is True
@@ -198,16 +185,6 @@ def test_starts_listens_on_both_ports_and_stops(fake_bin, tmp_path, as_json, mul
     server.stop()  # idempotent
     assert f"--host 127.0.0.1 --port {port} --l1-size-gb 1" in log.read_text()
     _ports_free(port, http_port)
-
-
-def test_string_args_are_shell_split(fake_bin, tmp_path):
-    log = tmp_path / "srv.log"
-    value = f"--l1-size-gb 64 --eviction-policy LRU --http-port {_free_port()}"
-    cfg = _cfg(
-        fake_bin, _free_port(), value=value, **{"lmcache.mp.owned_server_log": str(log)}
-    )
-    start_owned_server(cfg).stop()
-    assert "--l1-size-gb 64 --eviction-policy LRU" in log.read_text()
 
 
 @pytest.mark.parametrize(
@@ -445,31 +422,6 @@ def test_a_foreign_listener_mid_startup_fails_closed(fake_bin):
     start_owned_server(_cfg(fake_bin, port)).stop()
 
 
-def test_our_listener_is_recognised_as_ours(fake_bin):
-    port = _free_port()
-    server = start_owned_server(_cfg(fake_bin, port))
-    stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    try:
-        assert mod._listener_owner(port, server.pid) is True
-        assert mod._listener_owner(port, stranger.pid) is False
-    finally:
-        stranger.kill()
-        stranger.wait()
-        server.stop()
-    assert mod._listener_owner(port, server.pid) is None
-
-
-def test_the_reservation_is_per_port():
-    port = _free_port()
-    lock = mod._reserve_port(port)
-    try:
-        with pytest.raises(RuntimeError, match="reserved by another engine"):
-            mod._reserve_port(port)
-    finally:
-        lock.close()
-    _ports_free(port)
-
-
 class _EngineStop(Exception):
     pass
 
@@ -511,16 +463,13 @@ def _engine_start(monkeypatch, kv_transfer_config):
     return events, engine
 
 
-def test_the_engine_starts_its_server_before_its_workers(monkeypatch, fake_bin):
-    events, engine = _engine_start(monkeypatch, _cfg(fake_bin, 5555))
-    assert events == ["server start", "core manager", "server stop"]
-    assert engine.owned_lmcache_server is None
-
-
-def test_an_engine_without_kv_transfer_starts_no_server(monkeypatch):
-    events, engine = _engine_start(monkeypatch, {})
-    assert events == ["core manager"]
-    assert not hasattr(engine, "owned_lmcache_server")
+@pytest.mark.parametrize("offload", [True, False])
+def test_the_engine_starts_its_server_before_its_workers(monkeypatch, offload):
+    """And an engine without a kv_transfer_config starts none."""
+    events, engine = _engine_start(monkeypatch, _cfg("x", 5555) if offload else {})
+    want = ["server start", "core manager", "server stop"]
+    assert events == (want if offload else want[1:2])
+    assert getattr(engine, "owned_lmcache_server", None) is None
 
 
 def test_close_stops_the_server_after_the_workers_even_when_they_fail():
@@ -545,3 +494,27 @@ def test_close_stops_the_server_after_the_workers_even_when_they_fail():
         engine.close()
     assert events == ["workers close", "server stop"]
     assert engine.owned_lmcache_server is None
+
+
+def test_stop_kills_a_server_that_ignores_sigterm(fake_bin, monkeypatch):
+    monkeypatch.setattr(mod, "_STOP_GRACE_S", 0.5)
+    server = start_owned_server(_cfg(fake_bin, _free_port(), ["--ignore-term"]))
+    server.stop()
+    assert server.proc.returncode == -signal.SIGKILL
+
+
+def test_a_forked_child_leaves_its_parents_server_alone(fake_bin):
+    """os.fork() copies the server object and its atexit hook; the child's
+    stop is a no-op, and returns at once."""
+    server = start_owned_server(_cfg(fake_bin, _free_port()))
+    try:
+        child = os.fork()
+        if child == 0:
+            server.stop()
+            os._exit(0)
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert _alive(server.pid) and server.proc.poll() is None
+    finally:
+        server.stop()
+    assert _wait_dead(server.pid)

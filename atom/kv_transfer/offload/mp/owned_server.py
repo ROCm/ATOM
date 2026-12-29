@@ -21,8 +21,9 @@ instead of connecting to one started beside it:
   (``PR_SET_PDEATHSIG``). The signal follows the thread that started the
   server, so a daemon thread of its own starts it and waits for it for as long
   as it runs, and logs an error with its exit code if it exits on its own;
-* it runs in a session of its own, so a Ctrl-C at the terminal reaches the
-  engine alone, which then stops it; `stop` signals its whole process group;
+* it runs in a session of its own (a Ctrl-C reaches the engine alone, which
+  stops it), and `stop` signals that whole process group. A wrapper script
+  given as ``lmcache.mp.owned_server_bin`` should ``exec`` the server;
 * the MP port and LMCache's HTTP port (``--http-port``, default 8080) must
   both be free when the engine starts: a server already listening is refused
   rather than reused, because it may hold a previous engine's pool;
@@ -49,10 +50,8 @@ server by hand.
 
 from __future__ import annotations
 
-import ast
 import atexit
 import ctypes
-import json
 import logging
 import math
 import os
@@ -89,16 +88,7 @@ def _is_lmcache_mp(name: Any) -> bool:
 
 def _lmcache_mp_extras(kv_transfer_config: Any) -> Mapping[str, Any] | None:
     """The `lmcache_mp` connector's extras, alone or as a `multi` sub."""
-    kv = kv_transfer_config
-    if isinstance(kv, str):
-        # Parsed as Config parses it: JSON, then a Python literal.
-        try:
-            kv = json.loads(kv)
-        except json.JSONDecodeError:
-            try:
-                kv = ast.literal_eval(kv)
-            except (ValueError, SyntaxError):
-                return None
+    kv = kv_transfer_config  # as Config parsed it
     if not isinstance(kv, Mapping) or not kv:
         return None
     from atom.kv_transfer.offload.config import connector_extras
@@ -309,6 +299,9 @@ class OwnedLMCacheServer:
         self._log = log
         self._reservations = reservations
         self._stopping = False
+        # A child of os.fork() inherits this object (and the atexit hook) but
+        # not the server: it must leave the server to its parent.
+        self._owner = os.getpid()
         started: queue.SimpleQueue = queue.SimpleQueue()
         self._watcher = threading.Thread(
             target=self._run,
@@ -370,6 +363,8 @@ class OwnedLMCacheServer:
             pass
 
     def stop(self) -> None:
+        if os.getpid() != self._owner:
+            return
         self._stopping = True
         proc = self.proc
         if proc.poll() is None:

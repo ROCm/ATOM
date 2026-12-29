@@ -261,7 +261,8 @@ engine's front process and dies with it; the MP port and LMCache's HTTP port
 (`--http-port`, default 8080) must both be free, and the engine counts the
 server as up only once both listen on its own sockets. Its host tier starts
 empty with each engine. `lmcache.mp.owned_server_bin` replaces the `lmcache`
-on `PATH`, `lmcache.mp.owned_server_log` takes its output and
+on `PATH` (a wrapper script should `exec` the server),
+`lmcache.mp.owned_server_log` takes its output and
 `lmcache.mp.owned_server_timeout` bounds its startup (seconds, default 300).
 Without `--kv-transfer-config`, put these in `ATOM_KV_OFFLOAD_EXTRA_CONFIG`
 beside `ATOM_KV_OFFLOAD=lmcache_mp`. The vLLM plugin does not read them: start
