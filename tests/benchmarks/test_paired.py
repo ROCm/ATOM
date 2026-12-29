@@ -356,19 +356,23 @@ def test_pier_cancellation_retains_partial_progress(pier_run):
 
 def test_pier_transport_timeout_is_not_task_expiry(pier_run):
     agent = SimpleNamespace(chat=Chat("", "test", {}, 1), turns=1, compact_at=0)
-    with patch("atom.benchmarks.paired.client.post", side_effect=TimeoutError()):
-        with pytest.raises(RuntimeError, match="request timed out"):
-            asyncio.run(pier_run(agent, "task", None, SimpleNamespace()))
+    with (
+        patch("atom.benchmarks.paired.client.post", side_effect=TimeoutError()),
+        pytest.raises(RuntimeError, match="request timed out"),
+    ):
+        asyncio.run(pier_run(agent, "task", None, SimpleNamespace()))
 
 
 def test_pier_timeout_before_first_reply(pier_run):
     agent = SimpleNamespace(chat=Chat("", "test", {}, 1), turns=1, compact_at=0)
     context = SimpleNamespace()
-    with patch(
-        "atom.benchmarks.paired.client.post", side_effect=asyncio.CancelledError()
+    with (
+        patch(
+            "atom.benchmarks.paired.client.post", side_effect=asyncio.CancelledError()
+        ),
+        pytest.raises(asyncio.CancelledError),
     ):
-        with pytest.raises(asyncio.CancelledError):
-            asyncio.run(pier_run(agent, "task", None, context))
+        asyncio.run(pier_run(agent, "task", None, context))
     row = context.metadata["evaluation"]
     assert row["first"]["request"] and row["first"]["prompt_tokens"] is None
     assert row["counts"]["missing_first_reply"] == 1
