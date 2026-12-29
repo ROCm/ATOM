@@ -20,13 +20,16 @@ import torch
 
 
 def _gpu_stack_import_error() -> Exception | None:
-    """What importing aiter and triton raises here, or None."""
+    """What importing aiter and triton raises here, or None. Under an open
+    `stubbed_external_modules` that serves aiter or triton they import as its
+    stand-ins, which are no installed stack: a nested `atom_without_aiter` then
+    opens its own."""
     if any(
         isinstance(finder, _ExternalModuleFinder)
         and any(prefix in finder.prefixes for prefix in ("aiter", "triton"))
         for finder in sys.meta_path
     ):
-        return ImportError("AITER/Triton imports are served by test stand-ins")
+        return ImportError("aiter and triton are this process's stand-ins")
     try:
         importlib.import_module("aiter")
         importlib.import_module("triton")
@@ -339,7 +342,7 @@ class _ExternalModuleLoader(importlib.abc.Loader):
 
 
 class _ExternalModuleFinder(importlib.abc.MetaPathFinder):
-    def __init__(self, prefixes: tuple[str, ...] = ("aiter", "triton", "flydsl")):
+    def __init__(self, prefixes: tuple[str, ...]):
         self.prefixes = prefixes
         self.submodule_prefixes = tuple(f"{prefix}." for prefix in prefixes)
 
@@ -352,7 +355,7 @@ class _ExternalModuleFinder(importlib.abc.MetaPathFinder):
 
 
 @contextmanager
-def stubbed_external_kernel_modules(
+def stubbed_external_modules(
     prefixes: tuple[str, ...] = ("aiter", "triton", "flydsl"),
 ):
     """Serve the selected external packages from isolated module stand-ins.
@@ -399,7 +402,7 @@ def atom_under_stubs():
     # A package imported before keeps what it picks up meanwhile (a lazily
     # cached export, a submodule attribute) unless its namespace is put back.
     namespaces = {name: dict(vars(m)) for name, m in existing_atom_modules.items()}
-    with _lazy_aiter_names_kept(), stubbed_external_kernel_modules():
+    with _lazy_aiter_names_kept(), stubbed_external_modules():
         try:
             yield importlib.import_module
         finally:

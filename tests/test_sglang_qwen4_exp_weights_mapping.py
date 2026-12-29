@@ -23,7 +23,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
-from aiter_stub import atom_without_aiter, stubbed_external_kernel_modules
+from aiter_stub import atom_without_aiter, stubbed_external_modules
 from torch import nn
 
 
@@ -33,7 +33,7 @@ def _sglang_stand_in():
     try:
         importlib.import_module("sglang")
     except ImportError:
-        with stubbed_external_kernel_modules(prefixes=("sglang",)):
+        with stubbed_external_modules(prefixes=("sglang",)):
             yield
     else:
         yield

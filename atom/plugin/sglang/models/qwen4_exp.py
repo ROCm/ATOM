@@ -127,9 +127,6 @@ def apply_prepare_qwen4_exp_adaptations(atom_config: Any, model_arch: str) -> No
         atom_config.hf_config,
         packed_modules_mapping=packed,
         weights_mapper=_QWEN4_EXP_HF_MAPPER,
-        quant_exclude_name_mapping=dict(
-            getattr(_NativeQwen4Exp, "quant_exclude_name_mapping", {})
-        ),
     )
 
 
