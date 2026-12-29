@@ -118,7 +118,7 @@ from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.mooncake_transfer import (
     CallClock,
-    sync_transfer_give_up_s,
+    slice_timeout_s,
     sync_transfer_timeout_s,
 )
 from atom.utils.network import get_ip
@@ -4897,7 +4897,7 @@ class MooncakeConnector(KVConnectorBase):
         Mooncake gives up on a sync write at ``MC_TRANSFER_TIMEOUT``, or once
         posting a part of it fails, without cancelling the work it posted, and a
         retry that succeeded would hide them. A chunk that took as long as
-        ``MC_SLICE_TIMEOUT``, if that is lower, counts as failed too: Mooncake may
+        ``MC_SLICE_TIMEOUT``, if that is set, counts as failed too: Mooncake may
         have given up on its first try the same way and succeeded on the second.
 
         Returns None if ``deadline`` (``time.monotonic()``, the request's
@@ -4942,10 +4942,7 @@ class MooncakeConnector(KVConnectorBase):
                 )
                 return False
             elapsed = clock.seconds()
-            give_up_s = sync_transfer_give_up_s()
-            if ret != 0 or (
-                give_up_s < sync_transfer_timeout_s() and elapsed >= give_up_s
-            ):
+            if ret != 0 or elapsed >= slice_timeout_s():
                 logger.error(
                     "[PRODUCER] %s RDMA chunk returned %d for req %s → %s "
                     "(entries %d-%d/%d) after %.1fs; the writes it posted may "

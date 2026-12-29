@@ -2067,7 +2067,15 @@ def test_a_failed_rdma_write_is_not_retried(caplog):
 
 @pytest.mark.parametrize(
     "slice_timeout, took_s, written",
-    [("5", 4.9, True), ("5", 5.0, False), (None, 31.0, True), ("40", 31.0, True)],
+    [
+        ("5", 4.9, True),
+        ("5", 5.0, False),
+        # Mooncake allows 1 s per GB on top of its 30 s.
+        ("30", 31.0, False),
+        ("40", 31.0, True),
+        (None, 31.0, True),
+        ("0", 31.0, True),
+    ],
 )
 def test_a_write_slow_enough_for_a_second_try_counts_as_failed(
     monkeypatch, slice_timeout, took_s, written

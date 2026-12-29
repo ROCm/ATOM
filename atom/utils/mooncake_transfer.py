@@ -64,15 +64,19 @@ def sync_transfer_timeout_s() -> float:
     return float(max(5, int(match.group()) if match else 0))
 
 
+def slice_timeout_s() -> int:
+    """``MC_SLICE_TIMEOUT``, or more than any call takes when it is off (the default).
+
+    With it set Mooncake gives up on a try once one of its slices was posted that
+    long ago, does not cancel it, and tries again: the call may then succeed.
+    """
+    return mooncake_setting("MC_SLICE_TIMEOUT", sys.maxsize)
+
+
 def sync_transfer_give_up_s() -> float:
     """The shortest call after which work of a synchronous transfer may still be
-    posted: ``sync_transfer_timeout_s``, or ``MC_SLICE_TIMEOUT`` if lower.
-
-    With that set (it is off by default) Mooncake gives up on a try once one of its
-    slices was posted that long ago, does not cancel it either, and tries again: the
-    call may then succeed.
-    """
-    return float(mooncake_setting("MC_SLICE_TIMEOUT", int(sync_transfer_timeout_s())))
+    posted: ``sync_transfer_timeout_s``, or ``slice_timeout_s`` if lower."""
+    return float(min(slice_timeout_s(), sync_transfer_timeout_s()))
 
 
 class CallClock:
