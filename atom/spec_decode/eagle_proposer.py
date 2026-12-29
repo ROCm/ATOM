@@ -899,13 +899,11 @@ class EagleProposer(Drafter):
                             head_input, out=exported
                         )
                     else:
-                        # The step's head (`_step_choice`). The greedy one is
-                        # `compute_draft_ids`: every draft model EagleProposer can
-                        # build implements it (DSpark's do not, but they never reach
-                        # here), and it is token-identical to
-                        # compute_logits().argmax(-1) because is_draft suppresses the
-                        # LM head's prefill last-token slice. A sampled one draws the
-                        # ids from q (`SerialDraftLossless.step_choice`).
+                        # `compute_draft_ids`, unless this step samples its ids from q.
+                        # Every draft model EagleProposer can build implements this
+                        # (DSpark's do not, but they never reach here), and it is
+                        # token-identical to compute_logits().argmax(-1) because
+                        # is_draft suppresses the LM head's prefill last-token slice.
                         next_input_ids = step_head(sample_hidden_states, out=exported)
 
                     if i < self.mtp_k - 1:

@@ -240,10 +240,9 @@ def ratio_verify(drafts, q_store, base, b, target):
 
 @pytest.mark.parametrize("top_k, top_p", [(-1, 1.0), (5, 0.85)])
 def test_the_emitted_pair_follows_the_target(m, monkeypatch, top_k, top_p):
-    """200k requests, fixed seeds: the first two emitted ids have the target's
-    joint law, by chi-square. The draft's laws are far from the target's, so
-    both residuals are sampled often, and draft 2's law hangs on draft 1's id.
-    Greedy requests of the same batch emit the target's argmaxes."""
+    """200k requests: the first two emitted ids have the target's joint law, by
+    chi-square, from drafts far from it. Greedy requests beside them emit the
+    target's argmaxes."""
     torch.manual_seed(1)
     n = 200_000
     target = torch.randn(V + 1, V) * 1.2
@@ -264,13 +263,7 @@ def test_the_emitted_pair_follows_the_target(m, monkeypatch, top_k, top_p):
     assert out[greedy].unique(dim=0).tolist() == [greedy_chain(target, 2)]
     pairs = out[~greedy]
     seen = torch.bincount(pairs[:, 0] * V + pairs[:, 1], minlength=V * V).double()
-    rows = V + 1
-    law = filtered(
-        target,
-        torch.full((rows,), 0.9),
-        torch.full((rows,), top_k),
-        torch.full((rows,), top_p),
-    )
+    law = filtered(target, *(torch.full((V + 1,), x) for x in (0.9, top_k, top_p)))
     want = (law[V][:, None] * law[:V]).flatten() * len(pairs)
     assert not seen[want == 0].any()
     cells = want > 0
@@ -356,9 +349,8 @@ def test_a_refused_arming_keeps_greedy_drafts(m, monkeypatch, caplog):
 @pytest.mark.parametrize("k", [1, 3])
 @pytest.mark.parametrize("bs, temp", [(2, 0.0), (0, 0.0), (2, 1.0)])
 def test_under_dp_every_rank_runs_the_same_step_passes(m, monkeypatch, bs, temp, k):
-    """The greedy pass may exchange vocab shards with the DP peers, so which
-    pass or head a rank runs cannot hang on its own requests; one draft a step
-    declares no pass and takes the sampled head too."""
+    """The greedy head may exchange vocab shards with the DP peers, so no rank
+    picks it by its own requests, at one draft a step (no pass) either."""
     draft = Draft(torch.randn(V + 1, V))
     p = make_proposer(m, monkeypatch, draft, 4, dp=8, k=k)
     passes = [f"sampled{i}" for i in range(1, k)]
