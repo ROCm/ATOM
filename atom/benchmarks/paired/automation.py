@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MIT
+"""Optional adapter for the public AutomationBench API simulator."""
+
+import hashlib
+import json
+from pathlib import Path
+
+from .agent import interact
+from .client import digest
+
+
+def cases(turns):
+    import automationbench
+    from automationbench.domains import PUBLIC_DOMAINS, get_combined_dataset
+    from automationbench.rubric import create_rubric
+    from automationbench.runner import AutomationBenchEnv
+
+    dataset = get_combined_dataset(PUBLIC_DOMAINS)
+    env = AutomationBenchEnv(
+        dataset=dataset, rubric=create_rubric(), toolset="api", max_turns=turns
+    )
+
+    # Include the simulator and rubric in the resume key, even for a source checkout.
+    root = Path(automationbench.__file__).parent
+    simulator = digest(
+        {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*.py")
+        }
+    )
+    for row in dataset:
+        info = row["info"]
+        if isinstance(info, str):
+            info = json.loads(info)
+        yield info["task_name"], digest([simulator, row]), (env, row)
+
+
+async def evaluate(chat, payload, turns):
+    from automationbench.rubric import partial_credit
+    from verifiers.types import AssistantMessage, ToolCall
+
+    env, row = payload
+    state = await env.setup_state(dict(row))
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            },
+        }
+        for t in state["tool_defs"]
+    ]
+
+    async def execute(calls):
+        message = AssistantMessage(
+            tool_calls=[
+                ToolCall(
+                    id=c["id"],
+                    name=c["function"]["name"],
+                    arguments=c["function"]["arguments"],
+                )
+                for c in calls
+            ]
+        )
+        responses = await env.env_response([message], state)
+        return [r.model_dump(exclude_none=True) for r in responses]
+
+    result = await interact(chat, row["prompt"], tools, execute, turns)
+    score = partial_credit(state)
+    result["scores"] = {"reward": [score, 1], "pass": [int(score == 1), 1]}
+    return result

@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: MIT
+"""A small chat client that never follows redirects or saves message bodies."""
+
+import asyncio
+import hashlib
+import http.client
+import json
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+
+def digest(value):
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _stream(response):
+    """Collect visible text only. Ignore separate reasoning deltas."""
+    text, finish, usage = [], None, None
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            if not finish or not usage:
+                break
+            return {
+                "choices": [
+                    {"message": {"content": "".join(text)}, "finish_reason": finish}
+                ],
+                "usage": usage,
+            }
+        chunk = json.loads(data)
+        if "error" in chunk:
+            raise ValueError("stream error")
+        usage = chunk.get("usage") or usage
+        for choice in chunk.get("choices", []):
+            if choice.get("index", 0) or finish:
+                raise ValueError("unexpected streamed choice")
+            text.append(choice["delta"].get("content") or "")
+            finish = choice.get("finish_reason")
+    raise ValueError("incomplete stream")
+
+
+def post(url, body, timeout):
+    endpoint = urlsplit(url)
+    if (
+        endpoint.scheme not in ("http", "https")
+        or not endpoint.hostname
+        or endpoint.username is not None
+        or endpoint.query
+        or endpoint.fragment
+    ):
+        raise ValueError("expected an HTTP(S) API base without credentials")
+    cls = (
+        http.client.HTTPSConnection
+        if endpoint.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    connection = cls(endpoint.hostname, endpoint.port, timeout=timeout)
+    try:
+        connection.request(
+            "POST",
+            endpoint.path.rstrip("/") + "/chat/completions",
+            json.dumps(body, allow_nan=False),
+            {"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"chat HTTP status {response.status}")
+        return _stream(response) if body.get("stream") else json.load(response)
+    finally:
+        connection.close()
+
+
+@dataclass
+class Reply:
+    message: dict
+    finish: str
+    prompt: int
+    completion: int
+    identity: dict
+
+
+class Chat:
+    def __init__(self, url, model, options, timeout):
+        self.url, self.model, self.options, self.timeout = url, model, options, timeout
+
+    async def __call__(self, messages, tools=None):
+        body = dict(self.options, messages=messages)
+        if tools:
+            body["tools"] = tools
+        # The served alias is endpoint-specific. The token cap is checked in
+        # the run plan separately so a replay can change only that field.
+        identity = {
+            "request": digest({k: v for k, v in body.items() if k != "max_tokens"})
+        }
+        result = await asyncio.to_thread(
+            post, self.url, dict(body, model=self.model), self.timeout
+        )
+        (choice,) = result["choices"]
+        usage = result["usage"]
+        prompt, completion = usage["prompt_tokens"], usage["completion_tokens"]
+        if (
+            type(prompt) is not int
+            or prompt < 1
+            or type(completion) is not int
+            or completion < 0
+        ):
+            raise ValueError("missing or invalid token counts")
+        identity["prompt_tokens"] = prompt
+        if body.get("return_token_ids"):
+            ids = result.get("prompt_token_ids")
+            if (
+                not isinstance(ids, list)
+                or len(ids) != prompt
+                or any(type(i) is not int or i < 0 for i in ids)
+            ):
+                raise ValueError("invalid prompt token echo")
+            identity["tokens"] = digest(ids)
+        finish = choice["finish_reason"]
+        if finish not in ("length", "stop", "tool_calls"):
+            raise ValueError("unexpected finish reason")
+        return Reply(choice["message"], finish, prompt, completion, identity)

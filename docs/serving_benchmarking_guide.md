@@ -5,6 +5,8 @@ ATOM (AiTer Optimized Model) is AMD's lightweight LLM inference engine built on
 covers the OpenAI-compatible serving API, programmatic engine usage, benchmarking
 tools, profiling, and speculative decoding.
 
+For side-by-side accuracy and tool-use comparisons, see the [paired evaluation guide](paired_evaluation.md).
+
 ## Quick reference
 
 ```bash
