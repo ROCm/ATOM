@@ -498,11 +498,11 @@ reverse).
   chunks -- at most a quarter of a region, so a transfer whose slots are
   quarantined (below) leaves the rest working. A save packs a window (highest chunks
   first, like the dense tail-to-head order), then puts it; a load gets a
-  window (lowest first), then unpacks it. With the slots in pinned host memory
-  (TCP) a save packs up to four windows ahead of their puts, fewer when it needs
-  the slots of the oldest for the next one.
-  With `ATOM_STORE_SAVE_BATCH_CHUNKS` set (1-64), a sender thread puts each
-  batch while the save packs the next. A non-integer or a value outside
+  window (lowest first), then unpacks it. With the dense codec, slots in pinned
+  host memory (TCP) and `ATOM_STORE_SAVE_BATCH_CHUNKS` unset, a save packs up to
+  four windows ahead of their puts, fewer when it needs the slots of the oldest
+  for the next one. With `ATOM_STORE_SAVE_BATCH_CHUNKS` set (1-64), a sender
+  thread puts each batch while the save packs the next. A non-integer or a value outside
   0-64 raises at connector init, and so, with the flag at 1-64, does
   `OFFLOAD_COPY_WORKERS` > 1: the sender's one preparing flag serves a
   single save thread.
