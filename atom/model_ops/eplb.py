@@ -13,6 +13,7 @@ import torch
 from aiter.dist.parallel_state import get_tp_group
 
 from atom.config import get_current_atom_config
+from atom.model_ops import ext_kernels
 from atom.model_ops.eplb_policy import (
     PlacementPlan,
     PlacementPolicy,
@@ -21,7 +22,6 @@ from atom.model_ops.eplb_policy import (
 )
 from atom.model_ops.eplb_swap import SwapPolicy
 from atom.utils import envs
-from atom.model_ops import ext_kernels
 
 # names an extension's aiter modules provide (ext_kernels.take_aiter)
 ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")

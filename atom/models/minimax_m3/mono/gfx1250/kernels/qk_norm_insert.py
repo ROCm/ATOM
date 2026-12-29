@@ -43,8 +43,9 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .lanes import WAVE, _f2bf2, _fp8x4, _high_mask, _pair, _top
 from atom.model_ops import ext_kernels
+
+from .lanes import WAVE, _f2bf2, _fp8x4, _high_mask, _pair, _top
 
 # names an extension's aiter modules provide (ext_kernels.take_aiter)
 ext_kernels.take_aiter(

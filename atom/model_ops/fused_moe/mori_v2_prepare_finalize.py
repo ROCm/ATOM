@@ -33,10 +33,10 @@ from aiter.dist.parallel_state import get_dp_group
 from aiter.ops.flydsl.moe_common import GateMode
 
 import atom.model_ops.fused_moe.modular_kernel as mk
+from atom.model_ops import ext_kernels
 from atom.model_ops.fused_moe.config import FusedMoEQuantConfig
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
-from atom.model_ops import ext_kernels
 
 try:
     import mori

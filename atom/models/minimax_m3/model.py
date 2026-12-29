@@ -24,6 +24,7 @@ from aiter.dist.parallel_state import (
 from aiter.ops.flydsl.grouped_moe_gfx1250 import (
     moe_output_epilogue as _moe_output_epilogue,
 )
+
 try:
     from aiter.ops.flydsl.moe_deferred_tail import moe_defer_tail as _moe_defer_tail
 except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
@@ -2063,6 +2064,7 @@ class MiniMaxM3MoE(nn.Module):
         `gemm_a16w16_rows_of`), so the logits are the replicated GEMM's -- and one all-gather
         a launch hands every rank the routes."""
         from aiter import topk_gating
+
         gemm_a16w16_rows_of = ext_kernels.aiter("tuned_gemm").gemm_a16w16_rows_of
 
         from atom.utils.forward_context import pass_scheduled_tokens_gpu

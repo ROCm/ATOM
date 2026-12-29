@@ -15,8 +15,8 @@ this module is only the distributed-access layer.
 import functools
 
 from atom.config import get_current_atom_config
-from atom.utils import envs
 from atom.model_ops import ext_kernels
+from atom.utils import envs
 
 
 def get_dcp_world_size() -> int:

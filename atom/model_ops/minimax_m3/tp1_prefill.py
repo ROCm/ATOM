@@ -30,9 +30,9 @@ import torch
 from torch import nn
 from torch.library import Library
 
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
-from atom.model_ops import ext_kernels
 
 
 def _load_ops():

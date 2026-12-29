@@ -38,6 +38,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 import atom.model_ops.topK as topk_meta
 from atom.distributed.indexer_cp import indexer_cp_enabled
+from atom.model_ops import ext_kernels
 from atom.model_ops.communication_op import tensor_model_parallel_all_reduce
 from atom.model_ops.minimax_m3.sparse_attn import to_page16_shuffle
 from atom.models.minimax_m3.mono.build_plan import M3Plan
@@ -99,7 +100,6 @@ from atom.mono.runtime.uncached import uncached_bytes
 from atom.spec_decode.dspark_proposer import DSparkProposer
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
-from atom.model_ops import ext_kernels
 
 # names an extension's aiter modules provide (ext_kernels.take_aiter)
 ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")

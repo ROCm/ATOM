@@ -19,6 +19,7 @@ from aiter.dist.parallel_state import (
 )
 
 from atom.config import get_current_atom_config
+from atom.model_ops import ext_kernels
 from atom.mono.dsa_indexer import kernel as kix
 from atom.mono.dsa_indexer.bind import IndexerHook, bind_indexers, logits_plane
 from atom.mono.runtime.code_objects import COMPILED_CODE
@@ -27,7 +28,6 @@ from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.mailboxes import StepMailboxes
 from atom.mono.runtime.step_kernels import StepKernels
 from atom.mono.runtime.uncached import uncached_bytes
-from atom.model_ops import ext_kernels
 
 # names an extension's aiter modules provide (ext_kernels.take_aiter)
 ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")

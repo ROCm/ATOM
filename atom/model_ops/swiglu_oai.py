@@ -35,8 +35,9 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from triton.language.extra.hip import libdevice
 
-from .blockscale_kernels.quantization import FP8_DTYPE, fp8_groups
 from atom.model_ops import ext_kernels
+
+from .blockscale_kernels.quantization import FP8_DTYPE, fp8_groups
 
 # Widest per-rank intermediate size the quantizing kernel keeps in one program
 # (the row's amax needs the whole row).

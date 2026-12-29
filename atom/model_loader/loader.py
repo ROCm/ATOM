@@ -33,6 +33,7 @@ from atom.model_loader.weight_iterator import (
 # Re-exported so the many `from atom.model_loader.loader import WeightsMapper`
 # call sites (models, vLLM/SGLang/RTP-LLM plugins) keep working.
 from atom.model_loader.weight_names import WeightsMapper, WeightsMapping  # noqa: F401
+from atom.model_ops import ext_kernels
 from atom.model_ops.base_config import QuantizeMethodBase
 from atom.model_ops.moe import FusedMoEMethodBase
 from atom.model_ops.topK import (
@@ -41,7 +42,6 @@ from atom.model_ops.topK import (
 )
 from atom.plugin.prepare import is_sglang
 from atom.utils import envs
-from atom.model_ops import ext_kernels
 
 # names an extension's aiter modules provide (ext_kernels.take_aiter)
 ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")

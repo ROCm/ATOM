@@ -12,6 +12,7 @@ import logging
 import os
 
 import torch
+
 from atom.model_ops import ext_kernels
 
 logger = logging.getLogger("atom")

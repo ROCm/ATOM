@@ -28,8 +28,9 @@ import logging
 
 import torch
 
-from . import gemma_norm
 from atom.model_ops import ext_kernels
+
+from . import gemma_norm
 
 logger = logging.getLogger("atom")
 

@@ -12,6 +12,8 @@ import functools
 import torch
 import triton
 
+from atom.model_ops import ext_kernels
+
 from .blockscale_kernels.blockscale_gemm import (
     blockscale_gemm_fp4_kernel,
 )
@@ -21,7 +23,6 @@ from .blockscale_kernels.quantization import (
     quantize_fp8_kernel,
     quantize_fp8_taps_kernel,
 )
-from atom.model_ops import ext_kernels
 
 
 def _get_aiter_fp8_gemm():

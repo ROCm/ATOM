@@ -28,6 +28,7 @@ import logging
 from typing import TYPE_CHECKING
 
 import torch
+
 from atom.model_ops import ext_kernels
 
 if TYPE_CHECKING:

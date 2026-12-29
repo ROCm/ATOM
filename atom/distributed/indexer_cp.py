@@ -29,10 +29,10 @@ import torch.distributed as dist
 
 from atom.config import get_current_atom_config
 from atom.distributed.group_agreement import group_agree, group_max_each
+from atom.model_ops import ext_kernels
 from atom.mono.runtime.hip_ipc import check_hip_error, load_runtime
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
-from atom.model_ops import ext_kernels
 
 logger = logging.getLogger("atom")
 

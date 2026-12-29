@@ -25,8 +25,8 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from atom.utils import envs
 from atom.model_ops import ext_kernels
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 

@@ -34,6 +34,7 @@ and, taking no `layer_name`, the TBO-aware TP collectives that
 import torch
 
 from atom.config import get_current_atom_config
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import (
@@ -41,7 +42,6 @@ from atom.utils.forward_context import (
     graph_records_single_stream,
     plugin_graph_is_piecewise,
 )
-from atom.model_ops import ext_kernels
 
 # ---------------------------------------------------------------------------
 # Dual-stream MoE dispatch (V2 / V3.2 / V4 / K3)

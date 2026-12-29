@@ -10,6 +10,7 @@ from torch.profiler import record_function
 
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
 from atom.distributed.pcp_utils import pcp_is_enabled
+from atom.model_ops import ext_kernels
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
 from atom.spec_decode.drafter import (
     AuxCaptureSpec,
@@ -24,7 +25,6 @@ from atom.utils import envs
 from atom.utils.block_convert import kv_indices_generate_triton
 from atom.utils.block_tables import block_table_state
 from atom.utils.forward_context import get_forward_context
-from atom.model_ops import ext_kernels
 
 if TYPE_CHECKING:
     from atom.model_ops.stream_gate import StreamGate

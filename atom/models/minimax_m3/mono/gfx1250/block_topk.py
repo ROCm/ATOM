@@ -11,6 +11,7 @@ import functools
 from typing import NamedTuple
 
 import torch
+
 from atom.model_ops import ext_kernels
 
 #: The longest context, in blocks, the scorer + this selector take from aiter's fused scorer + top-16, whose scores

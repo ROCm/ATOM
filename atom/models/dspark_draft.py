@@ -39,9 +39,9 @@ import torch
 from torch import nn
 
 from atom.config import QuantizationConfig
+from atom.model_ops import ext_kernels
 from atom.spec_decode.draft_kv import DraftKvPoolSpec
 from atom.utils import envs
-from atom.model_ops import ext_kernels
 
 if TYPE_CHECKING:
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore

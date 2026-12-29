@@ -14,6 +14,7 @@ import flydsl.expr as fx
 from aiter.ops.flydsl.kernels.act import swiglu_mul_batch
 from flydsl.expr import const_expr, range_constexpr
 
+from atom.model_ops import ext_kernels
 from atom.models.minimax_m3.mono.config import (
     HIDDEN,
     INTER,
@@ -45,7 +46,6 @@ from atom.mono.device.gfx1250 import (
     wmma_a8w4,
 )
 from atom.mono.device.ops import bf16_round, rsrc, traced, uniform
-from atom.model_ops import ext_kernels
 
 # names an extension's aiter modules provide (ext_kernels.take_aiter)
 ext_kernels.take_aiter(globals(), "ops.flydsl.kernels.act", "swiglu_mul_batch")

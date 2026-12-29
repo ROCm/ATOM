@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import torch
 
-from atom.utils.custom_register import direct_register_custom_op
 from atom.model_ops import ext_kernels
+from atom.utils.custom_register import direct_register_custom_op
 
 # What aiter's epilogue applies (gate * sigmoid(ALPHA * gate) * (up + BETA)).
 _ALPHA, _BETA = 1.702, 1.0

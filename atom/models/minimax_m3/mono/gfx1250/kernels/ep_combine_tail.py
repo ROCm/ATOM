@@ -59,6 +59,7 @@ from flydsl.expr import arith, const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from atom.model_ops import ext_kernels
 from atom.mono.device.ops import traced
 
 from .lanes import (
@@ -74,7 +75,6 @@ from .lanes import (
     _lds_barrier,
     _mx_code,
 )
-from atom.model_ops import ext_kernels
 
 # names an extension's aiter modules provide (ext_kernels.take_aiter)
 ext_kernels.take_aiter(

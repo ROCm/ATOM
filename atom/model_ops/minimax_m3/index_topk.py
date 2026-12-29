@@ -33,6 +33,7 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 
 from . import prefill_policy as _prefill_policy
@@ -40,7 +41,6 @@ from .decode_score_policy import (
     decode_score_num_warps,
     use_transposed_decode_score,
 )
-from atom.model_ops import ext_kernels
 
 SCORE_BLOCK_SIZE_Q = _prefill_policy.SCORE_BLOCK_SIZE_Q
 _prefill_score_config = _prefill_policy.prefill_score_config

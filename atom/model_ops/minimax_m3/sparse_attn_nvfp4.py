@@ -38,9 +38,9 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.chip_info import get_gfx
 
+from atom.model_ops import ext_kernels
 from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import Nvfp4Cache
 from atom.utils import envs
-from atom.model_ops import ext_kernels
 
 logger = logging.getLogger("atom")
 

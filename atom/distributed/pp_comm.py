@@ -17,9 +17,9 @@ from aiter.dist.parallel_state import (
 from aiter.ops.communication import set_custom_all_reduce
 
 from atom.config import get_current_atom_config
+from atom.model_ops import ext_kernels
 from atom.models.utils import IntermediateTensors
 from atom.utils import envs
-from atom.model_ops import ext_kernels
 
 # names an extension's aiter modules provide (ext_kernels.take_aiter)
 ext_kernels.take_aiter(
