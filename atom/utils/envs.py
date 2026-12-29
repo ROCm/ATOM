@@ -1631,6 +1631,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (mono/gfx1250/gemma_norm.py) instead of ATOM's Triton kernel and aiter's
     # fused_qk_rmsnorm_group_quant, with the bytes a compiled model gets from those.
     "ATOM_MINIMAX_M3_FLY_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_FLY_NORM"),
+    # MiniMax-M3 at TP 1 with one rank a MoE on gfx1250, with ATOM_MINIMAX_M3_FLY_NORM: a
+    # MoE layer's post-attention norm also writes its row as MXFP4, and the routed experts
+    # read that instead of quantizing the bf16 row in a launch of their own (aiter
+    # `moe_quantized_input`; steps past 8192 rows). The same bytes. Opt-in for A/B.
+    "ATOM_MINIMAX_M3_NORM_FP4_ROWS": lambda: _flag_env("ATOM_MINIMAX_M3_NORM_FP4_ROWS"),
     # MiniMax-M3 at TP 1 on gfx1250, with ATOM_M3_TP1_NORM_MXFP8, the fused router
     # (ATOM_MINIMAX_M3_MOE_FRONT_FUSION), ATOM_MINIMAX_M3_MOE_ROUTED_FIRST, the glue
     # epilogue and the dual stream: a MoE layer's post-attention residual add +

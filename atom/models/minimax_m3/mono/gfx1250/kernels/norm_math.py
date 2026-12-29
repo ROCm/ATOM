@@ -18,10 +18,12 @@ chunks of 16, chunk ``c`` on lane ``c % 32`` of wave ``c // 32``:
 
 Here a row takes eight waves, and a lane three packs of eight columns, ``tid + 256 j``: what a wave loads or stores at
 once is 512 bytes in a row. So a chunk is on two neighbouring lanes and a 32-wide group on four, and the sums cross
-lanes, and once waves, to keep their order.
+lanes, and once waves, to keep their order. The kernels share what surrounds the norm too: the weight, the residual
+add, and the stores of the MX codes.
 """
 
 import flydsl.expr as fx
+from aiter.ops.flydsl.kernels.buffer_ops import buffer_load, buffer_store
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
@@ -30,7 +32,15 @@ from flydsl.expr.typing import Vector as Vec
 
 from atom.mono.device.ops import traced
 
-from .lanes import BLOCK, WAVE, _fabs, _lds_barrier
+from .lanes import (
+    BLOCK,
+    WAVE,
+    _bf_hi,
+    _bf_lo,
+    _f2bf2,
+    _fabs,
+    _lds_barrier,
+)
 
 HIDDEN = 6144
 PACKS = HIDDEN // 8 // BLOCK
@@ -361,3 +371,64 @@ def normed(s, gain, lane, wave, lds, *, aiter, eps, columns=None):
         for j in range_constexpr(PACKS):
             out.append(scaled_fp64(s[j], gain[j], r, r_lo, root))
     return out
+
+
+# ---- what surrounds it, a lane's packs ``tid + 256 j`` of a row at a time
+
+
+def place(tid):
+    """Where lane ``tid`` works in a row: (lane, wave, packs). A 32-wide MX group is four neighbouring lanes."""
+    packs = [tid + fx.Int32(j * BLOCK) for j in range(PACKS)]
+    return tid % fx.Int32(WAVE), tid // fx.Int32(WAVE), packs
+
+
+def words():
+    """The ``lds`` of ``normed``."""
+    return fx.recast_iter(
+        fx.PointerType.get(
+            elem_ty=fx.Float32.ir_type,
+            address_space=fx.AddressSpace.Shared,
+            alignment=4,
+        ),
+        fx.SharedAllocator(static=True).allocate(LDS_WORDS * 4)._ptr,
+    )
+
+
+def gains(rs_w, packs):
+    """``w + 1`` of the lane's columns, eight a pack."""
+    out = []
+    for p in packs:
+        w = Vec(buffer_load(rs_w, p * fx.Int32(4), vec_width=4, dtype=T.i32))
+        g = []
+        for c in range(4):
+            g += [_bf_lo(fx.Int32(w[c])), _bf_hi(fx.Int32(w[c]))]
+        out.append([v + fx.Float32(1.0) for v in g])
+    return out
+
+
+def add_residual(x, r):
+    """``fp32(x) + fp32(r)`` of eight bf16 (four dwords each): the eight sums, and their bf16 (four dwords)."""
+    s, out = [], []
+    for c in range(4):
+        a, b = fx.Int32(x[c]), fx.Int32(r[c])
+        lo, hi = _bf_lo(a) + _bf_lo(b), _bf_hi(a) + _bf_hi(b)
+        s += [lo, hi]
+        out.append(_f2bf2(lo, hi))
+    return s, Vec.from_elements(out, fx.Int32)
+
+
+def store_mx(rs_data, rs_scale, t, pack, lane, data, code, width):
+    """Row ``t``'s ``pack`` as MX codes (``width`` bytes) and, from its group's first lane, the group's scale."""
+    buffer_store(
+        data.ir_value(),
+        rs_data,
+        t * fx.Int32(HIDDEN // 8 * width) + pack * fx.Int32(width),
+        offset_is_bytes=True,
+    )
+    buffer_store(
+        code.to(fx.Int8).ir_value(),
+        rs_scale,
+        t * fx.Int32(HIDDEN // 32) + pack // fx.Int32(4),
+        mask=(lane % fx.Int32(4)) == fx.Int32(0),
+        offset_is_bytes=True,
+    )
