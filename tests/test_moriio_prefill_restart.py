@@ -378,6 +378,30 @@ def test_an_old_answer_fails_without_a_handshake_once_its_server_is_known_replac
     assert peer in d_rank._remote_agents and not d_rank._read_blocks.called
 
 
+def test_a_prefill_put_back_to_a_version_without_a_server_id_is_read_again(worker):
+    d_rank = worker("kv_consumer", mode="read")
+    d_rank._read_blocks = mock.MagicMock()
+    peer = f"{P_HOST}:{P_PORT}_dp0"
+
+    def shaken_again(req_id, _, receive):
+        shaken("")
+        d_rank._ready_requests.put((req_id, receive, None))
+
+    def shaken(server_id):
+        shake_hands(d_rank, worker("kv_producer", server_id=server_id))
+        d_rank._remote_agents[peer] = {"agent"}
+
+    d_rank._initiate_background_handshake = shaken_again
+    shaken("")
+    shaken(NEXT_ID)
+    meta = ConnectorMetadata()
+    seq = prefilled(prefill_scheduler(""))
+    meta.reqs_to_recv["d1"] = receive_of(seq, transfer_id=seq.id)
+    d_rank.start_load_kv(meta)
+    assert not d_rank.get_finished().failed_recving
+    d_rank._read_blocks.assert_called_once()
+
+
 @pytest.mark.parametrize("cls", [MoRIIOConnector, MoRIIOFabricConnector])
 def test_a_prefill_registered_by_regions_names_its_server_too(worker, cls):
     """No read is served from one. A decode that asks for one is told so, and not

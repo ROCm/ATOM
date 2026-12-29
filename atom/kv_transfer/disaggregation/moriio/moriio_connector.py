@@ -249,8 +249,8 @@ class MoRIIOConnector(KVConnectorBase):
         self._ready_requests: queue.Queue[
             tuple[ReqId, ReqMeta, BaseException | None]
         ] = queue.Queue()
-        # The server each peer was at our last handshake with it, and those that a
-        # later handshake found replaced.
+        # The server each peer was at our last handshake with it ("" for one of an
+        # older version), and those that a later handshake found replaced.
         self._peer_servers: dict[EngineId, str] = {}
         self._replaced_servers: set[str] = set()
         # MoRIIO is not guaranteed to be thread-safe, limit to 1 worker.
@@ -2181,7 +2181,7 @@ class MoRIIOConnector(KVConnectorBase):
                 )
                 self.remote_moriio_metadata[expected_engine_id] = metadata
                 before = self._peer_servers.get(expected_engine_id)
-                if before not in (None, metadata.server_id):
+                if before and before != metadata.server_id:
                     self._replaced_servers.add(before)
                 self._peer_servers[expected_engine_id] = metadata.server_id
             setup_agent_time = time.perf_counter()
