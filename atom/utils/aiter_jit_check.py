@@ -117,9 +117,15 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
     return stale, len(modules), len(sos)
 
 
-def check_aiter_jit():
-    """Warns once about every stale AITER JIT module; returns their names."""
+def check_aiter_jit(config, rank):
+    """Warns once a machine, from its first device's process, about every stale
+    AITER JIT module; returns their names. A config without the pipeline or local
+    rank fields (a test's stand-in) skips it with a debug line."""
     try:
+        from atom.config import local_device_index
+
+        if local_device_index(config, rank) != 0:
+            return []
         import json
 
         from aiter.jit import core

@@ -4,11 +4,15 @@
 
 """atom.utils.aiter_jit_check: a JIT module older than its sources' last commit is
 reported; one built after it, one whose sources are unknown, or a checkout that is
-not a git repository are not."""
+not a git repository are not; a config without the pipeline or local rank fields
+skips the check quietly."""
 
+import logging
 import os
 import subprocess
+import types
 
+from atom.utils.aiter_jit_check import check_aiter_jit
 from atom.utils.aiter_jit_check import stale_modules as _stale
 
 
@@ -86,3 +90,20 @@ def test_stale_modules(tmp_path):
     assert _stale(str(jit), str(root), srcs.get, budget=0) == ([], 0, 3)
     # no git checkout: nothing reported
     assert stale_modules(str(jit), str(tmp_path / "nowhere"), srcs.get) == []
+
+
+def test_a_config_without_pipeline_or_local_rank_fields_skips_quietly(caplog):
+    no_pipeline = types.SimpleNamespace(
+        parallel_config=types.SimpleNamespace(data_parallel_rank_local=0)
+    )
+    no_local_rank = types.SimpleNamespace(
+        pipeline_parallel_size=1,
+        parallel_config=types.SimpleNamespace(pipeline_parallel_rank=0),
+    )
+    for config in (no_pipeline, no_local_rank):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="atom"):
+            assert check_aiter_jit(config, 0) == []
+        assert [(r.levelno, r.getMessage()[:26]) for r in caplog.records] == [
+            (logging.DEBUG, "AITER JIT check skipped: A")
+        ]
