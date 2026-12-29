@@ -61,14 +61,55 @@ def test_triton_rmsnorm_runs_backward_only_and_is_tuned_per_width(te, monkeypatc
     assert choose("LayerNorm", True) == "triton LayerNorm fwd"
 
 
-def test_standalone_rmsnorm_modules_stay_on_te():
-    q_norm = torch.nn.Module()
-    q_norm.use_rmsnorm_triton = True
-    model = torch.nn.Sequential(torch.nn.Linear(2, 2), q_norm)
+class _TeRMSNorm(torch.nn.Module):
+    """Stands for TE's class, whose instances choose Triton when they are built."""
 
-    eng._keep_te_rmsnorm_modules(model)
 
-    assert q_norm.use_rmsnorm_triton is False
+@pytest.mark.parametrize("known", [True, False])
+def test_standalone_rmsnorm_modules_stay_on_te(monkeypatch, caplog, known):
+    ops = ModuleType("transformer_engine.pytorch.ops")
+    ops.RMSNorm = _TeRMSNorm
+    monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.ops", ops)
+    for parent in ("transformer_engine", "transformer_engine.pytorch"):
+        monkeypatch.setitem(sys.modules, parent, ModuleType(parent))
+    q_norm, other = _TeRMSNorm(), torch.nn.Linear(2, 2)
+    if known:
+        q_norm.use_rmsnorm_triton = True
+
+    eng._keep_te_rmsnorm_modules(torch.nn.Sequential(other, q_norm))
+
+    assert getattr(q_norm, "use_rmsnorm_triton", None) is (False if known else None)
+    # a TE that keeps the choice elsewhere is reported, not passed over
+    assert ["use_rmsnorm_triton" in r.getMessage() for r in caplog.records] == (
+        [] if known else [True]
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_real_te_rmsnorm_runs_tes_kernels_after_the_reset(monkeypatch):
+    pytest.importorskip("triton", exc_type=ImportError)
+    te = pytest.importorskip("transformer_engine.pytorch", exc_type=ImportError)
+
+    def build(triton):
+        monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", triton)
+        return te.RMSNorm(128, eps=1e-6, params_dtype=torch.bfloat16, device="cuda")
+
+    def run(norm):
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        x = torch.randn(512, 128, device="cuda", generator=gen).bfloat16()
+        x.requires_grad_()
+        out = norm(x)
+        out.backward(torch.sin(out.detach().float() * 3).bfloat16())
+        return out.detach(), x.grad, norm.weight.grad
+
+    own, ours = build("0"), build("1")
+    assert own.use_rmsnorm_triton is False and ours.use_rmsnorm_triton is True
+
+    eng._keep_te_rmsnorm_modules(torch.nn.Sequential(ours))
+
+    assert ours.use_rmsnorm_triton is False
+    for a, b in zip(run(own), run(ours)):
+        assert torch.equal(a, b)
 
 
 @pytest.mark.parametrize(

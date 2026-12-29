@@ -11,7 +11,7 @@ The starting point is the first configuration that ran NeMo-RL's recipe after th
 |---|---|---|---|---|
 | Qwen3-30B-A3B on-policy (16, BF16) | 2,543 | 2,720 | +7.0% | expert placement by measured load, skipping the frozen router's weight gradient, log-prob forwards in the training row order |
 | Qwen3-30B-A3B 1-step off (16, BF16) | 2,800 | 3,163 | +13.0% | the same, plus `expandable_segments` off; the 12 + 4 GPU split and permute fusion were already in the starting point |
-| Qwen3-32B on-policy (16, BF16) | 1,002 | 1,673 | +67% | training at TP1 × DP16, all eight 400 Gb/s NICs, generation at TP1, weight sync overlapping the driver's memory clearing, Triton RMSNorm backward (level B) |
+| Qwen3-32B on-policy (16, BF16) | 1,002 | 1,673 | +67% | training at TP1 × DP16, all eight 400 Gb/s NICs, weight sync overlapping the driver's memory clearing, Triton RMSNorm backward (level B) |
 | Qwen3-32B 1-step off (32, BF16) | 819 | 1,652 | +102% | training at TP1 × DP16, the 400 Gb/s NICs, Triton RMSNorm backward (level B) |
 | Qwen3-32B on-policy (16, MXFP8) | 938 | 1,802 | +92% | as BF16, plus a tuned MXFP8 GEMM table (level B) |
 | Qwen3-32B 1-step off (32, MXFP8) | 819 | 1,664 | +103% | as BF16, plus a tuned MXFP8 GEMM table (level B) |

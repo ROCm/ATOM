@@ -11,7 +11,7 @@
 |---|---|---|---|---|
 | Qwen3-30B-A3B on-policy（16，BF16） | 2,543 | 2,720 | +7.0% | 按实测负载摆放专家、冻结 router 不算权重梯度、logprob 前向按训练的行顺序 |
 | Qwen3-30B-A3B 1-step off（16，BF16） | 2,800 | 3,163 | +13.0% | 同上，加关掉 `expandable_segments`；12 + 4 分卡和算子融合在起点里已经有了 |
-| Qwen3-32B on-policy（16，BF16） | 1,002 | 1,673 | +67% | 训练 TP1 × DP16、用上 8 张 400 Gb/s 网卡、生成 TP1、权重同步和驱动清零重叠、Triton RMSNorm 反向（B 级） |
+| Qwen3-32B on-policy（16，BF16） | 1,002 | 1,673 | +67% | 训练 TP1 × DP16、用上 8 张 400 Gb/s 网卡、权重同步和驱动清零重叠、Triton RMSNorm 反向（B 级） |
 | Qwen3-32B 1-step off（32，BF16） | 819 | 1,652 | +102% | 训练 TP1 × DP16、400 Gb/s 网卡、Triton RMSNorm 反向（B 级） |
 | Qwen3-32B on-policy（16，MXFP8） | 938 | 1,802 | +92% | 同 BF16，加调优的 MXFP8 GEMM 表（B 级） |
 | Qwen3-32B 1-step off（32，MXFP8） | 819 | 1,664 | +103% | 同 BF16，加调优的 MXFP8 GEMM 表（B 级） |

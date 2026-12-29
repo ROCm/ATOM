@@ -166,8 +166,9 @@ def _triton_rmsnorm_backward_only() -> bool:
     reference forward took 58 s); the kernels loop over the rows, so the width
     picks the config and is the key here.
 
-    Everything this relies on, the two backward autotunes included, is checked before
-    anything of TE's is changed. It is done here and not in TE so that it runs on the
+    The selector and the two backward autotunes are checked before anything of TE's is
+    changed; the standalone norms exist only once the model is built, so
+    ``_keep_te_rmsnorm_modules`` checks those. It is done here and not in TE so that it runs on the
     TE the release image already holds, and a TE that has moved on is left alone.
     """
     if not _triton_rmsnorm_backward_only_on():
@@ -225,9 +226,18 @@ def _keep_te_rmsnorm_modules(module: torch.nn.Module) -> None:
     of the backward-only mode: call it only where
     ``_triton_rmsnorm_backward_only`` took.
     """
-    for m in module.modules():
-        if getattr(m, "use_rmsnorm_triton", False):
+    from transformer_engine.pytorch.ops import RMSNorm
+
+    norms = [m for m in module.modules() if isinstance(m, RMSNorm)]
+    for m in norms:
+        if hasattr(m, "use_rmsnorm_triton"):
             m.use_rmsnorm_triton = False
+    if not all(hasattr(m, "use_rmsnorm_triton") for m in norms):
+        logger.warning(
+            "%s=1: the installed TransformerEngine's RMSNorm modules have no "
+            "use_rmsnorm_triton, so the standalone norms may run Triton in forward too",
+            _TRITON_RMSNORM_BACKWARD_ONLY,
+        )
 
 
 def _allow_rocm_te_recipes() -> None:
