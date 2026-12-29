@@ -186,6 +186,47 @@ def test_a_chunked_receive_takes_no_turn(consumer):
     assert posting.join() is False
 
 
+def test_the_stages_of_a_chunked_receive_may_take_short_turns(
+    consumer, monkeypatch, caplog
+):
+    """None of them reports before its prefill ends: each lets the next one go after
+    the turn's length. First stage first, on every decode rank: the pipeline has the
+    pages of a stage ready in that order."""
+    turn_s = 0.04
+    monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", str(turn_s * 1000))
+    _, conn, sent = consumer(2, dp_rank=3)
+    went_out, send = [], conn._send_on_socket
+    conn._send_on_socket = lambda addr, parts: (
+        went_out.append(time.monotonic()),
+        send(addr, parts),
+    )
+    receive(conn, "r0", chunked=True)
+    receive(conn, "r1")
+    posting = Posting(conn)
+    settled(sent, STAGES + 2)  # then r1's first two stages, whose turns are full ones
+    assert [entry[:2] for entry in sent[:STAGES]] == [("r0", s) for s in range(STAGES)]
+    assert [entry[:2] for entry in sent[STAGES:]] == [("r1", 3), ("r1", 4)]
+    for first, third in zip(went_out[:STAGES], went_out[2:]):
+        assert third - first >= turn_s / 2  # the turn began a moment before `first`
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]  # none is dead
+    conn.close()
+    assert posting.join() is False
+
+
+def test_a_chunked_stage_that_reports_ends_its_turn(consumer, monkeypatch):
+    """A prefill that is over sends all it has and reports at once: nobody waits."""
+    monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", "1e9")  # the 30 s bound holds
+    mc, conn, sent = consumer(1)
+    assert conn._stage_turns.chunked_turn_s == mc.STAGE_TURN_MAX_S
+    receive(conn, "r0", chunked=True)
+    posting = Posting(conn)
+    for i in range(STAGES):
+        settled(sent, i + 1)
+        rid, stage, nonce = sent[i]
+        conn._end_stage_turn(rid, nonce, stage)
+    assert posting.join() is True
+
+
 def test_decode_ranks_start_on_different_stages(consumer):
     _, conn, sent = consumer(8, dp_rank=11)
     receive(conn, "r0")

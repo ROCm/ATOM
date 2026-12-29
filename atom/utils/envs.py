@@ -342,9 +342,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MC_NUM_QP_PER_EP=1 on both sides with it (Mooncake's default is 2). The
     # turn ends on the stage's write-done. A chunked receive
     # (early handoff, the router's default for a decode without DCP) takes no
-    # turn: bound its bytes in flight with MC_NUM_QP_PER_EP=1 and a small
-    # MC_MAX_WR (64 KB each) on the producer, which works for every mode.
+    # turn unless ATOM_PD_RECV_CHUNKED_TURN_MS gives it short ones. In every mode
+    # MC_NUM_QP_PER_EP x MC_MAX_WR (64 KB each) on the producer bounds the bytes a
+    # stage has in flight.
     "ATOM_PD_RECV_STAGE_LIMIT": lambda: int(os.getenv("ATOM_PD_RECV_STAGE_LIMIT", "0")),
+    # Under that limit, the milliseconds after which a stage of a chunked receive lets
+    # the next one be asked, if it has not reported by then; 0: a chunked receive asks
+    # every stage at once, whatever the limit.
+    "ATOM_PD_RECV_CHUNKED_TURN_MS": lambda: float(
+        os.getenv("ATOM_PD_RECV_CHUNKED_TURN_MS", "0")
+    ),
     # Mooncake P/D decode: score the DSA index in FP4 (--index-cache-dtype fp4
     # --index-cache-layout mfma) although the prefill keeps and sends it in FP8.
     # A request's FP8 index pages land in a pool of ATOM_PD_INDEX_LANDING_TOKENS
