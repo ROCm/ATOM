@@ -137,12 +137,6 @@ def publish_idle_state_work(scheduler) -> None:
     scheduler._publish_state_stores()
 
 
-def connector_has_pending_work(connector) -> bool:
-    """Whether `connector` holds work an engine with no step to run has to hand
-    to its workers or poll them for. Not every connector has any to report."""
-    return hasattr(connector, "has_pending_work") and bool(connector.has_pending_work())
-
-
 def reports_prefill_backlog(config) -> bool:
     """Whether an engine that steps alone reports its prefill backlog: what
     `share_cache` routing balances on. A lockstep DP engine reports from
@@ -981,7 +975,10 @@ class EngineCore:
         pending_pins = getattr(bm, "has_pending_state_store_pins", None)
         if pending_pins is not None and pending_pins():
             return True
-        return connector_has_pending_work(getattr(self.scheduler, "kv_connector", None))
+        connector = getattr(self.scheduler, "kv_connector", None)
+        if connector is None or not hasattr(connector, "has_pending_work"):
+            return False
+        return bool(connector.has_pending_work())
 
     def _advance_idle_kv_transfer(self, dispatch_new: bool = True) -> None:
         # No forward batch will run this tick, but offload load/save work may
@@ -1104,9 +1101,7 @@ class EngineCore:
             return
         connector = getattr(self.scheduler, "kv_connector", None)
         if connector is None or not (
-            connector.is_offload
-            or getattr(connector, "is_producer", False)
-            or connector_has_pending_work(connector)
+            connector.is_offload or getattr(connector, "is_producer", False)
         ):
             return
         # `dispatch_new=False` on the shutdown drain: publishing new state

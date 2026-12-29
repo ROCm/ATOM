@@ -62,7 +62,7 @@ class MoRIIOAgentMetadata(
     state_slot_bytes: dict[str, int] | None = None
     num_state_slots: int = 0
     # `server_instance_id`: a read of a source another one answered would find
-    # other KV (`MoRIIOConnector._source_gone`). Set with per-layer registration,
+    # other KV (`MoRIIOConnector._answered_by`). Set with per-layer registration,
     # the only one that serves reads.
     server_id: str = ""
     # Region-mode layout (JSON list of [name, kind, unit_bytes, total_bytes,
@@ -181,6 +181,7 @@ class MoRIIOConstants:
     DEFAULT_NOTIFY_PORT = "61005"
 
     # Timeouts
+    ABORT_REQUEST_TIMEOUT = 3600
     HANDSHAKE_RECV_TIMEOUT_S = 30.0
 
 

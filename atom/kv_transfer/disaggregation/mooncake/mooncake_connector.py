@@ -108,8 +108,10 @@ from atom.kv_transfer.disaggregation.types import (
     PageUnitSpec,
     ReqId,
     TransferId,
+    answered_transfer_id,
     pair_units,
     produced_no_handoff,
+    read_transfer_id,
 )
 from atom.kv_transfer.disaggregation.write_fence import record_stream_fence
 from atom.model_engine.sequence import Sequence, SequenceStatus
@@ -941,7 +943,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         }
         if self.is_producer:
             answer = seq.kv_transfer_params_output
-            answer["transfer_id"] = self._answered_transfer_id(answer["transfer_id"])
+            answer["transfer_id"] = answered_transfer_id(
+                answer["transfer_id"], self._server_id
+            )
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
             seq.id,
@@ -952,13 +956,6 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             transfer_id = self.request_id_to_transfer_id.pop(seq.id, None)
             if transfer_id is not None:
                 self.transfer_id_to_request_id.pop(transfer_id, None)
-
-    def _answered_transfer_id(self, transfer_id: TransferId) -> str:
-        """The id a non-chunked answer names its source by: ``transfer_id`` and
-        this server's random id, which tells it from the same id of the prefill
-        that runs here after a restart (`MooncakeConnector._own_transfer_id`).
-        Decode sends it back unchanged."""
-        return f"{transfer_id}@{self._server_id}"
 
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
@@ -3162,13 +3159,11 @@ class MooncakeConnector(KVConnectorBase):
     # -----------------------------------------------------------------
 
     def _own_transfer_id(self, answered_id: Any) -> TransferId | None:
-        """The transfer id in that of a non-chunked answer
-        (`MooncakeConnectorScheduler._answered_transfer_id`); None if this prefill
-        did not give it. Request ids start over with the prefill, and a decode can
-        outlive it: the id alone would name another request's KV."""
-        transfer_id, _, server_id = str(answered_id).rpartition("@")
+        """The transfer id in that of a non-chunked answer (`read_transfer_id`);
+        None if this prefill did not give it."""
+        transfer_id, server_id = read_transfer_id(answered_id)
         if server_id == self._server_id:
-            return int(transfer_id) if transfer_id.isdecimal() else transfer_id
+            return transfer_id
         logger.error(
             "[PRODUCER] transfer_id=%s was not answered by this prefill (%s) but "
             "by one before it; its KV is gone",

@@ -1,0 +1,272 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""A MoRIIO prefill that restarts under a living decode.
+
+Requests that wait on the decode still name the prefill they were answered by. Its
+request ids and its blocks start over with the restart, so theirs belong to other
+requests now.
+
+The real schedulers and connectors, on the AITER stand-ins.
+"""
+
+import threading
+import unittest
+from functools import partial
+from types import SimpleNamespace
+from unittest import mock
+
+import msgpack
+import pytest
+import torch
+from conftest import MockConfig
+from test_moriio_fabric import (
+    MoRIIOConnector,
+    MoRIIOConnectorScheduler,
+    MoRIIOConstants,
+    MoRIIOFabricConnector,
+    build_worker,
+    make_config,
+    moriio_connector,
+    moriio_engine,
+)
+
+from atom.kv_transfer.disaggregation.types import (
+    ConnectorMetadata,
+    KVConnectorOutput,
+)
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.sequence import Sequence
+from atom.sampling_params import SamplingParams
+
+P_HOST, P_PORT = "10.0.0.1", 7301
+# The prefill's `server_instance_id`, and its next one after a restart.
+P_ID, NEXT_ID = "5f0c", "a91e"
+
+
+def kv_config(role, mode="write", server_id=P_ID):
+    config = make_config(
+        {"kv_role": role, "moriio_mode": mode, "handshake_port": P_PORT},
+        tensor_parallel_size=1,
+    )
+    is_producer = role == "kv_producer"
+    config.parallel_config.server_instance_id = server_id if is_producer else "d1d1"
+    return config
+
+
+def prefill_scheduler(server_id=P_ID):
+    """A real scheduler with its real MoRIIO half."""
+    sched = Scheduler(MockConfig())
+    with mock.patch.object(moriio_connector, "get_ip", lambda: P_HOST):
+        config = kv_config("kv_producer", server_id=server_id)
+        sched.kv_connector = MoRIIOConnectorScheduler(config)
+    return sched
+
+
+@pytest.fixture
+def worker():
+    """Builds an engine's worker; the frames of what it sends are on ``sent``."""
+    case = unittest.TestCase()
+
+    def build(role, cls=MoRIIOConnector, mode="write", server_id=P_ID):
+        config = kv_config(role, mode, server_id)
+        conn, wrapper = build_worker(case, config, cls=cls)
+        conn.sent = []
+        real = object.__new__(moriio_engine.MoRIIOWrapper)
+        socket = SimpleNamespace(send_multipart=conn.sent.append)
+        real._dealer = lambda host, port: ((0, f"{host}:{port}"), socket)
+        wrapper.send_notify.side_effect = real.send_notify
+        wrapper.send_message.side_effect = real.send_message
+        return conn
+
+    yield build
+    case.doCleanups()
+
+
+class _Stop(Exception):
+    """Ends `hear`'s run of the listener."""
+
+
+def hear(conn, messages) -> list:
+    """``messages`` reach ``conn``'s handshake listener; what it answers."""
+    socket = mock.MagicMock()
+    received = [[b"peer", *frames] for frames in messages]
+    socket.__enter__.return_value.recv_multipart.side_effect = [*received, _Stop]
+    with (
+        mock.patch.object(moriio_connector, "_zmq_ctx", return_value=socket),
+        pytest.raises(_Stop),
+    ):
+        conn._handshake_listener(
+            getattr(conn, "metadata", None), threading.Event(), P_PORT, 0, 0, {}
+        )
+    sends = socket.__enter__.return_value.send_multipart.call_args_list
+    return [list(call.args[0][1:]) for call in sends]
+
+
+def shake_hands(d_rank, p_rank):
+    """``d_rank``'s handshake with a prefill that registered one layer."""
+    p_rank._start_handshake_listener = partial(setattr, p_rank, "metadata")
+    layer = SimpleNamespace(
+        per_request_state=False, k_cache=torch.zeros(4, 8), v_cache=torch.zeros(4, 8)
+    )
+    p_rank.register_kv_caches({"layer": layer})
+    socket = mock.MagicMock()
+    socket.__enter__.return_value.recv_multipart.side_effect = hear(
+        p_rank, [[MoRIIOConstants.GET_META_MSG]]
+    )
+    with mock.patch.object(moriio_connector, "_zmq_ctx", return_value=socket):
+        peer = d_rank._engine_name_with_dp(f"{P_HOST}:{P_PORT}", 0)
+        d_rank._execute_handshake(P_HOST, P_PORT, 1, peer)
+
+
+def prefilled(sched, req_id=None):
+    """Run one request through its prefill and hand it off."""
+    params = SamplingParams(max_tokens=1)
+    seq = Sequence([1, 2, 3, 4], 4, sampling_params=params, id=req_id)
+    sched.add(seq)
+    sched.schedule()
+    sched.postprocess(
+        list(sched.running),
+        ScheduledBatchOutput(
+            req_ids=[seq.id],
+            token_ids=[(10,)],
+            num_rejected=None,
+            num_bonus=None,
+            draft_token_ids=None,
+        ),
+    )
+    return seq
+
+
+def receive_of(seq, **answered):
+    """The decode's receive of ``seq``'s KV, from the prefill's answer as the
+    router relays it, with the fields of ``answered`` changed."""
+    params = {**seq.kv_transfer_params_output, **answered}
+    params["remote_dp_rank"] = params.pop("dp_rank")
+    params["remote_dp_size"] = 1
+    return ConnectorMetadata._build_req_meta("d1", [5], params)
+
+
+@pytest.mark.parametrize(
+    "answered_by, running",
+    [(P_ID, P_ID), ("", ""), (P_ID, NEXT_ID), (None, NEXT_ID)],
+    ids=["same", "no-server-id", "restarted", "upgraded"],
+)
+@pytest.mark.parametrize(
+    "message, cls",
+    [
+        ("release", MoRIIOConnector),
+        ("push", MoRIIOConnector),
+        ("push", MoRIIOFabricConnector),
+    ],
+)
+def test_a_message_counts_only_for_the_prefill_that_answered(
+    worker, message, cls, answered_by, running
+):
+    prefill = prefill_scheduler(answered_by)
+    p_rank = worker("kv_producer", cls, server_id=running)
+    d_rank = worker("kv_consumer", cls)
+    seq = prefilled(prefill)
+    # A version before this check answered with the request id alone.
+    receive = receive_of(
+        seq, **({"transfer_id": seq.id} if answered_by is None else {})
+    )
+    restarted = answered_by != running
+    if restarted:
+        prefill = prefill_scheduler(running)
+        seq = prefilled(prefill, req_id=seq.id)
+    if message == "release":
+        d_rank._notify_producer("d1", receive)
+    else:
+        d_rank._request_write("d1", receive)
+    hear(p_rank, d_rank.sent)
+    # Refused by the listener: an idle engine does not poll its workers.
+    assert bool(p_rank.sent) == (message == "push" and restarted)
+    pushed = mock.MagicMock(return_value=[])
+    with mock.patch.multiple(
+        p_rank, _write_target_ready=lambda _: True, _write_blocks=pushed
+    ):
+        done = p_rank.get_finished().finished_sending
+    prefill._update_from_kv_xfer_finished(KVConnectorOutput(finished_sending=done))
+    assert pushed.called == (message == "push" and not restarted)
+    if message == "push":
+        ((_, report),) = p_rank.sent
+        assert msgpack.loads(report)["ok"] != restarted
+    # What the id names now is another request's.
+    assert bool(seq.block_table) == restarted
+
+
+def test_an_id_no_prefill_gave_is_dropped(worker):
+    p_rank, d_rank = worker("kv_producer"), worker("kv_consumer")
+    seq = prefilled(prefill_scheduler())
+    d_rank._request_write("d1", receive_of(seq, transfer_id="none"))
+    d_rank._notify_producer("d1", receive_of(seq, transfer_id="none"))
+    d_rank._notify_producer("d1", receive_of(seq))
+    hear(p_rank, d_rank.sent)
+    assert p_rank.get_finished().finished_sending == {seq.id}
+    assert not p_rank.sent
+
+
+def test_the_listener_and_the_worker_thread_have_a_socket_each():
+    """Both report pushes to a decode, and a ZMQ socket is not thread-safe."""
+    wrapper = moriio_engine.MoRIIOWrapper()
+    with mock.patch.object(
+        moriio_engine, "make_zmq_socket", side_effect=lambda **_: mock.MagicMock()
+    ) as made:
+        listener = threading.Thread(
+            target=wrapper.send_message, args=([b"refused"], P_HOST, P_PORT)
+        )
+        listener.start()
+        for frame in (b"done", b"done too"):
+            wrapper.send_message([frame], P_HOST, P_PORT)
+        listener.join()
+    assert made.call_count == 2
+    sockets = list(wrapper._sockets.values())
+    assert sorted(s.send_multipart.call_count for s in sockets) == [1, 2]
+    wrapper.shutdown()
+    assert all(s.close.called for s in sockets) and not wrapper._sockets
+
+
+def test_a_decode_reads_only_what_the_running_prefill_answered(worker):
+    """The prefill cannot refuse a read, so its handshake names its server. A
+    decode that shook hands before a restart does so again."""
+    d_rank = worker("kv_consumer", mode="read")
+    d_rank._read_blocks = mock.MagicMock()
+    peer = d_rank._engine_name_with_dp(f"{P_HOST}:{P_PORT}", 0)
+
+    def shaken(server_id):
+        shake_hands(d_rank, worker("kv_producer", server_id=server_id))
+        d_rank._remote_agents[peer] = {"agent"}
+
+    def shaken_again(req_id, _, receive):
+        shaken(NEXT_ID)
+        d_rank._ready_requests.put((req_id, receive, None))
+
+    d_rank._initiate_background_handshake = shaken_again
+    shaken(P_ID)
+    d_rank._built_sessions[peer] = [("to the old prefill", None)]
+    meta = ConnectorMetadata()
+    for req_id, server_id in (("new", NEXT_ID), ("old", P_ID)):
+        seq = prefilled(prefill_scheduler(server_id))
+        meta.reqs_to_recv[req_id] = receive_of(seq)
+    d_rank.start_load_kv(meta)
+    assert d_rank.get_finished().failed_recving == {"old"}
+    (read,) = d_rank._read_blocks.call_args_list
+    assert read.kwargs["request_id"] == "new"
+    assert peer not in d_rank._built_sessions
+
+
+@pytest.mark.parametrize("version", ["this", "before"])
+def test_a_decode_reads_from_a_prefill_that_did_not_restart(worker, version):
+    """One of a version before this check names no server, in either place."""
+    d_rank = worker("kv_consumer", mode="read")
+    d_rank._read_blocks = mock.MagicMock()
+    seq = prefilled(prefill_scheduler())
+    this = version == "this"
+    receive = receive_of(seq, **({} if this else {"transfer_id": seq.id}))
+    receive.remote_engine_id = f"{P_HOST}:{P_PORT}"
+    shake_hands(d_rank, worker("kv_producer", server_id=P_ID if this else ""))
+    d_rank._issue_read_for_req("d1", receive)
+    d_rank._read_blocks.assert_called_once()
+    assert not d_rank._failed_before_read

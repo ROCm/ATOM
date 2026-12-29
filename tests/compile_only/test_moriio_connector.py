@@ -171,7 +171,6 @@ class ConnectorBehaviourTest(unittest.TestCase):
             remote_dp_rank=0,
             tp_size=8,
             transfer_id=5,
-            source_deadline=None,
         )
         # No exception: the rank survives and the scheduler hears about it.
         conn._issue_read_for_req("req", meta)
@@ -327,7 +326,7 @@ class WritePathTest(unittest.TestCase):
             )
             for name in names
         }
-        conn._server_id, conn._source_timeout_s = "", 0.0
+        conn._server_id = ""
         conn._write_requests = queue.Queue()
         conn._pending_writes = []
         conn._write_handshakes = {}
@@ -401,7 +400,6 @@ class WritePathTest(unittest.TestCase):
             remote_dp_size=1,
             tp_size=8,
             transfer_id=0,
-            source_deadline=None,
             **extra,
         )
 
@@ -629,18 +627,18 @@ class WritePathTest(unittest.TestCase):
 
     def test_a_malformed_push_request_is_dropped_not_raised(self):
         conn = self.make(producer=True)
-        for bad in (
-            {},
-            {"transfer_id": "not-an-id"},
-            ["not", "a", "dict"],
-            self.push_request(decode_host=None),
-        ):
-            conn._write_requests.put(bad)
-        # Raising here would take down the producer rank's worker loop.
+        # Raising here would take down the producer rank's listener thread, and
+        # queueing it the worker loop.
         with self.assertLogs("atom", "ERROR") as logs:
-            conn._service_write_requests()
+            for bad in (
+                {},
+                {"transfer_id": "not-an-id"},
+                ["not", "a", "dict"],
+                self.push_request(decode_host=None),
+            ):
+                conn._queue_write_request(bad)
         self.assertEqual(len(logs.output), 4)
-        self.assertEqual(conn._pending_writes, [])
+        self.assertTrue(conn._write_requests.empty())
         self.assertEqual(conn.sent, [])
         self.assertEqual(conn.done_sending, set())
 
@@ -1233,10 +1231,7 @@ class SchedulerSlotTest(unittest.TestCase):
         sched.dp_rank = 0
         sched._reqs_need_recv = {}
         sched._awaiting_send = set()
-        sched._source_expiry = {}
-        sched._source_timeout_s = 0.0
         sched._server_id = ""
-        sched._receives_to_release = {}
         sched.request_id_to_transfer_id = {}
         sched.transfer_id_to_request_id = {}
         return sched

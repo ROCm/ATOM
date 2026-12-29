@@ -287,8 +287,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode holds a failed receive's KV pages this long before reporting the
     # failure, unless every failed producer rank reported it never started
     # writing (Mooncake); a Mooncake prefill keeps a landing slot whose write failed out
-    # of use this long. 0 = release at once. A MoRIIO prefill keeps a source no
-    # decode took this long after the last push of it could start (0: 60 s).
+    # of use this long. 0 = release at once.
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
@@ -337,17 +336,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_MORIIO_HANDSHAKE_TIMEOUT_S", "300")
     ),
     # MoRIIO P/D write mode: a prefill starts no push this long after the
-    # decode asked for it. In both modes also part of how long a source no
-    # decode took is kept (ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S).
+    # decode asked for it.
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
-    ),
-    # MoRIIO P/D, prefill side: how long after its answer a finished prefill's
-    # KV waits for a decode to start taking it; the prefill releases it
-    # ATOM_MORIIO_WRITE_TIMEOUT_S + ATOM_PD_FAILED_WRITE_HOLD_S later. 0 = until
-    # a decode releases it, however long.
-    "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S": lambda: _finite_float_env(
-        "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", 3600.0, allow_zero=True
     ),
     # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
     # moriio_backend fabric (set on both prefill and decode): compare a digest

@@ -238,7 +238,6 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         if self.is_producer:
             return
         self._start_gated_recvs()
-        self._release_unallocated_receives(metadata)
         if not metadata.reqs_to_recv:
             return
         logger.debug("Starting KV load for %d requests", len(metadata.reqs_to_recv))
