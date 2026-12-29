@@ -4141,7 +4141,9 @@ def test_a_tcp_get_that_stalled_frees_its_slot(cluster, make_worker, monkeypatch
         (("memory", "local_disk"), 2),
         # The master no longer lists it, as an object of an owner that died.
         (None, 0),
-        ("raises", 0),
+        # It left the key out because its own query failed.
+        ("no answer", 2),
+        ("raises", 2),
         # It does the same for one an owner has dropped from its disk.
         ("disk seen, not listed", 2),
         ("disk seen, raises", 2),
@@ -4176,8 +4178,14 @@ def test_chunks_read_from_an_owners_disk_are_one_submission(
         store.calls.clear()
     if where in ("raises", "disk seen, raises"):
         store.raise_on = "replicas"
+    elif isinstance(where, tuple):
+        store.replicas[failed[1]] = where
     else:
-        store.replicas[failed[1]] = where if isinstance(where, tuple) else None
+        store.replicas[failed[1]] = None
+        if where == "no answer":
+            store.exist_codes[failed[1]] = store_client.RPC_FAIL
+        else:
+            del store.objects[failed[1]]
     again = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)), generation=1)
     worker._do_load_req(again)
     assert worker.get_finished().failed_loading == {again.load_operation}

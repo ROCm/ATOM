@@ -676,9 +676,9 @@ reverse).
   are one submission together, so its rounds count over all of them. When
   several chunks of a get fail and pass the 15 MiB only together, the worker
   asks the master where they are (`batch_get_replica_desc`), and settles each
-  by the bytes of all of them if any has a disk replica. A chunk the master
-  does not list, as one of an owner that died, counts as on disk only once a
-  disk replica was seen in this Store. A get that succeeds asks nothing, and one
+  by the bytes of all of them if any has a disk replica, or if the master does
+  not answer. A chunk it answers is gone, as one of an owner that died, counts as
+  on disk only once a disk replica was seen in this Store. A get that succeeds asks nothing, and one
   that failed because the owner could not read its disk posted nothing. The
   answer is later than the get: a chunk promoted to memory since still shows its
   disk replica, but one that lost it in between does not.

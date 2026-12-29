@@ -478,7 +478,8 @@ class MooncakeStoreClient:
         only when those pass ``one_round_bytes`` and one key does not, and only
         then is the master asked. One disk replica among them says "disk", and
         that this Store's owners have one. From then on a key the master does
-        not list counts as on disk too; before, it is one whose owner died.
+        not list counts as on disk too; before, it is one whose owner died, if
+        the master says that it is gone. Without an answer it may be on disk.
 
         The answer is later than the get: a key promoted to memory since still
         shows its disk replica, and one that lost it in between does not.
@@ -507,8 +508,26 @@ class MooncakeStoreClient:
             for replica in replicas.get(key) or ()
         )
         self._owners_use_disk = self._owners_use_disk or on_disk
-        unlisted = any(not replicas.get(key) for key in failed)
-        return together if on_disk or (unlisted and self._owners_use_disk) else nbytes
+        unlisted = [key for key in failed if not replicas.get(key)]
+        if on_disk or (
+            unlisted and (self._owners_use_disk or not self._are_gone(unlisted))
+        ):
+            return together
+        return nbytes
+
+    def _are_gone(self, keys: list[str]) -> bool:
+        """Whether the master answers that it holds none of ``keys``. The replica
+        query leaves a key out for that and for a query that failed."""
+        try:
+            return not any(self.exists(keys))
+        except Exception:
+            logger.warning(
+                "Mooncake Store: the master did not say whether %d chunks of a "
+                "failed get are gone",
+                len(keys),
+                exc_info=True,
+            )
+            return False
 
     def put_marker(self, key: str, nbytes: int, *, replicas: int) -> int:
         """Create ``key`` as a hard-pinned object nothing writes; 0 or a negative code.
