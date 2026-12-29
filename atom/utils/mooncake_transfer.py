@@ -50,6 +50,20 @@ def slice_bytes() -> int:
     return mooncake_setting("MC_SLICE_SIZE", _SLICE_BYTES)
 
 
+def sync_transfer_timeout_s() -> float:
+    """How long Mooncake waits for a synchronous transfer before it returns with
+    the transfer still posted, read as Mooncake reads it.
+
+    ``MC_TRANSFER_TIMEOUT`` in seconds, parsed like ``atoi`` (an unparsable
+    value is 0) and raised to Mooncake's 5 s floor; 30 s when unset.
+    """
+    raw = os.getenv("MC_TRANSFER_TIMEOUT")
+    if raw is None:
+        return 30.0
+    match = re.match(r"\s*[+-]?\d+", raw)
+    return float(max(5, int(match.group()) if match else 0))
+
+
 class CallClock:
     """Times one Mooncake call at least as long as Mooncake's own wait counts it.
 

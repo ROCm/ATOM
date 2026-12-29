@@ -2026,7 +2026,7 @@ def test_the_write_window_follows_mooncakes_transfer_timeout(monkeypatch, raw, s
         monkeypatch.delenv("MC_TRANSFER_TIMEOUT", raising=False)
     else:
         monkeypatch.setenv("MC_TRANSFER_TIMEOUT", raw)
-    assert mc._mc_transfer_timeout_s() == seconds
+    assert mc.sync_transfer_timeout_s() == seconds
     assert mc._write_window_s() == (
         mc.PD_TRANSFER_DEADLINE_S + seconds + mc.PD_WRITE_WINDOW_SLACK_S
     )
@@ -2052,7 +2052,9 @@ def test_a_failed_rdma_write_is_not_retried(monkeypatch, caplog, timed_out):
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
-    monkeypatch.setattr(mc, "_mc_transfer_timeout_s", lambda: 0.0 if timed_out else 1e9)
+    monkeypatch.setattr(
+        mc, "sync_transfer_timeout_s", lambda: 0.0 if timed_out else 1e9
+    )
     conn = object.__new__(mc.MooncakeConnector)
     engine = MagicMock()
     engine.batch_transfer_sync_write.side_effect = [-1, 0]

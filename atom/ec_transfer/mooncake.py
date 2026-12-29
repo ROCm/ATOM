@@ -57,9 +57,6 @@ _ALIGN = 64  # entry start alignment in the pool
 # (hundreds of KiB), so space runs out before slots do; the table is 1/2048
 # of the region.
 BYTES_PER_SLOT = 64 << 10
-# The shortest wait Mooncake gives a synchronous transfer before it returns with
-# the transfer still posted: MC_TRANSFER_TIMEOUT, 30 s by default, at least 5 s.
-_SHORTEST_TIMEOUT_S = 5.0
 # Read buffers a reader sets aside at most because a failed read may still write
 # them. They stay allocated for the life of the process.
 MAX_RETIRED_BUFFERS = 4
@@ -351,7 +348,7 @@ class MooncakeEcReader:
             )
             if ret != 0:
                 if (
-                    clock.seconds() >= _SHORTEST_TIMEOUT_S
+                    clock.seconds() >= mooncake_transfer.sync_transfer_timeout_s()
                     or size > self._one_round_bytes
                 ):
                     self._retired_buffers.append(self._buf)
