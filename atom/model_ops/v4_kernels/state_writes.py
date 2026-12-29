@@ -256,9 +256,6 @@ def swa_write(
     assert pool.dim() == 2, f"pool must be [rows, D], got {pool.shape}"
     T, head_dim = kv.shape
     assert positions.shape[0] >= T, f"positions {positions.shape[0]} < kv T={T}"
-    assert (
-        batch_id_per_q_token.dim() == 1 and batch_id_per_q_token.shape[0] >= T
-    ), f"batch_id_per_q_token {tuple(batch_id_per_q_token.shape)} < kv T={T}"
     assert pool.shape[1] == head_dim
     assert kv.is_contiguous() and pool.is_contiguous()
     assert (
