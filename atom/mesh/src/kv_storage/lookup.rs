@@ -124,6 +124,20 @@ impl Rule {
         }
     }
 
+    /// The chunks from the start of `tokens` that have a key: its whole chunks, of which
+    /// vLLM keys a block only once its lookahead tokens follow it, and none of a prompt
+    /// its engine cannot hold (`VllmBlockRule::block_hashes`).
+    fn keyed_chunks(&self, tokens: &[u32]) -> usize {
+        let followed = match self {
+            Self::Atom(_) => tokens.len(),
+            Self::Vllm(_) if !VllmBlockRule::holds(tokens) => 0,
+            Self::Vllm(rule) => {
+                (tokens.len()).saturating_sub(rule.config().num_lookahead_tokens as usize)
+            }
+        };
+        (followed.checked_div(self.chunk_tokens() as usize)).unwrap_or(0)
+    }
+
     /// Keys a request asks for at most: they go in its URL, about 4 KiB of them. vLLM's
     /// are twice as long as ATOM's, and longer with a long prefix.
     fn batch_keys(&self) -> usize {
@@ -151,14 +165,14 @@ pub(super) struct Read {
 
 impl Read {
     /// The tokens from the start of `tokens` the store holds, for readers whose device
-    /// caches hold at least `device` of them: 0, unasked, when the engine would load
-    /// nothing past that even if the store held the whole prompt; None when the store does
-    /// not answer. A lookup costs the request the keys of at most `MAX_CHUNKS` chunks at
-    /// each rank asked (about 1.2 µs a key of ATOM's, 2.7 µs of vLLM's where 16 hash
-    /// blocks make a block), and then at most `deadline` of waiting.
+    /// caches hold at least `device` of them: 0, unasked, when the store could not add to
+    /// that (`could_add`); None when the store does not answer. A lookup costs the request
+    /// the keys of at most `MAX_CHUNKS` chunks at each rank asked (about 1.2 µs a key of
+    /// ATOM's, 2.7 µs of vLLM's where 16 hash blocks make a block), and then at most
+    /// `deadline` of waiting.
     pub async fn held(&self, client: &reqwest::Client, tokens: &[u32], device: u32) -> Option<u32> {
         let prompt = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
-        if self.cached(prompt, prompt, device) == device {
+        if !self.could_add(self.keyed_tokens(tokens), prompt, device) {
             self.count("skipped");
             return Some(0);
         }
@@ -169,6 +183,22 @@ impl Read {
             Err(reason) => reason,
         });
         held.ok()
+    }
+
+    /// The tokens from the start of `tokens` in chunks that have a key
+    /// (`Rule::keyed_chunks`): all the store can hold of the prompt.
+    pub fn keyed_tokens(&self, tokens: &[u32]) -> u32 {
+        let keyed = self.rule.keyed_chunks(tokens) * self.rule.chunk_tokens() as usize;
+        // No more than the prompt's tokens.
+        u32::try_from(keyed).unwrap_or(u32::MAX)
+    }
+
+    /// Whether the store could add to a device cache that holds `device` tokens of a
+    /// prompt of `prompt`, if it held the `keyed` of them it can (`keyed_tokens`). A
+    /// prompt with no keyed chunk is one it cannot add to: nothing is asked of the store
+    /// for it.
+    pub fn could_add(&self, keyed: u32, prompt: u32, device: u32) -> bool {
+        self.cached(keyed, prompt, device) != device
     }
 
     /// The tokens of a prompt of `prompt` the engine reports cached when its device cache
@@ -210,7 +240,7 @@ impl Read {
             _ => 1,
         };
         let batch = self.rule.batch_keys();
-        let chunks = (tokens.len().checked_div(chunk as usize).unwrap_or(0))
+        let chunks = (self.rule.keyed_chunks(tokens))
             .min(MAX_CHUNKS)
             .min(MAX_REQUESTS / pools * batch / ranks as usize);
         let requests = (chunks * ranks as usize).div_ceil(batch) * self.admins.len();
@@ -691,6 +721,34 @@ mod tests {
         }
     }
 
+    /// What a store could add are the blocks that have a key: under a rule with lookahead
+    /// tokens, a reader whose device holds every keyed block of the prompt keeps its
+    /// device's tokens where the store does not answer, though a whole block follows them.
+    #[tokio::test]
+    async fn a_store_that_does_not_answer_says_nothing_of_a_reader_that_holds_every_keyed_block() {
+        // Two blocks of 128 tokens and two more: the second block's four lookahead tokens
+        // are not all there, so the first alone has a key.
+        let prompt: Vec<u32> = (0..258).collect();
+        let workers = [("http://a:8000", 0), ("http://b:8000", 128)];
+        let admin = Arc::new(Admin::default());
+        admin.fail.store(true, Ordering::Relaxed);
+        let mut store = declared_store("s1", 128, admin.clone()).await;
+        let KeyRule::VllmBlock(rule) = store.key_rule.clone();
+        let rule = VllmBlockRuleConfig {
+            num_lookahead_tokens: 4,
+            ..rule.into()
+        };
+        store.key_rule = KeyRule::VllmBlock(VllmBlockRule::try_from(rule).unwrap());
+        let sources = two_stores();
+        sources.declare(&store);
+        for (worker, _) in workers {
+            sources.join(worker, "m");
+        }
+        let cached = sources.cached_tokens(&prompt, &workers).await;
+        assert_eq!(cached, [None, Some(128)]);
+        assert_eq!(admin.asked.load(Ordering::Relaxed), 1);
+    }
+
     /// A store whose blocks are too long to add to the prompt is not asked, and does not
     /// answer for another the worker reads that could add and did not answer: what the
     /// engine loads is unknown, whichever was declared first.
@@ -848,6 +906,93 @@ mod tests {
         // Another engine's hashing gives other keys: none held.
         let read = vllm_store(pool(keys, false).await, 16, 128);
         assert_eq!(estimate(&read, &client, &prompt, 0).await, Some(0));
+    }
+
+    /// vLLM keys a block once its lookahead tokens follow it: a prompt that ends before
+    /// its first block's has no key to ask for. Nothing is sent for it, and the breaker
+    /// learns nothing: an open one stays open, and its probe is left for a lookup that asks.
+    #[tokio::test]
+    async fn a_prompt_with_no_keyed_block_is_not_looked_up() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (admin, asked) = counted_pool(Vec::new(), false).await;
+        let rule = VllmBlockRule::try_from(VllmBlockRuleConfig {
+            num_lookahead_tokens: 4,
+            ..block_rule("m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4", 8, 128).into()
+        })
+        .unwrap();
+        let read = Read {
+            rule: Rule::Vllm(rule.clone()),
+            ..vllm_store(admin, 8, 128)
+        };
+        let client = reqwest::Client::new();
+        let prompt: Vec<u32> = (0..300).collect();
+        // Of 131 tokens the first block's four lookahead tokens are not all there; of 132
+        // they are.
+        assert!(rule.block_keys(&prompt[..131], usize::MAX).is_empty());
+        assert_eq!(rule.block_keys(&prompt[..132], usize::MAX).len(), 1);
+        for _ in 0..BREAKER_FAILURES {
+            read.lookups.record(false, Duration::ZERO);
+        }
+        assert!(read.lookups.breaker_open());
+        assert_eq!(read.held(&client, &prompt[..131], 0).await, Some(0));
+        assert!(read.lookups.breaker_open());
+        // Open long enough for a probe: the prompt without a key is not one. Nor is a
+        // prompt an engine cannot hold, which has no key however long it is.
+        read.lookups.breaker.lock().open_until = Some(Instant::now());
+        assert_eq!(read.held(&client, &prompt[..131], 0).await, Some(0));
+        let mut unheld = prompt.clone();
+        unheld[5] = i32::MAX as u32 + 1;
+        assert!(rule.block_keys(&unheld, usize::MAX).is_empty());
+        assert_eq!(read.held(&client, &unheld, 0).await, Some(0));
+        assert_eq!(read.lookups.breaker.lock().failures, BREAKER_FAILURES);
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+        let rendered = handle.render();
+        let skipped = r#"mesh_kv_storage_lookups_total{source="p-store",result="skipped"} 3"#;
+        assert!(
+            rendered.contains(skipped),
+            "missing {skipped} in\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("mesh_kv_storage_lookup_duration_seconds"),
+            "{rendered}"
+        );
+        // The prompt with a keyed block is asked after, and its answer closes the breaker.
+        assert_eq!(read.held(&client, &prompt[..132], 0).await, Some(0));
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert!(!read.lookups.breaker_open());
+        // Two blocks of tokens, the second without its lookahead tokens: one key, and a
+        // device that holds the first block leaves nothing to ask for.
+        assert_eq!(read.held(&client, &prompt[..258], 0).await, Some(0));
+        assert_eq!(read.held(&client, &prompt[..258], 128).await, Some(0));
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+    }
+
+    /// A lookup's requests are counted by the blocks that have a key: a block whose
+    /// lookahead tokens the prompt lacks adds none.
+    #[tokio::test]
+    async fn a_lookup_counts_the_requests_of_its_keyed_blocks() {
+        let (admin, asked) = counted_pool(Vec::new(), false).await;
+        // 15 keys of this prefix fill a request (`a_vllm_engines_keys_go_in_smaller_batches`).
+        let rule = VllmBlockRule::try_from(VllmBlockRuleConfig {
+            num_lookahead_tokens: 2,
+            ..block_rule(&"p".repeat(200), 2, 2).into()
+        })
+        .unwrap();
+        let read = Read {
+            rule: Rule::Vllm(rule),
+            ..vllm_store(admin, 2, 2)
+        };
+        // 16 blocks of tokens, the last without its lookahead tokens: 15 keys, one
+        // request, which the store's lookups have room for; two would be refused.
+        let prompt: Vec<u32> = (0..32).collect();
+        (read.lookups.in_flight).store(MAX_REQUESTS - 1, Ordering::Relaxed);
+        let held = read.held(&reqwest::Client::new(), &prompt, 0).await;
+        assert_eq!(held, Some(0));
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        let in_flight = read.lookups.in_flight.load(Ordering::Relaxed);
+        assert_eq!(in_flight, MAX_REQUESTS - 1);
     }
 
     #[tokio::test]

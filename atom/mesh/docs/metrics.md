@@ -119,9 +119,9 @@ Defaults are the CLI defaults.
 | | `no_tokens` | The request has no tokens: no worker. | |
 | `dp_sticky` | `hit`, `new`, `inherit`, `rebind`, `expired`, `rebalance` | See [session affinity](#session-affinity). | |
 | | `no_session` | No session key: the least-loaded worker (in a prefill pool, the least prefill load). | |
-| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless the stores the worker reads were asked and none answered |
-| | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker, unless the stores it reads were asked and none answered |
-| | `miss` | The lowest cost; no candidate holds anything that counts, on its device or in its store. | ratio, estimate when the index knows the worker, unless the stores it reads were asked and none answered |
+| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless a store the worker reads that could add to its device gave no answer, and none before it adds |
+| | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker, unless a store it reads that could add to its device gave no answer, and none before it adds |
+| | `miss` | The lowest cost; no candidate holds anything that counts, on its device or in its store. | ratio, estimate when the index knows the worker, unless a store it reads that could add to its device gave no answer, and none before it adds |
 | | `text_hit` | The request cannot match the index (no tokens, media, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
 | | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
@@ -340,9 +340,10 @@ always computes. `kv_shared` decisions add what the engine will copy in from
 the device pools of its share group, which it reports cached as well. With
 `--kv-storage-weight`, they add what the engine will load from the Mooncake
 Store the worker reads, by ATOM's load rule or, of a declared store, by that of
-vLLM's connector, whose loads a vLLM engine reports cached too. When that store
-does not answer, the match rate leaves the store out and the decision has no
-estimate. The
+vLLM's connector, whose loads a vLLM engine reports cached too. Where a store
+the selected worker reads that could add to its device gave no answer, and none
+before it adds, the match rate leaves the worker's stores out and the decision
+has no estimate. The
 router drops the estimate when it sends the prompt to a different worker than
 the policy chose, because DP ranks keep separate KV caches; under
 `--atom-pd-rank-mapping-policy idx2idx` that takes a health or membership change
@@ -352,8 +353,9 @@ between planning and reservation.
 `agentic` estimates what the selected worker holds on its device and loads
 from its store, at one token each whatever the store's weight: the weight
 ranks the workers, and an engine reports a token it loaded cached like any
-other. Where the stores the selected worker reads were asked and none gave an
-answer the decision has no estimate, as `cache_aware`'s.
+other. Where a store the selected worker reads that could add to its device gave
+no answer, and none before it adds, the decision has no estimate, as
+`cache_aware`'s.
 
 On the tree's branches, the two differ because the ratio counts characters
 while the engine counts tokens in blocks, and the tree does not see engine
@@ -375,7 +377,9 @@ Store connector of one declared with `--kv-storage-source`. `result` says how a
 lookup ended:
 
 - `skipped`: not asked, as the engine would load nothing past the device
-  cache's hit even if the store held the whole prompt.
+  cache's hit even if the store held every block of the prompt that has a key.
+  A prompt shorter than a block and the lookahead tokens of its key rule has
+  none, nor has one with a token id an engine cannot hold.
 - `hit` or `miss`: the pools' answers say the store holds the prompt's first
   chunks, or not its first one.
 - `timeout`: a request to the pools was still out at

@@ -197,14 +197,13 @@ impl VllmBlockRule {
     /// The hash of every full stored block of `tokens`, of at most `max_blocks` from the
     /// prompt's start, in order. A block whose lookahead tokens the prompt does not have
     /// yet has no hash, as in the engine (`get_request_block_hasher`). None of a prompt
-    /// with an id past a signed 32 bits: no vocabulary has one, `8a13616`'s token buffer
-    /// cannot hold one, and the writers below do not write one.
+    /// an engine cannot hold (`holds`).
     pub fn block_hashes(&self, tokens: &[u32], max_blocks: usize) -> Vec<Hash> {
         let rule = &self.config;
         let (hash_block_size, block_size) =
             (rule.hash_block_size as usize, rule.block_size as usize);
         let num_lookahead_tokens = rule.num_lookahead_tokens as usize;
-        if tokens.iter().any(|&token| token > i32::MAX as u32) {
+        if !Self::holds(tokens) {
             return Vec::new();
         }
         let hashed = tokens.len().saturating_sub(num_lookahead_tokens) / block_size * block_size;
@@ -238,6 +237,13 @@ impl VllmBlockRule {
         key.push('@');
         super::keys::push_hex(&mut key, hash);
         key
+    }
+
+    /// Whether an engine can hold `tokens`: none is an id past a signed 32 bits. No
+    /// vocabulary has one, `8a13616`'s token buffer cannot hold one, and the writers
+    /// below do not write one.
+    pub fn holds(tokens: &[u32]) -> bool {
+        tokens.iter().all(|&token| token <= i32::MAX as u32)
     }
 
     /// The keys of `block_hashes`.

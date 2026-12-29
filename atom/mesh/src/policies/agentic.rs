@@ -275,8 +275,9 @@ impl LoadBalancingPolicy for AgenticPolicy {
         // The index cannot match media.
         let matchable = tokens.filter(|_| !info.carries_media);
         // What each worker's engine will take the prompt's start from: its device cache
-        // and, where a store counts, the store it reads, None there where that store gave
-        // no answer. At a weight of 0, the default, no store is asked.
+        // and, where a store counts, the stores it reads, None there where one that could
+        // add to its device gave no answer, and none before it adds. At a weight of 0, the
+        // default, no store is asked.
         let tiered = match matchable.zip(self.kv_tiers.get()) {
             Some((tokens, tiers)) => {
                 let hits = tiers.tiered_hits(tokens, workers).await;
@@ -336,9 +337,10 @@ impl LoadBalancingPolicy for AgenticPolicy {
         let reused = prompt_tokens - selection.uncached_tokens;
         // The selected worker computes what neither its device cache holds nor its engine
         // loads from its store, and its queue is charged that alone: a load waits on a
-        // store while the GPU serves others. Its engine reports both cached. A store that
-        // did not answer is taken to hold nothing, and the decision then carries no
-        // estimate: what the engine loads from it is not known.
+        // store while the GPU serves others. Its engine reports both cached. Where a store
+        // it reads that could add to its device gave no answer, and none before it adds,
+        // its stores are taken to hold nothing, and the decision carries no estimate: what
+        // the engine loads is not known.
         let held = (tiered.as_ref()).and_then(|(_, hits)| hits[selection.worker_index]);
         let cached = match held {
             Some(hit) => (hit.cached().unwrap_or(hit.device) as usize).min(prompt_tokens),
