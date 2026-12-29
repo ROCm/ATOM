@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """HF normalization and immutable CSA2 topology, without GPU dependencies."""
 
 from copy import deepcopy
@@ -225,11 +227,17 @@ class DeepseekV41TextConfig(PretrainedConfig):
             )
 
     def validate_request(
-        self, *, num_draft_tokens, multimodal_data, enable_dp_attention=False
+        self,
+        *,
+        num_draft_tokens,
+        multimodal_data,
+        media_on_prefill_instance=False,
+        enable_dp_attention=False,
     ):
         if enable_dp_attention and multimodal_data:
             raise ValueError("DeepSeek-V4.1 DP attention supports text requests only")
-        if num_draft_tokens and multimodal_data:
+        # A decode leg whose prefill kept the image drafts over image KV too.
+        if num_draft_tokens and (multimodal_data or media_on_prefill_instance):
             raise ValueError(
                 "DeepSeek-V4.1 DSpark currently supports text requests only"
             )
@@ -371,6 +379,10 @@ def validate_speculative_config(config):
         )
 
 
+# P/D transports that move DeepSeek-V4.1's live STATE slot alongside its PAGEs.
+V41_PD_CONNECTORS = frozenset({"mooncake", "moriio_fabric"})
+
+
 def validate_runtime_config(config):
     """Gate unimplemented execution modes before weights or pools are loaded."""
     from atom.config import CUDAGraphMode
@@ -419,16 +431,26 @@ def validate_runtime_config(config):
             # `lmcache_mp` checkpoints STATE through the backend's PAGE-backed
             # copies; Mooncake P/D moves whole PAGE units plus the request's one
             # STATE slot (`get_kv_transfer_tensors`), and the Mooncake Store
-            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO and
-            # in-process offload read SLOT codecs this runtime does not publish.
+            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO over
+            # RDMA and in-process offload read SLOT codecs this runtime does not
+            # publish.
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
+            # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
+            # like the Store; it provides the pool, so it stands alone. The UMBP
+            # offload tier (`umbp_offload`, which `umbp_pool` at share_ratio 0
+            # resolves to) stores PAGEs like the Store and likewise stands alone.
+            # MoRIIO with `moriio_backend` fabric moves the PAGE units and the
+            # STATE slot in one batch, like Mooncake; it also provides the pool.
             (
-                "KV transfer other than lmcache_mp, mooncake_store or mooncake "
-                "(multi: mooncake plus one offload tier)"
+                "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
+                "umbp_pool or moriio with moriio_backend fabric (multi: "
+                "mooncake plus one offload tier)"
             ),
             names is None
             or any(
-                name not in ("lmcache_mp", "mooncake", "mooncake_store")
+                name not in V41_PD_CONNECTORS
+                and name
+                not in ("lmcache_mp", "mooncake_store", "umbp_offload", "umbp_pool")
                 for name in names
             )
             or (
@@ -438,13 +460,13 @@ def validate_runtime_config(config):
             ),
         ),
         (
-            # Mooncake defaults a missing role to producer, but producer
-            # detection (`kv_config_has_producer`) reads only an explicit one:
-            # an implicit producer would keep deferred output and decode T0
-            # into the slot before handing it over.
-            "Mooncake P/D without an explicit kv_role",
+            # Mooncake and MoRIIO default a missing role to producer, but
+            # producer detection (`kv_config_has_producer`) reads only an
+            # explicit one: an implicit producer would keep deferred output and
+            # decode T0 into the slot before handing it over.
+            "Mooncake or MoRIIO P/D without an explicit kv_role",
             any(
-                name == "mooncake"
+                name in V41_PD_CONNECTORS
                 and leaf.kv_transfer_config.get("kv_role")
                 not in ("kv_producer", "kv_consumer")
                 for name, leaf in leaves or ()
@@ -456,6 +478,23 @@ def validate_runtime_config(config):
             # copies state instead and the Store's PAGE-only load is unsound.
             "Mooncake Store without encoder SWA bounded replay",
             "mooncake_store" in (names or ())
+            and not config.enable_encoder_swa_bounded_replay,
+        ),
+        (
+            # The UMBP offload tier stores PAGEs like the Store, so the same
+            # holds; `names` already names the tier a share_ratio of 0 resolves to.
+            (
+                "the UMBP offload (umbp_pool with share_ratio=0) "
+                "without encoder SWA bounded replay"
+            ),
+            "umbp_offload" in (names or ())
+            and not config.enable_encoder_swa_bounded_replay,
+        ),
+        (
+            # Another rank's blocks carry PAGE only, like the Store's: a hit on
+            # one rebuilds its state by replay.
+            "a shared UMBP L1 pool without encoder SWA bounded replay",
+            "umbp_pool" in (names or ())
             and not config.enable_encoder_swa_bounded_replay,
         ),
         ("RapidServe", config.enable_rapidserve),
@@ -474,10 +513,9 @@ def validate_runtime_config(config):
                 or config.parallel_config.data_parallel_size != 1
             ),
         ),
-        ("EPLB", config.eplb_enable),
         (
-            # The plane the paged scorer reads: FP8, or FP4 in the row-group
-            # scorer's page-8 layout (`index_plane`). The main pool stays
+            # The plane the paged scorer reads: FP8, or FP4 in the layout of
+            # the arch's scorer (`index_plane`). The main pool stays
             # independent of it and takes bf16, fp8 or fp4 either way.
             "an index plane other than fp8 or fp4",
             config.index_cache_dtype not in ("fp8", "fp4"),

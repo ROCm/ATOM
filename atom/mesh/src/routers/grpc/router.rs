@@ -6,9 +6,10 @@ use async_trait::async_trait;
 use axum::{http::HeaderMap, response::Response};
 use tracing::debug;
 
+use super::engine::GrpcEngine;
 use super::{
     completion_adapter::{
-        completion_to_generate, wrap_generate_response_as_completion,
+        completion_to_generate_for, wrap_generate_response_as_completion,
         wrap_streaming_generate_as_completion,
     },
     pipeline::Pipeline,
@@ -29,7 +30,8 @@ use crate::{
             handlers as responses_handlers,
             retrieve::{cancel_response_impl, get_response_impl},
         },
-        RouterTrait,
+        prepare::{self, capabilities::Capabilities},
+        RouterTrait, SentChatBody,
     },
 };
 
@@ -51,32 +53,43 @@ impl GrpcRouter {
             return Err("gRPC router requires tool parser factory".to_string());
         }
 
-        let worker_registry = ctx.worker_registry.clone();
-        let pipeline = Pipeline::new_regular(worker_registry.clone(), ctx.policy_registry.clone());
-        let app_context = ctx.clone();
+        let pipeline =
+            Pipeline::new_regular(ctx.worker_registry.clone(), ctx.policy_registry.clone());
+        let pipeline = {
+            let sessions = ctx.router_config.atom_grpc_session;
+            let sessions = sessions.then(|| ctx.worker_registry.clone());
+            pipeline.with_engine(GrpcEngine::new().with_atom_session(sessions))
+        };
+        Ok(Self::with_pipeline(ctx, pipeline))
+    }
 
+    /// The router over `pipeline`; `new` gives it the pipeline over `ctx`'s registries.
+    pub(super) fn with_pipeline(ctx: &Arc<AppContext>, pipeline: Pipeline) -> Self {
         let responses_context = ResponsesContext::new(
             Arc::new(pipeline.clone()),
-            app_context.clone(),
+            ctx.clone(),
             ctx.response_storage.clone(),
             ctx.conversation_storage.clone(),
             ctx.conversation_item_storage.clone(),
         );
 
-        Ok(GrpcRouter {
-            worker_registry,
+        GrpcRouter {
+            worker_registry: ctx.worker_registry.clone(),
             pipeline,
-            app_context,
+            app_context: ctx.clone(),
             responses_context,
             retry_config: ctx.router_config.effective_retry_config(),
-        })
+        }
     }
 
+    /// Route a chat, its prompt rendered from its body as `sent` where the
+    /// caller has it (`prepare::sent_chat_body`).
     async fn route_chat_impl(
         &self,
         headers: Option<&HeaderMap>,
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
+        sent: Option<SentChatBody>,
     ) -> Response {
         debug!(
             "Processing chat completion request for model: {}",
@@ -97,9 +110,10 @@ impl GrpcRouter {
                 let headers = headers_cloned.clone();
                 let model_id = model_id_cloned.clone();
                 let components = Arc::clone(&components);
+                let sent = sent.clone();
                 async move {
                     pipeline
-                        .execute_chat(request, headers, model_id, components)
+                        .execute_chat_with(request, headers, model_id, components, sent)
                         .await
                 }
             },
@@ -209,13 +223,31 @@ impl RouterTrait for GrpcRouter {
         self.route_generate_impl(headers, body, model_id).await
     }
 
+    fn sent_chat_body(
+        &self,
+        sent: &[u8],
+        model_id: Option<&str>,
+    ) -> Result<Option<SentChatBody>, Response> {
+        prepare::sent_chat_body(sent, model_id, &self.app_context)
+    }
+
+    async fn route_chat_as_sent(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &ChatCompletionRequest,
+        sent: Option<SentChatBody>,
+        model_id: Option<&str>,
+    ) -> Response {
+        self.route_chat_impl(headers, body, model_id, sent).await
+    }
+
     async fn route_chat(
         &self,
         headers: Option<&HeaderMap>,
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        self.route_chat_impl(headers, body, model_id).await
+        self.route_chat_impl(headers, body, model_id, None).await
     }
 
     async fn route_completion(
@@ -224,7 +256,8 @@ impl RouterTrait for GrpcRouter {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        let synthetic = match completion_to_generate(body) {
+        let caps = Capabilities::of(&self.app_context, model_id);
+        let synthetic = match completion_to_generate_for(body, &caps) {
             Ok(g) => g,
             Err(msg) => return error::bad_request("completion_unsupported_field", msg),
         };
@@ -253,6 +286,10 @@ impl RouterTrait for GrpcRouter {
         body: &ResponsesRequest,
         model_id: Option<&str>,
     ) -> Response {
+        let caps = Capabilities::of(&self.app_context, model_id);
+        if let Some(refused) = caps.refuse_responses() {
+            return refused;
+        }
         self.route_responses_impl(headers, body, model_id).await
     }
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """SGLang-style packed compression plan for V4 batched compressor kernels.
 
@@ -34,8 +35,9 @@ for the decode CUDAGraph path (padding rows sentinel-filled). See
 `make_compress_plans` for the exact per-mode capacities.
 """
 
+import functools
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -62,19 +64,54 @@ class CompressPlan:
     key_rope_positions_gpu: torch.Tensor | None = None  # [≥num_compress] int64 or None
 
 
-def _prepare_key_rope_positions(plan_buffers, ratio, compress_buffer, count, publish):
-    """Where RoPE rotates each boundary's key, or None if nobody asked.
+def _stage_key_rope_positions(plan_buffers, ratio, compress_buffer, count):
+    """Where RoPE rotates each boundary's key, the first `count` compress rows',
+    into the ratio's `key_rope` buffer: that buffer, or None if nobody asked.
 
     Read back from the compress buffer AFTER its sentinel tail is filled, so
     sentinel rows get the same arithmetic the live ones do rather than a
     constant that would have to be kept in agreement with it.
     """
     buffer = plan_buffers[ratio].get("key_rope")
-    if buffer is None:
-        return None
-    if count:
+    if buffer is not None and count:
         buffer.np[:count] = (compress_buffer.np[:count, 2] // ratio) * ratio
-    return publish(buffer, count)
+    return buffer
+
+
+def _prepare_key_rope_positions(plan_buffers, ratio, compress_buffer, count, publish):
+    """`_stage_key_rope_positions`'s buffer published, or None if nobody asked."""
+    buffer = _stage_key_rope_positions(plan_buffers, ratio, compress_buffer, count)
+    return None if buffer is None else publish(buffer, count)
+
+
+@functools.lru_cache(maxsize=256)
+def _token_layout(extend_key: bytes) -> tuple:
+    """A forward's per-token columns that depend on its extend lengths alone
+    (``extend_key``: their int32 bytes), so a decode's steps reuse them:
+    (batch ids, each token's index in its sequence, the plan rows' template
+    with ragged and batch ids filled). Read-only."""
+    extend = np.frombuffer(extend_key, dtype=np.int32)
+    total = int(extend.sum())
+    batch_ids = np.repeat(np.arange(len(extend), dtype=np.int32), extend)
+    ragged_ids = np.arange(total, dtype=np.int32)
+    cu_extend = np.zeros(len(extend) + 1, dtype=np.int32)
+    np.cumsum(extend, out=cu_extend[1:])
+    j_in_seq = ragged_ids - cu_extend[batch_ids]
+    template = np.empty((total, 4), dtype=np.int32)
+    template[:, 0] = ragged_ids
+    template[:, 1] = batch_ids
+    for array in (batch_ids, j_in_seq, template):
+        array.flags.writeable = False
+    return batch_ids, j_in_seq, template
+
+
+@functools.lru_cache(maxsize=256)
+def _window_lens(extend_key: bytes, K: int) -> np.ndarray:
+    """Each token's leading K-loop iterations read from the state cache,
+    ``max(K - 1 - j_in_seq, 0)`` (``_token_layout``'s tokens). Read-only."""
+    window = np.maximum(K - 1 - _token_layout(extend_key)[1], 0).astype(np.int32)
+    window.flags.writeable = False
+    return window
 
 
 def plan_context_lens(
@@ -91,6 +128,55 @@ def plan_context_lens(
     """
     bs = len(extend_lens)
     return (positions[cu_seqlens_q[:bs]] + extend_lens).astype(np.int32)
+
+
+def _boundary_rows(rows, positions, ratio, write_from=None, batch_ids=None):
+    """Completed groups in token order, excluding any already in the cache."""
+    if ratio == 1 and write_from is None:
+        return rows
+    mask = (positions + 1) % ratio == 0
+    if write_from is not None:
+        mask &= positions >= write_from[batch_ids]
+    return rows[mask]
+
+
+def move_compress_plans(plans, plan_buffers, positions, write_from=None):
+    """A verify step's `plans`, staged and not yet published, with their
+    sequences moved to `positions` (every token's, in token order): what
+    `make_compress_plans` stages at those positions.
+
+    A verify's plans move in place, its tokens keeping their rows: its write
+    plan holds every token (`K_pool + extra_write` covers its query width),
+    and its compress slice, `running_bs` / `max_q_len`'s, every boundary of
+    spans no longer than `max_q_len` wherever they start. What a position
+    does decide is restaged in them: each write row's position, which rows
+    close a group (the compress plan, sentinel past them) and where their
+    keys rotate. A plan that cannot move in place is refused: a write plan
+    without a row a token, or more boundaries than its compress slice holds.
+    """
+    moved = {}
+    for ratio, plan in plans.items():
+        if plan.num_write != len(positions):
+            raise ValueError(
+                f"ratio {ratio}: a {plan.num_write}-row write plan cannot move "
+                f"{len(positions)} tokens in place"
+            )
+        buffers = plan_buffers[ratio]
+        rows = buffers["write"].np[: len(positions)]
+        rows[:, 2] = positions
+        boundaries = _boundary_rows(rows, positions, ratio, write_from, rows[:, 1])
+        count, capacity = len(boundaries), plan.compress_plan_gpu.shape[0]
+        if count > capacity:
+            raise ValueError(
+                f"ratio {ratio}: {count} boundaries past a {capacity}-row "
+                "compress slice"
+            )
+        compress = buffers["compress"]
+        compress.np[:count] = boundaries
+        compress.np[count:capacity].fill(-1)
+        _stage_key_rope_positions(plan_buffers, ratio, compress, capacity)
+        moved[ratio] = replace(plan, num_compress=count)
+    return moved
 
 
 def make_compress_plans(
@@ -276,23 +362,16 @@ def make_compress_plans(
             )
         return out
 
-    # Per-token columns shared across ratios.
-    batch_ids = np.repeat(np.arange(bs, dtype=np.int32), extend_lens_cpu)
-    ragged_ids = np.arange(total, dtype=np.int32)
-    cu_extend = np.empty(bs + 1, dtype=np.int32)
-    cu_extend[0] = 0
-    np.cumsum(extend_lens_cpu, out=cu_extend[1:])
-    j_in_seq = ragged_ids - cu_extend[batch_ids]
-    prefix_lens = context_lens_cpu - extend_lens_cpu
-    positions = prefix_lens[batch_ids] + j_in_seq
-    token_ends = context_lens_cpu[batch_ids]
+    # Per-token columns shared across ratios; what the extend lengths alone
+    # decide is cached (a decode's steps share them).
+    extend_key = extend_lens_cpu.tobytes()
+    batch_ids, j_in_seq, template = _token_layout(extend_key)
+    positions = (context_lens_cpu - extend_lens_cpu)[batch_ids] + j_in_seq
 
     # Only `window_len` depends on the ratio, so the row block is built once and
     # the loop rewrites that one column, after this ratio's rows are copied
     # into its buffers.
-    plan_rows = np.empty((total, 4), dtype=np.int32)
-    plan_rows[:, 0] = ragged_ids
-    plan_rows[:, 1] = batch_ids
+    plan_rows = template.copy()
     plan_rows[:, 2] = positions
 
     for ratio, is_overlap in unique_ratios_overlap:
@@ -303,17 +382,11 @@ def make_compress_plans(
         K_pool_size = K + extra_write
         # window_len = K - min(j_in_seq + 1, K) = max(K - 1 - j_in_seq, 0)
         # Number of leading K-loop iterations that go to state cache.
-        np.maximum(K - 1 - j_in_seq, 0, out=plan_rows[:, 3])
+        plan_rows[:, 3] = _window_lens(extend_key, K)
 
-        # compress: token at a compression boundary -- every token at ratio 1
-        if ratio == 1 and write_from is None:
-            compress_plan = plan_rows
-        else:
-            compress_mask = (positions + 1) % ratio == 0
-            if write_from is not None:
-                # a group the cache already holds whole is not compressed again
-                compress_mask &= positions >= write_from[batch_ids]
-            compress_plan = plan_rows[compress_mask]
+        compress_plan = _boundary_rows(
+            plan_rows, positions, ratio, write_from, batch_ids
+        )
 
         # write: tokens whose absolute position falls in the per-seq
         # "last STATE_SIZE positions" window (see `_ring_slots`).
@@ -324,8 +397,14 @@ def make_compress_plans(
         # `context_len - STATE_SIZE` is what ATOM's update_compressor_states already
         # uses (state_writes.py:152-154 docstring) and what the fused kernel's
         # state-cache reader expects. Positions are >= 0, so the window is
-        # `positions + K_pool >= context_len`.
-        write_plan = plan_rows[positions + K_pool_size >= token_ends]
+        # `positions + K_pool >= context_len`: every row of a decode whose
+        # query fits the window (a token at most `max_q_len - 1` before its
+        # sequence's last).
+        if running_bs is not None and max_q_len <= K_pool_size:
+            write_plan = plan_rows
+        else:
+            token_ends = context_lens_cpu[batch_ids]
+            write_plan = plan_rows[positions + K_pool_size >= token_ends]
 
         n_compress = int(compress_plan.shape[0])
         n_write = int(write_plan.shape[0])

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1's verify head as a hi program: the final fold, the final RMSNorm and the greedy LM head, per
 row the argmax id over the whole vocab (TP: vocab-sharded, the exact cross-rank argmax), no logits.
 
@@ -107,7 +108,7 @@ def head_blocks(tp: int = 1, chain: bool = False, key: str | None = None, layout
     (chained: the previous launch's exchange depends on it, ``layer.chain_pend``: from 6 rows the owners' gathered
     bf16 sums ``moe.part.dag``, else the pushed partials ``moe.part``). ``knobs``: the layer knobs the fold's layout
     follows (``layer.residual_layout`` / ``chain_pend``; default the live ones), e.g. the draft's replicated chain.
-    ``sample``: the head's sampling mode (``ArgmaxHead``); ``race``: with it, rows with T > 0 and top_p >= 1 drawn in
+    ``sample``: the head's sampling mode (``ArgmaxHead``); ``race``: with it, rows with T > 0 and top_p >= 1 sampled in
     the dot's epilogue (the hook's served head; "check": every row's logits kept)."""
     lin, xq, xb = (
         Channel("lin_h", HIDDEN, Fmt.BF16),

@@ -15,6 +15,8 @@ import pytest
 
 from atom.kv_transfer.disaggregation.base import KVConnectorBase
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 
 def _config(kv_transfer_config, *, hf_config=None):
@@ -48,6 +50,29 @@ def pool_backend(monkeypatch):
     monkeypatch.setitem(KVConnectorFactory._aliases, "pool_probe", "pool_probe")
 
 
+@pytest.mark.parametrize("role", ["worker", "scheduler"])
+def test_a_host_frameworks_connector_declares_nothing_and_is_never_built(role):
+    """The registry answers as for a transport that is neither P/D nor an offload
+    tier; ATOM itself has no such connector to build."""
+    config = _config({"kv_connector": HOST_FRAMEWORK_CONNECTOR, "kv_role": "kv_both"})
+
+    assert _names(config) == [HOST_FRAMEWORK_CONNECTOR]
+    assert pd_roles(config) == (False, False)
+    assert not KVConnectorFactory.is_offload_backend(HOST_FRAMEWORK_CONNECTOR)
+    assert not KVConnectorFactory.reads_page_images(HOST_FRAMEWORK_CONNECTOR)
+    assert not KVConnectorFactory.topology_reads_block_regions(config)
+    assert not KVConnectorFactory.topology_region_readers_copy_whole_blocks(config)
+    assert KVConnectorFactory.pool_sharing(config) is None
+    assert not KVConnectorFactory.topology_uses_pd_staging(config.kv_transfer_config)
+    assert not KVConnectorFactory.topology_moves_nvfp4_pages(config)
+    assert not KVConnectorFactory.topology_moves_own_dtype_draft(config)
+    assert KVConnectorFactory.topology_mha_page_region_restrictors(config) == ()
+    assert KVConnectorFactory.kv_budget_reserve_bytes(config) == 0
+    assert not KVConnectorFactory.loads_early(config)
+    with pytest.raises(RuntimeError, match="the framework ATOM is plugged into"):
+        KVConnectorFactory.create_connector(config, role=role)
+
+
 @pytest.mark.parametrize("kv_transfer_config", [None, {}])
 def test_no_transfer_config_runs_no_transport(kv_transfer_config):
     config = _config(kv_transfer_config)
@@ -66,6 +91,16 @@ def test_names_resolve_through_aliases():
     assert _names(_config({"kv_connector": "LMCacheConnectorV1"})) == [
         "lmcache_offload"
     ]
+
+
+def test_the_lmcache_tiers_alone_read_page_images(pool_backend):
+    for spelling in ("LMCacheConnectorV1", " LMCache_MP", "LMCacheMPConnector"):
+        name = KVConnectorFactory.canonical_name(spelling)
+        assert KVConnectorFactory.reads_page_images(name)
+    # An offload tier, but not one that carries the image.
+    assert KVConnectorFactory.is_offload_backend("mooncake_store")
+    assert not KVConnectorFactory.reads_page_images("mooncake_store")
+    assert not KVConnectorFactory.reads_page_images("pool_probe")  # undeclared
 
 
 def test_multi_expands_into_its_subs_each_seeing_its_own_config():
@@ -185,3 +220,48 @@ def test_mooncake_store_m3_reads_regions_dense_does_not():
     assert not KVConnectorFactory.topology_region_readers_copy_whole_blocks(dense)
     assert KVConnectorFactory.topology_reads_block_regions(m3)
     assert KVConnectorFactory.topology_region_readers_copy_whole_blocks(m3)
+
+
+def test_mha_page_region_restrictors_names_moriio_only():
+    """`restricts_mha_page_regions` on the registration: names MoRIIO whenever it is
+    among the configured transports (alone or inside `multi`), empty otherwise."""
+    moriio = {"kv_connector": "moriio"}
+    pd = {"kv_connector": "mooncake"}
+
+    def restrictors(kv_transfer_config):
+        return KVConnectorFactory.topology_mha_page_region_restrictors(
+            _config(kv_transfer_config)
+        )
+
+    assert restrictors(moriio) == ("moriio",)
+    assert restrictors({"kv_connector": "multi", "connectors": [moriio]}) == ("moriio",)
+    assert restrictors({"kv_connector": "multi", "connectors": [moriio, pd]}) == (
+        "moriio",
+    )
+    assert restrictors(pd) == () and restrictors({}) == ()
+
+
+def test_nvfp4_pages_move_only_where_every_transport_declares_it():
+    """`moves_nvfp4_pages` on the registration: LMCache offload, Mooncake P/D and
+    the Store, alone or in a `multi`; one other transport beside them says no."""
+    pd, store = {"kv_connector": "mooncake"}, {"kv_connector": "mooncake_store"}
+    lmcache = {"kv_connector": "lmcache_offload"}
+
+    def moves(kv_transfer_config):
+        return KVConnectorFactory.topology_moves_nvfp4_pages(
+            _config(kv_transfer_config)
+        )
+
+    def multi(*subs):
+        return {"kv_connector": "multi", "connectors": list(subs)}
+
+    assert KVConnectorFactory.nvfp4_page_connectors() == (
+        "lmcache_offload",
+        "mooncake",
+        "mooncake_store",
+    )
+    assert moves(pd) and moves(store) and moves(lmcache)
+    assert moves(multi(pd, store)) and moves(multi(pd, lmcache))
+    assert not moves(multi(pd, {"kv_connector": "lmcache_mp"}))
+    assert not moves({"kv_connector": "moriio"}) and not moves({})
+    assert not moves(multi())  # unparsable: `_build_subconnectors` raises on it

@@ -165,15 +165,22 @@ class ChunkedPrefill:
         """Release a reader when its send task exits, on success or failure."""
         with self.cv:
             self.completed_readers += 1
+            # The terminal timeout counts from the last reader's exit.
+            self.updated = time.monotonic()
             self.cv.notify_all()
 
     def source_safe(self):
         """Apply the terminal timeout and check source safety without freeing blocks."""
         with self.cv:
-            # A missing consumer must not pin HBM indefinitely. Active RDMA
-            # readers always drain before reclamation, even after a timeout.
+            # A missing consumer must not pin HBM indefinitely. A claimed
+            # reader is not missing: queued behind the send pool or still
+            # writing, it ends in `wait_handoff`, which a cancellation fails
+            # after its pages were written. So the timeout runs only while no
+            # reader holds a claim. Once a send worker starts a reader, its
+            # write window bounds it; a claim still queued waits for the pool.
             if (
                 self.handoff is not None
+                and self.readers == 0
                 and time.monotonic() - self.updated >= self.timeout
             ):
                 self.cancelled = True

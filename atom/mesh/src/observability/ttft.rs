@@ -339,6 +339,7 @@ mod tests {
             decode_urls: vec![],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         assert_eq!(http_backend_type(&config), "pd");
         config.connection_mode = ConnectionMode::Grpc { port: None };

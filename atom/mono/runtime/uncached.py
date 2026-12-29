@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Uncached device memory: the peer buffers' and a step's own scratch.
 
 A launch's hand-offs (tagged pairs, flags, plain rows behind them) are read
@@ -15,6 +16,8 @@ reads (sgl-amd-mono #76). Its users' ``close`` only closes peer mappings.
 """
 
 from __future__ import annotations
+
+import math
 
 import torch
 
@@ -53,6 +56,17 @@ def alloc_uncached(nbytes: int) -> int:
 def uncached_bytes(nbytes: int, device: torch.device) -> torch.Tensor:
     """A uint8 view of ``nbytes`` of zeroed uncached memory (``alloc_uncached``)."""
     return torch.as_tensor(DeviceBytes(alloc_uncached(nbytes), nbytes), device=device)
+
+
+def hand_off(shape, dtype: torch.dtype, device, in_launch: bool) -> torch.Tensor:
+    """A ``shape`` ``dtype`` buffer a launch writes, uncached where
+    ``in_launch``: read in the launch that writes it, by CTAs on other XCDs
+    with plain loads, which must not hit a line an earlier step left in their
+    L2. Else the caching allocator's: its readers are later launches."""
+    if not in_launch:
+        return torch.empty(*shape, device=device, dtype=dtype)
+    n = math.prod(shape) * dtype.itemsize
+    return uncached_bytes(-(-n // 16) * 16, device)[:n].view(dtype).view(*shape)
 
 
 def fine_grained_bytes(nbytes: int, device: torch.device) -> torch.Tensor:

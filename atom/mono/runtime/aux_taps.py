@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The drafter's aux hidden-state buffers, for the models whose mono path
 has to fill them itself.
 
@@ -50,11 +51,21 @@ class AuxTaps:
         ``tap`` is ``None`` where the layer has nothing settled to report; the
         drafter's own hook treats that the same way, by leaving the buffer as
         it was. Rows start at 0 like the hook's (its only offset is the TBO
-        one, and every mono path refuses TBO), and the write is in place so a
-        captured graph keeps replaying into the same buffer."""
+        one, and no mono step is a TBO micro-batch: decode TBO refuses mono,
+        and mono declines the prefill steps prefill-only TBO splits), and the
+        write is in place so a captured graph keeps replaying into the same
+        buffer."""
         if tap is None or layer_id not in self.layer_ids:
             return
         self.buffers[self.layer_ids.index(layer_id)][: tap.shape[0]].copy_(tap)
+
+
+def aux_tap_layer_ids(drafter) -> tuple[int, ...]:
+    """The target layer ids the drafter armed its hooks from
+    (``DSparkProposer._aux_capture_spec``), unchecked (``bind_aux_taps``
+    checks them against its buffers)."""
+    draft_config = drafter.speculative_config.draft_model_hf_config
+    return tuple(int(i) for i in getattr(draft_config, "dspark_target_layer_ids", ()))
 
 
 def bind_aux_taps(
@@ -67,11 +78,7 @@ def bind_aux_taps(
     reproduce. Any other extract the drafter armed is refused, since its
     production steps would then feed the draft a different feature than the
     mono steps do."""
-    # the layer ids the drafter armed its hooks from (DSparkProposer._aux_capture_spec)
-    draft_config = drafter.speculative_config.draft_model_hf_config
-    layer_ids = tuple(
-        int(i) for i in getattr(draft_config, "dspark_target_layer_ids", ())
-    )
+    layer_ids = aux_tap_layer_ids(drafter)
     buffers = tuple(getattr(drafter, "_aux_buffers", ()))
     if not buffers:
         raise MonoUnsupported("the drafter captures no aux hidden states")

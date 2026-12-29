@@ -64,9 +64,18 @@ The producer selects the matching engine and passes that same engine through
 block, slot, staged-index writes, and retries. It never changes a shared
 `transfer_engine` while concurrent requests are in flight.
 
-The primary engine is reused. Extra engines are initialized lazily under a
-lock and cached for the connector's lifetime, with at most one engine per
-allowlisted HCA. Every extra engine registers the same memory ranges,
+The primary engine is reused. At startup, after the primary registers its
+memory and before the producer serves, every other matched rail is
+initialized in its own thread, in parallel; startup grows by about the
+slowest rail (about 30 s on MI355X with eight rails, measured with two
+prefill ranks each registering seven rails at once). With `auto`, this
+registers every discovered rail, including rails a given consumer may never
+use. Engines are cached for the connector's lifetime, with at most one engine
+per allowlisted HCA, and no transfer waits on a registration. Only a pool used
+without `initialize_rails()` initializes a rail on first request; the connector
+always runs it before serving. Each rail-init thread first sets the
+connector's CUDA device, as the send workers do. Ready rails are read without
+a lock. Every extra engine registers the same memory ranges,
 including slot and index staging buffers, using its own memory keys. This
 adds registration and connection resources; it does not allocate another KV
 cache. KV buffers must outlive the pool, and replacing live registrations is
@@ -74,7 +83,8 @@ rejected.
 
 A failed primary memory registration aborts connector initialization.
 If an extra engine fails to initialize or register memory, successfully
-registered regions are rolled back. That rail remains failed until restart.
+registered regions are rolled back and the failure is logged at startup. That
+rail remains failed until restart; the primary and the other rails still serve.
 A missing, ambiguous, or unlisted consumer HCA fails the transfer; there is no
 fallback to an arbitrary rail. The connector's existing failure notification
 and completion/release handling remain in use.

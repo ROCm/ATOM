@@ -9,7 +9,9 @@ from collections.abc import AsyncGenerator
 from functools import partial
 from typing import Any
 
+from atom.structured_output.schema import check_schema_terminates, recursion_budget
 from atom.structured_output.validation import raise_for_structured_error
+from atom.utils import envs
 
 from .logprobs import (
     LogprobCollector,
@@ -24,8 +26,10 @@ from .protocol import (
     TOOL_CHOICE_VALUES,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    ServerAborted,
     ended_by_stop,
     openai_stop_reason_with_calls,
+    server_aborted_frames,
 )
 from .reasoning import (
     NO_REASONING,
@@ -84,7 +88,7 @@ def normalize_chat_tools(tools: Any) -> Any:
     return normalized
 
 
-def _tool_parser_for_request(parser_cls, tools):
+def tool_parser_for_request(parser_cls, tools):
     """Return the parser this request actually needs.
 
     A no-tools request cannot produce a dispatchable tool call. Disable parsers
@@ -100,6 +104,18 @@ def _tool_parser_for_request(parser_cls, tools):
     return parser_cls if consumes_channel_framing else None
 
 
+def tool_call_openers(parser_cls) -> tuple[str, ...]:
+    """The markers that hand a stream to the tool parser ``parser_cls``."""
+    if parser_cls is None:
+        return ()
+    return tuple(m for m in parser_cls.START_MARKERS if parser_cls.opens_region(m))
+
+
+# The answer's last characters are held for as long as a stop could be, and
+# every token is searched for each: both grow with the stops' length.
+MAX_STOP_CHARS = 1024
+
+
 def resolve_thinking(
     request: ChatCompletionRequest, *, rules: ReasoningRules = CHAT_REASONING_RULES
 ) -> tuple[bool | None, str | int | None]:
@@ -109,7 +125,7 @@ def resolve_thinking(
     )
 
 
-def _validate_one_tool(tool: Any, index: int) -> str:
+def _validate_one_tool(tool: Any, index: int, budget: list) -> str:
     if not isinstance(tool, dict):
         # ValueError (not TypeError) so the handler maps it to HTTP 400.
         raise ValueError(f"tools[{index}] must be an object")  # noqa: TRY004
@@ -119,19 +135,28 @@ def _validate_one_tool(tool: Any, index: int) -> str:
     if not isinstance(fn, dict):
         raise ValueError(f"tools[{index}].function must be an object")  # noqa: TRY004
     try:
-        return qualified_tool_name(tool)
+        name = qualified_tool_name(tool)
     except ValueError as exc:
         raise ValueError(f"tools[{index}].{exc}") from exc
+    try:
+        # A $ref the walk reaches (properties, items, anyOf) naming a schema
+        # without a finite value: walle (Kimi Vendor Verifier) refuses it.
+        check_schema_terminates(fn.get("parameters"), budget)
+    except ValueError as exc:
+        raise ValueError(f"tools[{index}].function.parameters: {exc}") from exc
+    return name
 
 
-def validate_tool_list(tools: Any) -> None:
+def validate_tool_list(tools: Any, budget: list | None = None) -> None:
+    """``budget``: the request's recursion-check budget, shared by its tool lists."""
+    budget = recursion_budget() if budget is None else budget
     if tools is None:
         return
     if not isinstance(tools, list):
         raise ValueError("tools must be an array")  # noqa: TRY004
     seen: set[str] = set()
     for i, tool in enumerate(tools):
-        name = _validate_one_tool(tool, i)
+        name = _validate_one_tool(tool, i, budget)
         if name in seen:
             raise ValueError(f"duplicate tool name: {name}")
         seen.add(name)
@@ -141,26 +166,34 @@ def _message_field(msg: Any, key: str) -> Any:
     return msg.get(key) if isinstance(msg, dict) else getattr(msg, key, None)
 
 
-def request_tools(request: ChatCompletionRequest) -> list:
-    """Every tool the request declares: the top-level list plus the tools
-    Kimi-K3 lets a message declare (dynamic tools), in order."""
-    messages = request.messages if request.messages is not None else request.prompt
-    declared = [_message_field(m, "tools") for m in messages or []]
+def _message_tools(messages: Any) -> list:
+    """The tools each message declares (Kimi-K3's dynamic tools), None where none."""
+    return [_message_field(m, "tools") for m in messages or []]
+
+
+def declared_tools(tools: Any, message_tools: list) -> list:
+    """Every tool a chat declares: the top-level `tools` plus the tools Kimi-K3
+    lets a message declare (dynamic tools, `message_tools`), in order."""
     return [
-        *(request.tools or []),
-        *(t for tools in declared if isinstance(tools, list) for t in tools),
+        *(tools or []),
+        *(t for each in message_tools if isinstance(each, list) for t in each),
     ]
 
 
-def _validate_message_tools(messages: Any) -> None:
+def request_tools(request: ChatCompletionRequest) -> list:
+    """Every tool the request declares, as `declared_tools` lists them."""
+    messages = request.messages if request.messages is not None else request.prompt
+    return declared_tools(request.tools, _message_tools(messages))
+
+
+def _validate_message_tools(message_tools: list, budget: list) -> None:
     """Each message's dynamic tools pass the same shape check as top-level
     tools. Names are checked for duplicates within one declaration only."""
-    for i, msg in enumerate(messages or []):
-        tools = _message_field(msg, "tools")
+    for i, tools in enumerate(message_tools):
         if tools is None:
             continue
         try:
-            validate_tool_list(tools)
+            validate_tool_list(tools, budget)
         except ValueError as exc:
             sep = "." if str(exc).startswith("tools") else ".tools: "
             raise ValueError(f"messages[{i}]{sep}{exc}") from exc
@@ -205,28 +238,69 @@ def validate_stream_options(stream: bool | None, stream_options: Any) -> None:
         raise ValueError("stream_options.include_usage must be a boolean")
 
 
+# The sampling Chat Completions serves with ATOM_FIXED_SAMPLING_PARAMS, as
+# (lowest, highest) per field a client sets: the Kimi API's contract.
+FIXED_SAMPLING = {
+    "temperature": (0.0, 1.0),
+    "top_p": (0.95, 0.95),
+    "presence_penalty": (0.0, 0.0),
+    "frequency_penalty": (0.0, 0.0),
+    "n": (1, 1),
+}
+
+
+def validate_fixed_sampling(request: ChatCompletionRequest) -> None:
+    for name, (low, high) in FIXED_SAMPLING.items():
+        value = getattr(request, name)
+        set_by_client = name in request.model_fields_set and value is not None
+        if set_by_client and not low <= value <= high:
+            allowed = low if low == high else f"in [{low}, {high}]"
+            raise ValueError(f"{name} must be {allowed} here, got {value}")
+
+
 def validate_chat_request(request: ChatCompletionRequest) -> None:
     """Validate tool / tool_choice / response_format shape before dispatch.
 
     Raises ``ValueError`` (surfaced as HTTP 400) on malformed input so the
     engine is never handed a request the chat template cannot render.
     """
+    if envs.ATOM_FIXED_SAMPLING_PARAMS:
+        validate_fixed_sampling(request)
     if request.top_logprobs is not None and not request.logprobs:
         raise ValueError("top_logprobs requires logprobs=true")
     validate_stream_options(request.stream, request.stream_options)
-    validate_tool_list(request.tools)
     messages = request.messages if request.messages is not None else request.prompt
-    _validate_message_tools(messages)
-    validate_history_tool_calls(messages)
+    validate_chat_tools(
+        request.tools,
+        _message_tools(messages),
+        request.tool_choice,
+        request.response_format,
+        history=messages,
+    )
 
-    tool_choice = request.tool_choice
+
+def validate_chat_tools(
+    tools: Any,
+    message_tools: list,
+    tool_choice: Any,
+    response_format: Any,
+    history: Any = None,
+) -> None:
+    """A chat's tools, the tools each of its messages declares (`message_tools`),
+    its tool_choice and response_format; `history`, its messages, for their tool
+    calls. Raises ``ValueError`` on the first that is malformed."""
+    budget = recursion_budget()  # one for the whole request
+    validate_tool_list(tools, budget)
+    _validate_message_tools(message_tools, budget)
+    validate_history_tool_calls(history)
+
     if tool_choice is not None:
         if isinstance(tool_choice, str):
             if tool_choice not in TOOL_CHOICE_VALUES:
                 raise ValueError(
                     f"tool_choice string must be one of {sorted(TOOL_CHOICE_VALUES)}"
                 )
-            if tool_choice == "required" and not request_tools(request):
+            if tool_choice == "required" and not declared_tools(tools, message_tools):
                 raise ValueError("tool_choice 'required' needs a non-empty tools list")
         elif isinstance(tool_choice, dict):
             if tool_choice.get("type") != "function":
@@ -240,7 +314,7 @@ def validate_chat_request(request: ChatCompletionRequest) -> None:
             # declared in a message.
             names = {
                 qualified_tool_name(t)
-                for t in request_tools(request)
+                for t in declared_tools(tools, message_tools)
                 if isinstance(t, dict) and isinstance(t.get("function"), dict)
             }
             if qualified_tool_name(tool_choice) not in names:
@@ -248,7 +322,7 @@ def validate_chat_request(request: ChatCompletionRequest) -> None:
         else:
             raise ValueError("tool_choice must be a string or an object")
 
-    rf = request.response_format
+    rf = response_format
     if rf is not None:
         if not isinstance(rf, dict):
             raise ValueError("response_format must be an object")
@@ -318,26 +392,46 @@ def create_chat_chunk(
     return data_frame(chunk)
 
 
-def _chat_deltas(reader, parser, text, finished, finish_reason):
+def react_to_stop(reader, text, finished, finish_reason):
+    """Read one chunk's ``text`` through ``reader`` (a `ReasoningFilter`).
+    Returns ``(segments, finished, finish_reason, cut)``: ``cut`` where the
+    answer reached a client stop string before the engine ended the seq (the
+    caller aborts it). The cut is decided before the flush and the reason set
+    after it, because the flush can reach a stop too. Every stream (Chat,
+    Messages, Responses) reacts to a stop through this."""
     segments = reader.process(text)
+    cut = reader.hit_stop and not finished  # nothing after a stop string is read
+    finished = finished or cut
     if finished:
         segments.extend(reader.flush(stopped=ended_by_stop(finish_reason)))
+    if reader.hit_stop:
+        finish_reason = "stop_sequence"
+    return segments, finished, finish_reason, cut
+
+
+def _chat_deltas(reader, parser, text, finished, finish_reason):
+    """``(deltas, finished, finish_reason, cut)``, as `react_to_stop`."""
+    segments, finished, finish_reason, cut = react_to_stop(
+        reader, text, finished, finish_reason
+    )
+    deltas = []
     for field, value in segments:
         if field == "reasoning_content":
             if value:
-                yield field, {field: value}
+                deltas.append((field, {field: value}))
         else:
             for kind, data in parser.process(value):
                 if kind == "content":
-                    yield kind, {"content": data}
+                    deltas.append((kind, {"content": data}))
                 elif kind in ("tool_call_start", "tool_call_args"):
-                    yield kind, {"tool_calls": [data]}
+                    deltas.append((kind, {"tool_calls": [data]}))
     if finished:
         for kind, data in parser.flush():
             if kind == "content":
-                yield kind, {"content": data}
+                deltas.append((kind, {"content": data}))
             elif kind in ("tool_call_start", "tool_call_args"):
-                yield kind, {"tool_calls": [data]}
+                deltas.append((kind, {"tool_calls": [data]}))
+    return deltas, finished, finish_reason, cut
 
 
 def _logprob_frames(pending, make_chunk, request_id, model, index=0, held_text=""):
@@ -458,7 +552,7 @@ async def stream_chat_response(
     reasoning_filter = reasoning.stream()
     tool_parser = ToolCallStreamParser(
         tools=tools,
-        parser_cls=_tool_parser_for_request(tool_parser_cls, tools),
+        parser_cls=tool_parser_for_request(tool_parser_cls, tools),
         suppress_calls=forbids_tool_calls(tool_choice),
     )
     has_tool_calls = False
@@ -470,6 +564,7 @@ async def stream_chat_response(
     # finally aborts the still-running seq; normal completion flips it to False.
     pending = [] if any_logprobs else None
     aborted = True
+    cut = False
     try:
         role_sent = False
         while True:
@@ -508,10 +603,16 @@ async def stream_chat_response(
                 kv_transfer_params_value = chunk_data["kv_transfer_params"]
 
             try:
-                done = bool(chunk_data.get("finished"))
-                for kind, delta in _chat_deltas(
-                    reasoning_filter, tool_parser, new_text, done, engine_finish_reason
-                ):
+                # A cut seq (the answer reached a client stop string) is
+                # aborted in `finally`.
+                deltas, done, engine_finish_reason, cut = _chat_deltas(
+                    reasoning_filter,
+                    tool_parser,
+                    new_text,
+                    bool(chunk_data.get("finished")),
+                    engine_finish_reason,
+                )
+                for kind, delta in deltas:
                     has_tool_calls |= kind == "tool_call_args"
                     if pending is None:
                         yield make_chunk(request_id, model, delta=delta)
@@ -547,7 +648,7 @@ async def stream_chat_response(
                 yield STREAM_DONE_MESSAGE
                 return
 
-        aborted = False
+        aborted = cut
 
         # Final chunks
         finish_reason = openai_stop_reason_with_calls(
@@ -569,6 +670,9 @@ async def stream_chat_response(
             usage_on_finish=usage_on_finish,
             include_usage=include_usage,
         )
+    except ServerAborted as exc:
+        aborted = False  # the engine ended it: nothing left to abort there
+        yield server_aborted_frames(exc)
     finally:
         if any_logprobs:
             for tracker in stream_collector.trackers:
@@ -609,7 +713,7 @@ def _build_chat_choice(
     content, tool_calls = parse_tool_calls(
         content_with_tools,
         tools,
-        parser_cls=_tool_parser_for_request(tool_parser_cls, tools),
+        parser_cls=tool_parser_for_request(tool_parser_cls, tools),
         suppress_calls=forbids_tool_calls(tool_choice),
     )
 
@@ -812,7 +916,7 @@ async def stream_chat_response_fanout(
     tool_parsers = [
         ToolCallStreamParser(
             tools=tools,
-            parser_cls=_tool_parser_for_request(tool_parser_cls, tools),
+            parser_cls=tool_parser_for_request(tool_parser_cls, tools),
             suppress_calls=forbids_tool_calls(tool_choice),
         )
         for _ in range(n)
@@ -879,19 +983,21 @@ async def stream_chat_response_fanout(
                 kv_transfer_params_value = chunk_data["kv_transfer_params"]
 
             try:
-                done = bool(chunk_data.get("finished"))
-                for kind, delta in _chat_deltas(
+                deltas, done, engine_finish_reasons[idx], cut = _chat_deltas(
                     reasoning_filters[idx],
                     tool_parsers[idx],
                     new_text,
-                    done,
+                    bool(chunk_data.get("finished")),
                     engine_finish_reasons[idx],
-                ):
+                )
+                for kind, delta in deltas:
                     has_tool_calls[idx] |= kind == "tool_call_args"
                     if pending is None:
                         yield make_chunk(request_id, model, delta=delta, index=idx)
                     else:
                         pending[idx].append(delta)
+                if cut:  # reached a client stop string: end this sibling
+                    cleanup_stream(seq_ids[idx], aborted=True)
                 if pending is not None:
                     for frame in _logprob_frames(
                         pending[idx],
@@ -954,6 +1060,9 @@ async def stream_chat_response_fanout(
             usage_on_finish=usage_on_finish,
             include_usage=include_usage,
         )
+    except ServerAborted as exc:
+        # Still aborted: a sibling the engine had not taken in yet goes on.
+        yield server_aborted_frames(exc)
     finally:
         if any_logprobs:
             for tracker in shared_collector.trackers:

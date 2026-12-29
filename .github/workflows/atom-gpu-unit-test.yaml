@@ -1,0 +1,179 @@
+name: ATOM GPU Unit Test
+
+# The GPU unit suite, tests/gpu: every unit test that needs a GPU; and beside
+# it the compile-only suite, tests/compile_only: every unit test that needs
+# the aiter / triton / FlyDSL stack but no GPU, run with none visible on the
+# same runner's CPU cores. The rest of tests/ is the CPU suite, which
+# pre-checks.yaml runs on plain runners, but for tests/plugin and
+# tests/entrypoints/test_openai_server.py, which none runs
+# (run_unit_tests.sh says why). No suite skips a test for a missing GPU or
+# GPU stack, so a test runs in exactly one of them.
+#
+# Deliberately not behind the heavy-CI gate (approval / ci:* label) that
+# atom-test.yaml's accuracy matrix uses on the same runner pool: the suite
+# takes minutes, and a unit test left unrun until a PR is approved is how
+# these tests rotted before. Every PR that touches what the suite runs gets
+# it; a newer push replaces a pending or running one (concurrency below).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - atom/**
+      - tests/**
+      - setup.py
+      - pyproject.toml
+      - .github/scripts/run_gpu_unit_tests.sh
+      - .github/scripts/run_compile_only_unit_tests.sh
+      - .github/scripts/gpu_host_health_check.sh
+      - .github/scripts/download_aiter_wheel.sh
+      - .github/scripts/install_aiter_wheel.sh
+      - .github/actions/docker-auth/**
+      - .github/actions/setup-gpu-container/**
+      - .github/workflows/atom-gpu-unit-test.yaml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  ATOM_BASE_IMAGE: rocm/atom-dev:latest
+  ATOM_PYTHON_TAG: "cp312"
+  CONTAINER_NAME: atom_gpu_unit_test
+  GPU_RUNNER: linux-atom-do-mi350x-8
+
+jobs:
+  # A manual run goes on only for a maintainer, before a self-hosted runner is
+  # taken (.github/scripts/authorize_dispatch_step.yaml).
+  authorize:
+    name: Authorize
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
+
+  gpu-unit-tests:
+    name: GPU unit tests
+    needs: [authorize]
+    # A self-hosted GPU runner does not run a fork's code with this
+    # repository's secrets.
+    if: ${{ !github.event.pull_request.head.repo.fork }}
+    runs-on: linux-atom-do-mi350x-8
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      # Fail fast on a host whose GPUs cannot run the job, before any cleanup:
+      # the script is checked out alone into its own directory, since the
+      # workspace may still hold the last job's root-owned files.
+      - name: Checkout the GPU host health check
+        uses: actions/checkout@v6
+        with:
+          path: .gpu-host-health
+          sparse-checkout: .github/scripts/gpu_host_health_check.sh
+          sparse-checkout-cone-mode: false
+
+      - name: GPU host health check
+        timeout-minutes: 3
+        run: bash .gpu-host-health/.github/scripts/gpu_host_health_check.sh
+
+      - name: Kill all Docker containers and clean up workspace
+        run: |
+          containers=$(docker ps -q)
+          if [ -n "$containers" ]; then
+            docker kill $containers || true
+          fi
+          docker run --rm -v "${GITHUB_WORKSPACE:-$PWD}":/workspace -w /workspace "${ATOM_BASE_IMAGE}" bash -lc "find /workspace -mindepth 1 -delete" || true
+
+      - name: Checkout ATOM repo
+        uses: actions/checkout@v6
+
+      - name: Docker Login
+        uses: ./.github/actions/docker-auth
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Download aiter wheel
+        timeout-minutes: 30
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AITER_WHEEL_OUTPUT_DIR: /tmp/aiter-whl
+        run: bash .github/scripts/download_aiter_wheel.sh
+
+      - name: Start CI container
+        uses: ./.github/actions/setup-gpu-container
+        with:
+          container-name: ${{ env.CONTAINER_NAME }}
+          base-image: ${{ env.ATOM_BASE_IMAGE }}
+          runner: ${{ env.GPU_RUNNER }}
+
+      - name: Install aiter from wheel
+        run: bash .github/scripts/install_aiter_wheel.sh
+
+      - name: Install ATOM and the test dependencies
+        run: |
+          docker exec "$CONTAINER_NAME" bash -lc "
+            set -euo pipefail
+            cd /workspace
+            git config --global --add safe.directory /workspace
+            # The aiter wheel goes in with --no-deps: its pybind11 floor is
+            # met here, as atom-test.yaml does, or a JIT-built op module
+            # splits pybind11's ABI from module_aiter_core.
+            pip install --timeout 60 --retries 10 --upgrade 'pybind11>=3.0.1'
+            pip install -e '.[tracing,grpc,test]'
+          "
+
+      # The image's stack moves with rocm/atom-dev:latest; a failure is read
+      # against the versions it ran on.
+      - name: Show the test stack's versions
+        run: |
+          docker exec "$CONTAINER_NAME" bash -lc \
+            "pip list 2>/dev/null | grep -iE '^(torch|triton|pytorch-triton-rocm|amd-aiter|flydsl) '"
+
+      # Both suites at once: the GPU suite on one worker per GPU, the
+      # compile-only suite on its pool of CPU workers with no GPU visible. The
+      # compile-only log is printed once both end, not interleaved.
+      - name: Run GPU and compile-only unit tests
+        timeout-minutes: 75
+        run: |
+          reports=/workspace/gpu-unit-reports
+          docker exec -e COMPILE_ONLY_UNIT_TEST_REPORT_DIR="$reports" \
+            "$CONTAINER_NAME" bash -lc "cd /workspace && bash .github/scripts/run_compile_only_unit_tests.sh" \
+            > compile-only-unit-tests.log 2>&1 &
+          compile_only=$!
+          status=0
+          docker exec -e GPU_UNIT_TEST_REPORT_DIR="$reports" \
+            "$CONTAINER_NAME" bash -lc "cd /workspace && bash .github/scripts/run_gpu_unit_tests.sh" \
+            || status=1
+          wait "$compile_only" || status=1
+          echo "::group::compile-only unit tests"
+          cat compile-only-unit-tests.log
+          echo "::endgroup::"
+          exit "$status"
+
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-unit-reports
+          path: gpu-unit-reports/
+
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -f "$CONTAINER_NAME" || true

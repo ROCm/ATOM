@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The draft step outside the mono draft program, with ATOM's BF16 layer weights.
 
 ``forward`` returns the complete hyper-connection state and the head input of a draft step: the mono draft program's
@@ -24,6 +25,8 @@ from atom.models.qwen38.mono.draft_experts import NativeExperts
 from atom.models.qwen38.mono.kernels import qsa_index
 from atom.models.qwen38.mono.kernels.qsa_epilogue import qsa_norm_rope_cache
 from atom.models.qwen38.mono.step_meta import draft_attention_fused
+from atom.models.qwen38.mono.weights import block_fp8_experts
+from atom.mono.runtime.consensus import MonoUnsupported
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -61,7 +64,7 @@ def native(model, experts, positions, hidden, selected_rows):
         ]
     hc = layer.mlp_hyper_connection
     mixed, (streams, raw) = hc.mix_fused(streams, (block, raw))
-    if mixed.shape[0] == 1:
+    if mixed.shape[0] == 1 and experts is not None:
         mlp = layer.mlp
         logits = mlp.gate(mixed)
         weights, ids = _select(mlp.experts, mixed, logits[:, :512])
@@ -86,14 +89,18 @@ def _select(experts, mixed, logits):
     )
 
 
-def prepare_experts(model) -> NativeExperts:
+def prepare_experts(model) -> NativeExperts | None:
     """The one-row fallback's experts (``draft_experts.NativeExperts``), built and run once at startup, before warm-up
     and graph capture: their CK stages come from aiter's MoE configuration (checked by name) and load on first use, so
-    neither a changed configuration nor the load can surface in the middle of serving.
+    neither a changed configuration nor the load can surface in the middle of serving. None for the block-FP8
+    checkpoint's drafter experts: its one-row fallback runs ATOM's own MoE.
     """
     layer = model.layers[0]
     validate_layer(layer)
     ex = layer.mlp.experts
+    if block_fp8_experts(ex):
+        logger.info("Qwen mono fallback draft: block-FP8 experts on ATOM's MoE")
+        return None
     assert ex.top_k == 10 and ex.renormalize and ex.scoring_func == "softmax"
     assert ex.expert_map is None and not ex.apply_router_weight_on_input
     experts = NativeExperts(ex.w13_weight, ex.w2_weight, 10)
@@ -115,14 +122,10 @@ def attention(module, positions, mixed):
     meta = fc.attn_metadata.qsa_metadata
     rows = mixed.shape[0]
     if not draft_attention_fused(
-        meta, fc.context.is_prefill, rows, module.rope_position_cache
+        meta, fc.context.is_prefill, fc.context.is_draft, rows, module
     ):
         return module(positions, mixed)
     requests = meta.block_tables.shape[0]
-    assert fc.context.is_draft
-    # (BF16 draft caches)
-    assert module.compressed_key_scale is None and module.k_scale_cache is None
-    assert module.indexer.compress_ratio == 4 and module.indexer.index_head_dim == 128
     qkv = module.qkv_proj(mixed)
     gate, q, k, v = qkv.split(
         [module.q_size, module.q_size, module.kv_size, module.kv_size], -1
@@ -183,11 +186,16 @@ def compact_forward(layer, positions, hidden):
 def validate_layer(layer):
     assert layer.tp_size == 1 and layer.ple is None and not layer.fused_hc
     assert layer.layer_type in ("full_attention", "qwen_sparse_attention")
-    assert layer._attn_input_quant_dtype() is None
+    # the checkpoint's draft layer unquantized
+    quant = layer._attn_input_quant_dtype()
+    w13, w2 = layer.mlp.experts.w13_weight, layer.mlp.experts.w2_weight
+    bf16 = w13.dtype == w2.dtype == torch.bfloat16
+    if quant is not None or not (bf16 or block_fp8_experts(layer.mlp.experts)):
+        raise MonoUnsupported(
+            f"draft layer attention input {quant}, experts {w13.dtype} / {w2.dtype}"
+        )
     assert not layer.mlp.fuse_shared and layer.mlp.shared_expert is not None
     assert layer.mlp.n_routed_experts == 512
-    assert layer.mlp.experts.w13_weight.dtype == torch.bfloat16
-    assert layer.mlp.experts.w2_weight.dtype == torch.bfloat16
     for hc in (layer.attn_hyper_connection, layer.mlp_hyper_connection):
         assert hc.hc_count == 4 and hc.hidden_size == 2560 and hc.fused_rank == 320
         assert hc.hc_norm.group_size == 2560

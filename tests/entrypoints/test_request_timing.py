@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import asyncio
 import json
 import threading
@@ -5,6 +8,7 @@ import threading
 import pytest
 from prometheus_client.parser import text_string_to_metric_families
 from starlette.responses import StreamingResponse
+from wait_helpers import WAIT_S, until
 
 from atom.entrypoints.openai import api_server
 from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
@@ -24,7 +28,7 @@ def test_metrics_endpoint_allows_sse_delivery_while_rendering(monkeypatch):
     def blocked_render(**kwargs):
         assert threading.get_ident() != owner
         entered.set()
-        assert resume.wait(5), "metrics rendering blocked SSE delivery"
+        assert resume.wait(WAIT_S), "metrics rendering blocked SSE delivery"
         return original(**kwargs)
 
     monkeypatch.setattr(exporter, "render", blocked_render)
@@ -33,12 +37,7 @@ def test_metrics_endpoint_allows_sse_delivery_while_rendering(monkeypatch):
     async def run():
         scrape = asyncio.create_task(api_server.metrics())
         try:
-
-            async def wait_for_worker():
-                while not entered.is_set():
-                    await asyncio.sleep(0)
-
-            await asyncio.wait_for(wait_for_worker(), 3)
+            await until(entered.is_set, "the render worker to start")
 
             async def source():
                 yield _sse({"choices": [{"delta": {"content": "hello"}}]})
@@ -227,6 +226,7 @@ def _metrics(exporter):
         "/v1/messages",
         "/beta/chat/completions",
         "/beta/completions",
+        api_server.PD_LATE_KV_PATH,
     ],
 )
 def test_streaming_ttft_includes_preprocessing_skips_role_and_records_once(

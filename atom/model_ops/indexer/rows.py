@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """What the indexer scores against, and the step's query rows as it scores
 them. The attention builder binds the first and publishes the second once a
@@ -63,9 +64,9 @@ class RowSplit(NamedTuple):
     this rank scores `[first, end)` into its slot of `stride` rows at `slot`,
     and the `world` slots are all-gathered back in place, row i landing at
     row i (`qsplit_rows`). `group` names the ranks: "dcp" (GLM under DCP,
-    which all-gathers the keys) or "tp" (a TP-replicated indexer, V4 under
-    plain TP). Without a split, a world of one: every row, nothing to
-    gather.
+    which all-gathers the keys) or "tp" (a TP-replicated indexer: V4, and
+    the MLA builder's FP4 prefill, under plain TP). Without a split, a world
+    of one: every row, nothing to gather.
 
     `stripe`: the rows are dealt round-robin instead (`striped`), and the
     rows' metadata holds this rank's alone, `[first, end)` all of them."""
@@ -280,7 +281,7 @@ def fp4_rows(
     storage: Fp4LaunchStorage | None = None,
 ) -> IndexRows:
     """FP4 rows, a sequence's together (`sequences`), each band's launch
-    prepared here, once: the row-group plan (preshuffle) or the OPUS config
+    prepared here, once: the mqa_rowgroup plan (preshuffle) or the OPUS config
     (natural/MFMA). `is_decode` enables a shared schedule for short V4 decode
     groups; prefill (including short chunks) and V4.1 keep the config's mode.
     `page_size` is the cache's index rows a block. Without `sequences` each

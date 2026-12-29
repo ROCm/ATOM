@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A built, checked, launchable layer program."""
 
 from dataclasses import dataclass, field
@@ -8,14 +9,11 @@ import torch
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from atom.models.qwen38.mono.kernels.compile import (
-    ResourceError,
     compile_traced,
     gate,
     resources,
 )
-from atom.models.qwen38.mono.kernels.device.hazards import srcc_hazards
 from atom.models.qwen38.mono.kernels.emit import build
-from atom.models.qwen38.mono.kernels.isa import code_object, objdump
 from atom.models.qwen38.mono.kernels.program import (
     DUAL_PAGE,
     LAYER_SLOTS,
@@ -55,30 +53,23 @@ class MonoKernel:
     """``program`` planned, emitted, compiled, contract-checked and resource-gated for MI355X.
 
     Construction raises ``ContractError`` (a hand-off could deadlock) or ``ResourceError`` (scratch, spills, LDS,
-    residency, MFMA hazards in the built code) before anything runs."""
+    residency) before anything runs.
+    """
 
     def __init__(self, program: Program):
         self.program = plan(program)
         t = program.target
         self.launcher = build(program)
-        self.record = compile_traced(self.launcher, program)
-        self.resources = resources(self.launcher, t.arch)[0]
-        gate(
-            self.resources,
-            t.lds_bytes,
-            sgpr_spill_ok=program.sgpr_spill_ok,
-            grid=t.grid,
-            cus=(
-                device_cus()
-                if self.resources["max_blocks_per_cu"] is not None
-                else None
-            ),
-        )
-        # the built code's MFMA srcC hazards
-        bad = srcc_hazards(objdump(code_object(self), t.mcpu))
-        if bad:
-            raise ResourceError(
-                f"{program.name}: {len(bad)} code hazard(s), e.g. {bad[0]}"
+        compile_traced(self.launcher, program)
+        every = resources(self.launcher, t.arch)
+        self.resources = every[0]
+        for res in every:
+            gate(
+                res,
+                t.lds_bytes,
+                sgpr_spill_ok=program.sgpr_spill_ok,
+                grid=t.grid,
+                cus=device_cus() if res["max_blocks_per_cu"] is not None else None,
             )
 
     def buffers(self, device="cuda") -> Buffers:

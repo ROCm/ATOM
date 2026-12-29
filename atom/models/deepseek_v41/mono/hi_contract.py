@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The hi programs' hand-off contracts and memory model, checked on their builds (compile-only, no GPU needed).
 
 Composed outside ``hi.emit.compile.serving()``, every build of ``hi_compose.HiPrograms`` is traced and its trace
@@ -27,6 +28,7 @@ from types import SimpleNamespace
 from atom.models.deepseek_v41.config import build_attention_topology
 from atom.models.deepseek_v41.mono import hi_compose
 from atom.models.deepseek_v41.mono.hi_gate import INDEX_LAYOUTS, MAX_CTX, SERVED_TPS
+from atom.process_env import scoped_env
 
 
 def config(path: str) -> SimpleNamespace:
@@ -49,15 +51,18 @@ def check(
 
     if tp not in SERVED_TPS:
         raise ValueError(f"TP{tp}: the hi programs are built for TP {SERVED_TPS}")
-    os.environ.setdefault("ARCH", "gfx950")
-    os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")
     topology = build_attention_topology(cfg)[: cfg.num_hidden_layers]
     widths = list(hi_compose.ROWS) if widths is None else list(widths)
     frozen, linear.FROZEN = linear.FROZEN, not fits
     try:
-        progs = hi_compose.HiPrograms(
-            cfg, topology, widths, MAX_CTX, tp, index_layout=index_layout
-        )
+        # FlyDSL's arch while the programs build: gfx950 unless the caller set one
+        with scoped_env(
+            ARCH=os.environ.get("ARCH", "gfx950"),
+            FLYDSL_GPU_ARCH=os.environ.get("FLYDSL_GPU_ARCH", "gfx950"),
+        ):
+            progs = hi_compose.HiPrograms(
+                cfg, topology, widths, MAX_CTX, tp, index_layout=index_layout
+            )
     finally:
         linear.FROZEN = frozen
     if fits:

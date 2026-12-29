@@ -101,7 +101,17 @@ curve rolls over past C72.
 
 ## 0. Container prerequisites
 
-Two things about the container decide whether the numbers above are
+This model needs an aiter that includes
+[ROCm/aiter#8043](https://github.com/ROCm/aiter/pull/8043) (`85f4f667f`,
+December 2026), which also brings ROCm/aiter#3803's tile conv and
+ROCm/aiter#5754's `chunk_kimi_delta_attn` keywords. An aiter from August to
+November 2026 builds the model, then fails at the first prefill with
+`TypeError: chunk_kimi_delta_attn() got an unexpected keyword argument 'out'`
+(or `'cu_seqlens_cpu'`). An older one fails at model construction with
+`ModuleNotFoundError`: there is no tile conv before ROCm/aiter#3803 and no
+`kimi_delta_attn` before ROCm/aiter#4568.
+
+Two more things about the container decide whether the numbers above are
 reproducible at all. Both fail quietly rather than loudly, so they are worth
 checking before the first run.
 
@@ -117,7 +127,9 @@ roughly **2.1x on prefill TTFT** for this workload — C1 p50 TTFT goes from
 Nothing about aiter or ATOM changes the outcome: the same 2x gap survives
 swapping aiter's `.so` between revisions, swapping the ATOM checkout, and
 switching between a full CI prebuild and a lean JIT build. Use an image with
-triton 3.7.x, such as `kimi_k3_agentic_0907`.
+triton 3.7.x, such as `kimi_k3_agentic_0907`, and install an aiter that
+includes ROCm/aiter#8043 in it: that image predates #8043 and ROCm/aiter#5754,
+so its own aiter raises the `TypeError` above at the first prefill.
 
 ### `DRAFT_MODEL_PATH` must point at a local copy
 
@@ -187,20 +199,6 @@ case "${CONC}" in
     SPEC_DECODE_ACCEPTANCE_LENGTH=3.84
     if [[ "${CONC}" == "1" ]]; then
       ATOM_MONO_ENABLE=1
-      # Both overrides are C1-only, because mono is C1-only. They are
-      # preconditions, not tuning: without them mono refuses at build time and
-      # C1 silently serves the paged path, which is what `ATOM_MONO_ENABLE=1`
-      # above claims it does not do.
-      #
-      # The mono KDA kernel reads the SSM state pool as fp32; the band default
-      # above requests fp16, which `kimi_k3/mono/config.py` refuses outright.
-      ATOM_GDN_SSM_DTYPE=fp32
-      # The five projections mono loads as plain bf16 (`kimi_k3/mono/weights.py`:
-      # `_plain_bf16` on in_proj, f_b_proj, o_proj and the two shared-expert
-      # projections). Online ptpc_fp8 would quantize them and the bf16 load
-      # refuses. `conv_weight` needs no entry -- it goes through `_as_f32`, and
-      # `*self_attn.[qkv]_conv1d*` already covers it.
-      ONLINE_QUANT_CONFIG='{"global_quant_config":"ptpc_fp8","exclude_layer":["lm_head","model.embed_tokens","*self_attn.[qkv]_conv1d*","*block_sparse_moe.experts*","*block_sparse_moe.routed_expert_*","*vision_tower*","*mm_projector*","*self_attn.in_proj*","*self_attn.f_b_proj*","*self_attn.o_proj*","*shared_experts.gate_up_proj*","*shared_experts.down_proj*"]}'
     fi
     ;;
   8|12|14|16)
@@ -286,7 +284,6 @@ if [[ "${ENABLE_LMCACHE}" == "1" ]]; then
   export LMCACHE_NUMA_MODE="${LMCACHE_NUMA_MODE:-auto}"
   export ATOM_NUMA_BIND="${ATOM_NUMA_BIND:-1}"
   export ATOM_NUMA_NODE="${ATOM_NUMA_NODE:-0,0,0,0,1,1,1,1}"
-  export ATOM_AUTO_NUMA_BIND="${ATOM_AUTO_NUMA_BIND:-0}"
   export OFFLOAD_PROFILE="${OFFLOAD_PROFILE:-1}"
   export OFFLOAD_GPU_STAGING_CHUNKS="${OFFLOAD_GPU_STAGING_CHUNKS:-32}"
   ATOM_CMD+=(--kv-transfer-config '{"kv_connector":"lmcache_offload","kv_role":"offload"}')
@@ -348,9 +345,9 @@ the demand rung, which changes STATE pool occupancy and prefix reuse in the
 linear-attention layers — most visibly on the long-context AgentX trace,
 where prompts run to several hundred thousand tokens.
 
-`ATOM_AUTO_NUMA_BIND` (ATOM default `1`, recipe `0`) is the matching knob on
-the LMCache concurrencies: auto-binding is disabled so the explicit
-`ATOM_NUMA_NODE=0,0,0,0,1,1,1,1` mapping is what takes effect.
+On the LMCache concurrencies the recipe pins the explicit
+`ATOM_NUMA_NODE=0,0,0,0,1,1,1,1` mapping (by local GPU index), which takes
+precedence over the node ATOM detects from each GPU's PCI address.
 
 ### Use GPU prefix caching without LMCache
 

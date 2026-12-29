@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""CPU checks for V4.1 FP4 layout selection and cache compatibility."""
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""CPU checks for V4.1 FP4 layout selection and cache compatibility. The mono
+check's reference score weights: `gpu.test_v41_index_layout`."""
 
 import ast
 import pickle
@@ -45,23 +48,10 @@ def _geometry(layout, *, fp4=True, kv_dtype="bf16"):
     )
 
 
-@pytest.mark.parametrize(
-    "arch,backend,expected",
-    [
-        ("gfx950", "opus", "mfma"),
-        ("gfx950", "flydsl", "preshuffle"),
-        ("gfx1250", "opus", "natural"),
-    ],
-)
-def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
-    monkeypatch, arch, backend, expected
-):
-    # A multi-arch build override disagrees with the actual device. Neither
-    # startup nor later namespace construction may consult the build target.
-    monkeypatch.setenv("GPU_ARCHS", "gfx950;gfx1250")
-    monkeypatch.setenv("ATOM_V4_UNIFIED_MQA", backend)
+def _live_gpu(monkeypatch, arch):
+    """``arch`` is the GPU `Config` runs on, the only arch it can ask for: the
+    build target (`get_gfx`) is not there (`test_runtime_arch_rule`)."""
     chip = ModuleType("aiter.jit.utils.chip_info")
-    chip.get_gfx = Mock(side_effect=AssertionError("build target queried"))
     chip.get_gfx_runtime = Mock(return_value=arch)
     monkeypatch.setitem(sys.modules, chip.__name__, chip)
     monkeypatch.setattr(config_module, "get_generation_config", lambda _: None)
@@ -70,6 +60,11 @@ def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
         "QuantizationConfig",
         lambda *a, **kw: SimpleNamespace(exclude_layers=[]),
     )
+    return chip
+
+
+def _v41_fp4_config():
+    """The fixture checkpoint's `Config` asking for the FP4 index plane."""
     config = Config(
         model=str(ROOT / "tests/models/deepseek_v41/fixtures"),
         tensor_parallel_size=4,
@@ -81,9 +76,25 @@ def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
         compilation_config=CompilationConfig(level=0, use_cudagraph=False),
     )
     config.quant_config = None
+    return config
+
+
+@pytest.mark.parametrize(
+    "arch,backend,expected",
+    [
+        ("gfx950", "opus", "mfma"),
+        ("gfx950", "flydsl", "preshuffle"),
+        ("gfx1250", "opus", "natural"),
+    ],
+)
+def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
+    monkeypatch, arch, backend, expected
+):
+    monkeypatch.setenv("ATOM_V4_UNIFIED_MQA", backend)
+    chip = _live_gpu(monkeypatch, arch)
+    config = _v41_fp4_config()
     assert config.index_cache_layout == expected
     chip.get_gfx_runtime.assert_called_once()
-    chip.get_gfx.assert_not_called()
     cfg = SimpleNamespace(chunk_size=8192)
     scheduler_namespace = offcfg.build_page_namespace(config, cfg, 4)
     compile_hash = config.compute_hash()
@@ -103,6 +114,16 @@ def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
     worker.index_cache_layout = "natural" if expected != "natural" else "mfma"
     assert offcfg.build_page_namespace(worker, cfg, 4) != scheduler_namespace
     assert worker.compute_hash() != compile_hash
+
+
+@pytest.mark.parametrize("arch", ["gfx942", "gfx1250-strict"])
+def test_fp4_plane_refused_at_startup_without_an_fp4_index_path(monkeypatch, arch):
+    """V4.1 has no FP8 fallback for an FP4 plane it asked for: a GPU with no
+    FP4 index path (`NO_FP4_INDEX_ARCHS`) refuses it at startup, not in the
+    scorer's first build."""
+    _live_gpu(monkeypatch, arch)
+    with pytest.raises(ValueError, match=f"no FP4 index plane on {arch}"):
+        _v41_fp4_config()
 
 
 @pytest.mark.parametrize("kv_dtype", ["bf16", "fp8", "fp4"])
@@ -302,11 +323,13 @@ def test_pd_checks_physical_layout_before_writing(
         _block_head_major_runs=(),
         _per_block_bytes_list=[r.unit_bytes for r in src],
         _MAX_RDMA_ENTRIES_PER_BATCH=4096,
+        _MAX_RDMA_CHUNK_BYTES=2 * 1024 * 1024 * 1024 - 64 * 1024,
         _rdma_write=writes,
     )
-    connector._block_plan = types.MethodType(
-        mooncake_page_writer["_block_plan"], connector
-    )
+    for name in ("_block_plan", "_rdma_chunk_units", "_block_runs"):
+        setattr(
+            connector, name, types.MethodType(mooncake_page_writer[name], connector)
+        )
     request = {
         "consumer_block_base_addrs": [r.base_addr for r in dst],
         "consumer_block_bpb": [r.unit_bytes for r in dst],
@@ -327,26 +350,3 @@ def test_pd_checks_physical_layout_before_writing(
         writes.assert_not_called()
         for page, saved in zip(consumer.pages, before):
             torch.testing.assert_close(page.view, saved)
-
-
-@pytest.mark.parametrize("fp4", [False, True])
-def test_reference_score_weight_contract(fp4):
-    pytest.importorskip("aiter")
-    from atom.models.deepseek_v41.mono.check import check_index_score
-
-    original = torch.tensor([[0.125, -2.5, 0.0, 17.0]], dtype=torch.bfloat16)
-    scale = 1.0 / 64
-    folded = original.float() * scale
-    query, cache, step = object(), object(), object()
-    runner = SimpleNamespace(index_fp4=fp4, iw=folded, index_query=lambda: query)
-    indexer = SimpleNamespace(weights_scale=scale, score_quantized=Mock())
-    check_index_score(runner, indexer, cache, step)
-    args, kwargs = indexer.score_quantized.call_args
-    assert args[0] is query and args[2] is cache and args[3] is step
-    if fp4:
-        assert args[1].dtype == torch.bfloat16
-        torch.testing.assert_close(args[1], original, rtol=0, atol=0)
-        assert kwargs == {"weight_scale": scale}
-    else:
-        assert args[1] is folded
-        assert kwargs == {"weight_scale": 1.0}
