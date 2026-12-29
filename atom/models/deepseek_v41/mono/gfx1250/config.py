@@ -211,8 +211,7 @@ def keeps_gtt_over_nodes(atom_config) -> bool:
         and _abi.has_format(
             int(atom_config.tensor_parallel_size), atom_config.kv_cache_dtype == "fp4"
         )
-        # the step refuses an armed lossless draft (``gfx1250.refusal``); no drafter exists yet, so the switch stands in for
-        # it, and a group whose drafter then does not arm runs the step on userptr
+        # no drafter exists yet to say whether it arms: over nodes the step refuses by the switch (``gfx1250.refusal``)
         and not envs.ATOM_SPEC_LOSSLESS_SAMPLING
         and engram_refusal(atom_config) is None
         and cu_mask_refusal() is None

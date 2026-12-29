@@ -1746,6 +1746,26 @@ def test_a_deployment_without_the_engram_staging_is_refused(
     assert refused is None if why is None else why in refused
 
 
+@pytest.mark.parametrize(
+    "switch, spans, refused",
+    [("1", True, True), ("1", False, False), ("0", True, False)],
+)
+def test_over_nodes_the_lossless_switch_refuses_a_draft_that_did_not_arm(
+    monkeypatch, switch, spans, refused
+):
+    """The workers' host memory follows the switch there (``config.keeps_gtt_over_nodes``): served, the step would run on
+    userptr."""
+    from atom.models.deepseek_v41.mono import gfx1250
+
+    monkeypatch.setattr(gfx1250, "config_refusal", lambda cfg, dims: None)
+    for name in ("ATOM_ENGRAM_UVA", "ATOM_ENGRAM_OVERLAP"):
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", switch)
+    config = types.SimpleNamespace(load_dummy=None, is_multinode_tp=spans)
+    why = gfx1250.refusal(config, types.SimpleNamespace(lossless=None))
+    assert "lossless" in why if refused else why is None
+
+
 @pytest.fixture
 def numa(monkeypatch):
     """The opt-out on a balancing x86_64 host; ``run(policy)`` with the thread's memory policy, the syscalls recorded."""

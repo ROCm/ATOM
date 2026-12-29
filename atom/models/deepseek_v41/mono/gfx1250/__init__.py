@@ -41,7 +41,13 @@ def enabled() -> bool:
 def refusal(atom_config, drafter=None) -> str | None:
     """Why this deployment cannot run the single-launch step, or None."""
     why = config_refusal(atom_config, Dims)
-    if why is None and drafter is not None and drafter.lossless is not None:
+    # Over nodes the switch decides, whether or not the draft armed: the workers'
+    # host memory was chosen by it before a drafter existed
+    # (``config.keeps_gtt_over_nodes``).
+    lossless = (drafter is not None and drafter.lossless is not None) or (
+        envs.ATOM_SPEC_LOSSLESS_SAMPLING and atom_config.is_multinode_tp
+    )
+    if why is None and lossless:
         # The step drafts and verifies inside the kernel, without the q the
         # ratio verify of a step it does not serve would read.
         return "lossless speculative sampling (the kernel's draft publishes no q)"

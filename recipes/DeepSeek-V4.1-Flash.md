@@ -385,8 +385,9 @@ DSpark proposer of a served step
   256 workgroups resident, a CU mask: `HSA_CU_MASK`, `ROC_GLOBAL_CU_MASK` or
   `HIP_CU_MASK`) takes the native path too, and so does a server started with
   `ATOM_ENGRAM_UVA=0`, `ATOM_ENGRAM_OVERLAP=0` or dummy weights: the step looks
-  Engram up from its staging on the device. A KV format with no objects at the
-  TP (FP4 KV at TP8) takes it as well.
+  Engram up from its staging on the device. `ATOM_SPEC_LOSSLESS_SAMPLING=1` takes
+  it where the draft arms, and over two hosts wherever it is set. A KV format with
+  no objects at the TP (FP4 KV at TP8) takes it as well.
   These are decided at load (`V4.1 single-launch step off: <why>`). A refusal
   found later (the KV cache geometry, the Engram layout, Engram tables that
   could not be page-locked) stops the startup with an error; `ATOM_MONO_ENABLE=0` then serves the native path.

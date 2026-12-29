@@ -501,6 +501,12 @@ class RDMAWeightReceiverMixin:
             )
         return self._reload_refusal()
 
+    @property
+    def _engine_workers(self) -> int:
+        """This engine's workers as ModelRunner places devices: one per TP
+        shard that has a process, per prefill-context rank."""
+        return self.config.tp_world_size * self.config.prefill_context_parallel_size
+
     def _vote_with_engine_peers(self, *ballots: int) -> tuple[int, ...]:
         """A decision across this engine's workers, every one of which takes
         the stream.
@@ -509,9 +515,7 @@ class RDMAWeightReceiverMixin:
         engine's workers alone, DP being isolated per engine, and with DP and
         PP refused those workers are every receiver in the weight group.
         """
-        # The engine's workers as ModelRunner places devices: one per TP
-        # shard that has a process, per prefill-context rank.
-        workers = self.config.tp_world_size * self.config.prefill_context_parallel_size
+        workers = self._engine_workers
         if workers <= 1:
             return ballots
         world = get_world_group()
@@ -521,6 +525,39 @@ class RDMAWeightReceiverMixin:
                 f"{world.world_size} rank(s), the engine {workers} worker(s)"
             )
         return group_min_each(ballots, world.cpu_group)
+
+    def _warn_if_no_nic_takes_the_buffers(
+        self, master_addr: str, world_size: int, group_name: str
+    ) -> None:
+        """Before joining a weight group that reaches another node, or may.
+
+        The worker started before anyone knew of the group, and ROCr reads the
+        switch once per process: only a relaunch changes it. Not refused: RCCL
+        may still take another way between the nodes.
+        """
+        if (
+            os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") != "0"
+            or not rccl_may_use_rdma()
+        ):
+            return
+        # The other replicas' ranks: the join does not say where they are.
+        others = world_size - 1 - self._engine_workers
+        if not is_local_address(master_addr):
+            reach = f"has its trainer on another node ({master_addr})"
+        elif others > 0:
+            reach = f"has {others} rank(s) of other engines, perhaps on another node"
+        else:
+            return
+        logger.warning(
+            "%s: RDMA weight group %s %s, and this worker started with "
+            "HSA_USERPTR_FOR_PAGED_MEM=0: an RDMA NIC cannot register its pinned "
+            "memory, and the first weight stream that takes one between nodes "
+            "fails. For a group over nodes, relaunch ATOM with "
+            "HSA_USERPTR_FOR_PAGED_MEM=1; joining again does not help.",
+            self.label,
+            group_name,
+            reach,
+        )
 
     def init_rdma_weight_group(
         self,
@@ -595,25 +632,7 @@ class RDMAWeightReceiverMixin:
             )
             return False
 
-        # The worker started before anyone knew of this group, and ROCr reads the
-        # switch once per process: only a relaunch changes it. Not refused: RCCL
-        # may still take another way to the trainer.
-        if (
-            os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
-            and rccl_may_use_rdma()
-            and not is_local_address(master_addr)
-        ):
-            logger.warning(
-                "%s: RDMA weight group %s has its trainer on another node (%s), and "
-                "this worker started with HSA_USERPTR_FOR_PAGED_MEM=0: an RDMA NIC "
-                "cannot register its pinned memory, and the first weight stream "
-                "over one fails. Relaunch ATOM with HSA_USERPTR_FOR_PAGED_MEM=1; "
-                "joining again does not help.",
-                self.label,
-                group_name,
-                master_addr,
-            )
-
+        self._warn_if_no_nic_takes_the_buffers(master_addr, int(world_size), group_name)
         timeout = timedelta(seconds=int(timeout_s))
         with _aborted_not_ended_on_timeout():
             group = dist_utils.stateless_init_torch_distributed_process_group(
