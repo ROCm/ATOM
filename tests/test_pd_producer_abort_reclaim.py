@@ -742,7 +742,9 @@ def _served_by(pp, monkeypatch, seq):
 
 def test_pp_every_stage_serves_a_source_it_holds(pp, monkeypatch):
     seq = pp.finish_prefill()
-    assert not pp.stage1._unpulled.idle_since  # stage 0 alone keeps the clock
+    # Stage 0 alone keeps the clock and looks a source up by its request.
+    assert not pp.stage1._unpulled.idle_since
+    assert not pp.stage1._unpulled.source_of
     assert _served_by(pp, monkeypatch, seq) == [0, 1]
 
 
@@ -940,6 +942,25 @@ def test_pp_a_reissued_id_is_reclaimed_like_a_new_one(pp, monkeypatch, how):
     pp.assert_forgotten()
 
 
+def test_pp_freeing_an_earlier_source_keeps_a_later_one_abortable(pp):
+    """A later source of the same request is saved while the earlier one is
+    still held. Freeing the earlier one leaves the later one's reverse map,
+    so an abort naming the request retires the later source at once."""
+    seq = pp.finish_prefill()
+    later = copy.deepcopy(pp.metas[-1])
+    ((req_id, meta),) = later.reqs_to_save.items()
+    assert req_id == seq.id
+    meta.transfer_id = pp.mc._source_transfer_id(seq.id)
+    for stage in (pp.worker, pp.stage1):
+        stage.start_load_kv(later)
+    pp.worker._record_release(pp.tid(seq), 1)  # the earlier source is freed
+    assert pp.worker.get_finished().finished_sending == {seq.id}
+    assert meta.transfer_id in pp.stage1._unpulled.held
+    pp.worker._abort_unpulled_sends([seq.id])
+    assert pp.worker.get_finished().finished_sending == {seq.id}
+    pp.assert_forgotten()
+
+
 def test_p_gives_each_pp_source_a_transfer_id_of_its_own(pp):
     seq = pp.finish_prefill()
     assert pp.tid(seq) != seq.id
@@ -1071,11 +1092,45 @@ def test_pp_a_lost_answer_is_repeated_by_the_next_retire_request(pp, monkeypatch
     _fail_once(pp, monkeypatch, pp.stage1, mc.MSG_SOURCE_RETIRED)
     pp.advance(TIMEOUT_S)
     pp.poll()
-    pp.stage1._unpulled.outbox.clear()  # lost for good
+    pp.assert_held(seq)
+    assert not pp.stage1._unpulled.outbox  # the answer is not kept to resend
     pp.advance(mc.PP_RETIRE_ASK_INTERVAL_S)
     pp.poll()
     pp.poll()
     pp.assert_reclaimed(seq)
+
+
+def test_pp_a_lost_retire_ask_is_asked_again(pp, monkeypatch):
+    seq = pp.finish_prefill()
+    failed = _fail_once(pp, monkeypatch, pp.worker, mc.MSG_RETIRE_SOURCE, True)
+    pp.advance(TIMEOUT_S)
+    pp.poll()
+    assert failed
+    pp.assert_held(seq)
+    assert not pp.worker._unpulled.outbox  # the ask is not kept to resend
+    pp.advance(mc.PP_RETIRE_ASK_INTERVAL_S)
+    pp.poll()
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    pp.assert_forgotten()
+
+
+def test_pp_a_release_after_an_abort_during_a_write_forgets_the_abort(pp, monkeypatch):
+    """The abort reaches stage 0 while a write runs, so the sweep leaves the
+    source; decode's release then frees it, and the abort goes with it."""
+    seq = pp.finish_prefill()
+
+    def write(request_data, transfer_id):
+        assert pp.sched.abort_request(seq.id) is True
+        pp.dispatch()
+        assert pp.tid(seq) in pp.worker._unpulled.abort_requested
+        pp.worker._record_release(pp.tid(seq), 1)
+
+    monkeypatch.setattr(pp.worker, "_serve_transfer", write, raising=False)
+    pp.worker._execute_transfer(pp.write_request(seq))
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    pp.assert_forgotten()
 
 
 def test_pp_a_lost_release_notice_is_sent_again(pp, monkeypatch):

@@ -927,6 +927,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
         # Claim iff we will send: the same `do_remote_decode` gate that fills
         # `_reqs_need_save`.
+        source_transfer_id = seq.id
         if self.is_producer and (getattr(seq, "kv_transfer_params", None) or {}).get(
             "do_remote_decode"
         ):
@@ -934,7 +935,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             if self.pp_size > 1:
                 # Its own transfer id: a PP stage keys the source by it, and
                 # sequence ids are reissued.
-                seq.kv_transfer_params["transfer_id"] = self._source_transfer_id(seq.id)
+                source_transfer_id = self._source_transfer_id(seq.id)
+                seq.kv_transfer_params["transfer_id"] = source_transfer_id
             # A non-chunked source is published only after prefill finishes.
             # Allocation may dispatch Store loads before the P forward; caching
             # those addresses then would leave them in the worker after an
@@ -970,13 +972,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "tp_size": self.tp_size,
             "dp_rank": self.dp_rank,
             "hash_block_size": self.hash_block_size,
-            "transfer_id": (
-                (getattr(seq, "kv_transfer_params", None) or {}).get(
-                    "transfer_id", seq.id
-                )
-                if self.is_producer and self.pp_size > 1
-                else seq.id
-            ),
+            "transfer_id": source_transfer_id,
             "first_token_id": first_token_id,
             "draft_token_ids": draft_token_ids,
             "local_slot_index": final_state_slot,
@@ -1389,8 +1385,8 @@ class _UnpulledSends:
     # `RETIRED_SEND_REFUSE_S`.
     retired: OrderedDict[TransferId, float] = field(default_factory=OrderedDict)
     # PP: the sources this stage may write (`_await_release`), each with its
-    # request (for the ready event and the report), and the reverse map (for
-    # the scheduler's abort, which names requests).
+    # request (for the ready event and the report), and on stage 0 the reverse
+    # map (for the scheduler's abort, which names requests).
     held: set[TransferId] = field(default_factory=set)
     owner: dict[TransferId, ReqId] = field(default_factory=dict)
     source_of: dict[ReqId, TransferId] = field(default_factory=dict)
@@ -2502,8 +2498,9 @@ class MooncakeConnector(KVConnectorBase):
                     continue
                 state.held.add(transfer_id)
                 state.owner[transfer_id] = req_id
-                state.source_of[req_id] = transfer_id
                 if self.pp_rank == 0:
+                    # Only stage 0's abort looks a source up by its request.
+                    state.source_of[req_id] = transfer_id
                     state.idle_since[transfer_id] = now
                     state.oldest = min(state.oldest, now)
             # A write request that came ahead of its save waits for it.
@@ -2615,13 +2612,16 @@ class MooncakeConnector(KVConnectorBase):
         caller holds ``_completed_prefills_lock``, under which it also checked
         the source was still held or retiring, so each source is freed once."""
         state = self._unpulled
+        # Every source stage 0 holds or retires got its owner in
+        # `_await_release`: a missing one is a bug, so it raises here.
+        req_id = state.owner[transfer_id]
         state.let_go(transfer_id)
         state.retiring.pop(transfer_id, None)
         state.idle_since.pop(transfer_id, None)
         state.abort_requested.discard(transfer_id)
         self._release_count.pop(transfer_id, None)
-        req_id = state.forget_owner(transfer_id)
-        return transfer_id if req_id is None else req_id
+        state.forget_owner(transfer_id)
+        return req_id
 
     def _report_pp_source_freed(self, transfer_id: TransferId, req_id: ReqId) -> None:
         """Report a freed PP source's request as sent; drop its event and count."""
@@ -2895,7 +2895,7 @@ class MooncakeConnector(KVConnectorBase):
                     # save would outlive a transfer that finished before it came.
                     # Every stage holds the source from here until stage 0
                     # frees it; stage 0 also clocks it for the sweep.
-                    self._await_release({meta.transfer_id or req_id: req_id})
+                    self._await_release({meta.transfer_id: req_id})
                     continue
                 self.cache_saved_prefills(
                     {
