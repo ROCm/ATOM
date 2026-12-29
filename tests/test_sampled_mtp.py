@@ -170,13 +170,8 @@ def batch(temps, top_k=-1, top_p=1.0, first_id=100):
 def stage(p, b, *, drafts=True, verifies=False, running_bs=None):
     """`DSparkLossless.stage` and the upload of all it staged."""
     bs, lossless = len(b.req_ids), p.lossless
-    lossless.staging.stage(
-        b,
-        bs,
-        drafts_verifiable=drafts,
-        verifies=verifies,
-        running_bs=running_bs or bs,
-    )
+    flags = {"drafts_verifiable": drafts, "verifies": verifies}
+    lossless.staging.stage(b, bs, running_bs=running_bs or bs, **flags)
     for name in ("seed", "q_row_base", "verify_q_row_base"):
         buf = getattr(lossless, name)
         buf.gpu.copy_(torch.from_numpy(buf.np))
@@ -186,8 +181,7 @@ def stage(p, b, *, drafts=True, verifies=False, running_bs=None):
 
 
 def propose(m, monkeypatch, p, b, running_bs=None, *, drafts=True):
-    bs = len(b.req_ids)
-    running_bs = running_bs or bs
+    bs, running_bs = len(b.req_ids), running_bs or len(b.req_ids)
     if p.lossless is not None:
         stage(p, b, drafts=drafts, running_bs=running_bs)
     context = SimpleNamespace(
