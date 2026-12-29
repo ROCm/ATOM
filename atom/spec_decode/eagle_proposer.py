@@ -765,15 +765,13 @@ class EagleProposer(Drafter):
 
         # Mid-steps run padded and may replay; step 0 does neither, so it is
         # labelled as the plain batch it is.
-        step0_label = f"bs={scheduled_bs}"
+        label, labelled = f"bs={scheduled_bs}", None
         try:
             for i in range(self.mtp_k):
                 step_pass, step_head = self._step_choice(i)
-                label = (
-                    step_pass.label(scheduled_bs, running_bs)
-                    if i and step_pass is not None
-                    else step0_label
-                )
+                if i and step_pass is not labelled:  # once for a pass steps share
+                    label = step_pass.label(scheduled_bs, running_bs)
+                    labelled = step_pass
                 # `tok` is this step's real row count, NOT `scheduled_bs`: step 0
                 # runs the target's whole token stream (a prefill chunk, or
                 # scheduled_bs*(mtp_k+1) on decode) and only steps 1+ run one row
