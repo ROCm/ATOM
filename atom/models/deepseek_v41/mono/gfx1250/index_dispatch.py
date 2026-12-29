@@ -53,6 +53,10 @@ def refusal(atom_config) -> str | None:
         return "sharded decode context"
     if int(getattr(atom_config, "max_model_len", 0) or 0) > 1048576:
         return "index selection tree exceeds 1M keys"
+    # With the whole-step switch off, a weight-cache session can reload
+    # parameters in place. It cannot refresh our unshuffled projection.
+    if getattr(atom_config, "weight_cache_session", None) is not None:
+        return "reloadable weight cache"
     if _takes_weight_updates(atom_config):
         return "live weight updates"
     return first_refusal(resident_grid_refusals(atom_config))

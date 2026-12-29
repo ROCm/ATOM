@@ -341,6 +341,9 @@ def test_dep_rank_local_decode(monkeypatch, world):
     for name in ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK"):
         monkeypatch.delenv(name, raising=False)
     assert dispatch.refusal(config) is None
+    config.weight_cache_session = {}
+    assert dispatch.refusal(config) == "reloadable weight cache"
+    config.weight_cache_session = None
     config.decode_context_parallel_size = 2
     assert dispatch.refusal(config) == "sharded decode context"
     config.decode_context_parallel_size = 1
