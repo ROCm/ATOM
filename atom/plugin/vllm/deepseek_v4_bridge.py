@@ -23,6 +23,7 @@ from atom.model_ops.attentions.pool_layout.v4_pool_geometry import (
     visible_csa,
     visible_hca,
 )
+from atom.plugin.deepseek_v4_state_slots import reset_state_slots
 from atom.plugin.vllm.state_slot_allocator import (
     SharedSlotLookup as _V4SharedSlotLookup,
 )
@@ -1383,50 +1384,11 @@ def reset_deepseek_v4_state_slots(model, slots) -> None:
     chunks while still guaranteeing a brand-new request (or a slot left dirty by
     a finished request or a profiling forward) starts from clean state.
     """
-    if not slots:
-        return
-    layers = getattr(getattr(model, "model", None), "layers", [])
-    if not layers:
-        return
+    layers = getattr(getattr(model, "model", None), "layers", ())
+    attns = [block.attn for block in layers]
     # Modules of another model (the MTP draft) bound into these same slots.
-    attns = [getattr(block, "attn", None) for block in layers]
-    attns += list(getattr(model, "_atom_v4_slot_sharers", ()))
-    device = None
-    for attn in attns:
-        swa = getattr(attn, "swa_kv", None)
-        if isinstance(swa, torch.Tensor):
-            device = swa.device
-            break
-    if device is None:
-        return
-    physical_slots = sorted(int(s) for s in slots)
-    idx = torch.as_tensor(physical_slots, dtype=torch.long, device=device)
-    for attn in attns:
-        if attn is None:
-            continue
-        swa = getattr(attn, "swa_plane", None)
-        window = getattr(attn, "swa_window", None)
-        if isinstance(swa, torch.Tensor) and window is not None:
-            rows = [
-                window.index(slot, pos)
-                for slot in physical_slots
-                for pos in range(window.ring_slots)
-            ]
-            row_idx = torch.as_tensor(rows, dtype=torch.long, device=device)
-            swa[row_idx] = 0
-            swa_rope = getattr(attn, "swa_plane_rope", None)
-            if isinstance(swa_rope, torch.Tensor):
-                swa_rope[row_idx] = 0
-        for compressor in (
-            getattr(attn, "compressor", None),
-            getattr(getattr(attn, "indexer", None), "compressor", None),
-        ):
-            if compressor is None:
-                continue
-            if isinstance(getattr(compressor, "kv_state", None), torch.Tensor):
-                compressor.kv_state[idx] = 0
-            if isinstance(getattr(compressor, "score_state", None), torch.Tensor):
-                compressor.score_state[idx] = float("-inf")
+    attns += getattr(model, "_atom_v4_slot_sharers", ())
+    reset_state_slots(attns, slots)
 
 
 def _infer_atom_attn_state(common_attn_metadata, num_spec_tokens: int = 0):

@@ -17,6 +17,7 @@ from atom.model_ops.attentions.pool_layout.v4_pool_geometry import (
     visible_csa,
     visible_hca,
 )
+from atom.plugin.deepseek_v4_state_slots import reset_state_slots
 from atom.plugin.sglang.runtime.context import is_draft_extend_mode
 
 ATOM_DEEPSEEK_V4_BLOCK_SIZE = 128
@@ -2686,25 +2687,4 @@ def maybe_get_proxy_pool_from_sglang_backend():
 
 def reset_deepseek_v4_state_slots(model, slots) -> None:
     """Clear SWA and compressor state for newly assigned fresh-prefill slots."""
-    if not slots:
-        return
-    idx = None
-    for block in _iter_deepseek_v4_cache_blocks(model):
-        attn = getattr(block, "attn", None)
-        swa = getattr(attn, "swa_kv", None)
-        if isinstance(swa, torch.Tensor):
-            if idx is None:
-                idx = torch.as_tensor(
-                    sorted(slots), dtype=torch.long, device=swa.device
-                )
-            swa[idx] = 0
-        for compressor in (
-            getattr(attn, "compressor", None),
-            getattr(getattr(attn, "indexer", None), "compressor", None),
-        ):
-            if compressor is None or idx is None:
-                continue
-            if isinstance(getattr(compressor, "kv_state", None), torch.Tensor):
-                compressor.kv_state[idx] = 0
-            if isinstance(getattr(compressor, "score_state", None), torch.Tensor):
-                compressor.score_state[idx] = float("-inf")
+    reset_state_slots((b.attn for b in _iter_deepseek_v4_cache_blocks(model)), slots)
