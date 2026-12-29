@@ -73,6 +73,10 @@ from atom.models.muse_spark.math_ops import (
     post_expert_combine,
     residual_gate_coeffs,
 )
+from atom.models.muse_spark.router_preproj import (
+    MERGED_MAX_ROWS,
+    muse_router_preproj_op,
+)
 from atom.models.muse_spark.slots import (
     has_native_slot_rows_ep,
     has_native_slots,
@@ -711,6 +715,42 @@ class MuseSparkMoE(nn.Module):
             quant_config=atom_config.quant_config,
             prefix=f"{prefix}.post_expert_proj",
         )
+        # [pre_expert_proj; router high; router low], set by post_load when the
+        # router and pre_expert_proj run as one op (`muse_spark/router_preproj.py`).
+        self.register_buffer("router_preproj_weight", None, persistent=False)
+
+    def post_load(self) -> None:
+        """Hold ``pre_expert_proj`` and the split router weight as one tensor.
+
+        Runs after every child's weight processing (the router's rows already
+        in the static placement's order). Both originals become views of the
+        merged weight, so it costs no memory."""
+        pre = self.pre_expert_proj
+        gate = self.gate
+        if (
+            os.environ.get("ATOM_MUSE_MERGED_ROUTER_PREPROJ", "1") != "1"
+            or not (self.use_muse_flydsl and self.use_aiter_routing)
+            or gate.split_weight is None
+            or pre.bias is not None
+            or pre.weight.dtype != torch.bfloat16
+            or pre.weight.shape != (self.expert_dim, gate.split_weight.shape[1])
+            or getattr(pre, "quant_type", QuantType.per_Token).value
+            != QuantType.No.value
+        ):
+            return
+        merged = torch.cat((pre.weight.data, gate.split_weight), dim=0)
+        pre.weight.data = merged[: self.expert_dim]
+        gate.split_weight = merged[self.expert_dim :]
+        self.router_preproj_weight = merged
+        if not getattr(MuseSparkMoE, "_logged_router_preproj", False):
+            MuseSparkMoE._logged_router_preproj = True
+            logger.info(
+                "Muse MoE router + pre_expert_proj merged: weight %s, one GEMM up "
+                "to %d rows",
+                tuple(merged.shape),
+                MERGED_MAX_ROWS,
+            )
+
     def _ep_slots_kind(self, method) -> str:
         """Which EP expert call takes the top-k ids directly, or "" for none.
 
@@ -816,21 +856,37 @@ class MuseSparkMoE(nn.Module):
 
     def _forward_gfx1250(self, x: torch.Tensor) -> torch.Tensor:
         tokens = x.shape[0]
-        scores, ids = self._route(x)
-        h = self.pre_expert_proj(x)
         if (
-            self.use_muse_flydsl
-            and h.is_cuda
-            and h.shape[0] != 0
-            and h.dtype == x.dtype == torch.bfloat16
+            self.router_preproj_weight is not None
+            and x.dtype == torch.bfloat16
+            and tokens != 0
         ):
-            from aiter import rms_norm
-
-            h = rms_norm(
-                h, self.pre_expert_norm.effective_weight, self.pre_expert_norm.eps
+            h, scores, ids = muse_router_preproj_op(
+                x,
+                self.router_preproj_weight,
+                self.gate.e_score_correction_bias,
+                self.pre_expert_norm.effective_weight,
+                self.pre_expert_norm.eps,
+                self.top_k,
+                self.multiplier,
+                self.route_scale,
             )
         else:
-            h = self.pre_expert_norm(h).to(x.dtype)
+            scores, ids = self._route(x)
+            h = self.pre_expert_proj(x)
+            if (
+                self.use_muse_flydsl
+                and h.is_cuda
+                and h.shape[0] != 0
+                and h.dtype == x.dtype == torch.bfloat16
+            ):
+                from aiter import rms_norm
+
+                h = rms_norm(
+                    h, self.pre_expert_norm.effective_weight, self.pre_expert_norm.eps
+                )
+            else:
+                h = self.pre_expert_norm(h).to(x.dtype)
         ex = self.experts
         if self.ep_slots == "mxfp4-rows" and h.dtype == torch.bfloat16:
             out = muse_native_slots_ep_combine(
