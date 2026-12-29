@@ -271,8 +271,8 @@ def test_a_dummy_run_keeps_the_base_order_and_returns_its_output():
 
 
 def test_a_step_serving_its_own_drafts_keeps_the_base_order():
-    """A served step's drafts bypass `prepare_draft_ids`, so nothing is queued
-    for the next step's early output: it returns its output as before."""
+    """Drafts a step override serves are not the drafter's own, so the early
+    send does not apply: the step returns its output as before."""
     sent, log = [], []
     runner = _runner(log, sink=sent.append)
     runner._served = SimpleNamespace(
@@ -470,6 +470,16 @@ def test_the_tp_only_deferred_drafter_shape_has_no_blocker():
                 )
             },
             "DP",
+        ),
+        (
+            {
+                "config": SimpleNamespace(
+                    kv_transfer_config={},
+                    parallel_config=SimpleNamespace(data_parallel_size=1),
+                    enable_rapidserve=True,
+                )
+            },
+            "RapidServe",
         ),
     ],
 )

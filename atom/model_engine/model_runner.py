@@ -4670,10 +4670,14 @@ class ModelRunner:
                 if (
                     self._early_output_sink is not None
                     and constraints is None
+                    # the runner keeps its structured-output manager from the
+                    # first structured-output request on, so after one such
+                    # request every later step keeps the base order
                     and self.structured_output is None
                     and not need_logprobs
                     and not getattr(batch, "is_dummy_run", False)
-                    # a served step's own drafts bypass `prepare_draft_ids`
+                    # drafts a step override serves are not the drafter's
+                    # own, so the early send does not apply to them
                     and getattr(self._served, "served_draft_ids", None) is None
                 ):
                     # Early output: everything this step returns (the previous
@@ -4777,7 +4781,10 @@ class ModelRunner:
         `_early_output_sink` before the step's draft launch, or None when it
         may: deferred output with a drafter that proposes, on a TP-only rank
         (no PP, PCP or DP), no DSpark verify scheduler (its ell is read after
-        propose), no KV transfer."""
+        propose), no KV transfer, no RapidServe (its decode engine frees a
+        finished request's blocks on the reply and hands them to the prefill
+        process, which an early reply would do before the step's draft pass
+        that still writes their draft KV)."""
         processor = self.tokenID_processor
         drafter = getattr(self, "drafter", None)
         checks = (
@@ -4791,6 +4798,7 @@ class ModelRunner:
                 not (getattr(self.config, "kv_transfer_config", None) or {}),
                 "KV transfer",
             ),
+            (not getattr(self.config, "enable_rapidserve", False), "RapidServe"),
             (get_pp_group().world_size == 1, "PP group"),
             (get_pcp_world_size() == 1, "PCP"),
             (self.config.parallel_config.data_parallel_size <= 1, "DP"),
