@@ -366,3 +366,19 @@ def test_a_stage_picks_the_graph_slot_on_the_steps_that_replay(tokens, mixed, du
         )
     assert replays == (tokens in (100, 512) and not mixed and not dummy)
     assert mode.prefill_token_graph == replays
+
+
+def test_the_graph_slot_is_gated_on_its_uploads_alone():
+    """The prefill graphs' slot records no end-of-forward event: its reuse waits
+    for its staging H2D alone, as a one-slot ring does, so back-to-back replays
+    launch ahead like eager forwards."""
+    recorded = []
+    events = [SimpleNamespace(record=lambda i=i: recorded.append(i)) for i in range(3)]
+    record = _function("_record_forward_vars_event")
+    for idx in (0, 2, 1, 2):
+        record(
+            SimpleNamespace(
+                _fv_ring=[{}] * 3, _fv_slot_events=events, _pp_graph_slot=2, _fv_idx=idx
+            )
+        )
+    assert recorded == [0, 1]

@@ -2096,9 +2096,6 @@ class ModelRunner:
         # graphs are recorded on and every replay stages into, as their segments
         # read its buffers (`batch_info`'s row count, ...) where they were
         # recorded; eager forwards take the others in turn, two at least.
-        # shortcut: one such slot, so a replay stages only once the replay before
-        # it has run; record a second set on a second slot if back-to-back small
-        # passes show that wait.
         slots = pp_size
         self._fv_turns = pp_size
         if envs.ATOM_PP_PREFILL_GRAPHS:
@@ -2326,8 +2323,12 @@ class ModelRunner:
         """Mark the current slot's forward as done on the GPU stream. Paired
         with the owner wait in ``_gate_staging_reuse``. Called at the end of
         every forward, including DP-sync dummies. No-op when the ring has a
-        single slot."""
-        if len(self._fv_ring) == 1:
+        single slot, and on the prefill graphs' slot: like a single slot, its
+        reuse waits for its staging H2D alone (its owner's `finish` records the
+        event), as the next replay's uploads and kernels follow this one's in
+        stream order; waiting for the whole forward kept back-to-back replays
+        from launching ahead."""
+        if len(self._fv_ring) == 1 or self._fv_idx == self._pp_graph_slot:
             return
         try:
             self._fv_slot_events[self._fv_idx].record()
