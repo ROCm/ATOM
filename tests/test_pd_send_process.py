@@ -154,13 +154,15 @@ SLOT_STATE = (
 )  # fmt: skip
 
 
-def created_state(h, monkeypatch):
+def created_state(h, monkeypatch, **transfer_config):
     """The state `start` takes from a stage the factory built at the harness's PP
-    placement, over its pages; a key the stage lacks raises."""
+    placement, over its pages, with ``transfer_config`` added to its
+    ``kv_transfer_config``; a key the stage lacks raises."""
     executor, context = mc.ThreadPoolExecutor, mc.zmq.Context
     config = minimax_config(
         h.pp_rank, len(h.partition), h.c.num_hidden_layers, h.c.block_size
     )
+    config.kv_transfer_config.update(transfer_config)
     stage, _ = stage_connector(monkeypatch, send_process=True, config=config)
     monkeypatch.setattr(mc, "ThreadPoolExecutor", executor)
     monkeypatch.setattr(mc.zmq, "Context", context)
@@ -336,6 +338,16 @@ def test_child_sends_the_same_bytes_readys_and_write_done(
     assert child["done"] == [write_done(stage[0], True, landed)]
     assert bool(child["ready"]) == offer
     assert_same(child, inproc)
+
+
+@pytest.mark.parametrize("child", [False, True])
+@pytest.mark.parametrize("fault", [None, "deadline_first", "rdma"])
+def test_a_transfer_says_whether_its_write_completed(child, fault, monkeypatch):
+    # The send process's listener gives a source back on a failed write as the
+    # stage's does, so its transfer has to pass the stage's answer on.
+    h = Harness(SINGLE, 1)
+    prepare(h, monkeypatch, child=child, fault=fault)
+    assert (h.c._execute_transfer(h.req) is True) == (fault is None)
 
 
 @pytest.mark.parametrize("stage", [SINGLE, LAST])
@@ -732,6 +744,28 @@ def test_create_refuses_views_but_one_per_block_region(views, monkeypatch):
     }[views]
     with pytest.raises(RuntimeError, match="one view per block region"):
         sp._connector_class().create(created_state(h, monkeypatch), given, print)
+
+
+@pytest.mark.parametrize("configured", [0, 1800])
+def test_a_producer_stage_reads_its_unpulled_source_timeout_from_its_config(
+    configured, monkeypatch
+):
+    config = minimax_config()
+    config.kv_transfer_config["unpulled_source_timeout_s"] = configured
+    stage, _ = stage_connector(monkeypatch, send_process=False, config=config)
+    assert stage._unpulled_source_timeout_s == configured
+
+
+@pytest.mark.parametrize("configured", [0, 1800])
+def test_the_send_process_waits_the_unpulled_source_timeout_of_its_stage(
+    configured, monkeypatch
+):
+    # The send process runs the listener that gives sources back: on the class
+    # default it would give back after 300 s what its stage was told to keep.
+    h = Harness(LAST, 0)
+    state = created_state(h, monkeypatch, unpulled_source_timeout_s=configured)
+    child = sp._connector_class().create(state, dict(enumerate(h.src_views)), print)
+    assert child._unpulled_source_timeout_s == configured
 
 
 def test_serve_registers_staging_only_and_warms_each_cut_before_listening(
