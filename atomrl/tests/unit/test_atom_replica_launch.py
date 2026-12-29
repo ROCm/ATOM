@@ -117,6 +117,19 @@ def test_atom_replica_all_gather_env(
     assert os.environ.get(name) == env_ag
 
 
+@pytest.mark.parametrize("error", [OSError, ValueError, KeyError])
+def test_unreadable_model_config_keeps_the_engines_own_gdn_dtype(monkeypatch, error):
+    import transformers
+
+    def broken(*args, **kwargs):
+        raise error("no such config")
+
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", broken)
+    mgr = object.__new__(ATOMReplicaManager)
+    mgr.model_name = "some/model"
+    assert mgr._gdn_state_overrides() == {}
+
+
 @pytest.mark.parametrize(
     ("model_type", "declared", "expected"),
     [

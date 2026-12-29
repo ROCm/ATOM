@@ -1742,9 +1742,19 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         different recurrence than the one training uses. Plain serving is not
         affected.
         """
-        from transformers import AutoConfig
+        try:
+            from transformers import AutoConfig
 
-        config = AutoConfig.from_pretrained(self.model_name, trust_remote_code=True)
+            config = AutoConfig.from_pretrained(self.model_name, trust_remote_code=True)
+        except (ImportError, KeyError, OSError, ValueError) as exc:
+            # Not every model ATOM serves loads through AutoConfig, and the path may
+            # not be visible on the driver; those just keep the engine's own dtype.
+            logger.warning(
+                "ATOMReplicaManager: cannot read %s's config for GDN state dtype: %s",
+                self.model_name,
+                exc,
+            )
+            return {}
         text = getattr(config, "text_config", config)
         declared = str(getattr(text, "mamba_ssm_dtype", None)).removeprefix("torch.")
         if (

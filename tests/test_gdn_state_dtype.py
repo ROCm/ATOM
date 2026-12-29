@@ -7,9 +7,21 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
-gdn_attn = pytest.importorskip("atom.model_ops.attentions.gdn_attn")
-GDNStateMixin = gdn_attn.GDNStateMixin
+gdn_attn = None
+GDNStateMixin = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def gdn_module():
+    """The GDN module under the AITER stand-ins in the CPU job; a GPU host
+    keeps the real kernels."""
+    global gdn_attn, GDNStateMixin
+    with atom_without_aiter() as load:
+        gdn_attn = load("atom.model_ops.attentions.gdn_attn")
+        GDNStateMixin = gdn_attn.GDNStateMixin
+        yield
 
 
 def _builder(model_type="qwen3_5_text", declared=None, overrides=None):
