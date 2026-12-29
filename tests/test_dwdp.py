@@ -333,6 +333,7 @@ def test_expandable_segments_are_refused(monkeypatch, name):
     "conf,expandable",
     [
         ("expandable_segments:True", True),
+        # ATOM's own leniency: torch takes the spaces but fails on "true".
         ("max_split_size_mb:512, expandable_segments : true", True),
         ("expandable_segments:False", False),
         ("max_split_size_mb:512", False),
@@ -349,6 +350,65 @@ def test_the_allocator_setting_is_read_as_torch_parses_it(
     for name in ALLOC_CONF_ENVS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PYTORCH_ALLOC_CONF", conf)
+    assert expandable_segments() is expandable
+
+
+@pytest.mark.parametrize(
+    "env,expandable",
+    [
+        # torch parses only the first name set: CUDA, then HIP, then the
+        # generic one, on ROCm too.
+        (
+            {
+                "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512",
+                "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+            },
+            False,
+        ),
+        (
+            {
+                "PYTORCH_HIP_ALLOC_CONF": "expandable_segments:True",
+                "PYTORCH_ALLOC_CONF": "expandable_segments:False",
+            },
+            True,
+        ),
+        (
+            {
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
+                "PYTORCH_HIP_ALLOC_CONF": "expandable_segments:True",
+            },
+            False,
+        ),
+        # A name set to nothing is still the first one set.
+        (
+            {
+                "PYTORCH_CUDA_ALLOC_CONF": "",
+                "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+            },
+            False,
+        ),
+        # In it, the last option wins.
+        (
+            {
+                "PYTORCH_ALLOC_CONF": "expandable_segments:True,expandable_segments:False"
+            },
+            False,
+        ),
+        (
+            {
+                "PYTORCH_ALLOC_CONF": "expandable_segments:False,expandable_segments:True"
+            },
+            True,
+        ),
+    ],
+)
+def test_only_the_setting_torch_parses_counts(monkeypatch, env, expandable):
+    from atom.process_env import ALLOC_CONF_ENVS, expandable_segments
+
+    for name in ALLOC_CONF_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    for name, conf in env.items():
+        monkeypatch.setenv(name, conf)
     assert expandable_segments() is expandable
 
 

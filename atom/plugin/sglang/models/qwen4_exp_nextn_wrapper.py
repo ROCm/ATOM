@@ -29,6 +29,7 @@ from atom.plugin.sglang.models.qwen4_exp import (
     _lm_positions_for_runtime,
     _sequence_positions,
     flatten_qwen4_exp_hc,
+    qwen4_exp_logits_head,
     reshape_qwen4_exp_hc,
 )
 from atom.plugin.sglang.qwen4_exp_bridge import qwen4_exp_metadata_from_forward_batch
@@ -235,7 +236,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         return self.logits_processor(
             input_ids,
             mixed,
-            self.lm_head,
+            qwen4_exp_logits_head(self.lm_head, self.logits_processor, forward_batch),
             forward_batch,
             hidden_states_before_norm=flat,
         )

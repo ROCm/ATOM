@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 from functools import cache
 from typing import TYPE_CHECKING
@@ -7,7 +8,7 @@ from typing import TYPE_CHECKING
 import aiter
 import torch
 from aiter import fused_qk_norm_rope_cache_quant_shuffle
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.mha import _flash_attn_varlen_forward
 from aiter.ops.triton.fused_kv_cache import fused_qk_rope_reshape_and_cache
 from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
@@ -43,7 +44,7 @@ def use_pa_decode_bf16_asm() -> bool:
     return (
         envs.ATOM_USE_UNIFIED_ATTN
         and not envs.ATOM_FORCE_ATTN_TRITON
-        and get_gfx() == "gfx1250"
+        and get_gfx_runtime() == "gfx1250"
     )
 
 
@@ -158,7 +159,7 @@ class PagedAttentionImpl(nn.Module):
         attn_metadata = fwd_ctx.attn_metadata
         if attn_metadata is None:
             return False
-        if get_gfx() != "gfx1250":
+        if get_gfx_runtime() != "gfx1250":
             return False
         if self.head_dim != 64:
             return False
@@ -930,7 +931,7 @@ class PagedAttentionImpl(nn.Module):
         # causal mask handles sq < sk through cu_seqlens_q / cu_seqlens_k.
         return (
             envs.ATOM_AITER_FP8_PREFILL_ATTN
-            and get_gfx() == "gfx950"
+            and get_gfx_runtime() == "gfx950"
             and self.head_dim == 256
             and self.kv_cache_dtype.startswith("fp8")
             and self.sliding_window == -1

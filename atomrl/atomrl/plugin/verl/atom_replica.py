@@ -5,14 +5,11 @@
 
 """ATOM RolloutReplica adapter for verl.
 
-Bridges verl's ``RolloutReplica`` interface to AtomRL's
-``ATOMRayServer`` so that verl can use ATOM as a rollout backend.
-
-Key design: ATOM's async engine deadlocks when flooded with concurrent
-``generate()`` calls (shm ring buffer overflow). This adapter wraps
-ATOMRayServer in a thin Ray actor that converts verl's per-request
-``generate()`` into ATOM's ``generate_batch()`` call, and serializes
-all requests to avoid the deadlock.
+Bridges verl's ``RolloutReplica`` interface to AtomRL's ``ATOMRayServer`` so
+that verl can use ATOM as a rollout backend. Each replica launches one server
+on its own workers' GPUs. The server streams every request through ATOM's
+group pump, which is safe under the concurrent ``generate()`` calls verl's
+agent loop issues; the plain engine call is not.
 """
 
 from __future__ import annotations
@@ -20,22 +17,57 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Mapping
 from typing import Any
 
+import ray
 from verl.workers.rollout.replica import RolloutReplica, TokenOutput
 
 logger = logging.getLogger(__name__)
 
+SERVER_NAME_PREFIX = "atomrl-verl-atom-"
+SERVER_NAMESPACE = "atomrl"
+
+
+def server_name(replica_rank: int) -> str:
+    """Name of a replica's server, scoped to the Ray job that runs the trainer.
+
+    The replicas and the training workers are created under the same driver,
+    so both sides see the same job id; another job on the cluster does not.
+    """
+    job_id = ray.get_runtime_context().get_job_id()
+    return f"{SERVER_NAME_PREFIX}{job_id}-{replica_rank}"
+
+
+def _resource_name() -> str:
+    from verl.utils.device import get_resource_name
+
+    return get_resource_name()
+
 
 def _make_verl_server_cls():
-    """Create ATOMRayServer subclass with verl-compatible generate() signature.
-
-    Done lazily to avoid importing ATOMRayServer at module level.
-    """
+    """Create an ATOMRayServer subclass with verl's ``generate()`` signature."""
+    from atomrl.engine.inference.atom_group_pump import AtomGroupPump
     from atomrl.engine.inference.atom_ray_server import ATOMRayServer
 
     class _ATOMServerForVerl(ATOMRayServer):
-        """ATOMRayServer subclass that adapts generate() for verl's calling convention."""
+        def __init__(self, *args, prompt_length: int, response_length: int, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._prompt_length = int(prompt_length)
+            self._response_length = int(response_length)
+            self.global_steps = None
+
+        async def set_global_steps(self, global_steps: int):
+            """Record the trainer step whose weights this server now holds."""
+            self.global_steps = global_steps
+
+        async def node_id(self) -> str:
+            return ray.get_runtime_context().get_node_id()
+
+        async def launch(self) -> bool:
+            await super().launch()
+            self._pump = AtomGroupPump(self.engine)
+            return True
 
         async def generate(
             self,
@@ -45,10 +77,22 @@ def _make_verl_server_cls():
             sampling_params: dict | None = None,
             **kwargs,
         ):
-            actual_prompt = prompt_ids or prompt or []
+            actual_prompt = list(prompt_ids or prompt or [])
+            params = dict(sampling_params or {})
+            if "max_tokens" not in params and "max_new_tokens" not in params:
+                params["max_tokens"] = max(
+                    1,
+                    min(
+                        self._response_length,
+                        self._prompt_length
+                        + self._response_length
+                        - len(actual_prompt),
+                    ),
+                )
+            max_tokens = int(params.get("max_tokens", params.get("max_new_tokens")))
             result = await super().generate(
                 prompt=actual_prompt,
-                sampling_params=sampling_params or {},
+                sampling_params=params,
                 request_id=request_id or None,
             )
             token_ids = result.get("token_ids", []) if isinstance(result, dict) else []
@@ -56,67 +100,35 @@ def _make_verl_server_cls():
             return TokenOutput(
                 token_ids=token_ids,
                 log_probs=[float(x) for x in logprobs] if logprobs else None,
-                stop_reason="completed",
+                stop_reason="length" if len(token_ids) >= max_tokens else "completed",
+                extra_fields={"global_steps": self.global_steps},
             )
 
     return _ATOMServerForVerl
 
 
 class ATOMRolloutReplica(RolloutReplica):
-    """verl ``RolloutReplica`` backed by AtomRL's ``ATOMRayServer``."""
+    """verl ``RolloutReplica`` backed by one AtomRL ``ATOMRayServer``."""
 
     async def launch_servers(self):
-        """Launch a single ATOMRayServer with ``max_concurrency=1``.
-
-        verl sends many concurrent ``generate()`` calls, but ATOM's engine
-        core deadlocks when its shm ring buffer is flooded. Setting
-        ``max_concurrency=1`` on the Ray actor serialises all calls so only
-        one ``generate`` runs at a time — slower but correct.
-
-        Only replica_rank 0 launches; all others share the same server.
-        """
-        import ray
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-        from verl.utils.device import get_resource_name
 
-        if not hasattr(ATOMRolloutReplica, "_shared_handle"):
-            ATOMRolloutReplica._shared_handle = None
-            ATOMRolloutReplica._server_ready = asyncio.Event()
-
-        if self.replica_rank != 0:
-            await ATOMRolloutReplica._server_ready.wait()
-            self._server_handle = ATOMRolloutReplica._shared_handle
-            self.servers = [self._server_handle]
-            logger.info(
-                "ATOMRolloutReplica[%d]: reusing server from replica 0",
-                self.replica_rank,
-            )
-            return
-
+        resource_name = _resource_name()
         worker_infos = await asyncio.gather(
             *[
                 w.__ray_call__.remote(
                     lambda self: (
                         ray.get_runtime_context().get_node_id(),
-                        ray.get_runtime_context().get_accelerator_ids()[
-                            get_resource_name()
-                        ][0],
+                        ray.get_runtime_context().get_accelerator_ids()[resource_name][
+                            0
+                        ],
                     )
                 )
                 for w in self.workers
             ]
         )
-
-        model_path = (
-            self.model_config.path
-            if hasattr(self.model_config, "path")
-            else str(self.model_config)
-        )
-        engine_kwargs = self._build_engine_kwargs()
-
         node_id = worker_infos[0][0]
-        gpu_ids_str = str(worker_infos[0][1])
-
+        gpu_ids_str = ",".join(str(gpu) for _, gpu in worker_infos)
         env_vars = {
             "CUDA_VISIBLE_DEVICES": gpu_ids_str,
             "HIP_VISIBLE_DEVICES": gpu_ids_str,
@@ -124,51 +136,51 @@ class ATOMRolloutReplica(RolloutReplica):
             "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
             "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
             "NCCL_CUMEM_ENABLE": "0",
-            "MASTER_PORT": "29500",
-            "LUMEN_REPLICA_RANK": "0",
+            "MASTER_PORT": str(29500 + self.replica_rank),
+            "LUMEN_REPLICA_RANK": str(self.replica_rank),
         }
         for key in ("ATOM_ISOLATE_TORCH_COMPILE_CACHE", "TORCHDYNAMO_DISABLE"):
             if key in os.environ:
                 env_vars[key] = os.environ[key]
 
-        ServerCls = _make_verl_server_cls()
-        remote_cls = ray.remote(ServerCls)
-        handle = remote_cls.options(
+        cfg = self.config
+        server_cls = ray.remote(_make_verl_server_cls())
+        handle = server_cls.options(
             num_gpus=0,
             num_cpus=1,
-            name="lumen-atom-verl-server-0",
-            max_concurrency=1,
+            name=server_name(self.replica_rank),
+            namespace=SERVER_NAMESPACE,
+            max_concurrency=int(getattr(cfg, "ray_actor_max_concurrency", 0) or 1024),
             scheduling_strategy=NodeAffinitySchedulingStrategy(
                 node_id=node_id, soft=False
             ),
             runtime_env={"env_vars": env_vars},
         ).remote(
-            model_name=model_path,
-            engine_kwargs=engine_kwargs,
-            replica_rank=0,
-            base_seed=self.config.seed if hasattr(self.config, "seed") else None,
+            model_name=self._model_path(),
+            engine_kwargs=self._build_engine_kwargs(),
+            replica_rank=self.replica_rank,
+            base_seed=getattr(cfg, "seed", None),
+            prompt_length=cfg.prompt_length,
+            response_length=cfg.response_length,
         )
-
         await handle.launch.remote()
         logger.info(
-            "ATOMRolloutReplica: ATOMRayServer launched on GPU %s (max_concurrency=1)",
+            "ATOMRolloutReplica[%d]: ATOMRayServer launched on GPUs %s",
+            self.replica_rank,
             gpu_ids_str,
         )
-
         self._server_handle = handle
         self.servers = [handle]
 
-        ATOMRolloutReplica._shared_handle = handle
-        ATOMRolloutReplica._server_ready.set()
+    def _model_path(self) -> str:
+        model_config = self.model_config
+        return model_config.path if hasattr(model_config, "path") else str(model_config)
 
     async def wake_up(self):
-        # ATOM manages its own weight lifecycle; skip verl's wake/sleep
-        # to avoid weight corruption in Ray actor environment.
+        # ATOM stays resident next to the trainer, as in AtomRL's own recipes.
         pass
 
     async def sleep(self):
-        # Skip sleep — ATOM server runs on a dedicated GPU and doesn't
-        # need to release memory for the training engine.
         pass
 
     async def abort_all_requests(self, reject_request: bool = False):
@@ -210,8 +222,9 @@ class ATOMRolloutReplica(RolloutReplica):
             "max_num_seqs": cfg.max_num_seqs,
             "enable_chunked_prefill": getattr(cfg, "enable_chunked_prefill", True),
         }
-        if cfg.quantization:
-            kwargs["quantization"] = cfg.quantization
+        quantization = _quantization_name(getattr(cfg, "quantization", None))
+        if quantization:
+            kwargs["quantization"] = quantization
         if hasattr(cfg, "enable_prefix_caching"):
             kwargs["enable_prefix_caching"] = cfg.enable_prefix_caching
         extra = getattr(cfg, "engine_kwargs", None)
@@ -220,3 +233,24 @@ class ATOMRolloutReplica(RolloutReplica):
             if hasattr(atom_extra, "items"):
                 kwargs.update(dict(atom_extra.items()))
         return kwargs
+
+
+def _quantization_name(value: Any) -> str | None:
+    """ATOM's quantization method from verl's string or structured config.
+
+    verl 0.10 made ``rollout.quantization`` a ``RolloutQuantizationConfig``;
+    that object is always truthy, so only a named method is forwarded.
+    """
+    if value is None or isinstance(value, str):
+        return value or None
+    if isinstance(value, Mapping) or hasattr(value, "get"):
+        for key in ("method", "name", "quant_method"):
+            name = value.get(key) if hasattr(value, "get") else None
+            if name:
+                return str(name)
+        return None
+    for key in ("method", "name", "quant_method"):
+        name = getattr(value, key, None)
+        if name:
+            return str(name)
+    return None

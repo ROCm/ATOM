@@ -8,9 +8,18 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Each host names its rollout memory fraction differently; the generic name is
+# kept last for callers that build their own args.
+_MEMORY_ARGS = {
+    "slime": ("sglang_mem_fraction_static", "gpu_memory_utilization"),
+    "miles": ("sglang_mem_fraction_static", "gpu_memory_utilization"),
+    "vime": ("vllm_gpu_memory_utilization", "gpu_memory_utilization"),
+}
 
 
 def _shutdown_best_effort(manager: Any) -> None:
@@ -38,17 +47,24 @@ def default_engine_kwargs(args: Any, framework: str) -> dict[str, Any]:
             # finite positive capacity, so preserve its configured capacity.
             max_seqs = getattr(args, "max_num_seqs", 256)
     else:
-        tp = getattr(args, "tensor_model_parallel_size", 1)
+        tp = getattr(args, "rollout_num_gpus_per_engine", None) or getattr(
+            args, "tensor_model_parallel_size", 1
+        )
         max_seqs = getattr(args, "max_num_seqs", 256)
 
-    kwargs["tensor_parallel_size"] = int(tp)
-    kwargs["max_num_seqs"] = int(max_seqs)
+    kwargs["tensor_parallel_size"] = int(os.environ.get("ATOMRL_PLUGIN_ATOM_TP", tp))
+    kwargs["max_num_seqs"] = int(
+        os.environ.get("ATOMRL_PLUGIN_ATOM_MAX_NUM_SEQS", max_seqs)
+    )
     kwargs["enforce_eager"] = bool(getattr(args, "enforce_eager", True))
     kwargs["enable_chunked_prefill"] = bool(
         getattr(args, "enable_chunked_prefill", True)
     )
 
-    memory = getattr(args, "gpu_memory_utilization", None)
+    memory = os.environ.get("ATOMRL_PLUGIN_ATOM_GPU_MEMORY_UTILIZATION")
+    for name in _MEMORY_ARGS.get(framework, ()):
+        if memory is None:
+            memory = getattr(args, name, None)
     if memory is not None:
         kwargs["gpu_memory_utilization"] = float(memory)
 

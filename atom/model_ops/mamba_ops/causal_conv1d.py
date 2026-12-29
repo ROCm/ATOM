@@ -713,7 +713,7 @@ def causal_conv1d_fn(
     dim, cu_seqlen = x.shape
     _, width = weight.shape
     state_len = width - 1
-    np2_statelen = triton.next_power_of_2(state_len)
+    np2_statelen = 1 << (state_len - 1).bit_length()  # next power of two
 
     padded_batch = query_start_loc.size(0) - 1
     stride_x_dim = x.stride(0)
@@ -1618,7 +1618,8 @@ def causal_conv1d_update(
             "stride_a_token": gating.a.stride(0),
             "stride_b_token": gating.b.stride(0),
             "NUM_GATE_HEADS": heads,
-            "BLOCK_GATE_HEADS": triton.next_power_of_2(heads),
+            # The next power of two, without `triton.next_power_of_2`'s cost.
+            "BLOCK_GATE_HEADS": 1 << (heads - 1).bit_length(),
             "GATE_BETA": gating.beta,
             "GATE_THRESHOLD": gating.threshold,
         }
@@ -1657,7 +1658,7 @@ def causal_conv1d_update(
         state_len = width - 1 + (seqlen - 1)  # effective state_len needed
     else:
         state_len = width - 1
-    np2_statelen = triton.next_power_of_2(state_len)
+    np2_statelen = 1 << (state_len - 1).bit_length()  # next power of two
 
     def grid(META):
         return (

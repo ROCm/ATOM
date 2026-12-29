@@ -108,7 +108,7 @@ def server(monkeypatch):
     config = SimpleNamespace(
         torch_dtype=torch.float32,
         max_model_len=4096,
-        hf_config=SimpleNamespace(max_position_embeddings=4096),
+        hf_config=SimpleNamespace(max_position_embeddings=4096, architectures=None),
     )
 
     def make(pool_bytes=1 << 16, encoder=None):

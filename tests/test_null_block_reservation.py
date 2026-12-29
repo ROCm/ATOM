@@ -88,6 +88,7 @@ def test_occupancy_and_watermark_use_the_same_usable_capacity():
 
 def test_exported_metrics_keep_physical_id_bounds_and_usable_totals():
     from atom.model_engine.engine_utility import EngineUtilityHandler
+    from atom.model_engine.recapture import UtilityRecapture
 
     scheduler = make_scheduler(
         ckpt_config(num_kvcache_blocks=8), state_runtime=PAGED_COPY_RUNTIME
@@ -99,6 +100,7 @@ def test_exported_metrics_keep_physical_id_bounds_and_usable_totals():
     )
     handler = object.__new__(EngineUtilityHandler)
     handler.scheduler = scheduler
+    handler._recapture = UtilityRecapture()
 
     metrics = handler.collect_metrics()
 

@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Cold start of the Muse FlyDSL launchers.
+
+On the first call ``_ensure_flydsl()`` binds ``_run_compiled`` and ``fx`` on
+the module.  The wrappers used to call the still-unbound global
+``_run_compiled(build_*(...), ...)``: Python loads the callable before it
+evaluates the arguments, so the kernel build that runs ``_ensure_flydsl()``
+never got the chance to bind it.  Every wrapper now binds
+``run, fx = _ensure_flydsl()`` locally first.  These CPU tests exercise each
+call site with no globals bound yet, and check no other function in the five
+modules reads ``_run_compiled`` as a module global.
+"""
+
+import ast
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+from aiter_stub import atom_under_stubs
+
+ROOT = Path(__file__).resolve().parents[2]
+MODULES = (
+    "k1_prologue",
+    "l3_experts",
+    "k1_extra",
+    "k1_flydsl",
+    "moe_prep",
+)
+
+
+@pytest.fixture(scope="module")
+def stub_stack():
+    with atom_under_stubs() as load:
+        yield load
+
+
+@pytest.fixture(autouse=True)
+def _no_cuda_stream(monkeypatch):
+    # CPU host: the kernel never runs, the stand-in launcher ignores the stream.
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: None)
+
+
+def _fresh(load, leaf):
+    name = f"atom.models.muse_spark.{leaf}"
+    sys.modules.pop(name, None)
+    pkg = sys.modules.get("atom.models.muse_spark")
+    if pkg is not None and hasattr(pkg, leaf):
+        delattr(pkg, leaf)
+    return load(name)
+
+
+def _prologue(mod):
+    qkv = torch.empty((2, 40 * 64), dtype=torch.bfloat16)
+    positions = torch.arange(2, dtype=torch.int64)
+    cos = torch.empty((8, 32), dtype=torch.bfloat16)
+    sin = torch.empty((8, 32), dtype=torch.bfloat16)
+    q, k, v = mod.prologue_flydsl(qkv, positions, cos, sin, 1.0, 1e-5)
+    assert q.shape == (2, 32 * 64)
+    assert k.shape == (2, 4 * 64)
+    assert v.shape == (2, 4 * 64)
+    return mod.build_prologue(True, True, 32, 4, 4, 64, 0)
+
+
+def _combine_masked(mod):
+    y = torch.empty((2, 8, 4096), dtype=torch.bfloat16)
+    scores = torch.empty((2, 8), dtype=torch.float32)
+    ids = torch.empty((2, 8), dtype=torch.int32)
+    weight = torch.empty((4096,), dtype=torch.bfloat16)
+    out = torch.empty((2, 4096), dtype=torch.bfloat16)
+    mod.combine_masked(y, scores, ids, 0, weight, 1e-5, out)
+    return mod.build_combine_masked(4096, 8, mod.LOCAL_EXPERTS)
+
+
+def _attn_out_gate(mod):
+    o = torch.empty((2, 32 * 64), dtype=torch.bfloat16)
+    gate = torch.empty((2, 32 * 64), dtype=torch.bfloat16)
+    mod.attn_out_gate_flydsl(o, gate, 1e-5)
+    return mod.build_attn_out_gate(32, 64)
+
+
+def _norm_expand(mod):
+    x = torch.empty((2, 4096), dtype=torch.bfloat16)
+    weight = torch.empty((4096,), dtype=torch.bfloat16)
+    out = mod.norm_expand_flydsl(x, weight, 1e-5, 8)
+    assert out.shape == (16, 4096)
+    return mod.build_norm_expand(4096, 8)
+
+
+def _combine(mod):
+    y = torch.empty((16, 4096), dtype=torch.bfloat16)
+    scores = torch.empty((2, 8), dtype=torch.float32)
+    weight = torch.empty((4096,), dtype=torch.bfloat16)
+    mod.combine_flydsl(y, scores, weight, 1e-5)
+    return mod.build_combine(4096, 8, False, 3)
+
+
+def _boundary(mod):
+    x = torch.empty((2, 8192), dtype=torch.bfloat16)
+    stream = torch.empty((2, 8192), dtype=torch.float32)
+    alpha = torch.empty((8192,), dtype=torch.float32)
+    beta = torch.empty((8192,), dtype=torch.float32)
+    w2 = torch.empty((8192,), dtype=torch.bfloat16)
+    out_stream, out2 = mod.boundary_flydsl(
+        x, stream, alpha, beta, 1e-5, w2=w2, eps2=1e-6
+    )
+    assert out_stream.shape == (2, 8192) and out2.shape == (2, 8192)
+    return mod.build_boundary(8192, False, True, False, False, 1024)
+
+
+def _moe_prep(mod):
+    h = torch.empty((2, 4096), dtype=torch.bfloat16)
+    norm_w = torch.empty((4096,), dtype=torch.bfloat16)
+    ids = torch.empty((2, 8), dtype=torch.int32)
+    out = mod.moe_prep(h, norm_w, 1e-5, ids, 0)
+    assert len(out) == 7
+    return mod.build_prep(4096, mod.DECODE_ROWS, mod.BM_SMALL, 0, 2)
+
+
+def _moe_prep_route(mod):
+    h = torch.empty((2, 4096), dtype=torch.bfloat16)
+    norm_w = torch.empty((4096,), dtype=torch.bfloat16)
+    p = torch.empty((8, 2, 512), dtype=torch.float32)
+    bias = torch.empty((256,), dtype=torch.float32)
+    out = mod.moe_prep_route(h, norm_w, 1e-5, p, bias, 0)
+    assert len(out) == 9
+    return mod.build_prep(4096, mod.DECODE_ROWS, mod.BM_SMALL, mod.ROUTE_KS)
+
+
+CASES = [
+    ("k1_prologue", _prologue),
+    ("l3_experts", _combine_masked),
+    ("k1_extra", _attn_out_gate),
+    ("k1_extra", _norm_expand),
+    ("k1_flydsl", _combine),
+    ("k1_flydsl", _boundary),
+    ("moe_prep", _moe_prep),
+    ("moe_prep", _moe_prep_route),
+]
+
+
+@pytest.mark.parametrize(
+    "leaf,call", CASES, ids=[f"{leaf}-{call.__name__}" for leaf, call in CASES]
+)
+def test_cold_start_launches(stub_stack, leaf, call):
+    mod = _fresh(stub_stack, leaf)
+    assert "_run_compiled" not in vars(mod)
+    assert "fx" not in vars(mod)
+    shim = stub_stack("aiter.ops.flydsl.kernels.tensor_shim")
+    calls_before = shim._run_compiled.call_count
+    fn = call(mod)
+    assert mod._flydsl_ready
+    run = vars(mod)["_run_compiled"]
+    assert run is shim._run_compiled
+    assert run.call_count == calls_before + 1
+    assert run.call_args.args[0] is fn
+
+
+@pytest.mark.parametrize("leaf", MODULES)
+def test_no_other_function_reads_run_compiled_global(leaf):
+    tree = ast.parse(
+        (ROOT / "atom" / "models" / "muse_spark" / f"{leaf}.py").read_text()
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name != "_ensure_flydsl":
+            names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+            assert "_run_compiled" not in names, f"{leaf}:{node.name}"
+    ensure = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_ensure_flydsl"
+    )
+    returns = [n for n in ast.walk(ensure) if isinstance(n, ast.Return)]
+    assert len(returns) == 2
+    for ret in returns:
+        assert isinstance(ret.value, ast.Tuple)
+        assert [e.id for e in ret.value.elts] == ["_run_compiled", "fx"]

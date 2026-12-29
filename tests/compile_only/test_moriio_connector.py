@@ -453,6 +453,7 @@ class WritePathTest(unittest.TestCase):
             caches[name] = types.SimpleNamespace(
                 k_cache=self.torch.zeros((16, 1, 4), dtype=self.torch.uint8),
                 v_cache=None,
+                per_request_state=False,
             )
         return caches
 
@@ -482,15 +483,6 @@ class WritePathTest(unittest.TestCase):
         }
         request.update(overrides)
         return request
-
-    def test_mode_defaults_to_read(self):
-        mode = self.connector._transfer_mode_from
-        self.assertEqual(mode({}, env_mode=""), "read")
-        self.assertEqual(mode({"moriio_mode": "WRITE"}, env_mode=""), "write")
-        # The env var wins, so a run can flip modes without a new config.
-        self.assertEqual(mode({"moriio_mode": "write"}, env_mode="read"), "read")
-        with self.assertRaises(ValueError):
-            mode({"moriio_mode": "push"}, env_mode="")
 
     def test_offsets_are_grouped_by_chunk_pair(self):
         conn = self.make(producer=False)

@@ -7,12 +7,12 @@ read on the compute stream must not be handed to the next comm-stream
 allocation while the compute stream has yet to read it. Under PCP+TBO the
 gathered extend K was overwritten that way by the other ubatch's gather."""
 
-import os
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from atom.process_env import expandable_segments
 from atom.utils.tbo import ubatching
 
 N = 1 << 20
@@ -49,14 +49,7 @@ def test_marked_tensor_is_held_until_the_compute_stream_reads_it(monkeypatch):
 
 
 @pytest.mark.skipif(
-    any(
-        "expandable_segments:true" in os.environ.get(var, "").lower().replace(" ", "")
-        for var in (
-            "PYTORCH_CUDA_ALLOC_CONF",
-            "PYTORCH_HIP_ALLOC_CONF",
-            "PYTORCH_ALLOC_CONF",
-        )
-    ),
+    expandable_segments(),
     reason="relies on the default caching allocator handing a freed block of "
     "the same size straight back to the stream that made it",
 )

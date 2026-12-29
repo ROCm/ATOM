@@ -257,6 +257,18 @@ impl ConfigValidator {
                     reason: "Must be >= 1 (unset never moves a session)".to_string(),
                 });
             }
+            PolicyConfig::DpSticky {
+                migrate_gap: None,
+                migrate_prefix_tokens: Some(tokens),
+                ..
+            } => {
+                return Err(ConfigError::InvalidValue {
+                    field: "dp_sticky_migrate_prefix_tokens".to_string(),
+                    value: tokens.to_string(),
+                    reason: "Needs dp_sticky_migrate_gap: without a gap no session moves"
+                        .to_string(),
+                });
+            }
             PolicyConfig::DpSticky { .. } => {}
             PolicyConfig::Agentic {
                 request_token_equivalent: _,
@@ -413,12 +425,17 @@ impl ConfigValidator {
             });
         }
 
-        if !(0.0..=1.0).contains(&config.kv_storage_weight) {
-            return Err(ConfigError::InvalidValue {
-                field: "kv_storage_weight".to_string(),
-                value: config.kv_storage_weight.to_string(),
-                reason: "Must be between 0 and 1".to_string(),
-            });
+        for (field, weight) in [
+            ("kv_storage_weight", config.kv_storage_weight),
+            ("kv_share_weight", config.kv_share_weight),
+        ] {
+            if !(0.0..=1.0).contains(&weight) {
+                return Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: weight.to_string(),
+                    reason: "Must be between 0 and 1".to_string(),
+                });
+            }
         }
 
         Ok(())
@@ -813,6 +830,12 @@ mod tests {
             };
             let error = config.validate().unwrap_err();
             assert!(error.to_string().contains("kv_storage_weight"), "{error}");
+            let config = RouterConfig {
+                kv_share_weight: weight,
+                ..Default::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("kv_share_weight"), "{error}");
         }
     }
 
@@ -1155,6 +1178,7 @@ mod tests {
                 rebalance_factor: factor,
                 rebalance_slack,
                 migrate_gap: None,
+                migrate_prefix_tokens: None,
             })
         };
         assert!(with_factor(None).is_ok());
@@ -1186,6 +1210,7 @@ mod tests {
                 rebalance_factor,
                 rebalance_slack,
                 migrate_gap,
+                migrate_prefix_tokens: None,
             })
         };
         assert!(with_gap(None).is_ok());
@@ -1193,6 +1218,33 @@ mod tests {
         assert!(with_gap(Some(4)).is_ok());
         let error = with_gap(Some(0)).unwrap_err().to_string();
         assert!(error.contains("dp_sticky_migrate_gap"), "{error}");
+    }
+
+    #[test]
+    fn test_validate_dp_sticky_migrate_prefix_tokens() {
+        let with = |migrate_gap, migrate_prefix_tokens| {
+            let mut policy = PolicyConfig::dp_sticky();
+            if let PolicyConfig::DpSticky {
+                migrate_gap: gap,
+                migrate_prefix_tokens: prefix_tokens,
+                ..
+            } = &mut policy
+            {
+                *gap = migrate_gap;
+                *prefix_tokens = migrate_prefix_tokens;
+            }
+            ConfigValidator::validate_policy(&policy)
+        };
+        let tokens = std::num::NonZeroU32::new;
+        assert!(with(Some(4), None).is_ok());
+        assert!(with(Some(4), tokens(1)).is_ok());
+        assert!(with(Some(4), tokens(16384)).is_ok());
+        // Without a gap no session moves, so the prefix has nothing to weigh.
+        let error = with(None, tokens(16384)).unwrap_err().to_string();
+        assert!(error.contains("dp_sticky_migrate_prefix_tokens"), "{error}");
+        // 0 tokens a unit cannot be written: the setting does not parse.
+        let zero = r#"{"type":"dp_sticky","migrate_gap":4,"migrate_prefix_tokens":0}"#;
+        assert!(serde_json::from_str::<PolicyConfig>(zero).is_err());
     }
 
     #[test]

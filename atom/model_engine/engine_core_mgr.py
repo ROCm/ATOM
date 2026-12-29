@@ -28,8 +28,8 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
 from atom.model_engine.capabilities import (
-    WEIGHT_RELOAD_FEATURE,
     pcp_group_size_of,
     peers_share_memory,
 )
@@ -45,6 +45,7 @@ from atom.model_engine.collective_rpc import (
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.policies import (
     LoadPolicy,
+    PrefixCredit,
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
@@ -75,6 +76,7 @@ from atom.model_engine.engine_utility import (
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
+    weight_sync_feature,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
 from atom.model_engine.request import RequestOutput, server_abort
@@ -99,12 +101,11 @@ _WEIGHT_SYNC_OWNED_CMDS = WEIGHT_UPDATE_UTILITY_CMDS | {
 
 
 def _pp_head_first(cmd: str, args: dict) -> bool:
-    """Whether the PP head empties its pipeline before *cmd*: a weight update,
-    whose sync fences the later stages, a change to the KV pool, or a pause,
-    which holds them."""
+    """Whether the PP head empties its pipeline before later stages are held
+    by a weight update, KV change, memory release or pause."""
     return (
         cmd in WEIGHT_UPDATE_UTILITY_CMDS
-        or cmd == PAUSE_GENERATION_CMD
+        or cmd in (PAUSE_GENERATION_CMD, "release_memory")
         or kv_change(cmd, args) is not None
     )
 
@@ -338,12 +339,14 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
+    # What a cached prefix is credited by, narrowed by the engines' READY
+    # (`_narrow_prefix_credit`); immutable, replaced rather than changed. No
+    # session moves unless a pool-sharing connector sets a margin (`move`).
+    _prefix_credit = PrefixCredit()
     # What `_get_dp_policy` builds its session policy with; chosen at startup
     # (`dp_routing/prefix_owner.py`).
     _session_policy = SessionPolicy
     _backlog = None
-    # No session moves unless a pool-sharing connector sets a margin.
-    _session_migrate_margin = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -401,9 +404,9 @@ class CoreManager:
         self._rpc_router = RpcResponseRouter()
         # One drain at a time (`drained()`): held across close, poll, body, and resume.
         self._drain_lock = Lock()
-        # One `dp_sync` command at a time (`broadcast_utility_command_sync`): each DP
-        # engine holds one, and every engine must hold the same.
-        self._dp_sync_lock = Lock()
+        # DP engines share one pending command. PP memory commands also
+        # serialize from the first probe through the head's wake confirmation.
+        self._group_command_lock = Lock()
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -457,21 +460,27 @@ class CoreManager:
         self._dp_lb_req_equiv = envs.ATOM_DP_LB_REQ_EQUIV
         self._dp_session_affinity_enabled = envs.ATOM_DP_SESSION_AFFINITY
         # Session id -> rank whose local prefix cache owns the session. Owners
-        # are immutable for the lifetime of the process: moving one turn to a
-        # light rank discards the dominant optimization in agentic workloads,
-        # namely reuse of the accumulated conversation prefix.
+        # are kept for the lifetime of the process: moving one turn to a light
+        # rank discards the dominant optimization in agentic workloads, namely
+        # reuse of the accumulated conversation prefix. The exception is a KV
+        # connector whose ranks share a pool and set `session_migrate_margin`
+        # (umbp_pool, mooncake_store): the history follows the session, so a
+        # session may move off a crowded owner (`SessionPolicy`).
         self._dp_session_owners: dict[str, int] = {}
-        # Last prompt length observed for each sticky session.  A later turn on
-        # the same owner normally reuses the old prompt, so only its positive
-        # growth is new prefill debt.  Keeping this small scalar per session
-        # avoids charging the complete cached conversation on every turn.
+        # Last prompt length observed for each sticky session. A later turn is
+        # credited the part of it the new prompt still starts with
+        # (`SessionPolicy._history`), so only new or changed tokens are prefill
+        # debt, not the complete cached conversation on every turn -- plus, for
+        # a state resumed only at a checkpoint or replayed below the hit, what
+        # a resume cannot restore of it (`_resumable_local`).
         self._dp_session_prompt_tokens: dict[str, int] = {}
         self._dp_route_counters = {
             "affinity_new_total": 0,
             "affinity_owner_hit_total": 0,
-            # Kept as an explicit invariant/metric: strict affinity must leave
-            # this at zero. It makes an accidental reintroduction of spill
-            # visible in benchmark artifacts.
+            # Kept as an explicit invariant/metric: strict affinity (no
+            # connector `session_migrate_margin`) must leave this at zero. It
+            # makes an accidental reintroduction of spill visible in benchmark
+            # artifacts.
             "affinity_spill_total": 0,
             "affinity_parent_ignored_total": 0,
             "explicit_total": 0,
@@ -486,16 +495,22 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
+        sharing = KVConnectorFactory.pool_sharing(config)
+        if (
+            sharing is not None
+            and sharing.session_migrate_margin is not None
+            and self._dp_session_affinity_enabled
+        ):
+            # Sessions may move: the answer they move by, its tier (an offload
+            # Store's; None for a copied pool) narrowed by READY with the rest
+            # of the credit.
+            self._prefix_credit = PrefixCredit(move=sharing)
         self._session_policy = session_policy(
             config,
             session_affinity=self._dp_session_affinity_enabled,
             routable_engines=self._routable_engine_count,
             load_reqs=lambda: self._rank_reqs,
             label=label,
-        )
-        sharing = KVConnectorFactory.pool_sharing(config)
-        self._session_migrate_margin = (
-            sharing.get("session_migrate_margin") if sharing else None
         )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
@@ -850,11 +865,15 @@ class CoreManager:
 
     def _record_ready_payload(self, data) -> None:
         """Fold one rank's READY facts into the manager's view of capacity,
-        and of the weight syncs some engine cannot take."""
+        of the weight syncs and releases some engine cannot take, and of the
+        prefix credit its placements may give."""
         if not data:
             return
         for feature, reason in data.get("weight_syncs_unavailable", {}).items():
             self._weight_syncs_unavailable.setdefault(feature, reason)
+        resume = data.get("prefix_resume")
+        if resume is not None:
+            self._narrow_prefix_credit(resume)
         reported = data.get("max_pool_tokens")
         if reported is None:
             return
@@ -862,6 +881,35 @@ class CoreManager:
             self.max_pool_tokens = reported
         else:
             self.max_pool_tokens = min(self.max_pool_tokens, reported)
+
+    def _narrow_prefix_credit(self, resume: PrefixResume) -> None:
+        """Hand the engines' `PrefixResume` to DP routing
+        (`PrefixCredit.narrowed`), once: every rank must report the same."""
+        reported = self._prefix_credit.resume
+        if reported is not None:
+            if resume != reported:
+                raise ValueError(
+                    "DP ranks disagree on what resuming a cached prefix needs "
+                    f"({reported} vs {resume}); DP routing needs one "
+                    "configuration on every rank"
+                )
+            return
+        self._prefix_credit = self._prefix_credit.narrowed(
+            resume,
+            self._prefix_router,
+            session_affinity=self._dp_session_affinity_enabled,
+            prefix_owner=self._session_policy is not SessionPolicy,
+        )
+
+    def _resumable_local(self, tokens: int) -> int:
+        """`PrefixCredit.resumable_local`, read per placement so a session
+        policy built before READY sees the narrowing."""
+        return self._prefix_credit.resumable_local(tokens)
+
+    def _move_credit(self, held: int, history: int, num_prompt: int) -> int:
+        """`PrefixCredit.move_credit`, read per placement like
+        `_resumable_local`."""
+        return self._prefix_credit.move_credit(held, history, num_prompt)
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
@@ -1325,9 +1373,7 @@ class CoreManager:
             # away from its prefix copies it from another rank's pool instead
             # of recomputing it.
             sharing = KVConnectorFactory.pool_sharing(config)
-            if sharing and sharing.get("loads"):
-                from atom.kv_transfer.offload.tier import OffloadTierProfile
-
+            if sharing and sharing.copies:
                 tier = OffloadTierProfile(
                     loads=True, min_load_tokens=0, load_chunk_tokens=1
                 )
@@ -1849,8 +1895,7 @@ class CoreManager:
             if not isinstance(policy, SessionPolicy):
                 # Moving a session is worth it only where its history moves
                 # along: the ranks share their pools, and a margin was set.
-                margin = self._session_migrate_margin
-                migrate = margin is not None
+                move = self._prefix_credit.move
                 policy = self._session_policy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
@@ -1858,8 +1903,14 @@ class CoreManager:
                     self._dp_session_prompt_tokens,
                     self._routable_engine_count,
                     self._record_ignored_parent,
-                    rank_reqs=(lambda: self._rank_reqs) if migrate else None,
-                    margin=margin if migrate else 0.1,
+                    rank_reqs=None if move is None else lambda: self._rank_reqs,
+                    margin=0.1 if move is None else move.session_migrate_margin,
+                    resumable_local=self._resumable_local,
+                    move_credit=(
+                        None
+                        if self._prefix_credit.move_tier is None
+                        else self._move_credit
+                    ),
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)
@@ -2471,7 +2522,8 @@ class CoreManager:
             raise ValueError(f"{self.label}: {cmd!r} goes to every engine")
         if self._drain_lock.locked() and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS:
             raise RuntimeError(f"{self.label}: cannot run {cmd!r}: a drain is active")
-        if kwargs.get("dp_sync"):
+        dp_sync = kwargs.get("dp_sync")
+        if dp_sync:
             if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
                 raise ValueError(
                     f"{self.label}: dp_sync=True is not supported for weight update {cmd!r}"
@@ -2480,31 +2532,31 @@ class CoreManager:
                 raise ValueError(
                     f"{self.label}: dp_sync=True is not supported for KV-changing {cmd!r}"
                 )
+        pp_memory = cmd in ("release_memory", "resume_memory") and self.pp_size > 1
+        if dp_sync or pp_memory:
+            operation = "dp_sync command" if dp_sync else "pipeline sleep or wake"
             timeout = checked_timeout(timeout)
             if timeout <= 0:
-                raise ValueError(f"{self.label}: dp_sync needs a timeout above 0")
-            # The next dp_sync command waits for this one to end or time out, within
-            # its own timeout. A wait that uses it up raises RuntimeError, before
-            # anything is sent: only an engine that was sent the command and did not
-            # answer is a TimeoutError.
+                raise ValueError(f"{self.label}: {operation} needs a timeout above 0")
+            # Waiting for the preceding command uses this caller's budget.
             wait_start = time.monotonic()
             acquire_timeout = min(max(timeout, 0.0), TIMEOUT_MAX)
-            if not self._dp_sync_lock.acquire(timeout=acquire_timeout):
+            if not self._group_command_lock.acquire(timeout=acquire_timeout):
                 raise RuntimeError(
-                    f"{self.label}: timed out waiting for previous dp_sync command"
+                    f"{self.label}: timed out waiting for previous {operation}"
                 )
             try:
                 remaining = timeout - (time.monotonic() - wait_start)
                 if remaining <= 0:
                     raise RuntimeError(
                         f"{self.label}: no timeout budget left after waiting for "
-                        f"previous dp_sync command"
+                        f"previous {operation}"
                     )
                 return self._broadcast_and_wait(cmd, remaining, **kwargs)
             finally:
-                self._dp_sync_lock.release()
+                self._group_command_lock.release()
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
-            self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
+            self._refuse_what_an_engine_cannot_take(cmd, kwargs, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
             # takes it again rather than waiting on itself.
             with self._weight_sync_lock:
@@ -2516,7 +2568,7 @@ class CoreManager:
         """Run the body with every engine drained: the running requests have finished and the
         ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
         exception. Raises ``RuntimeError`` when a drain is active, the deployment is P/D or
-        pipeline parallel (not supported), or an engine is held (paused, weights offloaded,
+        pipeline parallel (not supported), or an engine is held (paused, weights or KV offloaded,
         a weight sync), and ``TimeoutError`` at *timeout*: admission is open again on every
         engine that had closed it. If the resume itself fails (an engine does not answer),
         that is what is raised, and the engines it did not reach keep admission closed
@@ -2586,15 +2638,22 @@ class CoreManager:
             finally:
                 self._drain_lock.release()
 
-    def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
-        """Refuse a reload some engine's runners cannot take, before any
-        engine runs it: each engine refuses only what its own cannot, so under
-        PP the head would have written by the time a later stage refused.
+    def runner_refusal(self, feature: str) -> str | None:
+        """Return the first refusal for this feature across all engines at startup."""
+        return self._weight_syncs_unavailable.get(feature)
+
+    def _refuse_what_an_engine_cannot_take(
+        self, cmd: str, args: dict, in_session: bool
+    ) -> None:
+        """Refuse an update whose capability (`weight_sync_feature`) some
+        engine's runners lack, before any engine runs it: each engine refuses
+        only what its own cannot, so under PP the head would have written by
+        the time a later stage refused.
 
         Not a weight stream: its trainer is already broadcasting, so each
         engine takes it in and refuses it there.
         """
-        reason = self._weight_syncs_unavailable.get(WEIGHT_RELOAD_FEATURE)
+        reason = self.runner_refusal(weight_sync_feature(cmd, args))
         if cmd == RECEIVE_WEIGHTS_RDMA_CMD or reason is None:
             return
         if in_session:
@@ -2649,6 +2708,14 @@ class CoreManager:
             return [range(1), range(1, engine_count)]
         return [range(engine_count)]
 
+    def _stop_failed_pipeline_wake(self) -> None:
+        """A stage may be waiting in a vote that its peers will never enter."""
+        self._engine_failed.set()
+        try:
+            self.close()
+        except Exception:
+            logger.exception(f"{self.label}: pipeline shutdown failed")
+
     def _broadcast_and_wait(
         self, cmd: str, timeout: float, _ranks: list[int] | None = None, **kwargs
     ):
@@ -2662,7 +2729,22 @@ class CoreManager:
         timeout = checked_timeout(timeout)
         request_id = uuid.uuid4().hex
         deadline = time.monotonic() + timeout
-        worker_deadline = time.time() + engine_budget(timeout)
+        pp_wake = cmd == "resume_memory" and self.pp_size > 1
+        if pp_wake:
+            if self._engine_failed.is_set():
+                raise RuntimeError(f"{self.label}: pipeline failed; restart the engine")
+            # An unsolicited wake must not pull a stage into the world vote
+            # while the head is waiting for that stage to receive a batch.
+            stages = self._broadcast_and_wait("is_sleeping", timeout)
+            if not stages[0]["result"]:
+                if any(stage["result"] for stage in stages):
+                    raise RuntimeError("PP head is awake but a later stage is asleep")
+                return [{"cmd": cmd, "result": True} for _ in stages]
+            kwargs["pp_wake"] = True
+            timeout = max(0.0, deadline - time.monotonic())
+        # Once a PP wake is sent, each stage must enqueue the same vote.
+        # A late stage still gets the shared duration. The caller keeps its deadline.
+        worker_deadline = None if pp_wake else time.time() + engine_budget(timeout)
         by_dp_rank: dict[int, object] = {}
         sent: list[int] = []
         unsent: list[int] = []
@@ -2685,13 +2767,28 @@ class CoreManager:
                         deadline=worker_deadline,
                         **kwargs,
                     )
-                except Exception:
-                    # The engines before the failed send already hold this update.
-                    if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
+                except BaseException as exc:
+                    if pp_wake:
+                        logger.exception(
+                            f"{self.label}: pipeline wake dispatch failed. "
+                            "Restart the engine."
+                        )
+                        self._stop_failed_pipeline_wake()
+                    elif (
+                        isinstance(exc, Exception) and cmd in WEIGHT_UPDATE_UTILITY_CMDS
+                    ):
+                        # The engines before the failed send already hold this update.
                         self._discard_failed_weight_sync(cmd)
                     raise
                 sent.extend(ranks)
                 while not by_dp_rank.keys() >= set(sent):
+                    if cmd == "resume_memory" and self._engine_failed.is_set():
+                        if pp_wake:
+                            self._stop_failed_pipeline_wake()
+                        raise RuntimeError(
+                            f"{self.label}: a worker stopped during memory wake; "
+                            "restart the engine"
+                        )
                     remaining = deadline - time.monotonic()
                     # Past the deadline a reply already queued is still taken;
                     # only an empty queue is a timeout (as in collective_rpc).
@@ -2742,6 +2839,15 @@ class CoreManager:
                 f"of {len(responses)} engine(s): "
                 # What several engines say alike is said once.
                 + "; ".join(dict.fromkeys(str(r["error"]) for r in failed))
+            )
+        if pp_wake:
+            # A late worker reply can still fail one stage after the vote.
+            # Let the head schedule only after all stages have answered.
+            self._broadcast_and_wait(
+                "finish_pp_wake",
+                max(0.0, deadline - time.monotonic()),
+                _ranks=[0],
+                wake_id=request_id,
             )
         if completes_weight_sync(cmd, kwargs):
             try:

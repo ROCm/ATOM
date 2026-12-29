@@ -896,6 +896,10 @@ def test_actor_releases_engine_caches_before_allocator_cleanup(monkeypatch):
     )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (1 << 30, 2 << 30))
+    monkeypatch.setattr(
+        AtomActorWorker, "_device_vram_used", staticmethod(lambda: None)
+    )
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("empty"))
     monkeypatch.setattr(gc, "collect", lambda: calls.append("gc"))
     for cls in (FSDP2Engine, MegatronEngine, MegatronBaseEngine):
