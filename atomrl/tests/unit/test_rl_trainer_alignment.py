@@ -1591,25 +1591,27 @@ def test_atom_colocated_dp_after_engine_overrides(
 
 
 @pytest.mark.parametrize(
-    "enabled, backend, rdma",
+    "enabled, backend, separate, rdma",
     [
-        (True, "rdma", True),
-        (False, "rdma", False),
-        (True, "auto", False),
-        (True, "shared_folder", False),
+        (True, "rdma", False, True),
+        (True, "rdma", True, True),
+        (False, "rdma", False, False),
+        (True, "auto", False, False),
+        (True, "shared_folder", False, False),
     ],
 )
 def test_atom_rdma_weight_group_only_when_weight_sync_uses_it(
-    monkeypatch, enabled, backend, rdma
+    monkeypatch, enabled, backend, separate, rdma
 ) -> None:
     """With weight sync disabled the replicas keep their original weights, so
     setup builds no RDMA weight group (and runs no RDMA preflight). The manager
-    learns who sends over RDMA in the same case only."""
+    learns who sends over RDMA in the same case only: the trainer's workers,
+    also where the replicas are on rollout workers of their own."""
     from atomrl.engine.inference import atom_ray_server, vllm_http_engine
 
     trainer = _force_on_policy_trainer()
     trainer._actor_wg = SimpleNamespace(num_workers=2)
-    trainer._rollout_wg = None
+    trainer._rollout_wg = SimpleNamespace(num_workers=1) if separate else None
     cfg = trainer.config
     cfg.weight_sync.enabled = enabled
     cfg.weight_sync.backend = backend
@@ -1621,7 +1623,8 @@ def test_atom_rdma_weight_group_only_when_weight_sync_uses_it(
     class _Manager:
         num_replicas = 1
 
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, workers, *args, **kwargs) -> None:
+            assert workers is (trainer._rollout_wg or trainer._actor_wg)
             senders.append(kwargs["rdma_trainer"])
 
         def create(self) -> None:
@@ -1635,7 +1638,8 @@ def test_atom_rdma_weight_group_only_when_weight_sync_uses_it(
     gen = cfg.policy.generation
     trainer._setup_ray_atom_rollout("model", gen.vllm_cfg, gen.atom_cfg)
     assert len(groups) == int(rdma)
-    assert senders == [trainer._actor_wg if rdma else None]
+    assert len(senders) == 1
+    assert senders[0] is (trainer._actor_wg if rdma else None)
 
 
 @pytest.mark.parametrize("path", ["fifo", "engine", "ray_http"])
