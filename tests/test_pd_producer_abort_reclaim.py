@@ -24,6 +24,7 @@ connector and the real Mooncake worker bookkeeping, RDMA and ZMQ stubbed.
 from __future__ import annotations
 
 import contextlib
+import copy
 import threading
 import time
 from functools import partial
@@ -45,6 +46,7 @@ from atom.sampling_params import SamplingParams
 
 with stubbed_aiter():
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+    from atom.model_engine.engine_core import EngineCore
 
 TIMEOUT_S = 5.0
 
@@ -56,6 +58,7 @@ def _connector_scheduler():
     sched.is_producer = True
     sched._awaiting_send = set()
     sched._aborted_sends = set()
+    sched._source_numbers = mc.itertools.count()
     sched._pending_chunked_admissions = {}
     sched._chunked_waiting = {}
     sched._chunked_ready = set()
@@ -179,8 +182,12 @@ class _Rig:
         assert finished == [seq]
         assert self.sched.deferred_free_blocks.get(seq.id) is seq
         self.dispatch()
-        assert seq.id in self.worker._unpulled.idle_since  # its clock runs
+        assert self.source_key(seq) in self.worker._unpulled.idle_since  # clocked
         return seq
+
+    def source_key(self, seq):
+        """How the worker keys ``seq``'s source: at TP-TP, its request id."""
+        return seq.id
 
     def dispatch(self):
         """What the step (or idle drain) does with the scheduler's metadata."""
@@ -199,8 +206,6 @@ class _Rig:
         self.clock.now += seconds
 
     def has_pending_kv_work(self):
-        with stubbed_aiter():
-            from atom.model_engine.engine_core import EngineCore
         core = EngineCore.__new__(EngineCore)
         core.kv_transfer_enabled = True
         core.scheduler = self.sched
@@ -637,6 +642,7 @@ class _PPRig(_Rig):
         self.mail, self.mail_held = [], False
         self.behind, self.stage1_behind = [], False
         self.sent = []
+        self.metas = []
         for rank, worker in enumerate((self.worker, self.stage1)):
             worker.pp_rank, worker.pp_size = rank, 2
             worker.dp_rank = worker.tp_rank = 0
@@ -651,11 +657,20 @@ class _PPRig(_Rig):
 
     def dispatch(self):
         meta = self.mc.build_connector_meta()
-        self.metas = getattr(self, "metas", []) + [meta]
+        self.metas.append(meta)
         self.worker.start_load_kv(meta)
         self.behind.append(meta)
         if not self.stage1_behind:
             self.catch_up()
+
+    def tid(self, seq):
+        """The transfer id P advertised for ``seq``'s source."""
+        return seq.kv_transfer_params_output["transfer_id"]
+
+    source_key = tid
+
+    def write_request(self, seq):
+        return dict(super().write_request(seq), transfer_id=self.tid(seq))
 
     def catch_up(self):
         while self.behind:
@@ -688,7 +703,7 @@ class _PPRig(_Rig):
 
     def assert_forgotten(self):
         """No record of any source is left on either stage, but the bounded
-        list of ids each let go (`retired`)."""
+        record of ids each let go (`let_go_ids`)."""
         for worker in (self.worker, self.stage1):
             state = worker._unpulled
             assert not (
@@ -698,6 +713,8 @@ class _PPRig(_Rig):
                 or state.abort_requested
                 or state.answer_when_idle
                 or state.outbox
+                or state.owner
+                or state.source_of
                 or state.active
             )
             assert not worker._release_count and not worker._transfer_refcount
@@ -738,7 +755,7 @@ def test_pp_a_freed_source_is_refused_on_every_stage(pp, monkeypatch, how):
         assert pp.sched.abort_request(seq.id) is True
         pp.dispatch()
     else:
-        pp.worker._record_release(seq.id, 1)
+        pp.worker._record_release(pp.tid(seq), 1)
     pp.poll()
     pp.assert_reclaimed(seq)
     pp.assert_forgotten()
@@ -813,7 +830,7 @@ def test_pp_a_later_stage_behind_stage_0_never_takes_a_freed_source(
         assert pp.sched.abort_request(seq.id) is True
         pp.dispatch()
     else:
-        pp.worker._record_release(seq.id, 1)
+        pp.worker._record_release(pp.tid(seq), 1)
     pp.poll()
     pp.assert_reclaimed(seq)
     pp.catch_up()  # its save, then the later steps
@@ -854,7 +871,7 @@ def test_pp_releases_while_the_stages_are_asked_free_it_once(pp):
     pp.advance(TIMEOUT_S)
     pp.poll()
     pp.assert_held(seq)
-    pp.worker._record_release(seq.id, 1)  # decode's release came after all
+    pp.worker._record_release(pp.tid(seq), 1)  # decode's release came after all
     pp.poll()
     pp.assert_reclaimed(seq)
     assert not pp.worker._unpulled.retiring  # nobody is asked again
@@ -866,7 +883,7 @@ def test_pp_releases_while_the_stages_are_asked_free_it_once(pp):
 
 def test_pp_a_released_source_is_never_retired(pp):
     seq = pp.finish_prefill()
-    pp.worker._record_release(seq.id, 1)
+    pp.worker._record_release(pp.tid(seq), 1)
     pp.poll()
     pp.assert_reclaimed(seq)
     pp.advance(TIMEOUT_S)
@@ -877,10 +894,10 @@ def test_pp_a_released_source_is_never_retired(pp):
 
 def test_pp_a_duplicate_or_stray_release_frees_nothing(pp):
     seq = pp.finish_prefill()
-    pp.worker._record_release(seq.id, 1)
+    pp.worker._record_release(pp.tid(seq), 1)
     pp.poll()
     pp.assert_reclaimed(seq)
-    pp.worker._record_release(seq.id, 1)  # a duplicate
+    pp.worker._record_release(pp.tid(seq), 1)  # a duplicate
     pp.worker._record_release(77, 1)  # a source never saved here
     assert not pp.worker.done_sending
     pp.assert_forgotten()
@@ -888,55 +905,69 @@ def test_pp_a_duplicate_or_stray_release_frees_nothing(pp):
 
 @pytest.mark.parametrize("how", ["timeout", "abort", "release"])
 def test_pp_a_reissued_id_is_reclaimed_like_a_new_one(pp, monkeypatch, how):
-    """Sequence ids come round again. A new request's save under an id whose
-    earlier source was released starts clean: its clock runs, so an abort or
-    the timeout retires it, its own release frees it, and every stage
-    serves it until then."""
+    """Sequence ids come round again, but each PP source has a transfer id of
+    its own. A later request under the id of a source every stage let go is
+    held on every stage, with the let-go record left at its full size: an
+    abort or the timeout retires it, its own release frees it."""
     seq = pp.finish_prefill()
     save = pp.metas[-1]
-    pp.worker._record_release(seq.id, 1)
+    pp.worker._record_release(pp.tid(seq), 1)
     pp.poll()
     pp.assert_reclaimed(seq)
-    # An id comes round only after 2**24 requests, long after the ids each
-    # stage let go have moved past it: here one more source with a cap of 1.
-    monkeypatch.setattr(mc, "RETIRED_SEND_LIMIT", 1)
-    other = pp.finish_prefill()
-    pp.worker._record_release(other.id, 1)
-    pp.poll()
-    pp.assert_reclaimed(other)
+    assert pp.tid(seq) in pp.worker._unpulled.let_go_ids
 
-    pp.worker.start_load_kv(save)  # the later request's save under the id
-    pp.stage1.start_load_kv(save)
-    assert _served_by(pp, monkeypatch, seq) == [0, 1]
+    # The later request's save: the same request id, the next source number.
+    later = copy.deepcopy(save)
+    ((req_id, meta),) = later.reqs_to_save.items()
+    assert req_id == seq.id
+    meta.transfer_id = pp.mc._source_transfer_id(seq.id)
+    assert meta.transfer_id != pp.tid(seq)
+    for stage in (pp.worker, pp.stage1):
+        stage.start_load_kv(later)
+    request = dict(pp.write_request(seq), transfer_id=meta.transfer_id)
+    served = []
+    for stage in (pp.worker, pp.stage1):
+        monkeypatch.setattr(stage, "_serve_transfer", _record_into(served))
+        stage._execute_transfer(request)
+    assert len(served) == 2
     if how == "timeout":
         pp.advance(TIMEOUT_S)
     elif how == "abort":
         pp.worker._abort_unpulled_sends([seq.id])
     else:
-        pp.worker._record_release(seq.id, 1)
+        pp.worker._record_release(meta.transfer_id, 1)
     assert pp.worker.get_finished().finished_sending == {seq.id}
     pp.assert_forgotten()
 
 
+def test_p_gives_each_pp_source_a_transfer_id_of_its_own(pp):
+    seq = pp.finish_prefill()
+    assert pp.tid(seq) != seq.id
+    assert pp.mc._source_transfer_id(seq.id) not in (pp.tid(seq), seq.id)
+    ((meta),) = pp.metas[-1].reqs_to_save.values()
+    assert meta.transfer_id == pp.tid(seq)
+
+
 def test_pp_records_are_bounded_by_the_sources_alive(pp, monkeypatch):
     """Each record goes with its source: after many sources freed every way,
-    neither stage keeps anything but the newest ids it let go."""
-    monkeypatch.setattr(mc, "RETIRED_SEND_LIMIT", 4)
+    neither stage keeps anything but its newest let-go ids."""
+    monkeypatch.setattr(mc, "PP_LET_GO_LIMIT", 4)
     for i in range(30):
         seq = pp.finish_prefill()
         if i % 3 == 0:
-            pp.worker._record_release(seq.id, 2)  # one of two decode ranks
+            pp.worker._record_release(pp.tid(seq), 2)  # one of two decode ranks
             pp.advance(TIMEOUT_S)
         elif i % 3 == 1:
             assert pp.sched.abort_request(seq.id) is True
             pp.dispatch()
         else:
-            pp.worker._record_release(seq.id, 2)
-            pp.worker._record_release(seq.id, 2)
+            pp.worker._record_release(pp.tid(seq), 2)
+            pp.worker._record_release(pp.tid(seq), 2)
         pp.poll()
         pp.assert_reclaimed(seq)
     pp.assert_forgotten()
-    assert len(pp.worker._unpulled.retired) == len(pp.stage1._unpulled.retired) == 4
+    assert len(pp.worker._unpulled.let_go_ids) == 4
+    assert len(pp.stage1._unpulled.let_go_ids) == 4
 
 
 def test_pp_stage_0_waits_for_every_later_stage(pp):
@@ -946,10 +977,10 @@ def test_pp_stage_0_waits_for_every_later_stage(pp):
     pp.advance(TIMEOUT_S)
     pp.poll()
     pp.mail.clear()
-    pp.worker._on_source_retired(seq.id, 2)
+    pp.worker._on_source_retired(pp.tid(seq), 2)
     pp.poll()
     pp.assert_held(seq)  # stage 1 may still write
-    pp.worker._on_source_retired(seq.id, 1)
+    pp.worker._on_source_retired(pp.tid(seq), 1)
     pp.poll()
     pp.assert_reclaimed(seq)
 
@@ -969,7 +1000,7 @@ def test_pp_a_later_stage_drops_a_partly_served_fan_out_count(pp, monkeypatch, h
     if how == "timeout":
         pp.advance(TIMEOUT_S)
     else:
-        pp.worker._record_release(seq.id, 1)
+        pp.worker._record_release(pp.tid(seq), 1)
     pp.poll()
     pp.assert_reclaimed(seq)
     pp.assert_forgotten()
@@ -1035,20 +1066,7 @@ def _fail_once(pp, monkeypatch, worker, kind, answer=None):
     return failed
 
 
-def test_pp_a_lost_answer_is_sent_again(pp, monkeypatch):
-    seq = pp.finish_prefill()
-    failed = _fail_once(pp, monkeypatch, pp.stage1, mc.MSG_SOURCE_RETIRED)
-    pp.advance(TIMEOUT_S)
-    pp.poll()
-    assert failed
-    pp.assert_held(seq)
-    pp.stage1._resend_stage_messages()  # its write listener's next loop
-    pp.poll()
-    pp.assert_reclaimed(seq)
-    pp.assert_forgotten()
-
-
-def test_pp_a_stage_asked_again_answers_again(pp, monkeypatch):
+def test_pp_a_lost_answer_is_repeated_by_the_next_retire_request(pp, monkeypatch):
     seq = pp.finish_prefill()
     _fail_once(pp, monkeypatch, pp.stage1, mc.MSG_SOURCE_RETIRED)
     pp.advance(TIMEOUT_S)
@@ -1063,10 +1081,10 @@ def test_pp_a_stage_asked_again_answers_again(pp, monkeypatch):
 def test_pp_a_lost_release_notice_is_sent_again(pp, monkeypatch):
     seq = pp.finish_prefill()
     failed = _fail_once(pp, monkeypatch, pp.worker, mc.MSG_RETIRE_SOURCE, False)
-    pp.worker._record_release(seq.id, 1)
+    pp.worker._record_release(pp.tid(seq), 1)
     pp.poll()
     pp.assert_reclaimed(seq)
-    assert failed and seq.id in pp.stage1._unpulled.held
+    assert failed and pp.tid(seq) in pp.stage1._unpulled.held
     pp.worker._resend_stage_messages()
     pp.assert_forgotten()
 
@@ -1074,7 +1092,7 @@ def test_pp_a_lost_release_notice_is_sent_again(pp, monkeypatch):
 def test_pp_the_write_listener_sends_failed_stage_messages_again(pp, monkeypatch):
     seq = pp.finish_prefill()
     _fail_once(pp, monkeypatch, pp.worker, mc.MSG_RETIRE_SOURCE, False)
-    pp.worker._record_release(seq.id, 1)
+    pp.worker._record_release(pp.tid(seq), 1)
     _run_listener_on(pp.worker, monkeypatch, [])
     pp.assert_forgotten()
 
@@ -1086,9 +1104,35 @@ def test_pp_a_let_go_source_is_refused_without_waiting(pp, monkeypatch, how):
     if how == "timeout":
         pp.advance(TIMEOUT_S)
     else:
-        pp.worker._record_release(seq.id, 1)
+        pp.worker._record_release(pp.tid(seq), 1)
     pp.poll()
     pp.assert_reclaimed(seq)
     started = time.monotonic()
     assert _served_by(pp, monkeypatch, seq) == []
     assert time.monotonic() - started < 5
+
+
+def test_pp_a_write_waiting_for_its_save_is_refused_once_let_go(pp, monkeypatch):
+    """A write request ahead of its save waits for it, but is woken and
+    refused as soon as the stage lets the source go."""
+    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 30)
+    pp.stage1_behind = True
+    seq = pp.finish_prefill()
+    served = []
+    monkeypatch.setattr(pp.stage1, "_serve_transfer", _record_into(served))
+    writer = threading.Thread(
+        target=pp.stage1._execute_transfer, args=(pp.write_request(seq),)
+    )
+    writer.start()
+    writer.join(0.2)
+    assert writer.is_alive()
+    pp.worker._record_release(pp.tid(seq), 1)  # stage 1 hears it is freed
+    writer.join(5)
+    assert not writer.is_alive() and served == []
+
+
+def test_pp_a_later_stage_drops_the_ready_event_of_a_source_it_lets_go(pp):
+    seq = pp.finish_prefill()
+    pp.stage1._kv_cache_ready_events[seq.id] = object()  # its request's event
+    pp.worker._record_release(pp.tid(seq), 1)
+    assert seq.id not in pp.stage1._kv_cache_ready_events

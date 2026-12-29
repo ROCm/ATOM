@@ -240,7 +240,7 @@ def prepare(
         c._completed_prefills = saved
         c._kv_cache_ready_events["xfer-a"] = h.event
     if len(h.partition) > 1:
-        c._await_release(["xfer-a"])  # the stage's save: it holds the source
+        c._await_release({"xfer-a": "xfer-a"})  # the save: it holds the source
     done, ready_sink = [], c._send_on_socket
 
     def send(addr, parts, repeat=1):
@@ -521,7 +521,7 @@ def test_the_stage_messages_mark_ready_and_cache_saved_until_stop(monkeypatch):
 def test_the_stage_messages_start_stage_0s_clock_of_a_pp_source():
     c = protocol.producer(pp_rank=0, pp_size=2)[0]
     reader, writer = multiprocessing.Pipe(duplex=False)
-    for message in ((sp.AWAITED, ["r"]), (sp.STOP, None)):
+    for message in ((sp.AWAITED, {"r": "r"}), (sp.STOP, None)):
         writer.send(message)
     sp._follow_stage(c, reader)
     assert list(c._unpulled.idle_since) == ["r"]
@@ -552,7 +552,7 @@ def test_the_stage_messages_retire_an_aborted_source_after_its_save(monkeypatch)
 
 def test_all_decode_ranks_releasing_sends_one_done_and_drops_the_ready(monkeypatch):
     c = as_child(Harness(SINGLE, 0), monkeypatch)
-    c._await_release(["xfer-a"])  # stage 0's save
+    c._await_release({"xfer-a": "xfer-a"})  # stage 0's save
     for _ in range(5):  # four ranks and a duplicate
         c._record_release("xfer-a", 4)
     assert c._done_ids == ["xfer-a"] and not c.done_sending
@@ -1018,10 +1018,12 @@ def test_a_pp_stage_keeps_no_saved_prefill(send_process, pp_rank):
         # Every stage's send process hears the save: each holds the source from
         # then on, and stage 0's also keeps the clock.
         assert [c.args[0] for c in stage._send_process.awaited.call_args_list] == (
-            [[9]]
+            [{"xfer-b": 9}]
         )
     else:
-        assert list(stage._unpulled.idle_since) == ([9] if pp_rank == 0 else [])
+        # Keyed by the source's transfer id; every stage holds it.
+        assert list(stage._unpulled.idle_since) == (["xfer-b"] if pp_rank == 0 else [])
+        assert stage._unpulled.owner == {"xfer-b": 9}
 
 
 @pytest.mark.parametrize(
@@ -1114,9 +1116,13 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
         state["base_handshake_port"],
     )
 
+    to_stages = []
+
     def notify(addr, parts, repeat=1):
         if parts[0] == mc.MSG_WRITE_DONE:
             write_dones.append(msgpack.loads(parts[-1]))
+        elif parts[0] == mc.MSG_RETIRE_SOURCE:
+            to_stages.append((addr, msgpack.loads(parts[1])))
         else:
             to_decode(addr, parts)
 
@@ -1125,7 +1131,11 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
     c.serve()  # its listener has no stop: a daemon thread, it ends with pytest
     sources.append(c._kv_staging)  # the only memory its engine registered
     reader, writer = multiprocessing.Pipe(duplex=False)
-    for message in ((sp.AWAITED, ["xfer-a"]), (sp.READY, ["xfer-a"]), (sp.STOP, None)):
+    for message in (
+        (sp.AWAITED, {"xfer-a": "xfer-a"}),
+        (sp.READY, ["xfer-a"]),
+        (sp.STOP, None),
+    ):
         writer.send(message)
     sp._follow_stage(c, reader)
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", ",".join(map(str, h.partition)))
@@ -1156,6 +1166,10 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
         c._send_executor.shutdown()
     assert released == ["xfer-a"]
     assert not c._ready.wait("xfer-a", 0)
+    # Stage 0 tells each later stage, once, that decode released the source.
+    assert [data for _, data in to_stages] == [
+        {"transfer_id": "xfer-a", "answer": False}
+    ] * (len(h.partition) - 1)
     assert meta.engine_id == f"{state['local_ip']}:17002"
     assert meta.kv_caches_base_addr == [v.data_ptr() for v in h.src_views]
 

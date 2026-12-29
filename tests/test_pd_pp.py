@@ -13,6 +13,7 @@ from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import msgpack
 import pytest
 from aiter_stub import stubbed_aiter
 
@@ -1628,10 +1629,11 @@ def _make_transfer_connector(prefill_data, captured):
     return conn
 
 
-def _pp_stage(conn, pp_rank=0):
-    """Make ``conn`` a stage of a PP=2 prefill that saved "prefill-1"."""
+def _pp_stage(conn, pp_rank=0, req_id="prefill-1"):
+    """Make ``conn`` a stage of a PP=2 prefill that saved source "prefill-1"
+    of request ``req_id``."""
     conn.pp_size, conn.pp_rank = 2, pp_rank
-    conn._await_release(["prefill-1"])
+    conn._await_release({"prefill-1": req_id})
 
 
 def _stateful_write_request(**overrides):
@@ -1704,15 +1706,17 @@ def test_stateful_transfer_without_final_source_slot_fails_closed(caplog, invali
 def test_only_a_pp_stage_past_0_frees_its_ready_event_once_served(pp_rank):
     captured = []
     conn = _make_transfer_connector({}, captured)
-    _pp_stage(conn, pp_rank)
-    conn._kv_cache_ready_events["prefill-1"] = MagicMock()
+    # The source has a transfer id of its own; the ready event is its request's.
+    _pp_stage(conn, pp_rank, req_id="req-1")
+    event = conn._kv_cache_ready_events["req-1"] = MagicMock()
 
     conn._execute_transfer(_stateful_write_request(src_block_ids=[3]))
 
     assert len(captured) == 1
     assert captured[0][4]["slot_index"] == 7  # the consumer's src_slot_index
+    assert captured[0][7]["kv_cache_ready_event"] is event
     # Stage 0 keeps its event for the release, which only it receives.
-    assert ("prefill-1" in conn._kv_cache_ready_events) == (pp_rank == 0)
+    assert ("req-1" in conn._kv_cache_ready_events) == (pp_rank == 0)
     assert conn._completed_prefills == {} and conn.done_sending == set()
 
 
@@ -1726,7 +1730,10 @@ def test_a_release_right_after_the_last_write_done_leaves_no_fan_out_count():
     conn.dp_size = 1
     conn.base_handshake_port, conn.local_ip = 6301, "127.0.0.1"
     conn._release_count = {}
-    conn._send_on_socket = lambda *args, **kwargs: None  # the later stage's notice
+    notices = []
+    conn._send_on_socket = lambda addr, parts: notices.append(
+        (addr, msgpack.loads(parts[1]))
+    )
     conn._kv_cache_ready_events["prefill-1"] = MagicMock()
     # Decode's release, the moment this write-done reaches it.
     conn._send_write_done = lambda *args, **kwargs: conn._record_release("prefill-1", 1)
@@ -1737,6 +1744,10 @@ def test_a_release_right_after_the_last_write_done_leaves_no_fan_out_count():
 
     assert conn.done_sending == {"prefill-1"}
     assert conn._transfer_refcount == {}
+    # Stage 1 hears of the release on its write listener.
+    assert notices == [
+        ("tcp://127.0.0.1:6302", {"transfer_id": "prefill-1", "answer": False})
+    ]
 
 
 @pytest.mark.parametrize(

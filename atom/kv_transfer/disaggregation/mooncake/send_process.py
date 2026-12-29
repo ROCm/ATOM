@@ -223,9 +223,10 @@ class StageLink:
     def ready(self, event, req_ids: list) -> None:
         self._queue.put((READY, (event, list(req_ids))))
 
-    def awaited(self, req_ids) -> None:
-        """PP stage 0's finished prefills, for the child's idle clock."""
-        self._queue.put((AWAITED, list(req_ids)))
+    def awaited(self, sources) -> None:
+        """A PP stage's finished prefills (transfer id -> request): the child
+        holds them, and on stage 0 also clocks them (`_await_release`)."""
+        self._queue.put((AWAITED, dict(sources)))
 
     def aborted(self, req_ids) -> None:
         """Behind the SAVED of the same step: the child knows the source."""
@@ -334,10 +335,10 @@ def stage_class():
         def cache_saved_prefills(self, entries: dict) -> None:
             self._send_process.saved(entries)
 
-        def _await_release(self, transfer_ids) -> None:
+        def _await_release(self, sources) -> None:
             # The send process serves the writes and hears the releases, so it
             # keeps the holds and the clock.
-            self._send_process.awaited(transfer_ids)
+            self._send_process.awaited(sources)
 
         def _abort_unpulled_sends(self, req_ids) -> None:
             # The send process caches the saves, so it retires the source.
@@ -507,9 +508,9 @@ def _connector_class():
                 target, src_addrs, dst_addrs, sizes, req_id, label, **kwargs
             )
 
-        def _drop_completed_prefill(self, transfer_id) -> None:
-            super()._drop_completed_prefill(transfer_id)
-            self._ready.drop(transfer_id)
+        def _drop_ready_event(self, req_id) -> None:
+            super()._drop_ready_event(req_id)
+            self._ready.drop(req_id)
 
         def _mark_done_sending(self, transfer_id) -> None:
             self._done(transfer_id)
