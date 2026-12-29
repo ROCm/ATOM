@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -135,6 +135,20 @@ class _PipelineStage:
 
     stream: Any
     run: Callable[[Any, torch.Tensor], None]
+
+
+def append_aligned(values: list[int], part: Iterable[int]) -> slice:
+    """Append int64 ``part`` from a 16-byte boundary on; returns where it is.
+
+    For metadata one upload carries and each launch reads a slice of. Triton
+    specializes a launch on its pointers' 16-byte alignment, so a slice 8 bytes
+    off builds a second kernel variant at its first launch, on a load or save
+    thread while serving. The padding is never read.
+    """
+    values.extend([0] * (len(values) % 2))
+    start = len(values)
+    values.extend(part)
+    return slice(start, len(values))
 
 
 def fence_submitted_work(stream) -> None:

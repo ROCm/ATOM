@@ -129,7 +129,11 @@ def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):
             2,
             0,
             1,
+            0,  # never read: the next slice starts on a 16-byte boundary
             1,
+            0,
+            0,
+            0,
             0,
             0,
             1,
@@ -178,6 +182,34 @@ def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):
             "BLOCK_BYTES": 1024,
             "num_warps": 2,
         }
+
+
+@pytest.mark.parametrize("num_segments", [1, 2, 3])
+def test_every_launch_reads_its_metadata_from_a_16_byte_boundary(staging, num_segments):
+    """Triton specializes a launch on its pointers' 16-byte alignment: whatever
+    the segments, chunks, blocks and tiles, every launch gets the same one."""
+    module = staging.module
+    segment_bytes = [5, 1025, 3][:num_segments]
+    segments = [_tensor(range(8), dtype=torch.uint8) for _ in segment_bytes]
+    groups = [((1,), (7,)), ((2, 1), (3, 0, 4)), ((1, 1, 1), (2, 5, 6)), ((1,), (1,))]
+    prepared = module.prepare_chunk_major_groups(
+        segments, segment_bytes, groups, torch.device("cuda:0")
+    )
+    device_buf = _tensor([0] * 3 * sum(segment_bytes), dtype=torch.uint8)
+    for index in range(len(groups)):
+        module.fused_unpack_chunk_major_prepared(prepared, index, device_buf)
+
+    for (counts, block_ids), (_, grid, args, _) in zip(
+        groups, staging.launches, strict=True
+    ):
+        assert args[4].tolist() == list(counts)
+        assert args[7].tolist() == list(block_ids)
+        table = module._tile_table(counts, segment_bytes)
+        assert [t.tolist() for t in args[8:10]] == [t.tolist() for t in table]
+        assert grid == (len(args[8]),) == (len(args[9]),)
+        starts = [view.data_ptr() - prepared.metadata.data_ptr() for view in args[1:8]]
+        starts += [t.data_ptr() - prepared.tile_table.data_ptr() for t in args[8:10]]
+        assert [start % 16 for start in starts] == [0] * 9
 
 
 @pytest.mark.parametrize(

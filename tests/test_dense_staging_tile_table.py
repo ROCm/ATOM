@@ -168,10 +168,10 @@ def test_each_group_slices_its_own_table_out_of_the_shared_upload():
         assert num_tiles == len(want_job)
         assert table[job_span].tolist() == want_job
         assert table[pos_span].tolist() == want_pos
-        # Contiguous and non-overlapping: job then pos, group after group.
-        assert job_span.start == covered
-        assert pos_span.start == job_span.stop
-        covered = pos_span.stop
+        # In order, group after group, each padded to the next 16-byte boundary.
+        for span in (job_span, pos_span):
+            assert span.start == covered
+            covered = span.stop + -span.stop % 4
     assert covered == int(table.numel())
 
 

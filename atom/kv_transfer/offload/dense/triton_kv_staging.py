@@ -13,6 +13,8 @@ import torch
 import triton
 import triton.language as tl
 
+from atom.kv_transfer.offload.atom_lmcache_staging import append_aligned
+
 _BLOCK_BYTES = 1024
 # 1024 bytes over two wavefronts is 8 bytes per lane. The tile used to be
 # launched with eight warps, which the rectangular grid hid -- most programs
@@ -549,7 +551,8 @@ def _group_tile_tables(
     """Every group's tile table in one host tensor, plus each group's slices.
 
     Laid out group by group as ``job`` then ``pos``, so one upload serves the
-    whole transfer and a group's launch is two views into it.
+    whole transfer and a group's launch is two views into it. Each int32 table is
+    padded to 16 bytes, for the reason `append_aligned` gives.
     """
     tables: list[torch.Tensor] = []
     spans: list[tuple[slice, slice, int]] = []
@@ -557,16 +560,17 @@ def _group_tile_tables(
     for counts in group_counts:
         tile_job, tile_pos = _tile_table(counts, segment_block_bytes)
         num_tiles = int(tile_job.numel())
-        tables.append(tile_job)
-        tables.append(tile_pos)
+        pad = tile_job.new_zeros(-num_tiles % 4)
+        tables += [tile_job, pad, tile_pos, pad]
+        pos_offset = offset + num_tiles + pad.numel()
         spans.append(
             (
                 slice(offset, offset + num_tiles),
-                slice(offset + num_tiles, offset + 2 * num_tiles),
+                slice(pos_offset, pos_offset + num_tiles),
                 num_tiles,
             )
         )
-        offset += 2 * num_tiles
+        offset += 2 * (num_tiles + pad.numel())
     table = torch.cat(tables) if tables else torch.empty(0, dtype=torch.int32)
     return table, spans
 
@@ -662,11 +666,11 @@ def prepare_chunk_major_groups(
         bytes_per_block,
     ) = _segment_meta_values(segment_tensors, segment_block_bytes, device)
 
-    values = segment_ptr_values + normalized_block_bytes + segment_prefix_values
+    values: list[int] = []
     num_segments = len(segment_ptr_values)
-    segment_ptrs = slice(0, num_segments)
-    segment_block_bytes_slice = slice(num_segments, 2 * num_segments)
-    segment_prefix_bytes = slice(2 * num_segments, 3 * num_segments)
+    segment_ptrs = append_aligned(values, segment_ptr_values)
+    segment_block_bytes_slice = append_aligned(values, normalized_block_bytes)
+    segment_prefix_bytes = append_aligned(values, segment_prefix_values)
     group_slices: list[tuple[slice, slice, slice, slice, int, int]] = []
     has_block_ids = False
     for chunk_block_counts, block_ids in groups:
@@ -682,22 +686,14 @@ def prepare_chunk_major_groups(
             bytes_per_block=bytes_per_block,
         )
 
-        count_start = len(values)
-        values.extend(counts)
-        offset_start = len(values)
-        values.extend(offsets)
-        output_start = len(values)
-        values.extend(output_bases)
-        ids_start = len(values)
-        values.extend(normalized_ids)
         has_block_ids = has_block_ids or bool(normalized_ids)
 
         group_slices.append(
             (
-                slice(count_start, offset_start),
-                slice(offset_start, output_start),
-                slice(output_start, ids_start),
-                slice(ids_start, len(values)),
+                append_aligned(values, counts),
+                append_aligned(values, offsets),
+                append_aligned(values, output_bases),
+                append_aligned(values, normalized_ids),
                 len(counts),
                 total_bytes,
             )

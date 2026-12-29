@@ -31,6 +31,7 @@ import numpy as np
 import torch
 
 from atom.kv_transfer.disaggregation.types import KVTransferRegion
+from atom.kv_transfer.offload.atom_lmcache_staging import append_aligned
 from atom.kv_transfer.offload.metadata import opaque_record_format, opaque_record_shape
 
 logger = logging.getLogger("atom")
@@ -81,11 +82,6 @@ class DSV4CopyPlan:
     sections: tuple[DSV4PayloadSection, ...]
     payload_bytes: int
     required_buffer_bytes: int
-
-
-# Int64 IDs a prepared group's start is a multiple of in the upload: 16 bytes,
-# the pointer alignment Triton specializes a launch on.
-_PREPARED_ID_GROUP_ALIGN = 2
 
 
 @dataclass(frozen=True)
@@ -666,18 +662,11 @@ class DSV4PageSlotCodec:
         if triton_page_slot is None:
             raise RuntimeError("DSV4 PAGE/SLOT Triton staging is unavailable")
 
-        # Each group's IDs start on a 16-byte boundary (the padding is never
-        # read): Triton specializes a launch on its pointers' 16-byte alignment,
-        # so a group behind one of odd length would build a second kernel variant
-        # at its first launch, on a load or save thread while serving.
         ids: list[int] = []
         offsets = []
         for plan in plans:
             group_ids = plan.sections[0].item_ids if plan.sections else ()
-            if group_ids:
-                ids.extend([0] * (-len(ids) % _PREPARED_ID_GROUP_ALIGN))
-            offsets.append(len(ids))
-            ids.extend(group_ids)
+            offsets.append(append_aligned(ids, group_ids).start)
         offsets.append(len(ids))
         device_ids = None
         region_plan = None
