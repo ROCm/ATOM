@@ -63,11 +63,13 @@ from atom.model_engine.prefix_hash import hash_block_size_for
 from atom.model_engine.sequence import Sequence
 from atom.utils import (
     envs,
+    get_hf_text_config,
     get_open_port,
     make_zmq_path,
     zmq_socket_ctx,
 )
 from atom.utils.network import get_ip
+from atom.utils.selector import attn_family
 
 if _MORIIO_AVAILABLE:
     from mori.io import (
@@ -2356,13 +2358,12 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # Tokens one block-table entry covers: the unit of a kept prefix.
         self.hash_block_size = hash_block_size_for(self.block_size, self.dcp_size)
         # Whether a receive may skip the prefix this decode holds: an RDMA push
-        # does. A read, the fabric backend, and DeepSeek-V4, whose per-request
-        # state moves as a transfer region, receive every block until a GPU run
-        # covers them.
+        # does, in the layouts a GPU run of it has covered. A read and the
+        # fabric backend receive every block.
         self._push_keeps_prefix = (
             resolve_moriio_mode(kv_transfer_config) == "write"
             and resolve_backend(kv_transfer_config) == "moriio"
-            and "DeepseekV4ForCausalLM" not in (config.hf_config.architectures or ())
+            and _layout_keeps_prefix(config)
         )
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
@@ -2684,6 +2685,18 @@ class _PostFailed:
 
 
 _POST_FAILED = _PostFailed()
+
+
+def _layout_keeps_prefix(config: Config) -> bool:
+    """Whether a push may skip the prefix a decode holds, in this cache layout.
+
+    Only what a GPU run has covered: MLA rows, moved layer by layer (Kimi-K3's
+    KDA state beside them goes whole), on a decode without DCP. K and V pools,
+    and pools moved as regions (`_moves_as_regions`: MiniMax-M3's,
+    DeepSeek-V4's), receive every block.
+    """
+    covered = attn_family(get_hf_text_config(config.hf_config)).is_mla
+    return covered and config.decode_context_parallel_size == 1
 
 
 def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:

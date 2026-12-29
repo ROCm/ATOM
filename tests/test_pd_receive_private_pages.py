@@ -75,7 +75,7 @@ def _decode(
     dcp=1,
     runtime=REPLAY_RUNTIME,
     num_blocks=128,
-    arch="LlamaForCausalLM",
+    hf_config=None,
     **kv,
 ):
     """A decode Scheduler whose connector is a consumer built through
@@ -95,7 +95,7 @@ def _decode(
         tensor_parallel_size=1,
         parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer", **kv},
-        hf_config=_MockHFConfig(architectures=[arch]),
+        hf_config=hf_config or _MockHFConfig(),
     )
     connector = make_connector(config)
     monkeypatch.setattr(
@@ -327,8 +327,23 @@ def test_a_receive_whose_private_pages_do_not_fit_waits(monkeypatch, mc, chunked
 # ---------------------------------------------------------------------------
 
 
+def _hf(model_type, *, arch="LlamaForCausalLM", latent=None):
+    hf = _MockHFConfig(architectures=[arch], model_type=model_type)
+    hf.kv_lora_rank = latent
+    return hf
+
+
+KIMI_K3 = _hf("kimi_linear", latent=512)
+DENSE_MLA = _hf("deepseek_v3", latent=512)
+
+
 def _moriio_decode(monkeypatch, moriio, **overrides):
-    kv = {"kv_connector": "moriio", "moriio_mode": "write", **overrides}
+    kv = {
+        "kv_connector": "moriio",
+        "moriio_mode": "write",
+        "hf_config": KIMI_K3,
+        **overrides,
+    }
     return _decode(monkeypatch, moriio.MoRIIOConnectorScheduler, **kv)
 
 
@@ -364,14 +379,20 @@ def _pushed(moriio, meta):
     return request["dst_block_ids"], request["src_block_ids"]
 
 
-@pytest.mark.parametrize("stateful", [True, False])
+@pytest.mark.parametrize("hf_config, stateful", [(KIMI_K3, True), (DENSE_MLA, False)])
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
-    monkeypatch, moriio, dcp, stateful
+    monkeypatch, moriio, dcp, hf_config, stateful
 ):
+    if dcp > 1:
+        # Kept out for want of a GPU run (`_layout_keeps_prefix`), not of the
+        # block arithmetic, which this holds to.
+        monkeypatch.setattr(moriio, "_layout_keeps_prefix", lambda config: True)
     # In checkpoint mode: the hit needs no checkpoint of the decode's own, and
     # no restore goes into the slot the producer writes.
-    sched = _moriio_decode(monkeypatch, moriio, dcp=dcp, runtime=CHECKPOINT_RUNTIME)
+    sched = _moriio_decode(
+        monkeypatch, moriio, dcp=dcp, runtime=CHECKPOINT_RUNTIME, hf_config=hf_config
+    )
     holder = _local_holder(sched, stateful=stateful)
     seq = _moriio_receive(dcp=dcp, stateful=stateful)
     meta = _admit(sched, seq)
@@ -396,7 +417,16 @@ def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
     [
         ({"moriio_mode": "read"}, {}, False),
         ({"moriio_backend": "fabric"}, {}, False),
-        ({"arch": "DeepseekV4ForCausalLM"}, {}, False),
+        # Layouts no GPU run covers: DCP, a K and V pool, and pools moved as
+        # regions. DeepSeek-V4 has a latent rank too, and is no MLA model.
+        ({"dcp": 2}, {"dcp": 2}, False),
+        ({"hf_config": _hf("qwen3_moe")}, {}, False),
+        ({"hf_config": _hf("minimax_m3")}, {}, False),
+        (
+            {"hf_config": _hf("deepseek_v3", arch="DeepseekV4ForCausalLM", latent=512)},
+            {},
+            False,
+        ),
         ({}, {"block_size": 2 * BLOCK}, True),
         ({}, {"dcp_size": 2}, True),
         # A producer that does not say how it pages.

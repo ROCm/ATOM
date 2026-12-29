@@ -536,8 +536,7 @@ class WritePathTest(unittest.TestCase):
     def test_a_push_skips_the_prefix_the_consumer_keeps(self):
         import types
 
-        # Layer by layer, and as regions (MiniMax-M3's PAGE planes): the same
-        # two lists pair the blocks.
+        # Layer by layer, and as regions: the same two lists pair the blocks.
         for regions in (None, [types.SimpleNamespace(kind="page")]):
             with self.subTest(regions=regions):
                 conn = self.make(producer=False)
