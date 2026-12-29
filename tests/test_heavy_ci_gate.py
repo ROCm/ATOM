@@ -1262,6 +1262,26 @@ GATED_WORKFLOWS = (
     "atomesh-benchmark.yaml",
     "atomesh-accuracy-validation.yaml",
 )
+GATE_JOBS = {
+    "atom-test.yaml": "atom-test-gate",
+    "atom-vllm-test.yaml": "atom-vllm-test-gate",
+    "atom-sglang-test.yaml": "atom-sglang-test-gate",
+    "atomesh-benchmark.yaml": "atomesh-benchmark-gate",
+    "atomesh-accuracy-validation.yaml": "atomesh-accuracy-gate",
+}
+GATE_NAMES = {
+    "atom-test.yaml": "ATOM Test Gate",
+    "atom-vllm-test.yaml": "ATOM vLLM Test Gate",
+    "atom-sglang-test.yaml": "ATOM SGLang Test Gate",
+    "atomesh-benchmark.yaml": "ATOMesh Benchmark Gate",
+    "atomesh-accuracy-validation.yaml": "ATOMesh Accuracy Gate",
+}
+FIXED_REQUIRED_GATE_WORKFLOWS = {
+    "atom-test.yaml",
+    "atom-vllm-test.yaml",
+    "atom-sglang-test.yaml",
+    "atomesh-accuracy-validation.yaml",
+}
 
 
 def _evaluate(source, event_name, action="", added_label="", labels=(), **outputs):
@@ -1297,13 +1317,11 @@ def test_only_gate_opening_label_events_share_the_cancelling_group(tmp_path, fil
     assert len(gate_labels) == 2 and "ci:full" in gate_labels
     own_label = next(label for label in gate_labels if label != "ci:full")
 
-    gate_job_name = next(
-        job["name"]
-        for job in config["jobs"].values()
-        if "Gate not requested" in str(job.get("name", ""))
-    )
+    gate_job_name = config["jobs"][GATE_JOBS[filename]]["name"]
     real_name = _evaluate(gate_job_name, "pull_request", should_run="true")
-    assert not real_name.endswith("not requested")
+    assert real_name == GATE_NAMES[filename]
+    if filename in FIXED_REQUIRED_GATE_WORKFLOWS:
+        assert "not requested" not in str(gate_job_name)
     # Where the gate script looks for replaced PR runs, a no-op run's first job
     # is named CI_GATE_NOOP_JOB, which no run of the PR's group carries.
     noop_job = gate_env.get("CI_GATE_NOOP_JOB")
@@ -1329,11 +1347,14 @@ def test_only_gate_opening_label_events_share_the_cancelling_group(tmp_path, fil
     for index, (action, added_label, labels) in enumerate(cases):
         event = ("pull_request", action, added_label, labels)
         suffix = _noop_group_suffix(group, *event)
-        # Even with an undecidable gate (should_run false), only a no-op run
-        # may hide the required gate check; a run that may have cancelled the
-        # PR's previous run reports it.
+        # Required gates now always publish the branch-rule context, even when
+        # the suite is not requested. Non-required gates may still keep no-op
+        # label runs under a distinct check name.
         name = _evaluate(gate_job_name, *event, should_run="false")
-        assert (name == real_name) == (suffix == ""), (action, labels)
+        if filename in FIXED_REQUIRED_GATE_WORKFLOWS:
+            assert name == real_name
+        else:
+            assert (name == real_name) == (suffix == ""), (action, labels)
         if noop_job:
             assert (_evaluate(ci_gate_name, *event) == noop_job) == (suffix != "")
         if action != "labeled":
@@ -1364,10 +1385,86 @@ def test_only_gate_opening_label_events_share_the_cancelling_group(tmp_path, fil
 
     for event_name in ("push", "schedule", "pull_request_review"):
         assert _noop_group_suffix(group, event_name) == ""
-    # Reviews keep their naming: only a run that releases heavy CI or takes
-    # over the PR checks reports the gate.
+    # Required gates keep their branch-rule context on review runs as well.
+    # Non-required gates keep the old not-requested review name.
     review_name = _evaluate(gate_job_name, "pull_request_review", should_run="false")
-    assert review_name.endswith("not requested")
+    if filename in FIXED_REQUIRED_GATE_WORKFLOWS:
+        assert review_name == real_name
+    else:
+        assert review_name.endswith("not requested")
+
+
+@pytest.mark.parametrize("filename", GATED_WORKFLOWS)
+def test_only_a_new_head_or_closing_cancels_a_running_pr_run(filename):
+    # A cancelled run's gate still fails on its head, and GitHub keeps counting
+    # that failure while the run is the newest of its event there. A PR event
+    # for the same head (the gate-opening label, ready for review) and a re-run
+    # (it replays an event whose head already has runs) must queue behind a
+    # running approval run, never cancel it.
+    config = yaml.safe_load((REPO_ROOT / ".github/workflows" / filename).read_text())
+    cancel_in_progress = config["concurrency"]["cancel-in-progress"]
+
+    def cancels(event_name, action, run_attempt="1"):
+        value = github_expressions(
+            cancel_in_progress,
+            event_name,
+            pull_request_number="2166",
+            ref="refs/pull/2166/merge",
+            run_attempt=run_attempt,
+            action=action,
+        )
+        assert value in ("True", "False"), value
+        return value == "True"
+
+    for action in ("synchronize", "reopened", "closed"):
+        assert cancels("pull_request", action), action
+        assert not cancels("pull_request", action, run_attempt="2"), action
+    for action in ("labeled", "ready_for_review", "opened"):
+        assert not cancels("pull_request", action), action
+    assert not cancels("pull_request_review", "submitted")
+
+
+# Whether a run of each non-PR trigger a workflow has cancels the run in
+# progress: main's push and schedule runs never do, and a manual run does
+# only off main (ATOMesh Benchmark's manual runs never do). Push runs only on
+# main in every gated workflow; vLLM and SGLang have no non-PR trigger.
+NON_PR_CANCELS = {
+    "atom-test.yaml": {
+        ("push", "refs/heads/main"): False,
+        ("schedule", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/feature"): True,
+    },
+    "atomesh-accuracy-validation.yaml": {
+        ("push", "refs/heads/main"): False,
+        ("schedule", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/feature"): True,
+    },
+    "atomesh-benchmark.yaml": {
+        ("push", "refs/heads/main"): False,
+        ("schedule", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/feature"): False,
+    },
+    "atom-vllm-test.yaml": {},
+    "atom-sglang-test.yaml": {},
+}
+
+
+@pytest.mark.parametrize("filename", GATED_WORKFLOWS)
+def test_non_pr_runs_keep_their_cancel_behaviour(filename):
+    config = yaml.safe_load((REPO_ROOT / ".github/workflows" / filename).read_text())
+    triggers = config.get(True, config.get("on"))
+    expected = NON_PR_CANCELS[filename]
+    # The table covers exactly the non-PR triggers the workflow has.
+    non_pr = {"push", "schedule", "workflow_dispatch"} & set(triggers)
+    assert {event for event, _ in expected} == non_pr
+    assert triggers.get("push", {}).get("branches", ["main"]) == ["main"]
+    cancel_in_progress = config["concurrency"]["cancel-in-progress"]
+    for (event_name, ref), cancels in expected.items():
+        value = github_expressions(cancel_in_progress, event_name, ref=ref)
+        assert value == str(cancels), (event_name, ref, value)
 
 
 def _run_evaluate_gate(tmp_path, **overrides):

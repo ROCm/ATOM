@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Unit tests for helpers in ``atom.entrypoints.openai.api_server`` that do
 not require a GPU or a running engine.
@@ -54,7 +55,7 @@ def _install_api_server_stubs() -> list[str]:
             return
         try:
             importlib.import_module(mod_name)
-        except Exception:
+        except Exception:  # noqa: BLE001 - optional deps may fail in any way
             stub = types.ModuleType(mod_name)
             setattr(stub, attr_name, stub_cls)
             sys.modules[mod_name] = stub
@@ -149,15 +150,48 @@ def _boom(*_args, **_kwargs):
 def test_health_reports_worker_readiness(monkeypatch, state, expected):
     from fastapi.testclient import TestClient
 
+    from atom.model_engine.recapture import EngineRecapture
+
     value = (
         None
         if state is None
-        else SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: state))
+        else SimpleNamespace(
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(is_healthy=lambda: state, latest_metrics={}),
+        )
     )
     monkeypatch.setattr(api_server, "engine", value)
     # No lifespan: this test supplies the engine and does not load a model.
     response = TestClient(api_server.app).get("/health")
     assert response.status_code == expected
+
+
+@pytest.mark.parametrize(
+    "faults,expected", [(["", "wedged"], 503), (["failed", ""], 200)]
+)
+def test_health_is_unavailable_while_a_recapture_left_an_engine_wedged(
+    monkeypatch, faults, expected
+):
+    """Wedged engines are held and need a restart; ones that serve eagerly still serve."""
+    from fastapi.testclient import TestClient
+
+    from atom.model_engine.recapture import EngineRecapture
+
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(
+                is_healthy=lambda: True,
+                latest_metrics={i: {"graphs_fault": f} for i, f in enumerate(faults)},
+            ),
+        ),
+    )
+    response = TestClient(api_server.app).get("/health")
+    assert response.status_code == expected
+    assert ("wedged" in response.text) == (expected == 503)
 
 
 class TestMultimodalInputs:
@@ -175,7 +209,8 @@ class TestMultimodalInputs:
         from atom.entrypoints.openai.protocol import ChatMessage
 
         messages = [ChatMessage(role="user", content=[part])]
-        monkeypatch.setattr(api_server, "_get_engine_config", lambda: None)
+        config = SimpleNamespace(hf_config=SimpleNamespace(architectures=None))
+        monkeypatch.setattr(api_server, "_get_engine_config", lambda: config)
         monkeypatch.setattr(api_server, "_get_multimodal_processor", lambda: None)
         assert api_server._has_multimodal_content(messages)
         with pytest.raises(ValueError, match="supported modalities: image"):
@@ -279,6 +314,14 @@ class TestCoerceN:
     def test_n_collapses_to_one_under_greedy_sampling(self):
         # temperature==0 => greedy, so n>1 would produce identical siblings.
         assert api_server._coerce_n(4, 0.0) == 1
+
+    @pytest.mark.parametrize("temperature", [1e-12, 1e-10])
+    def test_n_collapses_to_one_at_or_below_the_greedy_temperature(self, temperature):
+        # (0, SAMPLER_EPS] is greedy wherever it is judged (`is_greedy`).
+        assert api_server._coerce_n(4, temperature) == 1
+
+    def test_n_passes_through_just_above_the_greedy_temperature(self):
+        assert api_server._coerce_n(4, 1e-6) == 4
 
     def test_n_collapses_to_one_when_temperature_missing(self):
         assert api_server._coerce_n(4, None) == 1
@@ -416,6 +459,260 @@ class TestAnthropicSamplingParams:
         assert captured["temperature"] == 0.0
         assert captured["top_p"] == 0.95
         assert captured["top_k"] == -1
+
+
+# The function as imported, for a route's capture to call after a test has
+# patched it in place (a test admits several requests).
+_BUILD_SAMPLING_PARAMS = getattr(api_server, "_build_sampling_params", None)
+
+
+def _admitted_fields(sampling) -> tuple:
+    """What a route's SamplingParams holds of the request's sampling fields."""
+    return (
+        sampling.temperature,
+        sampling.top_k,
+        sampling.top_p,
+        sampling.n,
+        sampling.max_tokens,
+        sampling.max_tokens_is_default,
+        sampling.stop_strings,
+        sampling.ignore_eos,
+    )
+
+
+# What messages and responses admitted before the override, recorded from
+# the handlers as they were: (request, served model's generation-config
+# temperature) -> (temperature, top_k, top_p, n, max_tokens,
+# max_tokens_is_default, stop_strings, ignore_eos). The model's own top_p
+# (0.9) and top_k (40) are what a request without them falls back to.
+_ADMITTED_BEFORE_THE_OVERRIDE = {
+    "messages": [
+        ({}, 0.6, (0.6, 40, 0.9, 1, 4096, True, None, False)),
+        ({"temperature": 0.0}, 0.6, (0.0, 40, 0.9, 1, 4096, True, None, False)),
+        (
+            {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+            0.6,
+            (0.7, 20, 0.8, 1, 4096, True, None, False),
+        ),
+        ({"top_p": 0.5}, None, (1.0, 40, 0.5, 1, 4096, True, None, False)),
+        (
+            {"temperature": 1.3, "stop": ["END"], "cap": 32},
+            0.6,
+            (1.3, 40, 0.9, 1, 32, False, ["END"], False),
+        ),
+    ],
+    "responses": [
+        ({}, 0.6, (0.6, 40, 0.9, 1, 4096, True, None, False)),
+        ({"temperature": 0.0}, 0.6, (0.0, 40, 0.9, 1, 4096, True, None, False)),
+        (
+            {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+            0.6,
+            (0.7, 20, 0.8, 1, 4096, True, None, False),
+        ),
+        ({"top_p": 0.5}, None, (1.0, 40, 0.5, 1, 4096, True, None, False)),
+        (
+            {"temperature": 1.3, "stop": ["END"], "cap": 32},
+            0.6,
+            (1.3, 40, 0.9, 1, 32, False, ["END"], False),
+        ),
+    ],
+}
+
+
+class TestGreedyAdmission:
+    """A Muse model runs every generation route greedy -- completions, chat,
+    messages and responses -- and any other model's messages and responses
+    admit what they did before the override."""
+
+    ROUTES = ("completions", "chat", "messages", "responses")
+
+    @staticmethod
+    def _serve(monkeypatch, model_type, *, model_temperature=0.6):
+        """Serve a model of ``model_type`` (None: a config without one)."""
+        hf_config = (
+            None if model_type is None else SimpleNamespace(model_type=model_type)
+        )
+        monkeypatch.setattr(
+            api_server,
+            "engine",
+            SimpleNamespace(
+                config=SimpleNamespace(
+                    generation_config=SimpleNamespace(
+                        temperature=model_temperature, top_p=0.9, top_k=40
+                    ),
+                    max_model_len=4096,
+                    hf_config=hf_config,
+                )
+            ),
+        )
+        monkeypatch.setattr(api_server, "model_name", "test")
+        monkeypatch.setattr(
+            api_server,
+            "tokenizer",
+            SimpleNamespace(
+                encode=lambda _text: [1], apply_chat_template=lambda *_a, **_kw: ""
+            ),
+        )
+        monkeypatch.setattr(api_server, "apply_chat_template", lambda *_a, **_kw: "")
+        monkeypatch.setattr(api_server, "_greedy_sampling_logged", False)
+
+    @staticmethod
+    def _admit(monkeypatch, route, **sampling):
+        """The SamplingParams ``route`` admits a request with ``sampling`` (the
+        request's own spelling of temperature, top_p, top_k, stop and cap) with.
+
+        Messages and responses are the real handlers, stopped once they have
+        built the SamplingParams; completions and chat build theirs in
+        ``request_sampling_params``, which their handlers call."""
+        from atom.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
+            CompletionRequest,
+        )
+
+        admitted = []
+
+        def capture(**kwargs):
+            admitted.append(_BUILD_SAMPLING_PARAMS(**kwargs))
+            raise ValueError("admitted")  # the handler answers it with a 400
+
+        monkeypatch.setattr(api_server, "_build_sampling_params", capture)
+        stop = sampling.pop("stop", None)
+        cap = sampling.pop("cap", None)
+        try:
+            if route == "completions":
+                request = CompletionRequest(
+                    model="test", prompt="Hi", stop=stop, max_tokens=cap, **sampling
+                )
+                api_server.request_sampling_params(request)
+            elif route == "chat":
+                request = ChatCompletionRequest(
+                    model="test",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    stop=stop,
+                    max_tokens=cap,
+                    **sampling,
+                )
+                api_server.request_sampling_params(request)
+            elif route == "messages":
+                fields = {"stop_sequences": stop} if stop else {}
+                if cap is not None:
+                    fields["max_tokens"] = cap
+                request = api_server.AnthropicMessagesRequest(
+                    model="test",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    **fields,
+                    **sampling,
+                )
+                asyncio.run(api_server.anthropic_messages(request, None))
+            else:
+                body = {"model": "test", "input": "Hi", **sampling}
+                if stop:
+                    body["stop"] = stop
+                if cap is not None:
+                    body["max_output_tokens"] = cap
+
+                class Request:
+                    async def json(self):
+                        return body
+
+                asyncio.run(api_server.responses_create(Request()))
+        except ValueError:
+            pass  # `capture` from request_sampling_params
+        assert admitted, f"{route} never built SamplingParams"
+        return admitted[0]
+
+    @pytest.mark.parametrize("model_type", ["muse_spark", "muse_spark_text"])
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_a_muse_model_admits_every_route_at_temperature_zero(
+        self, monkeypatch, route, model_type
+    ):
+        self._serve(monkeypatch, model_type)
+        sampling = self._admit(
+            monkeypatch,
+            route,
+            temperature=0.7,
+            top_p=0.8,
+            top_k=20,
+            stop=["END"],
+            cap=64,
+        )
+        assert _admitted_fields(sampling) == (
+            0.0,
+            20,
+            0.8,
+            1,
+            64,
+            False,
+            ["END"],
+            False,
+        )
+
+    @pytest.mark.parametrize("route", ["messages", "responses"])
+    def test_a_muse_model_overrides_the_default_temperature_too(
+        self, monkeypatch, route
+    ):
+        # No temperature in the request: the route fell back to the model's
+        # generation config (0.6 here), which a greedy model does not follow.
+        self._serve(monkeypatch, "muse_spark")
+        assert self._admit(monkeypatch, route).temperature == 0.0
+
+    def test_the_four_routes_admit_alike(self, monkeypatch):
+        self._serve(monkeypatch, "muse_spark")
+        fields = {
+            route: _admitted_fields(
+                self._admit(
+                    monkeypatch,
+                    route,
+                    temperature=1.3,
+                    top_p=0.5,
+                    top_k=7,
+                    stop=["a", "b"],
+                    cap=100,
+                )
+            )
+            for route in self.ROUTES
+        }
+        assert len(set(map(repr, fields.values()))) == 1, fields
+
+    @pytest.mark.parametrize("route", ["completions", "chat"])
+    def test_a_muse_model_collapses_n_on_the_routes_that_take_it(
+        self, monkeypatch, route
+    ):
+        self._serve(monkeypatch, "muse_spark")
+        assert self._admit(monkeypatch, route, temperature=0.7, n=4).n == 1
+
+    @pytest.mark.parametrize("route", ["completions", "chat"])
+    def test_another_model_keeps_n_and_the_requested_temperature(
+        self, monkeypatch, route
+    ):
+        self._serve(monkeypatch, "llama")
+        sampling = self._admit(monkeypatch, route, temperature=0.7, n=4)
+        assert (sampling.temperature, sampling.n) == (0.7, 4)
+
+    def test_the_greedy_backend_is_logged_once_for_all_four_routes(self, monkeypatch):
+        logged = []
+        monkeypatch.setattr(
+            api_server.logger,
+            "info",
+            lambda message, *args: logged.append(message % args),
+        )
+        self._serve(monkeypatch, "muse_spark")
+        for route in self.ROUTES:
+            self._admit(monkeypatch, route, temperature=0.7)
+        backend = [line for line in logged if "greedy sampling backend" in line]
+        assert len(backend) == 1
+        for route in ("completions", "chat", "messages", "responses"):
+            assert route in backend[0]
+
+    @pytest.mark.parametrize("model_type", [None, "llama", "deepseek_v4", "kimi_k3"])
+    @pytest.mark.parametrize("route", ["messages", "responses"])
+    def test_another_model_admits_messages_and_responses_as_before(
+        self, monkeypatch, route, model_type
+    ):
+        for request, model_temperature, before in _ADMITTED_BEFORE_THE_OVERRIDE[route]:
+            self._serve(monkeypatch, model_type, model_temperature=model_temperature)
+            sampling = self._admit(monkeypatch, route, **dict(request))
+            assert _admitted_fields(sampling) == before, (route, request)
 
 
 class TestValidateContextLength:
@@ -877,6 +1174,37 @@ def test_tracing_initializes_off_event_loop_before_lifespan_yields(monkeypatch):
     assert events == ["initialize", "serving", "shutdown"]
 
 
+def test_shutdown_stops_grpc_before_closing_the_engine(monkeypatch):
+    """A gRPC call still running when the engine closes waits forever."""
+    events = []
+    for name in (
+        "tune_gc",
+        "maybe_attach_gc_debug_callback",
+        "freeze_gc_heap",
+        "arm_reclaim_watch",
+        "initialize_tracing",
+        "shutdown_tracing",
+    ):
+        monkeypatch.setattr(api_server, name, lambda *a, **k: None)
+    engine = SimpleNamespace(close=lambda: events.append("engine closed"))
+    monkeypatch.setattr(api_server, "engine", engine)
+
+    async def no_metrics():
+        pass
+
+    monkeypatch.setattr(api_server, "_refresh_metrics_once", no_metrics)
+    monkeypatch.setattr(
+        api_server, "_stop_grpc_server", lambda: events.append("grpc stopped")
+    )
+
+    async def drive():
+        async with api_server.lifespan(api_server.app):
+            pass
+
+    asyncio.run(drive())
+    assert events == ["grpc stopped", "engine closed"]
+
+
 # ---- /kv_event_sources: where a router follows each DP rank's KV events ----
 
 
@@ -907,6 +1235,8 @@ def _kv_events_engine(
         hf_config=SimpleNamespace(num_hidden_layers=4, model_type="glm_moe_dsa"),
         model="test-model",
         kv_cache_dtype="fp8",
+        index_cache_dtype="fp8",
+        quant_config=SimpleNamespace(online_quant_config_raw=None),
         speculative_config=None,
     )
     config.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(config)
@@ -1018,7 +1348,7 @@ def fake_aiter(monkeypatch):
     package = types.ModuleType("aiter")
     package.dtypes = SimpleNamespace(d_dtypes={"fp8": torch.float8_e4m3fn})
     chip_info = types.ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx = lambda: "gfx950"
+    chip_info.get_gfx_runtime = lambda: "gfx950"
     for name, module in (
         ("aiter", package),
         ("aiter.jit", types.ModuleType("aiter.jit")),
@@ -1078,6 +1408,37 @@ def test_kv_event_sources_reports_the_store_keys_as_its_connector_builds_them(
     assert asyncio.run(api_server.kv_event_sources()) == expected
 
 
+def test_kv_event_sources_reports_the_pool_as_its_connector_shares_it(monkeypatch):
+    from atom.kv_transfer.pool.umbp.pool import share_group_for
+    from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
+
+    address = "unix:///tmp/umbp-l1/server.sock"
+    pool = {
+        "kv_connector": "umbp_pool",
+        "kv_connector_extra_config": {"address": address, "share_ratio": 0.5},
+    }
+    config = _kv_events_engine(
+        monkeypatch,
+        kv_transfer_config=pool,
+        enable=True,
+        endpoint="tcp://*:5557",
+        topic="kv",
+    )
+    # Every rank reports the pool alike, under the group its pool attaches to.
+    settings = UmbpPoolSettings.from_transfer_config(pool)
+    expected = _tcp_sources({0: 5557, 1: 5558})
+    for source in expected.values():
+        source["kv_pool"] = {
+            "backend": "umbp_pool",
+            "address": address,
+            "group": share_group_for(config, settings),
+            "transport": "ipc",
+            "share_ratio": 0.5,
+            "fetch": True,
+        }
+    assert asyncio.run(api_server.kv_event_sources()) == expected
+
+
 # ---- --api-server-count: the worker side of api_server ----
 
 
@@ -1090,13 +1451,98 @@ def test_engine_routes_are_the_management_endpoints():
         "/metrics",
         "/debug/mtp_stats",
         "/debug/cache_stats",
+        "/debug/state_checksum",
         "/kv_transfer_info",
         "/kv_event_sources",
         "/server_info",
+        "/model_weight/load",
+        "/model_weight/stop",
+        "/model_weight/restore",
+        "/model_weight/status",
         "/start_profile",
         "/stop_profile",
         "/offload/lookups",
+        "/recapture",
     }
+
+
+def test_model_weight_routes_answer_what_the_launchs_daemon_says(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from atom.model_loader.weight_cache import session
+
+    asked = []
+
+    def change_weights(cmd, model, said):
+        # What the daemon answers a `restore` with.
+        said.update(undone=["EPLB"], storages_differed=0, bytes_rewritten=0)
+        asked.append((cmd, model))
+        return []
+
+    monkeypatch.setattr(session, "change_weights", change_weights)
+    client = TestClient(api_server.app)
+    reply = client.post("/model_weight/restore").json()
+    assert reply["success"] and reply["undone"] == ["EPLB"]
+    assert (reply["storages_differed"], reply["bytes_rewritten"]) == (0, 0)
+    assert client.post("/model_weight/stop").json()["success"]
+    assert asked == [("restore", None), ("stop", None)]  # each route its own
+    del asked[:]
+    # Not a body that names a checkpoint: refused in the routes' own form.
+    for body in (b"not json", b"[]", b'{"model_path": 3}'):
+        reply = client.post("/model_weight/load", content=body)
+        assert reply.status_code == 400 and reply.json()["success"] is False
+    assert not asked
+    reply = client.post("/model_weight/load", json={"model_path": "/b"})
+    assert reply.status_code == 200 and reply.json()["success"]
+    assert asked == [("load", "/b")]
+    # Why the daemon did not load it is the answer, e.g. a server with a KV
+    # connector, which takes no other weights: a refusal, 400, and the servers
+    # are as they were.
+    why = ["a server that has the weights cannot take others:", "a KV connector"]
+    answered = {"stopped": False, "unfollowed": False, "failed": False}
+
+    def not_done(cmd, model, said):
+        said.update(answered)
+        return why
+
+    monkeypatch.setattr(session, "change_weights", not_done)
+    refused = {"success": False, "message": "\n".join(why)}
+    reply = client.post("/model_weight/load", json={"model_path": "/b"})
+    assert reply.status_code == 400
+    assert reply.json() == {**refused, "stopped": False, "server_not_resumed": False}
+    # Not done after it began is no refusal: 500, and which servers serve
+    # nothing until a load, as `status` says it.
+    answered.update(stopped=True, unfollowed=True, failed=True)
+    for route, body in (("load", {"model_path": "/b"}), ("restore", {}), ("stop", {})):
+        reply = client.post(f"/model_weight/{route}", json=body)
+        assert reply.status_code == 500
+        assert reply.json() == {**refused, "stopped": True, "server_not_resumed": True}
+    # Another stop or load under way is a conflict, to ask again: 409.
+    answered.clear()
+    answered.update(busy=True)
+    reply = client.post("/model_weight/stop")
+    assert reply.status_code == 409 and reply.json() == refused
+    # A daemon that cannot be asked says nothing of its servers: 503, as
+    # `status` answers then.
+    answered.clear()
+    answered.update(unreachable=True)
+    reply = client.post("/model_weight/stop")
+    assert reply.status_code == 503 and reply.json() == refused
+    # A server whose weights are no daemon's: a refusal.
+    answered.clear()
+    reply = client.post("/model_weight/stop")
+    assert reply.status_code == 400 and reply.json() == refused
+    # A daemon that has gone is no server error of this route's.
+    gone = {"error": "the daemon does not answer: FileNotFoundError()"}
+    monkeypatch.setattr(session, "weights_status", lambda: gone)
+    reply = client.get("/model_weight/status")
+    assert reply.status_code == 503 and reply.json() == gone
+    monkeypatch.setattr(session, "weights_status", lambda: None)
+    assert client.get("/model_weight/status").status_code == 404
+    held = {"model_path": "/c", "stopped": False, "servers": 1}
+    monkeypatch.setattr(session, "weights_status", lambda: held)
+    reply = client.get("/model_weight/status")
+    assert reply.status_code == 200 and reply.json() == held
 
 
 _APPLIED = {"applied": True, "enabled": False}
@@ -1206,10 +1652,15 @@ def test_worker_relays_engine_routes_to_the_hub_over_its_unix_socket(
 def test_health_is_unavailable_once_a_frontend_worker_dies(monkeypatch):
     from fastapi.testclient import TestClient
 
+    from atom.model_engine.recapture import EngineRecapture
+
     monkeypatch.setattr(
         api_server,
         "engine",
-        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
+        SimpleNamespace(
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(is_healthy=lambda: True, latest_metrics={}),
+        ),
     )
     dead = []
     monkeypatch.setattr(
@@ -1222,6 +1673,30 @@ def test_health_is_unavailable_once_a_frontend_worker_dies(monkeypatch):
     assert reply.status_code == 503 and "[2]" in reply.json()["detail"]
 
 
+def test_health_is_unavailable_once_the_weights_are_lost(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from atom.model_engine.recapture import EngineRecapture
+
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(is_healthy=lambda: True, latest_metrics={}),
+        ),
+    )
+    lost = []
+    session = api_server.weight_session
+    monkeypatch.setattr(session, "lost", lambda: lost[0] if lost else None)
+    client = TestClient(api_server.app)
+    assert client.get("/health").status_code == 200
+    # Stopped by its weight cache daemon, which then went: it serves no more.
+    lost.append("its weight cache daemon has gone")
+    reply = client.get("/health")
+    assert reply.status_code == 503 and "has gone" in reply.json()["detail"]
+
+
 def test_hub_flush_runs_even_when_the_local_flush_fails():
     # The engine output thread's flush with a hub. A failing local flush must
     # not keep the step's outputs from the workers' clients.
@@ -1232,12 +1707,12 @@ def test_hub_flush_runs_even_when_the_local_flush_fails():
         raise RuntimeError("local flush")
 
     hub = SimpleNamespace(flush=lambda: calls.append("hub"))
-    flush = api_server._flush_local_and_hub(local, hub)
+    flush = api_server.chain_flush(local, hub.flush)
     with pytest.raises(RuntimeError):
         flush()
     assert calls == ["local", "hub"]
     calls.clear()
-    api_server._flush_local_and_hub(None, hub)()
+    api_server.chain_flush(None, hub.flush)()
     assert calls == ["hub"]
 
 
@@ -1381,6 +1856,7 @@ def test_reasoning_and_tool_setup_publishes_every_module_global(
         "preserve_tool_call_arguments",
         "required_tool_channel",
         "mid_system_supported",
+        "tool_results_sorted",
     )
     for name in names:
         monkeypatch.setattr(api_server, name, "unset", raising=False)
@@ -1396,6 +1872,8 @@ def test_reasoning_and_tool_setup_publishes_every_module_global(
         "template_needs_tool_call_argument_strings": lambda *_a: needs_strings,
         "required_call_channel": lambda *_a: "channel",
         "template_takes_mid_system": lambda *_a: False,
+        # Asked with the arguments in the form requests will carry them.
+        "template_sorts_tool_results": lambda *_a, argument_strings: argument_strings,
     }
     for name, stub in stubs.items():
         monkeypatch.setattr(api_server, name, stub)
@@ -1413,6 +1891,7 @@ def test_reasoning_and_tool_setup_publishes_every_module_global(
     assert api_server.preserve_tool_call_arguments is preserve
     assert api_server.required_tool_channel == "channel"
     assert api_server.mid_system_supported is False
+    assert api_server.tool_results_sorted is preserve
 
 
 # --api-server-count > 1: the front-end workers are spawned with jemalloc
@@ -1492,6 +1971,9 @@ def test_the_workers_are_started_with_jemalloc_preloaded(monkeypatch, no_preload
             return {"index": index}
 
         def wait_for_workers(self, processes):
+            pass
+
+        def flush(self):
             pass
 
     from atom.entrypoints.openai import frontend_workers

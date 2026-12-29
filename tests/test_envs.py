@@ -28,6 +28,7 @@ _ATOM_ENV_VARS = [
     "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION",
     "ATOM_ENABLE_GLUON_FUSED_AR",
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST",
+    "ATOM_GDN_FUSED_GATE",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_SILU_MUL_QUANT",
     "ATOM_USE_MODEL_SENSITIVE_RMSNORM",
@@ -198,6 +199,9 @@ class TestEnvsDefaults:
 
     def test_atom_enable_gdn_decode_lossy_fast_default(self):
         assert _get_envs().ATOM_ENABLE_GDN_DECODE_LOSSY_FAST is False
+
+    def test_atom_gdn_fused_gate_default(self):
+        assert _get_envs().ATOM_GDN_FUSED_GATE is True
 
     def test_use_flydsl_gather_kv_b_proj_default(self):
         assert _get_envs().ATOM_USE_FLYDSL_GATHER_KV_B_PROJ is True
@@ -380,6 +384,10 @@ class TestEnvsOverrides:
         monkeypatch.setenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "1")
         assert _get_envs().ATOM_ENABLE_GDN_DECODE_LOSSY_FAST is True
 
+    def test_atom_gdn_fused_gate_disabled(self, monkeypatch):
+        monkeypatch.setenv("ATOM_GDN_FUSED_GATE", "0")
+        assert _get_envs().ATOM_GDN_FUSED_GATE is False
+
     def test_use_flydsl_gather_kv_b_proj_disabled(self, monkeypatch):
         # The interesting lever now that the default is on: "1" would pass even
         # against a hard-coded True, so assert the opt-out instead.
@@ -403,6 +411,12 @@ class TestEnvsOverrides:
     def test_offload_load_wait_hold_opt_out(self, monkeypatch, value):
         monkeypatch.setenv("ATOM_OFFLOAD_LOAD_WAIT_HOLD", value)
         assert _get_envs().ATOM_OFFLOAD_LOAD_WAIT_HOLD is False
+
+    def test_offload_midforward_load_default_off(self, monkeypatch):
+        monkeypatch.delenv("ATOM_OFFLOAD_MIDFORWARD_LOAD", raising=False)
+        assert _get_envs().ATOM_OFFLOAD_MIDFORWARD_LOAD is False
+        monkeypatch.setenv("ATOM_OFFLOAD_MIDFORWARD_LOAD", "1")
+        assert _get_envs().ATOM_OFFLOAD_MIDFORWARD_LOAD is True
 
     def test_use_flydsl_gather_kv_b_proj_only_one_enables(self, monkeypatch):
         monkeypatch.setenv("ATOM_USE_FLYDSL_GATHER_KV_B_PROJ", "true")
@@ -472,6 +486,7 @@ def test_offload_env_vars_are_documented():
         ("OFFLOAD_COPY_WORKERS", 1),
         ("OFFLOAD_LOAD_WORKERS", 1),
         ("OFFLOAD_MIN_SAVE_TOKENS", 8192),
+        ("OFFLOAD_MAX_FAILED_SAVE_RETRIES", 3),
     ],
 )
 def test_empty_offload_knob_reads_as_its_default(monkeypatch, name, default):

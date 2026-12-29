@@ -23,10 +23,9 @@ The physical block size matches the scheduler's (`block_ratio == 1`), so each
 block table entry directly addresses a page in both main and index-key caches.
 """
 
-import logging
 import math
 from dataclasses import dataclass, field, replace
-from functools import cache, cached_property
+from functools import cached_property
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -42,13 +41,16 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_compressed_slots,
     qsa_draft_decode_metadata,
 )
+from atom.model_ops.qwen4_exp.qsa_attention import records_token_graphs
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
+    GDN_STATE_DTYPES,
     QSA_DRAFT_ROWS,
     QSA_ROWS,
     QSA_SIDE_PLANES,
     qsa_cache_formats,
     qsa_caches_rope_positions,
     qsa_paged_layout_id,
+    qsa_raw_rows_per_page,
 )
 from atom.model_ops.qwen4_exp.qsa_kv_transfer import (
     check_kv_transfer,
@@ -74,16 +76,6 @@ from .token_layout.batch_ids import build_batch_ids
 # The PLE convolution and n-gram windows have exactly the GDN
 # recurrent state's lifetime and multiplicity, so it shares its index space.
 PLE_STATE_SLOT_CLASS = STATE_SLOT_CLASS
-
-logger = logging.getLogger("atom")
-
-
-@cache
-def _log_ple_midstep_off() -> None:
-    logger.warning(
-        "ATOM_GDN_STATE_MIDSTEP=1 does not apply to Qwen3.8: its PLE windows "
-        "are checkpointed only where a forward ends"
-    )
 
 
 class _PlePlane(NamedTuple):
@@ -149,6 +141,31 @@ class Qwen4ExpPLEMetadata:
     has_initial_state: torch.Tensor  # [reqs] bool
     conv_state: torch.Tensor  # [slots, channels, state_len] short-conv pool
     num_accepted_tokens: torch.Tensor | None = None
+    # The step's state checkpoints (`GDNMetadata.ssm_checkpoints`), whose PLE
+    # windows the layer writes beside the GDN state; None on a step with none.
+    checkpoint_targets: dict | None = None
+    # Optional separate write target for deferred-commit speculative verify so
+    # the persistent committed pool stays fixed-width across PD peers.
+    conv_state_out: torch.Tensor | None = None
+    ngram_state_out: torch.Tensor | None = None
+
+
+def attach_ple_checkpoints(attn_metadata, *, has_ple: bool) -> None:
+    """Attach every published GDN checkpoint to its required PLE window write.
+
+    Native and RTP metadata must enforce the same handoff: a checkpoint
+    published without the model's PLE windows is findable but incorrect.
+    """
+    gdn = attn_metadata.gdn_metadata
+    targets = None if gdn is None else gdn.ssm_checkpoints
+    if targets is None or not has_ple:
+        return
+    if attn_metadata.ple_metadata is None:
+        raise RuntimeError(
+            "GDN state checkpoints reserved on a step without PLE metadata; "
+            "nothing would write their PLE windows"
+        )
+    attn_metadata.ple_metadata.checkpoint_targets = targets
 
 
 class Qwen4ExpBackend(GDNAttentionBackend):
@@ -276,6 +293,48 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
             self.max_bs, dtype=torch.bool, device=self.device, publication_group="ple"
         )
 
+    @property
+    def supports_token_graph(self) -> bool:
+        """A prefill may pad to a recorded token-graph bucket: every launch
+        outside the model's eager regions is sized by the token count alone,
+        and the regions run the live rows only -- the GDN recurrence through
+        `num_actual_tokens`, the QSA core and the PLE through the step's
+        scheduled tokens (`on_scheduled_rows`). Pad rows run the
+        per-token layers (projections, hyper-connections, MoE) on legal ids
+        and zero positions; nothing reads them back.
+
+        Only on one rank of one: under DP a decoding peer would replay the
+        prefill recording, whose regions serve a prefill alone; under TP the
+        model's sequence-parallel split (`ATOM_QWEN4_EXP_SP_MIN_TOKENS`) and
+        the QSA row sharding are decided by the row count, which the bucket
+        changes; SP and PCP shard the rows the regions count. The layers
+        read the same predicate at load (`records_token_graphs`)."""
+        return records_token_graphs(self.model_runner.config)
+
+    def build_for_token_graph_capture(self, tokens: int):
+        """The base's request-less prefill of ``tokens`` rows for recording
+        that token-graph bucket, with this model's own: no GDN, QSA or PLE
+        metadata, so each region runs its profiling path on scratch state and
+        touches no cache (a replay runs the regions on the live step); the
+        MRoPE plane, zeroed, as the positions when the model takes one; and
+        zero ids."""
+        attn_metadata, context = super().build_for_token_graph_capture(tokens)
+        runner = self.model_runner
+        if runner.use_mrope:
+            context.positions = runner._mrope_positions_view(tokens)
+            context.positions.zero_()
+        # The capture's warmup forward runs every layer on these ids, and the
+        # recording runs the regions on them: the embedding, the PLE's n-gram
+        # hash and its convolution window all read them. The buffer holds
+        # whatever the last forward left there (a profiling run's, a live
+        # step's), so zero, a legal id for each table, keeps what the bucket
+        # records on independent of that.
+        runner.forward_vars["input_ids"].gpu[:tokens].zero_()
+        attn_metadata.gdn_metadata = None
+        attn_metadata.qsa_metadata = None
+        attn_metadata.ple_metadata = None
+        return attn_metadata, context
+
     def h2d_group_members(self) -> dict[str, tuple[str, ...]]:
         # Published with either phase's attention metadata.
         own = ("qsa_token_to_req", "qsa_logical_positions", "ple_has_initial_state")
@@ -391,7 +450,13 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
                 EntryField(
                     f"index_raw{sfx}",
                     layers,
-                    (block, 1, self._index_head_dim),
+                    (
+                        qsa_raw_rows_per_page(
+                            block, self._compress_ratio, self.num_spec
+                        ),
+                        1,
+                        self._index_head_dim,
+                    ),
                     torch.bfloat16,
                 ),
                 EntryField(
@@ -427,10 +492,9 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         requested = getattr(
             self.model_runner.config.hf_config, "mamba_ssm_dtype", "float32"
         )
-        types = {"float32": torch.float32, "bfloat16": torch.bfloat16}
-        if requested not in types:
+        if requested not in GDN_STATE_DTYPES:
             raise ValueError(f"unsupported mamba_ssm_dtype: {requested}")
-        return self.model_runner.config.torch_dtype, types[requested]
+        return self.model_runner.config.torch_dtype, GDN_STATE_DTYPES[requested]
 
     def _ple_state_spec(self) -> SubPoolSpec | None:
         """Both PLE windows share one state slot; absent when there is no PLE."""
@@ -460,18 +524,24 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         # its `validate_config` admits only tiers that read PAGE images.
         return bool(kv_transfer_leaves(config))
 
+    def _midstep_min_offset(self) -> int:
+        """The GDN conv window, or the PLE windows when they reach further.
+
+        A midstep checkpoint takes the PLE windows of its position out of this
+        forward's own tokens, as the GDN conv window is (`Qwen4ExpPLELayer.
+        forward_with_state`): `(ple_conv_kernel_size - 1) * ngram_size` rows
+        of the dilated convolution's input and `ngram_size - 1` token ids.
+        """
+        # The allocated planes include the speculative tail. Checkpoints need
+        # only their history windows, just as a resumed prefill reads them.
+        windows = [plane.shape[-1] - self.num_spec for plane in self._ple_planes]
+        return max([super()._midstep_min_offset(), *windows])
+
     def state_transfer(self) -> StateTransfer:
         transfer = super().state_transfer()
-        planes = self._ple_planes
-        if planes and transfer.readable_midstep:
-            # Nothing snapshots the PLE windows inside a forward, so prefill
-            # stays cut onto rungs, on the fork path as on the PAGE one.
-            _log_ple_midstep_off()
-            transfer = replace(
-                transfer, readable_midstep=False, midstep_grid=0, midstep_min_offset=0
-            )
         if not transfer.copies:
             return transfer
+        planes = self._ple_planes
         # What the parent's id cannot see: the PAGE fields, the SSM's physical
         # order and the PLE planes.
         layout_id = qsa_paged_layout_id(
@@ -756,6 +826,9 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
             num_accepted_tokens=attn_metadata.gdn_metadata.num_accepted_tokens,
         )
 
+    def _attach_ple_checkpoints(self, attn_metadata) -> None:
+        attach_ple_checkpoints(attn_metadata, has_ple=bool(self._ple_planes))
+
     @staticmethod
     def _prefill_runs_qsa(batch) -> bool:
         """Whether a prefill step builds QSA / PLE metadata: it has requests,
@@ -799,6 +872,7 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
             attn_metadata, num_reqs, batch.total_tokens_num_prefill
         )
         attn_metadata.ple_metadata = self._finish_ple(attn_metadata, num_reqs)
+        self._attach_ple_checkpoints(attn_metadata)
 
     def stage_decode(self, batch, running_bs, running_tokens, max_seqlen_q, group):
         built = super().stage_decode(
@@ -815,6 +889,11 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
+        if batch.is_dummy_run:
+            # QSA uses its scratch profiling path until the serving pool exists.
+            attn_metadata.qsa_metadata = None
+            attn_metadata.ple_metadata = None
+            return
         attn_metadata.qsa_metadata = self._finish_qsa(
             attn_metadata,
             running_bs,

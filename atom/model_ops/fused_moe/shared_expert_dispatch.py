@@ -64,6 +64,17 @@ def _remap_torch(
 if _HAS_TRITON:
 
     @triton.jit
+    def _to_dispatch_ids(
+        phys, num_routed_physical, routed_per_rank, NUM_SHARED: tl.constexpr
+    ):
+        """Routed physical ids -> dispatch space: p + NUM_SHARED * (p //
+        routed_per_rank), past each rank's shared slots; other ids (pad -1,
+        tail) as they are."""
+        in_range = (phys >= 0) & (phys < num_routed_physical)
+        shifted = phys + NUM_SHARED * (phys // routed_per_rank)
+        return tl.where(in_range, shifted, phys)
+
+    @triton.jit
     def _remap_kernel(
         topk_ids_ptr,  # [ntok, topk]      routed physical ids
         topk_w_ptr,  # [ntok, topk]      routed weights
@@ -93,9 +104,7 @@ if _HAS_TRITON:
         in_off = row * topk + col
         phys = tl.load(topk_ids_ptr + in_off, mask=rmask, other=-1).to(tl.int64)
 
-        in_range = (phys >= 0) & (phys < num_routed_physical)
-        shifted = phys + NUM_SHARED * (phys // routed_per_rank)
-        disp = tl.where(in_range, shifted, phys)
+        disp = _to_dispatch_ids(phys, num_routed_physical, routed_per_rank, NUM_SHARED)
 
         # A pad row (routed to -1 throughout) takes no shared expert either.
         pad = tl.load(topk_ids_ptr + row * topk, mask=mask & ~is_routed, other=0) < 0

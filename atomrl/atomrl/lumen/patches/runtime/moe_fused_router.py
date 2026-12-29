@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from atomrl.lumen.patches.registry import PatchPhase, register_patch
 
@@ -77,4 +78,7 @@ register_patch(
     PatchPhase.IMPORT,
     description="Lumen fused MoE router top-k and aux-loss ops in moe_utils",
     tags=frozenset({"core", "moe", "megatron"}),
+    # On unless LUMEN_MOE_FUSED_ROUTER=0. The Qwen3-30B-A3B example ties it to
+    # FUSED_ROUTER so its recipe keeps Megatron's own router unless asked.
+    enabled=lambda: os.environ.get("LUMEN_MOE_FUSED_ROUTER", "1") != "0",
 )(install_moe_fused_router)

@@ -1,26 +1,43 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
+# Copyright (c) 2026 ATOM Project Contributors
 
-"""NUMA binding for GPU worker processes.
+"""CPU placement for GPU worker processes: NUMA binding and the ATen thread cap.
 
 Pin each GPU worker to the CPU cores and preferred memory of its GPU's local
-NUMA node. The GPU->node mapping is auto-detected (``amdsmi`` -- the ROCm analog
-of NVML -- with a sysfs fallback) so the operator needs no per-machine config;
-an explicit per-rank node list can override it.
+NUMA node: the node sysfs gives the PCI address HIP reports for the worker's
+device (``pci_topology.gpu_pci_bdf``). HIP numbers GPUs in KFD order, not in
+the PCI order system tools (amdsmi, rocm-smi, ``/sys/class/drm``) list them
+in, and its visible-device masks renumber them again, so the node is never
+derived from an ordinal. A GPU sysfs names no node for is left unbound, with
+the reason; an explicit per-device node list overrides the lookup.
 
-Public entry point: :func:`numa_bind_to_node`, called once at worker start.
-Knobs live in :mod:`atom.utils.envs` (``ATOM_NUMA_BIND``, ``ATOM_AUTO_NUMA_BIND``,
-``ATOM_NUMA_NODE``, ``ATOM_CRASH_ON_NUMA_BIND_FAILURE``).
+Public entry points: :func:`numa_bind_to_node` and :func:`cap_worker_threads`,
+called once at worker start. The binding's knobs live in :mod:`atom.utils.envs`
+(``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``). The thread cap runs whether or not
+the worker is bound; the launcher's ``OMP_NUM_THREADS`` / ``MKL_NUM_THREADS``
+override it.
 """
 
 import ctypes
-import glob
 import logging
 import os
+import re
+from pathlib import Path
+
+import torch
 
 from atom.utils import envs
+from atom.utils.pci_topology import PCI_SYSFS_ROOT, gpu_pci_bdf
 
 logger = logging.getLogger("atom")
+
+TASKS_DIR = Path("/proc/self/task")
+
+# ATen intra-op threads of a worker that shares its host with other ranks
+# (`cap_worker_threads`).
+WORKER_INTRA_OP_THREADS = 4
 
 
 def _parse_cpulist(s: str) -> set[int]:
@@ -44,86 +61,45 @@ def _node_cpus(node: int) -> set[int]:
         return _parse_cpulist(f.read())
 
 
-def _physical_index(gpu_id: int) -> int:
-    """Map a logical GPU id to the physical index, honoring *_VISIBLE_DEVICES.
-
-    System tools (amdsmi) and sysfs enumerate every physical GPU regardless of
-    the visible-device mask, so a logical worker id must be translated back to
-    the physical device it actually drives.
-    """
-    # ROCR first: it filters the device table before HIP sees it, so when both
-    # are set HIP's indices are already relative to the filtered list. A recipe
-    # that sets ROCR alone (the only correct way to split across NUMA nodes --
-    # setting both cuts the count twice) would otherwise fall through to the
-    # identity mapping and bind every rank to node 0.
-    visible = (
-        os.environ.get("ROCR_VISIBLE_DEVICES")
-        or os.environ.get("HIP_VISIBLE_DEVICES")
-        or os.environ.get("CUDA_VISIBLE_DEVICES")
-    )
-    if not visible:
-        return gpu_id
-    vis = [int(x) for x in visible.split(",") if x.strip() != ""]
-    return vis[gpu_id] if gpu_id < len(vis) else gpu_id
-
-
-def _query_node_amdsmi(gpu_id: int) -> int | None:
-    """Physical GPU -> NUMA node via amdsmi (ROCm analog of NVML affinity)."""
+def pci_numa_node(bdf: str) -> int | None:
+    """The NUMA node sysfs gives PCI device ``bdf``; None where the platform
+    reports none (``-1``). Raises where sysfs cannot be read."""
+    path = PCI_SYSFS_ROOT / bdf / "numa_node"
     try:
-        import amdsmi
-    except Exception:
-        return None
-    phys = _physical_index(gpu_id)
-    try:
-        amdsmi.amdsmi_init()
-        try:
-            handles = amdsmi.amdsmi_get_processor_handles()
-            if phys >= len(handles):
-                return None
-            node = int(amdsmi.amdsmi_topo_get_numa_node_number(handles[phys]))
-            return node if node >= 0 else None
-        finally:
-            amdsmi.amdsmi_shut_down()
-    except Exception as e:
-        logger.debug(f"amdsmi NUMA query failed for gpu {gpu_id}: {e}")
-        return None
-
-
-def _query_node_sysfs(gpu_id: int) -> int | None:
-    """Fallback: physical GPU -> node via DRM cards sorted by PCI BDF.
-
-    Assumes ROCm enumerates GPUs in PCI-BDF order, which a non-identity
-    *_VISIBLE_DEVICES permutation can break -- so this is only used when amdsmi
-    is unavailable. Prefer the explicit ``ATOM_NUMA_NODE`` list on such setups.
-    """
-    phys = _physical_index(gpu_id)
-    cards: list[tuple[str, int]] = []
-    for dev in glob.glob("/sys/class/drm/card*/device"):
-        nn = os.path.join(dev, "numa_node")
-        if not os.path.exists(nn):
-            continue
-        bdf = os.path.basename(os.path.realpath(dev))
-        with open(nn) as f:
-            cards.append((bdf, int(f.read())))
-    cards.sort()
-    if phys >= len(cards):
-        return None
-    node = cards[phys][1]
+        node = int(path.read_text())
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"cannot read the NUMA node of {bdf} ({path}): {e}") from e
     return node if node >= 0 else None
 
 
 def _resolve_node(gpu_id: int) -> int | None:
-    """Explicit ``ATOM_NUMA_NODE`` wins; else auto-detect (amdsmi -> sysfs)."""
+    """Explicit ``ATOM_NUMA_NODE`` wins; else the node of the GPU's PCI
+    address (``pci_numa_node``). None where the platform reports no node."""
     explicit = [x for x in envs.ATOM_NUMA_NODE.split(",") if x.strip() != ""]
     if explicit:
         idx = gpu_id if gpu_id < len(explicit) else len(explicit) - 1
         return int(explicit[idx])
-    if not envs.ATOM_AUTO_NUMA_BIND:
-        return None
-    node = _query_node_amdsmi(gpu_id)
-    if node is None:
-        node = _query_node_sysfs(gpu_id)
-    return node
+    return pci_numa_node(gpu_pci_bdf(gpu_id))
+
+
+def _bind_threads(cpus: set[int]) -> tuple[int, dict[int, OSError]]:
+    """Every thread of this process onto ``cpus``: those HIP started when the
+    device was read (``gpu_pci_bdf``) too; a later thread inherits the mask of
+    the thread that starts it. Each thread on its own: -> (threads bound,
+    thread id -> why for each one left unbound); a thread that exited
+    meanwhile is neither."""
+    bound, failed = 0, {}
+    for task in TASKS_DIR.iterdir():
+        tid = int(task.name)
+        try:
+            os.sched_setaffinity(tid, cpus)
+        except ProcessLookupError:
+            continue
+        except OSError as e:
+            failed[tid] = e
+        else:
+            bound += 1
+    return bound, failed
 
 
 def _set_preferred_memory(node: int) -> None:
@@ -137,40 +113,99 @@ def _set_preferred_memory(node: int) -> None:
         if libnuma.numa_available() < 0:
             return
         libnuma.numa_set_preferred(ctypes.c_int(node))
-    except Exception as e:
+    except (OSError, AttributeError) as e:  # no libnuma, or not its symbols
         logger.debug(f"numa_set_preferred({node}) skipped: {e}")
 
 
 def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
     """Bind the current process to its GPU's NUMA-local cores and memory.
 
-    No-op unless ``ATOM_NUMA_BIND`` is enabled. Must run before any large
-    allocation / native (e.g. mooncake RDMA) thread spawn so the affinity mask
-    is inherited by child threads and Linux first-touch places memory on the
-    node. The node's CPUs are intersected with the current affinity so an
-    existing container cpuset is respected. On failure it warns (and raises only
-    if ``ATOM_CRASH_ON_NUMA_BIND_FAILURE``).
+    No-op unless ``ATOM_NUMA_BIND`` is enabled. ``gpu_id``: the device's
+    ordinal in this process (under its visible-device masks). Runs before any
+    large allocation so Linux first-touch places memory on the node; every
+    thread already running is bound, and later ones inherit the mask. The
+    node's CPUs are intersected with the current affinity so an existing
+    container cpuset is respected. A GPU the platform reports no node for is
+    left unbound (logged). Threads some of which could not be bound are
+    reported by id with the reason, the preferred memory set for the bound
+    ones; where none could be, or anything else fails, it warns and leaves
+    the worker unbound, its memory preference unset: binding is locality,
+    never correctness.
     """
     if not envs.ATOM_NUMA_BIND:
         return
     tag = f" ({label})" if label else ""
     try:
         node = _resolve_node(gpu_id)
-        if node is None or node < 0:
-            raise RuntimeError(f"could not resolve NUMA node for gpu {gpu_id}")
+        if node is None:
+            logger.info(
+                f"NUMA bind{tag}: gpu={gpu_id} left unbound: the platform "
+                f"reports no NUMA node for it"
+            )
+            return
         cpus = _node_cpus(node) & os.sched_getaffinity(0)
         if not cpus:
             raise RuntimeError(
                 f"NUMA node {node} has no CPUs allowed by the current affinity"
             )
-        os.sched_setaffinity(0, cpus)
+        bound, failed = _bind_threads(cpus)
+        why = ", ".join(f"thread {tid}: {e}" for tid, e in sorted(failed.items()))
+        if not bound:
+            raise RuntimeError(f"no thread could be bound ({why})")
         _set_preferred_memory(node)
+        if failed:
+            logger.warning(
+                f"NUMA bind{tag}: gpu={gpu_id} -> node {node} ({len(cpus)} cores) "
+                f"for {bound} threads, {len(failed)} left unbound: {why}"
+            )
+            return
         logger.info(f"NUMA bind{tag}: gpu={gpu_id} -> node {node} ({len(cpus)} cores)")
-    except Exception as e:
-        msg = (
-            f"NUMA bind{tag} failed for gpu {gpu_id}: {e}. In docker add "
-            f"--cap-add SYS_NICE, or set ATOM_NUMA_NODE explicitly."
+    except Exception as e:  # noqa: BLE001 -- binding is locality only
+        logger.warning(
+            f"NUMA bind{tag} failed for gpu {gpu_id}, left unbound: {e}. In "
+            f"docker add --cap-add SYS_NICE, or set ATOM_NUMA_NODE explicitly."
         )
-        if envs.ATOM_CRASH_ON_NUMA_BIND_FAILURE:
-            raise RuntimeError(msg) from e
-        logger.warning(msg)
+
+
+def _positive_int(value: str | None) -> bool:
+    """Whether OpenMP takes ``value`` as a thread count: the first entry of
+    its comma list, ASCII digits with an optional ``+``, above zero."""
+    m = re.fullmatch(r"\s*\+?([0-9]+)\s*", (value or "").split(",")[0])
+    return m is not None and int(m.group(1)) > 0
+
+
+def cap_worker_threads(config) -> None:
+    """Cap this worker's ATen intra-op threads at ``WORKER_INTRA_OP_THREADS``
+    when the deployment runs more than one GPU worker (TP x PCP x PP x DP, x2
+    under RapidServe, counted for the whole deployment, not per host) and the launcher set no
+    thread count (``OMP_NUM_THREADS`` or ``MKL_NUM_THREADS``, either of which
+    torch takes its default from).
+
+    By default every worker runs one thread per core it may use (118 on an
+    MI355X node under the NUMA bind), and ATen's parallel copy behind
+    ``pin_memory()`` (``upload_numpy`` past 512 KB) then cost 31-41 ms a call
+    with 8 ranks at once, against 0.05-0.6 ms at 4 threads (0.5-16 MB, copy to
+    the GPU included). A count the launcher set wins; an empty or invalid one,
+    which OpenMP ignores, does not; a worker torch already runs on fewer threads
+    keeps them. A thread keeps the team of its first ATen call, so this runs
+    before the worker makes one."""
+    ranks = (
+        config.tp_world_size
+        * config.pcp_group_size
+        * config.pipeline_parallel_size
+        * config.parallel_config.data_parallel_size
+        # RapidServe runs a prefill and a decode worker set on the same GPUs.
+        * (2 if config.enable_rapidserve else 1)
+    )
+    if ranks < 2 or any(
+        _positive_int(os.environ.get(name))
+        for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
+    ):
+        return
+    threads = torch.get_num_threads()
+    if threads > WORKER_INTRA_OP_THREADS:
+        torch.set_num_threads(WORKER_INTRA_OP_THREADS)
+        logger.info(
+            f"worker intra-op threads {threads} -> {WORKER_INTRA_OP_THREADS} "
+            f"({ranks} GPU workers; OMP_NUM_THREADS sets another count)"
+        )

@@ -1,26 +1,24 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Keep matched-rail control addresses independent of the selected HCA."""
 
 import subprocess
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from aiter_stub import atom_without_aiter
 
 from atom.utils import mooncake_hca
 
+with atom_without_aiter() as load:
+    mc = load("atom.kv_transfer.disaggregation.mooncake.mooncake_connector")
 
-@pytest.mark.parametrize(
-    "netdev_ip",
-    [None, "192.0.2.6", "192.0.2.2"],
-    ids=["no-rail-ipv4", "separate-roce-address", "shared-address"],
-)
-@pytest.mark.parametrize("primary_device", ["ionic_2", "ionic_6"])
-def test_matched_rail_rpc_uses_host_address_and_preserves_hca_selection(
-    monkeypatch, netdev_ip, primary_device
-):
-    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
+def _build_producer(monkeypatch, primary_device, netdev_ip, cuda_device=0):
+    """A producer MooncakeConnector over two matched rails, with fake engines."""
     group = SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(mc, "get_tp_group", lambda: group)
     monkeypatch.setattr(mc, "get_dp_group", lambda: group)
@@ -28,7 +26,7 @@ def test_matched_rail_rpc_uses_host_address_and_preserves_hca_selection(
     monkeypatch.setattr(mc, "get_open_port", lambda: 17000)
     monkeypatch.setattr(mc, "_MOONCAKE_AVAILABLE", True)
     monkeypatch.setattr(mooncake_hca, "ib_device_exists", lambda device: True)
-    monkeypatch.setattr(mc.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(mc.torch.cuda, "current_device", lambda: cuda_device)
     monkeypatch.setattr(mc, "ThreadPoolExecutor", Mock())
     monkeypatch.setattr(mc.zmq, "Context", Mock())
     monkeypatch.setenv("ATOM_MOONCAKE_MATCHED_RAILS", "ionic_2,ionic_6")
@@ -88,7 +86,21 @@ def test_matched_rail_rpc_uses_host_address_and_preserves_hca_selection(
             "ib_device": primary_device,
         },
     )
-    connector = mc.MooncakeConnector(config)
+    return mc.MooncakeConnector(config), engines, address_lookup
+
+
+@pytest.mark.parametrize(
+    "netdev_ip",
+    [None, "192.0.2.6", "192.0.2.2"],
+    ids=["no-rail-ipv4", "separate-roce-address", "shared-address"],
+)
+@pytest.mark.parametrize("primary_device", ["ionic_2", "ionic_6"])
+def test_matched_rail_rpc_uses_host_address_and_preserves_hca_selection(
+    monkeypatch, netdev_ip, primary_device
+):
+    connector, engines, address_lookup = _build_producer(
+        monkeypatch, primary_device, netdev_ip
+    )
     pool = connector._rail_pool
     pool.set_regions([1024], [64])
 
@@ -112,3 +124,22 @@ def test_matched_rail_rpc_uses_host_address_and_preserves_hca_selection(
     assert extra is not engines[0]
     assert pool.get(primary_device) is engines[0]
     address_lookup.assert_not_called()
+
+
+def test_rail_init_threads_set_the_connector_cuda_device(monkeypatch):
+    # The connector's pool must set this rank's device (not device 0, and not
+    # nothing) in each rail-init thread, as the send workers do.
+    connector, _, _ = _build_producer(
+        monkeypatch, "ionic_2", "192.0.2.6", cuda_device=3
+    )
+    calls = []
+    monkeypatch.setattr(
+        mc.torch.cuda,
+        "set_device",
+        lambda device: calls.append((device, threading.current_thread().name)),
+    )
+    pool = connector._rail_pool
+    pool.set_regions([1024], [64])
+    pool.initialize_rails()
+
+    assert calls == [(3, "rail-init-ionic_6")]

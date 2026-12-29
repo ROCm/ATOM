@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """CPU contract of the DeepSeek-V4.1 radix (prefix) cache on the SGLang plugin.
 
@@ -35,7 +36,7 @@ import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("sglang", reason="the radix seam runs against SGLang 0.5.22")
+pytest.importorskip("sglang", reason="the radix seam runs against SGLang 0.5.23")
 
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
@@ -776,7 +777,8 @@ class TestLaunchPolicy:
         calls = []
         stubs = {
             register: (
-                "_ensure_aiter_gpu_archs_env",
+                "_aiter_gpu_archs",
+                "setup_sglang_plugin_process",
                 "_install_model_config_quant_patch",
                 "_install_loader_quant_patch",
                 "_register_tc_piecewise_attention_split_ops",
@@ -1521,6 +1523,7 @@ def test_replay_layout_over_a_fused_step(req_to_token, stamps):
     )
     batch = build_v41_scheduled_batch(fb, PAGE)
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.engram = SimpleNamespace(mapping=mapping)
     builder.geometry = SimpleNamespace(history_size=width)
     builder.config = SimpleNamespace(image_token_id=None)
@@ -1990,6 +1993,7 @@ class TestPrefillTokenGraphsUnderRadix:
             enable_dp_attention=False,
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             compilation_config=SimpleNamespace(static_forward_context={}),
+            enable_dwdp=False,
         )
         with plugin_fc.SGLangPluginRuntime(
             atom_config=atom_config,

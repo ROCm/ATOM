@@ -1,4 +1,11 @@
-# Copyright 2025 The AtomRL Authors.
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2024 Bytedance Ltd. and/or its affiliates
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://github.com/verl-project/verl/blob/8357f1e0a7ce4c06dc970c2c637d49b33815f5cc/verl/trainer/ppo/metric_utils.py
+
 # Derived from verl (verl-project/verl):
 #   verl/trainer/ppo/metric_utils.py L89-310 (compute_data_metrics, compute_timing_metrics,
 #                                              compute_throughput_metrics)
@@ -14,6 +21,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from atomrl.algorithms.advantage_estimators import aligned_response_mask
 from atomrl.core.protocol import DataProto
 
 logger = logging.getLogger(__name__)
@@ -51,8 +59,10 @@ def _response_info(batch: DataProto) -> dict[str, Tensor]:
 
 
 def _safe_stats(values: Tensor) -> dict[str, float]:
+    # Leave out what an empty selection does not define, so that the rank
+    # reduction averages it over the ranks that do, rather than adding a NaN.
     if values.numel() == 0:
-        return {"mean": float("nan"), "max": float("nan"), "min": float("nan")}
+        return {}
     return {
         "mean": values.mean().detach().item(),
         "max": values.max().detach().item(),
@@ -68,7 +78,7 @@ def _safe_stats(values: Tensor) -> dict[str, float]:
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
     """Compute score/reward/advantage/value/length metrics from a training batch."""
     t = batch.tensors
-    response_mask = t.get("response_mask", t.get("attention_mask"))
+    response_mask = aligned_response_mask(t)
     if response_mask is None:
         return {}
     response_mask_bool = response_mask.bool()
@@ -154,6 +164,13 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
                 metrics["critic/vf_explained_var"] = (
                     (1.0 - diff_var / (ret_var + 1e-5)).detach().item()
                 )
+            if batch.meta.get("balanced_data_parallel"):
+                # Moments, from which the trainer pools the ratio across ranks.
+                r = valid_ret_for_var.double()
+                for k, x in (("r", r), ("d", r - valid_val.double())):
+                    metrics[f"critic/_vf_{k}"] = x.sum().item()
+                    metrics[f"critic/_vf_{k}2"] = x.square().sum().item()
+                metrics["critic/_vf_n"] = float(r.numel())
 
     # --- Response length ---
     metrics["response_length/mean"] = response_length.mean().detach().item()

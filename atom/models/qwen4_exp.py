@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-import fnmatch
 import itertools
-import re
 from typing import Any, ClassVar
 
 import numpy as np
@@ -13,12 +11,12 @@ from aiter.dist.communication_op import tensor_model_parallel_all_reduce
 from aiter.dist.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    get_tp_group,
 )
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from torch import nn
 
 from atom.config import Config, get_current_atom_config
+from atom.distributed.tp_rows import TpRowShard, _pad_rows
 from atom.model_ops.base_attention import LinearAttention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.fused_moe.expert_layout import zero_pad_tail
@@ -43,6 +41,8 @@ from atom.model_ops.qwen4_exp.ops.moe_decode import moe_decode_single_token
 from atom.model_ops.qwen4_exp.ple_layer import Qwen4ExpPLELayer
 from atom.model_ops.qwen4_exp.qsa_attention import (
     Qwen4ExpAttention,
+    live_ple_delta,
+    records_token_graphs,
 )
 from atom.model_ops.qwen4_exp.sp_sdma import (
     PendingReduceScatter,
@@ -53,6 +53,9 @@ from atom.model_ops.topK import (
 )
 from atom.model_ops.utils import atom_parameter
 from atom.models.qwen3_next import Qwen3NextMLP, mamba_v2_sharded_weight_loader
+from atom.models.qwen4_exp_quant import (
+    Qwen4ExpQuantizationConfig as _Qwen4ExpQuantizationConfig,
+)
 from atom.models.utils import (
     IntermediateTensors,
     extract_layer_index,
@@ -63,6 +66,7 @@ from atom.models.utils import (
 from atom.quant_spec import LayerQuantConfig, will_online_requant
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+from atom.utils.region_graph import eager_region, takes_region, token_graph
 
 
 def qwen4_exp_packed_modules_mapping(
@@ -76,70 +80,6 @@ def qwen4_exp_packed_modules_mapping(
             for shard in range(int(split_ngram_parts))
         },
     }
-
-
-class _Qwen4ExpQuantizationConfig:
-    """Read-only policy view for HF and ATOM names, without rewriting regexes.
-
-    Exclusions take precedence over ordered layer rules, as in QuantizationConfig.
-    GDN policies also recognize the packed name, but the four checkpoint shards
-    remain separate queries until their compatibility has been checked.
-    """
-
-    def __init__(self, config):
-        self._config = config
-
-    def __getattr__(self, name):
-        return getattr(self._config, name)
-
-    def get_layer_quant_config(
-        self, layer_name, use_online_quant=False, *, check_children=False
-    ):
-        names = [layer_name]
-        if layer_name.rsplit(".", 1)[-1] in (
-            "in_proj_qkv",
-            "in_proj_z",
-            "in_proj_b",
-            "in_proj_a",
-        ):
-            names.append(layer_name.rsplit(".", 1)[0] + ".in_proj_qkvzba")
-        for name in tuple(names):
-            if name.startswith("model."):
-                names.append("model.language_model." + name[len("model.") :])
-            elif name.startswith("visual."):
-                names.append("model." + name)
-        field = "online_" if use_online_quant else ""
-        excludes = getattr(self._config, field + "exclude_layers")
-        if self.quant_method == "compressed-tensors" and not use_online_quant:
-            # Exact module targets do not exclude their children in this format.
-            excluded = any(
-                (
-                    re.search(pattern[3:], name)
-                    if pattern.startswith("re:")
-                    else name == pattern
-                    or (check_children and pattern.startswith(name + "."))
-                )
-                for name in names
-                for pattern in excludes
-            )
-        else:
-            excluded = any(
-                self._config._is_excluded(name, excludes, check_children=check_children)
-                for name in names
-            )
-        if excluded:
-            return LayerQuantConfig(quant_dtype=self.torch_dtype)
-        for pattern, spec in getattr(self._config, field + "layer_pattern_specs"):
-            if any(
-                (
-                    name in pattern
-                    if "*" not in pattern
-                    else fnmatch.fnmatch(name, pattern)
-                )
-                for name in names
-            ):
-                return spec
-        return getattr(self._config, field + "global_spec")
 
 
 # When fused, the sigmoid-gated shared expert occupies slot `num_experts`
@@ -760,14 +700,7 @@ class Qwen4ExpLinearAttention(nn.Module):
         return self.out_proj(core_attn_out)
 
 
-def _pad_rows(x: torch.Tensor, missing: int) -> torch.Tensor:
-    """`x` with `missing` zero rows appended on dim 0, for any rank."""
-    if not missing:
-        return x
-    return nn.functional.pad(x, (0, 0) * (x.dim() - 1) + (0, missing))
-
-
-class _SequenceParallel:
+class _SequenceParallel(TpRowShard):
     """Token sharding of the HC residual streams across the TP ranks.
 
     The four-stream residual and its hyper-connections (grouped norm, two
@@ -779,31 +712,36 @@ class _SequenceParallel:
     replace. Rows are padded to a multiple of the TP size; padded rows are
     zero streams and are dropped on gather.
 
+    Without SDMA, both collectives use the group's custom path when
+    `ATOM_USE_CUSTOM_ALL_GATHER` is enabled and its custom communicator is
+    available and aiter's per-tensor eligibility query accepts the input.
+    The queries see contiguous tensors, including the padded rows for
+    reduce-scatter. Ineligible tensors use the group's direct NCCL path.
+
     With `sdma` (`sp_sdma.SdmaCollectives`), the decoder's reduce-scatters
     and all-gathers run on the copy engines, overlapped with the
     hyper-connections between them (`mix_gather`).
     """
 
     def __init__(self, num_tokens: int, tp_size: int, tp_rank: int, sdma=None) -> None:
-        self.num_tokens = num_tokens
-        self.chunk = -(-num_tokens // tp_size)
-        self.pad = self.chunk * tp_size - num_tokens
-        self.start = tp_rank * self.chunk
-        self.group = get_tp_group()
+        super().__init__(num_tokens, tp_size, tp_rank)
+        dc = self.group.device_communicator
+        self.ca = dc.ca_comm if dc is not None else None
+        self.use_custom = (
+            envs.ATOM_USE_CUSTOM_ALL_GATHER
+            and self.ca is not None
+            and not self.ca.disabled
+        )
         self.sdma = sdma if sdma is not None and sdma.fits(self.chunk) else None
         if self.sdma is not None:
             self.sdma_chunks = chunk_count(self.chunk)
 
-    def shard(self, x: torch.Tensor) -> torch.Tensor:
-        """Replicated `[T, ...]` -> this rank's rows (a view unless padded).
-
-        Only the local rows are padded, never the whole replicated tensor."""
-        rows = x[self.start : self.start + self.chunk]
-        return _pad_rows(rows, self.chunk - rows.shape[0])
-
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows -> all `[T, ...]` rows."""
-        out = self.group.all_gather(x.contiguous(), use_custom=False, dim=0)
+        x = x.contiguous()
+        out = self.group.all_gather(
+            x, use_custom=self.use_custom and self.ca.should_custom_ag(x), dim=0
+        )
         return out[: self.num_tokens] if self.pad else out
 
     def scatter(self, x: torch.Tensor) -> "torch.Tensor | PendingReduceScatter":
@@ -811,8 +749,9 @@ class _SequenceParallel:
         over SDMA a `PendingReduceScatter`, consumed by `mix_gather`."""
         if self.sdma is not None:
             return self.sdma.reduce_scatter(x, self.chunk, self.sdma_chunks)
+        x = _pad_rows(x.contiguous(), self.pad)
         return self.group.reduce_scatter_tensor(
-            _pad_rows(x.contiguous(), self.pad), use_custom=False, dim=0
+            x, use_custom=self.use_custom and self.ca.should_custom_rs(x, 0), dim=0
         )
 
     @staticmethod
@@ -895,7 +834,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         quant_config=None,
         fused_hc: bool = False,
         fuse_shared_expert: bool = False,
+        drafter: bool = False,
     ) -> None:
+        """`drafter`: the MTP drafter's layer (`Qwen4ExpHyperConnection`)."""
         super().__init__()
         config = atom_config.hf_config
         self.fused_hc = fused_hc
@@ -915,12 +856,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.ple",
             )
+        # False where nothing can record or pad: `_apply_ple` then runs the
+        # stateful PLE directly, as main did (`records_token_graphs`).
+        self.may_take_region = records_token_graphs(atom_config)
 
         hc_kwargs = {
             "hidden_size": config.hidden_size,
             "hc_count": config.hc_count,
             "hc_lowrank": config.hc_lowrank,
             "eps": config.rms_norm_eps,
+            "drafter": drafter,
         }
         self.attn_hyper_connection = Qwen4ExpHyperConnection(
             **hc_kwargs, prefix=f"{prefix}.attn_hyper_connection"
@@ -965,6 +910,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         pending: tuple[torch.Tensor, torch.Tensor] | None = None,
         sp: "_SequenceParallel | None" = None,
+        selected_rows: torch.Tensor | None = None,
     ):
         """Fused: returns `(streams, pending)` where `pending` is this layer's
         MLP combine, deferred into the next hyper-connection. Unfused: returns
@@ -975,7 +921,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         are all-gathered and the sub-layer partial sums reduce-scattered
         (together the same traffic as the all-reduce they replace)."""
         if not self.fused_hc:
-            return self._forward_unfused(positions, hidden_states, input_ids, sp)
+            return self._forward_unfused(
+                positions, hidden_states, input_ids, sp, selected_rows=selected_rows
+            )
+        assert selected_rows is None, "selected_rows runs on the unfused (MTP) layer"
         if self.ple is not None:
             assert sp is None, "the PLE layer needs the full token range"
             if pending is not None:
@@ -1038,11 +987,24 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return None
 
     def _apply_ple(self, hidden_states, input_ids):
-        ple_metadata = get_forward_context().attn_metadata.ple_metadata
-        if ple_metadata is not None:
-            return hidden_states + self.ple.forward_with_state(
-                hidden_states, input_ids, ple_metadata
-            )
+        if not (self.may_take_region and takes_region(hidden_states.shape[0])):
+            # Nothing records and every row is scheduled: the stateful PLE
+            # on these tensors, as `_ple_region` would run it.
+            ple_metadata = get_forward_context().attn_metadata.ple_metadata
+            if ple_metadata is not None:
+                return hidden_states + self.ple.forward_with_state(
+                    hidden_states, input_ids, ple_metadata
+                )
+        return hidden_states + _ple_region(self, hidden_states, input_ids)
+
+    def _ple_delta(self, hidden_states, input_ids):
+        """The PLE contribution. It reads per-request starts and the n-gram /
+        convolution state, so a token graph's eager region (`_ple_region`).
+        A prefill padded to a token-graph bucket runs its scheduled rows,
+        which lead the bucket (`live_ple_delta`)."""
+        delta = live_ple_delta(self.ple, hidden_states, input_ids)
+        if delta is not None:
+            return delta
         starts = torch.tensor(
             [0, hidden_states.shape[0]], device=hidden_states.device, dtype=torch.int32
         )
@@ -1052,7 +1014,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             device=hidden_states.device,
             dtype=torch.int64,
         )
-        return hidden_states + self.ple(hidden_states, input_ids, starts, context)
+        return self.ple(hidden_states, input_ids, starts, context)
 
     def _forward_unfused(
         self,
@@ -1060,9 +1022,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
         sp: _SequenceParallel | None = None,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The MTP drafter's layer. With `sp` the streams are token-sharded as
-        in `forward`."""
+        in `forward`. With `selected_rows` (a draft prefill's first step)
+        every row writes its K/V and index keys, and the attention onward
+        runs on the selected rows only: the streams returned are those rows'."""
+        assert selected_rows is None or (sp is None and self.ple is None)
         if self.ple is not None:
             assert sp is None, "the PLE layer needs the full token range"
             ple_metadata = get_forward_context().attn_metadata.ple_metadata
@@ -1100,13 +1066,18 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if sp is not None:
             mixed = sp.gather(mixed)
         if self.layer_type == "linear_attention":
+            assert selected_rows is None
             sub_output = self.linear_attn(mixed)
         else:
-            sub_output = self.self_attn(positions, mixed, rows=sp)
+            sub_output = self.self_attn(
+                positions, mixed, rows=sp, selected_rows=selected_rows
+            )
         if sp is not None:
             sub_output = sp.scatter(sub_output)
         elif self.tp_size > 1:
             sub_output = tensor_model_parallel_all_reduce(sub_output)
+        if selected_rows is not None:
+            residual = tuple(r.index_select(0, selected_rows) for r in residual)
         hidden_states = self.attn_hyper_connection.combine(sub_output, residual)
 
         mixed, residual = self.mlp_hyper_connection.mix(hidden_states)
@@ -1118,6 +1089,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return self.mlp_hyper_connection.combine(moe_out, residual)
 
 
+@token_graph(per_phase=True)
 class Qwen4ExpModel(nn.Module):
     def __init__(
         self, atom_config: Config, prefix: str = "", quant_config=None
@@ -1176,7 +1148,8 @@ class Qwen4ExpModel(nn.Module):
 
     def _sequence_parallel(self, num_tokens: int) -> _SequenceParallel | None:
         """Up to `HC_QUANT_ROWS_MAX` tokens the unsharded attention HC emits
-        the FP8 projection input itself (`mix_fused_quant`); a sharded layer
+        the FP8 projection input itself (`mix_fused_quant`; not the graph
+        steps of up to `HC_MFMA_ROWS_MAX` tokens, which never shard); a sharded layer
         leaves that quantization to the projection, which the unsharded path
         only does above `HC_QUANT_ROWS_MAX`. Sharding only above it keeps the
         two paths on the same quantization, whatever the env threshold. With
@@ -1316,6 +1289,11 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         # not a blacklist of untested serving modes in the shared Config.
         if atom_config.pipeline_parallel_size > 1:
             raise ValueError("Qwen3.8-Flash-Next does not support pipeline parallelism")
+        # At DP, TP, SP and PCP 1 its prefills replay token graphs under the
+        # default FULL mode (`Qwen4ExpMetadataBuilder.supports_token_graph`);
+        # a decode at a captured batch size replays its whole-forward graph.
+        # Recording the decode as token graphs too (TR_HYBRID) is not
+        # measured.
         mode = atom_config.compilation_config.cudagraph_mode
         if not atom_config.enforce_eager and mode is not None and mode.uses_tr_hybrid():
             raise ValueError("Qwen3.8-Flash-Next has no TR_HYBRID graph support")
@@ -1455,3 +1433,9 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
             ckpt_up_proj_name="up_proj",
             num_experts=int(self.config.num_experts) + self.fused_shared_experts,
         )
+
+
+@eager_region()
+def _ple_region(layer, hidden_states, input_ids):
+    """`Qwen4ExpDecoderLayer._ple_delta` as one break in a recorded forward."""
+    return layer._ple_delta(hidden_states, input_ids)

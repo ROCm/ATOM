@@ -69,6 +69,8 @@ policy:
   training:
     optimizer_dtype: bf16               # COMPUTE dtype; master weights stay fp32
     megatron_cfg:
+      # TE's fused attention; TE's auto picks flash_attn on ROCm, half as fast.
+      te_attention_backend: fused
       use_distributed_optimizer: true
       tensor_model_parallel_size: 1
       pipeline_model_parallel_size: 1
@@ -158,8 +160,6 @@ quantization:
     rollout_is_batch_normalize: false
 
 reward:
-  type: function
-  function: atomrl.rewards.math_reward.dapo_math_reward
   dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet"
   shuffle: true
   shuffle_seed: 10086

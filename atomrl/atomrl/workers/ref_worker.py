@@ -13,6 +13,8 @@ import torch
 
 from atomrl.core.protocol import DataProto
 from atomrl.engine.training.fsdp_backend import FSDP2Backend
+from atomrl.insight.api.markers import stage_marker
+from atomrl.insight.api.stages import STAGE_REF
 from atomrl.workers.base_worker import BaseWorker, get_nested_config
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,7 @@ class RefPolicyWorker(BaseWorker):
         self._model.eval()
         self._log.info("RefPolicyWorker: frozen reference ready.")
 
+    @stage_marker(STAGE_REF)
     def compute_log_probs(self, batch: DataProto) -> DataProto:
         """Return detached reference log-probs."""
         if self._model is None:

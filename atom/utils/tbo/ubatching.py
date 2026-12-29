@@ -10,7 +10,11 @@ import torch
 
 from atom.config import get_current_atom_config
 from atom.utils import envs
-from atom.utils.tbo.ubatch_splitting import NUM_TBO_UBATCHES, prefill_token_halves
+from atom.utils.tbo.ubatch_splitting import (
+    NUM_TBO_UBATCHES,
+    mixed_token_halves,
+    prefill_token_halves,
+)
 
 
 def tbo_overlap_enabled() -> bool:
@@ -27,6 +31,17 @@ def tbo_enabled() -> bool:
 # =====================================================================
 # DP-side TBO helpers: a rank's vote and the group's reduction of it.
 # =====================================================================
+
+
+def prefill_batch_tbo_vote(batch) -> tuple[bool, bool, int, int]:
+    """Vote on a non-PCP prefill, including its scheduled decode suffix."""
+    if batch.is_mixed:
+        return mixed_tbo_vote(
+            batch.num_scheduled_tokens,
+            batch.total_seqs_num,
+            batch.total_tokens_num_prefill,
+        )
+    return prefill_tbo_vote(batch.total_tokens_num_prefill)
 
 
 def prefill_tbo_vote(prefill_tokens: int) -> tuple[bool, bool, int, int]:
@@ -523,9 +538,12 @@ def tbo_on_comm(fn: Callable, *args, hold: bool = True):
     returns (a tensor, or a list / tuple of them) for the compute stream.
     Outside TBO, just `fn(*args)`.
 
-    `hold=False` skips the hold and keeps the reuse race it closes. The TP
-    all-reduce and DP gather / scatter use it: held there, V4-Pro TP / DP TBO
-    hits a GPU fault (HSA_STATUS_ERROR_OUT_OF_RESOURCES)."""
+    `hold=False` skips the hold. Holding the outputs of the TP all-reduce and
+    the DP gather / scatter, V4-Pro TP / DP TBO hits a GPU fault
+    (HSA_STATUS_ERROR_OUT_OF_RESOURCES). The DP gather / scatter keep the
+    reuse race the hold closes. The TP all-reduce's comm phase returns
+    nothing: it writes into memory allocated on the compute stream before the
+    phase, which closes the race without a hold."""
     if not tbo_active():
         return fn(*args)
     _tbo_yield_and_switch_from_compute_to_comm()
@@ -533,6 +551,21 @@ def tbo_on_comm(fn: Callable, *args, hold: bool = True):
     tbo_switch_to_compute_sync()
     if hold:
         _tbo_mark_used_on_compute(out)
+    return out
+
+
+def tbo_exclusive(fn: Callable, *args):
+    """`fn(*args)` with nothing else of this TBO step beside it, for a
+    persistent kernel that needs the whole GPU (MegaMoE); no yield inside."""
+    if not tbo_active():
+        return fn(*args)
+    ctx = _get_current_tbo_context()
+    compute, comm = ctx.compute_stream, ctx.comm_stream
+    if torch.cuda.current_stream() != compute:
+        raise RuntimeError("tbo_exclusive: called off the compute stream")
+    compute.wait_stream(comm)
+    out = fn(*args)
+    comm.wait_stream(compute)
     return out
 
 
@@ -599,3 +632,26 @@ def make_tbo_contexts(
         ctx.partner = ctxs[(i + 1) % num_micro_batches]
 
     return ctxs
+
+
+def mixed_tbo_vote(
+    num_scheduled_tokens: np.ndarray,
+    num_reqs: int,
+    num_pref_tokens: int,
+) -> tuple[bool, bool, int, int]:
+    """Vote using a midpoint over all prefill and decode tokens.
+
+    The minimum-work threshold counts only prefill tokens. The split uses
+    the same `mixed_token_halves` boundary as `split_mixed_token_midpoint`
+    so the per-microbatch collective sizes match the slices being forwarded.
+    """
+    total_tokens = int(
+        np.asarray(num_scheduled_tokens[:num_reqs], dtype=np.int64).sum()
+    )
+    halves = mixed_token_halves(total_tokens, num_pref_tokens)
+    if halves is None:
+        return False, False, 0, 0
+
+    min_pref = envs.ATOM_TBO_PREFILL_MIN_TOKENS
+    meets_min_tokens = not (min_pref > 0 and num_pref_tokens < min_pref)
+    return meets_min_tokens, True, *halves

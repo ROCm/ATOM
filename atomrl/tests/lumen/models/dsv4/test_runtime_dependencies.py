@@ -16,7 +16,6 @@ REPO_ROOT = ATOMRL_ROOT / "tests"
 SOURCE_ROOT = ATOMRL_ROOT / "atomrl" / "lumen"
 OPS_INIT_PATH = SOURCE_ROOT / "models/dsv4/ops/__init__.py"
 CANONICAL_OPS_INIT_PATH = SOURCE_ROOT / "ops/dsv4/__init__.py"
-COMPRESSOR_PATH = SOURCE_ROOT / "models/dsv4/ops/compressor.py"
 PRETRAIN_PATH = SOURCE_ROOT / "models/dsv4/megatron/pretrain.py"
 PIPELINE_PATH = SOURCE_ROOT / "models/dsv4/megatron/pipeline.py"
 DSV4_EXAMPLES = ATOMRL_ROOT / "lumen" / "examples" / "dsv4"
@@ -28,7 +27,7 @@ CANONICAL_OPS = {
     "cp_utils.py",
     "dsa_topk.py",
     "rope.py",
-    "qat.py",
+    "fp8_fake_quant.py",
     "utils.py",
 }
 CANONICAL_KERNELS = {
@@ -36,7 +35,7 @@ CANONICAL_KERNELS = {
     "indexer": {
         "aiter_dsv4_indexer.py",
     },
-    "quant": {"precision_aligned_ops.py", "act_quant.py"},
+    "quant": {"precision_aligned_ops.py"},
 }
 
 
@@ -84,7 +83,7 @@ def test_internal_python_imports_use_canonical_dsv4_paths():
             assert not any(old_path in source for old_path in forbidden), path
 
 
-def test_canonical_and_model_facades_do_not_eagerly_import_qat_or_kernels():
+def test_canonical_and_model_facades_do_not_eagerly_import_kernels():
     for path in (CANONICAL_OPS_INIT_PATH, OPS_INIT_PATH):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         imports = [
@@ -92,9 +91,7 @@ def test_canonical_and_model_facades_do_not_eagerly_import_qat_or_kernels():
         ]
         assert all(
             not isinstance(node, ast.ImportFrom)
-            or not (node.module or "").startswith(
-                ("atomrl.lumen.ops.dsv4.qat", "atomrl.lumen.kernels.dsv4")
-            )
+            or not (node.module or "").startswith("atomrl.lumen.kernels.dsv4")
             for node in imports
         ), path
 
@@ -129,9 +126,9 @@ def test_canonical_dsv4_modules_import_without_model_or_tilekernels(monkeypatch)
     module_names = (
         "cp_utils",
         "dsa_topk",
+        "fp8_fake_quant",
         "indexer",
         "indexer_utils",
-        "qat",
         "rope",
         "sparse_mla",
         "utils",
@@ -190,51 +187,6 @@ def test_dsv4_pipeline_shape_exchange_preserves_hc_dimension():
     assert "shape_rank = 4" in source
     assert "_p2p_ops(" in source
     assert "torch.distributed.batch_isend_irecv(" not in source
-
-
-def test_dsv4_ops_lazily_exports_qat_without_importing_tilekernels(monkeypatch):
-    for name in tuple(sys.modules):
-        if name == "tile_kernels" or name.startswith("tile_kernels."):
-            monkeypatch.delitem(sys.modules, name)
-
-    spec = importlib.util.spec_from_file_location(
-        "_test_canonical_dsv4_ops_init", CANONICAL_OPS_INIT_PATH
-    )
-    assert spec is not None and spec.loader is not None
-    canonical_ops = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(canonical_ops)
-    assert not any(name.startswith("tile_kernels") for name in sys.modules)
-
-    qat_path = SOURCE_ROOT / "ops/dsv4/qat.py"
-    spec = importlib.util.spec_from_file_location("_test_dsv4_qat", qat_path)
-    assert spec is not None and spec.loader is not None
-    qat = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(qat)
-    assert callable(qat.fp8_simulate_qat)
-    assert not any(name.startswith("tile_kernels") for name in sys.modules)
-
-    marker = object()
-    canonical_module = types.ModuleType("atomrl.lumen.ops.dsv4")
-    canonical_module.fp8_simulate_qat = marker
-    monkeypatch.setitem(sys.modules, "atomrl.lumen.ops.dsv4", canonical_module)
-    spec = importlib.util.spec_from_file_location("_test_dsv4_ops_init", OPS_INIT_PATH)
-    assert spec is not None and spec.loader is not None
-    ops = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ops)
-    assert ops.fp8_simulate_qat is marker
-    assert ops.fp8_simulate_qat is marker
-
-
-def test_compressor_has_no_module_level_qat_import():
-    tree = ast.parse(COMPRESSOR_PATH.read_text(encoding="utf-8"))
-    imports = [
-        node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
-    ]
-    assert all(
-        not isinstance(node, ast.ImportFrom)
-        or node.module != "atomrl.lumen.ops.dsv4.qat"
-        for node in imports
-    )
 
 
 def test_dsv4_launchers_mount_explicit_aiter_tree():

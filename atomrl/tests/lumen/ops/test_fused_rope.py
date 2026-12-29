@@ -2,6 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
+import importlib
+
 import pytest
 import torch
 
@@ -106,6 +108,50 @@ class TestLayoutAdapters:
         assert _bhsd_to_sbhd(x).is_contiguous()
         assert _sbhd_to_bhsd(_bhsd_to_sbhd(x)).is_contiguous()
 
+    def test_batch_specific_qk_is_vectorized_without_aiter_dispatch(self, monkeypatch):
+        rope = importlib.import_module("atomrl.lumen.ops.rope")
+
+        q = torch.randn(3, 4, 8, 16, requires_grad=True)
+        k = torch.randn(3, 2, 8, 16, requires_grad=True)
+        cos_half, sin_half = _make_cos_sin(8, 16)
+        cos_half = torch.stack((cos_half, cos_half * 0.9, cos_half * 0.8))
+        sin_half = torch.stack((sin_half, sin_half * 0.9, sin_half * 0.8))
+        cos = torch.cat((cos_half, cos_half), dim=-1)
+        sin = torch.cat((sin_half, sin_half), dim=-1)
+
+        monkeypatch.setattr(
+            rope._RoPEAutograd,
+            "apply",
+            lambda *args: (_ for _ in ()).throw(
+                AssertionError("batch-specific RoPE must not dispatch per batch")
+            ),
+        )
+        q_out, k_out = rope.apply_rotary_qk_autograd(q, k, cos, sin)
+
+        q_ref = torch.cat(
+            (
+                q[..., :8] * cos_half[:, None] - q[..., 8:] * sin_half[:, None],
+                q[..., 8:] * cos_half[:, None] + q[..., :8] * sin_half[:, None],
+            ),
+            dim=-1,
+        )
+        k_ref = torch.cat(
+            (
+                k[..., :8] * cos_half[:, None] - k[..., 8:] * sin_half[:, None],
+                k[..., 8:] * cos_half[:, None] + k[..., :8] * sin_half[:, None],
+            ),
+            dim=-1,
+        )
+        torch.testing.assert_close(q_out, q_ref)
+        torch.testing.assert_close(k_out, k_ref)
+        (q_out.sum() + k_out.sum()).backward()
+        assert q.grad is not None and k.grad is not None
+
+        q_bf16, k_bf16 = q.detach().bfloat16(), k.detach().bfloat16()
+        q_bf16_out, k_bf16_out = rope.apply_rotary_qk_autograd(q_bf16, k_bf16, cos, sin)
+        assert q_bf16_out.dtype == torch.bfloat16
+        assert k_bf16_out.dtype == torch.bfloat16
+
 
 # ── Numerical correctness tests (require CUDA + AITER) ─────────────────────
 
@@ -143,6 +189,61 @@ class TestRoPECorrectness:
             atol=1e-4,
             rtol=1e-4,
         )
+
+    def test_hf_batch_specific_frequencies_are_preserved(self):
+        from atomrl.lumen.ops.rope import apply_rotary_qk_autograd
+
+        B, H, S, D = 2, 4, 16, 64
+        q = torch.randn(B, H, S, D, device=DEVICE)
+        k = torch.randn(B, H, S, D, device=DEVICE)
+        cos0, sin0 = _make_cos_sin(S, D, device=DEVICE)
+        cos1, _ = _make_cos_sin(S, D, device=DEVICE)
+        angles = torch.acos(cos1) * 1.5
+        cos1, sin1 = torch.cos(angles), torch.sin(angles)
+        cos_half = torch.stack((cos0, cos1))
+        sin_half = torch.stack((sin0, sin1))
+        cos = torch.cat((cos_half, cos_half), dim=-1)
+        sin = torch.cat((sin_half, sin_half), dim=-1)
+
+        q_out, k_out = apply_rotary_qk_autograd(q, k, cos, sin)
+        q_ref = torch.stack(
+            [
+                _rope_reference_neox(
+                    q[index : index + 1],
+                    cos_half[index],
+                    sin_half[index],
+                )[0]
+                for index in range(B)
+            ]
+        )
+        k_ref = torch.stack(
+            [
+                _rope_reference_neox(
+                    k[index : index + 1],
+                    cos_half[index],
+                    sin_half[index],
+                )[0]
+                for index in range(B)
+            ]
+        )
+        torch.testing.assert_close(q_out, q_ref, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(k_out, k_ref, atol=1e-4, rtol=1e-4)
+
+    def test_hf_singleton_frequency_batch_broadcasts(self):
+        from atomrl.lumen.ops.rope import apply_rotary_qk_autograd
+
+        B, H, S, D = 2, 4, 16, 64
+        q = torch.randn(B, H, S, D, device=DEVICE)
+        k = torch.randn(B, H, S, D, device=DEVICE)
+        cos_half, sin_half = _make_cos_sin(S, D, device=DEVICE)
+        cos = torch.cat((cos_half, cos_half), dim=-1).unsqueeze(0)
+        sin = torch.cat((sin_half, sin_half), dim=-1).unsqueeze(0)
+
+        q_out, k_out = apply_rotary_qk_autograd(q, k, cos, sin)
+        q_ref = _rope_reference_neox(q, cos_half, sin_half)
+        k_ref = _rope_reference_neox(k, cos_half, sin_half)
+        torch.testing.assert_close(q_out, q_ref, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(k_out, k_ref, atol=1e-4, rtol=1e-4)
 
     def test_identity_at_zero_angles(self):
         """cos=1, sin=0 should give identity."""

@@ -11,16 +11,17 @@ Architecture points that matter for serving:
 
 ## Preparing environment
 
-Run ATOM from a checkout containing the Muse Spark implementation in a ROCm development container.
+Muse Spark support is in ATOM main from #2641 on, and not in a release image yet. Use a nightly dev image built after that change:
 ```bash
 docker pull rocm/atom-dev:latest
 ```
 All the operations below will be executed inside the container.
 
-On MI355X, the Muse residual, expert-combine and split-router fusions require
-an AITER build with their gfx950 implementations. The fused attention output
-gate also requires AITER's grouped RMSNorm and sigmoid API. Set
-`ATOM_MUSE_FLYDSL=0` to run the unfused Muse paths on MI355X.
+On gfx1250, Muse Spark uses AITER's FlyDSL residual gate and expert combine,
+its grouped attention output gate and its split-logit router top-k when the
+installed AITER provides them (ROCm/aiter#9212, #9214 and #9215). The server
+log reports `AITER Muse fusions ENABLED` or `DISABLED` with the reason. Set
+`ATOM_MUSE_FLYDSL=0` to run the unfused paths.
 
 ## Launching server
 
@@ -49,7 +50,7 @@ python -m atom.entrypoints.openai_server \
 Tips on server configuration:
 - Pass `--max-model-len`: the config advertises a 1M-token context.
 - Only the bf16 KV cache is validated so far.
-- For speculative decoding on four gfx1250 GPUs, use the standalone `RadixArk/Muse-Spark-Open-DFlash2` checkpoint. The draft uses BF16 KV and proposes seven tokens per forward. [TEP4 launch recipe](DSpark.md#muse-spark-open-with-dflash2-on-gfx1250)
+- There is no speculative decoding yet: the checkpoint has no MTP layers, and the DFlash2 draft (`RadixArk/Muse-Spark-Open-DFlash2`) is not supported in ATOM.
 - There is no Muse reasoning parser, so chat completions return the reasoning text in `content`.
 - The tokenizer does not add `<|begin_of_text|>` to raw completion prompts (the same as other serving stacks with this tokenizer).
 

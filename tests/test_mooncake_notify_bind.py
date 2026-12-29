@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The consumer's write-done listener must hold its port before publishing it.
 
 `get_open_port()` reports a port that was free a moment ago. When the listener
@@ -13,6 +15,10 @@ from types import MethodType, SimpleNamespace
 import msgpack
 import pytest
 import zmq
+from aiter_stub import atom_without_aiter
+
+with atom_without_aiter() as load:
+    mc = load("atom.kv_transfer.disaggregation.mooncake.mooncake_connector")
 
 
 class _Stop(BaseException):
@@ -46,8 +52,6 @@ def _start_listener(mc, conn, ends_with):
 
 
 def test_published_port_is_held_and_reaches_the_listener():
-    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
-
     received = []
 
     def record_write_done(req_id, *args, **kwargs):
@@ -81,8 +85,6 @@ def test_published_port_is_held_and_reaches_the_listener():
 
 
 def test_registration_fails_loudly_when_the_listener_cannot_bind(monkeypatch):
-    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
-
     def refuse_bind(*args, **kwargs):
         raise zmq.ZMQError(zmq.EADDRINUSE)
 

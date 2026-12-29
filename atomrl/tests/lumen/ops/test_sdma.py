@@ -229,6 +229,29 @@ _SDMA_SPAWN_COOLDOWN_SECS = float(os.environ.get("LUMEN_SDMA_SPAWN_COOLDOWN_SECS
 _SDMA_SPAWN_TIMEOUT_SECS = int(os.environ.get("LUMEN_SDMA_SPAWN_TIMEOUT_SECS", "120"))
 
 
+def _worker_with_stack_dump(rank, fn, *args):
+    """Run ``fn(rank, *args)``; SIGUSR1 dumps every thread's stack to stderr.
+
+    ``_sdma_spawn`` sends SIGUSR1 to workers that miss the deadline, so a hang
+    reports where each rank is stuck instead of only that it timed out.
+    """
+    import faulthandler
+    import signal
+    import sys
+
+    faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
+    fn(rank, *args)
+
+
+def _dump_worker_stacks(processes, wait_secs=3.0):
+    import signal
+
+    for proc in processes:
+        if proc.is_alive():
+            os.kill(proc.pid, signal.SIGUSR1)
+    time.sleep(wait_secs)
+
+
 def _sdma_spawn(fn, args, nprocs, join=True):
     """``mp.spawn`` wrapper with a cooldown for KFD SDMA queue reclamation.
 
@@ -237,6 +260,8 @@ def _sdma_spawn(fn, args, nprocs, join=True):
     ``LUMEN_SDMA_SPAWN_COOLDOWN_SECS=0`` for fast local runs.
 
     Uses ``join=False`` + polling with a deadline to avoid indefinite hangs.
+    On timeout the workers' stacks are written to stderr (shown in the pytest
+    failure report) before the workers are killed.
     """
     import torch.multiprocessing as mp
 
@@ -245,20 +270,39 @@ def _sdma_spawn(fn, args, nprocs, join=True):
     if _SDMA_SPAWN_COOLDOWN_SECS > 0:
         time.sleep(_SDMA_SPAWN_COOLDOWN_SECS)
 
+    spawn_args = (fn, *args)
     if not join:
-        return mp.spawn(fn, args=args, nprocs=nprocs, join=False)
+        return mp.spawn(
+            _worker_with_stack_dump, args=spawn_args, nprocs=nprocs, join=False
+        )
 
-    ctx = mp.spawn(fn, args=args, nprocs=nprocs, join=False)
+    ctx = mp.spawn(_worker_with_stack_dump, args=spawn_args, nprocs=nprocs, join=False)
     deadline = time.monotonic() + _SDMA_SPAWN_TIMEOUT_SECS
     while not ctx.join(timeout=5):
         if time.monotonic() > deadline:
+            _dump_worker_stacks(ctx.processes)
             for proc in ctx.processes:
                 if proc.is_alive():
                     proc.kill()
             pytest.fail(
                 f"_sdma_spawn timed out after {_SDMA_SPAWN_TIMEOUT_SECS}s — "
-                f"workers likely hung on dist.barrier or SDMA op"
+                f"workers likely hung on dist.barrier or SDMA op "
+                f"(worker stacks are in the captured stderr)"
             )
+
+
+def _worker_hang_forever(rank):
+    time.sleep(600)
+
+
+def test_sdma_spawn_timeout_reports_worker_stacks(monkeypatch, capfd):
+    """A hung worker set fails the test and its stacks reach stderr."""
+    monkeypatch.setitem(globals(), "_SDMA_SPAWN_COOLDOWN_SECS", 0)
+    monkeypatch.setitem(globals(), "_SDMA_SPAWN_TIMEOUT_SECS", 1)
+    with pytest.raises(pytest.fail.Exception, match="timed out after 1s"):
+        _sdma_spawn(_worker_hang_forever, args=(), nprocs=2)
+    err = capfd.readouterr().err
+    assert err.count("_worker_hang_forever") >= 2, err
 
 
 def _sdma_cleanup(shmem_mod, *ccl_wrappers):

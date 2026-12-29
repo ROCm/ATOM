@@ -10,7 +10,6 @@ import hashlib
 import json
 import logging
 import os
-import struct
 import tempfile
 import time
 from pathlib import Path
@@ -22,6 +21,7 @@ import torch
 from huggingface_hub import HfFileSystem, snapshot_download
 from torch import nn
 from tqdm.auto import tqdm
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +96,133 @@ def local_model_dir(model: str) -> str:
         return model
 
 
+# Longest safetensors header accepted (the safetensors library's own limit). A
+# length past it is a corrupt or non-safetensors file, not a header to read.
+_MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
+
+
+def safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
+    """`(header length, header)` of the safetensors file `path`: the 8-byte
+    little-endian length and the JSON object it prefixes, without reading a
+    tensor. The header is as stored, ``__metadata__`` entry included.
+
+    Raises `ValueError` when the file cannot hold a header: shorter than the
+    length field (an empty shard), a length of 0 or above
+    `_MAX_SAFETENSORS_HEADER_BYTES`, fewer header bytes than the length says (a
+    truncated shard), or a header that is not a JSON object. `OSError` from
+    opening or reading the file passes through.
+    """
+    with open(path, "rb") as f:
+        raw_len = f.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(
+                f"{path}: {len(raw_len)} bytes, too short for a safetensors header"
+            )
+        header_len = int.from_bytes(raw_len, "little")
+        if not 0 < header_len <= _MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(
+                f"{path}: safetensors header length {header_len} is outside "
+                f"1..{_MAX_SAFETENSORS_HEADER_BYTES}"
+            )
+        raw_header = f.read(header_len)
+    if len(raw_header) != header_len:
+        raise ValueError(
+            f"{path}: truncated safetensors header ({len(raw_header)} of "
+            f"{header_len} bytes)"
+        )
+    header = json.loads(raw_header)  # JSONDecodeError is a ValueError
+    if isinstance(header, dict):
+        return header_len, header
+    # A malformed file, refused like the cases above, not a caller type error.
+    raise ValueError(f"{path}: safetensors header is not a JSON object")
+
+
+class SafetensorsShards:
+    """The safetensors shards of the local checkpoint in `directory`, and which
+    tensor each one holds.
+
+    The readers built on this class (`safetensors_weight_map`,
+    `unquantized_layer_keys` and the V4.1 `CheckpointReader`) take their choice
+    between the shard index and the shards themselves from it; the generic
+    loader decides that separately (`filter_duplicate_safetensors_files`,
+    `loading_core.verify_shard_files_present`). `index` is the ``weight_map`` of
+    `model.safetensors.index.json`,
+    or None when the checkpoint has none (a hub cache populated by a download
+    that skipped it). The shards are the ones the index names, else every
+    ``*.safetensors`` file of the directory. Each shard header is read at most
+    once, and only when asked for: with an index, `weight_map` reads none.
+    """
+
+    def __init__(self, directory: str | Path):
+        self.directory = Path(directory)
+        index = self.directory / SAFE_WEIGHTS_INDEX_NAME
+        self.index: dict[str, str] | None = (
+            json.loads(index.read_text())["weight_map"] if index.is_file() else None
+        )
+
+    @functools.cached_property
+    def shards(self) -> tuple[str, ...]:
+        if self.index is not None:
+            return tuple(sorted(set(self.index.values())))
+        return tuple(sorted(p.name for p in self.directory.glob("*.safetensors")))
+
+    @functools.cached_property
+    def headers(self) -> dict[str, dict[str, Any]]:
+        """Shard file name -> its tensors' header entries. A shard's
+        ``__metadata__`` (``{"format": "pt"}`` in a torch-saved shard) names
+        no tensor and is left out."""
+        headers = {}
+        for shard in self.shards:
+            _, header = safetensors_header(self.directory / shard)
+            header.pop("__metadata__", None)
+            headers[shard] = header
+        return headers
+
+    @functools.cached_property
+    def weight_map(self) -> dict[str, str]:
+        """Tensor name -> shard file name: exactly the index's ``weight_map``
+        when there is one, else the same map built from the shard headers. A
+        name stored in two shards is refused rather than resolved to either.
+        A directory with neither an index nor a shard raises
+        `FileNotFoundError`, as the missing index did before; shards that hold
+        no tensor (only ``__metadata__``) raise `ValueError`, which says so."""
+        if self.index is not None:
+            return self.index
+        weight_map: dict[str, str] = {}
+        for shard, header in self.headers.items():
+            for name in header:
+                if name in weight_map:
+                    raise ValueError(
+                        f"{name} is stored in both {weight_map[name]} and {shard}"
+                    )
+                weight_map[name] = shard
+        if not self.headers:
+            raise FileNotFoundError(
+                f"{self.directory} has neither {SAFE_WEIGHTS_INDEX_NAME} nor a "
+                "*.safetensors shard"
+            )
+        if not weight_map:
+            raise ValueError(
+                f"{self.directory} has no {SAFE_WEIGHTS_INDEX_NAME}, and its "
+                f"{len(self.headers)} *.safetensors shard(s) hold no tensors "
+                "(only __metadata__)"
+            )
+        return weight_map
+
+
+def safetensors_weight_map(model: str | Path) -> dict[str, str]:
+    """Tensor name -> shard file name of the checkpoint `model`, named by
+    local directory or by hub id (resolved by `local_model_dir`, never
+    downloaded): `SafetensorsShards.weight_map`, its shard index, else the map
+    its shard headers build.
+
+    This is the one entry point for "which shard holds tensor X": a reader
+    that opens the index itself has to remember both the hub-id resolve and
+    the index-less snapshot, and the copies that did not are what this
+    replaced."""
+    return SafetensorsShards(local_model_dir(str(model))).weight_map
+
+
 # safetensors dtype tags of unquantized storage.
 _PLAIN_FLOAT_TAGS = frozenset({"F32", "BF16", "F16"})
 
@@ -116,17 +243,8 @@ def unquantized_layer_keys(model: str) -> frozenset[str]:
     model_dir = local_model_dir(model)
     if not model_dir or not os.path.isdir(model_dir):
         return frozenset()
-    index = os.path.join(model_dir, "model.safetensors.index.json")
-    if os.path.exists(index):
-        with open(index) as f:
-            shards = sorted(set(json.load(f)["weight_map"].values()))
-    else:
-        shards = sorted(n for n in os.listdir(model_dir) if n.endswith(".safetensors"))
     plain, quantized = set(), set()
-    for shard in shards:
-        with open(os.path.join(model_dir, shard), "rb") as f:
-            (header_size,) = struct.unpack("<Q", f.read(8))
-            header = json.loads(f.read(header_size))
+    for header in SafetensorsShards(model_dir).headers.values():
         for name, info in header.items():
             stem, _, leaf = name.rpartition(".")
             if not leaf.startswith("weight"):
@@ -248,6 +366,14 @@ def filter_duplicate_safetensors_files(
     # Filter out any fields that are not found in the index file.
     hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
     return hf_weights_files
+
+
+def zeroed_like(param: nn.Parameter, device) -> torch.Tensor:
+    """Memory of ``param``'s shape and dtype on ``device`` with every byte
+    zero, the padding bytes of a packed dtype among them."""
+    buf = torch.empty(tuple(param.shape), dtype=param.dtype, device=device)
+    buf.view(torch.uint8).zero_()
+    return buf
 
 
 def swap_param(old, new: nn.Parameter, attrs: dict) -> bool:

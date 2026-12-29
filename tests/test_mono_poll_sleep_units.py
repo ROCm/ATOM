@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """ATOM_MONO_POLL_SLEEP_UNITS: the gfx950 Mono mailbox retry spacing (4 unless
-set, 16 beside a KV transfer or offload connector; 1 is main's polling,
+set, 16 in a model runner beside a KV transfer or offload connector; 1 is
+main's polling,
 ROCm/ATOM#3369). Plain Python: no GPU, no FlyDSL."""
 
 import json
@@ -15,6 +16,7 @@ import pytest
 
 from atom.config import _resolve_mono_poll_sleep_units
 from atom.mono import polling_env
+from atom.process_env import setup_model_runner_process
 
 
 @pytest.mark.parametrize(
@@ -79,10 +81,13 @@ def test_a_bad_value_fails_the_import():
     assert code != 0 and f"{polling_env.ENV}='128'" in err
 
 
-def test_the_process_that_builds_config_reads_copy_safe():
-    """Config sets the spacing before its own process imports ``polling``:
-    a process that builds Config and then the kernels (a plugin worker) gets
-    ``COPY_SAFE`` beside KV copies, not the default its import froze."""
+def test_the_process_that_builds_config_reads_the_default():
+    """Config only decides the spacing; a model runner's entrypoint sets it
+    (``process_env.setup_model_runner_process``). A process that builds Config
+    and then the kernels itself (a plugin worker, inside a vLLM / SGLang
+    process ATOM does not own and whose environment it does not write) gets
+    ``DEFAULT`` beside KV copies, not ``COPY_SAFE``: accepted, the plugin path
+    polls with the shorter backoff unless the variable is set."""
     env = {k: v for k, v in os.environ.items() if k != polling_env.ENV}
     code = (
         "import sys;import atom.config as c;"
@@ -99,18 +104,28 @@ def test_the_process_that_builds_config_reads_copy_safe():
         check=False,
     )
     assert run.returncode == 0, run.stderr
-    assert run.stdout.split()[-2:] == ["False", str(polling_env.COPY_SAFE)]
+    assert run.stdout.split()[-2:] == ["False", str(polling_env.DEFAULT)]
 
 
-@pytest.mark.parametrize("kv_copies, units", [(False, None), (True, "16")])
+@pytest.mark.parametrize("kv_copies, units", [(False, None), (True, 16)])
 def test_config_defaults_beside_kv_copies(kv_copies, units, monkeypatch):
+    monkeypatch.delenv(polling_env.ENV, raising=False)
+    assert _resolve_mono_poll_sleep_units(kv_copies) == units
+    assert polling_env.ENV not in os.environ  # decided, not written
 
-    # set first: teardown then restores the original state, removing what the
-    # resolver writes (a bare delenv of an unset name records nothing)
-    monkeypatch.setenv(polling_env.ENV, "4")
-    monkeypatch.delenv(polling_env.ENV)
-    _resolve_mono_poll_sleep_units(kv_copies)
-    assert os.environ.get(polling_env.ENV) == units
+
+def test_the_runner_entrypoint_applies_the_decided_spacing(monkeypatch):
+    for name in ("MASTER_ADDR", "MASTER_PORT", polling_env.ENV):
+        monkeypatch.setenv(name, "")  # so what the setup writes is undone too
+        monkeypatch.delenv(name)
+    setup_model_runner_process(
+        master_addr="127.0.0.1",
+        master_port="8006",
+        quick_reduce_int4=False,
+        gluon_fused_ar=False,
+        mono_poll_sleep_units=polling_env.COPY_SAFE,
+    )
+    assert os.environ[polling_env.ENV] == str(polling_env.COPY_SAFE)
 
 
 @pytest.mark.parametrize(

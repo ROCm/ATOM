@@ -20,20 +20,25 @@ if "atomrl.lumen" not in sys.modules:
 from atomrl.lumen.patches import PatchPhase, PatchRegistry
 
 
+@pytest.fixture
+def fresh_runtime(monkeypatch):
+    # Importing a replacement package also binds it on the parent. Restore
+    # both references so later dotted imports find the same installer.
+    monkeypatch.setattr(PatchRegistry, "_patches", {})
+    monkeypatch.delattr(sys.modules["atomrl.lumen.patches"], "runtime", raising=False)
+    monkeypatch.delitem(sys.modules, "atomrl.lumen.patches.runtime", raising=False)
+
+
 def _load_moe_fused_router():
-    for key in (
-        "atomrl.lumen.patches.runtime.moe_fused_router",
-        "atomrl.lumen.patches.runtime",
-    ):
-        sys.modules.pop(key, None)
+    sys.modules.pop("atomrl.lumen.patches.runtime.moe_fused_router", None)
     from atomrl.lumen.patches.runtime import moe_fused_router
 
     return moe_fused_router
 
 
 class TestMegatronImportPatches:
-    def setup_method(self):
-        PatchRegistry.clear()
+    @pytest.fixture(autouse=True)
+    def _load_router(self, fresh_runtime):
         self.moe_fused_router = _load_moe_fused_router()
 
     def test_moe_fused_router_registered(self):
@@ -43,28 +48,21 @@ class TestMegatronImportPatches:
         assert spec.default is True
         assert spec.fn is self.moe_fused_router.install_moe_fused_router
 
-    def test_install_moe_fused_router_patches_moe_utils(self):
+    def test_install_moe_fused_router_patches_moe_utils(self, monkeypatch):
         from atomrl.lumen.ops.moe.fused_router import (
             fused_compute_score_for_moe_aux_loss,
             fused_moe_aux_loss,
             fused_topk_with_score_function,
         )
 
-        moe_utils = types.ModuleType("megatron.core.transformer.moe.moe_utils")
+        moe_utils = self._stub_moe_utils(monkeypatch)
         te_ext = types.ModuleType("megatron.core.extensions.transformer_engine")
-
-        for name in (
-            "megatron",
-            "megatron.core",
-            "megatron.core.transformer",
-            "megatron.core.transformer.moe",
-            "megatron.core.extensions",
-        ):
-            sys.modules.setdefault(name, types.ModuleType(name))
-        sys.modules["megatron.core.transformer.moe.moe_utils"] = moe_utils
-        sys.modules["megatron.core.transformer.moe"].moe_utils = moe_utils
-        sys.modules["megatron.core.extensions.transformer_engine"] = te_ext
-        sys.modules["megatron.core.extensions"].transformer_engine = te_ext
+        extensions = sys.modules.get("megatron.core.extensions")
+        if extensions is None:
+            extensions = types.ModuleType("megatron.core.extensions")
+            monkeypatch.setitem(sys.modules, extensions.__name__, extensions)
+        monkeypatch.setitem(sys.modules, te_ext.__name__, te_ext)
+        monkeypatch.setattr(extensions, "transformer_engine", te_ext, raising=False)
 
         self.moe_fused_router.install_moe_fused_router()
 
@@ -85,18 +83,39 @@ class TestMegatronImportPatches:
         import builtins
 
         real_import = builtins.__import__
+        blocked = []
 
-        def _block_moe_utils_import(
-            name, globals=None, locals=None, fromlist=(), level=0
-        ):
-            if name == "megatron.core.transformer.moe.moe_utils":
+        def bindings():
+            names = (
+                "megatron.core.transformer.moe.moe_utils",
+                "megatron.core.extensions.transformer_engine",
+            )
+            return tuple(
+                getattr(sys.modules.get(name), attr, None)
+                for name in names
+                for attr in (
+                    "fused_topk_with_score_function",
+                    "fused_compute_score_for_moe_aux_loss",
+                    "fused_moe_aux_loss",
+                    "_lumen_fused_router_patched",
+                )
+            )
+
+        def block(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "megatron.core.transformer.moe" and "moe_utils" in (
+                fromlist or ()
+            ):
+                blocked.append(name)
                 raise ImportError("megatron not installed")
             return real_import(name, globals, locals, fromlist, level)
 
-        monkeypatch.setattr(builtins, "__import__", _block_moe_utils_import)
+        before = bindings()
+        monkeypatch.setattr(builtins, "__import__", block)
         self.moe_fused_router.install_moe_fused_router()
+        assert blocked == ["megatron.core.transformer.moe"]
+        assert bindings() == before
 
-    def _stub_moe_utils(self):
+    def _stub_moe_utils(self, monkeypatch):
         moe_utils = types.ModuleType("megatron.core.transformer.moe.moe_utils")
         for name in (
             "megatron",
@@ -104,9 +123,12 @@ class TestMegatronImportPatches:
             "megatron.core.transformer",
             "megatron.core.transformer.moe",
         ):
-            sys.modules.setdefault(name, types.ModuleType(name))
-        sys.modules["megatron.core.transformer.moe.moe_utils"] = moe_utils
-        sys.modules["megatron.core.transformer.moe"].moe_utils = moe_utils
+            if name not in sys.modules:
+                monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        # Restoring sys.modules alone leaves the stub on an imported parent.
+        parent = sys.modules["megatron.core.transformer.moe"]
+        monkeypatch.setitem(sys.modules, moe_utils.__name__, moe_utils)
+        monkeypatch.setattr(parent, "moe_utils", moe_utils, raising=False)
         return moe_utils
 
     def _raise_on_router_import(self, monkeypatch, exc):
@@ -128,7 +150,7 @@ class TestMegatronImportPatches:
         to be tolerated -- this is an IMPORT-phase patch with default=True, so a
         dense run would otherwise die on its way to GPTModel.
         """
-        moe_utils = self._stub_moe_utils()
+        moe_utils = self._stub_moe_utils(monkeypatch)
         self._raise_on_router_import(
             monkeypatch,
             ImportError(
@@ -144,7 +166,7 @@ class TestMegatronImportPatches:
 
     def test_reraises_when_another_module_is_broken(self, monkeypatch):
         """A broken AITER must not read as "no fused router available"."""
-        moe_utils = self._stub_moe_utils()
+        moe_utils = self._stub_moe_utils(monkeypatch)
         self._raise_on_router_import(
             monkeypatch,
             ModuleNotFoundError(
@@ -162,7 +184,6 @@ class TestMegatronImportPatches:
 def _load_megatron_import():
     for key in (
         "atomrl.lumen.patches.runtime.megatron_import",
-        "atomrl.lumen.patches.runtime",
         "atomrl.lumen.models.megatron_patches",
     ):
         sys.modules.pop(key, None)
@@ -171,10 +192,8 @@ def _load_megatron_import():
     return megatron_import
 
 
+@pytest.mark.usefixtures("fresh_runtime")
 class TestMegatronImportModuleLocation:
-    def setup_method(self):
-        PatchRegistry.clear()
-
     def test_megatron_import_registers_core_patches(self):
         _load_megatron_import()
         names = {
@@ -182,6 +201,73 @@ class TestMegatronImportModuleLocation:
         }
         assert "fused_layer_norm" in names
         assert "mmap_checkpoint" in names
+
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_checkpoint_guard_preserves_mtp_replica(self, monkeypatch, wrapped):
+        patches = _load_megatron_import()
+        prefix = "model."
+        key = prefix + "embedding.word_embeddings.weight"
+        bias = prefix + "output_layer.bias"
+        metadata = {"dp_cp_group": object()}
+        calls = []
+
+        class MegatronModule:
+            def sharded_state_dict(self, prefix, offsets, meta):
+                assert meta is metadata and offsets == ()
+                return {
+                    key: types.SimpleNamespace(replica_id=(0, 0, 0)),
+                    bias: types.SimpleNamespace(allow_shape_mismatch=False),
+                }
+
+        class LanguageModule(MegatronModule):
+            pre_process = share_embeddings_and_output_weights = False
+            post_process = mtp_process = True
+            tp_group = object()
+            embedding = types.SimpleNamespace(
+                word_embeddings=types.SimpleNamespace(weight=object())
+            )
+
+            def sharded_state_dict(self, prefix, offsets, meta):
+                calls.append("native")
+                state = super().sharded_state_dict(prefix, offsets, meta)
+                state[key].replica_id = (1, 0, 0)
+                state[bias].allow_shape_mismatch = True
+                return state
+
+        def tie(state, weight, name, *, tp_group, dp_cp_group):
+            assert weight is LanguageModule.embedding.word_embeddings.weight
+            assert tp_group is LanguageModule.tp_group
+            assert dp_cp_group is metadata["dp_cp_group"]
+            state[name].replica_id = (1, 0, 0)
+            calls.append("wrapped")
+
+        lm = types.SimpleNamespace(
+            LanguageModule=LanguageModule,
+            ensure_metadata_has_dp_cp_group=lambda meta: meta,
+            tie_word_embeddings_state_dict=tie,
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "megatron.core.models.common.language_module",
+            types.SimpleNamespace(language_module=lm),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "megatron.core.transformer.module",
+            types.SimpleNamespace(MegatronModule=MegatronModule),
+        )
+        patches.install_language_module_checkpoint_guard()
+        installed = LanguageModule.sharded_state_dict
+        patches.install_language_module_checkpoint_guard()
+        assert LanguageModule.sharded_state_dict is installed
+        stage = LanguageModule()
+        stage.output_layer = (
+            types.SimpleNamespace(base_layer=object()) if wrapped else object()
+        )
+        state = stage.sharded_state_dict(prefix, (), metadata)
+        assert state[key].replica_id == (1, 0, 0)
+        assert state[bias].allow_shape_mismatch
+        assert calls == ["wrapped" if wrapped else "native"]
 
     def test_mmap_checkpoint_does_not_replace_global_torch_load(self, monkeypatch):
         import io

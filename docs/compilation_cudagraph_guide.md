@@ -231,7 +231,7 @@ def run_model(self, input_ids):
 ```
 
 A decode graph records the forward alone: the head (a verify head's ids or
-the logits, `ModelRunner.run_lm_head`) runs after it, eagerly, on the forward's
+its ratio verify, or the logits, `ModelRunner.run_lm_head`) runs after it, eagerly, on the forward's
 stream, so a model whose head is not graph-safe (a sampling launch, a head
 with its own peer buffers) still replays its forward from a graph.
 
@@ -335,9 +335,9 @@ A model declares its recording unit with `@token_graph` (`atom/utils/region_grap
 
 A recording serves prefill and decode steps of its token count alike, so a decode bucket recorded at capture is not recorded again for prefill. It counts as a phase's bucket only once that phase's record pass asked for it, though: `TokenGraph.captured_sizes("prefill" | "decode")` are the buckets a step of that phase pads to, so a model that records only decode buckets (DeepSeek-V4 under TR_HYBRID) reports no prefill bucket, and its scheduler never gives a decode up for an idle step in a peer's prefill. A unit whose forward records different work in each phase declares `@token_graph(per_phase=True)` and is recorded once per phase. V4.1's stages are per phase: a decode forward computes no `kv` for the attention region a prefill reads. Drafters are not marked: each records its own passes as `DraftGraph`s (`atom/spec_decode/draft_graph.py`) in either graph mode.
 
-Every recording (`TokenGraph.record`, and through it `ReqGraph` and `DraftGraph`) first waits out the NCCL watchdog (`atom/distributed/nccl_watchdog.py:drain_nccl_works`). A collective recorded into the graph joins its NCCL stream into the capture, and a watchdog poll of an eager collective still pending on that stream fails with `hipErrorCapturedEvent` and invalidates the capture; `torch.cuda.synchronize()` alone does not prevent it.
+Every recording (`FixedGraph.record`, and `TokenGraph.record` with `ReqGraph` and `DraftGraph` through it) first waits out the legacy NCCL backend's watchdog (`atom/distributed/nccl_watchdog.py:drain_nccl_works`). On some ROCm releases (7.2.0 is one; ROCm/rocm-systems#3169 changed it), a watchdog poll of an eager collective still pending on a stream that is being captured fails with `hipErrorCapturedEvent` and invalidates the capture; `torch.cuda.synchronize()` alone does not prevent it. nccl2, which torch 2.15 and later build for `"nccl"` by default, is not waited on: it has no such wait, and on the ROCm releases it ships for a poll fails only for an event recorded inside the capture, which nccl2's watchdog does not track.
 
-aiter's custom collectives keep their registered (direct-read) capture path inside token graphs, as under FULL: each recorded collective reads its peers' inputs at the addresses the recording gave them, which a segment's pool holds fixed, and the kernels' closing barrier keeps a rank from overwriting an input before every peer has read it. A recording's collectives are thus sized by its bucket, so under DP attention every rank of a step some rank prefills -- a rank with no request, which runs the group's prefill phase, included, and without the prefill delayer a decoding rank too -- replays the prefill bucket holding the group's largest row count (`ForwardMode._pad_to_token_graph`); ranks on different buckets, or one running eagerly beside a replay, would hang. A decoding rank keys its lookup under the prefill phase (`region_graph._phase`) and runs its own decode in the attention regions. The copy-in path the removed PIECEWISE mode forced cost one device-to-device copy per collective (about 0.9 ms per DeepSeek-V4-Flash DP decode step).
+aiter's custom collectives keep their registered (direct-read) capture path inside token graphs, as under FULL: each recorded collective reads its peers' inputs at the addresses the recording gave them, which a segment's pool holds fixed, and the kernels' closing barrier keeps a rank from overwriting an input before every peer has read it. A recording's collectives are thus sized by its bucket, so under DP attention every rank of a step some rank prefills -- a rank with no request, which runs the group's prefill phase, included, and without the prefill delayer or under mixed scheduling a decoding rank too -- replays the prefill bucket holding the group's largest row count (`ForwardMode._pad_to_token_graph`); ranks on different buckets, or one running eagerly beside a replay, would hang. A decoding rank keys its lookup under the prefill phase (`region_graph._phase`) and runs its own decode in the attention regions. The copy-in path the removed PIECEWISE mode forced cost one device-to-device copy per collective (about 0.9 ms per DeepSeek-V4-Flash DP decode step).
 
 ## Compiler backend
 
@@ -396,7 +396,9 @@ The `@support_torch_compile` decorator in `atom/utils/decorators.py` augments a 
 
 3. **Custom dispatch**: After the first compilation, if `use_custom_dispatcher` is True (levels >= 2), subsequent calls bypass Dynamo's guard mechanism and dispatch directly to the compiled bytecode via `dispatch_to_code(0)`.
 
-4. **Safety check**: The bytecode hook checks for `update` in the compiled code's `co_names`, raising an error if the model modifies `nn.Module` buffers during the forward pass (which would cause silent errors with CUDA graphs).
+4. **Eager steps a model asks for**: a model class may define `runs_eager(self, *args, **kwargs) -> bool`. `__call__` asks it once per call and runs the eager `forward` when it returns True. MiniMax-M3 uses it so that the CUDA-graph capture of a decode step its QKV front chain takes records the eager forward: the chain is never in the compiled code. Models without the method are unaffected.
+
+5. **Safety check**: The bytecode hook checks for `update` in the compiled code's `co_names`, raising an error if the model modifies `nn.Module` buffers during the forward pass (which would cause silent errors with CUDA graphs).
 
 ### Custom op registration
 

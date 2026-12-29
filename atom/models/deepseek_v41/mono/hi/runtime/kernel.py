@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A built, checked, launchable monokernel."""
 
 import copy
@@ -10,6 +11,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from ..device.gfx950.hazards import srcc_hazards
 from ..emit.compile import ResourceError, compile_traced, device_cus, gate, resources
+from ..emit.isa import code_object
 from ..emit.kernel import build
 from ..plan.program import (
     DUAL_PAGE,
@@ -190,15 +192,8 @@ class MonoKernel:
         self.record = compile_traced(self.launcher, program)
         self.resources = resources(self.launcher, t.arch)[0]
         self._gate()
-        from ..emit.compile import _code_object
-
         # the built code's MFMA srcC hazards (``device.gfx950.hazards``)
-        bad = srcc_hazards(
-            _disassemble(
-                _code_object(next(iter(self.launcher._mem_cache.values()))._ir_text),
-                t.mcpu,
-            )
-        )
+        bad = srcc_hazards(_disassemble(code_object(self), t.mcpu))
         if bad:
             raise ResourceError(
                 f"{program.name}: {len(bad)} code hazard(s), e.g. {bad[0]}"

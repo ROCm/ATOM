@@ -8,9 +8,6 @@ selected.
 """
 
 support_model_arch_dict = {
-    "MuseSparkForConditionalGeneration": (
-        "atom.models.muse_spark.MuseSparkForConditionalGeneration"
-    ),
     "Qwen3ForCausalLM": "atom.models.qwen3.Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM": "atom.models.qwen3_moe.Qwen3MoeForCausalLM",
     "LlamaForCausalLM": "atom.models.llama.LlamaForCausalLM",
@@ -42,6 +39,9 @@ support_model_arch_dict = {
     "MiniMaxM3SparseForConditionalGeneration": (
         "atom.models.minimax_m3.vl.MiniMaxM3SparseForConditionalGenerationVL"
     ),
+    "MuseSparkForConditionalGeneration": (
+        "atom.models.muse_spark.MuseSparkForConditionalGeneration"
+    ),
     "Glm5NextForConditionalGeneration": (
         "atom.models.glm5_next.Glm5NextForConditionalGeneration"
     ),
@@ -67,7 +67,13 @@ mono_decode_installers = {
     "MiniMaxM3SparseForConditionalGeneration": (
         "atom.models.minimax_m3.mono.dispatch.install_mono_decode"
     ),
+    "MuseSparkForConditionalGeneration": (
+        "atom.models.muse_spark.mono.dispatch.install_mono_decode"
+    ),
 }
+# Snapshot of ATOM's built-in installers before any extension's `load()` runs,
+# so plugin mode only invokes entries an extension registered or replaced.
+_BUILTIN_MONO_DECODE_INSTALLERS = dict(mono_decode_installers)
 # Speculative methods each architecture serves under pipeline_parallel_size > 1
 # (its drafts verified per stage, its drafter's aux taps relayed across stages).
 # Each one's drafter shares the target's embedding: the first stage builds it,

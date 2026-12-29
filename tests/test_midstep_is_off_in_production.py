@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The midstep write path is opt-in, and off unless asked for.
 
@@ -27,7 +28,7 @@ its own test:
     positions. It is now `conv_kernel-1`, passed explicitly (GPU test).
 
 `GDNStateMixin.state_transfer` (the fork path) follows the same switch. It is
-checked in `tests/test_gdn_page_checkpoint.py`, which skips without aiter:
+checked in `tests/gpu/test_gdn_page_checkpoint.py`, in the GPU suite:
 reaching it means importing `gdn_attn`, which imports aiter at module level.
 """
 

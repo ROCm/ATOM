@@ -19,18 +19,14 @@ VLLM_MORI_LAUNCH_CONFIG_TOKEN_THRESHOLD = 4096
 def get_sglang_server_args():
     """Read SGLang operator ServerArgs (raw input record).
 
-    Prefer ``runtime_context.get_server_args()``. This is the operator's
-    *input*, not resolution-decided values. Fields known to diverge after
-    resolution include ``mem_fraction_static`` (``get_schedule()``),
+    ``runtime_context.get_server_args()`` is the operator's *input*, not
+    resolution-decided values. Fields known to diverge after resolution
+    include ``mem_fraction_static`` (``get_schedule()``),
     ``attention_backend`` (``get_exec().kernel``), ``max_running_requests``,
     and ``context_length``. Callers that need the in-effect value should
     read the corresponding namespace bag.
     """
-    try:
-        from sglang.srt.runtime_context import get_server_args
-    except ImportError:
-        # Only ≤0.5.18 lacks runtime_context.get_server_args.
-        from sglang.srt.server_args import get_global_server_args as get_server_args
+    from sglang.srt.runtime_context import get_server_args
 
     return get_server_args()
 
@@ -370,7 +366,14 @@ def _vllm_kv_transfer_config(config: Any) -> dict:
     and vLLM spells it as a pydantic model, so the two only meet here. Returns
     an empty dict when vLLM configured no transport, which is what every reader
     already treats as "off".
+
+    The connector's own name stays on vLLM's side, and `kv_connector` is
+    `HOST_FRAMEWORK_CONNECTOR`: ATOM's registry does not know vLLM's names, or
+    knows them as backends of its own (`LMCacheMPConnector`, `LMCacheConnectorV1`).
+    The rest, `kv_role` above all, is vLLM's.
     """
+    from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
+
     kv_transfer_config = getattr(config, "kv_transfer_config", None)
     if kv_transfer_config is None:
         return {}
@@ -407,7 +410,121 @@ def _vllm_kv_transfer_config(config: Any) -> dict:
     # `EngineCore` sets `kv_transfer_enabled` from one.
     if not translated.get("kv_connector"):
         return {}
-    return translated
+    return {**translated, "kv_connector": HOST_FRAMEWORK_CONNECTOR}
+
+
+# vLLM online FP8 flags -> ATOM QuarkOnlineParser format strings
+# (`atom/quant_spec.py`). ATOM's online quantizer does not expose a per-tensor
+# FP8 target; per-token activation / per-channel weight (`ptpc_fp8`) is finer-
+# grained and runs through AITER's PTPC FP8 GEMM on every supported arch.
+# `fp8_per_block` is intentionally left unbridged until verified end-to-end on
+# CDNA (use `--additional-config '{"online_quant_config": {"global_quant_config":
+# "per_block_fp8", ...}}'` when block-scale online quantization is desired).
+_VLLM_ONLINE_FP8_FORMAT_MAP: dict[str, str] = {
+    "fp8": "ptpc_fp8",
+    "fp8_per_channel": "ptpc_fp8",
+    "fp8_per_tensor": "ptpc_fp8",
+}
+
+# Modules kept in checkpoint precision when bridging vLLM online FP8 flags:
+# embeddings/LM/vision towers, `mtp.*`-prefixed draft modules (e.g. Qwen3-Next,
+# Qwen3.5, DeepSeek-V4) plus `*.eh_proj` (DeepSeek/MiMo MTP embedding-hidden
+# projection; DeepSeek/GLM4 MTP draft transformer layers live under
+# `model.layers.<N>` and follow the main model unless excluded via
+# `additional_config["online_quant_config"]`), 3D depthwise conv1d and separate
+# GDN a/b/ba projections, and MoE router gates (`*.mlp.gate` /
+# `*.block_sparse_moe.gate`, scoped with a leading dot so MLP `gate_proj` and
+# `gate_up_proj` still quantize).
+_VLLM_ONLINE_FP8_DEFAULT_EXCLUDES: tuple[str, ...] = (
+    "lm_head",
+    "*embed_tokens*",
+    "*conv1d*",
+    "*in_proj_a*",
+    "*in_proj_b*",
+    "*in_proj_ba*",
+    "*.mlp.gate",
+    "*.mlp.shared_expert_gate",
+    "*.block_sparse_moe.gate",
+    "*.eh_proj",
+    "*mtp*",
+    "*visual*",
+    "*vision_tower*",
+    "*mm_projector*",
+    "*multi_modal_projector*",
+)
+
+
+def _has_checkpoint_quant_config(
+    vllm_model_config: Any, vllm_quant_config: Any
+) -> bool:
+    """True when the checkpoint itself is already quantized on disk."""
+    if getattr(vllm_quant_config, "is_checkpoint_fp8_serialized", False):
+        return True
+    hf_config = getattr(vllm_model_config, "hf_config", None)
+    for cfg in (
+        hf_config,
+        getattr(vllm_model_config, "hf_text_config", None),
+        getattr(hf_config, "text_config", None),
+    ):
+        if cfg is None:
+            continue
+        qcfg = (
+            cfg.get("quantization_config")
+            if isinstance(cfg, dict)
+            else getattr(cfg, "quantization_config", None)
+        )
+        if qcfg:
+            return True
+    return False
+
+
+def _vllm_online_quant_config(config: Any) -> dict[str, Any] | None:
+    """Translate vLLM's online FP8 settings into ATOM's ``online_quant_config``.
+
+    An explicit ``additional_config["online_quant_config"]`` always takes
+    precedence (including an explicit ``None`` to opt out). Pre-quantized
+    checkpoints are left alone so ATOM parses the checkpoint's own quantization
+    config. Otherwise, an unquantized float checkpoint launched with vLLM's
+    online FP8 flags (``--quantization fp8`` / ``fp8_per_channel`` /
+    ``fp8_per_tensor``) is bridged to ATOM's ``ptpc_fp8`` online quantizer
+    rather than silently staying in BF16.
+    """
+    additional_config = getattr(config, "additional_config", None) or {}
+    if "online_quant_config" in additional_config:
+        return additional_config["online_quant_config"]
+
+    vllm_model_config = getattr(config, "model_config", None)
+    quant_name = getattr(vllm_model_config, "quantization", None)
+    if not isinstance(quant_name, str):
+        return None
+    target_format = _VLLM_ONLINE_FP8_FORMAT_MAP.get(quant_name.strip().lower())
+    if target_format is None:
+        return None
+
+    vllm_quant_config = getattr(config, "quant_config", None)
+    if _has_checkpoint_quant_config(vllm_model_config, vllm_quant_config):
+        return None
+
+    excludes: list[str] = list(_VLLM_ONLINE_FP8_DEFAULT_EXCLUDES)
+    for attr_source in (
+        getattr(vllm_quant_config, "ignored_layers", None),
+        getattr(getattr(vllm_quant_config, "args", None), "ignore", None),
+    ):
+        if attr_source:
+            for layer in attr_source:
+                if layer not in excludes:
+                    excludes.append(layer)
+
+    logger.info(
+        "ATOM plugin: bridging vLLM --quantization %s on unquantized "
+        "checkpoint to ATOM online_quant_config (%s).",
+        quant_name,
+        target_format,
+    )
+    return {
+        "global_quant_config": target_format,
+        "exclude_layer": excludes,
+    }
 
 
 def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
@@ -488,12 +605,11 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
 
     if is_deepseek_v41_vllm_config(config):
         kv_cache_dtype = v41_kv_cache_dtype(config)
-        # A naming boundary, not a workaround. V4.1's transport is a vLLM
-        # connector, gated by vLLM name in `enforce_deepseek_v41_constraints`
-        # and handed its own view of the config by vLLM. The model's validator
-        # resolves names through ATOM's connector registry, where every vLLM
-        # name is unknown, and `atom/models` carries no vLLM knowledge, so it
-        # is not given one.
+        # V4.1's transport is gated by its vLLM name in
+        # `enforce_deepseek_v41_constraints`, and vLLM hands it its own view of
+        # the config. The model's validator admits a few of ATOM's own transports
+        # and no other, `HOST_FRAMEWORK_CONNECTOR` included, so it is not given
+        # one.
         kv_transfer_config = {}
 
     return Config(
@@ -510,11 +626,11 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         num_kvcache_blocks=vllm_cache_config.num_gpu_blocks,
         kv_cache_dtype=kv_cache_dtype,
         enable_prefix_caching=vllm_cache_config.enable_prefix_caching,
-        # vLLM's KV transport, carried across so a model's own
-        # `validate_runtime_config` can gate on it. Without this the gate reads
-        # an empty dict in plugin mode and admits every connector silently --
-        # the check passes because it was never asked the question. V4.1 is
-        # the exception above: its gate is the platform's.
+        # vLLM's KV transport as `_vllm_kv_transfer_config` translates it: its
+        # role and options under `host_framework`, so a model's own
+        # `validate_runtime_config` sees that there is a transport and its role,
+        # never which vLLM connector. V4.1 is the exception above: its gate is
+        # the platform's.
         kv_transfer_config=kv_transfer_config,
         port=None,
         torch_profiler_dir=None,
@@ -531,9 +647,7 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         enable_tbo_decode=vllm_enable_dbo,
         plugin_config=plugin_config,
         speculative_config=atom_speculative_config,
-        online_quant_config=(getattr(config, "additional_config", None) or {}).get(
-            "online_quant_config"
-        ),
+        online_quant_config=_vllm_online_quant_config(config),
     )
 
 

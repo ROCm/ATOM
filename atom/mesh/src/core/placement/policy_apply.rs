@@ -26,13 +26,14 @@ pub async fn apply_policy(
         request_text: descriptor.text,
         tokens: descriptor.tokens,
         headers: descriptor.headers,
+        session_counts: None,
         hash_ring,
         carries_media: descriptor.carries_media(),
     };
     let (idx, decision) = policy.select_with_decision(candidates, &info).await;
     let selected = idx.map(|idx| candidates[idx].clone());
     // The planner passes the candidates of one pool.
-    let pool = candidates[0].worker_type().as_metric_label();
+    let pool = candidates[0].worker_type().as_str();
     record_decision(pool, policy.name(), selected.as_ref(), decision);
     let worker = selected.ok_or(PlacementError::PolicyReturnedNone)?;
     Ok(PlacedWorker {

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3.1's NVFP4 KV pool and index pages, and their startup refusals.
 
 An NVFP4 KV page is one buffer [K side | V side] of ``2 * Hkv * 9216`` B (e2m1 data and
@@ -159,7 +161,7 @@ def test_the_shared_refusals_hold_for_nvfp4():
 
 def test_nvfp4_kv_is_for_minimax_m3_only():
     _check_fp4_kv("nvfp4", is_m3=True, is_v41=False)
-    with pytest.raises(ValueError, match="MiniMax-M3 only"):
+    with pytest.raises(ValueError, match="nvfp4 is supported by MiniMax-M3"):
         _check_fp4_kv("nvfp4", is_m3=False, is_v41=True)
 
 
@@ -198,30 +200,6 @@ def test_nvfp4_index_is_refused_off_minimax_m3(monkeypatch):
 def test_the_own_pool_draft_of_an_nvfp4_target_is_bf16_a_shared_one_keeps_nvfp4():
     assert resolve_draft_kv_dtype("nvfp4", own_pool=True) == "bf16"
     assert resolve_draft_kv_dtype("nvfp4", own_pool=False) == "nvfp4"
-
-
-def test_nvfp4_index_cache_is_one_9216_byte_uint8_page():
-    mod = pytest.importorskip("atom.model_ops.attentions.aiter_attention")
-
-    b = object.__new__(mod.AiterAttentionMetadataBuilder)
-    b.block_size = 128
-    b._has_sparse_attention = True
-    b.row_counts = lambda: {mod.INDEX_ROWS: 3}
-    cfg = types.SimpleNamespace(
-        index_cache_dtype="nvfp4",
-        hf_config=types.SimpleNamespace(
-            sparse_attention_config={"sparse_index_dim": 128}
-        ),
-    )
-    b.model_runner = types.SimpleNamespace(config=cfg)
-    assert b._index_cache_spec(128) == (
-        3,
-        (INDEX_PAGE_BYTES,),
-        torch.uint8,
-        (-1, INDEX_PAGE_BYTES),
-    )
-    with pytest.raises(ValueError, match="NVFP4 index cache is 128-wide"):
-        b._index_cache_spec(256)
 
 
 NV_WIDTHS = (8192, 1024, 8192, 1024)

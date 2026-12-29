@@ -32,6 +32,26 @@ def draft_dtype_moves(config) -> bool:
     )
 
 
+def every_attention_layer_sparse(text_config) -> bool:
+    """Whether every attention layer is an indexed sparse one (MiniMax-M3.1).
+
+    Dense attention is a layer the model's freq marks 0 (M3's original checkpoints
+    have them). Read exactly: ``use_sparse_attention`` and one literal 1 a layer,
+    since the model treats any non-zero as indexed sparse and another meaning must
+    not pass as one.
+    """
+    layers = getattr(text_config, "num_hidden_layers", None)
+    sparse_cfg = getattr(text_config, "sparse_attention_config", None) or {}
+    freq = sparse_cfg.get("sparse_attention_freq")
+    return bool(
+        sparse_cfg.get("use_sparse_attention")
+        and isinstance(freq, (list, tuple))
+        and isinstance(layers, int)
+        and len(freq) == layers
+        and all(type(v) is int and v == 1 for v in freq)
+    )
+
+
 def _fp4_kv_refusal(config) -> str | None:
     """Why ``--kv-cache-dtype fp4|nvfp4`` cannot run this MiniMax-M3 here, or None.
 
@@ -68,24 +88,40 @@ def _fp4_kv_refusal(config) -> str | None:
         return "the speculative draft would have FP4 KV, which it has no layout for"
 
     text = getattr(config.hf_config, "text_config", None) or config.hf_config
-    layers = getattr(text, "num_hidden_layers", None)
-    sparse_cfg = getattr(text, "sparse_attention_config", None) or {}
-    freq = sparse_cfg.get("sparse_attention_freq")
-    # Dense attention is a layer the model's freq marks 0 (M3's original checkpoints
-    # have them). Read exactly: one literal 1 a layer, since the model treats any
-    # non-zero as indexed sparse and another meaning must not pass as one.
-    if (
-        not sparse_cfg.get("use_sparse_attention")
-        or not isinstance(freq, (list, tuple))
-        or not isinstance(layers, int)
-        or len(freq) != layers
-        or any(type(v) is not int or v != 1 for v in freq)
-    ):
+    if not every_attention_layer_sparse(text):
         return (
             "it needs every one of num_hidden_layers attention layers to be an "
             "indexed sparse one (sparse_attention_config.use_sparse_attention and "
             "a sparse_attention_freq of exactly 1 per layer, as MiniMax-M3.1); "
             "dense attention layers have no FP4 writer or reader"
+        )
+    return None
+
+
+def _mha_page_region_refusal(config) -> str | None:
+    """Why MiniMax-M3 cannot run over a transport declaring
+    ``restricts_mha_page_regions``, or None. Only fp8 KV with fp8 index keys and
+    no speculative draft has been validated on that path."""
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    if config.kv_cache_dtype in FP4_CACHE_DTYPES or not config.kv_transfer_config:
+        # an FP4 KV keeps its own transport rules (`_fp4_kv_refusal`)
+        return None
+    restrictors = KVConnectorFactory.topology_mha_page_region_restrictors(config)
+    if not restrictors:
+        return None
+    who = ", ".join(restrictors)
+    if config.kv_cache_dtype != "fp8" or config.index_cache_dtype != "fp8":
+        return (
+            f"MiniMax-M3 over {who} (--kv-transfer-config): it runs with "
+            "--kv-cache-dtype fp8 and --index-cache-dtype fp8 only, got "
+            f"--kv-cache-dtype {config.kv_cache_dtype} and "
+            f"--index-cache-dtype {config.index_cache_dtype}"
+        )
+    if config.speculative_config is not None:
+        return (
+            f"MiniMax-M3 over {who} (--kv-transfer-config): it runs without a "
+            "speculative draft, which is not in the layout that was run"
         )
     return None
 
@@ -104,7 +140,14 @@ def validate_runtime_config(config):
       every attention layer an indexed sparse one (M3.1), a bf16 model, no sequence parallelism, no KV offload
       or ``--kv-transfer-config`` (an NVFP4 KV excepted where every transport, ``multi`` expanded, is
       registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
+
+    Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
+    with fp8 index keys and no speculative draft is admitted; any other layout is
+    refused at startup.
     """
+    why = _mha_page_region_refusal(config)
+    if why is not None:
+        raise ValueError(why)
     from atom.config import is_plugin_mode
 
     kv, index = config.kv_cache_dtype, config.index_cache_dtype
@@ -129,9 +172,8 @@ def validate_runtime_config(config):
             f"{config.prefill_context_parallel_size} (> 1)"
         )
     if kv in FP4_CACHE_DTYPES and index != kv:
-        # `sparse_pa_{mxfp4,nvfp4}` walk every row of q; only the matching FP4 index
-        # scorer is sized to those rows, the other index caches' selectors can leave
-        # some unwritten. An FP4 index under a different FP4 KV is no pairing either.
+        # an FP4 KV runs with its own FP4 index only: no other pairing has been
+        # validated. An FP4 index under a different FP4 KV is no pairing either.
         raise ValueError(
             f"--kv-cache-dtype {kv} needs --index-cache-dtype {kv}, got {index}"
         )

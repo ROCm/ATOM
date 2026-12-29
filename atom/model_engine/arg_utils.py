@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import argparse
 import json
 import logging
+import os
 from dataclasses import dataclass, fields
 
 from atom import LLMEngine
@@ -44,6 +46,22 @@ _KV_OFFLOAD_MODES = {
 }
 
 
+def _expand_env_strings(value):
+    """Expand ``$VAR`` / ``${VAR}`` inside the string values of parsed JSON.
+
+    Expansion runs after parsing, so a variable's value is taken verbatim: quotes or
+    backslashes in it can neither break the JSON nor turn into escapes. Keys and
+    non-string values are left alone; unset variables stay literal.
+    """
+    if isinstance(value, str):
+        return os.path.expandvars(value)
+    if isinstance(value, dict):
+        return {k: _expand_env_strings(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_expand_env_strings(v) for v in value]
+    return value
+
+
 def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
     """The offload connector ATOM_KV_OFFLOAD selects, or None when it is off.
 
@@ -51,6 +69,12 @@ def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
     ``lmcache server`` one, and ``mooncake_store`` a Mooncake Store reached
     without LMCache. ATOM_KV_OFFLOAD_EXTRA_CONFIG, a JSON object, becomes the
     connector's ``kv_connector_extra_config``, which every backend reads.
+
+    ``$VAR`` / ``${VAR}`` references in its string values are expanded from
+    the environment after parsing (taken verbatim, so quotes or backslashes in a
+    value cannot break the JSON), so a multi-node launcher can point every worker at one
+    shared Mooncake master, e.g. ``"mooncake_store.master":
+    "${HEAD_NODE_IP}:26051"``. Unset variables are left as written.
     """
     mode = mode.strip().lower()
     if mode in ("", "0", "off", "none"):
@@ -65,7 +89,7 @@ def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
         )
     offload = {"kv_connector": _KV_OFFLOAD_MODES[mode], "kv_role": "offload"}
     if extra_config.strip():
-        extra = json.loads(extra_config)
+        extra = _expand_env_strings(json.loads(extra_config))
         if not isinstance(extra, dict):
             raise TypeError("ATOM_KV_OFFLOAD_EXTRA_CONFIG must be a JSON object")
         offload["kv_connector_extra_config"] = extra
@@ -105,13 +129,17 @@ def _is_offload_connector(cfg: object) -> bool:
 
     Resolved by name or alias, in any case, as the factory resolves it when it
     builds the connector; a name it does not know is not an offload tier here
-    (building it fails later, with the factory's error).
+    (building it fails later, with the factory's error). A config whose backend
+    resolves differently by setting (`umbp_pool` at `share_ratio` 0) is read
+    through that resolution, and its error, a setting the resolved backend
+    refuses, is raised here rather than taken for "no offload tier".
     """
     name = cfg.get("kv_connector") if isinstance(cfg, dict) else None
     try:
         canonical = KVConnectorFactory.canonical_name(name)
     except ValueError:
         return False
+    canonical = KVConnectorFactory.resolve_backend(canonical, cfg)
     return KVConnectorFactory.is_offload_backend(canonical)
 
 
@@ -149,6 +177,10 @@ class EngineArgs:
     state_checkpoint_interval_tokens: int = 8192
     state_checkpoint_demand: bool = True
     enable_decoder_swa_bounded_replay: bool = True
+    muse_swa_hybrid_kv: bool = True
+    muse_attn_backend: str = "auto"
+    swa_window_checkpoint: bool = True
+    swa_tail_from_image: bool = True
     enable_encoder_swa_bounded_replay: bool = True
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
@@ -174,7 +206,9 @@ class EngineArgs:
     fake_eplb: bool = False
     torch_profiler_dir: str | None = None
     enable_dp_attention: bool = False
+    enable_dwdp: bool = False
     dp_load_balance: str = DP_LB_DEFAULT
+    dp_share_cache_lockstep: bool = False
     enable_tbo: str | None = None
     all2all_backend: str | None = None
     moe_backend: str = "standard"
@@ -362,8 +396,9 @@ class EngineArgs:
             default="bf16",
             help="KV cache type. Default is 'bf16'. 'fp4' is MiniMax-M3.1's MXFP4 K/V "
             "or DeepSeek-V4.1's own FP4 KV; 'nvfp4' is MiniMax-M3.1's NVFP4 K/V "
-            "(needs --index-cache-dtype nvfp4); other models refuse them. M3's "
-            "conditions are in the configuration guide.",
+            "(needs --index-cache-dtype nvfp4) or DeepSeek-V3/R1's NVFP4 MLA "
+            "pages; other models refuse them. The conditions are in the "
+            "configuration guide.",
         )
         parser.add_argument(
             "--index-cache-dtype",
@@ -372,7 +407,8 @@ class EngineArgs:
             type=str,
             default=None,
             help="Index cache type. Native single-node DeepSeek-V4 defaults to "
-            "'fp4' except on gfx942, which defaults to 'fp8'; other models "
+            "'fp4' except on gfx942 and MI450 A0 (gfx1250-strict), which default "
+            "to 'fp8'; DeepSeek-V4.1 defaults to 'fp8' on every GPU; other models "
             "default to --kv_cache_dtype. 'fp4' is MiniMax-M3's MXFP4 index "
             "cache or another model's own FP4 layout; 'nvfp4' is MiniMax-M3's NVFP4 index "
             "cache (e2m1 + e4m3 per 16); see the configuration guide.",
@@ -449,6 +485,14 @@ class EngineArgs:
             help="Enable DP attention.",
         )
         parser.add_argument(
+            "--enable-dwdp",
+            action="store_true",
+            help="Distributed Weight Data Parallelism: run the "
+            "--data-parallel-size engines (TP 1, pure DP) with no cross-rank "
+            "collective in the forward, each stepping on its own. "
+            "gfx950 with MXFP4 experts only.",
+        )
+        parser.add_argument(
             "--dp-load-balance",
             type=str,
             default=DP_LB_DEFAULT,
@@ -461,10 +505,15 @@ class EngineArgs:
             "the lowest combined in-flight token load (prompt tokens + "
             "per-request token-equivalent, tunable via ATOM_DP_LB_REQ_EQUIV). "
             "'share_cache': with an offload tier every rank shares "
-            "(mooncake_store, lmcache_mp), route to the rank with the least "
-            "prefill left as the ranks report it, charging a request only what "
-            "it will compute (prompt minus the prefix any rank already put in "
-            "the tier); needs --enable_prefix_caching and "
+            "(mooncake_store, lmcache_mp, umbp_pool with share_ratio=0 on one "
+            "node) or a pool the ranks share (umbp_pool with share_ratio "
+            "above 0), route by what the request will compute on each rank "
+            "(prompt minus the prefix any rank already put in the tier): the "
+            "least reported prefill backlog plus that work plus "
+            "ATOM_DP_LB_REQ_EQUIV per in-flight request "
+            "(--dp-share-cache-lockstep switches a Mooncake Store deployment "
+            "to the lockstep rule). Needs "
+            "--enable_prefix_caching and "
             "ATOM_FRONTEND_PREFIX_HASH=1, excludes ATOM_DP_SESSION_AFFINITY. "
             "'prefix_spread': keep a request on the rank holding its prompt's "
             "prefix unless that rank has a prefill backlog and another is "
@@ -472,6 +521,20 @@ class EngineArgs:
             "loads its prefix from the offload tier. Needs prefix caching; "
             "excludes ATOM_DP_SESSION_AFFINITY. "
             "Has no effect when data_parallel_size == 1.",
+        )
+        parser.add_argument(
+            "--dp-share-cache-lockstep",
+            action="store_true",
+            help="With --dp-load-balance share_cache, when the ranks load from "
+            "a Mooncake Store (kv_role offload or kv_both, alone or inside "
+            "multi) on an aggregated (non-P/D) engine, pick the rank where the "
+            "request adds the least lockstep step time instead of the backlog "
+            "rule: the rise of the busiest rank's reported prefill backlog by "
+            "its work, the rise of the widest rank's in-flight requests, and "
+            "its own wait (tier load and the prefill queued on that rank). Its "
+            "costs were fitted on DeepSeek-V4.1-Flash DEP8 with a Mooncake "
+            "Store; other models and tiers are unvalidated, and other tiers "
+            "and P/D engines keep the backlog rule. Off by default.",
         )
         parser.add_argument(
             "--enable-tbo",
@@ -501,7 +564,7 @@ class EngineArgs:
             choices=["standard", "mega"],
             help="MoE implementation. 'standard' uses the existing "
             "prepare/GEMM/finalize path; 'mega' uses fused FlyDSL MegaMoE, "
-            "or AITER MegaMoeTP under --sequence-parallel-size.",
+            "or AITER MegaMoeTP under --sequence-parallel-size and on pure TP.",
         )
         parser.add_argument(
             "--method",
@@ -613,6 +676,50 @@ class EngineArgs:
             ),
         )
         parser.add_argument(
+            "--muse-swa-hybrid-kv",
+            dest="muse_swa_hybrid_kv",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark: keep only the window of the sliding-window layers' KV in HBM (a small second pool) while the "
+                "full-attention layers keep every position; ~2.6x the resident history for the same HBM. On by default where it "
+                "applies (fp8 KV, no KV connector, no mixed batches); --no-muse-swa-hybrid-kv turns it off. No effect on other models."
+            ),
+        )
+        parser.add_argument(
+            "--muse-attn-backend",
+            dest="muse_attn_backend",
+            choices=("auto", "flydsl", "legacy"),
+            default="auto",
+            help=(
+                "Muse Spark gfx950 FP8 attention backend: 'auto' routes to FlyDSL when available and eligible, "
+                "else the Triton/Gluon path; 'flydsl' requires FlyDSL; 'legacy' forces the Triton/Gluon path."
+            ),
+        )
+        parser.add_argument(
+            "--swa-window-checkpoint",
+            dest="swa_window_checkpoint",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark with the hybrid KV layout: keep the windows a finished request leaves for its conversation's next turn as "
+                "checkpoints in the paged pool, where they share one LRU with the prefix cache's blocks (no quota, no reserved share) and are filed only "
+                "where the prompt they let the next turn skip is worth the units, instead of as retained tails the SWA pool is sized for "
+                "(the unified pool). On by default; --no-swa-window-checkpoint keeps the tails."
+            ),
+        )
+        parser.add_argument(
+            "--swa-tail-from-image",
+            dest="swa_tail_from_image",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark with --swa-window-checkpoint and the Mooncake Store offload: save the SWA tail the Store keeps beside a prompt's KV chunks out of the "
+                "window's image in the paged pool (leased until the workers have read it), not out of window pages the SWA pool keeps pinned for the save; the "
+                "SWA pool then reserves nothing for those holds. On by default with the checkpoint; --no-swa-tail-from-image keeps the held windows."
+            ),
+        )
+        parser.add_argument(
             "--decoder-swa-bounded-replay",
             "--enable-decoder-swa-bounded-replay",
             dest="enable_decoder_swa_bounded_replay",
@@ -676,17 +783,20 @@ class EngineArgs:
             "--sampler-independent-noise",
             action=argparse.BooleanOptionalAction,
             default=False,
-            help="Draw fresh per-row exponential noise for unfiltered "
-            "temperature sampling instead of broadcasting one row across the "
+            help="Sample fresh per-token exponential noise for unfiltered "
+            "temperature sampling instead of broadcasting one noise row across the "
             "batch, so ordinary n=1 stochastic requests are sampled "
             "independently, not only fan-out siblings (n>1) and speculative "
             "verification. Off by default; enabling it allocates a "
             "(num_tokens, vocab_size) float32 noise tensor per sampler call "
             "and changes the RNG stream, so identical seeds no longer "
             "reproduce the default tokens. The top-k/top-p path already "
-            "draws per-row noise, so the option is inert there by design; "
-            "greedy rows never draw noise. Native ATOM "
-            "engine only (vLLM/SGLang plugin paths are unaffected). "
+            "samples per-token noise, so the option is inert there by design; "
+            "greedy tokens never sample noise. The lossless verify "
+            "(ATOM_SPEC_LOSSLESS_SAMPLING) samples every request on its own "
+            "noise stream, keyed by its request id, whether this is on or "
+            "off. Native ATOM engine only (vLLM/SGLang plugin paths are "
+            "unaffected). "
             "Use --no-sampler-independent-noise to state the default "
             "explicitly.",
         )
@@ -948,7 +1058,7 @@ class EngineArgs:
                 '  - "rebalance_interval": int, forward-pass interval for '
                 "EPLB rebalance gating.\n"
                 '  - "rebalance_layers_per_chunk": int, MoE layers migrated '
-                "per EPLB rebalance chunk.\n"
+                "per EPLB rebalance chunk (ignored with use_async).\n"
                 '  - "num_redundant_experts": int, extra physical expert '
                 "slots per MoE layer for EPLB replicas.\n"
                 '  - "rebalance_min_balancedness": float, skip EPLB '
@@ -956,10 +1066,27 @@ class EngineArgs:
                 '  - "rebalance_balancedness_agg": "min"|"mean", layer '
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
-                "while migrating expert weights.\n"
-                '  - "placement_policy": "naive"|"biased", how to spend the '
-                "redundant budget: 'naive' (spread) or 'biased' (fully "
-                "replicate top-K hottest experts to all GPUs).\n"
+                'while migrating expert weights (communicator="rccl" only).\n'
+                '  - "placement_policy": "naive"|"biased"|"swap", how to '
+                "place experts: 'naive' (spread the redundant budget), "
+                "'biased' (fully replicate top-K hottest experts to all "
+                "GPUs) or 'swap' (no redundant experts, one node, "
+                "dp_size == ep_size; swaps experts across ranks on prefill and "
+                "decode load since the start, frozen for good once none "
+                "gains).\n"
+                '  - "include_draft_layers": bool (default false), also '
+                "place the drafter's MoE layers (DSpark / MTP) on their own "
+                "load, by the same schedule: a permutation of the draft's "
+                "experts over its slots, no redundant ones.\n"
+                '  - "communicator": "rccl"|"symm_mem"|"mori_cco"|'
+                '"mori_io_fabric"|"mori_io_rdma" (default "rccl"), expert '
+                "weight-migration transport backend. 'symm_mem' auto-selects "
+                "mori_cco -> mori_io_fabric -> mori_io_rdma in lockstep "
+                "across EP ranks.\n"
+                '  - "use_async": bool (default false), overlap expert weight '
+                "transfers on a background thread/stream (2-slot ping-pong) "
+                "with main-thread forward passes and commit 1 layer/step. "
+                "Requires a non-'rccl' communicator.\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""

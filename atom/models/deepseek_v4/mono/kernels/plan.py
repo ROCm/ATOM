@@ -18,6 +18,7 @@ from atom.models.deepseek_v4.mono.config import (
     MoeMode,
     moe_format,
 )
+from atom.mono.plan.layout import PeerLayout, Writers
 
 BLOCKS = 256
 LAYER_SLOTS = MAX_LAYERS_PER_STEP
@@ -137,8 +138,7 @@ TL_COLS = (
 )
 
 
-def _align(n, a=256):
-    return (n + a - 1) // a * a
+LAYOUT_ALIGN = 256  # the scratch's and the symmetric buffer's region alignment
 
 
 def hc_shape(hc_mult: int, hidden: int):
@@ -280,13 +280,19 @@ def layout(
             * 4,
         ),
     ]
-    off, scratch = 0, {}
-    for name, size in items:
-        scratch[name] = off
-        off += _align(size)
-    scratch["_bytes"] = off
+    # each region on a LAYOUT_ALIGN boundary, its bytes rounded up to pairs
+    own, group = Writers.SELF, Writers.GROUP
+    scratch = PeerLayout(
+        [(name, -(-size // pr), own) for name, size in items],
+        {own: 1},
+        align=LAYOUT_ALIGN,
+    )
     part = npes * S * hidden * pr
-    sym = {"attn": 0, "ffn": part, "_bytes": 2 * part}
+    sym = PeerLayout(
+        [("attn", part // pr, group), ("ffn", part // pr, group)],
+        {group: npes},
+        align=LAYOUT_ALIGN,
+    )
     return scratch, sym
 
 

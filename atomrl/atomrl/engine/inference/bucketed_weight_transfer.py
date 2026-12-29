@@ -1,5 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
 # Copyright 2025 Bytedance Ltd. and/or its affiliates
-# Copyright 2026 Advanced Micro Devices, Inc.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://github.com/verl-project/verl/blob/8357f1e0a7ce4c06dc970c2c637d49b33815f5cc/verl/workers/rollout/vllm_rollout/bucketed_weight_transfer.py
+# Source: https://github.com/vllm-project/vllm/blob/fad09e8a1f51b31eba1f42ff5d651256c77a734d/examples/offline_inference/rlhf_utils.py
+
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -299,9 +307,7 @@ class BucketedWeightSender:
                         f"bucket size; increase update_weights_bucket_megabytes "
                         f"({self.bucket_size_mb} MB)."
                     )
-                    t0 = time.perf_counter()
                     self._direct_send_large_weight(name, weight)
-                    st["ack_s"] += time.perf_counter() - t0
                     st["direct"] += 1
                     continue
 
@@ -381,6 +387,11 @@ class BucketedWeightSender:
         )
 
     def _direct_send_large_weight(self, name: str, weight: torch.Tensor) -> None:
+        # A first or consecutive oversized tensor bypasses _flush's fence.
+        t0 = time.perf_counter()
+        torch.cuda.synchronize(weight.device)
+        t1 = time.perf_counter()
+        self.stats["sync_s"] += t1 - t0
         handle = reduce_tensor(weight)
         bucket_meta: dict[str, TensorMetadata] = {
             name: {
@@ -393,6 +404,7 @@ class BucketedWeightSender:
         }
         self.socket.send_pyobj(self._control(bucket_meta, False))
         self.socket.recv()
+        self.stats["ack_s"] += time.perf_counter() - t1
 
 
 class BucketedWeightReceiver:

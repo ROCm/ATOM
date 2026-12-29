@@ -4,6 +4,11 @@
 
 """Unit tests for sequence packing utilities."""
 
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
 import torch
 import torch.nn.functional as F
 from atomrl.engine.training.packing import (
@@ -168,6 +173,66 @@ class TestPackedTokenLogProbs:
             )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="fused path needs a GPU")
+class TestFusedPackedTokenLogProbs:
+    """The CUDA path (AITER fused cross-entropy) against a float32 log_softmax."""
+
+    @staticmethod
+    def _inputs(dtype, seq_lens=(70, 33, 129), V=1000):
+        torch.manual_seed(7)
+        total = sum(seq_lens)
+        logits = (torch.randn(total, V, device="cuda") * 3).to(dtype)
+        ids = torch.randint(0, V, (total,), device="cuda")
+        cu = torch.tensor(
+            [0, *torch.tensor(seq_lens).cumsum(0).tolist()],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        return logits, ids, cu
+
+    @staticmethod
+    def _reference(logits, ids, cu, temperature):
+        total = logits.shape[0]
+        not_last = torch.ones(total, dtype=torch.bool, device=logits.device)
+        not_last[cu[1:].long() - 1] = False
+        not_first = torch.ones_like(not_last)
+        not_first[cu[:-1].long()] = False
+        # verl divides in the logits' own dtype (``logits.div_(temperature)``).
+        z = (logits / temperature).float()
+        lp = F.log_softmax(z, dim=-1)
+        return lp[not_last].gather(-1, ids[not_first].unsqueeze(-1)).squeeze(-1)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("temperature", [1.0, 0.7])
+    def test_forward_matches_reference(self, dtype, temperature):
+        logits, ids, cu = self._inputs(dtype)
+        ref = self._reference(logits, ids, cu, temperature)
+        got = packed_token_log_probs(logits, ids, cu, temperature=temperature)
+        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize("temperature", [1.0, 0.7])
+    def test_backward_matches_reference(self, temperature):
+        logits, ids, cu = self._inputs(torch.float32)
+        weights = torch.randn(logits.shape[0] - (cu.numel() - 1), device="cuda")
+
+        ref_in = logits.clone().requires_grad_(True)
+        (self._reference(ref_in, ids, cu, temperature) * weights).sum().backward()
+
+        got_in = logits.clone().requires_grad_(True)
+        lp = packed_token_log_probs(
+            got_in, ids, cu, temperature=temperature, consume_logits=True
+        )
+        (lp * weights).sum().backward()
+        torch.testing.assert_close(got_in.grad, ref_in.grad, rtol=1e-3, atol=1e-5)
+
+    @pytest.mark.parametrize("temperature", [1.0, 0.7])
+    def test_logits_survive_unless_consumed(self, temperature):
+        logits, ids, cu = self._inputs(torch.bfloat16)
+        before = logits.clone()
+        packed_token_log_probs(logits, ids, cu, temperature=temperature)
+        assert torch.equal(logits, before)
+
+
 class TestUnpackLogProbs:
     def test_gradient_flow(self):
         """Gradients should flow through unpack_log_probs."""
@@ -227,6 +292,96 @@ class TestPackingContext:
         assert get_packing_context() is not None
         clear_packing_context()
         assert get_packing_context() is None
+
+    def test_varlen_attention_restores_bf16_after_rope_promotion(self, monkeypatch):
+        from atomrl.engine.training import packing
+
+        observed = {}
+        mha = types.ModuleType("aiter.ops.mha")
+
+        def flash_attn_varlen_func(query, key, value, **kwargs):
+            observed["dtypes"] = (query.dtype, key.dtype, value.dtype)
+            return query
+
+        mha.flash_attn_varlen_func = flash_attn_varlen_func
+        monkeypatch.setitem(sys.modules, "aiter.ops.mha", mha)
+        module = SimpleNamespace(
+            q_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            config=SimpleNamespace(torch_dtype=torch.bfloat16),
+        )
+        query = torch.randn(1, 2, 4, 8, dtype=torch.float32)
+        key = torch.randn(1, 1, 4, 8, dtype=torch.float32)
+        value = torch.randn(1, 1, 4, 8, dtype=torch.float32)
+        cu_seqlens = torch.tensor([0, 4], dtype=torch.int32)
+
+        with PackingContext(cu_seqlens, 4):
+            output, _ = packing._varlen_attention_forward(
+                module,
+                query,
+                key,
+                value,
+                attention_mask=None,
+                dropout=0.0,
+                scaling=None,
+                is_causal=True,
+            )
+
+        assert observed["dtypes"] == (
+            torch.bfloat16,
+            torch.bfloat16,
+            torch.bfloat16,
+        )
+        assert output.dtype == torch.bfloat16
+
+    def test_varlen_attention_keeps_true_fp32_models_on_torch_sdpa(self, monkeypatch):
+        from atomrl.engine.training import packing
+
+        mha = types.ModuleType("aiter.ops.mha")
+
+        def unexpected_aiter(*args, **kwargs):
+            raise AssertionError("FP32 packed attention must not call AITER MHA")
+
+        mha.flash_attn_varlen_func = unexpected_aiter
+        monkeypatch.setitem(sys.modules, "aiter.ops.mha", mha)
+        module = SimpleNamespace(
+            q_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.float32)),
+            config=SimpleNamespace(torch_dtype=torch.bfloat16),
+        )
+        query = torch.randn(1, 2, 4, 8, dtype=torch.float32)
+        key = torch.randn(1, 2, 4, 8, dtype=torch.float32)
+        value = torch.randn(1, 2, 4, 8, dtype=torch.float32)
+        cu_seqlens = torch.tensor([0, 2, 4], dtype=torch.int32)
+
+        with PackingContext(cu_seqlens, 2):
+            output, _ = packing._varlen_attention_forward(
+                module,
+                query,
+                key,
+                value,
+                attention_mask=None,
+                dropout=0.0,
+                scaling=None,
+                is_causal=True,
+            )
+
+        assert output.shape == (1, 4, 2, 8)
+        assert output.dtype == torch.float32
+
+    def test_many_fp32_packed_segments_warn_once(self, monkeypatch, caplog):
+        from atomrl.engine.training import packing
+
+        monkeypatch.setattr(packing, "_warned_many_fp32_segments", False)
+
+        packing._warn_if_many_fp32_packed_segments(64)
+        packing._warn_if_many_fp32_packed_segments(65)
+
+        messages = [
+            record.message
+            for record in caplog.records
+            if "FP32 packed attention" in record.message
+        ]
+        assert len(messages) == 1
+        assert "64 segments" in messages[0]
 
 
 class TestDynamicMiniBatchesPacking:

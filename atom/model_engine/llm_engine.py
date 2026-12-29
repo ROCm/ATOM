@@ -13,12 +13,15 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
+from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
+from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S, EngineRecapture
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
 from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
+from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.registry import get_mrope_input_positions
-from atom.sampling_params import RequiredChannel, SamplingParams
+from atom.sampling_params import RequiredChannel, SamplingParams, is_greedy
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
     WorkerGrammarPreflight,
@@ -63,6 +66,10 @@ def prepare_config(model, tokenizer=None, **kwargs):
     # multi-node topology back to a single local rank.
     if "parallel_config" not in config_kwargs:
         config.parallel_config.data_parallel_size = data_parallel_size
+        if config.enable_dwdp:
+            # `ParallelConfig` resolved the local size from the default DP of
+            # 1; DWDP runs every engine on this node.
+            config.parallel_config.data_parallel_size_local = data_parallel_size
         if data_parallel_master_port is not None:
             config.parallel_config.data_parallel_master_port = data_parallel_master_port
     # Config validated SP before the legacy DP kwargs above landed.
@@ -71,6 +78,9 @@ def prepare_config(model, tokenizer=None, **kwargs):
         and config.parallel_config.data_parallel_size != 1
     ):
         raise ValueError("Ulysses SP currently requires data_parallel_size=1")
+    # After the legacy DP kwargs: DWDP's checks read the final DP topology.
+    if config.enable_dwdp:
+        config._init_dwdp()
     # PCP and DP-attention together are unverified. The refusal's original
     # cause, a DP all-gather of the hash-routing input ids sized for the
     # un-split token count, is gone: the MoE now routes before its DP
@@ -96,7 +106,28 @@ class LLMEngine:
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
-        self.data_parallel_size = config.parallel_config.data_parallel_size
+        self._recapture = EngineRecapture()
+        # Whether this engine's launch uses a weight cache daemon: asked once,
+        # before its engines start, whose ranks then map that daemon's weights.
+        self._weight_session = (
+            envs.ATOM_PRELOAD == "server"
+            and weight_session.open_session(config, model, kwargs)
+        )
+        if envs.ATOM_PRELOAD == "daemon":
+            logger.warning(
+                "ATOM_PRELOAD=daemon starts a weight cache daemon only from the "
+                "API server: this engine runs as without it"
+            )
+        try:
+            self._start(config, kwargs)
+        except BaseException:
+            # No engine came of it: what it started is closed, and its session
+            # is not left for the next one of this process to find taken.
+            self.close()
+            raise
+
+    def _start(self, config, kwargs) -> None:
+        """The rest of `__init__`, once the weight cache session is asked."""
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
         )
@@ -104,6 +135,15 @@ class LLMEngine:
             self.core_mgr = DisaggCoreManager(config)
         else:
             self.core_mgr = CoreManager(config)
+        # CoreManager.__init__ calls layout_engines(config), which folds TP into
+        # data_parallel_size under --enable-dp-attention.
+        self.data_parallel_size = config.parallel_config.data_parallel_size
+        if self._weight_session:
+            # The daemon's `stop`, `load` and `restore` reach the engines from
+            # here on, unless the session is no longer this engine's.
+            self._weight_session = weight_session.serve_notices(
+                self.core_mgr.broadcast_utility_command_sync
+            )
         self._structured_preflight = WorkerGrammarPreflight(
             self, self.tokenizer, config
         )
@@ -128,6 +168,10 @@ class LLMEngine:
 
     def close(self):
         """Shut down engine and release all GPU resources."""
+        if self._weight_session:
+            # Its daemon counts this launch among its servers no more.
+            weight_session.close_session()
+            self._weight_session = False  # a later engine's is not this one's
         if getattr(self, "_structured_preflight", None) is not None:
             self._structured_preflight.close()
         if hasattr(self, "core_mgr"):
@@ -262,6 +306,17 @@ class LLMEngine:
 
     def is_finished(self):
         return not self.io_processor.has_pending_requests()
+
+    def recapture(
+        self,
+        timeout: float = 300.0,
+        capture_timeout: float = DEFAULT_CAPTURE_TIMEOUT_S,
+    ) -> dict:
+        """Drain the engines (`CoreManager.drained`), record their CUDA graphs
+        again over the KV pool they hold, and let the requests they held run."""
+        return self._recapture.run(
+            self, timeout=timeout, capture_timeout=capture_timeout
+        )
 
     def reset_prefix_cache(self) -> bool:
         """Drop all rank-local KV/prefix-cache state.
@@ -448,6 +503,7 @@ class LLMEngine:
                 # Says the *paged* pool is too small, where `evicted` says the
                 # state pool is -- opposite fixes, so it cannot be folded in.
                 "checkpoints_orphaned",
+                "checkpoints_demoted",
                 "demands_recorded",
                 "demands_declined_no_room",
                 "demands_dropped_at_grid_hit",
@@ -463,6 +519,7 @@ class LLMEngine:
                 "joint_boundaries",
                 "state_hbm",
                 "state_tier",
+                "state_rebuilt",
             )
         }
         # `reusable`, not `full`: a request's trailing block is never a reuse
@@ -534,6 +591,7 @@ class LLMEngine:
 
         kv_total = summed("kv_blocks_total")
         kv_used = summed("kv_blocks_used")
+        faults = self._recapture.faults(self)
 
         mtp_rank_stats = [
             stats.get("mtp", {})
@@ -571,6 +629,7 @@ class LLMEngine:
             "checkpoints_dropped",
             "checkpoints_evicted",
             "checkpoints_orphaned",
+            "checkpoints_demoted",
             "demands_recorded",
             "demands_declined_no_room",
             "demands_dropped_at_grid_hit",
@@ -627,10 +686,12 @@ class LLMEngine:
             "preemptions": summed("preemptions"),
             "requests_deferred_free": summed("requests_deferred_free"),
             "kv_blocks_deferred_free": summed("kv_blocks_deferred_free"),
+            "state_slots_deferred_free": summed("state_slots_deferred_free"),
             "kv_blocks_used": kv_used,
             "kv_blocks_free": summed("kv_blocks_free"),
             "kv_blocks_total": kv_total,
             "kv_blocks_indexed": summed("kv_blocks_indexed"),
+            "graphs_degraded_engines": sum(f == "failed" for f in faults),
             "kv_cache_usage_ratio": kv_used / kv_total if kv_total else 0.0,
             "scheduler_metrics": [
                 {
@@ -692,9 +753,10 @@ class LLMEngine:
 
 def serves_greedy_ids(params: SamplingParams) -> bool:
     """Whether a request can take `ATOM_DP_LM_HEAD_MODE=argmax`'s greedy ids:
-    temperature 0, no logprobs, no structured output or required channel."""
+    greedy (`is_greedy`), no logprobs, no structured output or required
+    channel."""
     return (
-        params.temperature == 0
+        is_greedy(params.temperature)
         and not params.logprobs
         and not is_structured(params)
         and params.required_channel is None
@@ -736,7 +798,7 @@ class InputOutputProcessor:
             self.num_speculative_tokens = (
                 self.config.speculative_config.num_speculative_tokens
             )
-        if self.config.hf_config.model_type in self._per_req_cache_model_types():
+        if holds_per_request_state(self.config):
             self.has_per_req_cache = True
         # `BlockManager.hash_block_size`, for shipping the prompt hash chain;
         # 0 = no prefix cache. The engine rehashes on a mismatch.
@@ -752,29 +814,6 @@ class InputOutputProcessor:
                 self._reuse_block_hashes,
             )
 
-    @staticmethod
-    def _per_req_cache_model_types() -> frozenset[str]:
-        """Single source of truth for which model_types use per-req cache.
-
-        Read by Sequence-construction (here) AND by ModelRunner's startup
-        sanity check, which asserts that any model whose attention builder
-        declares a per-request state sub-pool has its model_type
-        registered here. Adding a new stateful-attention model means
-        adding its model_type to this set.
-        """
-        return frozenset(
-            {
-                "qwen3_next",
-                "qwen3_5_text",
-                "qwen3_5_moe_text",
-                "kimi_linear",
-                "glm5_next_text",
-                "deepseek_v4",
-                "deepseek_v41_text",
-                "qwen4_exp_text",
-            }
-        )
-
     def preprocess(
         self,
         prompt_or_tokens: str | list[int] | PrefixEncoding,
@@ -786,6 +825,8 @@ class InputOutputProcessor:
         data_parallel_rank: int | None = None,
         dp_session_id: str | None = None,
         dp_parent_session_id: str | None = None,
+        stop_token_sequences: list[list[int]] | None = None,
+        seq_id: int | None = None,
     ):
         """responsible for:
         1) Tokenize
@@ -794,6 +835,7 @@ class InputOutputProcessor:
         Single-sequence entry point. Rejects ``sampling_params.n > 1`` so that
         callers which expect exactly one ``Sequence`` back cannot silently
         drop the other siblings. Use :meth:`preprocess_fanout` for n > 1.
+        ``seq_id`` is the sequence's id when the caller assigns it.
         """
         if getattr(sampling_params, "n", 1) > 1:
             raise ValueError(
@@ -810,6 +852,8 @@ class InputOutputProcessor:
             data_parallel_rank=data_parallel_rank,
             dp_session_id=dp_session_id,
             dp_parent_session_id=dp_parent_session_id,
+            stop_token_sequences=stop_token_sequences,
+            seq_ids=None if seq_id is None else [seq_id],
         )
         return seqs[0]
 
@@ -870,6 +914,8 @@ class InputOutputProcessor:
         data_parallel_rank: int | None = None,
         dp_session_id: str | None = None,
         dp_parent_session_id: str | None = None,
+        stop_token_sequences: list[list[int]] | None = None,
+        seq_ids: list[int] | None = None,
     ) -> list[Sequence]:
         """Tokenize once and materialize ``sampling_params.n`` Sequences.
 
@@ -886,6 +932,7 @@ class InputOutputProcessor:
         * Per-sibling ``stream_callbacks`` can be supplied to route streaming
           deltas to independent queues (one per choice index). Falls back to
           the scalar ``stream_callback`` for every sibling.
+        * ``seq_ids``, when given, are the siblings' ids, one each.
         """
         sampling_params.validate_logprob_options(
             self.config,
@@ -906,8 +953,12 @@ class InputOutputProcessor:
                 )
             if self.structured_admission is None:
                 raise ValueError("Structured output requires engine admission")
+            checked = sampling_params  # stop ids, given for stop strings, count as them
+            if any(stop_token_sequences or ()):
+                stops = [str(ids) for ids in stop_token_sequences]
+                checked = replace(sampling_params, stop_strings=stops)
             self.structured_admission(
-                sampling_params, kv_transfer_params, multimodal_data is not None
+                checked, kv_transfer_params, multimodal_data is not None
             )
         # A decode leg whose prefill kept the media (`Sequence`'s own test).
         media_on_prefill = (
@@ -967,17 +1018,14 @@ class InputOutputProcessor:
                 multimodal_data,
             )
 
-        stop_token_sequences = []
-        if sampling_params.stop_strings:
-            stops = (
-                [sampling_params.stop_strings]
-                if isinstance(sampling_params.stop_strings, str)
-                else sampling_params.stop_strings
-            )
-            for stop_str in stops:
-                stop_tokens = self.tokenizer.encode(stop_str, add_special_tokens=False)
-                if stop_tokens:
-                    stop_token_sequences.append(stop_tokens)
+        if stop_token_sequences is None:  # not given as ids: encode the stop strings
+            stops = sampling_params.stop_strings or []
+            stops = [stops] if isinstance(stops, str) else stops
+            stop_token_sequences = [
+                self.tokenizer.encode(stop, add_special_tokens=False) for stop in stops
+            ]
+        # An empty sequence would match at once, ending the request at its first token.
+        stop_token_sequences = [s for s in stop_token_sequences if len(s)]
 
         if sampling_params.required_channel is not None:
             sampling_params = replace(
@@ -986,9 +1034,10 @@ class InputOutputProcessor:
             )
         # forced acceptance (``--spec-decode-acceptance-length``) decides each
         # draft by its configured rates: every row is a greedy pick, whatever
-        # the request's sampling
+        # the request's sampling, unless the draft samples
+        # (`SpeculativeConfig.synthetic_forces_greedy`)
         spec = getattr(self.config, "speculative_config", None)
-        if spec is not None and spec.synthetic_acceptance_rates is not None:
+        if spec is not None and spec.synthetic_forces_greedy():
             sampling_params = replace(
                 sampling_params, temperature=0.0, top_k=-1, top_p=1.0
             )
@@ -997,6 +1046,8 @@ class InputOutputProcessor:
             raise ValueError(
                 f"stream_callbacks length {len(stream_callbacks)} does not match n={n}"
             )
+        if seq_ids is not None and len(seq_ids) != n:
+            raise ValueError(f"seq_ids length {len(seq_ids)} does not match n={n}")
 
         seqs: list[Sequence] = []
         for i in range(n):
@@ -1009,6 +1060,7 @@ class InputOutputProcessor:
                 sampling_params,
                 stop_token_sequences,
                 stream_callback=cb,
+                id=None if seq_ids is None else seq_ids[i],
                 num_draft_tokens=self.num_speculative_tokens,
                 has_per_req_cache=self.has_per_req_cache,
                 kv_transfer_params=kv_transfer_params,

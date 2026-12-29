@@ -20,6 +20,7 @@ from tests.attentions.deepseek_v41.helpers import metadata_buffers
 
 def _builder(*, speculative_tokens=2, max_tokens=12):
     builder = VllmDeepseekV41MetadataBuilder.__new__(VllmDeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry = V41PoolGeometry(
         2, ((0, 1), (1, 2)), 32, 4, 512, 32, speculative_tokens=speculative_tokens
     )
@@ -43,6 +44,7 @@ def _builder(*, speculative_tokens=2, max_tokens=12):
         engram_head_dim=4,
         parallel_config=SimpleNamespace(data_parallel_size=1),
         compilation_config=SimpleNamespace(static_forward_context={}),
+        enable_dwdp=False,
     )
     builder.engram = None
     return builder
@@ -72,7 +74,10 @@ def test_profile_full_builder_prepares_scratch_before_forward(
     builder.model_runner.v41_graphs_enabled = True
     proxy = bridge.AtomDeepseekV41ProxyAttention()
     model = SimpleNamespace()
-    proxy._atom_v41_model, proxy._atom_v41_builder = model, builder
+    proxy.atom_v41_owner, proxy._atom_v41_builder = (
+        SimpleNamespace(model=model),
+        builder,
+    )
     # Nonempty but deliberately too small to be a serving pool: the marker,
     # not an empty tensor, must keep bind from carving it.
     proxy.kv_cache = torch.full((1,), 73, dtype=torch.uint8)

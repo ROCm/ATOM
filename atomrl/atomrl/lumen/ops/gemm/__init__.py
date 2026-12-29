@@ -8,9 +8,19 @@
 modules are present, and omitted otherwise so ``grouped_gemm`` stays importable.
 """
 
-from atomrl.lumen.ops.gemm.grouped_gemm import grouped_gemm, grouped_gemm_wgrad
+from atomrl.lumen.ops.gemm.grouped_gemm import (
+    grouped_fp8_expert_mlp,
+    grouped_gemm,
+    grouped_gemm_wgrad,
+    grouped_quantized_linear,
+)
 
-__all__ = ["grouped_gemm", "grouped_gemm_wgrad"]
+__all__ = [
+    "grouped_fp8_expert_mlp",
+    "grouped_gemm",
+    "grouped_gemm_wgrad",
+    "grouped_quantized_linear",
+]
 
 try:
     from atomrl.lumen.ops.gemm.epilogue import (

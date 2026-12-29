@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import logging
 import threading
@@ -13,6 +14,7 @@ import numpy as np
 import torch
 
 from atom.config import Config, KVCacheTensor, ParallelConfig
+from atom.model_engine.capabilities import forward_dp_size
 
 # Modules, not their names: `region_graph` reads this one back at call time,
 # and `envs` reads a variable each time it is asked.
@@ -670,6 +672,9 @@ class AttentionMetaData:
     # True for standard causal attention; False only for DSpark's bidirectional
     # draft block. The MLA asm decode kernel selects a different .co by this flag.
     causal: bool = True
+    # The MLA KV format's per-step metadata when it is not the FP8 pool's
+    # (`Nvfp4Step` under `--kv-cache-dtype nvfp4`).
+    kv_format_step: object | None = None
 
     state: AttnState = AttnState.PREFILL_NATIVE
     """One of `DECODE / PREFILL_NATIVE / PREFILL_PREFIX` — controls which
@@ -731,6 +736,9 @@ class AttentionMetaData:
     reduce_indptr: torch.Tensor | None = None
     reduce_final_map: torch.Tensor | None = None
     reduce_partial_map: torch.Tensor | None = None
+    # The step's native whole-row sparse DCP decode or verify template:
+    # (rows, heads, dtype_q, dtype_kv, fallback work buffers), else None.
+    sparse_dcp_decode_plan: tuple | None = None
 
     # The model's decode round's share of this step (`RoundService`): set once
     # by the attention builder; the builder, its cache, Engram staging, the
@@ -790,6 +798,7 @@ class AttentionMetaData:
         total_kv: int | None = None,
         num_cached_tokens: torch.Tensor | None = None,
         seq_starts: torch.Tensor | None = None,
+        sparse_dcp_decode_plan: tuple | None = None,
     ):
         self.has_cached = has_cached
         self.total_kv = total_kv
@@ -821,6 +830,7 @@ class AttentionMetaData:
         self.reduce_indptr = reduce_indptr
         self.reduce_final_map = reduce_final_map
         self.reduce_partial_map = reduce_partial_map
+        self.sparse_dcp_decode_plan = sparse_dcp_decode_plan
         self.sparse_cu_seqlens_q = sparse_cu_seqlens_q
         self.batch_id_per_q_token = batch_id_per_q_token
         # [total_kv] int32 — the KV-axis twin, over the gathered cached+new KV.
@@ -1018,10 +1028,6 @@ class ForwardContext:
 _forward_context: ForwardContext | None = ForwardContext()
 _forward_kv_cache_context: ForwardContext | None = ForwardContext()
 
-# Cached once at module import — CUDA availability does not change at
-# runtime, so we don't pay torch.cuda.is_available() per set_forward_context().
-_CUDA_AVAILABLE: bool = torch.cuda.is_available()
-
 
 # Thread-local storage for TBO dual-thread execution
 
@@ -1161,7 +1167,7 @@ def set_forward_context(
     global _forward_context
     dp_metadata = (
         DPMetadata(running_tokens_per_dp_rank)
-        if atom_config.parallel_config.data_parallel_size > 1
+        if forward_dp_size(atom_config) > 1
         else None
     )
 
@@ -1180,7 +1186,9 @@ def set_forward_context(
         ubatch_slices=ubatch_slices,
         ub_max_tokens_across_dp=ub_max_tokens_across_dp,
         ub_tokens_across_dp=ub_tokens_across_dp,
-        main_stream=(torch.cuda.current_stream() if _CUDA_AVAILABLE else None),
+        main_stream=(
+            torch.cuda.current_stream() if torch.cuda.is_initialized() else None
+        ),
         in_hipgraph=in_hipgraph,
         tr_graph=(
             "replay" if forward_mode is not None and forward_mode.token_graph else None

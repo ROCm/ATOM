@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import functools
 import logging
@@ -30,6 +31,7 @@ from atom.model_ops.fla_ops.replayssm import (
     replayssm_commit,
     replayssm_flush_wait,
     replayssm_materialize,
+    resolve_replayssm_route,
 )
 from atom.model_ops.gdn_midstep_snapshots import interior_state_snapshots
 from atom.model_ops.mamba_ops.causal_conv1d import (
@@ -302,7 +304,8 @@ class GDNStateMixin(PoolRowsMixin):
                 )
             logger.info(
                 "ReplaySSM enabled for linear attention (%s): cache_len=%d, "
-                "route=%s, verify window=%d (1 state slot per request instead "
+                "requested route=%s (fixed with the record pool), verify "
+                "window=%d (1 state slot per request instead "
                 "of %d).",
                 (
                     "ATOM_ENABLE_REPLAYSSM=1"
@@ -483,6 +486,10 @@ class GDNStateMixin(PoolRowsMixin):
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
+        if batch.is_dummy_run:
+            # Pre-KV warmup has no recurrent state or ReplaySSM buffers yet.
+            attn_metadata.gdn_metadata = None
+            return
         # The common decode builder already filled the block-table source.
         self._attach_gdn_decode_metadata(
             batch, attn_metadata, prepare_block_tables=False
@@ -624,6 +631,32 @@ class GDNStateMixin(PoolRowsMixin):
             "glm5_next_text",
         )
 
+    def _resolve_replayssm_route(self, ckpt_dtype: torch.dtype, cache_len: int) -> None:
+        """Fix the verify kernel once the record pool is laid out:
+        `ATOM_REPLAYSSM_ROUTE` through `resolve_replayssm_route` (the verify
+        window, the per-rank head geometry, the pool dtypes and the record
+        ring length do not change per step). The metadata carries the result
+        to every layer call."""
+        hf = self.model_runner.config.hf_config
+        requested = envs.ATOM_REPLAYSSM_ROUTE
+        self.replayssm_route = resolve_replayssm_route(
+            requested,
+            max_query_len=self.replayssm_max_query_len,
+            num_v_heads=hf.linear_num_value_heads // get_tp_group().world_size,
+            head_k_dim=hf.linear_key_head_dim,
+            head_v_dim=hf.linear_value_head_dim,
+            ckpt_dtype=ckpt_dtype,
+            record_dtype=self.model_runner.config.torch_dtype,
+            cache_len=cache_len,
+            is_kda=self._is_kda(),
+        )
+        if self.replayssm_route != requested:
+            logger.info(
+                "ReplaySSM verify route: %s (ATOM_REPLAYSSM_ROUTE=%s).",
+                self.replayssm_route,
+                requested,
+            )
+
     def _replayssm_bytes_per_slot(self) -> int:
         """Record-buffer bytes per slot, summed over all linear-attn layers."""
         shapes = self._replayssm_buffer_shapes()
@@ -671,7 +704,7 @@ class GDNStateMixin(PoolRowsMixin):
           * the conv checkpoint is the `conv_kernel - 1` window the prefill
             conv kernel resumes from.
         `tests/test_gdn_midstep_checkpoints.py` covers the scheduler side on
-        this fork transfer; `tests/test_gdn_midstep_state_gpu.py` shows a slice
+        this fork transfer; `tests/gpu/test_gdn_midstep_state.py` shows a slice
         of `h` is bit-exact against a forward stopped there.
 
         Exact at any state dtype. The recurrence runs in fp32 and `h` narrows
@@ -689,7 +722,7 @@ class GDNStateMixin(PoolRowsMixin):
             1,
             readable_midstep=True,
             midstep_grid=CHUNK_SIZE,
-            midstep_min_offset=self._conv_state_len(),
+            midstep_min_offset=self._midstep_min_offset(),
         )
 
     def _decode_keep(self) -> str:
@@ -821,6 +854,7 @@ class GDNStateMixin(PoolRowsMixin):
         shapes = self._replayssm_buffer_shapes()
         if shapes is not None:
             sk, su, sg = shapes
+            self._resolve_replayssm_route(dt_v, sk[1])
             self.replayssm_flush_wait = replayssm_flush_wait()
             tensors["replayssm_flush_arrivals"] = torch.zeros(
                 (n, num_slots, sk[0]), dtype=torch.int32, device="cuda"
@@ -1108,6 +1142,8 @@ class GDNStateMixin(PoolRowsMixin):
             return
         for op in (*store_ops, *restore_ops):
             self._validate_paged_state_op(op)
+        if not self.model_runner.state_runtime.checkpoint_spec.image_bytes:
+            return  # a PP stage holding none of the state has no byte to copy
         builds = [op for op in store_ops if op.scratch_slot >= 0]
         if builds:
             self._build_decode_images(builds)
@@ -1380,6 +1416,17 @@ class GDNStateMixin(PoolRowsMixin):
         """
         return self.model_runner.config.hf_config.linear_conv_kernel_dim - 1
 
+    def _midstep_min_offset(self) -> int:
+        """Tokens of a forward a midstep checkpoint needs before its position.
+
+        Every window a checkpoint holds is sliced out of the forward's own
+        tokens; here that is the conv window, the `midstep_min_offset`
+        `state_transfer` hands the scheduler. `_midstep_targets` asserts
+        reservations against this value, so a subclass whose state has longer
+        windows widens both (`Qwen4ExpMetadataBuilder`).
+        """
+        return self._conv_state_len()
+
     def _midstep_targets(self, batch: ScheduledBatch, grid: int) -> list:
         """Validate this step's nonempty checkpoint reservations."""
         # Every reservation is checked against the predicate the scheduler
@@ -1394,7 +1441,7 @@ class GDNStateMixin(PoolRowsMixin):
             batch.state_save_all,
             num_slots=self.model_runner.mamba_k_cache.shape[1],
             grid=grid,
-            min_offset=self._conv_state_len(),
+            min_offset=self._midstep_min_offset(),
         )
 
     def _needs_chunk_checkpoint_snapshots(self) -> bool:
@@ -2018,7 +2065,7 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
             layout_id,
             readable_midstep=True,
             midstep_grid=CHUNK_SIZE,
-            midstep_min_offset=self._conv_state_len(),
+            midstep_min_offset=self._midstep_min_offset(),
             decode_keep=self._decode_keep(),
         )
 

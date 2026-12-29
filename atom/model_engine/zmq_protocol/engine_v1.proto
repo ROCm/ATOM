@@ -185,6 +185,10 @@ message Value {
     ValueList tuple_value = 8;
     ValueMap map_value = 9;
     Tensor tensor_value = 10;
+    // A list of ints, int64 each, packed in a data frame: it reads as the
+    // `list_value` of `int_value`s it stands for. A Session sends one only to a
+    // peer that reads it (atom_grpc.proto's Session), so no older peer gets one.
+    BufferRef int_list_value = 11;
     // Python-only escape hatch: a pickled object the typed kinds cannot
     // express. Non-Python clients never send it.
     BufferRef pickled_value = 15;
@@ -358,6 +362,7 @@ message Completion {
   uint32 num_prompt_tokens = 4;
   // Prompt tokens whose KV the Core holds: the whole prompt once prefill is
   // done. Not the prefix-cache hit -- that is StreamBatch.num_cached_tokens.
+  // The Session (atom/entrypoints/grpc/session.py) sends its last nonzero hit.
   uint32 num_cached_tokens = 5;
   double arrive_time = 6;
   double first_token_time = 7;

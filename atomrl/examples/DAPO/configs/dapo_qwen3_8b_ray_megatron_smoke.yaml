@@ -45,6 +45,8 @@ policy:
   training:
     optimizer_dtype: bf16
     megatron_cfg:
+      # TE's fused attention; TE's auto picks flash_attn on ROCm, half as fast.
+      te_attention_backend: fused
       use_distributed_optimizer: true
       # TE spec provides fused attention; bound log-prob memory by chunking.
       log_probs_chunk_size: 1024
@@ -106,8 +108,6 @@ algorithm:
       log: false
 
 reward:
-  type: function
-  function: atomrl.rewards.math_reward.dapo_math_reward
   dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet"
 
 quantization:

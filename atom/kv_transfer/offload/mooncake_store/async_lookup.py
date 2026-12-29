@@ -31,6 +31,16 @@ def _ring_kv_progress(_future) -> None:
     progress_doorbell.ring()
 
 
+# Called with no arguments, on the thread that completes it, each time a lookup
+# answers (`load_wait.OffloadLoadWait`). Must not block.
+on_answer = None
+
+
+def _lookup_answered(_future) -> None:
+    if on_answer is not None:
+        on_answer()
+
+
 # How long the scheduler thread waits for its own advisory renewal RPC: a slow
 # Store RPC must not stall the scheduler and, through the DP lockstep, its peers.
 RENEW_TIMEOUT_S = 1.0
@@ -244,6 +254,7 @@ class AsyncStoreLookup(LookupClient):
             if future is None:
                 return False
             self.pending[sid] = future
+            future.add_done_callback(_lookup_answered)
             return True
 
     def submit_if(self, seq, sid, keep):
@@ -277,6 +288,19 @@ class AsyncStoreLookup(LookupClient):
         with self.lock:
             f = self.pending.get(sid)
             return f is not None and not f.done()
+
+    def peek_hit(self, sid):
+        """Inspect an already answered tier query without consuming its lease."""
+        with self.lock:
+            future = self.pending.get(sid)
+            if (
+                future is None
+                or not future.done()
+                or future.cancelled()
+                or future.exception() is not None
+            ):
+                return 0
+            return int(future.result() or 0)
 
     def answered(self, sid):
         """Whether the lookup for `sid` has completed (read-only)."""

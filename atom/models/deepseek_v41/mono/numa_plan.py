@@ -10,7 +10,7 @@ an index layer's normed row (NB) and query-done flags, and the flags the
 layer kernel hands over by (X8F among them). Each is only put and polled
 (``Mailbox``), never read or written as plain words, so its copies are the
 mailbox's alone (MID is plain words only off ``RouteShape.down_y``: DP
-attention or expert parallel, which ``V41MonoDecodeRunner._numa`` builds
+attention or expert parallel, which ``StepPlan.numa`` builds
 single).
 
 The kernels sharing a scratch (K1 then K2, or the layer kernel) take one table
@@ -25,9 +25,6 @@ DUAL_REGIONS = (
     "as", "xo", "xos", "x8b", "x8bs",
     "logit", "route", "x8rdy", "xrdy", "mid", "mids", "dy", "sdo",
     "x8f", "nb", "iqdone",
-    # the layer kernel's window rows as tagged pairs
-    # (``layer.window_rows_tagged``): last, so every other region keeps its place
-    "kvt",
 )  # fmt: skip
 
 

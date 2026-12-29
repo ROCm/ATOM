@@ -17,7 +17,7 @@ id among the largest logits, as ``torch.argmax`` / ``topk_select(tie="low")``.
 3. ``pick``: a lane a (row, source rank) polls MRANK; the row's ``tp`` lanes
    reduce to its id.
 
-The context holds ``mb`` (the launch's mailbox), ``mtop`` / ``mrank`` (this rank's
+The context holds ``mailbox`` (the launch's mailbox), ``mtop`` / ``mrank`` (this rank's
 regions), ``mrank_fan`` (every rank's MRANK), ``rank``, ``tid``, ``lane``,
 ``wave`` and ``lds`` (Int32 words).
 """
@@ -63,17 +63,17 @@ def rank_pair(src, row, rows):
     return (src * rows + row) * 2
 
 
-def red_waves(c, at):
-    """The waves' bests at LDS words ``at`` .. (a (key, id) pair a wave),
-    reduced in wave order."""
+def red_waves(c, at, step=2, count=WAVES):
+    """The waves' bests at LDS words ``at`` + w ``step`` (a (key, id) pair a
+    wave), reduced over the first ``count`` slots in wave order."""
     lds = c["lds"]
     kb = fx.Int32(fx.ptr_load(lds + at))
     ib = fx.Int32(fx.ptr_load(lds + (at + 1)))
-    for w in range_constexpr(1, WAVES):
+    for w in range_constexpr(1, count):
         kb, ib = take(
             kb, ib,
-            fx.Int32(fx.ptr_load(lds + (at + 2 * w))),
-            fx.Int32(fx.ptr_load(lds + (at + 2 * w + 1))),
+            fx.Int32(fx.ptr_load(lds + (at + step * w))),
+            fx.Int32(fx.ptr_load(lds + (at + step * w + 1))),
         )  # fmt: skip
     return kb, ib
 
@@ -82,16 +82,18 @@ def red_waves(c, at):
 def task_push(c, row, task, tasks, kb, ib):
     """``row``'s best of this task (key ``kb``, id ``ib``) into this rank's
     MTOP; the caller picks the thread."""
-    c["mb"].put_words(c["mtop"], task_pair(row, task, tasks), [kb, ib])
+    c["mailbox"].put_words(c["mtop"], task_pair(row, task, tasks), [kb, ib])
 
 
 @traced
-def rank_reduce(c, row, tasks, rows, tp, red_at):
+def rank_reduce(c, row, tasks, rows, red_at):
     """The whole CTA: ``row``'s task bests on this rank -> the rank's best, to
     every rank's MRANK. ``red_at``: LDS words of a pair a wave, free from the
     leading barrier on."""
     tid = c["tid"]
-    got = c["mb"].poll(
+    # the lead's puts' bases, read with the whole wave ahead of the waits
+    fan = [dst.read_base() for dst in c["mrank_fan"]]
+    got = c["mailbox"].poll(
         [
             (c["mtop"], task_pair(row, fx.min(tid + k * THREADS, tasks - 1), tasks), 2)
             for k in range(-(-tasks // THREADS))
@@ -110,8 +112,8 @@ def rank_reduce(c, row, tasks, rows, tp, red_at):
     if tid == 0:
         kb, ib = red_waves(c, red_at)
         at = rank_pair(c["rank"], row, rows)
-        for dst in range_constexpr(tp):
-            c["mb"].put_words(c["mrank_fan"][dst], at, [kb, ib])
+        for dst in fan:
+            c["mailbox"].put_words(dst, at, [kb, ib])
 
 
 @traced
@@ -123,7 +125,7 @@ def pick(c, n, tp, rows, row_of):
     tid = c["tid"]
     i = fx.min(tid, fx.Int32(n * tp - 1))
     b = i // tp
-    got = c["mb"].poll([(c["mrank"], rank_pair(i % tp, row_of(b), rows), 2)])
+    got = c["mailbox"].poll([(c["mrank"], rank_pair(i % tp, row_of(b), rows), 2)])
     kk, ii = got[0][0], got[0][1]
     # a row's tp lanes: xor offsets below tp
     for k in range_constexpr(tp.bit_length() - 1):

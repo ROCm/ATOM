@@ -163,6 +163,7 @@ async fn router(model: &Path, backend: &str) -> (PreparePoolRuntime, Arc<AppCont
         name: MODEL.to_string(),
         source: model.to_str().unwrap().to_string(),
         chat_template_path: None,
+        inline_chat_template: None,
         cache_config: None,
         fail_on_duplicate: true,
     };
@@ -203,7 +204,6 @@ async fn tokenize(
             Some(MODEL.to_string()),
             app,
             body.as_deref(),
-            true,
         )
         .map(|(payload, _)| payload.token_ids)
         .map_err(|response| response.status().to_string())

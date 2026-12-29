@@ -33,8 +33,11 @@ def kv_config_has_producer(kv_config: object) -> bool:
 
     Both the scheduler and the model runner branch on this: a producer
     prefills and hands the request off after one token, so it never
-    speculates. It still defers output (unless its attention keeps recurrent
-    state), so surfacing that token can take one extra q=1 decode.
+    speculates. It still defers output unless PP > 1, `--enable-dwdp` is on,
+    or its attention keeps recurrent state (`defers_output`;
+    `ATOM_PD_PRODUCER_DEFER_OUTPUT=1` defers that last one too): a deferred handoff request (`max_tokens` 1) is held while
+    its T0 is in flight and is not decoded on P
+    (`Scheduler._inflight_token_block`).
     """
     if not isinstance(kv_config, dict):
         return False
@@ -452,6 +455,10 @@ class KVTransferTensors:
     # Per slot region, whether every TP rank holds the same unit (ReplaySSM's
     # cursor), so a peer at any TP size takes it whole instead of a shard.
     slot_region_tp_replicated: list[bool] | None = None
+    # Muse Spark's hybrid KV with the window checkpoint: the reader of a window image's PAGE units that the Store offload worker gathers a tail with
+    # (`SwaWindowExport`, bound by the worker to its tail codec). Untyped to keep this module free of model-engine imports; None elsewhere. Appended
+    # for positional compatibility.
+    window_export: object | None = None
     # Scheduler blocks the PAGE regions are addressed in. `init=False` because
     # a backend cannot answer it: `req.block_ids` is the scheduler's id space,
     # and a backend counts in its own page -- a different unit even where it is
@@ -482,12 +489,20 @@ class KVTransferTensors:
         pages.slot_regions = []
         return pages
 
-    def merge_pages(self, other: KVTransferTensors) -> None:
-        """Append another contributor's PAGE units (a draft's own pool).
+    def merge_pages_and_slot_regions(self, other: KVTransferTensors) -> None:
+        """Append another contributor's PAGE units (a draft's own pool), or its
+        per-request slot regions (a draft window kept as state).
 
         Replication is a whole-PAGE declaration: one sharded contributor makes
         the combined object sharded even when this one alone is replicated.
         """
+        if other.slot_regions:
+            # Only one has them: `ModelRunner._draft_state_owner` refuses two.
+            self.slot_regions = list(other.slot_regions)
+            self.num_slots = other.num_slots
+            self.slot_region_consumer_indices = other.slot_region_consumer_indices
+            self.slot_region_tp_segments = other.slot_region_tp_segments
+            self.slot_region_tp_replicated = other.slot_region_tp_replicated
         if not other.pages:
             return
         self.pages.extend(other.pages)
@@ -499,7 +514,8 @@ class KVTransferTensors:
         """Fix the block id space, and check every region is in it.
 
         Called once the last contributor's regions are in; a draft's are merged
-        after construction (`merge_pages`), so this cannot be a `__post_init__`.
+        after construction (`merge_pages_and_slot_regions`), so this cannot be a
+        `__post_init__`.
 
         A region that does not divide into exactly `num_blocks` units was
         registered in some other unit. Both ends would still agree on

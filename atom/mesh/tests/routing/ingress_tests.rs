@@ -504,6 +504,72 @@ async fn idx2idx_planners_select_prefill_on_the_decode_rank() {
 }
 
 #[tokio::test]
+async fn pd_candidates_exclude_encode_workers() {
+    let (_pool, app, _router) =
+        preparation_test_router(true, crate::config::PolicyConfig::RoundRobin).await;
+    for (port, worker_type) in [
+        (
+            1,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ),
+        (2, WorkerType::Decode),
+        (3, WorkerType::Encode),
+    ] {
+        app.worker_registry.register(Arc::new(
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{port}"))
+                .model_id("m")
+                .worker_type(worker_type)
+                .build(),
+        ));
+    }
+    let body = json!({"model":"m","messages":[{"role":"user","content":"test"}]});
+    let request = InferenceEnvelope::parse(
+        "/v1/chat/completions".parse().unwrap(),
+        json_headers(),
+        Bytes::from(serde_json::to_vec(&body).unwrap()),
+        &app,
+    )
+    .await
+    .unwrap();
+    let candidates = IngressRouting::new(&app)
+        .candidates(&request.metadata, false)
+        .unwrap();
+    let mut types: Vec<_> = candidates
+        .iter()
+        .map(|w| w.worker_type().as_str())
+        .collect();
+    types.sort();
+    assert_eq!(types, ["decode", "prefill"]);
+}
+
+#[tokio::test]
+async fn pd_body_drops_a_client_ec_transfer_params() {
+    let (_pool, app, _router) =
+        preparation_test_router(true, crate::config::PolicyConfig::RoundRobin).await;
+    let body = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "test"}],
+        "ec_transfer_params": {"remote_addr": "client-chosen"},
+    });
+    let request = InferenceEnvelope::parse(
+        "/v1/chat/completions".parse().unwrap(),
+        json_headers(),
+        Bytes::from(serde_json::to_vec(&body).unwrap()),
+        &app,
+    )
+    .await
+    .unwrap();
+    let (_, _, forwarding) = request.into_pd_parts().unwrap();
+    assert!(
+        forwarding.get("ec_transfer_params").is_none(),
+        "{forwarding}"
+    );
+    assert_eq!(forwarding["messages"], body["messages"]);
+}
+
+#[tokio::test]
 async fn regular_cached_tokens_are_reconciled_against_the_estimate() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -606,7 +672,7 @@ async fn a_regular_server_or_transport_error_releases_the_session_binding() {
         (closed, http::StatusCode::OK),
     ] {
         let (_pool, app, router) =
-            preparation_test_router(false, crate::config::PolicyConfig::DpSticky).await;
+            preparation_test_router(false, crate::config::PolicyConfig::dp_sticky()).await;
         let register = |url: &str| {
             app.worker_registry
                 .register(Arc::new(BasicWorkerBuilder::new(url).model_id("m").build()));
@@ -2087,5 +2153,303 @@ async fn ingress_prepares_routing_only_for_http_routers() {
             .await
             .unwrap();
         assert_eq!(IngressRouting::for_app(&app).is_some(), prepares);
+    }
+}
+
+/// What the mock engine of [`a_vllm_rank_goes_in_the_rank_header_and_any_other_backends_in_the_body`]
+/// was sent: the path, the rank header and the body.
+type SeenByEngine = Arc<std::sync::Mutex<Vec<(String, Option<String>, Bytes)>>>;
+
+/// Native vLLM reads a request's DP rank from the `X-data-parallel-rank` header only
+/// (`_get_data_parallel_rank` of its API server; chat and completions call nothing
+/// else) and ignores a `data_parallel_rank` in the body, placing the request by its
+/// own balancer. So a `url@rank` worker of a vLLM backend gets the rank in that header
+/// and the body as the client sent it; an ATOM or SGLang worker gets it in the body.
+#[tokio::test]
+async fn a_vllm_rank_goes_in_the_rank_header_and_any_other_backends_in_the_body() {
+    use crate::config::BackendType;
+
+    let seen = SeenByEngine::default();
+    let record = seen.clone();
+    let engine = Router::new().fallback(move |request: Request| {
+        let record = record.clone();
+        async move {
+            let path = request.uri().path().to_string();
+            let rank = request
+                .headers()
+                .get("x-data-parallel-rank")
+                .map(|rank| rank.to_str().unwrap().to_string());
+            let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            record.lock().unwrap().push((path, rank, body));
+            ([(http::header::CONTENT_TYPE, "application/json")], "{}")
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _server = tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+
+    // A client's own rank, in the header or in the body, never reaches a worker as
+    // the rank the router chose.
+    let mut headers = json_headers();
+    headers.insert("x-data-parallel-rank", "7".parse().unwrap());
+    let bodies = [
+        (
+            "/v1/chat/completions",
+            &br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"data_parallel_rank":7}"#
+                [..],
+        ),
+        (
+            "/v1/completions",
+            &br#"{"model":"m","prompt":"hi","data_parallel_rank":7}"#[..],
+        ),
+    ];
+    for backend in [BackendType::Vllm, BackendType::Atom, BackendType::Sglang] {
+        let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+        let config = crate::config::RouterConfig {
+            policy: crate::config::PolicyConfig::RoundRobin,
+            backend,
+            disable_retries: true,
+            ..Default::default()
+        };
+        let app = Arc::new(
+            AppContext::from_config(config, 5, pool.handle())
+                .await
+                .unwrap(),
+        );
+        let router: Arc<dyn crate::routers::RouterTrait> = Arc::new(
+            crate::routers::http_router::Router::new(&app)
+                .await
+                .unwrap(),
+        );
+        for rank in 0..2 {
+            app.worker_registry.register(Arc::new(
+                crate::core::DPAwareWorkerBuilder::new(&url, rank, 2)
+                    .model_id("m")
+                    .build(),
+            ));
+        }
+        for (path, body) in bodies {
+            seen.lock().unwrap().clear();
+            // Round robin: two requests reach both ranks.
+            for _ in 0..2 {
+                let request = InferenceEnvelope::parse(
+                    path.parse().unwrap(),
+                    headers.clone(),
+                    Bytes::from_static(body),
+                    &app,
+                )
+                .await
+                .unwrap();
+                let response = router.route_inference(request, &app).await;
+                assert_eq!(
+                    response.status(),
+                    http::StatusCode::OK,
+                    "{backend:?} {path}"
+                );
+            }
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(seen.len(), 2, "{backend:?} {path}");
+            let mut ranks = Vec::new();
+            for (sent_to, header, sent) in seen {
+                assert_eq!(sent_to, path);
+                if backend == BackendType::Vllm {
+                    // The body is the client's, byte for byte; the rank is the header's.
+                    assert_eq!(&sent[..], body, "{path}");
+                    ranks.push(header.expect("a rank header").parse::<u64>().unwrap());
+                } else {
+                    assert_eq!(header, None, "{backend:?} {path}");
+                    ranks.push(single_rank(&sent)["data_parallel_rank"].as_u64().unwrap());
+                }
+            }
+            ranks.sort_unstable();
+            assert_eq!(ranks, [0, 1], "{backend:?} {path}");
+        }
+
+        // A worker that is no rank gets no rank from the router, and the client's
+        // header is not forwarded to it.
+        for worker in app.worker_registry.get_all() {
+            app.worker_registry.remove_by_url(worker.url());
+        }
+        app.worker_registry.register(Arc::new(
+            BasicWorkerBuilder::new(&url).model_id("m").build(),
+        ));
+        let request = InferenceEnvelope::parse(
+            "/v1/chat/completions".parse().unwrap(),
+            headers.clone(),
+            Bytes::from_static(bodies[0].1),
+            &app,
+        )
+        .await
+        .unwrap();
+        router.route_inference(request, &app).await;
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(seen.len(), 1, "{backend:?}");
+        assert_eq!(seen[0].1, None, "{backend:?}");
+        assert_eq!(&seen[0].2[..], bodies[0].1, "{backend:?}");
+    }
+}
+
+/// A vLLM deployment of four DP ranks over two nodes, each node with an API server for
+/// its own two engines (`--data-parallel-size 4 --data-parallel-size-local 2`, the
+/// second node with `--data-parallel-start-rank 2`). An API server labels its engines
+/// with their ranks, 0 and 1 on the first node and 2 and 3 on the second, and reports
+/// their KV event sources and loads under them, so the workers are `url@0`, `url@1` and
+/// `url@2`, `url@3`. In a request it takes an index into the engines it manages
+/// (vLLM checks `0 <= rank < data_parallel_size_local` and picks `core_engines[rank]`),
+/// so each server is sent 0 and 1.
+#[tokio::test]
+async fn vllm_api_servers_of_one_deployment_register_their_ranks_and_are_sent_local_indexes() {
+    use crate::{
+        config::BackendType,
+        core::{
+            steps::{worker::local::create_local_worker_workflow_data, WorkflowEngines},
+            JobQueue, JobQueueConfig,
+        },
+    };
+
+    /// An API server whose `/metrics` names `engines`, recording each request's rank.
+    async fn api_server(engines: [usize; 2]) -> (String, SeenByEngine) {
+        let metrics: String = engines
+            .iter()
+            .map(|engine| {
+                format!(
+                    "vllm:engine_sleep_state{{engine=\"{engine}\",model_name=\"m\",sleep_state=\"awake\"}} 1.0\n"
+                )
+            })
+            .collect();
+        let seen = SeenByEngine::default();
+        let record = seen.clone();
+        let engine = Router::new()
+            .route("/health", get(|| async { "" }))
+            .route(
+                "/v1/models",
+                get(|| async { axum::Json(json!({"data": [{"id": "m"}]})) }),
+            )
+            .route("/metrics", get(move || async move { metrics }))
+            .route(
+                "/v1/completions",
+                post(move |request: Request| {
+                    let record = record.clone();
+                    async move {
+                        let path = request.uri().path().to_string();
+                        let rank = request
+                            .headers()
+                            .get("x-data-parallel-rank")
+                            .map(|rank| rank.to_str().unwrap().to_string());
+                        let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        record.lock().unwrap().push((path, rank, body));
+                        ([(http::header::CONTENT_TYPE, "application/json")], "{}")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+        (url, seen)
+    }
+
+    let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+    let config = crate::config::RouterConfig {
+        policy: crate::config::PolicyConfig::RoundRobin,
+        backend: BackendType::Vllm,
+        dp_aware: true,
+        disable_retries: true,
+        ..Default::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 5, pool.handle())
+            .await
+            .unwrap(),
+    );
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&app));
+    app.worker_job_queue.set(queue).ok().unwrap();
+    let engines = WorkflowEngines::new(&app.router_config);
+    app.workflow_engines.set(engines).ok().unwrap();
+
+    let servers = [api_server([0, 1]).await, api_server([2, 3]).await];
+    for (url, _) in &servers {
+        // The local worker registration workflow, as an AddWorker job runs it.
+        let config = serde_json::from_value(json!({ "url": url })).unwrap();
+        let engine = &app.workflow_engines.get().unwrap().local_worker;
+        let data = create_local_worker_workflow_data(config, app.clone());
+        let id = engine
+            .start_workflow(wfaas::WorkflowId::new("local_worker_registration"), data)
+            .await
+            .unwrap();
+        engine
+            .wait_for_completion(id, url, Duration::from_secs(60))
+            .await
+            .unwrap();
+    }
+    let mut registered: Vec<(String, Option<usize>, Option<usize>)> = (app.worker_registry)
+        .get_all()
+        .iter()
+        .map(|worker| (worker.url().to_string(), worker.dp_rank(), worker.dp_size()))
+        .collect();
+    registered.sort();
+    let mut want: Vec<(String, Option<usize>, Option<usize>)> = [(0, 0), (0, 1), (1, 2), (1, 3)]
+        .map(|(server, rank)| (format!("{}@{rank}", servers[server].0), Some(rank), Some(2)))
+        .into();
+    want.sort();
+    assert_eq!(registered, want);
+
+    // An update rebuilds a worker: it keeps its rank and its index on its server.
+    let updated = format!("{}@3", servers[1].0);
+    let update = serde_json::from_value(json!({"labels": {"zone": "b"}})).unwrap();
+    let engine = &app.workflow_engines.get().unwrap().worker_update;
+    let data = crate::core::steps::worker::local::create_worker_update_workflow_data(
+        updated.clone(),
+        update,
+        app.clone(),
+    );
+    let id = engine
+        .start_workflow(wfaas::WorkflowId::new("worker_update"), data)
+        .await
+        .unwrap();
+    engine
+        .wait_for_completion(id, &updated, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let relabelled = app.worker_registry.get_by_url(&updated).unwrap();
+    assert_eq!(relabelled.metadata().labels.get("zone").unwrap(), "b");
+    for worker in app.worker_registry.get_all() {
+        assert_eq!(
+            worker.dp_local_rank(),
+            worker.dp_rank().map(|rank| rank % 2)
+        );
+    }
+
+    let router: Arc<dyn crate::routers::RouterTrait> = Arc::new(
+        crate::routers::http_router::Router::new(&app)
+            .await
+            .unwrap(),
+    );
+    let body = &br#"{"model":"m","prompt":"hi"}"#[..];
+    // Round robin: four requests reach the four ranks.
+    for _ in 0..4 {
+        let request = InferenceEnvelope::parse(
+            "/v1/completions".parse().unwrap(),
+            json_headers(),
+            Bytes::from_static(body),
+            &app,
+        )
+        .await
+        .unwrap();
+        let response = router.route_inference(request, &app).await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+    }
+    for (url, seen) in &servers {
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        let mut ranks = Vec::new();
+        for (_, header, sent) in seen {
+            assert_eq!(&sent[..], body, "{url}");
+            ranks.push(header.expect("a rank header").parse::<u64>().unwrap());
+        }
+        ranks.sort_unstable();
+        assert_eq!(ranks, [0, 1], "{url}");
     }
 }

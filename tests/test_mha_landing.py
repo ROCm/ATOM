@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Byte-exact PP/TP1 -> TP PAGE gathering, landing, and chunk completion.
 
 Pages come from the MHA pool's unit layout on main. The NVFP4 M3 catalog
@@ -44,13 +46,6 @@ STAGES = (
     (3, (3, 2, 2, 1)),
 )
 SINGLE, LAST = STAGES[0], STAGES[3]
-
-
-@pytest.fixture(params=["cpu", "cuda"])
-def device(request):
-    if request.param == "cuda" and not torch.cuda.is_available():
-        pytest.skip("GPU gather/scatter")
-    return request.param
 
 
 @pytest.fixture(autouse=True)
@@ -171,7 +166,9 @@ class Harness:
             send=lambda addr, parts: c._landing_credits.release(
                 "cpu:1", self.recv.epoch, msgpack.loads(parts[-1])["slots"]
             ),
-            finish=lambda req, failed: self.finished.append((req, failed)),
+            finish=lambda req, failed, started_writes: self.finished.append(
+                (req, failed)
+            ),
             table_segments=16,
         )
         if self.device.type == "cpu":
@@ -272,9 +269,9 @@ def test_full_transfer_matches_the_consumers_head(stage, rank, offer):
         assert h.finished == [(21, False)]
 
 
-@pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("cached", [0, 1])
-def test_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, device):
+def check_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, device):
+    """The chunked-landing check, on a CPU harness here and on a GPU one in
+    tests/gpu/test_mha_landing.py."""
     h = Harness(LAST, rank, device=device)
     ids = [2, 0, 3][cached:]
     h.req["dst_block_ids"] = ids
@@ -291,8 +288,14 @@ def test_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, devi
 
 
 @pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("chunks", [False, True])
-def test_a_slot_one_destination_page_wide_stages_every_page(rank, chunks, device):
+@pytest.mark.parametrize("cached", [0, 1])
+def test_chunks_use_receive_global_page_offsets_and_sequences(rank, cached):
+    check_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, "cpu")
+
+
+def check_a_slot_one_destination_page_wide_stages_every_page(rank, chunks, device):
+    """The page-wide slot check, on a CPU harness here and on a GPU one in
+    tests/gpu/test_mha_landing.py."""
     h = Harness(LAST, rank, device=device)
     page_bytes = h.owned_page_bytes()
     # A full P PAGE is wider than its destination head slice, which alone has
@@ -318,6 +321,12 @@ def test_a_slot_one_destination_page_wide_stages_every_page(rank, chunks, device
     assert h.c._kv_staging_slots.free == [0]
     h.recv.stage_done(21, h.pp_rank, 3, True, h.req.get("_landed_slots", []))
     assert h.finished == [(21, False)]
+
+
+@pytest.mark.parametrize("rank", range(4))
+@pytest.mark.parametrize("chunks", [False, True])
+def test_a_slot_one_destination_page_wide_stages_every_page(rank, chunks):
+    check_a_slot_one_destination_page_wide_stages_every_page(rank, chunks, "cpu")
 
 
 def test_bad_unit_layout_fails_before_any_rdma():
@@ -395,6 +404,42 @@ def test_reserves_are_gated_and_bounded(monkeypatch, workers):
         setattr(cfg, key, old)
     monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "0")
     assert minimax_staging_reserve_bytes(cfg) == landing_reserve_bytes(cfg) == 0
+
+
+@pytest.mark.parametrize("slots", [False, True])
+def test_a_draft_ring_beside_the_pages_keeps_their_staging_and_landing(
+    monkeypatch, slots
+):
+    """The ring's slot regions are written direct beside the PAGEs, so a rank
+    holding them still builds the PAGE staging and the landing."""
+
+    class _DeviceView:
+        is_cuda = True
+        dtype = torch.uint8
+        device = torch.device("cpu")
+
+        def is_contiguous(self):
+            return True
+
+    c = object.__new__(mc.MooncakeConnector)
+    c._has_slot_regions = slots
+    c._page_staging_enabled = True
+    c._num_send_workers = 1
+    c._kv_staging_reserve = LANDING_SLOT_BYTES
+    region = mc.KVTransferRegion(0, 4 * 128, 128, semantic_role="mha.k")
+    tt = SimpleNamespace(block_regions=[region], block_tensor_views=[_DeviceView()])
+    assert c._build_kv_staging(tt) is not None
+    built = []
+    monkeypatch.setattr(
+        mc, "LandingReceiver", lambda **kwargs: built.append(kwargs) or "receiver"
+    )
+    c._landing_spec = LandingSpec(1, MINIMAX_SCATTER_SEGMENTS, PAGE_UNITS, True)
+    c._block_region_roles = ["mha.k"]
+    c._cuda_device, c.local_ip, c.rpc_port = "cpu", "test", 1
+    c.kv_caches_base_addr, c._per_block_bytes_list = [0], [128]
+    c._send_on_socket = c._complete_recv = lambda *args: None
+    assert c._build_landing() == "receiver"
+    assert built[0]["region_indices"] == [0]
 
 
 def test_off_path_records_ready_event_with_only_kv_staging(monkeypatch):

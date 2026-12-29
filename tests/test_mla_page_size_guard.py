@@ -8,7 +8,7 @@ Builds real MLAAttention layers against the stand-in AITER, so Pre Checkin
 (no AITER) runs this file."""
 
 import pytest
-from test_mla_decode_min_heads import _layer, _set, aiter_shape, native  # noqa: F401
+from mla_decode_layers import _layer, _set
 
 
 @pytest.mark.parametrize(
@@ -24,7 +24,7 @@ from test_mla_decode_min_heads import _layer, _set, aiter_shape, native  # noqa:
     ids=["sparse-seg", "sparse-triton", "dense-seg", "dense-triton", "sparse-page1"],
 )
 def test_sparse_layer_requires_page_size_one(
-    native, monkeypatch, sparse, changes, rejected  # noqa: F811
+    native, monkeypatch, sparse, changes, rejected
 ):
     _set(monkeypatch, native, "indexer")
     for change in changes:

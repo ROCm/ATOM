@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 import threading
 from contextlib import nullcontext
@@ -21,6 +22,7 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
+from atom.kv_transfer.offload._offload_common import ProducerFence
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
     DenseOffloadScheduler,
@@ -36,6 +38,8 @@ from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
+_FORWARD_DONE = SimpleNamespace(synchronize=lambda: None)
+
 
 def _config(role="offload"):
     return with_min_load(
@@ -44,6 +48,7 @@ def _config(role="offload"):
             kv_cache_block_size=4,
             decode_context_parallel_size=2,
             tensor_parallel_size=1,
+            kv_progress_doorbell_addr=None,
         )
     )
 
@@ -464,7 +469,7 @@ def test_guard_forwards_keyword_arguments_and_logs_function_name(caplog):
         worker.close()
 
 
-def test_dense_save_fence_failure_does_not_drop_the_step_load(monkeypatch):
+def test_a_lost_producer_fence_rejects_the_saves_but_not_an_empty_load(monkeypatch):
     load_operation = LoadOperationId(req_id=33, generation=1)
     save_operation = SaveOperationId(req_id=33, generation=1)
     second_save_operation = SaveOperationId(req_id=34, generation=2)
@@ -519,8 +524,10 @@ def test_dense_save_fence_failure_does_not_drop_the_step_load(monkeypatch):
         worker.close()
         output = worker.get_finished()
 
+        # Its load had nothing left to transfer, so it waited on no fence.
         assert output.finished_loading == {load_operation}
         assert output.failed_loading == set()
+        # One fence for the step's load and its two saves.
         assert record_calls == [1]
         assert output.finished_saving == {save_operation, second_save_operation}
         assert (
@@ -635,7 +642,7 @@ def test_dense_worker_load_failure_reports_exact_operation(outcome):
                     pass
 
             worker._engine = MissEngine()
-            worker._do_load_req(request)
+            worker._do_load_req(request, producer_event=_FORWARD_DONE)
 
         result = worker.get_finished()
 
@@ -1200,6 +1207,7 @@ def test_cpu_pin_is_retained_until_retrieve_finishes(monkeypatch):
     worker = DenseOffloadConnector(_config("kv_consumer"))
     worker.chunk_size = 8
     worker._engine = SimpleNamespace(retrieve=retrieve, lookup_unpin=pins.discard)
+    monkeypatch.setattr(ProducerFence, "record", lambda _self: _FORWARD_DONE)
     try:
         worker.start_load_kv(metadata)
         worker.close()
@@ -1576,11 +1584,66 @@ def test_dense_worker_loads_and_stores_under_the_prompts_salt(cache_salt, config
 
     try:
         worker._engine = Engine()
-        worker._do_load_req(load)
-        worker._do_save_req(
-            save, producer_event=SimpleNamespace(synchronize=lambda: None)
-        )
+        worker._do_load_req(load, producer_event=_FORWARD_DONE)
+        worker._do_save_req(save, producer_event=_FORWARD_DONE)
     finally:
         worker._save_executor.shutdown(wait=True)
         worker._load_executor.shutdown(wait=True)
     assert received == [configs, configs]
+
+
+def test_a_frontend_without_process_completions_queues_no_given_up_saves(
+    monkeypatch,
+):
+    # A save given up on is reported through `process_completions`, so the
+    # engine re-checks its deferred free. The vLLM plugin never calls it (its
+    # adapter re-checks every deferred free each step): queued there, each
+    # dropped save's request ID would stay for the life of the server.
+    plugin = pytest.importorskip("atom.plugin.vllm.kv_transfer.plugin_schedulers")
+    from atom.kv_transfer.offload.chunked_scheduler import (
+        DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL,
+        DENSE_PAGE_STORE_CHANNEL,
+    )
+
+    monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "1")
+    monkeypatch.setattr(
+        offcfg,
+        "build_lmcache_config",
+        lambda _config=None: SimpleNamespace(chunk_size=8),
+    )
+    monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_args: object())
+    native = DenseOffloadScheduler(_config("kv_producer"))
+    vllm = plugin.PluginDenseScheduler(_config("kv_producer"))
+    req_ids = {900, 901, 902, 903}
+    for scheduler in (native, vllm):
+        for req_id in sorted(req_ids):
+            seq = SimpleNamespace(
+                id=req_id,
+                num_cached_tokens=0,
+                num_prompt_tokens=16,
+                token_ids=list(range(16)),
+                block_table=list(range(4)),
+            )
+            scheduler.update_state_after_alloc(seq)
+            seq.num_cached_tokens = 16
+        sent = 0
+        for _ in range(4):
+            for request in scheduler.build_connector_meta().requests:
+                sent += 1
+                operation = request.save_operation
+                scheduler.connector_completion(
+                    ConnectorCompletion(
+                        DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL, operation, True
+                    )
+                )
+                scheduler.connector_completion(
+                    ConnectorCompletion(DENSE_PAGE_STORE_CHANNEL, operation, False)
+                )
+        assert sent == 2 * len(req_ids)  # the first attempt and one retry each
+        assert scheduler._save_tracker == {}
+
+    assert vllm._save_given_up == set()
+    assert native._save_given_up == req_ids
+    # The native engine hears of each once, on its next completion pass.
+    assert native.process_completions(KVConnectorOutput()).finished_saving == req_ids
+    assert native._save_given_up == set()

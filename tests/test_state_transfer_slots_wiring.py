@@ -156,9 +156,11 @@ def test_the_runner_copies_staged_state_before_the_connector_sees_it():
     )
     plain = lift(MODEL_RUNNER, "ModelRunner", "process_kvconnector_output", scope)
     runner = types.SimpleNamespace(
-        attn_metadata_builder=types.SimpleNamespace(
+        state_builder=types.SimpleNamespace(
             relocate_state_slots=lambda pairs: calls.append(("copy", pairs))
         ),
+        # Not a deferred producer: no final-chunk events, copies in order.
+        _final_chunk_ready=None,
     )
     stages = {9: (1, 4), 10: (2, 5)}
     meta = types.SimpleNamespace(state_stages=stages)
@@ -220,15 +222,20 @@ def test_the_state_spec_adds_the_transfer_slots():
     assert spec(stub).extra_entries == 8
 
 
-def runner_sizing():
-    """`ModelRunner.get_num_blocks`, parsed: the runner needs aiter to import."""
+def runner_method(name):
+    """A `ModelRunner` method, parsed: the runner needs aiter to import."""
     return next(
         node
         for cls in ast.parse(MODEL_RUNNER.read_text()).body
         if isinstance(cls, ast.ClassDef) and cls.name == "ModelRunner"
         for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "get_num_blocks"
+        if isinstance(node, ast.FunctionDef) and node.name == name
     )
+
+
+def runner_sizing():
+    """`ModelRunner.get_num_blocks`, parsed."""
+    return runner_method("get_num_blocks")
 
 
 def test_the_runner_sizes_from_the_builder_and_warns_when_unsized():
@@ -241,7 +248,7 @@ def test_the_runner_sizes_from_the_builder_and_warns_when_unsized():
         if isinstance(node, ast.Assign)
         and ast.unparse(node.targets[0]) == "config.state_transfer_slots"
     ]
-    assert assigned == ["self.attn_metadata_builder.state_transfer_slots()"]
+    assert assigned == ["self.state_builder.state_transfer_slots()"]
     warned = [
         [ast.unparse(arg) for arg in node.args]
         for node in ast.walk(sizing)
@@ -279,18 +286,21 @@ def test_the_sized_count_reaches_the_engine_config():
 
 def test_the_runner_binds_relocation_once_sized():
     """With transfer slots, sizing swaps in the relocating dispatch, which the
-    worker's RPC then resolves by name; without them main's stays."""
+    worker's RPC then resolves by name; without them main's stays. Sizing
+    calls `_bind_state_transfer_slots`, which returns early without slots
+    (its behaviour per role: `test_pd_producer_defer_output.py`)."""
     sizing = runner_sizing()
-    guarded = [
-        node
-        for node in ast.walk(sizing)
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "config.state_transfer_slots"
-    ]
+    calls = {ast.unparse(n) for n in ast.walk(sizing) if isinstance(n, ast.Call)}
+    assert "self._bind_state_transfer_slots(config)" in calls
+    bind = runner_method("_bind_state_transfer_slots")
+    body = [stmt for stmt in bind.body if not isinstance(stmt, ast.Expr)]
+    guard = body[0]
+    assert isinstance(guard, ast.If)
+    assert ast.unparse(guard.test) == "not config.state_transfer_slots"
+    assert isinstance(guard.body[0], ast.Return)
     bound = {
         (ast.unparse(stmt.targets[0]), ast.unparse(stmt.value))
-        for node in guarded
-        for stmt in node.body
+        for stmt in body[1:]
         if isinstance(stmt, ast.Assign)
     }
     assert (
@@ -320,6 +330,19 @@ def scheduler(*, slots: int = 8, role: str = "kv_producer"):
     return moriio.MoRIIOConnectorScheduler(config)
 
 
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both"])
+def test_the_moriio_scheduler_takes_its_pd_admission_hooks_by_role(role):
+    """A MoRIIO prefill server walks past a head it cannot admit yet; a decode
+    (`kv_both` included) has its receives admitted while prefill is held."""
+    from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
+    from atom.kv_transfer.disaggregation.pd_admission import receives_remote_prefill
+
+    conn = scheduler(role=role)
+    producer = role == "kv_producer"
+    assert isinstance(conn.blocked_head_walk, BlockedHeadWalk) is producer
+    assert (conn.runs_no_prefill is receives_remote_prefill) is not producer
+
+
 @pytest.mark.parametrize("slots", [0, 8])
 def test_the_scheduler_decides_staging_once(slots):
     """`__init__` reads the runner's count and binds the staging snapshot only
@@ -332,6 +355,24 @@ def test_the_scheduler_decides_staging_once(slots):
     assert type(sched.build_connector_meta()) is (
         staging if slots else ConnectorMetadata
     )
+
+
+@pytest.mark.parametrize(
+    "role, per_req, remote, supplied",
+    [
+        ("kv_consumer", True, True, True),
+        ("kv_consumer", False, True, False),
+        ("kv_consumer", True, False, False),
+        ("kv_producer", True, True, False),
+    ],
+)
+def test_a_consumer_supplies_the_state_of_a_state_receive(
+    role, per_req, remote, supplied
+):
+    seq = types.SimpleNamespace(
+        has_per_req_cache=per_req, kv_transfer_params={"do_remote_prefill": remote}
+    )
+    assert scheduler(role=role).supplies_state(seq) is supplied
 
 
 def test_a_staged_copy_rides_one_metadata_unless_its_send_is_released():
@@ -460,7 +501,9 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
         per_request_state=True,
     )
     mla = types.SimpleNamespace(
-        k_cache=torch.zeros((16, 1, 4), dtype=torch.uint8), v_cache=None
+        k_cache=torch.zeros((16, 1, 4), dtype=torch.uint8),
+        v_cache=None,
+        per_request_state=False,
     )
     conn.register_kv_caches({"layer_0": state, "layer_1": mla})
     conn._handshake_listener_thread.join(timeout=5)
