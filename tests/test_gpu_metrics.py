@@ -448,7 +448,8 @@ def test_launch_log_is_off_by_default(monkeypatch, launch_log):
     assert metrics.launch_log is None and not launch_lines(launch_log)
 
 
-def test_launch_log_names_the_pass_and_counts_dummies(launch_log):
+def test_launch_log_names_the_pass_and_counts_dummies(launch_log, monkeypatch):
+    monkeypatch.setattr("time.time", lambda: 1234.5)  # what workers share a clock on
     metrics = GPUForwardMetrics(
         Event, dp_rank=1, pp_rank=2, tp_rank=3, engine_role="prefill"
     )
@@ -462,7 +463,7 @@ def test_launch_log_names_the_pass_and_counts_dummies(launch_log):
     metrics.poll()
     (line,) = launch_lines(launch_log)
     assert re.fullmatch(
-        r"fwd launch: prefill dp1 pp2 tp3 n=2 t0=\d+\.\d{6} host=\d+\.\d cpu=\d+\.\d "
+        r"fwd launch: prefill dp1 pp2 tp3 n=2 t0=1234\.500000 host=\d+\.\d cpu=\d+\.\d "
         r"gpu=8\.0 done_at_return=0 tokens=300 reqs=1",
         line,
     )
