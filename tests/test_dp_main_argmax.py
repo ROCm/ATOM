@@ -605,6 +605,32 @@ def test_a_real_loss_at_the_last_count():
     assert timed == ladder + [2, 4, 8] * eh.DP_LM_HEAD_LOSS_RETIMES
 
 
+@pytest.mark.parametrize("ladder", [[1, 2, 4, 8], [1, 2], [1]])
+def test_the_time_of_a_repeat_counts_all_it_ran(monkeypatch, ladder):
+    """A repeat's seconds hold the counts run before it, its own timing and the
+    reduction; the first timing of a count is not in them."""
+    clock = [0.0]
+    fake = types.SimpleNamespace(perf_counter=lambda: clock[0])
+    monkeypatch.setattr(eh, "time", fake)
+
+    def time_point(tokens):
+        clock[0] += tokens
+        return 200.0, 150.0
+
+    def dp_max(values):
+        clock[0] += 0.5
+        return values
+
+    repeat_s = []
+    eh.calibrate_dp_head_bound(ladder, time_point, dp_max, repeat_s=repeat_s)
+    one = sum(ladder[1:3]) + 1 + 0.5
+    assert repeat_s == [one] * eh.DP_LM_HEAD_LOSS_RETIMES
+    # Nothing lost, nothing repeated.
+    won = []
+    eh.calibrate_dp_head_bound(ladder, lambda m: (1.0, 2.0), dp_max, repeat_s=won)
+    assert won == []
+
+
 def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     """`calibrate_dp_head` times this head's own sharded path at the ladder's
     height on every rank (`max_num_tokens`), against `local_logits`, sets the bound
@@ -666,6 +692,7 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     assert len(maxes) == len(table) + retimes
     assert all(t.shape == (2, 1) for t in maxes)
     assert head.dp_head_losses == [(12, 120.0, 100.0)] * retimes
+    assert len(head.dp_head_repeat_s) == retimes
     assert ("sharded", "all2all", 12, 12) in calls and ("replicated", 12) in calls
     # The untimed warm pass covers the whole ladder, both paths, before timing.
     warm = calls[: 2 * 2 * len(ladder)]
@@ -855,8 +882,13 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
     monkeypatch.setattr(mr.torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(mr.torch.cuda, "reset_peak_memory_stats", lambda: None)
 
+    clock = threading.local()  # each rank's own: 1 ms for each path timed
+    now = types.SimpleNamespace(perf_counter=lambda: getattr(clock, "ms", 0) / 1000)
+    monkeypatch.setattr(eh, "time", now)
+
     def fake_time(fn, x, align, warmup, iters, rounds):
         align()  # the real per-round DP alignment, a collective
+        clock.ms = getattr(clock, "ms", 0) + 1
         if fn.__name__ == "replicated":
             return [100.0]
         return [_SHARDED_US[dp.group().rank_in_group] * x.shape[0]]
@@ -939,7 +971,12 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
     if lines:
         assert "; bound 16 (" in lines[0]
         repeats = ", ".join(["24: 144/100"] * eh.DP_LM_HEAD_LOSS_RETIMES)
-        assert lines[0].endswith(f"losses timed again: {repeats}")
+        # Two paths for 24 and for each of the up to two counts after it.
+        after = len(ladder[ladder.index(24) + 1 :][:2])
+        repeat_ms = eh.DP_LM_HEAD_LOSS_RETIMES * 2 * (after + 1)
+        assert lines[0].endswith(
+            f" ms, {repeat_ms} ms of it in repeats); losses timed again: {repeats}"
+        )
     for events, head_bound, bypass_bound in results:
         assert head_bound == bound and bypass_bound is None
         forwards = [e for e in events if e[0] == "forward"]
