@@ -303,6 +303,30 @@ def test_an_allocated_receive_is_not_released(clock, prefill):
     assert not decode.kv_connector.has_pending_work()
 
 
+def test_a_dropped_chunked_receive_sends_no_release(clock, prefill):
+    """Its producer has its own way to give the source back."""
+    decode = engine_scheduler("kv_consumer")
+    d_seq = received(prefilled(prefill), chunked_transfer=True)
+    decode.add(d_seq)
+    assert decode.abort_request(d_seq.id)
+    assert not decode.kv_connector.has_pending_work()
+    assert not decode.kv_connector.build_connector_meta().has_work()
+
+
+def test_a_release_that_fails_does_not_stop_the_next(clock, prefill, caplog):
+    decode = engine_scheduler("kv_consumer")
+    p_seq = prefilled(prefill)
+    bad, good = received(p_seq, remote_handshake_port=None), received(p_seq)
+    for d_seq in (bad, good):
+        decode.add(d_seq)
+        assert decode.abort_request(d_seq.id)
+    d_rank, p_rank = rank(producer=False), rank(producer=True)
+    d_rank.start_load_kv(decode.kv_connector.build_connector_meta())
+    assert f"req {bad.id}: could not release its source" in caplog.text
+    deliver(d_rank.sent, [p_rank])
+    assert p_rank.done_sending == {p_seq.id}
+
+
 def test_params_naming_no_producer_do_not_stop_the_decode(caplog):
     decode = engine_scheduler("kv_consumer")
     params = {"do_remote_prefill": True, "remote_dp_rank": "first"}
