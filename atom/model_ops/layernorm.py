@@ -1350,7 +1350,7 @@ def _aiter_pull_mxfp8() -> bool:
         from aiter.dist.device_communicators.flydsl_backends import (
             pull_mxfp8_enabled,
         )
-    except ImportError:
+    except (ImportError, AttributeError):
         return False
     return hasattr(CustomAllreduce, "fly_pull_rmsnorm_mxfp8") and pull_mxfp8_enabled()
 

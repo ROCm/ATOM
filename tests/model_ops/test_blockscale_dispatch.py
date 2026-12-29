@@ -23,11 +23,12 @@ def test_fp8_interface_detection_at_module_load(monkeypatch, interface):
     def native(*args, **kwargs):
         raise AssertionError("Availability detection must not execute a GEMM")
 
+    gemm = blockscale.ext_kernels.aiter("ops.gemm_op_a8w8")  # where the probe reads it
     if interface == "missing":
-        monkeypatch.delattr(aiter, "gemm_a8w8_blockscale", raising=False)
+        monkeypatch.delattr(gemm, "gemm_a8w8_blockscale", raising=False)
     else:
         monkeypatch.setattr(
-            aiter,
+            gemm,
             "gemm_a8w8_blockscale",
             native if interface == "native" else legacy,
             raising=False,

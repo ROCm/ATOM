@@ -16,10 +16,10 @@ MAX_ROWS = 32
 
 def available() -> bool:
     try:
-        ext_kernels.aiter("ops.flydsl.oproj_ar")
+        oproj_ar = ext_kernels.aiter("ops.flydsl.oproj_ar")
     except ImportError:
         return False
-    return True
+    return hasattr(oproj_ar, "flydsl_oproj_ar")
 
 
 def hosts(traits) -> bool:

@@ -30,7 +30,7 @@ def _get_aiter_fp8_gemm():
         gemm_a8w8_blockscale = ext_kernels.aiter(
             "ops.gemm_op_a8w8"
         ).gemm_a8w8_blockscale
-    except ImportError:
+    except (ImportError, AttributeError):  # no aiter, or one without the op
         return None
     # The older same-named interface only supports FP32 128x128 scales.
     # The registered schema retains the signature hidden by torch_compile_guard.

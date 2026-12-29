@@ -438,7 +438,7 @@ def _norm_router_ops():
         norm_router_supported = ext_kernels.aiter(
             "ops.flydsl.moe_front_gfx1250"
         ).norm_router_supported
-    except ImportError:
+    except (ImportError, AttributeError):
         return None
     return flydsl_moe_norm_router_topk, norm_router_supported
 

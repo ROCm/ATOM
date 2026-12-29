@@ -87,7 +87,9 @@ ATOM's modules reach aiter in two ways, and each then finds the extension's modu
 - A use inside a function asks `ext_kernels.aiter("ops.shuffle")` where it would write
   `from aiter.ops.shuffle import ...`: the extension's module when one is registered, found
   once a process; the installed aiter's otherwise, the one `sys.modules` has at the call,
-  as with the import (a test's stand-in there is the module found).
+  as with the import (a test's stand-in there is the module found). A name that module
+  lacks is an `AttributeError` where the import raised `ImportError`: a probe of a name
+  catches both.
 - A module that imports names from aiter as it is imported (before any extension is
   loaded) keeps that import and declares the names, in a statement of the module:
   `ext_kernels.take_aiter(globals(), "ops.gemm_op_a8w8", "gemm_a8w8", "name:local_name")`.

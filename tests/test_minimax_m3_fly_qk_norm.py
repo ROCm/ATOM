@@ -33,7 +33,10 @@ def _write(mha, monkeypatch, fly, partials=None, **changes):
     model._minimax_m3_cos_sin_cache = lambda *args: None
     monkeypatch.setitem(sys.modules, model.__name__, model)
     monkeypatch.setattr(
-        mha.aiter, "fused_qknorm_idxrqknorm", runs("aiter"), raising=False
+        mha.ext_kernels.aiter("ops.fused_qknorm_idxrqknorm"),
+        "fused_qknorm_idxrqknorm",
+        runs("aiter"),
+        raising=False,
     )
     monkeypatch.setattr(mha, "claim_qkv_splitk_partials", lambda qkv: partials)
     monkeypatch.setattr(mha, "aiter_qknorm_takes_partials", lambda *args: True)

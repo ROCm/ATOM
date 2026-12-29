@@ -124,7 +124,9 @@ def aiter(module: str) -> ModuleType:
     the call, as for the ``from aiter.<module> import ...`` this replaces (a test's
     stand-in there is the module found); a module found there stays the installed
     aiter's until ``bind_aiter``, whatever is registered meanwhile. ImportError when
-    neither has it (and, when strict, when the extension's does not import)."""
+    neither has it (and, when strict, when the extension's does not import); a name
+    the module lacks is an AttributeError where the import raised ImportError, so a
+    probe of a name catches both."""
     found = _AITER.get(module)
     if found is not None:
         return found
