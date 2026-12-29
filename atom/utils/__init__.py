@@ -93,7 +93,8 @@ def set_ulimit(target_soft_limit: int = 65535) -> None:
 
 def raise_memlock_limit() -> None:
     """Raise the RLIMIT_MEMLOCK soft limit to the hard limit. RDMA drivers charge a
-    GPU ``ibv_reg_mr`` against it before their peer-memory fallback."""
+    GPU ``ibv_reg_mr`` against it before their peer-memory fallback. It holds for
+    every ``mlock`` of the process, Engram's host tables included."""
     try:
         import resource
     except ImportError:  # POSIX-only.
