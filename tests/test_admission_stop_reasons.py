@@ -473,6 +473,23 @@ def test_a_scheduler_delay_stops_admission_for_prefill_delay(monkeypatch):
     assert _stops(registry) == {"prefill_delay": 1}
 
 
+def test_a_scheduler_delay_wins_over_a_budget_the_running_prefills_spent(monkeypatch):
+    """The loop asks for the delay before the budget; the exit does not ask again."""
+    sched, registry = _sched(max_num_batched_tokens=16, scheduler_delay_factor=1.0)
+    monkeypatch.setattr(sched, "_passed_delay", lambda now: True)
+    sched.add(_seq(40))
+    _run(sched, [])  # its first chunk
+    assert sched._partial_prefill_count == 1
+    answers = [False]
+    monkeypatch.setattr(sched, "_passed_delay", lambda now: answers.pop())
+    late = _seq(8)
+    sched.add(late)
+    sched.schedule()  # the prompt in progress takes the whole step
+    assert late in sched.waiting
+    assert _stops(registry) == {"prefill_delay": 1}
+    assert not answers
+
+
 @pytest.mark.parametrize(
     "args, reason",
     [

@@ -3875,9 +3875,14 @@ class Scheduler:
             admission.has_bypass_charge = True
             _note_if_waiting(set_aside_reasons, seq, reason)
 
+        # `_passed_delay` moves its own clock: asked once a turn, kept for the exit.
+        delay_passed = True
         while (
             ((delayer_allows and not tiny_resume_only) or no_prefill_only)
-            and (self.delay_factor <= 0 or self._passed_delay(time.time()))
+            and (
+                delay_passed := self.delay_factor <= 0
+                or self._passed_delay(time.time())
+            )
             and self.waiting
             and heads_left > 0
             and num_seqs_prefill < self.max_num_seqs
@@ -4167,9 +4172,10 @@ class Scheduler:
             # Out of heads, the order keeps the rest behind its long prompts.
             stop_reason = (
                 "other"
-                if heads_left <= 0
+                if heads_left <= 0 and delay_passed
                 else self._loop_exit_reason(
-                    (delayer_allows and not tiny_resume_only) or no_prefill_only,
+                    ((delayer_allows and not tiny_resume_only) or no_prefill_only)
+                    and delay_passed,
                     num_seqs_prefill,
                     num_batched_tokens,
                     prefill_budget,
@@ -4487,7 +4493,8 @@ class Scheduler:
         prefill_budget: int,
     ) -> str:
         """The Phase 2 loop condition that ended admission with requests left,
-        checked in the loop's order (`_passed_delay` is not asked twice)."""
+        checked in the loop's order. `looks_at_heads`: neither the prefill
+        delayer nor the scheduler delay held the pass."""
         if not looks_at_heads:
             return "prefill_delay"
         if num_seqs_prefill >= self.max_num_seqs:
@@ -4499,7 +4506,7 @@ class Scheduler:
             return "token_budget" if step_budget > 0 else "decode_reserve"
         if self._tick_cost >= self._tick_cost_limit:
             return "cost_limit"
-        return "prefill_delay" if self.delay_factor > 0 else "other"
+        return "other"
 
     def _record_admission_end(
         self,
