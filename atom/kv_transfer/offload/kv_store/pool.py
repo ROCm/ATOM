@@ -204,8 +204,11 @@ class TransferSlotPool:
         return max(1, self.usable(region) // shares)
 
     # -- lifecycle of a slot --------------------------------------------
-    def acquire(self, region: str, n: int) -> list[Slot]:
+    def acquire(self, region: str, n: int, *, wait: bool = True) -> list[Slot] | None:
         """Take ``n`` slots of ``region``, waiting until they are free.
+
+        With ``wait=False``, None when they are not free now: for a caller that
+        holds slots of the region itself, which waiting would never free.
 
         Raises:
             ValueError: ``n`` is not positive or exceeds the region.
@@ -236,6 +239,8 @@ class TransferSlotPool:
                     for slot in slots:
                         slot.leased = True
                     return slots
+                if not wait:
+                    return None
                 # A release wakes this, and so does a quarantine, which can
                 # leave the region too small for `n`.
                 self._cond.wait()

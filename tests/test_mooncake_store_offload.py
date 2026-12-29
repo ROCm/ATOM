@@ -24,6 +24,7 @@ import shutil
 import threading
 import time
 from collections import deque
+from concurrent import futures
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -95,6 +96,7 @@ from atom.kv_transfer.offload.mooncake_store.config import (
 )
 from atom.kv_transfer.offload.mooncake_store.layouts import mooncake_codec_id
 from atom.kv_transfer.offload.mooncake_store.pool import (
+    PinnedTCPTransferSlotPool,
     SlotPoolExhausted,
     TransferSlotPool,
 )
@@ -358,6 +360,13 @@ SERIAL_SAVE_ONLY = {
     "test_put_failure_is_quiescent_and_reports_every_chunk",
     "test_gpu_copy_failure_claims_nothing",
     "test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread",
+    # The sender overlaps puts its own way: no window is packed ahead.
+    "test_a_save_never_waits_for_the_slots_of_its_own_packed_windows",
+    "test_two_saves_that_hold_the_whole_region_store_every_chunk",
+    "test_a_save_gives_back_more_when_another_took_the_slots",
+    "test_a_save_packs_ahead_as_many_windows_as_the_region_holds",
+    "test_a_put_that_fails_while_a_save_waits_for_slots_ends_it",
+    "test_a_save_past_its_deadline_after_waiting_for_slots_reads_no_more",
 }
 # Every test once per save path; see `kv_store_test_support.save_mode`.
 save_mode = kv_store_test_support.save_mode
@@ -1293,6 +1302,17 @@ def test_pool_refuses_a_region_without_a_slot(cluster):
             load_bytes=SLOT,
             client=_client(),
         )
+
+
+def test_pool_acquire_without_waiting(cluster):
+    pool = _pool(cluster)
+    held = pool.acquire("save", 1, wait=False)
+    assert pool.acquire("save", 2, wait=False) is None
+    pool.release(held)
+    assert len(pool.acquire("save", 2, wait=False)) == 2
+    pool.quarantine(pool.acquire("load", 3))
+    with pytest.raises(SlotPoolExhausted):
+        pool.acquire("load", 1, wait=False)
 
 
 def test_pool_acquire_waits_for_a_release(cluster):
@@ -3477,6 +3497,209 @@ def test_a_region_with_no_usable_slot_fails_saves_at_once(cluster, make_worker):
         _quiescent(request.save_operation),
         _safe(request.save_operation, 0),
         _safe(request.save_operation, 1),
+    }
+
+
+def _packed(block_ids, index):
+    """The bytes a pack writes for chunk ``index``."""
+    return bytes([block_ids[index * CHUNK // BLOCK] % 251]) * SLOT
+
+
+@pytest.fixture
+def pinned_worker(make_worker, monkeypatch):
+    """A worker as over TCP with a GPU: its slots are pinned host memory, each a
+    page, and a save packs windows ahead of their puts. A pack writes its slots
+    only once its event is waited for. Also returns the packs and puts in order."""
+
+    def build(save_slots, *, on_pack=None):
+        worker, _ = make_worker()
+        pool = PinnedTCPTransferSlotPool(
+            device="cpu",
+            chunk_bytes=SLOT,
+            save_bytes=save_slots * SLOT,
+            load_bytes=SLOT,
+            client=worker._client,
+        )
+        worker._pool, worker._chunk_bytes = pool, SLOT
+        worker._host_unpack = True
+        order = []
+
+        def enqueue_host_pack(run, segment, block_ids, _producer_event):
+            order.append("pack")
+            if on_pack is not None:
+                on_pack()
+
+            def synchronize():
+                data = b"".join(_packed(block_ids, index) for index in segment)
+                run.copy_(torch.frombuffer(bytearray(data), dtype=torch.uint8))
+
+            return SimpleNamespace(synchronize=synchronize)
+
+        put_chunks = worker._put_chunks
+
+        def counted_put_chunks(*args):
+            order.append("put")
+            return put_chunks(*args)
+
+        monkeypatch.setattr(worker, "_enqueue_host_pack", enqueue_host_pack)
+        monkeypatch.setattr(worker, "_put_chunks", counted_put_chunks)
+        return worker, order
+
+    return build
+
+
+def _run_saves(worker, *requests):
+    """Each save on a thread of its own, to its end; then every slot is free."""
+    pool = worker._pool
+    with futures.ThreadPoolExecutor(len(requests)) as executor:
+        saves = [executor.submit(worker._do_save_req, req) for req in requests]
+        _, waiting = futures.wait(saves, timeout=WAIT_S)
+        if waiting:
+            pool.close()  # which ends their wait for slots
+    assert not waiting, "a save waits for slots for ever"
+    for save in saves:
+        save.result()
+    slots = pool.acquire("save", pool.usable("save"), wait=False)
+    assert slots is not None
+    pool.release(slots)
+
+
+def _assert_stored(cluster, worker, *requests):
+    done = worker.get_finished().connector_completions
+    for request in requests:
+        assert _store(request.save_operation) in done
+        for index in range(len(request.chunk_hashes) // keys.DIGEST_BYTES):
+            stored = cluster.objects[MASTER][_key(request.chunk_hashes, index)]
+            assert stored == _packed(request.block_ids, index), index
+
+
+@pytest.mark.parametrize(
+    ("save_slots", "quarantined", "num_chunks"),
+    [
+        (20, 0, 20),  # four windows of five take every slot
+        (20, 0, 21),  # and a fifth needs one more
+        (10, 0, 21),  # four windows of two leave room for a fifth
+        (4, 1, 3),  # windows of one, and a slot out of use for good
+        (4, 1, 4),
+        (1, 0, 1),
+        (1, 0, 2),
+    ],
+)
+def test_a_save_never_waits_for_the_slots_of_its_own_packed_windows(
+    cluster, pinned_worker, save_slots, quarantined, num_chunks
+):
+    worker, _ = pinned_worker(save_slots)
+    if quarantined:
+        worker._pool.quarantine(worker._pool.acquire("save", quarantined))
+    request = _save_req(80, num_chunks * CHUNK)
+    _run_saves(worker, request)
+    _assert_stored(cluster, worker, request)
+
+
+def test_two_saves_that_hold_the_whole_region_store_every_chunk(cluster, pinned_worker):
+    """Each save packs two of the region's four windows and then needs a third."""
+    packs = threading.local()
+    both_hold_two = threading.Barrier(2, timeout=WAIT_S)
+
+    def on_pack():
+        packs.count = getattr(packs, "count", 0) + 1
+        if packs.count == 2:
+            both_hold_two.wait()
+
+    worker, _ = pinned_worker(8, on_pack=on_pack)
+    first = _save_req(81, 24 * CHUNK)
+    second = _save_req(
+        82, 24 * CHUNK, offset=1000, block_ids=list(range(100, 100 + 48))
+    )
+    _run_saves(worker, first, second)
+    _assert_stored(cluster, worker, first, second)
+
+
+def test_a_save_gives_back_more_when_another_took_the_slots(
+    cluster, pinned_worker, monkeypatch
+):
+    """Another save takes the slots of the first window this one gives back, and
+    keeps them until this one has given back a second."""
+    worker, order = pinned_worker(8)
+    pool, settle_put = worker._pool, worker._settle_put
+    taken = []
+
+    def settle_put_beside_another_save(*args):
+        problem = settle_put(*args)
+        if order.count("put") == 1:
+            taken.extend(pool.acquire("save", 2, wait=False))
+        elif order.count("put") == 2:
+            pool.release(taken)
+        return problem
+
+    monkeypatch.setattr(worker, "_settle_put", settle_put_beside_another_save)
+    request = _save_req(86, 24 * CHUNK)
+    _run_saves(worker, request)
+    assert order[:7] == ["pack"] * 4 + ["put"] * 2 + ["pack"]
+    _assert_stored(cluster, worker, request)
+
+
+@pytest.mark.parametrize(
+    ("save_slots", "ahead"),
+    [
+        (8, 4),  # each later window takes the slots of the oldest one
+        (10, 5),  # a fifth fits beside four, which is as far as a save goes
+    ],
+)
+def test_a_save_packs_ahead_as_many_windows_as_the_region_holds(
+    cluster, pinned_worker, save_slots, ahead
+):
+    worker, order = pinned_worker(save_slots)
+    request = _save_req(83, 12 * CHUNK)  # six windows
+    _run_saves(worker, request)
+    packs_after = 6 - ahead
+    assert order == (["pack"] * ahead + ["put", "pack"] * packs_after + ["put"] * ahead)
+    # Highest chunks first, as without packing ahead.
+    assert [name for put in _puts(worker) for name in put] == [
+        _key(request.chunk_hashes, index)
+        for top in range(10, -1, -2)
+        for index in (top, top + 1)
+    ]
+
+
+def test_a_put_that_fails_while_a_save_waits_for_slots_ends_it(cluster, pinned_worker):
+    worker, order = pinned_worker(8)
+    request = _save_req(84, 24 * CHUNK)
+    operation = request.save_operation
+    worker._client._store.put_codes[_key(request.chunk_hashes, 23)] = (
+        store_client.NO_AVAILABLE_HANDLE
+    )
+    _run_saves(worker, request)
+    assert order == ["pack"] * 4 + ["put"]
+    assert worker.get_finished().connector_completions == {
+        _store(operation, False),
+        _quiescent(operation),
+        *(_safe(operation, index) for index in range(24)),
+    }
+
+
+def test_a_save_past_its_deadline_after_waiting_for_slots_reads_no_more(
+    cluster, pinned_worker, monkeypatch
+):
+    now = [0.0]
+    monkeypatch.setattr(store_worker_mod, "time", _ClockedTime(lambda: now[0]))
+    worker, order = pinned_worker(8)
+    worker._source_read_deadline = lambda _req: 100.0
+    settle_put = worker._settle_put
+
+    def slow_settle_put(*args):
+        now[0] = 100.0
+        return settle_put(*args)
+
+    monkeypatch.setattr(worker, "_settle_put", slow_settle_put)
+    request = _save_req(85, 24 * CHUNK)
+    operation = request.save_operation
+    _run_saves(worker, request)
+    assert order == ["pack"] * 4 + ["put"]
+    assert worker.get_finished().connector_completions == {
+        _store(operation, False),
+        _quiescent(operation),
+        *(_safe(operation, index) for index in range(24)),
     }
 
 
