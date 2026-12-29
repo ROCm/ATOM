@@ -463,6 +463,28 @@ def test_a_handshake_dropped_as_it_ended_is_made_again(worker):
     d_rank._read_blocks.assert_not_called()
 
 
+def test_no_handshake_ends_between_the_check_of_a_read_and_the_read(worker):
+    d_rank, peer = worker("kv_consumer", mode="read"), f"{P_HOST}:{P_PORT}_dp0"
+    shake_hands(d_rank, worker("kv_producer"))
+    d_rank._remote_agents[peer] = {"agent"}
+    restarted = worker("kv_producer", server_id=NEXT_ID)
+    read_from = []
+    with ThreadPoolExecutor(1) as handshakes:
+
+        def read_blocks(**_kwargs):
+            ended = handshakes.submit(shake_hands, d_rank, restarted)
+            with pytest.raises(TimeoutError):
+                ended.result(timeout=0.2)
+            read_from.append(d_rank.remote_moriio_metadata[peer].server_id)
+
+        d_rank._read_blocks = read_blocks
+        meta = ConnectorMetadata()
+        meta.reqs_to_recv["d1"] = receive_of(prefilled(prefill_scheduler()))
+        d_rank.start_load_kv(meta)
+    assert read_from == [P_ID]
+    assert d_rank.remote_moriio_metadata[peer].server_id == NEXT_ID
+
+
 def test_an_old_answer_fails_without_a_handshake_once_its_server_is_known_replaced(
     worker,
 ):

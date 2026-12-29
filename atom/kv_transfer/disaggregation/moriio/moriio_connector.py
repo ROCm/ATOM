@@ -844,14 +844,20 @@ class MoRIIOConnector(KVConnectorBase):
             self._fail_before_transfer(req_id, meta)
             return
         peer = self._engine_name_with_dp(meta.remote_engine_id, meta.remote_dp_rank)
-        if not self._answered_by(peer, meta):
-            logger.error(
-                "req %s: its prefill %s restarted since it answered; failing it",
-                req_id,
-                meta.remote_engine_id,
-            )
-            self._fail_before_transfer(req_id, meta)
-            return
+        # A handshake that ends meanwhile, on its own thread, publishes under this
+        # lock too: the server asked about here is the one read from.
+        with self._handshake_lock:
+            if self._answered_by(peer, meta):
+                self._post_read(req_id, meta)
+                return
+        logger.error(
+            "req %s: its prefill %s restarted since it answered; failing it",
+            req_id,
+            meta.remote_engine_id,
+        )
+        self._fail_before_transfer(req_id, meta)
+
+    def _post_read(self, req_id: str, meta: ReqMeta) -> None:
         try:
             self._read_blocks(
                 request_id=req_id,

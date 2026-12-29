@@ -157,6 +157,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
         conn.remote_moriio_metadata = {
             "engine_dp0": types.SimpleNamespace(server_id="")
         }
+        conn._handshake_lock = threading.RLock()
         conn.moriio_wrapper = types.SimpleNamespace(
             lock=threading.Lock(),
             send_notify=lambda transfer_id, host, port: notified.append(transfer_id),
