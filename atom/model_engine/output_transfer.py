@@ -6,7 +6,20 @@ from collections import deque
 import torch
 
 
+class _ToldSlot:
+    """A queued output that a launch told the host (`host_words.Told`), not a copy:
+    its ``part``-th value."""
+
+    reusable = False
+
+    def __init__(self, told, part: int):
+        self.copy_done, self.source = told, None
+        self.array_view = told.values[part].numpy()
+
+
 class _D2HSlot:
+    reusable = True
+
     def __init__(self, capacity: int, dtype: torch.dtype):
         self.buffer = torch.empty(capacity, dtype=dtype, device="cpu", pin_memory=True)
         self.buffer_array = self.buffer.numpy()
@@ -72,6 +85,10 @@ class D2HQueue:
         self._pending.append(slot)
         return slot.copy_done
 
+    def expect(self, told, part: int = 0) -> None:
+        """Queue ``told``'s ``part``-th value, on its way without a copy of ours."""
+        self._pending.append(_ToldSlot(told, part))
+
     def receive(self):
         """Wait for the oldest transfer and return an independently owned output."""
         if not self._pending:
@@ -82,7 +99,8 @@ class D2HQueue:
         # The copy has completed; only now may the allocator reuse the source.
         slot.source = None
         self._pending.popleft()
-        self._free.append(slot)
+        if slot.reusable:
+            self._free.append(slot)
         return output
 
     def peek(self):
@@ -101,7 +119,8 @@ class D2HQueue:
             slot.copy_done.synchronize()
             slot.source = None
             self._pending.popleft()
-            self._free.append(slot)
+            if slot.reusable:
+                self._free.append(slot)
 
     @staticmethod
     def _copy_output(array):

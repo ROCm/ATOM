@@ -548,8 +548,9 @@ class DraftRingKvBuilder(DraftKvBuilder):
             positions = positions.index_select(0, idx_d)
         with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
             tags = runner.dspark_ring_tag_store
+            # A draft with ``writes_ring_tags`` writes both itself, whatever the switch.
             if not (
-                envs.ATOM_K31_TAIL
+                (envs.ATOM_K31_TAIL or getattr(model, "writes_ring_tags", False))
                 and model.write_context_ring(taps, positions, slots, tags)
             ):
                 model.write_context_kv(taps, positions, slots)

@@ -501,6 +501,9 @@ class PublicationGroup:
         """Upload every member at the count its producers recorded
         (`set_count` / `set_counts`), then clear those counts."""
         self.owner._check_active()
+        recall = getattr(self.owner.completion, "recall", None)
+        if recall is not None:  # `host_words.StoredWord`
+            recall()
         backend = self._backend
         counts = self.counts
         if republish_reasons is not None and len(republish_reasons) != len(counts):

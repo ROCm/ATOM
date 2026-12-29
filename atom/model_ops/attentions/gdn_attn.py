@@ -271,7 +271,7 @@ def _gdn_spec_decode_tail_kernel(
         tl.store(write_pos + slot, tl.where(h < 0, 0, advanced), mask=ok)
 
 
-@triton.jit(do_not_specialize=["n", "T_MAX", "CAP"])
+@triton.jit(do_not_specialize=["n", "T_MAX", "CAP", "number"])
 def _decode_tail_kernel(
     masks,
     query_start_loc,
@@ -286,8 +286,11 @@ def _decode_tail_kernel(
     block_tables,
     batch_ids,
     token_tables,
+    word,
+    number,
     COLS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
+    TELL: tl.constexpr,
     N_ROWS: tl.constexpr,
     REPLAY: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -295,7 +298,8 @@ def _decode_tail_kernel(
     """Program 0: `_gdn_spec_decode_tail_kernel`. Program ``1 + t``: query token
     ``t``'s row of ``token_tables``, its request's of ``block_tables`` (a
     padding token's, ``-1``, the first request's), as
-    `_build_token_block_tables` gathers it."""
+    `_build_token_block_tables` gathers it. ``TELL``: the launch runs, so every upload
+    before it is done: ``number`` into ``word`` (`host_words.StoredWord`)."""
     t = tl.program_id(0) - 1
     if t < 0:
         _gdn_spec_decode_tail_kernel(
@@ -313,6 +317,8 @@ def _decode_tail_kernel(
             REPLAY=REPLAY,
             BLOCK=BLOCK,
         )
+        if TELL:
+            tl.store(word, number)
     else:
         request = tl.maximum(tl.load(batch_ids + t), 0)
         c = tl.arange(0, BLOCK_COLS)
@@ -2105,13 +2111,19 @@ class GDNStateMixin(PoolRowsMixin):
             _gdn_spec_decode_tail_kernel[(1,)](*args, **shape, num_warps=1)
         else:
             rows = attn_metadata.token_block_tables
+            owner = getattr(self.model_runner, "h2d_owner", None)
+            promise = getattr(getattr(owner, "completion", None), "promise", None)
+            word, number = (slot_idx, 0) if promise is None else promise()
             _decode_tail_launch[(1 + rows.shape[0],)](
                 *args,
                 attn_metadata.block_tables,
                 self.model_runner.forward_vars["batch_id_per_q_token"].gpu,
                 rows,
+                word,
+                number,
                 COLS=rows.shape[1],
                 BLOCK_COLS=triton.next_power_of_2(rows.shape[1]),
+                TELL=promise is not None,
                 **shape,
                 num_warps=1,
             )

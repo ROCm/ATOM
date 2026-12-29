@@ -337,6 +337,8 @@ class TokenLocations(NamedTuple):
 
 
 class tokenIDProcessor:
+    teller = None  # ATOM_OUTPUTS_BY_WORDS: `host_words.Teller`
+
     def __init__(
         self,
         runner: "ModelRunner",
@@ -396,10 +398,41 @@ class tokenIDProcessor:
         # at a fixed address (a drafter's own buffer) its next writer waits on
         # the copy's own event instead (`await_draft_ids_copy`).
         self.async_copy_stream = torch.cuda.Stream(runner.device)
+        # Tells the host a verify's ids and counts and a pass's drafts by launches,
+        # not by copies on that stream (ATOM_OUTPUTS_BY_WORDS); None: by copies.
+        self.teller = self._teller(runner)
         self.zero_spec_counts = torch.zeros(
             2 * self._output_request_capacity, dtype=torch.int32, device=device
         )
         self.clean()
+
+    def _teller(self, runner):
+        if not (envs.ATOM_OUTPUTS_BY_WORDS and self.is_deferred_out and self.use_spec):
+            return None
+        from atom.utils.host_words import MAX_VALUE, Teller
+
+        vocab = int(runner.hf_text_config.vocab_size)
+        if self.is_pipeline_parallel or vocab > MAX_VALUE:
+            logger.warning(
+                "ATOM_OUTPUTS_BY_WORDS is off: %s",
+                "pipeline stages" if self.is_pipeline_parallel else f"{vocab} ids",
+            )
+            return None
+        # Every request's counts, ids and bonus.
+        width = self.num_spec_tokens + 1
+        teller = Teller(self._output_request_capacity * (width + 2))
+        # Compiled here, not on the first verify of a server.
+        zeros = torch.zeros(2, width, dtype=torch.int32, device=runner.device)
+        for told in (teller.tell(zeros[:, :1], zeros[:1]), teller.tell(zeros[:1])):
+            told.synchronize()
+        return teller
+
+    def tell_verdict(self, spec_counts: torch.Tensor, token_ids: torch.Tensor):
+        """A launch behind the verify that tells the host its counts [2, n] and ids
+        [n, k + 1] (`host_words.Told`), or None where they go by copies."""
+        if token_ids.dtype != torch.int32:
+            return None
+        return self.teller.tell(spec_counts, token_ids)
 
     def send_to_cpu_async(
         self,
@@ -452,6 +485,10 @@ class tokenIDProcessor:
             self._draft_ids_copied = None
 
     def send_draft_token_ids_to_cpu(self, gpu_tensor: torch.Tensor):
+        if self.teller is not None and gpu_tensor.dtype == torch.int32:
+            # The launch that reads them stands ahead of the next pass on its stream.
+            self._draft_token_ids_queue.expect(self.teller.tell(gpu_tensor))
+            return
         # the copy's own event, as send_to_cpu_async's: the next pass waits
         # on it (`await_draft_ids_copy`, before `propose`)
         self._draft_ids_copied = self._draft_token_ids_queue.send(gpu_tensor)
@@ -579,6 +616,7 @@ class tokenIDProcessor:
         sync_event: torch.cuda.Event,
         sampled_logprobs: torch.Tensor | None = None,
         channel_states: torch.Tensor | None = None,
+        told=None,  # `tell_verdict`'s: the ids are on their way
     ) -> tuple[dict[int, tuple[int, ...]], dict[int, list[TokenLogprob]] | None]:
         if not self.is_deferred_out:
             token_ids = sampled_token_ids.tolist()
@@ -598,12 +636,16 @@ class tokenIDProcessor:
 
         token_ids = self.recv_async_output(self.token_ids_cpu)
         logprobs = self.recv_logprobs()
-        self.send_to_cpu_async(
-            sampled_token_ids,
-            self.token_ids_cpu,
-            sync_event,
-            gpu_logprobs=sampled_logprobs,
-        )
+        if told is None:
+            self.send_to_cpu_async(
+                sampled_token_ids,
+                self.token_ids_cpu,
+                sync_event,
+                gpu_logprobs=sampled_logprobs,
+            )
+        else:
+            self.token_ids_cpu.append((told.values[1], told, None))
+            self.logprobs_cpu.append(None)
         token_id_dict = {}
         logprobs_map = None
         self.prev_req_ids = None
@@ -2076,6 +2118,10 @@ class ModelRunner:
             # Nothing to rotate to, so bound the lead in time instead. See
             # `_gate_staging_reuse`.
             self._stage_h2d_done = torch.cuda.Event()
+            if envs.ATOM_STAGING_DONE_WORD:
+                from atom.utils.host_words import StoredWord
+
+                self._stage_h2d_done = StoredWord(self._stage_h2d_done)
             logger.info("forward_vars ring: 1 slot (staging reuse gated on its H2D)")
             return
 
@@ -4552,11 +4598,22 @@ class ModelRunner:
                 # One bit-preserving broadcast for scores, candidate IDs and ranks.
                 sampled_logprobs = get_tp_group().broadcast(sampled_logprobs, src=0)
 
+        # A verify's small outputs go to the host by a launch (ATOM_OUTPUTS_BY_WORDS):
+        # then nothing waits for this event, which would hold the next launch up.
+        told = None
+        if (
+            verified is not None
+            and not need_logprobs
+            and constraints is None
+            and getattr(self.tokenID_processor, "teller", None) is not None
+        ):
+            told = self.tokenID_processor.tell_verdict(spec_counts, sampled_tokens)
         # An overridden step's outputs are ready on its output stream, before
         # the work it queued after them on this one.
-        self.forward_done_event.record(
-            None if self._served is None else self._served.output_stream
-        )
+        if told is None:
+            self.forward_done_event.record(
+                None if self._served is None else self._served.output_stream
+            )
         if self._pp_last_async_out and not need_logprobs and constraints is None:
             if hasattr(self, "drafter"):
                 # It wrote its context behind the forward and proposes nothing:
@@ -4569,6 +4626,19 @@ class ModelRunner:
         # The ids about to leave must belong to a step the model still stands behind (a step that timed out raises here).
         if self._settle_outputs is not None:
             self._settle_outputs(self.tokenID_processor.is_deferred_out)
+        # The next step's preparation waits for this step's counts, nobody for its ids:
+        # with ATOM_SPEC_STATUS_FIRST theirs is the first copy behind the forward.
+        status_first = told is not None or (
+            envs.ATOM_SPEC_STATUS_FIRST
+            and self.tokenID_processor.is_deferred_out
+            and hasattr(self, "drafter")
+        )
+        if told is not None:
+            self.tokenID_processor.spec_status_queue.expect(told)
+        elif status_first:
+            self.tokenID_processor.spec_status_queue.send(
+                spec_counts, ready=self.forward_done_event
+            )
         # Capture before prepare_sampled_ids(), which advances self.prev_batch to current batch.
         prev_batch = self.tokenID_processor.prev_batch
         token_id_dict, logprobs_map = self.tokenID_processor.prepare_sampled_ids(
@@ -4577,6 +4647,7 @@ class ModelRunner:
             self.forward_done_event,
             sampled_logprobs,
             channel_states=channel_states,
+            **({} if told is None else {"told": told}),
         )
         req_ids_out = list(token_id_dict)
         token_ids_out = list(token_id_dict.values())
@@ -4602,9 +4673,10 @@ class ModelRunner:
             if hasattr(self, "drafter"):
                 prev_rejected_num = self.tokenID_processor.prev_rejected_num
                 prev_bonus_num = self.tokenID_processor.prev_bonus_num
-                self.tokenID_processor.spec_status_queue.send(
-                    spec_counts, ready=self.forward_done_event
-                )
+                if not status_first:
+                    self.tokenID_processor.spec_status_queue.send(
+                        spec_counts, ready=self.forward_done_event
+                    )
                 self.tokenID_processor.prev_token_ids = next_token_ids
                 # A producer that skips propose keeps the bookkeeping above:
                 # its next step reads `prev_token_ids` like any other's.

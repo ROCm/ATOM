@@ -1424,9 +1424,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # go up with the step's metadata, and KV indices that no layer reads are not
     # generated. One launch for ten. Same values. Read at builder construction.
     "ATOM_DECODE_TAIL_ONE_LAUNCH": lambda: _flag_env("ATOM_DECODE_TAIL_ONE_LAUNCH"),
+    # With ATOM_DECODE_TAIL_ONE_LAUNCH: that launch also tells the host that the step's
+    # uploads are done, by a number in coherent host memory, in place of an event
+    # between it and the decode graph. Pipeline parallel size 1.
+    "ATOM_STAGING_DONE_WORD": lambda: _flag_env("ATOM_STAGING_DONE_WORD"),
     # A verify on a head's ids also writes each request's last emitted token, which the
     # runner otherwise gathers from the emitted ids in a launch of its own.
     "ATOM_VERIFY_NEXT_IDS": lambda: _flag_env("ATOM_VERIFY_NEXT_IDS"),
+    # Deferred output with a drafter, pipeline parallel size 1: a verify's ids and counts
+    # and a pass's drafts are stored into coherent host memory by a small launch on their
+    # stream, in place of an event on it and copies on another. Vocabularies below 2^18.
+    "ATOM_OUTPUTS_BY_WORDS": lambda: _flag_env("ATOM_OUTPUTS_BY_WORDS"),
+    # Deferred output with a drafter: a step's accepted counts, which the next step's
+    # preparation waits for, are copied to the host ahead of its ids, not behind them.
+    "ATOM_SPEC_STATUS_FIRST": lambda: _flag_env("ATOM_SPEC_STATUS_FIRST"),
     # A linear-attention prefill's metadata is prepared without reading anything
     # back from the device: replay cursors are parked by a scatter minimum
     # instead of a masked index, checkpoint targets go up from pinned memory,

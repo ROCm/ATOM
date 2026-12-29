@@ -12,6 +12,7 @@ encodes, once the weights are loaded and merged, those whose shape has a kernel 
 are the KDA layers' ``in_proj`` (q | k | v | g | b | f_a), every ``o_proj`` and the LM
 head, which the DSpark draft reads too; the sparse attention's ``fused_qkv_a_proj``, the
 dense layer's MLP and the draft's projections stay BF16 until the table has their shapes.
+At TP8 it is a rank's shard of the LM head alone.
 Each weight is decoded and compared bit by bit before a GEMM reads it.
 
 ``=1`` holds both forms: the GEMMs of a decode step read the 12 bits, any other call the

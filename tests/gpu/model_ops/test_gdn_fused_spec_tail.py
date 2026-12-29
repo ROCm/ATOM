@@ -164,8 +164,10 @@ def check_fused_tail(replay, device):
     assert addresses == [t.data_ptr() for t in buffers]
 
 
-def check_tail_one(replay, device):
+def check_tail_one(replay, device, word=None):
     one = _tail_one(_builder(True, replay, device))
+    if word is not None:
+        one.model_runner.h2d_owner = SimpleNamespace(completion=word)
     separate = _builder(False, replay, device)
     rng = np.random.default_rng(1)
     for n, *step in _steps():
@@ -183,6 +185,10 @@ def check_tail_one(replay, device):
         gathered = torch.index_select(block_tables, 0, batch_ids.clamp(min=0))
         assert torch.equal(rows[:-1], gathered), n
         assert bool((rows[-1] == -7).all())
+        if word is not None:
+            word.record()  # no event: the launch is the word's
+            word.synchronize()
+            assert word.query()
 
 
 @pytest.mark.parametrize("replay", [True, False])
@@ -193,3 +199,11 @@ def test_fused_tail_matches_the_separate_launches(replay):
 @pytest.mark.parametrize("replay", [True, False])
 def test_the_tail_with_the_token_tables_matches_the_separate_launches(replay):
     check_tail_one(replay, "cuda")
+
+
+def test_the_tail_tells_the_host_that_the_uploads_are_done():
+    from atom.utils.host_words import StoredWord
+
+    word = StoredWord(None)  # an event would raise
+    check_tail_one(True, "cuda", word)
+    assert int(word.word[0]) == word._count == len(list(_steps()))
