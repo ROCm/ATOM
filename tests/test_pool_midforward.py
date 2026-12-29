@@ -405,6 +405,10 @@ def test_the_hook_stays_off_where_it_cannot_serve(monkeypatch):
     mgr.while_forward = None
     assert isinstance(pool_midforward_hook(engine, _config(dp=1)), PoolMidForward)
     assert not engine.scheduler.asks_midforward
+    monkeypatch.setenv("ATOM_POOL_MIDFORWARD_HOLD_ASKS", "1")
+    mgr.while_forward = None
+    assert isinstance(pool_midforward_hook(engine, _config(dp=1)), PoolMidForward)
+    assert engine.scheduler.asks_midforward
 
 
 def test_only_the_next_admissions_are_asked_for_again():

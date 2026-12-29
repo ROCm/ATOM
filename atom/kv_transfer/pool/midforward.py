@@ -52,7 +52,8 @@ class PoolMidForward:
         )
         # Under DP a forward or a dummy follows every pass. One engine that has
         # nothing to schedule sends neither, and asks held for it would stay
-        # unanswered for good, with whoever waits for what they bring.
+        # unanswered for good, with whoever waits for what they bring
+        # (ATOM_POOL_MIDFORWARD_HOLD_ASKS holds them there too).
         scheduler.asks_midforward = hold_asks
         self._replied_at = 0.0
         self._last_log = time.monotonic()
@@ -175,7 +176,9 @@ def pool_midforward_hook(engine, config) -> PoolMidForward | None:
     else:
         logger.info("%s: ATOM_POOL_MIDFORWARD: on", engine.label)
         return PoolMidForward(
-            engine, hold_asks=config.parallel_config.data_parallel_size > 1
+            engine,
+            hold_asks=config.parallel_config.data_parallel_size > 1
+            or envs.ATOM_POOL_MIDFORWARD_HOLD_ASKS,
         )
     logger.warning(
         "%s: ATOM_POOL_MIDFORWARD is set but stays off: %s", engine.label, why

@@ -2767,6 +2767,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # between two (`kv_transfer.pool.midforward`). With synchronous asks their
     # RPCs run there too. 0 (default): all of it between two forwards.
     "ATOM_POOL_MIDFORWARD": lambda: _flag_env("ATOM_POOL_MIDFORWARD"),
+    # With ATOM_POOL_MIDFORWARD, one engine without DP: a pass that has other work
+    # leaves the answered asks that need blocks to the forward it sends, as under
+    # DP. 0 (default): only under DP, where a forward or a dummy follows every
+    # pass; one engine's passes take every answer themselves, and a grant evicts
+    # at UMBP between two forwards.
+    "ATOM_POOL_MIDFORWARD_HOLD_ASKS": lambda: _flag_env(
+        "ATOM_POOL_MIDFORWARD_HOLD_ASKS"
+    ),
     # PAGE checkpoint images of a draft window kept as per-request state: the
     # stage holding the ring sums each image's bytes by (region, entry) as it
     # stores it and checks a restore against those sums, counting mismatches
