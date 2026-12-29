@@ -1358,6 +1358,62 @@ def test_a_padded_kda_split_on_the_k31_kernel_gives_forward_impls_rows(monkeypat
     torch.testing.assert_close(split_cache.v_cache, eager_cache.v_cache)
 
 
+def test_a_k31_split_runs_the_recurrence_where_the_kernel_does_not_serve(monkeypatch):
+    """A step with a checkpoint inside its prompt (`kda_tokens`) is no step for
+    the K3.1 kernel: the eager forward runs the recurrence and o_norm, and so
+    does the split's break, with the same rows and checkpoints."""
+    model = _kimi_model()
+    rows, bucket = 5, 8
+    torch.manual_seed(4)
+    hidden = torch.randn(bucket, HIDDEN)
+
+    def metadata():
+        md = _kda_metadata()
+        md.ssm_conv_state_len = 3
+        md.ssm_checkpoints = {
+            "kda_tokens": torch.arange(rows),
+            "rows": torch.tensor([0]),
+            "slots": torch.tensor([3]),
+            "offs": torch.tensor([3]),
+            "is_end": torch.tensor([True]),
+            "runtime": None,
+            "h_rows": torch.tensor([0]),
+        }
+        return md
+
+    writes = []
+    monkeypatch.setattr(
+        model, "write_state_checkpoints", lambda h, *a, **kw: writes.append(h.clone())
+    )
+
+    def layer_of(calls):
+        layer = _on_k31_kernel(_kda_layer(model, calls), model, monkeypatch, calls)
+
+        def prefill_kda(q, k, v, gate, beta, initial, ckpt):
+            n = ckpt["kda_tokens"].numel()
+            cut = (t[:, :n] for t in (q, k, v, gate, beta))
+            out, last = layer._run_kda(*cut, initial, None, True)
+            return out, last, last * 3
+
+        layer._prefill_kda = prefill_kda
+        return layer
+
+    eager_calls, split_calls = [], []
+    layer = layer_of(eager_calls)
+    _kda_step(monkeypatch, model, layer, metadata(), eager_calls)
+    eager = layer._forward_impl(hidden[:rows].clone(), None)
+    layer = layer_of(split_calls)
+    _kda_step(monkeypatch, model, layer, metadata(), split_calls)
+    hidden[rows:] = float("nan")
+    split = layer._forward_prefill_split(hidden, None)
+
+    assert "k31" not in [n for n, _ in eager_calls + split_calls]
+    assert split.shape == (bucket, HIDDEN)
+    torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
+    assert len(writes) == 2
+    torch.testing.assert_close(writes[1], writes[0])
+
+
 def test_the_kda_recordings_dummy_step_touches_no_state(monkeypatch):
     model = _kimi_model()
     calls = []

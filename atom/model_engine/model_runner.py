@@ -53,7 +53,7 @@ from atom.distributed.pp_comm import (
     commit_pp_send_work,
     recv_intermediate_tensors,
 )
-from atom.distributed.pp_ipc import pp_ipc_enabled
+from atom.distributed.pp_ipc import _is_kimi_k3, pp_ipc_enabled
 from atom.distributed.ulysses_sp import (
     get_sp_world_size,
     local_num_kv_heads,
@@ -2056,7 +2056,9 @@ class ModelRunner:
         ``_advance_forward_vars`` / ``_record_forward_vars_event``), bounding
         the CPU's GPU lead to the ring size even when more forwards are in
         flight, or the head runs middle-chunk or DP-sync dummy batches without
-        a GPU sync. ATOM_PP_LAUNCH_LEAD bounds it closer.
+        a GPU sync. ATOM_PP_LAUNCH_LEAD bounds it closer. ATOM_PP_PREFILL_GRAPHS
+        keeps the ring's last slot (a third one at PP2) for the forwards that
+        replay the prefill graphs.
 
         When ``pp_size == 1`` the ring is the single original dict and advance is
         a no-op, so behavior is unchanged.
@@ -2112,7 +2114,8 @@ class ModelRunner:
         lead = envs.ATOM_PP_LAUNCH_LEAD
         self._fv_begun = deque(torch.cuda.Event() for _ in range(lead))
         logger.info(
-            f"forward_vars ring: {pp_size} slots (pipeline parallel)"
+            f"forward_vars ring: {slots} slots (pipeline parallel"
+            + (", the last for the prefill graphs)" if slots > self._fv_turns else ")")
             + (f", at most {lead} forwards launched ahead of the GPU" if lead else "")
         )
 
@@ -5897,6 +5900,14 @@ class ModelRunner:
         """Record the prefill token graphs (`_record_prefill_graphs`) on their
         forward_vars slot, as `capture_cudagraph` does with no decode buckets,
         the same buckets on every stage."""
+        if not (self._pp_ipc and _is_kimi_k3(self.config.hf_config)):
+            # The one setup measured (accuracy and the KV reserve): another model's
+            # builder may record graphs the budget leaves out, and the NCCL boundary
+            # sends a replay's outputs by another path.
+            raise RuntimeError(
+                "ATOM_PP_PREFILL_GRAPHS serves Kimi-K3 over the PP IPC boundary "
+                "(ATOM_PP_IPC_K3=1, one rank a stage) alone"
+            )
         turn = self._fv_idx
         self._fv_idx = self._pp_graph_slot
         self._select_forward_vars()

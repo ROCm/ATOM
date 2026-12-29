@@ -452,7 +452,9 @@ class PPIpcSender(_End):
         """Copy hidden_states/residual (and the relayed aux block) into the
         next stage's ring. No clone: PP runs eager (`_pp_ipc_sender` asserts
         it), so they are this forward's fresh allocations, kept alive for the
-        copy by `record_stream`, and no graph output buffer can overwrite them."""
+        copy by `record_stream`. A prefill graph's replay (ATOM_PP_PREFILL_GRAPHS)
+        hands over copies of its outputs, which the next replay would overwrite
+        in the graph pool (`ModelRunner.run_model`)."""
         self.retired.reap()
         k = self.sent % SLOTS
         if self.sent >= SLOTS:

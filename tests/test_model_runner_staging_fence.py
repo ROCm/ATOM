@@ -305,3 +305,64 @@ def test_a_replaying_pass_stages_into_the_graph_slot_the_rest_in_turn():
     for replays in (False, True, True, False, False, True, False, False):
         advance(runner, replays)
     assert picked == [1, 3, 3, 2, 0, 3, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "tokens, mixed, dummy",
+    [
+        (100, False, False),
+        (512, False, False),
+        (513, False, False),
+        (100, True, False),
+        (100, False, True),
+        (0, False, False),
+    ],
+)
+def test_a_stage_picks_the_graph_slot_on_the_steps_that_replay(tokens, mixed, dummy):
+    """`_replays_pp_prefill_graph` stages a forward in the graphs' slot exactly
+    where `ForwardMode.decide`, given the graphs (`prepare_model` passes
+    enforce_eager off then), replays a prefill bucket: a prefill-only pass that
+    fits one. A mixed step or a dummy one stays in the eager slots."""
+    from unittest import mock
+
+    import numpy as np
+
+    from atom.utils.forward_context import ForwardMode
+    from atom.utils.region_graph import TokenGraph
+
+    buckets = (128, 256, 512)
+    batch = SimpleNamespace(
+        total_seqs_num=1 + mixed,
+        total_seqs_num_prefill=1 if tokens else 0,
+        total_tokens_num=tokens + mixed,
+        total_tokens_num_prefill=tokens,
+        total_tokens_num_decode=int(mixed) if tokens else 1,
+        num_scheduled_tokens=np.ones(1 + mixed, dtype=np.int32),
+        has_prefill=bool(tokens),
+        is_mixed=mixed,
+        is_dummy_run=dummy,
+        final_prefill_requests=lambda: 0,
+    )
+    with mock.patch.object(
+        TokenGraph,
+        "captured_sizes",
+        staticmethod(lambda phase=None: buckets if phase == "prefill" else ()),
+    ):
+        replays = _function("_replays_pp_prefill_graph", TokenGraph=TokenGraph)(
+            SimpleNamespace(_pp_graph_slot=7), batch
+        )
+        mode = ForwardMode.decide(
+            batch=batch,
+            dp_size=1,
+            dp_group=None,
+            enforce_eager=not replays,
+            step_needs_eager=False,
+            capture_sizes=np.asarray([0], dtype=np.int32),
+            is_block_drafter=False,
+            tbo_on=False,
+            local_tbo=(False, False, 0, 0),
+            max_seqlen_q=1,
+            running_tokens_per_dp_rank=np.zeros(1, dtype=np.int32),
+        )
+    assert replays == (tokens in (100, 512) and not mixed and not dummy)
+    assert mode.prefill_token_graph == replays

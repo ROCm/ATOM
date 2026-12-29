@@ -228,6 +228,24 @@ def test_relay_send_is_sized_to_the_forward_rows():
         assert relay._send is None, "pack must hand the buffer over"
 
 
+def test_a_replay_packs_from_its_recordings_capture_buffer():
+    """A prefill token-graph replay runs no hook: the forward that recorded a
+    bucket left its capture buffer (`recorded_forward`), which the replay
+    rewrites in place, and `pack(replayed=True)` hands over a copy of it."""
+    relay, target = _relay([-1, 2, 6], 8, (4, 8), first=False, last=False)
+    _run_target(relay, target, 3, 8)  # the warmup forward before a recording
+    relay.recorded_forward(3, recorded=False)
+    assert relay._send is None
+    _run_target(relay, target, 3, 8)  # the recording
+    recorded = relay._send
+    relay.recorded_forward(3, recorded=True)
+    recorded[:, 16:] = 7.0  # what a replay of the bucket writes there
+    sent = relay.pack(torch.ones(3, 16), 3, replayed=True)
+    torch.testing.assert_close(sent[:, :16], torch.ones(3, 16))
+    torch.testing.assert_close(sent[:, 16:], torch.full((3, 8), 7.0))
+    assert sent.data_ptr() != recorded.data_ptr(), "the next replay rewrites it"
+
+
 @pytest.mark.parametrize("world_size", [1, 2])
 def test_build_takes_the_drafter_class_spec_and_arms_only_under_pp(world_size):
     target = _FakeTarget(8, (0, 4))

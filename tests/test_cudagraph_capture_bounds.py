@@ -374,3 +374,24 @@ def test_the_graph_estimate_adds_the_prefill_token_graphs(
     # TR_HYBRID's is 0), the prefill buckets on top.
     estimate = model_runner.ModelRunner._estimate_cudagraph_overhead(runner)
     assert estimate == (0 if tr_hybrid else int(5 * gib * 0.2)) + gib
+
+
+@pytest.mark.parametrize("pp_graphs", [False, True])
+def test_an_eager_server_reserves_only_a_pipeline_stages_prefill_graphs(
+    monkeypatch, model_runner, pp_graphs
+):
+    """Under --enforce-eager nothing is recorded, but for a pipeline stage's
+    prefill graphs (ATOM_PP_PREFILL_GRAPHS): their reserve alone."""
+    gib = 1 << 30
+    stats = {
+        "allocated_bytes.all.peak": 15 * gib,
+        "allocated_bytes.all.current": 10 * gib,
+    }
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: stats)
+    runner = SimpleNamespace(
+        config=SimpleNamespace(enforce_eager=True),
+        _pp_graph_slot=7 if pp_graphs else None,
+        _prefill_token_graph_overhead=lambda act: act // 5,
+    )
+    estimate = model_runner.ModelRunner._estimate_cudagraph_overhead(runner)
+    assert estimate == (gib if pp_graphs else 0)
