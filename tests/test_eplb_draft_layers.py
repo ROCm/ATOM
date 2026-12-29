@@ -377,13 +377,13 @@ def test_initialize_refuses_slot_order_on_a_moe_method_that_does_not_read_it(
     target = [_target_layer(i) for i in TARGET_IDS]
     for layer in target:
         layer.quant_method = reads
-    target[0].quant_method = types.SimpleNamespace(
+    target[-1].quant_method = types.SimpleNamespace(
         places_experts=True, reads_slot_order=False
     )
     with pytest.raises(RuntimeError, match="slot_order") as refused:
         eplb.initialize_eplb_runtime(_owner(None, target))
-    assert f"[{TARGET_IDS[0]}]" in str(refused.value)
-    target[0].quant_method = reads
+    assert f"[{TARGET_IDS[-1]}]" in str(refused.value)
+    target[-1].quant_method = reads
     assert eplb.initialize_eplb_runtime(_owner(None, target)) is not None
 
 

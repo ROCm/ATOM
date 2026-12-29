@@ -24,7 +24,7 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 |---|---|---|
 | `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
 | `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
-| `slot_order` | `"none"` | The order of each GPU's slots on top of `naive` or `biased`: `none` (the policy's) or `remote_first` (below). `swap` keeps its own order. |
+| `slot_order` | `"none"` | The order of each GPU's slots on top of `naive` or `biased`, MegaMoE only: `none` (the policy's) or `remote_first` (below). Refused with `swap` and on other MoE backends. |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
 | `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
@@ -118,8 +118,8 @@ per-replica load times `GPUs / 2` + the GPUs without a replica, most first. An
 expert on every GPU counts for a half (two GPUs) to a third (many) of its load.
 That a GPU's slot order is worth choosing was first proposed in ROCm/ATOM#4770.
 
-- It wraps `naive` and `biased`: which GPU holds an expert, the replica counts
-  and the routing stay the policy's. The load is the plan's own. Only the
+- It wraps `naive` and `biased`: which GPU holds an expert and its replica
+  counts stay the policy's (a kept layer keeps its live replica map). The load is the plan's own. Only the
   layers EPLB places are ordered. `swap` keeps its own order (a moved layer's
   ranks cold first) and refuses the key. A draft placement
   (`include_draft_layers`) has no replicas, and `naive` already writes it in
@@ -131,8 +131,8 @@ That a GPU's slot order is worth choosing was first proposed in ROCm/ATOM#4770.
   V4.1-Flash (up to 1024 rows a rank) sends every row before the GEMMs start,
   so there is no sender to wait for, and the order can only put a hot expert
   later than the policy did: +1.7% at 512 rows with `biased` and A4W4 (below).
-  Which launches gain is the kernel's to say; ATOM does not decide it per
-  launch. With EP2 the order also makes decode sizes faster.
+  Whether to set it is the deployment's choice; ATOM does not decide it
+  per launch. With EP2 the order also makes decode sizes faster.
 - A layer whose GPUs keep the same experts keeps its live order, so a load
   change moves no expert within a GPU; a layer not yet ordered is ordered
   once, by local copies only (no P2P).

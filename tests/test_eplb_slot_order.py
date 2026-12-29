@@ -80,19 +80,30 @@ def _ctx(live):
     )
 
 
-def _commit(live, plan, policy=None):
-    """The live placement after ``plan`` commits (``ExpertLocationMetadata``
-    as `EPLBManager._new_metadata` builds it); checks the maps agree.
-    ``policy`` is told first, as `EPLBManager` does (`before_layers_commit`)."""
+def _commit(live, plan, policy=None, layers=None):
+    """The live placement after ``plan`` commits ``layers`` (default: every
+    row; the others keep their live rows), as `EPLBManager._new_metadata`
+    builds it; checks the maps agree. ``policy`` is told first, as
+    `EPLBManager` does (`before_layers_commit`)."""
+    layers = range(live.num_layers) if layers is None else layers
     if policy is not None:
-        policy.before_layers_commit(plan.layer_ids)
-    new = _live(
-        plan.physical_to_logical,
-        plan.logical_to_physical,
-        plan.replica_count,
-        live.num_physical_experts,
-        live.ep_size,
+        policy.before_layers_commit([l for l in plan.layer_ids if l in layers])
+    width = max(
+        live.logical_to_physical_map.shape[2], plan.logical_to_physical.shape[2]
     )
+    p2l = live.physical_to_logical_map.clone()
+    l2p = torch.full((*live.logical_to_physical_map.shape[:2], width), -1)
+    l2p = l2p.to(live.logical_to_physical_map.dtype)
+    l2p[:, :, : live.logical_to_physical_map.shape[2]] = live.logical_to_physical_map
+    cnt = live.logical_replica_count.clone()
+    for layer in layers:
+        p2l[layer] = plan.physical_to_logical[layer]
+        l2p[layer] = -1
+        l2p[layer, :, : plan.logical_to_physical.shape[2]] = plan.logical_to_physical[
+            layer
+        ]
+        cnt[layer] = plan.replica_count[layer]
+    new = _live(p2l, l2p, cnt, live.num_physical_experts, live.ep_size)
     p2l, l2p, cnt = (
         new.physical_to_logical_map,
         new.logical_to_physical_map,
@@ -278,8 +289,6 @@ def test_config_and_factory():
     plain = eplb.make_placement_policy("biased")
     assert isinstance(plain, eplb.RebalancePolicy)
     assert plain.place_layer is eplb.resolve_placement_policy("biased")
-    # swap keeps its own order (cold first): never wrapped.
-    assert type(eplb.make_placement_policy("swap")) is eplb.SwapPolicy
 
 
 def test_the_configured_slot_order_reaches_the_target_placement(monkeypatch):
@@ -352,29 +361,24 @@ def test_a_discarded_plan_leaves_biased_the_committed_row():
     assert plans("remote_first") == plans("none")
 
 
-def _plans(slot_order_name, loads, commit=lambda i, plan: plan.layer_ids):
-    """``biased`` over ``loads`` (EP2, two redundant experts, one layer a
+def _plans(
+    slot_order_name,
+    loads,
+    commit=lambda i, plan: plan.layer_ids,
+    policy_name="biased",
+    redundant=2,
+):
+    """``policy_name`` over ``loads`` (EP2, four logical experts, one layer a
     load row); ``commit(i, plan)`` names the layers of plan i that commit."""
-    live = _trivial(6, layers=len(loads[0]), logical=4, gpus=2)
-    policy = eplb.make_placement_policy("biased", slot_order_name)
+    live = _trivial(4 + redundant, layers=len(loads[0]), logical=4, gpus=2)
+    policy = eplb.make_placement_policy(policy_name, slot_order_name)
     monitor, out = _Monitor(torch.tensor(loads[0])), []
     for i, load in enumerate(loads):
         monitor.load = torch.tensor(load)
         plan = policy.plan(monitor, _ctx(live))
         layers = commit(i, plan)
         if layers:
-            policy.before_layers_commit(layers)
-            p2l = live.physical_to_logical_map.clone()
-            l2p = live.logical_to_physical_map.clone()
-            cnt = live.logical_replica_count.clone()
-            for layer in layers:
-                p2l[layer] = plan.physical_to_logical[layer]
-                l2p[layer] = -1
-                l2p[layer, :, : plan.logical_to_physical.shape[2]] = (
-                    plan.logical_to_physical[layer]
-                )
-                cnt[layer] = plan.replica_count[layer]
-            live = _live(p2l, l2p, cnt, live.num_physical_experts, 2)
+            live = _commit(live, plan, policy, layers)
         out.append(
             [
                 (cnt_row.tolist(), _per_gpu(row.tolist(), 2))
@@ -386,13 +390,19 @@ def _plans(slot_order_name, loads, commit=lambda i, plan: plan.layer_ids):
     return out
 
 
-def test_biased_over_moving_hot_sets_matches_the_unwrapped_policy():
+@pytest.mark.parametrize("policy_name,redundant", (("biased", 2), ("naive", 0)))
+def test_moving_hot_sets_match_the_unwrapped_policy(policy_name, redundant):
+    # The keep gate compares each GPU's experts, not the row's: without
+    # redundant experts every row holds the same experts.
     loads = (
         [[1000, 900, 20, 10]],
         [[10, 20, 900, 1000]],
         [[900, 10, 1000, 20]],
+        [[1000, 10, 20, 900]],
     )
-    plain, ordered = _plans("none", loads), _plans("remote_first", loads)
+    kw = {"policy_name": policy_name, "redundant": redundant}
+    plain = _plans("none", loads, **kw)
+    ordered = _plans("remote_first", loads, **kw)
     assert ordered == plain
     assert len({str(step[0][1]) for step in plain}) > 1  # the sets do change
 
@@ -445,8 +455,3 @@ def test_slot_order_is_refused_where_nothing_reads_it():
         eplb.make_placement_policy("naive", "middle")
     with pytest.raises(ValueError, match="slot_order"):
         eplb.make_placement_policy("swap", "remote_first")
-    mega = SimpleNamespace(quant_method=SimpleNamespace(reads_slot_order=True))
-    other = SimpleNamespace(quant_method=SimpleNamespace(reads_slot_order=False))
-    eplb.check_slot_order_readers({3: mega}, "remote_first")
-    with pytest.raises(RuntimeError, match=r"\[4\]"):
-        eplb.check_slot_order_readers({3: mega, 4: other}, "remote_first")

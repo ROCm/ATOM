@@ -431,23 +431,6 @@ class RebalancePolicy(PlacementPolicy):
         )
 
 
-def check_slot_order_readers(layers: dict[int, Any], slot_order: str) -> None:
-    """Refuse ``slot_order`` on placed layers whose MoE method's kernel does
-    not read a GPU's slot order (`FusedMoEMethodBase.reads_slot_order`)."""
-    others = {
-        layer_id: type(layer.quant_method).__name__
-        for layer_id, layer in layers.items()
-        if not layer.quant_method.reads_slot_order
-    }
-    if others:
-        raise RuntimeError(
-            f"eplb slot_order {slot_order!r} orders the slots for a MoE kernel "
-            f"that reads them (MegaMoE); the MoE layers {sorted(others)} run "
-            f"{sorted(set(others.values()))}, which does not. Set slot_order "
-            "to 'none'."
-        )
-
-
 def make_placement_policy(
     name: str | None, slot_order: str = "none"
 ) -> PlacementPolicy:
@@ -2385,8 +2368,6 @@ class EPLBManager:
                     else "Turn EPLB off for this model."
                 )
             )
-        if p is self.target and self.slot_order != "none":
-            check_slot_order_readers(layers, self.slot_order)
         device = first_layer.w13_weight.device
         # Rows of leading dense layers stay zero-load and are never migrated.
         p.initial = {
@@ -2491,6 +2472,21 @@ class EPLBManager:
             )
         self._check_decode_stats_layers(layers)
         self._place(self.target, layers)
+        if self.slot_order != "none":
+            # The order serves a kernel that reads a GPU's slot order
+            # (`reads_slot_order`: MegaMoE); refused on any other method.
+            others = {
+                layer_id: type(layer.quant_method).__name__
+                for layer_id, layer in layers.items()
+                if not layer.quant_method.reads_slot_order
+            }
+            if others:
+                raise RuntimeError(
+                    f"eplb slot_order {self.slot_order!r} orders the slots for "
+                    "a MoE kernel that reads them (MegaMoE); the MoE layers "
+                    f"{sorted(others)} run {sorted(set(others.values()))}, "
+                    "which does not. Set slot_order to 'none'."
+                )
 
         try:
             from aiter.dist.parallel_state import get_ep_group

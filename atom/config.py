@@ -1979,8 +1979,9 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
-    # The order of each GPU's slots, on top of `naive` or `biased` (which GPU
-    # holds an expert and its replicas do not change; `swap` keeps its own):
+    # The order of each GPU's slots, on top of `naive` or `biased`, MegaMoE
+    # only; refused with `swap` and on other MoE backends (which GPU holds an
+    # expert and its replica counts do not change):
     #   "none"       -> the policy's own order
     #   "remote_first" -> by load, most first, an expert whose rows its own GPU
     #                     sends counted for less, for MegaMoE's large-input

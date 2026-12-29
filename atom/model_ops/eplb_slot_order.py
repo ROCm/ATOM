@@ -24,14 +24,14 @@ Without replicas that is the per-replica load, the order `naive` writes. That a
 GPU's slot order is worth choosing for this kernel is from ROCm/ATOM#4770.
 
 Only a MoE method whose kernel reads the order takes it
-(`FusedMoEMethodBase.reads_slot_order`); EPLB refuses the key elsewhere. Which
-launches gain is the deployment's choice (see docs/eplb_guide.md): an EP8
+(`FusedMoEMethodBase.reads_slot_order`); EPLB refuses the key elsewhere.
+Whether to set it is the deployment's choice (see docs/eplb_guide.md): an EP8
 decode instance, whose rows are all sent before the GEMMs start, keeps
 ``"none"``.
 
 `SlotOrderPolicy` wraps `naive` or `biased` (`swap` keeps its own order, cold
-first). Which GPU holds an expert, the replica counts and the routing stay the
-policy's. A layer whose GPUs keep the same experts keeps its live order, so a
+first). Which GPU holds an expert and its replica counts stay the
+policy's; a kept layer keeps its live replica map. A layer whose GPUs keep the same experts keeps its live order, so a
 load wiggle never moves an expert within a GPU.
 """
 
@@ -63,11 +63,10 @@ def remote_first_order(
     ``replica_count`` the experts' load and replica counts. A GPU sends an
     expert's rows to its own replica if it holds one, else spread over all of
     them. Returns ``order``: slot ``order[i]`` goes to slot i."""
-    per_gpu = num_local_physical_experts
-    num_gpus = len(physical_to_logical) // per_gpu
+    num_gpus = len(physical_to_logical) // num_local_physical_experts
     holders: dict[int, set[int]] = {}  # expert -> the GPUs holding a replica
     for slot, expert in enumerate(physical_to_logical):
-        holders.setdefault(expert, set()).add(slot // per_gpu)
+        holders.setdefault(expert, set()).add(slot // num_local_physical_experts)
 
     def key(slot: int) -> tuple[float, float]:
         expert = physical_to_logical[slot]
@@ -76,13 +75,20 @@ def remote_first_order(
         return -replica_load * (num_gpus + 2 * senders), -replica_load
 
     order: list[int] = []
-    for start in range(0, len(physical_to_logical), per_gpu):
-        order += sorted(range(start, start + per_gpu), key=key)
+    for start in range(0, len(physical_to_logical), num_local_physical_experts):
+        order += sorted(range(start, start + num_local_physical_experts), key=key)
     return order
 
 
-def _gpu_sets(row: list[int], per_gpu: int) -> list[list[int]]:
-    return [sorted(row[g : g + per_gpu]) for g in range(0, len(row), per_gpu)]
+def _gpu_sets(
+    physical_to_logical: list[int], num_local_physical_experts: int
+) -> list[list[int]]:
+    """Each GPU's experts, sorted."""
+    n = num_local_physical_experts
+    return [
+        sorted(physical_to_logical[g : g + n])
+        for g in range(0, len(physical_to_logical), n)
+    ]
 
 
 class SlotOrderPolicy(PlacementPolicy):
@@ -128,7 +134,7 @@ class SlotOrderPolicy(PlacementPolicy):
         # A plan before this one either committed or was discarded.
         self._pending.clear()
         live_p2l = live.physical_to_logical_map
-        per_gpu = int(live.num_local_physical_experts)
+        num_local = int(live.num_local_physical_experts)
         live_rows = live_p2l.tolist()
         view = torch.tensor(
             [self._policy_row(i, row) for i, row in enumerate(live_rows)],
@@ -144,8 +150,8 @@ class SlotOrderPolicy(PlacementPolicy):
         if plan is None:
             return None
         new_rows = plan.physical_to_logical.tolist()
-        load = plan.logical_load.to(torch.float64).cpu().tolist()
-        count = plan.replica_count.tolist()
+        logical_load = plan.logical_load.to(torch.float64).cpu().tolist()
+        replica_count = plan.replica_count.tolist()
         orders: dict[int, list[int]] = {}
         kept: list[int] = []
         # Only the layers EPLB places: the maps also have rows for the others
@@ -153,9 +159,9 @@ class SlotOrderPolicy(PlacementPolicy):
         for layer in sorted(ctx.moe_layers):
             policy_row, live_row = new_rows[layer], live_rows[layer]
             ordered_row, _ = self._ordered.get(layer, (None, None))
-            if ordered_row == live_row and _gpu_sets(policy_row, per_gpu) == _gpu_sets(
-                live_row, per_gpu
-            ):
+            if ordered_row == live_row and _gpu_sets(
+                policy_row, num_local
+            ) == _gpu_sets(live_row, num_local):
                 # The same experts a GPU, already ordered: no expert moves. The
                 # live row stays ours; the policy's own row is this plan's,
                 # which `_policy_row` hands it next time.
@@ -163,7 +169,9 @@ class SlotOrderPolicy(PlacementPolicy):
                 new_rows[layer] = live_row
                 kept.append(layer)
                 continue
-            order = remote_first_order(policy_row, load[layer], count[layer], per_gpu)
+            order = remote_first_order(
+                policy_row, logical_load[layer], replica_count[layer], num_local
+            )
             row = [policy_row[slot] for slot in order]
             self._pending[layer] = (row, policy_row)
             new_rows[layer] = row
@@ -183,14 +191,15 @@ class SlotOrderPolicy(PlacementPolicy):
     def _maps(
         plan: PlacementPlan,
         live: Any,
-        rows: list[list[int]],
+        physical_to_logical: list[list[int]],
         orders: dict[int, list[int]],
         kept: list[int],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The plan's maps with ``rows``: an ordered layer's replica map with
-        each slot renumbered, a kept one's live; padded to the live width."""
+        """The plan's maps with rows ``physical_to_logical``: an ordered
+        layer's replica map with each slot renumbered, a kept one's live;
+        padded to the live width."""
         dev = plan.physical_to_logical.device
-        p2l = torch.tensor(rows, dtype=torch.int32, device=dev)
+        p2l = torch.tensor(physical_to_logical, dtype=torch.int32, device=dev)
         width = int(live.logical_to_physical_map.shape[-1])
         src = plan.logical_to_physical.to(torch.int64)
         l2p = torch.full(
