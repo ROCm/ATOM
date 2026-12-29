@@ -78,9 +78,15 @@ def _norm_rope(e, gain, cos, sin, eps, in_rope, half_lanes):
     return [_f2bf2(y[2 * c], y[2 * c + 1]) for c in range(4)]
 
 
+def _codes(op):
+    """The dword of a conversion, whose binding gives the op or its result."""
+    return fx.Int32(getattr(op, "result", op))
+
+
 def _nvfp4(v, sign_of_scaled):
     """A lane's eight values (bf16-rounded) as E2M1 codes, ``v[0]`` in the lowest nibble, and the E4M3 scale byte
-    of their group (lanes l and l ^ 1)."""
+    of their group (lanes l and l ^ 1). The conversion rounds to the nearest E2M1 value, ties to the even code, and
+    saturates at 6."""
     amax = fx.math.absf(v[0])
     for i in range(1, 8):
         amax = amax.maximumf(fx.math.absf(v[i]))
@@ -88,26 +94,19 @@ def _nvfp4(v, sign_of_scaled):
     byte = _e4m3_byte((amax / fx.Float32(6.0)).minimumf(fx.Float32(448.0)))
     scale = _e4m3_value(byte)
     inv = (scale > fx.Float32(0.0)).select(fx.Float32(1.0) / scale, fx.Float32(0.0))
-    codes = fx.Int32(0)
+    y = []
     for i in range(8):
-        y = v[i] * inv
-        a = fx.math.absf(y)
-        code = fx.Int32(0)
-        # the E2M1 grid 0, .5, 1, 1.5, 2, 3, 4, 6: ties to the even code
-        for thr, tie_up in (
-            (0.25, False),
-            (0.75, True),
-            (1.25, False),
-            (1.75, True),
-            (2.5, False),
-            (3.5, True),
-            (5.0, False),
-        ):
-            hit = (a >= fx.Float32(thr)) if tie_up else (a > fx.Float32(thr))
-            code = code + hit.select(fx.Int32(1), fx.Int32(0))
-        neg = sign_of_scaled.select(y < fx.Float32(0.0), v[i] < fx.Float32(0.0))
-        code = code | neg.select(fx.Int32(8), fx.Int32(0))
-        codes = codes | (code << fx.Int32(4 * i))
+        # The conversion below keeps a zero's sign; aiter sets it for x < 0 only
+        # (+ 0.0 clears it), whatever x * inv is, or for x * inv < 0.
+        scaled = (v[i] + fx.Float32(0.0)) * inv
+        y.append(sign_of_scaled.select(scaled + fx.Float32(0.0), scaled))
+    codes = _codes(
+        fx.rocdl.cvt_scalef32_pk8_fp4_f32(
+            T.i32,
+            fx.as_ir_value(Vec.from_elements(y, fx.Float32)),
+            fx.as_ir_value(fx.Float32(1.0)),
+        )
+    )
     return codes, byte
 
 
