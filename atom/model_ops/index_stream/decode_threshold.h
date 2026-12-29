@@ -13,23 +13,16 @@
 #define THRESHOLD_ __device__ __forceinline__
 #endif
 #ifndef RATE
-#define RATE 128      // one key in RATE is sampled
-#endif
-#ifndef WANT
-#define WANT 40       // the threshold is the WANT-th best of 128 values, the best of the sample's keys 128 k + i each: the 48th best of the sample or so
-#endif
-#ifndef LONG
-#define LONG 262144   // keys from which one in 2 RATE is
-#endif
-#ifndef WANT_LONG
-#define WANT_LONG 22
+#define RATE 128      // one key in RATE is sampled, of a request of more than 2,048 RATE keys fewer
 #endif
 constexpr float SLACK = 1e-6f;  // how far the scan's sum of a key may lie from the sample's, in the row's largest: farther were 5 of 28 M pairs of real rows and keys, all below it
 constexpr int KEPT = 5760;      // keys a row with a crowded threshold should list, about as many as any other
-// The sample of a request whose rows all see `keys` keys: one in `rate`, `m` in all. The threshold is the `want`-th best of 128 values, the best of the sample's keys 128 k + i each: the 48th best
-// of a sample of one in 128 or so, the 24th of one in 256, which is some 6,000 keys either way.
+// The sample of a request whose rows all see `keys` keys: one in `rate`, `m` in all, no more than 64 waves score in a tile of 32 each, or in two from 2^19 keys on. The threshold is the `want`-th best
+// of 128 values, the best of the sample's keys 128 k + i each, which some 6,000 keys reach. Fewer than 2,048 or more than 14,336 do in one row of 10^8 at one key in 128, of 10^5 at one in 256.
 struct Sample { int rate, m, want; };
-THRESHOLD_ Sample sample_of(int keys) { const bool lng = keys > LONG; const int rate = lng ? 2 * RATE : RATE; return {rate, keys > 0 ? keys / rate : 0, lng ? WANT_LONG : WANT}; }
+THRESHOLD_ Sample sample_of(int keys) {
+  const uint32_t n = keys > 0 ? keys & 0xffffff : 0, r = n > 1u << 19 ? (n + 4095) >> 12 : (n + 2047) >> 11, rate = (r > RATE ? r : RATE) & 0xffff; return {(int)rate, (int)(n / rate), (int)(7 + 4224 / rate)};
+}
 // The key that is sample s: from every `rate` keys the one at a place that wanders from one stretch to the next, so that no period of the text can hide.
 THRESHOLD_ uint32_t sampled_key(uint32_t s, int rate) { return s * rate + ((s * 0x9E3779B1u >> 24) * rate >> 8); }
 // Where it goes: number k = s % 128 ^ (a mask of its block of 128) of the 128 values the scan compares. Samples close together stay apart and those of a period of 16K keys do not meet.
