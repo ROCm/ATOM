@@ -83,6 +83,11 @@ class DSV4CopyPlan:
     required_buffer_bytes: int
 
 
+# Int64 IDs a prepared group's start is a multiple of in the upload: 16 bytes,
+# the pointer alignment Triton specializes a launch on.
+_PREPARED_ID_GROUP_ALIGN = 2
+
+
 @dataclass(frozen=True)
 class _PreparedBlockIdGroups:
     """Caller-retained PAGE plans and one ID upload for a single pack stream."""
@@ -90,6 +95,7 @@ class _PreparedBlockIdGroups:
     _codec: DSV4PageSlotCodec
     _stream: torch.cuda.Stream
     _plans: tuple[DSV4CopyPlan, ...]
+    # Where each group's IDs start in the upload, then the upload's length.
     _offsets: tuple[int, ...]
     _device_ids: torch.Tensor | None
     _region_plan: object | None
@@ -660,12 +666,19 @@ class DSV4PageSlotCodec:
         if triton_page_slot is None:
             raise RuntimeError("DSV4 PAGE/SLOT Triton staging is unavailable")
 
+        # Each group's IDs start on a 16-byte boundary (the padding is never
+        # read): Triton specializes a launch on its pointers' 16-byte alignment,
+        # so a group behind one of odd length would build a second kernel variant
+        # at its first launch, on a load or save thread while serving.
         ids: list[int] = []
-        offsets = [0]
+        offsets = []
         for plan in plans:
-            if plan.sections:
-                ids.extend(plan.sections[0].item_ids)
+            group_ids = plan.sections[0].item_ids if plan.sections else ()
+            if group_ids:
+                ids.extend([0] * (-len(ids) % _PREPARED_ID_GROUP_ALIGN))
             offsets.append(len(ids))
+            ids.extend(group_ids)
+        offsets.append(len(ids))
         device_ids = None
         region_plan = None
         if ids:
@@ -752,7 +765,7 @@ class DSV4PageSlotCodec:
                 stream=stream,
                 **stride_kwargs,
                 prepared_item_ids=ids[
-                    owner._offsets[index] : owner._offsets[index + 1]
+                    owner._offsets[index] : owner._offsets[index] + len(item_ids)
                 ],
             )
 
