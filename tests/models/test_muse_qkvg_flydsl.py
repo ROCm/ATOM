@@ -22,10 +22,10 @@ N, K = 4608, 8192
 def stack():
     with atom_without_aiter() as load:
         yield {
-            "muse_qkvg_flydsl": load("atom.models.muse_qkvg_flydsl"),
-            "muse_qkvg": load("atom.models.muse_qkvg"),
-            "muse_fixed_fp8": load("atom.models.muse_fixed_fp8"),
-            "muse_spark": load("atom.models.muse_spark"),
+            "muse_qkvg_flydsl": load("atom.models.muse_spark.qkvg_flydsl"),
+            "muse_qkvg": load("atom.models.muse_spark.qkvg"),
+            "muse_fixed_fp8": load("atom.models.muse_spark.fixed_fp8"),
+            "muse_spark": load("atom.models.muse_spark.model"),
         }
 
 
