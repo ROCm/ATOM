@@ -83,10 +83,11 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         self._has_fabric_slots: bool = False
         self._page_sessions: dict[EngineId, tuple[Any, list[_Region], list[int]]] = {}
         # Peers refused at handshake time (mismatched layout, RDMA peer,
-        # cross-vPOD) mapped to ``(reason, expires_at)`` so consecutive
-        # requests refuse immediately without re-handshaking while restarted
-        # peers recover once the cooldown expires.
-        self._incompatible_peers: dict[EngineId, tuple[str, float]] = {}
+        # cross-vPOD) mapped to ``(server_id, reason, expires_at)`` so consecutive
+        # requests of that server refuse immediately without re-handshaking. One
+        # that restarted on the same address is another server; a peer of an older
+        # version names none and recovers once the cooldown expires.
+        self._incompatible_peers: dict[EngineId, tuple[str, str, float]] = {}
         self._transfer_stats: bool = envs.ATOM_MORIIO_TRANSFER_STATS
         # ATOM_MORIIO_VERIFY on the consumer: each pushed request's destination
         # (blocks, slot), and the producer's source PAGE + SLOT digests.
@@ -390,19 +391,17 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             self._get_or_build_page_session(expected_engine_id)
         except BaseException as exc:
             with self._handshake_lock:
+                peer = self.remote_moriio_metadata.pop(expected_engine_id, None)
                 if isinstance(exc, (ValueError, RuntimeError)):
                     self._incompatible_peers[expected_engine_id] = (
+                        peer.server_id if peer is not None else "",
                         str(exc),
                         time.monotonic() + self._handshake_timeout_s,
                     )
-                self.remote_moriio_metadata.pop(expected_engine_id, None)
                 self.layer_name_to_remote_kv_cache_metadata.pop(
                     expected_engine_id, None
                 )
             raise
-        with self._handshake_lock:
-            # Of a consumer that ran there before this one.
-            self._incompatible_peers.pop(expected_engine_id, None)
         return agents
 
     def _write_target_ready(self, request: dict[str, Any]) -> bool | None:
@@ -413,14 +412,15 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         with self._handshake_lock:
             now = time.monotonic()
             expired = [
-                eid for eid, (_, exp) in self._incompatible_peers.items() if exp <= now
+                eid for eid, (*_, exp) in self._incompatible_peers.items() if exp <= now
             ]
             for eid in expired:
                 self._incompatible_peers.pop(eid, None)
             if engine_id not in self._write_handshakes:
                 entry = self._incompatible_peers.get(engine_id)
-                if entry is not None:
-                    reason = entry[0]
+                asked_by = request.get("decode_server_id", "")
+                if entry is not None and entry[0] == asked_by:
+                    reason = entry[1]
             if reason is None:
                 return super()._write_target_ready(request)
         logger.error(

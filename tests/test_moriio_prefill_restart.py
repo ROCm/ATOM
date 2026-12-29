@@ -250,7 +250,10 @@ class Decodes:
     @staticmethod
     def submit(fn, *args):
         future = Future()
-        future.set_result(fn(*args))
+        try:
+            future.set_result(fn(*args))
+        except ValueError as exc:
+            future.set_exception(exc)
         return future
 
     def of_older_version(self, name):
@@ -327,13 +330,24 @@ def test_a_handshake_begun_for_a_decode_that_is_gone_is_made_again(worker, ended
         begun.set_exception(TimeoutError("no reply"))
     else:
         page_session.side_effect = ValueError("no PAGE layout")
-        with pytest.raises(ValueError) as failed:
-            pd.handshake(None, None, None, peer, 0)
-        begun.set_exception(failed.value)
+        failed = pd.submit(pd.handshake, None, None, None, peer, 0)
+        begun.set_exception(failed.exception())
         page_session.side_effect = None
     pd.p_rank._handshake_executor = SimpleNamespace(submit=pd.submit)
     pd.running = "second"
     assert pd.pushed_for("second") and pd.pushed_for("second")
+
+
+def test_a_decode_is_not_refused_for_an_incompatible_one_before_it(worker):
+    pd = Decodes(worker, MoRIIOFabricConnector)
+    page_session = pd.p_rank._get_or_build_page_session = mock.MagicMock()
+    page_session.side_effect = ValueError("no PAGE layout")
+    assert not pd.pushed_for("first") and not pd.pushed_for("first")
+    assert pd.handshakes == ["first"]
+    page_session.side_effect = None
+    pd.running = "second"
+    assert pd.pushed_for("second") and pd.pushed_for("second")
+    assert pd.handshakes == ["first", "second"]
 
 
 def test_a_handshake_that_ends_as_the_next_decode_asks_is_not_its_own(worker):

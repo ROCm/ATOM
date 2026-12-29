@@ -302,8 +302,8 @@ producer (`MoRIIOFabricConnector._execute_handshake`) validates the peer's
 descriptor, vPOD, and PAGE/SLOT layout on first contact and caches an
 incompatible or RDMA peer for `ATOM_MORIIO_HANDSHAKE_TIMEOUT_S` (default 300 s)
 so consecutive requests refuse without re-handshaking before anything is
-written, while a peer restarted with a fixed config on the same host:port can
-recover once the window expires. An RDMA producer facing a fabric consumer
+written, while a peer restarted with a fixed config on the same host:port is
+shaken hands with again at its first request. An RDMA producer facing a fabric consumer
 still handshakes, fails the write with a `ValueError` on missing RDMA
 descriptors, forgets the peer, and retries on subsequent requests.
 
