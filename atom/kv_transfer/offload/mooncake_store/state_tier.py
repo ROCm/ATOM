@@ -13,6 +13,7 @@ Store's own (`StoreStateCodec`)."""
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import queue
@@ -258,6 +259,12 @@ class StoreImageProbe:
         # Retired images (`SupersededImages.retired`): never asked, so a
         # lookup neither renews their lease nor finds them again.
         self.skip: Mapping[int, None] = {}
+
+    def snapshot(self) -> StoreImageProbe:
+        """This probe as it stands, for a lookup in another process."""
+        probe = copy.copy(self)
+        probe.skip = dict.fromkeys(tuple(self.skip))
+        return probe
 
     def keys(self, seq) -> tuple[list[int], list[str]]:
         """The candidate boundaries' prefix hashes, and their keys hash by hash."""

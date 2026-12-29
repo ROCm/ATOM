@@ -2012,6 +2012,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),
+    # Opt-in (default off). Mooncake Store only: the scheduler's lookups run in
+    # a process of their own, off the engine's GIL.
+    "ATOM_STORE_LOOKUP_PROCESS": lambda: _flag_env("ATOM_STORE_LOOKUP_PROCESS"),
     # Opt-in (default off). Mooncake Store only: lookups lease no chunk past
     # the hit, and remove the rank objects past a hit some rank truncated.
     # Needs the batch_probe_key and batch_remove bindings.

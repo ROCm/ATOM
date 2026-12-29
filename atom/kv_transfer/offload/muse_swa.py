@@ -836,6 +836,8 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
     """`MooncakeStoreOffloadScheduler` that arranges the SWA tail (saves, loads, the joint boundary) when the hybrid KV layout is on."""
 
     _step_meta_type = MuseSwaOffloadMetadata
+    # its tail probe reads this scheduler's own tail index
+    supports_lookup_process = False
     # tails read out of window images (`bind_block_manager` turns it on with the checkpoint); a scheduler built by hand has none
     _swa_image = False
     _swa_wants: Mapping[int, _TailWant] = MappingProxyType({})

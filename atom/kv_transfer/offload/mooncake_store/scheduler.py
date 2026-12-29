@@ -763,6 +763,9 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     supports_early_load = True
     # Whether a load may park on its lease renewal (`ATOM_STORE_ASYNC_RENEW`).
     supports_async_renew = True
+    # Whether what its lookups ask for can be sent to another process
+    # (`ATOM_STORE_LOOKUP_PROCESS`).
+    supports_lookup_process = True
 
     def __init__(self, config: Any) -> None:
         kvc = getattr(config, "kv_transfer_config", {}) or {}
@@ -787,7 +790,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             namespace=namespace,
             world=world,
             lookup_client=AsyncStoreLookup(
-                _StoreLookup(
+                self._lookup_class(config)(
                     cfg, namespace=namespace, world=world, chunk_tokens=cfg.chunk_tokens
                 )
             ),
@@ -807,6 +810,26 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         self.lowers_hbm_hit_to_chunk = KVConnectorFactory.lowers_hbm_hit_to_chunk(
             "mooncake_store"
         )
+
+    def _lookup_class(self, config: Any) -> type[_StoreLookup]:
+        # Every PP stage builds a scheduler; only the head's looks anything up.
+        if (
+            not envs.ATOM_STORE_LOOKUP_PROCESS
+            or config.parallel_config.pipeline_parallel_rank
+        ):
+            return _StoreLookup
+        if not self.supports_lookup_process:
+            logger.warning(
+                "%s: ATOM_STORE_LOOKUP_PROCESS is off, lookups run in the "
+                "engine's process",
+                self.LABEL,
+            )
+            return _StoreLookup
+        from atom.kv_transfer.offload.mooncake_store.lookup_process import (
+            ProcessStoreLookup,
+        )
+
+        return ProcessStoreLookup
 
     def offer_lookups(self, seqs):
         # Called on arrival after tokenization, before admission/prefill.
