@@ -958,6 +958,9 @@ class MiniMaxM3MoE(nn.Module):
         # fewest rows it defers at (None: the kernel module's TAIL_NORM_MIN_ROWS)
         self._ep_tail_next = False
         self._ep_tail_min_rows: int | None = None
+        # ATOM_MINIMAX_M3_NORM_FP4_ROWS: the post-attention norm writes the routed
+        # experts' MXFP4 rows (mono/gfx1250/gemma_norm.py); set by the model
+        self._norm_fp4_rows = False
         # ATOM_MINIMAX_M3_MOE_ROUTED_FIRST: the router launches before the shared
         # MLP's kernels (dual stream + glue epilogue + fused router only).
         self._routed_first = bool(
@@ -1359,10 +1362,21 @@ class MiniMaxM3MoE(nn.Module):
 
     def _route_and_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The routed experts' TP-partial output, before the routed scale."""
-        if self._front_fusion:
-            return self.experts.forward_fused_router(hidden_states, self.gate.weight)
-        router_logits = self.gate(hidden_states)
-        return self.experts(hidden_states=hidden_states, router_logits=router_logits)
+        # the MXFP4 rows this layer's post-attention norm wrote, where it does
+        rows = (
+            gemma_norm.fp4_rows_for(hidden_states)
+            if self._norm_fp4_rows
+            else contextlib.nullcontext()
+        )
+        with rows:
+            if self._front_fusion:
+                return self.experts.forward_fused_router(
+                    hidden_states, self.gate.weight
+                )
+            router_logits = self.gate(hidden_states)
+            return self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
 
     def _defer_tail_now(self, hidden_states: torch.Tensor) -> bool:
         """Whether this call's routed tail may go to the next all-reduce: the flag,
@@ -3477,6 +3491,7 @@ class MiniMaxM3Model(nn.Module):
         if tp1_prefill.model_enabled(atom_config, config.hidden_size):
             self._enable_tp1(f"{prefix}.layers")
         self._bind_ep_tail_norm()
+        self._bind_norm_fp4_rows()
 
         # aiter's chain row predicate, bound by `post_load` when a layer enabled the
         # QKV chain; None: no step asks the chain anything (`runs_eager`)
@@ -3534,6 +3549,30 @@ class MiniMaxM3Model(nn.Module):
                     layer._tap_buf = buf
                     layer._tap_idx = lid
                     _TAP_LAYERS[lid] = weakref.ref(layer)
+
+    def _bind_norm_fp4_rows(self) -> None:
+        """ATOM_MINIMAX_M3_NORM_FP4_ROWS: MoE layers whose post-attention norm is the
+        one-kernel one (ATOM_MINIMAX_M3_FLY_NORM) and whose routed experts are MXFP4
+        on one rank: that norm also writes the rows the experts read."""
+        layers = 0
+        if (
+            envs.ATOM_MINIMAX_M3_NORM_FP4_ROWS
+            and get_tensor_model_parallel_world_size() == 1
+        ):
+            for idx in range(self.start_layer, self.end_layer):
+                layer = self.layers[idx]
+                if not (
+                    isinstance(layer, MiniMaxM3DecoderLayer)
+                    and layer.is_moe_layer
+                    and layer.fly_norm
+                ):
+                    continue
+                moe = layer.block_sparse_moe
+                if moe._glue_epilogue is None or getattr(moe.experts, "use_ep", False):
+                    continue
+                moe._norm_fp4_rows = True
+                layers += 1
+        gemma_norm.enable_fp4_rows(layers > 0)
 
     def _bind_ep_tail_norm(self) -> None:
         """ATOM_MINIMAX_M3_EP_TAIL_NORM: pair every EP MoE layer whose combine tail

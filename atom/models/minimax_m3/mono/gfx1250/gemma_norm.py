@@ -13,6 +13,8 @@ and differs from the compiled one in rare last bits; these always write what the
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 
 from atom.utils.custom_register import direct_register_custom_op
@@ -23,6 +25,36 @@ HIDDEN = 6144
 MAX_ROWS = 65536
 
 _RUNS: dict = {}
+
+#: ATOM_MINIMAX_M3_NORM_FP4_ROWS: the fewest rows of a step whose MoE norm writes the experts' MXFP4 rows. aiter's
+#: tables quantize in a launch of its own from the 16384-token bucket on (past 8192 tokens), and in the scatter below.
+FP4_MIN_ROWS = 8193
+#: rows of a step -> False once a MoE call of that many rows did not take them
+_FP4_TAKEN: dict[int, bool] = {}
+#: the last norm's (normalised row, E2M1 payload, E8M0 scale) until the MoE layer behind it takes them; the row
+#: is held, so its storage names no other tensor meanwhile
+_FP4_ROWS: list = [None]
+_FP4 = {"on": False}
+
+
+def enable_fp4_rows(on: bool) -> None:
+    """Whether the model's MoE norms write MXFP4 rows at all (set when the model is built)."""
+    _FP4["on"] = bool(on)
+
+
+@contextlib.contextmanager
+def fp4_rows_for(hidden_states: torch.Tensor):
+    """Around the routed MoE call that reads ``hidden_states``: hands aiter the MXFP4 rows its norm wrote."""
+    held, _FP4_ROWS[0] = _FP4_ROWS[0], None
+    if held is None or held[0].data_ptr() != hidden_states.data_ptr():
+        yield
+        return
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import moe_quantized_input
+
+    with moe_quantized_input(hidden_states, held[1], held[2]) as rows:
+        yield
+    if not rows.consumed:
+        _FP4_TAKEN[hidden_states.shape[0]] = False
 
 
 def served(weight: torch.Tensor) -> bool:
@@ -43,34 +75,35 @@ def served(weight: torch.Tensor) -> bool:
     )
 
 
-def _launch(x, residual, weight, eps, q, qs, res_out, normed=None) -> None:
+def _launch(x, residual, weight, eps, q, qs, res_out, normed=None, fp4=None) -> None:
     """The norm of the rows ``x + residual`` into the given outputs: aiter's with ``normed`` (bf16 rows out),
-    the Triton one's without."""
+    the Triton one's without. ``fp4``: (E2M1, E8M0) rows out too."""
     from .kernels.gemma_norm import MAX_BLOCKS, make_gemma_norm
 
     if x.shape[1] != HIDDEN:
         raise ValueError(f"the norm kernels take {HIDDEN} columns, not {x.shape[1]}")
-    key = (x.device.index, normed is not None)
+    key = (x.device.index, normed is not None, fp4 is not None)
     run = _RUNS.get(key)
     if run is None:
         run = _RUNS[key] = make_gemma_norm(
-            max_rows=MAX_ROWS, write_bf16=normed is not None
+            max_rows=MAX_ROWS, write_bf16=normed is not None, write_fp4=fp4 is not None
         )
 
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
-    rowwise = (x, residual), (res_out, q, qs, q if normed is None else normed)
+    optional = (normed, *(fp4 or (None, None)))
+    outputs = (res_out, q, qs, *(q if t is None else t for t in optional))
     for at in range(0, x.shape[0], MAX_ROWS):
         rows = min(x.shape[0] - at, MAX_ROWS)
-        inputs, outputs = ([t[at:].data_ptr() for t in ts] for ts in rowwise)
         _run_compiled(
             run,
-            *inputs,
+            x[at:].data_ptr(),
+            residual[at:].data_ptr(),
             weight.data_ptr(),
-            *outputs,
+            *(t[at:].data_ptr() for t in outputs),
             rows,
-            min(rows, MAX_BLOCKS),
+            min(rows, MAX_BLOCKS[normed is not None]),
             HIDDEN,
             float(eps),
             float(eps),
@@ -104,14 +137,10 @@ def minimax_m3_norm_mxfp8(
     """Residual add + Gemma RMSNorm + group-32 MXFP8: (E4M3, E8M0 scale, residual), the bytes of a compiled
     ``gemma_rmsnorm_mxfp8``. The QKV projection's input, and a dense layer's gate/up's.
     """
+    x, res = _rows(hidden_states), _rows(residual)
     outs = _outputs(hidden_states)
-    _launch(
-        _rows(hidden_states),
-        _rows(residual),
-        weight,
-        eps,
-        *(t.view(-1, t.shape[-1]) for t in outs),
-    )
+    flat = [t.view(-1, t.shape[-1]) for t in outs]
+    _launch(x, res, weight, eps, *flat)
     return outs
 
 
@@ -123,17 +152,20 @@ def minimax_m3_norm_bf16_mxfp8(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """The same with the normalised row too: (E4M3, E8M0 scale, bf16 row, residual), the bytes of aiter's
     ``fused_qk_rmsnorm_group_quant``. A MoE layer's post-attention norm: MXFP8 for the shared expert, bf16 for the
-    router and the routed ones.
+    router and the routed ones (ATOM_MINIMAX_M3_NORM_FP4_ROWS: the routed ones' MXFP4 rows as well).
     """
+    x, res = _rows(hidden_states), _rows(residual)
     q, qs, res_out = _outputs(hidden_states)
     normed = torch.empty_like(res_out)
-    _launch(
-        _rows(hidden_states),
-        _rows(residual),
-        weight,
-        eps,
-        *(t.view(-1, t.shape[-1]) for t in (q, qs, res_out, normed)),
-    )
+    rows, fp4 = x.shape[0], None
+    if _FP4["on"] and rows >= FP4_MIN_ROWS and _FP4_TAKEN.get(rows, True):
+        fp4 = tuple(
+            torch.empty((rows, HIDDEN // by), dtype=torch.uint8, device=x.device)
+            for by in (2, 32)
+        )
+    flat = [t.view(-1, t.shape[-1]) for t in (q, qs, res_out, normed)]
+    _launch(x, res, weight, eps, *flat, fp4)
+    _FP4_ROWS[0] = None if fp4 is None else (normed, *fp4)
     return q, qs, normed, res_out
 
 

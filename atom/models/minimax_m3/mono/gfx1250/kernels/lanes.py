@@ -69,3 +69,46 @@ def _fabs(v):
 
 def _fmax(a, b):
     return (a < b).select(b, a)
+
+
+def _amax8(packed):
+    """The largest magnitude of eight packed bf16 (four dwords) as its bf16 bits: without the sign they order as
+    integers do."""
+    a = Vec.from_elements([w & fx.Int32(0x7FFF7FFF) for w in packed], fx.Int32)
+    a = Vec(a.bitcast(fx.Int16))
+    m = Vec.from_elements([a[0], a[1]], fx.Int16)
+    for c in range(1, 4):
+        m = fx.max(m, Vec.from_elements([a[2 * c], a[2 * c + 1]], fx.Int16))
+    w = Vec(m.bitcast(fx.Int32))[0]
+    return fx.max(w & fx.Int32(0xFFFF), w >> fx.Int32(16))
+
+
+def _mxfp8(packed):
+    """Eight bf16 (four dwords) of a lane as group-32 MXFP8, the group four consecutive lanes: (two dwords of E4M3,
+    the group's E8M0 code). gfx1250's scaled convert divides by the group scale and rounds to nearest even; the
+    scale keeps every value within 448."""
+    m = _amax8(packed)
+    m = fx.max(m, m.shuffle_xor(fx.Int32(1), fx.Int32(WAVE)))
+    m = fx.max(m, m.shuffle_xor(fx.Int32(2), fx.Int32(WAVE)))
+    amax = (m << fx.Int32(16)).bitcast(fx.Float32)
+    code, _ = _mx_code(amax)
+    return _scaled(packed, code, "fp8"), code, amax
+
+
+def _scaled(packed, code, to):
+    """gfx1250's scaled convert of eight bf16 by ``2**(code - 127)``: two dwords of E4M3 or one of E2M1."""
+    v = Vec.from_elements(packed, fx.Int32).bitcast(fx.BFloat16)
+    fp8 = to == "fp8"
+    ty = T.vec(2, T.i32) if fp8 else T.i32
+    f = (
+        fx.rocdl.cvt_scalef32_pk8_fp8_bf16
+        if fp8
+        else fx.rocdl.cvt_scalef32_pk8_fp4_bf16
+    )
+    r = f(
+        ty,
+        fx.as_ir_value(v),
+        fx.as_ir_value((code << fx.Int32(23)).bitcast(fx.Float32)),
+    )
+    r = getattr(r, "result", r)
+    return Vec(r) if fp8 else fx.Int32(r)

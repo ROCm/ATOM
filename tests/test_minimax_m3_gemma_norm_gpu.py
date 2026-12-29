@@ -137,6 +137,35 @@ def test_compiled_call_writes_the_eager_bytes(op):
         assert torch.equal(u8(a), u8(b))
 
 
+@pytest.mark.parametrize("n", [1, 100, 4096])
+@pytest.mark.parametrize("spread", [0, 40])
+def test_fp4_rows_are_the_experts_quant(n, spread):
+    """``fp4``: the bytes of aiter's ``moe_apre_quant`` on the bf16 row, the other outputs as without it."""
+    from aiter.ops.flydsl import moe_kernels as MK
+    from aiter.ops.flydsl.kernels.tensor_shim import (
+        _run_compiled,
+        current_stream_arg,
+        ptr_arg,
+    )
+
+    x, res, w = make_case(n, seed=n + 2, spread=spread)
+    without = ours("aiter", x, res, w)
+    q, qs, ro, y = (torch.empty_like(t) for t in without)
+    fp4 = [torch.empty(n, H // by, dtype=torch.uint8, device="cuda") for by in (2, 32)]
+    G._launch(x, res, w, EPS, q, qs, ro, y, fp4)
+    assert_same((q, qs, ro, y), without)
+    ref = [torch.empty_like(t) for t in fp4]
+    _run_compiled(
+        MK._get_compiled_apre_quant(H, 8),
+        *map(ptr_arg, (y, *ref)),
+        n,
+        (n + 15) // 16,
+        current_stream_arg(y.device),
+    )
+    for a, b in zip(fp4, ref):
+        assert torch.equal(a, b)
+
+
 def test_the_kernel_needs_no_mori():
     """MoRI is optional: the kernel's module imports where it is missing."""
     code = "import sys; sys.modules['mori'] = None; import atom.models.minimax_m3.mono.gfx1250.kernels.gemma_norm"
