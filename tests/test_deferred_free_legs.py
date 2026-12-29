@@ -17,7 +17,7 @@ from atom.kv_transfer.disaggregation.multi.multi_connector import (
 from atom.metrics.scheduler import DEFERRED_FREE_LEGS, SchedulerMetrics
 from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.scheduler import Scheduler
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.sequence import Sequence, SequenceStatus
 
 
 class _Leg(KVConnectorSchedulerBase):
@@ -91,8 +91,11 @@ def test_each_held_request_takes_one_leg(engine):
     engine.hold(engine.send)
     engine.hold(engine.send, engine.save)
     engine.hold(engine.save)
-    aborted = engine.hold(engine.send)
-    aborted._awaiting_aborted_load_cleanup = True
+    loading = Sequence([1, 2, 3], block_size=4)
+    loading.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    engine.sched.waiting.append(loading)
+    engine.sched._count_inflight_load(loading)
+    engine.sched.abort_request(loading.id)  # its load still writes
     assert engine.sched.deferred_free_by_leg() == {"send": 2, "save": 1, "load": 1}
 
 

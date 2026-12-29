@@ -153,7 +153,7 @@ class SchedulerMetrics:
             [*labels, "leg"],
             registry=registry,
         )
-        self.deferred_free_seconds = {
+        self._deferred_free_seconds = {
             leg: deferred_free_seconds.labels(**labels, leg=leg)
             for leg in DEFERRED_FREE_LEGS
         }
@@ -264,7 +264,7 @@ class SchedulerMetrics:
         self._deferred_free_charged_at = now
         for leg, count in held.items():
             if count:
-                self.deferred_free_seconds[leg].inc(count * elapsed)
+                self._deferred_free_seconds[leg].inc(count * elapsed)
 
     def _record_request_context(self, metric, req_id, seq, tokens):
         if metric is None:

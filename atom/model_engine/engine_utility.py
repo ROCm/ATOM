@@ -1627,7 +1627,8 @@ class EngineUtilityHandler:
             self.output_queue.put_nowait(("METRICS", self.collect_metrics()))
 
     def collect_metrics(self) -> dict:
-        """One rank's scheduler, KV, MTP, and cache metrics."""
+        """One rank's scheduler, KV, MTP, and cache metrics, with the
+        scheduler's own time counters settled up to now."""
         if self.scheduler is None:
             result = {"enabled": False}
         else:
