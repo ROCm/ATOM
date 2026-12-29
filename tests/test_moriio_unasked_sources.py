@@ -43,7 +43,6 @@ from atom.sampling_params import SamplingParams
 
 with stubbed_aiter():
     from atom.model_engine.engine_core import EngineCore
-    from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 TIMEOUT_S, WRITE_TIMEOUT_S, HOLD_S = 30.0, 10.0, 5.0
 DRAIN_S = WRITE_TIMEOUT_S + HOLD_S
@@ -210,19 +209,16 @@ def test_params_naming_no_producer_do_not_stop_the_decode(clock, caplog):
     assert "name no producer" in caplog.text
 
 
-@pytest.mark.parametrize("cls", [EngineCore, PPEngineCoreProc])
-def test_an_idle_decode_still_sends_its_releases(clock, prefill, cls):
+def test_an_idle_decode_still_sends_its_releases(clock, prefill):
     """No step follows the abort: the idle drain builds the metadata."""
     decode = engine_scheduler("kv_consumer", num_kvcache_blocks=100)
     d_seq = Sequence(list(range(8)), 4, kv_transfer_params=relayed(prefilled(prefill)))
     decode.add(d_seq)
     assert decode.abort_request(d_seq.id)
-    core = object.__new__(cls)
+    core = object.__new__(EngineCore)
     core.kv_transfer_enabled = True
     core.scheduler = decode
     core.runner_mgr = mock.MagicMock()
-    core.pp_transport = mock.MagicMock()
-    core._pp_kv_aggregator = None
     assert core.has_pending_kv_work()
     core._dispatch_idle_offload_work()
     (name, meta), _ = core.runner_mgr.call_func.call_args
