@@ -18,7 +18,6 @@ import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
 from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_load,
-    buffer_store,
     create_buffer_resource_from_addr,
 )
 from flydsl.expr import const_expr, range_constexpr
@@ -27,12 +26,19 @@ from flydsl.expr.typing import Vector as Vec
 
 from . import norm_math as M
 from .ep_combine_tail import SCOPE_SYS, _arrive_and_wait, _check_geometry
-from .lanes import BLOCK, _bf_hi, _bf_lo, _f2bf2, _mxfp8
+from .lanes import (
+    BLOCK,
+    _add_bf16x2,
+    _bf16x2,
+    _bf_pair,
+    _high_mask,
+    _pair,
+)
 
 HIDDEN = M.HIDDEN
-#: Workgroups at most: as many as the compute units of an MI455X hold at once. At 16384 rows 768 of them take 129 us,
-#: 1024 take 160, 2048 take 137.
-MAX_BLOCKS = 768
+#: Workgroups at most: as many as the compute units of an MI455X hold at once. At 16384 rows 1024 of them take 110 us,
+#: 768 take 115, 512 take 133.
+MAX_BLOCKS = 1024
 
 
 def make_ep_tail_norm(
@@ -116,12 +122,13 @@ def make_ep_tail_norm(
         lane, wave, packs = M.place(tid)
         gain = M.gains(rs_w, packs)
         eps = M.split(f64_eps)
+        high = _high_mask()
         t = bid
         while t < n_tok:
+            at = t * fx.Int32(HIDDEN * 2)
             s = []
             for j in range_constexpr(M.PACKS):
-                acc_lo = [fx.Float32(0.0) for _ in range_constexpr(4)]
-                acc_hi = [fx.Float32(0.0) for _ in range_constexpr(4)]
+                acc = [Vec.filled(2, 0.0, fx.Float32) for _ in range_constexpr(4)]
                 for k in range_constexpr(topk):
                     v = Vec(
                         buffer_load(
@@ -135,26 +142,21 @@ def make_ep_tail_norm(
                         )
                     )
                     for c in range_constexpr(4):
-                        w_ = fx.Int32(v[c])
-                        acc_lo[c] = acc_lo[c] + _bf_lo(w_)
-                        acc_hi[c] = acc_hi[c] + _bf_hi(w_)
-                off = (t * fx.Int32(HIDDEN // 8) + packs[j]) * fx.Int32(4)
-                av = Vec(buffer_load(rs_add, off, vec_width=4, dtype=T.i32))
-                rv = Vec(buffer_load(rs_res, off, vec_width=4, dtype=T.i32))
+                        acc[c] = acc[c] + _bf_pair(fx.Int32(v[c]), high)
+                av, rv = (
+                    M.load_row(rs, at, packs[j : j + 1])[0] for rs in (rs_add, rs_res)
+                )
                 out = []
                 for c in range_constexpr(4):
-                    o = _f2bf2(acc_lo[c], acc_hi[c])
+                    o = _bf16x2(acc[c])
                     if const_expr(has_scale):
-                        o = _f2bf2(_bf_lo(o) * f32_scale, _bf_hi(o) * f32_scale)
-                    a = fx.Int32(av[c])
-                    out.append(_f2bf2(_bf_lo(o) + _bf_lo(a), _bf_hi(o) + _bf_hi(a)))
+                        o = _bf16x2(_bf_pair(o, high) * _pair(f32_scale, f32_scale))
+                    out.append(_add_bf16x2(o, fx.Int32(av[c])))
                 sj, ro = M.add_residual(out, rv)
                 s.append(sj)
-                buffer_store(ro.ir_value(), rs_res_out, off)
+                M.store_pack(rs_res_out, at, packs[j], ro)
             y = M.normed(s, gain, lane, wave, lds, aiter=False, eps=eps)
-            for j in range_constexpr(M.PACKS):
-                q, code, _ = _mxfp8([fx.Int32(y[j][c]) for c in range_constexpr(4)])
-                M.store_mx(rs_q, rs_qs, t, packs[j], lane, q, code, 8)
+            M.store_mx(rs_q, rs_qs, t, tid, y, M.group_tops(y, high), "fp8")
             t = t + n_blocks
 
     @flyc.jit

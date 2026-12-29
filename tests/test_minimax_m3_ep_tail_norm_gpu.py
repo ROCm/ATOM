@@ -158,6 +158,21 @@ def test_exact_writes_the_two_launches_bytes(n, scale):
     assert (q[n:] == 0x7F).all() and (qs[n:] == 0x7F).all() and (ro[n:] == -3.0).all()
 
 
+@pytest.mark.parametrize("scale", [1.0, 2.5])
+def test_exact_off_the_common_path(scale):
+    """The same for NaN, infinities, zeros of either sign and subnormals in a slot, the addend or the residual."""
+    c = make_case(17, scale, seed=3)
+    for i, v in enumerate((float("nan"), float("inf"), float("-inf"), 1e-39, -0.0)):
+        c.comb[i * TOPK + i % TOPK, 50 * i] = v
+        c.add[5 + i, 50 * i] = v
+        c.res[10 + i, 50 * i] = v
+    c.comb[15 * TOPK : 16 * TOPK], c.add[15], c.res[15] = -0.0, -0.0, -0.0
+    c.comb[16 * TOPK : 17 * TOPK], c.add[16], c.res[16] = 3 * 2.0**-133, 0.0, 0.0
+    ref = unfused(c, gemma_norm.minimax_m3_norm_mxfp8)
+    for a, b in zip(fused(c, exact=True), ref):
+        assert torch.equal(a[: c.n].view(torch.uint8), b.view(torch.uint8))
+
+
 @pytest.mark.parametrize("exact", [False, True])
 def test_zero_rows_launch_writes_nothing(exact):
     c = make_case(0, 1.0, seed=5)

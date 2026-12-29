@@ -12,22 +12,16 @@ needs no more than ``MAX_BLOCKS`` workgroups and each reads the weight once.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels.buffer_ops import (
-    buffer_load,
-    buffer_store,
-    create_buffer_resource_from_addr,
-)
-from aiter.ops.flydsl.kernels.quant_utils import emit_mx_e8m0_scale
+from aiter.ops.flydsl.kernels.buffer_ops import create_buffer_resource_from_addr
 from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from . import norm_math as M
-from .lanes import BLOCK, _mxfp8, _scaled
+from .lanes import BLOCK, _high_mask
 
 HIDDEN = M.HIDDEN
 #: Workgroups at most, without and with ``write_bf16``: as many as the compute units of an MI455X hold at once. Half
-#: as many again leave most of them idle for the last round (16384 rows: 64 us at 1024, 71 at 1280).
+#: as many again leave most of them idle for the last round (16384 rows: 59 us at 1024, 67 at 1280).
 MAX_BLOCKS = {False: 1024, True: 1280}
 
 
@@ -78,8 +72,10 @@ def make_gemma_norm(*, max_rows: int, write_bf16: bool, write_fp4: bool = False)
             addr_q4s, num_records_bytes=max_rows * (HIDDEN // 32)
         )
         lds = M.words()
-        lane, wave, packs = M.place(fx.Int32(fx.thread_idx.x))
+        tid = fx.Int32(fx.thread_idx.x)
+        lane, wave, packs = M.place(tid)
         gain = M.gains(rs_w, packs)
+        high = _high_mask()
         eps = f32_eps
         if const_expr(not write_bf16):
             eps = M.split(f64_eps)
@@ -87,33 +83,27 @@ def make_gemma_norm(*, max_rows: int, write_bf16: bool, write_fp4: bool = False)
 
         t = fx.Int32(fx.block_idx.x)
         while t < n_rows:
-            offs = [
-                (t * fx.Int32(HIDDEN // 8) + packs[j]) * fx.Int32(4)
-                for j in range_constexpr(M.PACKS)
-            ]
+            at = t * fx.Int32(HIDDEN * 2)
             # every load of the row before the first use of one
-            xv, rv = [], []
-            for j in range_constexpr(M.PACKS):
-                xv.append(Vec(buffer_load(rs_x, offs[j], vec_width=4, dtype=T.i32)))
-                rv.append(Vec(buffer_load(rs_res, offs[j], vec_width=4, dtype=T.i32)))
+            xv, rv = M.load_row(rs_x, at, packs), M.load_row(rs_res, at, packs)
             s = []
             for j in range_constexpr(M.PACKS):
                 sj, ro = M.add_residual(xv[j], rv[j])
                 s.append(sj)
-                buffer_store(ro.ir_value(), rs_res_out, offs[j])
+                M.store_pack(rs_res_out, at, packs[j], ro)
             y = M.normed(
                 s, gain, lane, wave, lds, aiter=write_bf16, eps=eps, columns=columns
             )
-            for j in range_constexpr(M.PACKS):
-                if const_expr(write_bf16):
-                    buffer_store(y[j].ir_value(), rs_y, offs[j])
-                row = [fx.Int32(y[j][c]) for c in range_constexpr(4)]
-                q, code, amax = _mxfp8(row)
-                M.store_mx(rs_q, rs_qs, t, packs[j], lane, q, code, 8)
-                if const_expr(write_fp4):
-                    code4 = fx.Int32(emit_mx_e8m0_scale(amax))
-                    q4 = _scaled(row, code4, "fp4")
-                    M.store_mx(rs_q4, rs_q4s, t, packs[j], lane, q4, code4, 4)
+            if const_expr(write_bf16):
+                for j in range_constexpr(M.PACKS):
+                    row = Vec.from_elements(
+                        [fx.Int32(y[j][c]) for c in range(4)], fx.Int32
+                    )
+                    M.store_pack(rs_y, at, packs[j], row)
+            tops = M.group_tops(y, high)
+            M.store_mx(rs_q, rs_qs, t, tid, y, tops, "fp8")
+            if const_expr(write_fp4):
+                M.store_mx(rs_q4, rs_q4s, t, tid, y, tops, "fp4")
             t = t + n_blocks
 
     @flyc.jit
