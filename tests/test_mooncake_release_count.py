@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""How many releases a pipeline-parallel Mooncake prefill waits for.
+
+Such a prefill holds a finished request's blocks until the decode has the KV from
+every stage. Each decode rank then sends one release, to one stage-0 TP rank, and
+the source is freed once every stage-0 rank has the releases it waits for.
+
+The real schedulers and connectors, on the AITER stand-ins.
+"""
+
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+from aiter_stub import stubbed_aiter
+from conftest import MockConfig
+
+from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.sequence import Sequence
+from atom.sampling_params import SamplingParams
+
+with stubbed_aiter():
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+
+P_HOST, P_PORT, PP = "10.0.0.1", 6301, 2
+
+
+def engine_scheduler(role, tp, pp=1):
+    config = MockConfig(
+        tensor_parallel_size=tp,
+        pipeline_parallel_size=pp,
+        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        num_kvcache_blocks=100,
+    )
+    # Built by hand below: the factory would import the connector anew.
+    sched = Scheduler(config)
+    config.kv_transfer_config = {"kv_role": role, "handshake_port": P_PORT}
+    with mock.patch.object(mc, "get_ip", lambda: P_HOST):
+        sched.kv_connector = mc.MooncakeConnectorScheduler(config)
+    return sched
+
+
+def worker(*, producer, tp, pp=(0, 1)):
+    """A rank as `__init__` leaves it, less its engine, GPU and threads. What it
+    sends is on ``sent``."""
+    conn = object.__new__(mc.MooncakeConnector)
+    conn.is_producer = producer
+    conn._init_transfer_state()
+    (conn.tp_rank, conn.tp_size), (conn.pp_rank, conn.pp_size) = tp, pp
+    conn.dp_rank = conn.dcp_rank = 0
+    conn.dcp_size = conn.dcp_interleave_size = 1
+    conn.local_ip, conn.rpc_port, conn.ib_device = "10.0.0.2", 42000, None
+    conn._side_channel_port = P_PORT + mc._port_offset(0, *tp, *pp, 1)
+    conn._notification_port, conn._num_local_layers = 42001, 0
+    conn._write_request_error = None
+    conn._enqueue_write_requests = lambda requests, fence: None
+    conn._record_write_fence = lambda: None
+    conn.sent = []
+    conn._send_on_socket = lambda addr, parts, repeat=1: conn.sent.append((addr, parts))
+    return conn
+
+
+def prefilled(sched, ranks):
+    """Run one request through its prefill and hand it off."""
+    seq = Sequence(
+        [1, 2, 3, 4],
+        4,
+        sampling_params=SamplingParams(max_tokens=1),
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    sched.add(seq)
+    sched.schedule()
+    sched.postprocess(
+        list(sched.running),
+        ScheduledBatchOutput(
+            req_ids=[seq.id],
+            token_ids=[(10,)],
+            num_rejected=None,
+            num_bonus=None,
+            draft_token_ids=None,
+        ),
+    )
+    meta = sched.kv_connector.build_connector_meta()
+    assert seq.id in meta.reqs_to_save and seq.id in sched.deferred_free_blocks
+    for conn in ranks:
+        conn.start_load_kv(meta)
+    return seq
+
+
+def deliver(sent, ranks):
+    """Each release reaches the prefill rank that listens where it was sent."""
+    for addr, (kind, payload) in sent:
+        assert kind == mc.MSG_RELEASE
+        port = int(addr.removeprefix(f"tcp://{P_HOST}:"))
+        (conn,) = (r for r in ranks if r._side_channel_port == port)
+        release = mc.msgpack.loads(payload)
+        conn._record_release(release["transfer_id"], release["consumer_tp_size"])
+
+
+@pytest.mark.parametrize("p_tp, d_tp", [(1, 2), (2, 2), (2, 3), (2, 4)])
+def test_a_pp_prefill_frees_a_source_with_the_last_decode_ranks_release(p_tp, d_tp):
+    prefill = engine_scheduler("kv_producer", p_tp, PP)
+    ranks = [
+        worker(producer=True, tp=(rank, p_tp), pp=(stage, PP))
+        for stage in range(PP)
+        for rank in range(p_tp)
+    ]
+    head = ranks[:p_tp]
+    p_seq = prefilled(prefill, ranks)
+
+    decode = engine_scheduler("kv_consumer", d_tp)
+    params = dict(p_seq.kv_transfer_params_output)
+    params["remote_dp_rank"] = params.pop("dp_rank")
+    d_seq = Sequence(list(range(8)), 4, kv_transfer_params=params)
+    decode.add(d_seq)
+    batch, _ = decode.schedule()
+
+    aggregator = KVOutputAggregator(p_tp)
+    for rank in range(d_tp):
+        assert p_seq.block_table
+        d_rank = worker(producer=False, tp=(rank, d_tp))
+        d_rank.start_load_kv(batch.connector_meta_output)
+        nonce = d_rank._pending_recv_nonce[d_seq.id]
+        for stage in range(PP):
+            assert not d_rank.sent
+            d_rank._record_write_done(d_seq.id, stage, rank % p_tp, nonce)
+        deliver(d_rank.sent, ranks)
+        done = aggregator.aggregate([conn.get_finished() for conn in head])
+        prefill._update_from_kv_xfer_finished(done)
+    assert not p_seq.block_table and not prefill.deferred_free_blocks

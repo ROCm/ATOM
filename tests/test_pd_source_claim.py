@@ -67,11 +67,6 @@ def _mooncake(is_producer=True):
         pp_size=1,
         # Early handoff off: no early-handoff state may be touched.
         _speculative=False,
-        _source_timeout_s=0.0,
-        _source_expiry={},
-        _receives_to_release={},
-        _start_id=0,
-        _unsent_start_id=None,
     )
 
 
@@ -259,7 +254,6 @@ def test_nonchunked_decode_waits_for_successful_publication(monkeypatch):
     worker.is_producer = True
     worker.pp_size = 1
     worker._completed_prefills = {}
-    worker._released_transfers = set()
     worker._completed_prefills_lock = threading.Lock()
     worker._completed_prefills_cv = threading.Condition(worker._completed_prefills_lock)
     # The input contains no chunked requests; isolate its unrelated dispatcher.

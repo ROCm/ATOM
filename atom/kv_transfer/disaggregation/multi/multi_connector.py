@@ -1026,8 +1026,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
 
     def has_pending_work(self) -> bool:
         # A pending send is visible to the engine through the scheduler's
-        # deferred_free_blocks; sub-connectors report their offload work here,
-        # and a P/D decode the sources it still has to release.
+        # deferred_free_blocks; sub-connectors report their offload work here.
         return any(
             c.has_pending_work()
             for c in self._connectors

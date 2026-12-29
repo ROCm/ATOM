@@ -26,6 +26,7 @@ from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
+    ConnectorMetadata,
     KVConnectorOutput,
     KVTransferRegion,
     KVTransferTensors,
@@ -111,7 +112,7 @@ def producer(pp_rank=0, pp_size=1, num_tokens=10):
     src = (ctypes.c_ubyte * 48)(*range(1, 49))
     dst = [(ctypes.c_ubyte * 48)() for _ in range(pp_size)]
     c.kv_caches_base_addr = [ctypes.addressof(src)]
-    meta = mc.MooncakeConnectorMetadata()
+    meta = ConnectorMetadata()
     meta.add_new_req_to_save(
         7,
         [5, 1, 8],
@@ -456,7 +457,7 @@ def test_retired_unwritten_pp_receive_fails_without_hold(monkeypatch, landing, w
         del p._notify_transfer_result  # the real one
         p._kv_staging = None
         p._send_on_socket = lambda _path, parts, repeat=1: sent.append(parts)
-        abort = mc.MooncakeConnectorMetadata()
+        abort = ConnectorMetadata()
         abort.add_new_req_to_save(
             7,
             [5, 1, 8],
@@ -617,7 +618,7 @@ def test_worker_publication_uses_batch_snapshot_and_own_gpu_event(monkeypatch):
 def test_final_only_metadata_and_abort_are_dispatchable():
     c, state, _, _, _ = producer()
     for aborted in (False, True):
-        meta = mc.MooncakeConnectorMetadata()
+        meta = ConnectorMetadata()
         meta.add_new_req_to_save(
             7,
             [5, 1, 8],
@@ -898,7 +899,7 @@ def test_swa_only_pool_transfers_final_relocated_slot(monkeypatch, reverse_index
             {"layer": KVCacheTensor(0)}, transfer_tensors=transfer
         )
 
-    meta = mc.MooncakeConnectorMetadata()
+    meta = ConnectorMetadata()
     meta.add_new_req_to_recv(
         21,
         [2, 9, 4],
@@ -1093,7 +1094,7 @@ def test_idle_engine_dispatches_terminal_metadata_to_all_stages(pp_size, chunked
 
     cls = EngineCore if pp_size == 1 else PPEngineCoreProc
     core = cls.__new__(cls)
-    meta = mc.MooncakeConnectorMetadata()
+    meta = ConnectorMetadata()
     meta.reqs_to_send[7] = 1.0
     core.kv_transfer_enabled = True
     core.scheduler = SimpleNamespace(
@@ -1548,7 +1549,7 @@ def test_late_metadata_cannot_resurrect_retired_source():
     worker, state, wire, _, _ = producer()
     state.cancel()
     assert worker.get_finished().connector_completions
-    meta = mc.MooncakeConnectorMetadata()
+    meta = ConnectorMetadata()
     meta.add_new_req_to_save(
         state.req_id,
         list(state.block_ids),
@@ -1604,7 +1605,7 @@ def test_terminal_transfer_history_is_bounded_without_retaining_sources(monkeypa
     state.cancel()
     worker.get_finished()
     for transfer_id in ("xfer-b", "xfer-c"):
-        meta = mc.MooncakeConnectorMetadata()
+        meta = ConnectorMetadata()
         meta.add_new_req_to_save(
             7,
             [5, 1, 8],
@@ -1642,7 +1643,7 @@ def test_idle_dispatch_accepts_terminal_producers_and_offload(
     cls = EngineCore if pp_size == 1 else PPEngineCoreProc
     core = cls.__new__(cls)
     core.kv_transfer_enabled = True
-    meta = mc.MooncakeConnectorMetadata()
+    meta = ConnectorMetadata()
     meta.reqs_to_send[7] = 1.0
     connector = SimpleNamespace(
         is_producer=is_producer,
@@ -2076,8 +2077,6 @@ def test_legacy_requests_bypass_admission_gate(monkeypatch, seq_factory, produce
     connector = scheduler_connector(monkeypatch, producer_side)
     seq = seq_factory([1, 2, 3], kv_transfer_params={"do_remote_decode": producer_side})
     assert connector.admission_ready(seq)
-    # Only a producer's first metadata has any: its start, for the workers.
-    assert connector.build_connector_meta().has_work() == producer_side
     assert not connector.build_connector_meta().has_work()
 
 
@@ -2126,7 +2125,7 @@ def test_unroutable_chunked_topology_fails_before_any_write_request(
     dst = (ctypes.c_ubyte * 48)()
     d = decode_worker(dst)
     d.tp_size, d.pp_size = d_tp, d_pp
-    meta = mc.MooncakeConnectorMetadata()
+    meta = ConnectorMetadata()
     meta.add_new_req_to_recv(
         21,
         [1, 2, 3],

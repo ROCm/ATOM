@@ -32,8 +32,7 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-READY, SAVED, WITHDRAWN, STOP = "ready", "saved", "withdrawn", "stop"
-START_ID = "start_id"
+READY, SAVED, STOP = "ready", "saved", "stop"
 BOUND, DONE, FATAL = "bound", "done", "fatal"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
@@ -220,12 +219,6 @@ class StageLink:
     def saved(self, entries: dict) -> None:
         self._queue.put((SAVED, entries))
 
-    def start_id(self, start_id: int) -> None:
-        self._queue.put((START_ID, start_id))
-
-    def withdrawn(self, transfer_ids: list) -> None:
-        self._queue.put((WITHDRAWN, transfer_ids))
-
     def ready(self, event, req_ids: list) -> None:
         self._queue.put((READY, (event, list(req_ids))))
 
@@ -244,9 +237,8 @@ class StageLink:
             self._error = exc
 
     def poll_done(self) -> set:
-        """Transfers released, and `ConnectorCompletion`s of withdrawn sources,
-        since the last call; raises once the child or the relay is gone. The
-        stage's main thread, once per step."""
+        """Transfers released since the last call; raises once the child or the
+        relay is gone. The stage's main thread, once per step."""
         if self._error is not None:
             raise RuntimeError(f"{self.label} relay failed") from self._error
         done: set = set()
@@ -333,20 +325,11 @@ def stage_class():
         def cache_saved_prefills(self, entries: dict) -> None:
             self._send_process.saved(entries)
 
-        def _set_start_id(self, start_id) -> None:
-            self._send_process.start_id(start_id)
-
-        def _withdraw_sources(self, transfer_ids) -> None:
-            self._send_process.withdrawn(list(transfer_ids))
-
         def get_finished(self):
             released = self._send_process.poll_done()  # raises once it is gone
             if released:
-                safe = {r for r in released if isinstance(r, mc.ConnectorCompletion)}
-                for completion in safe:
-                    self._report_source_safe(completion)
                 with self._completion_lock:
-                    self.done_sending.update(released - safe)
+                    self.done_sending.update(released)
             return super().get_finished()
 
         def close(self) -> None:
@@ -513,9 +496,6 @@ def _connector_class():
         def _mark_done_sending(self, transfer_id) -> None:
             self._done(transfer_id)
 
-        def _report_source_safe(self, completion) -> None:
-            self._done(completion)
-
     return SendProcessConnector
 
 
@@ -618,7 +598,7 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
 
 def _follow_stage(connector, from_stage) -> None:
-    """Apply the stage's messages until STOP or the stage is gone."""
+    """Apply the stage's READY and SAVED until STOP or the stage is gone."""
     while True:
         try:
             kind, payload = from_stage.recv()
@@ -628,9 +608,5 @@ def _follow_stage(connector, from_stage) -> None:
             connector._ready.mark(payload)
         elif kind == SAVED:
             connector.cache_saved_prefills(payload)
-        elif kind == START_ID:
-            connector._set_start_id(payload)
-        elif kind == WITHDRAWN:
-            connector._withdraw_sources(payload)
         else:
             return
