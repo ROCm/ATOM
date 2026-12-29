@@ -70,6 +70,53 @@ as for aiter. An implementation must handle unsupported shapes by delegating to
 aiter before launching any work. Without a registered, importable module ATOM
 keeps aiter. Errors after dispatch propagate; a second launch is not attempted.
 
+## aiter modules (`ext_kernels.aiter`, `take_aiter`, `bind_aiter`)
+
+An extension may also carry an aiter module: its own build of a module the installed
+aiter has in another version, or does not have. It registers the module under
+`aiter.<module>` from `load()` and then binds, once, after its last `register` and before
+it wraps any of ATOM's names:
+
+```python
+ext_kernels.register("aiter.ops.gemm_op_a8w8", "mypackage.aiter.ops.gemm_op_a8w8")
+ext_kernels.bind_aiter(strict=True)
+```
+
+ATOM's modules reach aiter in two ways, and each then finds the extension's module:
+
+- A use inside a function asks `ext_kernels.aiter("ops.shuffle")` where it would write
+  `from aiter.ops.shuffle import ...`: the extension's module when one is registered, the
+  installed aiter's otherwise, found once a process.
+- A module that imports names from aiter as it is imported (before any extension is
+  loaded) keeps that import and declares the names, in a statement of the module:
+  `ext_kernels.take_aiter(globals(), "ops.gemm_op_a8w8", "gemm_a8w8", "name:local_name")`.
+  `bind_aiter()` sets each declared name to the extension's object, and a module imported
+  after it binds as it declares; a call through such a name costs what it did. A name
+  whose import sits in a `try`, because the installed aiter may not have it, is declared
+  the same way: until an extension provides it, using it raises an `ImportError` that
+  names it. A value the module computes from such a name while it is imported (a probe of
+  the op, a table of entries) is set by a function the module also hands to
+  `ext_kernels.when_bound`, which runs it again at the bind.
+
+Without an extension that registers aiter modules nothing changes: the imports are the
+module's own and the declarations set nothing.
+
+Only declared names are bound: a name a module imports from the same aiter module and
+does not declare stays the installed aiter's object. `tests/test_ext_kernels_aiter.py`
+holds every declaration to the module's own imports (the aiter module and the name it
+names are the ones the module imports).
+
+`bind_aiter(strict=True)` is for an extension that must not run on a mix of the two: a
+registered module that does not import, a declared name nothing provides, and a declared
+name a loaded ATOM module still holds as the installed aiter's object (it took the name
+from the declaring module before the bind) are errors, at the bind or at the `aiter()`
+call, where they are warnings otherwise. An extension's module that lacks a declared name
+fails the bind either way. `ext_kernels.aiter_sources()` says where each module asked for
+or declared came from (`extension <module>`, `aiter`, `missing`).
+
+As for kernel modules, an extension that provides aiter modules sets a compile cache
+factor (below) from a digest of their sources.
+
 ## Keys
 
 The compile cache (`Config.compute_hash`) is keyed on an extension: it adds
