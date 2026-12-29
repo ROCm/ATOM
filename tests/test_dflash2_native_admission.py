@@ -204,7 +204,9 @@ def test_native_admission_refuses_a_multimodal_draft(tmp_path, qwen38_target):
         method="dflash",
         model="draft",
         num_speculative_tokens=3,
-        draft_model_hf_config=SimpleNamespace(text_config=text),
+        draft_model_hf_config=SimpleNamespace(
+            text_config=text, architectures=["DFlash2DraftModel"]
+        ),
     )
     assert spec.draft_is_multimodal
 

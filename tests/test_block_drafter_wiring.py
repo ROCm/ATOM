@@ -201,15 +201,24 @@ def test_dflash2_proposer_names_the_profile_admission_resolved(monkeypatch):
 
 
 def test_dflash2_proposer_arms_dflash2_lossless_state(monkeypatch):
+    import sys
+
     with atom_under_stubs() as load:
         proposer_module = load("atom.spec_decode.dspark_proposer")
-        lossless = load("atom.spec_decode.dflash2_lossless")
     armed = []
     state = object()
-    monkeypatch.setattr(
-        lossless.DFlash2Lossless,
-        "arm",
-        classmethod(lambda cls, drafter: armed.append(drafter) or state),
+
+    class DFlash2Lossless:
+        @classmethod
+        def arm(cls, drafter):
+            armed.append(drafter)
+            return state
+
+    # The proposer imports the DFlash2 state where it arms it.
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.spec_decode.dflash2_lossless",
+        SimpleNamespace(DFlash2Lossless=DFlash2Lossless),
     )
     proposer_type = proposer_module.DFlash2Proposer
     proposer = proposer_type.__new__(proposer_type)
@@ -239,10 +248,8 @@ def test_dflash2_block_head_stages_draw_counters_from_the_anchors(monkeypatch):
         draw_counter_positions=torch.zeros(batch, length, dtype=torch.int64),
     )
     model = SimpleNamespace(block_size=length + 1, dflash2_sampling=binding)
-    model.stage_dflash2_draw_counter_positions = (
-        lambda positions, num_draft: model_module.DFlash2Model.stage_dflash2_draw_counter_positions(
-            model, positions, num_draft
-        )
+    model.stage_dflash2_draw_counter_positions = lambda positions, num_draft: model_module.DFlash2Model.stage_dflash2_draw_counter_positions(
+        model, positions, num_draft
     )
     proposer_type = proposer_module.DFlash2Proposer
     proposer = proposer_type.__new__(proposer_type)
