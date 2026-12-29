@@ -95,10 +95,7 @@ def raise_memlock_limit() -> None:
     """Raise the RLIMIT_MEMLOCK soft limit to the hard limit. RDMA drivers charge a
     GPU ``ibv_reg_mr`` against it before their peer-memory fallback. It holds for
     every ``mlock`` of the process, Engram's host tables included."""
-    try:
-        import resource
-    except ImportError:  # POSIX-only.
-        return
+    import resource
 
     soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
     if soft == hard:
