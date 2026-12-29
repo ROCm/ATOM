@@ -839,20 +839,40 @@ def test_what_the_others_leave_goes_back_to_it(monkeypatch, seq_factory):
 
 
 def test_aged_prompts_share_one_share(monkeypatch, seq_factory):
-    """Two prompts past the bound share 64 tokens, the oldest first, and the gate
+    """Two requests past the bound share 64 tokens, the oldest first, and the gate
     counts them as 64 together: a load starting 100 tokens ahead starts behind them
     (64 each would be 128)."""
     monkeypatch.setenv(AHEAD, "100")
     sched = _aged_sched(monkeypatch, "64", max_num_batched_tokens=512)
     old = _add(sched, seq_factory, 1000, 1000, age=20.0)
     young = _add(sched, seq_factory, 5000, 1000, age=10.0)
+    # Nobody else is ready: the oldest takes the step.
     assert _step(sched) == [(old, 512)]
-    # `young` waits ready: `old` takes the share, `young` the rest (its first chunk).
-    assert _step(sched) == [(old, 64), (young, 448)]
+    short = _add(sched, seq_factory, 9000, 448)
+    # `old` uses the whole share: nothing of it is left to `young`.
+    assert _step(sched) == [(old, 64), (short, 448)]
     b = _add(sched, seq_factory, 20_000, 1064, hit=1000)
     shorts = [_add(sched, seq_factory, 30_000 + 1000 * i, 256) for i in range(2)]
     assert _step(sched) == [(old, 64), (shorts[0], 256), (shorts[1], 192)]
+    assert young.status == SequenceStatus.WAITING
     assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
+@pytest.mark.parametrize("share, first", [(None, 256), ("64", 64)])
+def test_its_first_chunk_is_capped_too(monkeypatch, seq_factory, share, first):
+    """Still waiting past the bound, beside a short request: Phase 2 admits it with
+    the share, the short one takes the rest."""
+    sched = _aged_sched(monkeypatch, share)
+    a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+    b = _add(sched, seq_factory, 20_000, 192)
+    taken = _step(sched)
+    assert taken[0] == (a, first)
+    if share:
+        assert taken[1:] == [(b, 192)]
+    # Alone it is admitted with the whole step.
+    sched = _aged_sched(monkeypatch, share)
+    a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+    assert _step(sched) == [(a, 256)]
 
 
 def test_alone_an_aged_prompt_takes_the_whole_step(monkeypatch, seq_factory):
@@ -967,7 +987,6 @@ def test_a_capped_prompt_no_longer_stalls_the_short_ones(monkeypatch, seq_factor
     stalled, _ = _stall(monkeypatch, seq_factory, None)
     assert stalled >= 30  # the whole prompt, step after step
     longest, steps = _stall(monkeypatch, seq_factory, "64")
-    # Only its first chunk, which Phase 2 admits whole from `waiting`.
-    assert longest == 1
+    assert longest == 0
     # It still moves on every step: done within 8,000 / 64 steps.
     assert steps <= 8000 // 64 + 1

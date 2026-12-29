@@ -108,6 +108,13 @@ class ArrivalOrder:
         later step: never, in arrival order."""
         return False
 
+    def admission_room(
+        self, sched: Scheduler, seq: Sequence, num_batched_tokens: int
+    ) -> float:
+        """The most new tokens Phase 2 may give `seq` with `num_batched_tokens`
+        already in the step: no bound, in arrival order."""
+        return math.inf
+
 
 ARRIVAL_ORDER = ArrivalOrder()
 
@@ -603,9 +610,11 @@ class ShortestFirstOrder(ArrivalOrder):
     is older than `stale` seconds is asked about once more first, loads and cold
     prompts alike.
 
-    With `share` the prompts in progress past `max_wait` take at most that many new
-    tokens of a step together while somebody else is ready to compute in it
-    (`_resume_aged`), and `ahead` counts the requests past the bound as that many
+    With `share` the requests past `max_wait` take at most that many new tokens of a
+    step together, the oldest first, while somebody else is ready to compute in it
+    (in `resume`, and in Phase 2 by `admission_room`): the others take what is left
+    in their own order, and what they will not take goes to those past the bound.
+    And `ahead` counts the requests past the bound as that many
     tokens together, not their whole remainders: one long prompt past the bound would otherwise take every step alone
     and hold back every load behind it."""
 
@@ -642,8 +651,11 @@ class ShortestFirstOrder(ArrivalOrder):
         self._now = 0.0
         self._best: float | None = None
         self._placed: set[int] = set()
-        # The tokens of those with a place.
+        # Of those with a place: the ones past the bound, and the tokens of the rest.
+        self._placed_aged: set[int] = set()
         self._placed_tokens = 0
+        # The step's tokens the requests past the bound may reach together.
+        self._aged_limit = math.inf
         self._spare = 0
         self._asks = self._again = 0
 
@@ -674,16 +686,25 @@ class ShortestFirstOrder(ArrivalOrder):
             partials = partials[len(aged) :]
         ahead, self.phase2_heads, tokens, _ = self._order_waiting(sched, partials, aged)
         counts = num_seqs_prefill, num_batched_tokens
-        if aged and (partials or self._placed):
-            counts = self._resume_aged(
-                sched,
-                aged,
-                partials,
-                scheduled_seqs,
-                num_scheduled_tokens,
-                counts,
-                budget,
+        self._aged_limit = math.inf
+        others = partials or len(self._placed) > len(self._placed_aged)
+        if (aged or self._placed_aged) and others:
+            # Up front, as each gets one chunk: `share` together, never less than
+            # one chunk unit so the oldest moves on, and what the others will not
+            # take of the step.
+            share = max(self.share, sched._chunk_alignment())
+            need = sum(left for _, _, left, _ in partials) + self._placed_tokens
+            self._aged_limit = min(
+                budget, counts[1] + share + max(0, budget - counts[1] - need - share)
             )
+            if aged:
+                counts = sched._resume_partial_prefills(
+                    [seq for _, _, _, seq in aged],
+                    scheduled_seqs,
+                    num_scheduled_tokens,
+                    *counts,
+                    self._aged_limit,
+                )
         elif aged:
             # Nobody else is ready: they take the step as without the share.
             partials = aged
@@ -702,31 +723,15 @@ class ShortestFirstOrder(ArrivalOrder):
             ordered, scheduled_seqs, num_scheduled_tokens, *counts, budget
         )
 
-    def _resume_aged(
-        self,
-        sched: Scheduler,
-        aged: list[tuple[float, int, int, Sequence]],
-        partials: list[tuple[float, int, int, Sequence]],
-        scheduled_seqs: dict[int, Sequence],
-        num_scheduled_tokens: list[int],
-        counts: tuple[int, int],
-        budget: int,
-    ) -> tuple[int, int]:
-        """The prompts in progress past the bound while others are ready: `share`
-        tokens for all of them together, never less than one chunk unit so the oldest
-        moves on every step, plus what the others will not take of the step (the
-        prompts in progress `partials` and the waiting requests with a place); the
-        oldest first."""
-        share = max(self.share, sched._chunk_alignment())
-        need = sum(left for _, _, left, _ in partials) + self._placed_tokens
-        limit = counts[1] + share + max(0, budget - counts[1] - need - share)
-        return sched._resume_partial_prefills(
-            [seq for _, _, _, seq in aged],
-            scheduled_seqs,
-            num_scheduled_tokens,
-            *counts,
-            min(budget, limit),
-        )
+    def admission_room(
+        self, sched: Scheduler, seq: Sequence, num_batched_tokens: int
+    ) -> float:
+        """A waiting request past the bound is admitted, before the others, into what
+        the prompts in progress past it left of their tokens; at least one chunk unit,
+        or Phase 2 would end at it."""
+        if seq.id not in self._placed_aged:
+            return math.inf
+        return max(self._aged_limit - num_batched_tokens, sched._chunk_alignment())
 
     def _partials(self, sched: Scheduler) -> list[tuple[float, int, int, Sequence]]:
         """The prompts in progress that may run, the best key first: each with its
@@ -937,13 +942,27 @@ class ShortestFirstOrder(ArrivalOrder):
                 runs.append((key, i, left, seq))
             before += counted(key, left)
         runs.sort(key=lambda entry: (entry[0], entry[-1].arrive_time, entry[-1].id))
-        first = [entry for entry in runs if partial is None or entry[0] < partial]
+        # A request past the bound goes before the prompts in progress past it that
+        # are older only; the others before the rest of the prompts in progress.
+        oldest = aged[0][0] if aged else None
+
+        def goes_first(key: float) -> bool:
+            bound = oldest if oldest is not None and key < self.AGED else partial
+            return bound is None or key < bound
+
+        first = [entry for entry in runs if goes_first(entry[0])]
         order = ended + starts + [entry[3] for entry in first] + ask
         ahead = len(order)
-        order += [entry[3] for entry in runs[len(first) :]] + parked + blocked
+        order += [entry[3] for entry in runs if not goes_first(entry[0])]
+        order += parked + blocked
         tokens = sum(entry[2] for entry in first)
         self._placed = {entry[3].id for entry in runs}
-        self._placed_tokens = sum(entry[2] for entry in runs)
+        self._placed_aged = {
+            entry[3].id for entry in runs if self.share and entry[0] < self.AGED
+        }
+        self._placed_tokens = sum(
+            entry[2] for entry in runs if entry[3].id not in self._placed_aged
+        )
         if first:
             self._best = first[0][0]
         if len(self._answered) > 4 * self.SCAN:

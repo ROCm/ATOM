@@ -3553,8 +3553,9 @@ class Scheduler:
                 )
                 num_new_tokens = seq.num_tokens - start
                 # Within the decode-first reservation, like the admission below.
-                budget_remaining = self._prefill_room(
-                    num_batched_tokens, start, prefill_budget
+                budget_remaining = min(
+                    self._prefill_room(num_batched_tokens, start, prefill_budget),
+                    self.prefill_order.admission_room(self, seq, num_batched_tokens),
                 )
                 chunk = self._prefill_chunk_for_budget(
                     num_new_tokens,
@@ -3667,8 +3668,9 @@ class Scheduler:
             atomic_prefill = self._requires_atomic_prefill(seq)
             # The decode reserve leaves a 1/8 prefill floor when pages fit;
             # insufficient decode page capacity instead sets the budget to zero.
-            budget_remaining = self._prefill_room(
-                num_batched_tokens, start, prefill_budget
+            budget_remaining = min(
+                self._prefill_room(num_batched_tokens, start, prefill_budget),
+                self.prefill_order.admission_room(self, seq, num_batched_tokens),
             )
             # `start` comes from the hit `can_allocate` offered, before
             # `allocate` may disown the boundary. The worker fits
