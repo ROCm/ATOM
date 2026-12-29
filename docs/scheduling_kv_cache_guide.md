@@ -316,9 +316,10 @@ the flag off both tuples are empty and every `extra_output` is `None`.
 
 - **Capture.** `allocate_kv_cache` has the hook allocate one buffer indexed by
   KV slot, `[num_slots + 1, num_hidden_layers, top_k]` (the extra row absorbs
-  CUDA-graph pad slots), and bind each target `FusedMoE` its layer's view on TP
-  rank 0. The bound layer's `select_experts` scatters `topk_ids` there at the
-  forward's `slot_mapping`. HERD routing, which drops a candidate inside the
+  CUDA-graph pad slots), and bind each target `FusedMoE` to its layer of it on
+  TP rank 0. The bound layers' `select_experts` hand over their `topk_ids`, and
+  the forward's last MoE layer scatters them all at its `slot_mapping` in one
+  write (ids in a buffer the layers share are written by each layer at once). HERD routing, which drops a candidate inside the
   kernel, is turned off on every rank. Sleep frees the buffer with the KV
   cache; wake binds a new one.
 - **Export.** After each forward the hook gathers that step's slots in batch
