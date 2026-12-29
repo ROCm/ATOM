@@ -548,10 +548,12 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
             raise RuntimeError("MLA draft_extend requires speculative metadata")
 
         kv_indices, kv_indptr, qo_indptr, _ = spec_info.generate_attn_arg_prefill(
-            forward_batch.req_pool_indices,
-            forward_batch.seq_lens,
-            forward_batch.seq_lens_sum,
-            self.req_to_token,
+            req_pool_indices=forward_batch.req_pool_indices,
+            paged_kernel_lens=forward_batch.seq_lens,
+            paged_kernel_lens_sum=forward_batch.seq_lens_sum,
+            runner_ids=self.runner_ids,
+            plan=getattr(forward_batch, "iteration_ids", None)
+            or getattr(forward_batch, "kv_loc_plan", None),
         )
 
         extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
@@ -728,15 +730,15 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
         spec_info = forward_batch.spec_info
         if spec_info is None:
             raise RuntimeError("MHA draft_extend_v2 requires speculative metadata")
-        # AiterIndicesUpdaterPrefill.update ignores plan when spec_info is
-        # None and scans req_to_token. 0.5.22's MHA draft-extend path asks the
-        # spec metadata to place KV through the parent's translator instead.
+        # SGLang 1.0.0: generate_attn_arg_prefill takes runner_ids +
+        # iteration_ids (the 0.5.x translator API is gone). Match
+        # AiterAttnBackend's draft_extend_v2 MHA path.
         kv_indices, kv_indptr, qo_indptr, _ = spec_info.generate_attn_arg_prefill(
             req_pool_indices=forward_batch.req_pool_indices,
             paged_kernel_lens=forward_batch.seq_lens,
             paged_kernel_lens_sum=forward_batch.seq_lens_sum,
-            translator=self.kv_index_translator,
-            plan=forward_batch.kv_loc_plan,
+            runner_ids=self.runner_ids,
+            plan=forward_batch.iteration_ids,
         )
         max_q_len = spec_info.num_tokens_per_req
         max_kv_len = self._max_len(forward_batch.seq_lens_cpu, forward_batch.seq_lens)
@@ -758,10 +760,12 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
             raise RuntimeError("MHA draft_extend requires speculative metadata")
         kv_indices, kv_indptr, qo_indptr, custom_mask = (
             spec_info.generate_attn_arg_prefill(
-                forward_batch.req_pool_indices,
-                forward_batch.seq_lens,
-                forward_batch.seq_lens_sum,
-                self.req_to_token,
+                req_pool_indices=forward_batch.req_pool_indices,
+                paged_kernel_lens=forward_batch.seq_lens,
+                paged_kernel_lens_sum=forward_batch.seq_lens_sum,
+                runner_ids=self.runner_ids,
+                plan=getattr(forward_batch, "iteration_ids", None)
+                or getattr(forward_batch, "kv_loc_plan", None),
             )
         )
         kv_indices = kv_indices.to(torch.int64)
@@ -878,7 +882,8 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
             forward_batch.extend_seq_lens.max().item(),
             forward_batch.seq_lens.max().item(),
             spec_info=None,
-            plan=getattr(forward_batch, "kv_loc_plan", None),
+            plan=getattr(forward_batch, "iteration_ids", None)
+            or getattr(forward_batch, "kv_loc_plan", None),
         )
 
         max_q_len = self.mla_indices_updater_prefill.max_q_len
@@ -958,7 +963,8 @@ class ATOMAttnBackendForSgl(AiterAttnBackend):
             forward_batch.extend_prefix_lens,
             encoder_lens=forward_batch.encoder_lens,
             spec_info=None,
-            plan=getattr(forward_batch, "kv_loc_plan", None),
+            plan=getattr(forward_batch, "iteration_ids", None)
+            or getattr(forward_batch, "kv_loc_plan", None),
         )
         self.forward_metadata = ForwardMetadata(
             self.indices_updater_prefill.kv_indptr,
