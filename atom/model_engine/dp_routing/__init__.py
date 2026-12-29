@@ -5,7 +5,8 @@
 
 - `route`: a placement (`Route`) and the routing decision / metric names.
 - `policies`: the placement policies `CoreManager` drives (stateless, session
-  affinity, prefix spread) and their request-lifecycle hooks.
+  affinity, prefix spread, KV load for `least_kv`) and their request-lifecycle
+  hooks.
 - `topology`: whether prefix routing is active for a configuration.
 - `prefix_spread`: the prefix index and placement rule behind
   `--dp-load-balance prefix_spread`.

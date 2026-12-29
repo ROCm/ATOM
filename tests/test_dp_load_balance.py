@@ -498,6 +498,28 @@ def test_least_kv_finish_abort_and_reset_release_its_charge():
     assert policy.rank_kv == [0, 0] and policy.seq_kv == {}
 
 
+def test_least_kv_breaks_ties_by_requests_then_kv_then_turns():
+    # Equal fill from the slots, equal request counts: the lighter KV wins.
+    mgr = _least_kv_mgr(2, max_num_seqs=4)
+    _route(mgr, [_kv_seq("a", 250, 50, rank=0)])
+    _route(mgr, [_kv_seq("b", 50, 50, rank=1)])
+    assert _route(mgr, [_kv_seq("c", 10, 10)]) == [1]
+    # Equal fill (0.5), rank 0 by its slots, rank 1 by its KV: fewer requests
+    # win over less KV.
+    mgr = _least_kv_mgr(2, max_num_seqs=8)
+    _route(mgr, [_kv_seq(f"s{i}", 20, 10, rank=0) for i in range(3)])
+    _route(mgr, [_kv_seq("long", 300, 100, rank=1)])
+    assert _route(mgr, [_kv_seq("next", 50, 50)]) == [1]
+    # A full tie on an idle manager: the ranks take turns.
+    mgr = _least_kv_mgr(2, max_num_seqs=4)
+    placed = []
+    for i in range(4):
+        seq = _kv_seq(f"t{i}", 10, 10)
+        placed += _route(mgr, [seq])
+        mgr._release_seq(seq.id)
+    assert placed == [0, 1, 0, 1]
+
+
 def test_least_kv_runs_a_router_named_rank_there_and_charges_its_kv():
     mgr = _least_kv_mgr(2, max_num_seqs=4)
     _route(mgr, [_kv_seq(f"s{i}", 400, 50, rank=1) for i in range(2)])
