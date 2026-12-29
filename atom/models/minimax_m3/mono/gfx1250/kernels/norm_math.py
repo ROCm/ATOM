@@ -53,8 +53,9 @@ from .lanes import (
 
 HIDDEN = 6144
 PACKS = HIDDEN // 8 // BLOCK
+GROUPS = HIDDEN // 32  # of a row, each with an E8M0 byte
 #: fp32 words of LDS a workgroup keeps its partial sums in: the Triton norm's 192 group sums, or aiter's 24.
-LDS_WORDS = HIDDEN // 32
+LDS_WORDS = GROUPS
 
 # The Triton norm's fp64 products, without fp64 (which gfx1250 runs at a small fraction of its fp32 rate). An fp32
 # product decides the bf16 unless it lies within 4 ulp of the midpoint of two bf16 (its three roundings are off by at
@@ -350,10 +351,11 @@ def scaled_fp32(s, gain, r):
 
 
 @traced  # its ``if`` over the lane lowers to scf.if as in a kernel body
-def normed(s, gain, lane, wave, lds, *, aiter, eps, columns=None):
+def normed(s, gain, lane, wave, lds, *, aiter, eps, columns=None, before=None):
     """The normalised bf16 of the lane's packs, each a ``_row``. ``s``: their fp32 sums ``x + residual``, ``gain``: their
     ``w + 1``. aiter's norm (``eps`` fp32, ``columns`` as of ``root_fp32``) or the Triton one (``eps`` of ``split``).
-    ``lds``: the workgroup's ``LDS_WORDS`` fp32, free again when it returns.
+    ``lds``: the workgroup's ``LDS_WORDS`` fp32, free again when it returns. ``before`` runs between its two barriers:
+    what every wave put into LDS behind the last call is there, and none has begun to put anything behind this one.
     """
     out = []
     if const_expr(aiter):
@@ -361,6 +363,8 @@ def normed(s, gain, lane, wave, lds, *, aiter, eps, columns=None):
         if lane < 4:
             fx.ptr_store(part, lds + aiter_slot(lane, wave))
         _lds_barrier()
+        if const_expr(before is not None):
+            before()
         at = (lane & fx.Int32(7)) * fx.Int32(4)
         at = (at < fx.Int32(24)).select(at, fx.Int32(0))
         words = [fx.Float32(lds[at + fx.Int32(i)]) for i in range_constexpr(4)]
@@ -375,6 +379,8 @@ def normed(s, gain, lane, wave, lds, *, aiter, eps, columns=None):
             for j in range_constexpr(PACKS):
                 fx.ptr_store(group[j], lds + triton_slot(lane, wave, j))
         _lds_barrier()
+        if const_expr(before is not None):
+            before()
         at = triton_first(lane)
         near = [fx.Float32(lds[at + fx.Int32(i)]) for i in range_constexpr(4)]
         far = (lane < fx.Int32(16)).select(at + fx.Int32(8), fx.Int32(8))
@@ -400,16 +406,19 @@ def place(tid):
     return tid % fx.Int32(WAVE), tid // fx.Int32(WAVE), packs
 
 
-def words():
-    """The ``lds`` of ``normed``."""
-    return fx.recast_iter(
-        fx.PointerType.get(
-            elem_ty=fx.Float32.ir_type,
-            address_space=fx.AddressSpace.Shared,
-            alignment=4,
-        ),
-        fx.SharedAllocator(static=True).allocate(LDS_WORDS * 4)._ptr,
+def _shared(ptr, ty, size):
+    """An LDS pointer as one to ``ty``, of ``size`` bytes."""
+    to = fx.PointerType.get(
+        elem_ty=ty.ir_type, address_space=fx.AddressSpace.Shared, alignment=size
     )
+    return fx.recast_iter(to, ptr)
+
+
+def words(formats=0):
+    """The ``lds`` of ``normed``. ``formats``: in how many MX formats ``store_mx`` leaves a row's scales in it, behind
+    the sums, ``GROUPS`` bytes each and a word nobody reads."""
+    size = LDS_WORDS * 4 + formats * (GROUPS + 4)
+    return _shared(fx.SharedAllocator(static=True).allocate(size)._ptr, fx.Float32, 4)
 
 
 def gains(rs_w, packs):
@@ -448,10 +457,11 @@ def add_residual(x, r):
     return s, Vec.from_elements(out, fx.Int32)
 
 
-def store_mx(rs_data, rs_scale, t, tid, rows, tops, to):
+def store_mx(rs_data, rs_scale, t, tid, rows, tops, to, lds=None, place=0):
     """Row ``t``, the lane's packs of it ``normed``'s ``rows``, as group-32 MX codes (``to``: "fp8", "fp4") with their
     E8M0 scales. ``tops``: ``group_tops``. A lane has its three groups' scales and stores one: lane ``j`` of the four
-    lanes of a group that of pack ``j``."""
+    lanes of a group that of pack ``j``. With ``lds`` they stay there, the ``place``-th format, until ``store_scales``.
+    """
     fp8 = to == "fp8"
     width = 8 if fp8 else 4  # bytes a pack
     scales = [(_fp8_scale if fp8 else _fp4_scale)(top) for top in tops]
@@ -466,14 +476,38 @@ def store_mx(rs_data, rs_scale, t, tid, rows, tops, to):
     j = tid & fx.Int32(3)
     mine = (j == fx.Int32(1)).select(scales[1], scales[0])
     mine = (j == fx.Int32(2)).select(scales[2], mine)
+    mine = (mine >> fx.Int32(23)).to(fx.Int8)
     at = (tid >> fx.Int32(2)) + j * fx.Int32(BLOCK // 4)
+    if lds is not None:
+        at = (j < fx.Int32(PACKS)).select(at, fx.Int32(GROUPS))
+        at = at + fx.Int32(LDS_WORDS * 4 + place * (GROUPS + 4))
+        fx.ptr_store(mine, _shared(lds, fx.Int8, 1) + at)
+        return
     buffer_store(
-        (mine >> fx.Int32(23)).to(fx.Int8).ir_value(),
+        mine.ir_value(),
         rs_scale,
         (j < fx.Int32(PACKS)).select(at, fx.Int32(0x7FFFFFFF)),
-        soffset_bytes=t * fx.Int32(HIDDEN // 32),
+        soffset_bytes=t * fx.Int32(GROUPS),
         offset_is_bytes=True,
     )
+
+
+@traced  # its ``if`` over the lane lowers to scf.if as in a kernel body
+def store_scales(formats, lds, t, lane, wave):
+    """The scales ``store_mx`` left in LDS for row ``t``, in one store by one wave: from the eight waves they would be
+    24 stores of 8 bytes, each as dear to memory as one of 256. ``formats``: each format's buffer. Nothing for ``t``
+    below 0."""
+    if (wave == fx.Int32(0)) & (lane < fx.Int32(GROUPS // 16)) & (t >= fx.Int32(0)):
+        for place in range_constexpr(len(formats)):
+            at = lane * fx.Int32(4) + fx.Int32(LDS_WORDS + place * (GROUPS // 4 + 1))
+            v = [fx.Float32(lds[at + fx.Int32(i)]) for i in range(4)]
+            buffer_store(
+                Vec.from_elements(v, fx.Float32).ir_value(),
+                formats[place],
+                lane * fx.Int32(16),
+                soffset_bytes=t * fx.Int32(GROUPS),
+                offset_is_bytes=True,
+            )
 
 
 def group_tops(rows, high):
