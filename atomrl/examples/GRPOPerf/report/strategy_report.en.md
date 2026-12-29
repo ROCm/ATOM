@@ -42,6 +42,7 @@ With NeMo-RL v0.8's GRPO recipes fixed (algorithm, samples per step, lengths, st
 | `expandable_segments` off on separated rows | A | `PYTORCH_ALLOC_CONF=` | allocator behavior only | freed trainer memory returns to the pool; less sync and training time | 1-step off rows | 8B and 30B +1.9% |
 | 235B colocated on 64 GPUs, colocated weight receive rewritten | A | `Q235-ON8` with generation at TP4 | layout and sync implementation only; every GPU receives the same bytes (test) | 8 replicas of 64 sequences decode faster than 2 of 256; each 4 GiB bucket relayed along the GPUs in 87 ms instead of 492 ms | 235B BF16 | engine side of the sync 130 → 31–36 s; 153 → 179 (+17%, generation at TP4) |
 | Generation replicas launched in parallel | A | `ATOMRL_ATOM_PARALLEL_LAUNCH=1` | start-up order only | replicas used to start one by one | all | 8B start-up 330 → 60 s; step unchanged |
+| Grouped FP8 quantizer | A | `ATOMRL_TE_GROUPED_FP8_QUANT=1` | the bytes equal TransformerEngine's, split by split (GPU test) | three launches quantize the inputs of every expert of a grouped GEMM, instead of five per expert | 30B with FP8 training (Table 2, not counted) | 32 experts, 65,536 rows: 0.80–0.94 → 0.32 ms; the rows ran an earlier version with two launches (§4.2) |
 | Triton RMSNorm backward | B | 32B rows | same formula, different reduction order | the untuned backward for hidden 5120 took 0.88 ms against 0.05 ms | 32B | training −6.1 s a step (+2.3% / +4.9%); gate unchanged (1.016) |
 | Tuned MXFP8 GEMM table | B | `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE` | same GEMM, other tile configurations | the default tiles were slow for the 32B MLP shapes | 32B MXFP8 | generation 155.4 → 98.0 s (+22%) |
 | Tuned block-FP8 GEMM table | B | `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE` | same GEMM, other tiles; all 60 kernels with error ratio 0 | the image had no table for these shapes | 8B / 32B FP8 generation | 32B +4.3%, 8B +1.3% |
@@ -104,6 +105,8 @@ Each row is the mean over steps 3–8 of its counted runs, the gate-passing ones
 From `atomrl/`. Every row also takes `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` and `--env AITER_JIT_DIR=<kernels pre-built on the node's disk>`. The Qwen3-30B-A3B rows need an expert-load file: run the row once for 1–2 steps with `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`. A row takes 30–55 minutes; the Qwen3-235B-A22B rows take longer, the 32-GPU ones over 70 minutes.
 
 The Table 4 commands for Qwen3-30B-A3B and Qwen3-8B switch the FP8 entries `F1`, `F2-12P4`, `F4` and `F3` to MXFP8 with an override. The harness clears ATOM's compile caches only when the entry changes to one with another cache key, so MXFP8 would start on graphs compiled for FP8 and fail during warmup. Before each of these four, and before an FP8 row that follows one, run `rm -rf /tmp/aiter_configs /tmp/atom_torch_compile_cache /tmp/torchinductor_root` in the example's container on every host.
+
+Table 2's two Qwen3-30B-A3B rows (2,492 and 2,711 tokens/s/GPU) were measured with an earlier version of the quantizer that `ATOMRL_TE_GROUPED_FP8_QUANT=1` turns on. It took two launches, and the one in this repository takes three. Both write TransformerEngine's bytes for finite values; this one does for infinities and NaN too.
 
 | Table (train / gen) | Case | GPUs | Command (from `atomrl/`) |
 |---|---|---|---|

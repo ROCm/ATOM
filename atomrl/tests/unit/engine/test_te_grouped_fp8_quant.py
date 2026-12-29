@@ -22,6 +22,8 @@ from transformer_engine.pytorch.tensor.float8_tensor import (
     Float8CurrentScalingQuantizer,
 )
 
+pytestmark = pytest.mark.gpu
+
 
 def _quantizers(n, dtype, columnwise, pow2=False, eps=0.0, internal=False):
     qs = []

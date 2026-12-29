@@ -42,6 +42,7 @@
 | 训推分离的行关掉 `expandable_segments` | A | `PYTORCH_ALLOC_CONF=` | 只改分配器的工作方式 | 训练端释放的显存回到空闲池，同步和训练都短一点 | 1-step off 各行 | 8B、30B +1.9% |
 | 235B 在 64 卡上共置，重写共置的权重接收 | A | `Q235-ON8`，生成用 TP4 | 只改布局和同步实现；每张卡收到的字节不变（测试） | 8 个副本各 64 条比 2 个副本各 256 条解码快；每个 4 GiB 桶在卡间接力，87 ms 而不是 492 ms | 235B BF16 | 生成引擎端同步 130 → 31–36 s；153 → 179（+17%，生成 TP4） |
 | 生成副本并行启动 | A | `ATOMRL_ATOM_PARALLEL_LAUNCH=1` | 只改启动顺序 | 原来逐个启动 | 全部 | 8B 启动 330 → 60 s；每步时间不变 |
+| 分组 FP8 量化 | A | `ATOMRL_TE_GROUPED_FP8_QUANT=1` | 结果和 TransformerEngine 的逐字节相同（GPU 测试） | 三次启动量化一次分组 GEMM 的所有专家的输入，原来每个专家五次 | 30B 的 FP8 训练（表 2，不计入） | 32 个专家、65,536 行：0.80–0.94 → 0.32 ms；这两行用的是较早的两次启动版本（见 4.2） |
 | Triton RMSNorm 反向 | B | 32B 各行 | 同一公式，归约顺序不同 | hidden 5120 没调过的反向要 0.88 ms，Triton 0.05 ms | 32B | 训练每步 −6.1 s（+2.3% / +4.9%）；门槛不变（1.016） |
 | 调优的 MXFP8 GEMM 表 | B | `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE` | 同一个 GEMM 换分块配置 | 默认分块对 32B 的 MLP 形状很慢 | 32B MXFP8 | 生成 155.4 → 98.0 s（+22%） |
 | 调优的按块 FP8 GEMM 表 | B | `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE` | 同一个 GEMM 换分块；表里 60 个 kernel 误差比例都是 0 | 镜像里没有这些形状的表 | 8B / 32B FP8 生成 | 32B +4.3%，8B +1.3% |
@@ -104,6 +105,8 @@
 在 `atomrl/` 下运行。每行还要加 `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` 和 `--env AITER_JIT_DIR=<预编译在节点盘上的 kernel>`。Qwen3-30B-A3B 各行要一个专家负载文件：先把这一行跑 1–2 步，加 `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`。一行要 30–55 分钟；Qwen3-235B-A22B 的行更久，32 卡的要 70 分钟以上。
 
 表 4 里 Qwen3-30B-A3B 和 Qwen3-8B 的命令是用覆盖参数把 FP8 条目 `F1`、`F2-12P4`、`F4`、`F3` 换成 MXFP8。只有换到缓存键不同的条目时，`run.sh` 才会清 ATOM 的编译缓存，所以 MXFP8 会用到为 FP8 编译的图，在预热时失败。跑这四条之前，以及之后再跑 FP8 的行之前，先在每台主机的例子容器里执行 `rm -rf /tmp/aiter_configs /tmp/atom_torch_compile_cache /tmp/torchinductor_root`。
+
+表 2 里 Qwen3-30B-A3B 的两行（2,492 和 2,711 tokens/s/GPU）是用 `ATOMRL_TE_GROUPED_FP8_QUANT=1` 打开的量化的较早版本测的。那一版用两次启动，本仓库里的用三次。对有限值，两版写出的字节都和 TransformerEngine 相同；无穷和 NaN 也相同的只有现在这版。
 
 | 表（训练 / 生成） | 用例 | 卡数 | 命令（在 `atomrl/` 下） |
 |---|---|---|---|

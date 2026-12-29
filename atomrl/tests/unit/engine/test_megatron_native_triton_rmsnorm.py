@@ -85,6 +85,7 @@ def test_standalone_rmsnorm_modules_stay_on_te(monkeypatch, caplog, known):
     )
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_a_real_te_rmsnorm_runs_tes_kernels_after_the_reset(monkeypatch):
     pytest.importorskip("triton", exc_type=ImportError)
