@@ -49,6 +49,7 @@ from atom.kv_transfer.disaggregation.types import (
     StateStoreOperationId,
 )
 from atom.kv_transfer.offload import atom_lmcache_staging
+from atom.kv_transfer.offload._offload_common import submit_job
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
@@ -553,8 +554,8 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             return
         for st in stores:
             try:
-                self._swa_store_executor().submit(self._swa_tail_job, st, fence)
-            except Exception:  # executor shut down: nothing was read
+                submit_job(self._swa_store_executor(), self._swa_tail_job, st, fence)
+            except Exception:  # shut down, or no thread: nothing was or will be read
                 logger.exception("[SWA-HYBRID] tail job could not be scheduled")
                 self._swa_tail_fail_unread([st])
 
@@ -705,7 +706,9 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             # The unpack-ahead path reports from the reaper thread, which is also the only thread that returns the slots of the windows queued behind this
             # call: a tail load blocking here on `pool.acquire` while the load threads hold the slots would never wake (nor would the reaper).
             try:
-                self._swa_tail_executor().submit(self._tail_then_report, req, ok, sl)
+                submit_job(
+                    self._swa_tail_executor(), self._tail_then_report, req, ok, sl
+                )
                 return
             except (
                 Exception

@@ -63,6 +63,7 @@ from atom.kv_transfer.offload._offload_common import (
     max_pending_saves,
     pp_aware_rank_and_world,
     salt_kwargs,
+    submit_job,
     tier_cache_salt,
     tier_lookup_kwargs,
     tokens_to_tensor,
@@ -620,31 +621,6 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             getattr(cfg, "retrieve_locations", None),
         )
 
-    @staticmethod
-    def _submit(executor, fn, *args) -> None:
-        """`executor.submit`, but a job it raises for never runs.
-
-        `ThreadPoolExecutor.submit` queues the job before it starts a thread for
-        it, which the OS may refuse. The queued job would then still run on a later
-        thread, when it was reported failed and its row and blocks are another
-        request's. Whoever takes `claim` first decides: the job as it starts, or
-        the refusal. A job that had started reports for itself; no raise then.
-        """
-        claim = threading.Lock()
-
-        def run(*args) -> None:
-            if claim.acquire(blocking=False):
-                fn(*args)
-
-        try:
-            executor.submit(run, *args)
-        except Exception:
-            if claim.acquire(blocking=False):
-                raise
-            logger.warning(
-                "LMCache offload: submit raised for a job that runs", exc_info=True
-            )
-
     # -- per-step (RPC thread): enqueue PAGE work, snapshot SLOT ----------
     def start_load_kv(self, metadata) -> None:
         if not isinstance(metadata, LMCacheOffloadMetadata):
@@ -694,7 +670,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
         for req, reservation in reserved_loads:
             try:
-                self._submit(
+                submit_job(
                     self._load_executor,
                     self._guard,
                     "load",
@@ -752,7 +728,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                         self._finish_rejected_save(req, None, slot_snapshot)
                         continue
                 try:
-                    self._submit(
+                    submit_job(
                         self._save_executor,
                         self._run_save_req,
                         req,

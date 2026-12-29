@@ -18,6 +18,7 @@ import importlib
 import importlib.machinery
 import os
 import sys
+import threading
 import types
 from itertools import count
 from pathlib import Path
@@ -235,6 +236,22 @@ def native(monkeypatch, aiter_shape):
     import mla_decode_layers
 
     return mla_decode_layers.native_config(monkeypatch)
+
+
+@pytest.fixture
+def refuse_next_thread(monkeypatch):
+    """Called, it makes the next `Thread.start` fail the way the OS refuses one.
+    `ThreadPoolExecutor.submit` then raises with its job already queued."""
+    real = threading.Thread.start
+
+    def refuse():
+        def start(_thread):
+            monkeypatch.setattr(threading.Thread, "start", real)
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(threading.Thread, "start", start)
+
+    return refuse
 
 
 @pytest.fixture(autouse=True)
