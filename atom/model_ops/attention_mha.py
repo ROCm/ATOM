@@ -2300,7 +2300,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         else:
             # one output, its pad rows (past the metadata's) zero, written in place; the
             # MXFP4 KV's q is e4m3, so its output takes the value dtype instead
-            output = torch.empty_like(q, dtype=v.dtype if fp4_kv else None)
+            output = region_output(
+                q.shape, dtype=v.dtype if fp4_kv else q.dtype, device=q.device
+            )
             if rows < q.shape[0]:
                 output[rows:].zero_()
             if self.kv_cache_dtype == "nvfp4":

@@ -1029,7 +1029,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TOKEN_GRAPH_DP_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_TOKEN_GRAPH_DP_MAX_TOKENS", "512")
     ),
-    # Prefill token graphs: an eager region that takes its result tensor from
+    # Token graphs: an eager region that takes its result tensor from
     # `region_graph.region_output` (MiniMax-M3's sparse attention) writes it into
     # the next segment's buffer, in place of a new tensor and a copy. Same bytes.
     "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT": lambda: _flag_env(

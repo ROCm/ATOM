@@ -20,6 +20,7 @@ def m():
         yield SimpleNamespace(
             attention_mha=load("atom.model_ops.attention_mha"),
             index_topk=load("atom.model_ops.minimax_m3.index_topk"),
+            region_graph=load("atom.utils.region_graph"),
         )
 
 
@@ -201,6 +202,28 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
         calls["kw"][1]
     )
     assert bool((out2 == 1).all())
+
+
+def test_a_replayed_decode_writes_the_buffer_it_is_handed(monkeypatch, m):
+    """As in a replay with ATOM_TOKEN_GRAPH_DIRECT_OUTPUT: ``_sparse_decode`` writes its
+    output into the next segment's buffer, zeros in the pad rows."""
+    rows, pads = 4, 2
+    monkeypatch.setattr(
+        m.index_topk, "minimax_m3_index_split4_topk_decode", lambda *a, **kw: True
+    )
+    layer = _sparse_decode_layer(m, skip_index_topk=False)
+    layer._sparse_pa_nvfp4_decode = lambda *args, out, **kw: out.fill_(1)
+    layer._index_q, layer._index_q_cache_key_info = torch.zeros(rows + pads, 1, 8), None
+    target = torch.full((rows + pads, 8), 3.0)
+    monkeypatch.setattr(m.region_graph._local, "target", target, raising=False)
+    q = torch.zeros(rows + pads, 1, 8)
+
+    out = layer._sparse_decode(
+        q, None, None, None, None, None, None, _sparse_decode_ctx(rows)
+    )
+
+    assert out.data_ptr() == target.data_ptr()
+    assert bool((target[:rows] == 1).all()) and not target[rows:].any()
 
 
 @pytest.mark.parametrize(
