@@ -46,13 +46,6 @@ def test_the_builder_hands_over_the_runners_cursor(replayssm):
     assert cursor(builder) is expected
 
 
-def test_a_backend_without_records_has_no_cursor():
-    cursor = lift(
-        ATTENTIONS / "backends.py", "AttentionMetadataBuilder", "replay_cursor"
-    )
-    assert cursor(types.SimpleNamespace()) is None
-
-
 def _module_constant(path, name):
     """A literal module-level constant, read from the source."""
     for node in ast.parse(path.read_text()).body:

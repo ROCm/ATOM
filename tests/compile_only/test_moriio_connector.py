@@ -1089,6 +1089,16 @@ class WritePathTest(unittest.TestCase):
             self.register(conn, caches)
         self.assertIn("replay_cursor()", str(caught.exception))
 
+    def test_a_state_builder_without_records_is_asked_for_no_cursor(self):
+        # A draft's state builder (`DraftWindowStateBuilder`) has no such method.
+        from atom.kv_transfer.disaggregation.types import KVTransferTensors
+
+        conn = self.make(producer=True)
+        conn._num_state_slots = 6
+        conn._state_tensors = {"layer_0.k": (b"k", 48, None)}
+        conn._register_replay_cursor(KVTransferTensors(state_backend=object()))
+        self.assertEqual(list(conn._state_tensors), ["layer_0.k"])
+
     def test_the_cursor_is_pushed_and_digested_with_the_slot(self):
         import types
 

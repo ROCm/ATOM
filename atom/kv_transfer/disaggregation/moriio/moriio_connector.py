@@ -426,12 +426,6 @@ class MoRIIOConnector(KVConnectorBase):
 
             self.layer_name_to_local_kv_cache_metadata[layer_name] = meta_list
 
-        # The records' cursor: one tensor every layer shares, from the builder.
-        backend = None if transfer_tensors is None else transfer_tensors.state_backend
-        cursor = None if backend is None else backend.replay_cursor()
-        if cursor is not None:
-            self._register_state_tensor(REPLAY_CURSOR, cursor)
-
         logger.info(
             "RDMA chunked registration: %d K chunks + %d V chunks, " "%d blocks/chunk",
             self.num_k_chunks,
@@ -439,7 +433,7 @@ class MoRIIOConnector(KVConnectorBase):
             self.blocks_per_chunk,
         )
         if self._state_tensors:
-            self._check_replay_cursor()
+            self._register_replay_cursor(transfer_tensors)
             self._locate_transfer_slots()
             if not self.is_producer and self.transfer_mode == "read":
                 raise NotImplementedError(
@@ -661,7 +655,7 @@ class MoRIIOConnector(KVConnectorBase):
         SSM state as ``v_cache`` and their ReplaySSM records as
         ``replay_buf_{k,u,g}``, each ``(num_slots, ...)`` and contiguous, so a
         slot is one run of ``stride(0)`` elements and moves as a single write.
-        The records' cursor is registered once, from the builder.
+        The records' cursor is registered once (`_register_replay_cursor`).
         """
         # After a prefill the cursor is -1 and D never folds these records; they
         # move anyway, as in Mooncake's `state_slot_regions`.
@@ -703,16 +697,24 @@ class MoRIIOConnector(KVConnectorBase):
         self._num_state_slots = num_slots
         self._state_tensors[name] = (desc, slot_bytes, tensor)
 
-    def _check_replay_cursor(self) -> None:
-        """Refuse ReplaySSM records registered without their cursor."""
+    def _register_replay_cursor(self, transfer_tensors: Any) -> None:
+        """Register the cursor of the layers' ReplaySSM records, if they have any:
+        one tensor every layer shares, from the builder that holds the state.
+
+        Pushed alone, the records would land under the consumer slot's stale
+        cursor, and its first decode would fold the previous tenant's records.
+        """
         records = [name for name in self._state_tensors if ".replay_" in name]
-        if records and REPLAY_CURSOR not in self._state_tensors:
-            # Pushed alone, the records land under the consumer slot's stale
-            # cursor, and its first decode folds the previous tenant's records.
+        if not records:
+            return
+        backend = None if transfer_tensors is None else transfer_tensors.state_backend
+        cursor = None if backend is None else backend.replay_cursor()
+        if cursor is None:
             raise ValueError(
                 f"{len(records)} ReplaySSM record tensors (first {records[0]}) "
                 "came without their cursor (the builder's `replay_cursor()`)"
             )
+        self._register_state_tensor(REPLAY_CURSOR, cursor)
 
     @staticmethod
     def _engine_name_with_dp(engine_name: str, dp_rank: int) -> str:
