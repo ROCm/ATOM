@@ -103,29 +103,29 @@ class PPStageMetrics:
         a captured graph."""
         config = runner.config
         pp_rank = config.parallel_config.pipeline_parallel_rank
-        self = cls(
+        metrics = cls(
             pp_rank,
             config.pipeline_parallel_size,
             event_factory,
             dp_rank=config.parallel_config.data_parallel_rank,
             **kwargs,
         )
-        runner.forward = self._timed_step(runner.forward)
+        runner.forward = metrics._timed_step(runner.forward)
         if pp_rank > 0:
             # The last thing `run_model` does before its receive.
             runner._setup_pp_shared_indexer = _then(
-                runner._setup_pp_shared_indexer, self.recv_begin
+                runner._setup_pp_shared_indexer, metrics.recv_begin
             )
-        runner.model.register_forward_pre_hook(lambda *_: self.forward_begin())
-        runner.model.register_forward_hook(lambda *_: self.forward_end())
+        runner.model.register_forward_pre_hook(lambda *_: metrics.forward_begin())
+        runner.model.register_forward_hook(lambda *_: metrics.forward_end())
         # Nothing follows the send in it.
-        runner.run_model = _then(runner.run_model, self.send_end)
+        runner.run_model = _then(runner.run_model, metrics.send_end)
         for part, name in (
             ("connector", "process_kvconnector_output"),
             ("out_wait", "pp_collect_output"),
         ):
-            setattr(runner, name, self._timed(part, getattr(runner, name)))
-        runner.poll_forward_metrics = _then(runner.poll_forward_metrics, self.poll)
+            setattr(runner, name, metrics._timed(part, getattr(runner, name)))
+        runner.poll_forward_metrics = _then(runner.poll_forward_metrics, metrics.poll)
 
     def step_begin(self, batch) -> None:
         self.poll()
