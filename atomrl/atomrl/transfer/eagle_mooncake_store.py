@@ -38,6 +38,8 @@ _MOONCAKE_TRANSFER_FAIL = -800
 _MOONCAKE_NOT_CAPACITY = frozenset({_MOONCAKE_TRANSFER_FAIL, -600})
 _PUT_RESULT_CODE = re.compile(r"code=(-?\d+)")
 
+# How long Mooncake waits for the transfers of a call before it gives up on them.
+_MOONCAKE_WAIT_S = 60.0
 # Buffers a store sets aside at most because a failed transfer may still use them.
 MAX_RETIRED_BUFFERS = 4
 
@@ -153,8 +155,7 @@ class FailedTransfers:
 
     Mooncake gives up on an RDMA transfer without cancelling what it posted, and
     nothing bounds how late that runs. A TCP transfer that fails ends with its
-    socket closed, except one that still moves when Mooncake's 60 s wait for it
-    ends: that one is not told apart, and not counted here.
+    socket closed, unless it still moved when Mooncake's wait for it ended.
     """
 
     def __init__(self, protocol: str):
@@ -164,12 +165,16 @@ class FailedTransfers:
     def call(self, transfer, keys, buffer_ptrs, sizes, **kwargs) -> list[int]:
         """``transfer`` from or into one buffer, which starts at the first of
         ``buffer_ptrs``."""
+        started = time.monotonic()
         failed = True
         try:
             results = transfer(keys, buffer_ptrs, sizes, **kwargs)
             failed = _MOONCAKE_TRANSFER_FAIL in results
         finally:
-            if failed and self._protocol != "tcp":
+            if failed and (
+                self._protocol != "tcp"
+                or time.monotonic() - started >= _MOONCAKE_WAIT_S
+            ):
                 self.buffer_ptrs.add(buffer_ptrs[0])
         return results
 

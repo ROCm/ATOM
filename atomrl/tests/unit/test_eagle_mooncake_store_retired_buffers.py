@@ -287,6 +287,20 @@ def test_every_attempt_of_a_put_gets_the_replicate_config(build, gpu_direct):
     assert store._store.put_configs == [config] * 3
 
 
+def test_a_tcp_put_that_outlasted_mooncakes_wait_retires_its_buffer(
+    build, gpu_direct, monkeypatch
+):
+    """It fails with its socket still open."""
+    monkeypatch.setattr(eagle_mooncake_store, "_MOONCAKE_WAIT_S", 0.0)
+    store = build(gpu_direct=gpu_direct, protocol="tcp")
+    mooncake = store._store
+    mooncake.failures = [TRANSFER_FAIL]
+    for seed in range(1, 6):
+        _put(store, seed)
+    mooncake.run_late_transfers()
+    assert mooncake.sent == mooncake.given != []
+
+
 @pytest.mark.parametrize("code", [TRANSFER_FAIL, RAISES])
 def test_a_late_write_of_a_failed_get_never_reaches_the_next_row(build, code):
     store = build(gpu_direct=True)
