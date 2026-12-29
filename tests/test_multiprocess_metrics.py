@@ -138,11 +138,14 @@ def _run_node():
         assert first[("atom:pd_send_phase_seconds_sum", send_labels)] == pytest.approx(
             0.06
         )
-    assert not any(
-        name.startswith("atom:pd_send_phase_seconds")
+    failed = {
+        (name, dict(labels)["phase"]): value
+        for (name, labels), value in first.items()
+        if name == "atom:pd_send_phase_seconds_count"
         and ("outcome", "failed") in labels
-        for name, labels in first
-    )
+    }
+    # Both ranks export their failures from zero, and only those.
+    assert failed == {("atom:pd_send_phase_seconds_count", "total"): 0}
 
     server, thread = start_metrics_server("127.0.0.1", 0)
     try:
