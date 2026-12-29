@@ -5028,6 +5028,7 @@ class ModelRunner:
         receiver = PPLoadReceiver(
             load_fanout_addr(pc.pp_meta_addrs[pc.pipeline_parallel_rank]),
             get_kvconnector().start_load_kv,
+            self.device,
         )
         self.process_kvconnector_output = receiver.skipping_started(
             self.process_kvconnector_output

@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import test_mooncake_store_offload as offload
+import torch
 import zmq
 from aiter_stub import atom_without_aiter, stubbed_aiter
 from prometheus_client import CollectorRegistry
@@ -60,6 +61,8 @@ from tests.conftest import MockConfig
 
 with stubbed_aiter():
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
+
+_CPU = torch.device("cpu")
 
 # The real Store worker on CPU fakes, for the failure report.
 aiter_arch = offload.aiter_arch
@@ -171,6 +174,7 @@ class _Pipeline:
         pc = SimpleNamespace(pp_meta_addrs=meta_addrs, pipeline_parallel_rank=1)
         self.runner = SimpleNamespace(
             config=SimpleNamespace(parallel_config=pc),
+            device=_CPU,
             pp_stage_metrics=None,
             async_proc_aggregation=lambda: KVConnectorOutput(),
         )
@@ -240,7 +244,7 @@ def test_a_stage_starts_a_load_sent_ahead_while_its_runner_runs_a_forward(
 
 def test_a_load_whose_batch_reaches_the_runner_first_is_not_started_again():
     connector = _Connector()
-    receiver = PPLoadReceiver("inproc://plf-receiver", connector.start_load_kv)
+    receiver = PPLoadReceiver("inproc://plf-receiver", connector.start_load_kv, _CPU)
     head = PPLoadFanout([], list)
     head._socks = [zmq.Context.instance().socket(zmq.PUSH)]
     try:
@@ -275,7 +279,7 @@ def test_a_load_goes_ahead_to_every_stage_or_to_none():
         stuck.send(b"x", zmq.NOBLOCK)
     stages = [_Connector(), _Connector()]
     receivers = [
-        PPLoadReceiver(f"inproc://plf-stage{i}", c.start_load_kv)
+        PPLoadReceiver(f"inproc://plf-stage{i}", c.start_load_kv, _CPU)
         for i, c in enumerate(stages)
     ]
     head = PPLoadFanout([], list)
@@ -528,7 +532,7 @@ def test_a_failed_load_sent_ahead_reaches_the_head_before_its_batch(make_worker,
     )
     worker._load_terminal_pusher = PPKVStatusPusher(1, addrs[2])
     head.load_fanout = PPLoadFanout(addrs[:2], list)
-    receiver = PPLoadReceiver(load_fanout_addr(addrs[1]), worker.start_load_kv)
+    receiver = PPLoadReceiver(load_fanout_addr(addrs[1]), worker.start_load_kv, _CPU)
     meta = LMCacheOffloadMetadata()
     meta.requests = [
         offload._load_req(42, hbm=0, lmc=16, block_ids=[0, 1, 2, 3]),
@@ -708,7 +712,7 @@ class _BlockedStart:
 
 def _receiver_with_load_in_start(addr, fail):
     start = _BlockedStart(fail)
-    receiver = PPLoadReceiver(addr, start)
+    receiver = PPLoadReceiver(addr, start, _CPU)
     sock = zmq.Context.instance().socket(zmq.PUSH)
     sock.connect(addr)
     meta = LMCacheOffloadMetadata()
@@ -769,3 +773,79 @@ def test_closing_the_receiver_under_a_load_start_fails_rather_than_returning():
         start.release.set()
         receiver.close()
         sock.close(linger=0)
+
+
+def test_the_receiver_thread_takes_the_stage_device_before_it_starts_a_load(
+    monkeypatch,
+):
+    """A load start records events on the current stream: on the receiver's
+    thread that must be the stage's GPU, not device 0."""
+    calls = []
+    monkeypatch.setattr(
+        torch.cuda,
+        "set_device",
+        lambda d: calls.append((threading.current_thread().name, d)),
+    )
+    stage_gpu = torch.device("cuda", 1)
+    receiver = PPLoadReceiver(
+        "inproc://plf-device", lambda meta: calls.append("start"), stage_gpu
+    )
+    sock = zmq.Context.instance().socket(zmq.PUSH)
+    sock.connect("inproc://plf-device")
+    try:
+        meta = LMCacheOffloadMetadata()
+        meta.requests = [_load(7, [30])]
+        sock.send(pickle.dumps(meta))
+        assert _until(lambda: "start" in calls)
+        assert calls == [("pp-load-fanout", stage_gpu), "start"]
+    finally:
+        receiver.close()
+        sock.close(linger=0)
+
+
+@pytest.mark.parametrize("receiver_close_fails", [False, True])
+def test_runner_exit_ends_the_receiver_before_it_closes_the_connector(
+    addrs, runner_module, monkeypatch, receiver_close_fails
+):
+    """`ModelRunner.exit` stops the receiver's thread before the connector it
+    starts loads on is closed, and leaves the connector open if it cannot."""
+    events = []
+
+    class _ClosingConnector(_Connector):
+        def close(self):
+            events.append(("connector_close", receiver._thread.is_alive()))
+
+    connector = _ClosingConnector()
+    monkeypatch.setattr(runner_module, "get_kvconnector", lambda: connector)
+    monkeypatch.setattr(runner_module, "destroy_dist_env", lambda: None)
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    mr = runner_module.ModelRunner
+    pc = SimpleNamespace(pp_meta_addrs=addrs[:2], pipeline_parallel_rank=1)
+    runner = SimpleNamespace(
+        config=SimpleNamespace(parallel_config=pc),
+        device=_CPU,
+        process_kvconnector_output=lambda meta: None,
+        async_proc_aggregation=lambda: KVConnectorOutput(),
+        still_running=True,
+        vision_embeddings=SimpleNamespace(clear=lambda: None),
+        structured_compile_executor=None,
+        req_graph=object(),
+    )
+    assert mr.start_pp_load_fanout(runner) is True
+    receiver = runner._pp_load_fanout
+    if receiver_close_fails:
+
+        def failing_close():
+            raise RuntimeError("receiver still starting a load")
+
+        receiver.close = failing_close
+    try:
+        if receiver_close_fails:
+            with pytest.raises(RuntimeError, match="still starting"):
+                mr.exit(runner)
+            assert events == []
+        else:
+            mr.exit(runner)
+            assert events == [("connector_close", False)]
+    finally:
+        type(receiver).close(receiver)

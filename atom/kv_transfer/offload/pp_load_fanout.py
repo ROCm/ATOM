@@ -283,10 +283,15 @@ class PPLoadReceiver:
     only on the P/D connector, which no loads-only metadata reaches. A failure
     to start loads here is set under `lock` and raised on the runner's thread
     at its next locked call, before it can skip a load marked started.
+    `device` is the stage's GPU: a load start records events on its current
+    stream, which on this thread would otherwise be device 0's.
     """
 
-    def __init__(self, addr: str, start_load_kv: Callable[[Any], None]):
+    def __init__(
+        self, addr: str, start_load_kv: Callable[[Any], None], device: torch.device
+    ):
         self._start_load_kv = start_load_kv
+        self._device = device
         self.lock = threading.Lock()
         # Loads seen in one copy only: the other copy, when it comes, is dropped.
         self._seen: set = set()
@@ -309,6 +314,8 @@ class PPLoadReceiver:
 
     def _run(self) -> None:
         try:
+            if self._device.type == "cuda":
+                torch.cuda.set_device(self._device)
             while not self._closed.is_set():
                 if not self._sock.poll(_POLL_MS):
                     continue
