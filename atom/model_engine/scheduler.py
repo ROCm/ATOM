@@ -37,7 +37,10 @@ import numpy as np
 
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
-from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
+from atom.kv_transfer.disaggregation.pd_admission import (
+    DecodeGrowthReserve,
+    PdAdmissionController,
+)
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.kv_transfer.offload import _l1_stats
 from atom.metrics.scheduler import SchedulerMetrics
@@ -153,6 +156,8 @@ class AdmissionDecision(NamedTuple):
     hbm_probe: AdmissionProbe | None = None
     num_cached_blocks: int = 0
     is_lookup_detachable: bool = False
+    # False: a P/D receive the decode reserve defers, so admission stops at it
+    leaves_decode_room: bool = True
 
 
 # The answers that carry nothing but their action, made once: the walk asks
@@ -187,6 +192,10 @@ class AdmissionPass:
     # The walk's: whether tier lookups can detach on this server at all
     # (`Scheduler._lookup_detach_on`), read once per walk
     is_lookup_detach_on: bool = False
+    # Blocks the rows held for decode may still take, summed at the pass's
+    # first P/D receive (`Scheduler._receive_leaves_decode_room`); each request
+    # admitted after it adds its own
+    held_growth: int | None = None
 
     @property
     def is_walk(self) -> bool:
@@ -1113,6 +1122,8 @@ class Scheduler:
     # whatever `ATOM_SCHED_RETAIN_WAITING_PREFIX` says.
     uses_waiting_retention = True
     pd_admission: PdAdmissionController | None = None
+    # What a P/D receive must leave free; None where nothing defers one.
+    decode_reserve: DecodeGrowthReserve | None = None
     # Who gets the prefill tokens of a step first (`prefill_order.py`); chosen
     # once in `__init__`.
     prefill_order: ArrivalOrder = ARRIVAL_ORDER
@@ -1434,11 +1445,18 @@ class Scheduler:
         # `mtp_k` verify slots its handoff appends, then the reach past them
         # that `append_blocks_needed` sizes before the step runs, as decode does below.
         decode_reach = max(1 + self.mtp_k, self.draft_lookahead)
+        first_decode_tokens = 1 + self.mtp_k + decode_reach
         self.pd_admission = PdAdmissionController.from_config(
             config,
             self.kv_connector,
             self.block_manager,
-            first_decode_tokens=1 + self.mtp_k + decode_reach,
+            first_decode_tokens=first_decode_tokens,
+        )
+        self.decode_reserve = DecodeGrowthReserve.for_connector(
+            self.kv_connector,
+            self.block_manager,
+            self.pd_admission,
+            first_decode_tokens=first_decode_tokens,
         )
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
@@ -1832,7 +1850,7 @@ class Scheduler:
         arrival, or by the walk's gate check) can notice an expired
         admission. It does not foresee what Phase 2 learns only by admitting:
         a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
-        `pd_admission`'s check, an allocation that fails, a tier load (only
+        `pd_admission`'s byte budget, an allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
         prefill), an eviction (an earlier admission's blocks can evict a
         later request's cached prefix or checkpoint, which then starts lower
@@ -1917,7 +1935,9 @@ class Scheduler:
                         return AdmissionWalk(
                             admitted, admission.is_uncertain, decision.is_out_of_budget
                         )
-                    if action is AdmissionAction.STOP:
+                    if action is AdmissionAction.STOP or (
+                        not decision.leaves_decode_room
+                    ):
                         break
                     if action is not AdmissionAction.ADMIT:
                         continue  # rejected, or kept in place: no seat, no row
@@ -1933,6 +1953,8 @@ class Scheduler:
                                 seq
                             ),
                         )
+                    if admission.held_growth is not None:
+                        admission.held_growth += self._growth_once_admitted(seq)
                     if decision.needs_remote_load:
                         admission.num_parked_remote_kv += 1
                         continue
@@ -2178,7 +2200,37 @@ class Scheduler:
             hbm_probe=hbm_probe,
             num_cached_blocks=0 if offload_resume else num_cached_blocks,
             is_lookup_detachable=lookup_detachable,
+            leaves_decode_room=(
+                not needs_remote_load
+                or self.decode_reserve is None
+                or self._receive_leaves_decode_room(seq, hbm_probe, admission)
+            ),
         )
+
+    def _receive_leaves_decode_room(
+        self, seq: Sequence, probe: AdmissionProbe, admission: AdmissionPass
+    ) -> bool:
+        """Whether P/D receive `seq` leaves the rows this rank holds for decode,
+        and itself, room to grow (`DecodeGrowthReserve`). An idle rank admits
+        below it: waiting would free nothing."""
+        if admission.held_growth is None:
+            admission.held_growth = self.decode_reserve.held_need(self.running) + sum(
+                self._growth_once_admitted(s) for s, _, _ in admission.admitted
+            )
+        if not admission.num_running and not admission.num_parked_remote_kv:
+            return True
+        return self.decode_reserve.leaves_room(seq, probe, admission.held_growth)
+
+    def _growth_once_admitted(self, seq: Sequence) -> int:
+        """`DecodeGrowthReserve.need` of a request this pass admitted, past the
+        blocks it holds: in the walk, which allocates none, those it would."""
+        num_blocks = len(seq.block_table)
+        if not num_blocks:
+            length = len(seq)
+            if self._allocates_lookahead_at_admission(seq):
+                length += self.draft_lookahead
+            num_blocks = self.block_manager.num_pool_blocks(length)
+        return self.decode_reserve.need(seq, num_blocks)
 
     @staticmethod
     def _waits_below_resume(seq: Sequence, start: int, chunk: int, resume: int) -> bool:
@@ -3880,13 +3932,16 @@ class Scheduler:
             # Before the allocation commits the probe's joint boundary: a
             # request deferred here must leave nothing committed.
             pd_plan = None
+            admitted = decision.leaves_decode_room
             if self.pd_admission is not None and needs_remote_load:
                 admitted, pd_plan = self.pd_admission.check(
-                    seq, hbm_probe, running=self.running
+                    seq, hbm_probe, leaves_decode_room=admitted
                 )
-                if not admitted:
-                    self.waiting.appendleft(seq)
-                    break
+            elif not admitted:
+                self.decode_reserve.count_deferral(seq)
+            if not admitted:
+                self.waiting.appendleft(seq)
+                break
 
             allocated = self._allocate_admitted_prefill(
                 seq, hbm_probe, num_cached_blocks
@@ -3943,6 +3998,8 @@ class Scheduler:
                     self.waiting.appendleft(seq)
                     break
                 self._park_for_remote_load(seq, skipped_waiting_requests)
+                if admission.held_growth is not None:
+                    admission.held_growth += self._growth_once_admitted(seq)
                 self._inflight_prefix_wait.pop(seq.id, None)
                 continue
             # A load an offload tier declines after `allocate` prefills
@@ -4051,6 +4108,8 @@ class Scheduler:
                 num_seqs_prefill,
                 num_batched_tokens,
             )
+            if admission.held_growth is not None:
+                admission.held_growth += self._growth_once_admitted(seq)
             # Commit only once the request is on the batch, so a requeue above
             # leaves the next sizing drawing the same arm.
             self._commit_calibration_arm()
@@ -6001,6 +6060,8 @@ class Scheduler:
             if metrics := getattr(self, "metrics", None):
                 metrics.start_kv_wait(seq)
             self._num_parked_remote_kv += 1
+            if self.decode_reserve is not None:
+                self.decode_reserve.parked[seq.id] = seq
             seq._counted_as_inflight_load = True
             seq._l1_park_t = time.monotonic()
             _l1_stats.mark(seq.id, "park")
@@ -6012,6 +6073,8 @@ class Scheduler:
             if metrics := getattr(self, "metrics", None):
                 metrics.finish_kv_wait(seq.id, succeeded=False)
             self._num_parked_remote_kv -= 1
+            if self.decode_reserve is not None:
+                self.decode_reserve.parked.pop(seq.id, None)
             seq._counted_as_inflight_load = False
             parked_at = getattr(seq, "_l1_park_t", None)
             if parked_at is not None:
@@ -7768,6 +7831,7 @@ class PrefillScheduler:
     can_recompute_prompts = False
     # P/D admission is decode-side Mooncake policy; this prefill side has none.
     pd_admission: PdAdmissionController | None = None
+    decode_reserve: DecodeGrowthReserve | None = None
 
     def __init__(self, config: Config, disagg_cu_shm_name: str = ""):
         self.max_num_seqs = config.max_num_seqs
