@@ -180,13 +180,16 @@ class LLMEngine:
             self._weight_session = False  # a later engine's is not this one's
         if getattr(self, "_structured_preflight", None) is not None:
             self._structured_preflight.close()
-        if hasattr(self, "core_mgr"):
-            self.core_mgr.close()
-        # After the workers unregistered their KV pools from it.
-        server = getattr(self, "owned_lmcache_server", None)
-        if server is not None:
-            server.stop()
-            self.owned_lmcache_server = None
+        try:
+            if hasattr(self, "core_mgr"):
+                self.core_mgr.close()
+        finally:
+            # After the workers unregistered their KV pools from it, and even
+            # when their shutdown failed.
+            server = getattr(self, "owned_lmcache_server", None)
+            if server is not None:
+                self.owned_lmcache_server = None
+                server.stop()
 
     def prepare_structured_request(self, params, kv_transfer=None, multimodal=False):
         if not is_structured(params):

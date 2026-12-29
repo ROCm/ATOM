@@ -12,9 +12,11 @@ import sys
 import textwrap
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from atom.kv_transfer.offload.mp import owned_server as mod
 from atom.kv_transfer.offload.mp.owned_server import (
     OWNED_SERVER_KEY,
     start_owned_server,
@@ -24,7 +26,10 @@ _FAKE = textwrap.dedent("""
     import socket, sys, time
     args = sys.argv[1:]
     assert args[0] == "server", args
-    host = args[args.index("--host") + 1]; port = int(args[args.index("--port") + 1])
+    def opt(name, default=None):
+        return args[args.index(name) + 1] if name in args else default
+    host, port = opt("--host"), int(opt("--port"))
+    http_port = int(opt("--http-port", 8080))
     if "--fail" in args:
         sys.exit(3)
     if "--slow" in args:
@@ -33,11 +38,25 @@ _FAKE = textwrap.dedent("""
         time.sleep(120)  # until the test is done with it
     # Logged before listening: the engine may stop us as soon as we listen.
     print("ARGS", " ".join(args), flush=True)
-    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind((host, port)); s.listen(8)
+    def listen(p):
+        s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host, p)); s.listen(8)
+        return s
+    socks = [listen(port)]
+    if "--no-http" in args:
+        time.sleep(120)
+    if "--http-fail" in args:
+        time.sleep(0.2)
+        sys.exit(3)
+    socks.append(listen(http_port))
+    if "--die-after" in args:
+        time.sleep(1)
+        sys.exit(5)
     while True:
-        c, _ = s.accept(); c.close()
+        time.sleep(60)
     """)
+
+L1 = ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
 
 
 def _free_port():
@@ -53,7 +72,9 @@ def fake_bin(tmp_path):
     return f"{sys.executable} {script}"
 
 
-def _cfg(fake_bin, port, value, **extra):
+def _cfg(fake_bin, port, args=(), *, value=None, http_port=None, **extra):
+    if value is None:
+        value = [*L1, "--http-port", str(http_port or _free_port()), *args]
     return {
         "kv_connector": "lmcache_mp",
         "kv_role": "offload",
@@ -90,41 +111,47 @@ def _wait_dead(pid, timeout=10.0):
     return False
 
 
+def _ports_free(*ports):
+    for port in ports:
+        mod._reserve_port(port).close()
+
+
 def test_unset_or_false_starts_nothing(fake_bin):
     assert start_owned_server(None) is None
     assert start_owned_server("") is None
-    assert (
-        start_owned_server({"kv_connector": "lmcache_mp", "kv_role": "offload"}) is None
-    )
-    assert start_owned_server(_cfg(fake_bin, _free_port(), False)) is None
-    assert (
-        start_owned_server({"kv_connector": "moriio", "kv_role": "kv_producer"}) is None
-    )
+    lmcache_mp = {"kv_connector": "lmcache_mp", "kv_role": "offload"}
+    assert start_owned_server(lmcache_mp) is None
+    assert start_owned_server(_cfg(fake_bin, _free_port(), value=False)) is None
+    moriio = {"kv_connector": "moriio", "kv_role": "kv_producer"}
+    assert start_owned_server(moriio) is None
 
 
 def test_single_quoted_configs_parse_like_config(fake_bin):
     # Config falls back to ast.literal_eval; offload-off configs written as a
     # Python dict must not break engine start.
-    assert (
-        start_owned_server("{'kv_connector': 'moriio', 'kv_role': 'kv_producer'}")
-        is None
-    )
-    assert (
-        start_owned_server("{'kv_connector': 'lmcache_mp', 'kv_role': 'offload'}")
-        is None
-    )
+    assert start_owned_server("{'kv_connector': 'moriio'}") is None
+    assert start_owned_server("{'kv_connector': 'lmcache_mp'}") is None
     assert start_owned_server("not a dict at all") is None
-    port = _free_port()
-    server = start_owned_server(repr(_cfg(fake_bin, port, True)))
+    server = start_owned_server(repr(_cfg(fake_bin, _free_port())))
     try:
         assert server is not None and _alive(server.pid)
     finally:
         server.stop()
 
 
-def test_popen_failure_closes_the_log(fake_bin, tmp_path, monkeypatch):
-    import atom.kv_transfer.offload.mp.owned_server as mod
+def test_the_connector_name_and_extras_are_read_as_config_reads_them(fake_bin):
+    """An alias spelling, and the extras beside the name rather than in
+    kv_connector_extra_config."""
+    cfg = _cfg(fake_bin, _free_port())
+    flat = {"kv_connector": " LMCache_MP ", **cfg["kv_connector_extra_config"]}
+    server = start_owned_server(flat)
+    assert server is not None
+    server.stop()
 
+
+def test_popen_failure_closes_the_log_and_the_reservations(
+    fake_bin, tmp_path, monkeypatch
+):
     opened = []
     real_open = open
 
@@ -138,87 +165,121 @@ def test_popen_failure_closes_the_log(fake_bin, tmp_path, monkeypatch):
 
     monkeypatch.setattr(mod, "open", spy_open, raising=False)
     monkeypatch.setattr(mod.subprocess, "Popen", boom)
+    port, http_port = _free_port(), _free_port()
+    log = {"lmcache.mp.owned_server_log": str(tmp_path / "l.log")}
     with pytest.raises(OSError, match="no exec"):
-        start_owned_server(
-            _cfg(
-                fake_bin,
-                _free_port(),
-                True,
-                **{"lmcache.mp.owned_server_log": str(tmp_path / "l.log")},
-            )
-        )
+        start_owned_server(_cfg(fake_bin, port, http_port=http_port, **log))
     assert opened and all(f.closed for f in opened)
+    _ports_free(port, http_port)
 
 
 @pytest.mark.parametrize("as_json", [False, True])
 @pytest.mark.parametrize("multi", [False, True])
-def test_starts_listens_and_stops(fake_bin, tmp_path, as_json, multi):
-    port = _free_port()
+def test_starts_listens_on_both_ports_and_stops(fake_bin, tmp_path, as_json, multi):
+    port, http_port = _free_port(), _free_port()
     log = tmp_path / "srv.log"
     cfg = _cfg(
         fake_bin,
         port,
         ["--chunk-size", "256", "--slow"],
+        http_port=http_port,
         **{"lmcache.mp.owned_server_log": str(log)},
     )
     if multi:
-        cfg = {
-            "kv_connector": "multi",
-            "connectors": [{"kv_connector": "moriio", "kv_role": "kv_producer"}, cfg],
-        }
+        moriio = {"kv_connector": "moriio", "kv_role": "kv_producer"}
+        cfg = {"kv_connector": "multi", "connectors": [moriio, cfg]}
     server = start_owned_server(json.dumps(cfg) if as_json else cfg)
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=2):
-            pass
-        assert _alive(server.pid)
+        assert mod._listener_owner(port, server.pid) is True
+        assert mod._listener_owner(http_port, server.pid) is True
     finally:
         server.stop()
     assert _wait_dead(server.pid)
     server.stop()  # idempotent
-    assert f"--host 127.0.0.1 --port {port} --chunk-size 256" in log.read_text()
+    assert f"--host 127.0.0.1 --port {port} --l1-size-gb 1" in log.read_text()
+    _ports_free(port, http_port)
 
 
 def test_string_args_are_shell_split(fake_bin, tmp_path):
-    port = _free_port()
     log = tmp_path / "srv.log"
-    server = start_owned_server(
-        _cfg(
-            fake_bin,
-            port,
-            "--l1-size-gb 64 --eviction-policy LRU",
-            **{"lmcache.mp.owned_server_log": str(log)},
-        )
+    value = f"--l1-size-gb 64 --eviction-policy LRU --http-port {_free_port()}"
+    cfg = _cfg(
+        fake_bin, _free_port(), value=value, **{"lmcache.mp.owned_server_log": str(log)}
     )
-    server.stop()
+    start_owned_server(cfg).stop()
     assert "--l1-size-gb 64 --eviction-policy LRU" in log.read_text()
-
-
-def test_a_listener_already_on_the_port_is_refused(fake_bin):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        s.listen(1)
-        port = s.getsockname()[1]
-        with pytest.raises(RuntimeError, match="already has a listener"):
-            start_owned_server(_cfg(fake_bin, port, True))
-
-
-def test_a_server_that_exits_early_fails_the_start(fake_bin):
-    with pytest.raises(RuntimeError, match="exited with rc 3"):
-        start_owned_server(_cfg(fake_bin, _free_port(), ["--fail"]))
 
 
 @pytest.mark.parametrize(
     "value,extra,match",
     [
-        (["--port", "1"], {}, "--host/--port"),
-        (True, {"lmcache.mp.host": "tcp://10.0.0.1"}, "loopback"),
-        (True, {"lmcache.mp.server_urls": "tcp://127.0.0.1:1"}, "server_urls"),
-        (7, {}, "must be true"),
+        (True, {}, "--l1-size-gb 64 --eviction-policy LRU"),
+        ("", {}, "one string or a list"),
+        ([], {}, "one string or a list"),
+        (7, {}, "one string or a list"),
+        (["--l1-size-gb", "8"], {}, "needs --eviction-policy to size"),
+        ("--chunk-size 256", {}, "needs --l1-size-gb and --eviction-policy"),
+        ([*L1, "--port", "1"], {}, "--host/--port"),
+        ([*L1, "--http-port", "5555"], {"lmcache.mp.port": 5555}, "--http-port"),
+        (L1, {"lmcache.mp.host": "tcp://10.0.0.1"}, "loopback"),
+        (L1, {"lmcache.mp.server_urls": "tcp://127.0.0.1:1"}, "server_urls"),
+        (L1, {"lmcache.mp.owned_server_timeout": float("nan")}, "finite"),
+        (L1, {"lmcache.mp.owned_server_timeout": float("inf")}, "finite"),
+        (L1, {"lmcache.mp.owned_server_timeout": 0}, "finite"),
+        (L1, {"lmcache.mp.owned_server_timeout": -1}, "finite"),
     ],
 )
 def test_bad_configs_are_refused(fake_bin, value, extra, match):
+    cfg = _cfg(fake_bin, _free_port(), value=value)
+    cfg["kv_connector_extra_config"].update(extra)
     with pytest.raises((ValueError, TypeError), match=match):
-        start_owned_server(_cfg(fake_bin, _free_port(), value, **extra))
+        start_owned_server(cfg)
+
+
+@pytest.mark.parametrize("which", ["mp", "http"])
+def test_a_listener_already_on_either_port_is_refused(fake_bin, which):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        taken = s.getsockname()[1]
+        port, http_port = (taken, None) if which == "mp" else (_free_port(), taken)
+        with pytest.raises(RuntimeError, match=f"port {taken} already has a listener"):
+            start_owned_server(_cfg(fake_bin, port, http_port=http_port))
+
+
+@pytest.mark.parametrize("flag", ["--fail", "--http-fail"])
+def test_a_server_that_exits_before_both_ports_listen_fails_the_start(fake_bin, flag):
+    """--http-fail: the MP port listens, the HTTP one never does (taken
+    elsewhere, say) and the server exits: that is no server."""
+    with pytest.raises(RuntimeError, match="exited with rc 3"):
+        start_owned_server(_cfg(fake_bin, _free_port(), [flag]))
+
+
+def test_the_startup_timeout_bounds_a_server_that_never_gets_up(fake_bin):
+    """Only the MP port listens: the start gives up at the timeout and stops
+    the child."""
+    started = time.monotonic()
+    cfg = _cfg(fake_bin, _free_port(), ["--no-http"])
+    cfg["kv_connector_extra_config"]["lmcache.mp.owned_server_timeout"] = 1
+    with pytest.raises(TimeoutError, match="within 1s"):
+        start_owned_server(cfg)
+    assert time.monotonic() - started < 10
+
+
+def test_an_interrupted_start_leaves_no_server(fake_bin, monkeypatch):
+    """Ctrl-C (or any error) while waiting for the server stops it."""
+    seen = []
+
+    def interrupted(server, *a):
+        seen.append(server.pid)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mod, "_wait_ready", interrupted)
+    port, http_port = _free_port(), _free_port()
+    with pytest.raises(KeyboardInterrupt):
+        start_owned_server(_cfg(fake_bin, port, http_port=http_port))
+    assert seen and _wait_dead(seen[0])
+    _ports_free(port, http_port)
 
 
 def test_the_server_dies_with_a_killed_engine(fake_bin, tmp_path):
@@ -234,7 +295,7 @@ def test_the_server_dies_with_a_killed_engine(fake_bin, tmp_path):
         time.sleep(600)
         """)
     engine = subprocess.Popen(
-        [sys.executable, "-c", child, json.dumps(_cfg(fake_bin, port, True))],
+        [sys.executable, "-c", child, json.dumps(_cfg(fake_bin, port))],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
     )
     try:
@@ -248,10 +309,8 @@ def test_the_server_dies_with_a_killed_engine(fake_bin, tmp_path):
         engine.wait()
         assert _wait_dead(server_pid), "owned server outlived its killed engine"
         # the port is free again: the next engine can own a fresh server
-        from atom.kv_transfer.offload.mp.owned_server import _listener_inodes
-
         end = time.monotonic() + 10
-        while _listener_inodes(port):
+        while mod._listener_inodes(port):
             if time.monotonic() > end:
                 pytest.fail("port still listening after the engine died")
             time.sleep(0.1)
@@ -273,6 +332,45 @@ def _start_in_thread(cfg):
     t = threading.Thread(target=run, daemon=True)
     t.start()
     return t, box
+
+
+def test_the_server_outlives_the_thread_that_started_it(fake_bin):
+    """PR_SET_PDEATHSIG follows the forking thread: an engine built on a
+    worker thread that then ends keeps its server."""
+    started, box = _start_in_thread(_cfg(fake_bin, _free_port()))
+    started.join(30)
+    server = box.get("server")
+    assert server is not None, box.get("error")
+    try:
+        time.sleep(1.5)
+        assert _alive(server.pid)
+    finally:
+        server.stop()
+
+
+def test_a_server_that_exits_on_its_own_is_logged(fake_bin, monkeypatch):
+    errors = []
+    monkeypatch.setattr(mod.logger, "error", lambda *a: errors.append(a))
+    server = start_owned_server(_cfg(fake_bin, _free_port(), ["--die-after"]))
+    try:
+        assert _wait_dead(server.pid)
+        end = time.monotonic() + 5
+        while not errors and time.monotonic() < end:
+            time.sleep(0.05)
+        assert errors and errors[0][-1] == 5
+    finally:
+        server.stop()
+
+
+def test_stop_reaches_a_wrapper_scripts_server(fake_bin, tmp_path):
+    wrapper = tmp_path / "lmcache-wrapper"
+    wrapper.write_text(f'#!/bin/sh\n{fake_bin} "$@"\n')  # no exec: sh stays
+    wrapper.chmod(0o755)
+    server = start_owned_server(_cfg(str(wrapper), _free_port()))
+    tree = mod._process_tree(server.pid)
+    assert len(tree) > 1
+    server.stop()
+    assert all(_wait_dead(pid) for pid in tree)
 
 
 def _wait_starting(port, box, timeout=10.0):
@@ -299,15 +397,21 @@ def _wait_starting(port, box, timeout=10.0):
     pytest.fail(f"no server child started on port {port}: {box}")
 
 
-def test_two_engines_on_one_port_the_second_fails(fake_bin):
-    """The race the probe alone left open: the first engine's server is still
-    starting (not yet listening) when a second engine starts on the same port.
-    The second must fail, not later adopt the first one's server."""
-    port = _free_port()
-    first, box = _start_in_thread(_cfg(fake_bin, port, ["--slow"]))
+@pytest.mark.parametrize("shared", ["mp", "http"])
+def test_two_engines_on_one_port_the_second_fails(fake_bin, shared):
+    """The first engine's server is still starting (not yet listening) when a
+    second engine starts on its MP or its HTTP port. The second must fail, not
+    later adopt the first one's server or lose the port to it."""
+    port, http_port = _free_port(), _free_port()
+    first, box = _start_in_thread(_cfg(fake_bin, port, ["--slow"], http_port=http_port))
     _wait_starting(port, box)
+    second = (
+        _cfg(fake_bin, port)
+        if shared == "mp"
+        else _cfg(fake_bin, _free_port(), http_port=http_port)
+    )
     with pytest.raises(RuntimeError, match="reserved by another engine"):
-        start_owned_server(_cfg(fake_bin, port, True))
+        start_owned_server(second)
     first.join(30)
     server = box.get("server")
     assert server is not None, box.get("error")
@@ -315,9 +419,8 @@ def test_two_engines_on_one_port_the_second_fails(fake_bin):
         assert _alive(server.pid)
     finally:
         server.stop()
-    # released with the server: the port can be owned again
-    again = start_owned_server(_cfg(fake_bin, port, True))
-    again.stop()
+    # released with the server: the ports can be owned again
+    start_owned_server(_cfg(fake_bin, port, http_port=http_port)).stop()
 
 
 def test_a_foreign_listener_mid_startup_fails_closed(fake_bin):
@@ -339,14 +442,12 @@ def test_a_foreign_listener_mid_startup_fails_closed(fake_bin):
         assert isinstance(box.get("error"), RuntimeError)
         assert "belongs to another process" in str(box["error"])
     # the reservation went with the failed start
-    start_owned_server(_cfg(fake_bin, port, True)).stop()
+    start_owned_server(_cfg(fake_bin, port)).stop()
 
 
 def test_our_listener_is_recognised_as_ours(fake_bin):
-    from atom.kv_transfer.offload.mp import owned_server as mod
-
     port = _free_port()
-    server = start_owned_server(_cfg(fake_bin, port, True))
+    server = start_owned_server(_cfg(fake_bin, port))
     stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
         assert mod._listener_owner(port, server.pid) is True
@@ -358,20 +459,15 @@ def test_our_listener_is_recognised_as_ours(fake_bin):
     assert mod._listener_owner(port, server.pid) is None
 
 
-def test_the_reservation_covers_the_port_on_every_host():
-    """127.0.0.1 and ::1 on one port are one port to the listener checks, so
-    they are one reservation too."""
-    from atom.kv_transfer.offload.mp import owned_server as mod
-
+def test_the_reservation_is_per_port():
     port = _free_port()
-    lock = mod._reserve_port("127.0.0.1", port)
+    lock = mod._reserve_port(port)
     try:
-        for host in ("::1", "localhost", "0.0.0.0"):
-            with pytest.raises(RuntimeError, match="reserved by another engine"):
-                mod._reserve_port(host, port)
+        with pytest.raises(RuntimeError, match="reserved by another engine"):
+            mod._reserve_port(port)
     finally:
         lock.close()
-    mod._reserve_port("::1", port).close()
+    _ports_free(port)
 
 
 class _EngineStop(Exception):
@@ -381,9 +477,6 @@ class _EngineStop(Exception):
 def _engine_start(monkeypatch, kv_transfer_config):
     """LLMEngine._start up to its core manager, which records and then fails;
     `close` runs as `__init__` runs it on a failed start. Returns the events."""
-    from types import SimpleNamespace
-
-    from atom.kv_transfer.offload.mp import owned_server as mod
     from atom.model_engine import llm_engine
 
     events = []
@@ -400,9 +493,6 @@ def _engine_start(monkeypatch, kv_transfer_config):
         def __init__(self, config):
             events.append("core manager")
             raise _EngineStop
-
-        def close(self):  # pragma: no cover - never constructed
-            pass
 
     monkeypatch.setattr(mod, "start_owned_server", fake_start)
     monkeypatch.setattr(llm_engine, "InputOutputProcessor", lambda *a, **k: None)
@@ -422,7 +512,7 @@ def _engine_start(monkeypatch, kv_transfer_config):
 
 
 def test_the_engine_starts_its_server_before_its_workers(monkeypatch, fake_bin):
-    events, engine = _engine_start(monkeypatch, _cfg(fake_bin, 5555, True))
+    events, engine = _engine_start(monkeypatch, _cfg(fake_bin, 5555))
     assert events == ["server start", "core manager", "server stop"]
     assert engine.owned_lmcache_server is None
 
@@ -431,3 +521,27 @@ def test_an_engine_without_kv_transfer_starts_no_server(monkeypatch):
     events, engine = _engine_start(monkeypatch, {})
     assert events == ["core manager"]
     assert not hasattr(engine, "owned_lmcache_server")
+
+
+def test_close_stops_the_server_after_the_workers_even_when_they_fail():
+    """The workers unregister their KV pools from the server first; a failing
+    worker shutdown still stops it."""
+    from atom.model_engine.llm_engine import LLMEngine
+
+    events = []
+
+    class Workers:
+        def close(self):
+            events.append("workers close")
+            raise RuntimeError("workers")
+
+    engine = LLMEngine.__new__(LLMEngine)
+    engine._weight_session = False
+    engine.core_mgr = Workers()
+    engine.owned_lmcache_server = SimpleNamespace(
+        stop=lambda: events.append("server stop")
+    )
+    with pytest.raises(RuntimeError, match="workers"):
+        engine.close()
+    assert events == ["workers close", "server stop"]
+    assert engine.owned_lmcache_server is None
