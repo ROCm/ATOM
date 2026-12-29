@@ -1584,6 +1584,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same aiter fused_qk_rmsnorm_group_quant launch (the routed experts take
     # the bf16 row). Same bytes as the gate_up's own quant. Opt-in for A/B.
     "ATOM_M3_TP1_NORM_MXFP8": lambda: _flag_env("ATOM_M3_TP1_NORM_MXFP8"),
+    # MiniMax-M3 at TP 1 on gfx1250: both norms of a decoder layer (residual add +
+    # Gemma RMSNorm + group-32 MXFP8; with ATOM_M3_TP1_NORM_MXFP8 a MoE layer's
+    # post-attention one, which also writes the bf16 row) run on one FlyDSL kernel
+    # (mono/gfx1250/gemma_norm.py) instead of ATOM's Triton kernel and aiter's
+    # fused_qk_rmsnorm_group_quant, with the bytes a compiled model gets from those.
+    "ATOM_MINIMAX_M3_FLY_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_FLY_NORM"),
     # MiniMax-M3 at TP 1 on gfx1250, with ATOM_M3_TP1_NORM_MXFP8, the fused router
     # (ATOM_MINIMAX_M3_MOE_FRONT_FUSION), ATOM_MINIMAX_M3_MOE_ROUTED_FIRST, the glue
     # epilogue and the dual stream: a MoE layer's post-attention residual add +
