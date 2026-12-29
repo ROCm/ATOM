@@ -48,6 +48,9 @@ class _Objects:
     def __init__(self, objects: dict[str, _Buffer]):
         self._objects = objects
 
+    def get_size(self, key):
+        return len(self._objects[key]._bytes)
+
     def batch_get_buffer(self, keys):
         return [self._objects[key] for key in keys]
 

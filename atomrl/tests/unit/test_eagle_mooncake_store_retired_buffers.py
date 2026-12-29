@@ -543,7 +543,7 @@ def test_a_row_that_never_comes_is_given_up_after_the_limit(host_store, monkeypa
     _put(host_store, 1)
     del host_store._store.objects["row1_ids"]
     with pytest.raises(
-        RuntimeError, match=r"^batch_get_buffer timed out for: row1_ids \(75\.0s\)$"
+        RuntimeError, match=r"^Mooncake get timed out for: row1_ids \(75\.0s\)$"
     ):
         _get(host_store, 1)
 
@@ -660,18 +660,6 @@ def test_a_receive_buffer_is_not_pinned_through_the_gpu_runtime(
     host_store._store.failures = [TRANSFER_FAIL]
     _assert_is_row(_get(host_store, 1), 1)
     assert pinned == [False, False]
-
-
-@pytest.mark.parametrize("missing_call", ["get_size", "batch_get_into"])
-def test_an_older_mooncake_reads_into_its_own_memory(
-    host_store, monkeypatch, caplog, missing_call
-):
-    monkeypatch.delattr(_MooncakeStore, missing_call)
-    _put(host_store, 1)
-    for _ in range(2):
-        _assert_is_row(_get(host_store, 1), 1)
-    assert host_store._store.reads == []
-    assert caplog.text.count(f"this Mooncake has no {missing_call}") == 1
 
 
 def test_a_get_without_memory_for_a_receive_buffer_uses_mooncakes(

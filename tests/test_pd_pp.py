@@ -2065,6 +2065,31 @@ def test_a_failed_rdma_write_is_not_retried(caplog):
     assert "may still land" in failed.getMessage()
 
 
+@pytest.mark.parametrize(
+    "slice_timeout, took_s, written",
+    [("5", 4.9, True), ("5", 5.0, False), (None, 31.0, True), ("40", 31.0, True)],
+)
+def test_a_write_slow_enough_for_a_second_try_counts_as_failed(
+    monkeypatch, slice_timeout, took_s, written
+):
+    """With MC_SLICE_TIMEOUT Mooncake gives up on a slow try, does not cancel it, and
+    tries again: the call succeeds with the first try still posted."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.delenv("MC_TRANSFER_TIMEOUT", raising=False)
+    monkeypatch.delenv("MC_SLICE_TIMEOUT", raising=False)
+    if slice_timeout is not None:
+        monkeypatch.setenv("MC_SLICE_TIMEOUT", slice_timeout)
+    clock = SimpleNamespace(seconds=lambda: took_s)
+    monkeypatch.setattr(mc, "CallClock", lambda: clock)
+    conn = object.__new__(mc.MooncakeConnector)
+    engine = MagicMock()
+    engine.batch_transfer_sync_write.return_value = 0
+    args = ("consumer:1", [1], [2], [3], "r", "block")
+    assert conn._rdma_write(*args, engine=engine) is written
+
+
 def test_a_failed_receive_is_reported_only_after_its_hold(monkeypatch):
     """Its pages and staging row stay held while a failed write may land."""
     mc = pytest.importorskip(

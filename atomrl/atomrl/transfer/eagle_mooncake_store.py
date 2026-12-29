@@ -940,9 +940,7 @@ class EagleMooncakeStore:
             elapsed = time.time() - start_time
             if max_wait > 0 and elapsed >= max_wait:
                 mk = ", ".join(keys[i] for i in missing)
-                raise RuntimeError(
-                    f"batch_get_buffer timed out for: {mk} ({elapsed:.1f}s)"
-                )
+                raise RuntimeError(f"Mooncake get timed out for: {mk} ({elapsed:.1f}s)")
             time.sleep(wait_seconds)
 
     @contextlib.contextmanager
@@ -951,37 +949,27 @@ class EagleMooncakeStore:
 
         They are read into a buffer of the store's own. ``batch_get_buffer`` reads
         into Mooncake's, which hands the memory of a key that failed out again while
-        the read may still write it; it is for a Mooncake without the calls for the
-        other way, and for when the store has no buffer of its own: there is no
-        memory for one, or ``MAX_RETIRED_BUFFERS`` are set aside and all too small.
+        the read may still write it; it is for when the store has no buffer of its
+        own: there is no memory for one, or ``MAX_RETIRED_BUFFERS`` are set aside and
+        all too small.
         """
         own = None
-        lacking = [
-            call
-            for call in ("get_size", "batch_get_into")
-            if not hasattr(self._store, call)
-        ]
         try:
-            if not lacking:
-                stored = [self._store.get_size(key) for key in keys]
-                missing = [i for i, size in enumerate(stored) if size <= 0]
-                if missing:
-                    yield [], missing
-                    return
-                # Of an object shorter than asked for, ``nbytes`` are copied out too.
-                spaces = [max(sizes) for sizes in zip(stored, nbytes)]
-                own = self._take_receive_buffer(sum(spaces))
+            stored = [self._store.get_size(key) for key in keys]
+            missing = [i for i, size in enumerate(stored) if size <= 0]
+            if missing:
+                yield [], missing
+                return
+            # Of an object shorter than asked for, ``nbytes`` are copied out too.
+            spaces = [max(sizes) for sizes in zip(stored, nbytes)]
+            own = self._take_receive_buffer(sum(spaces))
             if own is None:
                 if not self._warned_mooncake_memory:
                     self._warned_mooncake_memory = True
                     logger.warning(
                         "Reading hidden states into Mooncake's own memory, which a "
-                        "read that failed may still write once another uses it: %s",
-                        (
-                            f"this Mooncake has no {' or '.join(lacking)}"
-                            if lacking
-                            else "the store has no buffer of its own for the read"
-                        ),
+                        "read that failed may still write once another uses it: "
+                        "the store has no buffer of its own for the read"
                     )
                 buffers = self._store.batch_get_buffer(keys)
                 yield buffers, [i for i, buf in enumerate(buffers) if buf is None]
