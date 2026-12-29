@@ -980,45 +980,18 @@ class MuseSparkLMHead(ParallelLMHead):
     # compute_logits applies output_multiplier and tanh softcap over lm_head
     logits_are_head = False
 
-    def _local_logits(self, x: torch.Tensor) -> torch.Tensor:
-        """This rank's slice of ``x @ weight.T`` (fp32 accumulation), the
-        prefill last-token slice taken first."""
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()
         context = forward_context.context
         if context.is_prefill and not context.is_draft:
             last_indices = forward_context.attn_metadata.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        return torch.mm(x, self.weight.t(), out_dtype=torch.float32)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        logits = self._local_logits(x)
+        logits = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
         if self.tp_size > 1:
             logits = tensor_model_parallel_all_gather(
                 logits, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
             )
         return logits.unsqueeze(1)
-
-    def forward_transformed(
-        self,
-        x: torch.Tensor,
-        multiplier: float,
-        cap: float | None,
-        out_dtype: torch.dtype = torch.float32,
-    ) -> torch.Tensor:
-        """``muse_logits`` on this rank's local shard, then the TP all-gather
-        (and optional cast, before it, to ``out_dtype``). Elementwise, so
-        mathematically identical to transforming after the gather, with
-        ``(tp - 1) / tp`` of the softcap work and, for bf16, half the gather's
-        bytes. ``out_dtype=torch.bfloat16`` is the 16-bit key `ratio_verify`'s
-        filtered path takes (`lossless_unsupported_reason`)."""
-        local = muse_logits(self._local_logits(x), multiplier, cap)
-        if out_dtype != torch.float32:
-            local = local.to(out_dtype)
-        if self.tp_size > 1:
-            local = tensor_model_parallel_all_gather(
-                local, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
-            )
-        return local.unsqueeze(1)
 
 
 class _LanguageModelHolder(nn.Module):
@@ -1085,23 +1058,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
             )
         return language_model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
-    #: Whether `compute_logits` casts the softcapped logits to bf16 before the
-    #: TP all-gather: the 16-bit logit keys `ratio_verify`'s filtered path
-    #: counts. Set by the runner (`ModelRunner._arm_lossless`) when lossless
-    #: speculative sampling arms; otherwise logits stay fp32.
-    lossless_bf16_logits = False
-
-    def enable_bf16_lossless_logits(self) -> None:
-        """Emit bf16 softcapped logits from `compute_logits` (the lossless
-        ratio verify's input format)."""
-        self.lossless_bf16_logits = True
-
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.lm_head.forward_transformed(
-            hidden_states,
+        return muse_logits(
+            self.lm_head(hidden_states),
             self.config.output_multiplier,
             self.config.final_logit_softcapping,
-            out_dtype=torch.bfloat16 if self.lossless_bf16_logits else torch.float32,
         )
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:

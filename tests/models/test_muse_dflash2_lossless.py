@@ -136,12 +136,12 @@ def _scores(selector, cand, unary, hidden, anchor, path=None):
 class _MuseDraft:
     """The `MuseSparkDFlash2` arming surface, built without loading weights."""
 
-    def __init__(self, m, *, top_k=TOP_K):
+    def __init__(self, m, *, top_k=TOP_K, rank=RANK):
         model = object.__new__(m.dflash2.MuseSparkDFlash2)
         nn.Module.__init__(model)
         model.vocab_size = VOCAB
         model.draft_block_has_anchor = True
-        model.candidate_selector = _selector(m, top_k=top_k)
+        model.candidate_selector = _selector(m, top_k=top_k, rank=rank)
         model.draft_sampling = None
         self.model = model
 
@@ -245,6 +245,58 @@ def test_dspark_lossless_arm_still_checks_proposed_width_for_anchor_blocks(
     assert "needs the draft block to be as wide as the verify" in (
         m.lossless.lossless_unsupported_reason(bad)
     )
+
+
+def _arm_environment(m, monkeypatch):
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    monkeypatch.setattr(m.lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
+    monkeypatch.setattr(m.lossless, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(m.lossless, "get_pcp_world_size", lambda: 1)
+
+
+@pytest.mark.parametrize("top_k, rank", [(12, RANK), (TOP_K, 3)])
+def test_a_selector_the_fused_walk_cannot_score_is_refused_at_arming(m, top_k, rank):
+    """The sampled walk is the fused kernel alone: the eager `sample_path`
+    syncs the host per position and cannot be recorded in the block graph."""
+    model = _MuseDraft(m, top_k=top_k, rank=rank).model
+    reason = model.lossless_draft_unsupported(torch.device("cpu"))
+    assert reason is not None and "powers of two" in reason
+
+
+def test_loaded_codebooks_the_fused_walk_cannot_score_refuse_the_bind(m):
+    model = _MuseDraft(m).model
+    args = (None, MAX_BS, VOCAB, torch.bfloat16, "cpu", None)
+    assert model.allocate_lossless_work(*args) == ()
+    selector = model.candidate_selector
+    selector.predecessor_codebook.data = selector.predecessor_codebook.data.float()
+    assert "bfloat16" in selector.fused_walk_unsupported()
+    with pytest.raises(ValueError, match="fused candidate walk"):
+        model.allocate_lossless_work(*args)
+
+
+def test_a_muse_draft_that_cannot_arm_refuses_to_start_instead_of_going_greedy(
+    m, monkeypatch
+):
+    """The API server stops pinning Muse requests greedy once the flag is set
+    (`api_server._serves_greedy_sampling`), so a fallback to the greedy pair
+    would verify sampled requests by exact match: the engine refuses to start.
+    A P/D producer verifies nothing and a draft that does not unpin keeps the
+    fallback."""
+    _arm_environment(m, monkeypatch)
+    monkeypatch.setattr(m.lossless, "AITER_TOPK_TOPP_AVAILABLE", False)
+    assert m.dflash2.MuseSparkDFlash2.lossless_unpins_greedy_admission is True
+    assert m.draft.DSparkDraftModel.lossless_unpins_greedy_admission is False
+    model = _MuseDraft(m, top_k=16).model
+    with pytest.raises(ValueError, match="admits this model's requests"):
+        m.lossless.DSparkLossless.arm(_drafter(model))
+    producer = _drafter(model)
+    producer.config.kv_transfer_config = {"kv_role": "kv_producer"}
+    assert m.lossless.DSparkLossless.arm(producer) is None
+    monkeypatch.setattr(model, "lossless_unpins_greedy_admission", False)
+    assert m.lossless.DSparkLossless.arm(_drafter(model)) is None
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_SAMPLING")
+    monkeypatch.setattr(model, "lossless_unpins_greedy_admission", True)
+    assert m.lossless.DSparkLossless.arm(_drafter(model)) is None
 
 
 # ---- CandidateSelector.sample_path ---------------------------------------------------
@@ -394,6 +446,38 @@ def test_sample_path_is_deterministic_per_seed_and_varies_across_seeds(m):
     assert len(firsts) > 1
 
 
+# ---- Philox ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "counter, key, words",
+    [
+        ((0, 0, 0, 0), (0, 0), (0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8)),
+        (
+            (0xFFFFFFFF,) * 4,
+            (0xFFFFFFFF,) * 2,
+            (0x408F276D, 0x41C83B0E, 0xA20BC7C6, 0x6D5451FD),
+        ),
+        (
+            (0x243F6A88, 0x85A308D3, 0x13198A2E, 0x03707344),
+            (0xA4093822, 0x299F31D0),
+            (0xD16CFE09, 0x94FDCCEB, 0x5001E420, 0x24126EA1),
+        ),
+    ],
+    ids=["zeros", "ones", "pi"],
+)
+def test_the_eager_philox_matches_the_random123_known_answers(m, counter, key, words):
+    """The CPU emulator test below draws its uniforms from `philox_uniform`,
+    the eager reference's own function, so it cannot say they are Triton's
+    `tl.rand`'s. These are Random123's published Philox4x32-10 vectors, the
+    generator `tl.rand` runs."""
+    out = m.draft_walk._philox4x32_10(
+        tuple(torch.tensor([c], dtype=torch.int64) for c in counter),
+        tuple(torch.tensor([k], dtype=torch.int64) for k in key),
+    )
+    assert tuple(int(w) for w in out) == words
+
+
 # ---- _walk_sampled_kernel on the CPU Triton emulator ---------------------------------
 
 
@@ -469,101 +553,13 @@ def test_walk_sampled_kernel_matches_the_eager_reference_on_cpu_emulator(
     assert (store_k.meta[steps:] == -1).all()
 
 
-# ---- compute_logits: local softcap + optional bf16 all-gather ------------------------
+# ---- the runner hands the verify the q store's width ---------------------------------
 
 
-def _fake_lm_head(m, *, tp_size=1):
-    mod = m.model
-    head = object.__new__(mod.MuseSparkLMHead)
-    nn.Module.__init__(head)
-    head.tp_size = tp_size
-    weight = torch.linspace(-0.5, 0.5, VOCAB * HIDDEN).view(VOCAB, HIDDEN)
-    head.weight = nn.Parameter(weight, requires_grad=False)
-    return head
-
-
-def _fake_context(m, monkeypatch):
-    fc = SimpleNamespace(
-        context=SimpleNamespace(is_prefill=False, is_draft=False),
-        attn_metadata=None,
-    )
-    monkeypatch.setattr(m.model, "get_forward_context", lambda: fc)
-
-
-def _cpu_mm_with_out_dtype(monkeypatch):
-    """torch.mm on CPU has no `out_dtype` overload; stand in with a cast."""
-    real_mm = torch.mm
-
-    def mm(a, b, out_dtype=None):
-        out = real_mm(a, b)
-        return out if out_dtype is None or out.dtype == out_dtype else out.to(out_dtype)
-
-    monkeypatch.setattr(torch, "mm", mm)
-
-
-def test_compute_logits_local_softcap_matches_the_global_transform(m, monkeypatch):
-    _fake_context(m, monkeypatch)
-    _cpu_mm_with_out_dtype(monkeypatch)
-    mod = m.model
-    head = _fake_lm_head(m)
-    x = torch.randn(3, HIDDEN, generator=torch.Generator().manual_seed(71))
-    raw = x @ head.weight.t()
-    ref = mod.muse_logits(raw, 0.25, 10.0)
-    got = head.forward_transformed(x, 0.25, 10.0)
-    assert got.shape == (3, 1, VOCAB) and got.dtype == torch.float32
-    assert torch.equal(got[:, 0], ref)
-    # bf16 mode casts the local shard before the gather.
-    got_bf16 = head.forward_transformed(x, 0.25, 10.0, out_dtype=torch.bfloat16)
-    assert got_bf16.dtype == torch.bfloat16
-    assert torch.equal(got_bf16[:, 0], ref.to(torch.bfloat16))
-
-
-@pytest.mark.parametrize("lossless", [False, True])
-def test_compute_logits_flag_selects_bf16_and_applies_the_softcap_locally(
-    m, monkeypatch, lossless
-):
-    _fake_context(m, monkeypatch)
-    _cpu_mm_with_out_dtype(monkeypatch)
-    mod = m.model
-    head = _fake_lm_head(m, tp_size=2)
-    seen = []
-
-    def fake_all_gather(local, use_custom=False):
-        seen.append((local.clone(), use_custom))
-        return local
-
-    monkeypatch.setattr(mod, "tensor_model_parallel_all_gather", fake_all_gather)
-    model = object.__new__(mod.MuseSparkForConditionalGeneration)
-    nn.Module.__init__(model)
-    model.lm_head = head
-    model.config = SimpleNamespace(output_multiplier=0.25, final_logit_softcapping=10.0)
-    if lossless:
-        model.enable_bf16_lossless_logits()
-    x = torch.randn(2, HIDDEN, generator=torch.Generator().manual_seed(72))
-    out = model.compute_logits(x)
-    raw = x @ head.weight.t()
-    local_ref = mod.muse_logits(raw, 0.25, 10.0)
-    ref = local_ref if not lossless else local_ref.to(torch.bfloat16)
-    ((captured, _),) = seen
-    # The all-gather receives the already-softcapped local shard (and bf16
-    # when lossless is on).
-    assert captured.dtype == (torch.bfloat16 if lossless else torch.float32)
-    assert torch.equal(captured, ref)
-    assert out.dtype == (torch.bfloat16 if lossless else torch.float32)
-    assert torch.equal(out[:, 0], ref)
-
-
-def test_muse_bf16_lossless_logits_default_off_and_enabled_by_runner(m, monkeypatch):
-    """`_arm_lossless` enables the bf16 path on a model exposing it and keeps
-    the store width for `arm_ratio`."""
-    clipped = []
-    # A model exposing the opt-in method.
-    calls = []
-
-    class _Model(nn.Module):
-        def enable_bf16_lossless_logits(self):
-            calls.append(True)
-
+def test_arm_lossless_hands_arm_ratio_the_q_store_width(m, monkeypatch):
+    """`_arm_lossless` sizes the verify's scratch and warmup at the draft q
+    store's own width, the selector's 16 for DFlash2."""
+    armed = []
     lossless = SimpleNamespace(
         bind_target=lambda fv, drafter: None,
         ratio_spec=m.verify.RatioVerifySpec(False, False),
@@ -572,9 +568,7 @@ def test_muse_bf16_lossless_logits_default_off_and_enabled_by_runner(m, monkeypa
     runner = SimpleNamespace(
         drafter=SimpleNamespace(
             lossless=lossless,
-            model=SimpleNamespace(
-                vocab_size=VOCAB, lossless_num_q_candidates=lambda: 16
-            ),
+            model=SimpleNamespace(vocab_size=VOCAB),
             mtp_k=MTP_K,
         ),
         forward_vars={
@@ -582,16 +576,15 @@ def test_muse_bf16_lossless_logits_default_off_and_enabled_by_runner(m, monkeypa
         },
         sampler=SimpleNamespace(keep_ties=lambda t: None),
         rejection_sampler=SimpleNamespace(
-            arm_ratio=lambda *a, **k: clipped.append((a, k))
+            arm_ratio=lambda *a, **k: armed.append((a, k))
         ),
         device="cpu",
-        model=_Model(),
+        model=nn.Module(),
     )
     config = SimpleNamespace(max_num_seqs=MAX_BS, torch_dtype=torch.bfloat16)
     monkeypatch.setattr(m.runner, "lm_head_vocab_shard_counts", lambda model: (1,))
     m.runner.ModelRunner._arm_lossless(runner, config)
-    assert calls == [True]
-    ((_args, kwargs),) = clipped
+    ((_args, kwargs),) = armed
     assert kwargs["num_q_candidates"] == 16
 
 

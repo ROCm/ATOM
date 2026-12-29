@@ -2169,23 +2169,7 @@ class ModelRunner:
         lossless = _draft_lossless(self)
         if lossless is not None:
             lossless.bind_target(self.forward_vars, self.drafter)
-            # Lossless sampling's ratio verify takes bf16 logits (16-bit keys
-            # for its filtered path): a model whose LM head softcaps them in
-            # fp32 (`MuseSparkForConditionalGeneration`) switches its local
-            # transform + bf16 all-gather on.
-            enable_bf16_logits = getattr(
-                self.model, "enable_bf16_lossless_logits", None
-            )
-            if callable(enable_bf16_logits):
-                enable_bf16_logits()
             self.sampler.keep_ties(self.forward_vars["top_ks"].gpu)
-            ratio_kwargs = {}
-            q_store = getattr(lossless, "q_store", None)
-            if q_store is not None:
-                # The draft q store's own width: a narrower candidate set
-                # (Muse Spark DFlash2's 16) must be the scratch's and the
-                # warmup's build too.
-                ratio_kwargs["num_q_candidates"] = int(q_store.ids.shape[1])
             self.rejection_sampler.arm_ratio(
                 config.max_num_seqs,
                 self.drafter.mtp_k,
@@ -2194,7 +2178,10 @@ class ModelRunner:
                 self.device,
                 spec=lossless.ratio_spec,
                 vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
-                **ratio_kwargs,
+                # The draft q store's own width: a narrower candidate set
+                # (Muse Spark DFlash2's 16) is the scratch's and the warmup's
+                # build too.
+                num_q_candidates=int(lossless.q_store.ids.shape[1]),
             )
         elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             # Without a drafter there is no draft to sample, and a DSpark

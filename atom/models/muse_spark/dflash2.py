@@ -78,6 +78,7 @@ from atom.models.muse_spark.draft_walk import (
     philox_uniform,
 )
 from atom.models.qwen3 import Qwen3MLP
+from atom.sampling_params import SAMPLER_EPS
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.utils.forward_context import get_forward_context
 
@@ -477,17 +478,24 @@ class CandidateSelector(nn.Module):
             path.append(predecessor_ids)
         return torch.stack(path, dim=1)  # [B, T]
 
-    def fused_walk_supported(self, hidden_states) -> bool:
+    def fused_walk_unsupported(self) -> str | None:
+        """Why the fused Triton walk cannot score this selector's codebooks, or
+        None: bf16 and contiguous, with a power-of-two ``top_k`` and rank."""
         pc, sc = self.predecessor_codebook, self.successor_codebook
         r = pc.shape[1]
         k = self.top_k
+        if pc.dtype != torch.bfloat16 or sc.dtype != torch.bfloat16:
+            return f"codebooks are {pc.dtype} / {sc.dtype}, not bfloat16"
+        if not (pc.is_contiguous() and sc.is_contiguous()):
+            return "codebooks are not contiguous"
+        if (k & (k - 1)) != 0 or (r & (r - 1)) != 0:
+            return f"top_k={k} and state_rank={r} must be powers of two"
+        return None
+
+    def fused_walk_supported(self, hidden_states) -> bool:
         return (
-            pc.dtype == sc.dtype == torch.bfloat16
+            self.fused_walk_unsupported() is None
             and hidden_states.dtype == torch.bfloat16
-            and pc.is_contiguous()
-            and sc.is_contiguous()
-            and (k & (k - 1)) == 0
-            and (r & (r - 1)) == 0
             and hidden_states.is_cuda
         )
 
@@ -524,8 +532,6 @@ class CandidateSelector(nn.Module):
         -- into its `SparseQStore` row. A greedy or un-staged row takes the
         exact argmax (`greedy_path`'s tie rule) and writes no q. Returns the
         drafted ids [B, T] int64."""
-        from atom.sampling_params import SAMPLER_EPS
-
         bsz, steps, k = candidate_ids.shape
         r = self.predecessor_codebook.shape[1]
         store = sampling.q_store
@@ -976,9 +982,10 @@ class MuseSparkDFlash2(DSparkDraftModel):
     kv_pool_spec = DraftKvPoolSpec()
     # DFlash2 samples probabilistically through its candidate-selector walk
     # when `draft_sampling` is bound (`ATOM_SPEC_LOSSLESS_SAMPLING`), verified
-    # token by token (standard ratio verify, matching the 4.05 curve).
+    # token by token (standard ratio verify).
     supports_lossless_draft = True
     lossless_block_verify = False
+    lossless_unpins_greedy_admission = True
 
     packed_modules_mapping: ClassVar[dict[str, tuple]] = {
         "q_proj": ("qkv_proj", "q"),
@@ -1404,9 +1411,10 @@ class MuseSparkDFlash2(DSparkDraftModel):
         return int(self.candidate_selector.top_k)
 
     def lossless_draft_unsupported(self, device) -> str | None:
-        """The candidate selector needs a positive top_k and codebooks shaped
-        [vocab_size, state_rank]; the fused walk checks bf16 / power-of-two
-        itself and falls back to the eager selector path otherwise."""
+        """The candidate selector needs a positive power-of-two top_k and
+        codebooks shaped [vocab_size, state_rank] with a power-of-two rank: the
+        sampled walk is the fused kernel alone (`allocate_lossless_work` checks
+        its dtype once the weights are loaded)."""
         sel = self.candidate_selector
         k = int(sel.top_k)
         if k < 1:
@@ -1424,6 +1432,12 @@ class MuseSparkDFlash2(DSparkDraftModel):
                 "candidate_selector codebooks must be [vocab_size, state_rank], "
                 f"got {tuple(pred.shape)} and {tuple(succ.shape)}"
             )
+        rank = int(pred.shape[1])
+        if (k & (k - 1)) != 0 or (rank & (rank - 1)) != 0:
+            return (
+                f"candidate_selector top_k={k} and state_rank={rank} must be "
+                "powers of two"
+            )
         return None
 
     def lossless_sample_shard(self) -> None:
@@ -1434,5 +1448,13 @@ class MuseSparkDFlash2(DSparkDraftModel):
         self, owner, max_bs, vocab_size, logits_dtype, device, shard
     ):
         """The candidate-selector walk needs no preallocated op work: its q
-        rows are written by `candidate_walk_sampled` on the bound store."""
+        rows are written by `candidate_walk_sampled` on the bound store. The
+        eager `CandidateSelector.sample_path` syncs the host per position and
+        cannot be recorded in the block graph, so the loaded codebooks must
+        take the fused walk."""
+        reason = self.candidate_selector.fused_walk_unsupported()
+        if reason is not None:
+            raise ValueError(
+                f"ATOM_SPEC_LOSSLESS_SAMPLING needs the fused candidate walk: {reason}"
+            )
         return ()

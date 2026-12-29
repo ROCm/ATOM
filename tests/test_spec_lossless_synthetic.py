@@ -19,6 +19,7 @@ which rates. The verify's decisions themselves are
 reference).
 """
 
+import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -52,6 +53,7 @@ class _LosslessDraft:
 
     supports_lossless_draft = True
     lossless_block_verify = False
+    lossless_unpins_greedy_admission = False
     vocab_size = VOCAB_SIZE
 
     def __init__(self):
@@ -90,9 +92,21 @@ def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
     lossless = load("atom.spec_decode.dspark_lossless")
     # CPU stand-ins for the checks that ask the GPU build.
     monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: pcp)
-    monkeypatch.setattr(lossless, "sampled_weights_unsupported", lambda w1, w2: None)
+    monkeypatch.setattr(
+        load("atom.model_ops.spec_sampling.draft.dspark_markov_sample"),
+        "sampled_weights_unsupported",
+        lambda w1, w2: None,
+    )
     monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
     monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: "gfx950")
+    model = _LosslessDraft()
+    base = load("atom.models.dspark_draft").DSparkDraftModel
+    for hook in (
+        "lossless_num_q_candidates",
+        "lossless_draft_unsupported",
+        "allocate_lossless_work",
+    ):
+        setattr(model, hook, types.MethodType(getattr(base, hook), model))
     drafter = SimpleNamespace(
         config=SimpleNamespace(
             max_num_seqs=MAX_BS,
@@ -107,7 +121,7 @@ def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
         speculative_config=spec,
         draft_tokens_per_seq=k,
         mtp_k=k,
-        model=_LosslessDraft(),
+        model=model,
         uses_confidence_schedule=False,
         device=torch.device("cpu"),
         runner=SimpleNamespace(rank=0),
@@ -115,7 +129,11 @@ def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
     )
     armed = lossless.DSparkLossless.arm(drafter)
     if armed is not None:
-        monkeypatch.setattr(lossless, "dspark_markov_sample_work", lambda *args: ())
+        monkeypatch.setattr(
+            load("atom.model_ops.spec_sampling.draft.markov_sample_launch"),
+            "dspark_markov_sample_work",
+            lambda *args: (),
+        )
         filters = {
             k: SimpleNamespace(gpu=torch.ones(MAX_BS))
             for k in ("temperatures", "top_ks", "top_ps")

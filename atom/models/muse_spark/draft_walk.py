@@ -136,7 +136,7 @@ def _walk_sampled_kernel(
     T_POW2: tl.constexpr,
     K: tl.constexpr,
     R: tl.constexpr,
-    QK: tl.constexpr,
+    NUM_Q_CANDIDATES: tl.constexpr,
 ):
     """`candidate_walk`'s transition scores, then per block position: a
     probabilistic row (``temperature > SAMPLER_EPS`` and a staged q row)
@@ -223,11 +223,11 @@ def _walk_sampled_kernel(
         q_row = tl.where(sampled, q_base + t, 0)
         q_mask_k = (offs_k >= 0) & sampled
         tl.store(
-            q_ids_ptr + q_row * QK + offs_k,
+            q_ids_ptr + q_row * NUM_Q_CANDIDATES + offs_k,
             s_cid.to(tl.int32),
             mask=q_mask_k,
         )
-        tl.store(q_probs_ptr + q_row * QK + offs_k, q, mask=q_mask_k)
+        tl.store(q_probs_ptr + q_row * NUM_Q_CANDIDATES + offs_k, q, mask=q_mask_k)
         q_mask_m = (offs_m >= 0) & sampled
         meta = tl.where(offs_m == 0, K, chosen_slot)
         tl.store(q_meta_ptr + q_row * 2 + offs_m, meta, mask=q_mask_m)
@@ -242,18 +242,11 @@ def _philox_mul_hi_lo(a, b):
     return high >> 16, ((high & 0xFFFF) << 16) | (low & 0xFFFF)
 
 
-def philox_uniform(seed: int, offsets, device=None) -> torch.Tensor:
-    """``tl.rand(seed, offsets)``: the uniform in [0, 1) of the first
-    Philox4x32-10 word at counter ``(offset low, offset high, 0, 0)`` under
-    key ``(seed, 0)`` (Triton's ``rand`` / ``uint_to_uniform_float``). The
-    eager walk draws the same uniforms as `_walk_sampled_kernel`."""
-    offsets = torch.as_tensor(offsets, dtype=torch.int64, device=device)
-    zero = torch.zeros_like(offsets)
-    c0 = offsets & _U32
-    c1 = (offsets >> 32) & _U32
-    c2, c3 = zero, zero
-    k0 = torch.full_like(offsets, seed & _U32)
-    k1 = torch.full_like(offsets, (seed >> 32) & _U32)
+def _philox4x32_10(counter, key):
+    """The four output words of Philox4x32-10 (Random123) at ``counter``
+    (4 words) under ``key`` (2 words), each a uint32 held in an int64 tensor."""
+    c0, c1, c2, c3 = counter
+    k0, k1 = key
     for _ in range(_PHILOX_ROUNDS):
         hi_a, lo_a = _philox_mul_hi_lo(c0, _PHILOX_ROUND[0])
         hi_b, lo_b = _philox_mul_hi_lo(c2, _PHILOX_ROUND[1])
@@ -265,7 +258,22 @@ def philox_uniform(seed: int, offsets, device=None) -> torch.Tensor:
         )
         k0 = (k0 + _PHILOX_BUMP[0]) & _U32
         k1 = (k1 + _PHILOX_BUMP[1]) & _U32
-    word = c0
+    return c0, c1, c2, c3
+
+
+def philox_uniform(seed: int, offsets, device=None) -> torch.Tensor:
+    """``tl.rand(seed, offsets)``: the uniform in [0, 1) of the first
+    Philox4x32-10 word at counter ``(offset low, offset high, 0, 0)`` under
+    key ``(seed, 0)`` (Triton's ``rand`` / ``uint_to_uniform_float``). The
+    eager walk draws the same uniforms as `_walk_sampled_kernel`."""
+    offsets = torch.as_tensor(offsets, dtype=torch.int64, device=device)
+    zero = torch.zeros_like(offsets)
+    counter = (offsets & _U32, (offsets >> 32) & _U32, zero, zero)
+    key = (
+        torch.full_like(offsets, seed & _U32),
+        torch.full_like(offsets, (seed >> 32) & _U32),
+    )
+    word = _philox4x32_10(counter, key)[0]
     signed = torch.where(word >= (1 << 31), word - (1 << 32), word)
     magnitude = torch.where(signed < 0, -signed - 1, signed)
     scale = torch.tensor(_RAND_SCALE, dtype=torch.float32, device=offsets.device)
@@ -308,13 +316,14 @@ def candidate_walk_sampled(
         raise ValueError(f"q_store meta shape {tuple(q_store.meta.shape)}")
     B, T, K = candidate_ids.shape
     R = predecessor_codebook.shape[1]
-    QK = int(q_store.ids.shape[1])
+    num_q_candidates = int(q_store.ids.shape[1])
     T_POW2 = 1 << max(0, T - 1).bit_length()
-    if QK < K:
-        raise ValueError(f"q_store width {QK} cannot hold {K} candidates")
-    if q_store.probs.shape[1] != QK:
+    if num_q_candidates < K:
+        raise ValueError(f"q_store width {num_q_candidates} cannot hold {K} candidates")
+    if q_store.probs.shape[1] != num_q_candidates:
         raise ValueError(
-            f"q_store probs width {q_store.probs.shape[1]} != ids width {QK}"
+            f"q_store probs width {q_store.probs.shape[1]} != ids width "
+            f"{num_q_candidates}"
         )
     assert unary_logits.shape == (B, T, K) and projected_hidden.shape == (B, T, R)
     assert (
@@ -354,7 +363,7 @@ def candidate_walk_sampled(
         T_POW2=T_POW2,
         K=K,
         R=R,
-        QK=QK,
+        NUM_Q_CANDIDATES=num_q_candidates,
         num_warps=4,
     )
     return out

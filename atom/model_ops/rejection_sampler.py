@@ -281,10 +281,10 @@ class RejectionSampler(nn.Module):
         cu_num_draft_tokens = metadata.cu_num_draft_tokens
         batch_size = cu_num_draft_tokens.shape[0]
         # `ratio_verify`'s filtered path counts 16-bit logit keys only
-        # (`supports_logits_dtype`): a head that hands fp32 logits is cast
-        # here rather than failing the build. The check keeps a stand-in's
-        # non-logits tensor (a unit test's 1-D placeholder) untouched.
-        if logits.dtype == torch.float32 and logits.dim() == 3:
+        # (`supports_logits_dtype`). A head that softcaps in fp32 (Muse Spark)
+        # is cast here, for this verify alone: the sampler, a greedy step and
+        # the logprobs keep reading its fp32 logits.
+        if logits.dtype == torch.float32:
             logits = logits.to(torch.bfloat16)
         output_token_ids = torch.empty(
             (batch_size, metadata.num_spec_steps + 1),

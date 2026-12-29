@@ -680,6 +680,12 @@ class DSparkDraftModel(nn.Module):
     #: flag beside ``supports_lossless_draft``, set where it has been run.
     lossless_block_verify: ClassVar[bool] = False
 
+    #: Set where the API server admits this model's sampled requests only
+    #: because lossless sampling arms (`api_server._serves_greedy_sampling`): a
+    #: draft that cannot arm then refuses to start instead of falling back to
+    #: the greedy pair (`DSparkLossless.arm`).
+    lossless_unpins_greedy_admission: ClassVar[bool] = False
+
     #: The buffers the block sampler samples into, set once lossless speculative
     #: sampling arms (`DSparkLossless.bind_target`), before any warmup or
     #: capture; None keeps the greedy block sampler, as does

@@ -782,7 +782,8 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
 #: responses) run greedy: ``temperature=0.0`` and, on the routes that take ``n``,
 #: one choice, as the outputs would otherwise be identical siblings. Muse's
 #: verify head implements the greedy pick path (its temperature scaling at
-#: ``T > 0`` differs), so the routes pin greedy sampling instead.
+#: ``T > 0`` differs), so the routes pin greedy sampling instead, unless
+#: ``ATOM_SPEC_LOSSLESS_SAMPLING`` is set (`_serves_greedy_sampling`).
 _GREEDY_MODEL_TYPES = frozenset({"muse_spark", "muse_spark_text"})
 _greedy_sampling_logged = False
 
@@ -792,7 +793,10 @@ def _serves_greedy_sampling() -> bool:
 
     With ``ATOM_SPEC_LOSSLESS_SAMPLING`` enabled, Muse's ``T > 0`` requests
     run probabilistic DFlash2 drafting and probability-ratio verification over
-    softcapped target logits instead of pinning greedy sampling.
+    softcapped target logits instead of pinning greedy sampling. The engine
+    decides this from the flag alone, so a DFlash2 draft that cannot arm the
+    sampled draft refuses to start (`DSparkLossless.arm`) rather than serve
+    those requests on the greedy pair.
     """
     if envs.ATOM_SPEC_LOSSLESS_SAMPLING:
         return False
