@@ -18,6 +18,7 @@
 // The threshold is a guess that only costs time when it is bad. Requests of one launch differ in length by any factor, so both the threshold and the scan are cut into
 // tasks of about one length, one wave with a block's rows in its registers against some of the keys. A workgroup of the scan takes one after another until none is left.
 #define SGPR_GAP "s_nop 4\n\t"
+#include "fp4.h"
 #include "topk_select.h"
 #ifndef EXPECT
 #define EXPECT 48    // of a row's K best keys, those in the sample its threshold is guessed from
@@ -49,7 +50,6 @@
 constexpr int WR = 8, NP = WR / 2, DV = 4, ITEMS = WR + 1;       // rows and pairs of a block, vectors of Q, pairs of MFMAs for a block against 32 keys
 constexpr uint32_t HOLD = CHUNK + 128, LIST_ALL = 3584;          // rows of so few keys list every one
 constexpr uint32_t WORKERS = 2048, DIES = 8, QUEUE = 32;         // two waves a SIMD; a task counter every 128 bytes, one for each die
-typedef int v6i __attribute__((ext_vector_type(6)));
 typedef float v2f __attribute__((ext_vector_type(2)));
 typedef float v32f __attribute__((ext_vector_type(32)));
 
@@ -132,7 +132,7 @@ extern "C" __global__ __launch_bounds__(64) void index_topk4_prepare(Pass a) {
       const float sc = __builtin_bit_cast(float, (uint32_t)(ex - o + 127) << 23); v16f u, v;
 #pragma unroll
       for (int i = 0; i < 16; ++i) { u[i] = s[2 * i]; v[i] = s[2 * i + 1]; }  // the instruction packs its two sources alternately
-      const v6i cd = __builtin_amdgcn_cvt_scalef32_2xpk16_fp6_f32(u, v, sc); const v32f back = __builtin_amdgcn_cvt_scalef32_pk32_f32_fp6(cd, sc); float sum = 0, left[32];
+      const v6i cd = to_e2m3(u, v, sc); const v32f back = __builtin_amdgcn_cvt_scalef32_pk32_f32_fp6(cd, sc); float sum = 0, left[32];
 #pragma unroll
       for (int i = 0; i < 32; ++i) { left[i] = s[i] - back[i]; sum = __builtin_fmaf(left[i], left[i], sum); }
       const bool take = o == 0 || sum < best; best = take ? sum : best; at = take ? ex - o : at;
