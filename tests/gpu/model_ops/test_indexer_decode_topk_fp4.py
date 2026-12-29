@@ -18,9 +18,15 @@ from atom.model_ops.indexer import indexer_forward
 from atom.utils.region_graph import ReqGraph, TokenGraph
 
 TOPK, GROUP, REQUESTS, MODEL_LEN = 2048, 7, 6, 1 << 18
+SAMPLED = reference.SAMPLED
 STEPS = {
     "long and short contexts": (60000, 16000, 250000, 5100),
     "as many keys as are asked for, or fewer": (TOPK, TOPK + 3, 700, GROUP, 2100, 40),
+    "too few for a sample, or just enough": (
+        *(TOPK + 1, 3000, SAMPLED - 1, SAMPLED),
+        *(SAMPLED + GROUP - 2, SAMPLED + GROUP - 1),
+    ),
+    "requests that start alike": (3000, 4700, 16000),
     "texts that end in loops": (60000, 150000, 40000, 100000),
 }
 LOOPS = {  # request, period, keys, places of a key that change
@@ -29,6 +35,7 @@ LOOPS = {  # request, period, keys, places of a key that change
         *((2, 64, 30000, 0), (3, 1, 20000, 2)),
     )
 }
+SHARED = {"requests that start alike": ((0, 2), (1, 2))}  # a request and a longer one
 
 pytestmark = pytest.mark.arch("gfx950")
 both = pytest.mark.parametrize("launches", [True, False], ids=["launches", "aiter"])
@@ -89,7 +96,7 @@ def test_a_layer_selects_the_best_keys_and_their_slots(
     server, name, group, block, launches
 ):
     step = server(launches, block, group)
-    step.load(STEPS[name], loops=LOOPS.get(name, ()))
+    step.load(STEPS[name], loops=LOOPS.get(name, ()), shared=SHARED.get(name, ()))
     step.layer()
     assert step.taken == [len(STEPS[name]) * group] * launches
     step.check(running_bs=len(STEPS[name]))
@@ -113,6 +120,19 @@ def test_a_recorded_step_follows_its_requests(server, block, launches):
     step.load_padding()
     graph.replay(key="step")
     assert (step.ids == -1).all() and (step.held.sparse_kv_indices == -9).all()
+
+
+@both
+@pytest.mark.parametrize("length", [TOPK, SAMPLED, SAMPLED + GROUP - 1])
+def test_a_recorded_step_follows_a_request_past_an_edge(server, length, launches):
+    """A request grows by as many keys as a step may add, from fewer than the launches
+    treat in another way to more. At `SAMPLED` that is so for its last row alone."""
+    step = server(launches)
+    graph = step.record(ReqGraph())
+    for more in (-GROUP, -1, 0, 1, GROUP):
+        step.load((length + more, 60000), seed=GROUP + more)
+        graph.replay(key="step")
+        step.check()
 
 
 def test_a_recorded_step_follows_its_requests_where_aiter_keeps_it(server, monkeypatch):

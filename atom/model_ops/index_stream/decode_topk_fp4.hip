@@ -35,6 +35,11 @@
 #ifndef LIST_COST
 #define LIST_COST 64  // groups of keys that take as long as what a request's rows list
 #endif
+#ifdef TURNS          // for tests: launch 3 leaves how often it parted the bin of a row's K-th best in the first place of the row's sample
+#define TOLD(N) if (threadIdx.x == 0) a.sample[row * SLOTS] = N;
+#else
+#define TOLD(N)
+#endif
 constexpr int NP = NR / 2, ODD = NR & 1, PAIRS = NP + ODD, ITEMS = NR + 1, DV = 4;
 constexpr uint32_t RUNS = 256, WAVES = 8, SLOTS = PARTS * 32;
 typedef float v2f __attribute__((ext_vector_type(2)));
@@ -342,7 +347,7 @@ extern "C" __global__ __launch_bounds__(WAVES * 64) __attribute__((amdgpu_waves_
 // ------------------------------------------------------------------------------------------------------------------------------ launch 3
 constexpr uint32_t FW = 16, HELD = 14336, NEAR = 512, BINS = 128;  // waves of a workgroup; entries of a row in LDS; those of the K-th best's bin that are told apart; bins of the first count
 static __shared__ Entry f_held[HELD + FW * 128] __attribute__((aligned(16)));
-static __shared__ uint32_t f_bins[4][256], g_cut[4], f_count[2], f_near[NEAR], f_near_key[NEAR]; static __shared__ int f_ids[2048];
+static __shared__ uint32_t f_bins[4][256], g_cut[4], f_count[2], f_near[NEAR], f_near_key[NEAR]; static __shared__ int f_ids[2048], f_range[2];
 // 128 entries from memory to LDS, by the lanes of `mask`, two each.
 D_ void copy_entries(uint64_t mask, uint32_t to, uint32_t lane16, v4i from, uint32_t at) {
   uint64_t save; asm volatile("s_and_saveexec_b64 %0, %1\n\ts_mov_b32 m0, %2\n\ts_nop 4\n\tbuffer_load_dwordx4 %3, %4, %5 offen lds\n\ts_mov_b64 exec, %0" : "=&s"(save) : "s"(mask), "s"(to), "v"(lane16), "s"(from), "s"(at) : "memory", "scc");
@@ -398,7 +403,7 @@ D_ void put_out(const Step& a, uint32_t row, const Slots& s, const int (&id)[2])
 extern "C" __global__ __launch_bounds__(FW * 64) void index_decode4_choose(Step a) {
   const uint32_t lane = threadIdx.x & 63, wv = rfl(threadIdx.x >> 6), row = blockIdx.x, b = row / NR, q = row - b * NR;
   const Share share = sget(a.share + b); const v2f scale = sget(a.thr + row); const float thr = scale.x; const uint32_t n = share.runs; const int len = max((int)share.keys - NR + 1 + (int)q, 0); const Slots map = slots_of(a, row);
-  clear_bins(); if (threadIdx.x < 2) f_count[threadIdx.x] = 0;
+  clear_bins(); if (threadIdx.x < 2) { f_count[threadIdx.x] = 0; f_range[threadIdx.x] = LEAST; }
   int id[2] = {(int)threadIdx.x, (int)threadIdx.x + 1024}; if (len <= (int)a.K) { sfor<0, 2>([&](auto u) { if (id[u] >= len) id[u] = -1; }); put_out(a, row, map, id); return; }
   // ---- the row's lists, one for each of its runs, end to end into LDS
   uint32_t cnt[4], at[4], total = 0, odd = 0; bool over = false;
@@ -416,16 +421,24 @@ extern "C" __global__ __launch_bounds__(FW * 64) void index_decode4_choose(Step 
     vmwait0(); __syncthreads();
     // Bins of one width from the threshold to the best of the sample and one for all beyond: the K-th best is mostly one of some 60 entries of its bin. Entries of no key are in the first, and
     // never needed: the keys listed are enough.
-    const LDSP char* const word = (const LDSP char*)(uint32_t)(uintptr_t)&f_held[0]; const float inv = scale.y > thr && thr > -__builtin_inff() ? (float)(BINS - 1) / (scale.y - thr) : 0.0f;
-    auto index_of = [&](float v) INLINE { return min(to_index((v - thr) * inv), BINS - 1); };
+    const LDSP char* const word = (const LDSP char*)(uint32_t)(uintptr_t)&f_held[0];
     auto by_twos = [&](auto&& f) INLINE { for (uint32_t i = wv * 64; i < end; i += TURN) f(word + (i + lane) * 8); };
+    float low = thr, high = scale.y;
+    if (!(thr > -__builtin_inff())) {  // a request too short for a sample, fewer than 5,120 keys: all are listed, and the bins go from their least to their best. In one bin they would be parted turn by turn
+      int best = LEAST, least = LEAST; by_twos([&](const LDSP char* at) INLINE { sfor<0, UB>([&](auto u) INLINE {
+        const Entry e = *(const LDSP Entry*)(at + u * FW * 512); const int o = order_of_sum(__builtin_bit_cast(float, e.x)); best = max(best, e.y >= 0 ? o : LEAST); least = max(least, e.y >= 0 ? ~o : LEAST); }); });
+      best = most(best); least = most(least); if (lane < 2) atomicMax(&f_range[lane], lane ? least : best);
+      __syncthreads(); high = sum_of(rfl(f_range[0])); low = sum_of(~(int)rfl(f_range[1]));
+    }
+    const float inv = high > low && low > -__builtin_inff() ? (float)(BINS - 1) / (high - low) : 0.0f;
+    auto index_of = [&](float v) INLINE { return min(to_index((v - low) * inv), BINS - 1); };
     by_twos([&](const LDSP char* at) INLINE { float v[UB]; sfor<0, UB>([&](auto u) { v[u] = *(const LDSP float*)(at + u * FW * 512); }); sfor<0, UB>([&](auto u) { __atomic_fetch_add((LDSP uint32_t*)&f_bins[lane & 3][index_of(v[u])], 1u, __ATOMIC_RELAXED); }); });
     uint32_t bin, above = 0, in_it; find_bin(BINS, a.K, lane, wv, bin, above, in_it);
     // Crowded: the bin is parted around the order of one of its entries until few are left or equal ones alone. As a rule that is at once: what crowds a bin is a sum that many keys have.
     // [first, last] of the orders holds the K-th best then.
     uint32_t first = 0, last = ~0u; auto within = [&](uint32_t o) INLINE { return (o >= first) & (o <= last); }; auto left = [&](const Entry& e, float v, uint32_t o) INLINE { return (e.y >= 0) & (index_of(v) == bin) & within(o); };
-    for (int turn = 0; in_it > NEAR && first < last; ++turn) {
-      __syncthreads();
+    TOLD(0) for (int turn = 0; in_it > NEAR && first < last; ++turn) {
+      TOLD(turn + 1) __syncthreads();
       if (wv == 0) {  // one of 256 entries from all over the lists, the middle where none is of the bin or eight have not done
         uint32_t mid = first + (last - first) / 2; const uint32_t apart = end / 256;
         if (turn < 8) sfor<0, 4>([&](auto u) INLINE { const Entry e = f_held[(u * 64 + lane) * apart + turn]; const float v = __builtin_bit_cast(float, e.x); const uint32_t o = order_of(v); const uint64_t m = ballot(left(e, v, o)); if (m) mid = lane_of(o, __builtin_ctzll(m)); });

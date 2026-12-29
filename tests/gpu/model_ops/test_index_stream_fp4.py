@@ -225,6 +225,9 @@ GROUP = 7
 # the first that are sampled, usual ones and one that takes most of the scan.
 CONTEXTS = (GROUP, 2048, 2053, 5100, 5140, 16000, 60000, 250000)
 HELD = 14336  # entries of a row that the last launch can choose from
+# Keys that a request's first row has to see for a sample of 40, one in 128. With fewer
+# there is no threshold: a row lists all of its keys.
+SAMPLED = 40 * 128
 
 
 class DecodeStep(Step):
@@ -244,32 +247,50 @@ class DecodeStep(Step):
         elements = decode.workspace_elements(rows)
         self.workspace = torch.full((elements,), torch.nan, device="cuda")
 
-    def run(self):
+    def run(self, **extra):
         call = (self.q, self.q_scale, self.kv_cache, self.kv_scale, self.weights)
         call += (self.tables, self.row_ends, self.out, self.workspace)
         said = {"group": self.group, "block_rows": self.block, "slots": self.maps}
         assert decode.topk_refusal(*call, **said) is None
-        return decode.topk_decode_fp4(*call, **said)
+        return decode.topk_decode_fp4(*call, **said, **extra)
+
+    def at(self, request, places):
+        """The groups and the lanes of the keys at `places` of the request's text."""
+        block = self.tables[request, places // self.block].long()
+        return block * (self.block // 64) + places % self.block // 64, places % 64
+
+    def scales(self, request, places):
+        """The four scale bytes of these keys, each to be read and written in place."""
+        group, lane = self.at(request, places)
+        for d in range(4):
+            plane = self.kv_scale[:, d % 2, :, d // 2 * 2 : d // 2 * 2 + 2]
+            yield plane, (group, lane % 32, lane // 32)
+
+    def write_head(self, request, places):
+        """The keys at `places` become the first head of the step's first row."""
+        group, lane = self.at(request, places)
+        self.kv_cache[group, :, lane] = self.q[0, 0].view(4, 16)
+        for d, (plane, place) in enumerate(self.scales(request, places)):
+            plane[place] = self.q_scale[0, d % 2, 0, d // 2]
+        self.keys[request][places] = self.query[0, 0]
 
     def write(self, request, places, keys, changed=0):
         """The keys at `places` of the request's text become copies of its `keys`, each
         with random values in `changed` places of its own."""
-
-        def at(places):  # their groups and lanes
-            block = self.tables[request, places // self.block].long()
-            return block * (self.block // 64) + places % self.block // 64, places % 64
-
-        (group, lane), (group0, lane0) = at(places), at(keys)
+        (group, lane), (group0, lane0) = self.at(request, places), self.at(
+            request, keys
+        )
         self.kv_cache[group, :, lane] = self.kv_cache[group0, :, lane0]
         for _ in range(changed):
             chunk, byte = torch.randint(0, 64, (2, len(places)), device="cuda")
             value = torch.randint_like(chunk, 0, 256).to(torch.uint8)
             self.kv_cache[group, chunk % 4, lane, byte % 16] = value
         scales = []
-        for d in range(4):
-            plane = self.kv_scale[:, d % 2, :, d // 2 * 2 : d // 2 * 2 + 2]
-            plane[group, lane % 32, lane // 32] = plane[group0, lane0 % 32, lane0 // 32]
-            scales.append(plane[group, lane % 32, lane // 32])
+        for (plane, to), (_, source) in zip(
+            self.scales(request, places), self.scales(request, keys)
+        ):
+            plane[to] = plane[source]
+            scales.append(plane[to])
         pairs = self.kv_cache[group, :, lane].flatten(1)
         codes = torch.stack((pairs & 15, pairs >> 4), dim=-1).flatten(1)
         self.keys[request][places] = values_of(codes, torch.stack(scales, dim=1))
@@ -280,16 +301,25 @@ class DecodeStep(Step):
         logits = self.logits(slice(row, row + 1), keys)
         return int(logits[0].argsort(descending=True)[rank])
 
+    def left(self, name):
+        """The integers that the last run left in a part of the workspace."""
+        sizes = decode._workspace(len(self.out))
+        at = dict(zip(sizes, accumulate(sizes.values(), initial=0)))
+        return self.workspace.view(torch.int32)[at[name] :][: sizes[name]]
+
     def listed(self):
         """How many keys each row listed in the last run: the launches' own counts."""
-        sizes, words = decode._workspace(len(self.out)), self.workspace.view(
-            torch.int32
-        )
-        at = dict(zip(sizes, accumulate(sizes.values(), initial=0)))
-        requests = words[at["shares"] :][: 4 * len(self.rows)].view(-1, 4).tolist()
-        counts = words[at["counts"] :][: sizes["counts"]].view(-1, 8)
+        requests = self.left("shares")[: 4 * len(self.rows)].view(-1, 4).tolist()
+        counts = self.left("counts").view(-1, 8)
         runs = [counts[first : first + runs].sum(0) for first, runs, *_ in requests]
         return [int(run[row]) for run in runs for row in range(self.group)]
+
+    def turns(self):
+        """How often the last run, one with `TURNS=1`, parted the bin of each row's K-th
+        best: once more, over all that the row lists, while the bin has more than 512.
+        """
+        turns = self.left("sample").view(len(self.out), -1)[:, 0]
+        return turns[self.row_ends > TOPK].tolist()  # the others' keys are all chosen
 
     def check(self, ids=None, tolerance=2e-6):
         ids = self.out if ids is None else ids
@@ -360,6 +390,121 @@ def test_a_recorded_step_follows_its_requests():
     assert (held.out[padding] == -1).all()
     held.row_ends[padding], held.out[padding, 0] = 1, 0  # what `Step.check` can take
     Step.check(held, held.out)
+
+
+@pytest.mark.parametrize("block", [64, 128])
+@pytest.mark.parametrize("group", [1, GROUP])
+def test_rows_too_short_for_a_sample_are_chosen_from_at_once(group, block):
+    """Lengths about those that change how a row is served, K keys and one more and the
+    first that is sampled, for a request's first row and for its last. A row without a
+    threshold had one bin for all of its keys, which took 2 to 6 turns, 17 at most."""
+    edges = (TOPK, TOPK + 1, 3000, SAMPLED - 1, SAMPLED)
+    contexts = {max(edge + more, group) for edge in edges for more in (0, group - 1)}
+    step = DecodeStep(sorted(contexts), block, group, seed=7)
+    step.run(TURNS=1)
+    step.check()
+    # One where the K-th best is in the least key's bin, as all entries of no key are.
+    assert max(step.turns()) <= 1
+
+
+@pytest.mark.parametrize("length", [TOPK, SAMPLED + GROUP - 1])
+def test_a_recorded_request_grows_past_a_length_that_changes_its_rows(length):
+    """A key a step: from no row with more than K keys to some and to all, and from no
+    sample to one."""
+    step = DecodeStep((length + GROUP, 30000), seed=8)
+    ends = step.row_ends[:GROUP].clone()
+    step.run(TURNS=1)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step.run(TURNS=1)
+    for fewer in range(2 * GROUP, -1, -1):
+        step.row_ends[:GROUP] = ends - fewer
+        step.out.fill_(-7)
+        graph.replay()
+        step.check()
+        assert max(step.turns()) <= 1
+
+
+def test_requests_in_the_same_blocks_of_keys():
+    """A prompt's blocks serve every request that starts with it. The shorter ones end
+    inside a block of the longest, whose further keys they may not see."""
+    step = DecodeStep((3000, 4700, 16000), seed=9)
+    for request, context in enumerate(step.contexts[:2]):
+        blocks = -(-context // step.block)
+        step.tables[request, :blocks] = step.tables[2, :blocks]
+        step.keys[request] = step.keys[2][:context]
+    step.run()
+    step.check()
+
+
+short = pytest.mark.parametrize(
+    "contexts", [(3000, 4700), (SAMPLED - 1, TOPK + GROUP)], ids=str
+)
+
+
+@short
+def test_short_rows_whose_sums_are_all_equal(contexts):
+    step = DecodeStep(contexts, seed=10)
+    step.weights[:] = 0
+    step.run(TURNS=1)
+    step.check()
+    assert set(step.turns()) == {1}
+
+
+@short
+@pytest.mark.parametrize("infinite", [False, True], ids=["far", "infinite"])
+def test_a_short_row_with_one_key_far_from_all_others(contexts, infinite):
+    """It is the best key of every second row and the worst of the rest. The others all
+    share a bin then, which is parted turn by turn: the right ids, if not at once."""
+    step = DecodeStep(contexts, seed=10)
+    best = torch.arange(len(step.out), device="cuda") % GROUP % 2 == 0
+    signs = torch.where(best, 1.0, -1.0)[:, None]
+    if infinite:
+        # All heads are the same, and so is the key; the weights add up to 1. The scan's
+        # sum is then infinite where a product is. With others it may be no number.
+        for part, one in (
+            (step.q, step.q[:1, :1]),
+            (step.q_scale, step.q_scale[:1, :, :1]),
+            (step.query, step.query[:1, :1]),
+        ):
+            part[:] = one.clone()
+        step.weights[:] = signs / 32
+    else:
+        step.weights[:] = (step.weights.abs() + 0.1) * signs
+    far = []
+    for request, context in enumerate(contexts):
+        far.append(step.ranked(request * GROUP, 0, among=context - GROUP))
+        key = torch.tensor(far[-1:], device="cuda")
+        if infinite:
+            step.write_head(request, key)
+        for plane, place in step.scales(request, key):
+            plane[place] = 254 if infinite else plane[place] + 40
+        # The check takes it for 8 times what it was: as good or as bad a key, by which
+        # the errors of the others can still be measured.
+        step.keys[request][key] *= 8
+    step.run(TURNS=1)
+    step.check()
+    sums = step.left("lists")[::2].view(torch.float32)
+    assert bool((sums == torch.inf).any()) == infinite
+    held = [(ids == far[row // GROUP]).any() for row, ids in enumerate(step.out)]
+    assert torch.equal(torch.stack(held), best)
+    assert 1 <= min(step.turns()) and max(step.turns()) <= 40
+
+
+@pytest.mark.parametrize("lost", [1, 2])
+def test_a_short_row_with_as_many_sums_as_ids_or_one_fewer(lost):
+    """K + 1 keys. One has no sum: the K others are listed. Two have none: the row's
+    keys are scored again, and one of the two fills up."""
+    step = DecodeStep((TOPK + 1,), group=1, seed=11)
+    step.lost = [700, 1900][:lost]
+    keys = torch.tensor(step.lost, device="cuda")
+    for plane, place in step.scales(0, keys):
+        plane[place] = 255
+    step.keys[0][keys] = 0
+    step.run()
+    step.check()
+    assert step.listed() == [TOPK + 1 - lost]
+    assert int(torch.isin(step.out, keys).sum()) == lost - 1
 
 
 @pytest.mark.parametrize("count", [6400, 20000, 100000])
@@ -447,8 +592,9 @@ def test_worse_keys_fill_no_decode_rows_list():
     assert step.listed()[3] < TOPK
 
 
-def test_a_scale_that_is_none_harms_its_decode_row_or_key_only():
-    step = DecodeStep((30000, 9000), seed=2)
+@pytest.mark.parametrize("context", [30000, 3000])
+def test_a_scale_that_is_none_harms_its_decode_row_or_key_only(context):
+    step = DecodeStep((context, 9000), seed=2)
     step.q_scale[3, 1, 7, 0] = 255
     group = int(step.tables[0, 11]) * 2
     step.kv_scale[group, 0, 3, 1] = 255  # dims 0-31 of the group's key 35

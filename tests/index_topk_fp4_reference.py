@@ -19,6 +19,9 @@ import torch
 HEADS, DIM, GROUP = 32, 128, 64  # a group: the keys the "mfma" layout permutes together
 LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 WEIGHT_SCALE = 0.015625
+# Keys that a request's first decode row has to see for the launches to sample them
+# (decode_threshold.h). With fewer a row lists them all.
+SAMPLED = 40 * 128
 # How far below a row's K-th best an id may lie, in the row's largest logit: FP32 sums
 # on both sides, and what the launches' linear term leaves out.
 CLOSE = 2e-6
@@ -298,14 +301,17 @@ def query_rows(rows, generator):
     return values.view(rows, HEADS, DIM // 2), q_scale, weights
 
 
-def key_pages(contexts, block_rows, generator, *, spare=3, behind=1 << 30, loops=()):
+def key_pages(
+    contexts, block_rows, generator, *, spare=3, behind=1 << 30, loops=(), shared=()
+):
     """Requests of `contexts` keys on scattered blocks of an index plane with `spare`
     blocks nobody owns: `kv_cache`, `kv_scale` and the requests' `block_tables`, whose
     entries behind a request's last block are `behind`: no block, so that a reader
     that follows one fails, or 0 as a server's hold there. `loops`: `(request, period,
     count, changed)` for a request whose text ends in a loop, its last `count` keys the
     same `period` ones again and again, in `changed` places of a key random ones each
-    time."""
+    time. `shared`: `(request, longer)` for one that starts as a longer request does and
+    has its blocks, the last of them only in part."""
     counts = [-(-context // block_rows) for context in contexts]
     total = sum(counts) + spare
     values, scales = random_fp4(total * block_rows, generator)
@@ -321,6 +327,8 @@ def key_pages(contexts, block_rows, generator, *, spare=3, behind=1 << 30, loops
         for _ in range(changed):
             byte = torch.randint(0, DIM // 2, (count,), generator=generator)
             values[at, byte] = random_fp4(count, generator)[0][:, 0]
+    for request, longer in shared:
+        tables[request, : counts[request]] = tables[longer, : counts[request]]
     kv_cache = values.view(-1, GROUP, 4, 16).transpose(1, 2).contiguous()
     kv_scale = scales.view(-1, 2, 32, 2, 2).permute(0, 4, 2, 3, 1)
     return kv_cache, kv_scale.reshape(-1, 2, 32, 4).contiguous(), tables
@@ -559,10 +567,11 @@ class DecodeServer:
         self.query = [part.clone() for part in query]
         self.pages = [part.new_zeros(groups, *part.shape[1:]) for part in pages]
 
-    def load(self, contexts, seed=0, loops=()):
+    def load(self, contexts, seed=0, loops=(), shared=()):
         """The step of requests of `contexts` keys, its rows and pages from `seed`."""
         generator, device = torch.Generator().manual_seed(seed), self.builder.device
-        pages = key_pages(contexts, self.block, generator, behind=0, loops=loops)
+        texts = {"loops": loops, "shared": shared}
+        pages = key_pages(contexts, self.block, generator, behind=0, **texts)
         *pages, tables = pages
         width = -(-self.builder._index_decode_width() // self.block)
         tables = torch.nn.functional.pad(tables, (0, width - tables.shape[1]))

@@ -25,6 +25,11 @@ SWITCH = "ATOM_INDEX_SCORE_TOPK_DECODE"
 # Requests of more keys than are asked for, of as many, of fewer; one whose first rows
 # see all of their keys and whose last do not; one of the step's own tokens alone.
 CONTEXTS = (3000, TOPK, 700, TOPK + 3, GROUP)
+# Lengths at which the launches choose a row's keys in another way: one more than are
+# asked for, the last with no sample and the first with one, for a request's last row
+# and for its first.
+SAMPLED = reference.SAMPLED
+EDGES = (TOPK + 1, SAMPLED - 1, SAMPLED, SAMPLED + GROUP - 2, SAMPLED + GROUP - 1)
 
 
 @pytest.fixture(scope="module")
@@ -130,12 +135,20 @@ def server(mods, monkeypatch):
             **{"max_model_len": MODEL_LEN, **change},
         )
 
-    def step(builder, contexts=CONTEXTS, *, next_n=GROUP, running_bs=None, layers=1):
+    def step(
+        builder,
+        contexts=CONTEXTS,
+        *,
+        next_n=GROUP,
+        running_bs=None,
+        layers=1,
+        shared=(),
+    ):
         """The cache slots each of `layers` layers selects for a step's rows, a row of
         them each, and the step's metadata."""
         generator = torch.Generator().manual_seed(5)
         block = builder.model_runner.block_size
-        *pages, tables = reference.key_pages(contexts, block, generator)
+        *pages, tables = reference.key_pages(contexts, block, generator, shared=shared)
         calls.clear(), handed.clear()
         metadata = reference.decode_metadata(
             mods.aiter_mla, builder, contexts, tables, next_n, running_bs=running_bs
@@ -152,7 +165,7 @@ def server(mods, monkeypatch):
             selected.append([set(slots[a:b].tolist()) for a, b in pairwise(place)])
         return SimpleNamespace(slots=selected, calls=list(calls), metadata=metadata)
 
-    def hold(on, max_bs):
+    def hold(on, max_bs, max_model_len=MODEL_LEN):
         """The buffers of a server of `max_bs` requests, and a layer over them."""
         switch(on)
         return reference.DecodeServer(
@@ -161,7 +174,7 @@ def server(mods, monkeypatch):
             max_bs=max_bs,
             block_rows=128,
             next_n=GROUP,
-            max_model_len=MODEL_LEN,
+            max_model_len=max_model_len,
             device="cpu",
         )
 
@@ -181,21 +194,41 @@ def rows_of(contexts, next_n=GROUP):
 
 
 # ---- a layer selects what it selected before
+@pytest.mark.parametrize("contexts", [CONTEXTS, EDGES], ids=["any", "edges"])
 @pytest.mark.parametrize("block", [64, 128])
 @pytest.mark.parametrize("running_bs", [None, 8], ids=["full", "padded"])
-def test_a_layer_selects_the_slots_it_selected_before(server, block, running_bs):
-    rows = rows_of(CONTEXTS)
-    new = server.step(server.build(block=block), running_bs=running_bs, layers=2)
+def test_a_layer_selects_the_slots_it_selected_before(
+    server, block, running_bs, contexts
+):
+    rows, room = rows_of(contexts), {"block": block, "max_model_len": 2 * MODEL_LEN}
+    step = {"running_bs": running_bs, "layers": 2}
+    new = server.step(server.build(**room), contexts, **step)
     # One call a layer and no launch for the slots. The bands are planned beside it.
     assert new.calls == [("config", rows), ("new", rows), ("new", rows)]
-    old = server.step(server.build(False, block=block), running_bs=running_bs, layers=2)
+    old = server.step(server.build(False, **room), contexts, **step)
     assert old.calls == [("config", rows)] + [("aiter", rows), ("slots", rows)] * 2
     assert new.slots == old.slots
     # A row holds as many different slots as it sees keys, up to K.
-    seen = [min(c - GROUP + 1 + i, TOPK) for c in CONTEXTS for i in range(GROUP)]
+    seen = [min(c - GROUP + 1 + i, TOPK) for c in contexts for i in range(GROUP)]
     for layer in new.slots:
         assert [len(row) for row in layer[:rows]] == seen
         assert not any(layer[rows:])  # padding has room for none
+
+
+def test_requests_that_start_alike_select_from_the_same_blocks(server):
+    """The first one ends inside a block of the second, whose further keys it may not
+    see. The two have those slots in common that both select."""
+    contexts, shared = (3000, 3500), ((0, 1),)
+    new = server.step(server.build(), contexts, shared=shared)
+    old = server.step(server.build(False), contexts, shared=shared)
+    assert new.slots == old.slots
+    first, second = (new.metadata.block_tables[b].tolist() for b in range(2))
+    blocks = -(-contexts[0] // 128)
+    assert first[:blocks] == second[:blocks]
+    behind = first[blocks - 1] * 128 + torch.arange(contexts[0] % 128, 128)
+    (rows,) = new.slots
+    assert not set().union(*rows[:GROUP]) & set(behind.tolist())
+    assert set().union(*rows[GROUP:]) & set(behind.tolist())
 
 
 def test_plain_decode_goes_there_too_and_keeps_its_slot_launch(server):
@@ -421,6 +454,19 @@ def test_a_recorded_step_follows_its_requests(
     step.load_padding()
     graph.replay(key="step")
     assert (step.ids == -1).all() and (step.held.sparse_kv_indices == -9).all()
+
+
+@pytest.mark.parametrize("length", [TOPK, SAMPLED, SAMPLED + GROUP - 1])
+def test_a_recorded_step_follows_a_request_past_an_edge(server, mods, capture, length):
+    """By as many keys as a step may add, from fewer keys than the launches treat in
+    another way to more, beside a request that has more than K all along."""
+    step = server.hold(True, max_bs=3, max_model_len=2 * MODEL_LEN)
+    graph = mods.region_graph.ReqGraph()
+    assert capture(graph, step).num_segments == 1
+    for more in (-GROUP, -1, 0, 1, GROUP):
+        step.load((length + more, 2500), seed=GROUP + more)
+        graph.replay(key="step")
+        step.check()
 
 
 # ---- who scores what the launches do not take
