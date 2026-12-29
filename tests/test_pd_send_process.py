@@ -271,6 +271,7 @@ def prepare(
         c._execute_transfer(h.req if request is None else request)
         return trace(h, done)
 
+    go.connector = c  # the one that sends, and counts
     return go
 
 
@@ -461,6 +462,8 @@ def test_the_last_stage_lands_its_pages_then_writes_its_ring_before_write_done(
     want = ring[2 * 128 :].view(2, 4, 16)[:, rank].reshape(-1)
     assert torch.equal(dst_ring[4 * 32 : 5 * 32], want)
     assert not dst_ring[: 4 * 32].any()
+    descriptors = go.connector._send_stats.descriptors
+    assert descriptors["slot"] > 0 and descriptors["pages"] == 0
 
 
 # ---- T2: KV readiness through the stage's READY ----

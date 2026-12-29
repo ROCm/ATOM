@@ -311,18 +311,44 @@ def test_the_send_stats_count_slots_and_descriptors(offer, caplog):
 
 def test_the_send_stats_count_a_transfer_that_wrote_pages_direct():
     """A write labelled "block" leaves the KV pool unstaged: its transfer's
-    write-done counts it direct, and the next transfer starts uncounted."""
+    write-done counts it direct, a failed one does not, and "slot" writes are
+    slot state, not pages."""
     c = object.__new__(mc.MooncakeConnector)
     c.pp_rank = 0
     c.transfer_engine = SimpleNamespace(batch_transfer_sync_write=lambda *a: 0)
     c._send_transfer.direct = False
     assert c._rdma_write("cpu:1", [16, 32], [64, 96], [8, 8], 21, "block")
     c._notify_transfer_result({}, success=True)
-    c._send_transfer.direct = False
-    c._notify_transfer_result({}, success=False)
+    assert c._rdma_write("cpu:1", [16], [64], [8], 22, "block")
+    c._notify_transfer_result({}, success=False)  # wrote direct, then failed
+    assert c._rdma_write("cpu:1", [16], [64], [4], 23, "slot")
     stats = c._send_stats
     assert (stats.transfers, stats.failed, stats.direct) == (2, 1, 1)
-    assert stats.descriptors["pages"] == 2 and stats.bytes == 16
+    assert stats.descriptors == {"landed": 0, "staged": 0, "slot": 1, "pages": 3}
+    assert stats.bytes == 28
+
+
+def test_a_write_that_fails_at_its_second_chunk_counts_none_of_its_chunks():
+    c = object.__new__(mc.MooncakeConnector)
+    c._MAX_RDMA_ENTRIES_PER_BATCH = 1
+    rets = iter([0, -1])
+    c.transfer_engine = SimpleNamespace(batch_transfer_sync_write=lambda *a: next(rets))
+    assert c._rdma_write("cpu:1", [16, 32], [64, 96], [8, 8], 21, "block") is False
+    stats = c._send_stats
+    assert stats.bytes == 0 and not any(stats.descriptors.values())
+
+
+def test_a_window_that_only_wrote_is_logged_with_its_ranks(caplog):
+    """No write-done closed it, yet its bytes are reported, under this rank."""
+    c = object.__new__(mc.MooncakeConnector)
+    c.tp_rank, c.dp_rank, c.pp_rank = 1, 2, 3
+    c.transfer_engine = SimpleNamespace(batch_transfer_sync_write=lambda *a: 0)
+    assert c._rdma_write("cpu:1", [16], [64], [8], 21, "block")
+    c._send_stats._since -= mc.SEND_STATS_INTERVAL_S
+    with caplog.at_level("INFO", logger="atom"):
+        c._log_send_stats()
+    assert "[PD-SEND] tp1 dp2 pp3 " in caplog.text, caplog.text
+    assert "0 transfers (0 failed, 0 direct)" in caplog.text
 
 
 def test_a_chunked_transfer_does_not_inherit_a_direct_count():
