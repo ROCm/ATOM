@@ -163,6 +163,7 @@ class _OffloadMixinStub(OffloadSchedulerMixin):
 
     is_producer = False
     is_offload = True
+    _handoff_loads = frozenset()
 
     def save_finished(self, req_id) -> None: ...
     def abandon_save(self, req_id) -> None: ...
@@ -4651,16 +4652,21 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
     "outcome, reused, tier_hit",
     [
         ("loads", 32, 20),
+        ("fails", 16, 0),
         ("refused", 16, 0),
         ("no slot", 24, 0),
         ("late", 24, 0),
         ("ends", 40, 0),
+        ("preempted", None, 16),
     ],
 )
 def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, tier_hit):
     """The request is scheduled twice, but counted and reported to the DP router
     once, with what it reused after its load. Without a restore slot at its
-    boundary, once it prefilled past there, or when it finishes."""
+    boundary, once it prefilled past there, or when it finishes. Tokens it
+    computed itself are no hit, also below the KV a checkpoint could resume."""
+    from atom.kv_transfer.offload import connector as shell
+
     engine = Scheduler(
         MockConfig(
             enable_prefix_caching=True,
@@ -4668,7 +4674,10 @@ def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, ti
             max_num_batched_tokens=8 if outcome in ("no slot", "late") else 256,
         )
     )
-    tier = engine.kv_connector = _scheduler()
+    engine.kv_connector = shell.LMCacheOffloadConnectorScheduler.__new__(
+        shell.LMCacheOffloadConnectorScheduler
+    )
+    tier = engine.kv_connector._impl = _scheduler()
     tier.chunk_size = tier.resume_alignment = tier._min_load_tokens = 8
     tier._do_save = False
 
@@ -4690,16 +4699,26 @@ def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, ti
     engine.add(seq)
     step(seq)  # prefills [12, 16)
     assert engine.dp_reuse_reports == []
+    hbm_hit = 12
 
-    def load():
+    def load(result="finished_loading"):
         batch, _ = engine.schedule()  # parks
         (load,) = batch.connector_meta_output.requests
         engine._update_from_kv_xfer_finished(
-            KVConnectorOutput(finished_loading={load.load_operation})
+            KVConnectorOutput(**{result: {load.load_operation}})
         )
         assert seq.id in engine.schedule()[1]
 
+    if outcome not in ("loads", "preempted"):
+        # As with a state whose last checkpoint is below the KV in the pool.
+        seq.num_wanted_hit_blocks = seq.num_compressed_hit_blocks = 7
     if outcome == "loads":
+        load()
+    elif outcome == "fails":
+        load("failed_loading")
+    elif outcome == "preempted":  # its next admission parks at once
+        assert engine.preempt(engine.running.pop())
+        hbm_hit = 16
         load()
     elif outcome == "refused":
         tier._min_load_tokens = 40
@@ -4721,8 +4740,12 @@ def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, ti
     # Recorded when it finishes, its length has the output token.
     full = 41 if outcome == "ends" else 40
     assert (stats.total_requests, stats.total_full_tokens) == (1, full)
-    assert (stats.total_cached_tokens, stats.total_offload_tokens) == (12, tier_hit)
-    assert engine.dp_reuse_reports == [(seq.id, reused)]
+    assert (stats.total_cached_tokens, stats.total_offload_tokens) == (
+        hbm_hit,
+        tier_hit,
+    )
+    # A preempted request gave up its routing credit.
+    assert engine.dp_reuse_reports == ([(seq.id, reused)] if reused else [])
 
 
 def test_unaligned_handoff_skips_if_boundary_remainder_is_too_small():

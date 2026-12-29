@@ -126,6 +126,9 @@ class FakeSchedSub:
     def should_park_partial_prefill_for_load(self, seq):
         return self.partial_park
 
+    def partial_prefill_load_pending(self, seq):
+        return self.partial_park
+
     def should_defer_free(self, seq):
         return self.defer
 
@@ -573,6 +576,7 @@ def test_offload_methods_forwarded_to_owning_sub():
     assert sched.get_num_new_matched_tokens(seq) == (4, True)  # off owns the load
     assert sched.should_park_for_load_after_alloc(seq) is True
     assert sched.should_park_partial_prefill_for_load(seq) is True
+    assert sched.partial_prefill_load_pending(seq) is True
     assert sched.should_defer_free(seq) is True
     assert sched.adjust_prefill_chunk_after_alloc(seq, 10) == 7
     sched.save_finished("r1")

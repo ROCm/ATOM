@@ -511,7 +511,9 @@ class Sequence:
         # cannot forget a field; see `OffloadJointRecord`.
         self.offload_joint = OffloadJointRecord()
         self.offload_loaded = False
-        # Its reuse is recorded although a hand-off load may still start.
+        # The HBM hit of its hand-off, if any, and whether its reuse is recorded
+        # although the hand-off's load may still start.
+        self.handoff_hbm_hit = None
         self.handoff_accounted = False
         self.offload_load_failed = False
         # Counted in the scheduler's parked remote-load seats while its load

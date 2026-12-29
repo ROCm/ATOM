@@ -69,6 +69,7 @@ class _OffloadMixinStub(OffloadSchedulerMixin, _ConnectorStub):
 
     is_producer = False
     is_offload = True
+    _handoff_loads = frozenset()
 
     def save_finished(self, req_id) -> None: ...
     def abandon_save(self, req_id) -> None: ...

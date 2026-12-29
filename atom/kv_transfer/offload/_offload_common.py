@@ -671,7 +671,6 @@ class OffloadSchedulerMixin(ABC):
     # The smallest tier hit worth loading; a scheduler sets its configuration's
     # value (`offcfg.min_load_tokens`) in `__init__`.
     _min_load_tokens: int = offcfg.DEFAULT_MIN_LOAD_TOKENS
-    _handoff_loads = frozenset()  # a scheduler that starts hand-offs has its own set
     _tier_memo_steps = 32
     _tier_retry_steps = 32
     total_lookups_skipped_by_memo = 0

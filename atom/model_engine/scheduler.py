@@ -5340,9 +5340,9 @@ class Scheduler:
             chunk > 0
         ), f"chunk must be positive: {chunk=}, {num_new_tokens=}, {budget_remaining=}"
 
-    def _record_cache_reuse(self, seq: Sequence, tier_loaded: bool = True) -> None:
+    def _record_cache_reuse(self, seq: Sequence, hbm_hit: int | None = None) -> None:
         """Account local prefix reuse at prefill or first PD decode admission.
-        Without `tier_loaded`, what `seq` holds past its HBM hit was computed."""
+        `hbm_hit`: all `seq` reused, when what it holds past that was computed."""
         if self.engine_stats.cache_enabled:
             # Hit counts are in hash blocks — one block_table entry spans
             # `block_size * dcp_world_size` tokens — so scaling by block_size
@@ -5371,8 +5371,10 @@ class Scheduler:
                 if seq.replays_hit
                 else max(seq.num_cached_tokens, seq.replay_until)
             )
+            if hbm_hit is not None:
+                cached_tokens = hbm_hit
             hbm_cached_tokens = min(cached_tokens, wanted_tokens)
-            offload_tokens = cached_tokens - hbm_cached_tokens if tier_loaded else 0
+            offload_tokens = cached_tokens - hbm_cached_tokens
             self.engine_stats.update_cache(
                 hbm_cached_tokens,
                 seq.num_tokens,
@@ -5395,12 +5397,15 @@ class Scheduler:
         if self._muse_admission:
             self.admission_policy.note_fresh_admission(seq.id)
         self._early_load.note_prefill(seq.id)
-        # Else once its load settled: when it is scheduled again, or in
-        # `_settle_unloaded_handoff`.
+        # A hand-off's reuse is recorded once its load settled: when it is
+        # scheduled again, or in `_settle_unloaded_handoff`.
         if seq.handoff_accounted:
             seq.handoff_accounted = False  # settled before a late load landed
-        elif not self._handoff_load_pending(seq):
-            self._record_cache_reuse(seq)
+        elif self._handoff_load_pending(seq):
+            seq.handoff_hbm_hit = seq.num_cached_tokens
+        else:
+            failed = seq.offload_load_failed
+            self._record_cache_reuse(seq, seq.handoff_hbm_hit if failed else None)
             self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
@@ -5506,7 +5511,7 @@ class Scheduler:
         accounted = seq.handoff_accounted
         seq.handoff_accounted = self._handoff_load_pending(seq)
         if not accounted:
-            self._record_cache_reuse(seq, tier_loaded=False)
+            self._record_cache_reuse(seq, seq.handoff_hbm_hit)
             self._note_dp_reuse(seq)
 
     def _note_dp_reuse(self, seq: Sequence) -> None:
@@ -6254,6 +6259,10 @@ class Scheduler:
         # Routing credit describes the old allocation, which is surrendered.
         # A new admission must recheck HBM and tier availability.
         seq.dp_est_cached_tokens = 0
+        if self._handoff_load_pending(seq):
+            self.kv_connector.cancel_pending_load(seq)
+        seq.handoff_accounted = False
+        seq.handoff_hbm_hit = None
         seq.status = SequenceStatus.WAITING
         # Strip the placeholder tokens postprocess appended, so the recompute
         # restarts from real context only.
