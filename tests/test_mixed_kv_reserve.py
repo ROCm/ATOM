@@ -1787,6 +1787,7 @@ def _budgeted_runner(
         enable_rapidserve=False,
         kv_transfer_config=kv_transfer_config,
         enable_dwdp=False,
+        disagg_is_decode=False,
     )
     runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
     runner._tr_hybrid_active = lambda: False
@@ -1806,6 +1807,7 @@ def _budgeted_runner(
         checkpoint_page_unit_bytes=lambda: gib,
         sub_pool_specs=runner._sub_pool_specs,
         keeps_request_state=lambda: keeps_request_state,
+        supports_token_graph=False,
     )
 
     def profile(runner):
@@ -1997,3 +1999,42 @@ def test_the_memory_plan_sizes_the_pool_and_reaches_the_settle_and_report(
     runner._settle_memory_plan("CUDA graph capture")
     report = StageMemoryReport.from_wire(runner.memory_report())
     assert report.planned_peak == plan.planned_peak and report.headroom == 0
+
+
+@pytest.mark.parametrize(
+    "sizes, records", [("256,512", True), ("", False), ("8192", False)]
+)
+def test_the_memory_plan_keeps_a_reserve_for_recorded_prefill_token_graphs(
+    monkeypatch, runner_module, sizes, records
+):
+    """The prefill token buckets are outside the graph estimate: under the plan
+    they get the 2% share they otherwise come out of, and the KV pool shrinks by
+    it; nothing when no bucket will be recorded (none set, or all over the limit)."""
+    import torch
+
+    gib = 1 << 30
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", sizes)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    def plan(supports_token_graph):
+        runner, _ = _budgeted_runner(
+            monkeypatch,
+            runner_module,
+            paged_state=False,
+            daemon_extra_gib=0,
+            keeps_request_state=False,
+        )
+        runner.label, runner.rank = "stage0", 0
+        runner.warmup_max_tokens = lambda: 4096
+        runner.attn_metadata_builder.supports_token_graph = supports_token_graph
+        plans = []
+        measure = runner._measured_memory_plan
+        runner._measured_memory_plan = lambda *a: plans.append(measure(*a)) or plans[0]
+        runner.get_num_blocks()
+        return plans[0]
+
+    without, memory = plan(False), plan(True)
+    reserve = int(200 * gib * 0.02) if records else 0
+    assert dict(memory.reserves)["token_graphs"] == reserve
+    assert without.kv_by_budget - memory.kv_by_budget == reserve

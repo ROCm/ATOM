@@ -13,7 +13,7 @@ import torch
 
 # Free HBM a stage keeps at its planned peak, for what no startup step allocates.
 MARGIN_FLOOR_FRACTION = 0.01
-# The reserve `agree_kv_budget` takes from free HBM itself.
+# The reserve `KVConnectorFactory.connector_headroom` takes from free HBM itself.
 CONNECTOR_RESERVE = "kv_connector"
 
 

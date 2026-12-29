@@ -71,7 +71,7 @@ def test_every_named_reserve_comes_off_the_plan():
 
 def test_the_free_clamp_charges_the_worst_step_and_the_margin():
     p = plan(free=40 * GIB, workspace=10 * GIB, margin=3 * GIB)
-    # the connector reserve is `agree_kv_budget`'s to take from free
+    # the connector reserve is `connector_headroom`'s to take from free
     assert p.free_after_runtime == 40 * GIB - 10 * GIB - GIB // 2 - 3 * GIB
     assert plan(free=GIB, workspace=2 * GIB).free_after_runtime == 0
 

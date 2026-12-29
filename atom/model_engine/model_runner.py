@@ -2688,6 +2688,12 @@ class ModelRunner:
                 lazy_non_torch,
                 (
                     ("cudagraph", cudagraph_overhead),
+                    # Not in the graph estimate; without the plan they come out of
+                    # the 2% share, so the plan keeps that share for them.
+                    (
+                        "token_graphs",
+                        safety_margin if self._records_token_graphs() else 0,
+                    ),
                     ("extra", extra_reserve),
                     (CONNECTOR_RESERVE, connector_bytes),
                 ),
@@ -5851,9 +5857,10 @@ class ModelRunner:
 
     def _settle_memory_plan(self, after: str) -> None:
         """At startup's end, refuse to serve when the worst step would leave less
-        than the plan's margin free, and raise a plan the idle stage already
-        passes (bytes allocated after it) to its idle next-step peak plus
-        `ATOM_STAGE_MEMORY_SLACK_GIB`. No-op without a plan; once only."""
+        than the plan's margin free, and keep the plan's peak at least
+        `ATOM_STAGE_MEMORY_SLACK_GIB` above the idle next-step peak (bytes
+        allocated after the plan stay), up to total minus margin. No-op without
+        a plan; once only."""
         plan = self.memory_plan
         if plan is None or self._memory_plan_settled:
             return
@@ -5970,6 +5977,17 @@ class ModelRunner:
         # The recording forwards' eager halves cached activations outside the
         # graphs' pool; nothing holds them now.
         release_eager_cache()
+
+    def _records_token_graphs(self) -> bool:
+        """Whether capture will record any prefill token bucket (`_record_tr_graphs`)."""
+        if (
+            self.config.enforce_eager
+            or self.config.disagg_is_decode
+            or not self.attn_metadata_builder.supports_token_graph
+        ):
+            return False
+        limit = self.warmup_max_tokens()
+        return any(0 < n <= limit for n in envs.ATOM_TOKEN_GRAPH_SIZES)
 
     def _record_tr_graphs(self) -> None:
         """Record the model's token graphs (`atom/utils/region_graph.py`) at

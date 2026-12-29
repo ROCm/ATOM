@@ -1118,8 +1118,8 @@ Off by default (`ATOM_KV_MEMORY_PLAN=0`): the KV budget is the profiled peak plu
 a 2% safety share. With it on, the budget (`atom/model_engine/memory_plan.py`,
 `MemoryPlan`) is `min(utilization x total, total - margin)` less the measured
 non-KV peak (weights and the profiled step's torch high-water, non-PyTorch bytes)
-and the reserves made after the pool, by name (graph estimate, subclass reserve,
-connector buffers). The margin is 1% of HBM; with mixed prefill-decode on, the
+and the reserves made after the pool, by name (graph estimate, the prefill token
+graphs, subclass reserve, connector buffers). The margin is 1% of HBM; with mixed prefill-decode on, the
 non-PyTorch bytes its profiled steps allocated on first use if more (without it the
 ordinary warmup's first-use bytes are not measured apart). No fixed share is kept back under the
 utilization cap. Free HBM must hold the pool plus the worst step's workspace, the
@@ -1127,9 +1127,9 @@ reserves and the margin; the group agreement and the connector headroom check ru
 on those numbers in the same order as without the plan.
 
 After the last startup allocation (graph capture, or the eager cache warmup) a
-stage whose worst step would leave less than the margin free refuses to start. A
-stage already past its plan while idle (bytes allocated after the plan) takes its
-idle next-step peak plus `ATOM_STAGE_MEMORY_SLACK_GIB` as its planned peak. The
+stage whose worst step would leave less than the margin free refuses to start. The
+plan's peak is then kept at least `ATOM_STAGE_MEMORY_SLACK_GIB` above the idle
+next-step peak (bytes allocated after the plan stay), up to total minus margin. The
 check keeps the primed eager cache and credits its free blocks to the workspace, but
 not the free blocks of the CUDA graphs' pools, which only their replays use. After
 graph capture the torch allocator cap (`ATOM_TORCH_CAP_HEADROOM_GIB`,

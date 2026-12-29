@@ -5,8 +5,8 @@
 """Each pipeline stage's device memory against its plan, as the head sees it.
 
 A stage rank's report (`ModelRunner.memory_report`) gives its next step at
-most, its allocated plus non-torch bytes plus its worst step's workspace
-(`next_step_peak`), against the peak its plan budgets (`planned_peak`); it
+most, its allocated bytes plus the graph pools' free blocks plus non-torch
+bytes plus its worst step's workspace (`next_step_peak`), against the peak its plan budgets (`planned_peak`); it
 exceeds the plan while that headroom is negative (`exceeds_plan`). While any
 rank does and work in flight can drain it, the head admits no new request
 (`Scheduler`'s `stage_memory` stop). Blocks the allocator only caches are not
