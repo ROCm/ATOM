@@ -616,3 +616,153 @@ def test_every_request_runs_whatever_the_distance(monkeypatch, seq_factory, ahea
             break
     assert not todo
     assert tier.asked_again
+
+
+MAX_WAIT = "ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S"
+
+
+def test_max_wait_off_by_default(monkeypatch):
+    monkeypatch.delenv(MAX_WAIT, raising=False)
+    assert _sched(monkeypatch, "1000").prefill_order.max_wait is None
+    monkeypatch.setenv(MAX_WAIT, "600")
+    assert _sched(monkeypatch, "1000").prefill_order.max_wait == 600
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "nan", "soon"])
+def test_max_wait_is_a_positive_number(monkeypatch, value):
+    monkeypatch.setenv(MAX_WAIT, value)
+    with pytest.raises(ValueError, match=MAX_WAIT):
+        _sched(monkeypatch, "1000")
+
+
+def test_max_wait_needs_the_credit(monkeypatch):
+    monkeypatch.setenv(MAX_WAIT, "600")
+    with pytest.raises(ValueError, match=MAX_WAIT):
+        _sched(monkeypatch, None)
+
+
+@pytest.mark.parametrize("bound, first", [(None, 1), ("20", 1), ("5", 0)])
+def test_past_the_bound_a_long_prompt_goes_first(
+    monkeypatch, seq_factory, bound, first
+):
+    """No aging (credit 0): the short request goes first, unless the long prompt has
+    waited past the bound (10 s against 5)."""
+    if bound is None:
+        monkeypatch.delenv(MAX_WAIT, raising=False)
+    else:
+        monkeypatch.setenv(MAX_WAIT, bound)
+    sched = _sched(monkeypatch, "0")
+    seqs = [
+        _add(sched, seq_factory, 1000, 960, age=10.0),
+        _add(sched, seq_factory, 20_000, 320),
+    ]
+    _step(sched)  # asked; whoever was first took this step
+    assert _step(sched)[0][0] is seqs[first]
+
+
+def test_past_the_bound_the_oldest_goes_first(monkeypatch, seq_factory):
+    """Both prompts past the bound go by arrival, the longer older one first, and
+    both before the short one under it."""
+    monkeypatch.setenv(MAX_WAIT, "5")
+    sched = _sched(monkeypatch, "0")
+    older = _add(sched, seq_factory, 1000, 960, age=30.0)
+    younger = _add(sched, seq_factory, 20_000, 640, age=10.0)
+    fresh = _add(sched, seq_factory, 40_000, 64)
+    seen = []
+    for _ in range(20):
+        for seq, _tokens in _step(sched):
+            if seq not in seen:
+                seen.append(seq)
+    assert seen == [older, younger, fresh]
+
+
+def test_under_the_bound_the_credit_still_ages(monkeypatch, seq_factory):
+    """`test_the_wait_counts` with a bound none of them reaches: unchanged."""
+    monkeypatch.setenv(MAX_WAIT, "3600")
+    for credit, first in (("1000", 0), ("0", 1)):
+        sched = _sched(monkeypatch, credit)
+        seqs = [
+            _add(sched, seq_factory, 1000, 960, age=1.0),
+            _add(sched, seq_factory, 20_000, 320),
+        ]
+        _step(sched)
+        assert _step(sched)[0][0] is seqs[first]
+
+
+def _starving_stream(monkeypatch, seq_factory, bound):
+    """A long prompt, then a short request of a whole step every step: with no
+    aging the long prompt gets nothing until the bound. Returns the clock's seconds
+    from its arrival to its first tokens (None if it got none)."""
+    if bound is None:
+        monkeypatch.delenv(MAX_WAIT, raising=False)
+    else:
+        monkeypatch.setenv(MAX_WAIT, bound)
+    sched = _sched(monkeypatch, "0")
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    long = _add(sched, seq_factory, 1000, 2000)
+    long.arrive_time = clock[0]
+    for step in range(60):
+        clock[0] += 0.1
+        short = _add(sched, seq_factory, 100_000 + 1000 * step, 256)
+        short.arrive_time = clock[0]
+        if any(seq is long for seq, _tokens in _step(sched)):
+            return clock[0] - long.arrive_time
+    return None
+
+
+def test_the_bound_ends_a_starvation(monkeypatch, seq_factory):
+    assert _starving_stream(monkeypatch, seq_factory, None) is None
+    waited = _starving_stream(monkeypatch, seq_factory, "2")
+    assert waited is not None and 2.0 < waited <= 2.0 + 0.1 + 1e-6
+
+
+def _trace(monkeypatch, seq_factory, credit, bound, seed):
+    """Random arrivals, sizes, tier hits and loads on a fake clock: every step's
+    batch as (index of the request, tokens)."""
+    if bound is None:
+        monkeypatch.delenv(MAX_WAIT, raising=False)
+    else:
+        monkeypatch.setenv(MAX_WAIT, bound)
+    rng = random.Random(seed)
+    sched = _sched(monkeypatch, credit, max_num_seqs=6, num_kvcache_blocks=1500)
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    index, trace, todo, loading = {}, [], {}, {}
+    for step in range(600):
+        clock[0] += 0.1
+        if step < 200 and rng.random() < 0.5:
+            length = rng.choice([64, 200, 900, 2000])
+            hit = rng.choice([0, 0, length // 2]) // 4 * 4
+            seq = _add(sched, seq_factory, 5000 * (step + 1), length, hit=hit)
+            seq.arrive_time = clock[0]
+            index[seq.id] = len(index)
+            todo[seq.id] = seq
+        batch = _step(sched)
+        trace.append([(index[seq.id], tokens) for seq, tokens in batch])
+        for seq, _tokens in batch:
+            if not seq.is_partial_prefill:
+                todo.pop(seq.id, None)
+        for seq in todo.values():
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                due = loading.setdefault(seq.id, step + rng.randrange(1, 4))
+                if step == due:
+                    _land(sched, seq)
+        if step > 200 and not todo:
+            break
+    assert not todo
+    return trace
+
+
+@pytest.mark.parametrize("credit", ["0", "100", "1000"])
+@pytest.mark.parametrize("seed", range(3))
+def test_a_bound_nobody_reaches_changes_nothing(monkeypatch, seq_factory, credit, seed):
+    """Unset, or set above every wait: the same batches, step for step."""
+    unset = _trace(monkeypatch, seq_factory, credit, None, seed)
+    assert _trace(monkeypatch, seq_factory, credit, "100000", seed) == unset
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_with_a_bound_every_request_is_computed(monkeypatch, seq_factory, seed):
+    """A bound most requests pass: the random stream still finishes, once each."""
+    _trace(monkeypatch, seq_factory, "0", "0.5", seed)
