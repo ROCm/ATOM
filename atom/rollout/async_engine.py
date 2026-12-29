@@ -305,4 +305,4 @@ class AsyncLLMEngine(LLMEngine):
 
     def shutdown(self):
         """Shutdown engine and release all resources."""
-        self.core_mgr.close()
+        self._close_workers()

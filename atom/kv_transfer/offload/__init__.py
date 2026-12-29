@@ -156,8 +156,7 @@ def register_backends(factory) -> None:
 
 
 def start_owned_processes(kv_transfer_config) -> list:
-    """The processes the configured offload connector owns, each with `stop()`:
-    the engine starts them before its workers and stops them after."""
+    """The processes the offload connector owns, each with `stop()`, for the engine."""
     from atom.kv_transfer.offload.mp.owned_server import start_owned_server
 
     server = start_owned_server(kv_transfer_config)

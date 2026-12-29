@@ -179,10 +179,13 @@ class LLMEngine:
             self._weight_session = False  # a later engine's is not this one's
         if getattr(self, "_structured_preflight", None) is not None:
             self._structured_preflight.close()
+        self._close_workers()
+
+    def _close_workers(self):
         try:
             if hasattr(self, "core_mgr"):
                 self.core_mgr.close()
-        finally:  # after the workers, even if their shutdown failed
+        finally:  # the owned processes after the workers, even if those failed
             owned, self.owned_processes = getattr(self, "owned_processes", []), []
             for proc in reversed(owned):
                 proc.stop()

@@ -636,6 +636,20 @@ def test_close_stops_the_server_after_the_workers_even_when_they_fail():
     assert engine.owned_processes == []
 
 
+def test_async_shutdown_stops_the_server_after_the_workers():
+    """The rollout engine tears down with `shutdown`, not `close`: its owned
+    processes stop there too, after the workers."""
+    from atom.rollout.async_engine import AsyncLLMEngine
+
+    events = []
+    engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    engine.core_mgr = SimpleNamespace(close=lambda: events.append("workers close"))
+    engine.owned_processes = [SimpleNamespace(stop=lambda: events.append("stop"))]
+    engine.shutdown()
+    assert events == ["workers close", "stop"]
+    assert engine.owned_processes == []
+
+
 def test_stop_kills_a_server_that_ignores_sigterm(fake_bin, monkeypatch):
     monkeypatch.setattr(mod, "_STOP_GRACE_S", 0.5)
     server = start_owned_server(_cfg(fake_bin, _free_port(), ["--ignore-term"]))
