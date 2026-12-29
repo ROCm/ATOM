@@ -10,9 +10,7 @@ transfers of hidden states between inference and FSDP2 training.
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
-import itertools
 import logging
 import os
 import re
@@ -20,7 +18,6 @@ import threading
 import time
 import typing
 import uuid
-from collections import defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
@@ -36,14 +33,9 @@ HIDDEN_STATES_STORAGE_DTYPE = torch.bfloat16
 # Mooncake result codes, as a failed put reports them per key ("code=-200").
 # NO_AVAILABLE_HANDLE: the segment had no room for the object.
 _MOONCAKE_NO_SPACE = -200
-_MOONCAKE_TRANSFER_FAIL = -800
 # TRANSFER_FAIL and INVALID_PARAMS: not a matter of room, whatever else failed.
-_MOONCAKE_NOT_CAPACITY = frozenset({_MOONCAKE_TRANSFER_FAIL, -600})
+_MOONCAKE_NOT_CAPACITY = frozenset({-800, -600})
 _PUT_RESULT_CODE = re.compile(r"code=(-?\d+)")
-
-# Buffers a store sets aside at most because a failed transfer may still use them;
-# past that, the one set aside first is used again.
-MAX_RETIRED_BUFFERS = 4
 
 _DTYPE_ELEMENT_SIZES = {
     torch.float64: 8,
@@ -96,11 +88,9 @@ def _format_bytes(size: int) -> str:
 
 
 class HostBuffer:
-    PIN_MEMORY = True
-
     def __init__(self, size: int):
         self.size = size
-        self._tensor = torch.empty(size, dtype=torch.uint8, pin_memory=self.PIN_MEMORY)
+        self._tensor = torch.empty(size, dtype=torch.uint8, pin_memory=True)
         self._ptr = self._tensor.data_ptr()
 
     @property
@@ -124,13 +114,6 @@ class HostBuffer:
             self._ptr = 0
 
 
-class HostReceiveBuffer(HostBuffer):
-    """Not pinned through the GPU runtime: the trainers read rows on a thread that
-    must not use it while they train. Mooncake's registration pins it for the NIC."""
-
-    PIN_MEMORY = False
-
-
 class HostBufferPool:
     def __init__(self, buffer_size: int, pool_size: int = 2):
         self.buffer_size = buffer_size
@@ -152,67 +135,15 @@ class HostBufferPool:
         self._current_idx = (self._current_idx + 1) % len(self._buffers)
         return buf
 
-    def replace(self, old: HostBuffer, new: HostBuffer) -> None:
-        self._buffers[self._buffers.index(old)] = new
-
     def shutdown(self) -> None:
         for buf in self._buffers:
             buf.free()
         self._buffers.clear()
 
 
-class FailedTransfers:
-    """The buffers that a failed Mooncake call may still read or write: Mooncake
-    gives up on a transfer without cancelling what it posted, and nothing bounds
-    how late that runs."""
-
-    def __init__(self):
-        self.buffer_ptrs: set[int] = set()
-
-    def call(self, transfer, keys, buffer_ptrs, sizes, **kwargs) -> list[int]:
-        """``transfer`` from or into one buffer, which starts at the first of
-        ``buffer_ptrs``."""
-        failed = True
-        try:
-            results = transfer(keys, buffer_ptrs, sizes, **kwargs)
-            failed = _MOONCAKE_TRANSFER_FAIL in results
-        finally:
-            if failed:
-                self.buffer_ptrs.add(buffer_ptrs[0])
-        return results
-
-    def put(self, store, keys, buffer_ptrs, sizes, config=None) -> list[int]:
-        """``batch_put_from``. What a failed one left posted is written to the memory
-        of a store owner, which Mooncake gives to the next object at once: nothing
-        here can hold that memory, or tell the reader of that object."""
-        kwargs = {} if config is None else {"config": config}
-        failed = True
-        try:
-            results = self.call(
-                store.batch_put_from, keys, buffer_ptrs, sizes, **kwargs
-            )
-            failed = _MOONCAKE_TRANSFER_FAIL in results
-        finally:
-            if failed:
-                logger.warning(
-                    "The put of %s failed in transfer. Mooncake may still write its "
-                    "bytes, into memory that it has given to another object since: "
-                    "a row that was put after this one may read wrong",
-                    keys[0],
-                )
-        return results
-
-
 class AsyncPutManager:
-    def __init__(
-        self,
-        store: Any,
-        failed_transfers: FailedTransfers,
-        max_workers: int = 1,
-        replicate_config: Any = None,
-    ):
+    def __init__(self, store: Any, max_workers: int = 1, replicate_config: Any = None):
         self._store = store
-        self._failed_transfers = failed_transfers
         self._replicate_config = replicate_config
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="async_put"
@@ -270,9 +201,12 @@ class AsyncPutManager:
             wait_event.synchronize()
         for attempt in range(_max_retries):
             with self._put_lock:
-                results = self._failed_transfers.put(
-                    self._store, keys, buffer_ptrs, sizes, self._replicate_config
-                )
+                if self._replicate_config is not None:
+                    results = self._store.batch_put_from(
+                        keys, buffer_ptrs, sizes, config=self._replicate_config
+                    )
+                else:
+                    results = self._store.batch_put_from(keys, buffer_ptrs, sizes)
             failures = [(k, r) for k, r in zip(keys, results) if r != 0]
             if not failures:
                 if attempt > 0:
@@ -381,27 +315,6 @@ class GPUSendBuffer:
             self._ptr = 0
 
 
-def _wait_for_queued_work(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-
-
-def _wait_for_current_stream(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.current_stream(device).synchronize()
-
-
-def _new_like(buf: HostBuffer | GPUReceiveBuffer | GPUSendBuffer, size: int):
-    if isinstance(buf, HostBuffer):
-        return type(buf)(size)
-    new = type(buf)(size, device=buf.device)
-    new.initialize()
-    # The allocator may reuse memory that a queued kernel still writes, and the NIC
-    # does not wait for the GPU.
-    _wait_for_queued_work(new.device)
-    return new
-
-
 # ---------------------------------------------------------------------------
 # EagleMooncakeStore
 # ---------------------------------------------------------------------------
@@ -415,17 +328,6 @@ class Eagle3TargetOutput:
     last_hidden_states: torch.Tensor | None = None
     loss_mask: torch.Tensor | None = None
     input_ids_cpu: torch.Tensor | None = None
-
-
-@dataclass
-class _HostObject:
-    """An object in this store's own memory, read as Mooncake's handle of one is."""
-
-    address: int
-    size: int
-
-    def ptr(self) -> int:
-        return self.address
 
 
 _warned_unsized_objects = False
@@ -480,12 +382,6 @@ class EagleMooncakeStore:
         self._gpu_receive_buffer: GPUReceiveBuffer | None = None
         self._gpu_send_buffer: GPUSendBuffer | None = None
         self._gpu_direct_available = False
-        self._failed_transfers = FailedTransfers()
-        self._retired_buffers: defaultdict[type, deque] = defaultdict(deque)
-        # The ones no get is using. A get takes one for itself: several may run.
-        self._free_receive_buffers: list[HostReceiveBuffer] = []
-        self._receive_buffers_lock = threading.Lock()
-        self._warned_mooncake_memory = False
         self._copy_stream = None
         self._replicate_config = None
         # Whether ``get`` refuses an object that is not exactly the size of the
@@ -553,7 +449,6 @@ class EagleMooncakeStore:
                 self._register_buffer(buf.ptr, buf.size)
             self._async_put_manager = AsyncPutManager(
                 store=self._store,
-                failed_transfers=self._failed_transfers,
                 max_workers=pool_size,
                 replicate_config=self._replicate_config,
             )
@@ -616,62 +511,9 @@ class EagleMooncakeStore:
                 if result == 0:
                     self._registered_buffers[ptr] = size
                     return True
-                logger.warning(
-                    "register_buffer of %s failed: %s", _format_bytes(size), result
-                )
         except (OSError, RuntimeError) as e:
             logger.warning("register_buffer failed: %s", e)
         return False
-
-    def _unregister_buffer(self, ptr):
-        del self._registered_buffers[ptr]
-        result = self._store.unregister_buffer(ptr)
-        if result != 0:
-            logger.warning("unregister_buffer failed: %s", result)
-
-    def _new_registered(self, make, *args):
-        """The new buffer ``make`` returns, registered; None without memory for it."""
-        try:
-            new = make(*args)
-        except RuntimeError as e:
-            logger.warning("Cannot allocate a new Mooncake buffer: %s", e)
-            return None
-        return new if self._register_buffer(new.ptr, new.size) else None
-
-    def _buffer_to_fill(self, buf, size=None):
-        """``buf``, or another in its place if a failed transfer may still use it.
-
-        The other is a new one, and ``buf`` stays registered and allocated. Once
-        ``MAX_RETIRED_BUFFERS`` of its kind are, or without memory for a new one, it
-        is the one retired first: it had the longest time for its transfer to end.
-        None if there is none either. The other has ``size`` bytes or more, by
-        default as many as ``buf``.
-        """
-        size = size or buf.size
-        if buf.ptr not in self._failed_transfers.buffer_ptrs:
-            return buf
-        retired = self._retired_buffers[type(buf)]
-        other = None
-        if len(retired) < MAX_RETIRED_BUFFERS:
-            other = self._new_registered(_new_like, buf, size)
-        what = "a new one takes its place"
-        if other is None:
-            other = next((old for old in retired if old.size >= size), None)
-            if other is not None:
-                retired.remove(other)
-                self._failed_transfers.buffer_ptrs.discard(other.ptr)
-                what = "the one set aside first takes its place"
-        if other is None:
-            what = "there is no other"
-        else:
-            retired.append(buf)
-        logger.warning(
-            "A failed Mooncake transfer may still use a buffer of %s; %s (%d set aside)",
-            _format_bytes(buf.size),
-            what,
-            len(retired),
-        )
-        return other
 
     def _build_replicate_config(self):
         self._replicate_config = None
@@ -699,7 +541,7 @@ class EagleMooncakeStore:
             return
         key = f"_warmup_{uuid.uuid4().hex[:8]}"
         buf = self._host_buffer_pool.get_buffer()
-        self._failed_transfers.put(self._store, [key], [buf.ptr], [4096])
+        self._store.batch_put_from([key], [buf.ptr], [4096])
         self._store.batch_remove([key], force=True)
         logger.info("RDMA warmup complete")
 
@@ -728,14 +570,9 @@ class EagleMooncakeStore:
             tensors.append(last_hidden_states)
 
         if self._gpu_direct_available and self._gpu_send_buffer is not None:
-            # Without another the same one, rather than no put.
-            self._gpu_send_buffer = (
-                self._buffer_to_fill(self._gpu_send_buffer) or self._gpu_send_buffer
-            )
             buffer_ptrs, sizes = self._stage_tensors_into_buffer(
                 self._gpu_send_buffer, tensors
             )
-            _wait_for_current_stream(self._gpu_send_buffer.device)  # for the copies
             self._do_sync_batch_put(keys, buffer_ptrs, sizes)
         elif self._host_buffer_pool is None or self._async_put_manager is None:
             raise RuntimeError("put() requires host buffer pool or GPU Direct")
@@ -743,8 +580,6 @@ class EagleMooncakeStore:
             buf = self._host_buffer_pool.get_buffer()
             self._async_put_manager.check_last_error()
             self._async_put_manager.wait_for_buffer(buf.ptr)
-            old, buf = buf, self._buffer_to_fill(buf) or buf
-            self._host_buffer_pool.replace(old, buf)
 
             compute_event = torch.cuda.Event()
             compute_event.record()
@@ -792,9 +627,12 @@ class EagleMooncakeStore:
         self, keys, buffer_ptrs, sizes, _max_retries=3, _retry_delay=0.5
     ):
         for attempt in range(_max_retries):
-            results = self._failed_transfers.put(
-                self._store, keys, buffer_ptrs, sizes, self._replicate_config
-            )
+            if self._replicate_config is not None:
+                results = self._store.batch_put_from(
+                    keys, buffer_ptrs, sizes, config=self._replicate_config
+                )
+            else:
+                results = self._store.batch_put_from(keys, buffer_ptrs, sizes)
             failures = [(k, r) for k, r in zip(keys, results) if r != 0]
             if not failures:
                 if attempt > 0:
@@ -891,10 +729,6 @@ class EagleMooncakeStore:
         total_size = sum(self._compute_tensor_size(s, d) for _, s, d in tensor_specs)
         if total_size > self._gpu_receive_buffer.size:
             return None
-        buffer = self._buffer_to_fill(self._gpu_receive_buffer)
-        if buffer is None:  # read through host memory
-            return None
-        self._gpu_receive_buffer = buffer
         buffer_ptrs, sizes, offsets = [], [], []
         offset = 0
         for _, shape, dtype in tensor_specs:
@@ -904,9 +738,7 @@ class EagleMooncakeStore:
             offsets.append(offset)
             offset += size
         try:
-            results = self._failed_transfers.call(
-                self._store.batch_get_into, keys, buffer_ptrs, sizes
-            )
+            results = self._store.batch_get_into(keys, buffer_ptrs, sizes)
             for i, (k, r) in enumerate(zip(keys, results)):
                 if r < 0:
                     return None
@@ -932,87 +764,20 @@ class EagleMooncakeStore:
         wait_seconds = max(getattr(self.config, "get_retry_wait_seconds", 0.5), 0.05)
         max_wait = max(getattr(self.config, "get_retry_max_wait_seconds", 60.0), 0.0)
         start_time = time.time()
-        nbytes = [self._compute_tensor_size(s, d) for _, s, d in tensor_specs]
 
         while True:
-            with self._read_objects(keys, nbytes) as (buffers, missing):
-                if not missing:
-                    return self._copy_out(keys, tensor_specs, buffers, device)
+            buffers = self._store.batch_get_buffer(keys)
+            missing = [i for i, buf in enumerate(buffers) if buf is None]
+            if not missing:
+                break
             elapsed = time.time() - start_time
             if max_wait > 0 and elapsed >= max_wait:
                 mk = ", ".join(keys[i] for i in missing)
-                raise RuntimeError(f"Mooncake get timed out for: {mk} ({elapsed:.1f}s)")
+                raise RuntimeError(
+                    f"batch_get_buffer timed out for: {mk} ({elapsed:.1f}s)"
+                )
             time.sleep(wait_seconds)
 
-    @contextlib.contextmanager
-    def _read_objects(self, keys, nbytes):
-        """``keys`` in host memory while the context lasts, and which are missing.
-
-        They are read into a buffer of the store's own. ``batch_get_buffer`` reads
-        into Mooncake's, which hands the memory of a key that failed out again while
-        the read may still write it; it is for when the store has no buffer of its
-        own: there is no memory for one, or ``MAX_RETIRED_BUFFERS`` are set aside and
-        all too small.
-        """
-        own = None
-        try:
-            stored = [self._store.get_size(key) for key in keys]
-            missing = [i for i, size in enumerate(stored) if size <= 0]
-            if missing:
-                yield [], missing
-                return
-            # Of an object shorter than asked for, ``nbytes`` are copied out too.
-            spaces = [max(sizes) for sizes in zip(stored, nbytes)]
-            own = self._take_receive_buffer(sum(spaces))
-            if own is None:
-                if not self._warned_mooncake_memory:
-                    self._warned_mooncake_memory = True
-                    logger.warning(
-                        "Reading hidden states into Mooncake's own memory, which a "
-                        "read that failed may still write once another uses it: "
-                        "the store has no buffer of its own for the read"
-                    )
-                buffers = self._store.batch_get_buffer(keys)
-                yield buffers, [i for i, buf in enumerate(buffers) if buf is None]
-                return
-            offsets = itertools.accumulate(spaces[:-1], initial=0)
-            ptrs = [own.ptr + offset for offset in offsets]
-            results = self._failed_transfers.call(
-                self._store.batch_get_into, keys, ptrs, spaces
-            )
-            yield (
-                [_HostObject(ptr, size) for ptr, size in zip(ptrs, results)],
-                [i for i, size in enumerate(results) if size < 0],
-            )
-        finally:
-            if own is not None:
-                with self._receive_buffers_lock:
-                    self._free_receive_buffers.append(own)
-
-    def _take_receive_buffer(self, size):
-        """A registered host buffer of ``size`` bytes or more for one get alone; None
-        without memory for one."""
-        failed = self._failed_transfers.buffer_ptrs
-        with self._receive_buffers_lock:
-            if self._free_receive_buffers:
-                # Rather one to use as it is, then one that only has to grow.
-                free = max(
-                    self._free_receive_buffers,
-                    key=lambda buf: (buf.ptr not in failed, buf.size >= size),
-                )
-                buf = self._buffer_to_fill(free, size)
-                if buf is None:
-                    return None
-                self._free_receive_buffers.remove(free)
-                if buf.size >= size:
-                    return buf
-                self._unregister_buffer(buf.ptr)  # `free`, which nothing uses
-                # Registering takes tens of ms: rows that get longer bit by bit
-                # should not do it each time.
-                size = max(size, 2 * buf.size)
-            return self._new_registered(HostReceiveBuffer, size)
-
-    def _copy_out(self, keys, tensor_specs, buffers, device):
         tensor_map = {}
         for i, ((name, shape, dtype), buf) in enumerate(zip(tensor_specs, buffers)):
             numel = 1
@@ -1061,13 +826,6 @@ class EagleMooncakeStore:
         if self._async_put_manager is not None:
             self._async_put_manager.shutdown()
             self._async_put_manager = None
-        # Ends a transfer still under way, before its buffer is freed.
-        if self._store is not None and hasattr(self._store, "close"):
-            self._store.close()
-        self._retired_buffers.clear()
-        self._free_receive_buffers.clear()
-        self._registered_buffers.clear()
-        self._failed_transfers.buffer_ptrs.clear()
         if self._gpu_send_buffer is not None:
             self._gpu_send_buffer.free()
             self._gpu_send_buffer = None
@@ -1078,6 +836,8 @@ class EagleMooncakeStore:
             self._host_buffer_pool.shutdown()
             self._host_buffer_pool = None
         self._copy_stream = None
+        if self._store is not None and hasattr(self._store, "close"):
+            self._store.close()
         self._initialized = False
         self._init_event.clear()
         self._gpu_direct_available = False
