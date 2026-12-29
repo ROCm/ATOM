@@ -4,8 +4,8 @@
 """Page-table read of a DSpark block over a FLASH-layout `MhaKvPool`.
 
 The caller writes the block's own T rows into the pool before the read, so
-request ``b``'s pool rows are keys ``[0, kv_lens[b])`` and every block row
-attends all of them. Key ``t`` sits at slot
+request ``b``'s pool rows are keys ``[0, kv_lens[b])`` before applying any
+sliding window. Key ``t`` sits at slot
 ``block_tables[b, t // E] * E + t % E``, where ``E`` is the pool's entry span
 (`MhaKvPool.fa_views`). The read takes exactly that, so the caller builds no
 ``kv_indptr``/``kv_indices`` stream for it.
@@ -145,8 +145,8 @@ class DSparkGQABlockAttention:
     Built once per deployment, for the pool it reads: ``num_kv_heads`` K and
     V heads per rank of ``head_size``, entries of ``block_size`` tokens,
     stored in ``kv_dtype``. The folded block comes with each call's q.
-    ``window_left`` (default -1) limits each row to keys no earlier than that
-    many positions before it, for a sliding-window draft.
+    With ``window_left >= 0``, folding the queries into one row gives every
+    row the same left edge, ``max(0, kv_lens[b] - 1 - window_left)``.
     """
 
     def __init__(
