@@ -43,10 +43,13 @@ def geometry():
 
 
 def test_physical_slot_0_overlaps_the_first_kv_blocks(geometry):
-    """Why a padding request may not write through slot 0."""
+    """Why a padding request may not write through slot 0: it lies in the KV
+    blocks, and every slot a request can hold lies past them."""
+    block_rows = BLOCKS * geometry.envelope_rows
     start, stop = geometry.slot_span(0)
-    assert start == 0 and stop > geometry.envelope_rows
-    assert geometry.physical_slot(SLOTS - 1) > 0
+    assert start == 0 and stop <= block_rows
+    lowest = min(geometry.physical_slot(group) for group in range(SLOTS))
+    assert geometry.slot_span(lowest)[0] >= block_rows
 
 
 def _reference_swa_write(load):
