@@ -21,6 +21,13 @@ TOPK, GROUP, REQUESTS, MODEL_LEN = 2048, 7, 6, 1 << 18
 STEPS = {
     "long and short contexts": (60000, 16000, 250000, 5100),
     "as many keys as are asked for, or fewer": (TOPK, TOPK + 3, 700, GROUP, 2100, 40),
+    "texts that end in loops": (60000, 150000, 40000, 100000),
+}
+LOOPS = {  # request, period, keys, places of a key that change
+    "texts that end in loops": (
+        *((0, 1, 20000, 0), (1, 7, 100000, 0)),
+        *((2, 64, 30000, 0), (3, 1, 20000, 2)),
+    )
 }
 
 pytestmark = pytest.mark.arch("gfx950")
@@ -82,7 +89,7 @@ def test_a_layer_selects_the_best_keys_and_their_slots(
     server, name, group, block, launches
 ):
     step = server(launches, block, group)
-    step.load(STEPS[name])
+    step.load(STEPS[name], loops=LOOPS.get(name, ()))
     step.layer()
     assert step.taken == [len(STEPS[name]) * group] * launches
     step.check(running_bs=len(STEPS[name]))

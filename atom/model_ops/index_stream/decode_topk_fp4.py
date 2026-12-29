@@ -11,8 +11,10 @@ lists the few that reach their row's threshold; the last one selects exactly K o
 row's list and can look up their cache slots. Keys are read from their pages. The ids
 are an exact top-K, in no order, of logits within 2e-6 of a row's largest from those of
 AITER's ``mqa_logits_mxfp4``. (Not so near where nearly all of a row's products cancel:
-the rounding follows the terms, not their sum.) A row of which more keys tie at the
-threshold than its lists hold is scored again by one CU, 0.5 to 2 ms: exact, but slow.
+the rounding follows the terms, not their sum.) Where a text repeats itself, thousands of
+keys have one logit: a row lists a share of those at its threshold
+(``decode_threshold.h``). A row whose lists hold too few keys or too many all the same,
+one in 10^5 or fewer, is scored again by one CU, 0.5 to 2 ms: exact, but slow.
 
 Nothing of a step is read on the host: how long the requests are is in ``row_ends``,
 where their keys lie in ``block_tables``. So a recorded step follows its requests."""
@@ -89,7 +91,7 @@ def _workspace(rows: int) -> dict[str, int]:
     """fp32 elements of what the launches keep in the workspace, in its order."""
     return {
         "lists": _RUNS * MAX_GROUP_ROWS * LIST_ENTRIES * 2,
-        "sample": rows * _SAMPLE_WAVES * 32 // 2,
+        "sample": rows * _SAMPLE_WAVES * 32,
         "vectors": rows * _VECTORS * DIM * 6 // 32,
         "vector_scales": rows * _VECTORS,
         "runs": _RUNS * 8,

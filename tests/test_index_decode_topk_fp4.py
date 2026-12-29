@@ -406,13 +406,16 @@ def test_a_recorded_step_follows_its_requests(
     server, mods, capture, kind, on, refused, segments
 ):
     """Recorded over the layout of a capture, a layer serves every later step of up to
-    as many requests from what the step writes into the server's buffers."""
+    as many requests from what the step writes into the server's buffers. The last one's
+    texts end in loops, so that more keys than are asked for have one logit."""
     step = server.hold(on, max_bs=4)
     server.refusal["call"] = refused
     graph = getattr(mods.region_graph, kind)()
     assert capture(graph, step).num_segments == segments
-    for seed, contexts in enumerate(((3000, 60), (2500, TOPK, 900, 40), (TOPK + 3,))):
-        step.load(contexts, seed)
+    loops = ((0, 1, 3500, 0), (1, 7, 3000, 0), (2, 1, 3000, 2))
+    steps = [(3000, 60), (2500, TOPK, 900, 40), (TOPK + 3,), (3900, 3900, 3900)]
+    for seed, contexts in enumerate(steps):
+        step.load(contexts, seed, loops if contexts == steps[-1] else ())
         graph.replay(key="step")
         step.check()
     step.load_padding()

@@ -4,7 +4,10 @@
 """index_stream's FP4 launches on the GPU, prefill_topk_fp4's and decode_topk_fp4's: their
 ids against an exact top-K of the logits in fp64. Prefill: requests from one row to
 thousands and from one key to 60,000 in one launch. Decode: a few rows each, up to
-250,000 keys. Pages and keys no row may see hold values that would win."""
+250,000 keys, and texts in which a key comes up to 100,000 times. Pages and keys no row
+may see hold values that would win."""
+
+from itertools import accumulate
 
 import pytest
 import torch
@@ -100,13 +103,17 @@ class Step:
         for keys, count in zip(self.keys, self.rows):
             for lo in range(first, first + count, 256):
                 span = slice(lo, min(lo + 256, first + count))
-                logits = torch.zeros(span.stop - lo, len(keys), dtype=torch.float64)
-                logits = logits.to("cuda")
-                for head in range(32):
-                    dots = (self.query[span, head] @ keys.T).clamp_(min=0)
-                    logits += dots * self.weights[span, head, None].double()
+                logits = self.logits(span, keys)
                 self.check_rows(ids[span].long(), logits, span, tolerance)
             first += count
+
+    def logits(self, span, keys):
+        rows = len(self.query[span])
+        logits = torch.zeros(rows, len(keys), dtype=torch.float64, device="cuda")
+        for head in range(32):
+            dots = (self.query[span, head] @ keys.T).clamp_(min=0)
+            logits += dots * self.weights[span, head, None].double()
+        return logits
 
     def check_rows(self, ids, logits, span, tolerance):
         ends = self.row_ends[span, None].long()
@@ -177,6 +184,7 @@ GROUP = 7
 # Decode steps' contexts: at most K keys, just more, so few that a row lists them all,
 # the first that are sampled, usual ones and one that takes most of the scan.
 CONTEXTS = (GROUP, 2048, 2053, 5100, 5140, 16000, 60000, 250000)
+HELD = 14336  # entries of a row that the last launch can choose from
 
 
 class DecodeStep(Step):
@@ -202,6 +210,46 @@ class DecodeStep(Step):
         said = {"group": self.group, "block_rows": self.block, "slots": self.maps}
         assert decode.topk_refusal(*call, **said) is None
         return decode.topk_decode_fp4(*call, **said)
+
+    def write(self, request, places, keys, changed=0):
+        """The keys at `places` of the request's text become copies of its `keys`, each
+        with random values in `changed` places of its own."""
+
+        def at(places):  # their groups and lanes
+            block = self.tables[request, places // self.block].long()
+            return block * (self.block // 64) + places % self.block // 64, places % 64
+
+        (group, lane), (group0, lane0) = at(places), at(keys)
+        self.kv_cache[group, :, lane] = self.kv_cache[group0, :, lane0]
+        for _ in range(changed):
+            chunk, byte = torch.randint(0, 64, (2, len(places)), device="cuda")
+            value = torch.randint_like(chunk, 0, 256).to(torch.uint8)
+            self.kv_cache[group, chunk % 4, lane, byte % 16] = value
+        scales = []
+        for d in range(4):
+            plane = self.kv_scale[:, d % 2, :, d // 2 * 2 : d // 2 * 2 + 2]
+            plane[group, lane % 32, lane // 32] = plane[group0, lane0 % 32, lane0 // 32]
+            scales.append(plane[group, lane % 32, lane // 32])
+        pairs = self.kv_cache[group, :, lane].flatten(1)
+        codes = torch.stack((pairs & 15, pairs >> 4), dim=-1).flatten(1)
+        self.keys[request][places] = values_of(codes, torch.stack(scales, dim=1))
+
+    def ranked(self, row, rank, among):
+        """Which of the first `among` keys has the row's `rank`-th largest logit."""
+        keys = self.keys[row // self.group][:among]
+        logits = self.logits(slice(row, row + 1), keys)
+        return int(logits[0].argsort(descending=True)[rank])
+
+    def listed(self):
+        """How many keys each row listed in the last run: the launches' own counts."""
+        sizes, words = decode._workspace(len(self.out)), self.workspace.view(
+            torch.int32
+        )
+        at = dict(zip(sizes, accumulate(sizes.values(), initial=0)))
+        requests = words[at["shares"] :][: 4 * len(self.rows)].view(-1, 4).tolist()
+        counts = words[at["counts"] :][: sizes["counts"]].view(-1, 8)
+        runs = [counts[first : first + runs].sum(0) for first, runs, *_ in requests]
+        return [int(run[row]) for run in runs for row in range(self.group)]
 
     def check(self, ids=None, tolerance=2e-6):
         ids = self.out if ids is None else ids
@@ -274,12 +322,50 @@ def test_a_recorded_step_follows_its_requests():
     Step.check(held, held.out)
 
 
-def test_decode_rows_whose_threshold_says_nothing_are_scored_again():
-    """All logits of a row without weights are equal, and every key reaches them."""
+@pytest.mark.parametrize("count", [6400, 20000, 100000])
+@pytest.mark.parametrize("period, changed", [(1, 0), (2, 0), (7, 0), (64, 0), (1, 1)])
+@pytest.mark.parametrize("block", [64, 128])
+def test_a_text_that_repeats_itself_fills_no_list(block, period, changed, count):
+    """One of a row's best keys comes again and again, alone, in a loop or nearly the
+    same. A threshold that takes all of them or none leaves too many or too few. The
+    second of the two rows has no logit above 0."""
+    torch.manual_seed(5)
+    step = DecodeStep((16000 + count, 120000 + count), block, seed=3)
+    step.weights[2 * GROUP - 1] = -step.weights[2 * GROUP - 1].abs()
+    text = torch.arange(count, device="cuda")
+    for request, row in enumerate((2, 2 * GROUP - 1)):
+        start = step.contexts[request] - count
+        first = step.ranked(row, 1500, among=start - period)
+        step.write(request, start + text, first + text % period, changed)
+    step.run()
+    step.check()
+    assert all(TOPK <= listed <= HELD for listed in step.listed())
+
+
+def test_decode_rows_without_weights_fill_no_list():
+    """All their logits are equal, and a share of the keys is enough."""
     step = DecodeStep((40000, 9000), seed=1)
     step.weights[::4] = 0
     step.run()
     step.check()
+    assert all(TOPK <= listed <= HELD for listed in step.listed())
+
+
+def test_decode_rows_that_their_sample_misleads_are_scored_again():
+    """Every key that is sampled is the same poor one, every other the same good one.
+    `sampled_key` of decode_threshold.h says which those are."""
+    keys = 40000
+    step = DecodeStep((keys + GROUP - 1,), seed=4)
+    good, poor = (step.ranked(3, rank, among=keys) for rank in (100, 30000))
+    spread = torch.arange(keys // 128, device="cuda")
+    sampled = spread * 128 + (spread * 0x9E3779B1 % 2**32 >> 25)
+    text = torch.arange(keys + GROUP - 1, device="cuda")
+    wanted = torch.full_like(text, good)
+    wanted[sampled] = poor
+    step.write(0, text, wanted)
+    step.run()
+    step.check()
+    assert step.listed()[3] > HELD
 
 
 def test_a_scale_that_is_none_harms_its_decode_row_or_key_only():

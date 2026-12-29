@@ -11,25 +11,14 @@
 //   index_decode4_scan    a workgroup a CU, 8 waves with all rows of a request in registers. A run finds its rows' thresholds in the sample, scores its keys and lists those that reach them.
 //   index_decode4_choose  a workgroup a row: exactly K of what its runs listed, and their cache slots.
 // No key below the threshold can be among the K best if K keys reach it. Where fewer do, or more than the lists hold, the last launch scores the row's keys again, on one CU: exact however bad the
-// threshold, but 0.5 to 2 ms for a long context. The ids are an exact top K of the sums, whose rounding is within 2e-6 of the row's largest logit unless sum_h |w x_h| is many times that logit:
-// where nearly all products of a row cancel, the error follows the terms.
+// threshold, but 0.5 to 2 ms for a long context. Thousands of equal keys, which a text that repeats itself has, are no reason for it: decode_threshold.h. The ids are an exact top K of the sums, whose
+// rounding is within 2e-6 of the row's largest logit unless sum_h |w x_h| is many times that logit: where nearly all products of a row cancel, the error follows the terms.
 #define SGPR_GAP "s_nop 4\n\t"
 #include "fp4.h"
+#include "decode_threshold.h"
 #include "topk_select.h"
 #ifndef NR
 #define NR 7          // rows of a request, 1 .. 8
-#endif
-#ifndef RATE
-#define RATE 128      // one key in RATE is sampled
-#endif
-#ifndef WANT
-#define WANT 40       // the threshold is the WANT-th best of 128 values, the best of the sample's keys 128 k + i each: the 48th best of the sample or so
-#endif
-#ifndef LONG
-#define LONG 262144   // keys from which one in 2 RATE is
-#endif
-#ifndef WANT_LONG
-#define WANT_LONG 22
 #endif
 #ifndef PARTS
 #define PARTS 64      // waves that share a request's sample
@@ -57,7 +46,7 @@ struct Step {
   const char *kv, *ks;                    // the keys: [groups, 4, 64, 16], scales [groups, 2, 32, 4]
   const int *table, *end;                 // [B, width] blocks of 2^shift groups; [B NR] keys a row sees
   char* lin; uint8_t* lins;               // Q: [B NR, DV, 4, 24], scales [B NR, DV, 4]
-  int16_t* sample; v2f* thr;              // [B NR, SLOTS]; [B NR]: a row's threshold and the best of its sample
+  int* sample; v2f* thr;                  // [B NR, SLOTS] orders of sums; [B NR]: a row's lower threshold and the best of its sample
   Run* run; Share* share;                 // [RUNS]; [B]
   Entry* lists; uint32_t* counts;         // [RUNS, 8, DIRECT]; [RUNS, 8]
   int* ids;                               // [B NR, stride]
@@ -71,10 +60,13 @@ D_ uint32_t up_to(uint32_t v, uint32_t lane) {  // the sum over the lanes 0 .. l
   const uint32_t a = lane_of(v, 15), b = a + lane_of(v, 31), c = b + lane_of(v, 47); return v + (lane < 16 ? 0 : lane < 32 ? a : lane < 48 ? b : c);
 }
 template <class T> D_ T sget(const T* p) { return *(const __attribute__((address_space(4))) T*)(uint64_t)p; }  // a scalar load of what no kernel writes while this one runs
-// The sample of a request whose rows all see `keys` keys: one in `rate`, `m` in all. The threshold is the `want`-th best of 128 values, the best of the sample's keys 128 k + i each: the 48th best
-// of a sample of one in 128 or so, the 24th of one in 256, which is some 6,000 keys either way.
-struct Sample { int rate, m, want; };
-D_ Sample sample_of(int keys) { const bool lng = keys > LONG; const int rate = lng ? 2 * RATE : RATE; return {rate, keys > 0 ? keys / rate : 0, lng ? WANT_LONG : WANT}; }
+constexpr int LEAST = -2147483647 - 1;
+D_ int most(int v) {  // the largest of the lanes' numbers
+  sfor<0, 4>([&](auto i) { v = max(v, (int)__builtin_amdgcn_update_dpp((uint32_t)LEAST, (uint32_t)v, 0x110 | 1 << i, 0xf, 0xf, 0)); });
+  return max(max((int)lane_of(v, 15), (int)lane_of(v, 31)), max((int)lane_of(v, 47), (int)lane_of(v, 63)));
+}
+D_ int order_of_sum(float v) { const int b = __builtin_bit_cast(int, v); return b ^ (b >> 31 & 0x7fffffff); }  // as an integer that compares as the sum does, and back
+D_ float sum_of(int o) { return __builtin_bit_cast(float, o ^ (o >> 31 & 0x7fffffff)); }
 constexpr int XDL8 = 12;  // wait states from the issue of an MFMA of 8 passes to its results (CDNA 4 ISA, table 38)
 // acc = a b or acc += a b. A in E2M1 (v4i) or E2M3 (v6i), B in E2M1, a scale for each 32 dims: bytes SA and SB of the registers sa and sb.
 template <bool MORE, int SA, int SB, class A> D_ void mfma(v16f& acc, A a, v4i b, int sa, int sb) {
@@ -144,23 +136,20 @@ D_ void plan(const Step& a, uint32_t lane) {  // the scan's runs: as many for a 
     *(v4i*)(a.run + g) = (v4i){(int)b_, (int)i, (int)n, (int)ky}; *(v2i*)((char*)(a.run + g) + 16) = (v2i){(int)wh, (int)re};
   }
 }
-// The sample: from every RATE keys the one at a place that wanders from one stretch to the next, so that no period of the text can hide. Wave i of a request's PARTS scores tiles i, i + PARTS, ..
-// of 32 of them against all its rows and keeps each lane's best, as 16 bits in the order of the floats.
+// The sample (decode_threshold.h). Wave i of a request's PARTS scores tiles i, i + PARTS, .. of 32 of its keys against all its rows and keeps each lane's best.
 extern "C" __global__ __launch_bounds__(64) void index_decode4_sample(Step a) {
   const uint32_t lane = threadIdx.x, n = lane & 31, h = lane >> 5, nv = (a.B * NR + 3) / 4; const int g_ = blockIdx.x - nv;
   if (g_ < 0) { vectors(a, blockIdx.x * 4, lane); return; }
   if (g_ == 0) { plan(a, lane); return; }
   const uint32_t b = (g_ - 1) / PARTS, i = (g_ - 1) % PARTS, r0 = b * NR; const int keys = sget(a.end + r0 + NR - 1) - NR + 1; const Sample smp = sample_of(keys); const int m = smp.m, tiles = (m + 31) / 32; if (m < smp.want) return;
-  // Where sample s goes: number k = s % 128 ^ (a mask of its block of 128) of the 128 values the scan compares. Samples close together stay apart and those of a period of 16K keys do not meet.
-  const uint32_t s_ = i * 32 + n, b_ = s_ >> 7, k_ = (s_ ^ b_ * 91) & 127, slot = (b_ >> 2) * 512 + (k_ & 63) * 8 + (b_ & 3) * 2 + (k_ >> 6);
-  int16_t* const to = a.sample + r0 * SLOTS + slot; float best[PAIRS]; sfor<0, PAIRS>([&](auto p) { best[p] = -__builtin_inff(); });
+  int* const to = a.sample + r0 * SLOTS + sample_slot(i * 32 + n); float best[PAIRS]; sfor<0, PAIRS>([&](auto p) { best[p] = -__builtin_inff(); });
   if ((int)i < tiles) {
     v4i q[NR][2]; int qs[NR]; float w[NR];
     sfor<0, NR>([&](auto r) {
       sfor<0, 2>([&](auto kt) { q[r][kt] = *(const v4i*)(a.q + (r0 + r) * 2048 + n * 64 + (kt * 2 + h) * 16); }); qs[r] = ((const uint16_t*)a.qs)[(r0 + r) * 64 + lane]; w[r] = bf16(a.w[(r0 + r) * 32 + (lane & 15) / 4 * 8 + h * 4 + (lane & 3)]);
     });
     constexpr int MT = 4; const uint32_t per = (1u << a.shift) - 1; uint32_t j[MT], group[MT]; v4i k[MT][2]; int sk[MT]; const int nt = min((tiles - (int)i + PARTS - 1) / PARTS, MT);
-    sfor<0, MT>([&](auto t) { if (t < nt) { const uint32_t s = (i + t * PARTS) * 32 + n; j[t] = min(s * smp.rate + ((s * 0x9E3779B1u >> 25) * smp.rate >> 7), (uint32_t)keys - 1); group[t] = (uint32_t)a.table[(uint64_t)b * a.width + (j[t] >> (6 + a.shift))]; } });
+    sfor<0, MT>([&](auto t) { if (t < nt) { const uint32_t s = (i + t * PARTS) * 32 + n; j[t] = min(sampled_key(s, smp.rate), (uint32_t)keys - 1); group[t] = (uint32_t)a.table[(uint64_t)b * a.width + (j[t] >> (6 + a.shift))]; } });
     sfor<0, MT>([&](auto t) { if (t < nt) {
       const uint64_t g = group[t] << a.shift | (j[t] >> 6 & per); sfor<0, 2>([&](auto kt) { k[t][kt] = *(const v4i*)(a.kv + g * 4096 + (kt * 2 + h) * 1024 + (j[t] & 63) * 16); }); sk[t] = *(const int*)(a.ks + g * 256 + h * 128 + (j[t] & 31) * 4);
     } });
@@ -171,7 +160,7 @@ extern "C" __global__ __launch_bounds__(64) void index_decode4_sample(Step a) {
       sfor<0, PAIRS>([&](auto p) { swap_add(x[2 * p], x[2 * p + 1]); if (in) best[p] = __builtin_fmaxf(best[p], x[2 * p]); });
     } });
   }
-  sfor<0, PAIRS>([&](auto p) { const uint32_t r = 2 * p + h; const int v = __builtin_bit_cast(int, best[p]) >> 16; if (r < NR) to[r * SLOTS] = (int16_t)(v ^ (v >> 31 & 0x7fff)); });
+  sfor<0, PAIRS>([&](auto p) { const uint32_t r = 2 * p + h; if (r < NR) to[r * SLOTS] = order_of_sum(best[p]); });
 
 }
 
@@ -249,16 +238,15 @@ D_ void vmwait0() { asm volatile("s_waitcnt vmcnt(0)" ::: "memory"); }
 struct Group { v4i k[2][2]; int s; }; constexpr int NL = 5;  // 64 keys in registers, two tiles: five loads
 D_ void ask_group(Group& x, v4i rk, v4i rs, uint32_t v16, uint32_t v4, uint32_t kv, uint32_t ks) { sfor<0, 2>([&](auto j) { sfor<0, 2>([&](auto kt) { x.k[j][kt] = vload16(rk, v16, kv, kt * 2048 + j * 512); }); }); x.s = vload4(rs, v4, ks); }
 D_ void group_landed(Group& x) { sfor<0, 2>([&](auto j) { landed(x.k[j][0]); landed(x.k[j][1]); }); landed(x.s); }
-D_ void max_halves(int& v, int x) { asm("v_pk_max_i16 %0, %0, %1" : "+v"(v) : "v"(x)); }
 template <int L> D_ void write_lanes(uint32_t& v, uint32_t a, uint32_t b) { asm("v_writelane_b32 %0, %1, %3\n\tv_writelane_b32 %0, %2, %4" : "+v"(v) : "s"(a), "s"(b), "i"(L), "i"(L + 1)); }  // to lanes L and L + 1
-// The m-th largest, or a little less, of the 128 numbers of 16 bits the lanes hold, two each.
-D_ int mth_of_halves(int v, uint32_t m) {
-  const int hi = v >> 16; const int16_t lo = (int16_t)v; int x = -32768;
-  for (int bit = 14; bit >= 0; --bit) { const int y = x + (2 << bit); const uint32_t c = count((int16_t)y <= lo) + count(y <= hi); if (c >= m) x = y; }
-  return x;
+D_ int mth_of(const int (&v)[2], uint32_t m) {  // the m-th largest of the 128 numbers the lanes hold, two each
+  uint32_t x = (uint32_t)LEAST;
+#pragma unroll
+  for (int bit = 31; bit >= 0; --bit) { const uint32_t y = x + (1u << bit), c = count((int)y <= v[0]) + count((int)y <= v[1]); if (c >= m) x = y; }
+  return (int)x;
 }
 static __shared__ Entry l_hold[WAVES][PAIRS][HOLD] __attribute__((aligned(16)));
-static __shared__ uint32_t l_count[8]; static __shared__ float l_thr[8];
+static __shared__ uint32_t l_count[8]; static __shared__ Threshold l_thr[8];
 D_ void barrier_lds() { lgkm0(); bar(); }  // what waves wrote to LDS is there for the others
 extern "C" __global__ __launch_bounds__(WAVES * 64) __attribute__((amdgpu_waves_per_eu(2, 2))) void index_decode4_scan(Step a) {
   const uint32_t lane = threadIdx.x & 63, wv = rfl(threadIdx.x >> 6), n = lane & 31, h = lane >> 5, me = blockIdx.x, mine = me * 8 + wv;
@@ -266,7 +254,7 @@ extern "C" __global__ __launch_bounds__(WAVES * 64) __attribute__((amdgpu_waves_
   // Group k of the request's keys is the wave k / runs % 8 of run k % runs: what lies close together, as good keys do, is shared by all.
   const uint32_t r0 = run.b * NR, s0 = run.nth + run.runs * wv, hop = run.runs * WAVES; const int keys = run.keys, cnt = run.whole + (s0 < run.rest), clean = max(keys - NR + 1, 0) / 64;  // from group `clean` on not every row sees all
   // ---- the rows, the sample of row wv, the table's first entries and the first keys, asked for before anything waits
-  RowsShare in; ask_rows(in, a, r0, lane, wv); const Sample sample = sample_of(keys - NR + 1); constexpr int NV = SLOTS / 512; v4i smp[NV]; sfor<0, NV>([&](auto c) { smp[c] = gload16(a.sample, ((r0 + min(wv, (uint32_t)NR - 1)) * SLOTS + c * 512 + lane * 8) * 2); });
+  RowsShare in; ask_rows(in, a, r0, lane, wv); const Sample sample = sample_of(keys - NR + 1); constexpr int NV = SLOTS / 256; v4i smp[NV]; sfor<0, NV>([&](auto c) { smp[c] = gload16(a.sample, ((r0 + min(wv, (uint32_t)NR - 1)) * SLOTS + c * 256 + lane * 4) * 4); });
   const v4i table = mkrsrc((uint64_t)(a.table + (uint64_t)run.b * a.width), a.width * 4), rk = mkrsrc((uint64_t)a.kv, a.groups * 4096), rs = mkrsrc((uint64_t)a.ks, a.groups * 256);
   const uint32_t per = (1u << a.shift) - 1, v16 = h * 1024 + n * 16, v4 = lane * 4; const float never = __builtin_nanf("");
   auto lookup = [&](int i) INLINE { return sload1(table, (s0 + i * hop) >> a.shift << 2); };
@@ -280,18 +268,22 @@ extern "C" __global__ __launch_bounds__(WAVES * 64) __attribute__((amdgpu_waves_
   vmwait<(NS - 1) * NL>(); share_rows(in, lane, wv); barrier_lds(); Rows row; take_rows(row, lane);  // all but the keys
   // ---- the thresholds: a wave finds one row's
   if (wv < NR) {
-    float t = -__builtin_inff(), top = t;
+    Threshold t = plain(-__builtin_inff()); float top = t.open;
     if (sample.m >= sample.want) {
-      sfor<0, NV>([&](auto c) { landed(smp[c]); }); int v = 0x80008000;
-      sfor<0, NV>([&](auto c) { sfor<0, 4>([&](auto e) { max_halves(v, smp[c][0 + e]); }); });
-      const int x = mth_of_halves(v, sample.want); t = 2.0f * __builtin_bit_cast(float, (x ^ (x >> 31 & 0x7fff)) << 16);  // the scan's sums are twice the logits
-      if (run.nth == 0) { const int y = mth_of_halves(v, 1); top = 2.0f * __builtin_bit_cast(float, (y ^ (y >> 31 & 0x7fff)) << 16); }
+      int v[2] = {LEAST, LEAST}; sfor<0, NV>([&](auto c) { landed(smp[c]); sfor<0, 4>([&](auto e) { v[e & 1] = max(v[e & 1], smp[c][0 + e]); }); });
+      const int x = mth_of(v, sample.want); t = plain(2.0f * sum_of(x));  // the scan's sums are twice the logits
+      if (run.nth == 0) top = 2.0f * sum_of(most(max(v[0], v[1])));
+      if (count(v[0] == x) + count(v[1] == x) > 3) {  // crowded: 2 at most in 120,000 rows of real prompts
+        int above = 0, same = 0, far = LEAST;  // far: the largest without its sign, moved so that the infinity in a place without a sample is the least
+        sfor<0, NV>([&](auto c) { sfor<0, 4>([&](auto e) { const int y = smp[c][0 + e]; above += count(y > x); same += count(y == x); far = max(far, (int)((uint32_t)(y ^ y >> 31) + 0x800000u)); }); });
+        t = crowded(t.open, above, same, 2.0f * __builtin_bit_cast(float, (uint32_t)most(far) - 0x800000u), sample.rate);
+      }
     } else sfor<0, NV>([&](auto c) { landed(smp[c]); });
-    if (keys - NR + 1 + (int)wv <= (int)a.K) t = never;
-    if (lane == 0) { l_thr[wv] = t; if (run.nth == 0) a.thr[r0 + wv] = (v2f){t, top}; }
+    if (keys - NR + 1 + (int)wv <= (int)a.K) t = plain(never);
+    if (lane == 0) { l_thr[wv] = t; if (run.nth == 0) a.thr[r0 + wv] = (v2f){t.open, top}; }
   } else sfor<0, NV>([&](auto c) { landed(smp[c]); });
   barrier_lds();
-  float th[PAIRS]; int en[PAIRS]; sfor<0, PAIRS>([&](auto p) { const uint32_t r = p < NP ? 2 * p + h : NR - 1; th[p] = l_thr[r]; en[p] = keys - NR + 1 + r; landed(th[p]); }); rows_ready(row);
+  float th[PAIRS]; int en[PAIRS]; sfor<0, PAIRS>([&](auto p) { const uint32_t r = p < NP ? 2 * p + h : NR - 1; const Threshold t = l_thr[r]; th[p] = lane_number(p < NP ? n : lane, s0) < t.share ? t.open : t.shut; en[p] = keys - NR + 1 + r; landed(th[p]); }); rows_ready(row);
   // ---- the buffers of this wave, one for a pair of rows: entries at hold[p] .. at[p]
   uint32_t hold[PAIRS], at[PAIRS]; sfor<0, PAIRS>([&](auto p) { at[p] = hold[p] = rfl((uint32_t)(uintptr_t)&l_hold[wv][p][0]); });
   auto empty = [&]() INLINE {  // all entries to the lists of their rows, 64 of each buffer at a time, with one atomic operation for all
@@ -428,12 +420,24 @@ extern "C" __global__ __launch_bounds__(FW * 64) void index_decode4_choose(Step 
     auto by_twos = [&](auto&& f) INLINE { for (uint32_t i = wv * 64; i < end; i += TURN) f(word + (i + lane) * 8); };
     by_twos([&](const LDSP char* at) INLINE { float v[UB]; sfor<0, UB>([&](auto u) { v[u] = *(const LDSP float*)(at + u * FW * 512); }); sfor<0, UB>([&](auto u) { __atomic_fetch_add((LDSP uint32_t*)&f_bins[lane & 3][index_of(v[u])], 1u, __ATOMIC_RELAXED); }); });
     uint32_t bin, above = 0, in_it; find_bin(BINS, a.K, lane, wv, bin, above, in_it);
-    // Crowded: all of the bin have to be told apart by their orders, 8 bits at a time. [lo, lo + 2^width) of the orders holds the K-th best then.
-    uint32_t lo = 0; int width = 32; auto within = [&](uint32_t o) INLINE { return o >= lo && (width == 32 || (o - lo) >> width == 0); };
-    while (in_it > NEAR && width > 0) {
-      const int next = width - 8; clear_bins(); __syncthreads();
-      by_twos([&](const LDSP char* at) INLINE { sfor<0, UB>([&](auto u) INLINE { const Entry e = *(const LDSP Entry*)(at + u * FW * 512); const float v = __builtin_bit_cast(float, e.x); const uint32_t o = order_of(v); count_in((o - lo) >> next & 255, e.y >= 0 && index_of(v) == bin && within(o)); }); });
-      uint32_t digit; find_bin(256, a.K, lane, wv, digit, above, in_it); lo += digit << next; width = next;
+    // Crowded: the bin is parted around the order of one of its entries until few are left or equal ones alone. As a rule that is at once: what crowds a bin is a sum that many keys have.
+    // [first, last] of the orders holds the K-th best then.
+    uint32_t first = 0, last = ~0u; auto within = [&](uint32_t o) INLINE { return (o >= first) & (o <= last); }; auto left = [&](const Entry& e, float v, uint32_t o) INLINE { return (e.y >= 0) & (index_of(v) == bin) & within(o); };
+    for (int turn = 0; in_it > NEAR && first < last; ++turn) {
+      __syncthreads();
+      if (wv == 0) {  // one of 256 entries from all over the lists, the middle where none is of the bin or eight have not done
+        uint32_t mid = first + (last - first) / 2; const uint32_t apart = end / 256;
+        if (turn < 8) sfor<0, 4>([&](auto u) INLINE { const Entry e = f_held[(u * 64 + lane) * apart + turn]; const float v = __builtin_bit_cast(float, e.x); const uint32_t o = order_of(v); const uint64_t m = ballot(left(e, v, o)); if (m) mid = lane_of(o, __builtin_ctzll(m)); });
+        if (lane < 4) g_cut[lane] = lane ? 0u : mid;
+      }
+      __syncthreads(); const uint32_t mid = rfl(g_cut[0]); uint32_t n0 = 0, n1 = 0, n2 = 0;
+      by_twos([&](const LDSP char* at) INLINE { sfor<0, UB>([&](auto u) INLINE {
+        const Entry e = *(const LDSP Entry*)(at + u * FW * 512); const float v = __builtin_bit_cast(float, e.x); const uint32_t o = order_of(v); const bool in = left(e, v, o);
+        n0 += count(in & (o > mid)); n1 += count(in & (o == mid)); n2 += count(in & (o < mid));
+      }); });
+      if (lane < 3) atomicAdd(&g_cut[lane + 1], lane == 0 ? n0 : lane == 1 ? n1 : n2);
+      __syncthreads(); const uint32_t more = rfl(g_cut[1]), same = rfl(g_cut[2]), less = rfl(g_cut[3]);
+      if (above + more >= a.K) { first = mid + 1; in_it = more; } else if (above + more + same >= a.K) { first = last = mid; above += more; in_it = same; } else { last = mid - 1; above += more + same; in_it = less; }
     }
 
     // Those beyond are in. Those that are left go beside each other to be told apart; if they are all equal, the first ones fill up.
@@ -442,17 +446,17 @@ extern "C" __global__ __launch_bounds__(FW * 64) void index_decode4_choose(Step 
       Entry e[UB]; bool in[UB], near[UB]; uint32_t n0 = 0, n1 = 0; sfor<0, UB>([&](auto u) { e[u] = *(const LDSP Entry*)(at + u * FW * 512); });
       sfor<0, UB>([&](auto u) INLINE {
         const float v = __builtin_bit_cast(float, e[u].x); const uint32_t c = index_of(v); in[u] = c > bin; near[u] = c == bin && e[u].y >= 0;
-        if (width < 32) { const uint32_t o = order_of(v); in[u] = in[u] || (near[u] && o >= lo && !within(o)); near[u] = near[u] && within(o); }
+        if (first > 0 || ~last) { const uint32_t o = order_of(v); in[u] = in[u] || (near[u] && o > last); near[u] = near[u] && within(o); }
         n0 += count(in[u]); n1 += count(near[u]);
       });
       uint32_t to = 0; if (lane < 2) to = atomicAdd(&f_count[lane], lane ? n1 : n0); uint32_t t0 = lane_of(to, 0), t1 = lane_of(to, 1);
       sfor<0, UB>([&](auto u) INLINE {
         const uint64_t k = ballot(in[u]), m = ballot(near[u]); if (in[u]) f_ids[t0 + below(k)] = e[u].y; t0 += __builtin_popcountll(k);
-        if (m) { if (near[u]) { const uint32_t p = t1 + below(m); if (width == 0) { if (p < need) f_ids[above + p] = e[u].y; } else { f_near[p] = order_of(__builtin_bit_cast(float, e[u].x)); f_near_key[p] = e[u].y; } } t1 += __builtin_popcountll(m); }
+        if (m) { if (near[u]) { const uint32_t p = t1 + below(m); if (first == last) { if (p < need) f_ids[above + p] = e[u].y; } else { f_near[p] = order_of(__builtin_bit_cast(float, e[u].x)); f_near_key[p] = e[u].y; } } t1 += __builtin_popcountll(m); }
       });
     });
     __syncthreads();
-    if (wv == 0 && width > 0) {  // the best `need` of the bin
+    if (wv == 0 && first < last) {  // the best `need` of the bin
       in_it = rfl(f_count[1]); constexpr int NB = NEAR / 64; const int V = (in_it + 63) / 64; uint32_t y[NB], x = 0, to_ = above, hi = 0, low = ~0u;
       sfor<0, NB>([&](auto u) INLINE { y[u] = 0; if (u < V) { const bool have = u * 64 + lane < in_it; const uint32_t o = f_near[u * 64 + lane]; y[u] = have ? o : 0u; hi = max(hi, y[u]); low = have ? min(low, o) : low; } });
       sfor<0, 4>([&](auto i) { hi = max(hi, (uint32_t)__builtin_amdgcn_update_dpp(0u, hi, 0x110 | 1 << i, 0xf, 0xf, 0)); low = min(low, (uint32_t)__builtin_amdgcn_update_dpp(~0u, low, 0x110 | 1 << i, 0xf, 0xf, 0)); });

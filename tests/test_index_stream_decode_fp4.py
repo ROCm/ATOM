@@ -2,10 +2,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """index_stream.decode_topk_fp4 without a GPU: which decode steps its kernels take, what
-they are launched with, and that what they keep fits."""
+they are launched with, that what they keep fits, and that a text which repeats itself
+does not fill their lists."""
 
 import ctypes
+import shutil
+import subprocess
 from itertools import pairwise
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -171,3 +175,19 @@ def test_the_launches_of_a_step(modules, fp4, monkeypatch):
     assert all(a + n == b for (a, n), (b, _) in pairwise(kept))
     assert kept[-1][0] + kept[-1][1] <= end
     assert ctypes.sizeof(told) == 21 * 8 + 6 * 4
+
+
+def test_rows_of_many_equal_keys_fit_their_lists(fp4, tmp_path):
+    """decode_threshold.h, compiled for the host: whether a key comes once or 100,000
+    times, alone or in a loop, a row lists the keys it needs and no more than there is
+    room for. One threshold for all of a row's keys does not manage that."""
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("no host C++ compiler")
+    source = Path(__file__).with_name("index_stream_decode_threshold.cpp")
+    program = tmp_path / "threshold"
+    command = [cxx, "-O2", "-std=c++17", f"-DDIRECT={fp4.LIST_ENTRIES}"]
+    command += ["-I", Path(fp4.__file__).parent, source, "-o", program]
+    subprocess.run(command, check=True)
+    done = subprocess.run([program], capture_output=True, text=True, check=False)
+    assert done.returncode == 0 and "\nthreshold: ok" in done.stdout, done.stdout
