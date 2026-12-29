@@ -7,18 +7,10 @@
 // or fewer than K. Such a crowd gets a share: every key has a number, and only those whose number lies below the share pass at the threshold, the others above it. Any of the crowd will do, so the
 // K best stay exact, and the list is as long as any other.
 #pragma once
-#include <stdint.h>
-#ifdef THRESHOLD_HOST
-#define THRESHOLD_ static inline
-#else
-#define THRESHOLD_ __device__ __forceinline__
-#endif
+#include "sampled_key.h"
 #ifndef CROWD
 #define CROWD 8  // values the sample has at a row's threshold beyond those wanted, from which on its keys there are a crowd: some 300 more in the list are no harm
 #endif
-THRESHOLD_ uint32_t mixed(uint32_t x) { x *= 0x9E3779B1u; x ^= x >> 15; x *= 0x2C1B3C6Du; return x ^ x >> 12; }  // a hash: no period of the text shows in it
-// Sample i of a request: of every `stretch` keys one, at a place of its own.
-THRESHOLD_ uint32_t sampled_key(uint32_t i, uint32_t stretch) { return i * stretch + ((mixed(i) >> 16) * stretch >> 16); }
 // The sample that lies at place `at` of group `nth` of 64. A lane of the threshold keeps the few best of every 32nd place: with the samples in order a text that repeats itself after 32 stretches,
 // or a simple part of them, would have all of its best in the same few lanes. So each group has them in an order of its own.
 THRESHOLD_ uint32_t sample_at(uint32_t nth, uint32_t at) { return nth * 64 + (at ^ nth * 0x9E3779B1u >> 27); }
