@@ -3,55 +3,13 @@
 
 """An LMCache MP server that lives exactly as long as the engine that uses it.
 
-The standalone ``lmcache server`` maps every registered KV pool over GPU IPC.
-An engine that exits cleanly unregisters (`LMCacheMPWorker.close`), but one
-that is killed (OOM, SIGKILL) cannot, and the server then holds that engine's
-whole KV pool until its worker reaper expires the instance -- or forever, when
-the reaper never fires. The next engine started on the same GPUs finds the
-memory taken (``InsufficientPoolBudget``).
-
-Setting ``lmcache.mp.owned_server`` (in ``kv_connector_extra_config`` /
-``ATOM_KV_OFFLOAD_EXTRA_CONFIG``) makes the engine start its own server
-instead of connecting to one started beside it:
-
-* the server is a child of the engine's front process, started before any
-  worker registers and stopped when the engine closes or that process exits
-  (``atexit``);
-* the kernel kills it if that process dies without running ``atexit``
-  (``PR_SET_PDEATHSIG``). The signal follows the thread that started the
-  server, so a daemon thread of its own starts it and waits for it for as long
-  as it runs, and logs an error with its exit code if it exits on its own;
-* it runs in a session of its own (a Ctrl-C reaches the engine alone, which
-  stops it), and `stop` signals that whole process group. A wrapper script
-  given as ``lmcache.mp.owned_server_bin`` should ``exec`` the server;
-* the MP port and LMCache's HTTP port (``--http-port``, default 8080) must
-  both be free when the engine starts: a server already listening is refused
-  rather than reused, because it may hold a previous engine's pool;
-* the engine reserves both ports for its lifetime (abstract unix sockets named
-  after them, which the kernel frees when the engine dies), so a second engine
-  starting on either port fails instead of adopting the first one's server;
-* the server counts as up only once both ports have a listener that is a
-  socket of the child (or its descendants): a listener anyone else opened
-  during startup fails the start (fail-closed) rather than being taken for
-  ours, and a server that cannot open one of them never counts as up.
-
-The value is the extra ``lmcache server`` arguments, one shell-quoted string
-or a list of strings. They must size the host tier, which LMCache requires:
-``--l1-size-gb`` and ``--eviction-policy`` (or ``--l1-manager``), e.g.
-``"--l1-size-gb 64 --eviction-policy LRU"``. ``--host``/``--port`` come from
-``lmcache.mp.host`` / ``lmcache.mp.port``, which must be loopback.
-``lmcache.mp.owned_server_bin`` replaces the ``lmcache`` executable on PATH,
-``lmcache.mp.owned_server_log`` names a file for the server's output and
-``lmcache.mp.owned_server_timeout`` bounds its startup (seconds, default 300).
-The host tier dies with the engine: a restarted engine starts with an empty
-tier. Only `LLMEngine` reads the setting; under the vLLM plugin, start the
-server by hand.
+Set by ``lmcache.mp.owned_server``; the README in ``atom/kv_transfer/offload``
+describes the setting, its keys and its lifetime guarantees.
 """
 
 from __future__ import annotations
 
 import atexit
-import ctypes
 import logging
 import math
 import os
@@ -61,6 +19,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -177,15 +136,10 @@ def _startup_timeout(extra: Mapping[str, Any]) -> float:
 
 
 def _reserve_port(port: int) -> socket.socket:
-    """This engine's claim on ``port``, held until `stop` closes it.
+    """This engine's claim on ``port`` (any address), held until `stop`.
 
-    An abstract unix socket: binding is atomic, the name lives in the network
-    namespace the port does (so engines in containers sharing the host network
-    see each other), and the kernel drops it when the engine dies however it
-    dies. Non-inheritable, like every Python socket: the server never holds it.
-    Keyed on the port alone, like the listener checks: 127.0.0.1 and ::1 on
-    one port are still one port to them.
-    """
+    An abstract unix socket: atomic, scoped to the port's network namespace,
+    dropped by the kernel when the engine dies, and never inherited."""
     lock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         lock.bind(f"\0atom-lmcache-owned-server:{port}")
@@ -201,10 +155,7 @@ def _reserve_port(port: int) -> socket.socket:
 def _listener_inodes(port: int) -> set[int]:
     """Socket inodes LISTENing on ``port`` (any address), this netns.
 
-    Read from the kernel's socket tables, not by a connect probe: connecting
-    to a free port in the ephemeral range can pick that same port as its
-    source and connect to itself, which reads as a listener that does not
-    exist."""
+    From the kernel's tables: a connect probe can connect to itself."""
     inodes: set[int] = set()
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
@@ -272,21 +223,15 @@ def _listener_owner(port: int, pid: int) -> bool | None:
     return bool(listeners & ours)
 
 
-def _die_with(parent: int):
-    # Resolved here, in the parent: the child between fork and exec only calls.
-    prctl = ctypes.CDLL(None, use_errno=True).prctl
-    getppid, exit_now, sigkill = os.getppid, os._exit, int(signal.SIGKILL)
-
-    def preexec() -> None:
-        # Runs in the child between fork and exec: SIGKILL it when the thread
-        # that forked it dies, however that happens.
-        prctl(_PR_SET_PDEATHSIG, sigkill, 0, 0, 0)
-        # The parent may already be gone (the signal would never come). Not
-        # `getppid() == 1`: the engine itself is PID 1 in a bare container.
-        if getppid() != parent:
-            exit_now(1)
-
-    return preexec
+# The server's first image: SIGKILL it when the thread that started it dies
+# (PR_SET_PDEATHSIG, kept across exec), quit if the engine is already gone (not
+# `getppid() == 1`: the engine is PID 1 in a bare container), then exec it.
+_DIE_WITH_PARENT = (
+    "import ctypes, os, sys; "
+    f"ctypes.CDLL(None).prctl({_PR_SET_PDEATHSIG}, {int(signal.SIGKILL)}, 0, 0, 0); "
+    "os.getppid() == int(sys.argv[1]) or os._exit(1); "
+    "os.execvp(sys.argv[2], sys.argv[2:])"
+)
 
 
 class OwnedLMCacheServer:
@@ -320,6 +265,8 @@ class OwnedLMCacheServer:
             raise
         if isinstance(result, BaseException):
             raise result
+        if result is None:
+            raise RuntimeError(f"{OWNED_SERVER_KEY}: the server failed to start")
         self.proc: subprocess.Popen = result
 
     def _run(self, cmd, started) -> None:
@@ -327,20 +274,20 @@ class OwnedLMCacheServer:
         # ends only once the server has: not with the engine thread that
         # started it.
         log = self._log
+        result = None  # anything else is logged by the thread's excepthook
         try:
-            proc = subprocess.Popen(
-                cmd,
+            result = proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", _DIE_WITH_PARENT, str(os.getpid()), *cmd],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT if log is not None else None,
                 start_new_session=True,
-                # The child only calls prctl and getppid, resolved before fork.
-                preexec_fn=_die_with(os.getpid()),  # noqa: PLW1509
             )
-        except BaseException as exc:  # noqa: BLE001
-            started.put(exc)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result = exc
             return
-        started.put(proc)
+        finally:
+            started.put(result)
         rc = proc.wait()
         if not self._stopping:
             logger.error(
@@ -380,7 +327,7 @@ class OwnedLMCacheServer:
                 proc.returncode,
             )
         if self._log is not None:
-            self._log.close()
+            os.close(self._log)
             self._log = None
         for lock in self._reservations:
             lock.close()  # after the server is gone: the ports are free
@@ -388,10 +335,7 @@ class OwnedLMCacheServer:
 
 
 def start_owned_server(kv_transfer_config: Any) -> OwnedLMCacheServer | None:
-    """Start this engine's own LMCache MP server when the config asks for one.
-
-    Returns None when `lmcache.mp.owned_server` is unset or false.
-    """
+    """This engine's own LMCache MP server, or None when not configured."""
     extra = _lmcache_mp_extras(kv_transfer_config)
     if not extra:
         return None
@@ -431,13 +375,15 @@ def _start(
         raise FileNotFoundError(f"{OWNED_SERVER_KEY}: no `lmcache` executable on PATH")
     cmd = [*shlex.split(binary), "server", "--host", host, "--port", str(port), *args]
     log_path = extra.get("lmcache.mp.owned_server_log")
-    log = open(log_path, "ab", buffering=0) if log_path else None  # noqa: SIM115
+    log = None
+    if log_path:
+        log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     logger.info("starting owned LMCache MP server: %s", shlex.join(cmd))
     try:
         server = OwnedLMCacheServer(cmd, host, port, http_port, log, reservations)
     except BaseException:
         if log is not None:
-            log.close()
+            os.close(log)
         raise
     atexit.register(server.stop)
     try:

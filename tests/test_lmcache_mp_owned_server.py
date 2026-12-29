@@ -303,7 +303,7 @@ def _start_in_thread(cfg):
     def run():
         try:
             box["server"] = start_owned_server(cfg)
-        except BaseException as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError) as exc:
             box["error"] = exc
 
     t = threading.Thread(target=run, daemon=True)
@@ -510,8 +510,12 @@ def test_a_forked_child_leaves_its_parents_server_alone(fake_bin):
     try:
         child = os.fork()
         if child == 0:
-            server.stop()
-            os._exit(0)
+            code = 1
+            try:
+                server.stop()
+                code = 0
+            finally:
+                os._exit(code)
         _, status = os.waitpid(child, 0)
         assert os.waitstatus_to_exitcode(status) == 0
         assert _alive(server.pid) and server.proc.poll() is None

@@ -184,8 +184,7 @@ class LLMEngine:
             if hasattr(self, "core_mgr"):
                 self.core_mgr.close()
         finally:
-            # After the workers unregistered their KV pools from it, and even
-            # when their shutdown failed.
+            # After the workers unregistered, even if their shutdown failed.
             server = getattr(self, "owned_lmcache_server", None)
             if server is not None:
                 self.owned_lmcache_server = None
