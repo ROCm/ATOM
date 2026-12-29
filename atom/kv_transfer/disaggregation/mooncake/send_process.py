@@ -43,15 +43,14 @@ SEND_PROCESS_RESERVE_BYTES = 1 << 30
 # What the stage's config and registration set for the send path; the rest is
 # `_init_transfer_state`'s, as in the stage.
 STATE_KEYS = (
-    "tp_rank", "tp_size", "dp_rank", "pp_rank", "pp_size", "_server_id",
-    "num_hidden_layers", "block_size", "dcp_size", "_start_layer",
-    "_num_local_layers", "local_ip",
+    "tp_rank", "tp_size", "dp_rank", "pp_rank", "pp_size", "num_hidden_layers",
+    "block_size", "dcp_size", "_start_layer", "_num_local_layers", "local_ip",
     "protocol", "ib_devices", "_side_channel_port", "num_blocks", "block_len",
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
     "_kv_staging_reserve", "_num_send_workers", "_cuda_device", "_transfers_state",
     "_has_slot_regions", "_slot_region_consumer_indices", "_slot_region_tp_segments",
-    "_slot_region_tp_replicated",
+    "_slot_region_tp_replicated", "_server_id",
 )  # fmt: skip
 
 
