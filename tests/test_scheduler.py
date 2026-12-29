@@ -1541,11 +1541,13 @@ class TestSchedule:
             id=1,
             status=SequenceStatus.RUNNING,
             is_partial_prefill=False,
+            handoff_hbm_hit=None,
         )
         ready = SimpleNamespace(
             id=2,
             status=SequenceStatus.RUNNING,
             is_partial_prefill=True,
+            handoff_hbm_hit=None,
             _counted_as_inflight_load=False,
         )
         sched.running = deque([keep, ready])

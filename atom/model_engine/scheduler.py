@@ -5350,9 +5350,12 @@ class Scheduler:
             return seq.num_cached_tokens
         return max(seq.num_cached_tokens, seq.replay_until)
 
-    def _record_cache_reuse(self, seq: Sequence, hbm_hit: int | None = None) -> None:
+    def _record_cache_reuse(
+        self, seq: Sequence, handoff: tuple[int, int] | None = None
+    ) -> None:
         """Account local prefix reuse at prefill or first PD decode admission.
-        `hbm_hit`: all `seq` reused, when what it holds past that was computed."""
+        `handoff`: the HBM hit and the loaded tokens of a `seq` that computed
+        the tokens between them."""
         if self.engine_stats.cache_enabled:
             # Hit counts are in hash blocks — one block_table entry spans
             # `block_size * dcp_world_size` tokens — so scaling by block_size
@@ -5372,9 +5375,12 @@ class Scheduler:
             # making `wanted - cached` negative. `seq.num_cached_tokens` is
             # deliberately NOT clamped: the forward must skip what was loaded.
             wanted_tokens = seq.num_wanted_hit_blocks * hbs
-            cached_tokens = self._resumed_at(seq) if hbm_hit is None else hbm_hit
-            hbm_cached_tokens = min(cached_tokens, wanted_tokens)
-            offload_tokens = cached_tokens - hbm_cached_tokens
+            if handoff is not None:
+                hbm_cached_tokens, offload_tokens = handoff
+            else:
+                cached_tokens = self._resumed_at(seq)
+                hbm_cached_tokens = min(cached_tokens, wanted_tokens)
+                offload_tokens = cached_tokens - hbm_cached_tokens
             self.engine_stats.update_cache(
                 hbm_cached_tokens,
                 seq.num_tokens,
@@ -5397,15 +5403,13 @@ class Scheduler:
         if self._muse_admission:
             self.admission_policy.note_fresh_admission(seq.id)
         self._early_load.note_prefill(seq.id)
-        # A hand-off's reuse is recorded once its load settled: when it is
-        # scheduled again, or in `_settle_unloaded_handoff`.
-        if seq.handoff_accounted:
-            seq.handoff_accounted = False  # settled before a late load landed
-        elif self._handoff_load_pending(seq):
-            seq.handoff_hbm_hit = self._resumed_at(seq)
+        if self._handoff_load_pending(seq):
+            seq.handoff_hbm_hit = self._resumed_at(seq)  # recorded once it settled
+        elif seq.handoff_hbm_hit is not None:
+            loaded = self._resumed_at(seq) - seq.handoff_load_start
+            self._settle_handoff(seq, max(loaded, 0))
         else:
-            failed = seq.offload_load_failed
-            self._record_cache_reuse(seq, seq.handoff_hbm_hit if failed else None)
+            self._record_cache_reuse(seq)
             self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
@@ -5505,14 +5509,14 @@ class Scheduler:
         pending = getattr(self.kv_connector, "partial_prefill_load_pending", None)
         return pending is not None and pending(seq)
 
-    def _settle_unloaded_handoff(self, seq: Sequence) -> None:
-        """Record, once, the reuse of a `seq` that got no load at its chunk
-        boundary. The load can still start later while it stays pending."""
-        accounted = seq.handoff_accounted
-        seq.handoff_accounted = self._handoff_load_pending(seq)
-        if not accounted:
-            self._record_cache_reuse(seq, seq.handoff_hbm_hit)
-            self._note_dp_reuse(seq)
+    def _settle_handoff(self, seq: Sequence, loaded: int = 0) -> None:
+        """Record the reuse of a `seq` that prefilled to a chunk boundary to park
+        there for a load: its HBM hit and the `loaded` tokens. Once, when the load
+        landed, failed or was refused, or its prefill ended without a restore
+        slot."""
+        self._record_cache_reuse(seq, (seq.handoff_hbm_hit, loaded))
+        self._note_dp_reuse(seq)
+        seq.handoff_hbm_hit = None
 
     def _note_dp_reuse(self, seq: Sequence) -> None:
         """Report, once, how much of its prompt `seq` reused, if `share_cache`
@@ -6261,7 +6265,6 @@ class Scheduler:
         seq.dp_est_cached_tokens = 0
         if self._handoff_load_pending(seq):
             self.kv_connector.cancel_pending_load(seq)
-        seq.handoff_accounted = False
         seq.handoff_hbm_hit = None
         seq.status = SequenceStatus.WAITING
         # Strip the placeholder tokens postprocess appended, so the recompute
@@ -7202,8 +7205,8 @@ class Scheduler:
         # without sampled output and requests without a stream queue.
         seq.leave_reason = reason
         if self.kv_connector is not None:
-            if self._handoff_load_pending(seq):
-                self._settle_unloaded_handoff(seq)
+            if seq.handoff_hbm_hit is not None:
+                self._settle_handoff(seq)
             if self.stages_state_on_finish:
                 # Before `request_finished`, which advertises the slot.
                 self._stage_state_for_send(seq)
@@ -7526,18 +7529,13 @@ class Scheduler:
         keep_running: deque[Sequence] = deque()
         while self.running:
             seq = self.running.popleft()
-            pending = self._handoff_load_pending(seq)
             should_park = self.kv_connector.should_park_partial_prefill_for_load(seq)
-            # Refused, or past its boundary with no restore slot free.
-            if (
-                pending
-                and not should_park
-                and (
-                    not self._handoff_load_pending(seq)
-                    or seq.num_cached_tokens > seq.offload_handoff_boundary_tokens
-                )
-            ):
-                self._settle_unloaded_handoff(seq)
+            if seq.handoff_hbm_hit is not None:
+                if should_park:
+                    seq.handoff_load_start = seq.num_cached_tokens
+                # Refused, or prefilled to the end without a restore slot.
+                elif not (seq.is_partial_prefill and self._handoff_load_pending(seq)):
+                    self._settle_handoff(seq)
             if should_park:
                 if seq.is_partial_prefill:
                     seq.is_partial_prefill = False
