@@ -72,10 +72,8 @@ class Engine:
 
 
 def _server(engine: Engine) -> ATOMRayServer:
-    server = object.__new__(ATOMRayServer)
+    server = ATOMRayServer("model", {}, replica_rank=0)
     server.engine = engine
-    server._pump = None
-    server._preemptions_seen = 0
     server._build_sampling_params = lambda params, prompt_length: SimpleNamespace(n=1)
     server._log_kv_pressure = lambda: None
     return server
@@ -182,13 +180,19 @@ def _setup(monkeypatch, r3: SimpleNamespace) -> dict:
 
     monkeypatch.setattr(atom_ray_server, "ATOMReplicaManager", Manager)
     monkeypatch.setattr(vllm_http_engine, "VLLMHttpEngine", lambda *a, **k: object())
+    # Set here, so the setup's own default does not outlive the test.
+    monkeypatch.setenv("LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS", "600000")
 
     trainer = object.__new__(RLTrainer)
     trainer._actor_wg = object()
+    trainer._rollout_weight_version = 0
     trainer.config = SimpleNamespace(
         seed=1,
         moe=SimpleNamespace(r3=r3),
-        weight_sync=SimpleNamespace(enabled=False, backend="ipc"),
+        policy=SimpleNamespace(
+            draft=SimpleNamespace(enabled=False), training=SimpleNamespace()
+        ),
+        weight_sync=SimpleNamespace(enabled=False, backend="ipc", timeout_s=600),
     )
     vcfg = SimpleNamespace(
         seed=None,

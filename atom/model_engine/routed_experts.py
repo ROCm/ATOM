@@ -23,6 +23,7 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 
 import numpy as np
+import torch
 
 from atom.model_engine.sequence import Sequence, SequenceType
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import SubPoolSpec, page_pool
@@ -338,6 +339,20 @@ class RoutedExpertsSchedulerHook:
             seq.extra_output.finish(int(seq.num_tokens) - 1)
 
 
+class _RoutesCopy(NamedTuple):
+    """The rows' copy beside one token copy. It has its own event: ids with a
+    host mirror are read without a copy whose event could cover the rows."""
+
+    # Alive until the copy completed: the allocator does not see it reading them.
+    device: list[RoutedExpertsPatch]
+    host: list[RoutedExpertsPatch]
+    copy_done: torch.cuda.Event | None  # None without rows
+
+    def wait(self) -> None:
+        if self.copy_done is not None:
+            self.copy_done.synchronize()
+
+
 class RoutedExpertsRunnerHook:
     """The capture buffer and its rows' way to the host, for one ``ModelRunner``.
 
@@ -349,19 +364,18 @@ class RoutedExpertsRunnerHook:
         self._runner = runner
         self._geometry: tuple[int, int] | None = None
         self.capturer: RoutedExpertsCapturer | None = None
+        self._copies: list[_RoutesCopy] = []
         self.reset()
 
     def reset(self) -> None:
-        """Drop every row not yet handed out (`tokenIDProcessor.clean`, which has
-        waited for their copies)."""
+        """Drop every row not yet handed out, once its copy has completed."""
+        for copy in self._copies:
+            copy.wait()
         # Rows on the device that no copy has taken: this step's, after those
         # of the output-less middle chunks before it.
         self._gathered: list[RoutedExpertsPatch] = []
-        # One `(device patches, host patches)` per queued token copy. The device
-        # rows stay alive until the copy completed.
-        self._copies: list[
-            tuple[list[RoutedExpertsPatch], list[RoutedExpertsPatch]]
-        ] = []
+        # One per queued token copy.
+        self._copies = []
         self._received: RoutedExpertsPatch | None = None
 
     # --- Budget and lifetime, with the KV cache ---
@@ -506,22 +520,24 @@ class RoutedExpertsRunnerHook:
             self._gathered.append(patch)
 
     def copy_output(self) -> None:
-        """Queue the gathered rows' copy, on the token copy's stream."""
+        """Queue the gathered rows' copy on the current stream, the token copy's."""
         gathered, self._gathered = self._gathered, []
-        self._copies.append(
-            (
-                gathered,
-                [
-                    patch._replace(rows=patch.rows.to("cpu", non_blocking=True))
-                    for patch in gathered
-                ],
-            )
-        )
+        host = [
+            patch._replace(rows=patch.rows.to("cpu", non_blocking=True))
+            for patch in gathered
+        ]
+        copy_done = None
+        if gathered:
+            copy_done = torch.cuda.Event()
+            copy_done.record()
+        self._copies.append(_RoutesCopy(gathered, host, copy_done))
 
     def receive_output(self) -> None:
-        """Take the earliest token copy's rows, once it has completed."""
-        _, patches = self._copies.pop(0)
-        self._received = merge_routed_patches(patches) if patches else None
+        """Take the rows of the earliest token copy, once theirs has completed."""
+        # Popped after the wait: the pop frees the device rows.
+        self._copies[0].wait()
+        host = self._copies.pop(0).host
+        self._received = merge_routed_patches(host) if host else None
 
     def attach_output(self, output) -> None:
         """Hand the received rows to the scheduler with the ids they came with."""
