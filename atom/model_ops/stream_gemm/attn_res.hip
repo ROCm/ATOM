@@ -2,7 +2,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //
-// Kimi-K3 attention residual for decode rows on gfx950: the BF16, unquantized case of model_ops/kimi_k3/attention_residual.py.
+// Kimi-K3 attention residual for decode rows (and prefill rows with ATOM_KIMI_K3_ATTN_RES_HIP_PREFILL) on gfx950: the BF16, unquantized case of model_ops/kimi_k3/attention_residual.py.
 //   v_i = bank[t, i] (i < banks), v_banks = prefix + add1 + add2;  s_i = <v_i, sw> / sqrt(mean(v_i^2) + eps);  y = sum_i softmax(s)_i v_i
 //   y[t] <- BF16(y / sqrt(mean(y^2) + out_eps) * ow),  and the summed prefix to `pref` (the running prefix, or the bank slot of a closed block)
 //

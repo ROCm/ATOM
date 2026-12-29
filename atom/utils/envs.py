@@ -1986,8 +1986,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # banks are mixed in another order: about 0.02 % of the BF16 outputs move by one step.
     "ATOM_KIMI_K3_RES_BANKS": lambda: os.getenv("ATOM_KIMI_K3_RES_BANKS", "0") == "1",
     # Kimi-K3 attention residual at prefill rows (> 128) on attn_res.hip as well
-    # (needs ATTN_RES_HIP; default off): a row's result then no longer depends on
-    # whether its pass has more than 128 rows. Same one-step BF16 moves as at decode.
+    # (needs ATTN_RES_HIP; default off): without ATOM_KIMI_K3_RES_BANKS a row's result
+    # then no longer depends on whether its pass has more than 128 rows. Same one-step
+    # BF16 moves as at decode.
     "ATOM_KIMI_K3_ATTN_RES_HIP_PREFILL": lambda: (
         os.getenv("ATOM_KIMI_K3_ATTN_RES_HIP_PREFILL", "0") == "1"
     ),

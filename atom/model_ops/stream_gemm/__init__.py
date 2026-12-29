@@ -38,7 +38,9 @@ logger = logging.getLogger("atom")
 
 _SRC = Path(__file__).with_name("kernel.hip")
 _TABLE = Path(__file__).with_name("table.csv")
-MAX_ROWS = 128  # of table.csv and of attn_res.hip, whose cost is by the row
+# of table.csv, and of attn_res.hip, whose cost is by the row, but with
+# ATOM_KIMI_K3_ATTN_RES_HIP_PREFILL
+MAX_ROWS = 128
 GATE_ROWS = 112  # the same for a GATE kernel, which has no AITER GEMM beside it
 WORKSPACE_BYTES = 24 << 20  # partial tiles: the largest of table.csv and fused.csv
 

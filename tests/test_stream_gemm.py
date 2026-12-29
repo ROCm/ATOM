@@ -86,6 +86,36 @@ def test_attn_res_declines_what_the_kernel_cannot_run(sg):
     assert not sg.attn_res_serves(prefix, bank, weight, [prefix], norm, 4)
 
 
+class _OnGpu:
+    """A CPU tensor that answers ``is_cuda`` as a GPU one, all else its own: the
+    gate's row bound is under test, not where the tensor lives."""
+
+    is_cuda = True
+
+    def __init__(self, tensor):
+        self._tensor = tensor
+
+    def __getattr__(self, name):
+        return getattr(self._tensor, name)
+
+
+@pytest.mark.parametrize("prefill", [False, True])
+def test_attn_res_takes_prefill_rows_with_the_switch_alone(sg, monkeypatch, prefill):
+    """Decode rows (up to MAX_ROWS) run attn_res.hip either way; a call of more
+    rows only with ATOM_KIMI_K3_ATTN_RES_HIP_PREFILL."""
+    monkeypatch.setattr(sg, "_gfx950_256", lambda: True)
+    monkeypatch.setenv("ATOM_KIMI_K3_ATTN_RES_HIP_PREFILL", "1" if prefill else "0")
+    weight, norm = torch.zeros(7168), torch.zeros(7168, dtype=torch.bfloat16)
+
+    def serves(rows):
+        prefix = torch.zeros(rows, 7168, dtype=torch.bfloat16)
+        bank = torch.zeros(rows, 9, 7168, dtype=torch.bfloat16)
+        return sg.attn_res_serves(_OnGpu(prefix), bank, weight, [prefix], norm, 4)
+
+    assert serves(sg.MAX_ROWS)
+    assert serves(sg.MAX_ROWS + 1) == prefill
+
+
 @pytest.fixture(scope="module")
 def fused(sg):
     """`stream_gemm.fused`, as a submodule of the package under test."""
