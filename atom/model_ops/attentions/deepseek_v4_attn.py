@@ -3748,7 +3748,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
 
         Sets:
           - `attn_metadata.batch_id_per_q_token`: [padded_T] int32 batch id
-            per token (single per-token mapping; consumed by the Phase B/C/E
+            per token (consumed by the Phase B/C/E
             paged-decode kernels and the indexer), and `swa_batch_ids`, the
             same map for `swa_write`, which masks padding rows by it.
           - `attn_metadata.state_slot_out`: [bs] int32 GPU view of
@@ -3846,7 +3846,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
                              Decode derives it inline from positions.
 
         Reuses (built earlier in `_attach_v4_per_fwd_meta`):
-          - batch_id_per_q_token : single per-token mapping (with -1 sentinel)
+          - batch_id_per_q_token : per-token mapping (with -1 sentinel)
           - var["positions"] : global token positions (already H2D-copied by
                                the caller; consumed by both kernels here)
         `n_committed_csa_per_seq` is NOT among them: every count wanted here is
@@ -3872,7 +3872,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
 
         T = total_tokens
 
-        # The single per-token mapping, staged once in `_attach_v4_per_fwd_meta`.
+        # The per-token mapping, staged once in `_attach_v4_per_fwd_meta`.
         # Only the device copy is wanted here now: every consumer below is a
         # kernel, so the host mirror this used to fancy-index has no reader.
         batch_id_per_q_token = attn_metadata.batch_id_per_q_token
@@ -4296,8 +4296,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # HCA still uses the compressed block_tables.
         state_slot_per_seq_gpu = attn_metadata.state_slot_out[:scheduled_bs]
         # batch_id_per_q_token is int32 in storage (accepted by PyTorch
-        # advanced-indexing and the fused flydsl SWA scatter); the kernel uses
-        # tl.load which is dtype-agnostic.
+        # advanced-indexing); the kernel uses tl.load which is dtype-agnostic.
         bid_per_token_gpu = attn_metadata.batch_id_per_q_token[:T]
 
         # ----- Allocate output buffers (exact sizes known from CPU totals) -----
@@ -4799,7 +4798,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # Per-buffer footprint at V4-Pro (T=32, win=128, index_topk=1024,
         # max_committed_hca=8192): swa 16KB / csa 144KB / hca 1.04MB; the rest
         # negligible.
-        # Per-seq state (valid_count_csa) + the single per-token batch_id
+        # Per-seq state (valid_count_csa) + the per-token batch_id
         # mapping (`batch_id_per_q_token`) replace per-token aliases of seq-
         # level data — downstream kernels do
         # `data[batch_id_per_q_token[t]]` instead of carrying a [T]-sized copy.
@@ -4853,15 +4852,6 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         bufs["v4_empty_kv_indptr"] = torch.zeros(T_dec + 1, **i32)
         # Per-seq `ctx_len // 4` (raw, no clamp). Consumed by the indexer's
         # `cu_committed` cumsum — per-SEQUENCE, host-side, prefill only.
-        # Single per-token mapping shared across ALL V4 consumers:
-        #   - swa_write / csa_translate_pack (triton kernels)
-        #   - _attach_v4_index_rows (PyTorch fancy index — int32 indices
-        #     are accepted by torch advanced-indexing)
-        #   - the fused SWA scatter in qk_norm_rope_maybe_quant (flydsl kernel
-        #     loads it as int32; the MTP-draft path also supplies int32 via the
-        #     cu_seqlens_q slice, so int32 keeps both decode paths uniform).
-        # Sized to `mnbt` (worst-case prefill total tokens) since swa_write
-        # fires on prefill paths too. Phase B decode only uses [:T_dec].
 
         # _stage_prefill_index_keys (CSA only — but allocate unconditionally;
         # never accessed when CSA layers are absent).
