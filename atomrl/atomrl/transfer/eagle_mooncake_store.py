@@ -473,6 +473,7 @@ class EagleMooncakeStore:
         # The ones no get is using. A get takes one for itself: several may run.
         self._free_receive_buffers: list[HostReceiveBuffer] = []
         self._receive_buffers_lock = threading.Lock()
+        self._warned_mooncake_memory = False
         self._copy_stream = None
         self._replicate_config = None
         # Whether ``get`` refuses an object that is not exactly the size of the
@@ -603,6 +604,9 @@ class EagleMooncakeStore:
                 if result == 0:
                     self._registered_buffers[ptr] = size
                     return True
+                logger.warning(
+                    "register_buffer of %s failed: %s", _format_bytes(size), result
+                )
         except (OSError, RuntimeError) as e:
             logger.warning("register_buffer failed: %s", e)
         return False
@@ -951,10 +955,13 @@ class EagleMooncakeStore:
         other way, and for when there is no memory for a buffer.
         """
         own = None
+        lacking = [
+            call
+            for call in ("get_size", "batch_get_into")
+            if not hasattr(self._store, call)
+        ]
         try:
-            if hasattr(self._store, "get_size") and hasattr(
-                self._store, "batch_get_into"
-            ):
+            if not lacking:
                 stored = [self._store.get_size(key) for key in keys]
                 missing = [i for i, size in enumerate(stored) if size <= 0]
                 if missing:
@@ -964,6 +971,17 @@ class EagleMooncakeStore:
                 spaces = [max(sizes) for sizes in zip(stored, nbytes)]
                 own = self._take_receive_buffer(sum(spaces))
             if own is None:
+                if not self._warned_mooncake_memory:
+                    self._warned_mooncake_memory = True
+                    logger.warning(
+                        "Reading hidden states into Mooncake's own memory, which a "
+                        "read that failed may still write once another uses it: %s",
+                        (
+                            f"this Mooncake has no {' or '.join(lacking)}"
+                            if lacking
+                            else "no buffer could be allocated and registered"
+                        ),
+                    )
                 buffers = self._store.batch_get_buffer(keys)
                 yield buffers, [i for i, buf in enumerate(buffers) if buf is None]
                 return

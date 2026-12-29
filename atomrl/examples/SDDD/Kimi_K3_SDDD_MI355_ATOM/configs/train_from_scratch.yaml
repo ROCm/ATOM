@@ -171,8 +171,9 @@ mooncake:
   # this from MOONCAKE_GLOBAL_SEGMENT_SIZE, which also sizes the teacher's
   # producer segment, so change it there.
   global_segment_size: 256GB
-  # Per-sequence staging buffer for the five aux layers plus the final hidden
-  # state.
+  # Mooncake's own memory. A reader stages a sequence (the five aux layers plus
+  # the final hidden state) in buffers it registers itself, and here only when it
+  # cannot.
   local_buffer_size: 8GB
   # The default is 90 seconds. 300 only adds tolerance to a slow teacher.
   get_retry_max_wait_seconds: 300.0
