@@ -5340,9 +5340,19 @@ class Scheduler:
             chunk > 0
         ), f"chunk must be positive: {chunk=}, {num_new_tokens=}, {budget_remaining=}"
 
-    def _record_cache_reuse(self, seq: Sequence, tier_loaded: bool = True) -> None:
+    @staticmethod
+    def _resumed_at(seq: Sequence) -> int:
+        """The tokens `seq` reuses: where it resumed, not where a replaying forward
+        starts below it -- unless it is a DeepSeek-V4 bounded replay, standing in
+        for a checkpoint the gates found missing: the rows it recomputes are reuse
+        lost for want of one (`wanted - cached`), not a hit."""
+        if seq.replays_hit:
+            return seq.num_cached_tokens
+        return max(seq.num_cached_tokens, seq.replay_until)
+
+    def _record_cache_reuse(self, seq: Sequence, hbm_hit: int | None = None) -> None:
         """Account local prefix reuse at prefill or first PD decode admission.
-        Without `tier_loaded`, what `seq` holds past its HBM hit was computed."""
+        `hbm_hit`: all `seq` reused, when what it holds past that was computed."""
         if self.engine_stats.cache_enabled:
             # Hit counts are in hash blocks — one block_table entry spans
             # `block_size * dcp_world_size` tokens — so scaling by block_size
@@ -5356,23 +5366,15 @@ class Scheduler:
             # ceiling is genuinely zero — nothing about it is reusable.
             n_hash_blocks = (seq.num_tokens + hbs - 1) // hbs
             num_reusable_tokens = min(max(n_hash_blocks - 1, 0) * hbs, seq.num_tokens)
-            # `num_cached_tokens` sits above the HBM hit once a load landed
+            # `num_cached_tokens` sits above the HBM walk once a load landed
             # -- that is the feature. Those tokens are not paged-pool reuse, so
             # they go in their own series rather than inflating `cached` and
             # making `wanted - cached` negative. `seq.num_cached_tokens` is
             # deliberately NOT clamped: the forward must skip what was loaded.
             wanted_tokens = seq.num_wanted_hit_blocks * hbs
-            # Where it resumed, not where a replaying forward starts below it
-            # -- unless it is a DeepSeek-V4 bounded replay, standing in for a
-            # checkpoint the gates found missing: the rows it recomputes are
-            # reuse lost for want of one (`wanted - cached`), not a hit.
-            cached_tokens = (
-                seq.num_cached_tokens
-                if seq.replays_hit
-                else max(seq.num_cached_tokens, seq.replay_until)
-            )
-            hbm_cached_tokens = min(cached_tokens, seq.hbm_hit_tokens, wanted_tokens)
-            offload_tokens = cached_tokens - hbm_cached_tokens if tier_loaded else 0
+            cached_tokens = self._resumed_at(seq) if hbm_hit is None else hbm_hit
+            hbm_cached_tokens = min(cached_tokens, wanted_tokens)
+            offload_tokens = cached_tokens - hbm_cached_tokens
             self.engine_stats.update_cache(
                 hbm_cached_tokens,
                 seq.num_tokens,
@@ -5399,8 +5401,11 @@ class Scheduler:
         # scheduled again, or in `_settle_unloaded_handoff`.
         if seq.handoff_accounted:
             seq.handoff_accounted = False  # settled before a late load landed
-        elif not self._handoff_load_pending(seq):
-            self._record_cache_reuse(seq, tier_loaded=not seq.offload_load_failed)
+        elif self._handoff_load_pending(seq):
+            seq.handoff_hbm_hit = self._resumed_at(seq)
+        else:
+            failed = seq.offload_load_failed
+            self._record_cache_reuse(seq, seq.handoff_hbm_hit if failed else None)
             self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
@@ -5506,7 +5511,7 @@ class Scheduler:
         accounted = seq.handoff_accounted
         seq.handoff_accounted = self._handoff_load_pending(seq)
         if not accounted:
-            self._record_cache_reuse(seq, tier_loaded=False)
+            self._record_cache_reuse(seq, seq.handoff_hbm_hit)
             self._note_dp_reuse(seq)
 
     def _note_dp_reuse(self, seq: Sequence) -> None:
@@ -6257,6 +6262,7 @@ class Scheduler:
         if self._handoff_load_pending(seq):
             self.kv_connector.cancel_pending_load(seq)
         seq.handoff_accounted = False
+        seq.handoff_hbm_hit = None
         seq.status = SequenceStatus.WAITING
         # Strip the placeholder tokens postprocess appended, so the recompute
         # restarts from real context only.

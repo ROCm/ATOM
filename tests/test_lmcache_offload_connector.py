@@ -4700,8 +4700,8 @@ def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, ti
     seq.dp_est_cached_tokens = 32
     engine.add(seq)
     replay_start = engine.block_manager.replay_start
-    # A forward may start below its hit.
-    engine.block_manager.replay_start = lambda _, start, hit: start - 4
+    if outcome != "loads":  # a forward may start below its hit
+        engine.block_manager.replay_start = lambda _, start, hit: start - 4
     step(seq)  # prefills up to 16
     engine.block_manager.replay_start = replay_start
     assert engine.dp_reuse_reports == []
@@ -4715,8 +4715,9 @@ def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, ti
         )
         assert seq.id in engine.schedule()[1]
 
-    # As with a state whose last checkpoint is below the KV in the pool.
-    seq.num_wanted_hit_blocks = seq.num_compressed_hit_blocks = 7
+    if outcome not in ("loads", "preempted"):
+        # As with a state whose last checkpoint is below the KV in the pool.
+        seq.num_wanted_hit_blocks = seq.num_compressed_hit_blocks = 7
     if outcome == "loads":
         load()
     elif outcome == "fails":

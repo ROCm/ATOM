@@ -397,8 +397,6 @@ class Sequence:
         # the reuse a checkpoint would have delivered — what the EngineStats
         # cache section reports as recoverable.
         self.num_wanted_hit_blocks = 0
-        # The part of `num_cached_tokens` its allocation took from HBM.
-        self.hbm_hit_tokens = 0
         # DeepSeek-V4 bounded replay: whether the hit `BlockManager.can_allocate`
         # admitted last has no checkpoint behind its state, so its prefill
         # starts `Config.state_replay_tokens` below it and rebuilds the state
@@ -513,7 +511,9 @@ class Sequence:
         # cannot forget a field; see `OffloadJointRecord`.
         self.offload_joint = OffloadJointRecord()
         self.offload_loaded = False
-        # Its reuse is recorded although a hand-off load may still start.
+        # The HBM hit of its hand-off, if any, and whether its reuse is recorded
+        # although the hand-off's load may still start.
+        self.handoff_hbm_hit = None
         self.handoff_accounted = False
         self.offload_load_failed = False
         # Counted in the scheduler's parked remote-load seats while its load
