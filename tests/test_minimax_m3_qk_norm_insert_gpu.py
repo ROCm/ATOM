@@ -142,7 +142,9 @@ def run(c, nq, nkv, niq, rot, fly, iq_dtype):
 
 
 @pytest.mark.parametrize("n", [1, 7, 128, 1025, 3000])
-@pytest.mark.parametrize("heads", [(64, 4, 4), (16, 1, 1)], ids=["tp1", "tp4"])
+@pytest.mark.parametrize(
+    "heads", [(64, 4, 4), (16, 1, 1), (8, 1, 1)], ids=["tp1", "tp4", "eight"]
+)
 @pytest.mark.parametrize("iq_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_same_bytes_as_aiter(iq_dtype, heads, n):
     nq, nkv, niq = heads
@@ -150,6 +152,86 @@ def test_same_bytes_as_aiter(iq_dtype, heads, n):
     want = run(c, nq, nkv, niq, 64, False, iq_dtype)
     got = run(c, nq, nkv, niq, 64, True, iq_dtype)
     for name, t in want.items():
+        assert torch.equal(got[name].view(torch.uint8), t.view(torch.uint8)), name
+
+
+def assert_same_as_aiter(c, heads, rot, iq_dtype=torch.bfloat16):
+    want = run(c, *heads, rot, False, iq_dtype)
+    got = run(c, *heads, rot, True, iq_dtype)
+    for name, t in want.items():
+        assert torch.equal(got[name].view(torch.uint8), t.view(torch.uint8)), name
+
+
+@pytest.mark.parametrize("heads", [(64, 4, 4), (16, 1, 1)], ids=["tp1", "tp4"])
+@pytest.mark.parametrize("rot", [32, 128])
+def test_other_rotary_dims(rot, heads):
+    assert_same_as_aiter(make_layer(300, *heads, rot, seed=rot), heads, rot)
+
+
+@pytest.mark.parametrize("heads", [(64, 4, 4), (16, 1, 1)], ids=["tp1", "tp4"])
+def test_slots_in_a_row(heads):
+    """A request's tokens fill its pages in order. The kernel stores eight tokens at once, here also across pages, with
+    a pad row among them and up to the last slot of the pools."""
+    n = 2 * PAGE + 11
+    c = make_layer(n, *heads, 64, seed=8)
+    slots = torch.arange(n, device="cuda") + c["pages"] * PAGE - n
+    c["slots"], c["index_slots"] = slots.clone(), slots.clone()
+    c["slots"][20], c["index_slots"][37] = -1, -1
+    assert_same_as_aiter(c, heads, 64)
+
+
+def test_zeros_and_values_at_the_ends_of_the_range():
+    heads = (64, 4, 4)
+    nq, nkv = heads[:2]
+    c = make_layer(64, *heads, 64, seed=9)
+    x = c["qkv"].view(64, -1, D)
+    for i, h in enumerate((0, nq - 1, nq, nq + nkv, nq + 2 * nkv, x.shape[1] - 1)):
+        x[8 * i, h] = -0.0
+        x[8 * i + 1, h, 16:48] = 0.0  # two groups without a scale
+        x[8 * i + 2, h] = x[8 * i + 2, h].clamp(-0.004, 0.004)  # a V row's scales: 0
+        x[8 * i + 3, h, 1] = 3e38  # its square, and the sum, are infinite
+        x[8 * i + 4, h] *= 1e18
+    assert_same_as_aiter(c, heads, 64)
+
+
+def test_a_nan_stays_in_its_head():
+    """A NaN makes q, index q and an index key's or K's scales NaN all over its head, V's scale in its group of 16. No
+    other head or token changes."""
+    heads = (64, 4, 4)
+    nq, nkv = heads[:2]
+    c = make_layer(40, *heads, 64, seed=10)
+    c["slots"] = c["index_slots"] = torch.arange(40, device="cuda")
+    clean = run(c, *heads, 64, True, torch.bfloat16)
+    x = c["qkv"].view(40, -1, D)
+    x[3, 5, 7] = x[9, nq + 1, 7] = x[17, nq + nkv + 2, 40] = float("nan")
+    x[25, nq + 2 * nkv, 99] = x[33, -1, 0] = float("nan")
+    got = run(c, *heads, 64, True, torch.bfloat16)
+    q, iq = (got[k].view(40, -1, D) for k in ("q", "index q"))
+    assert q[3, 5].isnan().all() and iq[25, 0].isnan().all()
+    data, plane = nkv * PAGE * (D // 2), nkv * PAGE * (D // 16)
+    pool, index = got["K / V pool"][0], got["index pool"][0]
+    ks, vs = (
+        pool[2 * data + i * plane :][:plane].view(nkv, PAGE, D // 16) for i in (0, 1)
+    )
+    iks = index[PAGE * 64 :][: PAGE * 8].view(PAGE, 8)
+    nan = [(s & 0x7F) == 0x7F for s in (ks[1, 9], vs[2, 17], iks[33])]
+    assert nan[0].all() and nan[2].all()
+    assert nan[1].tolist() == [i == 40 // 16 for i in range(8)]
+    # what is left once these heads' bytes are put back is what it was
+    q[3, 5], iq[25, 0] = (
+        clean[k].view(40, -1, D)[i] for k, i in (("q", (3, 5)), ("index q", (25, 0)))
+    )
+    was_pool, was_index = clean["K / V pool"][0], clean["index pool"][0]
+    for at, width in (
+        ((PAGE + 9) * 64, 64),
+        (2 * data + (PAGE + 9) * 8, 8),
+        (data + (2 * PAGE + 17) * 64, 64),
+        (2 * data + plane + (2 * PAGE + 17) * 8, 8),
+    ):
+        pool[at : at + width] = was_pool[at : at + width]
+    for at, width in ((33 * 64, 64), (PAGE * 64 + 33 * 8, 8)):
+        index[at : at + width] = was_index[at : at + width]
+    for name, t in clean.items():
         assert torch.equal(got[name].view(torch.uint8), t.view(torch.uint8)), name
 
 
