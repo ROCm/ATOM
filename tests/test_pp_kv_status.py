@@ -622,7 +622,10 @@ def test_a_pp_engine_core_takes_the_push_choice_from_its_config(
             {"kv_connector": connector, "kv_role": "kv_both"} if connector else {}
         ),
         parallel_config=SimpleNamespace(
-            pipeline_parallel_rank=0, pp_meta_addrs=[], pp_token_addr=""
+            pipeline_parallel_rank=0,
+            data_parallel_rank=0,
+            pp_meta_addrs=[],
+            pp_token_addr="",
         ),
     )
     head = PPEngineCoreProc(config, "in", "out")
