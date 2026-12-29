@@ -1082,8 +1082,8 @@ purge_lmcache_disk() {
 # round-trip a probe chunk) while they build their engines and never retry,
 # and stop after them. A Store lives as long as this shell, which starts each
 # worker once and restarts none: the Store and its objects end with the job,
-# so one a worker marked tainted (a put it gave up on may still write the
-# owners' memory) is never loaded from again.
+# so one a worker marked tainted (a put that failed without its transfer proven
+# over may still write the owners' memory) is never loaded from again.
 mooncake_store_pids=()
 mooncake_store_logs=()
 mooncake_store_names=()
