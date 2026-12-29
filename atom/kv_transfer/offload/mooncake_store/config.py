@@ -311,6 +311,12 @@ def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> 
         chunk_setting="mooncake_store.chunk_tokens",
     )
     if cfg.worker_metrics_port_base is not None:
+        if config.prefill_context_parallel_size != 1:
+            raise ValueError(
+                "mooncake_store.worker_metrics_port_base does not support "
+                "--prefill-context-parallel-size > 1: its workers share a Store "
+                "rank, so they would ask for one port"
+            )
         workers = (
             config.parallel_config.data_parallel_size
             * config.pipeline_parallel_size

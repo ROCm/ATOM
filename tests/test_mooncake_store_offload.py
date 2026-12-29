@@ -4759,6 +4759,13 @@ def test_a_metrics_port_base_that_is_no_port_is_refused(base):
         parse_mooncake_store_config(_extra(worker_metrics_port_base=base))
 
 
+def test_a_metrics_port_base_is_refused_under_pcp(cluster):
+    config = _config(extra=_extra(worker_metrics_port_base=19300))
+    config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="does not support --prefill-context"):
+        MooncakeStoreOffloadConnector(config)
+
+
 @pytest.mark.parametrize("dp,pp,tp", [(2, 1, 1), (1, 2, 1), (1, 1, 2)])
 def test_a_metrics_port_past_the_last_is_refused_at_startup(cluster, dp, pp, tp):
     config = _config(extra=_extra(worker_metrics_port_base=65535), pp=pp, tp=tp)
