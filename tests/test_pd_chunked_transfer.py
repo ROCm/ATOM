@@ -32,6 +32,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVTransferTensors,
     PageRegion,
 )
+from atom.model_engine.request import server_abort
 
 
 @pytest.fixture(autouse=True)
@@ -2051,7 +2052,8 @@ def test_d_transfer_failure_waits_for_write_hold_before_abort(
 
     now[0] += 2
     d._update_from_kv_xfer_finished(worker.get_finished())
-    assert seq.leave_reason == "aborted"
+    # The client that left is told nothing; one that waits is told the server failed.
+    assert (server_abort(seq.leave_reason) is None) == cancelled
     assert not seq.block_table and d.block_manager.kv.num_free == 3
     deallocate.assert_called_once_with(seq)
     assert not d.waiting and not d.running and not d.deferred_free_blocks
@@ -2430,7 +2432,7 @@ def test_ready_but_capacity_blocked_timeout_preserves_decode_write_safety(
     assert not ds.block_table and d.block_manager.kv.num_free == 3
     if admission:
         assert not d.pd_admission.pending
-    assert ds.leave_reason == "aborted"
+    assert (server_abort(ds.leave_reason) is None) == cancel_decode
     batch, scheduled = d.schedule()
     assert not scheduled and batch.total_seqs_num_prefill == 0
     assert not d.waiting and not d.running and not d.deferred_free_blocks

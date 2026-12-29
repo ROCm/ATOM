@@ -27,6 +27,7 @@ from atom.model_engine.prefill_delayer import (
     PrefillDelayer,
     PrefillProbe,
 )
+from atom.model_engine.request import server_abort
 from atom.model_engine.scheduler import (
     ScheduledBatch,
     ScheduledBatchOutput,
@@ -564,7 +565,7 @@ class TestSchedule:
         sched._count_inflight_load(seq)
         return sched, seq, free_before
 
-    def test_a_failed_pd_receive_aborts_the_request(self, seq_factory):
+    def test_a_failed_pd_receive_ends_the_request_as_an_error(self, seq_factory):
         """The decode does not prefill it, so its blocks go back at once."""
         sched, seq, free_before = self._parked_pd_receive(seq_factory, 1)
         sched.running.append(SimpleNamespace(id=-1))  # no free seq slot
@@ -574,7 +575,7 @@ class TestSchedule:
         )
 
         assert seq.status == SequenceStatus.FINISHED
-        assert seq.leave_reason == "aborted"
+        assert server_abort(seq.leave_reason)
         assert sched.take_rejected() == [seq]
         assert seq not in sched.waiting
         assert sched.failed_recving_kv_req_ids == []
@@ -590,6 +591,7 @@ class TestSchedule:
 
         sched._update_from_kv_xfer_finished(KVConnectorOutput(failed_recving={seq.id}))
 
+        assert seq.leave_reason == "aborted"  # nobody is left to answer
         assert sched.take_rejected() == [seq]
         assert sched._num_parked_remote_kv == 0
         assert sched.block_manager.pool_occupancy()["free"] == free_before

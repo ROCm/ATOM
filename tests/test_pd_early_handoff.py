@@ -33,6 +33,7 @@ from test_pd_chunked_transfer import (
 from wait_helpers import WAIT_S, until
 
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.model_engine.request import server_abort
 
 TRANSFER = "early-xfer"
 
@@ -1392,7 +1393,7 @@ def test_p_stall_past_the_lookup_timeout_releases_the_early_source(
     assert not pw._chunked_prefills and not pw._chunked_local_ids
     # D gives up on the receive and frees its reservation.
     d._update_from_kv_xfer_finished(dw.get_finished())
-    assert ds.leave_reason == "aborted"
+    assert server_abort(ds.leave_reason)
     assert d.block_manager.kv.num_free == d_free
 
     # The rank is not wedged: the next early request allocates (its state
