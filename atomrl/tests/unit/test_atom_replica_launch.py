@@ -202,6 +202,7 @@ def test_replicas_synced_over_rdma_from_another_host_keep_userptr_memory(
         group, "test", {}, rdma_trainer=None if trainer is None else sender
     )
     monkeypatch.setattr(mgr, "_get_true_vocab_size", lambda: None)
+    monkeypatch.setattr(mgr, "_gdn_state_overrides", dict)
 
     mgr.create()
 
