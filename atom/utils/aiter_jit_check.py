@@ -12,8 +12,8 @@ older than its sources (the files its build lists, and the headers beside them):
 than the last commit that touched them in the AITER git checkout, or, for a source
 with uncommitted changes, than that file's mtime. Read-only: nothing is rebuilt,
 moved or changed. An AITER without a git checkout (installed in an image) is not
-checked. Listing the modules' sources and two git calls for all of them share a time
-budget; what it leaves unchecked is counted in the closing log line.
+checked. Listing the modules' sources and the three git calls for all of them share a
+time budget; what it leaves unchecked is counted in the closing log line.
 """
 
 import datetime
@@ -26,7 +26,7 @@ import time
 logger = logging.getLogger("atom")
 
 _HEADERS = (".h", ".hpp", ".cuh", ".inc")
-BUDGET_S = 10.0  # the whole check, both git calls included
+BUDGET_S = 10.0  # the listing and the three git calls
 
 
 def _git(root, args, deadline):
@@ -50,8 +50,8 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
     newest time) of every ``module_*.so`` in `jit_dir` older than its sources in the
     git checkout `root` -- a source's time is its last commit's, or its mtime where it
     has uncommitted changes; `checked` how many of the `total` modules were compared.
-    `srcs_of(name)`: the module's source paths, None if unknown. Everything, the
-    listing included, stops at `budget` seconds."""
+    `srcs_of(name)`: the module's source paths, None if unknown. The listing and the
+    git calls stop at `budget` seconds; comparing their output does not."""
     deadline = time.monotonic() + budget
     sos = sorted(glob.glob(os.path.join(jit_dir, "module_*.so")))
     modules = {}  # name -> (.so path, its sources and the headers beside them)

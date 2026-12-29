@@ -10,6 +10,7 @@ skips the check quietly."""
 import logging
 import os
 import subprocess
+import sys
 import types
 
 from atom.utils.aiter_jit_check import check_aiter_jit
@@ -107,3 +108,41 @@ def test_a_config_without_pipeline_or_local_rank_fields_skips_quietly(caplog):
         assert [(r.levelno, r.getMessage()[:26]) for r in caplog.records] == [
             (logging.DEBUG, "AITER JIT check skipped: A")
         ]
+
+
+def test_only_a_machines_first_device_warns(tmp_path, monkeypatch, caplog):
+    # a stand-in AITER: a git checkout holding aiter/jit's build config and one source
+    root, jit = tmp_path / "aiter", tmp_path / "jit"
+    (root / "aiter" / "jit").mkdir(parents=True)
+    jit.mkdir()
+    (root / "aiter" / "jit" / "optCompilerConfig.json").write_text('{"module_old": {}}')
+    src = root / "op.cu"
+    src.write_text("a")
+    _git(root, "init", "-q")
+    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
+    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "op")
+    for name in ("module_old", "module_other"):  # module_other: not in the config
+        so = jit / f"{name}.so"
+        so.write_text("")
+        os.utime(so, (999_999_000, 999_999_000))
+    core = types.SimpleNamespace(
+        __file__=str(root / "aiter" / "jit" / "core.py"),
+        get_user_jit_dir=lambda: str(jit),
+        get_args_of_build=lambda name: {"srcs": [str(src)]},
+    )
+    monkeypatch.setitem(sys.modules, "aiter.jit", types.SimpleNamespace(core=core))
+    config = types.SimpleNamespace(
+        pipeline_parallel_size=1,
+        tp_world_size=2,
+        pcp_group_size=1,
+        tp_rank_start=0,
+        parallel_config=types.SimpleNamespace(
+            data_parallel_rank_local=0, pipeline_parallel_rank=0
+        ),
+    )
+    with caplog.at_level(logging.DEBUG, logger="atom"):
+        assert check_aiter_jit(config, 1) == []
+        assert caplog.records == []
+        assert check_aiter_jit(config, 0) == ["module_old"]
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warned) == 1 and "module_old" in warned[0]
