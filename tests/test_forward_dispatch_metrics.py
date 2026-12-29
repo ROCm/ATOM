@@ -198,6 +198,7 @@ def _run_model(
     dummy=False,
     scheduled_bs=2,
     served=False,
+    ran_eagerly=False,
 ):
     """Drive the real `ModelRunner.run_model` on the CPU; returns the recorder."""
     fc = modules.forward_context
@@ -235,9 +236,10 @@ def _run_model(
     runner.config = types.SimpleNamespace(prefill_context_parallel_size=1)
     runner._detailed_label_suffix = lambda batch: ""
     runner._tr_hybrid_active = lambda: tr_hybrid
+    runner._dispatch_tr_hybrid = tr_hybrid
     runner._dynamic_chunking = mock.Mock()
     runner.model = lambda ids, pos: torch.zeros(ids.shape[0], 1)
-    runner.req_graph = mock.Mock()
+    runner.req_graph = mock.Mock(ran_eagerly=ran_eagerly)
     runner._padded_inputs = lambda mode: (
         torch.arange(scheduled_bs),
         torch.arange(scheduled_bs),
@@ -257,16 +259,17 @@ def _run_model(
 
 
 @pytest.mark.parametrize(
-    "tr_hybrid,use_cudagraph,token_graph,replayed",
+    "tr_hybrid,use_cudagraph,token_graph,ran_eagerly,replayed",
     [
-        (False, True, False, True),  # request graph replay
-        (False, False, False, False),  # eager decode
-        (True, True, True, True),  # token bucket replay
-        (True, True, False, False),  # ladder decode, token bucket skipped
+        (False, True, False, False, True),  # request graph replay
+        (False, True, False, True, False),  # request graph ran it eagerly
+        (False, False, False, False, False),  # eager decode
+        (True, True, True, False, True),  # token bucket replay
+        (True, True, False, False, False),  # ladder decode, token bucket skipped
     ],
 )
 def test_run_model_counts_one_real_target_forward_as_it_ran(
-    modules, monkeypatch, tr_hybrid, use_cudagraph, token_graph, replayed
+    modules, monkeypatch, tr_hybrid, use_cudagraph, token_graph, ran_eagerly, replayed
 ):
     runner = _run_model(
         modules,
@@ -274,6 +277,7 @@ def test_run_model_counts_one_real_target_forward_as_it_ran(
         tr_hybrid=tr_hybrid,
         use_cudagraph=use_cudagraph,
         token_graph=token_graph,
+        ran_eagerly=ran_eagerly,
     )
     runner.dispatch_metrics.record.assert_called_once_with("target", False, replayed)
 
@@ -395,9 +399,152 @@ def test_a_hidden_state_extraction_prefill_is_counted(
     runner._aux_layer_ids = []
     runner.gpu_forward_metrics = None
     runner.dispatch_metrics = mock.Mock()
-    runner._tr_hybrid_active = lambda: False
     runner.model = lambda ids, pos, **kw: torch.zeros(ids.shape[0], 1)
     cls.run_model(
         runner, torch.arange(tokens), types.SimpleNamespace(is_dummy_run=False)
     )
     runner.dispatch_metrics.record.assert_called_once_with("target", True, replayed)
+
+
+@pytest.mark.parametrize("use_graph", [True, False])
+def test_a_request_graph_reports_a_step_it_ran_eagerly(monkeypatch, use_graph):
+    """A request graph whose live layout has no recording of its own runs the
+    step eagerly: it says so, and `run_model` counts that step as eager."""
+    with atom_without_aiter() as load:
+        engine_module = load("atom.models.deepseek_v4.mono.engine")
+    rows = torch.ones(2, 1)
+    engine = mock.Mock(selected=True, cache_generation=0)
+    engine.prepare_step.return_value = (None, None, (2, 1), use_graph)
+    engine.session.forward.return_value = rows
+    engine.session.graph_replays = 0
+    engine.owner.forward_vars = {"outputs": torch.zeros(2, 1)}
+    engine.owner._padded_inputs.return_value = (None, None)
+    monkeypatch.setattr(engine_module, "get_forward_context", mock.Mock())
+    graph = object.__new__(engine_module.V4MonoReqGraph)
+    graph.engine, graph.cache_generation = engine, 0
+    engine.owner.req_graph = graph
+    replay = mock.Mock()
+    monkeypatch.setattr(engine_module.ReqGraph, "replay", replay)
+    graph.replay(key=(2, 1))
+    assert graph.ran_eagerly is not use_graph
+    assert replay.called is use_graph
+
+
+def test_the_constructor_installs_the_recorder_after_warmup(modules, monkeypatch):
+    """Through the real `ModelRunner.__init__`, its model build stubbed: no
+    recorder while the warmup runs, rank 0's recorder once it has run."""
+    from atom.model_engine import model_setup
+    from atom.model_ops.attentions.deepseek_v4_attn import (
+        DeepseekV4AttentionMetadataBuilder as Builder,
+    )
+    from atom.model_ops.fused_moe import sp_mega_moe
+    from atom.utils import debug_helper
+
+    mr = modules.runner
+    monkeypatch.setenv("ATOM_PP_IPC", "0")
+    monkeypatch.delenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", raising=False)
+
+    def builder(runner=None, *, model_runner=None):
+        obj = Builder.__new__(Builder)
+        obj.model_runner = model_runner
+        return obj
+
+    cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(
+            model_type="deepseek_v4", architectures=["test"]
+        ),
+        kv_cache_block_size=4,
+        kv_cache_dtype="bf16",
+        enforce_eager=True,
+        tensor_parallel_size=1,
+        tp_world_size=1,
+        torch_dtype=torch.bfloat16,
+        parallel_config=types.SimpleNamespace(
+            data_parallel_rank_local=0,
+            data_parallel_size=1,
+            data_parallel_rank=0,
+            pipeline_parallel_rank=0,
+        ),
+        torch_profiler_dir=None,
+        speculative_config=None,
+        max_num_batched_tokens=8,
+        max_num_seqs=4,
+        max_model_len=16,
+        quant_config=mock.Mock(),
+        enable_tbo=False,
+        enable_dwdp=False,
+        enable_mixed_prefill_decode=False,
+        enable_rapidserve=False,
+        compilation_config=types.SimpleNamespace(level=0, cudagraph_mode=None),
+    )
+    for name, value in {
+        "set_current_atom_config": lambda _: None,
+        "DynamicChunkingWorker": lambda _: None,
+        "attn_family": lambda _: None,
+        "has_mla_indexer": lambda _: False,
+        "get_attn_backend": lambda _: types.SimpleNamespace(
+            get_builder_cls=lambda: builder
+        ),
+        "init_exit_handler": lambda _: None,
+        "tokenIDProcessor": lambda *a: None,
+        "sampler_from_config": lambda _: None,
+        "sp_is_enabled": lambda: False,
+        "mono_decode_installers": {},
+        "initialize_eplb_runtime": lambda _: None,
+        # One per process in a server; a stand-in keeps the global registry
+        # free of a second registration.
+        "ForwardDispatchMetrics": lambda **labels: ("recorder", labels),
+    }.items():
+        monkeypatch.setattr(mr, name, value)
+    monkeypatch.setattr(mr.PPAuxRelay, "build", lambda *a: None)
+    monkeypatch.setattr(model_setup, "support_model_arch_dict", {"test": "test"})
+    monkeypatch.setattr(model_setup, "resolve_obj_by_qualname", lambda _: object)
+    monkeypatch.setattr(sp_mega_moe, "initialize_sp_mega_moe", lambda *a: None)
+    monkeypatch.setattr(debug_helper, "install_block_forward_hooks", lambda _: 0)
+    monkeypatch.setattr(debug_helper, "maybe_dump_weights_and_exit", lambda _: None)
+    monkeypatch.setattr(torch, "set_default_dtype", lambda _: None)
+    monkeypatch.setattr(torch, "set_default_device", lambda _: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "Event", lambda *a: None)
+    warmups = []
+
+    class Runner(mr.ModelRunner):
+        def _setup_device_and_distributed(self, *args):
+            self.device = torch.device("cpu")
+
+        def _build_and_load_model(self, config, model_class, device):
+            return torch.nn.Identity()
+
+        def allocate_forward_vars(self):
+            self.forward_vars = {"mtp_k": 0}
+
+        def _arm_lossless(self, _):
+            pass
+
+        def _state_pool_names(self):
+            return []
+
+        def _refuse_unrelayed_pp_taps(self, _):
+            pass
+
+        def _init_forward_vars_ring(self):
+            self._fv_ring = [self.forward_vars]
+            self._fv_idx = 0
+
+        def _init_h2d_publication(self):
+            self.h2d_groups = {}
+            self.h2d_owner = object()
+
+        def _diag_point(self, _):
+            pass
+
+        def _maybe_warmup(self):
+            warmups.append(self.dispatch_metrics)
+
+    runner = Runner(0, cfg)
+    assert warmups == [None]
+    assert runner.dispatch_metrics == (
+        "recorder",
+        {"dp_rank": 0, "pp_rank": 0, "engine_role": "default"},
+    )
+    assert runner._dispatch_tr_hybrid is False

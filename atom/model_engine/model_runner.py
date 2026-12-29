@@ -1067,6 +1067,8 @@ class ModelRunner:
     spec_status_deferred = False
     # Set after the initialization warmup (`__init__`); None until then.
     dispatch_metrics: ForwardDispatchMetrics | None = None
+    # `_tr_hybrid_active()`, decided once with `dispatch_metrics`.
+    _dispatch_tr_hybrid = False
     # ``StepOverrideModel`` state bound once at init; class defaults keep a runner built without ``__init__`` (tests)
     # safe: no step override, no step preparation hook, no served step, no output settle.
     _step_override = None
@@ -1391,6 +1393,7 @@ class ModelRunner:
                 engine_role=_engine_role(config),
             )
         self.dispatch_metrics = _dispatch_metrics(config, self.rank)
+        self._dispatch_tr_hybrid = self._tr_hybrid_active()
 
     def _init_dp_argmax_head(self):
         """Under `ATOM_DP_LM_HEAD_MODE=argmax`, check for the model's one
@@ -4029,8 +4032,9 @@ class ModelRunner:
                 return None
 
         # After the override: a step it served ran neither path, so it is
-        # left out.
-        self._record_target_dispatch(batch)
+        # left out. A request-graph replay is counted after it, as it ran.
+        if not forward_mode.use_cudagraph or self._dispatch_tr_hybrid:
+            self._record_target_dispatch(batch)
 
         if not forward_mode.use_cudagraph:
             # prefill, or a decode no request graph serves (enforce_eager / DP
@@ -4199,17 +4203,23 @@ class ModelRunner:
                         running_bs, forward_context.attn_metadata.max_seqlen_q
                     )
                 )
+                self._record_target_dispatch(
+                    batch, ran_eagerly=self.req_graph.ran_eagerly
+                )
                 # Drafter aux buffers (if any) refresh on replay: their in-place
                 # copy ops were captured into the graph.
                 hidden_states = self.forward_vars["outputs"][:running_tokens]
 
         return hidden_states
 
-    def _record_target_dispatch(self, batch, unpadded: bool = False) -> None:
+    def _record_target_dispatch(
+        self, batch, unpadded: bool = False, ran_eagerly: bool = False
+    ) -> None:
         """Count a real target forward of the current step in
         `dispatch_metrics` (TP rank 0). `unpadded`: the caller runs the
         scheduled tokens without padding them to the step's token bucket, so
-        a padded bucket's recording cannot replay."""
+        a padded bucket's recording cannot replay. `ran_eagerly`: the request
+        graph ran this step eagerly instead (`ReqGraph.ran_eagerly`)."""
         dispatch_metrics = self.dispatch_metrics
         if dispatch_metrics is None or batch is None or batch.is_dummy_run:
             return
@@ -4219,7 +4229,8 @@ class ModelRunner:
             dispatch_metrics.record(
                 "target",
                 context.is_prefill,
-                mode.replays_graph(self._tr_hybrid_active())
+                mode.replays_graph(self._dispatch_tr_hybrid)
+                and not ran_eagerly
                 and not (unpadded and mode.running_tokens > mode.scheduled_tokens),
             )
 

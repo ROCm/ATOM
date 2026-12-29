@@ -74,6 +74,7 @@ class V4MonoReqGraph(ReqGraph):
 
     def replay(self, args=(), kwargs=None, key=None, phase=None):
         engine, runner = self.engine, self.engine.owner
+        self.ran_eagerly = False
         try:
             if (
                 self.cache_generation != engine.cache_generation
@@ -92,6 +93,7 @@ class V4MonoReqGraph(ReqGraph):
                 output = super().replay(args, kwargs, request_bucket(*chosen), phase)
                 engine.session.graph_replays += 1
                 return output
+            self.ran_eagerly = True
             output = engine.session.forward(ids, positions)
             engine.model_forwarded()
             runner.forward_vars["outputs"][: output.shape[0]].copy_(output)

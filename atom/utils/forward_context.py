@@ -203,11 +203,15 @@ class ForwardMode:
     pcp_groups: "tuple[PcpBalGroup, ...] | None" = None
 
     def replays_graph(self, tr_hybrid: bool) -> bool:
-        """Whether the target forward replays a recording: the token-graph
-        bucket the step pads to (its attention may run eagerly inside it), or,
-        outside TR_HYBRID, a request graph. Under TR_HYBRID no request graph is
-        recorded, so a ladder decode whose token bucket was skipped runs eagerly
-        (`ModelRunner.run_model`)."""
+        """Whether the target forward is set to replay a recording: the
+        token-graph bucket the step pads to (eager regions may run inside
+        it), or, outside TR_HYBRID, a request graph. Under TR_HYBRID a
+        decode replays no request graph, so a ladder decode whose token bucket
+        was skipped runs eagerly (`ModelRunner.run_model`). A prefill is judged
+        by its token-graph bucket alone: a model that replays its own
+        request-bucket recording inside a prefill still counts as eager. A
+        request graph that runs its step eagerly after all reports it
+        (`ReqGraph.ran_eagerly`); the runner counts that step as eager."""
         return self.token_graph or (self.use_cudagraph and not tr_hybrid)
 
     @property
