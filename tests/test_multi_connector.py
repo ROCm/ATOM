@@ -190,6 +190,7 @@ class FakeSchedSub:
             "should_park_for_load_after_alloc",
             "adjust_prefill_chunk_after_alloc",
             "should_park_partial_prefill_for_load",
+            "partial_prefill_load_pending",
             "save_finished",
             "load_failed",
             "process_completions",
