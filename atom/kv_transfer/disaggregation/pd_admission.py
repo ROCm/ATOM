@@ -183,12 +183,9 @@ class DecodeGrowthPass:
         self._held_need: int | None = None
 
     def admits(self, seq, probe, *, needs_remote_load: bool, is_idle: bool) -> bool:
-        """Whether `seq` may be admitted; if so it is a held row from here on.
-        Only a receive can be refused, and not on an idle rank, where waiting
-        would free nothing. `probe`: its fit, None if it holds its blocks and
-        so is a held row already."""
-        if probe is None:
-            return True
+        """Whether `seq` may be admitted, whose fit is `probe`; if so it is a
+        held row from here on. Only a receive can be refused, and not on an
+        idle rank, where waiting would free nothing."""
         reserve = self._reserve
         if self._held_need is None:
             self._held_need = reserve.held_need(self._running)
