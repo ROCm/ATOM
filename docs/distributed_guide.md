@@ -800,9 +800,10 @@ multi-node EP group automatically. Requirements:
 
 ### Status and validation
 
-> **Multi-node DP and wide EP are implemented but have NOT been validated on
-> real multi-node hardware.** The `InterNodeV1` MoRI path and RDMA behavior are
-> unverified. Validate in your cluster before production use.
+> **Multi-node DP has run over two hosts with a dense model only (Qwen3-8B, DP4,
+> RCCL over RDMA). Wide EP is implemented but has NOT been validated on real
+> multi-node hardware**, and nor has the `InterNodeV1` MoRI path. Validate in
+> your cluster before production use.
 
 What *is* verified: single-node behavior is unchanged (global == local, IPC
 sockets, coordinator path), and the rank arithmetic, port planning, routing, and

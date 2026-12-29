@@ -709,6 +709,7 @@ def _v41_atom_config(**overrides):
         ),
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
         "hf_config": SimpleNamespace(
+            architectures=["DeepseekV41ForCausalLM"],
             sliding_window=128,
             index_topk=512,
             candidate_topk_blocks=2048,
@@ -785,7 +786,7 @@ def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypa
 def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
     monkeypatch, changed, keeps
 ):
-    """The engine asks with no deployment set in its process, against the shipped manifest."""
+    """The engine asks through the registry, no deployment set in its process, against the shipped manifest."""
     changed = dict(changed)
     gfx = changed.pop("gfx", "gfx1250")
     monkeypatch.setenv("ATOM_MONO_ENABLE", changed.pop("mono", "1"))
@@ -805,7 +806,7 @@ def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
         ),
     } | changed
     with atom_without_aiter() as load:
-        config = load("atom.models.deepseek_v41.mono.gfx1250.config")
+        registry = load("atom.models.registry")
         deployment = load("atom.mono.runtime.deployment")
         for name, value in (
             ("is_vllm", False),
@@ -817,7 +818,7 @@ def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
         monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: False)
         chip_info = load("aiter.jit.utils.chip_info")
         monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: gfx)
-        assert config.keeps_gtt_over_nodes(_v41_atom_config(**fields)) is keeps
+        assert registry.keeps_gtt_over_nodes(_v41_atom_config(**fields)) is keeps
 
 
 # ---- the rollout sync through V4.1's routing wrapper
