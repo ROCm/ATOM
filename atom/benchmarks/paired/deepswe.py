@@ -3,14 +3,50 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Drive trusted local DeepSWE tasks through Pier's isolated trial lifecycle."""
 
+import asyncio
 import hashlib
 import json
 import random
 import shlex
+from time import monotonic
 
 from .client import digest
 
 OUTPUT_LIMIT = 16_000
+COMMAND_SECONDS = 60
+
+# GNU timeout creates a process group. Its deadline kills the whole group,
+# including timeout itself. Send the command's own exit code as a trailer so
+# even a normal exit 137 is distinguishable from the watchdog firing.
+_SHELL = r"""
+timeout --signal=KILL "$1" bash -c '
+    bash -c "$1" 2>&1 | { head -c "$2"; cat >/dev/null; }
+    printf "\n%d" "${PIPESTATUS[0]}"
+' paired "$2" "$3" &
+group=$!
+wait "$group" 2>/dev/null
+status=$?
+
+# Stop any remaining writers before returning. Orphaned zombies cannot write
+# and may linger in containers without a reaping init process.
+if kill -0 -- "-$group" 2>/dev/null; then
+    kill -KILL -- "-$group" 2>/dev/null || true
+    set -o pipefail
+    for attempt in {1..20}; do
+        if ps -eo pgid=,state= | awk -v g="$group" '
+            $1 == g && $2 != "Z" { live = 1 }
+            END { exit live }
+        '; then break; fi
+        if [ "$attempt" = 20 ]; then exit 1; fi
+        sleep 0.05
+    done
+fi
+case "$status" in
+    0) ;;
+    137) printf '\ntimeout' ;;
+    *) exit 1 ;;
+esac
+"""
 
 
 def cases(root, seed):
@@ -38,30 +74,41 @@ def cases(root, seed):
             for p in folder.rglob("*")
             if p.is_file()
         }
-        yield folder.name, digest(files), folder
+        yield folder.name, digest(files), (folder, config["agent"].get("timeout_sec"))
 
 
-async def run_command(environment, command):
+async def run_command(environment, command, deadline=None):
     """Return the shell tool response and whether the command timed out."""
-    timeout_sec = 60
-    # Pier buffers all output on the host. Limit the combined stream in the
-    # container, draining the rest so SIGPIPE cannot interrupt a long command.
-    script = (
-        f"bash -c {shlex.quote(command)} 2>&1 | "
-        f"{{ head -c {OUTPUT_LIMIT}; cat >/dev/null; }}\n"
-        'exit "${PIPESTATUS[0]}"'
+    seconds = COMMAND_SECONDS
+    if deadline is not None:
+        seconds = min(seconds, deadline - monotonic())
+        if seconds <= 0:
+            # A zero duration disables GNU timeout. Never start an expired call.
+            return "Command timed out.", True
+    script = shlex.join(
+        ["bash", "-c", _SHELL, "paired", str(seconds), command, str(OUTPUT_LIMIT)]
+    )
+    # Pier's own timeout only terminates the Compose client. Never continue
+    # after losing that transport without confirmation from the container.
+    job = asyncio.create_task(
+        environment.exec(script, timeout_sec=COMMAND_SECONDS + 15)
     )
     try:
-        result = await environment.exec(script, timeout_sec=timeout_sec)
-    except (TimeoutError, RuntimeError) as exc:
-        # Pier 0.3.1's Docker backend wraps the timeout in a RuntimeError.
-        # Other backend failures must still abort the trial.
-        timeout_message = f"Command timed out after {timeout_sec} seconds"
-        if isinstance(exc, RuntimeError) and str(exc) != timeout_message:
-            raise
+        result = await asyncio.shield(job)
+    except asyncio.CancelledError:
+        # Do not let Pier collect the patch while a command can still write.
+        _command_result(await job)
+        raise
+    return _command_result(result)
+
+
+def _command_result(result):
+    output, sep, status = (result.stdout or "").rpartition("\n")
+    if result.return_code or not sep or not (status.isdecimal() or status == "timeout"):
+        raise RuntimeError("could not confirm container command completion")
+    if status == "timeout":
         return "Command timed out.", True
-    output = f"Exit {result.return_code}\n{result.stdout or ''}\n{result.stderr or ''}"
-    return output[:OUTPUT_LIMIT], False
+    return f"Exit {status}\n{output}"[:OUTPUT_LIMIT], False
 
 
 def scores(rewards):
@@ -130,7 +177,7 @@ def collect(result, folder):
     return row
 
 
-async def evaluate(chat, path, turns, compact_at, trials):
+async def evaluate(chat, payload, turns, compact_at, trials):
     from pier.models.trial.config import (
         AgentConfig,
         EnvironmentConfig,
@@ -139,6 +186,7 @@ async def evaluate(chat, path, turns, compact_at, trials):
     )
     from pier.trial.trial import Trial
 
+    path, task_timeout = payload
     config = TrialConfig(
         task=TaskConfig(path=path),
         trials_dir=trials,
@@ -150,6 +198,7 @@ async def evaluate(chat, path, turns, compact_at, trials):
                 "endpoint": chat.url,
                 "options": chat.options,
                 "request_timeout": chat.timeout,
+                "task_timeout": task_timeout,
                 "turns": turns,
                 "compact_at": compact_at,
             },

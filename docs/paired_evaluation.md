@@ -104,8 +104,11 @@ Use a trusted [DeepSWE checkout](https://github.com/datacurve-ai/deep-swe)
 and a dedicated Linux Docker host with Compose and Python 3.12 or newer.
 Install `datacurve-pier==0.3.1` in its own environment. The controller uses a
 small chat agent with one shell tool. Model commands run through Pier inside
-the task environment. The container returns at most 16,000 bytes of combined
-stdout and stderr per command and preserves its exit status. The `calls`
+the task environment. Linux images need Bash, GNU coreutils, `ps` and `awk`.
+Each command gets up to 60 seconds or the remaining task budget, whichever is
+shorter. The container stops the process group on timeout. A transport failure
+or unconfirmed cleanup aborts the trial. Each command returns its exit status
+and at most 16,000 bytes of combined stdout and stderr. The `calls`
 counter includes all valid calls issued in a batch, even if the task expires
 during execution. Only use reviewed tasks and images. The adapter
 requires network-disabled agent and verifier configurations, separate

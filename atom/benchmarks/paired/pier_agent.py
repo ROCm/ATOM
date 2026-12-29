@@ -4,6 +4,7 @@
 """Controller-side Pier agent. No model commands run on the controller."""
 
 from json import loads
+from time import monotonic
 
 from pier.agents.base import BaseAgent
 
@@ -35,10 +36,19 @@ class PairedAgent(BaseAgent):
         return "1"
 
     def __init__(
-        self, *args, endpoint, options, request_timeout, turns, compact_at, **kwargs
+        self,
+        *args,
+        endpoint,
+        options,
+        request_timeout,
+        task_timeout,
+        turns,
+        compact_at,
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.chat = Chat(endpoint, self.model_name, options, request_timeout)
+        self.task_timeout = task_timeout
         self.turns = turns
         self.compact_at = compact_at
 
@@ -46,6 +56,9 @@ class PairedAgent(BaseAgent):
         pass
 
     async def run(self, instruction, environment, context):
+        deadline = (
+            monotonic() + self.task_timeout if self.task_timeout is not None else None
+        )
         timeouts = 0
         invalid = 0
 
@@ -63,7 +76,9 @@ class PairedAgent(BaseAgent):
                     invalid += 1
                     output = "Expected a non-empty command string."
                 else:
-                    output, timed_out = await run_command(environment, command)
+                    output, timed_out = await run_command(
+                        environment, command, deadline
+                    )
                     timeouts += int(timed_out)
                 results.append(
                     {

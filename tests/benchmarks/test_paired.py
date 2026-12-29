@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -313,48 +314,106 @@ def test_compaction_never_executes_summary(accepted):
     execute.assert_awaited_once()
 
 
-@pytest.mark.parametrize(
-    "error", [TimeoutError(), RuntimeError("Command timed out after 60 seconds")]
-)
-def test_pier_command_timeout(error):
-    environment = SimpleNamespace(exec=AsyncMock(side_effect=error))
-    output, timed_out = asyncio.run(deepswe.run_command(environment, "pwd"))
-    environment.exec.assert_awaited_once()
-    assert environment.exec.await_args.kwargs == {"timeout_sec": 60}
-    assert timed_out and output == "Command timed out."
+@pytest.fixture
+def shell_environment(tmp_path):
+    if sys.platform != "linux":
+        pytest.skip("Pier uses Bash in Linux containers")
 
-
-@pytest.mark.skipif(
-    sys.platform != "linux", reason="Pier uses Bash in Linux containers"
-)
-def test_pier_limits_output_before_transfer():
-    # Emulate Pier's Bash entry point with a fixed, offline test command.
+    # Emulate Pier's Bash entry point with fixed, offline test commands.
     def run(script, *, timeout_sec):
         result = subprocess.run(
             ["bash", "-c", script],
+            cwd=tmp_path,
             capture_output=True,
             timeout=timeout_sec,
             check=False,
         )
         assert not result.stderr
-        assert len(result.stdout) == 16_000
+        assert len(result.stdout) <= 16_000 + len(b"\ntimeout")
         return SimpleNamespace(
             return_code=result.returncode, stdout=result.stdout.decode(), stderr=None
         )
 
-    environment = SimpleNamespace(exec=AsyncMock(side_effect=run))
+    return SimpleNamespace(exec=AsyncMock(side_effect=run))
+
+
+def test_pier_limits_output_before_transfer(shell_environment):
     command = """echo "it's ok" && printf '%01048576d' 0 >&2 && exit 7"""
-    output, timed_out = asyncio.run(deepswe.run_command(environment, command))
+    output, timed_out = asyncio.run(deepswe.run_command(shell_environment, command))
     assert not timed_out
     assert len(output) == 16_000
     assert output.startswith("Exit 7\nit's ok\n000")
 
 
-def test_pier_command_propagates_backend_errors():
-    error = RuntimeError("Docker unavailable")
+def test_pier_timeout_stops_descendants(shell_environment, tmp_path, monkeypatch):
+    monkeypatch.setattr(deepswe, "COMMAND_SECONDS", 0.5)
+    command = "touch ready; (sleep 1; touch late) >/dev/null 2>&1 & wait"
+    output, timed_out = asyncio.run(deepswe.run_command(shell_environment, command))
+    assert timed_out and output == "Command timed out."
+    assert (tmp_path / "ready").is_file()
+    time.sleep(1)
+    assert not (tmp_path / "late").exists()
+
+
+@pytest.mark.parametrize("status", [124, 137])
+def test_pier_preserves_command_exit_codes(shell_environment, status):
+    output, timed_out = asyncio.run(
+        deepswe.run_command(shell_environment, f"exit {status}")
+    )
+    assert not timed_out
+    assert output == f"Exit {status}\n"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError(),
+        RuntimeError("Command timed out after 75 seconds"),
+        RuntimeError("Docker unavailable"),
+    ],
+)
+def test_pier_command_propagates_backend_errors(error):
     environment = SimpleNamespace(exec=AsyncMock(side_effect=error))
-    with pytest.raises(RuntimeError, match="Docker unavailable"):
+    with pytest.raises(type(error)) as caught:
         asyncio.run(deepswe.run_command(environment, "pwd"))
+    assert caught.value is error
+    assert environment.exec.await_args.kwargs == {"timeout_sec": 75}
+
+
+def test_pier_rejects_unconfirmed_cleanup():
+    result = SimpleNamespace(return_code=1, stdout="\ntimeout")
+    environment = SimpleNamespace(exec=AsyncMock(return_value=result))
+    with pytest.raises(RuntimeError, match="confirm"):
+        asyncio.run(deepswe.run_command(environment, "pwd"))
+
+
+def test_pier_expired_budget_never_starts_a_command():
+    environment = SimpleNamespace(exec=AsyncMock())
+    _, timed_out = asyncio.run(deepswe.run_command(environment, "pwd", deadline=0))
+    assert timed_out
+    environment.exec.assert_not_awaited()
+
+
+def test_pier_cancellation_waits_for_cleanup():
+    async def cancel():
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def execute(script, *, timeout_sec):
+            started.set()
+            await asyncio.sleep(0)
+            cleaned.set()
+            return SimpleNamespace(return_code=0, stdout="\ntimeout")
+
+        environment = SimpleNamespace(exec=execute)
+        job = asyncio.create_task(deepswe.run_command(environment, "pwd"))
+        await started.wait()
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        assert cleaned.is_set()
+
+    asyncio.run(cancel())
 
 
 @pytest.fixture
@@ -371,8 +430,9 @@ def pier_run():
 def test_pier_cancellation_retains_partial_progress(pier_run):
     call = dict(CALL, function={"name": "shell", "arguments": '{"command":"pwd"}'})
     chat = AsyncMock(side_effect=[action([call]), asyncio.CancelledError()])
-    agent = SimpleNamespace(chat=chat, turns=2, compact_at=0)
-    environment = SimpleNamespace(exec=AsyncMock(side_effect=TimeoutError()))
+    agent = SimpleNamespace(chat=chat, turns=2, compact_at=0, task_timeout=120)
+    timeout = SimpleNamespace(return_code=0, stdout="\ntimeout")
+    environment = SimpleNamespace(exec=AsyncMock(return_value=timeout))
     context = SimpleNamespace()
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(pier_run(agent, "task", environment, context))
@@ -386,8 +446,8 @@ def test_pier_cancellation_retains_partial_progress(pier_run):
 def test_pier_counts_calls_when_cancelled_mid_batch(pier_run):
     call = dict(CALL, function={"name": "shell", "arguments": '{"command":"pwd"}'})
     chat = AsyncMock(return_value=action([call, dict(call, id="two")]))
-    agent = SimpleNamespace(chat=chat, turns=1, compact_at=0)
-    done = SimpleNamespace(return_code=0, stdout="ok", stderr=None)
+    agent = SimpleNamespace(chat=chat, turns=1, compact_at=0, task_timeout=None)
+    done = SimpleNamespace(return_code=0, stdout="ok\n0")
     environment = SimpleNamespace(
         exec=AsyncMock(side_effect=[done, asyncio.CancelledError()])
     )
@@ -399,7 +459,9 @@ def test_pier_counts_calls_when_cancelled_mid_batch(pier_run):
 
 
 def test_pier_transport_timeout_is_not_task_expiry(pier_run):
-    agent = SimpleNamespace(chat=Chat("", "test", {}, 1), turns=1, compact_at=0)
+    agent = SimpleNamespace(
+        chat=Chat("", "test", {}, 1), turns=1, compact_at=0, task_timeout=None
+    )
     with (
         patch("atom.benchmarks.paired.client.post", side_effect=TimeoutError()),
         pytest.raises(RuntimeError, match="request timed out"),
@@ -408,7 +470,9 @@ def test_pier_transport_timeout_is_not_task_expiry(pier_run):
 
 
 def test_pier_timeout_before_first_reply(pier_run):
-    agent = SimpleNamespace(chat=Chat("", "test", {}, 1), turns=1, compact_at=0)
+    agent = SimpleNamespace(
+        chat=Chat("", "test", {}, 1), turns=1, compact_at=0, task_timeout=None
+    )
     context = SimpleNamespace()
     with (
         patch(
