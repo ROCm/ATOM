@@ -1657,9 +1657,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # EP combine tail and an MXFP8 next input norm: a MoE layer's combine tail runs
     # in the next layer's input-norm launch (residual add + Gemma RMSNorm + MXFP8,
     # mono/gfx1250/ep_combine_tail.ep_tail_input_norm) instead of two launches.
-    # The residual is the same bytes; the norm's square sum is summed in another
-    # order (rare one-step E4M3 / E8M0 differences). Opt-in for A/B.
+    # With ATOM_MINIMAX_M3_FLY_NORM the same bytes; without it the residual is, and the
+    # norm's square sum is summed in another order (rare one-step E4M3 / E8M0
+    # differences). Opt-in for A/B.
     "ATOM_MINIMAX_M3_EP_TAIL_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_EP_TAIL_NORM"),
+    # The most tokens a rank of a step whose EP combine runs as ATOM's one-launch tail
+    # (mono/gfx1250/ep_combine_tail.py), and with ATOM_MINIMAX_M3_EP_TAIL_NORM inside
+    # the next input norm. Unset: 2048, decode and verify steps. A prefill server sets
+    # its step size (16384).
+    "ATOM_MINIMAX_M3_EP_TAIL_MAX_ROWS": lambda: _optional_int_env(
+        "ATOM_MINIMAX_M3_EP_TAIL_MAX_ROWS", min_value=1
+    ),
     # With ATOM_MINIMAX_M3_EP_TAIL_NORM: the fewest rows of a step whose combine
     # tail is deferred into the next input norm (under DP every rank runs the
     # group's height, so these are the step's rows, not a rank's own requests).

@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """The arithmetic of the two Gemma RMSNorms of a TP 1 MiniMax-M3 layer, operation for operation (gfx1250).
 
-A kernel that takes a norm over (``gemma_norm.py``, and with the end of the MoE in front of it ``gather_norm.py``)
-writes that norm's bytes only where it rounds as the norm does. The order below is the originals'
+A kernel that takes a norm over (``gemma_norm.py``, and with the end of the MoE in front of it ``gather_norm.py`` and
+``ep_tail_norm.py``) writes that norm's bytes only where it rounds as the norm does. The order below is the originals'
 as they compile, not as their sources read. Both split the 6144 columns of a row in chunks of 16, chunk ``c`` on lane
 ``c % 32`` of wave ``c // 32``:
 

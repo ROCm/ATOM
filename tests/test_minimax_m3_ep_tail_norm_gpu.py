@@ -13,7 +13,9 @@ rounding steps (fp32 sum from +0 in k order, bf16, scale, bf16, add, bf16), whic
 * the residual (``out + residual``, the stream the next layer and the DSpark taps read) is byte-exact;
 * the E8M0 scales and E4M3 codes equal the unfused norm's but for the rare row whose reciprocal root rounds
   differently (the square sum is summed in another order): such a byte is at most one step away;
-* rows past the token count are not written; two launches write the same bytes.
+* rows past the token count are not written; two launches write the same bytes;
+* ``exact`` (ATOM_MINIMAX_M3_FLY_NORM, ``kernels/ep_tail_norm.py``): every byte is that of the combine tail followed
+  by the model's own input norm.
 """
 
 import types
@@ -32,6 +34,7 @@ if get_gfx_runtime() != "gfx1250":
     pytest.skip("the EP combine tail kernels are gfx1250's", allow_module_level=True)
 
 from atom.models.minimax_m3.mono.gfx1250 import ep_combine_tail as T
+from atom.models.minimax_m3.mono.gfx1250 import gemma_norm
 
 
 def tp1_gemma_rms_norm_mxfp8(x, res, w, eps):
@@ -77,7 +80,7 @@ def make_case(n, scale, seed):
     return c
 
 
-def unfused(c):
+def unfused(c, norm=None):
     """The combine tail's output, then the TP 1 input norm (production's two launches)."""
     slots = c.comb[: c.n * TOPK, :H].float().view(c.n, TOPK, H)
     acc = torch.zeros(c.n, H, device="cuda")
@@ -87,17 +90,17 @@ def unfused(c):
     if c.scale != 1.0:
         out = (out.float() * c.scale).bfloat16()
     out = (out.float() + c.add.float()).bfloat16()
-    return tp1_gemma_rms_norm_mxfp8(out, c.res, c.w, EPS)
+    return (norm or tp1_gemma_rms_norm_mxfp8)(out, c.res, c.w, EPS)
 
 
-def fused(c):
+def fused(c, exact=False):
     q = torch.full((c.n + PAD, H), 0x7F, dtype=torch.uint8, device="cuda")
     qs = torch.full((c.n + PAD, H // 32), 0x7F, dtype=torch.uint8, device="cuda")
     ro = torch.full((c.n + PAD, H), -3.0, dtype=torch.bfloat16, device="cuda")
     call = T._Call(
         args=c.args, out=None, n=c.n, hidden=H, bound=BOUND, scale=float(c.scale)
     )
-    T._norm_launch(call, c.res, c.w, EPS, q, qs, ro, barrier=False)
+    T._norm_launch(call, c.res, c.w, EPS, q, qs, ro, barrier=False, exact=exact)
     torch.cuda.synchronize()
     return q, qs, ro
 
@@ -142,9 +145,23 @@ def test_fused_matches_the_two_launches(n, scale):
     )
 
 
-def test_zero_rows_launch_writes_nothing():
+@pytest.mark.parametrize("scale", [1.0, 2.5])
+@pytest.mark.parametrize("n", [1, 33, 200, BOUND])
+def test_exact_writes_the_two_launches_bytes(n, scale):
+    """``exact`` (ATOM_MINIMAX_M3_FLY_NORM): the bytes of the combine tail, then ``gemma_norm``'s input norm."""
+    c = make_case(n, scale, seed=n * 7 + int(scale * 2))
+    ref = unfused(c, gemma_norm.minimax_m3_norm_mxfp8)
+    got = fused(c, exact=True)
+    for a, b in zip(got, ref):
+        assert torch.equal(a[:n].view(torch.uint8), b.view(torch.uint8))
+    q, qs, ro = got
+    assert (q[n:] == 0x7F).all() and (qs[n:] == 0x7F).all() and (ro[n:] == -3.0).all()
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_zero_rows_launch_writes_nothing(exact):
     c = make_case(0, 1.0, seed=5)
-    q, qs, ro = fused(c)
+    q, qs, ro = fused(c, exact)
     assert (q == 0x7F).all() and (qs == 0x7F).all() and (ro == -3.0).all()
 
 
@@ -168,4 +185,5 @@ def test_production_builds_compile():
     )
     with compile_only():
         T._plain_launch(call)
-        T._norm_launch(call, c.res, c.w, EPS, q, qs, ro)
+        for exact in (False, True):
+            T._norm_launch(call, c.res, c.w, EPS, q, qs, ro, exact=exact)
