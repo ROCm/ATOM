@@ -2645,14 +2645,16 @@ class MooncakeConnector(KVConnectorBase):
                     consumer_staging_pool_idx,
                 )
 
-            for stage, remote_addr in stage_addrs.items():
-                if stage == 0 and remote_pp_size > 1 and not meta.chunked_transfer:
-                    # stage-0 owns the block manager; it must not reuse the shared
-                    # page table until all stages finished writing (see
-                    # _record_release / _record_write_done).
-                    releases = self._releases(meta)
+            if not meta.chunked_transfer:
+                # stage-0 owns the block manager; it must not reuse the shared
+                # page table until all stages finished writing (see
+                # _record_release / _record_write_done). Without PP the rank
+                # that writes to this one is done with its last write.
+                releases = self._releases(meta)[remote_pp_size == 1 :]
+                if releases:
                     with self._completion_lock:
                         self._release_targets[req_id] = releases
+            for stage, remote_addr in stage_addrs.items():
                 write_requests.append(
                     (
                         remote_addr,
@@ -2679,10 +2681,10 @@ class MooncakeConnector(KVConnectorBase):
             self._enqueue_write_requests(write_requests, self._record_write_fence())
 
     def _releases(self, meta: ReqMeta) -> list[tuple[str, bytes]]:
-        """This rank's releases of a PP prefill's source, as (address, message):
-        to the stage-0 rank that serves it, and to those a narrower decode
-        leaves with no decode rank. Each says how many decode ranks release to
-        that stage-0 rank."""
+        """This rank's releases of a prefill's source, as (address, message): to
+        the stage-0 rank that serves it, and to those a narrower decode leaves
+        with no decode rank. Each says how many decode ranks release to that
+        stage-0 rank."""
         releases = []
         for rank in range(self.tp_rank % meta.tp_size, meta.tp_size, self.tp_size):
             port = meta.remote_handshake_port + _port_offset(
@@ -2706,6 +2708,23 @@ class MooncakeConnector(KVConnectorBase):
                 )
             )
         return releases
+
+    def _on_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
+        """A decode rank's release reached this prefill rank."""
+        if self.pp_size > 1:
+            self._record_release(transfer_id, consumer_tp_size)
+        else:
+            self._send_executor.submit(self._release_unserved, transfer_id)
+
+    def _release_unserved(self, transfer_id: TransferId) -> None:
+        """Without PP: no decode rank asks this rank for KV (`_releases`), so its
+        part of the source is done with now, as another rank's is with its last
+        write. A source that is gone already has nothing left to report."""
+        if self._wait_for_prefill_data(transfer_id) is None:
+            return
+        with self._completion_lock:
+            self._mark_done_sending(transfer_id)
+        self._drop_completed_prefill(transfer_id)
 
     def _record_write_fence(self) -> torch.cuda.Event | None:
         """One request's fence: an event on the runner thread's current
@@ -3111,7 +3130,7 @@ class MooncakeConnector(KVConnectorBase):
 
                     elif msg_type == MSG_RELEASE:
                         data = msgpack.loads(parts[2])
-                        self._record_release(
+                        self._on_release(
                             data["transfer_id"], data.get("consumer_tp_size", 1)
                         )
 
@@ -5175,8 +5194,9 @@ class MooncakeConnector(KVConnectorBase):
     def _send_release(self, req_id: str) -> None:
         """Tell stage-0 this request's KV is fully received from every stage.
 
-        PP-prefill only (``_releases``). stage-0 defers reusing the shared page
-        table until then.
+        stage-0 of a PP prefill defers reusing the shared page table until then.
+        Without PP only the ranks no decode rank asks for KV are told
+        (``_releases``).
         """
         with self._completion_lock:
             releases = self._release_targets.pop(req_id, ())
