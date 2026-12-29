@@ -166,6 +166,29 @@ def test_the_ids_are_those_of_the_bands(server, block, case):
         same_ids(mine, todays, contexts, counts)
 
 
+def test_the_kernels_check_finds_a_better_key_that_is_missing():
+    """Two of three groups of keys are one and the same key, which lies at the cut: with
+    one more of its copies in place of the best key, a row's worst id is still as good
+    as its K-th best."""
+    generator = torch.Generator().manual_seed(1)
+    rows = reference.query_rows(1, generator)
+    kv_cache, kv_scale, tables = reference.key_pages((192,), 64, generator)
+    copies = tables[0, 1:3].long()
+    kv_cache[copies] = kv_cache[copies[0], :, :1].clone()
+    kv_scale[copies] = kv_scale[copies[0], :, :1, ::2].repeat_interleave(2, -1)
+    pages = kv_cache, kv_scale, tables
+    keys = reference.request_keys_of(kv_cache, kv_scale, tables[0], 192, 64)
+    query = reference.query_values(*rows[:2])
+    order = reference.exact_logits(query, rows[2], keys).argsort(descending=True)
+    ids = order[:, :TOPK].int()
+    assert ids[0, 0] < 64 <= ids[0, -1]  # a key of its own, a copy
+    reference.check_ids(rows, pages, ids, (192,), (1,), 64)
+    ids[0, 0] = order[0, TOPK]
+    assert ids[0, 0] >= 64
+    with pytest.raises(AssertionError):
+        reference.check_ids(rows, pages, ids, (192,), (1,), 64)
+
+
 @pytest.mark.parametrize("block", [64, 128])
 def test_a_small_workspace_takes_the_step_in_several_launches(server, block):
     contexts, counts = (300, 129, 520), (40, 33, 100)

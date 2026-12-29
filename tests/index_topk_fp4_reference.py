@@ -68,7 +68,9 @@ def exact_logits(query, weights, keys):
 
 def check_ids(rows, pages, ids, contexts, counts, block):
     """Each row holds as many different keys of its own as there are, up to K, -1 behind
-    them, and none whose exact logit is below the K-th best by more than `CLOSE`."""
+    them, and by their exact logits no key it leaves out is better than one it holds by
+    more than `CLOSE`. (That none it holds is worse than the K-th best would not do: where
+    many keys have that logit, one more of them can take the place of a better key.)"""
     (q, q_scale, weights), (kv_cache, kv_scale, tables) = rows, pages
     topk, device = ids.shape[1], ids.device
     column, first = torch.arange(topk, device=device), 0
@@ -81,7 +83,7 @@ def check_ids(rows, pages, ids, contexts, counts, block):
         )
         ends = torch.arange(context - count, context, device=device) + 1
         seen = torch.arange(context, device=device) < ends[:, None]
-        largest = (logits * seen).abs().amax(1, keepdim=True)
+        largest = (logits * seen).abs().amax(1)
         logits.masked_fill_(~seen, -torch.inf)
         held = column < ends.clamp(max=topk)[:, None]
         mine = ids[span].long()
@@ -89,11 +91,10 @@ def check_ids(rows, pages, ids, contexts, counts, block):
         assert (mine < ends[:, None]).all()
         distinct = torch.where(held, mine, -1 - column).sort(1).values
         assert (distinct[:, 1:] != distinct[:, :-1]).all()
-        best = logits.topk(min(topk, context), 1).values
-        last = ends.clamp(max=best.shape[1])[:, None] - 1
-        picked = logits.gather(1, mine.clamp_min(0))
-        below = torch.where(held, best.gather(1, last) - picked, 0.0)
-        assert (below <= CLOSE * largest).all(), float((below / largest).max())
+        named = mine.clamp_min(0)  # 0 behind a row's ids: it has all its keys
+        worst = logits.gather(1, named).masked_fill_(~held, torch.inf).amin(1)
+        missed = logits.scatter_(1, named, -torch.inf).amax(1) - worst
+        assert (missed <= CLOSE * largest).all(), float((missed / largest).max())
         first += count
 
 

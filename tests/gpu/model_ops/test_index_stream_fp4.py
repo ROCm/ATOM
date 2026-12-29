@@ -83,6 +83,7 @@ class Step:
         starts = torch.tensor([0, *self.rows], **cuda)
         self.starts = starts.cumsum(0).int()
         self.contexts = tuple(contexts)
+        self.lost = []  # keys of the first request that have no logit
 
     def ids(self):
         rows = sum(self.rows)
@@ -97,8 +98,8 @@ class Step:
         return ids, int(fp4.topk_prefill_fp4(*call, **said))
 
     def check(self, ids, tolerance=2e-6):
-        """Every row has as many ids as it can, each once, and none whose logit lies
-        below its K-th best by more than `tolerance` of its largest."""
+        """Every row has as many ids as it can, each once, and no key that it leaves
+        out is better than one of them by more than `tolerance` of its largest logit."""
         first = 0
         for keys, count in zip(self.keys, self.rows):
             for lo in range(first, first + count, 256):
@@ -124,11 +125,26 @@ class Step:
         ordered = ids.sort(dim=1).values
         assert (ordered[:, 1:] > ordered[:, :-1])[ordered[:, 1:] >= 0].all()
         unseen = torch.arange(logits.shape[1], device="cuda") >= ends
+        if span.start < self.rows[0] and self.lost:  # no logit is worse than none
+            logits[:, self.lost] = logits.amin(dim=1, keepdim=True)
         logits = logits.masked_fill(unseen, -torch.inf)
-        best = logits.topk(min(TOPK, logits.shape[1]), dim=1).values.gather(1, want - 1)
-        chosen = logits.gather(1, ids.clamp(min=0)).masked_fill(ids < 0, torch.inf)
-        largest = logits.masked_fill(unseen, 0).abs().amax(dim=1, keepdim=True)
-        assert (chosen >= best - tolerance * largest).all()
+        largest = logits.masked_fill(unseen, 0).abs().amax(dim=1)
+        named = ids.clamp(min=0)  # 0 where a row has no more: it has all its keys
+        worst = logits.gather(1, named).masked_fill(ids < 0, torch.inf).amin(dim=1)
+        missed = logits.scatter(1, named, -torch.inf).amax(dim=1) - worst
+        assert (missed <= tolerance * largest).all(), float((missed / largest).max())
+
+
+def test_the_check_finds_a_better_key_that_is_missing():
+    """Where equal keys lie at the cut, the worst id is as good as the K-th best even if
+    one of them has the place of a better key."""
+    step = Step(128, ((5000, 1),))
+    logits = torch.zeros(1, 5001, dtype=torch.float64, device="cuda")
+    logits[0, 0] = 1
+    ids = torch.arange(TOPK, device="cuda")[None]
+    step.check_rows(ids, logits, slice(0, 1), 2e-6)
+    with pytest.raises(AssertionError):
+        step.check_rows(ids + 1, logits, slice(0, 1), 2e-6)
 
 
 @pytest.mark.parametrize("block", [64, 128])
@@ -163,6 +179,7 @@ def test_a_scale_that_is_none_harms_its_row_or_key_only():
         assert ((ids[row] >= 0) & (ids[row] < end)).all()
         assert len(ids[row].unique()) == TOPK
         step.weights[row], step.query[row] = 0, 0
+    step.lost = [lost]
     step.keys[0][lost] = 0
     step.check(ids)
 
@@ -379,5 +396,6 @@ def test_a_scale_that_is_none_harms_its_decode_row_or_key_only():
     assert ((ids[3] >= 0) & (ids[3] < int(step.row_ends[3]))).all()
     assert len(ids[3].unique()) == TOPK
     step.weights[3], step.query[3] = 0, 0
+    step.lost = [lost]
     step.keys[0][lost] = 0
     step.check()
