@@ -12,6 +12,7 @@ import time
 from collections.abc import Iterable
 from contextlib import nullcontext
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
@@ -19,6 +20,18 @@ import torch.distributed as dist
 from atom.rollout import rdma_protocol
 
 STAGING_MODES = ("none", "cpu", "gpu")
+
+# One isolated stream per persistent weight group, not one new HIP queue per
+# publication. The group owns the lifetime; sends on a group are serialized.
+_SEND_STREAMS = WeakKeyDictionary()
+
+
+def _send_stream(group, device):
+    stream = _SEND_STREAMS.get(group)
+    if stream is None or stream.device != device:
+        stream = torch.cuda.Stream(device=device)
+        _SEND_STREAMS[group] = stream
+    return stream
 
 
 def _tensor_nbytes(tensor: torch.Tensor) -> int:
@@ -148,7 +161,7 @@ def send_weight_stream(
 
     # Queue the previous bucket on a dedicated stream while the producer
     # packs the next one. Bound live wire buffers to two submissions.
-    comm = torch.cuda.Stream(device=device) if publication is not None else None
+    comm = _send_stream(group, device) if publication is not None else None
     inflight = []
 
     def flush() -> None:

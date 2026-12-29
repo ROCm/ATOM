@@ -1564,6 +1564,7 @@ class AtomActorWorker(BaseWorker):
         fp8_quantize: bool = False,
         integrity_check: bool = False,
         codec: str = "full",
+        direct_sparse: bool = False,
         acknowledged_version: int | None = None,
     ) -> dict[str, Any]:
         """Collect Megatron HF tensors on all ranks; rank zero broadcasts them.
@@ -1589,11 +1590,12 @@ class AtomActorWorker(BaseWorker):
         return self._broadcast_weights_rdma(
             params, version, bucket_size_mb, fp8_quantize, integrity_check,
             codec=codec, acknowledged_version=acknowledged_version,
+            direct_sparse=direct_sparse,
         )
 
     def _broadcast_weights_rdma(
         self, params, version, bucket_size_mb, fp8_quantize, integrity_check,
-        *, codec="full", acknowledged_version=None
+        *, codec="full", acknowledged_version=None, direct_sparse=False
     ) -> dict[str, Any]:
 
         group = getattr(self, "_rdma_weight_group", None)
@@ -1645,11 +1647,11 @@ class AtomActorWorker(BaseWorker):
         previous = getattr(self, "_rdma_snapshot", None)
         self._rdma_snapshot = None
         if codec != "full":
-            from atom.rollout.weight_codec import Publication
+            from atom.weight_sync.publication import Publication
 
             if previous is not None and previous.version != acknowledged_version:
                 previous = None
-            publication = Publication(version, previous)
+            publication = Publication(version, previous, direct=direct_sparse)
             options = dict(publication=publication, codec=codec)
         stats = send_weight_stream(
             group,

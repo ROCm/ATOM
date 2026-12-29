@@ -12,7 +12,8 @@ from aiter_stub import stubbed_aiter
 
 with stubbed_aiter():
     from atom.rollout.initial_check import InitialCheck
-    from atom.rollout.weight_codec import Publication, decode, encode
+    from atom.weight_sync.codec import decode, encode
+    from atom.weight_sync.publication import Publication
 
 
 @pytest.mark.parametrize("codec", ["index32", "bitmap", "auto", "gap_delta"])
@@ -44,6 +45,18 @@ def test_gap_delta_escapes_and_wraparound():
     assert torch.equal(decode(mode, wire, old), new)
     with pytest.raises(ValueError, match="escape"):
         decode(mode, wire[:-1], old)
+
+
+@pytest.mark.parametrize("offset,marker", [(4, 255), (5, 128), (4, 64)])
+def test_gap_delta_missing_escape_or_out_of_bounds(offset, marker):
+    old = torch.zeros(128, dtype=torch.uint8)
+    new = old.clone()
+    new[0] = 1
+    mode, data = encode(new, old, "gap_delta")
+    assert mode == "gap_delta" and data.numel() == 6
+    data[offset] = marker
+    with pytest.raises(ValueError):
+        decode(mode, data, old)
 
 
 def test_corrupt_and_stale():

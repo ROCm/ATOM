@@ -1279,6 +1279,7 @@ class RDMAWeightSyncConfig:
     online_staging: str = "gpu"  # gpu | cpu
     # ATOM only. Non-full profiles retain packed BF16 snapshots on each GPU.
     codec: str = "full"  # full | index32 | bitmap | auto | gap_delta
+    direct_sparse: bool = False  # use eligible resident BF16 shards as the baseline
 
 
 @dataclass

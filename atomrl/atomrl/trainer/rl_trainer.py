@@ -2549,11 +2549,15 @@ class RLTrainer:
         options = {}
         acknowledged = getattr(self, "_rdma_ack", None)
         if codec != "full":
-            from atom.rollout.weight_codec import PROFILES
+            from atom.weight_sync.codec import PROFILES
 
             if codec not in PROFILES or not self._ray_use_atom or fp8_sync:
                 raise ValueError("delta codec requires ATOM BF16 RDMA and a known profile")
-            options = dict(codec=codec, acknowledged_version=acknowledged)
+            options = dict(
+                codec=codec,
+                acknowledged_version=acknowledged,
+                direct_sparse=getattr(cfg.rdma, "direct_sparse", False),
+            )
         self._rdma_ack = None
         version = max(int(self.global_step) + 1, (acknowledged or 0) + 1)
         started = time.perf_counter()
@@ -3087,6 +3091,9 @@ class RLTrainer:
         self._ray_vllm_engine = None
         cfg = self.config.weight_sync
         check_initial = getattr(cfg, "check_initial_update", False)
+        if getattr(getattr(cfg, "rdma", None), "direct_sparse", False):
+            if cfg.rdma.codec == "full" or vcfg.enable_sleep_mode:
+                raise ValueError("direct_sparse needs a delta codec and resident weights")
         if check_initial or getattr(getattr(cfg, "rdma", None), "codec", "full") != "full":
             if not (self._ray_use_atom and cfg.enabled and cfg.backend == "rdma"):
                 raise ValueError("initial check and delta codec require ATOM Ray RDMA")

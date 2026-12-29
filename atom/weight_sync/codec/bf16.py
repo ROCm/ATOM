@@ -7,12 +7,9 @@ The caller owns publication/ACK and the transport. No model or rank knowledge
 here. Decode into independent storage: loaders may transform the result in place.
 """
 
-from dataclasses import dataclass, field
-
 import torch
 
 PROFILES = ("index32", "bitmap", "auto", "gap_delta")
-FORMAT = "atom.bf16.v1"
 
 
 def _words(data):
@@ -27,7 +24,7 @@ def _pack_gaps(indices, words, old):
     delta = words[indices] - old[indices]  # modulo 2**16, even across sign
     large_gap = gaps >= 255
     large_delta = (delta < -127) | (delta > 127)
-    count = indices.new_tensor([indices.numel()], dtype=torch.int32)
+    count = indices.new_full((1,), indices.numel(), dtype=torch.int32)
     return torch.cat((
         count.view(torch.uint8),
         gaps.clamp_max(255).byte(),
@@ -37,7 +34,7 @@ def _pack_gaps(indices, words, old):
     ))
 
 
-def _unpack_gaps(data, words):
+def _unpack_gaps(data, n):
     if data.numel() < 6:
         raise ValueError("truncated gap header")
     k = int(data[:4].view(torch.int32).item())
@@ -45,6 +42,13 @@ def _unpack_gaps(data, words):
         raise ValueError("invalid gap count")
     gaps = data[4:4 + k].long()
     delta = data[4 + k:4 + 2 * k].view(torch.int8).short()
+    if data.numel() == 4 + 2 * k:
+        # No escape payload. Avoid two synchronizing nonzero calls, but
+        # still reject missing escape values and out-of-range positions.
+        indices = (gaps + 1).cumsum(0) - 1
+        if ((gaps == 255) | (delta == -128)).any() | (indices[-1] >= n):
+            raise ValueError("missing gap escape or invalid position")
+        return indices, delta
     long_pos = (gaps == 255).nonzero(as_tuple=True)[0]
     wide_pos = (delta == -128).nonzero(as_tuple=True)[0]
     start = 4 + 2 * k
@@ -54,9 +58,9 @@ def _unpack_gaps(data, words):
     gaps[long_pos] = data[start:stop].clone().view(torch.int32).long()
     delta[wide_pos] = data[stop:].clone().view(torch.int16)
     indices = (gaps + 1).cumsum(0) - 1
-    if (gaps < 0).any() or indices[-1] >= words.numel():
+    if (gaps < 0).any() or indices[-1] >= n:
         raise ValueError("invalid gap positions")
-    words[indices] = words[indices] + delta
+    return indices, delta
 
 
 def encode(current, previous, profile):
@@ -98,17 +102,23 @@ def decode(mode, data, previous):
         raise ValueError("missing delta baseline")
     output = previous.clone()
     words = _words(output)
-    n = words.numel()
+    indices, values = decode_sparse(mode, data, words.numel())
+    if indices.numel():
+        words[indices] = words[indices] + values if mode == "gap_delta" else values
+    return output
+
+
+def decode_sparse(mode, data, n):
+    """Sorted checkpoint positions and int16 absolute words or modular deltas."""
     if mode == "skip":
         if data.numel() != 1 or data.item():
             raise ValueError("bad skip token")
-        return output
+        return data.new_empty(0, dtype=torch.long), data.new_empty(0, dtype=torch.int16)
     size = data.numel()
-    if size >= previous.numel():
+    if size >= n * 2:
         raise ValueError("oversize delta")
     if mode == "gap_delta":
-        _unpack_gaps(data, words)
-        return output
+        return _unpack_gaps(data, n)
     if mode == "index32":
         if not size or size % 6:
             raise ValueError("invalid index32 payload")
@@ -129,64 +139,4 @@ def decode(mode, data, previous):
     if size - split != 2 * indices.numel():
         raise ValueError("delta count mismatch")
     # Bitmap length can be odd, so realign the BF16 payload.
-    words[indices] = data[split:].clone().view(torch.int16)
-    return output
-
-
-@dataclass
-class Snapshot:
-    version: int
-    buckets: list = field(default_factory=list)
-
-    def consume(self, index, entries):
-        # A publication owns the previous snapshot. Release it bucket by bucket.
-        # On failure neither side retries deltas against this consumed base.
-        if index < len(self.buckets):
-            layout, data = self.buckets[index]
-            self.buckets[index] = (None, None)
-            if layout == entries:
-                return data
-        return None
-
-
-class Publication:
-    """A candidate snapshot is reusable only after an external commit."""
-
-    def __init__(self, version, base=None):
-        self.base = base
-        self.pending = Snapshot(version)
-
-    def pack(self, entries, data, profile):
-        index = len(self.pending.buckets)
-        previous = self.base.consume(index, entries) if self.base else None
-        eligible = all(e["dtype"] == "bfloat16" for e in entries)
-        if not eligible:
-            mode, wire = "raw", data
-        else:
-            mode, wire = encode(data, previous, profile)
-        self.pending.buckets.append((entries, data.detach() if eligible else None))
-        return {
-            "format": FORMAT,
-            "bucket": index,
-            "mode": mode,
-            "base": self.base.version if previous is not None and mode not in ("full", "raw") else None,
-            "entries": entries,
-        }, wire
-
-    def unpack(self, frame, wire):
-        index = len(self.pending.buckets)
-        if frame["format"] != FORMAT or frame["bucket"] != index:
-            raise ValueError("unexpected delta format or bucket sequence")
-        entries = frame["entries"]
-        if not isinstance(entries, list) or not entries:
-            raise ValueError("missing delta entries")
-        mode = frame["mode"]
-        if mode != "raw" and any(e["dtype"] != "bfloat16" for e in entries):
-            raise ValueError("non-BF16 delta")
-        previous = self.base.consume(index, entries) if self.base else None
-        if mode not in ("raw", "full"):
-            if not self.base or frame["base"] != self.base.version:
-                raise ValueError("delta version mismatch, full resync required")
-        data = wire if mode == "raw" else decode(mode, wire, previous)
-        self.pending.buckets.append((entries, None if mode == "raw" else data.clone()))
-        return entries, data
+    return indices, data[split:].clone().view(torch.int16)

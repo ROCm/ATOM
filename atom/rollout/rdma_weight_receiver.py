@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import traceback
 from collections.abc import Callable
@@ -42,6 +43,7 @@ from atom.distributed.group_agreement import group_min_each
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.process_env import scoped_env
 from atom.rollout import rdma_protocol
+from atom.rollout.sparse_loader import DirectLoader, SparseWrite
 from atom.rollout.weight_bucket import decode_bucket
 from atom.rollout.weight_updater import _discard_sync_state_on_error, _one_update
 from atom.utils.distributed import utils as dist_utils
@@ -110,7 +112,20 @@ def _receive(tensor: torch.Tensor, group, timeout: timedelta) -> None:
     returns with *tensor* never written -- read as an END marker of version
     0, or as weights.
     """
-    dist.broadcast(tensor, src=0, group=group, async_op=True).wait(timeout=timeout)
+    work = dist.broadcast(tensor, src=0, group=group, async_op=True)
+    if tensor.is_cuda:
+        # ProcessGroupNCCL's timed wait polls at millisecond granularity.
+        # Give short broadcasts a bounded fast path. Always call wait to
+        # establish stream ordering and propagate communicator failures.
+        started = time.monotonic()
+        budget = min(0.0005, timeout.total_seconds())
+        while not work.is_completed() and time.monotonic() - started < budget:
+            # On Linux sleep(0) still arms a timer and can oversleep.
+            # Yield to runnable peers without waiting for a timer tick.
+            os.sched_yield()
+        elapsed = timedelta(seconds=time.monotonic() - started)
+        timeout = max(timeout - elapsed, timedelta(microseconds=1))
+    work.wait(timeout=timeout)
 
 
 @dataclass
@@ -180,12 +195,14 @@ def _recv_header(
 
 
 def _decode_frame(
-    metadata_tensor: torch.Tensor, payload: torch.Tensor, publication=None
-) -> list[tuple[str, torch.Tensor]]:
+    metadata_tensor: torch.Tensor, payload: torch.Tensor, publication=None, direct=None
+) -> list[tuple[str, torch.Tensor | SparseWrite]]:
     # Through a byte buffer, not tolist(), which builds a Python int per byte
     # of metadata before JSON sees any of it.
     metadata = json.loads(metadata_tensor.cpu().numpy().tobytes().decode("utf-8"))
     if isinstance(metadata, dict) and publication is not None:
+        if metadata.get("direct") and direct is not None:
+            return direct.unpack(publication, metadata, payload)
         metadata, payload = publication.unpack(metadata, payload)
     if not isinstance(metadata, list) or not metadata:
         raise ValueError("invalid RDMA weight metadata: expected a non-empty list")
@@ -254,6 +271,7 @@ class _Received:
     # Raised at the end marker; the rest of the stream is still received.
     failure: Exception | None
     publication: object | None = None
+    direct: DirectLoader | None = None
     may_have_written: bool = False
     ended: bool = False
     updated: int = 0
@@ -355,7 +373,7 @@ def _take_frames(
             if got.publication is None:
                 weights = _decode_frame(metadata_tensor, payload)
             else:
-                weights = _decode_frame(metadata_tensor, payload, got.publication)
+                weights = _decode_frame(metadata_tensor, payload, got.publication, got.direct)
             try:
                 updated = runner._write_batch(
                     "RDMA", weights, complete=False, require_full=False
@@ -428,6 +446,8 @@ def receive_weight_stream(
     """
     started = time.perf_counter()
     got = _Received(failure=refusal, publication=publication)
+    if publication is not None:
+        got.direct = DirectLoader(runner, require_full)
     votes = _Votes(agree)
     try:
         _open_sync_for_stream(runner, got, version)
@@ -471,7 +491,11 @@ def receive_weight_stream(
                 got, f"RDMA weight stream v{version} broke off: {exc}"
             ) from exc
         raise
-    return got.stats(time.perf_counter() - started)
+    stats = got.stats(time.perf_counter() - started)
+    if got.direct is not None and got.direct.tied is not None:
+        stats["direct_entries"] = got.direct.direct
+        stats["shadow_bytes"] = got.direct.shadow_bytes
+    return stats
 
 
 class RDMAWeightReceiverMixin:
@@ -661,7 +685,7 @@ class RDMAWeightReceiverMixin:
             and weight_group.pending_version == committed_version
         ):
             weight_group.last_version = committed_version
-        from atom.rollout.weight_codec import Publication
+        from atom.weight_sync.publication import Publication
 
         base = getattr(weight_group, "snapshot", None)
         if base is not None and base.version != committed_version:

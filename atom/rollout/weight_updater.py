@@ -24,6 +24,7 @@ from atom.rollout.reload_policy import (
     requantises_in_place,
     requantizes_synced_experts,
 )
+from atom.rollout.sparse_loader import SparseWrite
 from atom.rollout.weight_bucket import bucket_entries, decode_bucket
 from atom.rollout.weight_sync_record import WeightSyncRecord
 
@@ -1511,6 +1512,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 raise WeightReloadRefused(
                     f"{self.label}: weights cannot be reloaded: {refusal}"
                 )
+            self._resident_epoch = getattr(self, "_resident_epoch", 0) + 1
             self._sync = WeightSyncRecord()
             self._active_sync_scope = self._weight_update_scope
         return self._sync
@@ -1581,6 +1583,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         unwritten: list[str] = []
 
         for name, tensor in named_tensors:
+            if isinstance(tensor, SparseWrite):
+                tensor.apply(self, param_to_module)
+                updated += 1
+                continue
             if prepare is not None:
                 tensor = prepare(tensor)
             if name not in param_to_module:
@@ -2014,6 +2020,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         if self._checkpoint_table is None:
             self._checkpoint_table = tensor_table(local_model_dir(self.config.model))
         model = self._sync_target_model()
+        self._resident_epoch = getattr(self, "_resident_epoch", 0) + 1
         self._checkpoint_sync = CheckpointFormatSync(
             model,
             self.config.hf_config,
