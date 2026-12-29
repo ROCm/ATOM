@@ -20,6 +20,7 @@ Phase 2 (weight sharing):
 import logging
 
 import torch
+from aiter.ops.flydsl.iod_locality import is_placed
 from torch import nn
 
 logger = logging.getLogger("atom")
@@ -96,7 +97,6 @@ def export_model_weight_handles(model: nn.Module) -> dict:
     Must be called from the process that allocated the weights (prefill),
     after load_model() completes.  Returns a dict {key: meta_dict}.
     """
-    from aiter.ops.flydsl.iod_locality import is_placed
 
     def export(tensor: torch.Tensor) -> dict:
         # CUDA IPC shares storage, not the producer's placement registry.

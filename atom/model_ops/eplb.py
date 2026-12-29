@@ -1202,11 +1202,11 @@ class ExpertSlots(list):
 
     Ranks exchange a slot as ``copy`` writes it; by default slot ``i`` of a
     tensor is ``tensor[i]``, sent as is. A subclass whose live layout scatters
-    a slot (IOD placement) sets ``staged``: it sends a slot from ``staging``,
+    a slot (IOD placement) sets ``is_staged``: it sends a slot from ``staging``,
     one layer of send buffers ``bind_staging`` gives the placement's layers.
     """
 
-    staged = False
+    is_staged = False
     staging: list[torch.Tensor] | None = None
 
     def copy(self, slot: int, out: list[torch.Tensor]) -> None:
@@ -1216,7 +1216,7 @@ class ExpertSlots(list):
     def send(self, slot: int) -> list[torch.Tensor]:
         """Tensors holding ``slot`` for the communicator, valid until it
         executes this layer."""
-        if not self.staged:
+        if not self.is_staged:
             return [w[slot] for w in self]
         out = [s[slot] for s in self.staging]
         self.copy(slot, out)
@@ -1230,11 +1230,12 @@ class ExpertSlots(list):
 def bind_staging(weights: dict[int, ExpertSlots]) -> list[torch.Tensor] | None:
     """One layer of send buffers shared by the staged layers of a placement
     (layers migrate one at a time), or None when no layer is staged."""
-    if not any(w.staged for w in weights.values()):
+    if not any(w.is_staged for w in weights.values()):
         return None
     staging = [torch.empty_like(t) for t in weights[min(weights)]]
     for w in weights.values():
-        w.staging = staging
+        if w.is_staged:
+            w.staging = staging
     return staging
 
 

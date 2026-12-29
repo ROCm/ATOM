@@ -15,7 +15,7 @@ class IodExpertSlots(ExpertSlots):
     copied and written in the shuffled layout, so ranks whose placements differ
     exchange the same bytes; sends go through the placement's staging."""
 
-    staged = True
+    is_staged = True
 
     def __init__(self, tensors, pairs):
         super().__init__(tensors)

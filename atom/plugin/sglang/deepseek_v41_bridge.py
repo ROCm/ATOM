@@ -746,7 +746,7 @@ def _make_builder_cls():
 
 
 def mark_v41_moe_compaction_readers(model: Any) -> None:
-    """Keep MoE weights unplaced at load so ``compact_v41_moe_buffers`` can copy them."""
+    """Keep MoE weights unplaced so ``compact_v41_moe_buffers`` can copy them."""
     for module in model.modules():
         if isinstance(getattr(module, "w13_weight", None), torch.nn.Parameter):
             module.has_inplace_expert_reader = True

@@ -2254,7 +2254,7 @@ def test_eplb_runtime_init_groups_monitor_and_singleton(monkeypatch):
     monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps_mod)
 
     class _StagedSlots(eplb.ExpertSlots):
-        staged = True
+        is_staged = True
 
     class _FakeLayer(torch.nn.Module):
         def __init__(self) -> None:

@@ -231,7 +231,7 @@ by default on gfx1250 (leave `AITER_IOD_PLACE` unset, including with DSpark;
 set `AITER_IOD_PLACE=0` to keep the ordinary shuffled layout). Look for
 `MXFP4 MoE: IOD placement W13=True W2=True` at load time (logged once per
 observed layout per worker). AITER places W13 for even per-rank expert counts
-and W2 when divisible by 4, so keep `--eplb-num-redundant-experts` a multiple
+and W2 when divisible by 4, so keep `"num_redundant_experts"` in `--eplb-config` a multiple
 of `4 * ep_size` (e.g. 128 on EP4 or 64 on EP16) to place both stages.
 With `--eplb-enable`, both sync and async EPLB move placed experts through
 AITER `read_experts` / `write_experts`
@@ -242,7 +242,7 @@ layers / 80 placed scales (about 5.4 GiB/rank of scale padding on EP4 with 128
 experts/rank on the 20 bounded-replay EPLB layers and 96 on the 20 decoder
 layers, or 4.7 GiB/rank if all 40 hold 128, plus 0.65 GiB/rank across DSpark's
 3 draft stages / 6 scales; LOC1 places scales in place), and EPLB allocates one
-layer of send buffers (2.24 GiB/rank) next to its temp buffers.
+layer of send buffers (2.24 GiB/rank at 128 experts/rank) next to its temp buffers.
 
 DP attention shares Engram tables through memfd by default. These tables
 remain userptr-backed and page migration can still evict GPU queues, even
