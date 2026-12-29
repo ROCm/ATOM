@@ -336,6 +336,20 @@ def test_a_handshake_begun_for_a_decode_that_is_gone_is_made_again(worker, ended
     assert pd.pushed_for("second") and pd.pushed_for("second")
 
 
+def test_a_handshake_that_ends_as_the_next_decode_asks_is_not_its_own(worker):
+    pd = Decodes(worker)
+    # Ends, for the decode that is gone, right after the rank asked whether it did.
+    ends = mock.MagicMock(**{"done.side_effect": [False, True]})
+    ends.result.side_effect = TimeoutError("no reply")
+    pd.ask("second")
+    (request,) = pd.p_rank._write_requests.queue
+    peer = pd.p_rank._write_engine_id(request)
+    pd.p_rank._write_handshakes[peer] = ("first", ends)
+    pd.running = "second"
+    assert pd.p_rank._write_target_ready(request) is None
+    assert pd.p_rank._write_target_ready(request)
+
+
 def test_a_first_handshake_that_finds_another_decode_refuses_the_push(worker):
     pd = Decodes(worker)
     pd.running = "second"
@@ -380,6 +394,33 @@ def test_an_id_no_prefill_gave_is_dropped(worker):
     hear(p_rank, d_rank.sent)
     assert p_rank.get_finished().finished_sending == {seq.id}
     assert not p_rank.sent
+
+
+def test_a_push_request_whose_server_id_is_no_string_is_dropped(worker):
+    pd = Decodes(worker)
+    pd.ranks["first"]._server_id = ["first"]
+    pd.ask("first")
+    assert pd.p_rank._write_requests.empty()
+
+
+@pytest.mark.parametrize("use", ["send_message", "send_notify", "shutdown"])
+def test_one_thread_at_a_time_uses_the_sockets(use):
+    wrapper = moriio_engine.MoRIIOWrapper()
+    args = {
+        "send_message": ([b"report"], P_HOST, P_PORT),
+        "send_notify": ("d1", P_HOST, P_PORT),
+        "shutdown": (),
+    }[use]
+    socket = mock.MagicMock()
+    wrapper._sockets[f"tcp://{P_HOST}:{P_PORT}"] = socket
+    with ThreadPoolExecutor(1) as other:
+        with wrapper._sockets_lock:
+            waits = other.submit(getattr(wrapper, use), *args)
+            with pytest.raises(TimeoutError):
+                waits.result(timeout=0.2)
+            assert not socket.method_calls
+        waits.result(timeout=10)
+    assert len(socket.method_calls) == 1
 
 
 def test_the_listener_and_the_worker_thread_never_send_at_once():
@@ -473,6 +514,47 @@ def test_a_read_whose_handshake_was_dropped_again_waits_for_the_next(worker):
     assert d_rank.get_finished().failed_recving == {"old"}
     (read,) = d_rank._read_blocks.call_args_list
     assert read.kwargs["request_id"] == "new"
+
+
+def test_a_read_does_not_fail_with_the_handshake_begun_for_the_prefill_before(worker):
+    """The first prefill takes the request for its metadata and stops before it
+    answers; the next one answers a request while the decode still waits."""
+    d_rank = worker("kv_consumer", mode="read")
+    d_rank._read_blocks = mock.MagicMock()
+    begun = []
+
+    def submit(*_):
+        begun.append(Future())
+        return begun[-1]
+
+    d_rank._handshake_executor = SimpleNamespace(submit=submit)
+    meta = ConnectorMetadata()
+    for req_id, server_id in (("old", P_ID), ("new", NEXT_ID)):
+        seq = prefilled(prefill_scheduler(server_id))
+        meta.reqs_to_recv[req_id] = receive_of(seq)
+    d_rank.start_load_kv(meta)
+    (first,) = begun
+    deadline, _ = d_rank._awaiting_handshake["new"]
+    first.set_exception(TimeoutError("no reply"))
+    assert d_rank.get_finished().failed_recving == {"old"}
+    assert d_rank._awaiting_handshake["new"][0] == deadline
+    _, second = begun
+    second.set_result(shake_hands(d_rank, worker("kv_producer", server_id=NEXT_ID)))
+    assert not d_rank.get_finished().failed_recving
+    (read,) = d_rank._read_blocks.call_args_list
+    assert read.kwargs["request_id"] == "new"
+
+
+def test_a_read_fails_with_the_handshake_begun_for_its_own_prefill(worker):
+    d_rank = worker("kv_consumer", mode="read")
+    failed = Future()
+    failed.set_exception(TimeoutError("no reply"))
+    d_rank._handshake_executor = mock.MagicMock(**{"submit.return_value": failed})
+    meta = ConnectorMetadata()
+    meta.reqs_to_recv["d1"] = receive_of(prefilled(prefill_scheduler()))
+    d_rank.start_load_kv(meta)
+    assert d_rank.get_finished().failed_recving == {"d1"}
+    d_rank._handshake_executor.submit.assert_called_once()
 
 
 def test_a_handshake_dropped_as_it_ended_is_made_again(worker):

@@ -242,9 +242,9 @@ class MoRIIOConnector(KVConnectorBase):
         self._handshake_lock = threading.RLock()
         self._handshake_timeout_s = envs.ATOM_MORIIO_HANDSHAKE_TIMEOUT_S
         self._remote_agents: dict[EngineId, set[str]] = {}
-        # Read mode: the handshake with each producer DP rank, and the requests
-        # waiting on one with their deadlines.
-        self._read_handshakes: dict[EngineId, Future[set[str]]] = {}
+        # Read mode: the handshake with each producer DP rank and the server it was
+        # begun for, and the requests waiting on one with their deadlines.
+        self._read_handshakes: dict[EngineId, tuple[str, Future[set[str]]]] = {}
         self._awaiting_handshake: dict[ReqId, tuple[float, ReqMeta]] = {}
         self._ready_requests: queue.Queue[
             tuple[ReqId, ReqMeta, BaseException | None]
@@ -813,8 +813,9 @@ class MoRIIOConnector(KVConnectorBase):
             with self._handshake_lock:
                 known = peer in self._remote_agents
             if not known:
-                # A request another prefill answered dropped it since: wait for the
-                # next one, no longer than before.
+                # A request another prefill answered dropped it since, or it failed
+                # and was begun for another: wait for the next one, no longer than
+                # before.
                 self._awaiting_handshake[req_id] = waiting
                 self._initiate_background_handshake(req_id, meta.remote_engine_id, meta)
                 continue
@@ -1871,11 +1872,14 @@ class MoRIIOConnector(KVConnectorBase):
                     return self._refuse_replaced_consumer(request)
                 self._forget_peer(engine_id)
             started_for, future = self._write_handshakes.get(engine_id, ("", None))
-            if future is None or (future.done() and started_for != asked_by):
+            # Asked once: it may end at any moment.
+            done = future is not None and future.done()
+            if future is None or (done and started_for != asked_by):
                 # Begun, if at all, for the consumer that ran before this one,
                 # whose pushes expired before they used it.
                 future = self._start_write_handshake(request)
-            if not future.done():
+                done = future.done()
+            if not done:
                 return None
             # Dropped either way: success is recorded in _remote_agents, and a
             # failure is retried by the next request on base RDMA (subclasses
@@ -2225,7 +2229,10 @@ class MoRIIOConnector(KVConnectorBase):
         """Queue the request for its reads once its producer rank is handshaken.
 
         Requests for a rank whose handshake is already running share it. The
-        outcome goes on ``_ready_requests`` for ``get_finished``.
+        outcome goes on ``_ready_requests`` for ``get_finished``: the error only if
+        it was begun for the server that answered this request, since the one of a
+        restarted producer says nothing of the next. ``get_finished`` then finds no
+        handshake and begins another.
         """
         logger.debug(
             "Initiating background handshake for req %s -> %s",
@@ -2235,13 +2242,14 @@ class MoRIIOConnector(KVConnectorBase):
         peer = self._engine_name_with_dp(
             remote_engine_id, int(meta.remote_dp_rank or 0)
         )
-        future = self._read_handshakes.get(peer)
+        _, server_id = read_transfer_id(meta.transfer_id)
+        begun_for, future = self._read_handshakes.get(peer, ("", None))
         if future is None or future.done():
             self._start_read_handshakes(remote_engine_id, meta)
-            future = self._read_handshakes[peer]
+            begun_for, future = self._read_handshakes[peer]
 
-        def _on_done(f: Future[set[str]], entry=(req_id, meta)):
-            self._ready_requests.put((*entry, f.exception()))
+        def _on_done(f: Future[set[str]], own=begun_for == server_id):
+            self._ready_requests.put((req_id, meta, f.exception() if own else None))
 
         future.add_done_callback(_on_done)
 
@@ -2251,11 +2259,12 @@ class MoRIIOConnector(KVConnectorBase):
         port = int(meta.remote_handshake_port)
         tp_size = int(meta.tp_size)
         wanted = int(meta.remote_dp_rank or 0)
+        _, server_id = read_transfer_id(meta.transfer_id)
 
         # In dp(prefill)<->dp(decode) communication, all-to-all handshake is required.
         for cur_dp_rank in range(max(int(meta.remote_dp_size), wanted + 1)):
             dp_engine_id = self._engine_name_with_dp(remote_engine_id, cur_dp_rank)
-            running = self._read_handshakes.get(dp_engine_id)
+            _, running = self._read_handshakes.get(dp_engine_id, ("", None))
             if running is not None and not running.done():
                 continue
             if cur_dp_rank != wanted:
@@ -2274,7 +2283,7 @@ class MoRIIOConnector(KVConnectorBase):
                         logger.exception("Handshake with %s failed", eid)
 
             future.add_done_callback(_on_single_done)
-            self._read_handshakes[dp_engine_id] = future
+            self._read_handshakes[dp_engine_id] = (server_id, future)
 
     def _pop_done_transfers(self) -> tuple[set[str], set[str]]:
         """Return the (done, failed) receive request IDs.
