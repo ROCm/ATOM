@@ -1857,7 +1857,7 @@ def test_connector_init_rejects_nonfinite_config_before_starting_executors(
         raise AssertionError("executor started before config validation")
 
     monkeypatch.setattr(
-        "atom.kv_transfer.offload._offload_common.ThreadPoolExecutor",
+        "atom.kv_transfer.offload._offload_common.OffloadExecutor",
         _unexpected_executor,
     )
     config = SimpleNamespace(

@@ -2,9 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""`OffloadExecutor`, the pool of every offload job: `ThreadPoolExecutor.submit`
-can raise with the job queued, and a later thread runs it. An offload job must
-not: its memory was handed on.
+"""`OffloadExecutor`, the thread pool of the offload connectors:
+`ThreadPoolExecutor.submit` can raise with the job queued, and a later thread
+runs it. An offload job must not: its memory was handed on.
 
 The dense connector and Kimi-K3's state tier are covered here, DSV4 in
 `test_lmcache_offload_v4_page_slot`, Muse Spark's tails in
@@ -40,7 +40,7 @@ from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 
 @pytest.fixture
 def rings():
-    """What was recorded at each ring of the doorbell."""
+    """One entry per ring of the doorbell."""
     seen = []
     progress_doorbell.install(lambda: seen.append(1), coalesce=False)
     yield seen

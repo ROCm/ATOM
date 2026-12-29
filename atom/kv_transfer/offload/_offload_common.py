@@ -307,7 +307,8 @@ class OffloadExecutor(ThreadPoolExecutor):
     thread, after it was reported failed and its memory went to another request.
     So a refusal cancels the job's own future, the one `submit` returns. That
     fails once a thread has taken the job: no raise then, the job reports for
-    itself. `shutdown(cancel_futures=True)` would leave that future pending.
+    itself. `shutdown(cancel_futures=True)` or a failing initializer would leave
+    that future pending.
     """
 
     def submit(self, fn, /, *args, **kwargs) -> Future:
