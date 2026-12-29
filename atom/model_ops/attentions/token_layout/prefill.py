@@ -23,24 +23,28 @@ class PrefillBatch:
     """A prefill batch as its metadata reads it: request `i` forwards the
     `seqlens_q[i]` tokens of its sequence ending at `context_lens[i]`, paged
     by `block_tables[i]`. `is_dummy_run` marks a warmup's, which no request
-    runs."""
+    runs, `is_padding` one of padding tokens alone (`padding`)."""
 
     context_lens: np.ndarray
     seqlens_q: np.ndarray
     block_tables: Sequence[Sequence[int]]
     is_dummy_run: bool = False
+    is_padding: bool = False
 
     @classmethod
     def padding(cls, tokens: int, is_dummy_run: bool) -> PrefillBatch:
         """A prefill of ``tokens`` padding tokens and no request (an idle DP
         rank's in its peers' prefill), run as one request of its own over no
-        page: its metadata describes a request, as every kernel's takes one."""
+        page: its metadata describes a request, as every kernel's takes one.
+        Its tokens' batch id is still -1 (`build_query_layout`), so no kernel
+        writes for them."""
         lens = np.asarray([tokens], dtype=np.int32)
         return cls(
             context_lens=lens,
             seqlens_q=lens,
             block_tables=[],
             is_dummy_run=is_dummy_run,
+            is_padding=True,
         )
 
     @property

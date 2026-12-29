@@ -3739,6 +3739,8 @@ class ModelRunner:
                 query_bs,
                 query_tokens,
                 forward_mode.decode_ubatch_slices,
+                # `query_lengths` lays out a request-less prefill's padding.
+                forward_mode.is_prefill and not batch.total_seqs_num,
             )
         )
         spec_group = self.h2d_groups.get("spec_decode")

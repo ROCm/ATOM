@@ -36,6 +36,8 @@ Caller contract (`swa_write`):
                         in `kv` / `positions`). Per-seq token count is
                         derived inside the kernel as `cu_seqlens_q[i+1] -
                         cu_seqlens_q[i]`.
+- `batch_id_per_q_token` [T] int — each row's request, -1 for a padding token,
+                        whose row is not written.
 - `state_slot_per_seq`  [bs] int — `state_slot_mapping_gpu_i32`.
 - `pool`                [rows, head_dim] this layer's whole plane view,
                         written in place. A row outside it is dropped, not
@@ -72,6 +74,7 @@ from atom.utils.decorators import mark_trace
 def _swa_write_kernel(
     kv_ptr,  # [T, head_dim]
     positions_ptr,  # [T] int — full positions
+    batch_id_per_q_token_ptr,  # [T] int — -1 on padding tokens
     cu_seqlens_q_ptr,  # [bs+1] int — per-seq cumulative seqlens
     state_slot_per_seq_ptr,  # [bs] int — state_slot_mapping_gpu_i32
     pool_ptr,  # this layer's whole unified-pool view, [rows, head_dim]
@@ -94,6 +97,12 @@ def _swa_write_kernel(
 
     `src_id = cu_seqlens_q[b+1] - N + r` — selects directly from `kv` /
     `positions` with NO shared GPU index buffer (no DMA race window).
+
+    A padding token (batch id -1) writes nothing, as in
+    `_swa_scatter_rows_kernel`: a prefill with no request lays its padding out
+    as one of nonzero length on slot 0, whose rows are the pool's first KV
+    blocks. Tested here, on the device, so a recorded launch masks whichever
+    step replays it.
 
     The destination is this request's own ring slot, `window_row(slot, pos)`
     — an index into this layer's view, which spans the whole pool.
@@ -119,6 +128,8 @@ def _swa_write_kernel(
         return
 
     src_id = cu_end - write_n + row_in_batch
+    if tl.load(batch_id_per_q_token_ptr + src_id) < 0:
+        return
 
     pos = tl.load(positions_ptr + src_id)
     slot = tl.load(state_slot_per_seq_ptr + batch_idx)
@@ -158,6 +169,7 @@ def swa_write(
     window: WindowParams,
     write_per_batch: int,
     *,
+    batch_id_per_q_token: torch.Tensor,
     k_packed: torch.Tensor | None = None,
     k_rope: torch.Tensor | None = None,
     pool_rope: torch.Tensor | None = None,
@@ -203,6 +215,9 @@ def swa_write(
             (`UnifiedPoolGeometry.window_params`).
         write_per_batch: max tokens written per seq this fwd (grid y dim), at
             most `window.ring_slots`; a seq shorter than it writes all its rows.
+        batch_id_per_q_token: [>=T] int — each `kv` row's request, on the same
+            axis as `positions` (the full sequence under PCP); a row of `-1`,
+            a padding token's, is not written.
         k_packed: [T, 512] or [T, 1, 512] fp8 NoPE extend K — fp8 2buff path only.
         k_rope: [T, rope_head_dim] or [T, 1, rope_head_dim] bf16 RoPE tail — fp8
             2buff path only.
@@ -228,6 +243,7 @@ def swa_write(
             pool_rope,
             window,
             write_per_batch,
+            batch_id_per_q_token=batch_id_per_q_token,
         )
         return
     assert kv.dim() == 2, f"kv must be [T, D], got {kv.shape}"
@@ -240,6 +256,9 @@ def swa_write(
     assert pool.dim() == 2, f"pool must be [rows, D], got {pool.shape}"
     T, head_dim = kv.shape
     assert positions.shape[0] >= T, f"positions {positions.shape[0]} < kv T={T}"
+    assert (
+        batch_id_per_q_token.dim() == 1 and batch_id_per_q_token.shape[0] >= T
+    ), f"batch_id_per_q_token {tuple(batch_id_per_q_token.shape)} < kv T={T}"
     assert pool.shape[1] == head_dim
     assert kv.is_contiguous() and pool.is_contiguous()
     assert (
@@ -260,6 +279,7 @@ def swa_write(
     _swa_write_kernel[grid](
         kv,
         positions,
+        batch_id_per_q_token,
         cu_seqlens_q,
         state_slot_per_seq,
         pool,
@@ -282,13 +302,16 @@ def swa_write_reference(
     pool: torch.Tensor,
     window: WindowParams,
     write_per_batch: int,
+    *,
+    batch_id_per_q_token: torch.Tensor,
 ) -> None:
     """Pure-PyTorch reference equivalent of `swa_write` (ring). For tests.
 
     Mirrors the kernel: for each seq `b ∈ [0, bs)`
     (`bs = state_slot_per_seq.shape[0]`), take the last
     `min(cu_seqlens_q[b+1] - cu_seqlens_q[b], write_per_batch)` rows of `kv`
-    for that seq and write them at `window.index(slot, pos)`. The row comes from
+    for that seq and write those of no padding token (batch id -1) at
+    `window.index(slot, pos)`. The row comes from
     the geometry rather than from a second copy of the formula, so this checks
     the kernel's transcription and not its author's memory.
     """
@@ -304,6 +327,7 @@ def swa_write_reference(
         src_ids = torch.arange(
             cu_end - write_n, cu_end, dtype=torch.long, device=kv.device
         )
+        src_ids = src_ids[batch_id_per_q_token[src_ids] >= 0]
         src_kv = kv[src_ids]
         src_pos = positions[src_ids].tolist()
         slot = int(state_slot_per_seq[b])
@@ -420,6 +444,8 @@ def swa_write_2buff_prepacked(
     pool_rope: torch.Tensor,
     window: WindowParams,
     write_per_batch: int,
+    *,
+    batch_id_per_q_token: torch.Tensor,
 ) -> None:
     """Native 2buff fp8 SWA ring write: scatter of the LAST
     ``min(tok_n_b, write_per_batch)`` tokens of every seq into the two SWA ring
@@ -462,6 +488,7 @@ def swa_write_2buff_prepacked(
         pool_nope,
         window,
         write_per_batch,
+        batch_id_per_q_token=batch_id_per_q_token,
     )
     swa_write(
         k_rope.contiguous(),
@@ -471,6 +498,7 @@ def swa_write_2buff_prepacked(
         pool_rope,
         window,
         write_per_batch,
+        batch_id_per_q_token=batch_id_per_q_token,
     )
 
 

@@ -1288,6 +1288,7 @@ class PagedAttentionCache:
                 # zero-length in `cu_seqlens_q`, which is what keeps it from
                 # writing anything at all.
                 min(step.max_q_len, window.ring_slots),
+                batch_id_per_q_token=step.batch_ids,
                 cached_until=cached,
             )
 

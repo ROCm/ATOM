@@ -295,6 +295,11 @@ class AttentionMetaData_DSV4(AttentionMetaData):
     tail [T:padded_T] = -1 sentinel; consumer kernels skip on `bid < 0`. All
     other per-token quantities resolved as `per_seq_data[batch_id_per_q_token[t]]`
     — no [T] aliases of seq data."""
+    swa_batch_ids: torch.Tensor | None = None
+    """[>=T] int32 GPU — `batch_id_per_q_token` over every row `swa_write` is
+    handed: under PCP the whole token axis, not this rank's share of it, and on
+    a mixed step without the mask over the prefill rows. Read only for its -1,
+    a padding token's, whose row is not written."""
     compress_plans: dict[int, Any] | None = None
     """dict[ratio:int -> CompressPlan] — packed plan tensors per
     compress_ratio (4=CSA, 128=HCA)."""
@@ -532,6 +537,14 @@ def _mixed_carrier(
                 dtype=cu_seqlens_q.dtype,
                 device=cu_seqlens_q.device,
             ),
+        ]
+    )
+    # The draft writes the context rows of both segments in one `swa_write`.
+    # Each keeps its own numbering: the write reads only whether an id is -1.
+    merged.swa_batch_ids = torch.cat(
+        [
+            prefill_meta.swa_batch_ids[:n_p_tokens],
+            decode_meta.swa_batch_ids[:n_d_tokens],
         ]
     )
     # One QK-norm/RoPE launch for the whole batch. Negative row IDs mask
@@ -3371,6 +3384,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         bid = attn_metadata.batch_id_per_q_token[:total_tokens]
         if n_pad > 0:
             bid = torch.cat([bid, bid.new_full((n_pad,), -1)], dim=0)
+        # The window write runs on every rank's rows, gathered.
+        attn_metadata.swa_batch_ids = bid
         attn_metadata.batch_id_per_q_token = bid[owned_q].contiguous()
         pos_padded = positions[:total_tokens]
         if n_pad > 0:
@@ -3731,8 +3746,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         Sets:
           - `attn_metadata.batch_id_per_q_token`: [padded_T] int32 batch id
             per token (single per-token mapping; consumed by the Phase B/C/E
-            paged-decode kernels and the indexer). `swa_write` no longer
-            depends on this — it derives `src_id` from `cu_seqlens_q` inline.
+            paged-decode kernels and the indexer), and `swa_batch_ids`, the
+            same map for `swa_write`, which masks padding rows by it.
           - `attn_metadata.state_slot_out`: [bs] int32 GPU view of
             per-seq state cache slot (already set by prepare_*; passed
             through unchanged here).
@@ -3756,6 +3771,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # from `var["positions"].gpu` — saves O(T·win) numpy work + 4 MB
         # staging buffer. The `positions` H2D is already done by the caller.
         attn_metadata.batch_id_per_q_token = batch_ids
+        attn_metadata.swa_batch_ids = batch_ids
         self._attach_v4_paged_decode_meta(
             attn_metadata=attn_metadata,
             state_slot_out_cpu=state_slot_out_cpu,
@@ -4431,8 +4447,9 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         fabricated tail is 0, as in `prepare_decode`. That is physical slot 0,
         whose rows are the pool's first KV blocks, so nothing may write through
         it: `mask_pad_tail` masks a padded draft's rows, a real step's padding
-        is zero long, and a step with no request, whose padding is not
-        (`PrefillBatch.padding`), skips its window writes.
+        is zero long, and a prefill with no request, whose padding is not
+        (`PrefillBatch.padding`), numbers its tokens -1, which `swa_write`
+        masks.
 
         The width moves together with `cu_seqlens_q`: `swa_write` takes
         `bs = state_slot_per_seq.shape[0]` and asserts

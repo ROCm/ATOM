@@ -142,6 +142,5 @@ def test_an_idle_rank_s_micro_batches_run_their_padding_with_the_group():
     for i, ub in enumerate(slices):
         child = wrapper._make_ubatch_context(parent, ub, i, positions, None).context
         assert (child.scheduled_tokens, child.running_tokens) == (0, 1)
-        assert child.scheduled_bs == 0  # what V4's window write goes by
         assert child.running_bs == 1
         assert not child.running_tokens_are_unified

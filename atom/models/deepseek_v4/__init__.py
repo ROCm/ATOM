@@ -2747,6 +2747,12 @@ class DeepseekV4Attention(nn.Module):
                 k_packed_full, k_rope_full = qkn.k_packed, qkn.k_rope
                 kv_full = qkn.kv
                 positions_full = positions
+            # Row for row with `positions_full`. -1 is a padding token, all an
+            # idle DP rank has: the window write masks it in the kernel, not by
+            # a branch here, which a recorded prefill would fix.
+            batch_ids_full = (
+                attn_md.swa_batch_ids if pcp_on else attn_md.batch_id_per_q_token
+            )
 
             if ratio == 0:
                 kv_indices_prefix = attn_md.kv_indices_prefix_swa
@@ -2787,11 +2793,6 @@ class DeepseekV4Attention(nn.Module):
                 k_rope=k_rope_full,
                 prefix=f"{self.layer_name}.sparse_attn_prefill",
             )  # [S, H, head_dim] bf16
-            # An idle DP rank's step has no request: its padding is laid out as one
-            # (`PrefillBatch.padding`) on state slot 0, and physical slot 0 is not
-            # spare, its rows are the pool's first KV blocks. It writes no window.
-            if not fc.context.scheduled_bs:
-                return o.reshape(num_tokens, -1)
             # swa_write AFTER attn so chunked-prefill prefix SWA reads see the
             # prior chunk's contents (not this chunk's just-computed tail).
             # OPT (window-only prefill write): only write each seq's trailing
@@ -2827,6 +2828,7 @@ class DeepseekV4Attention(nn.Module):
                 # K source is the PCP all-gathered full extend K (k_*_full); off
                 # PCP it falls back to qkn.k_packed/k_rope (single-rank identical).
                 min(self.window_size, attn_md.max_seqlen_q),
+                batch_id_per_q_token=batch_ids_full,
                 k_packed=k_packed_full,
                 k_rope=k_rope_full,
                 pool_rope=self.swa_plane_rope,
