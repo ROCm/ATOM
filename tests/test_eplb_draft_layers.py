@@ -383,8 +383,14 @@ def test_initialize_refuses_slot_order_on_a_moe_method_that_does_not_read_it(
     with pytest.raises(RuntimeError, match="slot_order") as refused:
         eplb.initialize_eplb_runtime(_owner(None, target))
     assert f"[{TARGET_IDS[-1]}]" in str(refused.value)
+    # Refused before anything is placed: a second start is refused again.
+    assert eplb._MANAGER.live_metadata is None
+    with pytest.raises(RuntimeError, match="slot_order"):
+        eplb.initialize_eplb_runtime(_owner(None, target))
+    assert eplb._MANAGER.live_metadata is None
     target[-1].quant_method = reads
     assert eplb.initialize_eplb_runtime(_owner(None, target)) is not None
+    assert eplb._MANAGER.live_metadata is not None
 
 
 # --- the draft placement's plan, map and record ----------------------------

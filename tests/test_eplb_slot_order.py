@@ -92,8 +92,11 @@ def _commit(live, plan, policy=None, layers=None):
         live.logical_to_physical_map.shape[2], plan.logical_to_physical.shape[2]
     )
     p2l = live.physical_to_logical_map.clone()
-    l2p = torch.full((*live.logical_to_physical_map.shape[:2], width), -1)
-    l2p = l2p.to(live.logical_to_physical_map.dtype)
+    l2p = torch.full(
+        (*live.logical_to_physical_map.shape[:2], width),
+        -1,
+        dtype=live.logical_to_physical_map.dtype,
+    )
     l2p[:, :, : live.logical_to_physical_map.shape[2]] = live.logical_to_physical_map
     cnt = live.logical_replica_count.clone()
     for layer in layers:

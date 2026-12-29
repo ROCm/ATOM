@@ -2471,7 +2471,6 @@ class EPLBManager:
                 "were found; check enable_expert_parallel and model wiring"
             )
         self._check_decode_stats_layers(layers)
-        self._place(self.target, layers)
         if self.slot_order != "none":
             # The order serves a kernel that reads a GPU's slot order
             # (`reads_slot_order`: MegaMoE); refused on any other method.
@@ -2487,6 +2486,7 @@ class EPLBManager:
                     f"{sorted(others)} run {sorted(set(others.values()))}, "
                     "which does not. Set slot_order to 'none'."
                 )
+        self._place(self.target, layers)
 
         try:
             from aiter.dist.parallel_state import get_ep_group

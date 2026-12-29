@@ -31,8 +31,9 @@ decode instance, whose rows are all sent before the GEMMs start, keeps
 
 `SlotOrderPolicy` wraps `naive` or `biased` (`swap` keeps its own order, cold
 first). Which GPU holds an expert and its replica counts stay the
-policy's; a kept layer keeps its live replica map. A layer whose GPUs keep the same experts keeps its live order, so a
-load wiggle never moves an expert within a GPU.
+policy's; a kept layer keeps its live replica map. A layer whose GPUs keep
+the same experts keeps its live order, so a load wiggle never moves an expert
+within a GPU.
 """
 
 from __future__ import annotations
@@ -84,10 +85,9 @@ def _gpu_sets(
     physical_to_logical: list[int], num_local_physical_experts: int
 ) -> list[list[int]]:
     """Each GPU's experts, sorted."""
-    n = num_local_physical_experts
     return [
-        sorted(physical_to_logical[g : g + n])
-        for g in range(0, len(physical_to_logical), n)
+        sorted(physical_to_logical[g : g + num_local_physical_experts])
+        for g in range(0, len(physical_to_logical), num_local_physical_experts)
     ]
 
 
