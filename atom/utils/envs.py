@@ -95,10 +95,15 @@ def _runs_on_gfx950() -> bool:
 HIP_DEFAULT_HW_QUEUES = 4
 
 
-def gpu_max_hw_queues() -> int | None:
-    """The launcher's GPU_MAX_HW_QUEUES; None when unset or not a number."""
-    raw = os.getenv("GPU_MAX_HW_QUEUES", "").strip()
-    return int(raw) if raw.isdigit() else None
+def gpu_max_hw_queues() -> int:
+    """The launcher's GPU_MAX_HW_QUEUES, or HIP's default when it is unset. A
+    value that is not all digits counts as 0, which is what HIP's `atoi` makes
+    of a blank one or a word: every stream then shares one queue."""
+    raw = os.getenv("GPU_MAX_HW_QUEUES")
+    if raw is None:
+        return HIP_DEFAULT_HW_QUEUES
+    raw = raw.strip()
+    return int(raw) if raw.isdigit() else 0
 
 
 def _graph_side_streams_default() -> str:
@@ -107,7 +112,7 @@ def _graph_side_streams_default() -> str:
     # processor pipe (queue ids four apart), and a graph branch HIP binds to it
     # runs several times slower (`graph_records_single_stream`).
     # Measured on gfx950 only, so other generations keep their side streams.
-    many = (gpu_max_hw_queues() or 0) > HIP_DEFAULT_HW_QUEUES
+    many = gpu_max_hw_queues() > HIP_DEFAULT_HW_QUEUES
     return "0" if many and _runs_on_gfx950() else "1"
 
 

@@ -467,13 +467,13 @@ def test_peer_pulls_keep_off_one_sdma_engine(monkeypatch, caplog, hip, default, 
     [
         (4, None, False),
         (4, "4", True),
-        (4, " 4 ", True),
         (4, "5", False),
+        (4, " 5 ", False),
         (8, "5", True),
         (8, "9", False),
         (2, "3", False),
-        (4, "", True),
-        (4, "many", True),
+        (2, "", True),
+        (2, "many", True),
     ],
 )
 def test_too_few_hardware_queues_for_the_pulls_are_reported(
