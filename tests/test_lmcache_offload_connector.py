@@ -4658,20 +4658,22 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
         ("late", 24, 0),
         ("ends", 40, 0),
         ("preempted", None, 16),
+        ("preempted late", 24, 0),
     ],
 )
 def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, tier_hit):
     """The request is scheduled twice, but counted and reported to the DP router
     once, with what it reused after its load. Without a restore slot at its
     boundary, once it prefilled past there, or when it finishes. Tokens it
-    computed itself are no hit, also below the KV a checkpoint could resume."""
+    computed itself are no hit, also below the KV a checkpoint could resume. A
+    preempted request is recorded again when it is admitted again."""
     from atom.kv_transfer.offload import connector as shell
 
     engine = Scheduler(
         MockConfig(
             enable_prefix_caching=True,
             num_kvcache_blocks=64,
-            max_num_batched_tokens=8 if outcome in ("no slot", "late") else 256,
+            max_num_batched_tokens=8 if "slot" in outcome or "late" in outcome else 256,
         )
     )
     engine.kv_connector = shell.LMCacheOffloadConnectorScheduler.__new__(
@@ -4697,9 +4699,13 @@ def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, ti
     seq = seq_factory(list(range(40)), sampling_params=one)
     seq.dp_est_cached_tokens = 32
     engine.add(seq)
-    step(seq)  # prefills [12, 16)
+    replay_start = engine.block_manager.replay_start
+    # A forward may start below its hit.
+    engine.block_manager.replay_start = lambda _, start, hit: start - 4
+    step(seq)  # prefills up to 16
+    engine.block_manager.replay_start = replay_start
     assert engine.dp_reuse_reports == []
-    hbm_hit = 12
+    records, hbm_hit = 1, 12
 
     def load(result="finished_loading"):
         batch, _ = engine.schedule()  # parks
@@ -4709,9 +4715,8 @@ def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, ti
         )
         assert seq.id in engine.schedule()[1]
 
-    if outcome not in ("loads", "preempted"):
-        # As with a state whose last checkpoint is below the KV in the pool.
-        seq.num_wanted_hit_blocks = seq.num_compressed_hit_blocks = 7
+    # As with a state whose last checkpoint is below the KV in the pool.
+    seq.num_wanted_hit_blocks = seq.num_compressed_hit_blocks = 7
     if outcome == "loads":
         load()
     elif outcome == "fails":
@@ -4734,12 +4739,17 @@ def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, ti
             assert engine.dp_reuse_reports == [(seq.id, reused)]
             tier.should_park_partial_prefill_for_load = park
             load()
+        elif outcome == "preempted late":  # recorded; its next load fails
+            engine._park_ready_offload_partial_prefills()
+            assert engine.preempt(engine.running.pop())
+            records, hbm_hit = 2, 12 + 24
+            load("failed_loading")
         else:
             while engine.running:
                 step(seq)
     # Recorded when it finishes, its length has the output token.
     full = 41 if outcome == "ends" else 40
-    assert (stats.total_requests, stats.total_full_tokens) == (1, full)
+    assert (stats.total_requests, stats.total_full_tokens) == (records, records * full)
     assert (stats.total_cached_tokens, stats.total_offload_tokens) == (
         hbm_hit,
         tier_hit,
