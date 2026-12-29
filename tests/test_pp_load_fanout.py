@@ -404,8 +404,10 @@ def test_a_load_whose_state_slot_or_units_a_batch_in_flight_uses_waits(stage_soc
         head.close()
 
 
-def _store(slot, units=(), *, scratch=-1):
-    return CheckpointStoreOp(slot, tuple(units), 0, "page", scratch_slot=scratch)
+def _store(slot, units=(), *, scratch=-1, step=-1):
+    return CheckpointStoreOp(
+        slot, tuple(units), 0, "page", scratch_slot=scratch, step_slot=step
+    )
 
 
 def _restore(slot, units=()):
@@ -423,6 +425,9 @@ _TOUCHES = {
     },
     "checkpoint_store_scratch": {
         "ops": StateMaintenanceOps(checkpoint_stores=(_store(9, scratch=3),))
+    },
+    "checkpoint_store_step_slot": {
+        "ops": StateMaintenanceOps(checkpoint_stores=(_store(9, step=3),))
     },
     "checkpoint_store_units": {
         "ops": StateMaintenanceOps(checkpoint_stores=(_store(9, [21]),))

@@ -1543,7 +1543,9 @@ backend, whose KV loads run the dense connector.
   deadlock with it. The in-process LMCache paths cannot rule such a kernel out,
   so they always wait on the host.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
-  forward's stream, which orders them. So does Muse Spark's SWA tail load, or it
+  forward's stream, which orders them. With `ATOM_PP_STORE_LOAD_FANOUT` a load
+  may reach a later stage before the batches in flight, and the head holds back
+  any load their `Footprint` (`pp_load_fanout.py`) touches. So does Muse Spark's SWA tail load, or it
   starts once the last unpack of the request's KV has run there. `lmcache_mp`
   hands the server an event recorded at dispatch, and its native state restore
   waits for the compute stream.

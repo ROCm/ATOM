@@ -251,7 +251,7 @@ runner reaches the batch. Labels: `dp_rank`, `engine_role`, `outcome`.
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
-| `atom:pp_load_fanout_loads` | Counter, loads | Loads of the published batches by `outcome`: `sent` (ahead), or held because a batch in flight had lost blocks (`released`), a stage's socket was full (`socket_full`) or a batch in flight's state work touches the load's state slot or blocks (`state_busy`). |
+| `atom:pp_load_fanout_loads` | Counter, loads | KV loads of the published batches (a load of per-request state alone is not sent ahead and not counted) by `outcome`: `sent` (ahead), or held because a batch in flight had lost blocks (`released`), a stage's socket was full (`socket_full`) or a batch in flight's state work touches the load's state slot or blocks (`state_busy`). |
 | `atom:pp_load_fanout_batches` | Counter, batches | Published batches with a load: `sent` (some went ahead) or `held` (none did). |
 
 ### Process and exporter health
