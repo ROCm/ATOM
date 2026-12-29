@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from aiter_stub import stubbed_aiter
+from aiter_stub import atom_under_stubs, stubbed_aiter
 from conftest import MockConfig
 from test_mixed_budget_consistency import _decode
 
@@ -40,8 +40,18 @@ def mooncake_module(monkeypatch):
     return mooncake_connector
 
 
+@pytest.fixture(scope="module")
+def moriio_module():
+    # Its import chain reaches triton: load it against the stand-ins.
+    with atom_under_stubs() as load:
+        return load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
+
+
 @pytest.fixture
-def build(monkeypatch, mooncake_module, seq_factory):
+def build(monkeypatch, mooncake_module, moriio_module, seq_factory):
+    monkeypatch.setattr(moriio_module, "get_open_port", lambda: 30000)
+    monkeypatch.setattr(moriio_module, "get_ip", lambda: "127.0.0.1")
+
     def make(
         *,
         options=None,
@@ -49,6 +59,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
         connector_wrapper=None,
         chunked=False,
         role="kv_consumer",
+        backend="mooncake",
         prefill_token_graphs=False,
         **overrides,
     ):
@@ -64,7 +75,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
             ),
             enable_prefix_caching=prefix,
             kv_transfer_config={
-                "kv_connector": "mooncake",
+                "kv_connector": backend,
                 "kv_role": role,
                 "enable_chunked_transfer": chunked,
                 # By default, exactly one 8-token request (2 blocks) fits.
@@ -77,7 +88,11 @@ def build(monkeypatch, mooncake_module, seq_factory):
         )
         for k, v in overrides.items():
             setattr(config, k, v)
-        connector = mooncake_module.MooncakeConnectorScheduler(config)
+        # The one scheduler of both MoRIIO backends, in read and write mode.
+        connector = {
+            "mooncake": mooncake_module.MooncakeConnectorScheduler,
+            "moriio": moriio_module.MoRIIOConnectorScheduler,
+        }[backend](config)
         if connector_wrapper:
             connector = connector_wrapper(connector)
         monkeypatch.setattr(
@@ -874,8 +889,9 @@ def test_ready_preempted_before_first_forward_releases_credit(build, chunked):
     sched.add(a)
     sched.schedule()
     sched._update_from_kv_xfer_finished(receive_success(a))
-    # The inherited decode capacity check needs another block for T0. No
-    # decode-slot reservation exists, so the ready row may be preempted.
+    # An idle decode admits below the reserve, so A took the whole pool. The
+    # inherited decode capacity check needs another block for T0, so the ready
+    # row is preempted.
     batch, _ = sched.schedule()
     assert not batch.req_ids
     assert not a.block_table
@@ -1230,6 +1246,25 @@ RESERVE_OWNERS = pytest.mark.parametrize(
     [{"enabled": False}, {"enabled": True, "max_pending_kv_bytes": 1 << 20}],
     ids=["no_controller", "controller"],
 )
+RECEIVERS = pytest.mark.parametrize(
+    "backend, chunked, options",
+    [
+        ("mooncake", chunked, options)
+        for chunked in (False, True)
+        for options in (
+            {"enabled": False},
+            {"enabled": True, "max_pending_kv_bytes": 1 << 20},
+        )
+    ]
+    + [("moriio", False, {"enabled": False})],
+    ids=[
+        "mooncake",
+        "mooncake-controller",
+        "mooncake-chunked",
+        "mooncake-chunked-controller",
+        "moriio",
+    ],
+)
 DSPARK3 = SimpleNamespace(num_speculative_tokens=3, use_dspark=lambda: True)
 
 
@@ -1244,19 +1279,19 @@ def finish(sched, seq, batch):
     sched.postprocess([], ScheduledBatchOutput([], [], None, None, None), batch=batch)
 
 
-@RESERVE_OWNERS
-@pytest.mark.parametrize("chunked", [False, True])
+@RECEIVERS
 @pytest.mark.parametrize(
     "spec, num_kvcache_blocks", [(None, 5), (DSPARK3, 7)], ids=["no_spec", "dspark"]
 )
 def test_a_receive_leaves_the_held_rows_their_first_decode(
-    build, options, chunked, spec, num_kvcache_blocks
+    build, backend, chunked, options, spec, num_kvcache_blocks
 ):
     """Two 2-block prompts fit, but not with both first decodes: A's would
     preempt B, which then drops the KV it received and prefills again here.
     Speculating by 3, a first decode takes 8 tokens past the prompt (T0, 3
     verify slots, a 4-token reach), so one block a row would not be enough."""
     sched, request = build(
+        backend=backend,
         options=options,
         chunked=chunked,
         num_kvcache_blocks=num_kvcache_blocks,
@@ -1291,20 +1326,48 @@ def test_a_receive_leaves_the_held_rows_their_first_decode(
     assert whole.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
 
 
-def test_a_connector_without_pd_admission_keeps_no_reserve(build, monkeypatch):
-    def without(connector):
-        monkeypatch.setattr(type(connector), "supports_pd_admission", False)
-        return connector
-
+def test_a_deferred_moriio_receive_is_asked_again_and_received_once(build):
+    """Until its blocks are allocated the connector holds nothing for a receive,
+    so a pass can ask about it and leave it any number of times."""
     sched, request = build(
-        options={"enabled": False}, connector_wrapper=without, num_kvcache_blocks=5
+        backend="moriio", options={"enabled": False}, num_kvcache_blocks=5
     )
-    assert sched.decode_reserve is None
+    connector = sched.kv_connector
     a, b = request(), request()
     sched.extend([a, b])
-    batch, _ = sched.schedule()
-    assert set(batch.connector_meta_output.reqs_to_recv) == {a.id, b.id}
-    assert not admission_series(sched)
+    received = []
+
+    def tick():
+        batch, _ = sched.schedule()
+        received.extend(batch.connector_meta_output.reqs_to_recv.items())
+        return batch
+
+    for _ in range(3):
+        assert b.id not in tick().req_ids
+        assert b.status == SequenceStatus.WAITING and not b.block_table
+        assert b.kv_transfer_params["do_remote_prefill"]
+        assert connector.request_id_to_transfer_id == {a.id: f"p-{a.id}"}
+        assert connector.transfer_id_to_request_id == {f"p-{a.id}": a.id}
+    sched._update_from_kv_xfer_finished(receive_success(a))
+    finish(sched, a, tick())
+    assert b.id not in tick().req_ids  # received, not prefilled here
+    assert [req_id for req_id, _ in received] == [a.id, b.id]
+    assert received[-1][1].local_block_ids == list(b.block_table)
+    assert connector.request_id_to_transfer_id == {b.id: f"p-{b.id}"}
+    sched._update_from_kv_xfer_finished(receive_success(b))
+    batch = tick()
+    assert b.id in batch.req_ids and batch.total_seqs_num_prefill == 0
+    assert len(received) == 2
+
+
+@pytest.mark.parametrize("backend", ["mooncake", "moriio"])
+def test_only_a_rank_that_receives_keeps_a_reserve(build, backend):
+    off = {"enabled": False}
+    decode, _ = build(backend=backend, options=off)
+    assert decode.decode_reserve is not None
+    prefill, _ = build(backend=backend, options=off, role="kv_producer")
+    assert prefill.decode_reserve is None
+    assert not admission_series(prefill)
 
 
 class _GroupDelayer:
@@ -1323,16 +1386,16 @@ class _GroupDelayer:
         return PrefillDecision(allow=True, prefillable_ranks=int(prefillable))
 
 
-@RESERVE_OWNERS
-@pytest.mark.parametrize("chunked", [False, True])
+@RECEIVERS
 def test_a_deferred_receive_keeps_no_dp_rank_off_decode(
-    build, seq_factory, options, chunked
+    build, seq_factory, backend, chunked, options
 ):
     """Admission stops at a deferred receive, so the prefill behind it is not
     this rank's work yet. Reported as such, it would start a group prefill tick
     that admits nothing and, with token graphs, skips A's decode, on every
     tick, while only that decode can free the receive's room."""
     sched, request = build(
+        backend=backend,
         options=options,
         chunked=chunked,
         num_kvcache_blocks=6,
@@ -1406,14 +1469,20 @@ def test_the_probes_stop_at_the_receive_phase_2_defers(build, seq_factory, trial
     import random
 
     rng = random.Random(trial)
-    sched, request = build(
-        options=rng.choice(
-            [
-                {"enabled": False},
+    backend, options = rng.choice(
+        [
+            ("mooncake", {"enabled": False}),
+            (
+                "mooncake",
                 {"enabled": True, "num_reserved_decode_tokens": rng.choice([8, 12])},
-            ]
-        ),
-        chunked=rng.random() < 0.5,
+            ),
+            ("moriio", {"enabled": False}),
+        ]
+    )
+    sched, request = build(
+        backend=backend,
+        options=options,
+        chunked=backend == "mooncake" and rng.random() < 0.5,
         num_kvcache_blocks=rng.randint(14, 30),
         speculative_config=rng.choice([None, DSPARK3]),
     )
@@ -1579,7 +1648,9 @@ def test_a_multi_pd_and_store_connector_passes_the_pd_hooks_on(
     if role == "kv_producer":
         assert isinstance(sched.blocked_head_walk, BlockedHeadWalk)
         assert sched.kv_connector.runs_no_prefill is None
+        assert sched.decode_reserve is None
     else:
+        assert sched.decode_reserve is not None
         assert sched.blocked_head_walk is None
         receive = sched.kv_connector.runs_no_prefill
         assert receive(request()) and not receive(seq_factory(list(range(8))))

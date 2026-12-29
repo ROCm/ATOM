@@ -965,8 +965,8 @@ class BlockManager:
 
     def has_room_past(self, probe: AdmissionProbe, count: int) -> bool:
         """Whether `count` units stay available once `probe`'s request, and what
-        a walk took ahead of it, have theirs. As in `probe`'s own fit, its hit's
-        checkpoint cannot fund them."""
+        a walk took ahead of it, have theirs. As in `probe`'s own fit, an image
+        at the end of its hit does not count as available."""
         hit = probe.num_cached_blocks
         return self._has_page_units(
             probe.num_new_blocks + self._num_walk_blocks + count,

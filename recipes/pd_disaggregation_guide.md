@@ -25,16 +25,9 @@ still apply. See [the implementation and CPU verification notes](../docs/pd_chun
 
 Mooncake reserves D's destination KV blocks before P writes them, so a backlog
 of pending receives can hold most of D's KV pool while few requests decode.
-A Mooncake D checks a decode reserve when it admits a receive: it defers the
-receive unless, after it takes its blocks, every request D holds and the
-receive itself could still take their first decode step. A P/D request
-preempted for room frees the KV it received and is prefilled again locally on
-D; with prefix caching on, prompt blocks still cached are reused, so only the
-evicted part is recomputed. Local prefills on D (such as that one) are not
-held to the reserve.
-The opt-in `pd_admission` policy also defers a new receive while the receive
-targets already pending would exceed a per-rank byte budget, and can raise the
-reserve. Set it in the consumer's
+The opt-in `pd_admission` policy defers a new receive while the receive targets
+already pending would exceed a per-rank byte budget, and can raise the decode
+reserve described below. Set it in the consumer's
 top-level `--kv-transfer-config`; with `multi`, put it next to `connectors` and
 list the Mooncake consumer first:
 
@@ -42,11 +35,9 @@ list the Mooncake consumer first:
 "pd_admission": {"enabled": true, "max_pending_kv_fraction": 0.15}
 ```
 
-The decode reserve is always on; `num_reserved_decode_tokens` only raises it
-above a first decode. The byte budget is opt-in: with no option but `enabled`
-set it defaults to `max_pending_kv_fraction: 0.15`, and setting any option
-(`num_reserved_decode_tokens` included) drops that default. Omit an option to
-leave it unset; `null` is rejected.
+The byte budget is opt-in: with no option but `enabled` set it defaults to
+`max_pending_kv_fraction: 0.15`, and setting any option
+(`num_reserved_decode_tokens` included) drops that default. `null` is rejected.
 
 | Option | Meaning |
 | --- | --- |
@@ -60,13 +51,22 @@ share the budget. A request
 holds its credit until its first local forward; preemption, a failed receive
 and a cancelled one (once its writes drain) return it. With nothing pending,
 one request may exceed the byte budget, so long prompts are not starved. The
-decode reserve covers every request D holds, running or parked for its KV,
-including one past its first forward, so it holds while any request runs on D;
-only an idle D admits below it. Falling below it defers admission only and never
-preempts. Both limits check Mooncake P/D receives only. `pd_admission` needs D
-at PP=1, DCP=1, PCP=1, SP=1 and a single paged KV pool; without it the reserve
-still applies, at the first decode. Metrics are listed under `atom:pd_admission_*`
-in the [metrics guide](../docs/metrics_guide.md#scheduler).
+decode reserve covers every admitted request, including one past its first
+forward, so it holds while any request runs on D; only an idle D admits below
+it. Falling below it defers admission only and never preempts. Both limits
+apply to P/D receives only: a request parked for a tier or replay KV
+load through an offload connector is not checked, and holds its blocks outside
+the reserve until its load lands and it runs. `pd_admission` needs PP=1, DCP=1,
+PCP=1, SP=1 and a single paged KV pool on D. Metrics are listed under
+`atom:pd_admission_*` in the [metrics guide](../docs/metrics_guide.md#scheduler).
+
+The decode reserve does not depend on `pd_admission`: every D that receives KV,
+over Mooncake or MoRIIO, keeps it. A receive waits unless, after it takes its
+blocks, every request D holds and the receive itself can still take their first
+decode step. A P/D request preempted for room frees the KV it received and is
+prefilled again locally on D; with prefix caching on, prompt blocks still cached
+are reused, so only the evicted part is recomputed. Local prefills on D (such as
+that one) are not held to the reserve.
 
 ## Producer state transfer slots
 

@@ -5604,7 +5604,7 @@ def test_scheduler_binds_the_cancelling_abort_only_for_such_a_connector(
             # `KVConnectorSchedulerBase` does.
             make_block_pool=lambda *args, **kwargs: None,
             blocked_head_walk=None,
-            supports_pd_admission=False,
+            runs_no_prefill=None,
         )
     )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: connector)

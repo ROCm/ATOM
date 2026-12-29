@@ -983,7 +983,7 @@ def test_a_connectors_pool_runs_no_retention(monkeypatch, caplog):
         is_offload=False,
         make_block_pool=make_block_pool,
         blocked_head_walk=None,
-        supports_pd_admission=False,
+        runs_no_prefill=None,
     )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: stub)
     monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")

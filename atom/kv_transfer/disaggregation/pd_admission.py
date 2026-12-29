@@ -68,10 +68,11 @@ class DecodeGrowthReserve:
     def for_connector(
         cls, connector, block_manager, pd_admission, *, first_decode_tokens
     ):
-        """The reserve of a decode whose connector supports P/D admission, else
-        None. Kept with `pd_admission` off too: that option needs PP, DCP, PCP
-        and SP of 1 and one paged pool, the reserve needs none of them."""
-        if connector is None or not connector.supports_pd_admission:
+        """The reserve of a rank whose connector receives P/D KV, by the hook
+        that tells a receive (`set_pd_admission_hooks`), else None. Whether
+        `pd_admission` is on or could be does not matter: only its option
+        raises the reserve."""
+        if connector is None or connector.runs_no_prefill is None:
             return None
         tokens = first_decode_tokens
         if pd_admission is not None:
