@@ -241,8 +241,11 @@ class AsyncStoreLookup(LookupClient):
                     self.asked_at.popitem(last=False)
             hit = self.backend.lookup(seq, lookup_id=sid)
         with self.lock:
-            is_cleared = sid not in self.asked_at
-        if is_cleared:  # its request ended meanwhile
+            # Its request ended meanwhile, or before the slot was free.
+            is_cleared = sid not in self.pending
+            if is_cleared:
+                self.asked_at.pop(sid, None)
+        if is_cleared:
             self.backend.clear_lookup_status(sid)
         return hit
 

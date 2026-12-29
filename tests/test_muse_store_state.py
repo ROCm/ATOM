@@ -31,7 +31,7 @@ from test_mooncake_store_state_tier import (  # noqa: F401  # fixtures
     _store_kvc,
     k3_worker,
 )
-from wait_helpers import wait_until
+from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.page_region import page_region
 from atom.kv_transfer.disaggregation.types import KVTransferRegion, KVTransferTensors
@@ -355,11 +355,12 @@ def test_the_bound_lookup_asks_for_the_last_known_tail_and_none_being_saved(
         scheduler.close()
 
 
-@pytest.mark.parametrize("answers_late", [False, True])
+@pytest.mark.parametrize("ends", ["before", "during", "after"])
 def test_what_a_lookup_leased_is_forgotten_with_a_request_never_matched(
-    cluster, monkeypatch, answers_late
+    cluster, monkeypatch, ends
 ):
-    """Aborted in the queue, after its arrival lookup answered or during it."""
+    """Aborted in the queue: while its arrival lookup waits for a renewal to give
+    the Store client back, during the lookup, or after its answer."""
     monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
     kvc = _config().kv_transfer_config  # 8-token chunks
     scheduler = muse_swa.MuseSwaScheduler(
@@ -379,15 +380,22 @@ def test_what_a_lookup_leased_is_forgotten_with_a_request_never_matched(
         def answer(seq, lookup_id):
             hit = lookup(seq, lookup_id)
             assert client.backend.leased_beside(lookup_id)
-            if answers_late:
+            if ends == "during":
                 scheduler.request_finished(seq)
             return hit
 
         monkeypatch.setattr(client.backend, "lookup", answer)
-        assert client._query(seq, "1") == 40
-        if not answers_late:
+        with client.backend_slot.take(renewal=True):
+            assert client.submit(seq, "1")
+            query = client.pending["1"]
+            wait_until(query.running, "the lookup waits for the client")
+            if ends == "before":
+                scheduler.request_finished(seq)
+        assert query.result(WAIT_S) == 40
+        if ends == "after":
             scheduler.request_finished(seq)
         assert not client.backend._leased_beside
+        assert client.query_started("1") is None
     finally:
         scheduler.close()
 
