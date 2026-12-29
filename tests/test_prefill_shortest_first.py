@@ -803,6 +803,14 @@ def test_share_off_by_default_and_needs_the_bound(monkeypatch):
         _sched(monkeypatch, "0")
 
 
+def test_share_on_a_server_without_a_prefill_order(monkeypatch):
+    """A P/D decode gets the prefill side's env too: no order, nothing to
+    share, and no refusal for the bound it does not have."""
+    monkeypatch.delenv(MAX_WAIT, raising=False)
+    monkeypatch.setenv(SHARE, "8192")
+    assert _sched(monkeypatch, None).prefill_order is ARRIVAL_ORDER
+
+
 @pytest.mark.parametrize("seed", range(3))
 def test_share_zero_changes_nothing(monkeypatch, seq_factory, seed):
     """A bound most requests pass, with the share unset or 0: the same batches,

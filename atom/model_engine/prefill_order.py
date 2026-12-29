@@ -988,11 +988,6 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     credit = envs.ATOM_PREFILL_SHORTEST_FIRST_CREDIT
     max_wait = envs.ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S
     share = envs.ATOM_PREFILL_AGED_SHARE_TOKENS
-    if share and max_wait is None:
-        # Nobody is past a bound that is not there.
-        raise ValueError(
-            "ATOM_PREFILL_AGED_SHARE_TOKENS needs ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S"
-        )
     if max_wait is not None and credit is None:
         # A bound of the order below, which nothing else would read.
         raise ValueError(
@@ -1011,7 +1006,13 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         if value
     ]
     if not switches:
+        # A server with no prefill order (a P/D decode) has nothing to share.
         return ARRIVAL_ORDER
+    if share and max_wait is None:
+        # Nobody is past a bound that is not there.
+        raise ValueError(
+            "ATOM_PREFILL_AGED_SHARE_TOKENS needs ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S"
+        )
     if config.enable_rapidserve:
         # Both of its engines build a `Scheduler` first; neither of the
         # schedulers they run (`PrefillScheduler`, `DecodeScheduler`) asks an
