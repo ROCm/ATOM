@@ -66,7 +66,6 @@ class Step:
         # Behind a request's last block its table names blocks of others.
         self.tables = order[ints(0, 255, len(requests), width).long() % len(order)]
         self.keys, first = [], 0
-        self.lost = []  # keys of the first request that have no logit
         for r, (table, context, count) in enumerate(zip(self.tables, contexts, blocks)):
             table[:count] = order[first : first + count]
             first += count
