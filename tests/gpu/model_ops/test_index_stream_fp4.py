@@ -39,9 +39,10 @@ def packed(codes):
 
 
 class Step:
-    """Random rows and keys in the layouts of the gfx950 index, and their fp64 values."""
+    """Random rows and keys in the layouts of the gfx950 index, and their fp64 values.
+    `loops`, by request: (first key, period, keys) of a stretch that repeats itself."""
 
-    def __init__(self, block, requests=REQUESTS, seed=0):
+    def __init__(self, block, requests=REQUESTS, seed=0, loops=()):
         self.block, self.requests = block, requests
         cuda = {"device": "cuda"}
         rng = torch.Generator("cuda").manual_seed(seed)
@@ -65,11 +66,17 @@ class Step:
         # Behind a request's last block its table names blocks of others.
         self.tables = order[ints(0, 255, len(requests), width).long() % len(order)]
         self.keys, first = [], 0
-        for table, context, count in zip(self.tables, contexts, blocks):
+        self.lost = []  # keys of the first request that have no logit
+        for r, (table, context, count) in enumerate(zip(self.tables, contexts, blocks)):
             table[:count] = order[first : first + count]
             first += count
             codes = ints(0, 16, count * block, 128)
             scales = ints(124, 128, count * block, 4)
+            if r < len(loops):
+                start, period, many = loops[r]
+                again = start + torch.arange(many, **cuda) % period
+                codes[start : start + many] = codes[again]
+                scales[start : start + many] = scales[again]
             scales[context:] = HUGE
             at = table[:count, None].long() * groups + torch.arange(groups, **cuda)
             lanes = packed(codes).view(-1, 64, 4, 16).transpose(1, 2)
@@ -85,7 +92,7 @@ class Step:
         self.contexts = tuple(contexts)
         self.lost = []  # keys of the first request that have no logit
 
-    def ids(self):
+    def ids(self, **extra):
         rows = sum(self.rows)
         elements = fp4.workspace_elements(rows, len(self.rows))
         ids = torch.full((rows, TOPK), -7, dtype=torch.int32, device="cuda")
@@ -95,7 +102,7 @@ class Step:
         said = {"block_rows": self.block, "request_rows": self.rows}
         said["request_keys"] = self.contexts
         assert fp4.topk_refusal(*call, **said) is None
-        return ids, int(fp4.topk_prefill_fp4(*call, **said))
+        return ids, int(fp4.topk_prefill_fp4(*call, **said, **extra))
 
     def check(self, ids, tolerance=2e-6):
         """Every row has as many ids as it can, each once, and no key that it leaves
@@ -155,13 +162,30 @@ def test_the_best_keys_of_every_row(block):
     assert twice <= len(ids) // 100
 
 
-def test_rows_whose_threshold_says_nothing_are_scored_again():
-    """All logits of a row without weights are equal: its list runs over."""
-    step = Step(128, ((40000, 40), (500, 20)), seed=1)
-    step.weights[::4] = 0
+# One key 20,000 times beside 20,400 others, nothing but one key, a loop of 7 keys, and
+# one of 1,344: as far as 32 keys of the sample reach.
+REPEATS = ((40000, 400), (30000, 100), (60000, 300), (100000, 200))
+LOOPS = ((9000, 1, 20000), (0, 1, 30100), (5000, 7, 50000), (0, 1344, 100000))
+
+
+@pytest.mark.parametrize("block", [64, 128])
+def test_equal_keys_are_scored_once(block):
+    """However many of them lie at a row's K-th best: its list has all that it needs."""
+    step = Step(block, REPEATS, seed=3, loops=LOOPS)
+    step.weights[::4] = 0  # all logits of such a row are equal, whatever the keys
     ids, twice = step.ids()
     step.check(ids)
-    assert twice >= 10
+    assert twice == 0
+
+
+def test_rows_whose_list_runs_over_are_scored_again():
+    """The same rows without a share of the keys at their thresholds: `CROWD` is out of
+    reach. A list is that of two rows."""
+    step = Step(128, REPEATS[:2], seed=3, loops=LOOPS)
+    step.weights[::4] = 0
+    ids, twice = step.ids(CROWD=1 << 20)
+    step.check(ids)
+    assert twice >= 300  # every second pair of the first request, all of the other
 
 
 def test_a_scale_that_is_none_harms_its_row_or_key_only():

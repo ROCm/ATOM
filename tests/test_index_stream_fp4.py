@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""index_stream.prefill_topk_fp4 without a GPU: which calls its kernels take, and that
-what they keep in the workspace fits, however a step's rows are divided."""
+"""index_stream.prefill_topk_fp4 without a GPU: which calls its kernels take, that what
+they keep in the workspace fits, however a step's rows are divided, and that a prompt
+that repeats itself leaves a row's list as long as any other."""
 
 import random
+import shutil
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -67,6 +71,21 @@ def test_a_tasks_values_fit_the_lists_of_its_block(fp4):
     of rows in the storage of the block's lists: at most a task for 6 of 256 groups."""
     tasks = -(-fp4._SAMPLE_GROUPS // 6)
     assert tasks * fp4._PAIRS * 64 * 4 <= fp4._PAIRS * fp4.LIST_ENTRIES * 2
+
+
+def test_equal_keys_leave_a_row_a_list_of_the_usual_length(fp4, tmp_path):
+    """prefill_threshold.h, compiled for the host, in a model of the launches that find
+    a row's threshold and list its keys: one key up to 100,000 times, loops of 2 to
+    1,344 keys, all sums equal. No list lacks one of the K best or runs over."""
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("no host C++ compiler")
+    source = Path(__file__).with_name("index_stream_prefill_threshold.cpp")
+    program = tmp_path / "threshold"
+    command = [cxx, "-O2", "-std=c++17", "-I", Path(fp4.__file__).parent, source]
+    subprocess.run([*command, "-o", program], check=True)
+    done = subprocess.run([program], capture_output=True, text=True, check=False)
+    assert done.returncode == 0 and done.stdout.startswith("threshold: ok"), done.stdout
 
 
 class OnGpu(torch.Tensor):

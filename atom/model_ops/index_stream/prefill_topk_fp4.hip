@@ -15,10 +15,13 @@
 //   index_topk4_scan       scores all keys. The few at or above their row's threshold go to a buffer in LDS and from there to the list of their pair of rows.
 //   index_topk4_final      selects exactly K of a pair's listed keys. No key below the threshold can be among the K best if K keys reach it.
 //   index_topk4_retry      selects from all keys of a row, scored again by relu, where fewer than K reach the threshold or the list ran over.
-// The threshold is a guess that only costs time when it is bad. Requests of one launch differ in length by any factor, so both the threshold and the scan are cut into
-// tasks of about one length, one wave with a block's rows in its registers against some of the keys. A workgroup of the scan takes one after another until none is left.
+// The threshold is a guess that only costs time when it is bad: one CU then goes over all keys of the row again, two to five times. Equal keys, thousands of them in a prompt that repeats
+// itself, would make it bad for many rows of a pass; prefill_threshold.h says which of them are listed.
+// Requests of one launch differ in length by any factor, so both the threshold and the scan are cut into tasks of about one length, one wave with a block's rows in its registers against some of
+// the keys. A workgroup of the scan takes one after another until none is left.
 #define SGPR_GAP "s_nop 4\n\t"
 #include "fp4.h"
+#include "prefill_threshold.h"
 #include "topk_select.h"
 #ifndef EXPECT
 #define EXPECT 48    // of a row's K best keys, those in the sample its threshold is guessed from
@@ -59,12 +62,14 @@ struct Pass {
   const int *table, *start, *end;         // [B, width] blocks of 2^shift groups; [B + 1] first row of each request; [R] keys a row sees, not falling in a request
   char* lin; uint8_t* lins;               // Q: [R, DV, 4, 24], scales [R, DV, 4]
   char *skv, *sks;                        // the samples, laid out as the keys: [groups of all requests, 4, 64, 16], [.., 2, 32, 4]
-  float* thr; Entry* lists;               // [R]; [blocks NP, CAP]
+  Bar* thr; Entry* lists;                 // [R]; [blocks NP, CAP]
   uint32_t *failed, *rows_of, *counts, *done, *queue;  // [R]; [blocks]; entries of each list [blocks NP + 1], the last for `failed`; [blocks]; [(DIES + 1) QUEUE]
   int* ids;                               // [R, stride]
   uint32_t R, B, width, shift, groups, blocks, words, K, stride, part;  // words: of rows_of, counts, done and queue, which follow each other; part: groups of the sample a task
 };
 D_ uint32_t lane_of(uint32_t v, uint32_t l) { return __builtin_amdgcn_readlane(v, l); }
+D_ uint32_t bits_of(float v) { return __builtin_bit_cast(uint32_t, v); }
+D_ float float_of(uint32_t v) { return __builtin_bit_cast(float, v); }
 D_ uint32_t up_to(uint32_t v, uint32_t lane) {  // the sum over the lanes 0 .. lane
   sfor<0, 4>([&](auto i) { v += __builtin_amdgcn_update_dpp(0u, v, 0x110 | 1 << i, 0xf, 0xf, 0); });
   const uint32_t a = lane_of(v, 15), b = a + lane_of(v, 31), c = b + lane_of(v, 47); return v + (lane < 16 ? 0 : lane < 32 ? a : lane < 48 ? b : c);
@@ -88,10 +93,10 @@ extern "C" __global__ __launch_bounds__(64) void index_topk4_prepare(Pass a) {
     uint32_t v = 0; for (uint32_t b = 0; b < a.B; ++b) { const uint32_t k = i - lane_of(p.first, b), q0 = lane_of(p.q0, b); if (k < lane_of(p.blocks, b)) v = (q0 + k * WR) | (min(lane_of(p.q1, b) - q0 - k * WR, (uint32_t)WR) - 1) << 28; }
     if (i < a.blocks) a.rows_of[i] = v;
   }
-  // The samples: from each stretch the key at a place that wanders from one stretch to the next, so that no period of the text can hide. A lane copies a key.
+  // The samples (prefill_threshold.h). A lane copies a key.
   const uint32_t groups_to = p.group0 + p.groups, groups = lane_of(groups_to, 63), per = (1u << a.shift) - 1;
   for (uint32_t w = blockIdx.x; w < groups; w += gridDim.x) {
-    const uint32_t b = request_of(w, groups_to), i = (w - lane_of(p.group0, b)) * 64 + lane, stretch = lane_of(p.stretch, b), j = i * stretch + ((i * 40503u & 0xffff) * stretch >> 16);
+    const uint32_t b = request_of(w, groups_to), i = sample_at(w - lane_of(p.group0, b), lane), stretch = lane_of(p.stretch, b), j = sampled_key(i, stretch);
     char* const to = a.skv + (uint64_t)w * 4096 + lane * 16; uint8_t* const scale = (uint8_t*)a.sks + (uint64_t)w * 256 + (lane & 31) * 4 + (lane >> 5);
     if (i < lane_of(p.keys, b) / stretch) {
       const uint64_t g = (uint32_t)a.table[(uint64_t)b * a.width + (j >> (6 + a.shift))] << a.shift | (j >> 6 & per);
@@ -232,17 +237,24 @@ D_ void insert(float (&a)[4], float v) { asm volatile(DOWN("2", "3") DOWN("1", "
 D_ void insert(float (&a)[6], float v) {
   asm volatile(DOWN("4", "5") DOWN("3", "4") DOWN("2", "3") DOWN("1", "2") DOWN("0", "1") "v_max_f32_e32 %0, %0, %[v]" : "+v"(a[0]), "+v"(a[1]), "+v"(a[2]), "+v"(a[3]), "+v"(a[4]), "+v"(a[5]) : [v] "v"(v));
 }
-// For the rows of lanes 0-31 and 32-63: at most the m-th largest of all values the lanes keep, and that to 11 bits of its fraction. It lies between the least and the
-// greatest of the lanes' own values number (m - 1) / 32, counted from 0: every lane has one more at or above the least, and none as many above the greatest.
-template <int N> D_ void mth_of_lanes(const float (&a)[N], uint32_t m, uint32_t h, float (&out)[2]) {
+// For the rows of lanes 0-31 and 32-63: at most the m-th largest of all values the lanes keep, and how many reach it: the m-th itself where these are more than m, since several are equal, and
+// else a number between it and the next one down, no more than 1/256 below it. It lies between the least and the greatest of the lanes' own values number (m - 1) / 32, counted from 0: every
+// lane has one more at or above the least, and none as many above the greatest.
+template <int N> D_ void mth_of_lanes(const float (&a)[N], uint32_t m, uint32_t h, float (&out)[2], uint32_t (&reach)[2]) {
   uint32_t o[N], lo = 0; sfor<0, N>([&](auto i) { o[i] = order_of(a[i]); if (i == min((m - 1) / 32, (uint32_t)N - 1)) lo = o[i]; }); uint32_t hi = lo;
   sfor<0, 4>([&](auto i) { hi = max(hi, (uint32_t)__builtin_amdgcn_update_dpp(0u, hi, 0x110 | 1 << i, 0xf, 0xf, 0)); lo = min(lo, (uint32_t)__builtin_amdgcn_update_dpp(~0u, lo, 0x110 | 1 << i, 0xf, 0xf, 0)); });
   uint32_t x[2] = {min(lane_of(lo, 15), lane_of(lo, 31)), min(lane_of(lo, 47), lane_of(lo, 63))}; const uint32_t far = max(max(lane_of(hi, 15), lane_of(hi, 31)) - x[0], max(lane_of(hi, 47), lane_of(hi, 63)) - x[1]);
-  for (int bit = 31 - __builtin_clz(far | 1); bit >= 12; --bit) {
-    const uint32_t y[2] = {x[0] + (1u << bit), x[1] + (1u << bit)}, z = h ? y[1] : y[0]; uint32_t n[2] = {0, 0};
-    sfor<0, N>([&](auto i) { const uint64_t g = ballot(o[i] >= z); n[0] += __builtin_popcount((uint32_t)g); n[1] += __builtin_popcount((uint32_t)(g >> 32)); });
-    if (n[0] >= m && y[0] > x[0]) x[0] = y[0]; if (n[1] >= m && y[1] > x[1]) x[1] = y[1];
-  }
+  auto count_at = [&](const uint32_t (&y)[2], uint32_t (&n)[2]) INLINE {
+    const uint32_t z = h ? y[1] : y[0]; n[0] = n[1] = 0; sfor<0, N>([&](auto i) { const uint64_t g = ballot(o[i] >= z); n[0] += __builtin_popcount((uint32_t)g); n[1] += __builtin_popcount((uint32_t)(g >> 32)); });
+  };
+  auto try_bit = [&](int bit) INLINE {  // max: past the largest number y starts again at 0
+    const uint32_t y[2] = {x[0] + (1u << bit), x[1] + (1u << bit)}; uint32_t n[2]; count_at(y, n);
+    x[0] = n[0] < m ? x[0] : max(x[0], y[0]); reach[0] = n[0] < m ? reach[0] : min(reach[0], n[0]); x[1] = n[1] < m ? x[1] : max(x[1], y[1]); reach[1] = n[1] < m ? reach[1] : min(reach[1], n[1]);
+  };
+  int bit = 31 - __builtin_clz(far | 1); reach[0] = reach[1] = ~0u;  // not known
+  for (; bit >= 15; --bit) try_bit(bit);
+  for (; bit >= 0 && max(reach[0], reach[1]) > m; --bit) try_bit(bit);
+  if (__builtin_expect(max(reach[0], reach[1]) == ~0u, 0)) count_at(x, reach);
   out[0] = value_of(x[0]); out[1] = value_of(x[1]);
 }
 // The dies have a 2nd level cache each: what one writes another reads only if the store passes it and the load does too. (An atomic with acquire and release would write
@@ -251,43 +263,61 @@ D_ void store_shared(void* p, uint32_t at, v4f v) { asm volatile("global_store_d
 D_ v4f load_shared(const void* p, uint32_t at) { v4f v; asm volatile("global_load_dwordx4 %0, %1, %2 sc1" : "=&v"(v) : "v"(at), "s"(p) : "memory"); return v; }
 // A workgroup is a task: some groups of the sample against a block, all blocks of a request against the same groups first. (Not a queue: a thousand waves that ask one
 // counter for the next task wait 17 ns each for each other.) The task that ends last of a block, which `done` tells, takes the values of all and finds the thresholds.
+// Those values also show a crowd at a row's threshold (prefill_threshold.h), but not how large it is, as a lane keeps few. So that task then looks at all of the block's sample once more.
 extern "C" __global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2, 2))) void index_topk4_threshold(Pass a) {
   const uint32_t lane = threadIdx.x, n = lane & 31, h = lane >> 5, part = a.part; const Requests p = requests_of(a, lane);
   const uint32_t tasks_to = up_to(p.blocks * max((p.groups + part - 1) / part, 1u), lane), all = lane_of(p.group0 + p.groups, 63); uint32_t i_ = blockIdx.x; if (i_ >= lane_of(tasks_to, 63)) return;
   const uint32_t b = request_of(i_, tasks_to); if (b) i_ -= lane_of(tasks_to, b - 1);
   const uint32_t nb = lane_of(p.blocks, b), nth = i_ / nb, kb = i_ - nth * nb, blk = lane_of(p.first, b) + kb, r0 = lane_of(p.q0, b) + kb * WR, top = lane_of(p.q1, b) - 1, stretch = lane_of(p.stretch, b);
   // The rows, and the sample as if the block saw all of it: what is too much is seen from `span`, the keys all its rows see.
-  const uint32_t from = nth * part, group0 = lane_of(p.group0, b), g0 = group0 + from, g1 = min(g0 + part, group0 + lane_of(p.groups, b)); const int* const end = a.end + r0;
+  const uint32_t from = nth * part, group0 = lane_of(p.group0, b), upto = min(from + part, lane_of(p.groups, b)); const int* const end = a.end + r0;
   const v4i rk = mkrsrc((uint64_t)a.skv, all * 4096), rs = mkrsrc((uint64_t)a.sks, all * 256); const uint32_t v16 = h * 1024 + n * 16, v4 = lane * 4; const float never = __builtin_nanf("");
   const int seen = *end; BlockLoads in; load_block(in, a, r0, top, lane);
-  Step step[NS]; auto request = [&](int i, Step& x) INLINE { const uint32_t g = g0 + i < g1 ? g0 + i : all; ask_step(x, rk, rs, v16, v4, rfl(g * 4096), rfl(g * 256)); };
-  sfor<0, NS - 1>([&](auto i) { request(i, step[i]); });
+  Step step[NS]; auto request = [&](uint32_t i, uint32_t to, Step& x) INLINE { const uint32_t g = i < to ? group0 + i : all; ask_step(x, rk, rs, v16, v4, rfl(g * 4096), rfl(g * 256)); };
+  sfor<0, NS - 1>([&](auto i) { request(from + i, upto, step[i]); });
   Block row; vmwait<(NS - 2) * NL>(); block_landed(row, in, lane);
   const uint32_t span = rfl(max(seen, 0)), samples = span / stretch, groups = (samples + 63) / 64, parts = span <= LIST_ALL ? 1 : (groups + part - 1) / part;
-  if (nth >= parts || span <= LIST_ALL) { vmwait0(); sfor<0, NS>([&](auto i) { step_landed(step[i]); }); if (nth == 0 && lane < WR && r0 + lane <= top) a.thr[r0 + lane] = a.end[r0 + lane] <= (int)a.K ? never : -__builtin_inff(); return; }  // a row of at most K keys lists none: it gets them all
-  const int cnt = min(groups - from, part);
+  if (nth >= parts || span <= LIST_ALL) {  // a row of at most K keys lists none: it gets them all
+    vmwait0(); sfor<0, NS>([&](auto i) { step_landed(step[i]); }); if (nth == 0 && lane < WR && r0 + lane <= top) a.thr[r0 + lane] = plain_bar(bits_of(a.end[r0 + lane] <= (int)a.K ? never : -__builtin_inff())); return;
+  }
   Sums s; asm volatile("" : "=v"(s.acc[0]), "=v"(s.acc[1])); float best[NP][KEEP]; sfor<0, NP>([&](auto q) { s.c[q] = never; landed(s.c[q]); sfor<0, KEEP>([&](auto i) { best[q][i] = -__builtin_inff(); landed(best[q][i]); }); });
-  auto leave = [&](auto q) INLINE { insert(best[q], s.c[q]); };  // NaN passes by: the tile before the first, and keys that are none
-  auto turn = [&](int i, auto slot) INLINE {
-    Step& x = step[slot]; vmwait<(NS - 2) * NL>(); step_landed(x);
-    if (__builtin_expect(from + i + 1 == groups, 0)) { const uint32_t y = (from + i) * 64 + n; x.s |= (y >= samples ? 0x00ff00ff : 0) | (y + 32 >= samples ? 0xff00ff00 : 0); landed(x.s); }  // past the block's keys: scales that make the logit NaN
-    sfor<0, 2>([&](auto j) INLINE { score<j, j>(s, row, x.k[j], x.s, leave, [&](auto it) INLINE { if constexpr (it == 1 && j == 0) request(i + NS - 1, step[(slot + NS - 1) % NS]); }); });
+  // The block against groups g .. g + cnt - 1 of the sample; the first NS - 1 are on their way, and none from `to` on is asked for. NaN has to pass `leave` by: the tile before the first, and keys that are none.
+  auto look = [&](uint32_t g, uint32_t to, int cnt, auto&& leave) INLINE {
+    auto turn = [&](int i, auto slot) INLINE {
+      Step& x = step[slot]; vmwait<(NS - 2) * NL>(); step_landed(x);
+      if (__builtin_expect(g + i + 1 == groups, 0)) { const uint32_t y = sample_at(g + i, n); x.s |= (y >= samples ? 0x00ff00ff : 0) | (y + 32 >= samples ? 0xff00ff00 : 0); landed(x.s); }  // past the block's keys: scales that make the logit NaN
+      sfor<0, 2>([&](auto j) INLINE { score<j, j>(s, row, x.k[j], x.s, leave, [&](auto it) INLINE { if constexpr (it == 1 && j == 0) request(g + i + NS - 1, to, step[(slot + NS - 1) % NS]); }); });
+    };
+    for (int i = 0; i < cnt; i += NS) sfor<0, NS>([&](auto slot) INLINE { if (i + slot < cnt) turn(i + slot, slot); });
+    score_last<1>(s, row, leave); vmwait0(); sfor<0, NS>([&](auto i) { step_landed(step[i]); });
   };
-  for (int i = 0; i < cnt; i += NS) sfor<0, NS>([&](auto slot) INLINE { if (i + slot < cnt) turn(i + slot, slot); });
-  score_last<1>(s, row, leave); vmwait0(); sfor<0, NS>([&](auto i) { step_landed(step[i]); });
+  look(from, upto, min(groups - from, part), [&](auto q) INLINE { insert(best[q], s.c[q]); });
   // The threshold is the sample's `want`-th best: SIGMAS standard deviations of the count of K best keys in it further down than their mean.
   const float mean = (float)a.K * (float)samples / (float)span; const uint32_t want = min((uint32_t)(mean + SIGMAS * __builtin_sqrtf(mean)) + 3, samples);
-  auto publish = [&](auto q, float (&t)[2]) INLINE { if (n == 0 && r0 + 2 * q + h <= top) a.thr[r0 + 2 * q + h] = h ? t[1] : t[0]; };
-  if (parts == 1) { sfor<0, NP>([&](auto q) INLINE { float t[2]; mth_of_lanes(best[q], want, h, t); publish(q, t); }); return; }
-  v4f* const box = (v4f*)(a.lists + (uint64_t)blk * NP * CAP);  // [parts, NP, 64], where the block's lists come later
-  sfor<0, NP>([&](auto q) { store_shared(box, ((nth * NP + q) * 64 + lane) * 16, (v4f){best[q][0], best[q][1], best[q][2], best[q][3]}); }); vmwait0();
-  if (next_task(a.done + blk, lane) + 1 < parts) return;
-  float m[NP][MERGED]; sfor<0, NP>([&](auto q) { sfor<0, MERGED>([&](auto i) { m[q][i] = -__builtin_inff(); }); });
-  for (uint32_t u = 0; u < parts; u += 4) {
-    v4f v[4][NP]; sfor<0, 4>([&](auto i) { sfor<0, NP>([&](auto q) { v[i][q] = load_shared(box, ((min(u + i, parts - 1) * NP + q) * 64 + lane) * 16); }); }); vmwait0();
-    sfor<0, 4>([&](auto i) { sfor<0, NP>([&](auto q) { landed(v[i][q]); if (u + i < parts) sfor<0, KEEP>([&](auto k) { insert(m[q], v[i][q][0 + k]); }); }); });
+  float mine[NP]; Bar bar[NP]; uint32_t crowds = 0;  // of the lane's row of each pair; the rows whose threshold CROWD values more reach than were wanted, a bit each
+  auto settle = [&](auto q, const auto& kept) INLINE { float t[2]; uint32_t reach[2]; mth_of_lanes(kept, want, h, t, reach); mine[q] = h ? t[1] : t[0]; bar[q] = plain_bar(bits_of(mine[q])); sfor<0, 2>([&](auto r) { crowds |= (uint32_t)(reach[r] >= want + CROWD) << (2 * q + r); }); };
+  if (parts == 1) sfor<0, NP>([&](auto q) INLINE { settle(q, best[q]); });
+  else {
+    v4f* const box = (v4f*)(a.lists + (uint64_t)blk * NP * CAP);  // [parts, NP, 64], where the block's lists come later
+    sfor<0, NP>([&](auto q) { store_shared(box, ((nth * NP + q) * 64 + lane) * 16, (v4f){best[q][0], best[q][1], best[q][2], best[q][3]}); }); vmwait0();
+    if (next_task(a.done + blk, lane) + 1 < parts) return;
+    float m[NP][MERGED]; sfor<0, NP>([&](auto q) { sfor<0, MERGED>([&](auto i) { m[q][i] = -__builtin_inff(); }); });
+    for (uint32_t u = 0; u < parts; u += 4) {
+      v4f v[4][NP]; sfor<0, 4>([&](auto i) { sfor<0, NP>([&](auto q) { v[i][q] = load_shared(box, ((min(u + i, parts - 1) * NP + q) * 64 + lane) * 16); }); }); vmwait0();
+      sfor<0, 4>([&](auto i) { sfor<0, NP>([&](auto q) { landed(v[i][q]); if (u + i < parts) sfor<0, KEEP>([&](auto k) { insert(m[q], v[i][q][0 + k]); }); }); });
+    }
+    sfor<0, NP>([&](auto q) INLINE { settle(q, m[q]); });
   }
-  sfor<0, NP>([&](auto q) INLINE { float t[2]; mth_of_lanes(m[q], want, h, t); publish(q, t); });
+  if (__builtin_expect(crowds, 0)) {
+    uint32_t first = r0; landed_s(first); BlockLoads once_more; load_block(once_more, a, first, top, lane); sfor<0, NS - 1>([&](auto i) { request(i, groups, step[i]); }); vmwait<(NS - 2) * NL>(); block_landed(row, once_more, lane);  // the lanes' values took the rows' registers
+    uint32_t above[NP], reached[NP]; sfor<0, NP>([&](auto q) { above[q] = reached[q] = 0; s.c[q] = never; landed(s.c[q]); });
+    look(0, groups, groups, [&](auto q) INLINE { above[q] += s.c[q] > mine[q]; reached[q] += s.c[q] >= mine[q]; });
+    auto total = [&](uint32_t v) { sfor<0, 4>([&](auto i) { v += __builtin_amdgcn_update_dpp(0u, v, 0x110 | 1 << i, 0xf, 0xf, 0); }); const uint32_t even = lane_of(v, 15) + lane_of(v, 31), odd = lane_of(v, 47) + lane_of(v, 63); return h ? odd : even; };
+    sfor<0, NP>([&](auto q) INLINE {
+      const uint32_t x = total(above[q]), y = total(reached[q]); if (crowds >> (2 * q + h) & 1) bar[q] = crowd_bar(bits_of(mine[q]), want, x, y);
+    });
+  }
+  sfor<0, NP>([&](auto q) { if (n == 0 && r0 + 2 * q + h <= top) a.thr[r0 + 2 * q + h] = bar[q]; });
 }
 
 // --------------------------------------------------------------------------------------------------------------------------------------- scan
@@ -322,7 +352,7 @@ extern "C" __global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2
     // ---- the rows, their ends and the table's first entries, asked for before anything waits
     const v4i table = mkrsrc((uint64_t)(a.table + (uint64_t)b * a.width), a.width * 4); auto lookup = [&](int i) INLINE { return sload1(table, (s0 + ((uint32_t)i << e)) >> a.shift << 2); };
     uint32_t page[NS]; sfor<0, NS>([&](auto i) { page[i] = lookup(i); });
-    float th[NP]; int en[NP]; sfor<0, NP>([&](auto q) { const uint32_t r = min(r0 + 2 * q + h, top); th[q] = a.thr[r]; en[q] = a.end[r]; }); BlockLoads in; load_block(in, a, r0, top, lane);
+    float th[NP]; uint32_t lim[NP]; int en[NP]; sfor<0, NP>([&](auto q) { const uint32_t r = min(r0 + 2 * q + h, top); const Bar t = a.thr[r]; th[q] = float_of(t.low); lim[q] = t.limit; en[q] = a.end[r]; }); BlockLoads in; load_block(in, a, r0, top, lane);
     lgkm0(); sfor<0, NS>([&](auto i) { landed_s(page[i]); }); uint32_t next = page[NS - 1];
     const int last = lane_of(en[NP - 1], 32), clean = lane_of(en[0], 0) / 64, steps = (last + 63) / 64, cnt = (steps - (int)s0 + (1 << e) - 1) >> e;  // from step `clean` on not every row sees all
     if ((int)s0 >= steps || last <= (int)a.K) continue;
@@ -338,6 +368,7 @@ extern "C" __global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2
       if (to + CHUNK <= CAP) sfor<0, CHUNK / 128>([&](auto c) { ((Entry2*)(a.lists + (uint64_t)(pair + q) * CAP + to))[c * 64 + lane] = l[c * 64 + lane]; });
       l[lane] = l[CHUNK / 2 + lane]; at[q] -= CHUNK * 8;
     };
+    const int slow = ballot((lim[0] & lim[1] & lim[2] & lim[3]) != NO_CROWD) ? 0 : clean;  // from step `slow` on each tile has thresholds of its own: all of them where a row has a crowd
     // ---- the loop. now: the thresholds of the tile at hand; pair 3's comparison comes in the next tile, so it has one for each tile of a step, and so has the id.
     Block row; vmwait<N>(); block_landed(row, in, lane);
     Sums s; asm volatile("" : "=v"(s.acc[0]), "=v"(s.acc[1])); sfor<0, NP>([&](auto q) { s.c[q] = 0; if (r0 + 2 * q + h > top) th[q] = never; landed(th[q]); });
@@ -347,7 +378,11 @@ extern "C" __global__ __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2
       const int k = s0 + ((uint32_t)i << e), key = k * 64 + j * 32; Step& x = step[slot];
       if constexpr (j == 0) { vmwait<N>(); step_landed(x); lgkm0(); landed_s(next); }
       id[j] = rfl(key) + odd; landed(id[j]);
-      if (__builtin_expect(k >= clean, 0)) { const int y = key + n; sfor<0, NP - 1>([&](auto q) { now[q] = y < en[q] ? th[q] : never; }); now3[j] = y < en[NP - 1] ? th[NP - 1] : never; } else if constexpr (j == 1 && slot == 0) { if (i == 0) now3[1] = th[NP - 1]; }
+      if (__builtin_expect(k >= slow, 0)) {
+        float t[NP]; const uint32_t number = number_of(k * 2 + j, n); sfor<0, NP>([&](auto q) { t[q] = float_of(bar_for(bits_of(th[q]), lim[q], number)); });
+        if (k >= clean) { const int y = key + n; sfor<0, NP>([&](auto q) { t[q] = y < en[q] ? t[q] : never; }); }
+        sfor<0, NP - 1>([&](auto q) { now[q] = t[q]; }); now3[j] = t[NP - 1];
+      } else if constexpr (j == 1 && slot == 0) { if (i == 0) now3[1] = th[NP - 1]; }
       score<j, j>(s, row, x.k[j], x.s, [&](auto q) INLINE { leave(j, q); }, [&](auto it) INLINE { if constexpr (it == 1 && j == 0) { request(i + NS - 1, step[(slot + NS - 1) % NS], next); next = lookup(i + NS); } });  // the registers of the step before are free
     };
     for (int i = 0; i < cnt; i += NS)
@@ -372,7 +407,7 @@ D_ void swap_add(float& x, float& y) { asm volatile("s_nop 1\n\tv_permlane32_swa
 // below, and if need be from the lowest order, where NaN goes too.
 D_ void select_again(const Pass& a, uint32_t row, bool over, uint32_t lane, uint32_t wv) {
   const uint32_t h = lane >> 5, n = lane & 31, b = rfl(__builtin_ctzll(ballot(row < (uint32_t)a.start[min(lane + 1, a.B)]))), per = (1u << a.shift) - 1; const int len[2] = {max(a.end[row], 0), 0}; const int* const table = a.table + (uint64_t)b * a.width;
-  const uint32_t low = order_of(a.thr[row] * 0.5f); uint32_t base = over ? low : low > 1u << 24 ? low - (1u << 24) : 0; bool open[2] = {true, false};
+  const uint32_t low = order_of(float_of(threshold_of(a.thr[row])) * 0.5f); uint32_t base = over ? low : low > 1u << 24 ? low - (1u << 24) : 0; bool open[2] = {true, false};
   v4i q[2]; sfor<0, 2>([&](auto kt) { q[kt] = *(const v4i*)(a.q + (uint64_t)row * 2048 + n * 64 + (kt * 2 + h) * 16); }); int qs = ((const uint16_t*)a.qs)[(uint64_t)row * 64 + lane];
   float w[16]; sfor<0, 16>([&](auto i) { w[i] = __builtin_bit_cast(float, (uint32_t)a.w[(uint64_t)row * 32 + i / 4 * 8 + h * 4 + i % 4] << 16); });
   auto scored = [&](auto&& f) INLINE {  // groups of 64 keys, UK of a wave on their way
@@ -398,7 +433,8 @@ D_ void select_again(const Pass& a, uint32_t row, bool over, uint32_t lane, uint
 extern "C" __global__ __launch_bounds__(FT) void index_topk4_final(Pass a) {
   const uint32_t lane = threadIdx.x & 63, wv = rfl(threadIdx.x >> 6), pair = blockIdx.x, rows = a.rows_of[pair / NP], r0 = (rows & 0xfffffff) + pair % NP * 2, end = (rows & 0xfffffff) + (rows >> 28) + 1;
   if (r0 >= end) return;
-  const bool two = r0 + 1 < end; const uint32_t n = a.counts[pair], base0 = order_of(a.thr[r0]), base1 = order_of(a.thr[min(r0 + 1, end - 1)]); const bool over = n > CAP; const Entry* const from = a.lists + (uint64_t)pair * CAP;
+  const Bar t0 = a.thr[r0], t1 = a.thr[min(r0 + 1, end - 1)]; const bool crowd = rfl(t0.limit & t1.limit) != NO_CROWD; const uint32_t first = crowd ? CROWD_ORDER : 0u, base0 = order_of(float_of(threshold_of(t0))) - first, base1 = order_of(float_of(threshold_of(t1))) - first;
+  const bool two = r0 + 1 < end; const uint32_t n = a.counts[pair]; const bool over = n > CAP; const Entry* const from = a.lists + (uint64_t)pair * CAP;
   const int len[2] = {max(a.end[r0], 0), max(a.end[min(r0 + 1, end - 1)], 0)}; bool open[2] = {len[0] > (int)a.K, two && len[1] > (int)a.K};  // rows still without ids
   sfor<0, 2>([&](auto r) { if (!open[r] && (r == 0 || two)) for (uint32_t i = threadIdx.x; i < a.K; i += FT) a.ids[(uint64_t)(r0 + r) * a.stride + i] = (int)i < len[r] ? (int)i : -1; });  // a row of at most K keys has them all
   if (!open[0] && !open[1]) return;
@@ -409,7 +445,7 @@ extern "C" __global__ __launch_bounds__(FT) void index_topk4_final(Pass a) {
         sfor<0, UN>([&](auto u) INLINE { if (i + u * FT >= n) return; const bool odd = e[u].y < 0; f(order_of(__builtin_bit_cast(float, e[u].x)) - (odd ? base1 : base0), (uint32_t)e[u].y & ~ROW1, odd, i + u * FT + lane < n); });
       }
     };
-    select(listed, [&](uint32_t r, uint32_t i, uint32_t key) { a.ids[(uint64_t)(r0 + r) * a.stride + i] = (int)key; }, open, len, a.K, lane, wv);
+    select(listed, [&](uint32_t r, uint32_t i, uint32_t key) { a.ids[(uint64_t)(r0 + r) * a.stride + i] = (int)key; }, open, len, a.K, lane, wv, crowd);
   }
   if (threadIdx.x < 2 && (threadIdx.x ? open[1] : open[0])) a.failed[__hip_atomic_fetch_add(a.counts + a.blocks * NP, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)] = (r0 + threadIdx.x) | (over ? ROW1 : 0u);
 }

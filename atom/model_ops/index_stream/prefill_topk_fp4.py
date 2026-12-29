@@ -9,6 +9,7 @@ Five launches for all rows of a step, whatever the lengths of its requests: a sm
 one for what the others share, a threshold for every row from a sample of its keys,
 the scan of all keys, which lists the few at or above it, the exact selection of K
 among those, and the same from all keys of a row whose threshold failed, mostly none.
+However many keys are equal, as in a prompt that repeats itself, none fails for that.
 Keys are read from their pages: nothing is gathered. The logits compared lie within
 2e-6 of a row's largest from those of AITER's ``mqa_logits_mxfp4``; the ids are an
 exact top-K of them, in no order. (Not so near where nearly all of a row's products
@@ -113,7 +114,7 @@ def _workspace(rows: int, blocks: int, requests: int) -> dict[str, int]:
         "sample_scales": sample,
         "vectors": rows * _VECTORS * DIM * 6 // 32,
         "vector_scales": rows * _VECTORS,
-        "thresholds": rows,
+        "thresholds": 2 * rows,
         "failed": rows,
         **_counters(blocks),
     }

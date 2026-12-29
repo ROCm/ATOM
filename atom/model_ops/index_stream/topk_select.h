@@ -27,12 +27,15 @@ D_ void append(float v, float thr, uint32_t id, uint32_t& at) {
 }
 
 constexpr uint32_t FT = 256, BAND = 512;
+constexpr int BIN_BITS = 17;                               // a bin of the first count: 1/64 octave
+constexpr uint32_t CROWD_ORDER = (1u << BIN_BITS) - 1;     // where a crowded source begins: see `select`
 static __shared__ uint32_t f_hist[2][256], f_order[2][BAND], f_key[2][BAND], f_out, f_band, f_room;  // f_out: a count for each row, 16 bits apiece; f_band, f_room: entries of the even and the odd row's bin
 struct Cut { uint32_t lo, above, equal; };  // the K-th best entry's order lies in [lo, lo + 2^width): `above` entries beyond that, `equal` inside
 static __shared__ Cut f_cut[2];
 // The ids of the open rows (put_id(row, place, key)) from the entries source(f) offers, f(order from the row's base up, key, odd row, valid): twice as a rule,
-// for a histogram and for the ids. A row offered fewer than it needs stays open.
-template <class Source, class Put> D_ void select(Source&& source, Put&& put_id, bool (&open)[2], const int (&len)[2], uint32_t K, uint32_t lane, uint32_t wv) {
+// for a histogram and for the ids. A row offered fewer than it needs stays open. crowded_source: no order lies below CROWD_ORDER and thousands may be equal to it. They have the first bin for
+// themselves, a wave counts its own at once, and any of them will do: no more passes to tell them apart.
+template <class Source, class Put> D_ void select(Source&& source, Put&& put_id, bool (&open)[2], const int (&len)[2], uint32_t K, uint32_t lane, uint32_t wv, bool crowded_source = false) {
   auto clear = [&]() { __syncthreads(); f_hist[threadIdx.x & 1][threadIdx.x >> 1] = 0; f_hist[threadIdx.x & 1][128 + (threadIdx.x >> 1)] = 0; if (threadIdx.x == 0) f_out = f_band = f_room = 0; __syncthreads(); };
   auto tally = [&](uint32_t r, uint32_t bin) { __atomic_fetch_add((LDSP uint32_t*)&f_hist[r][bin], 1u, __ATOMIC_RELAXED); };
   // One digit of the selection for row r: the bin with the K-th best entry, `c.above` better ones known from before. Fewer than K in all: equal = 0.
@@ -56,13 +59,19 @@ template <class Source, class Put> D_ void select(Source&& source, Put&& put_id,
     if (wv == 0 && w0_) { pick(0, c[0], s0); if (lane == 0) f_cut[0] = c[0]; } if (wv == 1 && w1_) { pick(1, c[1], s1); if (lane == 0) f_cut[1] = c[1]; }
     __syncthreads(); if (w0_) c[0] = f_cut[0]; if (w1_) c[1] = f_cut[1];
   };
-  Cut c[2] = {{0, 0, 0}, {0, 0, 0}}; int width[2]; bool all[2] = {false, false}, skip[2] = {!open[0], !open[1]}; constexpr int W1 = 17;
+  Cut c[2] = {{0, 0, 0}, {0, 0, 0}}; int width[2]; bool all[2] = {false, false}, skip[2] = {!open[0], !open[1]}; constexpr int W1 = BIN_BITS;
   // Bins of 1/64 octave upward from the base, the last one for all beyond: the K-th best is mostly one of some 40 entries of its bin.
-  clear(); source([&](uint32_t o, uint32_t, bool odd, bool in) INLINE { if (in) tally(odd, min(o >> W1, 255u)); });
+  clear();
+  if (crowded_source) source([&](uint32_t o, uint32_t, bool odd, bool in) INLINE {
+    const uint64_t e = ballot(in && o == CROWD_ORDER), e1 = e & ballot(odd), e0 = e & ~e1; if (in && o != CROWD_ORDER) tally(odd, min(o >> W1, 255u));
+    if (lane == 0 && e0) atomicAdd(&f_hist[0][0], (uint32_t)__builtin_popcountll(e0)); if (lane == 1 && e1) atomicAdd(&f_hist[1][0], (uint32_t)__builtin_popcountll(e1));
+  });
+  else source([&](uint32_t o, uint32_t, bool odd, bool in) INLINE { if (in) tally(odd, min(o >> W1, 255u)); });
   picked(c, W1, W1, true, true);
   sfor<0, 2>([&](auto r) {
     width[r] = W1;
     if (c[r].above + c[r].equal < K) { all[r] = true; if (c[r].above < (uint32_t)len[r]) skip[r] = true; }  // all of a row's keys, or too few of them
+    else if (crowded_source && c[r].lo == 0) { c[r].lo = CROWD_ORDER; width[r] = 0; }
     else if (c[r].lo == 255u << W1) { c[r].lo = 0; c[r].above = 0; width[r] = 32; }                          // far above the base: all bits of the order
   });
   auto crowded = [&](int r) { return !skip[r] && !all[r] && width[r] > 0 && (width[r] == 32 || c[r].equal > BAND); };
