@@ -1641,6 +1641,8 @@ def _expert_parallel_deployment(
         moe, "get_dp_group", lambda: SimpleNamespace(world_size=ep_size)
     )
     monkeypatch.setattr(moe, "get_gfx_runtime", lambda: "gfx950")
+    # Tokens go to the experts' ranks: a rank holds its own rows, not the group's.
+    monkeypatch.setattr(moe, "_has_module", lambda name: name == "mori")
     monkeypatch.setattr(
         moe,
         "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
@@ -1813,7 +1815,7 @@ def test_situv2_experts_need_an_aiter_with_the_fused_limits(
     monkeypatch, atom_modules, fused_limit
 ):
     del fused_limit.module.fused_limit_violation
-    with pytest.raises(RuntimeError, match="ROCm/aiter#9558"):
+    with pytest.raises(ImportError, match="fused_limit_violation"):
         _build_kimi_k3_experts(monkeypatch, atom_modules)
 
 

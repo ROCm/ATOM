@@ -126,26 +126,20 @@ def mega_situ_betas(layer) -> tuple[float, float]:
 
 def refuse_unsupported_situv2(layer) -> None:
     """Refuse at model construction, before any weight is read, SiTUv2 experts
-    MegaMoE cannot run: no betas, an AITER without the check below, or a
-    layout past the fused kernels' limits (AITER's ``fused_limit_violation``,
-    which it otherwise raises from the first forward). Layers of another
-    activation are not asked about."""
+    MegaMoE cannot run: no betas, or a layout past the fused kernels' limits
+    (AITER's ``fused_limit_violation``, which it otherwise raises from the
+    first forward). Layers of another activation are not asked about."""
     if mega_act(layer) != "situv2":
         return
     mega_situ_betas(layer)
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    try:
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
-            fused_limit_violation,
-        )
-    except ImportError as error:
-        # The same change gave MegaMoEV2 the w1 / w1_scale setters. Without
-        # them every layer would run GEMM1 on the first layer's weights.
-        raise RuntimeError(
-            "--moe-backend mega with SiTUv2 experts needs an AITER with "
-            "ROCm/aiter#9558 (408a2ebfd) or later"
-        ) from error
+    # An AITER before ROCm/aiter#9558 has no such function: it also lacks the
+    # w1 / w1_scale setters, and would run every layer's GEMM1 on the first
+    # layer's weights.
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        fused_limit_violation,
+    )
 
     from atom.model_ops.moe import MegaMxfp4MoEMethod
 

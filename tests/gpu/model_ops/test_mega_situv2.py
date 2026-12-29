@@ -86,10 +86,11 @@ def _worker():
     import torch.distributed as dist
     from aiter import ActivationType
     from aiter.dist import parallel_state
-    from atom.model_ops.fused_moe import flydsl_mega_experts as mega
-    from atom.utils import forward_context
     from mori import shmem
     from test_tp_mega_moe import _quant_experts
+
+    from atom.model_ops.fused_moe import flydsl_mega_experts as mega
+    from atom.utils import forward_context
 
     rank, ep_size = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(rank)
