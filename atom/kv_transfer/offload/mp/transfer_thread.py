@@ -265,14 +265,17 @@ class _TransferThread:
         fn: Callable[..., Any],
         *args: Any,
         ready: Callable[[], bool] | None = None,
+        strict: bool = False,
     ) -> None:
         """Queue ``fn(*args)``; with ``ready``, run it once ``ready()`` is true.
 
         Later submissions wait behind it: the queue keeps submission order.
+        ``strict``: ``ready`` is the only ordering (an emulated fence), so if it
+        raises the call fails instead of going out.
         """
         with self._idle:
             self._outstanding += 1
-        self._queue.put((fn, args, ready))
+        self._queue.put((fn, args, ready, strict))
 
     def take_spent(self) -> list[tuple[Any, ...]]:
         """Arguments of finished calls, for the forward thread to drop."""
@@ -412,14 +415,16 @@ class _TransferThread:
         return not self._thread.is_alive()
 
     @staticmethod
-    def _wait_ready(ready: Callable[[], bool]) -> None:
+    def _wait_ready(ready: Callable[[], bool], strict: bool) -> None:
         while True:
             try:
                 if ready():
                     return
             except Exception:
+                if strict:
+                    raise
                 # Cannot tell: submit anyway, the server's stream wait still
-                # orders the transfer behind the fence.
+                # orders the transfer behind a shared-signal fence.
                 logger.warning("LMCache MP transfer fence query failed", exc_info=True)
                 return
             time.sleep(_READY_POLL_S)
@@ -437,10 +442,10 @@ class _TransferThread:
             if item is None:
                 return
             if item is not _WAKE:
-                fn, args, ready = item
+                fn, args, ready, strict = item
                 try:
                     if ready is not None:
-                        self._wait_ready(ready)
+                        self._wait_ready(ready, strict)
                     fn(*args)
                 except BaseException as exc:  # re-raised by raise_error
                     logger.exception("LMCache MP transfer submission failed")

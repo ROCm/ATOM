@@ -278,6 +278,12 @@ def test_scheduler_offers_only_waiting_requests_to_the_driver():
 # ── producer fences and the transfer thread ─────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _not_hip(monkeypatch):
+    """Not read from the installed torch: on a ROCm build every fake is emulated."""
+    monkeypatch.setattr(transfer_thread, "_HIP", False)
+
+
 class _FakeEvent:
     created = 0
 
@@ -393,6 +399,70 @@ def test_threaded_transfer_waits_for_an_emulated_fence_before_it_is_sent(
         assert len(adapter.saves) == 1
     finally:
         worker.close()
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("threaded", [False, True])
+def test_worker_pools_emulated_fences_only_with_its_transfer_thread(
+    monkeypatch, threaded
+):
+    """Inline (OFFLOAD_MP_REUSE_FENCES) every emulated fence is a fresh event;
+    with the transfer thread they are pooled and flagged."""
+    _hip_events(monkeypatch, _EMULATED[0])
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", threaded)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_REUSE_FENCES", True)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker._start_transfer_thread(0)
+    try:
+        assert (worker._transfer is not None) is threaded
+        fences = [worker._producer_fence() for _ in range(65)]
+        assert (fences[64] is fences[0]) is threaded
+        assert _FakeEvent.created == (64 if threaded else 65)
+        assert worker._fences.emulated(fences[0]) is threaded
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_failed_fence_query_sends_the_transfer_only_if_not_strict(strict):
+    """An emulated fence's query is the transfer's only ordering: if it fails,
+    the transfer is not sent and the caller sees the error."""
+
+    def broken():
+        raise RuntimeError("query failed")
+
+    seen = []
+    thread = transfer_thread._TransferThread("mp-transfer-test")
+    try:
+        thread.submit(seen.append, "save", ready=broken, strict=strict)
+        assert thread.drain(WAIT_S)
+        assert seen == ([] if strict else ["save"])
+        if strict:
+            with pytest.raises(RuntimeError, match="query failed"):
+                thread.raise_error()
+    finally:
+        thread.close(5.0)
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_worker_marks_an_emulated_fence_strict(monkeypatch):
+    _hip_events(monkeypatch, _EMULATED[0], done=False)
+    adapter = _RecordingAdapter()
+    worker = _fenced_worker(adapter, threaded=True)
+    del worker._producer_fence
+    worker._fences = transfer_thread._ProducerFences(slots=2, reuse_emulated=True)
+    thread, submitted = worker._transfer, []
+    worker._transfer = SimpleNamespace(
+        polls=False, submit=lambda *a, **kw: submitted.append(kw)
+    )
+    try:
+        fence = worker._producer_fence()
+        worker._dispatch(worker._submit_save, _save(6, after_forward=False), fence)
+        assert submitted == [{"ready": fence.query, "strict": True}]
+    finally:
+        worker._transfer = None
+        thread.close(5.0)
 
 
 def test_transfer_thread_runs_in_order_off_the_caller_and_returns_arguments():
@@ -837,6 +907,36 @@ def test_keeping_worker_holds_spent_events_up_to_its_cap(monkeypatch):
     finally:
         worker.close()
     assert len(_Held.dropped_on) == 4 and not worker._kept
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("reap", [False, True])
+def test_close_unregisters_before_it_drops_spent_events(monkeypatch, reap):
+    """Dropping many held events can outlast the engine's shutdown timeout: the
+    pool is unregistered first, so a killed worker does not leave it mapped."""
+    order = []
+
+    class Held(_Held):
+        def __del__(self):
+            order.append("drop")
+
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: None)
+    worker = mp_worker.LMCacheMPConnector(
+        _config(),
+        transfers_off_step=True,
+        reap_ipc_events=reap,
+        keep_ipc_events=0 if reap else 8,
+    )
+    adapter = worker._adapter = _WorkerAdapter()
+    adapter.shutdown = lambda: order.append("shutdown")
+    worker._start_transfer_thread(0)
+    worker._transfer.hand_back(Held())
+    if not reap:
+        worker.get_finished()
+        assert len(worker._kept) == 1
+    worker.close()
+    assert order == ["shutdown", "drop"]
 
 
 @pytest.mark.usefixtures("fake_lmcache_modules")

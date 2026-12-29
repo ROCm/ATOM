@@ -407,24 +407,25 @@ class LMCacheMPConnector(KVConnectorBase):
                     _TRANSFER_DRAIN_TIMEOUT_S,
                 )
                 return
-            reaper, self._reaper = self._reaper, None
-            if reaper is not None:
-                reaper.drop(transfer.take_spent())
-                reaper.drop(transfer.take_returned())
-                if not reaper.close(_TRANSFER_DRAIN_TIMEOUT_S):
-                    logger.warning(
-                        "LMCache MP event reaper did not stop within %.0fs",
-                        _TRANSFER_DRAIN_TIMEOUT_S,
-                    )
-            self._kept.clear()
         adapter, self._adapter = self._adapter, None
-        if adapter is None:
-            return
-        try:
-            adapter.shutdown()
-        except Exception:
-            # Teardown continues; the server's reaper is the backstop.
-            logger.warning("LMCache MP worker shutdown failed", exc_info=True)
+        if adapter is not None:
+            try:
+                adapter.shutdown()
+            except Exception:
+                # Teardown continues; the server's reaper is the backstop.
+                logger.warning("LMCache MP worker shutdown failed", exc_info=True)
+        # Spent events go after the unregister: destroying many can outlast the
+        # engine's shutdown timeout, and a killed worker leaves the pool mapped.
+        reaper, self._reaper = self._reaper, None
+        if reaper is not None:
+            reaper.drop(transfer.take_spent())
+            reaper.drop(transfer.take_returned())
+            if not reaper.close(_TRANSFER_DRAIN_TIMEOUT_S):
+                logger.warning(
+                    "LMCache MP event reaper did not stop within %.0fs",
+                    _TRANSFER_DRAIN_TIMEOUT_S,
+                )
+        self._kept.clear()
 
     def start_load_kv(self, metadata: Any) -> None:
         if not isinstance(metadata, LMCacheOffloadMetadata):
@@ -499,8 +500,9 @@ class LMCacheMPConnector(KVConnectorBase):
         if not off_step and not envs.OFFLOAD_MP_TRANSFER_THREAD:
             if envs.OFFLOAD_MP_REUSE_FENCES:
                 # A fresh fence dropped after its submission is destroyed on this
-                # thread, and ROCm's hipEventDestroy waits for the work behind it:
-                # after a prefill, for the whole forward.
+                # thread; where hipEventDestroy waits for the work behind it, after
+                # a prefill that is the whole forward. Emulated events (ROCm 7.2)
+                # are never pooled inline, so there this changes nothing.
                 self._fences = _ProducerFences()
             return
         if _records_its_own_events(self._adapter):
@@ -558,15 +560,18 @@ class LMCacheMPConnector(KVConnectorBase):
         if transfer is None:
             submit(req, event)
             return
-        if ready is None and self._fences is not None and self._fences.emulated(event):
+        strict = self._fences is not None and self._fences.emulated(event)
+        if ready is None and strict:
             ready = event.query
         if not transfer.polls:
-            transfer.submit(submit, req, event, ready=ready)
+            transfer.submit(submit, req, event, ready=ready, strict=strict)
             return
         owner = str(req.req_id)
         with self._lock:
             self._queued_requests[owner] = self._queued_requests.get(owner, 0) + 1
-        transfer.submit(self._submit_queued, submit, req, event, ready=ready)
+        transfer.submit(
+            self._submit_queued, submit, req, event, ready=ready, strict=strict
+        )
 
     def _submit_queued(self, submit: Any, req: MPReqMeta, event: Any) -> None:
         """One queued submission, on a polling transfer thread."""

@@ -58,6 +58,8 @@ def cpu_step_events(monkeypatch):
     )
     for module in (mp_worker, transfer_thread):
         monkeypatch.setattr(module, "torch", SimpleNamespace(cuda=cuda))
+    # Not read from the installed torch: on a ROCm build every fake is emulated.
+    monkeypatch.setattr(transfer_thread, "_HIP", False)
 
 
 @pytest.fixture(autouse=True)
