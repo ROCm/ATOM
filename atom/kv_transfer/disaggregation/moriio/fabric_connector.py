@@ -236,6 +236,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         """Start moving the KV of every pending receive request behind a step
         stream fence."""
         if self.is_producer:
+            super().start_load_kv(metadata)
             return
         self._start_gated_recvs()
         self._release_unallocated_receives(metadata)

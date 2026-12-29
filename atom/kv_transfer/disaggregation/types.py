@@ -646,8 +646,6 @@ class ReqMeta:
     # Past this (`time.time()`) a receive must not start: the producer releases
     # the source some time later. None when it waits until told.
     source_deadline: float | None = None
-    # When the producer answered (its `time.time()`); a release returns it.
-    answered_at: float | None = None
 
 
 @dataclass
@@ -747,7 +745,6 @@ class ConnectorMetadata:
             prefill_aborted=kv_transfer_params.get("prefill_aborted", False),
             prompt_digest=kv_transfer_params.get("prompt_digest"),
             source_deadline=kv_transfer_params.get("source_deadline"),
-            answered_at=kv_transfer_params.get("answered_at"),
         )
 
     def add_new_req_to_save(

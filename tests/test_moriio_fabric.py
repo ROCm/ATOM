@@ -102,6 +102,14 @@ def make_config(kv_transfer_config: dict, **overrides) -> SimpleNamespace:
     )
 
 
+def step_metadata(reqs_to_recv: dict, transfer_ids: dict):
+    """One step's receives, as the scheduler hands them to the worker."""
+    meta = moriio_connector.MoRIIOConnectorMetadata()
+    meta.reqs_to_recv = reqs_to_recv
+    meta.request_id_to_transfer_id = transfer_ids
+    return meta
+
+
 def build_worker(
     case: unittest.TestCase,
     config: SimpleNamespace,
@@ -530,7 +538,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         conn.sent, conn.writes, conn.notified = [], [], []
         ok_status = SimpleNamespace(Succeeded=lambda: True, Failed=lambda: False)
         wrapper.send_message.side_effect = lambda f, h, p: conn.sent.append((f, h, p))
-        wrapper.send_notify.side_effect = lambda t, h, p, _at: conn.notified.append(
+        wrapper.send_notify.side_effect = lambda t, h, p: conn.notified.append(
             (t, h, p)
         )
         wrapper.write_remote_data_status.side_effect = (
@@ -582,7 +590,6 @@ class FabricBatchAndSlotTest(unittest.TestCase):
                 "local_slot_index": -1,
                 "remote_slot_index": -1,
                 "source_deadline": None,
-                "answered_at": None,
                 **extra,
             }
         )
@@ -721,10 +728,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             ),
         ):
             c, _, _ = self.make_conn(producer=False, with_slot=True)
-            step = SimpleNamespace(
-                reqs_to_recv={"r": self.recv_meta([3], [2], **meta_kw)},
-                request_id_to_transfer_id={"r": 77},
-            )
+            step = step_metadata({"r": self.recv_meta([3], [2], **meta_kw)}, {"r": 77})
             with (
                 mock.patch.object(
                     fabric_connector, "record_stream_fence", return_value=ready_fence
@@ -788,9 +792,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             )
 
         def step(reqs, tids):
-            writer.start_load_kv(
-                SimpleNamespace(reqs_to_recv=reqs, request_id_to_transfer_id=tids)
-            )
+            writer.start_load_kv(step_metadata(reqs, tids))
 
         # Case 1: ready fence -> ONE query() for a 2-request step, ignoring
         # already-decoding IDs in metadata.request_id_to_transfer_id.
@@ -934,9 +936,8 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "register_kv_caches must run"):
             conn.start_load_kv(
-                SimpleNamespace(
-                    reqs_to_recv={"r": FabricBatchAndSlotTest.recv_meta([1], [2])},
-                    request_id_to_transfer_id={"r": 1},
+                step_metadata(
+                    {"r": FabricBatchAndSlotTest.recv_meta([1], [2])}, {"r": 1}
                 )
             )
         self.assertEqual(conn.request_id_to_transfer_id, {})
@@ -1029,10 +1030,7 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
             self, make_config({**fab_kv, "kv_role": "kv_producer"})
         )
         prod_conn.start_load_kv(
-            SimpleNamespace(
-                reqs_to_recv={"r": FabricBatchAndSlotTest.recv_meta([1], [2])},
-                request_id_to_transfer_id={"r": 1},
-            )
+            step_metadata({"r": FabricBatchAndSlotTest.recv_meta([1], [2])}, {"r": 1})
         )
         self.assertEqual(prod_conn.request_id_to_transfer_id, {})
 
@@ -1371,12 +1369,7 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
             with mock.patch.object(
                 fabric_connector, "record_stream_fence", return_value=ready_fence
             ):
-                consumer.start_load_kv(
-                    SimpleNamespace(
-                        reqs_to_recv={req_id: meta},
-                        request_id_to_transfer_id={req_id: tid},
-                    )
-                )
+                consumer.start_load_kv(step_metadata({req_id: meta}, {req_id: tid}))
 
         start_recv("req-ok", 55)
         self.assertEqual(consumer._verify_page_dst["req-ok"], ([1, 2], 0))

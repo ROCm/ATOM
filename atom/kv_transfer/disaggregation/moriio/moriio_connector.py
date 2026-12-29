@@ -44,6 +44,11 @@ from atom.kv_transfer.disaggregation.moriio.settings import (
     resolve_moriio_mode,
 )
 from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
+from atom.kv_transfer.disaggregation.transfer_id import (
+    make_transfer_id,
+    new_start_id,
+    own_req_id,
+)
 from atom.kv_transfer.disaggregation.types import (
     ConnectorMetadata,
     EngineId,
@@ -306,9 +311,9 @@ class MoRIIOConnector(KVConnectorBase):
         # _finish_write, so swapped out under the lock.
         self.done_sending: set[int] = set()
         self._done_sending_lock = threading.Lock()
-        # Transfer ids start over with the prefill, and a decode can outlive it: a
-        # release of a source answered before this names another request's.
-        self._started_at = time.time()
+        # Producer: the scheduler's (`transfer_id.py`), None before its first
+        # metadata. Only stale messages come that early.
+        self._start_id: int | None = None
 
         # Transfer ID mapping (worker side)
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
@@ -704,6 +709,8 @@ class MoRIIOConnector(KVConnectorBase):
         handshake, and ``get_finished`` issues its reads.
         """
         if self.is_producer:
+            if metadata.start_id is not None:
+                self._start_id = metadata.start_id
             if self._has_transfer_slots:
                 for transfer_id in metadata.expired_sends:
                     self._staged_sources.pop(int(transfer_id), None)
@@ -857,8 +864,6 @@ class MoRIIOConnector(KVConnectorBase):
         """Let each producer release a receive the scheduler ended before
         allocating it. Nothing is reported failed: the scheduler has finished
         the request already."""
-        if not isinstance(metadata, MoRIIOConnectorMetadata):
-            return
         for req_id, meta in metadata.reqs_to_release.items():
             self._notify_producer(req_id, meta)
 
@@ -881,10 +886,9 @@ class MoRIIOConnector(KVConnectorBase):
         return True
 
     def _notify_producer(self, req_id: ReqId, meta: ReqMeta) -> None:
-        """Best-effort done-notify, naming the answer the source came with;
-        without it the producer holds the source blocks until their deadline
-        (`MoRIIOConnectorScheduler.process_pd_completions`). Repeats are
-        harmless."""
+        """Best-effort done-notify; without it the producer holds the source
+        blocks until their deadline (`MoRIIOConnectorScheduler.
+        process_pd_completions`). Repeats are harmless."""
         try:
             port = int(meta.remote_handshake_port) + get_port_offset(
                 meta.remote_dp_rank,
@@ -895,7 +899,6 @@ class MoRIIOConnector(KVConnectorBase):
                 self.request_id_to_transfer_id.get(req_id, meta.transfer_id),
                 meta.remote_host,
                 port,
-                meta.answered_at,
             )
         except Exception:
             logger.warning(
@@ -1665,8 +1668,19 @@ class MoRIIOConnector(KVConnectorBase):
                 request = self._write_requests.get_nowait()
             except queue.Empty:
                 break
-            if self._is_valid_write_request(request):
-                self._accept_write_request(request)
+            if not self._is_valid_write_request(request):
+                continue
+            transfer_id = own_req_id(int(request["transfer_id"]), self._start_id)
+            if transfer_id is None:
+                logger.error(
+                    "transfer %s: this prefill did not answer it; failing the push",
+                    request["transfer_id"],
+                )
+                # Frees nothing: no request here has that id.
+                self._finish_write(request, ok=False)
+                continue
+            request["transfer_id"] = transfer_id
+            self._accept_write_request(request)
         self._forget_finished_writes()
 
         waiting: list[tuple[dict[str, Any], float]] = []
@@ -1964,8 +1978,7 @@ class MoRIIOConnector(KVConnectorBase):
 
         Handles four message types:
         - ``GET_META_MSG``: Responds with engine + per-layer KV cache metadata.
-        - ``POP_DONE_RECV``: Records that the consumer finished reading the request,
-          or will not; ignored when it names an answer from before this process.
+        - ``POP_DONE_RECV``: Records that the consumer finished reading the request.
         - ``WRITE_REQ`` (producer): queues a consumer's request for a push.
         - ``WRITE_DONE`` (consumer): records the producer's report on a push.
         """
@@ -1993,12 +2006,12 @@ class MoRIIOConnector(KVConnectorBase):
                 elif msg == MoRIIOConstants.POP_DONE_RECV:
                     if len(parts) < 3:
                         raise ValueError("POP_DONE_RECV missing request ID")
-                    req_id = int(parts[2])
-                    if len(parts) > 3 and float(parts[3]) < self._started_at:
+                    req_id = own_req_id(int(parts[2]), self._start_id)
+                    if req_id is None:
                         logger.warning(
-                            "Ignoring the release of transfer %d, answered before "
-                            "this prefill started",
-                            req_id,
+                            "Ignoring the release of transfer %s: this prefill did "
+                            "not answer it",
+                            int(parts[2]),
                         )
                         continue
                     with self._done_sending_lock:
@@ -2319,11 +2332,11 @@ class MoRIIOConnector(KVConnectorBase):
 
 
 class MoRIIOConnectorMetadata(ConnectorMetadata):
-    """A step's snapshot; a producer's state copies (`state_stages`) and expired
-    sends (`expired_sends`), and a consumer's receives to release
-    (`reqs_to_release`), ride along."""
+    """A step's snapshot; a producer's start, state copies (`state_stages`) and
+    expired sends, and a consumer's receives to release, ride along."""
 
     WORK_FIELDS = ConnectorMetadata.WORK_FIELDS + (
+        "start_id",
         "state_stages",
         "expired_sends",
         "reqs_to_release",
@@ -2331,6 +2344,8 @@ class MoRIIOConnectorMetadata(ConnectorMetadata):
 
     def __init__(self) -> None:
         super().__init__()
+        # P, in the first metadata: what its transfer ids carry (`transfer_id.py`).
+        self.start_id: int | None = None
         # seq.id -> (live slot, transfer slot), copied by the runner this step.
         # Keyed by seq.id (`stage_state_for_send`), the same id as
         # `batch.req_ids` and the runner's `_final_chunk_ready`.
@@ -2378,6 +2393,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # Source-block ownership -- see `MooncakeConnectorScheduler` for why
         # the claim is taken in `request_finished` rather than at alloc.
         self._awaiting_send: set[str] = set()
+        # Producer: what its transfer ids carry, and that until the first metadata
+        # takes it to the workers.
+        self._start_id = new_start_id()
+        self._unsent_start_id = self._start_id if self.is_producer else None
         # Producer: when each claim above ends with no word from a consumer
         # (`time.monotonic`), soonest first (`process_pd_completions`).
         self._source_expiry: dict[str, float] = {}
@@ -2449,12 +2468,9 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         A producer with state transfer slots builds through
         `_build_staging_connector_meta` instead (bound in `__init__`).
         """
-        if self._receives_to_release:
-            meta = MoRIIOConnectorMetadata()
-            meta.reqs_to_release = self._receives_to_release
-            self._receives_to_release = {}
-        else:
-            meta = ConnectorMetadata()
+        meta = MoRIIOConnectorMetadata()
+        meta.start_id, self._unsent_start_id = self._unsent_start_id, None
+        meta.reqs_to_release, self._receives_to_release = self._receives_to_release, {}
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
 
         for req_id, (req, block_ids, slot) in self._reqs_need_recv.items():
@@ -2479,6 +2495,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         """A producer's snapshot with its state copies into transfer slots, less
         those of sends already released. A producer receives nothing."""
         meta = MoRIIOConnectorMetadata()
+        meta.start_id, self._unsent_start_id = self._unsent_start_id, None
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
         if self._expired_sends:
             meta.expired_sends, self._expired_sends = self._expired_sends, set()
@@ -2562,14 +2579,11 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             "remote_handshake_port": self.base_handshake_port,
             "tp_size": self.tp_size,
             "dp_rank": self.dp_rank,
-            "transfer_id": seq.id,
+            "transfer_id": make_transfer_id(seq.id, self._start_id),
             "first_token_id": first_token_id,
             "draft_token_ids": draft_token_ids,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
-        if self.is_producer:
-            # The peer returns it with a release (`_handshake_listener`).
-            seq.kv_transfer_params_output["answered_at"] = time.time()
         if self.is_producer and self._source_timeout_s > 0:
             # Wall clock, as the peer reads it: it starts no receive later.
             seq.kv_transfer_params_output["source_deadline"] = (

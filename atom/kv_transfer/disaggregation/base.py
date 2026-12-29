@@ -238,9 +238,8 @@ class KVConnectorSchedulerBase(ABC):
         return None
 
     def process_pd_completions(self, output: KVConnectorOutput) -> KVConnectorOutput:
-        """The workers' completions, changed by a backend that consumes chunked
-        P/D metadata or gives back sources no decode took in time. Called with
-        every answer of the workers; a PP head skips the empty ones."""
+        """The completions as the scheduler should see them: a P/D backend may
+        consume some of the workers' and add its own."""
         return output
 
     def admission_ready(self, seq: Any) -> bool:

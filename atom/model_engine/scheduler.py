@@ -352,9 +352,9 @@ _SAVE_RECONCILE_INTERVAL_S = 5.0
 # Release attempts a deferred request may fail after its save was abandoned
 # before `_reconcile_stalled_deferred_saves` calls it wedged. The reclaimer
 # retries rather than force-freeing (a claimed source may be under a live RDMA
-# read), so a claim nobody will ever retire no longer has a way out -- it has
-# to be visible instead. Deliberately well past the abandon timeout: a P/D send
-# that is merely slow must not trip it.
+# read), so a claim that is retired late, or never, has to be visible.
+# Deliberately well past the abandon timeout: a P/D send that is merely slow
+# must not trip it.
 _RELEASE_WEDGE_ATTEMPTS = 12
 
 # Memoised result of `_offload_max_pending_saves`, a process constant likewise.
