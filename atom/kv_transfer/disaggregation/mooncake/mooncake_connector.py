@@ -107,6 +107,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVTransferRegion,
     PageUnitSpec,
     ReqId,
+    ReqMeta,
     TransferId,
     pair_units,
     produced_no_handoff,
@@ -1656,10 +1657,10 @@ class MooncakeConnector(KVConnectorBase):
         # (time.monotonic()): a write Mooncake gave up on may still land in
         # their pages until then (see _complete_recv).
         self._held_failures: dict[ReqId, float] = {}
-        # PP-prefill: consumer stashes stage-0's release address per request, and
+        # PP-prefill: consumer stashes its releases to stage-0 per request, and
         # the producer (stage-0) counts releases to defer freeing the shared page
         # table until every stage has written the KV out.
-        self._release_targets: dict[ReqId, tuple[str, int, int]] = {}
+        self._release_targets: dict[ReqId, list[tuple[str, bytes]]] = {}
         self._release_count: dict[TransferId, int] = {}
         self._released_transfers: set[TransferId] = set()
         # Filled in by the listener thread once it has actually bound. Picking a
@@ -2642,17 +2643,10 @@ class MooncakeConnector(KVConnectorBase):
                 if stage == 0 and remote_pp_size > 1 and not meta.chunked_transfer:
                     # stage-0 owns the block manager; it must not reuse the shared
                     # page table until all stages finished writing (see
-                    # _record_release / _record_write_done). That rank waits for
-                    # the decode ranks that release to it, not for all of them.
-                    num_releases = len(
-                        range(remote_tp_rank, self.tp_size, remote_tp_size)
-                    )
+                    # _record_release / _record_write_done).
+                    releases = self._releases(meta)
                     with self._completion_lock:
-                        self._release_targets[req_id] = (
-                            remote_addr,
-                            meta.transfer_id,
-                            num_releases,
-                        )
+                        self._release_targets[req_id] = releases
                 write_requests.append(
                     (
                         remote_addr,
@@ -2677,6 +2671,35 @@ class MooncakeConnector(KVConnectorBase):
             # This request's destination memory -- its pages and its staging
             # row -- is all assigned by now, so its fence is recorded here.
             self._enqueue_write_requests(write_requests, self._record_write_fence())
+
+    def _releases(self, meta: ReqMeta) -> list[tuple[str, bytes]]:
+        """This rank's releases of a PP prefill's source, as (address, message):
+        to the stage-0 rank that serves it, and to those a narrower decode
+        leaves with no decode rank. Each says how many decode ranks release to
+        that stage-0 rank."""
+        releases = []
+        for rank in range(self.tp_rank % meta.tp_size, meta.tp_size, self.tp_size):
+            port = meta.remote_handshake_port + _port_offset(
+                meta.remote_dp_rank,
+                rank,
+                meta.tp_size,
+                0,
+                meta.remote_pp_size,
+                meta.remote_dp_size,
+            )
+            release = {
+                "transfer_id": meta.transfer_id,
+                "consumer_tp_size": max(
+                    1, len(range(rank, self.tp_size, meta.tp_size))
+                ),
+            }
+            releases.append(
+                (
+                    make_zmq_path("tcp", meta.remote_host, port),
+                    msgpack.dumps(release),
+                )
+            )
+        return releases
 
     def _record_write_fence(self) -> torch.cuda.Event | None:
         """One request's fence: an event on the runner thread's current
@@ -3120,13 +3143,12 @@ class MooncakeConnector(KVConnectorBase):
             )
 
     def _record_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
-        """Count a consumer-rank release; free the shared page after all ranks.
+        """Count a consumer-rank release; report the source sent after the last.
 
-        PP-prefill only. Each of the ``consumer_tp_size`` decode ranks this rank
-        serves sends one release once it has received the KV from every stage:
-        with TP > 1 fewer than the whole decode TP. That many releases mean all
-        stage×rank writes for this request are done and stage-0 may reuse the
-        page table. Marks the request in ``done_sending`` for the scheduler.
+        PP-prefill only. ``consumer_tp_size`` decode ranks release to this rank
+        (``_releases``), each once it has the KV from every stage. After the
+        last one this rank marks the request in ``done_sending``; the scheduler
+        frees the shared page table once every stage-0 rank has.
         """
         with self._completion_lock:
             if transfer_id in self._released_transfers:
@@ -3143,7 +3165,7 @@ class MooncakeConnector(KVConnectorBase):
             self._mark_done_sending(transfer_id)
         self._drop_completed_prefill(transfer_id)
         logger.debug(
-            "[PRODUCER] All %d decode ranks released transfer_id=%s; page freed",
+            "[PRODUCER] all %d releases to this rank are in for transfer_id=%s",
             consumer_tp_size,
             transfer_id,
         )
@@ -5140,18 +5162,13 @@ class MooncakeConnector(KVConnectorBase):
     def _send_release(self, req_id: str) -> None:
         """Tell stage-0 this request's KV is fully received from every stage.
 
-        PP-prefill only. Each stage-0 rank reports the source sent once it has
-        one release from every decode rank it serves; all of them must.
+        PP-prefill only (``_releases``). stage-0 defers reusing the shared page
+        table until then.
         """
         with self._completion_lock:
-            target = self._release_targets.pop(req_id, None)
-        if target is None:
-            return
-        remote_addr, transfer_id, consumer_tp_size = target
-        payload = msgpack.dumps(
-            {"transfer_id": transfer_id, "consumer_tp_size": consumer_tp_size}
-        )
-        self._send_on_socket(remote_addr, [MSG_RELEASE, payload])
+            releases = self._release_targets.pop(req_id, ())
+        for addr, release in releases:
+            self._send_on_socket(addr, [MSG_RELEASE, release])
 
     def _record_write_done(
         self,

@@ -5,8 +5,9 @@
 """How many releases a pipeline-parallel Mooncake prefill waits for.
 
 Such a prefill holds a finished request's blocks until the decode has the KV from
-every stage. Each decode rank then sends one release, to one stage-0 TP rank, and
-the source is freed once every stage-0 rank has the releases it waits for.
+every stage. Each decode rank then releases to the stage-0 TP rank that serves it,
+and to any that would hear from no decode rank, and the source is freed once every
+stage-0 rank has the releases it waits for.
 
 The real schedulers and connectors, on the AITER stand-ins.
 """
@@ -101,7 +102,9 @@ def deliver(sent, ranks):
         conn._record_release(release["transfer_id"], release["consumer_tp_size"])
 
 
-@pytest.mark.parametrize("p_tp, d_tp", [(1, 2), (2, 2), (2, 3), (2, 4)])
+@pytest.mark.parametrize(
+    "p_tp, d_tp", [(1, 2), (2, 2), (2, 3), (2, 4), (2, 1), (4, 2), (3, 2)]
+)
 def test_a_pp_prefill_frees_a_source_with_the_last_decode_ranks_release(p_tp, d_tp):
     prefill = engine_scheduler("kv_producer", p_tp, PP)
     ranks = [
