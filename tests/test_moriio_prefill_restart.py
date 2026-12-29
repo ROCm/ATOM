@@ -399,6 +399,21 @@ def test_a_read_whose_handshake_was_dropped_again_waits_for_the_next(worker):
     assert read.kwargs["request_id"] == "new"
 
 
+def test_a_handshake_dropped_as_it_ended_is_made_again(worker):
+    """The peer's agent is noted after its metadata, on another thread than the one
+    that drops both."""
+    d_rank = worker("kv_consumer", mode="read")
+    d_rank._read_blocks = mock.MagicMock()
+    d_rank._initiate_background_handshake = mock.MagicMock()
+    d_rank._remote_agents[f"{P_HOST}:{P_PORT}_dp0"] = {"agent"}
+    meta = ConnectorMetadata()
+    meta.reqs_to_recv["d1"] = receive_of(prefilled(prefill_scheduler()))
+    d_rank.start_load_kv(meta)
+    d_rank._initiate_background_handshake.assert_called_once()
+    assert not d_rank.get_finished().failed_recving
+    d_rank._read_blocks.assert_not_called()
+
+
 def test_an_old_answer_fails_without_a_handshake_once_its_server_is_known_replaced(
     worker,
 ):

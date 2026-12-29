@@ -154,7 +154,9 @@ class ConnectorBehaviourTest(unittest.TestCase):
         conn._failed_before_read = set()
         conn._recving_transfers = {}
         conn.request_id_to_transfer_id = {}
-        conn.remote_moriio_metadata = {}
+        conn.remote_moriio_metadata = {
+            "engine_dp0": types.SimpleNamespace(server_id="")
+        }
         conn.moriio_wrapper = types.SimpleNamespace(
             lock=threading.Lock(),
             send_notify=lambda transfer_id, host, port: notified.append(transfer_id),
@@ -636,9 +638,10 @@ class WritePathTest(unittest.TestCase):
                 {"transfer_id": "not-an-id"},
                 ["not", "a", "dict"],
                 self.push_request(decode_host=None),
+                self.push_request(decode_server_id=["not", "a", "name"]),
             ):
                 conn._queue_write_request(bad)
-        self.assertEqual(len(logs.output), 4)
+        self.assertEqual(len(logs.output), 5)
         self.assertTrue(conn._write_requests.empty())
         self.assertEqual(conn.sent, [])
         self.assertEqual(conn.done_sending, set())
@@ -677,6 +680,10 @@ class WritePathTest(unittest.TestCase):
         self.assertIsNone(conn._write_target_ready(request))
         self.assertEqual(submitted, [("10.0.0.2", 7400, 8, "10.0.0.2:7400_dp0", 0)])
 
+        # What `_execute_handshake` leaves.
+        conn.remote_moriio_metadata["10.0.0.2:7400_dp0"] = types.SimpleNamespace(
+            server_id="d1d1"
+        )
         future.set_result({"agent"})
         self.assertTrue(conn._write_target_ready(request))
         self.assertEqual(conn._remote_agents["10.0.0.2:7400_dp0"], {"agent"})
@@ -862,7 +869,12 @@ class WritePathTest(unittest.TestCase):
         self.assertIn("10.0.0.1:7301_dp0", conn._remote_agents)
 
     def test_a_read_that_fails_part_way_waits_for_what_it_posted(self):
+        import types
+
         conn = self.make(producer=False)
+        conn.remote_moriio_metadata["10.0.0.1:7301_dp0"] = types.SimpleNamespace(
+            server_id=""
+        )
         posted = FakeStatus("progress")
 
         def post_one_then_fail(**_kwargs):

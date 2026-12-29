@@ -883,9 +883,11 @@ class MoRIIOConnector(KVConnectorBase):
         return self._is_server(peer, server_id)
 
     def _is_server(self, peer: EngineId, server_id: str) -> bool:
-        """Whether ``peer`` was ``server_id`` at our last handshake with it."""
+        """Whether ``peer`` was ``server_id`` at our last handshake with it. Not when
+        that was dropped (`_forget_peer`) just as it ended, before its agent was
+        noted."""
         known = self.remote_moriio_metadata.get(peer)
-        return known is None or known.server_id == server_id
+        return known is not None and known.server_id == server_id
 
     def _fail_before_transfer(self, req_id: ReqId, meta: ReqMeta) -> None:
         """Fail a receive that moved nothing, and let the producer release it."""
@@ -1820,6 +1822,7 @@ class MoRIIOConnector(KVConnectorBase):
             int(request.get("dst_slot_index", -1))
             valid = (
                 "decode_req_id" in request
+                and isinstance(request.get("decode_server_id", ""), str)
                 and isinstance(request["decode_host"], str)
                 and isinstance(request["dst_block_ids"], list)
                 and isinstance(request["src_block_ids"], list)
@@ -1858,13 +1861,7 @@ class MoRIIOConnector(KVConnectorBase):
                 if self._is_server(engine_id, asked_by):
                     return True
                 if asked_by in self._replaced_servers:
-                    logger.error(
-                        "transfer %s: the consumer that asked for it (%s) has been "
-                        "replaced by another",
-                        request["transfer_id"],
-                        asked_by,
-                    )
-                    return False
+                    return self._refuse_replaced_consumer(request)
                 self._forget_peer(engine_id)
             future = self._write_handshakes.get(engine_id)
             if future is None:
@@ -1889,7 +1886,19 @@ class MoRIIOConnector(KVConnectorBase):
             except Exception:
                 logger.exception("Handshake with consumer %s failed", engine_id)
                 return False
-            return self._is_server(engine_id, asked_by)
+            if self._is_server(engine_id, asked_by):
+                return True
+            return self._refuse_replaced_consumer(request)
+
+    @staticmethod
+    def _refuse_replaced_consumer(request: dict[str, Any]) -> bool:
+        logger.error(
+            "transfer %s: the consumer that asked for it (%s) has been replaced by "
+            "another",
+            request["transfer_id"],
+            request.get("decode_server_id", ""),
+        )
+        return False
 
     def _build_write_done_report(
         self, request: dict[str, Any], ok: bool
