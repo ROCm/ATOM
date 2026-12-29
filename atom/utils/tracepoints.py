@@ -128,15 +128,16 @@ _sink = None
 
 def note(kind: int, a: int = 0, b: int = 0) -> None:
     """One note through the armed sink. Never raises: a sink that does is logged
-    and disarmed."""
+    and disarmed, unless another one has been armed meanwhile."""
     sink = _sink
     if sink is None:  # disarmed since the site read `ON`
         return
     try:
         sink(kind, a, b)
     except Exception:
-        logger.exception("A tracepoint sink raised; the tracepoints are disarmed")
-        disarm()
+        logger.exception("A tracepoint sink raised; it is disarmed")
+        if _sink is sink:
+            disarm()
 
 
 def key(*parts) -> int:

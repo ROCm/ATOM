@@ -85,6 +85,21 @@ def test_a_raising_sink_is_logged_once_and_disarmed(caplog):
     assert [record.exc_info[0] for record in caplog.records] == [OverflowError]
 
 
+def test_a_raising_sink_leaves_the_one_armed_meanwhile(notes):
+    """`notes` is armed again while an older sink is still in its call."""
+    current = tp._sink
+
+    def refuse(*note):
+        tp.arm(current)
+        raise OverflowError("ring full")
+
+    tp.arm(refuse)
+    tp.note(tp.REQ_ADMIT, 1, 6)
+    tp.note(tp.REQ_ADMIT, 2, 6)
+    assert tp.ON is True
+    assert notes == [(tp.REQ_ADMIT, 2, 6)]
+
+
 def test_kinds_and_names_are_the_wire_numbers():
     assert tp.NAMES == {  # 6, 7 and 15 stay free
         1: "req.arrive",
