@@ -116,7 +116,8 @@ class LLMEngine:
         if envs.ATOM_PRELOAD == "daemon":
             logger.warning(
                 "ATOM_PRELOAD=daemon starts a weight cache daemon only from the "
-                "API server: this engine runs as without it"
+                "API server: this engine skips the cache (and gfx1250 MXFP4 MoE "
+                "IOD placement)"
             )
         try:
             self._start(config, kwargs)
