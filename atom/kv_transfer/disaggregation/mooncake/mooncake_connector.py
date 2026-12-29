@@ -1663,9 +1663,9 @@ class MooncakeConnector(KVConnectorBase):
         # (time.monotonic()): a write Mooncake gave up on may still land in
         # their pages until then (see _complete_recv).
         self._held_failures: dict[ReqId, float] = {}
-        # The releases a consumer owes per request (`_releases`), and the
-        # producer's count of those it got: stage-0 of a PP prefill defers
-        # freeing the shared page table until every stage has written the KV out.
+        # PP-prefill: consumer stashes its releases to stage-0 per request, and
+        # the producer (stage-0) counts releases to defer freeing the shared page
+        # table until every stage has written the KV out.
         self._release_targets: dict[ReqId, list[tuple[str, bytes]]] = {}
         self._release_count: dict[TransferId, int] = {}
         self._released_transfers: set[TransferId] = set()
@@ -2645,16 +2645,14 @@ class MooncakeConnector(KVConnectorBase):
                     consumer_staging_pool_idx,
                 )
 
-            if not meta.chunked_transfer:
-                # stage-0 owns the block manager; it must not reuse the shared
-                # page table until all stages finished writing (see
-                # _record_release / _record_write_done). Without PP the rank
-                # that writes to this one frees its own source then.
-                releases = self._releases(meta)[remote_pp_size == 1 :]
-                if releases:
+            for stage, remote_addr in stage_addrs.items():
+                if stage == 0 and remote_pp_size > 1 and not meta.chunked_transfer:
+                    # stage-0 owns the block manager; it must not reuse the shared
+                    # page table until all stages finished writing (see
+                    # _record_release / _record_write_done).
+                    releases = self._releases(meta)
                     with self._completion_lock:
                         self._release_targets[req_id] = releases
-            for stage, remote_addr in stage_addrs.items():
                 write_requests.append(
                     (
                         remote_addr,
@@ -2681,10 +2679,10 @@ class MooncakeConnector(KVConnectorBase):
             self._enqueue_write_requests(write_requests, self._record_write_fence())
 
     def _releases(self, meta: ReqMeta) -> list[tuple[str, bytes]]:
-        """This rank's releases of a prefill's source, as (address, message): to
-        the stage-0 rank that serves it, and to those a narrower decode leaves
-        with no decode rank. Each says how many decode ranks release to that
-        stage-0 rank."""
+        """This rank's releases of a PP prefill's source, as (address, message):
+        to the stage-0 rank that serves it, and to those a narrower decode
+        leaves with no decode rank. Each says how many decode ranks release to
+        that stage-0 rank."""
         releases = []
         for rank in range(self.tp_rank % meta.tp_size, meta.tp_size, self.tp_size):
             port = meta.remote_handshake_port + _port_offset(
@@ -3156,8 +3154,7 @@ class MooncakeConnector(KVConnectorBase):
         ``consumer_tp_size`` is how many decode ranks release to this rank
         (``_releases``). At a prefill TP above 1 what follows holds for this
         rank's share of them, and the scheduler frees the page once every
-        stage-0 rank has reported. Without PP only a rank that a narrower
-        decode asks for no KV gets one.
+        stage-0 rank has reported.
 
         PP-prefill only. Each decode rank sends one release once it has received
         the KV from every stage, so ``consumer_tp_size`` releases mean all
@@ -5176,8 +5173,11 @@ class MooncakeConnector(KVConnectorBase):
             raise
 
     def _send_release(self, req_id: str) -> None:
-        """Send what this receive owes (``_releases``), now that its KV is here
-        from every stage: a prefill rank that waits for it frees its source."""
+        """Tell stage-0 this request's KV is fully received from every stage.
+
+        PP-prefill only (``_releases``). stage-0 defers reusing the shared page
+        table until then.
+        """
         with self._completion_lock:
             releases = self._release_targets.pop(req_id, ())
         for addr, release in releases:
