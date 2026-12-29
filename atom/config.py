@@ -3182,8 +3182,8 @@ class Config:
             too_few = False
         if too_few:
             logger.warning(
-                "--enable-dwdp: %s=%s with %d engines; the expert pulls and other "
-                "streams then queue behind each other (%d queues avoid it).",
+                "--enable-dwdp: %s=%s with %d engines; some streams then share a "
+                "hardware queue and wait for each other (%d queues avoid it).",
                 HW_QUEUES_ENV,
                 queues,
                 dp,
