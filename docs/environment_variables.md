@@ -2,6 +2,22 @@
 
 This document describes the environment variables used in the ATOM project.
 
+## Draft-window reconstruction with shared prefix caching
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_POOL_REBUILD_HELD** | bool | false | Set to `1` to reuse shared-pool prefix KV without a draft-window checkpoint when the remaining prefill can rebuild the complete ring. Requires prefix caching, PAGE-backed state checkpoints and a `StateRebuild` provider, with no state offload tier, target SWA page pool or bounded state replay. P/D requests receiving their state whole retain their existing behavior. Read when the block manager is constructed. |
+
+A new subagent can share its parent's prefix below the parent's checkpoint.
+With this flag enabled, it takes a fresh draft state slot and resumes from
+the smaller of the cached prefix and `prompt_length - StateRebuild.tokens`,
+rounded down to the hash-block grid. The remaining prefill fills the ring;
+checkpoints below `resume_boundary + StateRebuild.resume_read_tokens` are
+not usable and are suppressed by the existing state floor. A suitable
+checkpoint beyond the reconstruction boundary still wins. The same rule
+applies to KV copied into the shared pool. This does not reconstruct a
+target model's recurrent state or recover evicted prefix KV.
+
 ## OpenTelemetry tracing
 
 | Variable | Type | Default | Description |

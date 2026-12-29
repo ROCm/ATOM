@@ -235,6 +235,9 @@ def _dp_sync_interval_env() -> int | None:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    # Reuse shared-pool prefixes without a draft-window checkpoint when the
+    # remaining prefill can rebuild the entire StateRebuild ring. Off by default.
+    "ATOM_POOL_REBUILD_HELD": lambda: _flag_env("ATOM_POOL_REBUILD_HELD"),
     "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS", 0
     ),
