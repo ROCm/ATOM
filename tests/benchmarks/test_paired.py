@@ -5,6 +5,8 @@
 
 import asyncio
 import json
+import subprocess
+import sys
 import threading
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -317,8 +319,35 @@ def test_compaction_never_executes_summary(accepted):
 def test_pier_command_timeout(error):
     environment = SimpleNamespace(exec=AsyncMock(side_effect=error))
     output, timed_out = asyncio.run(deepswe.run_command(environment, "pwd"))
-    environment.exec.assert_awaited_once_with("pwd", timeout_sec=60)
+    environment.exec.assert_awaited_once()
+    assert environment.exec.await_args.kwargs == {"timeout_sec": 60}
     assert timed_out and output == "Command timed out."
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Pier uses Bash in Linux containers"
+)
+def test_pier_limits_output_before_transfer():
+    # Emulate Pier's Bash entry point with a fixed, offline test command.
+    def run(script, *, timeout_sec):
+        result = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        assert not result.stderr
+        assert len(result.stdout) == 16_000
+        return SimpleNamespace(
+            return_code=result.returncode, stdout=result.stdout.decode(), stderr=None
+        )
+
+    environment = SimpleNamespace(exec=AsyncMock(side_effect=run))
+    command = """echo "it's ok" && printf '%01048576d' 0 >&2 && exit 7"""
+    output, timed_out = asyncio.run(deepswe.run_command(environment, command))
+    assert not timed_out
+    assert len(output) == 16_000
+    assert output.startswith("Exit 7\nit's ok\n000")
 
 
 def test_pier_command_propagates_backend_errors():
@@ -352,6 +381,21 @@ def test_pier_cancellation_retains_partial_progress(pier_run):
     assert row["counts"]["turns"] == row["counts"]["calls"] == 1
     assert row["counts"]["command_timeouts"] == 1
     assert not row["smoke_ok"]
+
+
+def test_pier_counts_calls_when_cancelled_mid_batch(pier_run):
+    call = dict(CALL, function={"name": "shell", "arguments": '{"command":"pwd"}'})
+    chat = AsyncMock(return_value=action([call, dict(call, id="two")]))
+    agent = SimpleNamespace(chat=chat, turns=1, compact_at=0)
+    done = SimpleNamespace(return_code=0, stdout="ok", stderr=None)
+    environment = SimpleNamespace(
+        exec=AsyncMock(side_effect=[done, asyncio.CancelledError()])
+    )
+    context = SimpleNamespace()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(pier_run(agent, "task", environment, context))
+    assert environment.exec.await_count == 2
+    assert context.metadata["evaluation"]["counts"]["calls"] == 2
 
 
 def test_pier_transport_timeout_is_not_task_expiry(pier_run):

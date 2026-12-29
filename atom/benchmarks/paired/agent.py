@@ -56,11 +56,12 @@ async def interact(chat, prompt, tools, execute, turns, compact_at=0, *, progres
             stop = "malformed"
             break
         history.append({"role": "assistant", "content": content, "tool_calls": calls})
+        # Count calls issued by the model even if execution is cancelled mid-batch.
+        counts["calls"] += len(calls)
         results = await execute(calls)
         if [r["tool_call_id"] for r in results] != [c["id"] for c in calls]:
             raise ValueError("missing or misordered tool result")
         history.extend(results)
-        counts["calls"] += len(calls)
         if (
             compact_at
             and reply.prompt + reply.completion >= compact_at

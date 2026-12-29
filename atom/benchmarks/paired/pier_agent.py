@@ -69,7 +69,7 @@ class PairedAgent(BaseAgent):
                     {
                         "role": "tool",
                         "tool_call_id": call["id"],
-                        "content": output[:16000],
+                        "content": output,
                     }
                 )
             return results

@@ -6,8 +6,11 @@
 import hashlib
 import json
 import random
+import shlex
 
 from .client import digest
+
+OUTPUT_LIMIT = 16_000
 
 
 def cases(root, seed):
@@ -41,8 +44,15 @@ def cases(root, seed):
 async def run_command(environment, command):
     """Return the shell tool response and whether the command timed out."""
     timeout_sec = 60
+    # Pier buffers all output on the host. Limit the combined stream in the
+    # container, draining the rest so SIGPIPE cannot interrupt a long command.
+    script = (
+        f"bash -c {shlex.quote(command)} 2>&1 | "
+        f"{{ head -c {OUTPUT_LIMIT}; cat >/dev/null; }}\n"
+        'exit "${PIPESTATUS[0]}"'
+    )
     try:
-        result = await environment.exec(command, timeout_sec=timeout_sec)
+        result = await environment.exec(script, timeout_sec=timeout_sec)
     except (TimeoutError, RuntimeError) as exc:
         # Pier 0.3.1's Docker backend wraps the timeout in a RuntimeError.
         # Other backend failures must still abort the trial.
@@ -51,7 +61,7 @@ async def run_command(environment, command):
             raise
         return "Command timed out.", True
     output = f"Exit {result.return_code}\n{result.stdout or ''}\n{result.stderr or ''}"
-    return output, False
+    return output[:OUTPUT_LIMIT], False
 
 
 def scores(rewards):
