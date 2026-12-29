@@ -82,8 +82,9 @@ def region_output(shape, *, dtype: torch.dtype, device) -> torch.Tensor:
     In a replay recorded with ATOM_TOKEN_GRAPH_DIRECT_OUTPUT, the buffer the next
     segment reads that result from, so there is nothing left to copy. The
     recording allocated it after the region ran and while the region's inputs
-    were alive (`_Recorder._deliver`), so it overlaps none of them. Otherwise,
-    and for a result of another size or dtype, a new tensor."""
+    were alive (`_Recorder._deliver`), so it overlaps none of them. A replayed
+    call hands it out once. Otherwise, and for a result of another size or dtype,
+    a new tensor."""
     target = getattr(_local, "target", None)
     if (
         target is not None
@@ -92,6 +93,7 @@ def region_output(shape, *, dtype: torch.dtype, device) -> torch.Tensor:
         and target.device == torch.device(device)
         and target.is_contiguous()
     ):
+        _local.target = None
         return target.view(shape)
     return torch.empty(shape, dtype=dtype, device=device)
 

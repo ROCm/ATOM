@@ -49,6 +49,17 @@ class Owner:
         return out.view(x.shape)
 
     @region_graph.eager_region()
+    def asks_twice(self, x):
+        parts = [
+            region_graph.region_output(x.shape, dtype=x.dtype, device=x.device)
+            for _ in range(2)
+        ]
+        torch.add(x, 1, out=parts[0])
+        torch.add(x, 2, out=parts[1])
+        self.results += parts
+        return parts[0]
+
+    @region_graph.eager_region()
     def returns_another(self, x):
         # neither a tensor of another size nor one of another dtype is the target
         row = region_graph.region_output((1, 4), dtype=x.dtype, device=x.device)
@@ -84,6 +95,16 @@ def test_a_region_may_shape_the_buffer_its_own_way(recorder, monkeypatch):
     recorder._steps[-1]()
     assert torch.equal(target, x + 1)
     assert owner.results[1].data_ptr() == target.data_ptr()
+
+
+def test_the_buffer_is_handed_out_once(recorder, monkeypatch):
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_DIRECT_OUTPUT", "1")
+    owner, x = Owner(), torch.arange(8.0).view(2, 4)
+    target = owner.asks_twice(x)
+    recorder._steps[-1]()
+    first, second = owner.results[2:]
+    assert first.data_ptr() == target.data_ptr() != second.data_ptr()
+    assert torch.equal(target, x + 1) and torch.equal(second, x + 2)
 
 
 def test_a_result_the_region_allocated_is_copied(recorder, monkeypatch):
