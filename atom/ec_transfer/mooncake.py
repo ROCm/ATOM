@@ -335,7 +335,8 @@ class MooncakeEcReader:
         In parts that Mooncake posts whole or not at all, so one that fails at
         once has nothing left posted. The buffer is retired when a part may have:
         one that took as long as Mooncake's timeout, also if it succeeded, since
-        Mooncake may have tried it again (`sync_transfer_give_up_s`).
+        Mooncake may have tried it again (`sync_transfer_give_up_s`), and any
+        that failed where ``MC_MAX_WR`` is too low for such parts.
         """
         part_bytes = self._one_round_bytes or length
         for start in range(0, length, part_bytes):
