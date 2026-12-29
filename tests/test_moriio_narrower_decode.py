@@ -202,6 +202,16 @@ def test_a_source_is_freed_once_the_last_decode_rank_has_its_kv(pair, mode, p_tp
     assert pd.told == {rank: 1 for rank in range(first, p_tp)}
 
 
+def test_a_decode_rank_past_the_prefills_tells_no_other_dp_rank(pair):
+    """The port it would tell is that of the prefill's next DP rank."""
+    pd = pair("read", 1, 2)
+    pd.receive()
+    for transfer in pd.transfers:
+        transfer.ended = True
+    pd.settle()
+    assert pd.told == {0: 1} and not pd.held
+
+
 @pytest.mark.parametrize("mode", ["read", "write"])
 @pytest.mark.parametrize("how", ["refused", "failed", "unanswered"])
 def test_a_receive_that_fails_frees_its_source_too(pair, mode, how):
