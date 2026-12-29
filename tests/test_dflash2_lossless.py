@@ -18,6 +18,7 @@ def _state(*, max_num_seqs=3, top_k=16, metadata_buffers=None):
     proposer = SimpleNamespace(
         config=SimpleNamespace(max_num_seqs=max_num_seqs),
         draft_tokens_per_seq=7,
+        mtp_k=7,
         model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
         device=torch.device("cpu"),
         metadata_buffers={} if metadata_buffers is None else metadata_buffers,
@@ -147,7 +148,10 @@ def _arm(monkeypatch, *, torch_dtype=torch.bfloat16, arch="gfx950"):
             pipeline_parallel_size=1,
             enable_mixed_prefill_decode=False,
         ),
-        speculative_config=SimpleNamespace(synthetic_acceptance_rates=None),
+        speculative_config=SimpleNamespace(
+            synthetic_acceptance_rates=None,
+            block_drafter_profile=SimpleNamespace(draft_block_has_anchor=False),
+        ),
         draft_tokens_per_seq=7,
         mtp_k=7,
         model=SimpleNamespace(
@@ -232,6 +236,7 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
     proposer = SimpleNamespace(
         config=SimpleNamespace(max_num_seqs=4),
         draft_tokens_per_seq=7,
+        mtp_k=7,
         model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=16)),
         device=torch.device("cpu"),
         metadata_buffers={},

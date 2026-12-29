@@ -532,7 +532,10 @@ def _arm_lossless(monkeypatch, model):
             pipeline_parallel_size=1,
             enable_mixed_prefill_decode=False,
         ),
-        speculative_config=SimpleNamespace(synthetic_acceptance_rates=None),
+        speculative_config=SimpleNamespace(
+            synthetic_acceptance_rates=None,
+            block_drafter_profile=SimpleNamespace(draft_block_has_anchor=False),
+        ),
         device=torch.device("cpu"),
         metadata_buffers={},
     )
