@@ -252,30 +252,17 @@ For a large L1 and a high-concurrency DP-attention deployment, add:
 - Leave `--max-gpu-workers` at its default. Per-thread lazy initialisation
   with many GPU workers stalled the server past the client heartbeat.
 
-`"lmcache.mp.owned_server"` in `kv_connector_extra_config` makes the engine
-start the server itself and stop it when it exits. Its value is the server's
-arguments without `--host` / `--port` (those come from `lmcache.mp.host` /
-`lmcache.mp.port`, which must be loopback): those of the command above,
-which also size the host tier, e.g.
-`"--chunk-size 256 --null-block-id -1 --separate-object-groups --supported-transfer-mode lmcache_driven --l1-size-gb 64 --eviction-policy LRU"`.
-The engine refuses arguments without `--null-block-id -1` or without the
-host tier's size. The server is a child of the
-engine's front process and dies with it; the MP port and LMCache's HTTP port
-(`--http-port`, default 8080) must both be free, and the engine counts the
-server as up only once both listen on its own sockets and on no other
-process's. Its host tier starts
-empty with each engine. `lmcache.mp.owned_server_bin` replaces the `lmcache`
-on `PATH` (a wrapper script should `exec` the server),
-`lmcache.mp.owned_server_log` takes its output and
-`lmcache.mp.owned_server_timeout` bounds its startup (seconds, default 300).
-Without `--kv-transfer-config`, put these in `ATOM_KV_OFFLOAD_EXTRA_CONFIG`
-beside `ATOM_KV_OFFLOAD=lmcache_mp`. The vLLM plugin does not read them: start
-the server by hand there.
-
-With external DP (one engine process per DP rank on a node), a second process
-on the same ports is refused. To share one cache, start a single
-`lmcache server` by hand for all of them. To give each its own, set a
-different `lmcache.mp.port`, `--http-port` and `--l1-size-gb` per process.
+`"lmcache.mp.owned_server"` (in `kv_connector_extra_config` or
+`ATOM_KV_OFFLOAD_EXTRA_CONFIG`; not read by the vLLM plugin) makes the engine
+start this server as a child of its front process and stop it on exit. Its
+value is the arguments above without `--host` / `--port`, which come from the
+loopback `lmcache.mp.host` / `lmcache.mp.port`; `--null-block-id -1` and the
+host tier's size are required. The MP and HTTP (`--http-port`, default 8080)
+ports must be free, and the host tier starts empty with each engine. Optional:
+`lmcache.mp.owned_server_bin` (replaces `lmcache` on `PATH`; a wrapper should
+`exec`), `lmcache.mp.owned_server_log`, `lmcache.mp.owned_server_timeout`
+(seconds, default 300). With external DP, give each engine its own ports and
+`--l1-size-gb`, or start one shared server by hand.
 
 For example, add the following settings to a DSv4 launch that publishes the
 native-state contract:

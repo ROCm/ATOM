@@ -132,8 +132,7 @@ class LLMEngine:
             config, self.tokenizer, config.kv_cache_block_size
         )
         if config.kv_transfer_config:
-            # `lmcache.mp.owned_server`: up before any worker registers its KV
-            # pool with it, stopped by `close` after the workers are gone.
+            # `lmcache.mp.owned_server`: up before the workers, stopped after them.
             from atom.kv_transfer.offload.mp.owned_server import start_owned_server
 
             self.owned_lmcache_server = start_owned_server(config.kv_transfer_config)
@@ -183,8 +182,7 @@ class LLMEngine:
         try:
             if hasattr(self, "core_mgr"):
                 self.core_mgr.close()
-        finally:
-            # After the workers unregistered, even if their shutdown failed.
+        finally:  # even if the workers' shutdown failed
             server = getattr(self, "owned_lmcache_server", None)
             if server is not None:
                 self.owned_lmcache_server = None
