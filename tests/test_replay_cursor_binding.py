@@ -22,7 +22,7 @@ def lift(path, cls, name, **scope):
                 if isinstance(item, ast.FunctionDef) and item.name == name:
                     scope = {"torch": torch, **scope}
                     code = compile(ast.Module([item], []), str(path), "exec")
-                    exec(code, scope)
+                    types.FunctionType(code, scope)()
                     return scope[name]
     raise AssertionError(f"{cls}.{name} not found in {path}")
 
