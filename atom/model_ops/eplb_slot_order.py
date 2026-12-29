@@ -168,7 +168,9 @@ class SlotOrderPolicy(PlacementPolicy):
             ):
                 # The same experts a GPU, already ordered: no expert moves. It
                 # stays in layer_ids if the policy listed it (an empty list
-                # stops rebalancing).
+                # stops rebalancing). The live row stays ours; the policy's own
+                # row is this plan's, which `_policy_row` hands it next time.
+                self._ordered[layer] = (old, new)
                 new_rows[layer] = old
                 kept.append(layer)
                 continue

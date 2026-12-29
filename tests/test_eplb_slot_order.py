@@ -307,3 +307,28 @@ def test_the_configured_slot_order_reaches_the_target_placement(monkeypatch):
     plain = eplb._get_configured_eplb_manager()
     assert plain is not ordered
     assert not isinstance(plain.target.policy, slot_order.SlotOrderPolicy)
+
+
+def test_a_kept_layer_hands_biased_the_policys_latest_row():
+    # The second plan keeps the live slots (same experts a GPU); the third
+    # must still see the policy's own row of the second, else biased's hot
+    # set is stale and the replica counts drift from the unwrapped policy's.
+    loads = ([1000, 900, 20, 10], [900, 1000, 20, 10], [1, 1000, 20, 10])
+
+    def plans(slot_order_name):
+        live = _trivial(6, layers=1, logical=4, gpus=2)
+        policy = eplb.make_placement_policy("biased", slot_order_name)
+        monitor, out = _Monitor(torch.tensor([loads[0]])), []
+        for load in loads:
+            monitor.load = torch.tensor([load])
+            plan = policy.plan(monitor, _ctx(live))
+            live = _commit(live, plan)
+            out.append(
+                (
+                    plan.replica_count[0].tolist(),
+                    _per_gpu(live.physical_to_logical_map[0].tolist(), 2),
+                )
+            )
+        return out
+
+    assert plans("remote_first") == plans("none")
