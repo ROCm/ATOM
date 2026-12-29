@@ -111,9 +111,11 @@ def test_a_build_leaves_other_state_loads_for_the_publish(
     """A queued state load whose KV leg is not in the metadata stays queued."""
     engine, tier = state_engine.engine, state_engine.tier
     seq, _h = _park_joint_load(cluster, state_engine, monkeypatch)
-    engine.block_manager._state_loads.append(("other", 0x123, 7))
+    other, h = stateful_seq(list(range(PROMPT))), 0x123
+    state_engine.index.note_stored(h)
+    assert engine.block_manager._attach_state_slots(other, h)
 
     meta = tier.build_connector_meta()
 
     assert [rid for rid, _h, _slot in meta.state_loads] == [seq.id]
-    assert engine.block_manager.take_state_loads() == [("other", 0x123, 7)]
+    assert engine.block_manager.take_state_loads() == [(other.id, h, other.state_slot)]

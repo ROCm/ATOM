@@ -589,7 +589,9 @@ class EngineCore:
 
         Starts no new transfer, except that with ``ATOM_STORE_ASYNC_RENEW`` the
         metadata build may dispatch the GET of a load parked on its lease
-        renewal. Runs nothing while weights or the KV pool may be released.
+        renewal, and that a KV leg it sends takes its state load along
+        (`BlockManager.take_state_loads_of`). Runs nothing while weights or the
+        KV pool may be released.
         """
         if self._is_rl_weights_offloaded or self._is_rl_kv_offloaded:
             return
@@ -985,7 +987,8 @@ class EngineCore:
         # `dispatch_new=False` on the shutdown drain: report in-flight work
         # back, but start no new transfers (see `_dispatch_idle_offload_work`);
         # with `ATOM_STORE_ASYNC_RENEW` the metadata build may still dispatch
-        # the GET of a load parked on its lease renewal.
+        # the GET of a load parked on its lease renewal, and a KV leg it sends
+        # takes its state load along.
         now = time.monotonic()
         if now < self._next_idle_kv_drain:
             return
@@ -1012,9 +1015,11 @@ class EngineCore:
         transfers finish and report, but must not publish new state loads/stores.
         A fresh store dispatched here spills bytes nothing will read back, and --
         worse -- keeps `has_pending_kv_work()` True, so this very loop could
-        manufacture its own work and never converge before the deadline. The
-        one exception: with `ATOM_STORE_ASYNC_RENEW` the metadata build may
-        dispatch the GET of a load already parked on its lease renewal.
+        manufacture its own work and never converge before the deadline. Two
+        exceptions, both for loads admitted already: with
+        `ATOM_STORE_ASYNC_RENEW` the metadata build may dispatch the GET of a
+        load parked on its lease renewal, and a joint load whose KV leg it sends
+        takes its state load along (`BlockManager.take_state_loads_of`).
         """
         if not self.kv_transfer_enabled:
             return
@@ -1110,7 +1115,8 @@ class EngineCore:
         # condition and never converges. Still build/process the meta so
         # already-dispatched transfers finish and report (with
         # `ATOM_STORE_ASYNC_RENEW` that build may dispatch the GET of a load
-        # parked on its lease renewal).
+        # parked on its lease renewal; a KV leg it sends takes its state load
+        # along).
         if dispatch_new:
             publish_idle_state_work(self.scheduler)
         meta = connector.build_connector_meta()

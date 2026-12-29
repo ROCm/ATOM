@@ -384,7 +384,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         # Drive the loop off the state loads, not `metadata.requests`. The two
         # sets have independent sources: `state_loads` arrives via
         # `BlockManager.take_state_loads()` -> `Scheduler._publish_state_loads`,
-        # while `metadata.requests` is populated by the base KV scheduler. A
+        # or with its KV leg (`take_state_loads_of`), while `metadata.requests`
+        # is populated by the base KV scheduler. A
         # state-only load -- KV resident, recurrent state not; the
         # `_park_for_remote_load` path reached exactly when `needs_remote_load`
         # came back False -- has no `LMCacheReqMeta` this step, so it is absent
