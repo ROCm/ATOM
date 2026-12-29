@@ -104,11 +104,17 @@ def test_the_routed_call_runs_with_the_rows_at_hand(monkeypatch, on):
         log.append("done")
 
     monkeypatch.setattr(G, "fp4_rows_for", rows_for)
-    moe = types.SimpleNamespace(_norm_fp4_rows=on)
-    moe._route_and_experts_on = lambda hidden: log.append(("experts", hidden)) or "out"
+
+    def experts(hidden, weight):
+        log.append(("experts", hidden))
+        return "out"
+
+    moe = types.SimpleNamespace(_norm_fp4_rows=on, _front_fusion=True)
+    moe.gate = types.SimpleNamespace(weight="w")
+    moe.experts = types.SimpleNamespace(forward_fused_router=experts)
     assert mm.MiniMaxM3MoE._route_and_experts(moe, "x") == "out"
-    experts = ("experts", "x")
-    assert log == ([("rows", "x"), experts, "done"] if on else [experts])
+    call = ("experts", "x")
+    assert log == ([("rows", "x"), call, "done"] if on else [call])
 
 
 def _layer(moe, fly_norm=True):

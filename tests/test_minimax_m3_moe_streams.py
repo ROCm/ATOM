@@ -108,7 +108,7 @@ def _glue_moe(log, epilogue, routed, scale=2.0):
     moe._routed_plus_shared = lambda h, s, before_add=None: (
         m3_model.MiniMaxM3MoE._routed_plus_shared(moe, h, s, before_add)
     )
-    moe._front_fusion = False
+    moe._front_fusion = moe._norm_fp4_rows = False
     moe._route_and_experts = lambda h: m3_model.MiniMaxM3MoE._route_and_experts(moe, h)
     moe.gate = MagicMock(side_effect=lambda _: (log.append("gate"), "logits")[1])
     moe.experts = MagicMock(side_effect=lambda **_: (log.append("experts"), routed)[1])
@@ -236,6 +236,7 @@ def test_front_fusion_routes_through_the_fused_router(fused: bool) -> None:
     routed = MagicMock()
     moe = SimpleNamespace(
         _front_fusion=fused,
+        _norm_fp4_rows=False,
         fuse_shared_experts=False,
         routed_scaling_factor=1.0,
     )

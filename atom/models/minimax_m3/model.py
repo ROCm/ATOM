@@ -959,7 +959,7 @@ class MiniMaxM3MoE(nn.Module):
         self._ep_tail_next = False
         self._ep_tail_min_rows: int | None = None
         # ATOM_MINIMAX_M3_NORM_FP4_ROWS: the post-attention norm writes the routed
-        # experts' MXFP4 rows (mono/gfx1250/gemma_norm.py); set by the decoder layer
+        # experts' MXFP4 rows (mono/gfx1250/gemma_norm.py); set by the model
         self._norm_fp4_rows = False
         # ATOM_MINIMAX_M3_MOE_ROUTED_FIRST: the router launches before the shared
         # MLP's kernels (dual stream + glue epilogue + fused router only).
@@ -1362,17 +1362,21 @@ class MiniMaxM3MoE(nn.Module):
 
     def _route_and_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The routed experts' TP-partial output, before the routed scale."""
-        if self._norm_fp4_rows:
-            # the MXFP4 rows this layer's post-attention norm wrote
-            with gemma_norm.fp4_rows_for(hidden_states):
-                return self._route_and_experts_on(hidden_states)
-        return self._route_and_experts_on(hidden_states)
-
-    def _route_and_experts_on(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._front_fusion:
-            return self.experts.forward_fused_router(hidden_states, self.gate.weight)
-        router_logits = self.gate(hidden_states)
-        return self.experts(hidden_states=hidden_states, router_logits=router_logits)
+        # the MXFP4 rows this layer's post-attention norm wrote, where it does
+        rows = (
+            gemma_norm.fp4_rows_for(hidden_states)
+            if self._norm_fp4_rows
+            else contextlib.nullcontext()
+        )
+        with rows:
+            if self._front_fusion:
+                return self.experts.forward_fused_router(
+                    hidden_states, self.gate.weight
+                )
+            router_logits = self.gate(hidden_states)
+            return self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
 
     def _defer_tail_now(self, hidden_states: torch.Tensor) -> bool:
         """Whether this call's routed tail may go to the next all-reduce: the flag,
