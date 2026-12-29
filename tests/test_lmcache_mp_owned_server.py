@@ -245,6 +245,43 @@ def test_an_interrupt_while_the_child_starts_closes_the_log_once(
     _ports_free(port, http_port)
 
 
+def test_an_interrupt_after_the_child_is_handed_over_stops_it(
+    fake_bin, tmp_path, monkeypatch
+):
+    """Ctrl-C right after the engine took the child off the queue: the child
+    is still stopped, at once (no wait for an answer already taken), and the
+    log closed once."""
+
+    class TakenQueue(queue.SimpleQueue):
+        def get(self, *a, **k):
+            item = super().get(*a, **k)
+            if not getattr(self, "_taken", False):
+                self._taken = True
+                raise KeyboardInterrupt
+            return item
+
+    stopped = []
+    real_stop = mod.OwnedLMCacheServer.stop
+
+    def spy_stop(self):
+        stopped.append(self.proc.pid)
+        real_stop(self)
+
+    log_path = tmp_path / "l.log"
+    opened, closed = _spy_log_fd(monkeypatch, log_path)
+    monkeypatch.setattr(mod, "queue", SimpleNamespace(SimpleQueue=TakenQueue))
+    monkeypatch.setattr(mod.OwnedLMCacheServer, "stop", spy_stop)
+    port, http_port = _free_port(), _free_port()
+    log = {"lmcache.mp.owned_server_log": str(log_path)}
+    began = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        start_owned_server(_cfg(fake_bin, port, http_port=http_port, **log))
+    assert time.monotonic() - began < 10  # not the 15 s stop grace
+    assert stopped and _wait_dead(stopped[0])
+    assert len(opened) == 1 and closed.count(opened[0]) == 1
+    _ports_free(port, http_port)
+
+
 @pytest.mark.parametrize("launched", [True, False])
 def test_an_interrupted_thread_start_leaves_no_server(
     fake_bin, tmp_path, monkeypatch, launched

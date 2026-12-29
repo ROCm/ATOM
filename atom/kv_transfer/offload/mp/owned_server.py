@@ -263,7 +263,7 @@ class OwnedLMCacheServer:
         # A child of os.fork() inherits this object, not the server.
         self._owner = os.getpid()
         _SERVERS.add(self)
-        result = None
+        self.proc: subprocess.Popen | None = None  # the watcher sets it, then answers
         try:
             started: queue.SimpleQueue = queue.SimpleQueue()
             self._watcher = threading.Thread(
@@ -277,22 +277,22 @@ class OwnedLMCacheServer:
                 result = started.get()
             except BaseException:  # a started thread answers at once
                 try:
-                    result = started.get(timeout=_STOP_GRACE_S)
+                    if self.proc is None:
+                        started.get(timeout=_STOP_GRACE_S)
                 except queue.Empty:
                     pass  # it never started
                 raise
             if isinstance(result, BaseException):
                 raise result
-            if result is None:
+            if self.proc is None:
                 raise RuntimeError(f"{OWNED_SERVER_KEY}: the server failed to start")
+            atexit.register(self.stop)
         except BaseException:
-            if result is None or isinstance(result, BaseException):
+            if self.proc is None:
                 self._close_log()  # no child
             else:
-                self.proc = result
                 self.stop()  # the log with it
             raise
-        self.proc: subprocess.Popen = result
 
     def _run(self, cmd, started) -> None:
         # The server's PR_SET_PDEATHSIG fires when this thread ends, and it ends
@@ -300,7 +300,7 @@ class OwnedLMCacheServer:
         log = self._log
         result = None  # anything else is logged by the thread's excepthook
         try:
-            result = proc = subprocess.Popen(
+            result = self.proc = proc = subprocess.Popen(
                 [sys.executable, "-I", "-c", _DIE_WITH_PARENT, str(os.getpid()), *cmd],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -425,13 +425,13 @@ def _start(extra, args, host, port, http_port, timeout, reservations):
     log = None
     if log_path:
         log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-    # It owns `log` from here, and closes it if it fails to start.
-    server = OwnedLMCacheServer(cmd, host, port, http_port, log, reservations)
-    atexit.register(server.stop)
-    try:
+    server = None  # it owns `log` from here, and closes it if it fails to start
+    try:  # Ctrl-C included: leave no server that nothing stops
+        server = OwnedLMCacheServer(cmd, host, port, http_port, log, reservations)
         _wait_ready(server, timeout, log_path)
-    except BaseException:  # Ctrl-C included: leave no server that nothing stops
-        server.stop()
+    except BaseException:
+        if server is not None:
+            server.stop()
         raise
     msg = "owned LMCache MP server pid %d listening on %s:%d (HTTP %d)"
     logger.info(msg, server.pid, host, port, http_port)
