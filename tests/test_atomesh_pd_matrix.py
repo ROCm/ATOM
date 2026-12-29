@@ -339,7 +339,7 @@ class ModelsFileTest(unittest.TestCase):
                     self.assertIsNone(accuracy["model_args"])
                     self.assertIsNone(accuracy["gen_kwargs"])
 
-    def test_a_dcp_prefill_leaves_its_kimi_decode_without_landing(self):
+    def test_a_dcp_prefill_leaves_its_decode_without_landing(self):
         # Only a non-DCP prefill lands, so a DCP-to-DCP decode turns the pool off.
         cells = [
             cell
