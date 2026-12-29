@@ -541,6 +541,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # for legacy relay. Chunked mode claims at allocation because the peer
         # can read after the first forward; it must not be preempted meanwhile.
         self._awaiting_send: set[str] = set()
+        # Producer: after its workers' (`MooncakeConnector._started_at`).
+        self._started_at = int(time.time())
         # Producer state each undispatched allocation replaced, by request id:
         # what `cancel_preadmission` restores.
         self._producer_admission_undo: dict[ReqId, tuple] = {}
@@ -929,7 +931,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "tp_size": self.tp_size,
             "dp_rank": self.dp_rank,
             "hash_block_size": self.hash_block_size,
-            "transfer_id": seq.id,
+            "transfer_id": self._answered_transfer_id(seq.id),
             "first_token_id": first_token_id,
             "draft_token_ids": draft_token_ids,
             "local_slot_index": final_state_slot,
@@ -948,6 +950,15 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             transfer_id = self.request_id_to_transfer_id.pop(seq.id, None)
             if transfer_id is not None:
                 self.transfer_id_to_request_id.pop(transfer_id, None)
+
+    def _answered_transfer_id(self, transfer_id: ReqId) -> str:
+        """The id a non-chunked answer names its source by: ``transfer_id`` and
+        when it was answered (seconds, `time.time()`), which tells it from the
+        same id of the prefill that runs here after a restart
+        (`MooncakeConnector._own_transfer_id`). Decode sends it back unchanged.
+        Never before our start, or our workers would refuse it, should the clock
+        be set back."""
+        return f"{transfer_id}@{max(self._started_at, int(time.time()))}"
 
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
@@ -1620,6 +1631,8 @@ class MooncakeConnector(KVConnectorBase):
         self._admission_results: set[ConnectorCompletion] = set()
         self._transfer_refcount: dict[ReqId, int] = {}
         self._transfer_refcount_lock = threading.Lock()
+        # Producer: a source answered before this was the prefill's before us.
+        self._started_at = int(time.time())
 
         # --- Consumer: pending receive tracking ---
         self._pending_recv: set[ReqId] = set()
@@ -3061,7 +3074,7 @@ class MooncakeConnector(KVConnectorBase):
                             self._dispatch_ready_chunked_requests()
                         else:
                             self._send_executor.submit(
-                                self._execute_transfer, request_data
+                                self._serve_write_request, request_data
                             )
 
                     elif msg_type == MSG_LANDING_CREDIT:
@@ -3078,9 +3091,11 @@ class MooncakeConnector(KVConnectorBase):
 
                     elif msg_type == MSG_RELEASE:
                         data = msgpack.loads(parts[2])
-                        self._record_release(
-                            data["transfer_id"], data.get("consumer_tp_size", 1)
-                        )
+                        transfer_id = self._own_transfer_id(data["transfer_id"])
+                        if transfer_id is not None:
+                            self._record_release(
+                                transfer_id, data.get("consumer_tp_size", 1)
+                            )
 
                     else:
                         logger.error("Unknown message type: %s", msg_type)
@@ -3146,6 +3161,33 @@ class MooncakeConnector(KVConnectorBase):
     # -----------------------------------------------------------------
     # Producer: execute RDMA write
     # -----------------------------------------------------------------
+
+    def _own_transfer_id(self, answered_id: Any) -> ReqId | None:
+        """The request behind the id of a non-chunked answer
+        (`MooncakeConnectorScheduler._answered_transfer_id`); None if this prefill
+        did not give it. Request ids start over with the prefill, and a decode can
+        outlive it: the id alone would name another request's KV."""
+        transfer_id, _, answered_at = str(answered_id).rpartition("@")
+        if transfer_id and int(answered_at) >= self._started_at:
+            return int(transfer_id)
+        logger.error(
+            "[PRODUCER] transfer_id=%s was answered before this prefill started; "
+            "its KV is gone",
+            answered_id,
+        )
+        return None
+
+    def _serve_write_request(self, request_data: dict) -> None:
+        """Serve a non-chunked write request, or fail it if this prefill did not
+        answer it."""
+        transfer_id = self._own_transfer_id(request_data.get("transfer_id"))
+        if transfer_id is None:
+            self._notify_transfer_result(
+                request_data, success=False, started_writes=False
+            )
+            return
+        request_data["transfer_id"] = transfer_id
+        self._execute_transfer(request_data)
 
     def _execute_transfer(self, request_data: dict) -> None:
         """Compute offsets and perform RDMA write for a single request."""

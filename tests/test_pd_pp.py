@@ -179,6 +179,7 @@ def test_producer_advertises_remote_pp_size():
     sched.host_ip = "10.0.0.1"
     sched.handshake_port = 40000
     sched.base_handshake_port = 6301
+    sched._started_at = 0
     sched.is_producer = True
 
     seq = SimpleNamespace(
@@ -227,6 +228,7 @@ def test_producer_publishes_only_the_prompt_blocks(
     sched.host_ip = "10.0.0.1"
     sched.handshake_port = 40000
     sched.base_handshake_port = 6301
+    sched._started_at = 0
     sched.is_producer = True
     sched._awaiting_send = set()
     sched._reqs_need_save = {}
@@ -268,6 +270,7 @@ def test_finished_block_ids_are_lists_of_their_own(is_producer):
     sched.host_ip = "10.0.0.1"
     sched.handshake_port = 40000
     sched.base_handshake_port = 6301
+    sched._started_at = 0
     sched.is_producer = is_producer
     sched._awaiting_send = set()
     sched._reqs_need_save = {}
