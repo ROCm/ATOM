@@ -91,6 +91,6 @@
 
 - [SKILL.md](../../../.claude/skills/atomrl-strategy-search/SKILL.md)：流程（任务卡、同一软件上的基线、分阶段拆解、每个候选写明为什么等价和为什么更快、短跑筛选、在门槛下验证、写报告），A / B / C 改动级别，门槛，先优化后测量，门槛不稳时怎么查，怎么验证收敛。
 - [reference.md](../../../.claude/skills/atomrl-strategy-search/reference.md)：AtomRL 的可调选项、带本次实测效果的候选优先级、坑、正确性要点和走不通的路。
-- [strategy_report.zh.md](strategy_report.zh.md)：按技能的报告格式写的本次搜索，每一行都有复现命令。
+- [strategy_report.zh.md](strategy_report.zh.md)：按技能的报告格式（第 1–4 节）写的本次搜索，每一行都有复现命令。
 
 完整结果：[report.zh.md](report.zh.md)（[English](report.en.md)）；正确性和收敛：[correctness.zh.md](correctness.zh.md)。

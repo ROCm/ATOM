@@ -11,7 +11,7 @@ two to eight hosts are in [examples.yaml](examples.yaml). [中文](README_cn.md)
 [report/report.en.md](report/report.en.md) ([中文](report/report.zh.md)). Every optimization and
 fix from the first runs to that measurement, with its evidence:
 [report/performance_journey.en.md](report/performance_journey.en.md) ([中文](report/performance_journey.zh.md));
-the search written up in the strategy-search skill's format
+the search written up in sections 1 to 4 of the strategy-search skill's report format
 ([`.claude/skills/atomrl-strategy-search/`](../../.claude/skills/atomrl-strategy-search/SKILL.md)), with a command
 for every row: [report/strategy_report.en.md](report/strategy_report.en.md) ([中文](report/strategy_report.zh.md)).
 How every run was checked (NeMo-RL's `token_mult_prob_error` gate) and the convergence results:

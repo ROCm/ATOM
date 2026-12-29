@@ -18,7 +18,7 @@ throughput that does the same training, and hand over a report someone else can
 reproduce. The worked example is GRPOPerf (`examples/GRPOPerf/`, NeMo-RL v0.8's
 GRPO performance cases, Qwen3-8B to Qwen3-235B-A22B on 1 to 8 nodes of 8 MI355X);
 its numbers and lessons are in [reference.md](reference.md). Its final report, the
-history of the search and a report in the format below are in
+history of the search and a report in sections 1 to 4 of the format below are in
 `examples/GRPOPerf/report/` ([report.en.md](../../../examples/GRPOPerf/report/report.en.md),
 [performance_journey.en.md](../../../examples/GRPOPerf/report/performance_journey.en.md),
 [strategy_report.en.md](../../../examples/GRPOPerf/report/strategy_report.en.md)).

@@ -1,6 +1,6 @@
 # Strategy search report: AtomRL GRPO on AMD Instinct MI355X
 
-> [中文](strategy_report.zh.md). Written with the strategy-search method (the agent skill [`atomrl/.claude/skills/atomrl-strategy-search/`](../../../.claude/skills/atomrl-strategy-search/SKILL.md)): lock the semantics, take a baseline on the same software, decompose each step into phases, keep only equivalent candidates (each with why it is equivalent and why it is faster), predict their effect, screen them with 2–4-step runs, validate the final configuration with 10-step runs under NeMo-RL's correctness gate, and report. Companion documents: [report.en.md](report.en.md) (the four tables), [correctness.en.md](correctness.en.md) (the gate and the convergence runs) and [performance_journey.en.md](performance_journey.en.md) (the history).
+> [中文](strategy_report.zh.md). Written with the strategy-search method (the agent skill [`atomrl/.claude/skills/atomrl-strategy-search/`](../../../.claude/skills/atomrl-strategy-search/SKILL.md)): lock the semantics, take a baseline on the same software, decompose each step into phases, keep only equivalent candidates (each with why it is equivalent and why it is faster), predict their effect, screen them with 2–4-step runs, validate the final configuration with 10-step runs under NeMo-RL's correctness gate, and report. Companion documents: [report.en.md](report.en.md) (the four tables), [correctness.en.md](correctness.en.md) (the gate and the convergence runs) and [performance_journey.en.md](performance_journey.en.md) (the history). This report has sections 1 to 4 of the skill's format; the attempts that were rejected are in the skill's [reference.md](../../../.claude/skills/atomrl-strategy-search/reference.md), under Dead Ends.
 
 ## 1. Result
 
@@ -108,6 +108,13 @@ The Table 4 commands for Qwen3-30B-A3B and Qwen3-8B switch the FP8 entries `F1`,
 
 Table 2's two Qwen3-30B-A3B rows (2,492 and 2,711 tokens/s/GPU) were measured with an earlier version of the quantizer that `ATOMRL_TE_GROUPED_FP8_QUANT=1` turns on. It took two launches, and the one in this repository takes three. Both write TransformerEngine's bytes for finite values; this one does for infinities and NaN too.
 
+Eight commands of Tables 2 and 3, those of Qwen3-8B and Qwen3-32B with FP8 generation, point AITER at `qwen3_dense_fp8block_tuned_gemm.csv`. AITER's module for this GEMM holds only the kernels of the table it was built with, and stops with `is not present in the compiled registry` at any other. Give these rows an `AITER_JIT_DIR` of their own without that module; the first run then builds it from the table, in about 75 s. In the example's container on every host:
+
+```bash
+cp -a "$PREBUILT" "$TABLE_JIT"   # $PREBUILT: the kernels pre-built on the node's disk
+rm -r "$TABLE_JIT"/module_gemm_a8w8_blockscale_bpreshuffle.so "$TABLE_JIT"/build/module_gemm_a8w8_blockscale_bpreshuffle
+```
+
 | Table (train / gen) | Case | GPUs | Command (from `atomrl/`) |
 |---|---|---|---|
 | 1: BF16 / BF16 | Qwen3-30B-A3B on-policy | 16 | `bash examples/run.sh B1 --site site.yaml --atom-src .. --steps 10 --no-check --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true` |
@@ -149,6 +156,6 @@ Table 2's two Qwen3-30B-A3B rows (2,492 and 2,711 tokens/s/GPU) were measured wi
 - Eight nodes need `NCCL_CROSS_NIC=0`; the eight-node entries in this repository set it. On the rail-only network every data-parallel group must have the same number of GPUs on each node; uneven splits fail with `status=12`.
 - The 400 Gb/s NICs work inside a container only with the host's matching `libionic` mounted.
 - Separated rows: `PYTORCH_ALLOC_CONF=` and `PYTORCH_CUDA_ALLOC_CONF=` (`expandable_segments` off); colocated rows set `PYTORCH_CUDA_ALLOC_CONF` empty as well.
-- One compile-cache directory per layout and quantization; after changing the tuned block-FP8 GEMM table, rebuild aiter's GEMM module; the MXFP8 one needs no rebuild.
+- One compile-cache directory per layout and quantization; after changing the tuned block-FP8 GEMM table, rebuild aiter's GEMM module (4.2); the MXFP8 one needs no rebuild.
 - When a harness reuses containers, check their mounts: one run meant for 400 Gb/s once ran over 200 Gb/s.
 - 235B colocated: generation at TP4; size the KV cache by the GPU with the least free memory.

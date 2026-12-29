@@ -91,6 +91,6 @@ The search's method is kept in this repository as an agent skill, with what thes
 
 - [SKILL.md](../../../.claude/skills/atomrl-strategy-search/SKILL.md): the workflow (task card, baseline on the same software, phase decomposition, candidates each with why it is equivalent and why it is faster, short screening runs, validation under the gate, report), the change levels A / B / C, the gates, optimizing before measuring, what to do when the gate is unstable, and how to verify convergence.
 - [reference.md](../../../.claude/skills/atomrl-strategy-search/reference.md): AtomRL's knobs, the candidate priorities with the effects measured here, pitfalls, correctness notes and dead ends.
-- [strategy_report.en.md](strategy_report.en.md): this search written up in the skill's report format, with a command for every row.
+- [strategy_report.en.md](strategy_report.en.md): this search written up in sections 1 to 4 of the skill's report format, with a command for every row.
 
 Full results: [report.en.md](report.en.md) ([中文](report.zh.md)); correctness and convergence: [correctness.en.md](correctness.en.md).

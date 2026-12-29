@@ -1,6 +1,6 @@
 # 训练策略搜索报告：AtomRL GRPO 在 AMD Instinct MI355X 上
 
-> [English](strategy_report.en.md)。按训练策略搜索的方法写（智能体技能 [`atomrl/.claude/skills/atomrl-strategy-search/`](../../../.claude/skills/atomrl-strategy-search/SKILL.md)）：锁定语义，在同一软件上取基线，把每步拆成各阶段，只保留等价的候选（每个都写为什么等价、为什么更快），预测收益，用 2–4 步短跑筛选，最终配置用 10 步运行在 NeMo-RL 的正确性门槛下验证，最后出报告。配套文档：[report.zh.md](report.zh.md)（四张表）、[correctness.zh.md](correctness.zh.md)（门槛和收敛运行）、[performance_journey.zh.md](performance_journey.zh.md)（过程）。
+> [English](strategy_report.en.md)。按训练策略搜索的方法写（智能体技能 [`atomrl/.claude/skills/atomrl-strategy-search/`](../../../.claude/skills/atomrl-strategy-search/SKILL.md)）：锁定语义，在同一软件上取基线，把每步拆成各阶段，只保留等价的候选（每个都写为什么等价、为什么更快），预测收益，用 2–4 步短跑筛选，最终配置用 10 步运行在 NeMo-RL 的正确性门槛下验证，最后出报告。配套文档：[report.zh.md](report.zh.md)（四张表）、[correctness.zh.md](correctness.zh.md)（门槛和收敛运行）、[performance_journey.zh.md](performance_journey.zh.md)（过程）。本报告是该技能报告格式的第 1–4 节；试过但没采用的在技能的 [reference.md](../../../.claude/skills/atomrl-strategy-search/reference.md)「Dead Ends」一节。
 
 ## 1. 结论
 
@@ -108,6 +108,13 @@
 
 表 2 里 Qwen3-30B-A3B 的两行（2,492 和 2,711 tokens/s/GPU）是用 `ATOMRL_TE_GROUPED_FP8_QUANT=1` 打开的量化的较早版本测的。那一版用两次启动，本仓库里的用三次。对有限值，两版写出的字节都和 TransformerEngine 相同；无穷和 NaN 也相同的只有现在这版。
 
+表 2、表 3 里 Qwen3-8B 和 Qwen3-32B 用 FP8 生成的八条命令，让 AITER 用 `qwen3_dense_fp8block_tuned_gemm.csv`。AITER 这个 GEMM 的模块里只有编译时那张表用到的 kernel，遇到别的就报 `is not present in the compiled registry` 停下。给这几行单独一个不含该模块的 `AITER_JIT_DIR`，第一次运行会按这张表编译它，约 75 s。在每台主机的例子容器里执行：
+
+```bash
+cp -a "$PREBUILT" "$TABLE_JIT"   # $PREBUILT：预编译在节点盘上的 kernel
+rm -r "$TABLE_JIT"/module_gemm_a8w8_blockscale_bpreshuffle.so "$TABLE_JIT"/build/module_gemm_a8w8_blockscale_bpreshuffle
+```
+
 | 表（训练 / 生成） | 用例 | 卡数 | 命令（在 `atomrl/` 下） |
 |---|---|---|---|
 | 1: BF16 / BF16 | Qwen3-30B-A3B on-policy | 16 | `bash examples/run.sh B1 --site site.yaml --atom-src .. --steps 10 --no-check --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true` |
@@ -149,6 +156,6 @@
 - 8 台要设 `NCCL_CROSS_NIC=0`，本仓库里 8 台的条目已经设好。轨道式网络上，每个数据并行组在每台上的卡数必须相同；不对称分卡会报 `status=12`。
 - 400 Gb/s 网卡在容器里要挂宿主机配套版本的 `libionic` 才能用。
 - 训推分离的行：`PYTORCH_ALLOC_CONF=` 和 `PYTORCH_CUDA_ALLOC_CONF=`（关掉 `expandable_segments`）；共置的行也把 `PYTORCH_CUDA_ALLOC_CONF` 设空。
-- 每种布局 / 量化各用一个编译缓存目录；改了调优的 block-FP8 GEMM 表，要重编 aiter 的 GEMM 模块；MXFP8 那张不用。
+- 每种布局 / 量化各用一个编译缓存目录；改了调优的 block-FP8 GEMM 表，要重编 aiter 的 GEMM 模块（见 4.2）；MXFP8 那张不用。
 - 测试框架复用容器时要核对挂载：有一次本该走 400 Gb/s 的运行实际走了 200 Gb/s。
 - 235B 共置：生成用 TP4；KV cache 按空闲显存最少的那张卡定。
