@@ -4629,6 +4629,9 @@ class Config:
             and _m3_attn_qout_kernel()
         )
         factors.append(_m3_pull_mxfp8())
+        # MiniMax-M3's gate/up GEMM with the activation in it is another op in the graph.
+        if envs.ATOM_MINIMAX_M3_FUSED_GATE_UP:
+            factors.append("minimax_m3_fused_gate_up")
         # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
         # it decides the same output contract.
         factors.append(bool(getattr(self, "enable_tbo", False)))

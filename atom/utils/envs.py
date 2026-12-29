@@ -1398,6 +1398,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_MF_GATE_UP_SPLIT": lambda: int(
         os.getenv("ATOM_M3_MF_GATE_UP_SPLIT", "4").strip() or "4"
     ),
+    # MiniMax-M3's MLPs at TP 1 on gfx1250, on an MXFP8 input of 1024 rows or more:
+    # SwiGLU and its MXFP8 quant run in the gate/up GEMM's epilogue
+    # (model_ops/minimax_m3/gate_up.py) instead of on its stored bf16 output. The
+    # same bytes; the weight is held twice (~38 MB a shared expert).
+    "ATOM_MINIMAX_M3_FUSED_GATE_UP": lambda: _flag_env("ATOM_MINIMAX_M3_FUSED_GATE_UP"),
     # Diagnostic: on eager calls, compare the MoE front launch's routes and shared
     # output with production's kernels on the same rows and log the counts.
     "ATOM_M3_MF_CHECK": lambda: _flag_env("ATOM_M3_MF_CHECK"),
