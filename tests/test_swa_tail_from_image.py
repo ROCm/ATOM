@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import time
+import types
 from collections import Counter, OrderedDict
 from types import SimpleNamespace
 
@@ -46,6 +47,7 @@ from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.metadata import LMCacheReqMeta, SaveSpec
+from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.model_engine.swa_window import HOLD_SLOTS, swa_pool_plan
 from atom.model_engine.swa_window_checkpoint import WindowStoreOp
 from atom.model_ops.attentions.pool_layout.layer_major_page_unit_geometry import (
@@ -782,7 +784,7 @@ def make_worker(
     )
     w._profile_enabled = lambda: False
     w._release_once_device_idle = lambda pool, slots: pool.release(slots)
-    w._settle_put = lambda pool, slots, answer: (
+    w._settle_put = lambda pool, slots, answer, nbytes: (
         (pool.release(slots), None)[1] if all(c == 0 for c in answer[0]) else "failed"
     )
     w._distrust_store = lambda why: None
@@ -906,7 +908,7 @@ def test_a_failing_job_gives_the_lease_back_and_reports_the_tail_not_stored(
         kw["fail_at"] = 2
     w, *_ = make_worker(flat, ppo=2, window=1, **kw)
     if failure == "settle_fails":
-        w._settle_put = lambda pool, slots, answer: "the put gave up"
+        w._settle_put = lambda pool, slots, answer, nbytes: "the put gave up"
     st = a_store(flat, PAGES, UNIT_IDS, ORDERS[1], 2)
     w._swa_tail_job(st, fence=object())
     kinds = [(c, ok) for c, _, ok in w.reports]
@@ -916,6 +918,57 @@ def test_a_failing_job_gives_the_lease_back_and_reports_the_tail_not_stored(
     )
     assert sum(c == muse_swa.SWA_TAIL_SOURCE_CHANNEL for c, _ in kinds) == 1
     assert w._swa_stats["image_failed"] == 1 and w._swa_stats["image_saved"] == 0
+
+
+@pytest.mark.parametrize("path", ["image", "save", "load"])
+@pytest.mark.parametrize(
+    "case,settled", [("fits", True), ("larger", False), ("clock_step", False)]
+)
+def test_a_failed_tail_transfer_is_judged_by_the_object_not_by_its_larger_slot(
+    worker_env, monkeypatch, path, case, settled
+):
+    wall = [time.time()]
+    monkeypatch.setattr("time.time", lambda: wall[0])
+
+    def fails_at_once(keys, *_args, **_kwargs):
+        if case == "clock_step":  # Mooncake's 60 s wait runs on the wall clock
+            wall[0] += 61
+        return [store_client.TRANSFER_FAIL] * len(keys)
+
+    client = SimpleNamespace(put=fails_at_once, get=fails_at_once)
+    client.buffer_settled = types.MethodType(
+        store_client.MooncakeStoreClient.buffer_settled, client
+    )
+    w, *_, obj_bytes = make_worker(worker_env, ppo=2, client=client)
+    client.one_round_bytes = {
+        "fits": obj_bytes,
+        "larger": obj_bytes - 1,
+        "clock_step": 4 * obj_bytes,
+    }[case]
+    w._pool.obj_bytes = 2 * obj_bytes  # the slot, sized for a chunk
+    del w._settle_put  # the real one
+    why = []
+    w._distrust_store = why.append
+    spec = SimpleNamespace(digest=b"\xd1" * DIGEST_BYTES, boundary_tokens=4096)
+    spec.pages = tuple(PAGES)
+    if path == "image":
+        st = a_store(worker_env, PAGES, UNIT_IDS, ORDERS[1], 2)
+        w._swa_tail_job(st, fence=object())
+    else:
+        w._swa_pages_per_object, w.load_workers = 2, 1
+        w._source_read_deadline = w._load_refusal = lambda _arg: None
+        w._swa_pack = lambda stage, part: None
+        req = SimpleNamespace(req_id=1, swa_save=spec)
+        ok = (
+            w._swa_save_tail(req, None)
+            if path == "save"
+            else w._swa_load_tail(req, spec)
+        )
+        assert ok is False
+    assert bool(w._pool.released) is settled
+    assert bool(w._pool.quarantined) is not settled
+    # Only a put may still write memory the owner has given to another object.
+    assert bool(why) is (not settled and path != "load")
 
 
 def test_a_device_that_will_not_fence_after_an_error_does_not_release_the_units(

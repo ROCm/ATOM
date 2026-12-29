@@ -361,9 +361,11 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         pool: TransferSlotPool | SettlementTransaction,
         slots: list[Slot],
         answer: tuple[list[int], float],
+        *,
+        nbytes: int | None = None,
     ) -> str | None:
         codes, call_seconds = answer
-        unsettled = self._settle(pool, slots, codes, call_seconds)
+        unsettled = self._settle(pool, slots, codes, call_seconds, nbytes=nbytes)
         if unsettled:
             self._distrust_store(
                 f"a put left {unsettled} of {len(slots)} chunks unsettled after "
@@ -417,19 +419,22 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         slots: list[Slot],
         codes: list[int],
         call_seconds: float,
+        *,
+        nbytes: int | None = None,
     ) -> int:
         """Release each slot whose Store transfer is over; quarantine the rest.
 
         ``call_seconds`` is how long the call that returned ``codes`` took: a
         failure is unsettled after Mooncake's batch wait ran out, or at once
-        when the slot takes more than one round to post. Returns how many
-        slots were quarantined.
+        when what it moved takes more than one round to post: ``nbytes`` for
+        each, the whole slot by default. Returns how many slots were
+        quarantined.
         """
         settled: list[Slot] = []
         unsettled: list[Slot] = []
         for slot, code in zip(slots, codes, strict=True):
-            nbytes = slot.tensor.numel()
-            if self._client.buffer_settled(code, call_seconds, nbytes):
+            moved = slot.tensor.numel() if nbytes is None else nbytes
+            if self._client.buffer_settled(code, call_seconds, moved):
                 settled.append(slot)
             else:
                 unsettled.append(slot)

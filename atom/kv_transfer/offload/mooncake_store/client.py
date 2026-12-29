@@ -395,7 +395,7 @@ class MooncakeStoreClient:
         """Whether no NIC access can still reach a buffer whose key returned ``rc``.
 
         ``call_seconds`` is how long the call that returned it took (see
-        :class:`CallClock`), ``nbytes`` the buffer's size. Mooncake leaves RDMA
+        :class:`CallClock`), ``nbytes`` the bytes asked for. Mooncake leaves RDMA
         work behind a key in two cases: its batch wait gives up,
         :data:`BATCH_WAIT_S` after posting it, or a submission fails after
         posting part of it, which returns at once but takes more than
