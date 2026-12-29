@@ -41,7 +41,6 @@ from atom.sampling_params import SamplingParams
 with stubbed_aiter():
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
     from atom.model_engine.engine_core import EngineCore
-    from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 TIMEOUT_S = 30.0
 P_HOST, P_PORT = "10.0.0.1", 6301
@@ -49,11 +48,10 @@ P_HOST, P_PORT = "10.0.0.1", 6301
 
 @pytest.fixture
 def clock(monkeypatch):
-    """The connector module's clocks, moved by hand (`clock.now`)."""
+    """The connector module's clock, moved by hand (`clock.now`)."""
     monkeypatch.setenv("ATOM_PD_SOURCE_TIMEOUT_S", str(TIMEOUT_S))
     now = SimpleNamespace(now=1000.0)
-    clocks = dict.fromkeys(("monotonic", "time"), lambda: now.now)
-    monkeypatch.setattr(mc, "time", SimpleNamespace(**clocks))
+    monkeypatch.setattr(mc, "time", SimpleNamespace(monotonic=lambda: now.now))
     return now
 
 
@@ -113,10 +111,10 @@ def decode_rank(tp=(0, 1)):
     return conn
 
 
-def write_request(transfer_id):
+def write_request(seq):
     return {
         "request_id": "d1",
-        "transfer_id": transfer_id,
+        "transfer_id": seq.kv_transfer_params_output["transfer_id"],
         "notify_host": "10.0.0.2",
         "notify_port": 42001,
         "write_nonce": 3,
@@ -149,8 +147,16 @@ def hear(conn, parts):
         conn._write_listener()
 
 
-def ask(conn, transfer_id):
-    hear(conn, [mc.MSG_WRITE_REQUEST, msgpack.dumps(write_request(transfer_id))])
+def ask(conn, seq):
+    """A decode asks ``conn`` for the KV the prefill answered ``seq`` with."""
+    hear(conn, [mc.MSG_WRITE_REQUEST, msgpack.dumps(write_request(seq))])
+
+
+def refusal_of(conn) -> bool:
+    """Whether ``conn`` told the decode that it wrote nothing and will not."""
+    ((_, parts),) = conn.sent
+    report = msgpack.loads(parts[1])
+    return (report["success"], report["started_writes"]) == (False, False)
 
 
 def deliver(sent, ranks):
@@ -161,7 +167,14 @@ def deliver(sent, ranks):
         hear(conn, parts)
 
 
-def prefilled(sched, req_id=None):
+def tell(meta, ranks):
+    """The engine's dispatch: metadata without work is dropped."""
+    if meta.has_work():
+        for conn in ranks:
+            conn.start_load_kv(meta)
+
+
+def prefilled(sched, *ranks, req_id=None):
     """Run one request through its prefill and hand it off."""
     seq = Sequence(
         [1, 2, 3, 4],
@@ -172,7 +185,8 @@ def prefilled(sched, req_id=None):
         id=req_id,
     )
     sched.add(seq)
-    sched.schedule()
+    batch, _ = sched.schedule()
+    tell(batch.connector_meta_output, ranks)
     sched.postprocess(
         list(sched.running),
         ScheduledBatchOutput(
@@ -196,19 +210,32 @@ def received(seq, prompt=range(8), **params):
     """The decode's request, with the prefill's answer as the router relays it."""
     relayed = dict(seq.kv_transfer_params_output)
     relayed["remote_dp_rank"] = relayed.pop("dp_rank")
-    d_seq = Sequence(list(prompt), 4, kv_transfer_params={**relayed, **params})
-    d_seq.arrive_time = mc.time.time()  # as the front end stamps it
-    return d_seq
+    return Sequence(list(prompt), 4, kv_transfer_params={**relayed, **params})
+
+
+def decode_messages(seq, dropped) -> list:
+    """What a TP1 decode sends the prefill's stage 0 about ``seq`` at the end:
+    of a request it dropped, or of a receive."""
+    decode, d_rank = engine_scheduler("kv_consumer"), decode_rank()
+    d_seq = received(seq)
+    decode.add(d_seq)
+    if dropped:
+        assert decode.abort_request(d_seq.id)
+    batch, _ = decode.schedule()
+    d_rank.start_load_kv(batch.connector_meta_output)
+    if not dropped:
+        for stage in range(2):
+            nonce = d_rank._pending_recv_nonce[d_seq.id]
+            d_rank._record_write_done(d_seq.id, stage, 0, nonce)
+    return d_rank.sent
 
 
 def poll(sched, *ranks):
-    """One idle tick of the prefill: its metadata, if it holds work, reaches
-    every rank, and what all of them completed reaches the scheduler."""
-    meta = sched.kv_connector.build_connector_meta()
+    """One idle tick of the prefill: its metadata reaches every rank, and what
+    all of them completed reaches the scheduler."""
+    tell(sched.kv_connector.build_connector_meta(), ranks)
     stages = {}
     for conn in ranks:
-        if meta.has_work():
-            conn.start_load_kv(meta)
         stages.setdefault(conn.pp_rank, []).append(conn.get_finished())
     quorum = PPKVAggregator(len(stages))
     done = KVConnectorOutput()
@@ -230,7 +257,8 @@ def test_a_receive_ended_before_allocation_releases_its_source(clock, how, pp_si
     prefill = engine_scheduler(
         "kv_producer", pipeline_parallel_size=pp_size, **ONE_STATE_SLOT
     )
-    p_seq = prefilled(prefill)
+    ranks = [rank(producer=True, pp=(i, pp_size)) for i in range(pp_size)]
+    p_seq = prefilled(prefill, *ranks)
     assert not admits_another(prefill)
 
     decode = engine_scheduler("kv_consumer")
@@ -249,7 +277,6 @@ def test_a_receive_ended_before_allocation_releases_its_source(clock, how, pp_si
     assert not decode.kv_connector.has_pending_work()
 
     # It can beat the metadata that tells the prefill's worker of the handoff.
-    ranks = [rank(producer=True, pp=(i, pp_size)) for i in range(pp_size)]
     deliver(d_rank.sent, ranks)
     assert ranks[0].done_sending == {p_seq.id}
     poll(prefill, *ranks)
@@ -258,22 +285,24 @@ def test_a_receive_ended_before_allocation_releases_its_source(clock, how, pp_si
 
 
 @pytest.mark.parametrize("dropped", [False, True])
-@pytest.mark.parametrize("p_tp, d_tp", [(2, 2), (2, 4), (2, 3), (1, 1), (1, 4)])
-def test_every_decode_rank_releases_to_its_prefill_rank(clock, p_tp, d_tp, dropped):
-    """Each prefill rank hears some of the decode ranks and waits for no more:
-    after a receive from every stage, and for a request the decode dropped."""
+@pytest.mark.parametrize("pp_size", [1, 2])
+@pytest.mark.parametrize("p_tp, d_tp", [(1, 4), (2, 2), (2, 3), (2, 4), (2, 1), (3, 2)])
+def test_every_prefill_rank_gets_its_source_back(clock, p_tp, d_tp, pp_size, dropped):
+    """However the TP sizes pair up, each prefill rank hears from every decode
+    rank it serves, or from one if it serves none, and waits for no more: after
+    a receive, and for a request the decode dropped."""
     prefill = engine_scheduler(
         "kv_producer",
         tensor_parallel_size=p_tp,
-        pipeline_parallel_size=2,
+        pipeline_parallel_size=pp_size,
         **ONE_STATE_SLOT,
     )
     ranks = [
-        rank(producer=True, pp=(stage, 2), tp=(r, p_tp))
-        for stage in range(2)
+        rank(producer=True, pp=(stage, pp_size), tp=(r, p_tp))
+        for stage in range(pp_size)
         for r in range(p_tp)
     ]
-    p_seq = prefilled(prefill)
+    p_seq = prefilled(prefill, *ranks)
     poll(prefill, *ranks)
     decode = engine_scheduler("kv_consumer", tensor_parallel_size=d_tp)
     d_seq = received(p_seq)
@@ -288,11 +317,16 @@ def test_every_decode_rank_releases_to_its_prefill_rank(clock, p_tp, d_tp, dropp
         d_rank.start_load_kv(batch.connector_meta_output)
         if not dropped:
             nonce = d_rank._pending_recv_nonce[d_seq.id]
-            for stage in range(2):
+            for stage in range(pp_size):
                 assert not d_rank.sent
                 d_rank._record_write_done(d_seq.id, stage, r % p_tp, nonce)
             assert d_rank.done_recving == {d_seq.id}
         deliver(d_rank.sent, ranks)
+    if pp_size == 1 and not dropped:
+        # Without PP a rank is done with its own last write.
+        for conn in ranks[:d_tp]:
+            assert not conn.done_sending
+            conn._mark_done_sending(p_seq.id)
     poll(prefill, *ranks)
     assert not p_seq.block_table and admits_another(prefill)
 
@@ -319,46 +353,60 @@ def test_a_dropped_chunked_receive_sends_no_release(clock, prefill):
 
 def test_a_release_that_fails_does_not_stop_the_next(clock, prefill, caplog):
     decode = engine_scheduler("kv_consumer")
-    p_seq = prefilled(prefill)
+    d_rank, p_rank = rank(producer=False), rank(producer=True)
+    p_seq = prefilled(prefill, p_rank)
     bad, good = received(p_seq, remote_handshake_port=None), received(p_seq)
     for d_seq in (bad, good):
         decode.add(d_seq)
         assert decode.abort_request(d_seq.id)
-    d_rank, p_rank = rank(producer=False), rank(producer=True)
     d_rank.start_load_kv(decode.kv_connector.build_connector_meta())
     assert f"req {bad.id}: could not release its source" in caplog.text
     deliver(d_rank.sent, [p_rank])
     assert p_rank.done_sending == {p_seq.id}
 
 
-@pytest.mark.parametrize("first", ["release", "handoff"])
-def test_a_release_from_before_a_restart_ends_no_other_request(
-    clock, first, monkeypatch
+@pytest.mark.parametrize("message", ["dropped", "received", "write request"])
+@pytest.mark.parametrize("before_handoff", [True, False])
+def test_nothing_from_before_a_restart_touches_another_request(
+    clock, monkeypatch, message, before_handoff
 ):
-    """The ids start over with the prefill, so the one a decode kept from the
-    prefill before it names another request."""
-    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 0)
-    decode = engine_scheduler("kv_consumer")
-    old = prefilled(engine_scheduler("kv_producer", **ONE_STATE_SLOT))
-    d_seq = received(old)
-    decode.add(d_seq)
-    assert decode.abort_request(d_seq.id)
-    d_rank = rank(producer=False)
-    d_rank.start_load_kv(decode.kv_connector.build_connector_meta())
+    """Request ids start over with the prefill, so what a decode still sends for
+    a request of the prefill before it carries the id of another request now."""
+    monkeypatch.setattr(mc, "new_start_id", iter([5, 6, 7, 8]).__next__)
+    pp2 = {"pipeline_parallel_size": 2, **ONE_STATE_SLOT}
 
-    clock.now += 1
-    prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
-    conn = rank(producer=True)
-    if first == "release":  # it waited in the socket for the prefill to be back
-        deliver(d_rank.sent, [conn])
-        poll(prefill, conn)
-    seq = prefilled(prefill, req_id=old.id)
-    poll(prefill, conn)
-    if first == "handoff":
-        deliver(d_rank.sent, [conn])
-        poll(prefill, conn)
+    def started():
+        ranks = [rank(producer=True, pp=(stage, 2)) for stage in range(2)]
+        return engine_scheduler("kv_producer", **pp2), ranks
+
+    prefill, ranks = started()
+    old = prefilled(prefill, *ranks)
+    stale = decode_messages(old, dropped=message == "dropped")
+    prefill, ranks = started()
+
+    def hear_stale():
+        if message == "write request":
+            for conn in ranks:
+                ask(conn, old)
+                assert not conn.served and refusal_of(conn)
+        else:
+            deliver(stale, ranks)
+        assert not any(conn.done_sending for conn in ranks)
+
+    if before_handoff:  # it waited in the socket for the prefill to be back
+        hear_stale()
+    seq = prefilled(prefill, *ranks, req_id=old.id)
+    poll(prefill, *ranks)
+    if not before_handoff:
+        hear_stale()
+        poll(prefill, *ranks)
     assert seq.block_table and not admits_another(prefill)
-    assert conn._wait_for_prefill_data(seq.id)["block_ids"] == list(seq.block_table)
+    # And its own decode still gets it, and gives it back.
+    ask(ranks[1], seq)
+    assert ranks[1].served
+    deliver(decode_messages(seq, dropped=False), ranks)
+    poll(prefill, *ranks)
+    assert not seq.block_table and admits_another(prefill)
 
 
 def test_only_the_newest_releases_are_remembered(clock, prefill, monkeypatch):
@@ -388,19 +436,16 @@ def test_params_naming_no_producer_do_not_stop_the_decode(caplog):
     assert "name no producer" in caplog.text
 
 
-@pytest.mark.parametrize("cls", [EngineCore, PPEngineCoreProc])
-def test_an_idle_decode_still_sends_its_releases(clock, prefill, cls):
+def test_an_idle_decode_still_sends_its_releases(clock, prefill):
     """No step follows the abort: the idle drain builds the metadata."""
     decode = engine_scheduler("kv_consumer")
     d_seq = received(prefilled(prefill))
     decode.add(d_seq)
     assert decode.abort_request(d_seq.id)
-    core = object.__new__(cls)
+    core = object.__new__(EngineCore)
     core.kv_transfer_enabled = True
     core.scheduler = decode
     core.runner_mgr = mock.MagicMock()
-    core.pp_transport = mock.MagicMock()
-    core._pp_kv_aggregator = None
     assert core.has_pending_kv_work()
     core._dispatch_idle_offload_work()
     (_, meta), _ = core.runner_mgr.call_func.call_args
@@ -417,7 +462,7 @@ def test_a_source_no_decode_takes_is_withdrawn(clock, caplog, pp_size):
         "kv_producer", pipeline_parallel_size=pp_size, **ONE_STATE_SLOT
     )
     ranks = [rank(producer=True, pp=(i, pp_size)) for i in range(pp_size)]
-    seq = prefilled(prefill)
+    seq = prefilled(prefill, *ranks)
     poll(prefill, *ranks)
     clock.now += TIMEOUT_S - 1
     poll(prefill, *ranks)
@@ -430,11 +475,8 @@ def test_a_source_no_decode_takes_is_withdrawn(clock, caplog, pp_size):
     # No rank keeps its addresses, and each refuses a late write request.
     for conn in ranks:
         assert not conn._completed_prefills
-        ask(conn, seq.id)
-        assert not conn.served
-        ((_, parts),) = conn.sent
-        report = msgpack.loads(parts[1])
-        assert (report["success"], report["started_writes"]) == (False, False)
+        ask(conn, seq)
+        assert not conn.served and refusal_of(conn)
 
 
 def test_it_is_freed_only_once_no_stage_is_writing_it(clock):
@@ -443,7 +485,7 @@ def test_it_is_freed_only_once_no_stage_is_writing_it(clock):
         "kv_producer", pipeline_parallel_size=2, **ONE_STATE_SLOT
     )
     ranks = [rank(producer=True, pp=(i, 2)) for i in range(2)]
-    seq = prefilled(prefill)
+    seq = prefilled(prefill, *ranks)
     poll(prefill, *ranks)
     writing, finish = threading.Event(), threading.Event()
 
@@ -453,7 +495,7 @@ def test_it_is_freed_only_once_no_stage_is_writing_it(clock):
 
     ranks[1]._execute_transfer = transfer
     sender = threading.Thread(
-        target=ranks[1]._serve_write_request, args=(write_request(seq.id),)
+        target=ranks[1]._serve_write_request, args=(write_request(seq),)
     )
     sender.start()
     assert writing.wait(10)
@@ -480,9 +522,9 @@ def test_it_is_freed_only_once_no_stage_is_writing_it(clock):
 def test_a_source_whose_transfer_failed_is_withdrawn_too(clock, prefill):
     """Without PP nothing else releases it: the decode aborts the request."""
     conn = rank(producer=True)
-    seq = prefilled(prefill)
+    seq = prefilled(prefill, conn)
     poll(prefill, conn)
-    ask(conn, seq.id)  # ends without a done mark
+    ask(conn, seq)  # ends without a done mark
     assert conn.served and not conn._send_readers
     poll(prefill, conn)
     assert seq.block_table
@@ -493,7 +535,7 @@ def test_a_source_whose_transfer_failed_is_withdrawn_too(clock, prefill):
 
 def test_a_source_taken_in_time_is_not_withdrawn(clock, prefill, caplog):
     conn = rank(producer=True)
-    seq = prefilled(prefill)
+    seq = prefilled(prefill, conn)
     poll(prefill, conn)
     conn.done_sending.add(seq.id)
     poll(prefill, conn)

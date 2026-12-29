@@ -44,6 +44,7 @@ from atom.config import KVCacheTensor
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.mooncake import send_process as sp
 from atom.kv_transfer.disaggregation.staging_config import staging_reserve_bytes
+from atom.kv_transfer.disaggregation.transfer_id import make_transfer_id
 from atom.kv_transfer.disaggregation.types import (
     KVTransferRegion,
     KVTransferTensors,
@@ -1073,18 +1074,19 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
     c.serve()  # its listener has no stop: a daemon thread, it ends with pytest
     sources.append(c._kv_staging)  # the only memory its engine registered
     reader, writer = multiprocessing.Pipe(duplex=False)
-    for message in ((sp.READY, ["xfer-a"]), (sp.STOP, None)):
+    for message in ((sp.START_ID, 7), (sp.READY, [9]), (sp.STOP, None)):
         writer.send(message)
     sp._follow_stage(c, reader)
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", ",".join(map(str, h.partition)))
-    release = msgpack.dumps({"transfer_id": "xfer-a", "consumer_tp_size": 4})
+    transfer_id = make_transfer_id(9, 7)
+    release = msgpack.dumps({"transfer_id": transfer_id, "consumer_tp_size": 4})
     context = zmq.Context()
     decode = context.socket(zmq.DEALER)
     decode.setsockopt(zmq.LINGER, 0)
     decode.setsockopt(zmq.RCVTIMEO, 30_000)
     decode.connect(f"tcp://127.0.0.1:{state['_side_channel_port']}")
     try:
-        request = dict(h.req, src_block_ids=list(SRC))
+        request = dict(h.req, src_block_ids=list(SRC), transfer_id=transfer_id)
         decode.send_multipart([mc.MSG_WRITE_REQUEST, msgpack.dumps(request)])
         wait_until(lambda: write_dones, "the write-done")
         landed = write_dones[0]["landed_slots"]
@@ -1102,8 +1104,8 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
         decode.close()
         context.term()
         c._send_executor.shutdown()
-    assert released == ["xfer-a"]
-    assert not c._ready.wait("xfer-a", 0)
+    assert released == [9]
+    assert not c._ready.wait(9, 0)
     assert meta.engine_id == f"{state['local_ip']}:17002"
     assert meta.kv_caches_base_addr == [v.data_ptr() for v in h.src_views]
 

@@ -2076,6 +2076,8 @@ def test_legacy_requests_bypass_admission_gate(monkeypatch, seq_factory, produce
     connector = scheduler_connector(monkeypatch, producer_side)
     seq = seq_factory([1, 2, 3], kv_transfer_params={"do_remote_decode": producer_side})
     assert connector.admission_ready(seq)
+    # Only a producer's first metadata has any: its start, for the workers.
+    assert connector.build_connector_meta().has_work() == producer_side
     assert not connector.build_connector_meta().has_work()
 
 

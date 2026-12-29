@@ -87,6 +87,11 @@ from atom.kv_transfer.disaggregation.staging_config import (
     minimax_page_staging,
     staging_reserve_bytes,
 )
+from atom.kv_transfer.disaggregation.transfer_id import (
+    make_transfer_id,
+    new_start_id,
+    own_req_id,
+)
 from atom.kv_transfer.disaggregation.transfer_plan import (
     PAGE_UNITS,
     TOKEN_UNITS,
@@ -444,19 +449,25 @@ def _receive_block_offset(
 
 
 class MooncakeConnectorMetadata(ConnectorMetadata):
-    """A step's snapshot; a producer's withdrawn sources and a consumer's receives
-    to release ride along."""
+    """A step's snapshot; a producer's start and withdrawn sources, and a
+    consumer's receives to release, ride along."""
 
-    WORK_FIELDS = ConnectorMetadata.WORK_FIELDS + ("withdrawn_sends", "reqs_to_release")
+    WORK_FIELDS = ConnectorMetadata.WORK_FIELDS + (
+        "start_id",
+        "withdrawn_sends",
+        "reqs_to_release",
+    )
 
     def __init__(self) -> None:
         super().__init__()
+        # P, in the first metadata: what its transfer ids carry (`transfer_id.py`).
+        self.start_id: int | None = None
         # P: finished sources no decode took in time, for every rank to stop
         # serving and report safe (`MooncakeConnector._withdraw_sources`).
         self.withdrawn_sends: set[ReqId] = set()
         # D: receives ended before they were allocated, whose producer still holds
-        # their source, and when each request reached D (`time.time`).
-        self.reqs_to_release: dict[ReqId, tuple[ReqMeta, float]] = {}
+        # their source.
+        self.reqs_to_release: dict[ReqId, ReqMeta] = {}
 
 
 class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
@@ -559,6 +570,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # for legacy relay. Chunked mode claims at allocation because the peer
         # can read after the first forward; it must not be preempted meanwhile.
         self._awaiting_send: set[str] = set()
+        # Producer, non-chunked: what its transfer ids carry, and that until the
+        # first metadata takes it to the workers.
+        self._start_id = new_start_id()
+        self._unsent_start_id = self._start_id if self.is_producer else None
         # Producer, non-chunked: how long a finished source waits to be taken
         # (0: until it is). Read here, so a bad value fails the start.
         self._source_timeout_s = (
@@ -569,7 +584,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._source_expiry: dict[str, tuple[ReqId, float]] = {}
         # Consumer: receives ended before they were allocated, until the next
         # metadata has the worker release them on their producer.
-        self._receives_to_release: dict[ReqId, tuple[ReqMeta, float]] = {}
+        self._receives_to_release: dict[ReqId, ReqMeta] = {}
         # Producer state each undispatched allocation replaced, by request id:
         # what `cancel_preadmission` restores.
         self._producer_admission_undo: dict[ReqId, tuple] = {}
@@ -675,6 +690,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         for seq, deadline in list(self._chunked_waiting.values()):
             self._expire_chunked_admission(seq, deadline, now)
         meta = MooncakeConnectorMetadata()
+        meta.start_id, self._unsent_start_id = self._unsent_start_id, None
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
         meta.chunked_admissions = self._pending_chunked_admissions
         self._pending_chunked_admissions = {}
@@ -989,7 +1005,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "tp_size": self.tp_size,
             "dp_rank": self.dp_rank,
             "hash_block_size": self.hash_block_size,
-            "transfer_id": seq.id,
+            "transfer_id": make_transfer_id(seq.id, self._start_id),
             "first_token_id": first_token_id,
             "draft_token_ids": draft_token_ids,
             "local_slot_index": final_state_slot,
@@ -1027,7 +1043,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             )
             return
         params["do_remote_prefill"] = False
-        self._receives_to_release[seq.id] = meta, seq.arrive_time
+        self._receives_to_release[seq.id] = meta
 
     def has_pending_work(self) -> bool:
         """Whether a metadata build is owed though no step may come: a decode
@@ -1706,6 +1722,9 @@ class MooncakeConnector(KVConnectorBase):
         self._admission_results: set[ConnectorCompletion] = set()
         self._transfer_refcount: dict[ReqId, int] = {}
         self._transfer_refcount_lock = threading.Lock()
+        # The scheduler's, None before its first metadata: only stale messages
+        # come that early.
+        self._start_id: int | None = None
         # Non-chunked sources, under `_completed_prefills_lock`: write requests
         # being served, and those withdrawn (`_withdraw_sources`), oldest first.
         self._send_readers: dict[TransferId, int] = {}
@@ -1746,18 +1765,14 @@ class MooncakeConnector(KVConnectorBase):
         # (time.monotonic()): a write Mooncake gave up on may still land in
         # their pages until then (see _complete_recv).
         self._held_failures: dict[ReqId, float] = {}
-        # PP-prefill: consumer stashes stage-0's release address per request, and
-        # the producer (stage-0) counts releases to defer freeing the shared page
-        # table until every stage has written the KV out.
-        self._release_targets: dict[ReqId, tuple[str, int, int]] = {}
+        # The releases a consumer owes per receive, as (address, message)
+        # (`_releases`), and the producer's count of those it got: it defers
+        # freeing a source until it has them all.
+        self._release_targets: dict[ReqId, list[tuple[str, bytes]]] = {}
         self._release_count: dict[TransferId, int] = {}
         # The newest ones, oldest first. A repeat of a forgotten one is reported
         # done again, and the scheduler finds nothing to free.
         self._released_transfers: OrderedDict[TransferId, None] = OrderedDict()
-        # Transfer ids start over with the prefill, which a decode, and a message
-        # queued for this port, can outlive. A release for a dropped request says
-        # when the decode got it: before this time, it was another prefill's.
-        self._started_at = time.time()
         # Filled in by the listener thread once it has actually bound. Picking a
         # free port here and binding it later leaves a window in which any of
         # the other ranks starting up on this node can take it, and the loser
@@ -2410,6 +2425,9 @@ class MooncakeConnector(KVConnectorBase):
                     self._completed_prefills[req_id] = entry
             self._completed_prefills_cv.notify_all()
 
+    def _set_start_id(self, start_id: int) -> None:
+        self._start_id = start_id
+
     def _withdraw_sources(self, transfer_ids: set[TransferId]) -> None:
         """Take back the sources no decode took in time, on this rank: write
         requests for them are refused from here on, and each is reported safe
@@ -2440,25 +2458,31 @@ class MooncakeConnector(KVConnectorBase):
             self._admission_results.add(completion)
 
     def _serve_write_request(self, request_data: dict) -> None:
-        """Serve a non-chunked write request, unless its source is withdrawn."""
-        transfer_id = request_data.get("transfer_id", request_data["request_id"])
+        """Serve a non-chunked write request, unless its source is withdrawn or
+        another start's (`transfer_id.py`)."""
+        transfer_id = own_req_id(request_data.get("transfer_id"), self._start_id)
         with self._completed_prefills_lock:
-            withdrawn = transfer_id in self._withdrawn_sends
-            if not withdrawn:
+            refused = transfer_id is None or transfer_id in self._withdrawn_sends
+            if not refused:
                 self._send_readers[transfer_id] = (
                     self._send_readers.get(transfer_id, 0) + 1
                 )
-        if withdrawn:
+        if refused:
             logger.error(
-                "[PRODUCER] req %s asked for transfer_id=%s after its source was "
-                "withdrawn (ATOM_PD_SOURCE_TIMEOUT_S); failing it",
+                "[PRODUCER] req %s asked for transfer_id=%s, which %s; failing it",
                 request_data["request_id"],
-                transfer_id,
+                request_data.get("transfer_id"),
+                (
+                    "this prefill did not answer"
+                    if transfer_id is None
+                    else "was withdrawn (ATOM_PD_SOURCE_TIMEOUT_S)"
+                ),
             )
             self._notify_transfer_result(
                 request_data, success=False, started_writes=False
             )
             return
+        request_data["transfer_id"] = transfer_id
         try:
             self._execute_transfer(request_data)
         finally:
@@ -2490,6 +2514,8 @@ class MooncakeConnector(KVConnectorBase):
         # Producer: admit chunked transfers; at TP-TP cache each save's
         # block_ids + slot_index.
         if self.is_producer:
+            if metadata.start_id is not None:
+                self._set_start_id(metadata.start_id)
             with self._completed_prefills_lock:
                 for req_id, transfer_id in metadata.chunked_admissions.items():
                     if req_id not in self._chunked_local_ids:
@@ -2789,17 +2815,16 @@ class MooncakeConnector(KVConnectorBase):
                     consumer_staging_pool_idx,
                 )
 
-            for stage, remote_addr in stage_addrs.items():
-                if stage == 0 and remote_pp_size > 1 and not meta.chunked_transfer:
-                    # stage-0 owns the block manager; it must not reuse the shared
-                    # page table until all stages finished writing (see
-                    # _record_release / _record_write_done).
+            if not meta.chunked_transfer:
+                # stage-0 owns the block manager; it must not reuse the shared
+                # page table until all stages finished writing (see
+                # _record_release / _record_write_done). Without PP the rank that
+                # writes to this one frees its own.
+                releases = self._releases(meta)[remote_pp_size == 1 :]
+                if releases:
                     with self._completion_lock:
-                        self._release_targets[req_id] = (
-                            remote_addr,
-                            meta.transfer_id,
-                            self._release_quorum(meta),
-                        )
+                        self._release_targets[req_id] = releases
+            for stage, remote_addr in stage_addrs.items():
                 write_requests.append(
                     (
                         remote_addr,
@@ -2825,11 +2850,14 @@ class MooncakeConnector(KVConnectorBase):
             # row -- is all assigned by now, so its fence is recorded here.
             self._enqueue_write_requests(write_requests, self._record_write_fence())
 
-    def _producer_addr(self, meta: ReqMeta, stage: int) -> str:
-        """Where the producer rank of ``stage`` that serves this rank listens."""
+    def _producer_addr(
+        self, meta: ReqMeta, stage: int, tp_rank: int | None = None
+    ) -> str:
+        """Where the producer rank of ``stage`` that serves this rank listens, or
+        the one at ``tp_rank``."""
         remote_port = meta.remote_handshake_port + _port_offset(
             meta.remote_dp_rank,
-            self.tp_rank % meta.tp_size,
+            self.tp_rank % meta.tp_size if tp_rank is None else tp_rank,
             meta.tp_size,
             stage,
             max(1, meta.remote_pp_size),
@@ -2837,27 +2865,28 @@ class MooncakeConnector(KVConnectorBase):
         )
         return make_zmq_path("tcp", meta.remote_host, remote_port)
 
-    def _release_quorum(self, meta: ReqMeta) -> int:
-        """How many decode ranks release to the producer rank this one releases
-        to (`_producer_addr`): what that rank waits for."""
-        return len(range(self.tp_rank % meta.tp_size, self.tp_size, meta.tp_size))
+    def _releases(self, meta: ReqMeta) -> list[tuple[str, bytes]]:
+        """This rank's releases of a source, as (address, message): to the stage-0
+        rank that serves it, then to those a narrower decode leaves with nobody
+        to serve. Each names how many decode ranks release to that rank."""
+        d_tp, p_tp = self.tp_size, meta.tp_size
+        releases = []
+        for rank in range(self.tp_rank % p_tp, p_tp, d_tp):
+            count = max(1, len(range(rank, d_tp, p_tp)))
+            payload = {"transfer_id": meta.transfer_id, "consumer_tp_size": count}
+            releases.append(
+                (self._producer_addr(meta, 0, rank), msgpack.dumps(payload))
+            )
+        return releases
 
-    def _release_unallocated_receives(
-        self, releases: dict[ReqId, tuple[ReqMeta, float]]
-    ) -> None:
+    def _release_unallocated_receives(self, receives: dict[ReqId, ReqMeta]) -> None:
         """Let each producer release a receive the scheduler ended before
         allocating it. Nothing is reported failed: the scheduler has finished
         the request already."""
-        for req_id, (meta, received_at) in releases.items():
+        for req_id, meta in receives.items():
             try:
-                payload = {
-                    "transfer_id": meta.transfer_id,
-                    "consumer_tp_size": self._release_quorum(meta),
-                    "received_at": received_at,
-                }
-                self._send_on_socket(
-                    self._producer_addr(meta, 0), [MSG_RELEASE, msgpack.dumps(payload)]
-                )
+                for addr, release in self._releases(meta):
+                    self._send_on_socket(addr, [MSG_RELEASE, release])
             except Exception:
                 logger.exception(
                     "[CONSUMER] req %s: could not release its source on the prefill; "
@@ -3269,17 +3298,15 @@ class MooncakeConnector(KVConnectorBase):
 
                     elif msg_type == MSG_RELEASE:
                         data = msgpack.loads(parts[2])
-                        # 0 or absent: the decode does not say.
-                        if 0 < data.get("received_at", 0) < self._started_at:
+                        req_id = own_req_id(data["transfer_id"], self._start_id)
+                        if req_id is None:
                             logger.warning(
-                                "[PRODUCER] ignoring the release of transfer_id=%s, "
-                                "from before this prefill started",
+                                "[PRODUCER] ignoring the release of transfer_id=%s: "
+                                "this prefill did not answer it",
                                 data["transfer_id"],
                             )
                             continue
-                        self._record_release(
-                            data["transfer_id"], data.get("consumer_tp_size", 1)
-                        )
+                        self._record_release(req_id, data.get("consumer_tp_size", 1))
 
                     else:
                         logger.error("Unknown message type: %s", msg_type)
@@ -3317,8 +3344,8 @@ class MooncakeConnector(KVConnectorBase):
     def _record_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
         """Count a consumer-rank release; free the shared page after all ranks.
 
-        ``consumer_tp_size`` is how many decode ranks release to this rank: the
-        whole decode TP for a TP1 prefill, else its share (``_release_quorum``).
+        ``consumer_tp_size`` is how many decode ranks release to this rank
+        (``_releases``): the whole decode TP for a TP1 prefill, else its share.
         From a PP prefill's decode ranks, each once it has received the KV from
         every stage, so that many releases mean all stage×rank writes this rank
         answers for are done and stage-0 may reuse the page table. And, with
@@ -5337,20 +5364,12 @@ class MooncakeConnector(KVConnectorBase):
             raise
 
     def _send_release(self, req_id: str) -> None:
-        """Tell stage-0 this request's KV is fully received from every stage.
-
-        PP-prefill only. stage-0 defers reusing the shared page table until it
-        has one release per decode rank (all stage×rank writes complete).
-        """
+        """Send the releases this ended receive owes (``_releases``): its KV is
+        received from every stage, or nothing writes it any more."""
         with self._completion_lock:
-            target = self._release_targets.pop(req_id, None)
-        if target is None:
-            return
-        remote_addr, transfer_id, consumer_tp_size = target
-        payload = msgpack.dumps(
-            {"transfer_id": transfer_id, "consumer_tp_size": consumer_tp_size}
-        )
-        self._send_on_socket(remote_addr, [MSG_RELEASE, payload])
+            releases = self._release_targets.pop(req_id, ())
+        for addr, release in releases:
+            self._send_on_socket(addr, [MSG_RELEASE, release])
 
     def _record_write_done(
         self,

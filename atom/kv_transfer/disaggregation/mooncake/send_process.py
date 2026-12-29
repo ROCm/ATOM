@@ -33,6 +33,7 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 READY, SAVED, WITHDRAWN, STOP = "ready", "saved", "withdrawn", "stop"
+START_ID = "start_id"
 BOUND, DONE, FATAL = "bound", "done", "fatal"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
@@ -219,6 +220,9 @@ class StageLink:
     def saved(self, entries: dict) -> None:
         self._queue.put((SAVED, entries))
 
+    def start_id(self, start_id: int) -> None:
+        self._queue.put((START_ID, start_id))
+
     def withdrawn(self, transfer_ids: list) -> None:
         self._queue.put((WITHDRAWN, transfer_ids))
 
@@ -328,6 +332,9 @@ def stage_class():
 
         def cache_saved_prefills(self, entries: dict) -> None:
             self._send_process.saved(entries)
+
+        def _set_start_id(self, start_id) -> None:
+            self._send_process.start_id(start_id)
 
         def _withdraw_sources(self, transfer_ids) -> None:
             self._send_process.withdrawn(list(transfer_ids))
@@ -611,7 +618,7 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
 
 def _follow_stage(connector, from_stage) -> None:
-    """Apply the stage's READY, SAVED and WITHDRAWN until STOP or the stage is gone."""
+    """Apply the stage's messages until STOP or the stage is gone."""
     while True:
         try:
             kind, payload = from_stage.recv()
@@ -621,6 +628,8 @@ def _follow_stage(connector, from_stage) -> None:
             connector._ready.mark(payload)
         elif kind == SAVED:
             connector.cache_saved_prefills(payload)
+        elif kind == START_ID:
+            connector._set_start_id(payload)
         elif kind == WITHDRAWN:
             connector._withdraw_sources(payload)
         else:

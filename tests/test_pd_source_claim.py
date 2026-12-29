@@ -70,6 +70,8 @@ def _mooncake(is_producer=True):
         _source_timeout_s=0.0,
         _source_expiry={},
         _receives_to_release={},
+        _start_id=0,
+        _unsent_start_id=None,
     )
 
 
