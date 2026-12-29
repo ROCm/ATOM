@@ -1076,7 +1076,8 @@ class EngineArgs:
                 "gains).\n"
                 '  - "slot_order": "none"|"remote_first" (default "none"), '
                 "the order of each GPU's slots on top of 'naive' or 'biased' "
-                "('swap' keeps its own): "
+                "('swap' keeps its own), for MegaMoE only (refused on other "
+                "MoE backends): "
                 "'remote_first' puts them by load, an expert with a replica "
                 "on most GPUs counted for less, for MegaMoE's large-input "
                 "kernel (useful with redundant experts).\n"

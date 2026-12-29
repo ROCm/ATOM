@@ -37,7 +37,6 @@ class _Monitor:
 
     def __init__(self, load):
         self.load = load
-        self.count_all_steps = False  # ATOM_EPLB_DECODE_STATS
         self.pass_observer = None
 
     def set_pass_observer(self, observer):
@@ -139,6 +138,11 @@ def test_remote_first_order():
     count = [2, 1, 1, 1, 1, 1, 1]
     order = slot_order.remote_first_order(row, load, count, 4)
     assert [row[s] for s in order] == [2, 0, 1, 3, 0, 6, 5, 4]
+    # A tie of keys goes to the per-replica load: expert 0 on both GPUs at 20 a
+    # replica (20 x 2) and expert 1 on GPU 0 alone at 10 (10 x (2 + 2)).
+    row = [1, 0, 2, 0]
+    order = slot_order.remote_first_order(row, [40.0, 10.0, 1.0], [2, 1, 1], 2)
+    assert [row[s] for s in order] == [0, 1, 0, 2]
 
 
 @pytest.mark.parametrize("policy", ("naive", "biased"))
@@ -165,21 +169,6 @@ def test_a_plan_holds_the_policys_experts_remote_first(policy, redundant):
         a = a[:, : b.shape[1]]
         assert torch.equal(a >= 0, b >= 0)
         assert torch.equal(a[a >= 0] // per, b[b >= 0].to(a.dtype) // per)
-
-
-@pytest.mark.parametrize("gpus,ordered", ((8, False), (2, True)))
-def test_a_placement_learned_on_decode_keeps_the_policys_order_on_ep8(gpus, ordered):
-    # AITER's EP8 decode schedule sends every row before the GEMMs start.
-    live = _trivial(LOGICAL + 8, gpus=gpus)
-    monitor = _Monitor(_load_of())
-    monitor.count_all_steps = True
-    want = eplb.make_placement_policy("biased").plan(monitor, _ctx(live))
-    plan = eplb.make_placement_policy("biased", "remote_first").plan(
-        monitor, _ctx(live)
-    )
-    same = torch.equal(plan.physical_to_logical, want.physical_to_logical)
-    assert same is not ordered
-    _commit(live, plan)
 
 
 def test_without_replicas_naives_order_stands():
@@ -290,7 +279,7 @@ def test_config_and_factory():
     assert isinstance(plain, eplb.RebalancePolicy)
     assert plain.place_layer is eplb.resolve_placement_policy("biased")
     # swap keeps its own order (cold first): never wrapped.
-    assert type(eplb.make_placement_policy("swap", "remote_first")) is eplb.SwapPolicy
+    assert type(eplb.make_placement_policy("swap")) is eplb.SwapPolicy
 
 
 def test_the_configured_slot_order_reaches_the_target_placement(monkeypatch):
@@ -361,3 +350,103 @@ def test_a_discarded_plan_leaves_biased_the_committed_row():
         return out
 
     assert plans("remote_first") == plans("none")
+
+
+def _plans(slot_order_name, loads, commit=lambda i, plan: plan.layer_ids):
+    """``biased`` over ``loads`` (EP2, two redundant experts, one layer a
+    load row); ``commit(i, plan)`` names the layers of plan i that commit."""
+    live = _trivial(6, layers=len(loads[0]), logical=4, gpus=2)
+    policy = eplb.make_placement_policy("biased", slot_order_name)
+    monitor, out = _Monitor(torch.tensor(loads[0])), []
+    for i, load in enumerate(loads):
+        monitor.load = torch.tensor(load)
+        plan = policy.plan(monitor, _ctx(live))
+        layers = commit(i, plan)
+        if layers:
+            policy.before_layers_commit(layers)
+            p2l = live.physical_to_logical_map.clone()
+            l2p = live.logical_to_physical_map.clone()
+            cnt = live.logical_replica_count.clone()
+            for layer in layers:
+                p2l[layer] = plan.physical_to_logical[layer]
+                l2p[layer] = -1
+                l2p[layer, :, : plan.logical_to_physical.shape[2]] = (
+                    plan.logical_to_physical[layer]
+                )
+                cnt[layer] = plan.replica_count[layer]
+            live = _live(p2l, l2p, cnt, live.num_physical_experts, 2)
+        out.append(
+            [
+                (cnt_row.tolist(), _per_gpu(row.tolist(), 2))
+                for cnt_row, row in zip(
+                    live.logical_replica_count, live.physical_to_logical_map
+                )
+            ]
+        )
+    return out
+
+
+def test_biased_over_moving_hot_sets_matches_the_unwrapped_policy():
+    loads = (
+        [[1000, 900, 20, 10]],
+        [[10, 20, 900, 1000]],
+        [[900, 10, 1000, 20]],
+    )
+    plain, ordered = _plans("none", loads), _plans("remote_first", loads)
+    assert ordered == plain
+    assert len({str(step[0][1]) for step in plain}) > 1  # the sets do change
+
+
+def test_a_replaced_live_row_with_the_same_gpu_sets_is_ordered_again():
+    # The live row is not ours any more (a reset to the policy's own order):
+    # the next plan orders it again although no expert moves across GPUs.
+    live, load = _trivial(LOGICAL + 16), _load_of()
+    wrapped = eplb.make_placement_policy("biased", "remote_first")
+    monitor = _Monitor(load)
+    plan = wrapped.plan(monitor, _ctx(live))
+    _commit(live, plan, wrapped)
+    plain = eplb.make_placement_policy("biased").plan(monitor, _ctx(live))
+    reset = _commit(live, plain)
+    again = wrapped.plan(monitor, _ctx(reset))
+    for layer in range(2):
+        row = again.physical_to_logical[layer].tolist()
+        assert row != reset.physical_to_logical_map[layer].tolist()
+        assert _per_gpu(row) == _per_gpu(reset.physical_to_logical_map[layer].tolist())
+        _assert_remote_first(
+            row, load[layer].tolist(), again.replica_count[layer].tolist()
+        )
+
+
+def test_a_partly_committed_plan_leaves_the_rest_their_committed_row():
+    # Plan 1 commits both layers; plan 2 commits layer 0, then is cancelled;
+    # plan 3 must see layer 1 as the unwrapped policy does.
+    loads = (
+        [[100, 900, 900, 500], [100, 900, 900, 500]],
+        [[900, 1, 900, 100], [900, 1, 900, 100]],
+        [[20, 500, 20, 1], [20, 500, 20, 1]],
+    )
+
+    def commit(i, plan):
+        return [0] if i == 1 else plan.layer_ids
+
+    assert _plans("remote_first", loads, commit) == _plans("none", loads, commit)
+
+
+def test_slot_order_is_refused_where_nothing_reads_it():
+    with pytest.raises(AssertionError, match="slot_order"):
+        EPLBConfig.from_dict(
+            {
+                "placement_policy": "swap",
+                "num_redundant_experts": 0,
+                "slot_order": "remote_first",
+            }
+        )
+    with pytest.raises(ValueError, match="slot_order"):
+        eplb.make_placement_policy("naive", "middle")
+    with pytest.raises(ValueError, match="slot_order"):
+        eplb.make_placement_policy("swap", "remote_first")
+    mega = SimpleNamespace(quant_method=SimpleNamespace(reads_slot_order=True))
+    other = SimpleNamespace(quant_method=SimpleNamespace(reads_slot_order=False))
+    eplb.check_slot_order_readers({3: mega}, "remote_first")
+    with pytest.raises(RuntimeError, match=r"\[4\]"):
+        eplb.check_slot_order_readers({3: mega, 4: other}, "remote_first")

@@ -431,16 +431,40 @@ class RebalancePolicy(PlacementPolicy):
         )
 
 
+def check_slot_order_readers(layers: dict[int, Any], slot_order: str) -> None:
+    """Refuse ``slot_order`` on placed layers whose MoE method's kernel does
+    not read a GPU's slot order (`FusedMoEMethodBase.reads_slot_order`)."""
+    others = {
+        layer_id: type(layer.quant_method).__name__
+        for layer_id, layer in layers.items()
+        if not layer.quant_method.reads_slot_order
+    }
+    if others:
+        raise RuntimeError(
+            f"eplb slot_order {slot_order!r} orders the slots for a MoE kernel "
+            f"that reads them (MegaMoE); the MoE layers {sorted(others)} run "
+            f"{sorted(set(others.values()))}, which does not. Set slot_order "
+            "to 'none'."
+        )
+
+
 def make_placement_policy(
     name: str | None, slot_order: str = "none"
 ) -> PlacementPolicy:
     """The `PlacementPolicy` named by `EPLBConfig.placement_policy`, its
     slots within a GPU in `EPLBConfig.slot_order` (``"none"``: the policy's
-    own order, the policy itself). `swap` keeps its own order."""
+    own order, the policy itself). `EPLBConfig` refuses an order with
+    `swap`, which keeps its own."""
+    if slot_order not in ("none", "remote_first"):
+        raise ValueError(f"unknown eplb slot_order {slot_order!r}")
     if name == "swap":
+        if slot_order != "none":
+            raise ValueError("eplb slot_order needs 'naive' or 'biased', not 'swap'")
         return SwapPolicy()
     policy = RebalancePolicy(resolve_placement_policy(name))
-    return policy if slot_order == "none" else SlotOrderPolicy(policy)
+    if slot_order == "remote_first":
+        return SlotOrderPolicy(policy)
+    return policy
 
 
 def _rebalance_single_layer_global(
@@ -2133,7 +2157,7 @@ class EPLBManager:
         # (`create_eplb_communicator`) and whether it runs in the background.
         self.communicator_name = communicator
         self.use_async = use_async
-        self.slot_order = str(slot_order).lower().strip()
+        self.slot_order = slot_order  # EPLBConfig's, normalized there
         # The target model's placed layers; with ``include_draft_layers`` the
         # drafter's are a second placement (`_draft_placement`). Every one is
         # driven the same way: arm, reset, restore, the forward hooks, the
@@ -2361,6 +2385,8 @@ class EPLBManager:
                     else "Turn EPLB off for this model."
                 )
             )
+        if p is self.target and self.slot_order != "none":
+            check_slot_order_readers(layers, self.slot_order)
         device = first_layer.w13_weight.device
         # Rows of leading dense layers stay zero-load and are never migrated.
         p.initial = {
@@ -3580,7 +3606,7 @@ def get_eplb_manager(
         or _MANAGER.placement_policy != str(placement_policy).lower().strip()
         or _MANAGER.communicator_name != communicator
         or _MANAGER.use_async != use_async
-        or _MANAGER.slot_order != str(slot_order).lower().strip()
+        or _MANAGER.slot_order != slot_order
     ):
         if _MANAGER is not None:
             _MANAGER.close()

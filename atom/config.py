@@ -2050,6 +2050,9 @@ class EPLBConfig:
             "none",
             "remote_first",
         }, "eplb.slot_order must be one of {'none','remote_first'}"
+        assert (
+            self.placement_policy != "swap" or self.slot_order == "none"
+        ), "eplb.slot_order needs placement_policy 'naive' or 'biased' ('swap' keeps its own order)"
         if not isinstance(self.include_draft_layers, bool):
             raise TypeError(
                 "eplb.include_draft_layers must be true or false, got "

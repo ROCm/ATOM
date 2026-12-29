@@ -23,15 +23,16 @@ for a half (two GPUs) to a third (many) of its load, so not last either.
 Without replicas that is the per-replica load, the order `naive` writes. That a
 GPU's slot order is worth choosing for this kernel is from ROCm/ATOM#4770.
 
-AITER's EP8 decode schedule (at most 1024 rows a rank) sends every row before
-the GEMMs start, so there is no sender to wait for and nothing to gain; the
-order can only put a hot expert later than the policy did. A placement learned
-on decode load (`ATOM_EPLB_DECODE_STATS`) keeps the policy's order there.
+Only a MoE method whose kernel reads the order takes it
+(`FusedMoEMethodBase.reads_slot_order`); EPLB refuses the key elsewhere. Which
+launches gain is the deployment's choice (see docs/eplb_guide.md): an EP8
+decode instance, whose rows are all sent before the GEMMs start, keeps
+``"none"``.
 
-`SlotOrderPolicy` wraps `naive` or `biased` (`swap` keeps its own order,
-cold first). Which GPU holds an expert, the replica counts
-and the routing stay the policy's. A layer whose GPUs keep the same experts
-keeps its live order, so a load wiggle never moves an expert within a GPU.
+`SlotOrderPolicy` wraps `naive` or `biased` (`swap` keeps its own order, cold
+first). Which GPU holds an expert, the replica counts and the routing stay the
+policy's. A layer whose GPUs keep the same experts keeps its live order, so a
+load wiggle never moves an expert within a GPU.
 """
 
 from __future__ import annotations
@@ -46,53 +47,42 @@ from atom.model_ops.eplb_policy import PlacementPlan, PlacementPolicy, PlanConte
 
 logger = logging.getLogger("atom")
 
-# From this many GPUs a placement learned on decode load keeps the policy's
-# order (`SlotOrderPolicy.orders`).
-_DECODE_SCHEDULE_GPUS = 8
-
 
 def remote_first_order(
-    row: list[int], load: list[float], count: list[int], per_gpu: int
+    physical_to_logical: list[int],
+    logical_load: list[float],
+    replica_count: list[int],
+    num_local_physical_experts: int,
 ) -> list[int]:
     """The slots of one layer, each GPU's by per-replica load times
     ``num_gpus / 2`` + the GPUs without a replica (they are the senders of its
     rows; a GPU with a replica keeps its own), most first. Ties: by per-replica
-    load, then as in ``row``.
+    load, then as in ``physical_to_logical``.
 
-    ``row[slot]`` is the slot's expert, ``load`` and ``count`` the experts'
-    load and replica counts. A GPU sends an expert's rows to its own replica if
-    it holds one, else spread over all of them. Returns ``order``: slot
-    ``order[i]`` of ``row`` goes to slot i."""
-    num_gpus = len(row) // per_gpu
-    held: dict[int, set[int]] = {}  # expert -> the GPUs holding a replica
-    for slot, e in enumerate(row):
-        held.setdefault(e, set()).add(slot // per_gpu)
+    ``physical_to_logical[slot]`` is the slot's expert, ``logical_load`` and
+    ``replica_count`` the experts' load and replica counts. A GPU sends an
+    expert's rows to its own replica if it holds one, else spread over all of
+    them. Returns ``order``: slot ``order[i]`` goes to slot i."""
+    per_gpu = num_local_physical_experts
+    num_gpus = len(physical_to_logical) // per_gpu
+    holders: dict[int, set[int]] = {}  # expert -> the GPUs holding a replica
+    for slot, expert in enumerate(physical_to_logical):
+        holders.setdefault(expert, set()).add(slot // per_gpu)
 
     def key(slot: int) -> tuple[float, float]:
-        e = row[slot]
-        replica_load = load[e] / max(count[e], 1)
-        senders = num_gpus - len(held[e])
+        expert = physical_to_logical[slot]
+        replica_load = logical_load[expert] / replica_count[expert]
+        senders = num_gpus - len(holders[expert])
         return -replica_load * (num_gpus + 2 * senders), -replica_load
 
     order: list[int] = []
-    for start in range(0, len(row), per_gpu):
+    for start in range(0, len(physical_to_logical), per_gpu):
         order += sorted(range(start, start + per_gpu), key=key)
     return order
 
 
 def _gpu_sets(row: list[int], per_gpu: int) -> list[list[int]]:
     return [sorted(row[g : g + per_gpu]) for g in range(0, len(row), per_gpu)]
-
-
-class _LiveView:
-    """The live placement with another ``physical_to_logical_map``."""
-
-    def __init__(self, live: Any, p2l: torch.Tensor) -> None:
-        self._live = live
-        self.physical_to_logical_map = p2l
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._live, name)
 
 
 class SlotOrderPolicy(PlacementPolicy):
@@ -103,9 +93,9 @@ class SlotOrderPolicy(PlacementPolicy):
         self.inner = inner
         self.places_all_layers = inner.places_all_layers
         self.gated = inner.gated
-        # Layer -> (the row a committed plan of ours gave it, the policy's own
-        # row it is a permutation of). A live row equal to the first is ours (a
-        # reset or restored placement is not).
+        # Layer -> (ordered_row: the row a committed plan of ours gave it,
+        # policy_row: the policy's own row it is a permutation of). A live row
+        # equal to ordered_row is ours (a reset or restored placement is not).
         self._ordered: dict[int, tuple[list[int], list[int]]] = {}
         # The same for the last plan, until its layers commit
         # (`before_layers_commit`); a discarded plan's never do.
@@ -127,26 +117,18 @@ class SlotOrderPolicy(PlacementPolicy):
                 self._ordered[layer] = self._pending.pop(layer)
         self.inner.before_layers_commit(layer_ids)
 
-    @staticmethod
-    def orders(monitor: Any, num_gpus: int) -> bool:
-        """Whether a plan is ordered: not one learned on decode load on the
-        EP sizes with a decode schedule (see the module docstring)."""
-        return not (monitor.count_all_steps and num_gpus >= _DECODE_SCHEDULE_GPUS)
-
-    def _policy_row(self, layer: int, row: list[int]) -> list[int]:
+    def _policy_row(self, layer: int, live_row: list[int]) -> list[int]:
         """``layer``'s live row in the policy's own slot order: `biased` reads
         its hot experts from the slots it wrote them in."""
-        ours, policys = self._ordered.get(layer, (None, None))
-        return policys if ours == row else row
+        ordered_row, policy_row = self._ordered.get(layer, (None, None))
+        return policy_row if ordered_row == live_row else live_row
 
     def plan(self, monitor: Any, ctx: PlanContext) -> PlacementPlan | None:
         live = ctx.live
         # A plan before this one either committed or was discarded.
         self._pending.clear()
-        if not self.orders(monitor, int(live.ep_size)):
-            return self.inner.plan(monitor, ctx)
         live_p2l = live.physical_to_logical_map
-        per_gpu = int(live.num_physical_experts) // int(live.ep_size)
+        per_gpu = int(live.num_local_physical_experts)
         live_rows = live_p2l.tolist()
         view = torch.tensor(
             [self._policy_row(i, row) for i, row in enumerate(live_rows)],
@@ -154,7 +136,10 @@ class SlotOrderPolicy(PlacementPolicy):
             device=live_p2l.device,
         )
         plan = self.inner.plan(
-            monitor, dataclasses.replace(ctx, live=_LiveView(live, view))
+            monitor,
+            dataclasses.replace(
+                ctx, live=dataclasses.replace(live, physical_to_logical_map=view)
+            ),
         )
         if plan is None:
             return None
@@ -163,32 +148,26 @@ class SlotOrderPolicy(PlacementPolicy):
         count = plan.replica_count.tolist()
         orders: dict[int, list[int]] = {}
         kept: list[int] = []
-        layer_ids = set(plan.layer_ids)
         # Only the layers EPLB places: the maps also have rows for the others
         # (a dense layer before the first MoE one).
         for layer in sorted(ctx.moe_layers):
-            new, old = new_rows[layer], live_rows[layer]
-            ours = self._ordered.get(layer)
-            if (
-                ours is not None
-                and ours[0] == old
-                and _gpu_sets(new, per_gpu) == _gpu_sets(old, per_gpu)
+            policy_row, live_row = new_rows[layer], live_rows[layer]
+            ordered_row, _ = self._ordered.get(layer, (None, None))
+            if ordered_row == live_row and _gpu_sets(policy_row, per_gpu) == _gpu_sets(
+                live_row, per_gpu
             ):
-                # The same experts a GPU, already ordered: no expert moves. It
-                # stays in layer_ids if the policy listed it (an empty list
-                # stops rebalancing). The live row stays ours; the policy's own
-                # row is this plan's, which `_policy_row` hands it next time.
-                self._pending[layer] = (old, new)
-                new_rows[layer] = old
+                # The same experts a GPU, already ordered: no expert moves. The
+                # live row stays ours; the policy's own row is this plan's,
+                # which `_policy_row` hands it next time.
+                self._pending[layer] = (live_row, policy_row)
+                new_rows[layer] = live_row
                 kept.append(layer)
                 continue
-            order = remote_first_order(new, load[layer], count[layer], per_gpu)
-            row = [new[slot] for slot in order]
-            self._pending[layer] = (row, new)
+            order = remote_first_order(policy_row, load[layer], count[layer], per_gpu)
+            row = [policy_row[slot] for slot in order]
+            self._pending[layer] = (row, policy_row)
             new_rows[layer] = row
             orders[layer] = order
-            if row != old:
-                layer_ids.add(layer)
         logger.info(
             "EPLB slot order remote_first: %d layer(s) ordered, %d kept",
             len(orders),
@@ -197,14 +176,17 @@ class SlotOrderPolicy(PlacementPolicy):
         p2l, l2p = self._maps(plan, live, new_rows, orders, kept)
         # A kept layer has the same experts a GPU, so the same replica counts.
         return dataclasses.replace(
-            plan,
-            physical_to_logical=p2l,
-            logical_to_physical=l2p,
-            layer_ids=sorted(layer_ids),
+            plan, physical_to_logical=p2l, logical_to_physical=l2p
         )
 
     @staticmethod
-    def _maps(plan, live, rows, orders, kept):
+    def _maps(
+        plan: PlacementPlan,
+        live: Any,
+        rows: list[list[int]],
+        orders: dict[int, list[int]],
+        kept: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """The plan's maps with ``rows``: an ordered layer's replica map with
         each slot renumbered, a kept one's live; padded to the live width."""
         dev = plan.physical_to_logical.device

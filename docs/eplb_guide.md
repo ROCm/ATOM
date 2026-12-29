@@ -121,13 +121,18 @@ That a GPU's slot order is worth choosing was first proposed in ROCm/ATOM#4770.
 - It wraps `naive` and `biased`: which GPU holds an expert, the replica counts
   and the routing stay the policy's. The load is the plan's own. Only the
   layers EPLB places are ordered. `swap` keeps its own order (a moved layer's
-  ranks cold first): it was not measured with this one. A draft placement (`include_draft_layers`) has no replicas, and
-  `naive` already writes it in this order.
+  ranks cold first) and refuses the key. A draft placement
+  (`include_draft_layers`) has no replicas, and `naive` already writes it in
+  this order.
+- Only a MoE method whose kernel reads the order takes the key (MegaMoE,
+  `reads_slot_order`); EPLB refuses it at startup on any other.
 - Without replicas the order is `naive`'s own, so there it changes nothing.
-- A placement learned on decode load (`ATOM_EPLB_DECODE_STATS=1`) with EP8 or
-  more keeps the policy's order: AITER's EP8 decode schedule (at most 1024 rows
-  a rank) sends every row before the GEMMs start, so there is no sender to wait
-  for. With EP2 the order also makes decode sizes faster and stays on.
+- Keep `"none"` on an EP8 decode instance. AITER's EP8 decode schedule for
+  V4.1-Flash (up to 1024 rows a rank) sends every row before the GEMMs start,
+  so there is no sender to wait for, and the order can only put a hot expert
+  later than the policy did: +1.7% at 512 rows with `biased` and A4W4 (below).
+  Which launches gain is the kernel's to say; ATOM does not decide it per
+  launch. With EP2 the order also makes decode sizes faster.
 - A layer whose GPUs keep the same experts keeps its live order, so a load
   change moves no expert within a GPU; a layer not yet ordered is ordered
   once, by local copies only (no P2P).
@@ -143,10 +148,10 @@ from the policy's own order, with bit-identical outputs.
 | `biased`, 8 redundant | -2.5% to +0.1%, but +1.7% at 512 rows with A4W4 | -5.4% to -10.8% | -1.2% to -8.8% | -7.9% to -11.8% |
 
 The 1.7% is a decode size at which `biased`'s own order, its replicated experts
-first, is the faster one; the same order costs 5% at 4096 rows. A decode
-instance keeps that order (above). A server that also prefills, learns on
-prefill load and runs `biased` has one order for both sizes; use `naive` there,
-which is not slower at either. Other MoE backends were not measured.
+first, is the faster one; the same order costs 5% at 4096 rows. An EP8
+decode instance keeps `"none"` (above). A server that also prefills and runs
+`biased` has one order for both sizes; use `naive` there, which is not slower
+at either.
 
 ## Which policy where
 
@@ -154,7 +159,7 @@ which is not slower at either. Other MoE backends were not measured.
 |---|---|---|
 | One node, DP attention over EP, aggregated serving | `naive`, `{"num_redundant_experts":0,"rebalance_interval":512,"load_window_size":128}` | No extra memory; measured +2.5% in the V4.1-Flash case below. |
 | Same, stopping on its own | `swap`, `{"num_redundant_experts":0,"rebalance_interval":200,"load_window_size":200}` | Converges early and freezes, no rebalance count to tune; +1.5% P90 interactivity over `naive` at the same interval in the V4.1-Flash case below. With interval 800 it did not converge within a 900 s run. |
-| Prefill instance of a P/D pair | same `naive` setting, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`); `"slot_order":"remote_first"` with redundant experts | Balances on early traffic, then keeps that placement and pays no further migrations. The slot order makes the MoE layer faster at prefill sizes (see [Slot order within a GPU](#slot-order-within-a-gpu)). |
+| Prefill instance of a P/D pair | `naive`, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`); with MegaMoE and redundant experts `"slot_order":"remote_first"` (measured: P 4 x DEP2, `naive` with 32 redundant experts learned once, A8W4) | Balances on early traffic, then keeps that placement and pays no further migrations. The slot order made that P +1.6% prefill throughput, TTFT P50 -1.8% (see [Slot order within a GPU](#slot-order-within-a-gpu)). |
 | Decode instance of a P/D pair | `naive` with redundant experts (the case below: `num_redundant_experts` 8), `ATOM_EPLB_DECODE_STATS=1`, `ATOM_EPLB_MAX_REBALANCES=1` and an arm point | Learns once on serving decode load: +12.0% P90 interactivity and +3.7% throughput in the V4.1-Flash P/D case below. Re-placing without redundant slots had no effect on the D step there. |
 | Several nodes, or hot-expert replicas | `naive` or `biased` with `num_redundant_experts > 0` | Replicas spread or copy the hot experts; see the V4-Pro case below. |
 | Short or prefill-light runs | any policy with a small `rebalance_interval` (e.g. `200`) | Without decode statistics the clock only counts prefill steps; a large interval is never reached. |
