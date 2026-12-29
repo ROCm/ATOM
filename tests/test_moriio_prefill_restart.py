@@ -353,6 +353,24 @@ def test_a_decode_that_changes_its_version_gets_its_pushes(worker, older):
     assert pd.handshakes == ["first", "second"]
 
 
+def test_a_second_handshake_with_a_decode_does_not_replace_it(worker):
+    """A failed push drops the first one, while the handshake with another DP rank
+    may still be from before the decode restarted."""
+    pd = Decodes(worker)
+
+    def pushed_for(name, dp_rank):
+        pd.ranks[name].dp_rank = dp_rank
+        return pd.pushed_for(name)
+
+    assert pushed_for("first", 0) and pushed_for("first", 1)
+    pd.running = "second"
+    assert pushed_for("second", 0)
+    (dp0,) = (peer for peer in pd.p_rank._remote_agents if peer.endswith("_dp0"))
+    pd.p_rank._forget_peer(dp0)
+    assert pushed_for("second", 0) and pushed_for("second", 1)
+    assert pd.handshakes == ["first"] * 2 + ["second"] * 3
+
+
 def test_an_id_no_prefill_gave_is_dropped(worker):
     p_rank, d_rank = worker("kv_producer"), worker("kv_consumer")
     seq = prefilled(prefill_scheduler())
