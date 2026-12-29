@@ -4470,9 +4470,14 @@ class Scheduler:
         return (decode_batch, scheduled_seqs)
 
     def _lacks_state_slots(self, seq: Sequence) -> bool:
-        """Whether `seq` needs per-request state slots the pool cannot give now."""
+        """Whether `seq` needs per-request state slots the pool cannot give now
+        (one that resumes after its tier load has its own already)."""
         bm = self.block_manager
-        return seq.has_per_req_cache and not bm.state.has_free(bm.state_slots_per_req)
+        return (
+            seq.has_per_req_cache
+            and not seq.state_slots
+            and not bm.state.has_free(bm.state_slots_per_req)
+        )
 
     def _loop_exit_reason(
         self,

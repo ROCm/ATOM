@@ -288,6 +288,19 @@ def test_a_full_state_pool_stops_admission_for_state_slots(clock):
     assert _gates(registry) == {"state_slots": 1.0}
 
 
+def test_a_waiter_that_owns_its_state_slots_is_not_short_of_them(clock):
+    """A resumed offload load waits with its slots; the pool being full, partly
+    with them, does not hold it back."""
+    sched, registry = _sched(pool_entries={"state": 1})
+    resumed = _seq(8, has_per_req_cache=True)
+    resumed.state_slots = [0]
+    sched.block_manager.state.has_free = lambda n: False
+    sched._report_gates(resumed, ("prefill_delay",))
+    clock[0] += 1.0
+    sched.stop_charging_admission_gates()
+    assert _gates(registry) == {"prefill_delay": 1.0}
+
+
 def test_a_seat_for_a_parked_load_stops_admission_for_load_parked_cap(monkeypatch):
     sched, registry = _sched(max_num_seqs=2)
     monkeypatch.setattr(sched, "_query_connector_prefill_match", lambda seq, skip: True)
@@ -787,6 +800,45 @@ def test_a_held_engine_charges_its_hold_to_no_gate(clock, monkeypatch, pp_head):
         engine_core.EngineCore.busy_loop(engine)
     sched.schedule()  # the first pass after the hold
     assert _gates(registry) == {"token_budget": 1.0}
+
+
+def test_an_idle_pp_head_charges_a_drain_to_no_gate(clock, monkeypatch):
+    """The last batch in flight is done and a drain holds the waiters back: the
+    head runs no pass, so the gate its last pass closed is charged no longer."""
+    from aiter_stub import stubbed_aiter
+
+    with stubbed_aiter():
+        from atom.model_engine import pp_engine_core
+
+    timer = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(pp_engine_core, "time", timer)
+    sched, registry = _sched()
+    sched.add(_seq(8))
+    sched.count_pp_inflight_stop()
+    clock[0] += 1.0
+    sched.admission_closed = True
+
+    def wait_for_input():
+        clock[0] += 300.0
+
+    passes = iter([False, True])
+    engine = SimpleNamespace(
+        utility_queue=None,
+        utility_handler=SimpleNamespace(
+            process_queue=lambda *a: None, push_metrics=lambda **k: None
+        ),
+        scheduler=sched,
+        pull_and_process_input_queue=lambda: next(passes),
+        _is_engine_held=lambda: False,
+        _in_flight=deque(),
+        has_pending_kv_work=lambda: False,
+        _wait_for_input=wait_for_input,
+        _drain_kv_work_at_exit=lambda: None,
+        runner_mgr=SimpleNamespace(call_func=lambda *a, **k: None),
+    )
+    pp_engine_core.PPEngineCoreProc._head_busy_loop(engine)
+    sched.stop_charging_admission_gates()
+    assert _gates(registry) == {"pp_inflight": 1.0}
 
 
 def _full_pp_head(scheduler):

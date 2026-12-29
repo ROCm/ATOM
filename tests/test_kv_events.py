@@ -1045,6 +1045,7 @@ class TestPPLoopPublication:
             block_manager=SimpleNamespace(take_events=take_events),
             kv_event_publisher=SimpleNamespace(publish=publish or record),
             heartbeat_throughput=lambda _: None,
+            stop_charging_admission_gates=lambda: None,
             is_finished=lambda: work != "forward",
             shutdown_kv_events=lambda: None,
             close_kv_connector=lambda: None,

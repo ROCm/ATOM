@@ -134,6 +134,7 @@ class PPEngineCoreProc(EngineCore):
                 if self._in_flight or not self.scheduler.is_finished():
                     self._run_then_publish_kv_events(self._pp_head_step)
                 else:
+                    self.scheduler.stop_charging_admission_gates()
                     if self.has_pending_kv_work():
                         self._run_then_publish_kv_events(self._advance_idle_kv_transfer)
                     else:
