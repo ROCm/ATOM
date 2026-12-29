@@ -309,6 +309,24 @@ def test_starts_listens_on_both_ports_and_stops(fake_bin, tmp_path, multi):
     _ports_free(port, http_port)
 
 
+@pytest.mark.parametrize("host", [None, "localhost", "tcp://localhost"])
+def test_an_l1_manager_and_a_localhost_start(fake_bin, tmp_path, host):
+    """`--l1-manager` stands in for the sizing flags, and localhost (the
+    default, with or without a scheme) is given to the server as 127.0.0.1."""
+    log = tmp_path / "srv.log"
+    http_port = str(_free_port())
+    value = ["--l1-manager", "x", "--null-block-id", "-1", "--http-port", http_port]
+    log_key = {"lmcache.mp.owned_server_log": str(log)}
+    cfg = _cfg(fake_bin, _free_port(), value=value, **log_key)
+    extra = cfg["kv_connector_extra_config"]
+    if host is None:
+        del extra["lmcache.mp.host"]
+    else:
+        extra["lmcache.mp.host"] = host
+    start_owned_server(cfg).stop()
+    assert "--host 127.0.0.1 " in log.read_text()
+
+
 @pytest.mark.parametrize(
     "value,extra,match",
     [
