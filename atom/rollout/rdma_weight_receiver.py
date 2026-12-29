@@ -125,6 +125,7 @@ class _WeightGroup:
     # this rank's part succeeded, may be retried at the same version.
     last_version: int | None = None
     pending_version: int | None = None
+    snapshot: object | None = None
 
 
 def _frames_no_bucket(
@@ -179,11 +180,13 @@ def _recv_header(
 
 
 def _decode_frame(
-    metadata_tensor: torch.Tensor, payload: torch.Tensor
+    metadata_tensor: torch.Tensor, payload: torch.Tensor, publication=None
 ) -> list[tuple[str, torch.Tensor]]:
     # Through a byte buffer, not tolist(), which builds a Python int per byte
     # of metadata before JSON sees any of it.
     metadata = json.loads(metadata_tensor.cpu().numpy().tobytes().decode("utf-8"))
+    if isinstance(metadata, dict) and publication is not None:
+        metadata, payload = publication.unpack(metadata, payload)
     if not isinstance(metadata, list) or not metadata:
         raise ValueError("invalid RDMA weight metadata: expected a non-empty list")
     return decode_bucket(metadata, payload)
@@ -250,6 +253,7 @@ class _Received:
 
     # Raised at the end marker; the rest of the stream is still received.
     failure: Exception | None
+    publication: object | None = None
     may_have_written: bool = False
     ended: bool = False
     updated: int = 0
@@ -348,7 +352,10 @@ def _take_frames(
         if got.failure is not None:
             continue
         try:
-            weights = _decode_frame(metadata_tensor, payload)
+            if got.publication is None:
+                weights = _decode_frame(metadata_tensor, payload)
+            else:
+                weights = _decode_frame(metadata_tensor, payload, got.publication)
             try:
                 updated = runner._write_batch(
                     "RDMA", weights, complete=False, require_full=False
@@ -388,6 +395,7 @@ def receive_weight_stream(
     agree: Callable[[int], int],
     leave: Callable[[], object],
     refusal: Exception | None = None,
+    publication=None,
 ) -> dict[str, float]:
     """Consume one weight stream and write it as one sync on *runner*.
 
@@ -419,7 +427,7 @@ def receive_weight_stream(
     was written here.
     """
     started = time.perf_counter()
-    got = _Received(failure=refusal)
+    got = _Received(failure=refusal, publication=publication)
     votes = _Votes(agree)
     try:
         _open_sync_for_stream(runner, got, version)
@@ -653,6 +661,13 @@ class RDMAWeightReceiverMixin:
             and weight_group.pending_version == committed_version
         ):
             weight_group.last_version = committed_version
+        from atom.rollout.weight_codec import Publication
+
+        base = getattr(weight_group, "snapshot", None)
+        if base is not None and base.version != committed_version:
+            base = None
+        publication = Publication(version, base)
+        weight_group.snapshot = None
         weight_group.pending_version = None
         last = weight_group.last_version
         if refusal is None and last is not None and version <= last:
@@ -671,6 +686,7 @@ class RDMAWeightReceiverMixin:
                 agree=lambda ballot: self._vote_with_engine_peers(ballot)[0],
                 leave=lambda: self.destroy_rdma_weight_group(group_name),
                 refusal=None if refusal is None else WeightReloadRefused(refusal),
+                publication=publication,
             )
         except RDMAStreamOutOfStep as exc:
             logger.error(
@@ -681,6 +697,8 @@ class RDMAWeightReceiverMixin:
             )
             raise
         weight_group.pending_version = version
+        if publication.pending.buckets:
+            weight_group.snapshot = publication.pending
         logger.info(
             "%s: RDMA weight stream v%d written: %s", self.label, version, stats
         )

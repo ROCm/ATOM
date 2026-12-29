@@ -288,6 +288,16 @@ def test_a_full_sync_completes_where_the_weights_are_not_whole(path):
     assert runner._sync is None
 
 
+@pytest.mark.parametrize("path", PATHS)
+def test_initial_verification_inside_update(path):
+    runner = _Runner(_dense_model())
+    runner.rank_name = "tp0"
+    _sync(runner, path, [_dense_checkpoint()])
+    before = runner.initial_weight_check("arm")
+    _sync(runner, path, [_dense_checkpoint()])
+    assert runner.initial_weight_check("status") == {**before, "state": "passed"}
+
+
 def test_split_gdn_projections_complete_without_the_optional_merged_name():
     runner = _Runner(_merged_gdn_model())
 

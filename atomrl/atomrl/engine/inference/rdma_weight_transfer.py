@@ -10,6 +10,7 @@ import json
 import os
 import time
 from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -55,6 +56,8 @@ def _missing_reloadable_names(
 
 def _encode_bucket(
     weights: list[tuple[str, torch.Tensor]],
+    publication=None,
+    codec="full",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not weights:
         raise ValueError("cannot encode an empty weight bucket")
@@ -86,7 +89,10 @@ def _encode_bucket(
         end = start + int(entry["nbytes"])
         payload[start:end].copy_(value.view(torch.uint8).reshape(-1))
 
-    raw_meta = json.dumps(entries, separators=(",", ":")).encode("utf-8")
+    frame = entries
+    if publication is not None:
+        frame, payload = publication.pack(entries, payload, codec)
+    raw_meta = json.dumps(frame, separators=(",", ":")).encode("utf-8")
     metadata = torch.tensor(list(raw_meta), dtype=torch.uint8, device=device)
     return metadata, payload
 
@@ -116,6 +122,8 @@ def send_weight_stream(
     *,
     bucket_size_bytes: int,
     version: int,
+    publication=None,
+    codec="full",
 ) -> dict[str, float]:
     """Pack HF-named tensors into bounded GPU buckets and RCCL-broadcast them.
 
@@ -138,27 +146,44 @@ def send_weight_stream(
     bcast_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
     started = time.perf_counter()
 
+    # Queue the previous bucket on a dedicated stream while the producer
+    # packs the next one. Bound live wire buffers to two submissions.
+    comm = torch.cuda.Stream(device=device) if publication is not None else None
+    inflight = []
+
     def flush() -> None:
         nonlocal bucket, bucket_bytes, total_bytes, total_weights, total_buckets, pack_s
         if not bucket:
             return
         t0 = time.perf_counter()
-        metadata, payload = _encode_bucket(bucket)
+        if publication is not None:
+            if len(inflight) == 2:
+                inflight.pop(0).synchronize()
+            metadata, payload = _encode_bucket(bucket, publication, codec)
+        else:
+            metadata, payload = _encode_bucket(bucket)
         pack_s += time.perf_counter() - t0
         begin = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
-        begin.record()
-        _broadcast_header(
-            group,
-            device=device,
-            command=rdma_protocol.CMD_BUCKET,
-            metadata_bytes=metadata.numel(),
-            payload_bytes=payload.numel(),
-            version=version,
-        )
-        dist.broadcast(metadata, src=0, group=group)
-        dist.broadcast(payload, src=0, group=group)
-        end.record()
+        if comm is not None:
+            comm.wait_stream(torch.cuda.current_stream())
+            metadata.record_stream(comm)
+            payload.record_stream(comm)
+        with torch.cuda.stream(comm) if comm is not None else nullcontext():
+            begin.record()
+            _broadcast_header(
+                group,
+                device=device,
+                command=rdma_protocol.CMD_BUCKET,
+                metadata_bytes=metadata.numel(),
+                payload_bytes=payload.numel(),
+                version=version,
+            )
+            dist.broadcast(metadata, src=0, group=group)
+            dist.broadcast(payload, src=0, group=group)
+            end.record()
+        if comm is not None:
+            inflight.append(end)
         bcast_events.append((begin, end))
         total_bytes += payload.numel()
         total_weights += len(bucket)
@@ -183,6 +208,8 @@ def send_weight_stream(
         if bucket_bytes >= bucket_size_bytes:
             flush()
     flush()
+    if comm is not None:
+        torch.cuda.current_stream().wait_stream(comm)
     _broadcast_header(
         group, device=device, command=rdma_protocol.CMD_END, version=version
     )

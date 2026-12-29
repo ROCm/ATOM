@@ -1563,6 +1563,8 @@ class AtomActorWorker(BaseWorker):
         bucket_size_mb: int,
         fp8_quantize: bool = False,
         integrity_check: bool = False,
+        codec: str = "full",
+        acknowledged_version: int | None = None,
     ) -> dict[str, Any]:
         """Collect Megatron HF tensors on all ranks; rank zero broadcasts them.
 
@@ -1585,11 +1587,13 @@ class AtomActorWorker(BaseWorker):
                 pass
             return {"writer": False}
         return self._broadcast_weights_rdma(
-            params, version, bucket_size_mb, fp8_quantize, integrity_check
+            params, version, bucket_size_mb, fp8_quantize, integrity_check,
+            codec=codec, acknowledged_version=acknowledged_version,
         )
 
     def _broadcast_weights_rdma(
-        self, params, version, bucket_size_mb, fp8_quantize, integrity_check
+        self, params, version, bucket_size_mb, fp8_quantize, integrity_check,
+        *, codec="full", acknowledged_version=None
     ) -> dict[str, Any]:
 
         group = getattr(self, "_rdma_weight_group", None)
@@ -1636,12 +1640,26 @@ class AtomActorWorker(BaseWorker):
 
         from atomrl.engine.inference.rdma_weight_transfer import send_weight_stream
 
+        options = {}
+        publication = None
+        previous = getattr(self, "_rdma_snapshot", None)
+        self._rdma_snapshot = None
+        if codec != "full":
+            from atom.rollout.weight_codec import Publication
+
+            if previous is not None and previous.version != acknowledged_version:
+                previous = None
+            publication = Publication(version, previous)
+            options = dict(publication=publication, codec=codec)
         stats = send_weight_stream(
             group,
             params,
             bucket_size_bytes=int(bucket_size_mb) * 1024 * 1024,
             version=int(version),
+            **options,
         )
+        if publication is not None:
+            self._rdma_snapshot = publication.pending
         stats["writer"] = True
         stats["fp8_quantized"] = fp8_quantize
         logger.info("RDMA weight broadcast complete: %s", stats)
@@ -1654,6 +1672,7 @@ class AtomActorWorker(BaseWorker):
 
             dist.destroy_process_group(group)
             self._rdma_weight_group = None
+            self._rdma_snapshot = None
         return True
 
     @stage_marker(STAGE_UPDATE_WEIGHTS)

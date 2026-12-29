@@ -1462,6 +1462,19 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 f"{self.label}: cannot change weight format during a sync"
             )
 
+    def initial_weight_check(self, action: str) -> dict:
+        from atom.rollout.initial_check import InitialCheck
+
+        check = getattr(self, "_initial_check", None)
+        if action == "arm":
+            if check is not None or self._sync is not None:
+                raise RuntimeError("initial check requires a fresh idle runner")
+            check = InitialCheck(self._params_a_full_sync_rewrites())
+            self._initial_check = check
+        elif action != "status" or check is None:
+            raise ValueError("initial check must be armed first")
+        return {"rank": self.rank_name, "worker": check.worker, "state": check.state}
+
     def _open_sync(self) -> WeightSyncRecord:
         """The record of the sync this update belongs to, opened by its first.
 
@@ -1557,6 +1570,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                         f"unquantised, and ATOM requantises them"
                     )
                 sync.take(name)
+
+        check = getattr(self, "_initial_check", None)
+        if check is not None and check.state == "armed":
+            check.reset(self._params_a_full_sync_rewrites(), self._await_readers_of)
 
         updated = 0
         skipped = 0
@@ -1724,6 +1741,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 f"{self.label}: fused FP8 parameter(s) got only some of their "
                 f"shards in this sync, so none was written: {unwritten[:20]}"
             )
+        check = getattr(self, "_initial_check", None)
+        if check is not None and check.state != "passed":
+            check.verify(self._params_a_full_sync_rewrites())
         if require_full or self._weight_update_scope == "draft":
             missing = sync.missing(self._params_a_full_sync_rewrites())
             if missing:

@@ -2543,9 +2543,19 @@ class RLTrainer:
         if sleeping:
             rollout_engine.wake(tags=["weights"])
 
-        version = int(self.global_step) + 1
         cfg = self.config.weight_sync
         fp8_sync = cfg.resolve_fp8_quantize()
+        codec = getattr(cfg.rdma, "codec", "full")
+        options = {}
+        acknowledged = getattr(self, "_rdma_ack", None)
+        if codec != "full":
+            from atom.rollout.weight_codec import PROFILES
+
+            if codec not in PROFILES or not self._ray_use_atom or fp8_sync:
+                raise ValueError("delta codec requires ATOM BF16 RDMA and a known profile")
+            options = dict(codec=codec, acknowledged_version=acknowledged)
+        self._rdma_ack = None
+        version = max(int(self.global_step) + 1, (acknowledged or 0) + 1)
         started = time.perf_counter()
         recv_refs = mgr.start_receive_weights_rdma(
             version=version,
@@ -2556,6 +2566,7 @@ class RLTrainer:
         send_refs = self._actor_wg.execute_all_async(
             "send_weights_rdma",
             version=version,
+            **options,
             bucket_size_mb=int(cfg.bucket_size_mb),
             fp8_quantize=fp8_sync,
             integrity_check=(
@@ -2577,6 +2588,7 @@ class RLTrainer:
         )
         if sender is None:
             raise RuntimeError("RDMA weight sync returned no source statistics")
+        self._rdma_ack = version
         total_s = time.perf_counter() - started
         recv_rows = [
             row
@@ -3073,12 +3085,24 @@ class RLTrainer:
         )
         self._ray_rollout_mgr = None
         self._ray_vllm_engine = None
+        cfg = self.config.weight_sync
+        check_initial = getattr(cfg, "check_initial_update", False)
+        if check_initial or getattr(getattr(cfg, "rdma", None), "codec", "full") != "full":
+            if not (self._ray_use_atom and cfg.enabled and cfg.backend == "rdma"):
+                raise ValueError("initial check and delta codec require ATOM Ray RDMA")
+            if check_initial and (vcfg.enable_sleep_mode or self.global_step):
+                raise ValueError("initial check needs an awake, fresh checkpoint")
         if self._ray_use_vllm:
             self._setup_ray_vllm_rollout(model_name, vcfg)
             self._atom_engine = None
         elif self._ray_use_atom:
             self._release_actor_cached_memory()
             self._setup_ray_atom_rollout(model_name, vcfg, atom_cfg)
+            self._rdma_ack = None
+            if check_initial:
+                from atomrl.engine.inference.initial_check import verify_initial_update
+
+                verify_initial_update(self._ray_rollout_mgr, self._sync_weights_ipc)
             if self._joint_resume_refit_required:
                 self._ensure_resumed_rollout_refit()
             self._atom_engine = None

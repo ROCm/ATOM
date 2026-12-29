@@ -1277,6 +1277,8 @@ class RDMAWeightSyncConfig:
     # Where online-FP8 reload copies each received tensor while vLLM holds it
     # until its module is complete. cpu if the held modules don't fit on the GPU.
     online_staging: str = "gpu"  # gpu | cpu
+    # ATOM only. Non-full profiles retain packed BF16 snapshots on each GPU.
+    codec: str = "full"  # full | index32 | bitmap | auto | gap_delta
 
 
 @dataclass
@@ -1298,6 +1300,7 @@ class WeightSyncConfig:
         None  # trainer | inference; None uses legacy fp8_quantize
     )
     rdma: RDMAWeightSyncConfig = field(default_factory=RDMAWeightSyncConfig)
+    check_initial_update: bool = False
 
     def resolve_fp8_quantize(self) -> bool:
         """Return whether weight-sync copies are quantized on the trainer."""
