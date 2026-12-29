@@ -6,6 +6,8 @@ projection arithmetic, specializes the small projection, and fuses the
 producer's candidate gather with resolving the PAGEs of its consumers.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -19,7 +21,9 @@ from atom.model_ops.deepseek_v41.candidate_table import (
 from atom.model_ops.deepseek_v41.indexer import _block_maxima
 from atom.model_ops.indexer.layout import _MAX_FUSED_PROJECT_ROWS, NATURAL
 
+from .kernels import ix_native
 from .kernels.ix_query import project
+from .weights.fp8 import stored_preshuffled
 
 
 @triton.jit
@@ -146,7 +150,7 @@ def _producer(scores, packed, cache, step, width):
     return _select(plane, lengths, ids), CandidateBlocks(ids, table, lengths, 8)
 
 
-def _rx(q, w, units, bound, workspace):
+def _rx(q, w, units, bound, workspace, lib=None):
     from aiter.ops.opus.pa_mqa_logits_mxfp4 import (
         PREFILL,
         _mqa_logits_mxfp4_launch,
@@ -191,12 +195,67 @@ def _rx(q, w, units, bound, workspace):
         parts,
         n * parts,
     )
+    if lib is not None:
+        return ix_native.select(lib, scores, bound.context, bound.ids)[0]
     return _select(scores, bound.context, bound.ids)
+
+
+def _wq(layer, x, scale, n):
+    """Use the loader's 16x16 shuffled weight and row-major 32x32 scales."""
+    if (
+        getattr(layer, "native_a8_group_rows", None) == 32
+        and stored_preshuffled(layer)
+        and x.shape == (1, n, 1280)
+        and x.is_contiguous()
+        and x.dtype == torch.float8_e4m3fn
+        and scale is not None
+        and scale.numel() == n * 40
+        and scale.is_contiguous()
+        and scale.dtype == torch.float8_e8m0fnu
+        and layer.weight.shape == (4096, 1280)
+        and layer.weight.dtype == x.dtype
+        and layer.weight.is_contiguous()
+        and layer.weight_scale.shape == (128, 40)
+        and layer.weight_scale.dtype == scale.dtype
+        and layer.weight_scale.is_contiguous()
+        and getattr(layer, "bias", None) is None
+    ):
+        from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import (
+            bmm_mx32_kernel_name,
+            run_bmm_a8w8_mxfp8_32_gfx1250,
+        )
+
+        # A batch of one exposes M as the decode width without a copy.
+        tile = 16 if n <= 128 else 32 if n <= 192 else 64
+        cfg = bmm_mx32_kernel_name(tile, 128, 256, 1, 4, 4 if n < 96 else 3)
+        out = torch.empty((n, 1, 4096), dtype=torch.bfloat16, device=x.device)
+        run_bmm_a8w8_mxfp8_32_gfx1250(
+            x.view(n, 1, 1280),
+            layer.weight.view(1, 4096, 1280),
+            scale.view(n, 1, 40),
+            layer.weight_scale.view(1, 128, 40),
+            out,
+            cfg,
+            True,
+        )
+        return out.view(1, n, 4096)
+    return layer(x, x_scale=scale)
+
+
+def _i32(x, n, device):
+    return (
+        x is not None
+        and x.shape == (n,)
+        and x.dtype == torch.int32
+        and x.device == device
+        and x.is_contiguous()
+    )
 
 
 class HybridIndexer:
     def __init__(self, max_rows=384):
         self.max_rows = max_rows
+        self.use_native = os.getenv("ATOM_GFX1250_IX_SELECT", "1") == "1"
 
     def prepare(self, rows):
         return 0 < rows <= self.max_rows
@@ -204,13 +263,21 @@ class HybridIndexer:
     def begin_step(self, rows, cache, step, engram=None):
         self.rows = rows
         self.staged = engram
+        self.lib = ix_native.load() if self.use_native else None
+        self.pair = None
+        if (
+            rows > _MAX_FUSED_PROJECT_ROWS
+            and rows % 16 == 0
+            and self.use_native
+            and ix_native.same_reduction(rows)
+        ):
+            self.pair = ix_native.load_pair()
 
     def run(self, ix, hidden, qr, qr_scale, cache, step, rope):
         from aiter.ops.opus.pa_mqa_logits_mxfp4 import (
             mqa_logits_mxfp4,
             mqa_logits_mxfp4_config,
         )
-
         from atom.model_ops.engram.device.staging import EngramStagedRows
 
         n = self.rows
@@ -263,7 +330,7 @@ class HybridIndexer:
             ):
                 return False
             q, w = project(
-                ix.wq_b(qr, x_scale=qr_scale),
+                _wq(ix.wq_b, qr, qr_scale, n),
                 pos,
                 cs,
                 hidden,
@@ -271,11 +338,45 @@ class HybridIndexer:
                 4,
             )
         else:
-            q, w = ix.project(hidden, qr, qr_scale, cache, step, rope)
+            from atom.model_ops.deepseek_v41.paged_scoring import quantize_query_fp4
+
+            query = _wq(ix.wq_b, qr, qr_scale, n)
+            pos = cache.rope_positions(step)
+            cs = getattr(rope, "cos_sin_cache", None)
+            if (
+                self.pair is not None
+                and ix.fuse_weights_proj
+                and getattr(ix.weights_proj, "bias", None) is None
+                and cs is not None
+                and cs.ndim == 2
+                and cs.shape[1] == 64
+                and cs.is_contiguous()
+                and cs.dtype == torch.bfloat16
+                and pos.numel() == n
+                and pos.is_contiguous()
+                and pos.dtype == torch.int64
+                and query.is_contiguous()
+                and query.dtype == hidden.dtype
+                and query.shape == (1, n, 4096)
+                and query.device
+                == cs.device
+                == pos.device
+                == hidden.device
+                == ix.weights_proj.weight.device
+            ):
+                q, w = ix_native.project_pair(
+                    self.pair, hidden, ix.weights_proj.weight, query, pos, cs
+                )
+            else:
+                w = ix.weights_proj(hidden)[0]
+                q = quantize_query_fp4(
+                    query.view(n, 32, 128), rope, pos, layout=NATURAL
+                )
+        lib = self.lib
         ws = cache.workspace
         if (
             spec.candidate_source is not None
-            and n > 128
+            and (n > 128 or lib is not None)
             and ws is not None
             and ws.capacity >= n * 16384
             and spec.ratio == 1
@@ -289,25 +390,51 @@ class HybridIndexer:
                 and bound.context.shape == (n,)
                 and bound.context.dtype == torch.int32
                 and bound.ids.shape == (n, 2048)
+                and bound.ids.is_contiguous()
+                and bound.ids.dtype == torch.int32
                 and bound.rows_per_block == 8
+                and bound.ids.device
+                == bound.context.device
+                == bound.table.device
+                == w.device
             ):
-                ix._publish(_rx(q, w, units, bound, ws), None, step)
+                ix._publish(_rx(q, w, units, bound, ws, lib), None, step)
                 return True
+        producer = spec.produces_candidates and spec.ratio == 1
+        full = (
+            lib is not None
+            and spec.ratio == 2
+            and spec.candidate_source is None
+            and not spec.produces_candidates
+        )
         if (
-            spec.produces_candidates
-            and spec.ratio == 1
+            (producer or full)
             and ws is not None
             and ws.packed
-            and n <= ws.candidate_rows
+            and (full or n <= ws.candidate_rows)
         ):
-            packed = score_layout(step, 1)
+            packed = score_layout(step, spec.ratio)
             if packed is not None and tuple(packed.bands) == ((0, n),):
-                width = step.block_tables.size(1) * 128
+                if (
+                    not _i32(packed.visible, n, w.device)
+                    or not _i32(packed.offsets, n, w.device)
+                    or (
+                        producer
+                        and (
+                            not _i32(packed.block_offsets, n, w.device)
+                            or not _i32(step.batch_ids, n, w.device)
+                            or step.block_tables.device != w.device
+                        )
+                    )
+                ):
+                    ix.score(q, w, cache, step)
+                    return True
+                width = step.block_tables.size(1) * 128 // spec.ratio
                 cfg = mqa_logits_mxfp4_config(
                     w.device,
                     heads=32,
                     page_size=8,
-                    pages_per_block=16,
+                    pages_per_block=16 // spec.ratio,
                     max_rows=n,
                     max_seqs=step.cu_seqlens_q.numel() - 1,
                     max_qlen=step.max_q_len,
@@ -328,7 +455,24 @@ class HybridIndexer:
                     out=scores,
                     out_offsets=packed.offsets,
                 )
-                selected, bound = _producer(scores, packed, cache, step, width)
+                if full:
+                    selected, _ = ix_native.select(
+                        lib, scores, packed.visible, offsets=packed.offsets
+                    )
+                    ix._publish(selected, None, step)
+                    return True
+                if lib is None:
+                    selected, bound = _producer(scores, packed, cache, step, width)
+                else:
+                    ids = ix_native.blocks(lib, scores, packed, ws.packed_maxima())
+                    selected, bound = ix_native.select(
+                        lib,
+                        scores,
+                        packed.visible,
+                        ids,
+                        offsets=packed.offsets,
+                        step=step,
+                    )
                 ix._publish(selected, bound.ids, step)
                 step.candidate_blocks[spec.layer_id] = bound
                 return True
