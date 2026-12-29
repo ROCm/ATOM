@@ -94,9 +94,21 @@ def _dump_kv_transfer_params(params: dict[str, Any]) -> dict[str, Any]:
     return {key: _dump_token_ids(value) for key, value in params.items()}
 
 
+def _pack_request_ids(ids: Any) -> Any:
+    """`pack_token_ids` for a request field, refusing a negative id.
+
+    The sign is checked on the array: constraining each id of a long prompt
+    takes milliseconds of the event loop.
+    """
+    ids = pack_token_ids(ids)
+    if isinstance(ids, array.array) and np.frombuffer(ids, np.int32).min() < 0:
+        raise ValueError("a prompt token id must be non-negative")
+    return ids
+
+
 # A request's JSON token ids: validated as a list, held packed, dumped as a list.
-_PACK, _UNPACK = AfterValidator(pack_token_ids), PlainSerializer(_dump_token_ids)
-PackedPromptTokenIds = Annotated[PromptTokenIds, _PACK, _UNPACK]
+_PACK, _UNPACK = AfterValidator(_pack_request_ids), PlainSerializer(_dump_token_ids)
+PackedPromptTokenIds = Annotated[list[int], _PACK, _UNPACK]
 # `api_server._validate_kv_transfer_params` packs the ids they may echo.
 KvTransferParams = Annotated[dict[str, Any], PlainSerializer(_dump_kv_transfer_params)]
 
@@ -548,7 +560,7 @@ class CompletionRequest(BaseModel):
     # may also be an array of token ids; that form is accepted and routed to the
     # pre-tokenized path (see get_prompt_or_tokens). The nested
     # array-of-token-arrays (batch) form is not supported.
-    prompt: Annotated[str | PromptTokenIds | None, _PACK, _UNPACK] = None
+    prompt: Annotated[str | list[int] | None, _PACK, _UNPACK] = None
     temperature: float | None = DEFAULT_TEMPERATURE
     top_k: int | None = DEFAULT_TOP_K
     top_p: float | None = DEFAULT_TOP_P

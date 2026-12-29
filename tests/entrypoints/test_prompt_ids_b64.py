@@ -452,7 +452,7 @@ class TestPackedJsonIds:
     def test_ids_an_int32_cannot_hold_and_negative_ids_are_refused(
         self, model, field, ids
     ):
-        with pytest.raises(ValidationError, match=r"int32|greater than or equal to 0"):
+        with pytest.raises(ValidationError, match="int32|must be non-negative"):
             _with_ids(model, field, ids)
 
     @pytest.mark.parametrize("ids", [[1, -2], array.array("i", [1, -2])])
@@ -495,7 +495,7 @@ class TestPackedJsonIds:
         with pytest.raises(ValidationError) as refused:
             CompletionRequest.model_validate({"prompt": [[1, 2]]})
         locs = [error["loc"] for error in refused.value.errors()]
-        assert locs == [("prompt", "str"), ("prompt", "list[constrained-int]", 0)]
+        assert locs == [("prompt", "str"), ("prompt", "list[int]", 0)]
 
     def test_packed_ids_are_not_copied(self):
         ids = array.array("i", PROMPT_IDS)
