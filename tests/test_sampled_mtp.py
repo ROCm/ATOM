@@ -7,6 +7,7 @@ draft passes and q staging, around a torch stand-in of the sampled op.
 
 import logging
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -310,21 +311,36 @@ def test_no_sampled_request_takes_the_greedy_heads(m, monkeypatch, flag, temps, 
     assert (draft.greedy_heads, draft.sampled_heads) == (k, 0)
 
 
+@pytest.mark.parametrize(
+    "temp, variants", [(1.0, [" sampled1", " sampled2"]), (0.0, ["", ""])]
+)
+def test_a_steps_trace_range_names_the_pass_it_runs(m, monkeypatch, temp, variants):
+    p = make_proposer(m, monkeypatch, Draft(torch.randn(V + 1, V)), 4, k=3)
+    named = []
+    monkeypatch.setattr(
+        m.eagle, "record_function", lambda name: named.append(name) or nullcontext()
+    )
+    propose(m, monkeypatch, p, batch([temp, temp]), running_bs=4)
+    assert named == ["propose_eagle[0/3 tok=4 bs=2]"] + [
+        f"propose_eagle[{i}/3 tok=4 bs=2/4{v}]" for i, v in enumerate(variants, 1)
+    ]
+
+
 def test_the_flag_off_allocates_nothing_and_declares_one_pass(m, monkeypatch):
     draft = Draft(torch.randn(V + 1, V))
     monkeypatch.setattr(draft, "build_zero_tables", None)
     p = make_proposer(m, monkeypatch, draft, 2, flag=False, k=3)
     assert p.lossless is None and not p.metadata_buffers
-    assert p.draft_graphs == (p.step,) and p.sampled_steps == ()
+    assert p.draft_graphs == (p.step,)
     assert p.step.variant == "" and draft.markov_head is None
 
 
 def test_arming_sizes_the_store_by_the_drafts_of_a_step(m, monkeypatch):
     p = make_proposer(m, monkeypatch, Draft(torch.randn(V + 1, V)), 4, k=3)
     assert p.lossless.staging.slots.rows_per_slot == 3
-    assert p.draft_graphs == (p.step, *p.sampled_steps)
-    assert [s.variant for s in p.sampled_steps] == ["sampled1", "sampled2"]
-    for s in p.sampled_steps:
+    assert p.draft_graphs[0] is p.step
+    assert [s.variant for s in p.draft_graphs] == ["", "sampled1", "sampled2"]
+    for s in p.draft_graphs:
         for role in s.inputs:
             assert s.buffer(role, 2).data_ptr() == p.step.buffer(role, 2).data_ptr()
 
@@ -343,7 +359,8 @@ def test_under_dp_every_rank_runs_the_same_step_passes(m, monkeypatch, bs, temp)
     pass a rank runs cannot hang on its own requests."""
     draft = Draft(torch.randn(V + 1, V))
     p = make_proposer(m, monkeypatch, draft, 4, dp=8, k=3)
-    assert p.draft_graphs == p.sampled_steps and len(p.sampled_steps) == 2
+    assert [s.variant for s in p.draft_graphs] == ["sampled1", "sampled2"]
+    assert p.draft_graphs[0] is p.step
     ran, run = [], type(p.step).run
     monkeypatch.setattr(
         type(p.step),
@@ -418,6 +435,6 @@ def test_every_other_draft_keeps_its_greedy_path(m, monkeypatch, caplog):
             caplog.clear()
             with caplog.at_level(logging.WARNING, "atom"):
                 p = make_proposer(m, monkeypatch, draft, 2, k=1)
-            assert p.lossless is None and p.sampled_steps == ()
+            assert p.lossless is None and p.draft_graphs == ()
             assert f"{cls.__name__} has no sampled draft" in caplog.text
     assert sampled == SpeculativeConfig._SAMPLED_MTP_ARCHS

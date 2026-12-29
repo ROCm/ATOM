@@ -104,6 +104,7 @@ def drafter(model):
             torch_dtype=torch.bfloat16,
         ),
         speculative_config=SimpleNamespace(synthetic_acceptance_rates=None),
+        mtp_k=MTP_K,
         draft_tokens_per_seq=MTP_K,
         uses_confidence_schedule=False,
         device=torch.device("cpu"),

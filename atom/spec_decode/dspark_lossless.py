@@ -13,6 +13,8 @@ stages and reads it directly.
 """
 
 import logging
+from dataclasses import replace
+from functools import partial
 
 import torch
 from aiter.dist.parallel_state import get_tp_group
@@ -54,8 +56,10 @@ from atom.model_ops.spec_sampling.verify.ratio_verify import (
 )
 from atom.model_ops.spec_sampling.verify.verify_step import VerifyStep
 from atom.models.dspark_draft import DraftSampling
+from atom.models.sampled_mtp import SampledMTPDraft
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.deployment import first_refusal, resident_stream_refusals
+from atom.spec_decode.draft_graph import DraftGraph
 from atom.spec_decode.draft_q_slots import DraftQSlots
 from atom.spec_decode.draft_q_staging import DraftQStaging
 from atom.spec_decode.dspark_verify import require_ell_from_older_drafts
@@ -64,7 +68,7 @@ from atom.utils import CpuGpuBuffer, envs
 logger = logging.getLogger("atom")
 
 #: Persistent q slots, as a multiple of `max_num_seqs`; one slot holds one
-#: request's block of `q_rows_per_seq` q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
+#: request's block of `mtp_k` q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
 #: the headroom above the live set is what makes the expired entry usually a
 #: finished request rather than a running one.
 _Q_SLOT_OVERSUBSCRIBE = 2
@@ -76,6 +80,11 @@ _Q_SLOT_OVERSUBSCRIBE = 2
 _RACE_SLOT_OVERSUBSCRIBE = 2
 
 
+def _draft_rows_per_seq(drafter) -> int:
+    """Rows one request's q block holds: `mtp_k`, the verify's horizon."""
+    return int(drafter.mtp_k)
+
+
 def lossless_unsupported_reason(drafter) -> str | None:
     """Why this engine cannot arm the feature it was asked for, or None.
 
@@ -84,8 +93,8 @@ def lossless_unsupported_reason(drafter) -> str | None:
     """
     config = drafter.config
     if drafter.draft_tokens_per_seq != drafter.mtp_k and drafter.is_block_drafter:
-        # The store holds `draft_tokens_per_seq` q rows per slot but the verify
-        # walks `mtp_k`: a narrower draft would read into the next slot.
+        # The block fills `draft_tokens_per_seq` q rows of a slot but the verify
+        # walks `mtp_k`: a narrower draft would leave it rows of no draft.
         return (
             "needs the draft block to be as wide as the verify "
             f"(draft_tokens_per_seq={drafter.draft_tokens_per_seq}, "
@@ -263,14 +272,14 @@ class DSparkLossless:
         op the block calls depends on the head the draft shares with its
         target, bound at load."""
         max_bs = drafter.config.max_num_seqs
-        q_rows_per_seq = self.q_rows_per_seq(drafter)
+        rows_per_slot = _draft_rows_per_seq(drafter)
         vocab_size = int(drafter.model.vocab_size)
         device = drafter.device
         q_slots = _Q_SLOT_OVERSUBSCRIBE * max_bs
         # One q row block per live request, not per batch slot: the verify
         # reads it a step later, after the batch may have been reordered.
         self.q_store = SparseQStore.allocate(
-            q_slots * q_rows_per_seq, num_q_candidates_for(vocab_size), device
+            q_slots * rows_per_slot, num_q_candidates_for(vocab_size), device
         )
         # Members of the runner's `sampling` publication, uploaded by the H2D
         # `prepare_sample` issues; its `begin()` waits out the previous upload.
@@ -303,24 +312,18 @@ class DSparkLossless:
         self.race_work = None
         self.race_verify = None
         self.staging = DraftQStaging(
-            DraftQSlots(q_slots, q_rows_per_seq),
+            DraftQSlots(q_slots, rows_per_slot),
             seed=self.seed.np,
             q_row_base=self.q_row_base.np,
             verify_q_row_base=self.verify_q_row_base.np,
         )
-
-    @staticmethod
-    def q_rows_per_seq(drafter) -> int:
-        """The q rows a sequence's drafts of one step take: a block drafter's
-        one pass drafts them all."""
-        return drafter.draft_tokens_per_seq
 
     def _arm_race(self, drafter, vocab_size: int, shard) -> None:
         """The race draft's work and slot map and its verify's work, this
         rank's vocab shard; the verify's peer buffer opened over the TP group
         (collective)."""
         max_bs = drafter.config.max_num_seqs
-        steps = drafter.draft_tokens_per_seq
+        steps = _draft_rows_per_seq(drafter)
         vocab_shard_size = vocab_size // shard.tp_size
         race_rows = race_max_rows()
         race_slots = _RACE_SLOT_OVERSUBSCRIBE * race_rows
@@ -462,13 +465,13 @@ class DSparkLossless:
         )
         if drafter.runner.rank == 0:
             num_draft_tokens, num_q_candidates = self.q_store.ids.shape
-            q_rows_per_seq = self.q_rows_per_seq(drafter)
+            rows_per_slot = _draft_rows_per_seq(drafter)
             logger.info(
                 "Lossless speculative sampling armed: draft q store %d slots x "
                 "[%d, top %d of %d] (%.1f MiB) + %.1f MiB draft work buffers "
                 "(%s)",
-                num_draft_tokens // q_rows_per_seq,
-                q_rows_per_seq,
+                num_draft_tokens // rows_per_slot,
+                rows_per_slot,
                 num_q_candidates,
                 vocab_size,
                 self.q_store.nbytes() / 2**20,
@@ -564,8 +567,84 @@ class DSparkLossless:
 
 
 class SerialDraftLossless(DSparkLossless):
-    """`DSparkLossless` for a drafter that runs a pass a draft (`EagleProposer`)."""
+    """`DSparkLossless` for a drafter that runs a pass a draft (`EagleProposer`)
+    of a `SampledMTPDraft`: also the draft steps' sampled passes and heads."""
 
-    @staticmethod
-    def q_rows_per_seq(drafter) -> int:
-        return drafter.mtp_k
+    @classmethod
+    def arm(cls, drafter) -> "SerialDraftLossless | None":
+        """`DSparkLossless.arm`. A draft model without a sampled head keeps its
+        greedy drafts under forced acceptance too: its requests are admitted
+        greedy (`SpeculativeConfig.synthetic_forces_greedy`)."""
+        if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
+            return None
+        model = drafter.model
+        if not isinstance(model, SampledMTPDraft):
+            logger.warning(
+                "ATOM_SPEC_LOSSLESS_SAMPLING is set but %s has no sampled draft. "
+                "Keeping greedy proposal with exact-match acceptance.",
+                type(model).__name__,
+            )
+            return None
+        model.build_zero_tables(drafter.config.max_num_seqs, drafter.device)
+        lossless = super().arm(drafter)
+        if lossless is None:  # refused, its reason logged
+            model.drop_zero_tables()
+        return lossless
+
+    def __init__(self, drafter):
+        super().__init__(drafter)
+        self._model = drafter.model
+        self._logits_dtype = drafter.config.torch_dtype
+        # Under DP no step takes the greedy head: whether a request samples is
+        # this rank's own fact, while the greedy head may exchange vocab shards
+        # with the DP peers. The sampled head exchanges none, and drafts the
+        # argmax for a request without a q.
+        self._always_samples = drafter.config.parallel_config.data_parallel_size > 1
+        self._sampled_passes: tuple[DraftGraph, ...] = ()
+
+    def step_passes(self, greedy: DraftGraph) -> tuple[DraftGraph, ...]:
+        """The passes to declare for draft steps 1+ in place of ``greedy``, the
+        first the one whose buffers all stage into: ``greedy`` unless no step
+        takes it, and a sampled one a step, as a recording bakes which q row it
+        writes and its noise offset."""
+        owner = None if self._always_samples else greedy
+        self._sampled_passes = ()
+        for i in range(1, self.staging.slots.rows_per_slot):
+            sampled = replace(
+                greedy,
+                epilogue=partial(self._sampled_head, i),
+                variant=f"sampled{i}",
+                buffers_of=owner,
+            )
+            owner = owner or sampled
+            self._sampled_passes += (sampled,)
+        if self._always_samples:
+            return self._sampled_passes
+        return (greedy, *self._sampled_passes)
+
+    def _sampled_head(
+        self, position, fwd_out, running_bs, *, input_ids, hidden_states, **_
+    ):
+        """`EagleProposer._step_head`, its ids sampled from draft
+        ``position``'s q."""
+        hidden_states.copy_(fwd_out[:running_bs])
+        self._model.sample_draft_ids(hidden_states, position, out=input_ids)
+        return hidden_states, input_ids
+
+    def step_choice(self, i: int):
+        """`EagleProposer._step_choice` of the staged propose, or None where it
+        drafts greedily: no request samples a q. One answer for all its steps."""
+        if not (self._always_samples or self.staging.samples_q):
+            return None
+        sampled_pass = (
+            self._sampled_passes[i - 1] if i and self._sampled_passes else None
+        )
+        return sampled_pass, partial(self._model.sample_draft_ids, position=i)
+
+    def warmup_heads(self, capture_sizes) -> None:
+        """Build the sampler's kernels where no declared pass's warmup did: one
+        draft a step declares none."""
+        if self._sampled_passes:
+            return
+        for bs in sorted(capture_sizes):
+            self._model.warmup_sampler(bs, self._logits_dtype)
