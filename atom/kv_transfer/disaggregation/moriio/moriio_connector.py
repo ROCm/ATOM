@@ -2497,8 +2497,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 getattr(seq, "state_slot", -1),
             )
             if self._push_keeps_prefix:
-                keeps = self._same_page_geometry(params)
-                if not keeps:
+                if not self._same_page_geometry(params):
                     logger.warning(
                         "req %s: producer block_size=%r dcp_size=%r, consumer "
                         "%d/%d; receiving every block",
@@ -2508,8 +2507,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                         self.block_size,
                         self.dcp_size,
                     )
+                # Admission lowered the hit to what the receive keeps
+                # (`pd_receive_block_offset`).
                 params["num_computed_blocks"] = (
-                    seq.num_cached_tokens // self.hash_block_size if keeps else 0
+                    seq.num_cached_tokens // self.hash_block_size
                 )
             params["do_remote_prefill"] = False
             logger.debug(
