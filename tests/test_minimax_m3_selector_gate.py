@@ -7,7 +7,10 @@ row is dispatched to -- plain Python, so it runs in the CPU suite against the
 aiter/triton stand-ins (tests/compile_only/test_minimax_m3_index_topk.py and
 tests/gpu/test_minimax_m3_index_topk.py need triton)."""
 
+from types import SimpleNamespace
+
 import pytest
+import torch
 from aiter_stub import atom_without_aiter
 
 
@@ -277,3 +280,113 @@ class TestHeadCountRouting:
         assert self._wins(m, m._AITER_MIN_WIDTH, 4095, 4, emit=False)
         assert not self._wins(m, 2047, 4095, 4, emit=True)
         assert self._wins(m, 2048, 4095, 4, emit=True)
+
+
+class TestOneWaveSelector:
+    """ATOM_MINIMAX_M3_FLY_BLOCK_TOPK: which calls the one-wave-a-row selector takes, and
+    whose choice it keeps where equal scores meet at the 16th place. It and the
+    selectors it stands in for are stand-ins here; the tensors are the CPU's."""
+
+    HEADS, QUERIES, BLOCKS = 4, 6, 40
+
+    @pytest.fixture
+    def fly(self, m, monkeypatch):
+        """The selector, switched on: records its calls."""
+        calls = []
+
+        def select(*args, by_chunk=False):
+            calls.append((args, by_chunk))
+            return True
+
+        selector = SimpleNamespace(
+            MIN_ROWS=self.HEADS * self.QUERIES,
+            BlockTable=lambda *args, **kw: "table",
+            writes_table=lambda table, rows, width: True,
+            block_topk=select,
+            calls=calls,
+        )
+        monkeypatch.setattr(m, "_fly_block_topk", lambda topk: selector)
+        monkeypatch.setattr(m, "get_gfx_runtime", lambda: "gfx1250")
+        monkeypatch.setattr(m, "_compute_units", lambda device_index: 256)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        return selector
+
+    def _launch(
+        self,
+        m,
+        monkeypatch,
+        *,
+        wins=True,
+        serves=True,
+        queries=QUERIES,
+        decode=0,
+        pages=1,
+    ):
+        """One `_launch_select`: how often aiter's per-row selector and the table's own
+        launch ran."""
+        ran = {"aiter": 0, "table": 0}
+
+        def count(what, result):
+            def launch(*args, **kw):
+                ran[what] += 1
+                return result
+
+            return launch
+
+        monkeypatch.setattr(m, "_aiter_selector_wins", lambda *args, **kw: wins)
+        monkeypatch.setattr(m, "_aiter_serves", lambda *args: serves)
+        monkeypatch.setattr(m, "_select_with_aiter", count("aiter", True))
+        monkeypatch.setattr(m, "_launch_sparse_block_table_emit", count("table", None))
+        m._launch_select(
+            torch.zeros(self.HEADS, queries, self.BLOCKS),
+            torch.zeros(self.HEADS, queries, 16, dtype=torch.int32),
+            torch.tensor([0, queries]),
+            torch.tensor([0]),
+            1,
+            16,
+            0,
+            1,
+            torch.zeros(1, self.BLOCKS, dtype=torch.int32),
+            (None, None, self.BLOCKS, 16),
+            self.HEADS,
+            rows_per_req=queries,
+            decode_max_q=decode,
+            block_size_k=128,
+            num_warps=1,
+            emit=True,
+            block_page_stride=1,
+            n_valid_column_per_row=torch.zeros(self.HEADS * queries, dtype=torch.int32),
+            pages_per_block=pages,
+        )
+        return ran
+
+    @pytest.mark.parametrize(
+        "wins, serves, by_chunk",
+        [
+            (True, True, True),  # in place of aiter's per-row selector
+            (False, True, False),  # of the Triton selector: the later block
+            (True, False, False),  # aiter declines: the Triton selector again
+        ],
+    )
+    def test_keeps_the_choice_of_the_selector_it_replaces(
+        self, m, monkeypatch, fly, wins, serves, by_chunk
+    ):
+        ran = self._launch(m, monkeypatch, wins=wins, serves=serves)
+        assert ran == {"aiter": 0, "table": 0}
+        ((args, chunks),) = fly.calls
+        assert chunks is by_chunk
+        scores, lens, ids, init, local, table = args
+        assert scores.shape == (24, 40) and ids.shape == (24, 16) and len(lens) == 24
+        assert (init, local, table) == (0, 1, "table")
+
+    def test_a_table_of_several_pages_a_block_is_a_launch_behind_it(
+        self, m, monkeypatch, fly
+    ):
+        assert self._launch(m, monkeypatch, pages=8) == {"aiter": 0, "table": 1}
+        ((args, _),) = fly.calls
+        assert args[-1] is None
+
+    def test_a_short_prefill_and_a_decode_keep_aiters(self, m, monkeypatch, fly):
+        assert self._launch(m, monkeypatch, queries=self.QUERIES - 1)["aiter"] == 1
+        assert self._launch(m, monkeypatch, decode=1)["aiter"] == 1
+        assert not fly.calls

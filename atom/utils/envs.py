@@ -1608,6 +1608,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TP-partial, all-reduced by the next layer's fused AR + RMSNorm, instead
     # of the MegaMoE kernel. "0": MegaMoE on every step.
     "ATOM_M3_TP_SMALL_MOE": lambda: os.getenv("ATOM_M3_TP_SMALL_MOE", "1") == "1",
+    # MiniMax-M3's prefill block selection on gfx1250, from 16384 selector rows
+    # (queries x index heads): one wave a row selects its 16 blocks and, at one KV
+    # page a block, writes its row of the block table (mono/gfx1250/block_topk.py),
+    # where aiter's topk_per_row_small_k or the Triton selector and the table's own
+    # launch ran. The same blocks in the same order, equal scores included.
+    "ATOM_MINIMAX_M3_FLY_BLOCK_TOPK": lambda: _flag_env(
+        "ATOM_MINIMAX_M3_FLY_BLOCK_TOPK"
+    ),
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
