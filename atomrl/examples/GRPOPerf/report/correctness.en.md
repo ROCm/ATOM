@@ -32,7 +32,7 @@ $$
 **Reading the number.**
 
 - 1.0 means exact agreement. For small differences $\exp|\Delta| \approx 1 + |\Delta|$, so 1.02 means the sampled tokens' probabilities differ by about 2% on average.
-- The largest terms dominate the mean. A Qwen3-8B step has about 6.7 million response tokens (Table 1: 2,048 responses × 3,250 tokens on average); one token at $|\Delta| = 20$ adds about 73 to the step's value, one at $|\Delta| = 28$ about 217,000. This is how a single step reaches tens or $10^9$: the generation side gives a token a log-probability near 0 that training puts near −20.
+- The largest terms dominate the mean. A Qwen3-8B step has about 6.7 million response tokens (Table 1: 2,048 responses × 3,250 tokens on average); one token at $|\Delta| = 20$ adds about 73 to the step's value, one at $|\Delta| = 28$ about 217,000. This is how a single step reaches tens or $10^9$: the generation side gives a token a log-probability near 0 that training puts near −20 (tens) or near −36 ($10^9$).
 
 ## 3. The gate, and which runs count
 

@@ -108,6 +108,39 @@ def test_a_te_without_a_grouped_linear_is_left_alone_with_a_warning(
     assert gq.ENV in caplog.text
 
 
+@pytest.mark.parametrize("gone", ["tex", "split_quantize"])
+def test_a_te_without_split_quantize_is_left_alone_with_a_warning(
+    grouped_linear, monkeypatch, caplog, gone
+):
+    monkeypatch.setenv(gq.ENV, "1")
+    owner = grouped_linear if gone == "tex" else grouped_linear.tex
+    delattr(owner, gone)
+    before = dict(vars(grouped_linear))
+
+    assert gq.install() is False
+
+    assert vars(grouped_linear) == before
+    (record,) = caplog.records
+    assert record.levelname == "WARNING" and gq.ENV in record.getMessage()
+
+
+def test_a_call_with_a_positional_option_goes_to_te_with_it(
+    grouped_linear, monkeypatch
+):
+    """Quantizers the fused path covers, so nothing but the option sends it to TE."""
+    monkeypatch.setenv(gq.ENV, "1")
+    given = []
+    grouped_linear.tex.split_quantize = lambda *a, **kw: given.append((a, kw)) or "TE"
+    gq.install()
+    monkeypatch.setattr(gq._Fused, "__call__", lambda self, *a: "fused")
+    x, ours = _tensor(), [_Quantizer(), _Quantizer()]
+    split_quantize = grouped_linear.tex.split_quantize
+
+    assert split_quantize(x, [2, 4], ours) == "fused"
+    assert split_quantize(x, [2, 4], ours, True) == "TE"
+    assert given == [((x, [2, 4], ours, True), {})]
+
+
 def test_a_missing_triton_is_reported(grouped_linear, monkeypatch, caplog):
     monkeypatch.setattr(gq, "triton", None)
     monkeypatch.delenv(gq.ENV, raising=False)

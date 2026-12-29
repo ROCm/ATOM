@@ -51,11 +51,12 @@ def test_triton_rmsnorm_runs_backward_only_and_is_tuned_per_width(te, monkeypatc
     monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
     monkeypatch.setenv(_BACKWARD_ONLY, "1")
     assert rn.install() is True
-    assert rn.install() is True  # one wrapper, not two
+    choose = te.common._get_normalization_func
+    assert rn.install() is True
+    assert te.common._get_normalization_func is choose  # one wrapper, not two
 
     # Keyed on n_rows, every new micro-batch token count re-ran the config sweep.
     assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_cols"]] * 2
-    choose = te.common._get_normalization_func
     assert choose("RMSNorm", True) == "te rmsnorm fwd"
     assert choose("RMSNorm", False) == "triton RMSNorm bwd"
     assert choose("LayerNorm", True) == "triton LayerNorm fwd"

@@ -465,12 +465,15 @@ def install() -> bool:
         from transformer_engine.pytorch.module import grouped_linear
 
         te = _TE()
+        tex = grouped_linear.tex
+        if not hasattr(tex, "split_quantize"):
+            raise AttributeError("GroupedLinear's tex has no split_quantize")
     except (ImportError, AttributeError) as e:
         logger.warning("%s=1 but TE has no usable grouped quantize path: %s", ENV, e)
         return False
-    if getattr(grouped_linear.tex, _PATCHED_FLAG, False):
+    if getattr(tex, _PATCHED_FLAG, False):
         return True
-    grouped_linear.tex = _TexProxy(grouped_linear.tex, _Fused(te))
+    grouped_linear.tex = _TexProxy(tex, _Fused(te))
     logger.info(
         "GroupedLinear FP8 current-scaling quantize: fused across splits where the "
         "kernels cover the call (%s=1)",
