@@ -108,6 +108,9 @@ class BatchStep:
     # A8W4 separates CSA/SWA even when the same step also uses the BF16
     # adapter (for example, an ASM query shape outside its supported range).
     a8w4_indptrs: dict[int, tuple] = field(default_factory=dict)
+    # A recorded prefill bucket whose MLA is captured: its CSR lists and indptrs
+    # live at fixed addresses.
+    prefill_mla_graph: bool = False
     # ratio -> [width] int32: compressed rows each query row may see. Worked
     # out on the host, where `positions` is staged and where RoPE takes its
     # own, so this adds no second source of truth.

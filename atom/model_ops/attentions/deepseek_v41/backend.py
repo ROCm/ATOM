@@ -141,6 +141,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     # the step staged before the previous verify's status, until it is taken
     # (`take_spec_status`)
     _unsettled: _Unsettled | None = None
+    _prefill_mla_graph = False
 
     # Reuse V4's publisher and staging contract, including fixed addresses and
     # running_bs padding. Only pool-slot -> physical-row geometry differs.
@@ -269,6 +270,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         self._bounded_producer_end = (
             late_layer_start(self.config) - 1 if self._bounded_producer_buckets else 0
+        )
+        # The captured MLA reads fixed CSR lists. DP attention keeps its MLA
+        # eager: an idle rank has no scorer result to publish.
+        self._prefill_mla_graph = bool(
+            self._bounded_producer_end
+            and config.parallel_config.data_parallel_size == 1
         )
         if self._bounded_producer_end:
             model_runner.forward_vars.update(
@@ -1000,6 +1007,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             ),
         )
         step.prefill_window_fusion = self._prefill_window_fusion and is_prefill
+        if bounded_end:
+            step.prefill_mla_graph = self._prefill_mla_graph
         step.request_resumes = resumes
         if not step.decode:
             step.query_tile = _prefill_query_tile(running_bs)
@@ -1775,7 +1784,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                     if isinstance(layer, Attention) and (
                         layer.spec.layer_id < self._bounded_producer_end
                     ):
-                        layer.bind_prefill_graph_preparation(restore)
+                        layer.bind_prefill_graph_preparation(
+                            restore, mla=self._prefill_mla_graph
+                        )
             yield
 
     def build_for_token_graph_capture(self, tokens):

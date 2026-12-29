@@ -53,9 +53,10 @@ def test_native_prefill_capture_policy(
     monkeypatch, dtype, dpa, decoder_replay, exclusion, fusion, bounded_end
 ):
     """Decoder bounded replay on records the preparation of the layers before
-    the last KV source (never their MLA); off, nothing is captured and prefill
-    stays eager with the window fusion alone. Under DPA with several ranks the
-    capture also needs decode ranks to yield to a group prefill."""
+    the last KV source, and their MLA unless several DP-attention ranks share
+    the step; off, nothing is captured and prefill stays eager with the window
+    fusion alone. Under DPA with several ranks the capture also needs decode
+    ranks to yield to a group prefill."""
     import json
     from contextlib import nullcontext
     from pathlib import Path
@@ -76,6 +77,7 @@ def test_native_prefill_capture_policy(
     tail = Attention.__new__(Attention)
     torch.nn.Module.__init__(tail)
     tail.spec = SimpleNamespace(layer_id=20)
+    tail._attend_eager_probe = tail._attend
     runner = SimpleNamespace(
         model=torch.nn.ModuleList([layer, tail]),
         block_size=256,
@@ -136,7 +138,9 @@ def test_native_prefill_capture_policy(
     assert builder._prefill_window_fusion is fusion
     assert builder._bounded_producer_end == bounded_end
     assert builder._bounded_producer_buckets == ({16} if bounded_end else set())
-    # Nothing but a recording changes how a layer runs: MLA is never captured.
+    mla = bool(bounded_end) and not dpa
+    assert builder._prefill_mla_graph is mla
+    # Nothing but a recording changes how a layer runs.
     assert layer._prepare_fused_attention_body == layer._prepare_fused_attention_live
     if bounded_end:
         original = layer._prepare_attention
@@ -154,10 +158,19 @@ def test_native_prefill_capture_policy(
                     tail._prepare_fused_attention_body
                     == tail._prepare_fused_attention_live
                 )
+                # Only a TP recording captures the MLA, and its CSR publication
+                # rides the selection region.
+                assert (layer._attend == layer._attend_captured) is mla
+                assert (layer._fork_select == layer._fork_select_captured) is mla
+                assert tail._attend == tail._attend_eager_probe
                 if fail:
                     raise RuntimeError("recording failed")
             assert layer._prepare_attention == original
-            assert "_prepare_fused_attention_body" not in vars(layer)
+            assert not {
+                "_prepare_fused_attention_body",
+                "_attend",
+                "_fork_select",
+            } & set(vars(layer))
         assert builder.query_metadata_bs(1, 16, is_prefill=True) == 2
         assert builder.query_metadata_bs(1, 15, is_prefill=True) == 1
         assert builder.query_metadata_bs(1, 16, is_prefill=False) == 1
@@ -397,3 +410,124 @@ def test_bounded_producer_keeps_decoder_request_bucket():
         pointers = now
         tail = step.decoder.tail
         assert tail.cu_seqlens_q.numel() == n + 1
+
+
+def _captured_owner(monkeypatch, kernel_calls, live_calls, *, fill):
+    from atom.models.deepseek_v41 import attention as module
+
+    fell_back = []
+    monkeypatch.setattr(
+        module.Attention,
+        "_attend",
+        lambda self, *a, **kw: fell_back.append(kw) or "eager",
+    )
+    monkeypatch.setattr(
+        module,
+        "fused_sparse_attn_v41_paged_2src",
+        lambda *a, **kw: kernel_calls.append((a, kw)),
+    )
+    monkeypatch.setattr(
+        module,
+        "sparse_attn_v41_paged_2src",
+        lambda *a, **kw: kernel_calls.append((a, kw)) or "attended",
+    )
+    owner = SimpleNamespace(
+        spec=SimpleNamespace(kv_owner=0, layer_id=3),
+        attn_sink="sink",
+        softmax_scale=0.5,
+        _prefill_indices_live=lambda *a, **kw: live_calls.append((a, kw)),
+    )
+    buffers = ("prefix", "prefix_ptr", "extend", "extend_ptr")
+    cache = SimpleNamespace(
+        packed=False,
+        kv_fp8=True,
+        prefill_graph_buffers=lambda spec, step, a8w4=False: (buffers, fill),
+        main_view=lambda owner: "pool",
+        rope_positions=lambda step: "positions",
+    )
+    return module.Attention._attend_captured, owner, cache, fell_back
+
+
+@pytest.mark.parametrize(
+    "decode,window,query_fp8,fused",
+    [
+        (True, None, ("q",), False),
+        (False, "window", ("q",), False),
+        (False, None, None, False),
+    ],
+    ids=["decode", "window-owed", "bf16-query"],
+)
+def test_captured_attend_leaves_other_prefills_eager(
+    monkeypatch, decode, window, query_fp8, fused
+):
+    """A decode, a prefill still owing a window commit, and one whose query is
+    not MXFP8 keep the eager MLA: nothing is published or launched."""
+    kernels, live = [], []
+    attend, owner, cache, fell_back = _captured_owner(
+        monkeypatch, kernels, live, fill=True
+    )
+    step = SimpleNamespace(decode=decode, attention_inputs=None)
+    prepared = (False, query_fp8, "kv", window)
+    assert attend(owner, SimpleNamespace(), cache, step, None, prepared) == "eager"
+    assert len(fell_back) == 1 and not kernels and not live
+
+
+@pytest.mark.parametrize("fill", [True, False])
+def test_captured_attend_publishes_once_and_reads_fixed_lists(monkeypatch, fill):
+    """The captured MLA reads the graph's fixed CSR buffers; its own region
+    publishes them only when the selection region did not already."""
+    kernels, live = [], []
+    attend, owner, cache, fell_back = _captured_owner(
+        monkeypatch, kernels, live, fill=fill
+    )
+
+    class Query:
+        def flatten(self, *_):
+            return "flat"
+
+    step = SimpleNamespace(decode=False, attention_inputs=(False, None, "kv", None))
+    result = attend(
+        owner, Query(), cache, step, None, rope="rope", fused=True,
+        out="out", out_scale=SimpleNamespace(view=lambda dtype: "scale"),
+    )  # fmt: skip
+    assert result is None and not fell_back
+    assert len(live) == (1 if fill else 0)
+    ((args, kwargs),) = kernels
+    assert args[:3] == ("flat", "pool", "prefix") and args[3] == "prefix_ptr"
+    assert args[4:7] == ("kv", "extend", "extend_ptr")
+    assert kwargs["positions"] == "positions" and kwargs["out"] == "out"
+
+
+@pytest.mark.parametrize(
+    "packed,owns,decode,fill,published",
+    [
+        (False, True, False, True, True),
+        (False, True, False, False, False),
+        (True, True, False, True, False),
+        (False, False, False, True, False),
+        (False, True, True, True, False),
+    ],
+    ids=["owner", "already-filled", "a8w4", "shared-group", "decode"],
+)
+def test_captured_select_publishes_csr_only_for_the_owning_layer(
+    packed, owns, decode, fill, published
+):
+    """The selection region carries a layer's CSR publication when it owns the
+    selection of an FP8 prefill; every other layer publishes ahead of its MLA."""
+    from atom.models.deepseek_v41.attention import Attention
+
+    selected = []
+    owner = SimpleNamespace(
+        indexer=object(),
+        spec=SimpleNamespace(layer_id=3, topk_owner=3 if owns else 2),
+        _select=lambda *args: selected.append(args[-1]),
+    )
+    buffers = ("prefix", "prefix_ptr", "extend", "extend_ptr")
+    cache = SimpleNamespace(
+        packed=packed, prefill_graph_buffers=lambda spec, step: (buffers, fill)
+    )
+    step = SimpleNamespace(decode=decode)
+    Attention._fork_select_captured(
+        owner, "h", "qr", "qs", cache, step, "rope", compressed=False
+    )
+    assert selected == [("prefix", "extend") if published else None]

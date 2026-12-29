@@ -625,19 +625,57 @@ class Attention(nn.Module):
             self._select(hidden, qr, qr_scale, cache, step, rope, compressed)
 
     @eager_region(stream=lambda self: self.index_stream, live=_live_step)
-    def _select(self, hidden, qr, qr_scale, cache, step, rope, compressed: bool):
-        """The indexer as a TR-graph break: its bands follow the context."""
+    def _select(
+        self, hidden, qr, qr_scale, cache, step, rope, compressed: bool, publish=None
+    ):
+        """The indexer as a TR-graph break: its bands follow the context.
+
+        `publish`: a captured MLA's CSR buffers, filled here, right behind the
+        selection, so the layer needs no region of its own for them."""
         if not step.requests:  # a dummy prefill on a token graph
+            if publish is not None:
+                cache.indptrs(step)  # zero indptrs: the captured MLA reads nothing
             return
         if step.indexer is not None:  # the standalone indexer serves the step
             if compressed:
                 torch.cuda.current_stream().wait_stream(self.compress_stream)
             if step.indexer.run(self.indexer, hidden, qr, qr_scale, cache, step, rope):
+                self._publish_indices(publish, cache, step)
                 return
         projected = self.indexer.project(hidden, qr, qr_scale, cache, step, rope)
         if compressed:
             torch.cuda.current_stream().wait_stream(self.compress_stream)
         self.indexer.score(*projected, cache, step)
+        self._publish_indices(publish, cache, step)
+
+    def _publish_indices(self, publish, cache, step):
+        if publish is None:
+            return
+        first = (
+            self.spec.index_group_start
+            if self.spec.index_group_size > 1
+            else self.spec.layer_id
+        )
+        cache._index_group(self.spec, step, first, 1, out=publish)
+
+    def _fork_select_captured(
+        self, hidden, qr, qr_scale, cache, step, rope, *, compressed
+    ):
+        """`_fork_select` of a recorded prefill bucket whose MLA is captured:
+        a layer that owns its selection publishes the CSR lists in the same
+        region. Others (shared groups, A8W4) publish ahead of their MLA."""
+        if self.indexer is None:
+            return
+        publish = None
+        if (
+            not cache.packed
+            and self.spec.topk_owner == self.spec.layer_id
+            and not step.decode
+        ):
+            buffers, fill = cache.prefill_graph_buffers(self.spec, step)
+            if fill:
+                publish = (buffers[0], buffers[2])
+        self._select(hidden, qr, qr_scale, cache, step, rope, compressed, publish)
 
     def forward(
         self, hidden, hidden_scale, cache, step, rope, queries=None, *, hidden_fp8=None
@@ -780,12 +818,15 @@ class Attention(nn.Module):
         self._stage_attention_inputs(cache, step, inputs)
         return None
 
-    def bind_prefill_graph_preparation(self, restore):
-        """Record this layer's captured preparation while `restore` is open."""
+    def bind_prefill_graph_preparation(self, restore, mla=False):
+        """Record this layer's captured preparation (and MLA) while `restore` is open."""
         methods = {
             "_prepare_fused_attention_body": self._prepare_fused_attention_rows,
             "_prepare_attention": self._prepare_bounded_attention,
         }
+        if mla:
+            methods["_attend"] = self._attend_captured
+            methods["_fork_select"] = self._fork_select_captured
         for name, method in methods.items():
             restore.callback(delattr, self, name)
             setattr(self, name, method)
@@ -856,6 +897,94 @@ class Attention(nn.Module):
             out=out,
             out_scale=out_scale,
         )
+
+    @eager_region(live=_live_step)
+    def _prefill_indices_live(self, prefix, extend, cache, step, *, a8w4):
+        """Publish this layer's live CSR lists into the graph's fixed buffers."""
+        if not step.requests:
+            cache.indptrs(step, a8w4=a8w4)  # zero indptrs: nothing to read
+            return
+        first = (
+            self.spec.index_group_start
+            if self.spec.index_group_size > 1
+            else self.spec.layer_id
+        )
+        cache._index_group(self.spec, step, first, 1, a8w4=a8w4, out=(prefix, extend))
+
+    def _attend_captured(
+        self,
+        query,
+        cache,
+        step,
+        queries,
+        prepared=None,
+        *,
+        rope=None,
+        fused=False,
+        out=None,
+        out_scale=None,
+    ):
+        """`_attend` for a recorded prefill bucket: the MLA kernel is captured
+        and reads CSR lists the live region above publishes. Bound only while
+        recording, below the last KV source, where no bounded query rows exist.
+        Prefills that still owe a window commit, or whose query is not MXFP8,
+        keep the eager MLA."""
+        inputs = prepared if prepared is not None else step.attention_inputs
+        if (
+            step.decode
+            or inputs is None
+            or inputs[3] is not None
+            or not (fused or inputs[1] is not None)
+        ):
+            return Attention._attend(
+                self,
+                query,
+                cache,
+                step,
+                queries,
+                prepared,
+                rope=rope,
+                fused=fused,
+                out=out,
+                out_scale=out_scale,
+            )
+        a8w4, query_fp8, kv, _ = inputs
+        buffers, fill = cache.prefill_graph_buffers(self.spec, step, a8w4=a8w4)
+        prefix, prefix_indptr, second, second_indptr = buffers
+        if fill:
+            self._prefill_indices_live(prefix, second, cache, step, a8w4=a8w4)
+        flat_query = query.flatten(0, 1)
+        pool = cache.main_view(self.spec.kv_owner)
+        if cache.packed and not a8w4:
+            pool = (pool, cache.ring_view(self.spec.layer_id))
+        if fused:
+            attend = fused_a8w4_attention if a8w4 else fused_sparse_attn_v41_paged_2src
+            attending = flat_query
+            kwargs = {
+                "rope": rope,
+                "positions": cache.rope_positions(step),
+                "out": out,
+                "out_scale": out_scale.view(torch.float8_e8m0fnu),
+            }
+        else:
+            attend = sparse_attn_v41_paged_2src
+            attending = tuple(part.flatten(0, 1) for part in query_fp8)
+            kwargs = {"out": flat_query}
+            if a8w4:
+                kwargs["pool_scale_dtype"] = torch.float8_e4m3fn
+        output = attend(
+            attending,
+            pool,
+            prefix,
+            prefix_indptr,
+            kv if cache.kv_fp8 or a8w4 else kv.flatten(0, -2),
+            second,
+            second_indptr,
+            self.attn_sink,
+            self.softmax_scale,
+            **kwargs,
+        )
+        return None if fused else output
 
     @eager_region(live=_live_rows)
     def _attend(
