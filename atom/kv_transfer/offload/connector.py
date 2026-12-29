@@ -243,6 +243,15 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
     def cancel_preadmission(self, seq) -> None:
         self._impl.cancel_preadmission(seq)
 
+    def num_concurrent_loads(self) -> int:
+        return self._impl.num_concurrent_loads()
+
+    def num_requests_loading(self) -> int:
+        return self._impl.num_requests_loading()
+
+    def will_load(self, seq, num_hbm_tokens, joint) -> bool:
+        return self._impl.will_load(seq, num_hbm_tokens, joint)
+
     def close(self) -> None:
         """Close the impl's lookup threads at scheduler teardown (the Mooncake
         Store's)."""

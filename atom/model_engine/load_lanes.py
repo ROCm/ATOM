@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""A bound on the requests admitted with an offload tier load still to land.
+
+A tier runs a fixed number of loads at once on each worker, its load threads.
+A load admitted past them waits in the workers' queue, and its request already
+holds the destination blocks: they evict cached prefixes, and the load lands no
+sooner. With ATOM_MAX_PARKED_LOADS a request takes one of a bounded number of
+lanes when it is admitted with a load and gives it back when the load is done on
+every pipeline stage. One that needs a lane while all are held is set aside: it
+keeps its place in `waiting` and holds nothing, the requests behind it are still
+admitted, and the next lane goes to the first one set aside.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+from atom.utils import envs
+
+if TYPE_CHECKING:
+    from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
+    from atom.model_engine.block_manager import AdmissionProbe, BlockManager
+    from atom.model_engine.sequence import Sequence
+
+logger = logging.getLogger("atom")
+
+
+class LoadLanes:
+    """The lanes of one scheduler's tier and the requests set aside for one."""
+
+    def __init__(self, connector: KVConnectorSchedulerBase, limit: int) -> None:
+        self._connector = connector
+        self.limit = limit
+        # Requests of `waiting` set aside for a lane, by id.
+        self._set_aside: set[int] = set()
+
+    def is_full(self, num_spare: int = 0) -> bool:
+        return self._connector.num_requests_loading() >= self.limit - num_spare
+
+    def admits_early_load(self) -> bool:
+        """Whether a load may start ahead of its request's turn: not on the
+        last lane, which is the queue head's, nor past a request set aside."""
+        return not self._set_aside and not self.is_full(num_spare=1)
+
+    def still_waits(self, seq: Sequence) -> bool:
+        """Whether `seq` was set aside and every lane is still held."""
+        return seq.id in self._set_aside and self.is_full()
+
+    def set_aside(
+        self, seq: Sequence, block_manager: BlockManager, probe: AdmissionProbe
+    ) -> bool:
+        """Whether `seq`, about to be admitted on `probe` with a tier load, has
+        to wait for a lane. Its lookup asked for the load before the HBM probe,
+        so the tier decides again on the prefix `allocate` would keep: a prefix
+        that covers the tier's hit loads nothing and needs no lane."""
+        if not self.is_full():
+            return False
+        num_hbm_tokens, joint = block_manager.preview_allocation(seq, probe)
+        if not self._connector.will_load(seq, num_hbm_tokens, joint):
+            return False
+        self._set_aside.add(seq.id)
+        return True
+
+    def forget(self, seq_id: int) -> None:
+        """`seq_id` was admitted or left the scheduler."""
+        self._set_aside.discard(seq_id)
+
+    def statistics(self) -> dict[str, int]:
+        return {
+            "load_lanes_held": self._connector.num_requests_loading(),
+            "load_lanes_limit": self.limit,
+            "requests_waiting_load_lane": len(self._set_aside),
+        }
+
+
+def choose_load_lanes(
+    connector: KVConnectorSchedulerBase | None,
+) -> LoadLanes | None:
+    """The lanes ATOM_MAX_PARKED_LOADS asks for; None when it asks for none, or
+    when the connector's loads cannot be counted, which is logged."""
+    asked = envs.ATOM_MAX_PARKED_LOADS
+    if not asked:
+        return None
+    concurrent = 0 if connector is None else connector.num_concurrent_loads()
+    if not concurrent:
+        logger.warning(
+            "ATOM_MAX_PARKED_LOADS=%s does nothing here: no offload tier whose "
+            "loads the scheduler can count",
+            asked,
+        )
+        return None
+    # Twice what the tier runs at once: a lane is taken a step or more before
+    # its load reaches a thread, and the threads must not run dry meanwhile.
+    limit = 2 * concurrent if asked == "auto" else int(asked)
+    logger.info(
+        "parked tier loads bounded at %d (the tier runs %d at once)", limit, concurrent
+    )
+    return LoadLanes(connector, limit)

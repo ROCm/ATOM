@@ -753,8 +753,17 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         self, seq, ls: LoadSpec
     ) -> tuple[bool, str, int, int, int, int]:
         hbm = int(getattr(seq, "num_cached_tokens", ls.hbm_cached_tokens))
-        lmc = int(ls.lmcache_cached_tokens)
         ls.hbm_cached_tokens = hbm
+        return self._load_decision(seq, ls, hbm)
+
+    def _load_decision(
+        self, seq, ls: LoadSpec, hbm: int, joint=None
+    ) -> tuple[bool, str, int, int, int, int]:
+        """`_decide_load_after_alloc`'s rule for an HBM prefix of `hbm` tokens,
+        changing nothing. `joint`: the joint boundary to decide for, the one
+        `seq` was allocated with when None; only a layout with per-request state
+        reads it."""
+        lmc = int(ls.lmcache_cached_tokens)
         chunk = int(self.chunk_size or 256)
         need = lmc - hbm
         if lmc <= hbm:
@@ -765,6 +774,33 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         if not tier_load_tokens(hbm, lmc, chunk, min_load):
             return False, "too_small", hbm, lmc, need, chunk
         return True, "aligned_large_hit", hbm, lmc, need, chunk
+
+    def num_concurrent_loads(self) -> int:
+        # Each stage's worker runs a load whole on one of its load threads.
+        if not self._do_load:
+            return 0
+        return envs.OFFLOAD_LOAD_WORKERS * self._config.pipeline_parallel_size
+
+    def num_requests_loading(self) -> int:
+        return len(
+            self._reqs_need_recv.keys()
+            | self._handoff_loads
+            | self._active_load_operations.keys()
+        )
+
+    def will_load(self, seq, num_hbm_tokens: int, joint) -> bool:
+        ls = self._load_specs.get(str(seq.id))
+        if ls is None:
+            return False
+        loads, reason, hbm, lmc, _, chunk = self._load_decision(
+            seq, ls, num_hbm_tokens, joint
+        )
+        # A prefix off the chunk grid loads after its hand-off prefill
+        # (`_maybe_start_unaligned_handoff`).
+        return loads or (
+            reason == "unaligned_hbm_prefill"
+            and tier_load_tokens(hbm, lmc, chunk, int(self._min_load_tokens)) > 0
+        )
 
     def adjust_prefill_chunk_after_alloc(self, seq, chunk: int) -> int:
         sid = str(seq.id)

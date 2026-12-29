@@ -95,6 +95,21 @@ class _AtomMetricsCollector:
                 snapshot.get("requests_parked_kv_load", 0),
             ),
             (
+                "atom:load_lanes_held",
+                "Requests admitted with an offload tier load that is not done yet, counted under ATOM_MAX_PARKED_LOADS; 0 when it is off.",
+                snapshot.get("load_lanes_held", 0),
+            ),
+            (
+                "atom:load_lanes_limit",
+                "The bound ATOM_MAX_PARKED_LOADS sets on atom:load_lanes_held; 0 when it is off.",
+                snapshot.get("load_lanes_limit", 0),
+            ),
+            (
+                "atom:requests_waiting_load_lane",
+                "Waiting requests that admission set aside because every load lane was held.",
+                snapshot.get("requests_waiting_load_lane", 0),
+            ),
+            (
                 "atom:requests_partial_prefill",
                 "Number of requests currently in chunked prefill.",
                 snapshot.get("requests_partial_prefill", 0),

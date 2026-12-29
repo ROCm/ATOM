@@ -1,0 +1,562 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""ATOM_MAX_PARKED_LOADS: the bound on requests admitted with an offload tier
+load still to land (`atom/model_engine/load_lanes.py`)."""
+
+import itertools
+import logging
+import time
+from queue import Queue
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+from aiter_stub import stubbed_aiter
+from conftest import MockConfig, with_min_load
+
+from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
+from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
+from atom.kv_transfer.disaggregation.multi.multi_connector import (
+    MultiConnectorScheduler,
+)
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload.connector import LMCacheOffloadConnectorScheduler
+from atom.kv_transfer.offload.dense.connector import DenseOffloadScheduler
+from atom.kv_transfer.offload.hybrid.dsv4.connector import DSV4OffloadScheduler
+from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadScheduler
+from atom.kv_transfer.offload.lookup_client import as_lookup_client
+from atom.kv_transfer.offload.metadata import LoadSpec
+from atom.kv_transfer.offload.mp import connector as mp_connector
+from atom.model_engine.block_manager import JointBoundaryDecision
+from atom.model_engine.engine_utility import EngineUtilityHandler
+from atom.model_engine.prefill_delayer import PrefillDecision
+from atom.model_engine.recapture import EngineRecapture
+from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.sequence import OffloadJointRecord, Sequence, SequenceStatus
+from atom.sampling_params import SamplingParams
+
+PARKED = SequenceStatus.WAITING_FOR_REMOTE_KVS
+NO_JOINT = JointBoundaryDecision()
+# First tokens of prompts that share no prefix.
+_fresh_tokens = itertools.count(100000, 100)
+
+
+class _Tier(KVConnectorSchedulerBase):
+    """A tier that runs four loads at once and has a load for every request in
+    `loads`, held from its allocation until `_land`."""
+
+    is_producer = False
+    is_offload = True
+
+    def __init__(self):
+        self.loads: set[int] = set()
+        self.held: set[int] = set()
+        self.queries: list[int] = []
+
+    def num_concurrent_loads(self):
+        return 4
+
+    def num_requests_loading(self):
+        return len(self.held)
+
+    def get_num_new_matched_tokens(self, seq):
+        self.queries.append(seq.id)
+        return (8, True) if seq.id in self.loads else (0, False)
+
+    def update_state_after_alloc(self, seq):
+        if seq.id in self.loads:
+            self.held.add(seq.id)
+
+    def should_park_for_load_after_alloc(self, seq):
+        return seq.id in self.held
+
+    def build_connector_meta(self): ...
+
+    def cancel_pending_load(self, seq):
+        self.held.discard(seq.id)
+
+    def request_finished(self, seq):
+        self.held.discard(seq.id)
+
+    def should_defer_free(self, seq):
+        return False
+
+    def send_finished(self, req_id): ...
+    def source_blocks_released(self, seq): ...
+
+
+def _engine(monkeypatch, connector, limit, **overrides):
+    """A scheduler over `connector` with ATOM_MAX_PARKED_LOADS=`limit`."""
+    if limit is None:
+        monkeypatch.delenv("ATOM_MAX_PARKED_LOADS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_MAX_PARKED_LOADS", str(limit))
+    config = MockConfig(
+        **{
+            "num_kvcache_blocks": 200,
+            "max_num_seqs": 32,
+            "max_num_batched_tokens": 256,
+            "max_model_len": 256,
+            "enable_prefix_caching": True,
+            "kv_transfer_config": {
+                "kv_connector": "mooncake_store",
+                "kv_role": "kv_both",
+            },
+            **overrides,
+        }
+    )
+    with mock.patch(
+        "atom.utils.forward_context.get_kvconnector", return_value=connector
+    ):
+        return Scheduler(config)
+
+
+def _prompt(*runs):
+    """A request over the token runs `(first, n)`, back to back."""
+    tokens = [token for first, n in runs for token in range(first, first + n)]
+    seq = Sequence(tokens, 4, sampling_params=SamplingParams(max_tokens=1))
+    seq.arrive_time = time.time()
+    return seq
+
+
+def _add(sched, tier, n, *, loads=True):
+    seqs = [_prompt((next(_fresh_tokens), 16)) for _ in range(n)]
+    for seq in seqs:
+        if loads:
+            tier.loads.add(seq.id)
+        sched.add(seq)
+    return seqs
+
+
+def _pass(sched):
+    """One scheduling pass whose prefills then leave the engine; their ids."""
+    result = sched.schedule()
+    for seq in list(sched.running):
+        sched.running.remove(seq)
+        sched.block_manager.deallocate(seq)
+        seq.status = SequenceStatus.FINISHED
+    return [] if result is None else list(result[1])
+
+
+def _land(sched, tier, seq):
+    tier.held.discard(seq.id)
+    sched.finished_recving_kv_req_ids.append(seq.id)
+
+
+def _waiting_for_a_lane(sched):
+    return [seq for seq in sched.waiting if seq.id in sched._load_lanes._set_aside]
+
+
+# -- the setting ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("limit", [None, "", 0])
+def test_off_parks_every_load(monkeypatch, limit):
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, limit)
+    loads = _add(sched, tier, 12)
+    _pass(sched)
+    assert sched._load_lanes is None
+    assert [seq.status for seq in loads] == [PARKED] * 12
+
+
+@pytest.mark.parametrize("limit, bound", [("auto", 8), (3, 3)])
+def test_the_bound_is_twice_the_tiers_loads_or_the_count_given(
+    monkeypatch, limit, bound
+):
+    assert _engine(monkeypatch, _Tier(), limit)._load_lanes.limit == bound
+
+
+@pytest.mark.parametrize("limit", ["-1", "many", "1.5"])
+def test_a_bound_that_is_no_count_is_refused(monkeypatch, limit):
+    with pytest.raises(ValueError, match="ATOM_MAX_PARKED_LOADS"):
+        _engine(monkeypatch, _Tier(), limit)
+
+
+class _UncountedTier(_Tier):
+    def num_concurrent_loads(self):
+        return 0
+
+
+@pytest.mark.parametrize("make", [lambda: None, _UncountedTier])
+def test_a_connector_without_countable_loads_is_not_bounded_and_says_so(
+    monkeypatch, caplog, make
+):
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        sched = _engine(monkeypatch, make(), "auto")
+    assert sched._load_lanes is None
+    assert "ATOM_MAX_PARKED_LOADS=auto does nothing here" in caplog.text
+
+
+# -- admission -------------------------------------------------------------------
+
+
+def test_past_the_bound_a_load_waits_and_the_rest_is_admitted(monkeypatch):
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, "auto")
+    loads = _add(sched, tier, 10)
+    hits = _add(sched, tier, 3, loads=False)
+
+    assert _pass(sched) == [seq.id for seq in hits]
+    assert [seq.status for seq in loads[:8]] == [PARKED] * 8
+    # The other two keep their place and hold nothing.
+    assert list(sched.waiting)[:2] == loads[8:] == _waiting_for_a_lane(sched)
+    assert not loads[8].block_table and not loads[9].block_table
+
+    # While the lanes stay held they are not asked about again.
+    tier.queries.clear()
+    (hit,) = _add(sched, tier, 1, loads=False)
+    assert _pass(sched) == [hit.id]
+    assert tier.queries == [hit.id]
+
+
+def test_a_freed_lane_goes_to_the_first_request_set_aside(monkeypatch):
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, 2)
+    first, second, third, fourth = _add(sched, tier, 4)
+    _pass(sched)
+    _land(sched, tier, second)
+    assert _pass(sched) == [second.id]
+    assert third.status == PARKED
+    assert _waiting_for_a_lane(sched) == [fourth]
+    _land(sched, tier, first)
+    assert _pass(sched) == [first.id]
+    assert fourth.status == PARKED
+    assert _waiting_for_a_lane(sched) == []
+
+
+def test_a_request_the_tier_no_longer_serves_prefills_and_leaves_the_wait(monkeypatch):
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, 1)
+    _, evicted, waiter = _add(sched, tier, 3)
+    _pass(sched)
+    tier.loads.discard(evicted.id)
+    tier.held.clear()
+    assert _pass(sched) == [evicted.id]
+    assert waiter.status == PARKED
+    assert sched._load_lanes.statistics()["requests_waiting_load_lane"] == 0
+
+
+def test_requests_waiting_for_a_lane_spend_no_bypass(monkeypatch):
+    """A request parked for its lookup lets only a few heads past it; those
+    that wait for a lane are not among them."""
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, 1)
+    _add(sched, tier, 40)
+    _pass(sched)
+    looking_up = _prompt((90000, 16))
+    tier.lookup_pending = lambda seq: seq is looking_up
+    tier.lookup_would_defer = lambda seq: seq is looking_up
+    sched.add(looking_up)
+    sched.waiting.rotate(1)  # ahead of the 39 that wait for a lane
+    (hit,) = _add(sched, tier, 1, loads=False)
+    assert _pass(sched) == [hit.id]
+
+
+def test_a_request_waiting_for_a_lane_is_no_prefill_and_no_forward_work(monkeypatch):
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, 1)
+    _, waiter = _add(sched, tier, 2)
+    _pass(sched)
+    assert not sched._is_admittable_prefill(waiter)
+    assert not sched.has_forward_work()
+    tier.held.clear()
+    assert sched._is_admittable_prefill(waiter)
+    assert sched.has_forward_work()
+
+
+def test_an_aborted_request_no_longer_waits_for_a_lane(monkeypatch):
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, 1)
+    _, waiter = _add(sched, tier, 2)
+    _pass(sched)
+    waiter.status = SequenceStatus.ABORTED
+    _pass(sched)
+    assert sched._load_lanes.statistics()["requests_waiting_load_lane"] == 0
+
+
+class _EarlyTier(_Tier):
+    supports_early_load = True
+    chunk_size = 4
+
+    def lookup_ready(self, seq):
+        return True
+
+
+class _Delayer:
+    is_local = False
+    max_queue_ms = None
+    kv_high_watermark = 0.9
+    rank_prefill_costs: tuple = ()
+    allow = False
+
+    def protects_decode(self, running_decode_batch):
+        return False
+
+    def should_allow_prefill(self, **_):
+        return PrefillDecision(allow=self.allow, prefillable_ranks=1)
+
+    def notify_prefill_executed(self): ...
+
+
+def test_early_loads_leave_the_last_lane_and_pass_no_one_waiting(monkeypatch):
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK", "1.0")
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC", "1.0")
+    tier = _EarlyTier()
+    sched = _engine(monkeypatch, tier, 4)
+    delayer = _Delayer()
+    sched.set_prefill_delayer(delayer)
+    loads = _add(sched, tier, 6)
+
+    _pass(sched)  # prefill held: early loads only
+    assert [seq.status == PARKED for seq in loads] == [True] * 3 + [False] * 3
+    assert sched._early_load.skips["load_lanes"] == 1
+
+    delayer.allow = True
+    _pass(sched)  # admission takes the last lane and sets the rest aside
+    assert loads[3].status == PARKED and _waiting_for_a_lane(sched) == loads[4:]
+
+    delayer.allow = False
+    tier.held -= {loads[0].id, loads[1].id}
+    _pass(sched)
+    assert _waiting_for_a_lane(sched) == loads[4:]
+
+
+# -- the chunked tiers -------------------------------------------------------------
+
+
+class _Lookup:
+    """A tier that holds `hits[first token]` tokens of a prompt."""
+
+    def __init__(self):
+        self.hits = {}
+
+    def lookup(self, token_ids, lookup_id):
+        return self.hits.get(token_ids[0], 0)
+
+    def clear_lookup_status(self, lookup_id): ...
+
+
+@pytest.fixture
+def dense(monkeypatch):
+    """The dense tier's scheduler over a stub lookup: chunks of 8 tokens over
+    blocks of 4, two load threads, two pipeline stages."""
+    monkeypatch.setenv("OFFLOAD_LOAD_WORKERS", "2")
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "8")
+    monkeypatch.setattr(
+        offcfg, "build_lmcache_config", lambda _c=None: SimpleNamespace(chunk_size=8)
+    )
+    monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_a: object())
+    connector = DenseOffloadScheduler(
+        with_min_load(
+            SimpleNamespace(
+                kv_transfer_config={
+                    "kv_connector": "lmcache_offload",
+                    "kv_role": "kv_both",
+                },
+                kv_cache_block_size=4,
+                decode_context_parallel_size=1,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=2,
+                kv_progress_doorbell_addr=None,
+            )
+        )
+    )
+    lookup = _Lookup()
+    connector._lookup_client = as_lookup_client(lookup)
+    return connector, lookup
+
+
+def _dense_engine(monkeypatch, connector, limit):
+    engine = _engine(monkeypatch, connector, limit)
+    connector.bind_block_manager(engine.block_manager)
+    return engine
+
+
+def _compute(engine, seq):
+    """`seq` is prefilled here and leaves its prefix in HBM."""
+    engine.add(seq)
+    assert seq.id in engine.schedule()[1]
+    engine.block_manager.hash_blocks(seq, seq.num_prompt_tokens)
+    seq.num_cached_tokens = seq.num_prompt_tokens
+    engine.running.remove(seq)
+    seq.status = SequenceStatus.FINISHED
+    engine.block_manager.deallocate(seq)
+    engine.kv_connector.request_finished(seq)
+
+
+def _hold_every_lane(engine, lookup):
+    lookup.hits[2000] = 32
+    blocker = _prompt((2000, 48))
+    engine.add(blocker)
+    engine.schedule()
+    assert blocker.status == PARKED and engine._load_lanes.is_full()
+    return blocker
+
+
+def test_a_prefix_that_covers_the_tiers_hit_needs_no_lane(monkeypatch, dense):
+    connector, lookup = dense
+    engine = _dense_engine(monkeypatch, connector, 1)
+    _compute(engine, _prompt((1000, 32)))
+    lookup.hits[1000] = 32
+    _hold_every_lane(engine, lookup)
+    turn = _prompt((1000, 32), (5000, 16))
+    engine.add(turn)
+    assert turn.id in engine.schedule()[1]
+    assert turn.num_cached_tokens == 32
+
+
+def test_a_load_past_the_hbm_prefix_waits_until_a_load_is_done(monkeypatch, dense):
+    connector, lookup = dense
+    engine = _dense_engine(monkeypatch, connector, 1)
+    _compute(engine, _prompt((1000, 32)))
+    lookup.hits[1000] = 48
+    blocker = _hold_every_lane(engine, lookup)
+    turn = _prompt((1000, 48), (5000, 16))
+    engine.add(turn)
+    engine.schedule()
+    assert _waiting_for_a_lane(engine) == [turn] and not turn.block_table
+
+    _, operation = connector._active_load_operations[str(blocker.id)]
+    engine._update_from_kv_xfer_finished(
+        KVConnectorOutput(finished_loading={operation})
+    )
+    engine.schedule()
+    assert turn.status == PARKED
+
+
+def test_a_preempted_hand_off_gives_its_lane_back(monkeypatch, dense):
+    """Its load is armed behind the prefill to the chunk boundary; kept, it
+    would hold the only lane against the request itself."""
+    connector, lookup = dense
+    engine = _dense_engine(monkeypatch, connector, 1)
+    _compute(engine, _prompt((1000, 12)))
+    lookup.hits[1000] = 40
+    turn = _prompt((1000, 12), (6000, 36))
+    engine.add(turn)
+    assert turn.id in engine.schedule()[1]
+    assert connector.num_requests_loading() == 1
+
+    engine.running.remove(turn)
+    assert engine.preempt(turn)
+    assert connector.num_requests_loading() == 0
+    assert turn.id in engine.schedule()[1]
+
+
+def test_the_tier_counts_its_loads_and_the_shells_pass_the_count_on(dense):
+    connector, _ = dense
+    shell = LMCacheOffloadConnectorScheduler.__new__(LMCacheOffloadConnectorScheduler)
+    shell._impl = connector
+    multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+    multi._connectors = [SimpleNamespace(is_offload=False), shell]
+    for face in (connector, shell, multi):
+        assert face.num_concurrent_loads() == 4
+        assert face.num_requests_loading() == 0
+    seq = _prompt((1000, 16))
+    connector._load_specs[str(seq.id)] = LoadSpec(0, 16, False)
+    connector._reqs_need_recv[str(seq.id)] = seq
+    for face in (connector, shell, multi):
+        assert face.num_requests_loading() == 1
+        assert face.will_load(seq, 0, NO_JOINT)
+        assert not face.will_load(seq, 16, NO_JOINT)
+    multi._connectors = [SimpleNamespace(is_offload=False)]
+    assert multi.num_concurrent_loads() == multi.num_requests_loading() == 0
+    connector._do_load = False
+    assert connector.num_concurrent_loads() == 0
+
+
+def test_lmcache_mp_and_deepseek_v4_count_no_loads():
+    """LMCache MP's server queues its own loads; DeepSeek-V4's tier keeps no
+    count of the loads it has out."""
+    for cls in (mp_connector.LMCacheMPConnectorScheduler, DSV4OffloadScheduler):
+        assert cls.__new__(cls).num_concurrent_loads() == 0
+
+
+@pytest.mark.parametrize(
+    "hbm, loads",
+    [
+        (0, True),
+        (16, True),
+        (28, True),  # off the chunk grid: hand-off to 32, then 16 tokens
+        (44, False),  # a hand-off to 48 leaves nothing to load
+        (48, False),
+        (56, False),
+    ],
+)
+def test_will_load_answers_as_the_decision_after_allocation(dense, hbm, loads):
+    connector, _ = dense
+    seq = _prompt((1000, 64))
+    spec = LoadSpec(0, 48, False)
+    connector._load_specs[str(seq.id)] = spec
+    assert connector.will_load(seq, hbm, NO_JOINT) is loads
+    assert (spec.hbm_cached_tokens, spec.lmcache_cached_tokens) == (0, 48)
+    assert connector.num_requests_loading() == 0
+
+    seq.num_cached_tokens = hbm
+    parks = connector.should_park_for_load_after_alloc(seq)
+    assert (parks or connector.num_requests_loading() == 1) is loads
+
+
+@pytest.mark.parametrize(
+    "hbm, boundary, kv, claim, loads",
+    [
+        (512, 0, 0, 0, False),  # no boundary both legs reach
+        (300, 1024, 0, 0, False),  # unaligned start
+        (512, 9000, 0, 0, False),  # past the lookup
+        (512, 1000, 1024, 0, True),
+        (0, 5120, 5120, 4096, True),
+        (0, 4096, 4096, 4096, False),  # its KV is resident
+    ],
+)
+def test_a_hybrid_tier_decides_on_the_joint_boundary(hbm, boundary, kv, claim, loads):
+    k3 = KimiK3OffloadScheduler.__new__(KimiK3OffloadScheduler)
+    k3.chunk_size = 256
+    k3._min_load_tokens = 256
+    spec = LoadSpec(0, 8192, False)
+    k3._load_specs = {"1": spec}
+    seq = SimpleNamespace(
+        id=1,
+        has_per_req_cache=True,
+        num_cached_tokens=hbm,
+        offload_joint=OffloadJointRecord(),
+    )
+    joint = JointBoundaryDecision(
+        boundary_tokens=boundary, kv_tokens=kv, claim_tokens=claim
+    )
+    assert k3.will_load(seq, hbm, joint) is loads
+    assert (spec.hbm_cached_tokens, spec.lmcache_cached_tokens) == (0, 8192)
+
+    seq.offload_joint = OffloadJointRecord(
+        boundary_tokens=boundary, kv_tokens=kv, claim_tokens=claim
+    )
+    assert k3._decide_load_after_alloc(seq, spec)[0] is loads
+
+
+# -- metrics -----------------------------------------------------------------------
+
+
+def test_the_lanes_of_every_rank_reach_the_scrape(monkeypatch):
+    with stubbed_aiter():
+        from atom.model_engine.llm_engine import LLMEngine
+
+    ranks = {}
+    for rank, limit in enumerate((2, None, 3)):
+        tier = _Tier()
+        sched = _engine(monkeypatch, tier, limit)
+        _add(sched, tier, 5)
+        _pass(sched)
+        handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
+        ranks[rank] = handler.collect_metrics()
+    engine = SimpleNamespace(
+        _recapture=EngineRecapture(),
+        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict),
+    )
+    exporter, _, _ = create_metrics_exporter()
+    exporter.update(LLMEngine.get_metrics_statistics(engine))
+    scrape = exporter.render().decode()
+    assert "\natom:load_lanes_held 5.0\n" in scrape
+    assert "\natom:load_lanes_limit 5.0\n" in scrape
+    assert "\natom:requests_waiting_load_lane 5.0\n" in scrape

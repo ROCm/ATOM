@@ -1509,6 +1509,7 @@ class EngineUtilityHandler:
                 if kv_connector is not None and hasattr(kv_connector, "get_statistics")
                 else {}
             )
+            load_lanes = getattr(self.scheduler, "_load_lanes", None)
             result = {
                 "enabled": True,
                 # "prefill" / "decode" / "" — lets the aggregator recognise a
@@ -1519,6 +1520,7 @@ class EngineUtilityHandler:
                 "requests_parked_kv_load": int(
                     getattr(self.scheduler, "_num_parked_remote_kv", 0)
                 ),
+                **({} if load_lanes is None else load_lanes.statistics()),
                 "requests_partial_prefill": int(
                     getattr(self.scheduler, "_partial_prefill_count", 0)
                 ),
