@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """`submit_job`: `ThreadPoolExecutor.submit` can raise with the job queued, and
 a later thread runs it. An offload job must not: its memory was handed on.
