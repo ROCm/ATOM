@@ -18,6 +18,7 @@ import threading
 import time
 import typing
 import uuid
+from collections import defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
@@ -38,9 +39,8 @@ _MOONCAKE_TRANSFER_FAIL = -800
 _MOONCAKE_NOT_CAPACITY = frozenset({_MOONCAKE_TRANSFER_FAIL, -600})
 _PUT_RESULT_CODE = re.compile(r"code=(-?\d+)")
 
-# How long Mooncake waits for the transfers of a call before it gives up on them.
-_MOONCAKE_WAIT_S = 60.0
-# Buffers a store sets aside at most because a failed transfer may still use them.
+# Buffers a store sets aside at most because a failed transfer may still use them;
+# past that, the one set aside first is used again.
 MAX_RETIRED_BUFFERS = 4
 
 _DTYPE_ELEMENT_SIZES = {
@@ -151,30 +151,22 @@ class HostBufferPool:
 
 
 class FailedTransfers:
-    """The buffers that a failed Mooncake call may still read or write.
+    """The buffers that a failed Mooncake call may still read or write: Mooncake
+    gives up on a transfer without cancelling what it posted, and nothing bounds
+    how late that runs."""
 
-    Mooncake gives up on an RDMA transfer without cancelling what it posted, and
-    nothing bounds how late that runs. A TCP transfer that fails ends with its
-    socket closed, unless it still moved when Mooncake's wait for it ended.
-    """
-
-    def __init__(self, protocol: str):
-        self._protocol = protocol
+    def __init__(self):
         self.buffer_ptrs: set[int] = set()
 
     def call(self, transfer, keys, buffer_ptrs, sizes, **kwargs) -> list[int]:
         """``transfer`` from or into one buffer, which starts at the first of
         ``buffer_ptrs``."""
-        started = time.monotonic()
         failed = True
         try:
             results = transfer(keys, buffer_ptrs, sizes, **kwargs)
             failed = _MOONCAKE_TRANSFER_FAIL in results
         finally:
-            if failed and (
-                self._protocol != "tcp"
-                or time.monotonic() - started >= _MOONCAKE_WAIT_S
-            ):
+            if failed:
                 self.buffer_ptrs.add(buffer_ptrs[0])
         return results
 
@@ -441,8 +433,8 @@ class EagleMooncakeStore:
         self._gpu_receive_buffer: GPUReceiveBuffer | None = None
         self._gpu_send_buffer: GPUSendBuffer | None = None
         self._gpu_direct_available = False
-        self._failed_transfers = FailedTransfers(config.protocol)
-        self._retired_buffers: list[HostBuffer | GPUReceiveBuffer | GPUSendBuffer] = []
+        self._failed_transfers = FailedTransfers()
+        self._retired_buffers: defaultdict[type, deque] = defaultdict(deque)
         self._copy_stream = None
         self._replicate_config = None
         # Whether ``get`` refuses an object that is not exactly the size of the
@@ -578,33 +570,35 @@ class EagleMooncakeStore:
         return False
 
     def _buffer_to_fill(self, buf):
-        """``buf``, or a new one in its place if a failed transfer may still use it.
+        """``buf``, or another in its place if a failed transfer may still use it.
 
-        The old one stays registered and allocated until ``close``.
+        The other is a new one, and ``buf`` stays registered and allocated. Once
+        ``MAX_RETIRED_BUFFERS`` of its kind are, it is the one retired first: it had
+        the longest time for its transfer to end.
 
         Raises:
-            RuntimeError: ``MAX_RETIRED_BUFFERS`` were replaced already, or there
-                is no memory for another.
+            RuntimeError: there is no memory for a new one.
         """
         if buf.ptr not in self._failed_transfers.buffer_ptrs:
             return buf
-        if len(self._retired_buffers) >= MAX_RETIRED_BUFFERS:
-            raise RuntimeError(
-                "a failed Mooncake transfer may still use this buffer, and "
-                f"{MAX_RETIRED_BUFFERS} others were set aside for that already"
-            )
-        new = _new_like(buf)
-        if not self._register_buffer(new.ptr, new.size):
-            raise RuntimeError("cannot register a new Mooncake buffer")
-        self._retired_buffers.append(buf)
+        retired = self._retired_buffers[type(buf)]
+        is_new = len(retired) < MAX_RETIRED_BUFFERS
+        if is_new:
+            other = _new_like(buf)
+            if not self._register_buffer(other.ptr, other.size):
+                raise RuntimeError("cannot register a new Mooncake buffer")
+        else:
+            other = retired.popleft()
+            self._failed_transfers.buffer_ptrs.discard(other.ptr)
+        retired.append(buf)
         logger.warning(
-            "A failed Mooncake transfer may still use a buffer of %s; a new one "
-            "takes its place (%d of at most %d)",
+            "A failed Mooncake transfer may still use a buffer of %s; %s takes its "
+            "place (%d set aside)",
             _format_bytes(buf.size),
-            len(self._retired_buffers),
-            MAX_RETIRED_BUFFERS,
+            "a new one" if is_new else "the one set aside first",
+            len(retired),
         )
-        return new
+        return other
 
     def _build_replicate_config(self):
         self._replicate_config = None

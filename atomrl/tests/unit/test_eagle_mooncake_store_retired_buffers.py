@@ -156,8 +156,8 @@ def build(monkeypatch, sleeps):
     monkeypatch.setattr(torch.cuda, "stream", contextlib.nullcontext)
     stores = []
 
-    def make(*, gpu_direct: bool, protocol: str = "rdma", replicate_config=None):
-        store = EagleMooncakeStore(MooncakeConfig(protocol=protocol))
+    def make(*, gpu_direct: bool, replicate_config=None):
+        store = EagleMooncakeStore(MooncakeConfig())
         store._store = _MooncakeStore()
         store._replicate_config = replicate_config
         if gpu_direct:
@@ -234,38 +234,32 @@ def test_a_late_read_of_a_failed_put_never_sends_another_row(
         _assert_is_row(_get(store, seed), seed)
 
 
-@pytest.mark.parametrize(
-    ("protocol", "code"),
-    [("rdma", NO_AVAILABLE_HANDLE), ("tcp", TRANSFER_FAIL), ("tcp", RAISES)],
-)
-def test_a_put_that_left_nothing_keeps_its_buffer(build, gpu_direct, protocol, code):
-    store = build(gpu_direct=gpu_direct, protocol=protocol)
+def test_a_put_that_left_nothing_keeps_its_buffer(build, gpu_direct):
+    store = build(gpu_direct=gpu_direct)
     registered = dict(store._store.registered)
-    store._store.failures = [code]
-    with pytest.raises(RuntimeError) if code is RAISES else contextlib.nullcontext():
-        _put(store, 1)
-    for seed in range(2, 6):
+    store._store.failures = [NO_AVAILABLE_HANDLE]
+    for seed in range(1, 6):
         _put(store, seed)
         _assert_is_row(_get(store, seed), seed)
     assert store._store.registered == registered
 
 
-def test_a_store_retires_only_so_many_send_buffers(build, gpu_direct):
+def test_puts_go_on_however_many_buffers_are_retired(build, gpu_direct):
+    """Past the bound the buffer retired first is used again, so the ones of the
+    latest failures still rest."""
     store = build(gpu_direct=gpu_direct)
     mooncake = store._store
     num_buffers = len(mooncake.registered)
-    # The last buffers of all: they get no replacement.
-    num_failures = MAX_RETIRED_BUFFERS + (1 if gpu_direct else 2)
+    num_failures = 3 * MAX_RETIRED_BUFFERS
     for seed in range(num_failures):
         mooncake.failures = [TRANSFER_FAIL]
         _put(store, seed)
+        _assert_is_row(_get(store, seed), seed)
     assert len(mooncake.registered) == num_buffers + MAX_RETIRED_BUFFERS
 
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match="may still use this buffer"):
-            _put(store, 99)
     mooncake.run_late_transfers()
-    assert mooncake.sent == mooncake.given
+    latest = MAX_RETIRED_BUFFERS * len(mooncake.given) // num_failures
+    assert mooncake.sent[-latest:] == mooncake.given[-latest:]
 
 
 def test_a_failed_warmup_retires_its_buffer(build):
@@ -287,20 +281,6 @@ def test_every_attempt_of_a_put_gets_the_replicate_config(build, gpu_direct):
     assert store._store.put_configs == [config] * 3
 
 
-def test_a_tcp_put_that_outlasted_mooncakes_wait_retires_its_buffer(
-    build, gpu_direct, monkeypatch
-):
-    """It fails with its socket still open."""
-    monkeypatch.setattr(eagle_mooncake_store, "_MOONCAKE_WAIT_S", 0.0)
-    store = build(gpu_direct=gpu_direct, protocol="tcp")
-    mooncake = store._store
-    mooncake.failures = [TRANSFER_FAIL]
-    for seed in range(1, 6):
-        _put(store, seed)
-    mooncake.run_late_transfers()
-    assert mooncake.sent == mooncake.given != []
-
-
 @pytest.mark.parametrize("code", [TRANSFER_FAIL, RAISES])
 def test_a_late_write_of_a_failed_get_never_reaches_the_next_row(build, code):
     store = build(gpu_direct=True)
@@ -315,29 +295,28 @@ def test_a_late_write_of_a_failed_get_never_reaches_the_next_row(build, code):
     _assert_is_row(second, 2)
 
 
-@pytest.mark.parametrize(
-    ("protocol", "code"),
-    [("rdma", OBJECT_NOT_FOUND), ("tcp", TRANSFER_FAIL), ("tcp", RAISES)],
-)
-def test_a_get_that_left_nothing_keeps_the_gpu_buffer(build, protocol, code):
-    store = build(gpu_direct=True, protocol=protocol)
+def test_a_get_that_left_nothing_keeps_the_gpu_buffer(build):
+    store = build(gpu_direct=True)
     registered = dict(store._store.registered)
     _put(store, 1)
-    store._store.failures = [code]
+    store._store.failures = [OBJECT_NOT_FOUND]
     for _ in range(2):
         _assert_is_row(_get(store, 1), 1)
     assert store._store.direct_gets == 2
     assert store._store.registered == registered
 
 
-def test_gets_stay_on_host_memory_once_enough_buffers_are_retired(build):
+def test_gpu_direct_gets_go_on_however_many_buffers_are_retired(build):
     store = build(gpu_direct=True)
     mooncake = store._store
+    num_buffers = len(mooncake.registered)
     _put(store, 1)
-    mooncake.failures = [TRANSFER_FAIL] * (MAX_RETIRED_BUFFERS + 1)
-    for _ in range(MAX_RETIRED_BUFFERS + 3):
+    num_failures = 3 * MAX_RETIRED_BUFFERS
+    mooncake.failures = [TRANSFER_FAIL] * num_failures
+    for _ in range(num_failures + 1):
         _assert_is_row(_get(store, 1), 1)
-    assert mooncake.direct_gets == MAX_RETIRED_BUFFERS + 1
+    assert mooncake.direct_gets == num_failures + 1
+    assert len(mooncake.registered) == num_buffers + MAX_RETIRED_BUFFERS
 
 
 def test_a_get_without_memory_for_a_new_buffer_uses_host_memory(build, monkeypatch):
@@ -366,9 +345,9 @@ def test_the_client_closes_before_its_buffers_are_freed(build, monkeypatch):
         store._store,
         "close",
         lambda: at_close.extend(
-            [len(store._retired_buffers), *(b.ptr for b in buffers)]
+            [len(store._retired_buffers[GPUReceiveBuffer]), *(b.ptr for b in buffers)]
         ),
     )
     store.close()
     assert at_close[0] == 1 and all(at_close[1:])
-    assert store._retired_buffers == [] and [b.ptr for b in buffers] == [0, 0]
+    assert not store._retired_buffers and [b.ptr for b in buffers] == [0, 0]
