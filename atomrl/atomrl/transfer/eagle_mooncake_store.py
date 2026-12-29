@@ -952,7 +952,8 @@ class EagleMooncakeStore:
         They are read into a buffer of the store's own. ``batch_get_buffer`` reads
         into Mooncake's, which hands the memory of a key that failed out again while
         the read may still write it; it is for a Mooncake without the calls for the
-        other way, and for when there is no memory for a buffer.
+        other way, and for when the store has no buffer of its own: there is no
+        memory for one, or ``MAX_RETIRED_BUFFERS`` are set aside and all too small.
         """
         own = None
         lacking = [
@@ -979,7 +980,7 @@ class EagleMooncakeStore:
                         (
                             f"this Mooncake has no {' or '.join(lacking)}"
                             if lacking
-                            else "no buffer could be allocated and registered"
+                            else "the store has no buffer of its own for the read"
                         ),
                     )
                 buffers = self._store.batch_get_buffer(keys)

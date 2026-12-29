@@ -684,7 +684,7 @@ def test_a_get_without_memory_for_a_receive_buffer_uses_mooncakes(
         for _ in range(2):
             _assert_is_row(_get(host_store, 1), 1)
     assert mooncake.reads == []
-    assert caplog.text.count("no buffer could be allocated and registered") == 1
+    assert caplog.text.count("the store has no buffer of its own for the read") == 1
 
     mooncake.failures = [RAISES]
     with pytest.raises(RuntimeError, match="no answer"):
