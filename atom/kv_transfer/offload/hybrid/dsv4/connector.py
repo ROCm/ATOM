@@ -1920,6 +1920,9 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     # decode-jump in Scheduler.schedule(); see Scheduler._is_offload_connector.
     is_offload = True
 
+    # Generations of this output's SLOT loads whose sidecar every rank still has.
+    _kept_slot_loads: frozenset[int] = frozenset()
+
     def __init__(self, config) -> None:
         self._init_offload_statistics()
         self._config = config
@@ -2742,15 +2745,20 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         `release_stalled_save` forward uniformly (the mixin declares it abstract).
         """
 
+    def process_completions(self, output: KVConnectorOutput) -> KVConnectorOutput:
+        """Reads the SLOT loads' answers first: `load_failed` needs them."""
+        self._kept_slot_loads = frozenset(
+            completion.operation_id.generation
+            for completion in output.connector_completions
+            if completion.channel == DSV4_SLOT_KEPT_CHANNEL and completion.succeeded
+        )
+        return super().process_completions(output)
+
     def connector_completion(self, completion: ConnectorCompletion) -> bool | None:
         """Apply one TP-aggregated completion owned by the DSV4 scheduler."""
 
         if completion.channel == DSV4_SLOT_KEPT_CHANNEL:
-            # `process_completions` ran `load_failed` first, which dropped the
-            # boundary: put it back unless a rank could not restore it.
-            if completion.succeeded:
-                self._committed_sidecar_hashes.add(completion.operation_id.prefix_hash)
-            return None
+            return None  # read by `process_completions`
         if completion.channel == DSV4_PAGE_SAVE_CHANNEL:
             # `process_completions` runs this before `save_finished`, so the
             # watermark is corrected while the operation is still in
@@ -2811,15 +2819,17 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     def load_failed(self, req_id) -> bool:
         sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
         active = self._active_load_operations.get(sid)
+        kept = False
         if isinstance(req_id, LoadOperationId):
             if active is None or active[1] != req_id:
                 return False
             self._active_load_operations.pop(sid, None)
+            kept = req_id.generation in self._kept_slot_loads
         elif active is not None:
             return False
         self._finish_load_statistics(req_id, succeeded=False)
         active_slot = self._active_slot_loads.pop(sid, None)
-        if active_slot is not None:
+        if active_slot is not None and not kept:
             self._committed_sidecar_hashes.discard(active_slot[1])
         # The LMCache hit was not actually loaded.
         self._reopen_saves(sid)

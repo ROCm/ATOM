@@ -2038,6 +2038,12 @@ def test_slot_load_answers_leave_the_aggregators_memory_to_the_saves():
     assert aggregator.pending_count == (0, 0)
 
 
+def _emit_load(sched, seq) -> LMCacheOffloadMetadata:
+    sched.get_num_new_matched_tokens(seq)
+    sched.update_state_after_alloc(seq)
+    return sched.build_connector_meta()
+
+
 @pytest.mark.parametrize("lost", [False, True])
 def test_a_load_refused_for_a_save_leaves_its_boundary_to_the_next_request(
     monkeypatch, lost
@@ -2060,9 +2066,7 @@ def test_a_load_refused_for_a_save_leaves_its_boundary_to_the_next_request(
     ranks[1]._slot_store.get_result = None if lost else blob
 
     def load(seq):
-        sched.get_num_new_matched_tokens(seq)
-        sched.update_state_after_alloc(seq)
-        meta = sched.build_connector_meta()
+        meta = _emit_load(sched, seq)
         outputs = []
         for rank in ranks:
             rank.start_load_kv(meta)
@@ -2080,6 +2084,80 @@ def test_a_load_refused_for_a_save_leaves_its_boundary_to_the_next_request(
         DSV4_SLOT_KEPT_CHANNEL, StateTouchId(boundary_hash, 9), not lost
     )
     assert sched.connector_completion(answer) is None, "not a terminal save"
+
+
+@pytest.mark.parametrize("second", ["finds_it_gone", "is_refused_a_step_later"])
+def test_a_lost_boundary_is_not_put_back_by_another_loads_answer(monkeypatch, second):
+    """Two loads of one boundary, and the tier evicts its sidecar: after the first
+    restored it, or before the first looked and the second was refused unseen."""
+    order: list[str] = []
+    rank, loads = _deferred_loads(monkeypatch, order)
+    sched = _stateful_scheduler(hit=8192)
+    aggregator = KVOutputAggregator(world_size=1)
+    seqs = [_stateful_seq(req_id=n, num_prompt_tokens=16_384, group=3) for n in (1, 2)]
+    boundary_hash = _commit_sidecar(sched, seqs[0], 8192)
+    metas = [_emit_load(sched, seq) for seq in seqs]
+    outputs = []
+    if second == "finds_it_gone":
+        rank._slot_store.get_result = _sidecar_blob(
+            boundary_tokens=8192, boundary_block_hash=boundary_hash
+        )
+        for meta in metas:
+            rank.start_load_kv(meta)
+        _run_next(loads)
+        rank._slot_store.get_result = None
+        _run_next(loads)
+        outputs.append(rank.get_finished())
+    else:
+        rank._slot_store.get_result = None
+        rank.start_load_kv(metas[0])
+        _run_next(loads)
+        outputs.append(rank.get_finished())
+        rank._save_executor = _DeferredExecutor(order)
+        rank.start_load_kv(_step(_save_request()))  # takes the row
+        rank.start_load_kv(metas[1])
+        outputs.append(rank.get_finished())
+
+    failed = []
+    for output in outputs:
+        failed += sched.process_completions(
+            aggregator.aggregate([output])
+        ).failed_loading
+        assert boundary_hash not in sched._committed_sidecar_hashes
+    assert failed == ([2] if second == "finds_it_gone" else [1, 2])
+
+
+@pytest.mark.parametrize(
+    "channel, there",
+    [(DSV4_CHECKPOINT_SAVE_CHANNEL, True), (DSV4_PAGE_SAVE_CHANNEL, False)],
+)
+def test_only_a_finished_sidecar_save_restores_a_boundary_a_load_lost(channel, there):
+    """In the load's own output, and under the load's number: saves are numbered by
+    a counter of their own."""
+    sched = _stateful_scheduler(hit=8192)
+    saver = _stateful_seq(
+        req_id=1, num_prompt_tokens=16_384, num_cached_tokens=8192, group=2
+    )
+    sched._save_tracker["1"] = [saver, 0]
+    [save] = sched.build_connector_meta().requests
+    sched._save_tracker.clear()
+    loader = _stateful_seq(req_id=2, num_prompt_tokens=16_384, group=3)
+    boundary_hash = _commit_sidecar(sched, loader, 8192)
+    [load] = _emit_load(sched, loader).requests
+    assert save.slot_save_spec.boundary_block_hash == boundary_hash
+    assert save.save_operation.generation == load.load_operation.generation
+
+    lost = StateTouchId(boundary_hash, load.load_operation.generation)
+    sched.process_completions(
+        KVConnectorOutput(
+            failed_loading={load.load_operation},
+            connector_completions={
+                ConnectorCompletion(DSV4_SLOT_KEPT_CHANNEL, lost, False),
+                ConnectorCompletion(channel, save.save_operation, True),
+            },
+        )
+    )
+    assert (boundary_hash in sched._committed_sidecar_hashes) is there
 
 
 def test_the_profile_says_how_long_loads_held_the_row(monkeypatch, caplog):
