@@ -3259,10 +3259,10 @@ class Scheduler:
             logger.error(
                 "Blocks for request(s) %s survived %d release attempts (%.0fs) "
                 "after their save was abandoned -- a connector still claims the "
-                "source and no completion report is coming to retire that "
-                "claim. These blocks will not return to the pool and "
-                "has_pending_kv_work() stays True. Check the P/D backend's "
-                "send completions.",
+                "source. Until it gives the source back, on a send completion or "
+                "at its source timeout if it has one, these blocks stay out of "
+                "the pool and has_pending_kv_work() stays True. Check the P/D "
+                "backend's send completions.",
                 wedged,
                 _RELEASE_WEDGE_ATTEMPTS,
                 _RELEASE_WEDGE_ATTEMPTS * _SAVE_RECONCILE_INTERVAL_S,
