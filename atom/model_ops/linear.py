@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import itertools
 import logging
@@ -316,9 +317,9 @@ def fp8_group32_k_pad_align(quant_config, prefix: str) -> int | None:
     quant_type, quant_dtype = effective_layer_quant(quant_config, prefix)
     if not _is_fp8_group32(quant_type, quant_dtype):
         return None
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         return None
     # a native 32x32 source, as LinearBase reads one (native_a8_group_rows 32)
     cfg = quant_config.get_layer_quant_config(prefix)
@@ -872,9 +873,9 @@ def weight_is_stored_preshuffled(
             return False
         if needs_preshuffled_weight:
             return True
-        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        gfx = get_gfx()
+        gfx = get_gfx_runtime()
         return is_gfx1250_family(gfx) or (
             envs.ATOM_GROUP32_WEIGHT_PRESHUFFLE and gfx == "gfx950"
         )

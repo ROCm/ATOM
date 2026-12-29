@@ -244,6 +244,16 @@ jobs:
             --target-dir atom/mesh/mocker/target/mesh \
             --profile ci --lib policies::agentic
 
+      # /engine_metrics: the merge of the engines' Prometheus text. Its tests are a
+      # test target of their own, which no other step runs.
+      - name: Test engine metrics aggregation
+        run: |
+          set -euo pipefail
+          cargo test \
+            --manifest-path atom/mesh/Cargo.toml \
+            --target-dir atom/mesh/mocker/target/mesh \
+            --profile ci --test metrics_aggregator_test
+
       # The mocker is its own cargo root: atom/mesh's profiles, ci included,
       # do not apply, and its release profile is cargo's default (no fat LTO).
       - name: Run Atomesh test harness
