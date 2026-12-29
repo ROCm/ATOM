@@ -969,12 +969,18 @@ class TestPrefillDecodeInterval:
         assert d._stat_hold_decode_interval == 0
 
 
-def _held_passes(d, queued, later=None):
+def _held_passes(d, queued=0, later=None, running=lambda held: 64):
     """Decode passes the interval holds after a prefill-only forward, with
-    `queued` requests waiting on the arming tick (`later` on the ticks after)."""
+    `queued` requests waiting on the arming tick (`later` on the ticks after)
+    and `running(held)` requests decoding once `held` passes ran."""
     d.notify_prefill_executed()
     n = 0
-    while not call(d, pending_tokens=MAX_BATCHED, queued_requests=queued):
+    while not call(
+        d,
+        pending_tokens=MAX_BATCHED,
+        running_decode_batch=running(n),
+        queued_requests=queued,
+    ):
         queued = queued if later is None else later
         n += 1
         assert n < 100
@@ -1017,6 +1023,71 @@ class TestBusyDecodeInterval:
             busy(dp_size=2, prefill_decode_interval=12, prefill_decode_interval_busy=10)
             is None
         )
+
+
+class TestMinBsInterval:
+    @staticmethod
+    def make(**kw):
+        d = make_delayer(
+            prefill_decode_interval=12, stall_ticks=1, target_fill=0.05, **kw
+        )
+        skip_first(d)
+        return d
+
+    def test_off_by_default(self):
+        d = self.make(prefill_decode_interval_min_steps=3)
+        assert d.prefill_decode_interval_min_bs == 0
+        assert _held_passes(d, running=lambda held: 1) == 12
+        assert d._stat_release_min_bs == 0
+
+    def test_small_batch_ends_the_interval_after_min_steps(self):
+        d = self.make(
+            prefill_decode_interval_busy=10,
+            prefill_decode_interval_min_bs=8,
+            prefill_decode_interval_min_steps=3,
+        )
+        assert _held_passes(d, running=lambda held: 7) == 3
+        assert _held_passes(d, running=lambda held: 8) == 12
+        # The batch shrinks below min_bs once 5 passes ran: the interval ends then.
+        assert _held_passes(d, running=lambda held: 10 if held < 5 else 4) == 5
+        # The busy interval ends early by the same rule.
+        assert _held_passes(d, queued=2, running=lambda held: 7) == 3
+        assert _held_passes(d, queued=2, running=lambda held: 8) == 10
+        assert d._stat_release_min_bs == 3
+
+    def test_min_steps_zero_admits_on_the_arming_tick(self):
+        d = self.make(prefill_decode_interval_min_bs=8)
+        d.notify_prefill_executed()
+        # The coalescer decides that tick, from the scheduler's probe.
+        assert not d.protects_decode(4) and d.protects_decode(8)
+        assert _held_passes(d, running=lambda held: 4) == 0
+
+    def test_protection_lasts_until_min_steps(self):
+        d = self.make(
+            prefill_decode_interval_min_bs=8, prefill_decode_interval_min_steps=2
+        )
+        d.notify_prefill_executed()
+        assert d.protects_decode(4)
+        protected = []
+        while not call(d, pending_tokens=MAX_BATCHED, running_decode_batch=4):
+            protected.append(d.protects_decode(4))
+        assert protected == [True, False]
+
+    def test_bounds(self):
+        d = self.make(prefill_decode_interval_min_steps=30)
+        assert d.prefill_decode_interval_min_steps == 12
+
+        def min_bs(**kw):
+            d = make_delayer(prefill_decode_interval_min_bs=8, **kw)
+            return d.prefill_decode_interval_min_bs
+
+        assert min_bs(prefill_decode_interval=12) == 8
+        # Local only, like the busy interval; nothing to end without an interval.
+        assert min_bs(prefill_decode_interval=12, dp_size=2) == 0
+        assert min_bs(prefill_decode_interval=0) == 0
+        for name in ("min_bs", "min_steps"):
+            with pytest.raises(ValueError, match="must be non-negative"):
+                self.make(**{f"prefill_decode_interval_{name}": -1})
 
 
 class TestStatsDistinct:
@@ -1134,6 +1205,18 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
 def test_engine_core_passes_the_busy_interval_env(monkeypatch, raw, busy):
     d = _delayer_from_env(monkeypatch, ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED=raw)
     assert d.prefill_decode_interval_busy == busy
+
+
+def test_engine_core_passes_the_min_bs_env(monkeypatch):
+    def rule(**env):
+        d = _delayer_from_env(monkeypatch, **env)
+        return d.prefill_decode_interval_min_bs, d.prefill_decode_interval_min_steps
+
+    assert rule() == (0, 0)
+    assert rule(
+        ATOM_PREFILL_DECODE_INTERVAL_MIN_BS="8",
+        ATOM_PREFILL_DECODE_INTERVAL_MIN_STEPS="2",
+    ) == (8, 2)
 
 
 if __name__ == "__main__":

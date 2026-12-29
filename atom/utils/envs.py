@@ -2154,6 +2154,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", "0") or "0"
     ),
+    # With an interval set and DP=1: while fewer than MIN_BS requests decode, the
+    # interval ends early, once MIN_STEPS decode passes ran since the prefill
+    # (capped at the interval). MIN_BS 0 (default) keeps the whole interval
+    # whatever the decode batch.
+    "ATOM_PREFILL_DECODE_INTERVAL_MIN_BS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_DECODE_INTERVAL_MIN_BS", 0
+    ),
+    "ATOM_PREFILL_DECODE_INTERVAL_MIN_STEPS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_DECODE_INTERVAL_MIN_STEPS", 0
+    ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and

@@ -82,6 +82,9 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   if G_running_dec == 0:                          re-arm the initial ramp
   elif n_full < dp_size or any_kv_high:           end the initial ramp
   if the initial ramp is on and n_full == dp_size: FIRE  # every rank full
+  # -- min-bs rule (local only): few requests decode, the interval ends early --
+  if 0 < G_running_dec < min_bs and min_steps passes ran since it was armed:
+                                                  end the decode interval
   if post-prefill decode interval is active and decode exists:
       stall = 0 if the group's work changed;      HOLD
   if n_prefillable == 0:                          FIRE   # nothing to do (vacuous)
@@ -508,6 +511,7 @@ class PrefillDelayer:
         "_company_tick",
         "_cost_gate",
         "_cost_slots",
+        "_decode_interval_armed",
         "_decode_interval_remaining",
         "_decode_tick_us",
         "_dp_robust",
@@ -549,6 +553,7 @@ class PrefillDelayer:
         "_stat_hold",
         "_stat_hold_decode_interval",
         "_stat_log_every",
+        "_stat_release_min_bs",
         "admit_policy",
         "cpu_group",
         "dp_size",
@@ -557,6 +562,8 @@ class PrefillDelayer:
         "partial_max_ticks",
         "prefill_decode_interval",
         "prefill_decode_interval_busy",
+        "prefill_decode_interval_min_bs",
+        "prefill_decode_interval_min_steps",
         "prefill_ramp",
         "rank_prefill_costs",
         "stall_ticks",
@@ -579,6 +586,8 @@ class PrefillDelayer:
         max_queue_ms: float | None = None,
         prefill_decode_interval: int = 0,
         prefill_decode_interval_busy: int = 0,
+        prefill_decode_interval_min_bs: int = 0,
+        prefill_decode_interval_min_steps: int = 0,
         prefill_ramp: bool = False,
         exchange_prefill_costs: bool = False,
         cost_gate: bool = False,
@@ -650,6 +659,25 @@ class PrefillDelayer:
             and prefill_decode_interval
             and self.is_local
             else None
+        )
+        # The min-bs rule: while fewer than min_bs requests decode, the interval
+        # (the busy one too) ends early, once min_steps decode passes ran since
+        # the prefill that armed it (capped at the interval). A long interval can
+        # so protect a large batch without holding prefill back as long beside a
+        # small one. min_bs 0: off. Local only, like the busy interval.
+        if prefill_decode_interval_min_bs < 0 or prefill_decode_interval_min_steps < 0:
+            raise ValueError(
+                "prefill_decode_interval_min_bs and _min_steps must be non-negative; "
+                f"got {prefill_decode_interval_min_bs} and "
+                f"{prefill_decode_interval_min_steps}"
+            )
+        self.prefill_decode_interval_min_bs = (
+            prefill_decode_interval_min_bs
+            if prefill_decode_interval and self.is_local
+            else 0
+        )
+        self.prefill_decode_interval_min_steps = min(
+            prefill_decode_interval_min_steps, prefill_decode_interval
         )
         self._queued_requests = 0
         # Initial ramp: while admission's own probe on every rank counts a fresh
@@ -771,6 +799,8 @@ class PrefillDelayer:
         # (mirrors SGL PR #19836's skip_first).
         self._first = True
         self._decode_interval_remaining = 0
+        # what the last prefill armed it with: armed - remaining passes ran since
+        self._decode_interval_armed = 0
         self._ramp_done = False
         self._prefill_executed_since_last_decision = False
         self._prefill_only_since_last_decision = False
@@ -796,6 +826,7 @@ class PrefillDelayer:
         self._stat_fire_ramp = 0
         self._stat_hold = 0
         self._stat_hold_decode_interval = 0
+        self._stat_release_min_bs = 0
         self._stat_log_every = int(
             os.environ.get("ATOM_PREFILL_DELAYER_LOG_EVERY", "1000")
         )
@@ -812,6 +843,9 @@ class PrefillDelayer:
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
             f"prefill_decode_interval_busy={self.prefill_decode_interval_busy} "
+            f"prefill_decode_interval_min_bs={self.prefill_decode_interval_min_bs} "
+            "prefill_decode_interval_min_steps="
+            f"{self.prefill_decode_interval_min_steps} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
         )
@@ -869,18 +903,31 @@ class PrefillDelayer:
 
     def protects_decode(self, running_decode_batch: int) -> bool:
         """Whether the local decision can skip the prefillable probe during
-        protection (an active initial ramp still probes its own fill)."""
+        protection (an active initial ramp still probes its own fill). Not on
+        the tick the min-bs rule ends it: the coalescer decides from the probe."""
+        arming = (
+            self._prefill_only_since_last_decision and self.prefill_decode_interval > 0
+        )
         return (
             self.is_local
             and not self._first
             and running_decode_batch > 0
-            and (
-                self._decode_interval_remaining > 0
-                or (
-                    self._prefill_only_since_last_decision
-                    and self.prefill_decode_interval > 0
-                )
-            )
+            and (self._decode_interval_remaining > 0 or arming)
+            and not self._min_bs_ends_interval(running_decode_batch, arming)
+        )
+
+    def _min_bs_ends_interval(self, running_decode_batch: int, arming: bool) -> bool:
+        """Whether the min-bs rule ends the interval on this decision: fewer than
+        min_bs requests decode, and min_steps passes ran since the prefill that
+        armed it (none on the decision that arms it, `arming`)."""
+        passes = (
+            0
+            if arming
+            else self._decode_interval_armed - self._decode_interval_remaining
+        )
+        return (
+            running_decode_batch < self.prefill_decode_interval_min_bs
+            and passes >= self.prefill_decode_interval_min_steps
         )
 
     def should_allow_prefill(
@@ -1178,6 +1225,7 @@ class PrefillDelayer:
                 if busy
                 else self.prefill_decode_interval
             )
+            self._decode_interval_armed = self._decode_interval_remaining
 
         # First call fires unconditionally (one-time warmup seed).
         if self._first:
@@ -1198,6 +1246,16 @@ class PrefillDelayer:
             # prefills applies from the first decision after the ramp.
             if not self._ramp_done and n_full == self.dp_size:
                 return self._fire("ramp", g_pending)
+
+        # The min-bs rule: few requests decode, so the interval ends here and the
+        # bounds below decide, as after a whole one.
+        if (
+            self._decode_interval_remaining > 0
+            and g_running_dec > 0
+            and self._min_bs_ends_interval(g_running_dec, arming=False)
+        ):
+            self._decode_interval_remaining = 0
+            self._stat_release_min_bs += 1
 
         # Hard post-prefill decode protection. The countdown is identical on
         # all ranks because it is armed from the globally reduced execution
@@ -1602,6 +1660,7 @@ class PrefillDelayer:
                 f"fire_queue_ms={self._stat_fire_queue_ms} "
                 f"fire_vacuous={self._stat_fire_vacuous} "
                 f"hold_decode_interval={self._stat_hold_decode_interval} "
+                f"release_min_bs={self._stat_release_min_bs} "
                 f"fire_ramp={self._stat_fire_ramp} "
                 f"hold={self._stat_hold} "
                 f"(hold_rate={self._stat_hold / total:.2%})"
