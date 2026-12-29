@@ -303,6 +303,7 @@ def test_draft_extend_graph_metadata_uses_reconstructed_positions():
         batch_size=bs,
         forward_mode=SimpleNamespace(
             is_draft_extend=lambda include_v2=False: True,
+            is_idle=lambda: False,
             is_decode_or_idle=lambda: False,
             is_target_verify=lambda: False,
         ),

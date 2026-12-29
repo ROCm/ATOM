@@ -1301,7 +1301,8 @@ class _V4SGLangDecodeGraphBuffers:
         self.n_csa = i32(s)
         self.batch_id = i32(t)
         self.swa_batch_ids = i32(t)
-        self.swa_batch_ids_rows = None  # What `_stage_swa_batch_ids` last staged.
+        # `(num_tokens, live_tokens)` that `_stage_swa_batch_ids` last staged.
+        self.staged_swa_batch_ids = None
         self.swa_dest_rows = {ratio: i32(t) for ratio in _V4_SWA_DEST_RATIOS}
         self.csa_n_committed_per_token = i32(t)
         self.block_tables_per_token = i32(t, self.max_blocks)
@@ -1397,7 +1398,8 @@ class _V4SGLangVerifyGraphBuffers:
         self.n_csa = i32(s)
         self.batch_id = i32(t)
         self.swa_batch_ids = i32(t)
-        self.swa_batch_ids_rows = None  # What `_stage_swa_batch_ids` last staged.
+        # `(num_tokens, live_tokens)` that `_stage_swa_batch_ids` last staged.
+        self.staged_swa_batch_ids = None
         self.block_tables = i32(s, self.max_blocks)
 
         self.indptr_extend = i32(t + 1)
@@ -1446,26 +1448,29 @@ def graph_live_requests(forward_batch, tokens_per_req: int = 1) -> int:
     on state slot 0, which a live request may hold, so nothing may be written
     for them. The replay view names its ``num_padding``, keeps the raw batch's
     ``out_cache_loc`` or both; an idle DP rank has no live request.
+
+    ``actual_forward_mode`` is the replay view's: a capture's ``ForwardBatch``
+    and the views of a draft or draft-extend replay have ``forward_mode`` alone.
+    ``out_cache_loc`` is None on the backend's own capture batch.
     """
     mode = getattr(forward_batch, "actual_forward_mode", forward_batch.forward_mode)
-    if getattr(mode, "is_idle", lambda: False)():
+    if mode.is_idle():
         return 0
-    live = real_batch_size(forward_batch)
-    out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
-    if torch.is_tensor(out_cache_loc):
-        live = min(live, int(out_cache_loc.numel()) // tokens_per_req)
-    return live
+    live_bs = real_batch_size(forward_batch)
+    if forward_batch.out_cache_loc is not None:
+        live_bs = min(live_bs, forward_batch.out_cache_loc.numel() // tokens_per_req)
+    return live_bs
 
 
-def _stage_swa_batch_ids(bufs, rows: int, live_rows: int):
-    """``swa_batch_ids``, which is read only for its -1: that on the rows past
+def _stage_swa_batch_ids(bufs, num_tokens: int, live_tokens: int) -> torch.Tensor:
+    """``swa_batch_ids``, which is read only for its -1: that on the tokens past
     the live requests', since padding writes nothing, and 0 before. The two
     counts are the whole map, and most steps repeat the last one's."""
-    if bufs.swa_batch_ids_rows != (rows, live_rows):
-        ids = np.where(np.arange(rows) < live_rows, 0, -1)
-        bufs.stage(bufs.swa_batch_ids, ids)
-        bufs.swa_batch_ids_rows = (rows, live_rows)
-    return bufs.swa_batch_ids.gpu[:rows]
+    if bufs.staged_swa_batch_ids != (num_tokens, live_tokens):
+        batch_ids = np.where(np.arange(num_tokens) < live_tokens, 0, -1)
+        bufs.stage(bufs.swa_batch_ids, batch_ids)
+        bufs.staged_swa_batch_ids = (num_tokens, live_tokens)
+    return bufs.swa_batch_ids.gpu[:num_tokens]
 
 
 def _make_decode_graph_compress_plans(extend_lens_cpu, context_lens_cpu, bufs):
@@ -1705,7 +1710,7 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
     positions_numel = int(positions.numel())
     scheduled_bs = graph_live_requests(forward_batch)
-    live_rows = scheduled_bs
+    live_tokens = scheduled_bs
     total = max(scheduled_bs, positions_numel)
     t_pad = bs
 
@@ -1785,7 +1790,7 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
             pos_np = live_pos
             if total > bs:
                 repeats = max(1, total // max(1, bs))
-                live_rows *= repeats
+                live_tokens *= repeats
                 batch_np = np.repeat(np.arange(bs, dtype=np.int64), repeats)[:total]
             else:
                 batch_np = np.arange(total, dtype=np.int64)
@@ -1830,7 +1835,7 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     md.batch_id_per_q_token = bufs.stage(bufs.batch_id, batch_pad, t_pad)
     # Padding requests still read, under the numbers above: the attention leaves
     # the output of a row without KV unwritten.
-    md.swa_batch_ids = _stage_swa_batch_ids(bufs, t_pad, live_rows)
+    md.swa_batch_ids = _stage_swa_batch_ids(bufs, t_pad, live_tokens)
     n_csa = (seq_np // CSA_RATIO).astype(np.int32)
     md.n_committed_csa_per_seq_cpu = n_csa
     md.n_committed_csa_per_seq = bufs.stage(bufs.n_csa, n_csa, bs)

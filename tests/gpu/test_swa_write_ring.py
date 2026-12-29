@@ -102,9 +102,9 @@ def written(geometry, batch):
         got = torch.zeros(*plane, dtype=torch.bfloat16, device=DEV)
         # Capped at the ring: beyond it a seq's own tokens collide (see swa_write).
         args = (batch["kv"], batch["positions"], batch["cu"], batch["slots"])
-        ids = {"batch_id_per_q_token": batch["batch_ids"]}
-        swa_write_reference(*args, ref, params, RING_SLOTS, **ids)
-        swa_write(*args, got, params, RING_SLOTS, **ids)
+        mask = {"batch_id_per_q_token": batch["batch_ids"]}
+        swa_write_reference(*args, ref, params, RING_SLOTS, **mask)
+        swa_write(*args, got, params, RING_SLOTS, **mask)
         out[ratio] = {"got": got, "ref": ref, "params": params}
     torch.cuda.synchronize()
     return out
@@ -170,7 +170,7 @@ def test_write_widths_reuse_kernel_with_padding(
         [SLOTS[0], -1, SLOTS[1], SLOTS[2]], dtype=torch.int32, device=DEV
     )
     args = (kv, positions, cu, slots)
-    ids = {"batch_id_per_q_token": batch["batch_ids"]}
+    mask = {"batch_id_per_q_token": batch["batch_ids"]}
     got = torch.zeros(geometry.plane_rows, head_dim, dtype=kv.dtype, device=DEV)
     ref = torch.empty_like(got)
     kernels = []
@@ -184,21 +184,21 @@ def test_write_widths_reuse_kernel_with_padding(
     monkeypatch.setattr(_swa_write_kernel, "run", record_kernel)
     for width in (1, 2, 6, RING_SLOTS - 1, RING_SLOTS, 3):
         # Warm the launch before capture, as the engine does.
-        swa_write(*args, got, params, width, **ids)
+        swa_write(*args, got, params, width, **mask)
         graph = None
         if capture:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                swa_write(*args, got, params, width, **ids)
+                swa_write(*args, got, params, width, **mask)
         for _ in range(2):
             # Replay must use the current device inputs at the captured addresses.
             kv.add_(1)
             positions.add_(RING_SLOTS + 3)
             got.fill_(-1)
             ref.fill_(-1)
-            swa_write_reference(*args, ref, params, width, **ids)
+            swa_write_reference(*args, ref, params, width, **mask)
             if graph is None:
-                swa_write(*args, got, params, width, **ids)
+                swa_write(*args, got, params, width, **mask)
             else:
                 graph.replay()
             torch.cuda.synchronize()
@@ -233,14 +233,14 @@ def test_a_recorded_write_masks_the_tokens_of_no_request(
     of them -- an idle DP rank's padding, one span of nonzero length on slot 0,
     replayed on a write recorded with requests."""
     params = geometry.window_params(ratio)
-    total = batch["kv"].shape[0]
-    dims = [V4_DIM_QK_PACKED, V4_DIM_ROPE] if kv_fp8 else [HEAD_DIM]
-    types = [dtypes.fp8, torch.bfloat16] if kv_fp8 else [torch.bfloat16]
+    num_tokens = batch["kv"].shape[0]
+    head_dims = [V4_DIM_QK_PACKED, V4_DIM_ROPE] if kv_fp8 else [HEAD_DIM]
+    kv_dtypes = [dtypes.fp8, torch.bfloat16] if kv_fp8 else [torch.bfloat16]
     rows, got = [], []
-    for dim, dtype in zip(dims, types):
-        rows.append(torch.randint(1, 9, (total, dim), device=DEV).to(dtype))
+    for dim, dtype in zip(head_dims, kv_dtypes):
+        rows.append(torch.randint(1, 9, (num_tokens, dim), device=DEV).to(dtype))
         got.append(torch.zeros(geometry.plane_rows, dim, dtype=dtype, device=DEV))
-    positions, cu, slots, ids = (
+    positions, cu, slots, batch_ids = (
         batch[name].clone() for name in ("positions", "cu", "slots", "batch_ids")
     )
     planes = (
@@ -256,7 +256,7 @@ def test_a_recorded_write_masks_the_tokens_of_no_request(
             got[0],
             params,
             RING_SLOTS,
-            batch_id_per_q_token=ids,
+            batch_id_per_q_token=batch_ids,
             **planes,
         )
 
@@ -280,21 +280,21 @@ def test_a_recorded_write_masks_the_tokens_of_no_request(
                 plane,
                 params,
                 RING_SLOTS,
-                batch_id_per_q_token=ids,
+                batch_id_per_q_token=batch_ids,
             )
         torch.cuda.synchronize()
         for plane, want in zip(got, ref):
             assert torch.equal(plane.float(), want.float())
         return int((got[0].float() != 0).any(1).sum())
 
-    live = replay()
-    assert live == sum(min(n, RING_SLOTS) for n in TOK_COUNTS)
+    num_written = replay()
+    assert num_written == sum(min(n, RING_SLOTS) for n in TOK_COUNTS)
     # The last token of seq 0 and the whole of seq 1.
-    ids[int(cu[1]) - 1 : int(cu[2])] = -1
-    assert replay() == live - 1 - TOK_COUNTS[1]
+    batch_ids[int(cu[1]) - 1 : int(cu[2])] = -1
+    assert replay() == num_written - 1 - TOK_COUNTS[1]
     # A prefill with no request: its padding is one span on slot 0, at position 0.
-    ids.fill_(-1)
-    cu[1:] = total
+    batch_ids.fill_(-1)
+    cu[1:] = num_tokens
     slots.zero_()
     positions.zero_()
     assert replay() == 0
@@ -394,8 +394,8 @@ def test_rows_below_cached_until_stay_as_the_ring_holds_them(geometry, batch, ra
     plane = (geometry.plane_rows, HEAD_DIM)
     args = (batch["kv"], batch["positions"], batch["cu"], batch["slots"])
     whole = torch.zeros(*plane, dtype=torch.bfloat16, device=DEV)
-    ids = {"batch_id_per_q_token": batch["batch_ids"]}
-    swa_write(*args, whole, params, RING_SLOTS, **ids)
+    mask = {"batch_id_per_q_token": batch["batch_ids"]}
+    swa_write(*args, whole, params, RING_SLOTS, **mask)
     # seq 1 keeps everything below its fourth row; the others nothing
     cached = [0, START_POS[1] + 3, 0]
     got = torch.full(plane, 7.0, dtype=torch.bfloat16, device=DEV)
@@ -405,7 +405,7 @@ def test_rows_below_cached_until_stay_as_the_ring_holds_them(geometry, batch, ra
         params,
         RING_SLOTS,
         cached_until=torch.tensor(cached, dtype=torch.int32, device=DEV),
-        **ids,
+        **mask,
     )
     torch.cuda.synchronize()
     for b in range(BS):

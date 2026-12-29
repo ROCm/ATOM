@@ -27,7 +27,7 @@ import atom
 from atom.model_ops.attentions.pool_layout.v4_pool_geometry import UnifiedPoolGeometry
 from atom.utils.forward_context import AttnState
 
-RATIOS = [0, 4, 128]
+COMPRESS_RATIOS = [0, 4, 128]
 NUM_BLOCKS, NUM_SLOTS, RING_SLOTS, WINDOW_SIZE = 64, 4, 11, 8
 NUM_TOKENS = 2  # an idle rank under TBO runs two padding tokens
 N_LOCAL_HEADS, HEAD_DIM, ROPE_HEAD_DIM = 2, 16, 4
@@ -57,7 +57,7 @@ def load():
 @pytest.fixture(scope="module")
 def geometry():
     return UnifiedPoolGeometry(
-        RATIOS,
+        COMPRESS_RATIOS,
         num_blocks=NUM_BLOCKS,
         num_slots=NUM_SLOTS,
         ring_slots=RING_SLOTS,
@@ -143,7 +143,9 @@ def _query_layout(monkeypatch, load, scheduled_bs, running_tokens):
     runner.tbo_decode_graphs = False
     runner.attn_metadata_builder = builder
     runner.h2d_groups = builder.model_runner.h2d_groups
-    runner.tokenID_processor = SimpleNamespace(prepare_input_ids=lambda *a, **k: None)
+    runner.tokenID_processor = SimpleNamespace(
+        prepare_input_ids=lambda *args, **kwargs: None
+    )
     runner._dspark_apply_q_bucket = lambda batch: None
     runner._local_tbo_eligibility = lambda batch: (False, False, 0, 0)
     runner._producer_graph_shapes = lambda: None
@@ -153,42 +155,51 @@ def _query_layout(monkeypatch, load, scheduled_bs, running_tokens):
 
     runner.prepare_model(_batch(scheduled_bs))
 
-    var = builder.model_runner.forward_vars
-    return var["cu_seqlens_q"].np[:2], var["batch_id_per_q_token"].np[:running_tokens]
+    forward_vars = builder.model_runner.forward_vars
+    return (
+        forward_vars["cu_seqlens_q"].np[:2],
+        forward_vars["batch_id_per_q_token"].np[:running_tokens],
+    )
 
 
 @idle_or_scheduled
 def test_the_step_numbers_padding_tokens_minus_one(monkeypatch, load, scheduled_bs):
     """An idle rank's padding keeps the span of the request it is laid out as,
     and belongs to none."""
-    cu, ids = _query_layout(monkeypatch, load, scheduled_bs, NUM_TOKENS + 1)
+    cu_seqlens_q, batch_ids = _query_layout(
+        monkeypatch, load, scheduled_bs, NUM_TOKENS + 1
+    )
     if scheduled_bs:
-        assert cu.tolist() == [0, NUM_TOKENS]
-        assert ids.tolist() == [0] * NUM_TOKENS + [-1]
+        assert cu_seqlens_q.tolist() == [0, NUM_TOKENS]
+        assert batch_ids.tolist() == [0] * NUM_TOKENS + [-1]
     else:
-        assert cu.tolist() == [0, NUM_TOKENS + 1]
-        assert ids.tolist() == [-1] * (NUM_TOKENS + 1)
+        assert cu_seqlens_q.tolist() == [0, NUM_TOKENS + 1]
+        assert batch_ids.tolist() == [-1] * (NUM_TOKENS + 1)
 
 
 @idle_or_scheduled
 def test_each_micro_batch_numbers_padding_tokens_minus_one(load, scheduled_bs):
-    base = load("atom.model_ops.attentions.backends").CommonAttentionBuilder
-    cut = load("atom.utils.tbo.ubatch_splitting").cut_prefill_ubatches
+    builder_class = load("atom.model_ops.attentions.backends").CommonAttentionBuilder
+    splitting = load("atom.utils.tbo.ubatch_splitting")
     builder = _builder(load, ["", "ub0_", "ub1_"])
     builder._stage_prefill_batch = lambda *args: None
     batch = _batch(scheduled_bs)
     batch.context_lens = batch.num_scheduled_tokens
     batch.block_tables = [[0]] * scheduled_bs
-    var = builder.model_runner.forward_vars
-    var["cu_seqlens_q"].np[:2] = 0, NUM_TOKENS
-    slices = cut(scheduled_bs, batch.num_scheduled_tokens, NUM_TOKENS)
-    ubatches = base._prefill_ubatches(builder, batch, slices, None)
+    forward_vars = builder.model_runner.forward_vars
+    forward_vars["cu_seqlens_q"].np[:2] = 0, NUM_TOKENS
+    slices = splitting.cut_prefill_ubatches(
+        scheduled_bs, batch.num_scheduled_tokens, NUM_TOKENS
+    )
+    ubatches = builder_class._prefill_ubatches(builder, batch, slices, None)
 
-    base.stage_ubatch_prefill(builder, batch, SimpleNamespace(), ubatches, None)
+    builder_class.stage_ubatch_prefill(
+        builder, batch, SimpleNamespace(), ubatches, None
+    )
 
     for i in range(2):  # one token each
-        assert var[f"ub{i}_cu_seqlens_q"].np[:2].tolist() == [0, 1]
-        assert var[f"ub{i}_batch_id_per_q_token"].np[0] == scheduled_bs - 1
+        assert forward_vars[f"ub{i}_cu_seqlens_q"].np[:2].tolist() == [0, 1]
+        assert forward_vars[f"ub{i}_batch_id_per_q_token"].np[0] == scheduled_bs - 1
 
 
 @idle_or_scheduled
@@ -199,9 +210,9 @@ def test_pcp_keeps_the_whole_map_for_the_window_write(
     """The builder hands the window write the step's map. PCP then cuts the
     queries' to this rank's rows, but the write runs on every rank's, gathered
     and padded, and keeps the whole."""
-    v4 = load("atom.model_ops.attentions.deepseek_v4_attn")
-    monkeypatch.setattr(v4, "get_pcp_world_size", lambda: 2)
-    monkeypatch.setattr(v4, "get_pcp_rank", lambda: rank)
+    attn_module = load("atom.model_ops.attentions.deepseek_v4_attn")
+    monkeypatch.setattr(attn_module, "get_pcp_world_size", lambda: 2)
+    monkeypatch.setattr(attn_module, "get_pcp_rank", lambda: rank)
     builder = _builder(load, [])
     builder._indexer_fp4 = False
     for name in (
@@ -211,15 +222,15 @@ def test_pcp_keeps_the_whole_map_for_the_window_write(
     ):
         setattr(builder, name, lambda *args, **kwargs: None)
     scheduled, running = scheduled_bs * NUM_TOKENS, NUM_TOKENS + 1
-    ids = torch.full((running,), -1, dtype=torch.int32)
-    ids[:scheduled] = 0
+    batch_ids = torch.full((running,), -1, dtype=torch.int32)
+    batch_ids[:scheduled] = 0
     metadata = SimpleNamespace(
         state=AttnState.PREFILL_NATIVE, n_committed_csa_per_seq_cpu=None
     )
     builder._attach_v4_per_fwd_meta(
-        metadata, ids, None, scheduled_bs, scheduled, running_tokens=running
+        metadata, batch_ids, None, scheduled_bs, scheduled, running_tokens=running
     )
-    assert metadata.swa_batch_ids is ids
+    assert metadata.swa_batch_ids is batch_ids
 
     builder._apply_pcp_reindex(
         metadata,
@@ -278,11 +289,11 @@ def _reference_swa_write(load):
     def swa_write(
         kv,
         positions,
-        cu,
-        slots,
+        cu_seqlens_q,
+        state_slot_per_seq,
         pool,
         window,
-        width,
+        write_per_batch,
         *,
         k_packed=None,
         k_rope=None,
@@ -295,7 +306,16 @@ def _reference_swa_write(load):
             planes = [(k_packed, pool), (k_rope, pool_rope)]
         for rows, plane in planes:
             rows = rows.view(rows.shape[0], -1)
-            reference(rows, positions, cu, slots, plane, window, width, **mask)
+            reference(
+                rows,
+                positions,
+                cu_seqlens_q,
+                state_slot_per_seq,
+                plane,
+                window,
+                write_per_batch,
+                **mask,
+            )
 
     return swa_write
 
@@ -305,24 +325,24 @@ def _stage(monkeypatch, load, geometry, step, scheduled_bs):
     one request of ``NUM_TOKENS`` tokens, on pool slot 0 from position 0 on, or
     as many padding tokens on an idle rank."""
     fc, positions = step
-    md = fc.attn_metadata
-    cu, ids = _query_layout(monkeypatch, load, scheduled_bs, NUM_TOKENS)
-    md.cu_seqlens_q.copy_(torch.from_numpy(cu))
-    md.swa_batch_ids.copy_(torch.from_numpy(ids))
-    md.state_slot_out.fill_(geometry.physical_slot(0) if scheduled_bs else 0)
+    metadata = fc.attn_metadata
+    cu_seqlens_q, batch_ids = _query_layout(monkeypatch, load, scheduled_bs, NUM_TOKENS)
+    metadata.cu_seqlens_q.copy_(torch.from_numpy(cu_seqlens_q))
+    metadata.swa_batch_ids.copy_(torch.from_numpy(batch_ids))
+    metadata.state_slot_out.fill_(geometry.physical_slot(0) if scheduled_bs else 0)
     positions.copy_(torch.arange(NUM_TOKENS) * scheduled_bs)
 
 
 def _step(monkeypatch, load, geometry, scheduled_bs):
     """The step's forward context and positions."""
-    ids = torch.empty(NUM_TOKENS, dtype=torch.int32)
+    batch_ids = torch.empty(NUM_TOKENS, dtype=torch.int32)
     metadata = SimpleNamespace(
         state=AttnState.PREFILL_NATIVE,
         cu_seqlens_q=torch.empty(2, dtype=torch.int32),
         max_seqlen_q=NUM_TOKENS,
         state_slot_out=torch.empty(1, dtype=torch.int32),
-        batch_id_per_q_token=ids,
-        swa_batch_ids=ids,
+        batch_id_per_q_token=batch_ids,
+        swa_batch_ids=batch_ids,
         kv_indices_extend=None,
         kv_indptr_extend=None,
         kv_indices_prefix_swa=None,
@@ -351,7 +371,7 @@ def _expected_rows(geometry, layer, scheduled_bs):
     """Plane rows of the scheduled request's window, none on an idle rank."""
     if not scheduled_bs:
         return []
-    window = geometry.window_params(RATIOS[layer])
+    window = geometry.window_params(COMPRESS_RATIOS[layer])
     slot = geometry.physical_slot(0)
     return sorted(
         geometry.absolute_row(layer, window.index(slot, pos))
@@ -371,27 +391,27 @@ def _run_target_attention(
     monkeypatch.setattr(
         model,
         "sparse_attn_v4_paged_2src",
-        lambda *a, **k: torch.ones(num_tokens, N_LOCAL_HEADS, HEAD_DIM),
+        lambda *args, **kwargs: torch.ones(num_tokens, N_LOCAL_HEADS, HEAD_DIM),
     )
     monkeypatch.setattr(model, "swa_write", swa_write)
-    widths = (HEAD_DIM - ROPE_HEAD_DIM, ROPE_HEAD_DIM) if kv_fp8 else (HEAD_DIM,)
-    planes = [torch.zeros(geometry.plane_rows, width) for width in widths]
+    dims = (HEAD_DIM - ROPE_HEAD_DIM, ROPE_HEAD_DIM) if kv_fp8 else (HEAD_DIM,)
+    planes = [torch.zeros(geometry.plane_rows, dim) for dim in dims]
     views = [plane[geometry.layer_base_row(layer) :] for plane in planes]
-    q = torch.ones(num_tokens, N_LOCAL_HEADS, HEAD_DIM)
+    query = torch.ones(num_tokens, N_LOCAL_HEADS, HEAD_DIM)
     qkn = (
         model.QKNormRopeOut(
-            q_packed=q,
-            q_rope=q,
+            q_packed=query,
+            q_rope=query,
             k_packed=torch.ones(num_tokens, 1, HEAD_DIM - ROPE_HEAD_DIM),
             k_rope=torch.ones(num_tokens, 1, ROPE_HEAD_DIM),
         )
         if kv_fp8
-        else model.QKNormRopeOut(q_sa=q, kv=torch.ones(num_tokens, HEAD_DIM))
+        else model.QKNormRopeOut(q_sa=query, kv=torch.ones(num_tokens, HEAD_DIM))
     )
     attn = SimpleNamespace(
         n_local_heads=N_LOCAL_HEADS,
         head_dim=HEAD_DIM,
-        compress_ratio=RATIOS[layer],
+        compress_ratio=COMPRESS_RATIOS[layer],
         _join_compressors=lambda: None,
         indexer=None,
         skip_topk=True,
@@ -402,7 +422,7 @@ def _run_target_attention(
         layer_name="test",
         swa_plane=views[0],
         swa_plane_rope=views[1] if kv_fp8 else None,
-        swa_window=geometry.window_params(RATIOS[layer]),
+        swa_window=geometry.window_params(COMPRESS_RATIOS[layer]),
         window_size=WINDOW_SIZE,
         kv_fp8=kv_fp8,
     )
@@ -421,19 +441,19 @@ def _run_dspark_context(monkeypatch, load, geometry, step, kv_fp8, swa_write):
     monkeypatch.setattr(forward_context, "get_forward_context", lambda: fc)
     monkeypatch.setattr(dspark, "swa_write", swa_write)
     dtype = torch.uint8 if kv_fp8 else torch.bfloat16
-    nope, rope = dspark.V4_DIM_QK_PACKED, dspark.V4_DIM_ROPE
-    widths = (nope, rope) if kv_fp8 else (HEAD_DIM,)
-    planes = [torch.zeros(geometry.plane_rows, width, dtype=dtype) for width in widths]
+    fp8_dims = (dspark.V4_DIM_QK_PACKED, dspark.V4_DIM_ROPE)
+    dims = fp8_dims if kv_fp8 else (HEAD_DIM,)
+    planes = [torch.zeros(geometry.plane_rows, dim, dtype=dtype) for dim in dims]
     layer = SimpleNamespace(
         attn=SimpleNamespace(
             swa_plane=planes[0],
             swa_plane_rope=planes[1] if kv_fp8 else None,
-            swa_window=geometry.window_params(RATIOS[0]),
+            swa_window=geometry.window_params(COMPRESS_RATIOS[0]),
             layer_name="test",
         ),
         write_per_batch=WINDOW_SIZE,
     )
-    rows = tuple(torch.ones(NUM_TOKENS, width, dtype=dtype) for width in widths)
+    rows = tuple(torch.ones(NUM_TOKENS, dim, dtype=dtype) for dim in dims)
 
     dspark.DSparkLayer.write_context_kv_rows(layer, rows, positions)
 
@@ -442,7 +462,9 @@ def _run_dspark_context(monkeypatch, load, geometry, step, kv_fp8, swa_write):
 
 @idle_or_scheduled
 @kv_dtypes
-@pytest.mark.parametrize("layer", range(len(RATIOS)), ids=["dense", "csa", "hca"])
+@pytest.mark.parametrize(
+    "layer", range(len(COMPRESS_RATIOS)), ids=["dense", "csa", "hca"]
+)
 def test_target_attention(monkeypatch, load, geometry, layer, kv_fp8, scheduled_bs):
     model = load("atom.models.deepseek_v4")
     monkeypatch.setattr(model, "_pcp_active", lambda: False)
@@ -470,7 +492,7 @@ def test_pcp_gathers_on_every_rank_and_masks_the_gathered_rows(
     def gather(tensors, world_size):
         gathers.append(world_size)
         *rows, _ = tensors
-        return [*(torch.cat([r] * world_size) for r in rows), positions]
+        return [*(torch.cat([row] * world_size) for row in rows), positions]
 
     monkeypatch.setattr(model, "_pcp_active", lambda: True)
     monkeypatch.setattr(model, "get_pcp_world_size", lambda: 2)

@@ -273,6 +273,22 @@ class GateMode(Enum):
     SEPARATED = "separated"
 
 
+class BaseSWAKVPool:
+    """SGLang's, as a base class."""
+
+
+class AttentionBackend:
+    """SGLang's and vLLM's, as a base class."""
+
+
+class AttentionLayerBase:
+    """vLLM's, as a base class."""
+
+
+class AttentionMetadataBuilder:
+    """vLLM's, as a base class."""
+
+
 def _identity_decorator(*_args, **_kwargs):
     return lambda function: function
 
@@ -321,6 +337,18 @@ def _external_module_attributes(name: str) -> dict[str, object]:
         },
         # An annotation, and `tl.constexpr(value)` at module scope.
         "triton.language": {"constexpr": lambda value=None: value},
+        # Classes the plugin bridges derive from.
+        "sglang.srt.layers.attention.base_attn_backend": {
+            "AttentionBackend": AttentionBackend,
+        },
+        "sglang.srt.mem_cache.base_swa_memory_pool": {"BaseSWAKVPool": BaseSWAKVPool},
+        "vllm.model_executor.layers.attention_layer_base": {
+            "AttentionLayerBase": AttentionLayerBase,
+        },
+        "vllm.v1.attention.backend": {
+            "AttentionBackend": AttentionBackend,
+            "AttentionMetadataBuilder": AttentionMetadataBuilder,
+        },
     }.get(name, {})
 
 
