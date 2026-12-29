@@ -361,6 +361,7 @@ SERIAL_SAVE_ONLY = {
     "test_gpu_copy_failure_claims_nothing",
     "test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread",
     # The sender overlaps puts its own way: no window is packed ahead.
+    "test_a_save_that_packs_ahead_waits_for_its_first_slots",
     "test_a_save_never_waits_for_the_slots_of_its_own_packed_windows",
     "test_two_saves_that_hold_the_whole_region_store_every_chunk",
     "test_a_save_gives_back_more_when_another_took_the_slots",
@@ -3564,13 +3565,61 @@ def _run_saves(worker, *requests):
     pool.release(slots)
 
 
-def _assert_stored(cluster, worker, *requests):
+def _hold_the_region_until_a_save_waits(worker, monkeypatch, did):
+    """Take every save slot, and give them back once a save has asked for some
+    and had the time to go on without them. Returns what it did until then: a
+    copy of ``did``, and its puts."""
+    pool, acquire = worker._pool, worker._pool.acquire
+    held = acquire("save", pool.usable("save"))
+    before = []
+
+    def give_back():
+        before.append((list(did), _puts(worker)))
+        pool.release(held)
+
+    giver = threading.Timer(0.05, give_back)
+
+    def noted_acquire(*args, **kwargs):
+        if giver.ident is None:
+            giver.start()
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(pool, "acquire", noted_acquire)
+    return before
+
+
+def _assert_stored(cluster, worker, *requests, packed=_packed):
     done = worker.get_finished().connector_completions
     for request in requests:
         assert _store(request.save_operation) in done
         for index in range(len(request.chunk_hashes) // keys.DIGEST_BYTES):
             stored = cluster.objects[MASTER][_key(request.chunk_hashes, index)]
-            assert stored == _packed(request.block_ids, index), index
+            assert stored == packed(request.block_ids, index), index
+
+
+def test_a_save_waits_for_slots_that_others_hold(cluster, make_worker, monkeypatch):
+    worker, gpu = make_worker(save_slots=8)
+    before = _hold_the_region_until_a_save_waits(worker, monkeypatch, gpu.calls)
+    request = _save_req(78, 24 * CHUNK)
+    _run_saves(worker, request)
+    assert before == [([], [])]  # nothing packed, nothing put
+
+    def packed(block_ids, index):
+        blocks = block_ids[index * CHUNK // BLOCK : (index + 1) * CHUNK // BLOCK]
+        return b"".join(gpu.pattern(block) for block in blocks)
+
+    _assert_stored(cluster, worker, request, packed=packed)
+
+
+def test_a_save_that_packs_ahead_waits_for_its_first_slots(
+    cluster, pinned_worker, monkeypatch
+):
+    worker, order = pinned_worker(8)
+    before = _hold_the_region_until_a_save_waits(worker, monkeypatch, order)
+    request = _save_req(79, 24 * CHUNK)
+    _run_saves(worker, request)
+    assert before == [([], [])]
+    _assert_stored(cluster, worker, request)
 
 
 @pytest.mark.parametrize(
