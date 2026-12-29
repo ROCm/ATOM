@@ -27,7 +27,6 @@ as whole tables and resets both caches at once.
 
 import copy
 import logging
-from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -44,24 +43,22 @@ FORWARD_RPC = "forward"
 _I32 = np.dtype(np.int32)
 
 # Both sides keep a request's row for at least this many batches after the
-# last one that carried it, by the same rule, so a request that skips batches
-# still travels as appends. Pipeline parallelism keeps up to `pp_max_inflight`
+# last one that carried it, and fewer than twice as many, by the same rule, so
+# a request that skips batches still travels as appends. Pipeline parallelism keeps up to `pp_max_inflight`
 # batches in flight, and a request decodes in at most one of them, so
 # consecutive batches hold different requests; the encoder widens its window
 # to cover them and each delta tells the decoder the window it was built with.
 KEEP_BATCHES = 16
 
 
-def _forget_old(entries, history, seq, req_ids, keep):
-    """Record that delta `seq` carried `req_ids`; drop each request whose last
-    delta was the one `keep` before it."""
-    history.append((seq, req_ids))
-    while len(history) > keep:
-        old_seq, old_ids = history.popleft()
-        for req_id in old_ids:
-            entry = entries.get(req_id)
-            if entry is not None and entry[-1] == old_seq:
-                del entries[req_id]
+def _forget_old(entries, seq, keep):
+    """Every `keep` deltas, drop each request whose last delta (`entry[-1]`)
+    is `keep` or more before `seq`; a sweep per step would cost every
+    channel, TP-only ones included, a walk over the batch."""
+    if seq % keep:
+        return
+    for req_id in [r for r, entry in entries.items() if entry[-1] <= seq - keep]:
+        del entries[req_id]
 
 
 @dataclass(frozen=True)
@@ -74,7 +71,7 @@ class BlockTableDelta:
     every step after a table was disturbed, travel.
 
     `seq` numbers the encoder's deltas. A row is relative to the last delta
-    that carried its request, up to `keep` deltas back, so a decoder must
+    that carried its request, at least `keep` deltas back, so a decoder must
     read every delta: one that missed one raises instead of reading stale ids.
     `keep` is the encoder's window (`_forget_old`), which the decoder follows.
     """
@@ -98,9 +95,8 @@ class BlockTableDeltaEncoder:
         # the others, so its next batch is up to `max_inflight` deltas later.
         self._keep = max(KEEP_BATCHES, max_inflight + 1)
         # req_id -> (version, length, seq) as last published to the workers,
-        # kept `self._keep` deltas (`_forget_old`).
+        # kept `self._keep` deltas or more (`_forget_old`).
         self._published: dict[int, tuple[int, int, int]] = {}
-        self._history: deque = deque()
         self._full_send_reason: str | None = None
         self._seq = 0  # of the last delta sent
 
@@ -175,7 +171,7 @@ class BlockTableDeltaEncoder:
         # Published only once the encoded batch exists: if building it raises,
         # the workers were told nothing and the cache must not claim otherwise.
         self._published.update(published)
-        _forget_old(self._published, self._history, seq, list(published), self._keep)
+        _forget_old(self._published, seq, self._keep)
         self._seq = seq
         self._full_send_reason = None
         return wire_batch
@@ -187,7 +183,6 @@ class BlockTableDeltaEncoder:
         resets their side; the two caches cannot drift apart.
         """
         self._published.clear()
-        self._history.clear()
         if reason != self._full_send_reason:
             # Once per reason, not once per step: this is the difference
             # between "the optimization is off" and a log flood.
@@ -203,7 +198,6 @@ class BlockTableDeltaDecoder:
         # req_id -> (row, seq of the delta that last carried it), kept as
         # the encoder keeps its side (`_forget_old`).
         self._rows: dict[int, tuple[BlockTable, int]] = {}
-        self._history: deque = deque()
         # The `seq` of the delta `_rows` came from; None after whole tables.
         self._seq: int | None = None
 
@@ -219,7 +213,6 @@ class BlockTableDeltaDecoder:
             # Whole tables arrived, so whatever was cached is superseded --
             # the encoder cleared its side for the same step.
             self._rows.clear()
-            self._history.clear()
             self._seq = None
             return batch
 
@@ -271,6 +264,6 @@ class BlockTableDeltaDecoder:
 
         batch.block_tables = rows
         self._rows.update(cached)
-        _forget_old(self._rows, self._history, delta.seq, list(cached), delta.keep)
+        _forget_old(self._rows, delta.seq, delta.keep)
         self._seq = delta.seq
         return batch

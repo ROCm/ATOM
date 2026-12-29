@@ -200,7 +200,7 @@ class TestDisturbedTables:
         encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
         rows = {7: new_block_table([1, 2]), 8: new_block_table([3, 4])}
         round_trip(encoder, decoder, [7, 8], list(rows.values()))
-        for _ in range(KEEP_BATCHES):
+        for _ in range(2 * KEEP_BATCHES - 1):
             round_trip(encoder, decoder, [8], [rows[8]])
 
         wire, decoded = round_trip(encoder, decoder, [7, 8], list(rows.values()))
@@ -212,24 +212,43 @@ class TestDisturbedTables:
         "max_inflight, absent, base",
         [
             (0, KEEP_BATCHES - 1, 2),
-            (0, KEEP_BATCHES, 0),
+            (0, 2 * KEEP_BATCHES - 1, 0),
             # A deeper pipeline widens the window; the decoder follows the wire.
             (KEEP_BATCHES + 4, KEEP_BATCHES + 4, 2),
-            (KEEP_BATCHES + 4, KEEP_BATCHES + 5, 0),
+            (KEEP_BATCHES + 4, 2 * KEEP_BATCHES + 9, 0),
         ],
     )
     def test_the_window_edge(self, max_inflight, absent, base):
-        encoder = BlockTableDeltaEncoder(max_inflight)
-        decoder = BlockTableDeltaDecoder()
-        rows = {7: new_block_table([1, 2]), 8: new_block_table([3, 4])}
-        round_trip(encoder, decoder, [7, 8], list(rows.values()))
-        for _ in range(absent):
-            round_trip(encoder, decoder, [8], [rows[8]])
-        rows[7].append(5)
+        """Rows are swept every `keep` deltas, so a row lasts `keep` to
+        `2 * keep - 1` deltas, whichever delta first carried it."""
+        keep = max(KEEP_BATCHES, max_inflight + 1)
+        for lead in range(keep):
+            encoder = BlockTableDeltaEncoder(max_inflight)
+            decoder = BlockTableDeltaDecoder()
+            rows = {7: new_block_table([1, 2]), 8: new_block_table([3, 4])}
+            for _ in range(lead):
+                round_trip(encoder, decoder, [8], [rows[8]])
+            round_trip(encoder, decoder, [7, 8], list(rows.values()))
+            for _ in range(absent):
+                round_trip(encoder, decoder, [8], [rows[8]])
+            rows[7].append(5)
 
-        wire, decoded = round_trip(encoder, decoder, [7, 8], list(rows.values()))
-        assert list(wire.base_lengths) == [base, 2]
-        assert [list(r) for r in decoded.block_tables] == [[1, 2, 5], [3, 4]]
+            wire, decoded = round_trip(encoder, decoder, [7, 8], list(rows.values()))
+            assert list(wire.base_lengths) == [base, 2], lead
+            assert [list(r) for r in decoded.block_tables] == [[1, 2, 5], [3, 4]]
+
+    def test_rows_are_swept_only_every_keep_deltas(self):
+        """No walk on the steps between sweeps: a row past its window stays
+        until the next multiple of `keep`, then leaves both caches."""
+        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
+        round_trip(
+            encoder, decoder, [7, 8], [new_block_table([1]), new_block_table([2])]
+        )
+        row = new_block_table([3])
+        for seq in range(2, 2 * KEEP_BATCHES + 1):
+            round_trip(encoder, decoder, [8], [row])
+            held = seq < 2 * KEEP_BATCHES
+            assert (7 in encoder._published, 7 in decoder._rows) == (held, held), seq
 
     def test_rotating_request_sets_travel_as_appends_on_both_sides(self):
         """Three batches in flight: each request is in every third batch, and
@@ -256,7 +275,7 @@ class TestDisturbedTables:
             ids = [step, step + 1]
             round_trip(encoder, decoder, ids, [new_block_table([i]) for i in ids])
             assert set(encoder._published) == set(decoder._rows)
-            assert len(decoder._rows) <= KEEP_BATCHES + 1
+            assert len(decoder._rows) <= 2 * KEEP_BATCHES + 1
 
     def test_whole_tables_resync_a_decoder_that_missed_a_delta(self):
         encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
