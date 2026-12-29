@@ -36,12 +36,26 @@ SPEC = PagedStateCheckpointSpec(10, 25, "test-layout-v1", image_bytes=25)
 RUNTIME = StateRuntime(
     transfer=StateTransfer.copy(SPEC.layout_id), checkpoint_spec=SPEC
 )
+# The scheduler knows one stored SLOT: the next one stored evicts it.
+ONE_SLOT_INDEX = {
+    "kv_role": "offload",
+    "kv_connector_extra_config": {"committed_sidecar_index_capacity": 1},
+}
 
 
 class _Engine:
     """`Scheduler` and connector, with a runner that writes the window rows."""
 
-    def __init__(self, monkeypatch, *, budget, prefix_caching=False, drafts=0):
+    def __init__(
+        self,
+        monkeypatch,
+        *,
+        budget,
+        prefix_caching=False,
+        drafts=0,
+        kv_transfer_config=None,
+        interval=INTERVAL,
+    ):
         monkeypatch.setattr(
             offcfg, "build_lmcache_config", lambda _: SimpleNamespace(chunk_size=BLOCK)
         )
@@ -55,7 +69,8 @@ class _Engine:
                 max_model_len=1024,
                 enable_prefix_caching=prefix_caching,
                 pool_entries={"state": 4},
-                state_checkpoint_interval_tokens=INTERVAL,
+                state_checkpoint_interval_tokens=interval,
+                kv_transfer_config=kv_transfer_config or {"kv_role": "offload"},
                 tensor_parallel_size=1,
                 speculative_config=spec if drafts else None,
             )
@@ -77,14 +92,16 @@ class _Engine:
             run_rows=slots,
         )
         self.rows: dict[int, int] = {}
-        self.chunks: list[tuple[int, int]] = []
-        self.copies: dict[int, dict[int, int]] = {}
+        self.prefilled: dict[int, int] = {}
+        # (request, boundary) -> the rows its SLOT was saved with
+        self.copies: dict[tuple[int, int], dict[int, int]] = {}
         self.saving: list = []
         self.sampled: dict[int, int] = {}
 
-    def add(self, num_tokens: int, max_tokens: int) -> Sequence:
+    def add(self, num_tokens: int, max_tokens: int, first: int = 1000) -> Sequence:
+        """A request whose prompt is the tokens from `first` on."""
         seq = Sequence(
-            list(range(1000, 1000 + num_tokens)),
+            list(range(first, first + num_tokens)),
             BLOCK,
             sampling_params=SamplingParams(max_tokens=max_tokens, ignore_eos=True),
             has_per_req_cache=True,
@@ -97,7 +114,7 @@ class _Engine:
         for req in meta.requests:
             self.saving.append(req.save_operation)
             if (spec := req.slot_save_spec) is not None:
-                self.copies[spec.boundary_tokens] = {
+                self.copies[req.req_id, spec.boundary_tokens] = {
                     i: self.rows.get(self.ring.index(spec.source_group, i))
                     for i in range(self.ring.ring_slots)
                 }
@@ -113,7 +130,7 @@ class _Engine:
         for i, seq in enumerate(seqs.values()):
             count, end = int(batch.num_scheduled_tokens[i]), int(batch.context_lens[i])
             if i < batch.total_seqs_num_prefill:
-                self.chunks.append((end - count, count))
+                self.prefilled[seq.id] = end
                 if batch.is_final_chunk[i]:
                     sampled[seq.id] = 1
             else:
@@ -140,8 +157,8 @@ class _Engine:
             batch=batch,
         )
 
-    def prefill(self, num_tokens: int) -> None:
-        while sum(count for _, count in self.chunks) < num_tokens:
+    def prefill(self, seq: Sequence) -> None:
+        while self.prefilled.get(seq.id, 0) < seq.num_prompt_tokens:
             self.step()
 
     def finish_saves(self) -> None:
@@ -160,12 +177,16 @@ class _Engine:
             )
         )
 
-    def assert_copies_are_whole(self) -> None:
-        """Every saved SLOT holds what a request that resumes there reads: the
-        window of its first token, less that token."""
-        for boundary, rows in self.copies.items():
+    def saved(self, seq: Sequence) -> list[int]:
+        """The boundaries `seq` saved a SLOT at. Every one holds what a request
+        that resumes there reads: the window of its first token, less that
+        token."""
+        boundaries = [boundary for req, boundary in self.copies if req == seq.id]
+        for boundary in boundaries:
+            rows = self.copies[seq.id, boundary]
             reads = range(boundary - WINDOW + 1, boundary)
             assert [rows[p % self.ring.ring_slots] for p in reads] == list(reads)
+        return boundaries
 
 
 @pytest.mark.parametrize("drafts", [0, 3])
@@ -180,9 +201,9 @@ def test_a_prompt_end_slot_is_copied_before_decode_or_not_at_all(
         monkeypatch, budget=INTERVAL, prefix_caching=prefix_caching, drafts=drafts
     )
     end = 2 * INTERVAL
-    engine.add(end, max_tokens=80)
-    engine.prefill(end)
-    assert list(engine.copies) == [INTERVAL]
+    seq = engine.add(end, max_tokens=80)
+    engine.prefill(seq)
+    assert engine.saved(seq) == [INTERVAL]
 
     with caplog.at_level(logging.WARNING, logger="atom"):
         for _ in range(decode_steps):
@@ -191,8 +212,7 @@ def test_a_prompt_end_slot_is_copied_before_decode_or_not_at_all(
         engine.step()
         engine.step()
 
-    engine.assert_copies_are_whole()
-    assert list(engine.copies) == ([INTERVAL] if decode_steps else [INTERVAL, end])
+    assert engine.saved(seq) == ([INTERVAL] if decode_steps else [INTERVAL, end])
     said = [r.getMessage() for r in caplog.records if "save skipped" in r.getMessage()]
     assert len(said) == bool(decode_steps)
     assert all(f"boundary={end} reason=earlier_save_in_flight" in s for s in said)
@@ -202,10 +222,10 @@ def test_a_prompt_end_slot_is_copied_before_decode_or_not_at_all(
     "chunks_late, saved", [(0, [1, 2, 3, 4, 5]), (1, [1, 2, 4]), (2, [1, 3])]
 )
 def test_a_slot_inside_the_prompt_is_never_copied_late(monkeypatch, chunks_late, saved):
-    """The next chunk moves the cursor off the boundary, so a SLOT that had to
-    wait is given up rather than copied from a row that moved on."""
+    """The next chunk moves the cursor off the boundary, so a SLOT whose turn
+    has not come by then is given up, not copied from a row that moved on."""
     engine = _Engine(monkeypatch, budget=INTERVAL)
-    engine.add(5 * INTERVAL + 10, max_tokens=8)
+    seq = engine.add(5 * INTERVAL + 10, max_tokens=8)
     engine.step()
     for _ in range(5):
         for _ in range(chunks_late):
@@ -213,98 +233,114 @@ def test_a_slot_inside_the_prompt_is_never_copied_late(monkeypatch, chunks_late,
         engine.finish_saves()
         engine.step()
 
-    engine.assert_copies_are_whole()
-    assert list(engine.copies) == [INTERVAL * n for n in saved]
+    assert engine.saved(seq) == [INTERVAL * n for n in saved]
 
 
 def test_a_request_that_never_decodes_keeps_its_prompt_end_slot(monkeypatch):
     """`max_tokens=1`: nothing writes the row after the prefill, so its SLOT
     can wait for the earlier save."""
     engine = _Engine(monkeypatch, budget=INTERVAL)
-    engine.add(2 * INTERVAL, max_tokens=1)
-    engine.prefill(2 * INTERVAL)
+    seq = engine.add(2 * INTERVAL, max_tokens=1)
+    engine.prefill(seq)
     for _ in range(3):
         engine.step()
     engine.finish_saves()
     engine.step()
 
-    engine.assert_copies_are_whole()
-    assert list(engine.copies) == [INTERVAL, 2 * INTERVAL]
+    assert engine.saved(seq) == [INTERVAL, 2 * INTERVAL]
 
 
 def test_a_forgotten_slot_is_not_copied_again_from_a_decoding_request(monkeypatch):
-    """A failed load of another request, or eviction, drops the SLOT from those
-    known to be stored while the request that saved it still decodes."""
-    engine = _Engine(monkeypatch, budget=256)
-    engine.add(INTERVAL, max_tokens=80)
+    """Another request's SLOT evicts it from those known to be stored, while the
+    request that saved it still decodes."""
+    engine = _Engine(monkeypatch, budget=256, kv_transfer_config=ONE_SLOT_INDEX)
+    seq = engine.add(INTERVAL, max_tokens=80)
     engine.step()
     engine.step()
     engine.finish_saves()
-    engine.assert_copies_are_whole()
-    assert list(engine.copies) == [INTERVAL]
+    assert engine.saved(seq) == [INTERVAL]
     engine.copies.clear()
 
+    other = engine.add(INTERVAL, max_tokens=80, first=5000)
+    engine.prefill(other)
     engine.step()
-    engine.connector._committed_sidecar_hashes.clear()
+    engine.finish_saves()
     engine.step()
 
-    engine.assert_copies_are_whole()
-    assert not engine.copies
+    assert engine.saved(other) == [INTERVAL]
+    assert engine.saved(seq) == []
 
 
+@pytest.mark.parametrize("budget, saved", [(256, []), (INTERVAL, [INTERVAL])])
 def test_a_preempted_request_saves_its_prompt_end_only_where_a_chunk_ends_there(
-    monkeypatch,
+    monkeypatch, budget, saved
 ):
     """Its second prefill also covers what it had generated, so a chunk can run
-    past the prompt's end."""
-    for budget, saved in ((256, []), (INTERVAL, [INTERVAL])):
-        engine = _Engine(monkeypatch, budget=budget)
-        seq = engine.add(INTERVAL, max_tokens=80)
-        for _ in range(5):
-            engine.step()
-        engine.finish_saves()
-        assert engine.scheduler._preempt_one_running(seq)
-        engine.sampled.clear()
-        engine.copies.clear()
-        engine.connector._committed_sidecar_hashes.clear()
+    past the prompt's end. Its SLOT was evicted from the index meanwhile."""
+    engine = _Engine(monkeypatch, budget=budget, kv_transfer_config=ONE_SLOT_INDEX)
+    seq = engine.add(INTERVAL, max_tokens=80)
+    for _ in range(5):
+        engine.step()
+    engine.finish_saves()
+    other = engine.add(INTERVAL, max_tokens=80, first=5000)
+    engine.prefill(other)
+    engine.step()
+    assert engine.saved(other) == [INTERVAL]
+    # `other` is pinned by its running save, so this takes `seq`.
+    assert engine.scheduler._preempt_one_running(other)
+    assert seq in engine.scheduler.waiting
+    engine.sampled.pop(seq.id)
+    engine.finish_saves()
+    engine.copies.clear()
 
-        for _ in range(4):
-            engine.step()
+    for _ in range(6):
+        engine.step()
 
-        engine.assert_copies_are_whole()
-        assert list(engine.copies) == saved
+    assert engine.saved(seq) == saved
 
 
 def test_no_skip_is_reported_for_a_slot_already_stored(monkeypatch, caplog):
-    """Another request stored the prompt's end; only the SLOT before it is
-    saved again."""
-    engine = _Engine(monkeypatch, budget=INTERVAL)
-    seq = engine.add(2 * INTERVAL, max_tokens=80)
-    hashes, _ = engine.connector._sidecar_hash_data(seq)
-    engine.connector._committed_sidecar_hashes.add(hashes[2 * INTERVAL])
+    """Another request stored the prompt's end, and that evicted the SLOT before
+    it: only that one is saved again."""
+    engine = _Engine(monkeypatch, budget=INTERVAL, kv_transfer_config=ONE_SLOT_INDEX)
+    first = engine.add(2 * INTERVAL, max_tokens=1)
+    for _ in range(4):
+        engine.step()
+        engine.finish_saves()
+    assert engine.saved(first) == [INTERVAL, 2 * INTERVAL]
 
+    seq = engine.add(2 * INTERVAL, max_tokens=80)
     with caplog.at_level(logging.WARNING, logger="atom"):
-        for _ in range(5):
+        engine.prefill(seq)
+        for _ in range(3):
             engine.step()
 
-    assert list(engine.copies) == [INTERVAL]
+    assert engine.saved(seq) == [INTERVAL]
     assert "save skipped" not in caplog.text
 
 
-def test_only_a_tracked_prompt_that_ends_on_a_boundary_is_marked(monkeypatch):
-    for num_tokens, saves, interval, marks in (
-        (INTERVAL, True, INTERVAL, 1),
-        (INTERVAL + 1, True, INTERVAL, 0),
-        (INTERVAL, False, INTERVAL, 0),
-        (INTERVAL, True, 0, 0),
-    ):
-        engine = _Engine(monkeypatch, budget=256)
-        engine.connector._do_save = saves
-        engine.connector.sidecar_interval = interval
-        engine.add(num_tokens, max_tokens=80)
-        for _ in range(3):
-            engine.step()
-        assert len(engine.connector._rows_past_prompt) == marks
+@pytest.mark.parametrize(
+    "num_tokens, kv_role, interval, marks",
+    [
+        (INTERVAL, "offload", INTERVAL, 1),
+        (INTERVAL + 1, "offload", INTERVAL, 0),
+        (INTERVAL, "kv_consumer", INTERVAL, 0),  # loads only, so it tracks no save
+        (INTERVAL, "offload", 0, 0),  # no SLOT saves
+    ],
+)
+def test_only_a_tracked_prompt_that_ends_on_a_boundary_is_marked(
+    monkeypatch, num_tokens, kv_role, interval, marks
+):
+    engine = _Engine(
+        monkeypatch,
+        budget=256,
+        kv_transfer_config={"kv_role": kv_role},
+        interval=interval,
+    )
+    engine.add(num_tokens, max_tokens=80)
+    for _ in range(3):
+        engine.step()
+    assert len(engine.connector._rows_past_prompt) == marks
 
 
 @pytest.mark.parametrize("abandoned", [False, True])

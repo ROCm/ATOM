@@ -1421,12 +1421,14 @@ chunks, while a complete SLOT is stored only at its checkpoint interval as a
 separate AOS1 object. Together they form one logical reusable boundary after
 PAGE coverage and SLOT publication both succeed.
 
-The scheduler caps a prefill step at a pending SLOT boundary so the snapshot is
-of exactly that completion frontier. Boundaries at zero, beyond fully computed
-tokens, or without a valid request group are not emitted. If boundary B is
-still publishing when the forward reaches B+1, that partial prefill pauses; an
-empty metadata step keeps polling B, then snapshots B+1 before any later
-forward can mutate the request SLOT.
+A SLOT is saved only when a prefill chunk ends exactly on its boundary, so the
+snapshot is of that completion frontier. Only the HBM checkpoint grid ends a
+prefill chunk on a SLOT boundary, and only with HBM prefix caching on; otherwise
+a SLOT is stored only where a chunk happens to end there. Boundaries at zero,
+beyond fully computed tokens, or without a valid request group are not emitted.
+The prefill does not wait. A boundary reached while an earlier SLOT of the
+request is still being saved is stored only if that save is reported done before
+the request's next forward is scheduled.
 
 ## Correctness, fp8 & Failure Handling
 
