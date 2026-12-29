@@ -4,6 +4,8 @@
 import json
 import os
 import random
+import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 
@@ -12,7 +14,8 @@ def call(path, payload=None):
     # A full eager request includes the time spent flushing trace segments.
     timeout = (
         2700
-        if os.getenv("V41_B1_SPLIT") == "true" and path == "/v1/completions"
+        if os.getenv("ATOM_R1_TRACE_C32") == "1"
+        or (os.getenv("V41_B1_SPLIT") == "true" and path == "/v1/completions")
         else 350
     )
     conn = HTTPConnection(
@@ -56,6 +59,48 @@ def sample_8k1k(model):
         raise RuntimeError(f"Expected B1 8k1k completion, got token counts {lengths}")
 
 
+def probe_r1_c32():
+    """One measured wave with 32 independent, reproducible prompts."""
+    model = call("/v1/models")["data"][0]["id"]
+    prompts = [random.Random(i).choices(range(1000, 30000), k=8192) for i in range(32)]
+    barrier = threading.Barrier(32, timeout=90)
+
+    def request(ids, tokens):
+        res = call(
+            "/v1/completions",
+            {
+                "model": model,
+                "prompt": ids,
+                "max_tokens": tokens,
+                "temperature": 0,
+                "ignore_eos": True,
+            },
+        )
+        usage = res.get("usage") or {}
+        if (
+            not res.get("choices")
+            or usage.get("prompt_tokens") != len(ids)
+            or usage.get("completion_tokens") != tokens
+        ):
+            raise ValueError("Unexpected R1 token counts")
+        return [len(ids), tokens]
+
+    def send(i):
+        barrier.wait()
+        return [i, *request(prompts[i], 1024)]
+
+    request([1001] * 64, 4)
+    call("/start_profile", {})
+    try:
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            observed = list(pool.map(send, range(32)))
+    finally:
+        call("/stop_profile", {})
+    print("R1 C32 verified input and output counts", observed, flush=True)
+    with open("/app/trace/r1_usage.json", "x", encoding="utf8") as f:
+        json.dump({"observed": observed, "seeds": list(range(32))}, f)
+
+
 def probe():
     model = call("/v1/models")["data"][0]["id"]
 
@@ -97,4 +142,7 @@ def probe():
 
 
 if __name__ == "__main__":
-    probe()
+    if sys.argv[1:] == ["--r1-c32"]:
+        probe_r1_c32()
+    else:
+        probe()

@@ -982,6 +982,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MONO_MLA_PREP": lambda: _strict_flag_env("ATOM_MONO_MLA_PREP", True),
     # Opt-in diagnostic path for V4.1 FP8 KV shape collection only.
     # Use --enforce-eager and ATOM_MONO_ENABLE=0 on the profiling server.
+    "ATOM_R1_TRACE_C32": lambda: _flag_env("ATOM_R1_TRACE_C32", "0"),
     "ATOM_DSV41_PROFILE_SPLIT": lambda: _flag_env("ATOM_DSV41_PROFILE_SPLIT", "0"),
     # DeepSeek-V4.1: how many of an attention layer's branches leave the main
     # stream. 0 none; 1 the compressor, on the MoE's `alt_stream`, waited at
