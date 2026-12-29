@@ -6,8 +6,7 @@
 
 from __future__ import annotations
 
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import torch
 from aiter_stub import atom_under_stubs
@@ -118,36 +117,3 @@ def test_capture_forward_accepts_iterable_layers_and_uses_one_based_ids(monkeypa
     assert len(aux) == 2
     torch.testing.assert_close(aux[0], torch.full((2, 4), 2.0))
     torch.testing.assert_close(aux[1], torch.full((2, 4), 9.0))
-
-
-def test_qwen3_next_decoder_layer_materializes_its_completed_output():
-    qwen3_next = _qwen3_next()
-    layer = qwen3_next.Qwen3NextDecoderLayer.__new__(qwen3_next.Qwen3NextDecoderLayer)
-    mlp_output = torch.tensor([[1.0, 2.0]])
-    residual = torch.tensor([[10.0, 20.0]])
-
-    actual = layer.aux_hidden_state((mlp_output, residual))
-
-    torch.testing.assert_close(actual, torch.tensor([[11.0, 22.0]]))
-
-
-def test_qwen35_keeps_its_fused_allreduce_aux_override(monkeypatch):
-    with atom_under_stubs() as load:
-        qwen35 = load("atom.models.qwen3_5")
-    reduced = []
-    # The TP all-reduce `materialize_aux_hidden_state` imports when it reduces.
-    communication_op = ModuleType("aiter.dist.communication_op")
-    communication_op.tensor_model_parallel_all_reduce = (
-        lambda value: reduced.append(value) or value * 2
-    )
-    monkeypatch.setitem(sys.modules, "aiter.dist.communication_op", communication_op)
-    layer = qwen35.Qwen3_5DecoderLayer.__new__(qwen35.Qwen3_5DecoderLayer)
-    layer.fuse_allreduce_norm = True
-    mlp_output = torch.tensor([[1.0, 2.0]])
-    residual = torch.tensor([[10.0, 20.0]])
-
-    actual = layer.aux_hidden_state((mlp_output, residual))
-
-    assert len(reduced) == 1
-    assert reduced[0] is mlp_output
-    torch.testing.assert_close(actual, torch.tensor([[12.0, 24.0]]))

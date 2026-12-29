@@ -41,7 +41,6 @@ from atom.models.utils import (
     extract_layer_index,
     make_empty_intermediate_tensors_factory,
     make_layers,
-    materialize_aux_hidden_state,
     maybe_prefix,
 )
 from atom.plugin.prepare import is_plugin_mode
@@ -588,15 +587,6 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     config.hidden_size,
                 )
             )
-
-    def aux_hidden_state(
-        self, output: tuple[torch.Tensor, torch.Tensor]
-    ) -> torch.Tensor:
-        """Materialize this layer's completed post-FFN residual stream."""
-        mlp_output, residual = output
-        return materialize_aux_hidden_state(
-            mlp_output, residual, reduce_results=self.fuse_allreduce_norm
-        )
 
 
 @token_graph
