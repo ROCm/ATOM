@@ -958,6 +958,9 @@ class MiniMaxM3MoE(nn.Module):
         # fewest rows it defers at (None: the kernel module's TAIL_NORM_MIN_ROWS)
         self._ep_tail_next = False
         self._ep_tail_min_rows: int | None = None
+        # ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM: set by the model when the next layer's
+        # input norm can run this layer's gather-reduce (`_defer_norm_tail_now`)
+        self._norm_tail_next = False
         # ATOM_MINIMAX_M3_NORM_FP4_ROWS: the post-attention norm writes the routed
         # experts' MXFP4 rows (mono/gfx1250/gemma_norm.py); set by the model
         self._norm_fp4_rows = False
@@ -1435,6 +1438,24 @@ class MiniMaxM3MoE(nn.Module):
             and not nxt._forward_pre_hooks
         )
 
+    def _defer_norm_tail_now(self, hidden_states: torch.Tensor) -> bool:
+        """Whether this call's gather-reduce may run in the next layer's input norm
+        (ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM): that norm is the output's only reader --
+        no hook on this layer (a DSpark tap reads its output) or on the next one, no
+        global module hook -- and the step is no longer than its kernel takes."""
+        from torch.nn.modules import module as _nn_module
+
+        if hidden_states.shape[0] > gemma_norm.MAX_ROWS:
+            return False
+        if _nn_module._global_forward_hooks or _nn_module._global_forward_pre_hooks:
+            return False
+        owner = self._owner_layer() if self._owner_layer is not None else None
+        if owner is None or owner._forward_hooks:
+            return False
+        nxt = getattr(owner, "_next_layer", None)
+        nxt = nxt() if nxt is not None else None
+        return nxt is not None and not nxt._forward_pre_hooks
+
     def _routed_plus_shared(
         self,
         hidden_states: torch.Tensor,
@@ -1464,6 +1485,10 @@ class MiniMaxM3MoE(nn.Module):
         )
         # one deferral at a time: the EP tail's (next input norm) over the TP4 all-reduce's
         defer = defer and not defer_ep
+        # TP 1, one rank a MoE: the same deferral, taken by the next input norm
+        defer = defer or (
+            self._norm_tail_next and self._defer_norm_tail_now(hidden_states)
+        )
         with self._glue_epilogue(
             shared_output, self._routed_scale(), before=before_add
         ) as epilogue:
@@ -1499,8 +1524,12 @@ class MiniMaxM3MoE(nn.Module):
                 _log_once(
                     "tail_in_ar",
                     "MiniMax-M3 MoE: the gather-reduce (+ routed scale + shared add) is "
-                    "deferred into the next all-reduce (ATOM_MINIMAX_M3_MOE_TAIL_IN_AR, "
-                    f"first at {hidden_states.shape[0]} rows)",
+                    + (
+                        "deferred into the next input norm (ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM, "
+                        if self._norm_tail_next
+                        else "deferred into the next all-reduce (ATOM_MINIMAX_M3_MOE_TAIL_IN_AR, "
+                    )
+                    + f"first at {hidden_states.shape[0]} rows)",
                 )
             if launch_shared is not None and epilogue.addend is None:
                 # No router launch ran the hook: the shared MLP after the routed one.
@@ -3491,6 +3520,7 @@ class MiniMaxM3Model(nn.Module):
         if tp1_prefill.model_enabled(atom_config, config.hidden_size):
             self._enable_tp1(f"{prefix}.layers")
         self._bind_ep_tail_norm()
+        self._bind_moe_tail_norm()
         self._bind_norm_fp4_rows()
 
         # aiter's chain row predicate, bound by `post_load` when a layer enabled the
@@ -3573,6 +3603,41 @@ class MiniMaxM3Model(nn.Module):
                 moe._norm_fp4_rows = True
                 layers += 1
         gemma_norm.enable_fp4_rows(layers > 0)
+
+    def _bind_moe_tail_norm(self) -> None:
+        """ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM: pair every MoE layer that ends in aiter's
+        gather-reduce (the glue epilogue, no EP) with a next layer whose input norm is
+        the one-kernel MXFP8 norm (ATOM_MINIMAX_M3_FLY_NORM): the gather-reduce then
+        runs in that norm's launch (`MiniMaxM3MoE._defer_norm_tail_now`)."""
+        if not (
+            envs.ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM
+            and get_tensor_model_parallel_world_size() == 1
+        ):
+            return
+        pairs = 0
+        for idx in range(self.start_layer, self.end_layer - 1):
+            layer, nxt = self.layers[idx], self.layers[idx + 1]
+            if not (
+                isinstance(layer, MiniMaxM3DecoderLayer)
+                and isinstance(nxt, MiniMaxM3DecoderLayer)
+                and layer.is_moe_layer
+                and not nxt.tp1
+                and nxt.prev_tp_small_block is None
+                and nxt.fly_norm
+                and _fused_ar_rms_quant(nxt.self_attn.qkv_proj, nxt.input_ar_mxfp8)
+                == _MXFP8_QUANT
+            ):
+                continue
+            moe = layer.block_sparse_moe
+            if moe._glue_epilogue is None or getattr(moe.experts, "use_ep", False):
+                continue
+            moe._norm_tail_next = True
+            pairs += 1
+        _log_once(
+            "moe_tail_norm",
+            f"MiniMax-M3: {pairs} MoE layer(s) leave their gather-reduce to the next "
+            "layer's input norm (ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM)",
+        )
 
     def _bind_ep_tail_norm(self) -> None:
         """ATOM_MINIMAX_M3_EP_TAIL_NORM: pair every EP MoE layer whose combine tail

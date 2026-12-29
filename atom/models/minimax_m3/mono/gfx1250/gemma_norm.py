@@ -25,6 +25,7 @@ HIDDEN = 6144
 MAX_ROWS = 65536
 
 _RUNS: dict = {}
+_TAIL_RUNS: dict = {}
 
 #: ATOM_MINIMAX_M3_NORM_FP4_ROWS: the fewest rows of a step whose MoE norm writes the experts' MXFP4 rows. aiter's
 #: tables quantize in a launch of its own from the 16384-token bucket on (past 8192 tokens), and in the scatter below.
@@ -111,6 +112,50 @@ def _launch(x, residual, weight, eps, q, qs, res_out, normed=None, fp4=None) -> 
         )
 
 
+def _launch_with_tail(tail, residual, weight, eps, q, qs, res_out) -> bool:
+    """The gather-reduce a MoE layer deferred (aiter ``MoeDeferredTail``) and this norm in one launch
+    (``kernels/gather_norm.py``), or False: operands it does not take."""
+    operands = tail.k5_operands()
+    if (
+        operands is None
+        or operands[3] is None
+        or residual.shape[0] > MAX_ROWS
+        or residual.shape[1] != HIDDEN
+    ):
+        return False
+    from .kernels.gather_norm import MAX_BLOCKS, make_gather_norm
+
+    grouped, rows_of, weights, addend = operands
+    rows = residual.shape[0]
+    key = (residual.device.index, tail.scale)
+    run = _TAIL_RUNS.get(key)
+    if run is None:
+        run = _TAIL_RUNS[key] = make_gather_norm(max_rows=MAX_ROWS, scale=tail.scale)
+
+    import flydsl.expr as fx
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    tail.run_gemm2()
+    tail.run_before()
+    _run_compiled(
+        run,
+        grouped.data_ptr(),
+        rows_of.data_ptr(),
+        weights.data_ptr(),
+        addend.data_ptr(),
+        residual.data_ptr(),
+        weight.data_ptr(),
+        res_out.data_ptr(),
+        q.data_ptr(),
+        qs.data_ptr(),
+        rows,
+        min(rows, MAX_BLOCKS),
+        float(eps),
+        fx.Stream(torch.cuda.current_stream()),
+    )
+    return True
+
+
 def _outputs(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The norm's fresh outputs for hidden states like ``x``: E4M3, its E8M0 scales, the residual."""
     return (
@@ -136,10 +181,19 @@ def minimax_m3_norm_mxfp8(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Residual add + Gemma RMSNorm + group-32 MXFP8: (E4M3, E8M0 scale, residual), the bytes of a compiled
     ``gemma_rmsnorm_mxfp8``. The QKV projection's input, and a dense layer's gate/up's.
-    """
+
+    ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM: ``hidden_states`` may be a MoE output whose gather-reduce was left to
+    this launch."""
+    from aiter.ops.flydsl.moe_deferred_tail import take_deferred_moe_tail
+
     x, res = _rows(hidden_states), _rows(residual)
     outs = _outputs(hidden_states)
     flat = [t.view(-1, t.shape[-1]) for t in outs]
+    tail = take_deferred_moe_tail(x)
+    if tail is not None:
+        if _launch_with_tail(tail, res, weight, eps, *flat):
+            return outs
+        tail.materialize()
     _launch(x, res, weight, eps, *flat)
     return outs
 
@@ -183,6 +237,8 @@ direct_register_custom_op(
     op_func=minimax_m3_norm_mxfp8,
     mutates_args=(),
     fake_impl=_norm_mxfp8_fake,
+    # takes the MoE op's output tensor itself (a deferred tail is found by its storage)
+    tags=(torch.Tag.needs_fixed_stride_order,),
 )
 direct_register_custom_op(
     op_name="minimax_m3_norm_bf16_mxfp8",
