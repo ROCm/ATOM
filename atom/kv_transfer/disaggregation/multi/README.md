@@ -256,7 +256,7 @@ completion sets. Send and save progress are forwarded **immediately and
 independently** — there is no worker-side pairing state.
 
 This is load-bearing, not a simplification: the chunked offload scheduler keeps
-at most one save per request in flight, so chunk *k*'s `finished_saving` is what
+at most one save per request in flight (unless `ATOM_STORE_UNCAPPED_SAVES`), so chunk *k*'s `finished_saving` is what
 lets chunk *k+1* be dispatched. Withholding it until the P/D send completes —
 and mooncake only sends after the **last** chunk — deadlocks the two against
 each other, and every chunk after the first is silently dropped.

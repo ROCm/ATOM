@@ -257,9 +257,11 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             chunk_size=store_cfg.chunk_tokens,
             lookup_client=lookup_client,
         )
+        # One object per chunk and rank, so a request's saves may land in any
+        # order, several in flight.
+        self._overlapping_saves = envs.ATOM_STORE_UNCAPPED_SAVES
         # Unbounded unless asked for, in the connector config or through
-        # OFFLOAD_MAX_PENDING_SAVES: one save per request is in flight at most
-        # either way.
+        # OFFLOAD_MAX_PENDING_SAVES. A bound counts saves in flight.
         self._max_pending_saves = (
             max_pending_saves(kvc, envs.OFFLOAD_COPY_WORKERS)
             if max_pending_saves_configured(kvc)
@@ -267,13 +269,14 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         )
         logger.info(
             "%s scheduler: namespace=%s world=%d chunk=%d %s "
-            "max_pending_saves=%s abandon_timeout=%.0fs",
+            "max_pending_saves=%s overlapping_saves=%s abandon_timeout=%.0fs",
             self.LABEL,
             namespace,
             world,
             store_cfg.chunk_tokens,
             endpoint,
             self._max_pending_saves,
+            self._overlapping_saves,
             store_cfg.save_abandon_timeout_s,
         )
 
@@ -326,7 +329,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         if time.monotonic() < self._saves_paused_until:
             return False
         cap = self._max_pending_saves
-        return cap is None or len(self._save_inflight) < cap
+        return cap is None or self._saves_in_flight_count() < cap
 
     def _store_finished(self, operation: SaveOperationId, *, succeeded: bool) -> None:
         if succeeded:

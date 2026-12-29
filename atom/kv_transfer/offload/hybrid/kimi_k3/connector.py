@@ -25,6 +25,7 @@ from atom.kv_transfer.offload._offload_common import (
     _SAVE_ABANDON_MARGIN_S,
     StateOffloadFace,
     max_pending_saves,
+    max_pending_saves_configured,
     offload_save_abandon_timeout_s,
     pp_aware_rank_and_world,
 )
@@ -738,6 +739,10 @@ class KimiK3StateScheduling(StateOffloadFace):
         )
         # The state stores' bound: the KV saves' own, unless a tier raises it.
         self._max_pending_state_stores = self._max_pending_saves
+        if self._kv_saves_uncapped() and not max_pending_saves_configured(
+            getattr(config, "kv_transfer_config", None)
+        ):
+            self._max_pending_saves = None
         self._save_inflight_since: dict[object, float] = {}
         self._save_stalled = False
         self._warned_save_stalled = False
@@ -811,12 +816,21 @@ class KimiK3StateScheduling(StateOffloadFace):
         reads; KV saves keep `_max_pending_saves`."""
         return self._max_pending_state_stores
 
+    def _kv_saves_uncapped(self) -> bool:
+        """Whether KV saves go without a count bound when none is configured.
+
+        A finished request keeps its blocks until its last KV save reports, so
+        the bound also keeps finished requests' prefixes in HBM for longer.
+        """
+        return False
+
     def _may_emit_save(self) -> bool:
         """Nothing new goes out while the backend is stalled, and never more
-        than `OFFLOAD_MAX_PENDING_SAVES` requests pinned at once."""
+        than `OFFLOAD_MAX_PENDING_SAVES` saves at once, unless uncapped."""
+        cap = self._max_pending_saves
         return (
             not self._save_stalled
-            and len(self._save_inflight) < self._max_pending_saves
+            and (cap is None or self._saves_in_flight_count() < cap)
             and super()._may_emit_save()
         )
 
@@ -852,7 +866,7 @@ class KimiK3StateScheduling(StateOffloadFace):
         now = time.monotonic()
         # A long prefill can emit many consecutive saves for the same request.
         # Age the exact operation, not the request across completed generations.
-        inflight = set(self._save_inflight.values())
+        inflight = set(self._all_saves_in_flight())
         for operation in inflight - set(self._save_inflight_since):
             self._save_inflight_since[operation] = now
         for operation in set(self._save_inflight_since) - inflight:
@@ -868,10 +882,11 @@ class KimiK3StateScheduling(StateOffloadFace):
         if self._save_stalled and not self._warned_save_stalled:
             self._warned_save_stalled = True
             logger.warning(
-                "kimi_k3 offload: no save completed in %.0fs (%d in flight); "
-                "releasing the blocks of requests whose save was never sent.",
+                "kimi_k3 offload: the oldest save in flight is %.0fs old (%d in "
+                "flight); releasing the blocks of requests whose save was never "
+                "sent.",
                 now - oldest,
-                len(self._save_inflight),
+                self._saves_in_flight_count(),
             )
 
     def abandon_save(self, req_id) -> None:

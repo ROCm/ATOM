@@ -2016,6 +2016,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the hit, and remove the rank objects past a hit some rank truncated.
     # Needs the batch_probe_key and batch_remove bindings.
     "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
+    # Opt-in (default off). KV-store offload: a request may have several KV saves
+    # in flight, and beside a state tier KV saves have no count bound unless one
+    # is configured.
+    "ATOM_STORE_UNCAPPED_SAVES": lambda: _flag_env("ATOM_STORE_UNCAPPED_SAVES"),
     # Opt-in (default off). Mooncake Store only: a draft window kept as state may
     # have one image store in flight per state slot, not the KV saves' bound.
     "ATOM_STORE_WINDOW_STORES_PER_SLOT": lambda: _flag_env(

@@ -828,6 +828,9 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         margin = min(_SAVE_ABANDON_MARGIN_S, timeout / 5)
         return min(_SAVE_STALL_DEFAULT_S, timeout - margin)
 
+    def _kv_saves_uncapped(self) -> bool:
+        return envs.ATOM_STORE_UNCAPPED_SAVES
+
     def _stamp_state_dispatch(self, transfers) -> None:
         if transfers and self._state_dispatched_at is None:
             self._state_dispatched_at = time.monotonic()

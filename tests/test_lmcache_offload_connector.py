@@ -195,6 +195,8 @@ def _scheduler() -> LMCacheOffloadConnectorScheduler:
     sched._load_lifecycles = {}
     sched._active_load_operations = {}
     sched._save_inflight = {}
+    sched._save_followers = {}
+    sched._save_emitted_end = {}
     sched._save_watermark_rollback = {}
     sched._finished_save_progress_at = {}
     sched._lookup_in_step = []
@@ -3191,6 +3193,8 @@ def test_save_callbacks_clear_only_matching_operation_generation():
     sched = _stateful_scheduler(hit=0)
     sched.chunk_size = 4096
     sched._save_inflight = {}
+    sched._save_followers = {}
+    sched._save_emitted_end = {}
     sched._save_nonce = 0
     seq = _stateful_seq(
         req_id=725,
@@ -6055,6 +6059,8 @@ def _k3_scheduler() -> KimiK3OffloadScheduler:
     s = KimiK3OffloadScheduler.__new__(KimiK3OffloadScheduler)
     s.chunk_size = 256
     s._save_inflight = {}
+    s._save_followers = {}
+    s._save_emitted_end = {}
     s._save_tracker = {}
     s._save_rr_last = None
     s._pending_state_loads = []
@@ -6210,6 +6216,8 @@ def test_bounded_saves_are_shared_round_robin_not_head_first():
     s._lookup_in_step = []
     s._save_tracker = {}
     s._save_inflight = {}
+    s._save_followers = {}
+    s._save_emitted_end = {}
     s._save_previous_frontier = {}
     s._save_previous_owner = {}
     s._save_retry_blocked = {}
