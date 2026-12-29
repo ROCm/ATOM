@@ -643,8 +643,8 @@ class ReqMeta:
     prefill_handoff: dict | None = None
     prefill_aborted: bool = False
     prompt_digest: str | None = None
-    # Past this (`time.time()`) a receive must not start: the producer releases
-    # the source some time later. None when it waits until told.
+    # Past this (`time.time()`) a read must not start: the producer releases the
+    # source some time later. None when it waits until told.
     source_deadline: float | None = None
 
 

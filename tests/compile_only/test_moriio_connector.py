@@ -17,7 +17,6 @@ import unittest
 from unittest import mock
 
 from atom.kv_transfer.disaggregation.moriio import moriio_connector, moriio_engine
-from atom.kv_transfer.disaggregation.transfer_id import make_transfer_id
 
 
 class ConnectorBehaviourTest(unittest.TestCase):
@@ -327,7 +326,7 @@ class WritePathTest(unittest.TestCase):
             )
             for name in names
         }
-        conn._start_id = 5
+        conn._started_at, conn._source_timeout_s = 0, 0.0
         conn._write_requests = queue.Queue()
         conn._pending_writes = []
         conn._write_handshakes = {}
@@ -476,7 +475,7 @@ class WritePathTest(unittest.TestCase):
 
     def push_request(self, **overrides):
         request = {
-            "transfer_id": make_transfer_id(9, 5),
+            "transfer_id": 9 * moriio_connector._ANSWER_TIME,
             "decode_req_id": "d1",
             "decode_host": "10.0.0.2",
             "decode_handshake_port": 7400,
@@ -842,13 +841,15 @@ class WritePathTest(unittest.TestCase):
             return futures[-1]
 
         conn._handshake_executor = types.SimpleNamespace(submit=submit)
-        step = moriio_connector.MoRIIOConnectorMetadata()
-        step.reqs_to_recv = {
-            "r1": self.recv_meta([4], [10]),
-            "r2": self.recv_meta([5], [11]),
-        }
-        step.request_id_to_transfer_id = {"r1": 1, "r2": 2}
-        conn.start_load_kv(step)
+        conn.start_load_kv(
+            types.SimpleNamespace(
+                reqs_to_recv={
+                    "r1": self.recv_meta([4], [10]),
+                    "r2": self.recv_meta([5], [11]),
+                },
+                request_id_to_transfer_id={"r1": 1, "r2": 2},
+            )
+        )
         self.assertEqual(submitted, [("10.0.0.1", 7301, 8, "10.0.0.1:7301_dp0", 0)])
         self.assertEqual(set(conn._awaiting_handshake), {"r1", "r2"})
 
@@ -1234,7 +1235,6 @@ class SchedulerSlotTest(unittest.TestCase):
         sched._source_expiry = {}
         sched._source_timeout_s = 0.0
         sched._receives_to_release = {}
-        sched._start_id, sched._unsent_start_id = 5, None
         sched.request_id_to_transfer_id = {}
         sched.transfer_id_to_request_id = {}
         return sched

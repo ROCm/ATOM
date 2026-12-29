@@ -346,11 +346,15 @@ def test_the_moriio_scheduler_takes_its_pd_admission_hooks_by_role(role):
 @pytest.mark.parametrize("slots", [0, 8])
 def test_the_scheduler_decides_staging_once(slots):
     """`__init__` reads the runner's count and binds the staging snapshot only
-    when there are slots."""
+    when there are slots; without them the metadata is the plain base class."""
     sched = scheduler(slots=slots)
     assert sched._has_transfer_slots is (slots > 0)
     bound = vars(sched).get("build_connector_meta")
     assert (bound == sched._build_staging_connector_meta) is (slots > 0)
+    staging = moriio.MoRIIOConnectorMetadata
+    assert type(sched.build_connector_meta()) is (
+        staging if slots else ConnectorMetadata
+    )
 
 
 @pytest.mark.parametrize(
