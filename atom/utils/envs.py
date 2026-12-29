@@ -593,6 +593,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS": lambda: _int_env(
         "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", 4096
     ),
+    # ATOM_DP_PREFILL_COST_ORDER=1 (default off; needs the cost balancing
+    # above): no rank shrinks for it. Each rank takes its waiting requests in
+    # the order that makes its chunk cost what the group's chunks cost on
+    # average -- or, when a rank resumes partial prefills only and so cannot
+    # choose, what the costliest such rank's costs -- instead of in arrival
+    # order. A request that waited ATOM_DP_PREFILL_COST_ORDER_MAX_WAIT_S goes
+    # first, in arrival order.
+    "ATOM_DP_PREFILL_COST_ORDER": lambda: _flag_env("ATOM_DP_PREFILL_COST_ORDER"),
+    "ATOM_DP_PREFILL_COST_ORDER_MAX_WAIT_S": lambda: _finite_float_env(
+        "ATOM_DP_PREFILL_COST_ORDER_MAX_WAIT_S", 5.0, allow_zero=True
+    ),
     # Prefix for process titles set via set_process_title (shown in ps/top/rocm-smi)
     "ATOM_PROCESS_NAME_PREFIX": lambda: os.getenv("ATOM_PROCESS_NAME_PREFIX", "ATOM"),
     # SGLang's GLM-5.2 and DeepSeek V4 prefill CP paths still force

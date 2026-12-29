@@ -1032,6 +1032,12 @@ class Scheduler:
         self._balance_token_weight = envs.ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT
         self._balance_slack = envs.ATOM_DP_PREFILL_BALANCE_SLACK
         self._balance_min_tokens = envs.ATOM_DP_PREFILL_BALANCE_MIN_TOKENS
+        # ATOM_DP_PREFILL_COST_ORDER (default off): `_order_waiting_for_cost`.
+        self._cost_order = self.cost_balance and envs.ATOM_DP_PREFILL_COST_ORDER
+        self._cost_order_max_wait_s = envs.ATOM_DP_PREFILL_COST_ORDER_MAX_WAIT_S
+        # ticks it looked at, ticks it changed the order, planned cost, target,
+        # ticks whose target was a rank that runs partials only
+        self._cost_order_stats = [0, 0, 0.0, 0.0, 0]
         # This tick's prefill cost limit and what admission has spent of it;
         # see `_prefill_room`.
         self._tick_cost_limit = math.inf
@@ -1918,6 +1924,155 @@ class Scheduler:
         st[2] += own
         st[3] += target
         st[4] += own > target
+
+    @staticmethod
+    def _cost_order_picks(cands, tokens, cost, budget, per_token, chunk_cost):
+        """The order Phase 2 should take `cands` in ((start, new tokens), in
+        queue order; returns their indices): each time the request that leaves
+        the pass's cost a token closest to `per_token`, until `budget` tokens
+        are planned; what is left keeps its queue order. `tokens` and `cost`:
+        what the pass holds already."""
+        left = list(range(len(cands)))
+        picks = []
+        while left and tokens < budget:
+            room = budget - tokens
+            best = None
+            for i in left:
+                start, new = cands[i]
+                new = min(new, room)
+                planned = cost + chunk_cost(start, new)
+                miss = abs(planned / (tokens + new) - per_token)
+                if best is None or miss < best[0]:
+                    best = (miss, i, new, planned)
+            _, i, new, cost = best
+            left.remove(i)
+            picks.append(i)
+            tokens += new
+        picks.extend(left)
+        return picks, tokens, cost
+
+    def _cost_order_tagged(self, cost: float, token_cap: int) -> float:
+        """`cost` as this rank reports it under ATOM_DP_PREFILL_COST_ORDER: a
+        whole number whose lowest bit says that its resumable partials alone
+        fill the pass, so that it has no choice of what it runs. The costs
+        ride the delayer's all_reduce as one int64 a rank."""
+        tokens = 0
+        if self._partial_prefill_count > 0:
+            for seq in self.running:
+                if not seq.is_partial_prefill:
+                    continue
+                remaining = seq.num_tokens - seq.num_cached_tokens
+                cap_from = max(seq.num_cached_tokens, seq.replay_until)
+                if 0 < self.long_prefill_token_threshold < seq.num_tokens - cap_from:
+                    remaining = (
+                        self.long_prefill_token_threshold
+                        + cap_from
+                        - seq.num_cached_tokens
+                    )
+                tokens += remaining
+                if tokens >= token_cap:
+                    break
+        # At least 2: a cost of 0 would say that this rank has no prefill work.
+        return float(max(2 * (math.ceil(cost) // 2), 2) + (tokens >= token_cap))
+
+    def _order_waiting_for_cost(self, tokens: int, budget: int) -> None:
+        """ATOM_DP_PREFILL_COST_ORDER=1 (DP attention; default off): put the
+        waiting requests Phase 2 may admit this tick in the order that makes
+        this rank's pass cost what the group's passes cost on average.
+
+        The ranks of a DP group run a prefill pass in step, so a pass lasts as
+        long as its costliest rank's and the others wait at every layer. In
+        arrival order a rank's cost is whatever heads its queue. Every rank
+        saw the same costs on this tick's all_reduce (`_balance_prefill_step`);
+        here each aims its own pass at their mean, a token -- or, when a rank
+        runs resumable partials only and so cannot choose, at the costliest
+        such rank: each time the request that leaves the pass closest to it.
+        No chunk is shrunk for it and the pass keeps its rows. A request that
+        has waited ATOM_DP_PREFILL_COST_ORDER_MAX_WAIT_S goes ahead of the
+        others, oldest first. Only requests admission could
+        take now are moved, among the places they hold in `waiting`; a rank
+        whose waiting requests all fit in the pass keeps its order."""
+        costs = [
+            c for c in getattr(self.prefill_delayer, "rank_prefill_costs", ()) if c > 0
+        ]
+        if len(costs) < 2 or budget <= tokens:
+            return
+        # A rank that reported an odd cost runs partials only this pass
+        # (`_cost_order_tagged`): the pass lasts as long as its costliest.
+        fixed = [c for c in costs if int(c) & 1]
+        per_token = (max(fixed) if fixed else sum(costs) / len(costs)) / budget
+        bm = self.block_manager
+        now = time.time()
+        places, aged, cands = [], [], []
+        seen = 0
+        bm.copies_suppressed = self._order_probes_start_no_copy()
+        try:
+            for place, seq in enumerate(self.waiting):
+                if not self._is_admittable_prefill(seq):
+                    continue
+                seen += 1
+                if seen > self.max_num_seqs:
+                    break
+                if self._tier_waiter_resume(seq) is not None:
+                    continue
+                cached_blocks = bm.can_allocate_memoized(seq)
+                if cached_blocks < 0:
+                    break
+                resume = cached_blocks * bm.hash_block_size
+                start = bm.replay_start(seq, resume, hit=True)
+                new = self._new_prefill_tokens(seq, start, resume)
+                if new <= 0:
+                    continue
+                places.append(place)
+                if now - seq.arrive_time >= self._cost_order_max_wait_s:
+                    aged.append((seq.arrive_time, len(places) - 1, start, new))
+                else:
+                    cands.append((len(places) - 1, start, new))
+        finally:
+            bm.copies_suppressed = False
+        st = self._cost_order_stats
+        st[0] += 1
+        if (
+            len(places) < 2
+            or tokens + sum(c[2] for c in cands) + sum(a[3] for a in aged) <= budget
+        ):
+            return
+        order = []
+        cost = self._tick_cost
+        for _, index, start, new in sorted(aged):
+            order.append(index)
+            new = min(new, max(budget - tokens, 0))
+            cost += self._chunk_cost(start, new)
+            tokens += new
+        picks, tokens, cost = self._cost_order_picks(
+            [(start, new) for _, start, new in cands],
+            tokens,
+            cost,
+            budget,
+            per_token,
+            self._chunk_cost,
+        )
+        order.extend(cands[i][0] for i in picks)
+        st[2] += cost
+        st[4] += bool(fixed)
+        st[3] += per_token * budget
+        if order != list(range(len(places))):
+            st[1] += 1
+            waiting = list(self.waiting)
+            moved = [waiting[places[index]] for index in order]
+            for place, seq in zip(places, moved):
+                waiting[place] = seq
+            self.waiting.clear()
+            self.waiting.extend(waiting)
+        if st[0] % 200 == 0:
+            logger.info(
+                "prefill cost order: ticks=%d reordered=%d planned/target cost=%.3f"
+                " target from a rank on partials=%d",
+                st[0],
+                st[1],
+                st[2] / st[3] if st[3] else 0.0,
+                st[4],
+            )
 
     def _log_prefill_balance(self, tokens: int) -> None:
         st = self._balance_stats
@@ -3318,6 +3473,8 @@ class Scheduler:
                 if self.cost_balance and prefillable
                 else 0.0
             )
+            if self._cost_order and prefill_cost > 0:
+                prefill_cost = self._cost_order_tagged(prefill_cost, limits.tokens)
             waiting_requests = len(self.waiting) + self._partial_prefill_count
             free_slots = max(0, self.max_num_seqs - len(self.running))
             reducing = time.perf_counter()
@@ -3405,6 +3562,9 @@ class Scheduler:
                 num_batched_tokens,
                 prefill_budget - short_lane_reserve,
             )
+
+        if self._cost_order and delayer_allows and len(self.waiting) > 1:
+            self._order_waiting_for_cost(num_batched_tokens, prefill_budget)
 
         # ---- Phase 2: new requests from waiting ----
         section_started = time.perf_counter()
