@@ -1809,6 +1809,7 @@ def build_atom_v4_attention_metadata(
         if T_pad > total:
             bufs.batch_id.np[total:T_pad] = -1
         md.batch_id_per_q_token = bufs.batch_id.copy_to_gpu(T_pad)
+        md.swa_batch_ids = md.batch_id_per_q_token
         # Pad CSA committed count with index_topk (aiter top_k_per_row_decode
         # derives a per-row length from this for the whole captured grid; a
         # stale/zero value on a pad row can make that length negative -> hang).

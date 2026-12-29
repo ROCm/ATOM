@@ -1299,7 +1299,8 @@ class _V4SGLangDecodeGraphBuffers:
         self.state_slot_in = i32(s)
         self.state_slot_out = i32(s)
         self.n_csa = i32(s)
-        self.batch_id = CpuGpuBuffer(t, dtype=torch.int32, device=device)
+        self.batch_id = i32(t)
+        self.swa_batch_ids = i32(t)
         self.swa_dest_rows = {ratio: i32(t) for ratio in _V4_SWA_DEST_RATIOS}
         self.csa_n_committed_per_token = i32(t)
         self.block_tables_per_token = i32(t, self.max_blocks)
@@ -1691,11 +1692,8 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
     positions_numel = int(positions.numel())
     scheduled_bs = graph_live_requests(forward_batch)
-    # `positions` covers the graph's batch on a replay, the live requests alone on
-    # a draft step: only the live requests' rows are real, the rest a -1 tail.
-    tokens_per_req = max(1, positions_numel // max(1, bs))
-    total = scheduled_bs * tokens_per_req
-    t_pad = bs * tokens_per_req
+    total = max(scheduled_bs, positions_numel)
+    t_pad = bs
 
     max_blocks = max(1, proxy_pool.num_blocks)
     bufs = getattr(proxy_pool, "_atom_v4_decode_graph_buffers", None)
@@ -1703,12 +1701,12 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
         bufs is None
         or bufs.num_slots < bs
         or bufs.max_blocks < max_blocks
-        or bufs.max_decode_tokens < t_pad
+        or bufs.max_decode_tokens < total
         or bufs.index_topk != index_topk
     ):
         bufs = proxy_pool._atom_v4_decode_graph_buffers = _V4SGLangDecodeGraphBuffers(
             num_slots=proxy_pool.num_slots,
-            max_decode_tokens=max(proxy_pool.num_slots, t_pad),
+            max_decode_tokens=max(proxy_pool.num_slots, bs, total),
             window=proxy_pool.window_size,
             index_topk=index_topk,
             max_committed_hca=max_blocks,
@@ -1771,15 +1769,18 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
                 live_pos = None
         if live_pos is not None:
             pos_np = live_pos
-            batch_np = np.repeat(
-                np.arange(scheduled_bs, dtype=np.int64), tokens_per_req
-            )
+            if total > bs:
+                repeats = max(1, total // max(1, bs))
+                batch_np = np.repeat(np.arange(bs, dtype=np.int64), repeats)[:total]
+            else:
+                batch_np = np.arange(total, dtype=np.int64)
         else:
             pos_np = (seq_np[:total] - 1).astype(np.int32)
             batch_np = np.arange(total, dtype=np.int64)
     else:
         pos_np = np.zeros(0, dtype=np.int32)
         batch_np = np.zeros(0, dtype=np.int64)
+    t_pad = max(t_pad, total)
     batch_pad = np.full(t_pad, -1, dtype=np.int64)
     if total:
         batch_pad[:total] = batch_np
@@ -1812,6 +1813,10 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     _stage_graph_state_slots(md, bufs, slot_arr, bs)
     _resolve_v4_pool_geometry(md, proxy_pool, model)
     md.batch_id_per_q_token = bufs.stage(bufs.batch_id, batch_pad, t_pad)
+    # Padding requests write nothing. They still read, under the numbers above:
+    # the attention leaves the output of a row without KV unwritten.
+    swa_batch_pad = np.where(batch_pad < scheduled_bs, batch_pad, -1)
+    md.swa_batch_ids = bufs.stage(bufs.swa_batch_ids, swa_batch_pad, t_pad)
     n_csa = (seq_np // CSA_RATIO).astype(np.int32)
     md.n_committed_csa_per_seq_cpu = n_csa
     md.n_committed_csa_per_seq = bufs.stage(bufs.n_csa, n_csa, bs)

@@ -163,28 +163,23 @@ def test_a_graph_s_padding_requests_write_nothing(monkeypatch, graph, live_bs):
     recorded, replayed = build(GRAPH_BS), build(live_bs)
     requests = torch.arange(GRAPH_BS).repeat_interleave(q)
     masked = requests.masked_fill(requests >= live_bs, -1).tolist()
-    # A decode's own write is fused and reads the map its index kernels read.
-    is_decode = graph in ("decode", "draft")
-    field = "batch_id_per_q_token" if is_decode else "swa_batch_ids"
 
-    assert getattr(replayed, field).tolist() == masked
+    assert replayed.swa_batch_ids.tolist() == masked
     for plan in replayed.compress_plans.values():
         # A row's first two columns: its token and its request, -1 for no row.
         tokens = plan.write_plan_gpu[:, 0]
         assert tokens[tokens >= 0].tolist() == list(range(live_bs * q))
         assert (plan.compress_plan_gpu[:, 1] < live_bs).all()
     # A graph reads what it recorded by address.
-    assert getattr(recorded, field).tolist() == masked
+    assert recorded.swa_batch_ids.tolist() == masked
     for ratio, plan in recorded.compress_plans.items():
         now = replayed.compress_plans[ratio]
         assert torch.equal(plan.write_plan_gpu, now.write_plan_gpu)
         assert torch.equal(plan.compress_plan_gpu, now.compress_plan_gpu)
 
-    if is_decode:
-        # A padding row attends nothing, so its unwritten indices go unread.
+    # A padding row still attends: the FP8 decode attention leaves a row that has
+    # no query or no KV unwritten, and what the memory held becomes its logits.
+    assert replayed.batch_id_per_q_token.tolist() == requests.tolist()
+    if graph in ("decode", "draft"):
         for name in ("swa", "csa", "hca"):
-            lengths = getattr(replayed, f"kv_indptr_{name}").diff()
-            assert (lengths[:live_bs] > 0).all() and not lengths[live_bs:].any()
-    else:
-        # The index writer indexes by this one and tests for no -1.
-        assert replayed.batch_id_per_q_token.tolist() == requests.tolist()
+            assert (getattr(replayed, f"kv_indptr_{name}").diff() > 0).all()

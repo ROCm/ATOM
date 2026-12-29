@@ -2534,6 +2534,8 @@ class DeepseekV4Attention(nn.Module):
             if (is_decode and attn_md.swa_dest_rows is not None)
             else None
         )
+        # A mixed step's prefill rows are masked in `batch_id_per_q_token` alone.
+        write_ids = attn_md.batch_id_per_q_token if mixed else attn_md.swa_batch_ids
         # Single kernel fuses per-head Q RMSNorm (weightless) + KV RMSNorm
         # (weighted) + GPT-J interleaved RoPE on the tail rd dims. Dispatches
         # to flydsl when the shape matches (V4-Pro is always V4-Pro shape →
@@ -2571,7 +2573,7 @@ class DeepseekV4Attention(nn.Module):
             quant_q=False,
             quant_k=False,
             fp8_2buff=self.kv_fp8,
-            batch_id_per_q_token=attn_md.batch_id_per_q_token if is_decode else None,
+            batch_id_per_q_token=write_ids if is_decode else None,
             # Where each token's own KV row goes, built once per forward for
             # this layer's compress class. The fused write takes the row rather
             # than the slot because a window row is no longer `slot * cs +

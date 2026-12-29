@@ -249,9 +249,9 @@ def _sets(function, field):
 
 
 def test_every_v4_producer_of_batch_ids_sets_the_window_write_s():
-    """`swa_write` reads `swa_batch_ids` alone, and it is None until set. So a
+    """The window writes read `swa_batch_ids` alone, and it is None until set. So a
     function of V4's or its plugins' that sets a step's `batch_id_per_q_token`
-    sets both, unless what it builds is a decode, whose write is fused."""
+    sets both."""
     producers, missing = [], []
     for path in sorted(Path(atom.__file__).parent.rglob("*.py")):
         name = path.as_posix()
@@ -263,13 +263,7 @@ def test_every_v4_producer_of_batch_ids_sets_the_window_write_s():
             if not _sets(node, "batch_id_per_q_token"):
                 continue
             producers.append(node.name)
-            states = {
-                child.attr
-                for child in ast.walk(node)
-                if isinstance(child, ast.Attribute)
-                and ast.unparse(child.value) == "AttnState"
-            }
-            if states != {"DECODE"} and not _sets(node, "swa_batch_ids"):
+            if not _sets(node, "swa_batch_ids"):
                 missing.append(f"{path.name}:{node.name}")
     assert producers and not missing, missing
 

@@ -296,11 +296,12 @@ class AttentionMetaData_DSV4(AttentionMetaData):
     other per-token quantities resolved as `per_seq_data[batch_id_per_q_token[t]]`
     — no [T] aliases of seq data."""
     swa_batch_ids: torch.Tensor | None = None
-    """[>=T] int32 GPU — `batch_id_per_q_token` over every row `swa_write` is
+    """[>=T] int32 GPU — `batch_id_per_q_token` over every row a window write is
     handed: under PCP the whole token axis, not this rank's share of it, on a
-    mixed step without the mask over the prefill rows, and in SGLang's verify
-    graph with one over the padding requests. Read only for its -1, a padding
-    token's, whose row is not written."""
+    mixed step without the mask over the prefill rows, and in SGLang's graphs
+    with one over the padding requests. Read only for its -1, a padding token's,
+    whose row is not written. A mixed step's fused write alone reads
+    `batch_id_per_q_token`, for that mask."""
     compress_plans: dict[int, Any] | None = None
     """dict[ratio:int -> CompressPlan] — packed plan tensors per
     compress_ratio (4=CSA, 128=HCA)."""
@@ -2681,6 +2682,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             running_bs, self.window_size
         )
         attn_metadata.batch_id_per_q_token = batch_id_per_q_token
+        attn_metadata.swa_batch_ids = batch_id_per_q_token
 
         # fp8 asm decode per-token index tensors. MTP draft step is 1-token-per-
         # seq → the asm kernel sees N = bs. Its prefix is an immutable arange;
