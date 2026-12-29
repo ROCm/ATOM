@@ -488,6 +488,87 @@ def unit_batch(
     return _concatenated(local_offs, remote_offs, sizes)
 
 
+def unit_batch_arrays(
+    local_regions: Sequence[tuple[int, int]],
+    remote_regions: Sequence[tuple[int, int]],
+    targets: Sequence[int],
+    cuts: Sequence[np.ndarray],
+    src_blocks: Sequence[int],
+    dst_blocks: Sequence[int],
+    local_num_blocks: int,
+    remote_num_blocks: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`unit_batch`, the same segments in the same order, without its dozen
+    array operations per region, which hold the GIL: a cut push has hundreds
+    of regions (ATOM_MORIIO_PLAN_ARRAYS).
+
+    A region moved whole merges its blocks run by run; a cut one gives each of
+    its rows for each block, and none of them merge. Neighbouring regions with
+    as many rows a block are filled together. Whatever is neither (a bad table
+    included, which `unit_batch` refuses) goes through `unit_batch`.
+    """
+    args = (local_regions, remote_regions, targets, cuts)
+    blocks = (src_blocks, dst_blocks, local_num_blocks, remote_num_blocks)
+    if (
+        not (len(local_regions) == len(targets) == len(cuts) > 0)
+        or len(set(targets)) != len(targets)
+        or not all(0 <= c < len(remote_regions) for c in targets)
+        or not all(c.ndim == 2 and c.shape[1] == 3 and len(c) for c in cuts)
+    ):
+        return unit_batch(*args, *blocks)
+    order = sorted(range(len(targets)), key=lambda i: remote_regions[targets[i]][0])
+    l_off, l_unit = np.array([local_regions[i] for i in order], np.int64).T
+    r_off, r_unit = np.array([remote_regions[targets[i]] for i in order], np.int64).T
+    at, to, size = np.concatenate([cuts[i] for i in order]).astype(np.int64).T
+    count = np.array([len(cuts[i]) for i in order])
+    end = np.cumsum(count)
+    first, last = end - count, end - 1
+    inner = np.ones(at.size, dtype=bool)
+    inner[first] = False
+    inner = np.flatnonzero(inner)  # rows with a row before them in their region
+    span = at[last] + size[last] - at[first]
+    whole = (count == 1) & (size[first] == l_unit)
+    if (
+        (at < 0).any()
+        or (size <= 0).any()
+        or (at + size > np.repeat(l_unit, count)).any()
+        or to[first].any()
+        or (to[inner] != to[inner - 1] + size[inner - 1]).any()
+        or (to[last] + size[last] != r_unit).any()
+        # Cut rows that would merge, within a block or with the next one.
+        or (at[inner] == at[inner - 1] + size[inner - 1]).any()
+        or (~whole & ((span == 0) | (span == l_unit))).any()
+    ):
+        return unit_batch(*args, *blocks)
+    src, dst = _checked_blocks(*blocks)
+    run_src, run_dst, run_len = coalesce_contiguous(src, dst, np.ones_like(src))
+    total = int(np.where(whole, run_src.size, src.size * count).sum())
+    out = l_offs, r_offs, sizes = tuple(np.empty(total, np.int64) for _ in range(3))
+    kind = np.where(whole, 0, count)
+    edges = [0, *(np.flatnonzero(np.diff(kind)) + 1).tolist(), len(order)]
+    done = 0
+    for a, b in itertools.pairwise(edges):
+        rows, n = slice(first[a], end[b - 1]), int(count[a])
+        if whole[a]:
+            s, d, length = run_src, run_dst, run_len
+        else:
+            s, d, length = src, dst, np.ones(1, np.int64)
+        shape = (b - a, s.size, n)
+        part = slice(done, done + (b - a) * s.size * n)
+        done = part.stop
+        lo, ro, sz = (column[part].reshape(shape) for column in out)
+
+        def rowwise(values: np.ndarray, to_shape=(b - a, 1, n)) -> np.ndarray:
+            return values.reshape(to_shape)
+
+        unit = l_unit[a:b, None, None]
+        np.add(s[:, None] * unit, rowwise(at[rows]) + l_off[a:b, None, None], out=lo)
+        unit = r_unit[a:b, None, None]
+        np.add(d[:, None] * unit, rowwise(to[rows]) + r_off[a:b, None, None], out=ro)
+        sz[...] = length[:, None] * rowwise(size[rows])
+    return l_offs, r_offs, sizes
+
+
 def desc_fabric_info(packed_desc: bytes) -> tuple[bool, int]:
     """``(has a fabric handle, vPOD id)`` of a packed MemoryDesc."""
     fields = msgpack.unpackb(packed_desc, raw=True)

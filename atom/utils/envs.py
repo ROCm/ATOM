@@ -373,6 +373,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_PUSH_SEGMENT_BATCH": lambda: int(
         os.getenv("ATOM_MORIIO_PUSH_SEGMENT_BATCH", "65536")
     ),
+    # MoRIIO P/D with protocol fabric, prefill side: plan a push cut for a
+    # consumer at another TP size (or made by a PP stage) as array operations
+    # over all regions, not region by region. The same segments, in less time
+    # under the GIL. Off by default.
+    "ATOM_MORIIO_PLAN_ARRAYS": lambda: _flag_env("ATOM_MORIIO_PLAN_ARRAYS", "0"),
     # MoRIIO P/D write mode, decode side: ask the prefill to push only the
     # blocks past this decode's own prefix-cache hit on the prompt, not the
     # whole prompt (a model without per-request state, or whose state is the
