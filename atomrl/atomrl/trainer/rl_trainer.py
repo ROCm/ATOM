@@ -1072,11 +1072,9 @@ class RLTrainer:
 
         engine_kwargs.update(vllm_engine_kwargs(self.config.algorithm.score_centering))
         if self._r3_requested:
-            # Patched vLLM/MILES (``enabled``) or the engine's own
-            # ``rollout_replay`` attaches the selected expert ids
+            # Either R3 flag asks vLLM to attach the selected expert ids
             # ([seq_len-1, num_layers, top_k]) to every completion. Fail-fast
-            # validation happens when assembling each response below. Set
-            # after the extras above, which must not turn it back off.
+            # validation happens when assembling each response below.
             engine_kwargs["enable_return_routed_experts"] = True
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
@@ -1280,6 +1278,7 @@ class RLTrainer:
             engine_kwargs["max_model_len"] = int(max_model_len)
         if quant_cfg:
             engine_kwargs["online_quant_config"] = quant_cfg
+
         extra = getattr(atom_cfg, "engine_kwargs", {}) or {}
         if extra:
             engine_kwargs.update(dict(extra))

@@ -722,6 +722,7 @@ def _startup_runners(monkeypatch, core, eager):
         kv_transfer_config=None,
         prefill_admit_policy="interval",
         enable_dwdp=False,
+        enable_return_routed_experts=False,
     )
 
     def call(name, *args, **kwargs):
@@ -1137,7 +1138,6 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
     runner._true_vocab_size = 0
     runner._pp_ipc_rx = None
     runner._settle_outputs = None
-    runner._return_routed_experts = False
     runner.config = SimpleNamespace(
         max_model_len=257,
         max_num_seqs=4,
@@ -1232,7 +1232,6 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
             side_effect=lambda batch, ids, *args, **kwargs: (
                 {rid: row[row >= 0].tolist() for rid, row in zip(batch.req_ids, ids)},
                 {},
-                None,
             )
         ),
     )
@@ -1773,7 +1772,6 @@ def _budgeted_runner(
         runner_module.KVConnectorFactory, "kv_budget_reserve_bytes", lambda config: 0
     )
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
-    runner._return_routed_experts = False
     runner.device = "cpu"
     runner.block_size = 4
     runner.pool_plan = PoolPlan.empty()

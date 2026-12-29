@@ -8,7 +8,6 @@ import torch
 import torch.distributed as dist
 
 from atom.distributed.group_agreement import group_max_each
-from atom.model_ops.fused_moe.routed_experts_capturer import ROUTES_VIEW_ATTR
 from atom.process_env import expandable_segments
 from atom.rollout.weight_sync_record import is_calibrated
 from atom.utils.forward_context import reset_forward_context, set_kv_cache_data
@@ -19,8 +18,7 @@ logger = logging.getLogger("atom")
 # Every name a binder may have set to a view of the KV pool. Not just the cache
 # ones: the pool is a single buffer now, so one surviving scale plane or
 # indexer slice pins all of it -- what used to leak a scale tensor leaks the
-# whole pool. The routed-expert capture view is not part of the pool but is
-# charged to its budget, so it is bound and released with it.
+# whole pool.
 _POOL_VIEW_ATTRS = (
     "k_cache",
     "v_cache",
@@ -30,7 +28,6 @@ _POOL_VIEW_ATTRS = (
     "v_scale",
     "index_cache",
     "kv_cache_scale",
-    ROUTES_VIEW_ATTR,
 )
 
 
@@ -184,11 +181,11 @@ class MemoryManagerMixin:
       - self.attn_metadata_builder — owns any private pools in addition to
         the optional shared paged tensor (self.kv_cache)
       - self.enforce_eager (bool)
+      - self.step_hooks — `ModelRunner.step_hooks`
       - self.label (str)
       - self.h2d_owner — PublicationOwner for the current staging slot
       - self.tokenID_processor — tokenIDProcessor instance
       - self.req_graph — the decode `ReqGraph` (CUDA graph state)
-      - self._routed_experts_capturer — routed-expert replay state
       - self.allocate_kv_cache(num_blocks, barrier=True) — method
       - self.capture_cudagraph() — method
       - self._cap_torch_allocator(primed_cache) — method, and
@@ -204,6 +201,7 @@ class MemoryManagerMixin:
     reallocated (before the graphs are recaptured).
     """
 
+    step_hooks: tuple = ()
     # None once parameters and module-owned storage are both ready. An
     # empty dict still owes the module hooks if a previous wake failed.
     _released_weight_meta: dict[torch.nn.Parameter, torch.Size] | None = None
@@ -256,7 +254,7 @@ class MemoryManagerMixin:
         torch.cuda.synchronize()
 
         # Clean up tokenIDProcessor deferred output state to remove
-        # stale GPU tensor references (prev_token_ids, pending routes, etc.)
+        # stale GPU tensor references (prev_token_ids, etc.)
         if hasattr(self, "tokenID_processor"):
             self.tokenID_processor.clean()
 
@@ -447,10 +445,8 @@ class MemoryManagerMixin:
         for name in vars(self).pop("_per_req_state_names", ()):
             vars(self).pop(name, None)
         vars(self).pop("_kv_cache_backup", None)
-        # The MoE layers' views were cleared with the pool's above; dropping
-        # the runner's reference frees the capture buffer while asleep. Wake's
-        # allocate_kv_cache binds a fresh one.
-        self._routed_experts_capturer = None
+        for hook in self.step_hooks:
+            hook.release_kv_cache()
         torch.cuda.empty_cache()
         logger.info(f"{self.label}: KV cache released (GPU memory freed)")
 

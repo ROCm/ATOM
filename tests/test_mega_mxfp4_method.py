@@ -49,9 +49,7 @@ def test_mxfp4_method_selection(monkeypatch, backend_name, ep):
 def _mxfp4_method(monkeypatch, gfx, fp8_activations):
     """An Mxfp4MoEMethod on `gfx` with ATOM_MOE_GU_ITLV off."""
     monkeypatch.setattr(
-        moe_mod,
-        "get_current_atom_config",
-        lambda: SimpleNamespace(eplb_enable=False, enable_return_routed_experts=False),
+        moe_mod, "get_current_atom_config", lambda: SimpleNamespace(eplb_enable=False)
     )
     monkeypatch.setattr(moe_mod, "get_gfx_runtime", lambda: gfx)
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)

@@ -630,10 +630,10 @@ def test_prefill_context_records_full_prompt_once_and_chunk_batch_totals(monkeyp
     first.is_partial_prefill = True
     owner = SimpleNamespace(
         _is_preemptable=lambda seq: True,
+        output_hooks=(),
         total_preemptions=0,
         _partial_prefill_count=1,
         use_spec=False,
-        _return_routed_experts=False,
         _connector_release_stalled_save=lambda seq: None,
         block_manager=SimpleNamespace(deallocate=lambda seq: None),
         waiting=deque(),
@@ -705,9 +705,9 @@ def test_decode_request_context_gauge_records_first_dispatch_once(monkeypatch):
     seqs[1].is_partial_prefill = False
     owner = SimpleNamespace(
         _is_preemptable=lambda seq: True,
+        output_hooks=(),
         total_preemptions=0,
         use_spec=False,
-        _return_routed_experts=False,
         _connector_release_stalled_save=lambda seq: None,
         block_manager=SimpleNamespace(deallocate=lambda seq: None),
         waiting=deque(),

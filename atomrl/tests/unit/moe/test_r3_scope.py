@@ -165,7 +165,7 @@ def test_score_centering_is_still_validated_when_r3_is_off():
     score-centering validation runs on every config."""
     cfg = AtomRLConfig()
     cfg.algorithm.score_centering.enabled = True
-    assert not (cfg.moe.r3.enabled or cfg.moe.r3.rollout_replay)
+    assert not r3_requested(cfg.moe.r3)
     with pytest.raises(ValueError, match="score_centering.enabled=true"):
         cfg.__post_init__()
 

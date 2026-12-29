@@ -315,13 +315,12 @@ class ATOMRayServer:
         return SamplingParams(**sp_kwargs)
 
     @staticmethod
-    def _completion(out: Any, prompt_ids: list[int]) -> dict[str, Any]:
+    def _completion(out: dict[str, Any], prompt_ids: list[int]) -> dict[str, Any]:
         """One ATOM output as the result dict every generate path returns.
 
         ``routed_experts`` (R3, int16 ``[seq_len-1, layers, top_k]``) is kept
         when the engine returned it.
         """
-        out = out if isinstance(out, dict) else {}
         logprobs = out.get("logprobs")
         result = {
             "text": out.get("text", ""),

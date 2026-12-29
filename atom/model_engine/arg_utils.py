@@ -405,8 +405,10 @@ class EngineArgs:
             help="Return per-request MoE expert ids on generate() as "
             "routed_experts int16 [seq_len-1, num_layers, top_k]. "
             "Requires DCP=PCP=PP=SP=1, no plugin mode, and no KV transfer, "
-            "offload, RapidServe, or --fake-eplb; after weight load, a MoE model whose "
-            "attention supplies per-token KV slots (not DeepSeek-V4 / V4.1). "
+            "offload, RapidServe, DWDP, --fake-eplb, or --moe-backend mega without "
+            "--enable-expert-parallel; at model build, not Muse Spark; after weight "
+            "load, a MoE model whose attention supplies per-token KV slots (not "
+            "DeepSeek-V4 / V4.1). "
             "Mono decode turns off for models that route in-kernel. "
             "Offline only: the OpenAI and atomesh servers refuse it.",
         )

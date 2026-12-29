@@ -9,11 +9,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from routed_experts_helpers import routes_patch
 
 torch = pytest.importorskip("torch")
 
 from atom.config import Config, check_return_routed_experts
-from atom.model_engine.sequence import Sequence, SequenceStatus
+from atom.model_engine.routed_experts import RequestRoutes
 from atom.model_ops.fused_moe import routed_experts_capturer as cap_mod
 from atom.model_ops.fused_moe.routed_experts_capturer import (
     UNCAPTURED,
@@ -138,123 +139,11 @@ def test_supported_topologies_pass():
     check_return_routed_experts(_r3_config())
     check_return_routed_experts(_r3_config(enable_dp_attention=True))
     check_return_routed_experts(
+        _r3_config(moe_backend="mega", enable_expert_parallel=True)
+    )
+    check_return_routed_experts(
         _r3_config(enable_return_routed_experts=False, pipeline_parallel_size=2)
     )
-
-
-def _import_runner():
-    """`model_runner`, imported without aiter where it is not installed."""
-    from aiter_stub import atom_without_aiter
-
-    with atom_without_aiter() as load:
-        return load("atom.model_engine.model_runner")
-
-
-@pytest.mark.parametrize("rank", [0, 1])
-def test_only_tp_rank0_binds_the_capture_buffer(rank, monkeypatch):
-    """Every rank plans the same geometry; only rank 0 exports, so only its
-    MoE layers get a view and the other ranks' hook stays a no-op."""
-    mr = _import_runner()
-    moes = [
-        SimpleNamespace(
-            prefix=f"model.layers.{i}.mlp.experts",
-            top_k=2,
-            quant_method=_quant_method(),
-        )
-        for i in (0, 2)
-    ]
-    monkeypatch.setattr(mr, "fused_moe_modules", lambda model: moes)
-    runner = mr.ModelRunner.__new__(mr.ModelRunner)
-    runner._routed_experts_capturer = None
-    runner.model = object()
-    runner._return_routed_experts = True
-    runner._routed_experts_geo = (3, 2)
-    runner.rank = rank
-    runner.block_size = 4
-    runner.device = "cpu"
-
-    runner._bind_routed_experts_layers(num_kvcache_blocks=2)
-
-    capturer = runner._routed_experts_capturer
-    if rank == 0:
-        assert capturer.buffer.shape == (9, 3, 2)
-        for moe, layer in zip(moes, (0, 2)):
-            view = getattr(moe, cap_mod.ROUTES_VIEW_ATTR)
-            assert view.data_ptr() == capturer.buffer[:, layer].data_ptr()
-    else:
-        assert capturer is None
-        assert not any(hasattr(m, cap_mod.ROUTES_VIEW_ATTR) for m in moes)
-
-
-@pytest.mark.parametrize("rank", [0, 1])
-def test_kv_cross_check_expects_only_the_rows_a_rank_allocates(rank, monkeypatch):
-    """Every rank is charged the capture rows but only rank 0 allocates them,
-    so the other ranks' cross-check must not expect them."""
-    mr = _import_runner()
-    moes = [
-        SimpleNamespace(
-            prefix="model.layers.0.mlp.experts", top_k=2, quant_method=_quant_method()
-        )
-    ]
-    monkeypatch.setattr(mr, "fused_moe_modules", lambda model: moes)
-    runner = mr.ModelRunner.__new__(mr.ModelRunner)
-    runner._routed_experts_capturer = None
-    runner.model = object()
-    runner._return_routed_experts = True
-    runner._routed_experts_geo = (3, 2)
-    runner.rank = rank
-    runner.block_size = 4
-    runner.device = "cpu"
-    kv_bytes = 1 << 20
-    blocks = 2
-    capture = blocks * capture_bytes_per_kv_block(4, 3, 2)
-    runner.pool_plan = SimpleNamespace(total_reserved_bytes=kv_bytes + capture)
-
-    runner._bind_routed_experts_layers(num_kvcache_blocks=blocks)
-    capturer = runner._routed_experts_capturer
-    # What the allocation adds on top of the KV pools (the pad row is charged
-    # outside the plan).
-    allocated = (
-        0 if capturer is None else capturer.buffer.nbytes - capture_row_bytes(3, 2)
-    )
-    assert runner._expected_kv_bytes(blocks) == kv_bytes + allocated
-
-
-@pytest.mark.parametrize("supplies", [False, True])
-def test_geometry_reads_slots_through_a_wrapping_builder(supplies, monkeypatch):
-    """A wrapping builder without the class attribute (V4's Mono one) answers
-    for the builder it wraps: refused with the slot error, not an
-    AttributeError, where that builder supplies no slots."""
-    mr = _import_runner()
-    moes = [SimpleNamespace(prefix="model.layers.0.mlp.experts", top_k=2)]
-    monkeypatch.setattr(mr, "fused_moe_modules", lambda model: moes)
-
-    class Wrapper:
-        def __init__(self, native):
-            self._native = native
-
-        def __getattr__(self, name):
-            return getattr(self._native, name)
-
-    runner = mr.ModelRunner.__new__(mr.ModelRunner)
-    runner.model = object()
-    runner._return_routed_experts = True
-    runner._routed_experts_geo = None
-    runner.hf_text_config = SimpleNamespace(num_hidden_layers=1)
-    runner.attn_metadata_builder = Wrapper(
-        SimpleNamespace(supplies_token_slots=supplies)
-    )
-
-    if supplies:
-        assert runner._routed_experts_geometry() == (1, 2)
-    else:
-        with pytest.raises(ValueError, match="per-token KV slots"):
-            runner._routed_experts_geometry()
-
-
-def test_flag_off_leaves_field_absent():
-    seq = Sequence([1, 2, 3], 3)
-    assert seq.routed_experts is None
 
 
 def test_two_request_batch_order_segments():
@@ -288,8 +177,7 @@ def test_two_request_batch_order_segments():
 
 
 def test_patches_rebuild_request_history():
-    seq = Sequence([1, 2, 3], 3)
-    seq.id = 7
+    routes = RequestRoutes(7)
     device = _device()
     capturer = RoutedExpertsCapturer(num_slots=32, num_layers=1, top_k=1, device=device)
     for start, n in ((0, 3), (3, 1), (4, 1)):
@@ -298,8 +186,8 @@ def test_patches_rebuild_request_history():
         _capture(capturer, 0, ids, slots)
         patch = _store_take(capturer, slots, [7], [start], [n])
         for _r, s, rows in _segments(patch):
-            seq.apply_routed_expert_patch(s, rows)
-    assert seq.routed_experts[:, 0, 0].tolist() == [40, 41, 42, 43, 44]
+            routes.apply(s, rows)
+    assert routes.rows[:, 0, 0].tolist() == [40, 41, 42, 43, 44]
 
 
 def test_length_contract_prompt_plus_completion_minus_one():
@@ -553,18 +441,6 @@ def test_capture_raises_when_topk_rows_and_slots_differ(slot_count):
         )
 
 
-@pytest.mark.parametrize("layer_id", [-1, 2])
-def test_capture_raises_on_layer_outside_buffer(layer_id):
-    capturer = RoutedExpertsCapturer(num_slots=8, num_layers=2, top_k=2, device="cpu")
-    with pytest.raises(RuntimeError, match="outside the buffer's 2 layers"):
-        _capture(
-            capturer,
-            layer_id,
-            torch.zeros((1, 2), dtype=torch.int32),
-            torch.tensor([0]),
-        )
-
-
 def test_capture_raises_when_fewer_columns_than_layer_top_k():
     capturer = RoutedExpertsCapturer(num_slots=8, num_layers=1, top_k=4, device="cpu")
     with pytest.raises(RuntimeError, match="top_k=4 with 3 top-k columns"):
@@ -590,9 +466,6 @@ def test_capture_drops_fused_shared_columns_past_layer_top_k():
 def test_empty_step_gathers_nothing():
     capturer = RoutedExpertsCapturer(num_slots=8, num_layers=1, top_k=2, device="cpu")
     assert capturer.gather_step(torch.tensor([], dtype=torch.long), [], [], []) is None
-    # Outside a forward there are no slots to read: refused, not an empty step.
-    with pytest.raises(RuntimeError, match="no single per-token slot_mapping"):
-        capturer.gather_step(None, [1], [0], [1])
 
 
 def test_gathered_steps_are_independent():
@@ -631,13 +504,12 @@ def _prefix_batch(block_tables):
     return SimpleNamespace(
         req_ids=[7, 9],
         block_tables=block_tables,
-        routed_prefix_ranges=[(1, 0, 4)],
     )
 
 
 def test_cached_prefix_slots_read_the_requests_own_table():
     req_ids, starts, lens, slots = cap_mod.batch_prefix_slots(
-        _prefix_batch([[0], [5]]), block_size=4
+        _prefix_batch([[0], [5]]), [(1, 0, 4)], block_size=4
     )
     assert req_ids.tolist() == [9] and starts.tolist() == [0] and lens.tolist() == [4]
     assert slots.tolist() == [20, 21, 22, 23]
@@ -647,7 +519,7 @@ def test_cached_prefix_slots_refuse_a_dropped_block_table():
     """`ScheduledBatch` omits an empty table, which shifts every later row onto
     another request's blocks; the lookup refuses rather than read them."""
     with pytest.raises(RuntimeError, match="looked up by batch position"):
-        cap_mod.batch_prefix_slots(_prefix_batch([[5]]), block_size=4)
+        cap_mod.batch_prefix_slots(_prefix_batch([[5]]), [(1, 0, 4)], block_size=4)
 
 
 def test_reused_slot_keeps_dense_layers_uncaptured():
@@ -698,7 +570,8 @@ def test_capture_page_bytes_are_budgeted_per_block():
 
 
 def test_lazy_wrapper_fused_moe_is_detected(monkeypatch):
-    """Plugin LazyMoEWrapper instances are not isinstance(FusedMoE).
+    """`FusedMoE` is a LazyMoEWrapper in every mode, and the instances it makes
+    are not isinstance(FusedMoE).
 
     Do not import ``atom.model_ops.moe``: FusedMoE pulls AITER, which needs a
     GPU (rocminfo) even to load the class.
@@ -773,104 +646,101 @@ def test_in_place_slot_rewrite_between_forwards():
 
 
 def test_apply_patch_extends_none_and_appends():
-    seq = Sequence([1, 2, 3], 3)
-    assert seq.routed_experts is None
+    routes = RequestRoutes(7)
+    assert routes.rows is None
     first = np.arange(4, dtype=np.int16).reshape(2, 1, 2)
-    seq.apply_routed_expert_patch(0, first)
-    np.testing.assert_array_equal(seq.routed_experts, first)
+    routes.apply(0, first)
+    np.testing.assert_array_equal(routes.rows, first)
     second = np.arange(4, 6, dtype=np.int16).reshape(1, 1, 2)
-    seq.apply_routed_expert_patch(2, second)
-    assert seq.routed_expert_rows == 3
-    np.testing.assert_array_equal(
-        seq.routed_experts, np.concatenate([first, second], axis=0)
-    )
+    routes.apply(2, second)
+    assert routes.num_rows == 3
+    np.testing.assert_array_equal(routes.rows, np.concatenate([first, second], axis=0))
 
 
 def test_apply_patch_gap_raises():
-    seq = Sequence([1, 2, 3], 3)
-    seq.apply_routed_expert_patch(0, np.zeros((2, 1, 1), dtype=np.int16))
+    routes = RequestRoutes(7)
+    routes.apply(0, np.zeros((2, 1, 1), dtype=np.int16))
     with pytest.raises(RuntimeError, match="positions 2..3 were never returned"):
-        seq.apply_routed_expert_patch(4, np.full((1, 1, 1), 5, dtype=np.int16))
-    assert seq.routed_expert_rows == 2
+        routes.apply(4, np.full((1, 1, 1), 5, dtype=np.int16))
+    assert routes.num_rows == 2
 
 
 def test_apply_patch_overlap_overwrites_and_keeps_high_water():
-    seq = Sequence([1, 2, 3], 3)
+    routes = RequestRoutes(7)
     first = np.arange(6, dtype=np.int16).reshape(3, 1, 2)
-    seq.apply_routed_expert_patch(0, first)
+    routes.apply(0, first)
     replacement = np.array([[[9, 8]]], dtype=np.int16)
-    seq.apply_routed_expert_patch(1, replacement)
-    assert seq.routed_expert_rows == 3
-    np.testing.assert_array_equal(seq.routed_experts[1:2], replacement)
-    np.testing.assert_array_equal(seq.routed_experts[2:], first[2:])
+    routes.apply(1, replacement)
+    assert routes.num_rows == 3
+    np.testing.assert_array_equal(routes.rows[1:2], replacement)
+    np.testing.assert_array_equal(routes.rows[2:], first[2:])
 
 
 def test_truncate_routed_experts_drops_tail():
-    seq = Sequence([1, 2, 3], 3)
-    seq.apply_routed_expert_patch(0, np.arange(8, dtype=np.int16).reshape(4, 1, 2))
-    seq.truncate_routed_experts(2)
-    assert seq.routed_experts.shape[0] == 2
-    seq.truncate_routed_experts(0)
-    assert seq.routed_experts.shape == (0, 1, 2)
+    routes = RequestRoutes(7)
+    routes.apply(0, np.arange(8, dtype=np.int16).reshape(4, 1, 2))
+    routes.truncate(2)
+    assert routes.rows.shape[0] == 2
+    routes.truncate(0)
+    assert routes.rows.shape == (0, 1, 2)
 
 
 def test_finish_to_zero_rows_keeps_shape():
     """A one-token prompt that emits nothing still returns [0, layers, top_k]."""
-    seq = Sequence([1], 3)
-    seq.apply_routed_expert_patch(0, np.zeros((1, 2, 2), dtype=np.int16))
-    seq.finish_routed_experts(0)
-    routes = seq.routed_experts
-    assert routes.shape == (0, 2, 2)
-    assert routes.dtype == np.int16
+    routes = RequestRoutes(7)
+    routes.apply(0, np.zeros((1, 2, 2), dtype=np.int16))
+    routes.finish(0)
+    assert routes.outputs()["routed_experts"].shape == (0, 2, 2)
+    assert routes.rows.dtype == np.int16
 
 
 def test_apply_patch_deferred_overlap_keeps_prefix():
     """PP=1 deferred attach reports start = have-1; overwrite last row, keep prefix."""
-    seq = Sequence([1, 2, 3], 3)
+    routes = RequestRoutes(7)
     first = np.arange(6, dtype=np.int16).reshape(3, 1, 2)
-    seq.apply_routed_expert_patch(0, first)
+    routes.apply(0, first)
     nxt = np.array([[[90, 91], [92, 93]]], dtype=np.int16).reshape(2, 1, 2)
-    seq.apply_routed_expert_patch(seq.routed_expert_rows - 1, nxt)
-    assert seq.routed_expert_rows == 4
-    np.testing.assert_array_equal(seq.routed_experts[:2], first[:2])
-    np.testing.assert_array_equal(seq.routed_experts[2:], nxt)
+    routes.apply(routes.num_rows - 1, nxt)
+    assert routes.num_rows == 4
+    np.testing.assert_array_equal(routes.rows[:2], first[:2])
+    np.testing.assert_array_equal(routes.rows[2:], nxt)
 
 
 def test_apply_patch_does_not_alias_caller_array():
-    seq = Sequence([1, 2, 3], 3)
+    routes = RequestRoutes(7)
     full = np.arange(12, dtype=np.int16).reshape(3, 2, 2)
-    seq.apply_routed_expert_patch(0, full)
-    seq.apply_routed_expert_patch(2, np.full((1, 2, 2), 99, dtype=np.int16))
+    routes.apply(0, full)
+    routes.apply(2, np.full((1, 2, 2), 99, dtype=np.int16))
     np.testing.assert_array_equal(full[2], [[8, 9], [10, 11]])
-    np.testing.assert_array_equal(seq.routed_experts[2], [[99, 99], [99, 99]])
+    np.testing.assert_array_equal(routes.rows[2], [[99, 99], [99, 99]])
 
 
 def test_apply_patch_grows_capacity_across_many_decode_steps():
-    seq = Sequence([1, 2, 3], 3)
-    seq.apply_routed_expert_patch(0, np.zeros((8, 2, 2), dtype=np.int16))
+    routes = RequestRoutes(7)
+    routes.apply(0, np.zeros((8, 2, 2), dtype=np.int16))
     for i in range(8, 64):
-        seq.apply_routed_expert_patch(
-            seq.routed_expert_rows - 1,
+        routes.apply(
+            routes.num_rows - 1,
             np.full((2, 2, 2), i, dtype=np.int16),
         )
-    assert seq.routed_expert_rows == 64
-    out = seq.routed_experts
+    assert routes.num_rows == 64
+    out = routes.rows
     assert out.shape == (64, 2, 2)
     np.testing.assert_array_equal(out[-2:], np.full((2, 2, 2), 63, dtype=np.int16))
-    assert seq._routed_expert_buf.shape[0] >= 64
+    assert routes._buf.shape[0] >= 64
 
 
-def _grown_seq(rows: int) -> Sequence:
-    seq = Sequence([1, 2, 3], 3)
-    for i in range(rows):
-        seq.apply_routed_expert_patch(i, np.full((1, 4, 2), i, dtype=np.int16))
-    return seq
+def _grown_routes(num_rows: int) -> RequestRoutes:
+    routes = RequestRoutes(7)
+    for i in range(num_rows):
+        routes.apply(i, np.full((1, 4, 2), i, dtype=np.int16))
+    return routes
 
 
 def test_finished_routes_are_read_without_copying():
-    seq = _grown_seq(9)
-    seq.finish_routed_experts(7)
-    first, second = seq.routed_experts, seq.routed_experts
+    routes = _grown_routes(9)
+    routes.finish(7)
+    first, second = routes.rows, routes.rows
     assert np.shares_memory(first, second)
     assert first.shape == (7, 4, 2)
     assert not first.flags.writeable
@@ -879,40 +749,19 @@ def test_finished_routes_are_read_without_copying():
 def test_finished_routes_pickle_without_the_spare_capacity():
     import pickle
 
-    seq = _grown_seq(9)
-    assert seq._routed_expert_buf.shape[0] > 9
-    live = seq.routed_experts.nbytes
-    seq.finish_routed_experts(9)
-    restored = pickle.loads(pickle.dumps(seq))
-    assert restored._routed_expert_buf.nbytes == live
-    np.testing.assert_array_equal(restored.routed_experts, seq.routed_experts)
-
-
-def test_late_patch_after_finish_is_dropped():
-    """A deferred step scheduled before the finish still reports its routes."""
-    seq = _grown_seq(5)
-    seq.finish_routed_experts(4)
-    seq.status = SequenceStatus.FINISHED
-    seq.apply_routed_expert_patch(4, np.full((2, 4, 2), 99, dtype=np.int16))
-    assert seq.routed_expert_rows == 4
-    assert (seq.routed_experts != 99).all()
-
-
-def _host_patch(req_id: int, start: int, n: int, fill: int) -> RoutedExpertsPatch:
-    rows = torch.full((n, 1, 2), fill, dtype=torch.int16)
-    return RoutedExpertsPatch(
-        np.array([req_id]), np.array([start]), np.array([0, n]), rows
-    )
+    routes = _grown_routes(9)
+    assert routes._buf.shape[0] > 9
+    live = routes.rows.nbytes
+    routes.finish(9)
+    restored = pickle.loads(pickle.dumps(routes))
+    assert restored._buf.nbytes == live
+    np.testing.assert_array_equal(restored.rows, routes.rows)
 
 
 def test_merge_routed_patches_keeps_segment_order_and_offsets():
-    a = _host_patch(1, 0, 2, 5)
-    b = RoutedExpertsPatch(
-        np.array([1, 2]),
-        np.array([2, 0]),
-        np.array([0, 3, 4]),
-        np.arange(8, dtype=np.int16).reshape(4, 1, 2),
-    )
+    a = routes_patch((1, 0, np.full((2, 1, 2), 5)), to_rows=torch.from_numpy)
+    rows = np.arange(8).reshape(4, 1, 2)
+    b = routes_patch((1, 2, rows[:3]), (2, 0, rows[3:]))
     merged = merge_routed_patches([a, b])
     np.testing.assert_array_equal(merged.req_ids, [1, 1, 2])
     np.testing.assert_array_equal(merged.starts, [0, 2, 0])
@@ -926,8 +775,8 @@ def test_merge_routed_patches_keeps_segment_order_and_offsets():
 
 
 def test_merge_routed_patches_keeps_epochs_and_zero_fills_untagged_steps():
-    held = _host_patch(1, 0, 2, 5)
-    resumed = _host_patch(1, 0, 3, 6)._replace(epochs=np.array([1]))
+    held = routes_patch((1, 0, np.full((2, 1, 2), 5)))
+    resumed = routes_patch((1, 0, np.full((3, 1, 2), 6)), epochs=[1])
     merged = merge_routed_patches([held, resumed])
     np.testing.assert_array_equal(merged.epochs, [0, 1])
 
@@ -993,8 +842,7 @@ def test_qwen4_exp_single_token_moe_captures_its_routes(
     block.experts = experts
     block.n_routed_experts = n - 1
     block._routes_in_kernel = None
-    block._captures_routes = False
-    experts.on_routes_bound = block._capture_single_token_routes
+    block._captures_routes = capturing
     # The out-of-kernel route's ids come from the layer's own select_experts,
     # which a bind wraps to record them.
     experts.quant_method = SimpleNamespace(
@@ -1002,7 +850,6 @@ def test_qwen4_exp_single_token_moe_captures_its_routes(
     )
     if capturing:
         capturer.bind(experts, 1)
-    assert block._captures_routes is capturing
     x = torch.zeros((1, 2))
     with _forward(torch.tensor([6])):
         assert block._single_token_experts(x, torch.zeros((1, n))) is x
@@ -1012,3 +859,16 @@ def test_qwen4_exp_single_token_moe_captures_its_routes(
         assert capturer.buffer[6, 1].tolist() == ran[0, :2].tolist()
     else:
         assert (capturer.buffer == UNCAPTURED).all()
+
+
+def test_muse_spark_refuses_capture_at_model_build():
+    """Its MoE runs ``tokens * top_k`` top-1 slot rows, not one row a token."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        muse = load("atom.models.muse_spark.model")
+    reason = muse._slot_moe_unsupported(
+        SimpleNamespace(quant_method=SimpleNamespace()),
+        SimpleNamespace(enable_return_routed_experts=True),
+    )
+    assert "--enable-return-routed-experts" in reason

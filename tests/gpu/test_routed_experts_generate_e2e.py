@@ -10,7 +10,8 @@ in-vocab.
 
 Usage (ATOM Docker image, 2+ GPUs)::
 
-    ATOM_RUN_ROUTED_EXPERTS_E2E=1 pytest tests/test_routed_experts_generate_e2e.py -v --timeout=600
+    ATOM_TEST_TOKENIZER=<Qwen3 checkpoint> \\
+        bash .github/scripts/run_gpu_unit_tests.sh multi_gpu
 """
 
 from __future__ import annotations
@@ -23,34 +24,19 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-torch = pytest.importorskip("torch")
-
-_HAS_GPU = torch.cuda.is_available() or (
-    hasattr(torch, "hip") and torch.hip.is_available()
-)
-_OPT_IN = os.environ.get("ATOM_RUN_ROUTED_EXPERTS_E2E") == "1"
 _NUM_LAYERS = 2
 _NUM_EXPERTS = 8
 _TOP_K = 2
 _MAX_NEW = 8
 
-pytestmark = pytest.mark.skipif(
-    not (_HAS_GPU and _OPT_IN),
-    reason="GPU generate e2e; set ATOM_RUN_ROUTED_EXPERTS_E2E=1 (needs 2 GPUs)",
-)
+pytestmark = pytest.mark.multi_gpu(2)
 
 
 def _tokenizer_path() -> str:
-    candidates = [
-        os.environ.get("ATOM_TEST_TOKENIZER", ""),
-        "/models/Qwen3-8B-Base",
-        "/data/rl_data/models/Qwen3-8B-Base",
-        "/data/rl_data/models/Qwen3-30B-A3B-Base",
-    ]
-    for path in candidates:
-        if path and (Path(path) / "tokenizer.json").is_file():
-            return path
-    pytest.skip("no Qwen3 tokenizer.json found (set ATOM_TEST_TOKENIZER)")
+    path = os.environ.get("ATOM_TEST_TOKENIZER", "")
+    if not (Path(path) / "tokenizer.json").is_file():
+        pytest.skip("set ATOM_TEST_TOKENIZER to a Qwen3 checkpoint directory")
+    return path
 
 
 def _write_tiny_qwen3_moe(model_dir: Path, vocab_size: int) -> None:
@@ -160,10 +146,6 @@ _PROMPT = "Count from 1 to 40: " + " ".join(str(i) for i in range(1, 41))
 
 def _tp_engine(tmp_path, write_model=_write_tiny_qwen3_moe, **overrides):
     """A TP=2, FULL-cudagraph engine on a tiny dummy model."""
-    n_gpu = torch.cuda.device_count()
-    if n_gpu < 2:
-        pytest.skip(f"TP e2e needs 2 GPUs, found {n_gpu}")
-
     from transformers import AutoTokenizer
 
     from atom.model_engine.arg_utils import EngineArgs
@@ -273,9 +255,11 @@ def test_chunked_prefill_then_prefix_hit_routes(tmp_path):
         engine.close()
 
 
-def _route_disagreement(a: np.ndarray, b: np.ndarray) -> float:
+def _route_disagreement(routes: np.ndarray, reference: np.ndarray) -> float:
     """Fraction of (token, layer) cells whose top-k expert sets differ."""
-    return float(np.mean(np.any(np.sort(a, -1) != np.sort(b, -1), axis=-1)))
+    return float(
+        np.mean(np.any(np.sort(routes, -1) != np.sort(reference, -1), axis=-1))
+    )
 
 
 @pytest.mark.parametrize("num_speculative_tokens", [1, 3])

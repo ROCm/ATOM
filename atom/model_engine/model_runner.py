@@ -92,6 +92,7 @@ from atom.model_engine.page_unit_checkpoint import (
     published_page_unit_bytes,
 )
 from atom.model_engine.recapture import RunnerRecapture
+from atom.model_engine.routed_experts import runner_step_hooks
 from atom.model_engine.run_labels import build_run_label
 from atom.model_engine.scheduler import (
     ScheduledBatch,
@@ -137,7 +138,6 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
     PoolPlan,
     SubPoolSpec,
     page_entry_bytes,
-    page_pool,
     plan_pools,
 )
 from atom.model_ops.decode_input_ids import (
@@ -152,16 +152,6 @@ from atom.model_ops.eplb import (
     restore_eplb_placement,
     with_eplb_forward_monitor,
 )
-from atom.model_ops.fused_moe.routed_experts_capturer import (
-    RoutedExpertsCapturer,
-    RoutedExpertsPatch,
-    batch_prefix_slots,
-    capture_bytes_per_kv_block,
-    capture_row_bytes,
-    current_slot_mapping,
-    fused_moe_modules,
-    merge_routed_patches,
-)
 from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.rejection_sampler import RejectionSampler, StepSampling
 from atom.model_ops.required_channel import DeviceChannel
@@ -174,7 +164,6 @@ from atom.model_ops.verify_head import (
 )
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.registry import mono_decode_installers
-from atom.models.utils import extract_layer_index
 from atom.mono.lm_head.serves import deployment_refusal as mono_head_refusal
 from atom.mono.runtime.step_override import StepOverrideModel
 from atom.sampling_params import SAMPLER_EPS, RequiredChannel, is_greedy
@@ -350,14 +339,19 @@ class TokenLocations(NamedTuple):
 
 
 class tokenIDProcessor:
+    # The runner's `step_hooks`, whose output rides the token ids' copy.
+    output_hooks: tuple = ()
+
     def __init__(
         self,
         runner: "ModelRunner",
         max_num_batched_tokens: int,
         use_spec: bool = False,
         num_spec_tokens: int = 0,
+        output_hooks: tuple = (),
     ):
         """Asynchronously copy the sampled_token_ids tensor to the host."""
+        self.output_hooks = output_hooks
         kv_cfg = getattr(runner.config, "kv_transfer_config", {}) or {}
         self.is_pipeline_parallel = (
             getattr(runner.config, "pipeline_parallel_size", 1) > 1
@@ -366,7 +360,6 @@ class tokenIDProcessor:
         # keeps its drafter loaded: every decode it runs is q=1.
         self.is_pd_producer = _kv_config_has_producer(kv_cfg)
         self.is_deferred_out = defers_output(runner.config, runner.attn_family)
-        self.return_routed_experts = bool(runner._return_routed_experts)
 
         self.runner = runner
         device = runner.device
@@ -422,7 +415,6 @@ class tokenIDProcessor:
         data_ready: torch.cuda.Event,
         copy_done: torch.cuda.Event | None = None,
         gpu_logprobs: torch.Tensor | None = None,
-        gpu_routed_experts: RoutedExpertsPatch | None = None,
     ):
         mirror = host_mirror(gpu_tensor)
         if mirror is not None and gpu_logprobs is None:
@@ -433,48 +425,21 @@ class tokenIDProcessor:
             self.logprobs_cpu.append(None)
             return
         copy_done = copy_done or torch.cuda.Event()
-        routes = self.return_routed_experts
-        if routes:
-            # Held middle-chunk routes (older) first: `data_ready` follows
-            # their forwards, so this copy_done covers them with no extra wait.
-            gpu_patches = self._held_routed_experts
-            self._held_routed_experts = []
-            if gpu_routed_experts is not None:
-                gpu_patches.append(gpu_routed_experts)
         with torch.cuda.stream(self.async_copy_stream):
             data_ready.wait(stream=self.async_copy_stream)
+            for hook in self.output_hooks:
+                hook.copy_output()
             cpu_tensor = gpu_tensor.to("cpu", non_blocking=True)
             cpu_logprobs = (
                 gpu_logprobs.to("cpu", non_blocking=True)
                 if gpu_logprobs is not None
                 else None
             )
-            if routes:
-                cpu_routes = [
-                    patch._replace(rows=patch.rows.to("cpu", non_blocking=True))
-                    for patch in gpu_patches
-                ]
             copy_done.record(self.async_copy_stream)
-        # The sampled ids, logprobs and routes are fresh every step; the entry
-        # holds them until recv_async_output has waited on copy_done. In-place
-        # reuse also needs the ordering described at async_copy_stream.
-        sources = (gpu_tensor, gpu_logprobs)
-        if routes:
-            sources += tuple(patch.rows for patch in gpu_patches)
-            self.routed_experts_cpu.append(cpu_routes)
-        cpu_tensor_handle.append((cpu_tensor, copy_done, sources))
+        # Keep the sources alive until recv_async_output waits on copy_done.
+        # In-place reuse also needs the ordering described at async_copy_stream.
+        cpu_tensor_handle.append((cpu_tensor, copy_done, (gpu_tensor, gpu_logprobs)))
         self.logprobs_cpu.append(cpu_logprobs)
-
-    def add_held_routed_experts(self, gpu_routed_experts: RoutedExpertsPatch) -> None:
-        """Keep an output-less forward's routes on the device for the next copy.
-
-        A pure middle prefill chunk queues no copy of its own. Its rows ride
-        the next ``send_to_cpu_async``, whose ``data_ready`` already orders
-        after this forward, so they arrive one output later than its own step
-        would (``Scheduler._record_routes_owed`` counts them owed until then)
-        and no pending entry waits on this forward.
-        """
-        self._held_routed_experts.append(gpu_routed_experts)
 
     def recv_async_output(self, cpu_tensor_handle) -> torch.Tensor:
         if not cpu_tensor_handle:
@@ -484,6 +449,8 @@ class tokenIDProcessor:
         # Pop only after the wait: the pop drops the GPU sources, and the
         # allocator may reuse them once the copy has completed.
         cpu_tensor_handle.pop(0)
+        for hook in self.output_hooks:
+            hook.receive_output()
         return cpu_tensor
 
     def recv_logprobs(self) -> torch.Tensor | None:
@@ -502,15 +469,6 @@ class tokenIDProcessor:
         if self._draft_ids_copied is not None:
             stream.wait_event(self._draft_ids_copied)
             self._draft_ids_copied = None
-
-    def recv_routed_experts(self) -> RoutedExpertsPatch | None:
-        """Pop the earliest entry's routes as one host patch, oldest step first.
-        Must be called after recv_async_output, whose wait covers their copy.
-        """
-        if not self.routed_experts_cpu:
-            return None
-        patches = self.routed_experts_cpu.pop(0)
-        return merge_routed_patches(patches) if patches else None
 
     def send_draft_token_ids_to_cpu(self, gpu_tensor: torch.Tensor):
         # the copy's own event, as send_to_cpu_async's: the next pass waits
@@ -563,9 +521,8 @@ class tokenIDProcessor:
         self._wait_for_pending_copies()
         self.token_ids_cpu: list[tuple] = []
         self.logprobs_cpu: list[torch.Tensor | None] = []
-        if self.return_routed_experts:
-            self.routed_experts_cpu: list[list[RoutedExpertsPatch]] = []
-            self._held_routed_experts: list[RoutedExpertsPatch] = []
+        for hook in self.output_hooks:
+            hook.reset()
 
         self.prev_batch: ScheduledBatch | None = None
         self.prev_token_ids: torch.Tensor | None = None
@@ -643,18 +600,7 @@ class tokenIDProcessor:
         sync_event: torch.cuda.Event,
         sampled_logprobs: torch.Tensor | None = None,
         channel_states: torch.Tensor | None = None,
-        gpu_routed_experts: RoutedExpertsPatch | None = None,
-    ) -> tuple[
-        dict[int, tuple[int, ...]],
-        dict[int, list[TokenLogprob]] | None,
-        RoutedExpertsPatch | None,
-    ]:
-        """The previous step's ids, logprobs and routes; queues this step's.
-
-        Undeferred, this step's own ids and logprobs, and no routes: routed-
-        expert capture refuses every configuration `defers_output` leaves
-        undeferred (PP, DWDP, a P/D producer).
-        """
+    ) -> tuple[dict[int, tuple[int, ...]], dict[int, list[TokenLogprob]] | None]:
         if not self.is_deferred_out:
             token_ids = sampled_token_ids.tolist()
             req_ids = batch.req_ids
@@ -669,19 +615,15 @@ class tokenIDProcessor:
             logprobs_map = unpack_token_logprobs(
                 payload, req_ids, ret, batch.return_logprobs
             )
-            return ret, logprobs_map, None
+            return ret, logprobs_map
 
         token_ids = self.recv_async_output(self.token_ids_cpu)
         logprobs = self.recv_logprobs()
-        routed_experts = (
-            self.recv_routed_experts() if self.return_routed_experts else None
-        )
         self.send_to_cpu_async(
             sampled_token_ids,
             self.token_ids_cpu,
             sync_event,
             gpu_logprobs=sampled_logprobs,
-            gpu_routed_experts=gpu_routed_experts,
         )
         token_id_dict = {}
         logprobs_map = None
@@ -711,7 +653,7 @@ class tokenIDProcessor:
         self.prev_batch = batch
         self.prev_token_ids = sampled_token_ids
         self.prev_channel_states = channel_states
-        return token_id_dict, logprobs_map, routed_experts
+        return token_id_dict, logprobs_map
 
     def owes_prev_output(self) -> bool:
         """Whether `prev_batch`'s deferred ids are still owed to the host."""
@@ -724,8 +666,8 @@ class tokenIDProcessor:
     def take_prev_output(self):
         """`prev_batch`'s deferred output, taken now by a step that samples
         nothing of its own (a pure middle chunk, an idle flush): what
-        `prepare_sampled_ids` would have returned for it (its ids, logprobs
-        and routes), plus its speculative status. None when nothing is owed.
+        `prepare_sampled_ids` would have returned for it, plus its speculative
+        status. None when nothing is owed.
 
         Waits only for `prev_batch`'s forward. Only the host's copy is taken:
         `prev_batch`, its ids and its drafts stay on the device, so a request
@@ -741,11 +683,6 @@ class tokenIDProcessor:
         prev = self.prev_batch
         token_ids = self.recv_async_output(self.token_ids_cpu).tolist()
         logprobs = self.recv_logprobs()
-        # Queued with the ids: left behind, the next step would hand them out
-        # as its own.
-        routed_experts = (
-            self.recv_routed_experts() if self.return_routed_experts else None
-        )
         if token_ids and isinstance(token_ids[0], list):
             processed = self._batch_process_token_ids(token_ids)
         else:
@@ -769,14 +706,7 @@ class tokenIDProcessor:
             rejected = np.zeros(n, dtype=np.int32)
             bonus = np.zeros(n, dtype=np.int32)
         self.prev_req_ids = None
-        return (
-            token_id_dict,
-            logprobs_map,
-            routed_experts,
-            rejected,
-            bonus,
-            draft_token_ids,
-        )
+        return token_id_dict, logprobs_map, rejected, bonus, draft_token_ids
 
     def get_token_locations(
         self, batch: ScheduledBatch, row_offset: int = 0
@@ -1162,6 +1092,10 @@ def build_argmax_verify_picks(lm_head, runner) -> tuple[ArgmaxVerifyHead, int] |
 
 
 class ModelRunner:
+    # Objects given each target forward and a share of the KV budget, whose
+    # output returns with the step's token ids (`atom.model_engine.routed_experts`).
+    # None by default.
+    step_hooks: tuple = ()
     # Post-forward state stores issued so far: picks their descriptor slot.
     _post_forward_steps = 0
     # The verify head (`_bind_verify_head`), None where the logits are the
@@ -1206,12 +1140,6 @@ class ModelRunner:
         self.structured_output = None
         self.structured_compile_executor = None
         self.structured_compilations = OrderedDict()
-        self._return_routed_experts = bool(config.enable_return_routed_experts)
-        # Bound by `allocate_kv_cache` on TP rank 0 with replay on; None here
-        # so every rank (and R3-off) has an instance value before that bind.
-        self._routed_experts_capturer = None
-        # `_routed_experts_geometry`'s answer once taken (None until then).
-        self._routed_experts_geo: tuple[int, int] | None = None
         from atom.model_engine.multimodal_runtime import VisionEmbeddingCache
 
         self.vision_embeddings = VisionEmbeddingCache()
@@ -1330,11 +1258,13 @@ class ModelRunner:
         self._pp_ipc_rx = None
         self._pp_ipc_tx = None
         self._pp_pending_out: list = []
+        self.step_hooks = runner_step_hooks(self, config)
         self.tokenID_processor = tokenIDProcessor(
             self,
             self.config.max_num_batched_tokens,
             use_spec,
             self.num_spec_tokens,
+            self.step_hooks,
         )
         self.sampler = sampler_from_config(config)
         # Each `RequiredChannel` a batch has carried, as the kernels read it.
@@ -1815,11 +1745,12 @@ class ModelRunner:
             # scales and any indexer cache are regions of it, not attributes.
             for attr in ("kv_cache", *vars(self).pop("_per_req_state_names", ())):
                 vars(self).pop(attr, None)
+            for hook in vars(self).pop("step_hooks", ()):
+                hook.release_kv_cache()
             if hasattr(self, "model"):
                 del self.model
             if hasattr(self, "drafter"):
                 del self.drafter
-            self._routed_experts_capturer = None
             torch.cuda.empty_cache()
         return True
 
@@ -2445,14 +2376,8 @@ class ModelRunner:
         specs = list(self.attn_metadata_builder.sub_pool_specs())
         if hasattr(self, "draft_kv_builder"):
             specs += self.draft_kv_builder.sub_pool_specs()
-        geo = self._routed_experts_geometry()
-        if geo is not None:
-            num_layers, top_k = geo
-            specs.append(
-                page_pool(
-                    capture_bytes_per_kv_block(self.block_size, num_layers, top_k)
-                )
-            )
+        for hook in self.step_hooks:
+            specs += hook.sub_pool_specs()
         return specs
 
     def _bind_draft_state(self) -> None:
@@ -2852,15 +2777,9 @@ class ModelRunner:
         # `free` is agreed above, so every rank raises here or none does.
         free_for_kv = KVConnectorFactory.connector_headroom(free, connector_bytes)
         available_for_kv = min(available_for_kv_budget, free_for_kv)
+        available_for_kv -= sum(hook.fixed_bytes() for hook in self.step_hooks)
 
         torch.set_default_device(None)
-
-        geo = self._routed_experts_geometry()
-        if geo is not None:
-            # The capture buffer's pad row, charged once rather than per block.
-            available_for_kv = max(0, int(available_for_kv) - capture_row_bytes(*geo))
-
-        specs = self._sub_pool_specs()
 
         # Sub-pool sizing is pure arithmetic over the byte budget — see
         # atom/model_ops/attentions/pool_layout/sub_pool_spec.py. STATE classes (GDN
@@ -3308,10 +3227,9 @@ class ModelRunner:
             num_blocks=num_kvcache_blocks,
         )
 
-        # The capture buffer is charged to the PAGE budget on every rank and
-        # allocated on rank 0 only; it must exist before the check below,
-        # which expects it there (`_expected_kv_bytes`).
-        self._bind_routed_experts_layers(num_kvcache_blocks)
+        # Charged to the PAGE budget, so allocated before the check below.
+        for hook in self.step_hooks:
+            hook.bind_kv_cache(num_kvcache_blocks)
 
         # Cross-validate: compare estimated vs actual KV cache allocation.
         # `actual_kv_bytes` includes BOTH the unified pool tensors (counted by
@@ -3326,7 +3244,9 @@ class ModelRunner:
         # straight from the sizing plan — which already absorbed the pipeline-
         # parallel reconciliation — so this mirrors the budget by construction
         # rather than re-deriving it.
-        expected_kv_bytes = self._expected_kv_bytes(num_kvcache_blocks)
+        expected_kv_bytes = self.pool_plan.total_reserved_bytes - sum(
+            hook.unallocated_bytes(num_kvcache_blocks) for hook in self.step_hooks
+        )
         # A pool another process allocated is not in this allocator's numbers.
         if expected_kv_bytes > 0 and self._kv_pool_memory().counted_by_torch:
             diff_pct = abs(actual_kv_bytes - expected_kv_bytes) / expected_kv_bytes
@@ -3355,125 +3275,6 @@ class ModelRunner:
         ):
             torch.distributed.barrier()
         return True
-
-    def _expected_kv_bytes(self, num_kvcache_blocks: int) -> int:
-        """Bytes this rank's KV allocation should measure.
-
-        The plan's reservation, less the capture rows on a rank other than
-        TP 0: every rank is charged them, so all plan one block count, but
-        only rank 0 allocates them.
-        """
-        expected = self.pool_plan.total_reserved_bytes
-        geo = self._routed_experts_geometry()
-        if geo is not None and self.rank != 0:
-            expected -= int(num_kvcache_blocks) * capture_bytes_per_kv_block(
-                self.block_size, *geo
-            )
-        return expected
-
-    def _routed_experts_geometry(self) -> tuple[int, int] | None:
-        """``(num_layers, top_k)`` for the capture buffer, or None if unused.
-
-        Raises for a model or attention backend whose routes cannot be
-        captured. Cached so every pool plan sizes the buffer from one walk.
-        """
-        if not self._return_routed_experts:
-            return None
-        if self._routed_experts_geo is not None:
-            return self._routed_experts_geo
-        layers = self._routed_experts_layers()
-        if not layers:
-            raise ValueError(
-                "enable_return_routed_experts requires at least one FusedMoE "
-                "module; this model has none (dense checkpoints cannot "
-                "return routed_experts)"
-            )
-        # Read through the instance: a wrapping builder (V4's Mono one) answers
-        # for the builder it wraps.
-        builder = self.attn_metadata_builder
-        if not getattr(builder, "supplies_token_slots", False):
-            raise ValueError(
-                "enable_return_routed_experts requires per-token KV slots in the "
-                f"attention metadata; {type(builder).__name__} does not supply "
-                "them, so routes would never be written"
-            )
-        num_layers = int(self.hf_text_config.num_hidden_layers)
-        layer_ids = [idx for _, idx in layers]
-        for moe, idx in layers:
-            if not 0 <= idx < num_layers:
-                raise ValueError(
-                    f"FusedMoE {moe.prefix!r} resolves to layer {idx}, outside the "
-                    f"model's {num_layers} decoder layers"
-                )
-        if len(set(layer_ids)) != len(layer_ids):
-            dup = sorted({i for i in layer_ids if layer_ids.count(i) > 1})
-            raise ValueError(
-                f"FusedMoE modules share decoder layer ids {dup}; their routes "
-                "would overwrite each other"
-            )
-        self._routed_experts_geo = (
-            num_layers,
-            max(int(moe.top_k) for moe, _ in layers),
-        )
-        return self._routed_experts_geo
-
-    def _routed_experts_layers(self) -> list[tuple[Any, int]]:
-        """The target model's FusedMoE modules and their decoder layers.
-
-        The exported layer axis is the decoder's, dense layers included, so a
-        consumer indexes it by decoder layer. The drafter is not walked: its
-        MoE must not write over the target's routes.
-        """
-        return [
-            (moe, extract_layer_index(moe.prefix))
-            for moe in fused_moe_modules(self.model)
-        ]
-
-    def _bind_routed_experts_layers(self, num_kvcache_blocks: int) -> None:
-        """Allocate the capture buffer and bind each target FusedMoE its layer's
-        view, as part of binding the KV cache, so both share one lifecycle."""
-        geo = self._routed_experts_geometry()
-        # Only TP rank 0 exports routes; the others keep the KV-pool charge,
-        # so every rank plans the same block count, but bind nothing.
-        if geo is None or self.rank != 0:
-            return
-        num_layers, top_k = geo
-        num_slots = int(num_kvcache_blocks) * int(self.block_size)
-        capturer = RoutedExpertsCapturer(
-            num_slots=num_slots,
-            num_layers=num_layers,
-            top_k=top_k,
-            device=self.device,
-        )
-        for moe, idx in self._routed_experts_layers():
-            capturer.bind(moe, idx)
-        self._routed_experts_capturer = capturer
-
-    def _gather_routed_experts_step(
-        self, batch: ScheduledBatch
-    ) -> RoutedExpertsPatch | None:
-        """This step's routes on the device, for its token copy to carry.
-
-        None off TP rank 0, with capture off, and on warmup passes. Must run in
-        the same forward as ``prepare_model`` and before the drafter rewrites
-        its ``slot_mapping``: each request's first position is read from that
-        forward's ``positions`` mirror.
-        """
-        if batch.is_dummy_run:
-            return None
-        capturer = self._routed_experts_capturer
-        if capturer is None:
-            return None
-        lens = batch.num_scheduled_tokens
-        first = np.cumsum(lens) - lens
-        return capturer.gather_step(
-            current_slot_mapping(),
-            batch.req_ids,
-            self.forward_vars["positions"].np[first],
-            lens,
-            prefix=batch_prefix_slots(batch, self.block_size),
-            epochs=batch.routed_epochs,
-        )
 
     def _local_tbo_eligibility(
         self, batch: ScheduledBatch
@@ -4865,14 +4666,6 @@ class ModelRunner:
                 # One bit-preserving broadcast for scores, candidate IDs and ranks.
                 sampled_logprobs = get_tp_group().broadcast(sampled_logprobs, src=0)
 
-        # Gathered before the event, so the token copy that waits on it carries
-        # the rows too. R3 refuses every undeferred config (PP, DWDP, a P/D
-        # producer) and the mono models that override the step.
-        gpu_routes = (
-            self._gather_routed_experts_step(batch)
-            if self._return_routed_experts
-            else None
-        )
         # An overridden step's outputs are ready on its output stream, before
         # the work it queued after them on this one.
         self.forward_done_event.record(
@@ -4890,15 +4683,12 @@ class ModelRunner:
             self._settle_outputs(self.tokenID_processor.is_deferred_out)
         # Capture before prepare_sampled_ids(), which advances self.prev_batch to current batch.
         prev_batch = self.tokenID_processor.prev_batch
-        token_id_dict, logprobs_map, routed_experts = (
-            self.tokenID_processor.prepare_sampled_ids(
-                batch,
-                sampled_tokens,
-                self.forward_done_event,
-                sampled_logprobs,
-                channel_states=channel_states,
-                gpu_routed_experts=gpu_routes,
-            )
+        token_id_dict, logprobs_map = self.tokenID_processor.prepare_sampled_ids(
+            batch,
+            sampled_tokens,
+            self.forward_done_event,
+            sampled_logprobs,
+            channel_states=channel_states,
         )
         req_ids_out = list(token_id_dict)
         token_ids_out = list(token_id_dict.values())
@@ -4969,8 +4759,8 @@ class ModelRunner:
             dspark_ell=dspark_ell,
             constraint_errors=constraint_errors(self),
         )
-        if self._return_routed_experts:
-            output.routed_experts = routed_experts
+        for hook in self.step_hooks:
+            hook.attach_output(output)
         return output
 
     def _defer_pp_last_output(self, batch: ScheduledBatch, sampled_tokens):
@@ -5168,14 +4958,9 @@ class ModelRunner:
         self._run_post_forward_state_stores(batch)
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
+        for hook in self.step_hooks:
+            hook.after_forward(batch)
         if pp_non_last or self._is_pure_middle_chunk(batch):
-            # Before the propose below: the drafter rewrites this forward's
-            # slot_mapping in place (its decode metadata views the same staging
-            # buffer), so a gather queued after it would read draft slots.
-            if self._return_routed_experts:
-                held = self._gather_routed_experts_step(batch)
-                if held is not None:
-                    self.tokenID_processor.add_held_routed_experts(held)
             # This return skips `postprocess`, hence propose() and the DP
             # collectives it carries. Run it for those and drop the ids.
             if will_align_draft:
@@ -5205,16 +4990,13 @@ class ModelRunner:
                 flushed = self._take_prev_output()
                 if flushed is not None:
                     return flushed
-            output = ScheduledBatchOutput(
+            return ScheduledBatchOutput(
                 req_ids=list(batch.req_ids),
                 token_ids=[],
                 num_rejected=None,
                 num_bonus=None,
                 draft_token_ids=None,
             )
-            if self._return_routed_experts:
-                output.routed_experts = None
-            return output
 
         sampling = _step_sampling(
             batch, temperatures, top_ks, top_ps, all_greedy, needs_independent_noise
@@ -5242,18 +5024,18 @@ class ModelRunner:
         taken = processor.take_prev_output()
         if taken is None:
             return None
-        token_id_dict, logprobs_map, routed_experts, rejected, bonus, drafts = taken
+        token_id_dict, logprobs_map, rejected, bonus, draft_token_ids = taken
         output = ScheduledBatchOutput(
             req_ids=list(token_id_dict),
             token_ids=list(token_id_dict.values()),
-            draft_token_ids=drafts,
+            draft_token_ids=draft_token_ids,
             is_deferred_out=True,
             num_rejected=rejected,
             num_bonus=bonus,
             logprobs=logprobs_map,
         )
-        if self._return_routed_experts:
-            output.routed_experts = routed_experts
+        for hook in self.step_hooks:
+            hook.attach_output(output)
         return output
 
     @torch.inference_mode()
@@ -5264,7 +5046,7 @@ class ModelRunner:
         flushed = self._take_prev_output()
         if flushed is not None:
             return flushed
-        output = ScheduledBatchOutput(
+        return ScheduledBatchOutput(
             req_ids=[],
             token_ids=[],
             num_rejected=None,
@@ -5272,9 +5054,6 @@ class ModelRunner:
             draft_token_ids=None,
             is_deferred_out=self.tokenID_processor.is_deferred_out,
         )
-        if self._return_routed_experts:
-            output.routed_experts = None
-        return output
 
     @staticmethod
     def _is_pure_middle_chunk(batch) -> bool:

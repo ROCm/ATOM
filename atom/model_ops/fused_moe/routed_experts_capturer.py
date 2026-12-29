@@ -44,7 +44,7 @@ class RoutedExpertsPatch(NamedTuple):
     order, so a prefix-hit segment precedes the same request's step segment.
     ``rows`` is the device gather until the token copy moves it to the host;
     the scheduler receives it as a numpy array. ``epochs[j]`` is the request's
-    ``Sequence.routed_epoch`` when the step was scheduled; None means all 0.
+    ``RequestRoutes.epoch`` when the step was scheduled; None means all 0.
     """
 
     req_ids: np.ndarray
@@ -82,8 +82,8 @@ def merge_routed_patches(patches: list[RoutedExpertsPatch]) -> RoutedExpertsPatc
 def is_fused_moe_module(module: Any) -> bool:
     """True for a real FusedMoE, including LazyMoEWrapper instances.
 
-    ``FusedMoEDecoratorForPluginMode`` replaces ``FusedMoE`` with a subclass
-    whose ``__new__`` returns an *undecorated* instance. ``isinstance(m,
+    ``FusedMoEDecoratorForPluginMode`` replaces ``FusedMoE``, in every mode, with
+    a subclass whose ``__new__`` returns an *undecorated* instance. ``isinstance(m,
     FusedMoE)`` is then False, so callers must also accept the wrapper's base.
     """
     from atom.model_ops.moe import FusedMoE
@@ -113,12 +113,11 @@ def prefix_slots(block_table: AbcSequence[int], lo: int, hi: int, block_size: in
     )
 
 
-def batch_prefix_slots(batch: Any, block_size: int):
-    """``(req_ids, starts, lens, slots)`` of a batch's ``routed_prefix_ranges``,
-    or None when it has none. Ranges name requests by batch position."""
-    ranges = batch.routed_prefix_ranges
-    if not ranges:
-        return None
+def batch_prefix_slots(
+    batch: Any, ranges: AbcSequence[tuple[int, int, int]], block_size: int
+):
+    """``(req_ids, starts, lens, slots)`` of the cached-prefix ``ranges``
+    ``(batch index, lo, hi)`` of ``batch``'s requests."""
     if len(batch.block_tables) != len(batch.req_ids):
         # `ScheduledBatch` drops empty tables, so row i would be another
         # request's blocks and the prefix would read its routes.
@@ -199,30 +198,23 @@ class RoutedExpertsCapturer:
             dtype=CAPTURE_DTYPE,
             device=device,
         )
-        charged = (self.num_slots + 1) * capture_row_bytes(self.num_layers, self.top_k)
-        if self.buffer.nbytes != charged:
-            raise RuntimeError(
-                f"routed-expert capture buffer is {self.buffer.nbytes} B but the "
-                f"KV pool budget charged {charged} B"
-            )
+        self._bound_layers: list[Any] = []
 
     def bind(self, layer: Any, layer_idx: int) -> None:
         """Give ``layer``'s MoE hook its ``buffer[:, layer_idx]`` to write."""
-        if not 0 <= layer_idx < self.num_layers:
-            raise RuntimeError(
-                f"routed-expert capture: layer {layer_idx} is outside the "
-                f"buffer's {self.num_layers} layers"
-            )
         setattr(layer, ROUTES_VIEW_ATTR, self.buffer[:, layer_idx])
+        self._bound_layers.append(layer)
         _capture_on_select(layer.quant_method)
-        # A layer that routes outside `select_experts` captures there itself.
-        on_bound = getattr(layer, "on_routes_bound", None)
-        if on_bound is not None:
-            on_bound()
+
+    def unbind(self) -> None:
+        """Take the views back, so that dropping this frees the buffer."""
+        for layer in self._bound_layers:
+            setattr(layer, ROUTES_VIEW_ATTR, None)
+        self._bound_layers.clear()
 
     def gather_step(
         self,
-        slot_mapping: torch.Tensor | None,
+        step_slots: torch.Tensor,
         req_ids: AbcSequence[int],
         starts: AbcSequence[int],
         lens: AbcSequence[int],
@@ -238,11 +230,10 @@ class RoutedExpertsCapturer:
         ``i``'s segments (None: all 0). Returns None when the step forwarded
         nothing.
 
-        The gather runs on the current stream: ``slot_mapping`` is the reused
+        The gather runs on the current stream: ``step_slots`` is the reused
         staging buffer, and the next forward rewrites it in order after this
         stream only.
         """
-        slots = slot_mapping if slot_mapping is not None else current_slot_mapping()
         lens = np.asarray(lens, dtype=np.int64)
         total = int(lens.sum())
         if total == 0:
@@ -251,13 +242,13 @@ class RoutedExpertsCapturer:
         starts = np.asarray(starts, dtype=np.int64)
         if epochs is not None:
             epochs = np.asarray(epochs, dtype=np.int64)
-        if int(slots.shape[0]) < total:
+        if int(step_slots.shape[0]) < total:
             raise RuntimeError(
                 f"routed-expert capture: the step forwarded {total} tokens but "
-                f"its slot_mapping has {int(slots.shape[0])} slots"
+                f"its slot_mapping has {int(step_slots.shape[0])} slots"
             )
         # Slots past `total` are graph padding.
-        rows_at = slots.reshape(-1)[:total]
+        rows_at = step_slots.reshape(-1)[:total]
         if prefix is not None:
             prefix_req_ids, prefix_starts, prefix_lens, prefix_slots = prefix
             prefix_rows_at = torch.from_numpy(np.asarray(prefix_slots))
@@ -310,7 +301,7 @@ def maybe_capture_routed_experts(layer: Any, topk_ids: torch.Tensor) -> None:
     experts.
     """
     view = getattr(layer, ROUTES_VIEW_ATTR, None)
-    if view is None or topk_ids is None:
+    if view is None:
         return
     name = layer.prefix
     slots = current_slot_mapping()

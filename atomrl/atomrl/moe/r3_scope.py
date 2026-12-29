@@ -15,9 +15,9 @@ from __future__ import annotations
 
 from typing import Any
 
-# vLLM needs the MILES patch; ATOM returns them with enable_return_routed_experts.
+# vLLM needs the MILES patch; ATOM returns the expert ids with
+# enable_return_routed_experts.
 SUPPORTED_R3_GENERATION_BACKENDS = ("vllm", "atom")
-SUPPORTED_R3_ATOM_ROLLOUT = "ray_http"
 SUPPORTED_R3_REPLAY_MODE = "hard_assignment"
 
 
@@ -97,12 +97,12 @@ def assert_r3_rollout_returns_routes(
     ``r3_requested``, and before any engine is built.
     """
     if (generation_backend or "").strip().lower() == "atom" and (
-        rollout_kind != SUPPORTED_R3_ATOM_ROLLOUT
+        rollout_kind != "ray_http"
     ):
         raise RuntimeError(
             "moe.r3 with an ATOM rollout requires the Ray rollout (the Ray "
-            "controller with policy.generation.atom_cfg.transport="
-            f"{SUPPORTED_R3_ATOM_ROLLOUT}); this run's rollout is "
+            "controller with policy.generation.atom_cfg.transport=ray_http); "
+            f"this run's rollout is "
             f"{rollout_kind!r}, and the FIFO AtomEngine returns no "
             "routed_experts."
         )

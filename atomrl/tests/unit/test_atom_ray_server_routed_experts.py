@@ -20,9 +20,9 @@ from atomrl.engine.inference.atom_ray_server import ATOMRayServer
 from atomrl.trainer.rl_trainer import RLTrainer
 
 
-def _routes(rows: int) -> np.ndarray:
-    """ATOM's R3 payload: int16 ``[rows, num_layers, top_k]``."""
-    return np.arange(rows * 2 * 2, dtype=np.int16).reshape(rows, 2, 2)
+def _routes(num_rows: int) -> np.ndarray:
+    """ATOM's R3 payload: int16 ``[num_rows, num_layers, top_k]``."""
+    return np.arange(num_rows * 2 * 2, dtype=np.int16).reshape(num_rows, 2, 2)
 
 
 class Engine:
@@ -32,7 +32,6 @@ class Engine:
         self.with_routes = with_routes
         self._ids = itertools.count()
         self._finished: queue.Queue = queue.Queue()
-        self.added: list[list[SimpleNamespace]] = []
         self.io_processor = SimpleNamespace(
             preprocess_fanout=self._fanout, postprocess=self._postprocess
         )
@@ -62,7 +61,6 @@ class Engine:
         ]
 
     def _add(self, seqs) -> None:
-        self.added.append(seqs)
         # Finish at once: the pump reads them on its next step().
         self._finished.put(list(seqs))
 
@@ -134,16 +132,10 @@ def test_a_result_without_routes_has_no_routed_experts_key() -> None:
     assert all("routed_experts" not in r for r in batch)
 
 
-def test_assemble_takes_the_results_the_server_returns() -> None:
-    """The server's dicts feed `_assemble_ray_rollout` as they are."""
-    server = _server(Engine())
-    results = asyncio.run(server.generate_batch([[1, 2], [3]], {}))
-
-    class Tokenizer:
-        pad_token_id = 0
-
+def _assembling_trainer() -> RLTrainer:
+    """An `RLTrainer` with what `_assemble_ray_rollout` reads, R3 on."""
     trainer = object.__new__(RLTrainer)
-    trainer._tokenizer = Tokenizer()
+    trainer._tokenizer = SimpleNamespace(pad_token_id=0)
     trainer._device = torch.device("cpu")
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(
@@ -153,8 +145,15 @@ def test_assemble_takes_the_results_the_server_returns() -> None:
         ),
         moe=SimpleNamespace(r3=SimpleNamespace(enabled=True, rollout_replay=False)),
     )
+    return trainer
 
-    *_, ragged = trainer._assemble_ray_rollout(results)
+
+def test_assemble_takes_the_results_the_server_returns() -> None:
+    """The server's dicts feed `_assemble_ray_rollout` as they are."""
+    server = _server(Engine())
+    results = asyncio.run(server.generate_batch([[1, 2], [3]], {}))
+
+    *_, ragged = _assembling_trainer()._assemble_ray_rollout(results)
 
     routing = ragged["rollout_routing"]
     assert [tuple(r.shape) for r in routing] == [(3, 2, 2), (2, 2, 2)]
@@ -162,29 +161,13 @@ def test_assemble_takes_the_results_the_server_returns() -> None:
 
 
 def test_assemble_names_the_missing_routes() -> None:
-    trainer = object.__new__(RLTrainer)
-
-    class Tokenizer:
-        pad_token_id = 0
-
-    trainer._tokenizer = Tokenizer()
-    trainer._device = torch.device("cpu")
-    trainer.config = SimpleNamespace(
-        policy=SimpleNamespace(
-            generation=SimpleNamespace(
-                vllm_cfg=SimpleNamespace(calculate_log_probs=False)
-            )
-        ),
-        moe=SimpleNamespace(r3=SimpleNamespace(enabled=True, rollout_replay=False)),
-    )
-
     with pytest.raises(RuntimeError, match="returned no routed_experts"):
-        trainer._assemble_ray_rollout(
+        _assembling_trainer()._assemble_ray_rollout(
             [{"prompt_token_ids": [1], "token_ids": [2], "logprobs": None}]
         )
 
 
-def _setup(monkeypatch, r3: SimpleNamespace, atom_extra=None) -> dict:
+def _setup(monkeypatch, r3: SimpleNamespace) -> dict:
     """Run `_setup_ray_atom_rollout` against stand-ins; return the engine kwargs."""
     seen: dict = {}
 
@@ -220,7 +203,7 @@ def _setup(monkeypatch, r3: SimpleNamespace, atom_extra=None) -> dict:
         sleep_level=2,
         enable_sleep_mode=False,
     )
-    atom_cfg = SimpleNamespace(engine_kwargs=atom_extra or {})
+    atom_cfg = SimpleNamespace(engine_kwargs={})
     trainer._setup_ray_atom_rollout("model", vcfg, atom_cfg)
     return seen
 

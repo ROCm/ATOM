@@ -2541,8 +2541,9 @@ def check_return_routed_experts(config: "Config") -> None:
 
     Plugin mode, DCP / PCP, PP, Ulysses SP, KV transfer and RapidServe each
     leave rank 0's capture without the whole step's routes or without a buffer;
-    DWDP runs undeferred, which returns no routes; and TP MegaMoE routes without
-    `select_experts`, where the capture is taken.
+    DWDP runs undeferred, which returns no routes; TP MegaMoE routes without
+    `select_experts`, where the capture is taken; and `--fake-eplb` replaces the
+    router logits, so the routes would not be the model's.
     """
     if not config.enable_return_routed_experts:
         return
