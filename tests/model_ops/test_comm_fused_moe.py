@@ -1726,9 +1726,11 @@ def _build_kimi_k3_experts(
     moe_backend="mega",
     activation=ActivationType.Situv2,
     betas=(4.0, 25.0),
+    intermediate_size=3072,
+    online_quant=False,
 ):
     """Kimi-K3's experts at EP8 under DP attention, through `FusedMoE.__init__`
-    on meta."""
+    on meta; ``online_quant``: a BF16 checkpoint quantized to MXFP4 at load."""
     target = _expert_parallel_deployment(
         monkeypatch,
         atom_modules,
@@ -1736,12 +1738,18 @@ def _build_kimi_k3_experts(
         max_num_batched_tokens=16384,
         moe_backend=moe_backend,
     )
+
+    def layer_quant_config(name, *, use_online_quant=False, **kwargs):
+        if online_quant and not use_online_quant:
+            return atom_modules.moe.LayerQuantConfig.no_quant()
+        return target
+
     with torch.device("meta"):
         return atom_modules.moe.FusedMoE(
             num_experts=896,
             top_k=16,
             hidden_size=3584,
-            intermediate_size=3072,
+            intermediate_size=intermediate_size,
             tp_size=1,
             dp_size=8,
             prefix="model.layers.1.block_sparse_moe.experts",
@@ -1751,7 +1759,7 @@ def _build_kimi_k3_experts(
                 activation_situ_beta=betas[0], activation_situ_linear_beta=betas[1]
             ),
             quant_config=SimpleNamespace(
-                online_quant=False, get_layer_quant_config=lambda *a, **k: target
+                online_quant=online_quant, get_layer_quant_config=layer_quant_config
             ),
         )
 
@@ -1807,7 +1815,9 @@ def test_situv2_experts_past_aiters_limits_fail_construction(
     monkeypatch, atom_modules, fused_limit
 ):
     fused_limit.violation = "max_tok_per_rank=16384: too many"
-    with pytest.raises(ValueError, match="block_sparse_moe.experts: max_tok_per_rank="):
+    with pytest.raises(
+        ValueError, match="experts: max_tok_per_rank=.*times the DP size"
+    ):
         _build_kimi_k3_experts(monkeypatch, atom_modules)
 
 
@@ -1819,11 +1829,40 @@ def test_situv2_experts_need_an_aiter_with_the_fused_limits(
         _build_kimi_k3_experts(monkeypatch, atom_modules)
 
 
-@pytest.mark.parametrize("betas", [(None, 25.0), (4.0, None)])
-def test_situv2_experts_without_a_beta_fail_construction(
-    monkeypatch, atom_modules, fused_limit, betas
+@pytest.mark.parametrize(
+    ("online_quant", "intermediate_size", "padded"),
+    [(False, 3000, 3072), (True, 3200, 3328)],
+)
+def test_situv2_limits_are_asked_at_the_padded_intermediate_size(
+    monkeypatch, atom_modules, fused_limit, online_quant, intermediate_size, padded
 ):
-    with pytest.raises(ValueError, match="activation_situ_beta"):
+    # 128-aligned as the model asks; experts quantized online get the Mega
+    # method's own 256.
+    layer = _build_kimi_k3_experts(
+        monkeypatch,
+        atom_modules,
+        intermediate_size=intermediate_size,
+        online_quant=online_quant,
+    )
+    assert fused_limit.asked[0]["inter_dim"] == padded
+    if online_quant:
+        monkeypatch.setattr(layer, "_online_quant_row_local_batched", lambda **kw: None)
+        layer._online_quant()
+    # What `init_prepare_finalize` builds `MegaFusedExperts` with.
+    assert isinstance(layer.quant_method, atom_modules.moe.MegaMxfp4MoEMethod)
+    assert layer.quant_method.intermediate_size == padded
+
+
+@pytest.mark.parametrize(
+    "bad", [None, 0, 0.0, -4.0, float("nan"), float("inf"), float("-inf")]
+)
+@pytest.mark.parametrize("position", [0, 1])
+def test_situv2_experts_without_a_usable_beta_fail_construction(
+    monkeypatch, atom_modules, fused_limit, bad, position
+):
+    betas = [4.0, 25.0]
+    betas[position] = bad
+    with pytest.raises(ValueError, match="positive, finite activation_situ_beta"):
         _build_kimi_k3_experts(monkeypatch, atom_modules, betas=betas)
 
 

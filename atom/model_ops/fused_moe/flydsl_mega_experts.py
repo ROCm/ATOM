@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import os
 from typing import NamedTuple
 
@@ -113,20 +114,24 @@ def mega_act(layer) -> str:
 def mega_situ_betas(layer) -> tuple[float, float]:
     """A SiTUv2 layer's ``(beta, linear_beta)``, from its model config. AITER
     compiles both into GEMM1, so a layer without them is refused rather than
-    run with made-up constants."""
+    run with made-up constants, and so is one whose betas are not positive and
+    finite."""
     beta, linear_beta = layer.activation_situ_beta, layer.activation_situ_linear_beta
-    if beta is None or linear_beta is None:
+    if not all(
+        value is not None and math.isfinite(value) and value > 0
+        for value in (beta, linear_beta)
+    ):
         raise ValueError(
             f"--moe-backend mega: the SiTUv2 experts of {layer.prefix} need "
-            "activation_situ_beta and activation_situ_linear_beta in the model "
-            f"config, got {beta} and {linear_beta}"
+            "positive, finite activation_situ_beta and activation_situ_linear_beta "
+            f"in the model config, got {beta} and {linear_beta}"
         )
     return float(beta), float(linear_beta)
 
 
 def refuse_unsupported_situv2(layer) -> None:
     """Refuse at model construction, before any weight is read, SiTUv2 experts
-    MegaMoE cannot run: no betas, or a layout past the fused kernels' limits
+    MegaMoE cannot run: no usable betas, or a layout past the fused kernels' limits
     (AITER's ``fused_limit_violation``, which it otherwise raises from the
     first forward). Layers of another activation are not asked about."""
     if mega_act(layer) != "situv2":
@@ -142,13 +147,23 @@ def refuse_unsupported_situv2(layer) -> None:
     )
 
     from atom.model_ops.moe import MegaMxfp4MoEMethod
+    from atom.model_ops.utils import padded_partition_size
 
     moe = layer.moe_config
+    # Experts that quantize online still hold their source method here; the Mega
+    # method they switch to keeps its default alignment.
+    method = layer.quant_method
+    if not isinstance(method, MegaMxfp4MoEMethod):
+        method = MegaMxfp4MoEMethod
     violation = fused_limit_violation(
         arch=get_gfx_runtime(),
         world_size=moe.ep_size,
+        # Not padded: MegaMoE gets the rows at this width, so a layout whose
+        # hidden size needs padding must stay refused.
         model_dim=layer.hidden_size,
-        inter_dim=layer.intermediate_size_per_partition,
+        inter_dim=padded_partition_size(
+            layer.intermediate_size_per_partition, method.pad_align
+        ),
         experts=moe.num_experts,
         topk=moe.experts_per_token,
         quant=MegaMxfp4MoEMethod.mega_quant(moe),
@@ -159,7 +174,8 @@ def refuse_unsupported_situv2(layer) -> None:
     if violation is not None:
         raise ValueError(
             f"--moe-backend mega cannot run the SiTUv2 experts of {layer.prefix}: "
-            f"{violation} (max_tok_per_rank is --max-num-batched-tokens)"
+            f"{violation} (max_tok_per_rank is --max-num-batched-tokens, times the "
+            "DP size when no all-to-all backend is in use)"
         )
 
 

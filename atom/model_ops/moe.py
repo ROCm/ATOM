@@ -1679,6 +1679,7 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
+    pad_align = 256
     apply_takes_out = True
     places_experts = True
 
@@ -1706,7 +1707,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.is_guinterleave = (
             envs.ATOM_MOE_GU_ITLV or self.fp8_activations or self.is_gfx1250
         )
-        self.pad_align = 256
         self.block_quant = (
             self.quant_type == QuantType.per_1x128
             or self.quant_type == QuantType.per_1x32
