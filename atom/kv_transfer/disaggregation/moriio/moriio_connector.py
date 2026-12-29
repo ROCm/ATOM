@@ -879,9 +879,14 @@ class MoRIIOConnector(KVConnectorBase):
         one that answered this request. A prefill cannot refuse a read. One over a
         handshake of before its restart fails by itself: its connection ended with
         that prefill."""
-        known = self.remote_moriio_metadata.get(peer)
         _, server_id = read_transfer_id(meta.transfer_id)
-        return known is None or known.server_id == server_id
+        return self._is_server(peer, server_id)
+
+    def _is_server(self, peer: EngineId, server_id: str | None) -> bool:
+        """Whether ``peer`` was ``server_id`` at our last handshake with it. One of a
+        version that does not say who it is (None) is taken for the same."""
+        known = self.remote_moriio_metadata.get(peer)
+        return None in (known, server_id) or known.server_id == server_id
 
     def _fail_before_transfer(self, req_id: ReqId, meta: ReqMeta) -> None:
         """Fail a receive that moved nothing, and let the producer release it."""
@@ -1842,12 +1847,24 @@ class MoRIIOConnector(KVConnectorBase):
 
         None means the handshake is still running. It runs on the handshake
         executor rather than here, so an unreachable consumer cannot freeze
-        this rank's worker loop.
+        this rank's worker loop. A consumer that restarted since our handshake
+        is shaken hands with again; one it replaced cannot be written to.
         """
         engine_id = self._write_engine_id(request)
+        asked_by = request.get("decode_server_id")
         with self._handshake_lock:
             if engine_id in self._remote_agents:
-                return True
+                if self._is_server(engine_id, asked_by):
+                    return True
+                if asked_by in self._replaced_servers:
+                    logger.error(
+                        "transfer %s: the consumer that asked for it (%s) has been "
+                        "replaced by another",
+                        request["transfer_id"],
+                        asked_by,
+                    )
+                    return False
+                self._forget_peer(engine_id)
             future = self._write_handshakes.get(engine_id)
             if future is None:
                 future = self._handshake_executor.submit(
@@ -1871,7 +1888,7 @@ class MoRIIOConnector(KVConnectorBase):
             except Exception:
                 logger.exception("Handshake with consumer %s failed", engine_id)
                 return False
-            return True
+            return self._is_server(engine_id, asked_by)
 
     def _build_write_done_report(
         self, request: dict[str, Any], ok: bool

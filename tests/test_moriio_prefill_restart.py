@@ -13,6 +13,7 @@ The real schedulers and connectors, on the AITER stand-ins.
 
 import threading
 import unittest
+from concurrent.futures import Future
 from functools import partial
 from types import SimpleNamespace
 from unittest import mock
@@ -107,20 +108,20 @@ def hear(conn, messages) -> list:
     return [list(call.args[0][1:]) for call in sends]
 
 
-def shake_hands(d_rank, p_rank):
-    """``d_rank``'s handshake with a prefill that registered one layer."""
-    p_rank._start_handshake_listener = partial(setattr, p_rank, "metadata")
+def shake_hands(conn, other, peer=f"{P_HOST}:{P_PORT}_dp0"):
+    """``conn``'s handshake with ``other``, which registers one layer and which it
+    knows as ``peer``."""
+    other._start_handshake_listener = partial(setattr, other, "metadata")
     layer = SimpleNamespace(
         per_request_state=False, k_cache=torch.zeros(4, 8), v_cache=torch.zeros(4, 8)
     )
-    p_rank.register_kv_caches({"layer": layer})
+    other.register_kv_caches({"layer": layer})
     socket = mock.MagicMock()
     socket.__enter__.return_value.recv_multipart.side_effect = hear(
-        p_rank, [[MoRIIOConstants.GET_META_MSG]]
+        other, [[MoRIIOConstants.GET_META_MSG]]
     )
     with mock.patch.object(moriio_connector, "_zmq_ctx", return_value=socket):
-        peer = d_rank._engine_name_with_dp(f"{P_HOST}:{P_PORT}", 0)
-        d_rank._execute_handshake(P_HOST, P_PORT, 1, peer)
+        return MoRIIOConnector._execute_handshake(conn, P_HOST, P_PORT, 1, peer)
 
 
 def prefilled(sched, req_id=None):
@@ -224,6 +225,44 @@ def test_a_report_counts_only_for_the_decode_that_asked(worker, cls, report_by):
     hear(decode, [[kind, report]])
     done = decode.get_finished().finished_recving
     assert done == (set() if report_by == "restarted" else {"d1"})
+
+
+def test_a_push_goes_to_the_decode_that_asked_and_no_other(worker):
+    """A decode restarts while nothing is on its way to it, so no push fails and
+    tells the prefill."""
+    p_rank = worker("kv_producer")
+    decodes = {name: worker("kv_consumer") for name in ("first", "second")}
+    running, handshakes = "first", []
+
+    def handshake(_host, _port, _tp_size, peer, _dp_rank):
+        handshakes.append(running)
+        return shake_hands(p_rank, decodes[running], peer)
+
+    def submit(fn, *args):
+        future = Future()
+        future.set_result(fn(*args))
+        return future
+
+    p_rank._execute_handshake = handshake
+    p_rank._handshake_executor = SimpleNamespace(submit=submit)
+    p_rank._write_blocks = mock.MagicMock(return_value=[])
+
+    def push_for(name):
+        decode = decodes[name]
+        decode._server_id, decode.sent[:] = name, []
+        decode._request_write("d1", receive_of(prefilled(prefill_scheduler())))
+        hear(p_rank, decode.sent)
+        p_rank.get_finished()
+        return msgpack.loads(p_rank.sent.pop()[1])["ok"]
+
+    assert push_for("first")
+    running = "second"
+    assert push_for("second")
+    # What the first one asked for goes to nobody, and the handshake stays.
+    assert not push_for("first")
+    assert push_for("second")
+    assert handshakes == ["first", "second"]
+    assert p_rank._write_blocks.call_count == 3
 
 
 def test_an_id_no_prefill_gave_is_dropped(worker):
