@@ -18,6 +18,9 @@ class LogprobRows:
     requests: torch.Tensor
     model_rows: torch.Tensor
     sample_rows: torch.Tensor
+    # Set only by a planner that knows the score rows are the whole logits
+    # tensor in order. Never inspect GPU indices to infer this at runtime.
+    identity: bool = False
 
 
 def host_logprob_rows(requested, num_sampled_tokens=None, width=1):
@@ -107,7 +110,7 @@ def _score_rows(logits, rows, ids, k):
     shards in place; only the top-k candidates flatten the selected tokens'
     logits.
     """
-    selected = logits[rows].float()
+    selected = (logits if rows is None else logits.index_select(0, rows)).float()
     normalizer = torch.logsumexp(selected, dim=(1, 2))
     vocab_shard_size = selected.shape[2]
     token_logits = selected[
@@ -115,7 +118,9 @@ def _score_rows(logits, rows, ids, k):
         ids // vocab_shard_size,
         ids % vocab_shard_size,
     ]
-    ranks = (selected > token_logits[:, None, None]).sum((1, 2)).to(torch.int32) + 1
+    # Ranks are int32 on the wire. Reduce in that dtype to avoid promoting
+    # a full token-by-vocabulary mask to int64 before narrowing it again.
+    ranks = (selected > token_logits[:, None, None]).sum((1, 2), dtype=torch.int32) + 1
     values = (token_logits - normalizer)[:, None]
     if k:
         top_values, top_ids = torch.topk(selected.flatten(1), k, dim=-1)
@@ -123,7 +128,7 @@ def _score_rows(logits, rows, ids, k):
         candidates = top_ids.to(torch.int32)
     else:
         candidates = torch.empty(
-            (rows.shape[0], 0), device=logits.device, dtype=torch.int32
+            (ids.shape[0], 0), device=logits.device, dtype=torch.int32
         )
     return values, candidates, ranks
 
@@ -152,13 +157,20 @@ def gather_token_logprobs(
     k = min(max((counts[i] for i in requested), default=0), vocab_size)
     shape = (len(requested), width)
     selected_ids = ids[rows.requests].clamp(min=0).long()
-    if snapshot is None:
-        score_rows = rows.model_rows[rows.sample_rows]
-    else:
-        score_rows = rows.sample_rows
+    if snapshot is not None:
         logits = snapshot
+    if (
+        rows.identity
+        and logits.shape[0] == selected_ids.numel()
+        and logits.is_contiguous()
+    ):
+        score_rows = None
+    elif snapshot is None:
+        score_rows = rows.model_rows[rows.sample_rows].flatten()
+    else:
+        score_rows = rows.sample_rows.flatten()
     values, candidates, ranks = _score_rows(
-        logits, score_rows.flatten(), selected_ids.flatten(), k
+        logits, score_rows, selected_ids.flatten(), k
     )
     return values.view(*shape, k + 1), candidates.view(*shape, k), ranks.view(shape)
 

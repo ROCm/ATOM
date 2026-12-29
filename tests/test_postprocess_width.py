@@ -201,6 +201,59 @@ def test_the_logprob_gather_reads_the_cut_logits(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("layout", ["dense", "subset", "sharded", "verify"])
+def test_prepare_sample_reuses_only_dense_ordinary_logits(monkeypatch, layout):
+    """Use the runner's published plan. With FP32 logits even an accidental
+    identity gather would hand the normalizer a different storage address."""
+    runner = _runner({})
+    runner.verify_head = None
+    batch = _batch(2, [layout != "subset", True])
+    batch.top_ks = np.full(2, -1, np.int32)
+    batch.top_ps = np.ones(2, np.float32)
+    batch.total_seqs_num_prefill = 0
+    batch.total_seqs_num_decode = 2
+    width = 2 if layout == "verify" else 1
+    if width == 2:
+        runner.tokenID_processor.is_pd_producer = False
+        runner.drafter = types.SimpleNamespace(
+            lossless=None, mtp_k=1, stage_sampling=lambda *_: None
+        )
+        runner.attn_metadata_builder = types.SimpleNamespace(
+            decode_spans=lambda _: (None, np.array([2, 2]), np.array([0, 2, 4]))
+        )
+
+    def buffer(n, dtype):
+        return mod.CpuGpuBuffer(n, dtype=dtype, device="cpu", pin_memory=False)
+
+    runner.forward_vars = {
+        "temperatures": buffer(2, torch.float32),
+        "logprob_request_indices": buffer(2 * (1 + 2 * width), torch.int64),
+    }
+    counts = {}
+    runner.prepare_sample(batch, types.SimpleNamespace(set_counts=counts.update), 2)
+    for name, buf in runner.forward_vars.items():
+        buf.copy_to_gpu(counts[name])
+
+    # Squaring makes a row swap visible even after log_softmax.
+    raw = torch.arange(16 * width, dtype=torch.float32).view(-1, 8).square() / 16
+    logits = all2all_logits(raw, 2 if layout == "sharded" else 1)
+    ids = torch.zeros(2, width, dtype=torch.int32)
+    seen = []
+    normalize = torch.logsumexp
+
+    def observe(selected, *args, **kwargs):
+        seen.append(selected.data_ptr() == logits.data_ptr())
+        return normalize(selected, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "logsumexp", observe)
+    values, _, _ = mod.gather_token_logprobs(
+        logits, ids, batch, rows=batch.logprob_rows
+    )
+    assert seen == [layout == "dense"]
+    expected = raw.double().log_softmax(-1)[:, 0].view(2, width)[batch.return_logprobs]
+    torch.testing.assert_close(values[..., 0].double(), expected, atol=2e-6, rtol=1e-6)
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])

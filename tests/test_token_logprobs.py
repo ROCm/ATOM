@@ -168,3 +168,40 @@ def test_host_row_plan_matches_target_distribution(lengths, requested):
             row = starts[request] + min(slot, lengths[request] - 1)
             expected = torch.log_softmax(logits[row], dim=-1)[ids[request, slot]]
             torch.testing.assert_close(actual[compact, slot, 0], expected)
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+@pytest.mark.parametrize("k", [0, 5])
+@pytest.mark.parametrize("layout", ["dense", "tp", "reordered"])
+def test_scoring_rows_preserve_full_vocab_ranks_and_packed_bits(snapshot, k, layout):
+    from atom.model_engine.token_logprobs import LogprobRows, host_logprob_rows
+
+    logits = torch.arange(3 * 2 * 32769).reshape(3, 2, 32769).float().sin().bfloat16()
+    logits[:, 0, :2] = 4  # Exact tie, rank one.
+    logits[:, 1, -1] = -4  # Rank above uint16.
+    if layout == "tp":
+        logits = logits.transpose(0, 1).contiguous().transpose(0, 1)
+    ids = torch.tensor([1, 65537, 500], dtype=torch.int32)
+    batch = SimpleNamespace(return_logprobs=[True] * 3, top_logprobs=[k] * 3)
+    requested = (2, 0, 1) if layout == "reordered" else (0, 1, 2)
+    batch.logprob_requested = requested
+    host = host_logprob_rows(requested)
+    plan = LogprobRows(
+        *(torch.from_numpy(a) for a in host), identity=layout != "reordered"
+    )
+    saved = capture_token_logits(logits, batch, rows=plan) if snapshot else None
+    original = logits.clone()
+    if snapshot:
+        logits.fill_(-100)
+    actual = gather_token_logprobs(logits, ids, batch, rows=plan, snapshot=saved)
+    selected = original[list(requested)].float()
+    scores = selected.flatten(1).gather(1, ids[list(requested), None].long())
+    ranks = (selected.flatten(1) > scores).sum(1).to(torch.int32) + 1
+    assert ranks.max().item() == 65538 and ranks.min().item() == 1
+    norm = torch.logsumexp(selected, dim=(1, 2))[:, None]
+    top, idx = selected.flatten(1).topk(k)
+    values = torch.cat((scores - norm, top - norm), dim=-1)
+    expected = pack_token_logprobs(values[:, None], idx.int()[:, None], ranks[:, None])
+    assert torch.equal(
+        pack_token_logprobs(*actual).view(torch.int32), expected.view(torch.int32)
+    )
