@@ -533,68 +533,6 @@ class WritePathTest(unittest.TestCase):
         self.assertAlmostEqual(request["deadline"], time.time() + 600, delta=60)
         self.assertEqual(conn._awaiting_write["d1"][0], request["deadline"])
 
-    def test_a_push_skips_the_prefix_the_consumer_keeps(self):
-        import types
-
-        # Layer by layer, and as regions: the same two lists pair the blocks.
-        for regions in (None, [types.SimpleNamespace(kind="page")]):
-            with self.subTest(regions=regions):
-                conn = self.make(producer=False)
-                conn._regions = regions
-                meta = self.recv_meta([4, 5, 6], [10, 11, 12, 13])
-                meta.num_computed_blocks = 1
-                conn._request_write("d1", meta)
-                ((frames, _host, _port),) = conn.sent
-                request = self.msgpack.loads(frames[1])
-                self.assertEqual(request["dst_block_ids"], [5, 6])
-                self.assertEqual(request["src_block_ids"], [11, 12])
-
-    def push_under_verify(self, conn, req_id="d1"):
-        """A push of blocks 1 to 3 that keeps block 1, with verify on."""
-        conn._verify_kv = True
-        meta = self.recv_meta([1, 2, 3], [1, 2, 3])
-        meta.num_computed_blocks = 1
-        conn._request_write(req_id, meta)
-
-    def test_verify_checks_the_prefix_a_push_keeps(self):
-        # MLA: two rows a block, so block 1 is rows 2 and 3.
-        for landed, level, report in (
-            (slice(4, 8), "INFO", "2 kept prefix rows unchanged"),
-            (slice(2, 8), "ERROR", "in the 2 prefix rows the receive kept"),
-        ):
-            with self.subTest(report=report):
-                conn = self.make(producer=False)
-                self.push_under_verify(conn)
-                for cache in conn.kv_caches.values():
-                    cache.k_cache[landed] = 7
-                with self.assertLogs("atom", level) as logs:
-                    conn._verify_completed_recv("d1")
-                self.assertTrue(any(report in line for line in logs.output))
-                self.assertEqual(conn._verify_kept, {})
-
-    def test_verify_sees_a_write_confined_to_v(self):
-        import types
-
-        conn = self.make(producer=False)
-        for name in conn.kv_caches:
-            conn.kv_caches[name] = types.SimpleNamespace(
-                k_cache=self.torch.zeros((8, 4), dtype=self.torch.uint8),
-                v_cache=self.torch.zeros((8, 4), dtype=self.torch.uint8),
-            )
-        self.push_under_verify(conn)
-        conn.kv_caches["layer_1"].v_cache[1] = 3
-        with self.assertLogs("atom", "ERROR") as logs:
-            conn._verify_kept_prefix("d1")
-        self.assertIn("(first layer_1.v)", logs.output[0])
-
-    def test_a_failed_push_drops_its_kept_prefix_digest(self):
-        conn = self.make(producer=False)
-        self.push_under_verify(conn)
-        self.assertIn("d1", conn._verify_kept)
-        conn._failed_before_read = {"d1"}
-        conn.get_finished()
-        self.assertEqual(conn._verify_kept, {})
-
     def test_the_consumer_refuses_a_short_source_without_asking(self):
         conn = self.make(producer=False)
         conn._request_write("d1", self.recv_meta([4, 5, 6], [10, 11]))
@@ -1319,13 +1257,6 @@ class SchedulerSlotTest(unittest.TestCase):
         seq = self.seq(state_slot=6)
         sched.request_finished(seq)
         self.assertEqual(seq.kv_transfer_params_output["remote_slot_index"], 6)
-
-    def test_the_producer_advertises_its_page_geometry(self):
-        sched = self.make(producer=True)
-        seq = self.seq()
-        sched.request_finished(seq)
-        out = seq.kv_transfer_params_output
-        self.assertEqual((out["block_size"], out["dcp_size"]), (4, 2))
 
     def test_a_model_without_state_publishes_no_slot(self):
         sched = self.make(producer=True)

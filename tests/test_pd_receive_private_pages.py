@@ -14,10 +14,12 @@ takes, so `allocate` claims only the kept prefix. The decode is a real
 built through `__init__`, with a running local request holding the shared prefix.
 """
 
+import threading
 from types import SimpleNamespace
 
 import msgpack
 import pytest
+import torch
 from aiter_stub import atom_under_stubs, stubbed_aiter
 from conftest import MockConfig, _MockHFConfig
 
@@ -363,20 +365,27 @@ def _moriio_receive(n_tokens=32, *, dcp=1, stateful=True, **params):
     return seq
 
 
-def _pushed(moriio, meta):
-    """The `(destination, source)` blocks the decode's worker asks a push of."""
-    sent = []
+def _worker(moriio, *, regions=None):
+    """The decode's worker with only what a push request reads. `sent` holds the
+    requests it makes."""
     worker = object.__new__(moriio.MoRIIOConnector)
     worker.tp_size, worker.tp_rank, worker.dp_rank = 1, 0, 0
     worker.local_ip, worker.base_handshake_port = "127.0.0.1", 6301
-    worker._regions, worker._state_tensors, worker._verify_kv = None, {}, False
+    worker._regions, worker._state_tensors, worker._verify_kv = regions, {}, False
     worker._write_timeout_s, worker._awaiting_write = 600.0, {}
     worker.request_id_to_transfer_id = {}
+    worker.sent = []
     worker.moriio_wrapper = SimpleNamespace(
-        send_message=lambda frames, host, port: sent.append(frames[1])
+        send_message=lambda frames, host, port: worker.sent.append(frames[1])
     )
+    return worker
+
+
+def _pushed(moriio, meta, *, regions=None):
+    """The `(destination, source)` blocks the decode's worker asks a push of."""
+    worker = _worker(moriio, regions=regions)
     worker._request_write("d", meta)
-    request = msgpack.loads(sent[0])
+    request = msgpack.loads(worker.sent[0])
     return request["dst_block_ids"], request["src_block_ids"]
 
 
@@ -405,7 +414,9 @@ def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
     assert meta.num_computed_blocks == kept
     assert seq.num_cached_tokens == kept * BLOCK * dcp
     assert meta.local_block_ids[:kept] == list(holder.block_table)
-    dst, src = _pushed(moriio, meta)
+    # MiniMax-M3's pool moves as regions: the same two lists pair the blocks.
+    regions = [SimpleNamespace(kind="page")] if hf_config is MINIMAX_M3 else None
+    dst, src = _pushed(moriio, meta, regions=regions)
     assert dst == meta.local_block_ids[kept:]
     assert src == meta.remote_block_ids[kept:]
     assert set(dst).isdisjoint(holder.block_table)
@@ -452,6 +463,22 @@ def test_any_other_moriio_receive_writes_only_private_pages(
     assert bool(warned) is warns
 
 
+def test_a_moriio_prefills_own_answer_lets_the_decode_keep_its_hit(monkeypatch, moriio):
+    # The answer names the producer's paging, without which every block moves.
+    prefill = _moriio_decode(monkeypatch, moriio, kv_role="kv_producer")
+    source = _local_holder(prefill, 32)
+    source.prefill_completed = True
+    source.append_token(42)
+    prefill.kv_connector.request_finished(source)
+
+    sched = _moriio_decode(monkeypatch, moriio)
+    holder = _local_holder(sched)
+    seq = _receive(32)
+    seq.kv_transfer_params = source.kv_transfer_params_output
+    meta = _admit(sched, seq)
+    assert meta.num_computed_blocks == len(holder.block_table)
+
+
 def test_only_a_moriio_receive_has_an_offset(monkeypatch, moriio):
     seq = _moriio_receive()
     decode = _moriio_decode(monkeypatch, moriio).kv_connector
@@ -475,3 +502,94 @@ def test_a_decode_reports_the_producers_hit_not_its_own(monkeypatch, moriio, rep
     _admit(sched, seq)
     assert seq.num_cached_tokens == 24
     assert seq.prefix_cache_hit_tokens == (24 if reported is None else reported)
+
+
+# ---------------------------------------------------------------------------
+# ATOM_MORIIO_VERIFY on what such a push wrote
+# ---------------------------------------------------------------------------
+
+
+def _verifying_worker(moriio, *, with_v):
+    """`_worker` under ATOM_MORIIO_VERIFY, over two layers of 128 blocks: MLA
+    rows (K only, a row a token), or with V, K and V with a row a block."""
+    worker = _worker(moriio)
+    worker._verify_kv = True
+    worker._verify_rows, worker._verify_before = {}, {}
+    worker._verify_kept, worker._verify_state_before = {}, {}
+    worker._write_state_digests = {}
+    worker._write_reports_lock = threading.Lock()
+    worker._logged_layout = True
+    worker.kv_cache_block_size = BLOCK
+    shape = (128, 8) if with_v else (128 * BLOCK, 8)
+    worker.kv_caches = {
+        name: SimpleNamespace(
+            k_cache=torch.zeros(shape, dtype=torch.uint8),
+            v_cache=torch.zeros(shape, dtype=torch.uint8) if with_v else None,
+        )
+        for name in ("layer_0", "layer_1")
+    }
+    worker.layer_name_to_local_kv_cache_metadata = dict.fromkeys(worker.kv_caches)
+    return worker
+
+
+def _land(plane, blocks):
+    """What a push leaves in `blocks` of one K or V plane."""
+    plane.view(128, -1)[blocks] = 7
+
+
+@pytest.mark.parametrize("strays", [False, True])
+def test_verify_checks_the_prefix_a_push_kept(monkeypatch, moriio, caplog, strays):
+    sched = _moriio_decode(monkeypatch, moriio)
+    holder = _local_holder(sched)
+    meta = _admit(sched, _moriio_receive())
+    worker = _verifying_worker(moriio, with_v=False)
+    worker._request_write("d", meta)
+    for cache in worker.kv_caches.values():
+        _land(cache.k_cache, meta.local_block_ids[meta.num_computed_blocks :])
+    if strays:
+        # Into the last block of the prefix, which the holder still reads.
+        _land(worker.kv_caches["layer_1"].k_cache, holder.block_table[-1:])
+    with caplog.at_level("INFO", logger="atom"):
+        worker._verify_completed_recv("d")
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    if strays:
+        (error,) = errors
+        assert "1 of 2 K/V planes changed in the 24 prefix rows" in error
+        assert "(first layer_1)" in error
+    else:
+        assert not errors
+        assert "24 kept prefix rows unchanged" in caplog.text
+    assert worker._verify_kept == {}
+
+
+def test_verify_reports_a_v_plane_a_push_never_wrote(monkeypatch, moriio, caplog):
+    sched = _moriio_decode(monkeypatch, moriio, hf_config=_hf("qwen3_moe"))
+    meta = _admit(sched, _moriio_receive(stateful=False))
+    worker = _verifying_worker(moriio, with_v=True)
+    worker._request_write("d", meta)
+    for cache in worker.kv_caches.values():
+        _land(cache.k_cache, meta.local_block_ids)
+    _land(worker.kv_caches["layer_0"].v_cache, meta.local_block_ids)
+    with caplog.at_level("ERROR", logger="atom"):
+        worker._verify_completed_recv("d")
+    (error,) = [r.getMessage() for r in caplog.records]
+    assert "1 of 4 K/V planes unchanged" in error
+    assert "(first layer_1.v," in error
+
+
+def test_a_push_never_asked_for_leaves_no_digest_behind(monkeypatch, moriio):
+    def unreachable(*_args):
+        raise RuntimeError("peer gone")
+
+    sched = _moriio_decode(monkeypatch, moriio)
+    _local_holder(sched)
+    meta = _admit(sched, _moriio_receive())
+    assert meta.num_computed_blocks > 0
+    worker = _verifying_worker(moriio, with_v=False)
+    worker._failed_before_read = set()
+    worker.moriio_wrapper = SimpleNamespace(
+        send_message=unreachable, send_notify=lambda *_args: None
+    )
+    worker._request_write("d", meta)
+    assert worker._failed_before_read == {"d"}
+    assert worker._verify_kept == worker._verify_before == worker._verify_rows == {}
