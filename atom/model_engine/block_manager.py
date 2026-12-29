@@ -4728,8 +4728,15 @@ class BlockManager:
             # request a buffer someone else is filling, with `has_initial_state`
             # already true over it. Held until `settle_state_load`, which always
             # comes: the worker reports every load either way. The rollback
-            # scratch is nobody's destination and goes back regardless.
-            if seq.offload_joint.load_hash != -1 and self.state_offload is not None:
+            # scratch is nobody's destination and goes back regardless. A request
+            # aborted in its load is torn down only after that report (which
+            # leaves `load_hash` set): nothing is in flight then, and nothing
+            # would ever settle a park, so the slot waited out the abandon window.
+            if (
+                seq.offload_joint.load_hash != -1
+                and self.state_offload is not None
+                and seq.id in self.state_offload.pending_loads
+            ):
                 self._orphan_load_slots.setdefault(seq.id, []).append(
                     (seq.state_slot, monotonic())
                 )
