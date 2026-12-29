@@ -254,7 +254,10 @@ For a large L1 and a high-concurrency DP-attention deployment, add:
 
 `"lmcache.mp.owned_server"` in `kv_connector_extra_config` (`true`, or the
 arguments above without `--host` / `--port`) makes the engine start the server
-itself and stop it when it exits.
+itself and stop it when it exits. The server is a child of the engine's front
+process and dies with it, a port that already has a listener is refused, and
+its host tier starts empty with each engine. Without `--kv-transfer-config`,
+put it in `ATOM_KV_OFFLOAD_EXTRA_CONFIG` beside `ATOM_KV_OFFLOAD=lmcache_mp`.
 
 For example, add the following settings to a DSv4 launch that publishes the
 native-state contract:

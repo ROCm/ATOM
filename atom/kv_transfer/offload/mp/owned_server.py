@@ -5,7 +5,7 @@
 
 The standalone ``lmcache server`` maps every registered KV pool over GPU IPC.
 An engine that exits cleanly unregisters (`LMCacheMPWorker.close`), but one
-that is killed (``docker rm -f``, OOM, SIGKILL) cannot, and the server then
+that is killed (OOM, SIGKILL) cannot, and the server then
 holds that engine's whole KV pool until its worker reaper expires the
 instance -- or forever, when the reaper never fires. The next engine started on
 the same GPUs finds the memory taken (``InsufficientPoolBudget``).

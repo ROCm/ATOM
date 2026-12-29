@@ -344,3 +344,62 @@ def test_the_reservation_covers_the_port_on_every_host():
     finally:
         lock.close()
     mod._reserve_port("::1", port).close()
+
+
+class _EngineStop(Exception):
+    pass
+
+
+def _engine_start(monkeypatch, kv_transfer_config):
+    """LLMEngine._start up to its core manager, which records and then fails;
+    `close` runs as `__init__` runs it on a failed start. Returns the events."""
+    from types import SimpleNamespace
+
+    from atom.kv_transfer.offload.mp import owned_server as mod
+    from atom.model_engine import llm_engine
+
+    events = []
+
+    class FakeServer:
+        def stop(self):
+            events.append("server stop")
+
+    def fake_start(cfg):
+        events.append("server start")
+        return FakeServer()
+
+    class FakeCoreManager:
+        def __init__(self, config):
+            events.append("core manager")
+            raise _EngineStop
+
+        def close(self):  # pragma: no cover - never constructed
+            pass
+
+    monkeypatch.setattr(mod, "start_owned_server", fake_start)
+    monkeypatch.setattr(llm_engine, "InputOutputProcessor", lambda *a, **k: None)
+    monkeypatch.setattr(llm_engine, "CoreManager", FakeCoreManager)
+    engine = llm_engine.LLMEngine.__new__(llm_engine.LLMEngine)
+    engine.tokenizer = None
+    engine._weight_session = False
+    config = SimpleNamespace(
+        kv_transfer_config=kv_transfer_config,
+        enable_rapidserve=False,
+        kv_cache_block_size=16,
+    )
+    with pytest.raises(_EngineStop):
+        engine._start(config, {})
+    engine.close()
+    return events, engine
+
+
+def test_the_engine_starts_its_server_before_its_workers(monkeypatch, fake_bin):
+    events, engine = _engine_start(monkeypatch, _cfg(fake_bin, 5555, True))
+    assert events == ["server start", "core manager", "server stop"]
+    assert engine.owned_lmcache_server is None
+
+
+def test_an_engine_without_kv_transfer_starts_no_server(monkeypatch):
+    events, engine = _engine_start(monkeypatch, {})
+    assert events == ["core manager"]
+    assert not hasattr(engine, "owned_lmcache_server")

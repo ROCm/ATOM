@@ -131,6 +131,12 @@ class LLMEngine:
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
         )
+        if config.kv_transfer_config:
+            # `lmcache.mp.owned_server`: up before any worker registers its KV
+            # pool with it, stopped by `close` after the workers are gone.
+            from atom.kv_transfer.offload.mp.owned_server import start_owned_server
+
+            self.owned_lmcache_server = start_owned_server(config.kv_transfer_config)
         if config.enable_rapidserve:
             self.core_mgr = DisaggCoreManager(config)
         else:
