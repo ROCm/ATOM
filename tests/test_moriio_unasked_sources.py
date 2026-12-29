@@ -51,6 +51,8 @@ with stubbed_aiter():
 TIMEOUT_S, WRITE_TIMEOUT_S, HOLD_S = 30.0, 10.0, 5.0
 DRAIN_S = WRITE_TIMEOUT_S + HOLD_S
 P_HOST, P_PORT = "10.0.0.1", 7301
+# The prefill's `server_instance_id`, and its next one after a restart.
+P_ID, NEXT_ID = "5f0c", "a91e"
 
 
 class Clock:
@@ -79,18 +81,22 @@ def clock(monkeypatch):
         yield now
 
 
-def kv_config(role, mode="write"):
-    return make_config(
+def kv_config(role, mode="write", server_id=P_ID):
+    config = make_config(
         {"kv_role": role, "moriio_mode": mode, "handshake_port": P_PORT},
         tensor_parallel_size=1,
     )
+    is_producer = role == "kv_producer"
+    config.parallel_config.server_instance_id = server_id if is_producer else "d1d1"
+    return config
 
 
-def engine_scheduler(role, **overrides):
+def engine_scheduler(role, server_id=P_ID, **overrides):
     """A real scheduler with its real MoRIIO half."""
     sched = Scheduler(MockConfig(**overrides))
     with mock.patch.object(moriio_connector, "get_ip", lambda: P_HOST):
-        sched.kv_connector = MoRIIOConnectorScheduler(kv_config(role))
+        config = kv_config(role, server_id=server_id)
+        sched.kv_connector = MoRIIOConnectorScheduler(config)
     return sched
 
 
@@ -108,8 +114,9 @@ def worker():
     """Builds an engine's worker; the frames of what it sends are on ``sent``."""
     case = unittest.TestCase()
 
-    def build(role, cls=MoRIIOConnector, mode="write"):
-        conn, wrapper = build_worker(case, kv_config(role, mode), cls=cls)
+    def build(role, cls=MoRIIOConnector, mode="write", server_id=P_ID):
+        config = kv_config(role, mode, server_id)
+        conn, wrapper = build_worker(case, config, cls=cls)
         conn.sent = []
         real = object.__new__(moriio_engine.MoRIIOWrapper)
         socket = SimpleNamespace(send_multipart=conn.sent.append)
@@ -348,14 +355,41 @@ def test_a_bad_timeout_fails_the_prefills_start_only(monkeypatch, value):
     )
 
 
-def test_zero_keeps_a_source_until_it_is_released(clock, monkeypatch):
+def test_zero_keeps_a_source_until_it_is_released(clock, worker, monkeypatch):
     monkeypatch.setenv("ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", "0")
     prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
+    p_rank = worker("kv_producer")
     seq = prefilled(prefill)
     assert "source_deadline" not in seq.kv_transfer_params_output
     clock.now += 1e6
     poll(prefill)
     assert seq.id in prefill.deferred_free_blocks
+
+    # A decode still reads it, and still has it pushed.
+    receive = ConnectorMetadata._build_req_meta("d1", [5], relayed(seq))
+    reader, d_rank = worker("kv_consumer", mode="read"), worker("kv_consumer")
+    with mock.patch.object(reader, "_read_blocks") as read:
+        reader._issue_read_for_req("d1", receive)
+    read.assert_called_once()
+    d_rank._request_write("d1", receive)
+    hear(p_rank, d_rank.sent)
+    with mock.patch.multiple(
+        p_rank, _write_target_ready=lambda _: True, _write_blocks=lambda *_: []
+    ):
+        assert p_rank.get_finished().finished_sending == {seq.id}
+
+
+def test_a_hold_of_zero_leaves_a_last_push_time_to_finish(clock, monkeypatch):
+    """Every other use of the hold allows 0, on a prefill too."""
+    monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "0")
+    prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
+    seq = prefilled(prefill)
+    clock.now += TIMEOUT_S + WRITE_TIMEOUT_S + 59
+    poll(prefill)
+    assert seq.block_table
+    clock.now += 1
+    poll(prefill)
+    assert not seq.block_table
 
 
 @pytest.mark.parametrize("cls", [MoRIIOConnector, MoRIIOFabricConnector])
@@ -403,7 +437,11 @@ def test_the_prefill_starts_no_push_it_could_not_finish(
     assert msgpack.loads(report)["ok"] == starts
 
 
-@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize(
+    "answered_by, running",
+    [(P_ID, P_ID), ("", ""), (P_ID, NEXT_ID), (None, NEXT_ID)],
+    ids=["same", "no-server-id", "restarted", "upgraded"],
+)
 @pytest.mark.parametrize(
     "message, cls",
     [
@@ -413,18 +451,20 @@ def test_the_prefill_starts_no_push_it_could_not_finish(
     ],
 )
 def test_a_message_counts_only_for_the_prefill_that_answered(
-    clock, worker, message, cls, restarted
+    clock, worker, message, cls, answered_by, running
 ):
     """After a restart the blocks and the request id a decode kept are another
-    request's."""
-    prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
-    p_rank, d_rank = worker("kv_producer", cls), worker("kv_consumer", cls)
+    request's, on whatever clock."""
+    prefill = engine_scheduler("kv_producer", answered_by, **ONE_STATE_SLOT)
+    p_rank = worker("kv_producer", cls, server_id=running)
+    d_rank = worker("kv_consumer", cls)
     seq = prefilled(prefill)
     params = relayed(seq)
+    if answered_by is None:  # before this check: the request id alone
+        params["transfer_id"] = seq.id
+    restarted = answered_by != running
     if restarted:
-        clock.now += 1
-        p_rank = worker("kv_producer", cls)
-        prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
+        prefill = engine_scheduler("kv_producer", running, **ONE_STATE_SLOT)
         seq = prefilled(prefill, req_id=seq.id)
     if message == "release":
         decode = engine_scheduler("kv_consumer", num_kvcache_blocks=100)
@@ -449,34 +489,48 @@ def test_a_message_counts_only_for_the_prefill_that_answered(
     assert admits_another(prefill) != restarted
 
 
-def test_a_decode_reads_nothing_from_a_prefill_that_restarted(clock, prefill, worker):
-    """The prefill cannot refuse a read, so its handshake says when it started."""
+def test_a_transfer_id_the_prefill_cannot_read_is_dropped(clock, prefill, worker):
+    p_rank, d_rank = worker("kv_producer"), worker("kv_consumer")
+    seq = prefilled(prefill)
+    ours = seq.kv_transfer_params_output["transfer_id"].encode()
+    params = relayed(seq) | {"transfer_id": "none"}
+    receive = ConnectorMetadata._build_req_meta("d1", [5], params)
+    d_rank._request_write("d1", receive)
+    kind = MoRIIOConstants.POP_DONE_RECV
+    hear(p_rank, [*d_rank.sent, [kind, b"none"], [kind, b"\xff"], [kind, ours]])
+    assert p_rank.get_finished().finished_sending == {seq.id}
+    assert not p_rank.sent
+
+
+def test_a_decode_reads_only_what_the_running_prefill_answered(clock, worker):
+    """The prefill cannot refuse a read, so its handshake names its server. A
+    decode that shook hands before a restart does so again."""
     d_rank = worker("kv_consumer", mode="read")
     d_rank._read_blocks = mock.MagicMock()
-    receive = ConnectorMetadata._build_req_meta("d1", [5], relayed(prefilled(prefill)))
-    receive.remote_engine_id = f"{P_HOST}:{P_PORT}"
+    peer = d_rank._engine_name_with_dp(f"{P_HOST}:{P_PORT}", 0)
 
-    shake_hands(d_rank, worker("kv_producer"))
-    d_rank._issue_read_for_req("d1", receive)
-    d_rank._read_blocks.assert_called_once()
-    assert not d_rank._failed_before_read
-    clock.now += 1
-    shake_hands(d_rank, worker("kv_producer"))
-    d_rank._issue_read_for_req("d2", receive)
-    d_rank._read_blocks.assert_called_once()
-    assert d_rank._failed_before_read == {"d2"}
+    def shaken(server_id):
+        shake_hands(d_rank, worker("kv_producer", server_id=server_id))
+        d_rank._remote_agents[peer] = {"agent"}
 
+    def shaken_again(req_id, _, receive):
+        shaken(NEXT_ID)
+        d_rank._ready_requests.put((req_id, receive, None))
 
-def test_a_clock_set_back_does_not_refuse_the_prefills_own_requests(clock, worker):
-    p_rank = worker("kv_producer")
-    prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
-    clock.now -= 500
-    seq, d_rank = prefilled(prefill), worker("kv_consumer")
-    d_rank._notify_producer(
-        "d1", ConnectorMetadata._build_req_meta("d1", [5], relayed(seq))
-    )
-    hear(p_rank, d_rank.sent)
-    assert p_rank.get_finished().finished_sending == {seq.id}
+    d_rank._initiate_background_handshake = shaken_again
+    shaken(P_ID)
+    d_rank._built_sessions[peer] = [("to the old prefill", None)]
+    meta = ConnectorMetadata()
+    for req_id, server_id in (("new", NEXT_ID), ("old", P_ID)):
+        seq = prefilled(engine_scheduler("kv_producer", server_id, **ONE_STATE_SLOT))
+        meta.reqs_to_recv[req_id] = ConnectorMetadata._build_req_meta(
+            req_id, [5], relayed(seq)
+        )
+    d_rank.start_load_kv(meta)
+    assert d_rank.get_finished().failed_recving == {"old"}
+    (read,) = d_rank._read_blocks.call_args_list
+    assert read.kwargs["request_id"] == "new"
+    assert peer not in d_rank._built_sessions
 
 
 def test_a_decode_reads_nothing_past_the_deadline(clock, prefill, worker):
@@ -492,3 +546,18 @@ def test_a_decode_reads_nothing_past_the_deadline(clock, prefill, worker):
     assert conn._failed_before_read == {"d2"}
     # And the prefill is told, so it need not wait for the timeout.
     conn.moriio_wrapper.send_notify.assert_called_once()
+
+
+@pytest.mark.parametrize("bad", [{"source_deadline": "soon"}, {"transfer_id": "none"}])
+def test_an_answer_the_decode_cannot_read_fails_its_receive_only(
+    clock, prefill, worker, bad
+):
+    params = relayed(prefilled(prefill)) | bad
+    receive = ConnectorMetadata._build_req_meta("d1", [5], params)
+    receive.remote_engine_id = f"{P_HOST}:{P_PORT}"
+    conn = worker("kv_consumer", mode="read")
+    conn._read_blocks = mock.MagicMock()
+    shake_hands(conn, worker("kv_producer"))
+    conn._issue_read_for_req("d1", receive)
+    conn._read_blocks.assert_not_called()
+    assert conn._failed_before_read == {"d1"}

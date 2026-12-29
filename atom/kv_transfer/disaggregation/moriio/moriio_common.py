@@ -61,9 +61,10 @@ class MoRIIOAgentMetadata(
     state_descs: dict[str, bytes] | None = None
     state_slot_bytes: dict[str, int] | None = None
     num_state_slots: int = 0
-    # When this process started (`time.time()`): a read of a source answered before
-    # that would find other KV (`MoRIIOConnector._source_gone`).
-    started_at: int = 0
+    # `server_instance_id`: a read of a source another one answered would find
+    # other KV (`MoRIIOConnector._source_gone`). Set with per-layer registration,
+    # the only one that serves reads.
+    server_id: str = ""
     # Region-mode layout (JSON list of [name, kind, unit_bytes, total_bytes,
     # reverse_indexed, chunk_bytes]), or None for per-layer registration.
     region_layout: str | None = None

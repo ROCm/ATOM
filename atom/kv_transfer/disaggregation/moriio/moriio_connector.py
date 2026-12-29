@@ -78,11 +78,18 @@ if _MORIIO_AVAILABLE:
 
 logger = logging.getLogger("atom")
 
-# A transfer id is the request id times this, plus when the prefill answered it
-# (whole seconds, `time.time()`), in an int64. A decode returns it as it got it, so
-# the prefill can tell, by its own clock, a message about a source it gave back
-# since or about a request of the prefill before it, whose ids started over.
-_ANSWER_TIME = 1 << 32
+
+def _read_transfer_id(transfer_id: Any) -> tuple[int, int, str]:
+    """The request id in an answer's transfer id, when the prefill answered it
+    (`time.time()`), and that prefill's `server_instance_id`:
+    ``<request>.<seconds>@<server>``. A decode returns it as it got it, so the
+    prefill can tell, by its own clock, a push of a source it gave back since,
+    and a message to the prefill before it, whose request ids it uses again. An
+    older prefill answered with the request id alone."""
+    source, _, server_id = str(transfer_id).partition("@")
+    req_id, _, answered_at = source.partition(".")
+    return int(req_id), int(answered_at or 0), server_id
+
 
 # Bytes the verify digests widen to int64 at a time. The digests' memory is
 # bounded by this, not by the request: a whole-request widening (8 bytes a
@@ -258,7 +265,7 @@ class MoRIIOConnector(KVConnectorBase):
             max_workers=1,
             thread_name_prefix="atom-moriio-handshake-initiator",
         )
-        # Sessions of peers dropped after a failed transfer; kept alive for
+        # Sessions of peers `_forget_peer` dropped; kept alive for
         # transfers still posted on them.
         self._retired_sessions: list[Any] = []
 
@@ -312,8 +319,8 @@ class MoRIIOConnector(KVConnectorBase):
         # _finish_write, so swapped out under the lock.
         self.done_sending: set[int] = set()
         self._done_sending_lock = threading.Lock()
-        # Producer: what a decode's message is judged by (`_ANSWER_TIME`).
-        self._started_at = int(time.time())
+        # Producer: what a decode's message is judged by (`_read_transfer_id`).
+        self._server_id = config.parallel_config.server_instance_id
         self._source_timeout_s = (
             envs.ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S if self.is_producer else 0.0
         )
@@ -474,7 +481,7 @@ class MoRIIOConnector(KVConnectorBase):
             state_descs={n: d for n, (d, _, _) in state.items()} or None,
             state_slot_bytes={n: b for n, (_, b, _) in state.items()} or None,
             num_state_slots=self._num_state_slots,
-            started_at=self._started_at,
+            server_id=self._server_id,
         )
         self._start_handshake_listener(metadata)
 
@@ -738,6 +745,10 @@ class MoRIIOConnector(KVConnectorBase):
             )
             with self._handshake_lock:
                 known = peer in self._remote_agents
+            if known and not self._answered_by(peer, meta):
+                # The answer or our handshake is from before a restart: ask.
+                self._forget_peer(peer)
+                known = False
             if known:
                 self._issue_read_for_req(req_id, meta)
                 continue
@@ -829,12 +840,13 @@ class MoRIIOConnector(KVConnectorBase):
             self.tp_rank,
             meta.remote_dp_rank,
         )
-        if self._source_gone(req_id, meta) or self._rejects_transfer_subset(
-            req_id, meta
-        ):
+        if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
             return
         try:
+            if self._source_gone(req_id, meta):
+                self._fail_before_transfer(req_id, meta)
+                return
             self._read_blocks(
                 request_id=req_id,
                 dst_engine_id=meta.remote_engine_id,
@@ -871,16 +883,22 @@ class MoRIIOConnector(KVConnectorBase):
         for req_id, meta in metadata.reqs_to_release.items():
             self._notify_producer(req_id, meta)
 
+    def _answered_by(self, peer: EngineId, meta: ReqMeta) -> bool:
+        """Whether the prefill ``peer`` was at our last handshake with it is the
+        one that answered this request."""
+        known = self.remote_moriio_metadata.get(peer)
+        server_id = str(meta.transfer_id).partition("@")[2]
+        return known is None or known.server_id == server_id
+
     def _source_gone(self, req_id: ReqId, meta: ReqMeta) -> bool:
         """Whether the read would not find its source: the prefill has restarted
         since its answer, or the deadline it named has passed, some time after
         which it releases the source untaken (`MoRIIOConnectorScheduler.
         process_pd_completions`). It cannot refuse a read, as it does a push
-        (`_push_in_time`)."""
-        peer = self.remote_moriio_metadata.get(
-            self._engine_name_with_dp(meta.remote_engine_id, meta.remote_dp_rank)
-        )
-        if peer and int(meta.transfer_id) % _ANSWER_TIME < peer.started_at:
+        (`_push_in_time`). A read over a handshake of before the restart fails by
+        itself: its connection ended with that prefill."""
+        peer = self._engine_name_with_dp(meta.remote_engine_id, meta.remote_dp_rank)
+        if not self._answered_by(peer, meta):
             logger.error(
                 "req %s: its prefill %s restarted since it answered; failing it",
                 req_id,
@@ -1020,8 +1038,8 @@ class MoRIIOConnector(KVConnectorBase):
         """Ask the producer to push this request's KV into our blocks.
 
         The consumer half of serial WRITE mode. The producer has already run
-        the prefill and holds the source blocks until it reports back, so all
-        that is left is to tell it where to write.
+        the prefill and holds the source blocks until it reports back or its
+        source timeout ends, so all that is left is to tell it where to write.
         """
         if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
@@ -1691,8 +1709,8 @@ class MoRIIOConnector(KVConnectorBase):
             deadline = request.get("deadline")
             if deadline is not None and now > float(deadline):
                 logger.error(
-                    "transfer %s: the consumer's push deadline passed before "
-                    "the push could start",
+                    "transfer %s: its push deadline, or the time its source is "
+                    "kept for, passed before the push could start",
                     request["transfer_id"],
                 )
                 self._finish_write(request, ok=False)
@@ -1763,25 +1781,25 @@ class MoRIIOConnector(KVConnectorBase):
         later than its source allows. False, and refused, if the blocks it names
         are not that source any more, whatever the decode's version or clock
         says: given back since, or of the prefill that ran here before."""
-        req_id, answered_at = divmod(int(request["transfer_id"]), _ANSWER_TIME)
+        req_id, answered_at, server_id = _read_transfer_id(request["transfer_id"])
         start_by = float("inf")
         if self._source_timeout_s > 0:
             # The scheduler gives it back a hold later (`_source_drain_s`).
             start_by = answered_at + self._source_timeout_s + self._write_timeout_s
-        if answered_at < self._started_at or time.time() > start_by:
+        if server_id != self._server_id or time.time() > start_by:
             logger.error(
-                "request %d: asked for KV this prefill does not keep: answered %.0fs "
-                "ago, %s; failing the push",
-                req_id,
-                time.time() - answered_at,
+                "transfer %s: asked for KV this prefill (%s) does not keep: %s; "
+                "failing the push",
+                request["transfer_id"],
+                self._server_id,
                 (
-                    "before it started"
-                    if answered_at < self._started_at
+                    "answered by one before it"
+                    if server_id != self._server_id
                     else "past ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S"
                 ),
             )
-            # Under its transfer id, which frees nothing here.
-            self._finish_write(request, ok=False)
+            # Only reported: the request id may be another request's now.
+            self._report_write(request, ok=False)
             return False
         deadline = request.get("deadline")
         request["deadline"] = min(
@@ -1832,7 +1850,7 @@ class MoRIIOConnector(KVConnectorBase):
         is dropped.
         """
         try:
-            int(request["transfer_id"])
+            _read_transfer_id(request["transfer_id"])
             int(request["decode_handshake_port"])
             int(request.get("decode_dp_rank", 0))
             int(request.get("decode_tp_size") or 0)
@@ -1920,6 +1938,10 @@ class MoRIIOConnector(KVConnectorBase):
         # reason to come back for these blocks.
         with self._done_sending_lock:
             self.done_sending.add(transfer_id)
+        self._report_write(request, ok)
+
+    def _report_write(self, request: dict[str, Any], ok: bool) -> None:
+        """Tell the consumer how the push went."""
         port = int(request["decode_handshake_port"]) + get_port_offset(
             int(request.get("decode_dp_rank", 0)),
             self.tp_rank,
@@ -1934,7 +1956,8 @@ class MoRIIOConnector(KVConnectorBase):
             )
         except Exception:
             logger.exception(
-                "transfer %s: could not report the push to the consumer", transfer_id
+                "transfer %s: could not report the push to the consumer",
+                request["transfer_id"],
             )
 
     def _collect_write_reports(
@@ -2040,12 +2063,17 @@ class MoRIIOConnector(KVConnectorBase):
                 elif msg == MoRIIOConstants.POP_DONE_RECV:
                     if len(parts) < 3:
                         raise ValueError("POP_DONE_RECV missing request ID")
-                    req_id, answered_at = divmod(int(parts[2]), _ANSWER_TIME)
-                    if answered_at < self._started_at:
+                    try:
+                        req_id, _, server_id = _read_transfer_id(parts[2].decode())
+                    except ValueError:
+                        logger.exception("Dropping the release of an unknown id")
+                        continue
+                    if server_id != self._server_id:
                         logger.warning(
-                            "Ignoring the release of request %d, answered before "
-                            "this prefill started: the id may be another's now",
-                            req_id,
+                            "Ignoring the release of %s, answered by a prefill "
+                            "before this one (%s): the id may be another's now",
+                            parts[2].decode(),
+                            self._server_id,
                         )
                         continue
                     with self._done_sending_lock:
@@ -2296,7 +2324,7 @@ class MoRIIOConnector(KVConnectorBase):
             self._retired_sessions.append(state_sessions)
 
     def _forget_peer(self, engine_id: EngineId) -> None:
-        """Drop a peer's cached handshake after a failed transfer to it.
+        """Drop a peer's cached handshake: a transfer to it failed, or it restarted.
 
         The next request handshakes again, so a peer that restarted on the
         same host and port is used with its new memory registrations.
@@ -2307,10 +2335,7 @@ class MoRIIOConnector(KVConnectorBase):
             self._forget_peer_sessions(engine_id)
             self.remote_moriio_metadata.pop(engine_id, None)
             self.layer_name_to_remote_kv_cache_metadata.pop(engine_id, None)
-        logger.warning(
-            "Dropped the cached handshake with %s after a failed transfer",
-            engine_id,
-        )
+        logger.warning("Dropped the cached handshake with %s", engine_id)
 
     def get_finished(self) -> KVConnectorOutput:
         """Return the finished sending, receiving, and failed request IDs.
@@ -2434,8 +2459,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self._source_timeout_s = self._source_drain_s = 0.0
         if self.is_producer:
             self._source_timeout_s = envs.ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S
-            self._source_drain_s = (
-                envs.ATOM_MORIIO_WRITE_TIMEOUT_S + envs.ATOM_PD_FAILED_WRITE_HOLD_S
+            # A hold of 0 would free the source under a push started just in time.
+            hold_s = envs.ATOM_PD_FAILED_WRITE_HOLD_S
+            self._source_drain_s = envs.ATOM_MORIIO_WRITE_TIMEOUT_S + (
+                hold_s if hold_s > 0 else 60.0
             )
         # Consumer: receives ended before they were allocated, until the next
         # metadata has the worker release them on their producer.
@@ -2444,8 +2471,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # Keyed by seq.id, not a transfer id (`stage_state_for_send`).
         self._state_stages: dict[int, tuple[int, int]] = {}
         self._has_transfer_slots = config.state_transfer_slots > 0
-        # Producer: after its workers' (`MoRIIOConnector._started_at`).
-        self._started_at = int(time.time())
+        self._server_id = config.parallel_config.server_instance_id
         # With transfer slots: sends that expired, until the next metadata has
         # the workers forget their staged copies.
         self._expired_sends: set[str] = set()
@@ -2611,10 +2637,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             "remote_handshake_port": self.base_handshake_port,
             "tp_size": self.tp_size,
             "dp_rank": self.dp_rank,
-            # Not before our start, or our workers would refuse it, should the
-            # clock be set back.
-            "transfer_id": seq.id * _ANSWER_TIME
-            + max(self._started_at, int(time.time())),
+            "transfer_id": f"{seq.id}.{int(time.time())}@{self._server_id}",
             "first_token_id": first_token_id,
             "draft_token_ids": draft_token_ids,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),

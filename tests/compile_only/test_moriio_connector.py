@@ -327,7 +327,7 @@ class WritePathTest(unittest.TestCase):
             )
             for name in names
         }
-        conn._started_at, conn._source_timeout_s = 0, 0.0
+        conn._server_id, conn._source_timeout_s = "", 0.0
         conn._write_requests = queue.Queue()
         conn._pending_writes = []
         conn._write_handshakes = {}
@@ -476,7 +476,7 @@ class WritePathTest(unittest.TestCase):
 
     def push_request(self, **overrides):
         request = {
-            "transfer_id": 9 * moriio_connector._ANSWER_TIME,
+            "transfer_id": 9,
             "decode_req_id": "d1",
             "decode_host": "10.0.0.2",
             "decode_handshake_port": 7400,
@@ -1235,7 +1235,7 @@ class SchedulerSlotTest(unittest.TestCase):
         sched._awaiting_send = set()
         sched._source_expiry = {}
         sched._source_timeout_s = 0.0
-        sched._started_at = 0
+        sched._server_id = ""
         sched._receives_to_release = {}
         sched.request_id_to_transfer_id = {}
         sched.transfer_id_to_request_id = {}

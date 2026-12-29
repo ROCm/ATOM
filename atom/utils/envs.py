@@ -287,7 +287,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode holds a failed receive's KV pages this long before reporting the
     # failure, unless every failed producer rank reported it never started
     # writing (Mooncake); a Mooncake prefill keeps a landing slot whose write failed out
-    # of use this long. 0 = release at once.
+    # of use this long. 0 = release at once. A MoRIIO prefill keeps a source no
+    # decode took this long after the last push of it could start (0: 60 s).
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
