@@ -37,6 +37,8 @@ import logging
 import weakref
 
 import torch
+import triton
+import triton.language as tl
 from aiter.ops.triton.attention import unified_attention as ua
 
 from atom.spec_decode.dspark_fused_prep import ring_block_launch, ring_block_meta
@@ -345,5 +347,202 @@ class DSparkGQAWindowBlockAttention:
             q_descale=None,
             k_descale=k_descale,
             v_descale=v_descale,
+        )
+        return out
+
+
+@triton.jit
+def _window_walk_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    block_tables_ptr,
+    kv_lens_ptr,
+    k_descale_ptr,
+    v_descale_ptr,
+    out_ptr,
+    q_stride_token,
+    q_stride_head,
+    cache_stride_entry,
+    cache_stride_token,
+    cache_stride_head,
+    block_table_stride,
+    softmax_scale_log2,
+    NUM_QUERY_HEADS: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    NUM_BLOCK_ROWS: tl.constexpr,
+    ENTRY_TOKENS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_KEYS: tl.constexpr,
+):
+    """One (request, KV head, tile of folded query rows) program.
+
+    The folded rows are ``(block row, query head of the KV head)``. Request
+    ``b``'s keys are pool positions ``[0, kv_lens[b])``, its T block rows the
+    last T of them. Block row ``r`` (position ``prefix + r``) sees every block
+    row and the context keys after ``prefix + r - WINDOW``; the walk starts at
+    the first key any row sees, so a long context costs one window.
+    """
+    b = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    group: tl.constexpr = NUM_QUERY_HEADS // NUM_KV_HEADS
+    folded = tl.program_id(2) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    row = folded // group
+    head = kv_head * group + folded % group
+    has_row = row < NUM_BLOCK_ROWS
+    feat = tl.arange(0, HEAD_SIZE)
+    token = (b * NUM_BLOCK_ROWS + row).to(tl.int64)
+    q = tl.load(
+        q_ptr
+        + token[:, None] * q_stride_token
+        + head[:, None] * q_stride_head
+        + feat[None, :],
+        mask=has_row[:, None],
+        other=0.0,
+    )
+    kv_len = tl.load(kv_lens_ptr + b)
+    prefix = kv_len - NUM_BLOCK_ROWS
+    start = tl.maximum(0, prefix - WINDOW + 1)
+    scale = softmax_scale_log2 * tl.load(k_descale_ptr)
+    # Finite, so a row no key of a tile reaches keeps alpha = 1 and p = 0.
+    peak = tl.full([BLOCK_ROWS], -1.0e30, tl.float32)
+    denom = tl.zeros([BLOCK_ROWS], tl.float32)
+    acc = tl.zeros([BLOCK_ROWS, HEAD_SIZE], tl.float32)
+    key = tl.arange(0, BLOCK_KEYS)
+    table = block_tables_ptr + b.to(tl.int64) * block_table_stride
+    for off in range(start, kv_len, BLOCK_KEYS):
+        pos = off + key
+        in_pool = pos < kv_len
+        entry = tl.load(table + pos // ENTRY_TOKENS, mask=in_pool, other=0).to(tl.int64)
+        base = (
+            entry * cache_stride_entry
+            + (pos % ENTRY_TOKENS) * cache_stride_token
+            + kv_head * cache_stride_head
+        )
+        k = tl.load(
+            k_cache_ptr + base[:, None] + feat[None, :],
+            mask=in_pool[:, None],
+            other=0.0,
+        ).to(q.dtype)
+        v = tl.load(
+            v_cache_ptr + base[:, None] + feat[None, :],
+            mask=in_pool[:, None],
+            other=0.0,
+        ).to(q.dtype)
+        scores = tl.dot(q, tl.trans(k)) * scale
+        visible = in_pool[None, :] & (
+            (pos[None, :] >= prefix) | (pos[None, :] > prefix + row[:, None] - WINDOW)
+        )
+        scores = tl.where(visible, scores, float("-inf"))
+        new_peak = tl.maximum(peak, tl.max(scores, 1))
+        alpha = tl.exp2(peak - new_peak)
+        p = tl.exp2(scores - new_peak[:, None])
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        denom = denom * alpha + tl.sum(p, 1)
+        peak = new_peak
+    out = acc * (tl.load(v_descale_ptr) / denom)[:, None]
+    tl.store(
+        out_ptr
+        + (token[:, None] * NUM_QUERY_HEADS + head[:, None]) * HEAD_SIZE
+        + feat[None, :],
+        out.to(out_ptr.dtype.element_ty),
+        mask=has_row[:, None],
+    )
+
+
+class DSparkGQAWindowWalkAttention:
+    """The draft block's read over a FLASH-layout pool, walking only the
+    sliding window: one Triton launch, no fold.
+
+    The same pool, block tables and key counts as `DSparkGQABlockAttention`
+    (the block's T rows written into the pool first, keys ``[0, kv_lens[b])``),
+    but each block row ``r`` keeps its own window: every block row and the
+    context keys after ``prefix + r - window``, ``window = sliding_window``.
+    aiter's sliding-window route on gfx1250 is the 2D kernel, one program per
+    folded row block over the whole context, which costs about 1 ms a layer at
+    a 90K context; this read starts at the window.
+    """
+
+    # Folded rows a program takes, and keys a step of its walk.
+    BLOCK_ROWS = 32
+    BLOCK_KEYS = 32
+
+    def __init__(
+        self,
+        num_query_heads: int,
+        num_kv_heads: int,
+        head_size: int,
+        block_size: int,
+        kv_dtype: torch.dtype,
+        softmax_scale: float,
+        window: int,
+    ):
+        if num_query_heads % num_kv_heads or head_size & (head_size - 1):
+            raise ValueError(
+                f"the windowed DSpark block read needs whole query groups and a "
+                f"power-of-two head size, not {num_query_heads} query heads over "
+                f"{num_kv_heads} KV heads of {head_size}"
+            )
+        self.num_query_heads = num_query_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_size = head_size
+        self.block_size = block_size
+        self.kv_dtype = kv_dtype
+        self.softmax_scale = softmax_scale
+        self.window = window
+
+    def check_cache(self, k_cache, v_cache) -> None:
+        """Refuse a pool other than the one this read was built for."""
+        _check_pool(self, k_cache, v_cache)
+
+    def __call__(
+        self,
+        q,  # [bs * T, HQ, D], request-major
+        k_cache,  # [entries, E, HKV, D] FLASH layout
+        v_cache,  # [entries, E, HKV, D]
+        block_tables,  # [bs, W] entry ids
+        kv_lens,  # [bs] keys each request attends, block rows included
+        k_descale,  # [1] fp32, the pool's per-tensor scale
+        v_descale,  # [1] fp32
+    ) -> torch.Tensor:
+        """Returns the block's attention output, ``[bs * T, HQ, D]`` in q's dtype."""
+        bs = kv_lens.shape[0]
+        num_tokens, num_heads, head_size = q.shape
+        num_block_rows = num_tokens // bs
+        group = num_heads // self.num_kv_heads
+        out = torch.empty(
+            (num_tokens, num_heads, head_size), dtype=q.dtype, device=q.device
+        )
+        grid = (
+            bs,
+            self.num_kv_heads,
+            triton.cdiv(num_block_rows * group, self.BLOCK_ROWS),
+        )
+        _window_walk_kernel[grid](
+            q,
+            k_cache,
+            v_cache,
+            block_tables,
+            kv_lens,
+            k_descale,
+            v_descale,
+            out,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(2),
+            block_tables.stride(0),
+            self.softmax_scale * 1.4426950408889634,
+            NUM_QUERY_HEADS=num_heads,
+            NUM_KV_HEADS=self.num_kv_heads,
+            HEAD_SIZE=head_size,
+            NUM_BLOCK_ROWS=num_block_rows,
+            ENTRY_TOKENS=k_cache.shape[1],
+            WINDOW=self.window,
+            BLOCK_ROWS=self.BLOCK_ROWS,
+            BLOCK_KEYS=self.BLOCK_KEYS,
         )
         return out

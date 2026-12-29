@@ -45,13 +45,17 @@ import torch
 import triton
 import triton.language as tl
 from aiter.dist.parallel_state import get_tp_group
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.config import envs
 from atom.model_loader.weight_names import WeightsMapper
-from atom.model_ops.attentions.dspark_block_attn import DSparkGQABlockAttention
+from atom.model_ops.attentions.dspark_block_attn import (
+    DSparkGQABlockAttention,
+    DSparkGQAWindowWalkAttention,
+)
 from atom.model_ops.layernorm import DualRMSNorm, RMSNorm
 from atom.model_ops.linear import (
     QKVParallelLinear,
@@ -492,7 +496,11 @@ class CandidateSelector(nn.Module):
     ):
         # hidden_states [B, T, H]; the per-position hidden projections are one GEMM (the walk only needs the products).
         b, t, h = hidden_states.shape
-        proj = self.hidden_projection(hidden_states.reshape(b * t, h)).view(b, t, -1)
+        # aiter's tuned BF16 GEMM: nn.Linear takes hipBLASLt, whose pick for
+        # this narrow N (the rank) runs a handful of tiles over the whole K.
+        proj = tgemm.mm(
+            hidden_states.reshape(b * t, h), self.hidden_projection.weight, None
+        ).view(b, t, -1)
         return candidate_walk(
             candidate_ids,
             unary_logits,
@@ -972,17 +980,29 @@ class MuseSparkDFlash2(DSparkDraftModel):
             raise ValueError(
                 "This Muse draft requires a homogeneous sliding window without sinks"
             )
-        block_attn = DSparkGQABlockAttention(
-            torch.get_default_device(),
-            max_bs=int(atom_config.max_num_seqs),
-            max_model_len=int(atom_config.max_model_len),
-            num_kv_heads=attn.num_kv_heads,
-            window_left=int(config.sliding_window) - 1,
-            head_size=attn.head_dim,
-            block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
-            kv_dtype=draft_kv_dtype(atom_config),
-            softmax_scale=attn.head_dim**-0.5,
-        )
+        if get_gfx_runtime() == "gfx1250":
+            # aiter's sliding-window route there walks the whole context.
+            block_attn = DSparkGQAWindowWalkAttention(
+                num_query_heads=attn.num_heads,
+                num_kv_heads=attn.num_kv_heads,
+                head_size=attn.head_dim,
+                block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
+                kv_dtype=draft_kv_dtype(atom_config),
+                softmax_scale=attn.head_dim**-0.5,
+                window=int(config.sliding_window),
+            )
+        else:
+            block_attn = DSparkGQABlockAttention(
+                torch.get_default_device(),
+                max_bs=int(atom_config.max_num_seqs),
+                max_model_len=int(atom_config.max_model_len),
+                num_kv_heads=attn.num_kv_heads,
+                window_left=int(config.sliding_window) - 1,
+                head_size=attn.head_dim,
+                block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
+                kv_dtype=draft_kv_dtype(atom_config),
+                softmax_scale=attn.head_dim**-0.5,
+            )
         for layer in self.layers:
             layer.self_attn.use_block_read(block_attn)
 
