@@ -44,6 +44,36 @@ def test_other_layouts_over_moriio_are_refused(kw, match):
         check(**kw)
 
 
+def dspark(window_state):
+    """M3.1's DSpark draft, its window kept as per-request state or not."""
+    draft = SimpleNamespace(
+        architectures=["DSparkMiniMaxDraftModel"],
+        sliding_window=4096,
+        num_key_value_heads=4,
+    )
+    return {
+        "speculative_config": SimpleNamespace(
+            draft_model_hf_config=draft, num_speculative_tokens=7
+        ),
+        "dspark": SimpleNamespace(draft_window_state=window_state),
+        "kv_cache_block_size": 128,
+    }
+
+
+def test_the_fabric_admits_a_draft_that_keeps_its_window_as_state():
+    fabric = {
+        "kv_connector": "moriio",
+        "moriio_backend": "fabric",
+        "kv_role": "kv_producer",
+    }
+    check(kv_transfer_config=fabric, **dspark(True))
+    with pytest.raises(ValueError, match="draft_window_state"):
+        check(kv_transfer_config=fabric, **dspark(False))
+    # Over RDMA no draft is.
+    with pytest.raises(ValueError, match="speculative draft"):
+        check(**dspark(True))
+
+
 @pytest.mark.parametrize(
     "kw",
     [

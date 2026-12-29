@@ -350,6 +350,15 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return {}
 
+    def per_req_pool_bytes(self, entries: dict[str, int]) -> int:
+        """Bytes `allocate_per_req_cache` takes at the end of the runner's paged
+        allocation where that has to be the only one
+        (`KVPoolMemory.single_allocation`): a transport that registers the
+        allocation reaches nothing outside it. The region, zeroed, then comes
+        as `buf`. 0 keeps the state in memory of its own.
+        """
+        return 0
+
     def state_transfer(self) -> StateTransfer:
         """How this backend hands one request's state to another slot.
 
