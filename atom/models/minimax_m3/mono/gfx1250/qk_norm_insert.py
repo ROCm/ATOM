@@ -72,7 +72,7 @@ def qk_norm_insert(
         return False
     from .kernels.qk_norm_insert import (
         HEAD,
-        MAX_BLOCKS,
+        blocks,
         check_heads,
         make_qk_norm_insert,
     )
@@ -160,7 +160,7 @@ def qk_norm_insert(
         index_scale.stride(0),
         cos_sin_cache.numel() * 2,
         n,
-        min(n, MAX_BLOCKS),
+        *blocks(n, num_heads, num_kv_heads, num_index_heads),
         float(eps),
         fx.Stream(torch.cuda.current_stream()),
     )
