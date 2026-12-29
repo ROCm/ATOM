@@ -55,7 +55,8 @@ decode reserve covers every admitted request, including one past its first
 forward, so it holds while any request runs on D; only an idle D admits below
 it. Falling below it defers admission only and never preempts. Both limits
 apply to P/D receives only: a request parked for a tier or replay KV
-load never meets them, since a D that receives KV cannot have an offload tier.
+load through an offload connector is not checked, and holds its blocks outside
+both. The two never meet: a D that receives KV cannot have an offload tier.
 `pd_admission` needs PP=1, DCP=1, PCP=1, SP=1 and a single paged KV pool on D.
 Metrics are listed under `atom:pd_admission_*` in the
 [metrics guide](../docs/metrics_guide.md#scheduler).
