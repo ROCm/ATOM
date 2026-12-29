@@ -736,6 +736,8 @@ class KimiK3StateScheduling(StateOffloadFace):
             envs.OFFLOAD_COPY_WORKERS,
             pp_size=pp_size,
         )
+        # The state stores' bound: the KV saves' own, unless a tier raises it.
+        self._max_pending_state_stores = self._max_pending_saves
         self._save_inflight_since: dict[object, float] = {}
         self._save_stalled = False
         self._warned_save_stalled = False
@@ -802,6 +804,12 @@ class KimiK3StateScheduling(StateOffloadFace):
         meta.state_touches = self._pending_state_touches
         self._pending_state_touches = []
         return meta
+
+    @property
+    def max_pending_saves(self) -> int:
+        """The state stores' bound, which `Scheduler._state_store_pending_cap`
+        reads; KV saves keep `_max_pending_saves`."""
+        return self._max_pending_state_stores
 
     def _may_emit_save(self) -> bool:
         """Nothing new goes out while the backend is stalled, and never more

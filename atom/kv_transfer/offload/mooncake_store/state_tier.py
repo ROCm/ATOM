@@ -25,7 +25,10 @@ from concurrent.futures import Future
 import torch
 
 from atom.kv_transfer.offload import config as offcfg
-from atom.kv_transfer.offload._offload_common import _SAVE_ABANDON_MARGIN_S
+from atom.kv_transfer.offload._offload_common import (
+    _SAVE_ABANDON_MARGIN_S,
+    max_pending_saves_configured,
+)
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
     _SAVE_STALL_DEFAULT_S,
     KimiK3OffloadConnector,
@@ -879,6 +882,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             else:
                 # A producer stores without loading: retention needs no probe.
                 self._superseded = index.retention = SupersededImages()
+        if envs.ATOM_STORE_WINDOW_STORES_PER_SLOT:
+            self._bound_window_stores(block_manager)
         if coordinator is None or index is None or not index.can_load:
             return
         hbs = block_manager.hash_block_size
@@ -900,6 +905,28 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         self._lookup_client.backend.image_probe = probe
         if self._superseded is not None:
             probe.skip = self._superseded.retired
+
+    def _bound_window_stores(self, block_manager) -> None:
+        """Let a draft window have one image store in flight per state slot.
+
+        An image stays pinned from its hand-out until the PP stage that holds the
+        window has gathered it, a pipeline round trip later. Under the KV saves'
+        bound the next images wait unpinned meanwhile, HBM evicts some of them,
+        and the next turn rebuilds its window. A set bound is taken as given.
+        """
+        index = block_manager.state_offload
+        if block_manager.state_rebuild is None or index is None or not index.can_store:
+            return
+        if max_pending_saves_configured(self._config.kv_transfer_config):
+            return
+        self._max_pending_state_stores = max(
+            self._max_pending_state_stores, block_manager.num_state_slots
+        )
+        logger.info(
+            "%s: up to %d draft window stores in flight",
+            self.LABEL,
+            self._max_pending_state_stores,
+        )
 
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)

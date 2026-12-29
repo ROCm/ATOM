@@ -71,7 +71,9 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 )
 from atom.kv_transfer.offload.mooncake_store.pool import TransferSlotPool
 from atom.model_engine import state_offload
+from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import chained_block_hashes
+from atom.model_engine.scheduler import Scheduler
 
 UNIT = 24  # bytes of one PAGE unit
 UNITS = 8
@@ -288,7 +290,9 @@ def test_state_keys_are_per_worker_and_groups_per_checkpoint():
 # --- images found by key ------------------------------------------------------
 
 
-def _bind_state(scheduler, *, can_load=True, can_store=True, holders=()):
+def _bind_state(
+    scheduler, *, can_load=True, can_store=True, holders=(), rebuild=None, slots=0
+):
     """Bind `scheduler` to an engine with copy checkpoints and a state index."""
     index = state_offload.StateOffloadIndex(can_load=can_load, can_store=can_store)
     spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=holders)
@@ -298,6 +302,8 @@ def _bind_state(scheduler, *, can_load=True, can_store=True, holders=()):
             paged_state_checkpoints=coordinator,
             state_offload=index,
             hash_block_size=BLOCK,
+            state_rebuild=rebuild,
+            num_state_slots=slots,
         )
     )
     return index
@@ -385,6 +391,62 @@ def test_under_pp_only_the_stages_holding_state_are_asked(cluster):
 
 
 # --- the codec over the Store --------------------------------------------------
+
+
+WINDOW = StateRebuild(tokens=48, resume_read_tokens=40)
+
+
+@pytest.mark.parametrize(
+    "switch, rebuild, can_store, can_load, set_cap, env_cap, slots, want",
+    [
+        ("1", WINDOW, True, True, None, None, 160, 160),  # one per state slot
+        ("1", WINDOW, True, False, None, None, 160, 160),  # a store-only producer too
+        ("1", WINDOW, True, True, None, None, 4, 16),  # never below the save bound
+        ("1", None, True, True, None, None, 160, 16),  # Kimi-K3's state
+        ("1", WINDOW, False, True, None, None, 160, 16),  # this engine stores none
+        ("1", WINDOW, True, True, 4, None, 160, 4),  # a set bound is taken as given
+        ("1", WINDOW, True, True, None, "8", 160, 8),
+        (None, WINDOW, True, True, None, None, 160, 16),  # off
+    ],
+)
+def test_a_draft_window_stores_one_image_per_state_slot(
+    cluster,
+    monkeypatch,
+    switch,
+    rebuild,
+    can_store,
+    can_load,
+    set_cap,
+    env_cap,
+    slots,
+    want,
+):
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    for name, value in (
+        ("OFFLOAD_MAX_PENDING_SAVES", env_cap),
+        ("ATOM_STORE_WINDOW_STORES_PER_SLOT", switch),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    extra = _extra() if set_cap is None else {**_extra(), "max_pending_saves": set_cap}
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(pp=8, extra=extra))
+    try:
+        kv_cap = scheduler._max_pending_saves
+        _bind_state(
+            scheduler,
+            can_load=can_load,
+            can_store=can_store,
+            rebuild=rebuild,
+            slots=slots,
+        )
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = scheduler
+        assert engine._state_store_pending_cap() == want
+        assert scheduler._max_pending_saves == kv_cap, "KV saves keep their bound"
+    finally:
+        scheduler.close()
 
 
 def test_a_checkpoint_round_trips_through_the_store(k3_worker):

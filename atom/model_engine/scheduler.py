@@ -5595,7 +5595,8 @@ class Scheduler:
         `_offload_common.max_pending_saves` value it computed from the
         process-wide `OFFLOAD_MAX_PENDING_SAVES` setting and
         `OFFLOAD_COPY_WORKERS`, and the exact bound the KV leg's
-        `_may_emit_save` enforces. Falls back to the env reader for a connector
+        `_may_emit_save` enforces, unless the state tier raised its stores'
+        (`ATOM_STORE_WINDOW_STORES_PER_SLOT`). Falls back to the env reader for a connector
         (or test double) that never bounded its save queue (`max_pending_saves`
         is None, as on dense) and, under `kv_connector: multi`, reaches the
         bound through the state-tier sub -- `MultiConnectorScheduler` bounds
@@ -5622,8 +5623,7 @@ class Scheduler:
 
         Beside `_publish_state_loads` and on the same schedule, so one pass
         makes one decision about the tier. The cap is the connector's public
-        `max_pending_saves` (see `_state_store_pending_cap`) -- the same bound
-        the KV leg's `_may_emit_save` enforces, and for the same reason: each
+        `max_pending_saves` (see `_state_store_pending_cap`): each
         outstanding transfer holds the bytes it is reading out of the pool, so
         the queue depth is also how much of the pool a slow backend can pin.
 

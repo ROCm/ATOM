@@ -2016,6 +2016,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the hit, and remove the rank objects past a hit some rank truncated.
     # Needs the batch_probe_key and batch_remove bindings.
     "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
+    # Opt-in (default off). Mooncake Store only: a draft window kept as state may
+    # have one image store in flight per state slot, not the KV saves' bound.
+    "ATOM_STORE_WINDOW_STORES_PER_SLOT": lambda: _flag_env(
+        "ATOM_STORE_WINDOW_STORES_PER_SLOT"
+    ),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
