@@ -487,7 +487,7 @@ def test_retired_unwritten_pp_receive_fails_without_hold(monkeypatch, landing, w
 
 
 def test_only_a_failure_write_done_carries_started_writes(monkeypatch):
-    """A success's writes have all completed: it says nothing of them, and a
+    """A success's writes count as completed: it says nothing of them, and a
     receive whose only failed stage never started writing is not held."""
     import msgpack
 
