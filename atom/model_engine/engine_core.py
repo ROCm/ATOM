@@ -128,9 +128,10 @@ class StreamSender:
     requests that step finished, one `BlockPool.free_many` call a request whose
     time grows with its block count. Parked in a local queue until
     `postprocess` returned, a finished request's last chunk waited out its own
-    free. Here it is enqueued before the free, and the engine waits up to
-    `STREAM_HANDOFF_TIMEOUT_S` for the sender to take it; a sender still busy
-    past that sends it after the free. The socket send itself is not waited
+    free. Here it is enqueued before the free, and the engine yields until the
+    sender has taken it, and stops yielding after `STREAM_HANDOFF_TIMEOUT_S`
+    (not a cap on the stall); a sender still busy then sends it after the
+    free. The socket send itself is not waited
     for. Only the stream outputs move: the finished `Sequence`s are still
     queued after `postprocess`, which mutates them, so scheduler state at the
     next `schedule()` is unchanged.
