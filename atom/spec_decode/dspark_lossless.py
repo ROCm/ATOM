@@ -63,7 +63,7 @@ from atom.utils import CpuGpuBuffer, envs
 logger = logging.getLogger("atom")
 
 #: Persistent q slots, as a multiple of `max_num_seqs`; one slot holds one
-#: request's block of `draft_tokens_per_seq` q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
+#: request's block of `mtp_k` q rows (`draft_tokens_per_seq` less the anchor row). Slots are reclaimed by expiry (`DraftQSlots`), and
 #: the headroom above the live set is what makes the expired entry usually a
 #: finished request rather than a running one.
 _Q_SLOT_OVERSUBSCRIBE = 2
@@ -75,6 +75,23 @@ _Q_SLOT_OVERSUBSCRIBE = 2
 _RACE_SLOT_OVERSUBSCRIBE = 2
 
 
+def _proposed_draft_tokens(drafter) -> int:
+    """Drafts one block proposes: its width less the anchor row when the model
+    carries one (`draft_block_has_anchor`)."""
+    return int(drafter.draft_tokens_per_seq) - (
+        1 if getattr(drafter.model, "draft_block_has_anchor", False) else 0
+    )
+
+
+def _draft_rows_per_seq(drafter) -> int:
+    """Rows one request's q block holds: `mtp_k` (the verify's horizon), or
+    the proposed count on stand-ins without ``mtp_k``."""
+    mtp_k = getattr(drafter, "mtp_k", None)
+    if mtp_k is not None:
+        return int(mtp_k)
+    return _proposed_draft_tokens(drafter)
+
+
 def lossless_unsupported_reason(drafter) -> str | None:
     """Why this engine cannot arm the feature it was asked for, or None.
 
@@ -82,9 +99,9 @@ def lossless_unsupported_reason(drafter) -> str | None:
     with it and keeps the greedy pair.
     """
     config = drafter.config
-    if drafter.draft_tokens_per_seq != drafter.mtp_k:
-        # The store holds `draft_tokens_per_seq` q rows per slot but the verify
-        # walks `mtp_k`: a narrower draft would read into the next slot.
+    if _proposed_draft_tokens(drafter) != drafter.mtp_k:
+        # The store holds one q row per proposed token but the verify walks
+        # `mtp_k`: a narrower draft would read into the next slot.
         return (
             "needs the draft block to be as wide as the verify "
             f"(draft_tokens_per_seq={drafter.draft_tokens_per_seq}, "
@@ -108,16 +125,23 @@ def lossless_unsupported_reason(drafter) -> str | None:
             f"has kernels for {', '.join(IMPLEMENTED_ARCHS)} only; this GPU is "
             f"{arch}."
         )
-    head = drafter.model.markov_head
-    weights = [head.markov_w1.weight, head.markov_w2.weight]
-    if weights[0].is_meta:
-        # Built ahead of its weights, which then land on the drafter's device:
-        # ask about weights like them there.
-        weights = [
-            torch.empty(0, *w.shape[1:], dtype=w.dtype, device=drafter.device)
-            for w in weights
-        ]
-    unsupported = sampled_weights_unsupported(*weights)
+    model = drafter.model
+    check = getattr(model, "lossless_draft_unsupported", None)
+    if check is not None:
+        unsupported = check(drafter.device)
+    else:
+        # Stand-in drafts that do not inherit `DSparkDraftModel`: ask about
+        # their Markov head the way its default does.
+        head = model.markov_head
+        weights = [head.markov_w1.weight, head.markov_w2.weight]
+        if weights[0].is_meta:
+            # Built ahead of its weights, which then land on the drafter's
+            # device: ask about weights like them there.
+            weights = [
+                torch.empty(0, *w.shape[1:], dtype=w.dtype, device=drafter.device)
+                for w in weights
+            ]
+        unsupported = sampled_weights_unsupported(*weights)
     if unsupported is not None:
         # Checked once here so the sampled op never has to fail mid-serve.
         return f"cannot run the fused sampled draft ({unsupported})."
@@ -262,14 +286,21 @@ class DSparkLossless:
         op the block calls depends on the head the draft shares with its
         target, bound at load."""
         max_bs = drafter.config.max_num_seqs
-        draft_tokens_per_seq = drafter.draft_tokens_per_seq
-        vocab_size = int(drafter.model.vocab_size)
+        rows_per_slot = _draft_rows_per_seq(drafter)
+        model = drafter.model
+        vocab_size = int(model.vocab_size)
         device = drafter.device
+        get_candidates = getattr(model, "lossless_num_q_candidates", None)
+        num_q_candidates = (
+            int(get_candidates())
+            if get_candidates is not None
+            else num_q_candidates_for(vocab_size)
+        )
         q_slots = _Q_SLOT_OVERSUBSCRIBE * max_bs
         # One q row block per live request, not per batch slot: the verify
         # reads it a step later, after the batch may have been reordered.
         self.q_store = SparseQStore.allocate(
-            q_slots * draft_tokens_per_seq, num_q_candidates_for(vocab_size), device
+            q_slots * rows_per_slot, num_q_candidates, device
         )
         # Members of the runner's `sampling` publication, uploaded by the H2D
         # `prepare_sample` issues; its `begin()` waits out the previous upload.
@@ -302,7 +333,7 @@ class DSparkLossless:
         self.race_work = None
         self.race_verify = None
         self.staging = DraftQStaging(
-            DraftQSlots(q_slots, draft_tokens_per_seq),
+            DraftQSlots(q_slots, rows_per_slot),
             seed=self.seed.np,
             q_row_base=self.q_row_base.np,
             verify_q_row_base=self.verify_q_row_base.np,
@@ -313,7 +344,7 @@ class DSparkLossless:
         rank's vocab shard; the verify's peer buffer opened over the TP group
         (collective)."""
         max_bs = drafter.config.max_num_seqs
-        steps = drafter.draft_tokens_per_seq
+        steps = _draft_rows_per_seq(drafter)
         vocab_shard_size = vocab_size // shard.tp_size
         race_rows = race_max_rows()
         race_slots = _RACE_SLOT_OVERSUBSCRIBE * race_rows
@@ -413,25 +444,36 @@ class DSparkLossless:
         )
         # The draft's own work: the verify reads q from the store, not from it.
         # Sized for the tables and the logits' dtype `sample_block` hands the op.
-        head = model.markov_head
-        args = (
-            self,
-            drafter.config.max_num_seqs,
-            vocab_size,
-            head.markov_w1.weight,
-            head.markov_w2.weight,
-            drafter.config.torch_dtype,
-            drafter.device,
-        )
-        if shard is None:
-            work = dspark_markov_sample_work(*args)
-        else:
-            # The sample peer buffer is collective over the TP group: every
-            # rank's draft shares the same sharded head, so every rank
-            # allocates here.
-            work = dspark_markov_sample_work(
-                *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
+        allocate = getattr(model, "allocate_lossless_work", None)
+        if allocate is not None:
+            work = allocate(
+                self,
+                drafter.config.max_num_seqs,
+                vocab_size,
+                drafter.config.torch_dtype,
+                drafter.device,
+                shard,
             )
+        else:
+            head = model.markov_head
+            args = (
+                self,
+                drafter.config.max_num_seqs,
+                vocab_size,
+                head.markov_w1.weight,
+                head.markov_w2.weight,
+                drafter.config.torch_dtype,
+                drafter.device,
+            )
+            if shard is None:
+                work = dspark_markov_sample_work(*args)
+            else:
+                # The sample peer buffer is collective over the TP group: every
+                # rank's draft shares the same sharded head, so every rank
+                # allocates here.
+                work = dspark_markov_sample_work(
+                    *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
+                )
         # The race draft (architecture default, ``ATOM_SPEC_LOSSLESS_RACE``): q
         # dense, its store this rank's shard of each raced row's logits, by
         # the race's own slot map; the verify reads it (`race_verify`).
@@ -455,13 +497,13 @@ class DSparkLossless:
         )
         if drafter.runner.rank == 0:
             num_draft_tokens, num_q_candidates = self.q_store.ids.shape
-            draft_tokens_per_seq = drafter.draft_tokens_per_seq
+            rows_per_slot = _draft_rows_per_seq(drafter)
             logger.info(
                 "Lossless speculative sampling armed: draft q store %d slots x "
                 "[%d, top %d of %d] (%.1f MiB) + %.1f MiB draft work buffers "
                 "(%s)",
-                num_draft_tokens // draft_tokens_per_seq,
-                draft_tokens_per_seq,
+                num_draft_tokens // rows_per_slot,
+                rows_per_slot,
                 num_q_candidates,
                 vocab_size,
                 self.q_store.nbytes() / 2**20,

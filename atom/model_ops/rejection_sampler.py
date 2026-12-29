@@ -174,6 +174,7 @@ class RejectionSampler(nn.Module):
         device,
         spec: RatioVerifySpec,
         vocab_shard_counts: tuple[int, ...] = (1,),
+        num_q_candidates: int | None = None,
     ) -> None:
         """Arm the probability-ratio verify for up to ``max_bs`` requests of
         ``num_spec_steps`` drafts over ``vocab_size`` ids, a token's logits
@@ -187,15 +188,25 @@ class RejectionSampler(nn.Module):
         rule and conditional acceptance rates for warmup and serving. No warmup
         or capture forward verifies, so without this the first sampled verify
         would compile.
+        ``num_q_candidates`` is the draft q store's width (default
+        `num_q_candidates_for(vocab_size)`); both the scratch and the warmup
+        take it so a narrower store's builds are compiled too.
         Only a drafter whose logits and vocab the verify takes arms
         (`lossless_unsupported_reason`)."""
+        if num_q_candidates is None:
+            num_q_candidates = num_q_candidates_for(vocab_size)
         self._ratio_scratch = ratio_verify_scratch(
-            max_bs, num_spec_steps, vocab_size, device, vocab_shard_counts
+            max_bs,
+            num_spec_steps,
+            vocab_size,
+            device,
+            vocab_shard_counts,
+            num_q_candidates,
         )
         warmup_ratio_verify(
             num_spec_steps,
             vocab_size,
-            num_q_candidates_for(vocab_size),
+            num_q_candidates,
             logits_dtype,
             self._ratio_scratch,
             spec.block,
@@ -269,6 +280,12 @@ class RejectionSampler(nn.Module):
         sampled draft's rejection is still resampled from the residual."""
         cu_num_draft_tokens = metadata.cu_num_draft_tokens
         batch_size = cu_num_draft_tokens.shape[0]
+        # `ratio_verify`'s filtered path counts 16-bit logit keys only
+        # (`supports_logits_dtype`): a head that hands fp32 logits is cast
+        # here rather than failing the build. The check keeps a stand-in's
+        # non-logits tensor (a unit test's 1-D placeholder) untouched.
+        if logits.dtype == torch.float32 and logits.dim() == 3:
+            logits = logits.to(torch.bfloat16)
         output_token_ids = torch.empty(
             (batch_size, metadata.num_spec_steps + 1),
             dtype=torch.int32,

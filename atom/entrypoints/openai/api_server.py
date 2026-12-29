@@ -788,7 +788,14 @@ _greedy_sampling_logged = False
 
 
 def _serves_greedy_sampling() -> bool:
-    """Whether the served model runs its generation routes greedy."""
+    """Whether the served model runs its generation routes greedy.
+
+    With ``ATOM_SPEC_LOSSLESS_SAMPLING`` enabled, Muse's ``T > 0`` requests
+    run probabilistic DFlash2 drafting and probability-ratio verification over
+    softcapped target logits instead of pinning greedy sampling.
+    """
+    if envs.ATOM_SPEC_LOSSLESS_SAMPLING:
+        return False
     config = _get_engine_config()
     hf_config = getattr(config, "hf_config", None)
     return getattr(hf_config, "model_type", None) in _GREEDY_MODEL_TYPES

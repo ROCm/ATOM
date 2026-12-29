@@ -35,7 +35,10 @@ def plain_tp_head(head) -> bool:
 def _topk(x: torch.Tensor, k: int):
     from aiter import topk_select
 
-    return topk_select(x, k, return_value=True)
+    # `tie="low"`: equal scores resolve to the lowest id on every TP rank, so
+    # the gathered candidate pairs -- and the walk that reads them -- agree
+    # bit for bit across ranks.
+    return topk_select(x, k, tie="low", return_value=True)
 
 
 def sharded_topk(head, x: torch.Tensor, k: int = TOP_K):
