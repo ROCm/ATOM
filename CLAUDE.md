@@ -404,6 +404,7 @@ Key entry points:
 | Dynamic chunked pipeline parallel | `docs/dynamic_chunking_guide.md` |
 | Metrics & observability | `docs/metrics_guide.md` |
 | Weight cache (`ATOM_PRELOAD`, `/model_weight/*`) | `docs/weight_cache.md` |
+| Weight cache rules for model code | `docs/weight_cache_rules.md` |
 | ATOMesh multimodal images and E/P/D (design) | `docs/atomesh_multimodal_epd.md` |
 | CI/PR workflow | `/ci-pr-guide` |
 | Performance benchmark | `/benchmark-guide` |
