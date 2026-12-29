@@ -150,7 +150,7 @@ def _producer(scores, packed, cache, step, width):
     return _select(plane, lengths, ids), CandidateBlocks(ids, table, lengths, 8)
 
 
-def _rx(q, w, units, bound, workspace, lib=None, scorer=None):
+def _rx(q, w, units, bound, workspace, lib=None, scorer=None, source_lengths=None):
     from aiter.ops.opus.pa_mqa_logits_mxfp4 import (
         PREFILL,
         _mqa_logits_mxfp4_launch,
@@ -164,7 +164,17 @@ def _rx(q, w, units, bound, workspace, lib=None, scorer=None):
     if scorer is not None:
         parts = min(24, 4096 // n) if n <= 320 else 8
         ix_native.score(
-            scorer, q, w, units, bound.table, bound.context, scores, parts=parts
+            scorer,
+            q,
+            w,
+            units,
+            bound.table,
+            bound.context,
+            scores,
+            parts=parts,
+            source_lengths=source_lengths
+            if parts == 14 and _i32(source_lengths, n, w.device)
+            else None,
         )
     else:
         parts = 24 if n <= 256 else 16 if n <= 320 else 8
@@ -260,6 +270,9 @@ def _i32(x, n, device):
 
 
 class HybridIndexer:
+    # The projection reads no compressor output. Join at the first KV read.
+    overlap_compression = True
+
     def __init__(self, max_rows=384):
         self.max_rows = max_rows
         self.use_native = os.getenv("ATOM_GFX1250_IX_SELECT", "1") == "1"
@@ -287,7 +300,7 @@ class HybridIndexer:
         ):
             self.pair = ix_native.load_pair()
 
-    def run(self, ix, hidden, qr, qr_scale, cache, step, rope):
+    def run(self, ix, hidden, qr, qr_scale, cache, step, rope, *, compress_stream=None):
         from aiter.ops.opus.pa_mqa_logits_mxfp4 import (
             mqa_logits_mxfp4,
             mqa_logits_mxfp4_config,
@@ -389,6 +402,8 @@ class HybridIndexer:
                 q = quantize_query_fp4(
                     query.view(n, 32, 128), rope, pos, layout=NATURAL
                 )
+        if compress_stream is not None:
+            torch.cuda.current_stream().wait_stream(compress_stream)
         lib = self.lib
         scorer = self.scorer
         if (
@@ -428,7 +443,11 @@ class HybridIndexer:
                 == bound.table.device
                 == w.device
             ):
-                ix._publish(_rx(q, w, units, bound, ws, lib, scorer), None, step)
+                ix._publish(
+                    _rx(q, w, units, bound, ws, lib, scorer, step.visible[1]),
+                    None,
+                    step,
+                )
                 return True
         producer = spec.produces_candidates and spec.ratio == 1
         full = (

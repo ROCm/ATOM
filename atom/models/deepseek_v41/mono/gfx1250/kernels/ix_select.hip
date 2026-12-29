@@ -186,11 +186,10 @@ __device__ __forceinline__ void quick(Selection m, U *hist, U *wave, U *res, U *
     auto ends = m.ends;
     auto cands = m.cands;
     auto out = m.out;
-    constexpr bool bind = Bind;
 
     int row = blockIdx.x, t = threadIdx.x, l = t % 32, w = t / 32;
     constexpr int W = N / 32;
-    x += (Plain || bind) ? m.starts[row] : row * 16384;
+    x += (Plain || Bind) ? m.starts[row] : row * 16384;
     out += row * 512;
     if constexpr (Bind) {
         cands = ids;
@@ -198,7 +197,7 @@ __device__ __forceinline__ void quick(Selection m, U *hist, U *wave, U *res, U *
         cands += row * 2048;
     }
     const int end = ends[row];
-    const int n = bind ? min(end, 16384 - ((-end) & 7)) : end;
+    const int n = Bind ? min(end, 16384 - ((-end) & 7)) : end;
 
     constexpr int F = L / 4;
 
@@ -209,7 +208,7 @@ __device__ __forceinline__ void quick(Selection m, U *hist, U *wave, U *res, U *
             int vi = t * F + j;
             v[j] = (4 * vi < n) ? reinterpret_cast<const V *>(x)[vi] : V{};
         }
-    } else if (bind) {
+    } else if constexpr (Bind) {
         int req = m.batch[row];
 #pragma unroll
         for (int j = 0; j < 2048 / N; j++) {
@@ -240,7 +239,7 @@ __device__ __forceinline__ void quick(Selection m, U *hist, U *wave, U *res, U *
         }
         return;
     }
-    constexpr bool flat = !bind;
+    constexpr bool flat = !Bind;
     if (!Plain && flat) {
 #pragma unroll
         for (int j = 0; j < F; j++) {
@@ -356,15 +355,23 @@ __device__ __forceinline__ void skim(const U *__restrict__ x, const int *__restr
     __shared__ unsigned short cols[C * W];
     __shared__ V list[C * W];
     constexpr int SB = 2048;
-    // Start each wave on a cache-line boundary. Reuse its first load
-    // while scanning. Short tails take a complete sample elsewhere.
-    const int span = (n + W * 32 - 1) / (W * 32) * 32;
+    // Evenly spaced waves can repeatedly hit the same memory channels
+    // for near power-of-two row sizes. Offset the stride by two 128-key
+    // vectors per wave in that case. Only the last active wave is short.
+    int span = (n + W * 32 - 1) / (W * 32) * 32;
+    if (span >= 1024 && (span & 1023) <= 32) {
+        span += 256;
+    }
     const int lo = w * span, hi = min(n, lo + span);
     bool complete = lo + 128 <= n;
     int sid = complete ? lo + l * 4 : ((n / 128) * w / W) * 128 + l * 4;
     V v = *reinterpret_cast<const V *>(x + sid);
     int sid2 = lo + 256 <= n ? lo + 128 + l * 4 : sid;
     V v2 = *reinterpret_cast<const V *>(x + sid2);
+    // Load one more vector while estimating the threshold. Tail waves
+    // can borrow a sample, but always scan their own columns below.
+    int sid3 = lo + 256 + l * 4;
+    V v3 = sid3 < hi ? *reinterpret_cast<const V *>(x + sid3) : V{};
     for (int j = t; j < SB; j += N) {
         hist[j] = 0;
     }
@@ -393,36 +400,36 @@ __device__ __forceinline__ void skim(const U *__restrict__ x, const int *__restr
     V *buf = list + C * w;
     auto cx = cols + C * w;
     U hits = 0;
+    auto visit = [&](V data, int col) {
+        bool ok = false;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            ok |= !(__uint_as_float(data[k]) < threshold);
+        }
+        ok = ok && col < hi;
+        U mask = __builtin_amdgcn_ballot_w32(ok);
+        U dst = __builtin_amdgcn_mbcnt_lo(mask, hits);
+        if (ok && dst < C) {
+            buf[dst] = data;
+            cx[dst] = (col - lo) >> 2;
+        }
+        hits += __popc(mask);
+    };
+    auto load = [&](int col) { return col < hi ? *reinterpret_cast<const V *>(x + col) : V{}; };
+    int base = lo + 4 * l;
+    visit(complete ? v : load(base), base);
+    visit(lo + 256 <= n ? v2 : load(base + 128), base + 128);
+    visit(v3, sid3);
 #pragma unroll 1
-    for (int pos = lo; pos < hi; pos += UROLL * 32) {
+    for (int pos = lo + 384; pos < hi; pos += UROLL * 32) {
         V cand[UROLL / 4];
 #pragma unroll
         for (int j = 0; j < UROLL / 4; j++) {
-            int col = pos + j * 128 + l * 4;
-            if (pos == lo && j == 0 && complete) {
-                cand[j] = v;
-            } else {
-                cand[j] = col < hi ? *reinterpret_cast<const V *>(x + col) : V{};
-            }
+            cand[j] = load(pos + j * 128 + l * 4);
         }
 #pragma unroll
         for (int j = 0; j < UROLL / 4; j++) {
-            int col = pos + j * 128 + l * 4;
-
-            V v = cand[j];
-            bool ok = false;
-#pragma unroll
-            for (int k = 0; k < 4; k++) {
-                ok |= !(__uint_as_float(v[k]) < threshold);
-            }
-            ok = ok && col < hi;
-            U mask = __builtin_amdgcn_ballot_w32(ok);
-            U dst = __builtin_amdgcn_mbcnt_lo(mask, hits);
-            if (ok && dst < C) {
-                buf[dst] = v;
-                cx[dst] = (col - lo) >> 2;
-            }
-            hits += __popc(mask);
+            visit(cand[j], pos + j * 128 + l * 4);
         }
     }
     if (l == 0) {
@@ -454,7 +461,6 @@ __device__ __forceinline__ void skim(const U *__restrict__ x, const int *__restr
     U a[L], bins[L], col[L];
 #pragma unroll
     for (int j = 0; j < L; j++) {
-
         int id = j * 8 + l / 4;
         U ix = id < hits ? lo + cx[id] * 4 + l % 4 : n;
         U v = id < hits ? reinterpret_cast<U *>(buf)[j * 32 + l] : 0;
@@ -555,7 +561,7 @@ __device__ __forceinline__ void combined(Blocks a, U *hist, U *wave, U *res, U *
     auto x = a.x + a.offsets[row] / 4;
     auto out = a.out;
     int n = (a.ends[row] + 7) / 8;
-    static_assert(N == 1024 && L == 40 && R == 4);
+    static_assert(N == 1024 && L % 8 == 0 && L % R == 0 && L <= 40);
 
     for (int i = t; i < B; i += N) {
         hist[i] = 0;
@@ -567,9 +573,9 @@ __device__ __forceinline__ void combined(Blocks a, U *hist, U *wave, U *res, U *
         vals[t] = 0;
     }
 
-    // Use LDS for the first 28 Ki keys. This leaves register room for
-    // two resident rows per CU, including rows requiring all 40 stripes.
-    constexpr int Q = 28;
+    // Spill only the first stripes to LDS. The short path has no
+    // backing store for keys and avoids scanning unused stripes.
+    constexpr int Q = L == 40 ? 28 : 0;
 
     U keys[L - Q] = {};
     auto put = [&](int k, U v) {
@@ -720,6 +726,8 @@ __global__ __launch_bounds__(1024, 2) void produce(Selection p) {
         auto out = a.out;
         out[t] = t < n ? t : -1;
         out[t + 1024] = t + 1024 < n ? t + 1024 : -1;
+    } else if (n <= 16384) {
+        combined<1024, 16, 8192, 2>(a, hist, wave, res, vals, map, save);
     } else if (n <= 40960) {
         combined<1024, 40, 8192, 4>(a, hist, wave, res, vals, map, save);
     } else {
@@ -741,8 +749,10 @@ template <int L, int B, bool Plain> __device__ __forceinline__ void dense(Select
 __global__ __launch_bounds__(1024) void full(Selection a) {
     if (a.ends[blockIdx.x] <= 8192) {
         dense<8, 4096, true>(a);
+    } else if (a.ends[blockIdx.x] <= 16384) {
+        dense<16, 8192, true>(a);
     } else {
-        skim<1024, 12, 8192, 32>(a.x, a.ends, a.out, a.starts);
+        skim<1024, 12, 8192, 24>(a.x, a.ends, a.out, a.starts);
     }
 }
 __global__ __launch_bounds__(1024) void compact(Selection a) { dense<16, 8192, false>(a); }

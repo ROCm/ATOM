@@ -31,7 +31,7 @@ constexpr int lds_byte(int row, int block) {
 }
 constexpr int lds_scale_byte(int row) { return 4608 + 4 * row; }
 
-template <bool Gather>
+template <bool Gather, bool Adaptive = false>
 __global__ __launch_bounds__(Gather ? 32 : 64, 1) void ix_logits(mqa_logits_mxfp4_kargs k) {
     using D_BYTE = opus::u8_t;
     using D_SCALE = int;
@@ -58,19 +58,48 @@ __global__ __launch_bounds__(Gather ? 32 : 64, 1) void ix_logits(mqa_logits_mxfp
     if constexpr (Gather) {
         // The dense candidate table binds precisely one independent row
         // per sequence. Empty chunks and padding do not issue any loads.
-        const int parts = k.prefill_parts;
-        const int row = blockIdx.x / parts, part = blockIdx.x % parts;
-        const int tiles = (k.ptr_row_ends[row] + 63) / 64;
-        const int lo = part * tiles / parts, hi = (part + 1) * tiles / parts;
-        if (lo == hi) {
-            return;
+        if constexpr (Adaptive) {
+            // At ~288 rows a dense set of 2048 blocks benefits from 16
+            // splits. More dispersed reads are better with 14 in flight.
+            // In gather mode query_start_loc is otherwise unused. Sample
+            // the original lengths at both ends on replay. The decision
+            // is grid-uniform and only affects how the row is divided.
+            int id = blockIdx.x;
+            const int *src = k.ptr_query_start_loc;
+            bool dense = __builtin_amdgcn_readfirstlane(
+                int(max(src[0], src[k.num_rows - 1]) <= 128 * 1024 + 8));
+            if (!dense && id >= 14 * k.num_rows) {
+                return;
+            }
+            int row = __builtin_amdgcn_readfirstlane(dense ? id / 16 : id / 14);
+            int part = __builtin_amdgcn_readfirstlane(dense ? id % 16 : id % 14);
+            int tiles = __builtin_amdgcn_readfirstlane((k.ptr_row_ends[row] + 63) / 64);
+            int lo = dense ? part * tiles / 16 : part * tiles / 14;
+            int hi = dense ? (part + 1) * tiles / 16 : (part + 1) * tiles / 14;
+            if (lo == hi) {
+                return;
+            }
+            wk = {row, row, 1, lo, hi - lo, hi - lo};
+            pin_sgpr(wk.row_id);
+            pin_sgpr(wk.batch_id);
+            wk.chunk_start = __builtin_amdgcn_readfirstlane(wk.chunk_start);
+            wk.chunk_count = __builtin_amdgcn_readfirstlane(wk.chunk_count);
+            wk.chunk_max = __builtin_amdgcn_readfirstlane(wk.chunk_max);
+        } else {
+            const int parts = k.prefill_parts;
+            const int row = blockIdx.x / parts, part = blockIdx.x % parts;
+            const int tiles = (k.ptr_row_ends[row] + 63) / 64;
+            const int lo = part * tiles / parts, hi = (part + 1) * tiles / parts;
+            if (lo == hi) {
+                return;
+            }
+            wk = {row, row, 1, lo, hi - lo, hi - lo};
+            pin_sgpr(wk.row_id);
+            pin_sgpr(wk.batch_id);
+            pin_sgpr(wk.chunk_start);
+            pin_sgpr(wk.chunk_count);
+            pin_sgpr(wk.chunk_max);
         }
-        wk = {row, row, 1, lo, hi - lo, hi - lo};
-        pin_sgpr(wk.row_id);
-        pin_sgpr(wk.batch_id);
-        pin_sgpr(wk.chunk_start);
-        pin_sgpr(wk.chunk_count);
-        pin_sgpr(wk.chunk_max);
     } else {
         // Each lane reads two sequences. A proportional split keeps a
         // single long request from extending the tail of the entire
@@ -481,7 +510,7 @@ __global__ __launch_bounds__(Gather ? 32 : 64, 1) void ix_logits(mqa_logits_mxfp
 
 #else
 namespace opus_logits::gfx1250 {
-template <bool Gather> __global__ void ix_logits(mqa_logits_mxfp4_kargs) {}
+template <bool Gather, bool Adaptive = false> __global__ void ix_logits(mqa_logits_mxfp4_kargs) {}
 } // namespace opus_logits::gfx1250
 #endif
 using namespace opus_logits::gfx1250;
@@ -496,6 +525,8 @@ extern "C" int ix_score(const mqa_logits_mxfp4_kargs *args, hipStream_t stream, 
         }
         int grid = k.cta_target;
         ix_logits<false><<<grid, 64, 0, stream>>>(k);
+    } else if (k.prefill_parts == 14 && k.ptr_query_start_loc) {
+        ix_logits<true, true><<<n * 16, 32, 0, stream>>>(k);
     } else {
         ix_logits<true><<<n * k.prefill_parts, 32, 0, stream>>>(k);
     }

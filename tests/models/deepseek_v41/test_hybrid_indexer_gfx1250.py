@@ -192,8 +192,8 @@ def test_pair_quantization_and_split_order(n):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
-@pytest.mark.parametrize("shift", [0, 1, -1])
-def test_opus_score_graph(shift):
+@pytest.mark.parametrize("shift,n", [(0, 192), (1, 192), (-1, 192), (-1, 288)])
+def test_opus_score_graph(shift, n):
     from aiter.ops.opus.pa_mqa_logits_mxfp4 import (
         mqa_logits_mxfp4,
         mqa_logits_mxfp4_config,
@@ -205,8 +205,7 @@ def test_opus_score_graph(shift):
     lib = k.load_score()
     assert lib is not None
     gather = shift < 0
-    n = 192
-    bs = n if gather else 32
+    bs = n if gather else n // 6
     size = 16384 if gather else 32768
     pitch = size // (8 if gather else 64 << shift)
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -229,6 +228,7 @@ def test_opus_score_graph(shift):
     qlen = 1 if gather else 6
     cu = ints(range(0, n + 1, qlen))
     end = ints([size] * n)
+    src = ints([8192] * n) if n == 288 else None
     off = None if gather else ints(range(0, n * size, size))
     out = torch.empty((n, size), device=dev, dtype=torch.float32)
     ref = torch.empty_like(out)
@@ -258,7 +258,7 @@ def test_opus_score_graph(shift):
             out_offsets=off,
         )
         if gather:
-            k.score(lib, q, w, kv, pages, end, out, parts=21)
+            k.score(lib, q, w, kv, pages, end, out, parts=4096 // n, source_lengths=src)
         else:
             k.score(
                 lib, q, w, kv, pages, end, out.view(-1), offsets=off, cu=cu, shift=shift
@@ -288,6 +288,10 @@ def test_opus_score_graph(shift):
         size,
     ]
     for trial in range(9):
+        if src is not None:
+            src.fill_(8192)
+            src[0] = 131080 + trial % 2
+            src[-1] = 307200 if trial % 3 == 1 else 65536
         lens = [qlen] * bs
         if not gather and trial >= 2:
             lens = [(j + trial) % 7 for j in range(bs)]

@@ -254,9 +254,24 @@ def load_score():
 
 
 def score(
-    lib, q, w, units, pages, ends, out, *, offsets=None, cu=None, shift=0, parts=1
+    lib,
+    q,
+    w,
+    units,
+    pages,
+    ends,
+    out,
+    *,
+    offsets=None,
+    cu=None,
+    shift=0,
+    parts=1,
+    source_lengths=None,
 ):
     n = len(w)
+    # Gather has no query starts. Reuse that descriptor slot for the
+    # original producer lengths, only as a scheduling hint.
+    starts = cu if offsets is not None else source_lengths
     args = _Score(
         q[0].data_ptr(),
         q[1].data_ptr(),
@@ -266,7 +281,7 @@ def score(
         w.data_ptr(),
         out.data_ptr(),
         offsets.data_ptr() if offsets is not None else None,
-        cu.data_ptr() if cu is not None else None,
+        starts.data_ptr() if starts is not None else None,
         ends.data_ptr(),
         None,
         pages.stride(0),
