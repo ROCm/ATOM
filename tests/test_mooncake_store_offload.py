@@ -482,9 +482,7 @@ def make_worker(cluster):
 @pytest.fixture
 def slow_calls(monkeypatch):
     """Every Store call takes as long as Mooncake's batch wait."""
-    monkeypatch.setattr(
-        CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
-    )
+    monkeypatch.setattr(CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S)
 
 
 @pytest.fixture

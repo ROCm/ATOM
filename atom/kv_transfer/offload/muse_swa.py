@@ -62,6 +62,7 @@ from atom.kv_transfer.offload.mooncake_store.state_tier import (
 )
 from atom.kv_transfer.offload.mooncake_store.worker import MooncakeStoreOffloadConnector
 from atom.model_engine.swa_window import SWA_POOL_CLASS, swa_hybrid_enabled
+from atom.utils.mooncake_transfer import CallClock
 
 logger = logging.getLogger("atom")
 

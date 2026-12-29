@@ -218,48 +218,7 @@ def _new_marker_config(replicas: int) -> Any:
     return config
 
 
-class TransferSettlement:
-    """What the results of a Mooncake Store over ``protocol`` prove about the
-    transfers behind them."""
-
-    def __init__(self, protocol: str) -> None:
-        self.one_round_bytes = one_round_bytes(protocol)
-        self.put_wait_s = _put_wait_s(protocol)
-
-    def buffer_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
-        """Whether no NIC access can still reach a buffer whose key returned ``rc``.
-
-        ``call_seconds`` is how long the call that returned it took (see
-        :class:`CallClock`), ``nbytes`` the bytes asked for, or for a get what
-        :meth:`submission_bytes` says. Mooncake leaves RDMA
-        work behind a key in two cases: its batch wait gives up,
-        :data:`BATCH_WAIT_S` after posting it, or a submission fails after
-        posting part of it, which returns at once but takes more than
-        ``one_round_bytes``. Any other result is settled. In those two cases a
-        success and the ``_SETTLED_FAILURES`` are; TRANSFER_FAIL and any code
-        this module does not know are not, since a transfer that did end in
-        failure, as one to a dead owner, returns the same.
-        """
-        return _ended(rc) or (
-            call_seconds < BATCH_WAIT_S
-            and (nbytes <= self.one_round_bytes or int(rc) in _FAILED_BEFORE_POSTING)
-        )
-
-    def put_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
-        """Whether a put that returned ``rc`` can no longer write its owner.
-
-        As :meth:`buffer_settled` over RDMA. Over TCP Mooncake fails a stalled
-        put after ``put_wait_s`` and closes the socket. Its buffer is no longer
-        read, but the kernel still delivers what it had copied, and the owner
-        writes that to memory the Store has since given to another key. A put
-        that fails sooner got no connection, or the owner refused or reset it.
-        """
-        return self.buffer_settled(rc, call_seconds, nbytes) and (
-            _ended(rc) or call_seconds < self.put_wait_s
-        )
-
-
-class MooncakeStoreClient(TransferSettlement):
+class MooncakeStoreClient:
     """One ``MooncakeDistributedStore`` set up as a pure, zero-copy client.
 
     Implements :class:`~atom.kv_transfer.offload.kv_store.client.KVStoreClient`
@@ -276,11 +235,12 @@ class MooncakeStoreClient(TransferSettlement):
         protocol: str,
         rdma_devices: str,
     ) -> None:
-        super().__init__(protocol)
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
+        self.one_round_bytes = one_round_bytes(protocol)
         self.slice_bytes = slice_bytes()
         self._owners_use_disk = False  # until a replica says so
+        self.put_wait_s = _put_wait_s(protocol)
         self._calls = CallStats()
         store = _new_distributed_store()
         # Positional: pybind requires all seven. global_segment_size=0 mounts
@@ -426,6 +386,38 @@ class MooncakeStoreClient(TransferSettlement):
         read = sum(code for code in codes if code > 0)
         self._count("get", keys, read, codes, failed=lambda code: code < 0)
         return codes
+
+    def buffer_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
+        """Whether no NIC access can still reach a buffer whose key returned ``rc``.
+
+        ``call_seconds`` is how long the call that returned it took (see
+        :class:`CallClock`), ``nbytes`` the bytes asked for, or for a get what
+        :meth:`submission_bytes` says. Mooncake leaves RDMA
+        work behind a key in two cases: its batch wait gives up,
+        :data:`BATCH_WAIT_S` after posting it, or a submission fails after
+        posting part of it, which returns at once but takes more than
+        ``one_round_bytes``. Any other result is settled. In those two cases a
+        success and the ``_SETTLED_FAILURES`` are; TRANSFER_FAIL and any code
+        this module does not know are not, since a transfer that did end in
+        failure, as one to a dead owner, returns the same.
+        """
+        return _ended(rc) or (
+            call_seconds < BATCH_WAIT_S
+            and (nbytes <= self.one_round_bytes or int(rc) in _FAILED_BEFORE_POSTING)
+        )
+
+    def put_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
+        """Whether a put that returned ``rc`` can no longer write its owner.
+
+        As :meth:`buffer_settled` over RDMA. Over TCP Mooncake fails a stalled
+        put after ``put_wait_s`` and closes the socket. Its buffer is no longer
+        read, but the kernel still delivers what it had copied, and the owner
+        writes that to memory the Store has since given to another key. A put
+        that fails sooner got no connection, or the owner refused or reset it.
+        """
+        return self.buffer_settled(rc, call_seconds, nbytes) and (
+            _ended(rc) or call_seconds < self.put_wait_s
+        )
 
     def submission_bytes(self, keys: list[str], codes: list[int], nbytes: int) -> int:
         """The most a submission of a get that returned ``codes`` can have held.
