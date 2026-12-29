@@ -680,6 +680,10 @@ class DSparkDraftModel(nn.Module):
     #: flag beside ``supports_lossless_draft``, set where it has been run.
     lossless_block_verify: ClassVar[bool] = False
 
+    #: Does the draft's block begin with the anchor row, so it proposes one
+    #: token fewer than its width (`DSparkProposer.draft_tokens_per_seq`)?
+    draft_block_has_anchor = False
+
     #: Set where the API server admits this model's sampled requests only
     #: because lossless sampling arms (`api_server._serves_greedy_sampling`): a
     #: draft that cannot arm then refuses to start instead of falling back to

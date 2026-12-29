@@ -88,6 +88,7 @@ class FakeDraftModel:
 
     lossless_block_verify = True
     lossless_unpins_greedy_admission = False
+    draft_block_has_anchor = False
     vocab_size = VOCAB_SIZE
 
     def lossless_num_q_candidates(self):

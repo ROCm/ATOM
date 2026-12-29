@@ -24,9 +24,9 @@ HIDDEN_SIZE = 64
 STATE_RANK = 32
 TOP_K = 16
 NUM_STEPS = 7
-#: Sampled at T = 1, sampled at a low T, greedy with a staged q row, greedy
+#: Sampled at T = 1, sampled at a lower T, greedy with a staged q row, greedy
 #: with none, a pad row, and two more sampled.
-TEMPERATURES = (1.0, 0.7, 0.0, 0.0, 1.0, 1.0, 1e-3)
+TEMPERATURES = (1.0, 0.7, 0.0, 0.0, 1.0, 1.0, 0.25)
 Q_ROW_BASE_OF_ROW = (0, 1, 2, -1, -1, 3, 4)
 BATCH_SIZE = len(TEMPERATURES)
 SENTINEL_ID = -7

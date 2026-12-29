@@ -46,6 +46,7 @@ class FakeDraftModel:
     supports_lossless_draft = True
     lossless_block_verify = False
     lossless_unpins_greedy_admission = False
+    draft_block_has_anchor = False
     vocab_size = VOCAB_SIZE
 
     lossless_num_q_candidates = DSparkDraftModel.lossless_num_q_candidates
@@ -264,7 +265,9 @@ def test_the_q_store_is_k_wide_and_never_wider_than_the_vocab(
         {"pcp": 2},
         {
             "model": SimpleNamespace(
-                supports_lossless_draft=False, lossless_unpins_greedy_admission=False
+                supports_lossless_draft=False,
+                lossless_unpins_greedy_admission=False,
+                draft_block_has_anchor=False,
             )
         },
         {"kv_transfer_config": {"kv_role": "kv_producer"}},

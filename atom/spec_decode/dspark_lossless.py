@@ -70,7 +70,7 @@ def _proposed_draft_tokens(drafter) -> int:
     """Drafts one block proposes: its width less the anchor row when the model
     carries one (`draft_block_has_anchor`)."""
     return int(drafter.draft_tokens_per_seq) - (
-        1 if getattr(drafter.model, "draft_block_has_anchor", False) else 0
+        1 if drafter.model.draft_block_has_anchor else 0
     )
 
 

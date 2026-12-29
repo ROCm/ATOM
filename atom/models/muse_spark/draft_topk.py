@@ -35,10 +35,11 @@ def plain_tp_head(head) -> bool:
 def _topk(x: torch.Tensor, k: int):
     from aiter import topk_select
 
-    # `tie="low"`: equal scores resolve to the lowest id on every TP rank, so
-    # the gathered candidate pairs -- and the walk that reads them -- agree
-    # bit for bit across ranks.
-    return topk_select(x, k, tie="low", return_value=True)
+    # `deterministic`: the selected set is a function of the row alone, so every
+    # TP rank's candidate pairs -- and the walk that reads them -- agree across
+    # ranks. The order is not promised and the walk does not read it. `tie`
+    # would also pin the tied column, but gives up aiter's small-k selector.
+    return topk_select(x, k, deterministic=True, return_value=True)
 
 
 def sharded_topk(head, x: torch.Tensor, k: int = TOP_K):
