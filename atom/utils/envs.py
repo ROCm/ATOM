@@ -1490,6 +1490,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Write log lines on a thread of their own (`ThreadedConsoleHandler`), so that a
     # busy disk behind the log does not hold the thread that logs.
     "ATOM_LOG_THREAD": lambda: _flag_env("ATOM_LOG_THREAD"),
+    "ATOM_PD_LOG_DESCRIPTORS": lambda: _flag_env("ATOM_PD_LOG_DESCRIPTORS"),
     # RTL (rocm-trace-lite) GPU kernel tracing. No Python code outside tests
     # consumes this value: it names the output directory that
     # .github/scripts/atom_test.sh passes to `rtl trace -o` when

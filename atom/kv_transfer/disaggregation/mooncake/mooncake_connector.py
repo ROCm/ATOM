@@ -4134,7 +4134,8 @@ class MooncakeConnector(KVConnectorBase):
             logger.error("[PRODUCER] block transfer failed for req %s", req_id)
             return False
         if batch.count:
-            logger.debug(
+            logger.log(
+                logging.INFO if envs.ATOM_PD_LOG_DESCRIPTORS else logging.DEBUG,
                 "[PRODUCER] block RDMA write: req=%s, regions=%d, "
                 "source_blocks=%d, descriptors=%d, total_bytes=%d",
                 req_id,
