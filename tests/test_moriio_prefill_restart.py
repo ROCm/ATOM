@@ -12,8 +12,9 @@ The real schedulers and connectors, on the AITER stand-ins.
 """
 
 import threading
+import time
 import unittest
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from types import SimpleNamespace
 from unittest import mock
@@ -79,7 +80,8 @@ def worker():
         conn.sent = []
         real = object.__new__(moriio_engine.MoRIIOWrapper)
         socket = SimpleNamespace(send_multipart=conn.sent.append)
-        real._dealer = lambda host, port: ((0, f"{host}:{port}"), socket)
+        real._sockets_lock = threading.Lock()
+        real._dealer = lambda host, port: (f"{host}:{port}", socket)
         wrapper.send_notify.side_effect = real.send_notify
         wrapper.send_message.side_effect = real.send_message
         return conn
@@ -255,8 +257,7 @@ class Decodes:
         """``name`` does not say who it is, in its handshake or its requests."""
         self.ranks[name]._server_id = ""
 
-    def pushed_for(self, name):
-        """Whether what ``name`` asks for is pushed."""
+    def ask(self, name):
         rank = self.ranks[name]
         rank._request_write("d1", receive_of(prefilled(prefill_scheduler())))
         kind, request = rank.sent.pop()
@@ -265,6 +266,11 @@ class Decodes:
             del fields["decode_server_id"]
             request = msgpack.dumps(fields)
         hear(self.p_rank, [[kind, request]])
+
+    def pushed_for(self, name):
+        """Whether what ``name`` asks for is pushed."""
+        rank = self.ranks[name]
+        self.ask(name)
         pushes = self.p_rank._write_blocks.call_count
         self.p_rank.get_finished()
         report = msgpack.loads(self.p_rank.sent.pop()[1])
@@ -285,6 +291,27 @@ def test_a_push_goes_to_the_decode_that_asked_and_no_other(worker):
     assert not pd.pushed_for("first")
     assert pd.pushed_for("second")
     assert pd.handshakes == ["first", "second"]
+
+
+@pytest.mark.parametrize("ended", ["shaken", "failed"])
+def test_a_handshake_begun_for_a_decode_that_is_gone_is_made_again(worker, ended):
+    """Its pushes expired while the handshake ran, so nothing used the outcome."""
+    pd = Decodes(worker)
+    begun = Future()
+    pd.p_rank._handshake_executor = SimpleNamespace(submit=lambda *_: begun)
+    pd.ranks["first"]._write_timeout_s = -1.0
+    pd.ask("first")
+    peer = pd.p_rank._write_engine_id(pd.p_rank._write_requests.queue[0])
+    assert pd.p_rank._write_target_ready(pd.p_rank._write_requests.queue[0]) is None
+    pd.p_rank.get_finished()
+    assert not msgpack.loads(pd.p_rank.sent.pop()[1])["ok"]
+    if ended == "shaken":
+        begun.set_result(pd.handshake(None, None, None, peer, 0))
+    else:
+        begun.set_exception(TimeoutError("no reply"))
+    pd.p_rank._handshake_executor = SimpleNamespace(submit=pd.submit)
+    pd.running = "second"
+    assert pd.pushed_for("second")
 
 
 def test_a_first_handshake_that_finds_another_decode_refuses_the_push(worker):
@@ -315,24 +342,33 @@ def test_an_id_no_prefill_gave_is_dropped(worker):
     assert not p_rank.sent
 
 
-def test_the_listener_and_the_worker_thread_have_a_socket_each():
+def test_the_listener_and_the_worker_thread_never_send_at_once():
     """Both report pushes to a decode, and a ZMQ socket is not thread-safe."""
     wrapper = moriio_engine.MoRIIOWrapper()
+    sending, overlaps, sent = threading.Lock(), [], []
+
+    def send(frames):
+        if not sending.acquire(blocking=False):
+            overlaps.append(frames)
+            return
+        time.sleep(0.001)
+        sent.append(frames)
+        sending.release()
+
+    socket = mock.MagicMock()
+    socket.send_multipart.side_effect = send
     with mock.patch.object(
-        moriio_engine, "make_zmq_socket", side_effect=lambda **_: mock.MagicMock()
+        moriio_engine, "make_zmq_socket", return_value=socket
     ) as made:
-        listener = threading.Thread(
-            target=wrapper.send_message, args=([b"refused"], P_HOST, P_PORT)
-        )
-        listener.start()
-        for frame in (b"done", b"done too"):
-            wrapper.send_message([frame], P_HOST, P_PORT)
-        listener.join()
-    assert made.call_count == 2
-    sockets = list(wrapper._sockets.values())
-    assert sorted(s.send_multipart.call_count for s in sockets) == [1, 2]
-    wrapper.shutdown()
-    assert all(s.close.called for s in sockets) and not wrapper._sockets
+
+        def report(_thread):
+            for _ in range(20):
+                wrapper.send_message([b"report"], P_HOST, P_PORT)
+
+        with ThreadPoolExecutor(2) as threads:
+            list(threads.map(report, range(2)))
+    made.assert_called_once()
+    assert len(sent) == 40 and not overlaps
 
 
 def test_a_decode_reads_only_what_the_running_prefill_answered(worker):

@@ -1309,6 +1309,7 @@ class WrapperMessagingTest(unittest.TestCase):
         cls.module = moriio_engine
 
     def setUp(self):
+        import threading
         import types
 
         self.sockets = []
@@ -1331,6 +1332,7 @@ class WrapperMessagingTest(unittest.TestCase):
         self.module.make_zmq_socket = make_socket
         self.wrapper = object.__new__(self.module.MoRIIOWrapper)
         self.wrapper._sockets = {}
+        self.wrapper._sockets_lock = threading.Lock()
 
     def tearDown(self):
         self.module.make_zmq_socket = self.original
