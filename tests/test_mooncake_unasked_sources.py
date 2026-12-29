@@ -49,10 +49,11 @@ P_HOST, P_PORT = "10.0.0.1", 6301
 
 @pytest.fixture
 def clock(monkeypatch):
-    """The connector module's clock, moved by hand (`clock.now`)."""
+    """The connector module's clocks, moved by hand (`clock.now`)."""
     monkeypatch.setenv("ATOM_PD_SOURCE_TIMEOUT_S", str(TIMEOUT_S))
     now = SimpleNamespace(now=1000.0)
-    monkeypatch.setattr(mc, "time", SimpleNamespace(monotonic=lambda: now.now))
+    clocks = dict.fromkeys(("monotonic", "time"), lambda: now.now)
+    monkeypatch.setattr(mc, "time", SimpleNamespace(**clocks))
     return now
 
 
@@ -160,7 +161,7 @@ def deliver(sent, ranks):
         hear(conn, parts)
 
 
-def prefilled(sched):
+def prefilled(sched, req_id=None):
     """Run one request through its prefill and hand it off."""
     seq = Sequence(
         [1, 2, 3, 4],
@@ -168,6 +169,7 @@ def prefilled(sched):
         sampling_params=SamplingParams(max_tokens=1),
         has_per_req_cache=True,
         kv_transfer_params={"do_remote_decode": True},
+        id=req_id,
     )
     sched.add(seq)
     sched.schedule()
@@ -194,7 +196,9 @@ def received(seq, prompt=range(8), **params):
     """The decode's request, with the prefill's answer as the router relays it."""
     relayed = dict(seq.kv_transfer_params_output)
     relayed["remote_dp_rank"] = relayed.pop("dp_rank")
-    return Sequence(list(prompt), 4, kv_transfer_params={**relayed, **params})
+    d_seq = Sequence(list(prompt), 4, kv_transfer_params={**relayed, **params})
+    d_seq.arrive_time = mc.time.time()  # as the front end stamps it
+    return d_seq
 
 
 def poll(sched, *ranks):
@@ -325,6 +329,36 @@ def test_a_release_that_fails_does_not_stop_the_next(clock, prefill, caplog):
     assert f"req {bad.id}: could not release its source" in caplog.text
     deliver(d_rank.sent, [p_rank])
     assert p_rank.done_sending == {p_seq.id}
+
+
+@pytest.mark.parametrize("first", ["release", "handoff"])
+def test_a_release_from_before_a_restart_ends_no_other_request(
+    clock, first, monkeypatch
+):
+    """The ids start over with the prefill, so the one a decode kept from the
+    prefill before it names another request."""
+    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 0)
+    decode = engine_scheduler("kv_consumer")
+    old = prefilled(engine_scheduler("kv_producer", **ONE_STATE_SLOT))
+    d_seq = received(old)
+    decode.add(d_seq)
+    assert decode.abort_request(d_seq.id)
+    d_rank = rank(producer=False)
+    d_rank.start_load_kv(decode.kv_connector.build_connector_meta())
+
+    clock.now += 1
+    prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
+    conn = rank(producer=True)
+    if first == "release":  # it waited in the socket for the prefill to be back
+        deliver(d_rank.sent, [conn])
+        poll(prefill, conn)
+    seq = prefilled(prefill, req_id=old.id)
+    poll(prefill, conn)
+    if first == "handoff":
+        deliver(d_rank.sent, [conn])
+        poll(prefill, conn)
+    assert seq.block_table and not admits_another(prefill)
+    assert conn._wait_for_prefill_data(seq.id)["block_ids"] == list(seq.block_table)
 
 
 def test_only_the_newest_releases_are_remembered(clock, prefill, monkeypatch):

@@ -455,8 +455,8 @@ class MooncakeConnectorMetadata(ConnectorMetadata):
         # serving and report safe (`MooncakeConnector._withdraw_sources`).
         self.withdrawn_sends: set[ReqId] = set()
         # D: receives ended before they were allocated, whose producer still holds
-        # their source.
-        self.reqs_to_release: dict[ReqId, ReqMeta] = {}
+        # their source, and when each request reached D (`time.time`).
+        self.reqs_to_release: dict[ReqId, tuple[ReqMeta, float]] = {}
 
 
 class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
@@ -569,7 +569,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._source_expiry: dict[str, tuple[ReqId, float]] = {}
         # Consumer: receives ended before they were allocated, until the next
         # metadata has the worker release them on their producer.
-        self._receives_to_release: dict[ReqId, ReqMeta] = {}
+        self._receives_to_release: dict[ReqId, tuple[ReqMeta, float]] = {}
         # Producer state each undispatched allocation replaced, by request id:
         # what `cancel_preadmission` restores.
         self._producer_admission_undo: dict[ReqId, tuple] = {}
@@ -1027,7 +1027,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             )
             return
         params["do_remote_prefill"] = False
-        self._receives_to_release[seq.id] = meta
+        self._receives_to_release[seq.id] = meta, seq.arrive_time
 
     def has_pending_work(self) -> bool:
         """Whether a metadata build is owed though no step may come: a decode
@@ -1754,6 +1754,10 @@ class MooncakeConnector(KVConnectorBase):
         # The newest ones, oldest first. A repeat of a forgotten one is reported
         # done again, and the scheduler finds nothing to free.
         self._released_transfers: OrderedDict[TransferId, None] = OrderedDict()
+        # Transfer ids start over with the prefill, which a decode, and a message
+        # queued for this port, can outlive. A release for a dropped request says
+        # when the decode got it: before this time, it was another prefill's.
+        self._started_at = time.time()
         # Filled in by the listener thread once it has actually bound. Picking a
         # free port here and binding it later leaves a window in which any of
         # the other ranks starting up on this node can take it, and the loser
@@ -2838,15 +2842,18 @@ class MooncakeConnector(KVConnectorBase):
         to (`_producer_addr`): what that rank waits for."""
         return len(range(self.tp_rank % meta.tp_size, self.tp_size, meta.tp_size))
 
-    def _release_unallocated_receives(self, releases: dict[ReqId, ReqMeta]) -> None:
+    def _release_unallocated_receives(
+        self, releases: dict[ReqId, tuple[ReqMeta, float]]
+    ) -> None:
         """Let each producer release a receive the scheduler ended before
         allocating it. Nothing is reported failed: the scheduler has finished
         the request already."""
-        for req_id, meta in releases.items():
+        for req_id, (meta, received_at) in releases.items():
             try:
                 payload = {
                     "transfer_id": meta.transfer_id,
                     "consumer_tp_size": self._release_quorum(meta),
+                    "received_at": received_at,
                 }
                 self._send_on_socket(
                     self._producer_addr(meta, 0), [MSG_RELEASE, msgpack.dumps(payload)]
@@ -3262,6 +3269,14 @@ class MooncakeConnector(KVConnectorBase):
 
                     elif msg_type == MSG_RELEASE:
                         data = msgpack.loads(parts[2])
+                        # 0 or absent: the decode does not say.
+                        if 0 < data.get("received_at", 0) < self._started_at:
+                            logger.warning(
+                                "[PRODUCER] ignoring the release of transfer_id=%s, "
+                                "from before this prefill started",
+                                data["transfer_id"],
+                            )
+                            continue
                         self._record_release(
                             data["transfer_id"], data.get("consumer_tp_size", 1)
                         )
