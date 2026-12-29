@@ -2869,6 +2869,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # _ORDER_PROBE_COPIES, _REFRESH_LOCAL_PREFIX, _COPY_INPASS_WAIT_MS and
     # _EARLY_COPY with its _SCAN and _FIFO, which do nothing with it. 0: off.
     "ATOM_POOL_RESERVE_PASSES": lambda: _int_env("ATOM_POOL_RESERVE_PASSES", 0),
+    # Copies from other pools and the backing store a rank runs at once, one
+    # thread each. The calls release the GIL and copy outside UMBP's lock.
+    "ATOM_POOL_FETCH_THREADS": lambda: _int_env("ATOM_POOL_FETCH_THREADS", 4),
     # With ATOM_POOL_RESERVE_PASSES, 1: the newest waiting request reserves
     # first, not the oldest: in a long queue its prefix is the one still in some
     # pool's HBM. One that waited ATOM_PREFILL_ORDER_MAX_WAIT_S goes before them.

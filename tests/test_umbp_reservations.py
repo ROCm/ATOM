@@ -266,6 +266,14 @@ class TestReserve(unittest.TestCase):
         self.assertEqual(self.waits, [("wait", 9, [7])])
         self.assertNotIn(7, pool._reservation_for)
 
+    def test_fetch_threads_follow_the_flag(self):
+        for value, threads in (("4", 4), ("8", 8), ("0", 1)):
+            self.pool._executor = None
+            with patch.dict(os.environ, {"ATOM_POOL_FETCH_THREADS": value}):
+                self.assertEqual(self.pool._fetch_executor()._max_workers, threads)
+            self.pool._executor.shutdown()
+        self.pool._executor = None
+
     def test_failed_submit_keeps_reserved_destinations_held(self):
         self.client.grants.append(([1], [], 77, [1]))
         with (
