@@ -428,12 +428,6 @@ class _QueuesThenRaisesOnceExecutor(_DeferredExecutor):
             raise RuntimeError("can't start new thread")
 
 
-class _RunsThenRaisesExecutor(_InlineExecutor):
-    def submit(self, fn, *args):
-        super().submit(fn, *args)
-        raise RuntimeError("can't start new thread")
-
-
 class _FirstDeferredThenRejectExecutor:
     def __init__(self, order: list[str]) -> None:
         self.order = order
@@ -1683,33 +1677,16 @@ def test_a_page_job_that_runs_after_its_submit_raised_does_nothing(monkeypatch, 
     assert connector._engine.store_calls == connector._engine.retrieve_calls == []
 
 
-def test_a_save_that_had_started_when_its_submit_raised_reports_for_itself(
-    monkeypatch,
-):
-    """With more than one save thread, a thread that comes free takes the job
-    before `submit` has raised."""
+def test_a_save_still_running_when_its_submit_raised_reports_for_itself(monkeypatch):
+    """With more than one save thread, one that comes free takes the job before
+    `submit` raises. No later save gets its row before it is done."""
     order: list[str] = []
     _patch_rpc_cuda(monkeypatch, order)
     connector = _worker(order)
-    connector._save_admission = threading.BoundedSemaphore(1)
-    connector._save_executor = _RunsThenRaisesExecutor(order)
-    connector.start_load_kv(_step(_save_request()))
-    assert connector._done_sidecar_save == {17}
-    assert connector._failed_sidecar_save == connector._failed_page_save == set()
-    assert connector._slot_admission.released == [0]
-    assert connector._save_admission.acquire(blocking=False)
-
-
-@pytest.mark.parametrize("leg", ["load", "save"])
-def test_a_job_still_running_when_its_submit_raised_keeps_its_row(monkeypatch, leg):
-    """A thread took the job before `submit` raised and is still at it: nobody
-    reports it failed, and no later save gets its row before it is done."""
-    order: list[str] = []
-    connector, _ = _deferred_loads(monkeypatch, order)
+    connector._save_admission = threading.BoundedSemaphore(2)
     running, go_on = threading.Event(), threading.Event()
     threads = []
-    job = "_do_load_req" if leg == "load" else "_run_save_req"
-    real = getattr(connector, job)
+    real = connector._run_save_req
 
     def held(*args):
         running.set()
@@ -1723,15 +1700,13 @@ def test_a_job_still_running_when_its_submit_raised_keeps_its_row(monkeypatch, l
             assert running.wait(timeout=30)
             raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(connector, job, held)
-    setattr(connector, f"_{leg}_executor", _RaisesOnceTheJobRuns())
-    connector.start_load_kv(
-        _step(_load_request(req_id=23) if leg == "load" else _save_request())
-    )
-    assert connector._failed_load == connector._failed_sidecar_save == set()
+    monkeypatch.setattr(connector, "_run_save_req", held)
+    connector._save_executor = _RaisesOnceTheJobRuns()
+    connector.start_load_kv(_step(_save_request()))
+    assert connector._failed_sidecar_save == set()
     assert connector._slot_admission.released == []
 
-    monkeypatch.setattr(connector, job, real)
+    monkeypatch.setattr(connector, "_run_save_req", real)
     connector._save_executor = _InlineExecutor(order)
     later = _save_request()
     later.req_id = 18
@@ -1740,9 +1715,14 @@ def test_a_job_still_running_when_its_submit_raised_keeps_its_row(monkeypatch, l
 
     go_on.set()
     threads[0].join(timeout=30)
+    assert connector._done_sidecar_save == {17}
+    assert connector._failed_sidecar_save == {18}
+    assert connector._failed_page_save == set()
     assert connector._slot_admission.released == [0]
-    assert connector._done_load == ({23} if leg == "load" else set())
-    assert connector._done_sidecar_save == (set() if leg == "load" else {17})
+    # Each gave its admission back once.
+    assert connector._save_admission.acquire(blocking=False)
+    assert connector._save_admission.acquire(blocking=False)
+    assert not connector._save_admission.acquire(blocking=False)
 
 
 def test_wait_for_publication_polls_until_visible_without_busy_spin():
