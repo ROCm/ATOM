@@ -258,6 +258,9 @@ def test_puts_go_on_however_many_buffers_are_retired(build, gpu_direct):
         _assert_is_row(_get(store, seed), seed)
     assert len(mooncake.registered) == num_buffers + MAX_RETIRED_BUFFERS
 
+    # Puts that succeed stay in the buffer they were given, and rotate no further.
+    for seed in range(2 * MAX_RETIRED_BUFFERS):
+        _put(store, seed)
     mooncake.run_late_transfers()
     latest = MAX_RETIRED_BUFFERS * len(mooncake.given) // num_failures
     assert mooncake.sent[-latest:] == mooncake.given[-latest:]
