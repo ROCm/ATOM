@@ -1879,6 +1879,7 @@ def build_atom_v4_attention_metadata(
     md.state_slot_mapping = md.state_slot_out
     md.state_slot_mapping_cpu = physical_slot_arr
     md.batch_id_per_q_token = torch.from_numpy(batch_np).to(device)
+    md.swa_batch_ids = md.batch_id_per_q_token
     md.n_committed_csa_per_seq = torch.from_numpy(n_csa_cpu).to(device)
     md.compress_plans = _make_compress_plans(
         lens, seq_np, [(4, True), (128, False)], device, is_decode

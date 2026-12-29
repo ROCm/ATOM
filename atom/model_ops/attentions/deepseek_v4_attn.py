@@ -297,9 +297,10 @@ class AttentionMetaData_DSV4(AttentionMetaData):
     — no [T] aliases of seq data."""
     swa_batch_ids: torch.Tensor | None = None
     """[>=T] int32 GPU — `batch_id_per_q_token` over every row `swa_write` is
-    handed: under PCP the whole token axis, not this rank's share of it, and on
-    a mixed step without the mask over the prefill rows. Read only for its -1,
-    a padding token's, whose row is not written."""
+    handed: under PCP the whole token axis, not this rank's share of it, on a
+    mixed step without the mask over the prefill rows, and in SGLang's verify
+    graph with one over the padding requests. Read only for its -1, a padding
+    token's, whose row is not written."""
     compress_plans: dict[int, Any] | None = None
     """dict[ratio:int -> CompressPlan] — packed plan tensors per
     compress_ratio (4=CSA, 128=HCA)."""
