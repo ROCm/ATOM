@@ -355,12 +355,15 @@ def test_the_bound_lookup_asks_for_the_last_known_tail_and_none_being_saved(
         scheduler.close()
 
 
+@pytest.mark.parametrize("async_renew", [False, True])
 @pytest.mark.parametrize("resumes_at_the_last", [True, False])
 def test_a_fresh_hit_renews_only_the_tail_its_lookup_did_not_lease(
-    cluster, monkeypatch, resumes_at_the_last
+    cluster, monkeypatch, resumes_at_the_last, async_renew
 ):
     """The lookup asks for the last of the tails the engine knows. A hit that ends
-    before it resumes at an older one, which the load then renews itself."""
+    before it resumes at an older one, which the load then renews itself, off the
+    scheduler thread with ``ATOM_STORE_ASYNC_RENEW``."""
+    monkeypatch.setenv("ATOM_STORE_ASYNC_RENEW", str(int(async_renew)))
     monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
     monkeypatch.delenv("ATOM_STORE_COEVICT_ORPHANS", raising=False)
     kvc = _config().kv_transfer_config  # 8-token chunks
@@ -391,11 +394,19 @@ def test_a_fresh_hit_renews_only_the_tail_its_lookup_did_not_lease(
         before = len(store.calls)
 
         load = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=boundary)
-        assert scheduler._ensure_lookup_pin(seq, "1", load) is True
+        if async_renew:  # never waits on this thread
+            monkeypatch.setattr(scheduler._lookup_client, "_renew_now", None)
+        wait_until(
+            lambda: scheduler._ensure_lookup_pin(seq, "1", load) is True, "the renewal"
+        )
 
         asked = [c[1] for c in store.calls[before:] if c[0] == "exists"]
         want = [] if resumes_at_the_last else backend.window_probe.tail(tails[2])
         assert [k for rpc in asked for k in rpc if k != keys.STORE_TAINT_KEY] == want
+        # What the lookup leased is remembered for its request only.
+        assert backend.leased_beside("1") == {tails[4]}
+        scheduler._clear_pending_load("1")
+        assert not backend._leased_beside
     finally:
         scheduler.close()
 

@@ -600,7 +600,8 @@ reverse).
   step, until the renewal finishes or 1 s after its submission (a renewal
   queued behind others in a burst can time out before it ran): a load
   whose renewal has not finished goes out one or more steps later than with
-  the synchronous renewal, while a fresh hit (no renewal needed), a rejected
+  the synchronous renewal, while a fresh hit (no renewal needed, unless it
+  reads an image or tail its lookup did not lease), a rejected
   submission or a new submission while an earlier renewal is still stuck
   dispatches in the same step; a renewal already queued behind a hung RPC
   stays parked until its own 1 s timeout. A finished renewal -- judged by

@@ -927,7 +927,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             for key in self._lookup_client.backend.image_probe.image_keys(h)
         ]
         if keys:
-            self._lookup_client.renew_beside_chunks(keys)
+            self._lookup_client.renew_images(keys)
 
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)

@@ -290,13 +290,15 @@ class _StoreLookup(StoreLookupBase):
         self, lookup_id: str, images: list[int] | None, windows: list[bytes] | None
     ) -> None:
         """Keep what a lookup found beside the chunks; None: it has no such probe."""
+        leased = {*(images or ()), *(windows or ())} or None
         with self._found_lock:
             for found, kept in (
                 (images, self._found_images),
                 (windows, self._found_windows),
-                ({*(images or ()), *(windows or ())}, self._leased_beside),
+                (leased, self._leased_beside),
             ):
                 if found is None:
+                    kept.pop(lookup_id, None)  # an earlier lookup's
                     continue
                 kept[lookup_id] = found
                 kept.move_to_end(lookup_id)
@@ -564,11 +566,15 @@ class _StoreLookup(StoreLookupBase):
                 *counts,
             )
 
-    def take_leased_beside(self, lookup_id: str) -> set[int | bytes]:
+    def leased_beside(self, lookup_id: str) -> set[int | bytes]:
         """The images (by hash) and tails (by digest) that `lookup_id`'s last
-        lookup found and so leased, once."""
+        lookup found and so leased."""
         with self._found_lock:
-            return self._leased_beside.pop(lookup_id, set())
+            return self._leased_beside.get(lookup_id) or set()
+
+    def forget_leased_beside(self, lookup_id: str) -> None:
+        with self._found_lock:
+            self._leased_beside.pop(lookup_id, None)
 
     def take_found_images(self, lookup_id: str) -> list[int]:
         """The state images `lookup_id`'s last lookup found, once."""
@@ -582,7 +588,8 @@ class _StoreLookup(StoreLookupBase):
 
     def renew(self, seq: Any, start: int, end: int, *others: str) -> int:
         """Renew the read leases of every rank's chunks in tokens ``[start, end)``,
-        and of the keys ``others`` the same load reads, in the same call.
+        which may be none, and of the keys ``others`` the same load reads, in the
+        same call.
 
         Right before a load reads them: the leases of the lookup behind it may
         have run out while the request waited for KV blocks. Returns how many
@@ -593,7 +600,7 @@ class _StoreLookup(StoreLookupBase):
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
         first = int(start) // self._chunk_tokens
         last = min(int(end) // self._chunk_tokens, len(hashes) // DIGEST_BYTES)
-        pools = self._pools_to_ask() if first < last else []
+        pools = self._pools_to_ask() if first < last or others else []
         if not pools:
             return 0
         keys = [*self._rank_keys(hashes, first, last), *others]
@@ -888,11 +895,9 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         ):
             # Its lookup leased the chunks just now, but of what else the load
             # reads only what it asked for.
-            leased = self._lookup_client.backend.take_leased_beside(sid)
+            leased = self._lookup_client.backend.leased_beside(sid)
             missed = self._keys_beside_chunks(seq, spec, leased)
-            if missed:
-                self._lookup_client.renew_beside_chunks(missed)
-            return True
+            return not missed or self._renew_before_load(seq, sid, 0, 0, *missed)
         start = int(spec.hbm_cached_tokens)
         end = int(
             spec.lmcache_cached_tokens
@@ -932,6 +937,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     def _clear_pending_load(self, sid: str) -> None:
         super()._clear_pending_load(sid)
         self._looked_up_at.pop(sid, None)
+        self._lookup_client.backend.forget_leased_beside(sid)
 
     def _renew_before_load_async(
         self, seq: Any, sid: str, start: int, end: int, *others: str
