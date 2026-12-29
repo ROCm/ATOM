@@ -446,7 +446,7 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 |--------|-------------|
 | `random` | Uniform random selection |
 | `round_robin` | Sequential rotation with atomic counters |
-| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, by what its engine will copy in from the device pools of its share group (ATOM's `umbp_pool`) at `--kv-share-weight` per token (0 by default: share groups are not counted until the flag is set), and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
+| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, by what its engine will copy in from the device pools of its share group (ATOM's `umbp_pool`) at `--kv-share-weight` per token (0 by default: share groups are not counted until the flag is set), and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media or a vLLM `cache_salt`, imbalanced load and workers without indexed events stay on the tree; a request a vLLM engine reads no cached block for (prompt logprobs) goes by load |
 | `power_of_two` | Chooses the lighter of two randomly sampled workers, by the load the monitor samples from each worker: `num_tokens` from `/get_load` for SGLang, `/metrics` requests for ATOM, and `/metrics` requests with the KV cache usage as a tie-break for vLLM, per `url@rank`. A worker whose read fails falls back, with its pair, to the router's in-flight request counts. A sampled request count (ATOM, vLLM) is held to at least the router's own in-flight requests on that worker, so between two reads, or while an engine hangs and keeps reporting its last value, a worker cannot read lighter than what this router has outstanding on it; vLLM's KV usage stays the tie-break of a load held up this way, and SGLang's token count is compared as sampled. The bound is this router's alone: with several routers in front of one pool a sample counts every router's requests and the floor only this one's. A sample is not aged either: a worker that drained since its read keeps the higher sample until the next read |
 | `prefix_hash` | Consistent prefix hashing |
 | `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. With `--kv-storage-weight`, a token its engine will load from the Mooncake Store it reads counts as held at that weight (0 by default). See [agentic routing](docs/agentic_cost.md) |
@@ -561,10 +561,16 @@ that cache the prefix of one group, as DeepSeek-V4.1 at TP1: such an engine writ
 object a block, under one prefix. An engine with a Store TP, a TP-sharded model or
 several prefix-cacheable groups loads a block only when every one of its prefixes holds
 it, and a rule names one: the router would count blocks that engine does not load.
-A request with a `cache_salt` is hashed by the engine with more than its tokens, and is
-asked by its tokens' keys, which the engine does not hold for it. A request that asks for
-prompt logprobs (`prompt_logprobs`, or `echo` with `logprobs` or `top_logprobs`) is served
-without the store, and is counted like any other. A worker that reads several stores, the
+Two kinds of request to a vLLM backend (`--backend vllm`) are matched against neither the
+index nor the stores. One with a `cache_salt`: the engine hashes its first block with the
+salt and each later block with the hash before it, so no block of it has the key its
+tokens give. It is placed by the text tree, where its text follows a digest of its salt:
+the requests of one salt match one another and no others. One that asks for prompt
+logprobs (`prompt_logprobs`, a chat's `echo`, or a completion's `echo` with `logprobs`):
+the engine reads no cached block for it, on its device or from a store. It is credited
+nothing a worker holds, placed by load and charged its whole prompt. Both keep their
+tokens, which size them. The router reads these fields from a request as it is sent over
+HTTP; over gRPC it sends an engine none of them. A worker that reads several stores, the
 one it reports and those declared that name it, is counted what the first of them that
 adds to its device gives it, in the order they are declared, as vLLM's `MultiConnector`
 loads from the first of its connectors with a hit: declare an engine's stores in its

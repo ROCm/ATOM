@@ -6,6 +6,11 @@ use crate::protocols::{
     generate::GenerateRequest,
     validated::Normalizable,
 };
+use crate::{
+    core::placement::types::{Protocol, RequestDescriptor},
+    policies::PrefixCacheUse,
+};
+use http::HeaderMap;
 use serde::{Serialize, Serializer};
 use validator::Validate;
 
@@ -19,11 +24,33 @@ pub struct InferenceMetadata {
     pub return_logprob: bool,
     /// See [`ParsedInference::media_count`]; set by `ParsedInference` only.
     pub media_count: usize,
+    /// See [`ParsedInference::vllm_prefix_cache`]; set by ingress routing only, where the
+    /// backend is vLLM and a policy takes the request's text or tokens.
+    pub prefix_cache: PrefixCacheUse,
 }
 
 impl InferenceMetadata {
     pub fn carries_media(&self) -> bool {
         self.media_count > 0
+    }
+
+    /// What placement is told of the request, sent over HTTP with `headers`: its text
+    /// and `tokens`, as the policies take them, and what ingress read of it.
+    pub(crate) fn descriptor<'a>(
+        &'a self,
+        tokens: Option<&'a [u32]>,
+        headers: &'a HeaderMap,
+    ) -> RequestDescriptor<'a> {
+        RequestDescriptor {
+            model_id: self.model.as_deref(),
+            protocol: Some(Protocol::Http),
+            text: Some(&self.text),
+            tokens,
+            headers: Some(headers),
+            stream: self.stream,
+            media_count: self.media_count,
+            prefix_cache: self.prefix_cache,
+        }
     }
 
     /// Execution needs only protocol facts; routing text can be released after placement.
@@ -36,6 +63,7 @@ impl InferenceMetadata {
             stream: self.stream,
             return_logprob: self.return_logprob,
             media_count: self.media_count,
+            prefix_cache: self.prefix_cache,
         }
     }
 }
@@ -67,6 +95,7 @@ impl InferenceRequest for ChatCompletionRequest {
             stream: self.is_stream(),
             return_logprob: self.logprobs,
             media_count: 0,
+            prefix_cache: PrefixCacheUse::ByTokens,
         }
     }
 }
@@ -202,6 +231,20 @@ fn generate_media_count(generate: &GenerateRequest) -> usize {
         + usize::from(generate.input_embeds.is_some())
 }
 
+/// The fields of a chat's or a completion's body that
+/// [`ParsedInference::vllm_prefix_cache`] reads, null where the body leaves one out.
+#[derive(serde::Deserialize)]
+struct VllmCacheFields {
+    #[serde(default)]
+    cache_salt: serde_json::Value,
+    #[serde(default)]
+    prompt_logprobs: serde_json::Value,
+    #[serde(default)]
+    echo: serde_json::Value,
+    #[serde(default)]
+    logprobs: serde_json::Value,
+}
+
 /// A media part's kind and URL; `None` for text.
 fn media_url(part: &ContentPart) -> Option<(&'static str, &str)> {
     match part {
@@ -283,6 +326,25 @@ fn media_digest(kind: &str, url: &str) -> String {
     )
 }
 
+/// A request's `cache_salt` in front of its routing text: an engine shares no block
+/// between two salts, and the text tree then shares no prefix between them.
+fn salt_digest(salt: &str) -> String {
+    format!(
+        "\u{1}salt:{:016x}\u{1}",
+        xxhash_rust::xxh3::xxh3_64(salt.as_bytes())
+    )
+}
+
+/// What an engine's prefix cache is to a request whose `cache_salt` is `cache_salt`, and
+/// the salt's digest: salted where it is a string that is not empty, as the engine takes
+/// one.
+fn salted(cache_salt: &serde_json::Value) -> (PrefixCacheUse, Option<String>) {
+    match cache_salt.as_str().filter(|salt| !salt.is_empty()) {
+        Some(salt) => (PrefixCacheUse::Salted, Some(salt_digest(salt))),
+        None => (PrefixCacheUse::ByTokens, None),
+    }
+}
+
 impl InferenceRequest for CompletionRequest {
     fn metadata(&self) -> InferenceMetadata {
         self.metadata_with_text(true)
@@ -304,6 +366,7 @@ impl InferenceRequest for CompletionRequest {
             stream: self.is_stream(),
             return_logprob: self.logprobs.is_some(),
             media_count: 0,
+            prefix_cache: PrefixCacheUse::ByTokens,
         }
     }
 }
@@ -328,6 +391,7 @@ impl InferenceRequest for GenerateRequest {
             stream: self.is_stream(),
             return_logprob: self.return_logprob.unwrap_or(false),
             media_count: 0,
+            prefix_cache: PrefixCacheUse::ByTokens,
         }
     }
 }
@@ -515,6 +579,41 @@ impl ParsedInference {
         }
     }
 
+    /// What a vLLM engine's prefix cache is to the request, sent as `body`, and for a
+    /// request with a salt the digest that goes in front of its routing text
+    /// ([`salt_digest`]). The engine hashes the first block of a prompt with a
+    /// `cache_salt` with the salt and every later block with the hash before it, so no
+    /// block of it has the key its tokens give. It reads no cached block, on its device
+    /// or from a store, for a request that asks for prompt logprobs: with
+    /// `prompt_logprobs`; with a chat's `echo`, under which the chat's `top_logprobs` is
+    /// its prompt's too (0 where left out, and in `8a13616` where null; 0.31.0 keeps a
+    /// null, and such a chat is taken as unread for both); or with a completion's `echo`
+    /// and `logprobs`. `echo` is set unless false or null, as the engine reads it. A
+    /// request that is both is unread. The body is read as sent: the typed chat keeps
+    /// neither the salt nor `prompt_logprobs` nor `echo`. A body that repeats one of
+    /// these fields, which the typed request accepts, cannot be read of them and is
+    /// taken as unread. A message and a response take a salt too, and no prompt
+    /// logprobs; `/generate` is not vLLM's. vLLM `8a13616` and 0.31.0 (`db9527a`).
+    pub(crate) fn vllm_prefix_cache(&self, body: &[u8]) -> (PrefixCacheUse, Option<String>) {
+        let chat = match self {
+            Self::Chat(_) => true,
+            Self::Completion(_) => false,
+            Self::Messages(sent) | Self::Responses(sent) => return salted(&sent["cache_salt"]),
+            Self::Generate(_) => return (PrefixCacheUse::ByTokens, None),
+        };
+        let Ok(fields) = serde_json::from_slice::<VllmCacheFields>(body) else {
+            return (PrefixCacheUse::Unread, None);
+        };
+        let echo = !matches!(
+            fields.echo,
+            serde_json::Value::Null | serde_json::Value::Bool(false)
+        );
+        if !fields.prompt_logprobs.is_null() || (echo && (chat || !fields.logprobs.is_null())) {
+            return (PrefixCacheUse::Unread, None);
+        }
+        salted(&fields.cache_salt)
+    }
+
     /// Routing metadata with its text and, for a chat with media, its
     /// [`RoutingChat`], built once for both. `media_count` is this request's
     /// [`Self::media_count`], counted once by the caller. With `with_front`
@@ -630,6 +729,7 @@ impl ParsedInference {
                     stream: body["stream"].as_bool().unwrap_or(false),
                     return_logprob: false,
                     media_count: 0,
+                    prefix_cache: PrefixCacheUse::ByTokens,
                 }
             }
         };
@@ -882,5 +982,120 @@ mod tests {
                 .metadata_with_text(false);
             assert_eq!(metadata.media_count, count, "{body}");
         }
+    }
+
+    #[test]
+    fn what_vllms_prefix_cache_is_to_a_request_is_told_from_its_body() {
+        use PrefixCacheUse::{ByTokens, Salted, Unread};
+        let chat = |fields: &str| {
+            format!(r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}]{fields}}}"#)
+        };
+        let completion = |fields: &str| format!(r#"{{"model":"m","prompt":"hi"{fields}}}"#);
+        let (chats, completions) = ("/v1/chat/completions", "/v1/completions");
+        let told = |route: &str, body: &str| {
+            let parsed = ParsedInference::parse(route, body.as_bytes()).unwrap();
+            parsed.vllm_prefix_cache(body.as_bytes())
+        };
+        for (route, body, prefix_cache) in [
+            (chats, chat(""), ByTokens),
+            // A salt is a string that is not empty.
+            (chats, chat(r#","cache_salt":"tenant-a""#), Salted),
+            (chats, chat(r#","cache_salt":"""#), ByTokens),
+            (chats, chat(r#","cache_salt":null"#), ByTokens),
+            // Prompt logprobs are asked for with 0 of them too.
+            (chats, chat(r#","prompt_logprobs":0"#), Unread),
+            (chats, chat(r#","prompt_logprobs":null"#), ByTokens),
+            // A chat's `echo` takes its `top_logprobs`, 0 where left out or null; it is
+            // set by whatever is not false or null.
+            (chats, chat(r#","echo":true"#), Unread),
+            (chats, chat(r#","echo":true,"top_logprobs":null"#), Unread),
+            (chats, chat(r#","echo":1"#), Unread),
+            (chats, chat(r#","echo":null"#), ByTokens),
+            (
+                chats,
+                chat(r#","echo":false,"logprobs":true,"top_logprobs":5"#),
+                ByTokens,
+            ),
+            // A completion's takes its `logprobs`, null where left out.
+            (completions, completion(""), ByTokens),
+            (
+                completions,
+                completion(r#","cache_salt":"tenant-a""#),
+                Salted,
+            ),
+            (completions, completion(r#","prompt_logprobs":1"#), Unread),
+            (completions, completion(r#","echo":true"#), ByTokens),
+            (
+                completions,
+                completion(r#","echo":true,"logprobs":0"#),
+                Unread,
+            ),
+            (completions, completion(r#","logprobs":5"#), ByTokens),
+            // Unread, whatever its salt.
+            (
+                chats,
+                chat(r#","cache_salt":"tenant-a","prompt_logprobs":1"#),
+                Unread,
+            ),
+            // A field given twice: the typed request takes the body, the fields are not read.
+            (
+                chats,
+                chat(r#","cache_salt":"tenant-a","cache_salt":"tenant-b""#),
+                Unread,
+            ),
+            // A message and a response take a salt, and no prompt logprobs.
+            (
+                "/v1/messages",
+                r#"{"model":"m","messages":[],"cache_salt":"tenant-a","prompt_logprobs":1}"#
+                    .to_string(),
+                Salted,
+            ),
+            (
+                "/v1/responses",
+                r#"{"model":"m","input":"hi","cache_salt":"tenant-a"}"#.to_string(),
+                Salted,
+            ),
+            (
+                "/v1/responses",
+                r#"{"model":"m","input":"hi","echo":true}"#.to_string(),
+                ByTokens,
+            ),
+            // `/generate` is not vLLM's.
+            (
+                "/generate",
+                r#"{"text":"hi","cache_salt":"tenant-a","prompt_logprobs":1}"#.to_string(),
+                ByTokens,
+            ),
+        ] {
+            let (told, salt) = told(route, &body);
+            assert_eq!(told, prefix_cache, "{body}");
+            assert_eq!(salt.is_some(), prefix_cache == Salted, "{body}");
+        }
+        // A salt's digest is its own.
+        let digest = |salt: &str| told(chats, &chat(&format!(r#","cache_salt":"{salt}""#))).1;
+        assert_eq!(digest("tenant-a"), digest("tenant-a"));
+        assert_ne!(digest("tenant-a"), digest("tenant-b"));
+    }
+
+    /// What ingress read of a request reaches placement: its media, and what its
+    /// engine's prefix cache is to it.
+    #[test]
+    fn a_descriptor_tells_placement_what_ingress_read_of_the_request() {
+        let body = r#"{"model":"m","prompt":"hi","stream":true}"#;
+        let parsed = ParsedInference::parse("/v1/completions", body.as_bytes()).unwrap();
+        let metadata = InferenceMetadata {
+            media_count: 2,
+            prefix_cache: PrefixCacheUse::Unread,
+            ..parsed.metadata()
+        };
+        let (tokens, headers) = ([1u32, 2, 3], HeaderMap::new());
+        let descriptor = metadata.descriptor(Some(&tokens[..]), &headers);
+        assert_eq!(descriptor.model_id, Some("m"));
+        assert_eq!(descriptor.protocol, Some(Protocol::Http));
+        assert_eq!(descriptor.text, Some("hi"));
+        assert_eq!(descriptor.tokens, Some(&tokens[..]));
+        assert!(descriptor.headers.is_some() && descriptor.stream);
+        assert_eq!(descriptor.media_count, 2);
+        assert_eq!(descriptor.prefix_cache, PrefixCacheUse::Unread);
     }
 }

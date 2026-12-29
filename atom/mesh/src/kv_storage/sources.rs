@@ -105,16 +105,13 @@ fn without_userinfo(admin: &str) -> String {
 
 /// Why the lookup cannot ask the admin service at `admin`, if it cannot. It asks
 /// `{admin}/batch_query_keys?keys=...` with no credentials: the URL is parsed whole, and
-/// one with a user or password, a query or a fragment is refused. The reason never
-/// repeats the URL.
+/// one with a user or password, a query or a fragment is refused. An http(s) URL that
+/// names no host does not parse. The reason never repeats the URL.
 fn check_admin(admin: &str) -> Result<(), &'static str> {
     if !(admin.starts_with("http://") || admin.starts_with("https://")) {
         return Err("must be an http(s) URL");
     }
     let url = url::Url::parse(admin).map_err(|_| "is not a URL")?;
-    if url.host_str().is_none_or(str::is_empty) {
-        return Err("must name a host");
-    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("must not carry a user or password: the lookup sends none");
     }
@@ -454,10 +451,11 @@ impl StorageSources {
             workers.iter().map(|&(_, device)| Some(device)).collect();
         let mut settled = vec![false; workers.len()];
         for ((read, readers), held) in reads.iter().zip(held) {
+            let keyed = read.keyed_tokens(tokens);
             for &i in readers {
                 let device = workers[i].1;
                 // An earlier store decided it, or this one cannot add to its device.
-                if settled[i] || read.cached(prompt, prompt, device) == device {
+                if settled[i] || !read.could_add(keyed, prompt, device) {
                     continue;
                 }
                 let answer = held.map(|held| read.cached(held, prompt, device));
@@ -1233,6 +1231,54 @@ mod tests {
             ("http://a@b@h", "http://***@h"),
         ] {
             assert_eq!(without_userinfo(admin), shown);
+        }
+    }
+
+    /// The bounds a declared store is held to: its id, its model, the admin services it
+    /// lists and its readers.
+    #[test]
+    fn a_declared_store_out_of_bounds_is_refused() {
+        let good = || declared("p-store", "m", &["*"]);
+        let admins = |num_admins: u16| {
+            let admin = |port: u16| format!("http://10.0.0.9:{}", 9003 + port);
+            StorageBackend::MooncakeAdmin((0..num_admins).map(admin).collect())
+        };
+        let readers = |num_readers: usize| -> Vec<String> {
+            let reader = |i: usize| format!("http://p{i}:8000");
+            (0..num_readers).map(reader).collect()
+        };
+        let with_id = |id: String| StorageSourceConfig { id, ..good() };
+        let with_model = |model: &str| StorageSourceConfig {
+            model: model.into(),
+            ..good()
+        };
+        let with_admins = |num_admins| StorageSourceConfig {
+            backend: admins(num_admins),
+            ..good()
+        };
+        let with_readers = |num_readers| StorageSourceConfig {
+            readers: readers(num_readers),
+            ..good()
+        };
+        for source in [with_id("p".repeat(64)), with_admins(64), with_readers(1024)] {
+            assert_eq!(source.check(), Ok(()), "{source:?}");
+        }
+        for (source, why) in [
+            (with_id(String::new()), "id must hold 1 to 64 bytes"),
+            (with_id("p".repeat(65)), "id must hold 1 to 64 bytes"),
+            (with_model(""), "model be set"),
+            (with_admins(0), "must list 1 to 64 http(s) URLs"),
+            (with_admins(65), "must list 1 to 64 http(s) URLs"),
+            (with_readers(0), "readers must list 1 to 1024"),
+            (with_readers(1025), "readers must list 1 to 1024"),
+        ] {
+            let refusal = source.check().unwrap_err();
+            assert!(refusal.contains(why), "{source:?}: {refusal}");
+            // The router does not read one it is told of all the same.
+            let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
+            sources.declare(&source);
+            sources.join("http://p1:8000", "m");
+            assert!(listed(&sources).is_empty(), "{source:?}");
         }
     }
 
