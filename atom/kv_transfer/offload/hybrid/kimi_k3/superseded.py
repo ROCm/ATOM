@@ -79,9 +79,7 @@ class DemoteSuperseded(StateRetention):
             # A failed load or a touch miss took a live image: an ancestor
             # demoted for the chain through it may be the fallback again.
             # (The cap trims a live image only once no demoted one is left.)
-            for x in (parent, self._parent.get(parent, -1)):
-                if x in self._demoted and not self._superseded(index, x):
-                    self._undemote(index, x)
+            self._recheck_lost_child(index, parent)
 
     def load_offered(self, index, h: int) -> None:
         # Its rewarm rides the same metadata as the load and is applied first,
@@ -129,22 +127,35 @@ class DemoteSuperseded(StateRetention):
 
     # -- internals ---------------------------------------------------------
     def _note_parent(self, index, h: int, parent: int) -> None:
-        self._unlink(h)
+        old = self._unlink(h)
         self._parent[h] = parent
         self._children.setdefault(parent, set()).add(h)
+        if old is not None and old != parent:
+            # Re-linked: the parent it left may have lost the child that made
+            # it superseded.
+            self._recheck_lost_child(index, old)
         if len(self._parent) > 2 * index.capacity + 1024:
             # Images whose store never landed; drop what is not indexed.
             for k in [k for k in self._parent if k not in index.hashes]:
                 self._unlink(k)
 
-    def _unlink(self, h: int) -> None:
+    def _unlink(self, h: int) -> int | None:
+        """Drop `h`'s parent link; the parent it had, if any."""
         parent = self._parent.pop(h, None)
         if parent is None:
-            return
+            return None
         children = self._children[parent]
         children.discard(h)
         if not children:
             del self._children[parent]
+        return parent
+
+    def _recheck_lost_child(self, index, parent: int) -> None:
+        """`parent` lost a child: it, and its own parent, may no longer be
+        superseded; rewarm each that was demoted and is not."""
+        for x in (parent, self._parent.get(parent, -1)):
+            if x in self._demoted and not self._superseded(index, x):
+                self._undemote(index, x)
 
     def _demote_around(self, index, h: int, *, itself: bool) -> None:
         """`h` entered the tier, or was linked to its parent: demote what that
@@ -154,11 +165,13 @@ class DemoteSuperseded(StateRetention):
         for x in (self._parent.get(parent, -1), parent, h if itself else -1):
             # The refusals before the scan: a shared prefix has one child per
             # request that resumed from it, and every turn would scan them.
-            # Childless (or -1): never superseded.
+            # Childless (or -1): never superseded. `is_loading`, O(loads in
+            # flight), only for an image the scan found superseded.
             if (
                 x in self._children
                 and self._demotable(index, x)
                 and self._superseded(index, x)
+                and not index.is_loading(x)
             ):
                 self._queue_demote(index, x)
 
@@ -171,23 +184,13 @@ class DemoteSuperseded(StateRetention):
             for c in children.get(x, ())
         )
 
-    def demote(self, index, h: int) -> bool:
-        """Queue `h` for the index to trim, and for the codecs to evict,
-        after the images demoted before it. Refused while `h` is not
-        indexed, already demoted, shared, or being loaded."""
-        if not self._demotable(index, h):
-            return False
-        self._queue_demote(index, h)
-        return True
-
     def _demotable(self, index, h: int) -> bool:
-        """None of `demote`'s refusals holds, each O(1) but `is_loading`,
-        which is O(loads in flight)."""
+        """The O(1) refusals: `h` is not indexed, already demoted, or shared.
+        (An image being loaded is refused too, after the scan.)"""
         return not (
             h not in index.hashes
             or h in self._demoted  # already demoted: once, until used again
             or self.is_shared(h, self._hbm_shared)
-            or index.is_loading(h)
         )
 
     def _queue_demote(self, index, h: int) -> None:

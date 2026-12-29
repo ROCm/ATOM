@@ -390,9 +390,12 @@ class TestWhatIsKept:
             ix.on_restore(h)
         policy = ix.retention
         never = lambda h: False
-        assert policy.is_shared(5, never) and not policy.demote(ix, 5)
+        assert policy.is_shared(5, never)
         assert not policy.is_shared(6, never)
         assert len(policy._uses) == 8 + len(ix.hashes)
+        _turns(ix, 50, 51)  # 5 -> 50 -> 51 would supersede 5
+        _release(ix, "r50", 5, 50)
+        assert 5 not in policy._demoted and policy.superseded_demoted == 0
 
 
 class TestFanOut:
@@ -447,8 +450,12 @@ class TestFanOut:
             def _demote_around(self, index, h, *, itself):
                 parent = self._parent.get(h, -1)
                 for x in (self._parent.get(parent, -1), parent, h if itself else -1):
-                    if self._superseded(index, x):
-                        self.demote(index, x)
+                    if (
+                        self._superseded(index, x)
+                        and self._demotable(index, x)
+                        and not index.is_loading(x)
+                    ):
+                        self._queue_demote(index, x)
 
         rng = random.Random(seed)
         ixs = [_index(cap=40), _index(cap=40)]
@@ -536,7 +543,9 @@ class TestUsedAgain:
         # A request's several images all demote the same one.
         ix = self.demoted()
         ix.retention.take_reorders()
-        assert not ix.retention.demote(ix, 11)
+        ix.note_stored(34)
+        _release(ix, "r34", 22, 34)  # 22 -> 34 supersedes 11 again
+        assert ix.retention.take_reorders() == ([], [])
         ix.on_restore(11)
         assert ix.retention.take_reorders() == ([], [11])
 
@@ -557,10 +566,24 @@ class TestUsedAgain:
 
     def test_a_demote_after_an_unsent_rewarm_replaces_it(self):
         ix = self.demoted()
-        ix.retention.take_reorders()
-        ix.retention._undemote(ix, 11)
-        assert ix.retention.demote(ix, 11)
         assert ix.retention.take_reorders() == ([11], [])
+        ix.forget(33)  # a failed load: 11 is the fallback, a rewarm queued
+        ix.note_stored(34)
+        _release(ix, "r34", 22, 34)  # 22 -> 34 supersedes 11 again
+        assert ix.retention.take_reorders() == ([11], [])
+
+    def test_a_re_link_re_checks_the_parent_it_leaves(self):
+        # 11 -> 22 -> 33 demotes 11. A request resumed from 9 reaches 22
+        # already stored: 22 moves to 9, which it supersedes; 11 has no child
+        # left. A failed load of 22 then leaves nothing demoted.
+        ix = self.demoted()
+        assert ix.retention.take_reorders() == ([11], [])
+        _release(ix, "r9", 9, 22)
+        assert ix.retention._demoted == {9}
+        assert ix.retention.take_reorders() == ([9], [11])
+        ix.forget(22)
+        assert not ix.retention._demoted
+        assert ix.retention.take_reorders() == ([], [9])
 
     def test_a_re_demote_goes_behind_the_demotes_sent_since(self):
         # Demotes 11, 40, 44 went out. A failed load forgets 33, which
