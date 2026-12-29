@@ -1148,7 +1148,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     def _complete_load(
         self, req: LMCacheReqMeta, *, succeeded: bool, refused: bool = False
     ) -> None:
-        """`refused`: the load failed before it touched the tier."""
+        """`refused`: turned away at dispatch, before it started: no row was free,
+        or its submit raised."""
         with self._lock:
             self._complete_load_locked(req, succeeded=succeeded, refused=refused)
 

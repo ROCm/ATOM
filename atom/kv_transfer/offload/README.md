@@ -2114,10 +2114,10 @@ Common diagnostics:
   `held_by` says what holds them (`loads`, `saves` or `loads+saves`). PAGE save
   can still succeed, but no sidecar commit occurs; load recomputes. Saves refused
   with `held_by=loads` need a second row. Increase `OFFLOAD_SLOT_STAGING_SLOTS`
-  only after accounting for `slot_bytes × staging_slots` HBM. `held_by=none` on
-  one line after another means that the rows are quarantined (`quarantined SLOT`
-  in the log): they do not come back, so restart the worker. A single one is a
-  row that was just given back, or a load that its executor refused.
+  only after accounting for `slot_bytes × staging_slots` HBM. `held_by=none`
+  names no holder. Look for `quarantined SLOT` in the log: a quarantined row does
+  not come back, so restart the worker. Without that line, the row was just given
+  back, or the load's executor refused the load (`failed to submit load`).
 - **`reason=stateful_nonzero_hbm_floor` in debug load-skip logs:** version 1
   intentionally skips a stateful LMCache load when allocation found a partial
   HBM prefix. This is a correctness guard, not a storage miss.
