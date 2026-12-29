@@ -1913,7 +1913,7 @@ def test_failed_write_done_waits_for_every_producer_rank():
     )
     sent = []
     conn = _make_connector(
-        _release_targets={"r1": ("stage0", "t1", 1)},
+        _release_targets={"r1": [("stage0", b"t1")]},
         _send_on_socket=lambda addr, parts, repeat=1: sent.append((addr, parts[0])),
     )
     conn._pending_recv_expected["r1"] = 2
@@ -1937,7 +1937,7 @@ def test_silent_producer_ranks_fail_the_receive_after_their_window():
     )
     sent = []
     conn = _make_connector(
-        _release_targets={"old": ("stage0", "t1", 1)},
+        _release_targets={"old": [("stage0", b"t1")]},
         _send_on_socket=lambda addr, parts, repeat=1: sent.append((addr, parts[0])),
         _landing=None,
     )
