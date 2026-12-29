@@ -24,7 +24,6 @@ from atom.kv_transfer.disaggregation.types import (
 from atom.model_engine.engine_core import (
     HELD_POLL_S,
     EngineCore,
-    connector_has_pending_work,
     publish_idle_state_work,
     yield_gil,
 )
@@ -394,9 +393,7 @@ class PPEngineCoreProc(EngineCore):
             return
         connector = getattr(self.scheduler, "kv_connector", None)
         if connector is None or not (
-            connector.is_offload
-            or getattr(connector, "is_producer", False)
-            or connector_has_pending_work(connector)
+            connector.is_offload or getattr(connector, "is_producer", False)
         ):
             return
         if dispatch_new:

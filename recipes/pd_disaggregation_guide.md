@@ -63,8 +63,9 @@ in the [metrics guide](../docs/metrics_guide.md#scheduler).
 ## Producer state transfer slots
 
 A producer of a KDA/GDN model (Kimi-K3, Qwen3-Next) holds a
-finished request's state slots until the decode takes its KV, which can fill
-P's state pool and block new prefills when D is full. Set the key in a MoRIIO
+finished request's state slots until the decode takes or releases its KV, or its
+connector's source timeout ends. That can fill P's state pool and block new
+prefills when D is full. Set the key in a MoRIIO
 producer's top-level `--kv-transfer-config`:
 
 | Option | Meaning |
