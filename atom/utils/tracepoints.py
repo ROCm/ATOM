@@ -34,8 +34,8 @@ Kinds (readers store the number: never renumber one). a, b:
                  or all of that prefix. Noted again when an admission is taken
                  back or the request preempted: the last one ran
   PP_BATCH       P head: batch seq, rows (before the metadata goes to the stages)
-  PP_STAGE_RECV  P stage k: batch seq, k
-  PP_STAGE_DONE  P stage k: batch seq (its forward RPC answered: the forward is
+  PP_STAGE_RECV  P stage k >= 1: batch seq, k
+  PP_STAGE_DONE  P stage k >= 1: batch seq (its forward RPC answered: the forward is
                  launched, its GPU work done only where the RPC waited for the
                  sampled ids)
   PD_SUBMIT      P stage / pd-send: transfer key, consumer TP rank << 32 | blocks
@@ -50,8 +50,7 @@ Kinds (readers store the number: never renumber one). a, b:
   PD_HANDOFF     P head: seq.id, transfer key (prefill done, handoff params built)
   D_RECV         D: transfer key, seq.id (blocks allocated for the receive; again
                  on a re-admission after preemption)
-  STATE_LOAD_*   worker: seq.id, -1 (a state tier load's codec returned; its GPU
-                 writes may still be queued)
+  STATE_LOAD_*   worker: seq.id, -1 (a state tier load's codec returned)
   LOAD_JOINT_*   worker: seq.id, load generation (the terminal of an offload load,
                  its KV and state legs together, leaves this rank)
   LOAD_ENGINE_*  EngineCore: seq.id, load generation (every rank reported, and the
