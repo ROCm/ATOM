@@ -6,77 +6,33 @@
 Each bridge's own pool, binding and geometry; SGLang, vLLM and AITER are stand-ins.
 """
 
-import importlib.abc
-import importlib.util
-import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
-from aiter_stub import atom_under_stubs
+from aiter_stub import atom_under_stubs, stubbed_external_modules
 
-RATIOS = {"target": [0, 4, 128, 4], "draft": [0]}
-SPEC_STEPS = 3
-RING = 128 + SPEC_STEPS
-LIVE = 0
-FRESH = 2
-# Its row number as a flat plane index is in another slot's ring than slot 0's.
-FRESH_PAST_ONE_RING = RING + 4
-NUM_SLOTS = FRESH_PAST_ONE_RING + 2
-FILL = 7
+COMPRESS_RATIOS = {"target": [0, 4, 128, 4], "draft": [0]}
+MAX_SPEC_STEPS = 3
+RING_SLOTS = 128 + MAX_SPEC_STEPS
+LIVE_SLOT = 0
+FRESH_SLOT = 2
+# Taken as a row of the flat window plane it is in another slot than LIVE_SLOT.
+FRESH_SLOT_PAST_ONE_RING = RING_SLOTS + 4
+NUM_SLOTS = FRESH_SLOT_PAST_ONE_RING + 2
+FILL_BYTE = 7
 # A compressor state may be carved from the filled bytes: what they read as.
-FILL_FP32 = torch.full((4,), FILL, dtype=torch.uint8).view(torch.float32).item()
-
-
-class _HostStandIns(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    """Serves any ``sglang`` or ``vllm`` module; a name imported from one is a
-    MagicMock, or an empty class where a bridge derives from it."""
-
-    ROOTS = ("sglang", "vllm")
-    BASES = (
-        "BaseSWAKVPool",
-        "AttentionBackend",
-        "AttentionLayerBase",
-        "AttentionMetadataBuilder",
-    )
-
-    def find_spec(self, fullname, path, target=None):
-        if fullname.partition(".")[0] not in self.ROOTS:
-            return None
-        return importlib.util.spec_from_loader(fullname, self, is_package=True)
-
-    def create_module(self, spec):
-        return None
-
-    def exec_module(self, module):
-        module.__file__ = f"<test stub for {module.__name__}>"
-        vars(module).update({name: type(name, (), {}) for name in self.BASES})
-        module.__getattr__ = lambda name: MagicMock(name=name)
+FILL_FP32 = torch.full((4,), FILL_BYTE, dtype=torch.uint8).view(torch.float32).item()
 
 
 @pytest.fixture(scope="module")
 def bridges():
-    before = set(sys.modules)
-    finder = _HostStandIns()
-    sys.meta_path.insert(0, finder)
-    try:
-        with atom_under_stubs() as load:
-            yield SimpleNamespace(
-                sglang=load("atom.plugin.sglang.deepseek_v4_bridge"),
-                vllm=load("atom.plugin.vllm.deepseek_v4_bridge"),
-                vllm_checkpoint=load("atom.plugin.vllm.deepseek_v4_state_checkpoint"),
-            )
-    finally:
-        sys.meta_path.remove(finder)
-        for name in set(sys.modules) - before:
-            if name.partition(".")[0] in finder.ROOTS:
-                del sys.modules[name]
-
-
-@pytest.fixture
-def bridge(bridges):
-    return bridges.sglang
+    with stubbed_external_modules(("sglang", "vllm")), atom_under_stubs() as load:
+        yield SimpleNamespace(
+            sglang=load("atom.plugin.sglang.deepseek_v4_bridge"),
+            vllm=load("atom.plugin.vllm.deepseek_v4_bridge"),
+            vllm_checkpoint=load("atom.plugin.vllm.deepseek_v4_state_checkpoint"),
+        )
 
 
 def _compressor():
@@ -85,15 +41,35 @@ def _compressor():
     )
 
 
-def _attn(ratio, layer_id=0):
+def _attn(compress_ratio, layer_id=0):
     indexer = SimpleNamespace(index_topk=512, compressor=_compressor())
     return SimpleNamespace(
         layer_id=layer_id,
-        compress_ratio=ratio,
+        compress_ratio=compress_ratio,
         swa_window=None,
-        compressor=_compressor() if ratio else None,
-        indexer=indexer if ratio == 4 else None,
+        compressor=_compressor() if compress_ratio else None,
+        indexer=indexer if compress_ratio == 4 else None,
     )
+
+
+def _compressor_states(attns):
+    """Every compressor's ``kv_state``, and every ``score_state``."""
+    compressors = [attn.compressor for attn in attns if attn.compressor is not None]
+    compressors += [attn.indexer.compressor for attn in attns if attn.indexer]
+    return (
+        [compressor.kv_state for compressor in compressors],
+        [compressor.score_state for compressor in compressors],
+    )
+
+
+def _check_compressor_states(attns, fresh_slot):
+    """``fresh_slot`` is reset in every state and no other; then filled again."""
+    kv_states, score_states = _compressor_states(attns)
+    for states, reset_value in ((kv_states, 0.0), (score_states, float("-inf"))):
+        for state in states:
+            assert (state[fresh_slot] == reset_value).all()
+            state[fresh_slot] = FILL_FP32
+            assert (state == FILL_FP32).all()
 
 
 @pytest.fixture(params=["target", "draft"])
@@ -102,12 +78,15 @@ def role(request):
 
 
 @pytest.fixture(params=["bf16", "fp8"])
-def bound(request, role, bridge, monkeypatch):
+def sglang_bound(request, role, bridges, monkeypatch):
     """The role's model bound to its pool, every byte of KV and state in use."""
-    monkeypatch.setattr(bridge, "_get_gfx_name", lambda: "gfx950")
-    monkeypatch.setattr(bridge, "_resolve_sglang_spec_steps", lambda: SPEC_STEPS)
-    ratios = RATIOS[role]
-    pool = bridge.ATOMDeepSeekV4ProxyKVPool(
+    sglang_bridge = bridges.sglang
+    monkeypatch.setattr(sglang_bridge, "_get_gfx_name", lambda: "gfx950")
+    monkeypatch.setattr(
+        sglang_bridge, "_resolve_sglang_spec_steps", lambda: MAX_SPEC_STEPS
+    )
+    compress_ratios = COMPRESS_RATIOS[role]
+    pool = sglang_bridge.ATOMDeepSeekV4ProxyKVPool(
         max_num_reqs=NUM_SLOTS,
         num_req_slots=NUM_SLOTS,
         swa_size=256,
@@ -121,136 +100,135 @@ def bound(request, role, bridge, monkeypatch):
         qk_nope_head_dim=448,
         qk_rope_head_dim=64,
         indexer_head_dim=128,
-        layer_num=len(ratios),
-        compression_ratios=ratios,
+        layer_num=len(compress_ratios),
+        compression_ratios=compress_ratios,
         device="cpu",
     )
     assert pool.use_fp8_kv == (request.param == "fp8")
-    assert pool.views["swa"][0].shape[:2] == (NUM_SLOTS, RING)
-    blocks = [SimpleNamespace(attn=_attn(ratio)) for ratio in ratios]
+    assert pool.views["swa"][0].shape[:2] == (NUM_SLOTS, RING_SLOTS)
+    attns = [_attn(compress_ratio) for compress_ratio in compress_ratios]
+    blocks = [SimpleNamespace(attn=attn) for attn in attns]
     model = SimpleNamespace(
         args=SimpleNamespace(index_topk=512),
         model=SimpleNamespace(**{"layers" if role == "target" else "mtp": blocks}),
     )
-    assert bridge.bind_deepseek_v4_proxy_cache_views(model, pool)
-    pool.raw_arena.fill_(FILL)
-    for state in _states(model):
+    assert sglang_bridge.bind_deepseek_v4_proxy_cache_views(model, pool)
+    pool.raw_arena.fill_(FILL_BYTE)
+    kv_states, score_states = _compressor_states(attns)
+    for state in kv_states + score_states:
         state.fill_(FILL_FP32)
-    return model, pool
+    return model, attns, pool
 
 
-def _states(*models):
-    """Every compressor's ``kv_state``, then every ``score_state``."""
-    inners = [model.model for model in models]
-    attns = [b.attn for i in inners for b in getattr(i, "layers", None) or i.mtp]
-    compressors = [a.compressor for a in attns if a.compressor is not None]
-    compressors += [a.indexer.compressor for a in attns if a.indexer is not None]
-    return [c.kv_state for c in compressors] + [c.score_state for c in compressors]
-
-
-def _check_states(states, fresh):
-    """Slot ``fresh`` reset in every state and no other; then filled again."""
-    kv, score = states[: len(states) // 2], states[len(states) // 2 :]
-    for state, value in [(t, 0.0) for t in kv] + [(t, float("-inf")) for t in score]:
-        assert (state[fresh] == value).all()
-        state[fresh] = FILL_FP32
-        assert (state == FILL_FP32).all()
-
-
-def _rings(pool, slot):
+def _sglang_windows(pool, slot):
     """The slot's window in every layer and plane, as the pool carved it."""
-    planes = pool.views["swa"] + [p for p in pool.views["swa_rope"] if p is not None]
+    planes = pool.views["swa"] + [
+        plane for plane in pool.views["swa_rope"] if plane is not None
+    ]
     assert len(planes) == len(pool.stage_ratios) * (1 + pool.use_fp8_kv)
     return [plane[slot].view(torch.uint8) for plane in planes]
 
 
-@pytest.mark.parametrize("fresh", [FRESH, FRESH_PAST_ONE_RING])
-def test_a_fresh_sglang_slot_is_cleared_and_no_other_byte_changes(bridge, bound, fresh):
-    model, pool = bound
-    bridge.reset_deepseek_v4_state_slots(model, {fresh})
+@pytest.mark.parametrize("fresh_slot", [FRESH_SLOT, FRESH_SLOT_PAST_ONE_RING])
+def test_a_fresh_sglang_slot_is_cleared_and_no_other_byte_changes(
+    bridges, sglang_bound, fresh_slot
+):
+    model, attns, pool = sglang_bound
+    bridges.sglang.reset_deepseek_v4_state_slots(model, {fresh_slot})
 
-    for ring in _rings(pool, LIVE):
-        assert (ring == FILL).all(), "the reset wrote into a live request's window"
-    for ring in _rings(pool, fresh):
-        assert not ring.any(), "the fresh request's window was not cleared"
-        ring.fill_(FILL)
-    assert (pool.raw_arena == FILL).all()
+    for window in _sglang_windows(pool, LIVE_SLOT):
+        assert (window == FILL_BYTE).all(), "wrote into a live request's window"
+    for window in _sglang_windows(pool, fresh_slot):
+        assert not window.any(), "the fresh request's window was not cleared"
+        window.fill_(FILL_BYTE)
+    assert (pool.raw_arena == FILL_BYTE).all()
+    _check_compressor_states(attns, fresh_slot)
 
-    _check_states(_states(model), fresh)
 
-
-@pytest.fixture(params=[0, 4], ids=["dense-draft", "csa-draft"])
+@pytest.fixture(params=[None, 0, 4], ids=["no-draft", "dense-draft", "csa-draft"])
 def vllm_bound(request, bridges, monkeypatch):
-    """A target and the MTP draft sharing its slots, FP8, every byte in use. The
+    """A target, and an MTP draft sharing its slots, FP8, every byte in use. The
     released draft layer is dense; a CSA one has compressor state too."""
-    B = bridges.vllm
-    monkeypatch.setattr(B, "_v4_kv_fp8", lambda _config: True)
+    vllm_bridge = bridges.vllm
+    monkeypatch.setattr(vllm_bridge, "_v4_kv_fp8", lambda _config: True)
     # Pinned host and device staging of the decode metadata.
-    monkeypatch.setattr(B, "_ensure_v4_decode_bufs", lambda *a, **k: None)
-    ratios = [0, 4, 128, 4, request.param]
+    monkeypatch.setattr(vllm_bridge, "_ensure_v4_decode_bufs", lambda *a, **k: None)
+    has_draft = request.param is not None
+    compress_ratios = [0, 4, 128, 4] + ([request.param] if has_draft else [])
     dims = {"head_dim": 512, "index_head_dim": 128, "index_topk": 512}
     hf_config = SimpleNamespace(
-        compress_ratios=ratios, qk_rope_head_dim=64, sliding_window=128, **dims
+        compress_ratios=compress_ratios,
+        qk_rope_head_dim=64,
+        sliding_window=128,
+        **dims,
     )
-    target_name, draft_name = B.ATOM_DEEPSEEK_V4_PROXY_LAYER_NAME, "draft"
-    proxies = {
-        target_name: B.AtomDeepseekV4ProxyAttention(target_name),
-        draft_name: B.AtomDeepseekV4ProxyAttention(draft_name, target_name),
-    }
-    config = SimpleNamespace(
+    target_name = vllm_bridge.ATOM_DEEPSEEK_V4_PROXY_LAYER_NAME
+    proxies = {target_name: vllm_bridge.AtomDeepseekV4ProxyAttention(target_name)}
+    if has_draft:
+        proxies["draft"] = vllm_bridge.AtomDeepseekV4ProxyAttention(
+            "draft", target_name
+        )
+    vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=hf_config, max_model_len=4096),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         cache_config=SimpleNamespace(enable_prefix_caching=False),
-        speculative_config=SimpleNamespace(num_speculative_tokens=SPEC_STEPS),
+        speculative_config=SimpleNamespace(num_speculative_tokens=MAX_SPEC_STEPS),
         compilation_config=SimpleNamespace(static_forward_context=proxies),
     )
-    args = SimpleNamespace(compress_ratios=ratios, window_size=128, **dims)
-    attns = [_attn(ratio, layer_id) for layer_id, ratio in enumerate(ratios)]
+    args = SimpleNamespace(compress_ratios=compress_ratios, window_size=128, **dims)
+    attns = [_attn(ratio, layer_id) for layer_id, ratio in enumerate(compress_ratios)]
     blocks = [SimpleNamespace(attn=attn) for attn in attns]
-    target = SimpleNamespace(args=args, model=SimpleNamespace(layers=blocks[:-1]))
-    draft = SimpleNamespace(args=args, model=SimpleNamespace(mtp=blocks[-1:]))
+    num_target_layers = len(blocks) - has_draft
+    target, draft = (
+        SimpleNamespace(args=args, model=SimpleNamespace(**layers))
+        for layers in (
+            {"layers": blocks[:num_target_layers]},
+            {"mtp": blocks[num_target_layers:]},
+        )
+    )
 
     # vLLM's view of the pool covers the blocks; the slots lie after them.
-    sizing = bridges.vllm_checkpoint.v4_state_checkpoint_sizing(config)
+    sizing = bridges.vllm_checkpoint.v4_state_checkpoint_sizing(vllm_config)
     num_blocks = 3
-    pages = -(-sizing.carve_bytes(num_blocks) // sizing.page_bytes)
-    raw = torch.empty(pages * sizing.page_bytes, dtype=torch.uint8)
-    for proxy in proxies.values():
-        proxy.kv_cache = raw[: num_blocks * sizing.page_bytes].view(num_blocks, -1)
-    for model, name in ((target, target_name), (draft, draft_name)):
-        assert B.bind_deepseek_v4_proxy_cache_views(model, config, name)
-    raw.fill_(FILL)
-    return B, target, draft, raw
+    num_pages = -(-sizing.carve_bytes(num_blocks) // sizing.page_bytes)
+    pool_bytes = torch.empty(num_pages * sizing.page_bytes, dtype=torch.uint8)
+    kv_cache = pool_bytes[: num_blocks * sizing.page_bytes].view(num_blocks, -1)
+    # The target binds first, then the draft into its slots.
+    for (layer_name, proxy), model in zip(proxies.items(), (target, draft)):
+        proxy.kv_cache = kv_cache
+        assert vllm_bridge.bind_deepseek_v4_proxy_cache_views(
+            model, vllm_config, layer_name
+        )
+    pool_bytes.fill_(FILL_BYTE)
+    return target, attns, pool_bytes
 
 
-def _vllm_windows(attn, geometry, slot):
-    """The slot's window rows of the attention's layer, one index per plane."""
-    rows = [geometry.window_index(attn.layer_id, slot, p) for p in range(RING)]
-    planes = (attn.swa_plane, attn.swa_plane_rope)
-    return [(plane.view(torch.uint8), rows) for plane in planes]
-
-
-def test_a_fresh_vllm_slot_is_cleared_in_the_target_and_its_draft(vllm_bound):
-    B, target, draft, raw = vllm_bound
+def test_a_fresh_vllm_slot_is_cleared_in_the_target_and_its_draft(bridges, vllm_bound):
+    target, attns, pool_bytes = vllm_bound
     geometry = target._atom_v4_geometry
-    fresh = geometry.physical_slot(1)
-    B.reset_deepseek_v4_state_slots(target, {fresh})
+    fresh_slot = geometry.physical_slot(1)
+    bridges.vllm.reset_deepseek_v4_state_slots(target, {fresh_slot})
 
-    for block in target.model.layers + draft.model.mtp:
-        for plane, rows in _vllm_windows(block.attn, geometry, fresh):
-            assert not plane[rows].any(), f"layer {block.attn.layer_id} not cleared"
-            plane[rows] = FILL
-    _check_states(_states(target, draft), fresh)
+    for attn in attns:
+        row_idx = [
+            geometry.window_index(attn.layer_id, fresh_slot, ring_pos)
+            for ring_pos in range(RING_SLOTS)
+        ]
+        for plane in (attn.swa_plane, attn.swa_plane_rope):
+            plane_bytes = plane.view(torch.uint8)
+            assert not plane_bytes[row_idx].any(), f"layer {attn.layer_id} not cleared"
+            plane_bytes[row_idx] = FILL_BYTE
+    _check_compressor_states(attns, fresh_slot)
     # The states are carved from the same bytes, so this covers every other slot,
     # the blocks and the index cache.
-    assert (raw == FILL).all()
+    assert (pool_bytes == FILL_BYTE).all()
 
 
-def test_an_unbound_model_is_left_alone(bridge):
+def test_an_unbound_model_is_left_alone(bridges):
     """The first batch's metadata is built before the pool is bound."""
     attn = _attn(4)
     model = SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(attn=attn)]))
-    bridge.reset_deepseek_v4_state_slots(model, {0})
+    bridges.sglang.reset_deepseek_v4_state_slots(model, {0})
     assert not attn.compressor.score_state.any()
 
 

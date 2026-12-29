@@ -1101,6 +1101,8 @@ def bind_deepseek_v4_proxy_cache_views(
     geometry = views["geometry"]
     model._atom_v4_geometry = geometry
     model._atom_v4_is_target = is_target
+    # Attention modules of the MTP draft, once it binds into these slots.
+    model._atom_v4_slot_sharers = []
     model._atom_state_checkpoint_worker = None
     if is_target:
         _bind_deepseek_v4_state_checkpoint(model, vllm_config, sizing, views, proxy)
@@ -1377,19 +1379,18 @@ def _plan_deepseek_v4_state_checkpoint_ops(model, md, common_attn_metadata) -> N
 def reset_deepseek_v4_state_slots(model, slots) -> None:
     """Clear V4 per-request SWA + compressor state for specific state slots.
 
-    Chunk-aware analogue of `reset_deepseek_v4_state_caches`: rather than wiping
-    every slot whenever a batch happens to start at position 0, reset only the
-    slots the allocator just (re)assigned to a fresh request. This preserves a
-    long prompt's accumulated SWA window and compressor state across its prefill
-    chunks while still guaranteeing a brand-new request (or a slot left dirty by
-    a finished request or a profiling forward) starts from clean state.
+    ``slots`` are the ones the allocator just (re)assigned to a fresh request,
+    not every slot of the batch. This preserves a long prompt's accumulated SWA
+    window and compressor state across its prefill chunks while still
+    guaranteeing a brand-new request (or a slot left dirty by a finished request
+    or a profiling forward) starts from clean state.
     """
     if not slots:
         return
-    layers = getattr(getattr(model, "model", None), "layers", ())
+    layers = model.model.layers
     attns = [block.attn for block in layers]
     # Modules of another model (the MTP draft) bound into these same slots.
-    attns += getattr(model, "_atom_v4_slot_sharers", ())
+    attns += model._atom_v4_slot_sharers
     reset_state_slots(attns, slots)
 
 

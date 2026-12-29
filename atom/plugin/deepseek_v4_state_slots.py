@@ -22,7 +22,7 @@ def reset_state_slots(attns, slots) -> None:
     slots = np.array(sorted(slots), dtype=np.int64)
     # Every layer of one compress ratio has the same window, so its rows are
     # listed and uploaded once.
-    window_rows = {}
+    row_idx_by_window = {}
     slot_idx = None
     for attn in attns:
         window = attn.swa_window
@@ -31,20 +31,18 @@ def reset_state_slots(attns, slots) -> None:
         plane = attn.swa_plane
         if slot_idx is None:
             slot_idx = torch.from_numpy(slots).to(plane.device)
-        if window not in window_rows:
-            index = window.index(slots[:, None], np.arange(window.ring_slots))
-            window_rows[window] = torch.from_numpy(index.ravel()).to(plane.device)
-        rows = window_rows[window]
-        plane[rows] = 0
+        if window not in row_idx_by_window:
+            row_idx = window.index(slots[:, None], np.arange(window.ring_slots))
+            row_idx_by_window[window] = torch.from_numpy(row_idx.ravel()).to(
+                plane.device
+            )
+        row_idx = row_idx_by_window[window]
+        plane[row_idx] = 0
         if attn.swa_plane_rope is not None:
-            attn.swa_plane_rope[rows] = 0
-        for compressor in (
-            getattr(attn, "compressor", None),
-            getattr(getattr(attn, "indexer", None), "compressor", None),
-        ):
-            if compressor is None:
-                continue
-            if isinstance(getattr(compressor, "kv_state", None), torch.Tensor):
-                compressor.kv_state[slot_idx] = 0
-            if isinstance(getattr(compressor, "score_state", None), torch.Tensor):
-                compressor.score_state[slot_idx] = float("-inf")
+            attn.swa_plane_rope[row_idx] = 0
+        compressors = [] if attn.compressor is None else [attn.compressor]
+        if attn.indexer is not None:
+            compressors.append(attn.indexer.compressor)
+        for compressor in compressors:
+            compressor.kv_state[slot_idx] = 0
+            compressor.score_state[slot_idx] = float("-inf")

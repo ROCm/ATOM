@@ -2689,4 +2689,5 @@ def reset_deepseek_v4_state_slots(model, slots) -> None:
     """Clear SWA and compressor state for newly assigned fresh-prefill slots."""
     if not slots:
         return
-    reset_state_slots((b.attn for b in _iter_deepseek_v4_cache_blocks(model)), slots)
+    attns = [block.attn for block in _iter_deepseek_v4_cache_blocks(model)]
+    reset_state_slots(attns, slots)
