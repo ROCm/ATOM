@@ -71,8 +71,12 @@ def test_preempt_before_first_deferred_output_drops_all_placeholders():
 def test_preemptions_are_logged_the_first_ones_and_every_hundredth(caplog, monkeypatch):
     monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
     sched, seq = setup_request()
-    batch, active = sched.schedule()
-    sched.postprocess(list(active.values()), output(seq, [20, 21, 22]), batch=batch)
+    for tokens, rejected in (([20], 0), ([21, 22], 4)):
+        batch, active = sched.schedule()
+        sched.postprocess(
+            list(active.values()), output(seq, tokens, rejected), batch=batch
+        )
+    assert "Repairing" not in caplog.text  # nothing the engine does not produce
     with caplog.at_level(logging.WARNING, logger="atom"):
         preempt(sched, seq)
         assert seq.num_prompt_tokens == 4 and seq.num_tokens == 7

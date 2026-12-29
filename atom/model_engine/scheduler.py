@@ -8199,7 +8199,6 @@ class DecodeScheduler(Scheduler):
                         seq, self.mtp_k + 1, self.draft_lookahead
                     )
                 ):
-                    logger.warning("Cannot allocate")
                     if self.running:
                         self.preempt(self.running.pop())
                     else:
