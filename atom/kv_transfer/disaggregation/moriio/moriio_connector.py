@@ -67,7 +67,7 @@ from atom.utils import (
     zmq_socket_ctx,
 )
 from atom.utils.network import get_ip
-from atom.utils.selector import Family, attn_family
+from atom.utils.selector import attn_family
 
 if _MORIIO_AVAILABLE:
     from mori.io import (
@@ -709,9 +709,9 @@ class MoRIIOConnector(KVConnectorBase):
         records = [name for name in self._state_tensors if ".replay_" in name]
         if not records:
             return
-        family = attn_family(get_hf_text_config(self._config.hf_config))
-        if family is not Family.KIMI_MLA:
-            # GDN's records (under MTP) have had no P/D run on a GPU yet.
+        if not attn_family(get_hf_text_config(self._config.hf_config)).is_mla:
+            # GDN, whose records (under MTP) have had no P/D run on a GPU yet;
+            # KDA is the one linear attention beside MLA.
             raise NotImplementedError(
                 f"{len(records)} ReplaySSM record tensors (first {records[0]}): "
                 "MoRIIO moves them for a KDA model only; serve this one's P/D "
