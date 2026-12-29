@@ -5054,6 +5054,71 @@ def test_in_place_load_restores_padded_slots_without_staging(
     assert worker.get_finished().finished_loading == {request.load_operation}
 
 
+class FakeStridedPackCodec(FakeStridedCodec):
+    """Also packs padded Store slots in place."""
+
+    supports_strided_pack = True
+
+    def gpu_to_chunk_major_strided_buffer_prepared(
+        self, buf, owner, index, *, stream, items_per_chunk, chunk_stride_bytes
+    ):
+        assert stream is owner.stream
+        for chunk, blocks in enumerate(owner.groups[index]):
+            assert len(blocks) == items_per_chunk
+            start = chunk * chunk_stride_bytes
+            data = bytearray(b"".join(map(_strided_pattern, blocks)))
+            buf[start : start + len(data)].copy_(
+                torch.frombuffer(data, dtype=torch.uint8)
+            )
+        self.calls.append(("strided_pack", items_per_chunk, chunk_stride_bytes))
+
+
+def _strided_pattern(block: int) -> bytes:
+    return bytes((block * 13 + i) % 241 for i in range(FakeStridedCodec.block_bytes))
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_save_packs_padded_slots_in_place_when_asked(
+    cluster, make_in_place_worker, monkeypatch, on
+):
+    """The stored bytes are those of the staging copy it takes otherwise."""
+    if on:
+        monkeypatch.setenv("ATOM_STORE_STRIDED_PACK", "1")
+    else:
+        monkeypatch.delenv("ATOM_STORE_STRIDED_PACK", raising=False)
+    chunk_bytes = 2 * FakeStridedCodec.block_bytes  # 3072 in a 4096-byte slot
+    worker, gpu, codec, stream = make_in_place_worker(
+        save_slots=16, chunk_bytes=chunk_bytes, codec=FakeStridedPackCodec()
+    )
+    worker._chunk_bytes = chunk_bytes
+    staged = []
+
+    def stage(slots, starts, ends, *, block_ids, producer_event=None):
+        staged.append(list(starts))
+        for slot, start, end in zip(slots, starts, ends, strict=True):
+            blocks = block_ids[start // BLOCK : end // BLOCK]
+            data = bytearray(b"".join(map(_strided_pattern, blocks)))
+            slot.tensor.copy_(torch.frombuffer(data, dtype=torch.uint8))
+
+    monkeypatch.setattr(gpu, "batched_from_gpu", stage)
+    request = _save_req(44, 6 * CHUNK)
+    fence = object()
+    worker._do_save_req(request, producer_event=fence)
+
+    packs = [call for call in codec.calls if call[0] == "strided_pack"]
+    if on:
+        assert staged == [] and packs
+        assert set(packs) == {("strided_pack", 2, 4096)}
+        assert set(stream.waited) == {fence}
+    else:
+        assert staged and packs == []
+    for index in range(6):
+        assert cluster.objects[MASTER][_key(request.chunk_hashes, index)] == (
+            _strided_pattern(2 * index) + _strided_pattern(2 * index + 1)
+        )
+    assert worker.get_finished().finished_saving == {request.save_operation}
+
+
 def test_pool_hands_out_a_window_as_one_run(cluster):
     client = _client()
     pool = TransferSlotPool(

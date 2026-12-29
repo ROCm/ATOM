@@ -159,6 +159,8 @@ def _gather_region_items_kernel(
     tile_valid_bytes,
     output_buffer_offset,
     bytes_per_item,
+    chunk_stride,
+    ITEMS_PER_CHUNK: tl.constexpr,
     REVERSE: tl.constexpr,
     TILE: tl.constexpr,
 ):
@@ -183,7 +185,8 @@ def _gather_region_items_kernel(
     target = (
         output
         + output_buffer_offset
-        + item_pos.to(tl.int64) * bytes_per_item
+        + (item_pos.to(tl.int64) // ITEMS_PER_CHUNK) * chunk_stride
+        + (item_pos.to(tl.int64) % ITEMS_PER_CHUNK) * bytes_per_item
         + tl.load(tile_output_offset + tile_id).to(tl.int64)
         + lanes
     )
@@ -308,6 +311,8 @@ def _gather_region_items_unchecked(
     buffer_offset: int,
     stream: torch.cuda.Stream | None,
     prepared_item_ids: torch.Tensor | None = None,
+    items_per_chunk: int = 1,
+    chunk_stride_bytes: int | None = None,
 ) -> None:
     """Launch a gather whose plan, ids, buffer, offset, and stream are validated."""
 
@@ -334,6 +339,8 @@ def _gather_region_items_unchecked(
             plan.tile_valid_bytes,
             offset,
             plan.bytes_per_item,
+            (plan.bytes_per_item if chunk_stride_bytes is None else chunk_stride_bytes),
+            ITEMS_PER_CHUNK=items_per_chunk,
             REVERSE=plan.reverse,
             TILE=TILE_BYTES,
             num_warps=8,

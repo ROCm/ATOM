@@ -396,6 +396,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_KV_OFFLOAD_EXTRA_CONFIG", ""
     ),
     "ATOM_STORE_SAVE_BATCH_CHUNKS": lambda: _int_env("ATOM_STORE_SAVE_BATCH_CHUNKS", 0),
+    # Opt-in (default off). KV-store offload: a save into padded Store slots packs
+    # them in place where the codec can, not through the staging buffer.
+    "ATOM_STORE_STRIDED_PACK": lambda: _flag_env("ATOM_STORE_STRIDED_PACK"),
     # --- Data Parallelism ---
     "ATOM_DP_RANK": lambda: int(os.getenv("ATOM_DP_RANK", "0")),
     "ATOM_DP_RANK_LOCAL": lambda: int(os.getenv("ATOM_DP_RANK_LOCAL", "0")),

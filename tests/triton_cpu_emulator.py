@@ -44,6 +44,8 @@ _LAUNCH_OPTIONS = frozenset(
 )
 
 _program_id = [0, 0, 0]
+# Tensors whose raw addresses a kernel may turn into pointers (`addressable`).
+_addressable = []
 
 
 class Dtype:
@@ -101,6 +103,8 @@ class Tensor(torch.Tensor):
             return super().to(dtype.torch)
         if bitcast:
             raise TypeError("bitcast needs a tl dtype")
+        if isinstance(dtype, PointerType):
+            return Pointer.at(self, dtype.element_ty)
         return super().to(dtype, *args, **kwargs)
 
     @staticmethod
@@ -172,6 +176,17 @@ class Pointer:
         if element_ty.is_fp8():
             raw = raw.view(torch.uint8)
         return cls(raw, element_ty, tensor.storage_offset())
+
+    @classmethod
+    def at(cls, addresses, element_ty):
+        """A pointer from integer byte addresses into an `addressable` tensor."""
+        first = int(addresses.flatten()[0])
+        for tensor in _addressable:
+            raw = tensor.view(torch.uint8)
+            offsets = addresses - raw.data_ptr()
+            if 0 <= first - raw.data_ptr() < raw.numel():
+                return cls(raw, uint8, offsets).to(PointerType(element_ty))
+        raise IndexError(f"address {first:#x} is in no addressable tensor")
 
     @property
     def type(self):
@@ -430,6 +445,11 @@ class Kernel:
                 _program_id[:] = [0, 0, 0]
 
         return launch
+
+
+def addressable(monkeypatch, *tensors):
+    """Let kernels build pointers from the raw addresses of 1-D ``tensors``."""
+    monkeypatch.setitem(globals(), "_addressable", list(tensors))
 
 
 def emulate(monkeypatch, module, *kernels):

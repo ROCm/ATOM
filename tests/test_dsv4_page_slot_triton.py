@@ -13,6 +13,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+import triton_cpu_emulator as emu
 from aiter_stub import importable
 
 from atom.kv_transfer.disaggregation.types import KVTransferRegion
@@ -382,16 +383,14 @@ def test_triton_wrapper_only_enqueues_on_the_supplied_stream(
         "tile-valid-bytes",
         5,
         10,
+        10,  # the chunk stride: a runtime argument, so no new specialization
     )
     expected_kwargs = {
+        "ITEMS_PER_CHUNK": 1,
         "REVERSE": True,
         "TILE": triton_page_slot.TILE_BYTES,
         "num_warps": 8,
     }
-    if wrapper_name == "scatter_region_items":
-        # The chunk stride is a runtime argument, so no new specialization.
-        expected_args += (10,)
-        expected_kwargs.update(ITEMS_PER_CHUNK=1)
     assert kernel_args == expected_args
     assert kernel_kwargs == expected_kwargs
 
@@ -439,3 +438,83 @@ def test_region_plan_tiles_boundary_sized_units_without_gaps(
     assert plan.tile_output_offset.tolist() == expected_offsets
     assert plan.tile_valid_bytes.tolist() == expected_valid
     assert sum(expected_valid) == unit_bytes
+
+
+@pytest.mark.parametrize(
+    ("units", "items_per_chunk", "padding", "start"),
+    [
+        ([1024, 1024, 64], 2, 1536, 0),  # K/V/scale-like regions, padded slots
+        ([1023, 515, 33], 3, 7, 13),  # partial tiles, odd padding, odd start
+        ([2048, 1024], 1, 1024, 0),  # one block a chunk
+        ([584, 64, 128], 1, None, 1),  # no stride: items back to back
+    ],
+)
+def test_the_gather_packs_chunks_at_the_slot_stride(
+    monkeypatch, units, items_per_chunk, padding, start
+):
+    """The kernel sources, run on the CPU: each chunk lands at its slot, the bytes
+    between slots stay as they were, and the scatter reads the slots back."""
+    module = _triton_page_slot_cpu_contract()
+    emu.emulate(
+        monkeypatch,
+        module,
+        "_gather_region_items_kernel",
+        "_scatter_region_items_kernel",
+    )
+    monkeypatch.setattr(
+        module, "_static_device_i64", lambda values, _d: torch.tensor(tuple(values))
+    )
+    monkeypatch.setattr(
+        module,
+        "_static_device_i32",
+        lambda values, _d: torch.tensor(tuple(values), dtype=torch.int32),
+    )
+    num_blocks, chunks = 9, 3
+    rng = torch.Generator().manual_seed(11)
+
+    def noise(size):
+        return torch.randint(0, 256, (size,), dtype=torch.uint8, generator=rng)
+
+    regions = [noise(num_blocks * unit) for unit in units]
+    emu.addressable(monkeypatch, *regions)
+    plan = module.build_region_plan(
+        [
+            _region(region.data_ptr(), unit, num_blocks, reverse_indexed=False)
+            for region, unit in zip(regions, units)
+        ],
+        item_count=num_blocks,
+        device="cuda",
+        reverse=False,
+    )
+    ids = tuple(torch.randperm(num_blocks, generator=rng).tolist())
+    ids = ids[: chunks * items_per_chunk]
+    chunk_bytes = items_per_chunk * sum(units)
+    stride = chunk_bytes + (padding or 0)
+    slots = noise(start + (chunks - 1) * stride + chunk_bytes)
+    expected = slots.clone()
+    for position, block in enumerate(ids):
+        at = start + (position // items_per_chunk) * stride
+        at += (position % items_per_chunk) * sum(units)
+        for region, unit in zip(regions, units):
+            expected[at : at + unit] = region[block * unit : (block + 1) * unit]
+            at += unit
+    copy = {
+        "buffer_offset": start,
+        "stream": None,
+        "prepared_item_ids": torch.tensor(ids),
+        "items_per_chunk": items_per_chunk,
+        "chunk_stride_bytes": None if padding is None else stride,
+    }
+
+    module._gather_region_items_unchecked(plan, ids, slots, **copy)
+    assert torch.equal(slots, expected)
+
+    before = [region.clone() for region in regions]
+    for region in regions:
+        region.zero_()
+    module._scatter_region_items_unchecked(plan, ids, slots, **copy)
+    for region, unit, kept in zip(regions, units, before):
+        for block in range(num_blocks):
+            row = slice(block * unit, (block + 1) * unit)
+            want = kept[row] if block in ids else torch.zeros_like(kept[row])
+            assert torch.equal(region[row], want)

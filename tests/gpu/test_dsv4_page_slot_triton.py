@@ -226,3 +226,54 @@ def test_strided_restore_matches_the_staged_path_byte_for_byte_on_gpu(
     )
     assert any(not torch.equal(a, b) for a, b in zip(staged, tensors))
     assert all(torch.equal(a, b) for a, b in zip(strided, staged))
+
+
+@pytest.mark.parametrize(
+    ("units", "items_per_chunk", "padding"),
+    [
+        ([1024, 1024, 64], 2, 1536),  # K/V/scale-like regions, padded slots
+        ([1023, 515, 33], 3, 7),  # partial tiles, odd padding
+        ([2048, 1024], 1, 1024),  # one block a chunk
+    ],
+)
+def test_strided_pack_matches_the_staged_path_byte_for_byte_on_gpu(
+    units, items_per_chunk, padding
+):
+    device = torch.device("cuda", torch.cuda.current_device())
+    num_blocks, chunks = 64, 5
+    generator = torch.Generator().manual_seed(11)
+
+    def noise(size):
+        return torch.randint(
+            0, 256, (size,), dtype=torch.uint8, generator=generator
+        ).to(device)
+
+    regions = [noise(num_blocks * unit) for unit in units]
+    codec = DSV4PageSlotCodec(
+        [_gpu_region(t, u, reverse_indexed=False) for t, u in zip(regions, units)],
+        [],
+        num_blocks=num_blocks,
+        num_slots=0,
+        device=device,
+    )
+    chunk_bytes = items_per_chunk * sum(units)
+    stride = chunk_bytes + padding
+    ids = torch.randperm(num_blocks, generator=generator)[: chunks * items_per_chunk]
+    group = [chunk.tolist() for chunk in ids.split(items_per_chunk)]
+    stream = torch.cuda.Stream(device=device)
+    owner = codec.prepare_block_id_groups([group], device=device, stream=stream)
+    packed = torch.empty(chunks * chunk_bytes, dtype=torch.uint8, device=device)
+    codec.gpu_to_chunk_major_device_buffer_prepared(packed, owner, 0, stream=stream)
+    slots = noise(chunks * stride)
+    expected = slots.clone().view(chunks, stride)
+    codec.gpu_to_chunk_major_strided_buffer_prepared(
+        slots,
+        owner,
+        0,
+        stream=stream,
+        items_per_chunk=items_per_chunk,
+        chunk_stride_bytes=stride,
+    )
+    stream.synchronize()
+    expected[:, :chunk_bytes] = packed.view(chunks, chunk_bytes)
+    assert torch.equal(slots.view(chunks, stride), expected)

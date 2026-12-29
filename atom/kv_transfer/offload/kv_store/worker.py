@@ -313,6 +313,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._stats_lock = threading.Lock()
         # Whether one-run windows are copied in place; see `register_kv_caches`.
         self._in_place = False
+        # Whether a save packs a run of padded slots in place.
+        self._strided_pack = envs.ATOM_STORE_STRIDED_PACK
         # Per copy thread: the stream its in-place packs and unpacks run on.
         self._in_place_tls = threading.local()
         self._next_stats_log_at = 0.0
@@ -614,8 +616,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # stream handshake per group, each a GIL round trip against the
         # forward thread. A codec with ``supports_strided_restore`` (the
         # DSV4/M3 PAGE codec) also restores a run of padded slots in place;
-        # saves into padded slots still stage. The fused kernel exists only on
-        # the GPU.
+        # saves into padded slots still stage, unless ATOM_STORE_STRIDED_PACK
+        # packs them in place too. The fused kernel exists only on the GPU.
         self._in_place = (
             not pool.PINNED_HOST and self._codec.has_fused_chunk_major_staging
         )
@@ -939,6 +941,16 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         break
                     continue
                 run = pool.contiguous_view(slots) if self._in_place else None
+                chunk_stride_bytes = None
+                if (
+                    run is None
+                    and self._in_place
+                    and self._strided_pack
+                    and self._codec.supports_strided_pack
+                ):
+                    run = pool.strided_view(slots)
+                    if run is not None:
+                        chunk_stride_bytes = pool.slot_stride
                 t_pack0 = time.perf_counter()
                 try:
                     if run is not None:
@@ -948,6 +960,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                             req.block_ids,
                             pack=True,
                             producer_event=producer_event,
+                            chunk_stride_bytes=chunk_stride_bytes,
                         )
                     else:
                         with gpu_connector.track_save_source(req.save_operation):
@@ -1481,7 +1494,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     ) -> None:
         """Pack ``window``'s KV blocks into ``run``, or unpack it into them.
         With ``chunk_stride_bytes``, ``run`` holds padded Store slots and is
-        unpacked in place; each slot's padding is skipped, not read.
+        packed or unpacked in place; each slot's padding is skipped.
 
         Returns once the copy is done. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
@@ -1508,7 +1521,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             [groups], device=codec.device, stream=stream
         )
         if chunk_stride_bytes is not None:
-            codec.chunk_major_strided_buffer_to_gpu_prepared(
+            copy = (
+                codec.gpu_to_chunk_major_strided_buffer_prepared
+                if pack
+                else codec.chunk_major_strided_buffer_to_gpu_prepared
+            )
+            copy(
                 run,
                 owner,
                 0,
