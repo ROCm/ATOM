@@ -589,41 +589,71 @@ async def _client_stream(
     timing = get_stream_timing()
     it = gen.__aiter__()
     delivered = False
-    while True:
-        # The first wait is the queue, not silence: every generator awaits the
-        # collector before its opening frame.
-        with FrameWait(request_id, armed=delivered):
-            try:
-                chunk = await it.__anext__()
-            except StopAsyncIteration:
-                return
-        delivered = True
-        # Parse each complete local frame once for both logging and TTFT.
-        # After first output (or a terminal event), logging alone needs parsing.
-        if timing is not None or _request_logger is not None:
-            for data in iter_sse_data(chunk):
-                if data == "[DONE]":
-                    timing = None
-                    _log_request_event("stream_done", request_id, None)
-                else:
-                    try:
-                        payload = json.loads(data)
-                    except ValueError:
-                        # Diagnostics must not swallow malformed output.
-                        _log_request_event("stream_chunk_unparsed", request_id, data)
-                        continue
-                    _log_request_event("stream_chunk", request_id, payload)
-                    if timing is not None:
-                        if isinstance(payload, dict) and (
-                            "error" in payload or payload.get("type") == "error"
-                        ):
-                            timing = None
-                        elif has_generated_output(payload):
-                            timing.first_output(streaming=True)
-                            timing = None
-                if timing is None and _request_logger is None:
-                    break
-        yield chunk
+    try:
+        while True:
+            # The first wait is the queue, not silence: every generator awaits the
+            # collector before its opening frame.
+            with FrameWait(request_id, armed=delivered):
+                try:
+                    chunk = await it.__anext__()
+                except StopAsyncIteration:
+                    return
+            delivered = True
+            # Parse each complete local frame once for both logging and TTFT.
+            # After first output (or a terminal event), logging alone needs parsing.
+            if timing is not None or _request_logger is not None:
+                for data in iter_sse_data(chunk):
+                    if data == "[DONE]":
+                        timing = None
+                        _log_request_event("stream_done", request_id, None)
+                    else:
+                        try:
+                            payload = json.loads(data)
+                        except ValueError:
+                            # Diagnostics must not swallow malformed output.
+                            _log_request_event(
+                                "stream_chunk_unparsed", request_id, data
+                            )
+                            continue
+                        _log_request_event("stream_chunk", request_id, payload)
+                        if timing is not None:
+                            if isinstance(payload, dict) and (
+                                "error" in payload or payload.get("type") == "error"
+                            ):
+                                timing = None
+                            elif has_generated_output(payload):
+                                timing.first_output(streaming=True)
+                                timing = None
+                    if timing is None and _request_logger is None:
+                        break
+            yield chunk
+    finally:
+        # A client that left: the source's own `finally` aborts the request.
+        await gen.aclose()
+
+
+class _ClientStreamingResponse(StreamingResponse):
+    """A response over `_client_stream` that closes it when the response ends.
+
+    Starlette cancels the response when the client leaves. While a frame is being
+    sent, the generator is not running but suspended at its `yield`, so the
+    cancel does not reach it, and nothing closes it: the request would run on
+    in the engine until a garbage collection finds the generator.
+
+    A client that left while its request was being set up is seen before the
+    stream is first read. A generator that never started has no `finally` to
+    run, so the request is ended here (`_end_unread_stream`)."""
+
+    def __init__(self, content, request_id: str, **kwargs) -> None:
+        super().__init__(content, **kwargs)
+        self.request_id = request_id
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.body_iterator.aclose()
+            _end_unread_stream(self.request_id)
 
 
 # ============================================================================
@@ -2023,6 +2053,17 @@ def cleanup_request(request_id: str) -> None:
     _request_start_times.pop(request_id, None)
 
 
+def _end_unread_stream(request_id: str) -> None:
+    """Abort a request whose stream ended without its generator ever running;
+    nothing to do for one that did, whose own ``finally`` was here first."""
+    if request_id not in _stream_loops:
+        return
+    for seq_id, owner in list(_seq_id_to_request_id.items()):
+        if owner == request_id:
+            cleanup_stream(seq_id, aborted=True)
+    cleanup_request(request_id)
+
+
 class _ClientDisconnected(Exception):
     """Raised when a non-streaming client hangs up mid-generation."""
 
@@ -2989,8 +3030,9 @@ async def _chat_completions(
                 gen = validate_chat_stream(
                     gen, schema, strict_schemas, declared_tool_names(request.tools)
                 )
-            return StreamingResponse(
+            return _ClientStreamingResponse(
                 _client_stream(gen, request_id),
+                request_id,
                 media_type="text/event-stream",
             )
 
@@ -3400,8 +3442,9 @@ async def _completions(
                     include_usage=include_usage,
                     usage_on_finish=usage_on_finish,
                 )
-            return StreamingResponse(
+            return _ClientStreamingResponse(
                 _client_stream(gen, request_id),
+                request_id,
                 media_type="text/event-stream",
             )
 
@@ -3780,8 +3823,9 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     cleanup_stream(seq_id, aborted=aborted)
                     cleanup_request(request_id)
 
-            return StreamingResponse(
+            return _ClientStreamingResponse(
                 _client_stream(generate_anthropic_stream(), request_id),
+                request_id,
                 media_type="text/event-stream",
                 headers={
                     "anthropic-version": "2023-06-01",
@@ -4167,8 +4211,9 @@ async def responses_create(raw_request: Request):
                     cleanup_stream(seq_id, aborted=aborted)
                     cleanup_request(request_id)
 
-            return StreamingResponse(
+            return _ClientStreamingResponse(
                 _client_stream(generate_responses_stream(), request_id),
+                request_id,
                 media_type="text/event-stream",
                 headers={"x-request-id": request_id},
             )

@@ -253,8 +253,10 @@ class TestTheEndpointUsesIt:
         p_to_router = inspect.getsource(api_server._nonstream_response)
         assert p_to_router.count("StreamingResponse(") == 1
         src = src.replace(p_to_router, "")
+        src = src.replace("class _ClientStreamingResponse(StreamingResponse):", "")
         total = src.count("StreamingResponse(")
-        wrapped = len(re.findall(r"StreamingResponse\(\s*_client_stream\(", src))
+        # The response that closes the generator when the client leaves.
+        wrapped = len(re.findall(r"_ClientStreamingResponse\(\s*_client_stream\(", src))
         assert total == 4, f"the endpoint count changed ({total}); check this test"
         assert wrapped == total, (
             f"{total - wrapped} of {total} StreamingResponse calls are served "
