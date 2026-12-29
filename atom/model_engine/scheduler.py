@@ -1087,14 +1087,14 @@ def _log_preemption(seq: Sequence, total: int, num_waiting: int) -> None:
     """Say that a request gave its KV back; the first 16, then every 100th.
 
     No other log line names it. On a P/D decode engine the context is then
-    prefilled again on the decode side, less what the prefix cache still holds.
+    prefilled again on the decode side, less what the prefix cache still holds
+    or an offload tier loads.
     """
     if total > 16 and total % 100:
         return
     logger.warning(
-        "Preempted request %s: what the prefix cache does not hold of its %d "
-        "tokens is recomputed when it is scheduled again (preemption %d, "
-        "%d waiting)",
+        "Preempted request %s: the KV blocks of its %d tokens were given back "
+        "(preemption %d, %d waiting)",
         seq.id,
         seq.num_tokens,
         total,
