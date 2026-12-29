@@ -1,268 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798564590170,
+  "lastUpdate": 1798568067825,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Hexiang Wang",
-            "username": "whx-sjtu",
-            "email": "56632993+whx-sjtu@users.noreply.github.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "82bfd21ccaf21c752c9bc422a321688c92acf4a4",
-          "message": "Reuse native sparse DCP decode plans across layers (#3622)\n\nCloses https://github.com/wuhuikx/LLM-Booster/issues/692.\n\n## Why\n\nUnder DCP, every indexer-owner layer of a sparse MLA decode replans its\nattention work, though only each row's rank-owned key range changes.\nDeepSeek-V3.2 at TP8/DCP8 ran 682 builds per rank per step.\n\n## What changed\n\n- One whole-row template per decode or sparse-verify step; each layer\npatches its key ranges into it (`patch_work_kv_ranges`) instead of\nrebuilding.\n- Only on gfx950 at 96 or 128 gathered heads, BF16 from 32 rows and FP8\nfrom 16, up to 256 (`sparse_dcp_decode_template_min_rows`). Other\ngeometries rebuild as on main.\n- The row window reads the width a CUDA graph captured, so a replay with\nfewer real tokens keeps the captured plan kind.\n- An unpadded drafter with fewer rows than the template rebuilds into a\nfallback set the builder preallocates.\n\n## Testing\n\nPer-layer GPU time on one MI355X, µs, indexer-owner layer:\n\n| heads, dtype, rows | rebuild | patch | split attn | whole-row attn |\nmain | PR |\n|---|---:|---:|---:|---:|---:|---:|\n| 96, BF16, 32 | 11.19 | 2.23 | 31.57 | 28.68 | 42.43 | 30.34 |\n| 96, BF16, 128 | 35.06 | 2.33 | 38.17 | 32.30 | 74.00 | 34.65 |\n| 128, BF16, 32 | 11.13 | 2.34 | 31.92 | 27.63 | 43.01 | 29.35 |\n| 128, BF16, 128 | 34.81 | 2.23 | 40.46 | 32.92 | 75.92 | 35.17 |\n\n682 builds become 70 plus 612 range patches. Shared IndexShare layers\nlose 3.8 to 5.5 µs at 16 BF16 rows, hence the BF16 floor of 32 ([full\ntable](https://github.com/ROCm/ATOM/pull/3622#issuecomment-7339725240)).\n\nOn gfx950 the GPU tests check BF16 against FP32, FP8 against main's\nrebuild (bit-identical at 32 and 128 rows), and FP8 with up to 256 keys\na row against FP32 up to 256 rows.\n\n## Accuracy\n\n- Kimi-K3.1-Pro TP8/DCP8, FP8 KV: GSM8K 0.9719 against main's 0.975,\nsame node, within stderr\n([run](https://github.com/ROCm/ATOM/pull/3622#issuecomment-7449294002)).\n- Kimi-K3.1-Pro TP8/DCP8 and Kimi-K3.1-Pro DSpark (BF16 KV) accuracy CI\njobs pass.\n- DeepSeek-V3.2 TP8/DCP8, MTP7, BF16: GSM8K 1262/1319; its 128-row\nverify steps take the template.\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-12-08T11:51:49Z",
-          "url": "https://github.com/ROCm/ATOM/commit/82bfd21ccaf21c752c9bc422a321688c92acf4a4"
-        },
-        "date": 1796745360815,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=16 throughput (tok/s)",
-            "value": 348.69,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=16 Total Tput (tok/s)",
-            "value": 701.09,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=16 TTFT (ms)",
-            "value": 494.53,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=16 TPOT (ms)",
-            "value": 43.46,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=16 _gpu_count",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=16 _tp",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=32 throughput (tok/s)",
-            "value": 618.86,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=32 Total Tput (tok/s)",
-            "value": 1235.77,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=32 TTFT (ms)",
-            "value": 547.31,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=32 TPOT (ms)",
-            "value": 47.77,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=32 _gpu_count",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=32 _tp",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=4 throughput (tok/s)",
-            "value": 97.84,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=4 Total Tput (tok/s)",
-            "value": 196.64,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=4 TTFT (ms)",
-            "value": 448.06,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=4 TPOT (ms)",
-            "value": 39.3,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=4 _gpu_count",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=4 _tp",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=64 throughput (tok/s)",
-            "value": 1101.22,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=64 Total Tput (tok/s)",
-            "value": 2202.93,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=64 TTFT (ms)",
-            "value": 626.61,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=64 TPOT (ms)",
-            "value": 54.68,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=64 _gpu_count",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=64 _tp",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=8 throughput (tok/s)",
-            "value": 176.93,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=8 Total Tput (tok/s)",
-            "value": 352.56,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=8 TTFT (ms)",
-            "value": 462.53,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=8 TPOT (ms)",
-            "value": 42.84,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=8 _gpu_count",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 1024/1024 c=8 _tp",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=32 throughput (tok/s)",
-            "value": 582.4,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=32 Total Tput (tok/s)",
-            "value": 5208.01,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=32 TTFT (ms)",
-            "value": 1132.99,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=32 TPOT (ms)",
-            "value": 51.06,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=32 _gpu_count",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=32 _tp",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=64 throughput (tok/s)",
-            "value": 939.29,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=64 Total Tput (tok/s)",
-            "value": 8466.6,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=64 TTFT (ms)",
-            "value": 1678.84,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=64 TPOT (ms)",
-            "value": 63.4,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48088879951 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:3806664b2c3d8ddac745f7c36b4022eff249412437b205047be40f11db8db6ab"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=64 _gpu_count",
-            "value": 8,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro-MTP3 8192/1024 c=64 _tp",
-            "value": 8,
-            "unit": ""
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -210846,6 +210586,64 @@ window.BENCHMARK_DATA = {
             "value": 0.8901,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52560247796 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612291136 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1713 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Wang, Yiting",
+            "username": "yitingw1",
+            "email": "yitiwang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "5928246255309815a3147d17dab34a8a26a24664",
+          "message": "fix(dwdp): keep the expert pulls on their own SDMA engines and queues on ROCm 10.3 (#4906)\n\n## 1. Motivation\n\nOn ROCm 10.3 a DWDP prefill forward on four engines takes 2.7 s however few tokens it holds: the expert pulls from the peers share SDMA engines and hardware queues, and run one after another. Two defaults of DWDP's model runners fix it: the SDMA engine choice, by HIP version, and the number of hardware queues, by the number of engines.\n\n**Cold 32K prefill (MiniMax-M3.1-Flash, MI355X), tok/s per GPU:**\n- **DWDP4: 24,030 → 30,492 (+27%)**, TTFT p50 5.46 → 4.27 s\n- **DWDP8: 16,384 → 29,446 (+80%)**, TTFT p50 7.98 → 4.45 s\n\n## 2. Cause\n\n**SDMA engines.** #4430 starts the model runners with `HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`, so ROCr recommends no engine for a pair of GPUs and HIP picks one.\n\n1. ROCm 7.2.4 does that once per stream and keeps it: three peers, three streams, three engines.\n2. Since ROCm/rocm-systems#2559 HIP picks again for **every** GPU-to-GPU copy: the lowest engine no stream holds, where the copying stream's own counts as held, so a stream moves at every copy.\n3. DWDP copies four tensors per peer and layer: large, small, large, small, since each weight comes with its scale. Each large one finds the same engine free, so the large tensors of all the peers queue on it.\n\nHIP's log shows it: at `0` every large tensor of all three peers went to `0x4`, and only the small ones to other engines (engine mask × copies, one GPU, two forwards of the pulls alone, 116 layer pulls × 4 tensors per peer):\n\n| | from peer 1 | from peer 2 | from peer 3 |\n|---|---|---|---|\n| `0` | **`0x4` × 232**, `0x8` × 232 | **`0x4` × 232**, `0x10` × 232 | **`0x4` × 232**, `0x20` × 232 |\n| `1` | one engine × 464 | another engine × 464 | a third engine × 464 |\n\n**Hardware queues.** HIP spreads a process's streams over `GPU_MAX_HW_QUEUES` queues, four by default, and a queue runs in order. DWDP pulls on one high-priority stream per peer. ROCm 10.3 treats every stream as normal priority (`DEBUG_HIP_IGNORE_STREAM_PRIORITY`), so the pull streams and the forward's share the four: with eight engines, pulls wait behind other peers' pulls; with four, the queues are just enough for the forward and its pulls, and work on any other stream waits for the forward to end.\n\n## 3. What changes\n\n| Default in DWDP's model runners | before | after |\n|---|---|---|\n| `HSA_ENABLE_SDMA_RECOMMENDED_ENG` | `0` | `1`; `0` where torch ships with HIP 7.2 (ROCm 7.2.4) or older |\n| `GPU_MAX_HW_QUEUES` | unset (HIP takes 4) | `--data-parallel-size` + 1, at least 4: 5 for `-dp 4`, 9 for `-dp 8` |\n\n- **Both live in DWDP's module** (`fused_moe/dwdp.py`, `dwdp_worker_env`), and the model runners' spawn adds them only under `--enable-dwdp`; the env every GPU worker shares no longer carries a DWDP setting.\n- **A value the launcher sets wins** for both. DWDP warns at startup when it costs something: an engine choice other than the default (before: anything but `0`), or fewer hardware queues than `--data-parallel-size` + 1.\n- **Why a rule and not `1` everywhere:** on ROCm 7.2.4, `1` made two of the four GPUs in one group pull at about 60% of the speed of `0` (§5). That is why #4430 chose `0`.\n- **The HIP version is `torch.version.hip`**, read without opening the GPU: #2559 is in the HIP runtime (clr) that torch ships with. It is in every ROCm 10 release branch (HIP 7.15 and later) and in 7.14, and in none of 7.0, 7.1 and 7.2. Two previews, 7.11 and 7.12, have the change but call themselves HIP 7.2; they keep `0`, as today.\n- **Nothing outside DWDP changes.** Both are set only for DWDP's model runners, and the expert pulls are their only GPU-to-GPU copies: `--enable-dwdp` refuses PP, EPLB and the weight-sync runner. `ATOM_GRAPH_SIDE_STREAMS`, whose default follows `GPU_MAX_HW_QUEUES`, is about CUDA graphs, which DWDP does not record.\n\n## 4. Test plan\n\n- Unit tests: `python -m pytest tests/test_dwdp.py tests/test_worker_spawn_env.py`\n- Pulls alone: the script at the end, once with `HSA_ENABLE_SDMA_RECOMMENDED_ENG=0` and once with `1`, as `python sdma_pull.py 2`, `python sdma_pull.py 4` and `python sdma_pull.py 8`. It copies as DWDP does (same tensors, streams, slots and events), without ATOM.\n- Cold prefill: the server below, with `HSA_ENABLE_SDMA_RECOMMENDED_ENG` set to `0` and to `1`, and once more at `1` with `GPU_MAX_HW_QUEUES=5`, all set by hand on main; then this PR with neither set; 16 random 32,768-token prompts in flight, one output token, 60 s warm-up, 180 s measured. DWDP8 the same with `--data-parallel-size 8` and 32 prompts in flight, this PR with neither set and with the values from before (`0` and four queues).\n\n```bash\nATOM_DWDP_AGGREGATED=1 ATOM_DWDP_STATS=1 ATOM_MONO_ENABLE=0 HSA_ENABLE_IPC_MODE_LEGACY=1 \\\nATOM_FORCE_ATTN_TRITON=1 AITER_QUICK_REDUCE_QUANTIZATION=INT4 ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4=1 \\\npython -m atom.entrypoints.openai_server --model amd/MiniMax-M3.1-Flash-Quark-MXFP4 --trust-remote-code \\\n  --tensor-parallel-size 1 --data-parallel-size 4 --enable-dwdp --enforce-eager \\\n  --max-model-len 139264 --max-num-seqs 16 --max-num-batched-tokens 65536 --block-size 128 \\\n  --gpu-memory-utilization 0.95 --no-enable_prefix_caching --kv_cache_dtype fp8 --index-cache-dtype fp8 \\\n  --online_quant_config '{\"global_quant_config\": \"ptpc_fp8\", \"exclude_layer\": [\"lm_head\", \"model.embed_tokens\", \"vision_tower\", \"multi_modal_projector\", \"patch_merge_mlp\", \"*block_sparse_moe\"]}'\n```\n\n## 5. Test result\n\nUnit tests cover the engine default by HIP version, the queue default by `--data-parallel-size`, explicit values of both, and the two warnings.\n\n**Cold prefill**, MiniMax-M3.1-Flash on MI355X, DWDP4, ROCm 10.3.0rc0 (HIP 7.18), 16 random 32K-token prompts in flight. The first three rows are main with the values set by hand; the last is this PR with neither set.\n\n| | `HSA_ENABLE_SDMA_RECOMMENDED_ENG` | `GPU_MAX_HW_QUEUES` | tok/s per GPU | TTFT p50 | wait for experts per forward |\n|---|---|---|---:|---:|---:|\n| main (before) | `0` | unset | 24,030 | 5.46 s | 590 ms |\n| main | `1` | unset | 30,948 | 4.21 s | 1 ms |\n| main | `1` | 5 | 30,948 | 4.21 s | 1 ms |\n| **this PR, its own defaults** | not set; the model runners got `1` | not set; the model runners got `5` | **30,492** | **4.27 s** | 1 ms |\n\n**Cold prefill**, the same with DWDP8 and 32 prompts in flight, this PR in both rows:\n\n| | `HSA_ENABLE_SDMA_RECOMMENDED_ENG` | `GPU_MAX_HW_QUEUES` | tok/s per GPU | TTFT p50 |\n|---|---|---|---:|---:|\n| the values from before | `0` | 4 | 16,384 | 7.98 s |\n| **this PR's defaults** | not set; the model runners got `1` | not set; the model runners got `9` | **29,446** | **4.45 s** |\n\nThe wait for experts reads about 2 ms per forward in both rows, so it does not show this gain. It is timed between two events on the forward's stream, and with eight engines on four queues that stream probably shares its queue with a pull, so that the first event waits as well. The throughput fits the pulls alone below: a forward took about 4.0 s instead of 2.2 s.\n\n**Where a forward's time goes**, main's DWDP runtime as a P/D prefill of MiniMax-M3.1-Flash, DWDP4, 64K-token batches, ROCm 10.3.0rc0, mean ms of forwards timed with events on the compute stream:\n\n| | `0` | `1` |\n|---|---:|---:|\n| Waiting for experts | 821 | 1 |\n| Expert passes | 590 | 542 |\n| Copy of the own slice | 18 | 19 |\n| The rest between the first and the last MoE layer | 1,144 | 1,147 |\n| Whole forward | 2,711 | 1,849 |\n\nOver all forwards of that kind the p50 went from 2,716 to 1,870 ms, and to 1,869 ms with five queues. With 2-3K-token batches the forward still took 2.64 s (p50) at `0`, against 1.22 s at `1`. The same code on a ROCm 7.2.4 image, at `0`, took 1.88 s for a 64K-token batch, so the slowdown comes with the image, not with ATOM.\n\nWith four queues, a small kernel on any other stream of that server waited for the forward to end every time; with five, never.\n\n**Pulls alone**, s per forward on each GPU, no compute, four queues, script below:\n\n| | GPUs 0-3 | GPUs 4-7 | all eight |\n|---|---|---|---|\n| ROCm 7.2.4, **`0`** (kept) | 1.10 / 1.02 / 1.04 / 1.09 | 1.09 / 1.03 / 1.03 / 1.09 | 0.98 - 1.31 |\n| ROCm 7.2.4, `1` | 1.22 / 0.90 / **1.80 / 1.79** | 0.94 / 0.90 / 0.95 / 0.90 | 1.01 - 1.16 |\n| ROCm 10.3.0rc0, `0` (before) | **2.64 / 2.64 / 2.64 / 2.64** | **2.64 / 2.64 / 2.64 / 2.64** | **3.08** each |\n| ROCm 10.3.0rc0, **`1`** (after) | 1.22 / 0.90 / 0.90 / 0.90 | 0.90 / 0.90 / 0.90 / 1.22 | 0.96 - 1.16 |\n\nWith two GPUs each has only one peer, so nothing shares an engine and the setting makes no difference: 1.79 - 1.80 s per forward at `0` and at `1`, on both images (GPUs 0 and 1).\n\n**Eight GPUs and the queues**, ROCm 10.3.0rc0 at `1`, the same copies in a longer benchmark that adds compute and a small kernel on other streams:\n\n| `GPU_MAX_HW_QUEUES` | s per forward, no compute | s per forward, 20 ms of compute per layer | small kernels that waited for the forward |\n|---:|---:|---:|---:|\n| 4 (HIP's default) | 0.96 - 1.21 | 1.68 - 1.85 | 100% |\n| 5 | 1.11 - 1.23 | 1.74 - 1.97 | 96% |\n| 8 | 0.61 - 0.62 | 1.28 - 1.35 | 100% |\n| **9** | **0.62** | **1.28 - 1.34** | **0%** |\n\nOn ROCm 7.2.4 (at `0`) the queue default does no harm: with five queues instead of four, four engines took the same time, with and without compute, and nine took the pulls of eight engines from 0.98 - 1.31 s to 0.75 - 0.82 s.\n\n## 6. Known limitations\n\n- **One of the four GPUs pulls slower on ROCm 10.3 also with `1`**: 1.22 s against 0.90 s in the script, 135 against 182 GB/s in the server, although its three pulls use three different engines. It shows on both groups of four. The cause is not known. At 64K-token batches it is hidden behind the compute.\n\n<details>\n<summary><code>sdma_pull.py</code>: the pulls of DWDP without ATOM (4 GPUs by default, about 15 s)</summary>\n\n```python\n\"\"\"DWDP's expert pulls without ATOM: seconds per forward (57 layers of MiniMax-M3.1-Flash, no compute) on each GPU.\nusage: sdma_pull.py [GPUS]     (4 by default)\"\"\"\nimport sys\nimport time\n\nimport torch\nimport torch.multiprocessing as mp\nfrom torch.multiprocessing.reductions import reduce_tensor\n\nN, LAYERS = int(sys.argv[1]) if len(sys.argv) > 1 else 4, 57\nEXPERTS = 128 // N  # per GPU\nSIZES = (18_874_368, 1_179_648, 9_437_184, 589_824)  # bytes per expert: w13, its scale, w2, its scale\n\n\ndef worker(rank, boxes, bar, out):\n    dev = torch.device(\"cuda\", rank)\n    torch.cuda.set_device(dev)\n    own = [torch.full((EXPERTS * b,), rank + 1, dtype=torch.uint8, device=dev) for b in SIZES]\n    torch.cuda.synchronize()\n    order = [(rank + k) % N for k in range(1, N)]\n    for p in order:\n        boxes[p].put((rank, [reduce_tensor(t) for t in own]))\n    peers = {}\n    for _ in order:\n        p, handles = boxes[rank].get(timeout=60)\n        # Opened on this GPU, so this GPU's stream runs the copy (argument 7 is the storage's device).\n        peers[p] = [fn(*args[:6], rank, *args[7:]) for fn, args in handles]\n    slots = [[torch.empty(N * EXPERTS * b, dtype=torch.uint8, device=dev) for b in SIZES] for _ in range(2)]\n    streams = {p: torch.cuda.Stream(device=dev, priority=-1) for p in order}\n    used = [torch.cuda.Event() for _ in range(2)]\n    ready = [{p: torch.cuda.Event() for p in order} for _ in range(2)]\n    main = torch.cuda.current_stream()\n    for step in range(4):\n        bar.wait(60)\n        t = time.time()\n        for i in range(LAYERS):  # the host queues the whole forward at once\n            s = i % 2\n            for p in range(N):\n                if p != rank:\n                    streams[p].wait_event(used[s])\n                    with torch.cuda.stream(streams[p]):\n                        for dst, src, b in zip(slots[s], peers[p], SIZES):\n                            dst.narrow(0, p * EXPERTS * b, EXPERTS * b).copy_(src, non_blocking=True)\n                    ready[s][p].record(streams[p])\n            for p in order:\n                main.wait_event(ready[s][p])\n            used[s].record(main)\n        main.synchronize()\n        dt = time.time() - t\n    assert all(int(slots[0][0][p * EXPERTS * SIZES[0]]) == p + 1 for p in order)\n    out.put((rank, dt))\n    bar.wait(60)\n\n\nif __name__ == \"__main__\":\n    mp.set_start_method(\"spawn\")\n    boxes, bar, out = [mp.Queue() for _ in range(N)], mp.Barrier(N), mp.Queue()\n    procs = [mp.Process(target=worker, args=(r, boxes, bar, out)) for r in range(N)]\n    for p in procs:\n        p.start()\n    print(\"s per forward:\", \" / \".join(f\"{dt:.2f}\" for _, dt in sorted(out.get(timeout=120) for _ in procs)))\n    for p in procs:\n        p.join()\n```\n\n</details>",
+          "timestamp": "2026-12-29T15:23:13Z",
+          "url": "https://github.com/ROCm/ATOM/commit/5928246255309815a3147d17dab34a8a26a24664"
+        },
+        "date": 1798568066285,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-SGLang::MI308 DeepSeek-V4-Flash accuracy (GSM8K)",
+            "value": 0.9553,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52559308074 | Threshold: 0.94 | BaselineModel: sgl-project/DeepSeek-V4-Flash-FP8 | BaselineNote: MI308 SGLang DeepSeek-V4-Flash uses the FP8 weight checkpoint with a BF16 KV cache because AITER DSV4 FP8 KV decode kernels are unavailable on gfx942; refresh baseline after nightly measurements land. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261228 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.9545 | fewshot: 5 | Model: /models/sgl-project/DeepSeek-V4-Flash-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-FP8 TP1 accuracy (GSM8K)",
+            "value": 0.8127,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52559308074 | Threshold: 0.76 | BaselineModel: Qwen/Qwen3.5-35B-A3B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261228 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.793 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-35B-A3B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-PTPC-FP8 TP1 accuracy (GSM8K)",
+            "value": 0.8188,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52559308074 | Threshold: 0.76 | BaselineModel: amd/Qwen3.5-35B-A3B-PTPC-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261228 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.8052 | fewshot: 3 | Model: /models/amd/Qwen3.5-35B-A3B-PTPC-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP4 accuracy (GSM8K)",
+            "value": 0.8704,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52559308074 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261228 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.859 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP8 accuracy (GSM8K)",
+            "value": 0.8734,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52559308074 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261228 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.8575 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.8-Flash-Next-FP8 TP2 accuracy (GSM8K)",
+            "value": 0.9757,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52559308074 | Threshold: 0.96 | Baseline: 0.9757 | BaselineModel: Qwen/Qwen3.8-Flash-Next-FP8 | BaselineNote: MI308 SGLang-ATOM Qwen3.8-Flash-Next TP2+EP on gfx942 192 GiB. Same 5-shot chat GSM8K bar as the MI355 Flash entry; BF16 KV and page-size 64 are required. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261228 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.9712 | fewshot: 5 | Model: /models/Qwen/Qwen3.8-Flash-Next-FP8"
           }
         ]
       }
