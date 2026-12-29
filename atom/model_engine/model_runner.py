@@ -1905,6 +1905,13 @@ class ModelRunner:
 
         num_scheduled_tokens = np.array([seq_len] * num_seqs, dtype=np.int32)
         total_tokens_num = int(num_scheduled_tokens.sum())
+        # A model may load its prefill kernels on every rank before the first
+        # collective (a HIP module first loaded mid-step while the peers wait in
+        # a GPU collective can deadlock the TP group).
+        model = getattr(self, "model", None)
+        warmup_kernels = getattr(model, "warmup_prefill_kernels", None)
+        if warmup_kernels is not None:
+            warmup_kernels(total_tokens_num)
 
         dummy_batch = ScheduledBatch(
             seqs=seqs,
