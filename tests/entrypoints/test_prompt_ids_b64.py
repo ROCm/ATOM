@@ -50,6 +50,17 @@ class TestDecode:
         assert isinstance(ids, array.array) and ids.typecode == "i"
         assert ids.tolist() == PROMPT_IDS
 
+    def test_canonical_prompt_skips_stdlib_decoder(self, monkeypatch):
+        text = encode(PROMPT_IDS)
+
+        def unexpected_fallback(*args, **kwargs):
+            pytest.fail("canonical prompt reached the stdlib decoder")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(base64, "b64decode", unexpected_fallback)
+            ids = decode_prompt_token_ids_b64(text)
+        assert ids.tolist() == PROMPT_IDS
+
     @pytest.mark.parametrize(
         "text",
         [
@@ -67,6 +78,30 @@ class TestDecode:
     def test_non_string_is_a_value_error(self):
         with pytest.raises(ValueError):
             decode_prompt_token_ids_b64([1, 2])
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "AAAAAA==",  # one ID, two padding characters
+            "AAAAAAAAAAA=",  # two IDs, one padding character
+            "AAAAAAAAAAAAAAAA=",  # surplus padding after a complete quartet
+            "AAAAAA=A",  # embedded padding
+            "AAAAAA==AAAA",  # trailing data
+            "AAAAAA==\n",
+            "_AAAAA==",
+            "AAAAAA\ud800=",
+        ],
+    )
+    def test_matches_strict_base64_and_its_errors(self, text):
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except ValueError as exc:
+            with pytest.raises(ValueError) as caught:
+                decode_prompt_token_ids_b64(text)
+            expected = f"{PROMPT_TOKEN_IDS_B64} is not valid base64: {exc}"
+            assert str(caught.value) == expected
+        else:
+            assert decode_prompt_token_ids_b64(text).tolist() == [0] * (len(raw) // 4)
 
 
 class TestRequestModel:
