@@ -790,6 +790,7 @@ class KimiK3StateScheduling(StateOffloadFace):
     def build_connector_meta(self) -> LMCacheOffloadMetadata:
         self._refresh_save_stall()
         meta = super().build_connector_meta()
+        self._take_state_loads_of_kv_legs(meta)
         # Drained, not copied: a second submission would write the same entry
         # into a group the first transfer is already filling.
         meta.state_loads = self._pending_state_loads
@@ -802,6 +803,19 @@ class KimiK3StateScheduling(StateOffloadFace):
         meta.state_touches = self._pending_state_touches
         self._pending_state_touches = []
         return meta
+
+    def _take_state_loads_of_kv_legs(self, meta) -> None:
+        """Queue the state load of every joint load whose KV leg `meta` carries.
+
+        The scheduler publishes a pass's state loads right before it builds, but
+        a drain that starts no new transfer builds without publishing. The
+        workers park a joint load only for legs of one metadata
+        (`_arm_joint_loads`): a KV leg sent alone would resume the request, and
+        its state load, sent later, would write a slot that is already running.
+        """
+        kv_legs = {req.req_id for req in meta.requests if req.load_spec is not None}
+        if kv_legs and self._block_manager is not None:
+            self.enqueue_state_loads(self._block_manager.take_state_loads_of(kv_legs))
 
     def _may_emit_save(self) -> bool:
         """Nothing new goes out while the backend is stalled, and never more
