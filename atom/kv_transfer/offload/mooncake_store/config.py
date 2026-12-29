@@ -19,6 +19,7 @@ from typing import Any, NamedTuple
 
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
+from atom.kv_transfer.offload.mooncake_store.client import READ_LEASE_S
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
 from atom.utils import envs
@@ -62,7 +63,7 @@ class MooncakeStoreOffloadConfig:
     # keeps sessions pinned.
     session_migrate_margin: float | None = None
     # The master's read lease (its --default_kv_lease_ttl): ATOM_STORE_LAZY_SAVE.
-    lease_ttl_s: float = 10.0
+    lease_ttl_s: float = READ_LEASE_S
 
     @property
     def load_pool_bytes(self) -> int:
@@ -196,7 +197,7 @@ def parse_mooncake_store_config(
             values.get("session_migrate_margin"),
         ),
         lease_ttl_s=offcfg._positive_seconds(
-            "mooncake_store.lease_ttl_s", values.get("lease_ttl_s", 10.0)
+            "mooncake_store.lease_ttl_s", values.get("lease_ttl_s", READ_LEASE_S)
         ),
     )
 
