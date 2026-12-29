@@ -32,12 +32,8 @@ _SENDS_MAX = 64
 _sends: list = []
 
 
-def pp_ipc_enabled(config) -> bool:
-    """ATOM_PP_IPC: a MiniMax-M3 P/D prefill producer at PP4 with one rank a
-    stage on gfx950 takes the IPC boundary; every other server keeps NCCL.
-    PP4 is the only measured size (the ring and the doubled in-flight cap)."""
-    if not envs.ATOM_PP_IPC or config.pipeline_parallel_size != 4:
-        return False
+def single_rank_pd_producer(config) -> bool:
+    """A P/D prefill producer with one rank a stage."""
     sizes = (
         config.tensor_parallel_size,
         config.prefill_context_parallel_size,
@@ -47,12 +43,22 @@ def pp_ipc_enabled(config) -> bool:
     )
     if any(size != 1 for size in sizes):
         return False
-    from atom.config import _is_minimax_m3_config
     from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 
-    if not _is_minimax_m3_config(config.hf_config):
+    return pd_producer_configured(config)
+
+
+def pp_ipc_enabled(config) -> bool:
+    """ATOM_PP_IPC: a MiniMax-M3 P/D prefill producer at PP4 with one rank a
+    stage on gfx950 takes the IPC boundary; every other server keeps NCCL.
+    PP4 is the only measured size (the ring and the doubled in-flight cap)."""
+    if not envs.ATOM_PP_IPC or config.pipeline_parallel_size != 4:
         return False
-    if not pd_producer_configured(config):
+    if not single_rank_pd_producer(config):
+        return False
+    from atom.config import _is_minimax_m3_config
+
+    if not _is_minimax_m3_config(config.hf_config):
         return False
     from aiter.jit.utils.chip_info import get_gfx_runtime
 

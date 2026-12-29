@@ -1052,8 +1052,8 @@ class ModelRunner:
     _prepare_step = None
     _served = None
     _settle_outputs = None
-    # Last PP stage under the IPC boundary: return before the sampled ids
-    # reach the host, once the stage loop asks (`set_pp_async_out`).
+    # Last PP stage: return before the sampled ids reach the host, once the
+    # stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
     # A deferred P/D producer with state transfer slots: each final chunk's
     # forward by request (None otherwise), and the side stream its state copy
@@ -4601,13 +4601,13 @@ class ModelRunner:
         self.forward_done_event.record(
             None if self._served is None else self._served.output_stream
         )
-        if (
-            self._pp_last_async_out
-            and not need_logprobs
-            and constraints is None
-            and not hasattr(self, "drafter")
-        ):
-            return self._defer_pp_last_output(batch, sampled_tokens)
+        if self._pp_last_async_out and not need_logprobs and constraints is None:
+            pending = self._defer_pp_last_output(batch, sampled_tokens)
+            if hasattr(self, "drafter"):
+                # What `_draft_or_commit` does for a drafter that proposes
+                # nothing; no sampled id is read.
+                self._commit_target_step(batch, anchors)
+            return pending
         # The ids about to leave must belong to a step the model still stands behind (a step that timed out raises here).
         if self._settle_outputs is not None:
             self._settle_outputs(self.tokenID_processor.is_deferred_out)
@@ -4700,8 +4700,14 @@ class ModelRunner:
         return PP_OUTPUT_PENDING
 
     def set_pp_async_out(self) -> bool:
-        """The last stage's engine loop runs: defer sampled ids from now on."""
-        self._pp_last_async_out = True
+        """The last stage's engine loop runs: defer sampled ids from now on.
+        Not where the model checks a step before its ids leave, nor with a
+        drafter, save one that only writes context K/V, under
+        ATOM_PP_LAST_ASYNC_OUT."""
+        drafter = getattr(self, "drafter", None)
+        self._pp_last_async_out = self._settle_outputs is None and (
+            drafter is None or (envs.ATOM_PP_LAST_ASYNC_OUT and drafter.context_kv_only)
+        )
         return True
 
     def pp_collect_output(self) -> ScheduledBatchOutput:

@@ -562,7 +562,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
 
 
 def test_last_pp_stage_defers_ids_and_collects_them_in_order(cpu_processor):
-    """Over the IPC boundary the last stage returns PP_OUTPUT_PENDING first."""
+    """A deferring last stage returns PP_OUTPUT_PENDING first."""
     forward_done = mock.Mock()
     runner = SimpleNamespace(
         _pp_pending_out=[],
@@ -584,6 +584,115 @@ def test_last_pp_stage_defers_ids_and_collects_them_in_order(cpu_processor):
     assert (second.req_ids, second.token_ids) == ([8], [(13,)])
     assert first.num_rejected.tolist() == [0, 0] and first.draft_token_ids is None
     assert len(cpu_processor.token_ids_cpu._free) == 2
+
+
+_CONTEXT_ONLY = SimpleNamespace(context_kv_only=True)
+_PROPOSING = SimpleNamespace(context_kv_only=False)
+
+
+@pytest.mark.parametrize(
+    "flag, drafter, settle, defers",
+    [
+        ("0", None, None, True),
+        ("0", _CONTEXT_ONLY, None, False),
+        ("1", None, None, True),
+        ("1", _CONTEXT_ONLY, None, True),
+        ("1", _PROPOSING, None, False),
+        ("1", None, mock.Mock(), False),
+    ],
+)
+def test_which_last_stage_runners_defer(monkeypatch, flag, drafter, settle, defers):
+    monkeypatch.setenv("ATOM_PP_LAST_ASYNC_OUT", flag)
+    runner = SimpleNamespace(_settle_outputs=settle)
+    if drafter is not None:
+        runner.drafter = drafter
+    runner_module.ModelRunner.set_pp_async_out(runner)
+    assert runner._pp_last_async_out is defers
+
+
+def _last_stage_step(monkeypatch, processor, *, deferring):
+    """`postprocess` of a sampling step on a last PP stage whose drafter only
+    writes context K/V: its result, the runner, and what it did in order."""
+    did = []
+    metadata = SimpleNamespace(cu_seqlens_q=torch.tensor([0, 5, 9]))
+    monkeypatch.setenv("ATOM_PP_LAST_ASYNC_OUT", "1")
+    monkeypatch.setattr(
+        runner_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(spec_decode_metadata=None, attn_metadata=metadata),
+    )
+    monkeypatch.setattr(
+        runner_module, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    processor.is_deferred_out = False
+    processor.zero_spec_counts = torch.zeros(8, dtype=torch.int32)
+    prepare = processor.prepare_sampled_ids
+
+    def read_ids(*args, **kwargs):
+        did.append("ids read")
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "prepare_sampled_ids", read_ids)
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    vars(runner).update(
+        tokenID_processor=processor,
+        sampler=lambda *args, **kwargs: torch.tensor([11, 12], dtype=torch.int32),
+        forward_done_event=mock.Mock(),
+        attn_metadata_builder=SimpleNamespace(
+            commit_speculative_state=lambda metadata, rows: did.append(rows.tolist())
+        ),
+        drafter=SimpleNamespace(
+            context_kv_only=True,
+            lossless=None,
+            verify_scheduler=None,
+            prepare_inputs=lambda bs: metadata.cu_seqlens_q[1 : bs + 1] - 1,
+        ),
+        _served=None,
+        structured_output=None,
+        _pp_pending_out=[],
+    )
+    if deferring:
+        runner.set_pp_async_out()
+    bs = 2
+    batch = SimpleNamespace(
+        req_ids=[7, 9],
+        total_seqs_num=bs,
+        is_mixed=False,
+        any_logprobs=False,
+        return_logprobs=[False] * bs,
+        required_channel=None,
+        structured_requests=None,
+        num_spec_step=0,
+    )
+    ones = torch.ones(bs)
+    output = runner.postprocess(
+        batch,
+        runner_module.StepSampling(ones, None, None, True, False, True),
+        runner_module.LmHeadOutput(None, torch.zeros(bs, 8)),
+        torch.zeros(9, 4),
+    )
+    return output, runner, did
+
+
+def test_a_context_only_drafters_deferred_step_is_the_synchronous_one(
+    monkeypatch, cpu_processor
+):
+    """It returns before any id is read, commits the same rows, and collects
+    the same output, field for field."""
+    expected, _, did = _last_stage_step(monkeypatch, cpu_processor, deferring=False)
+    assert did == ["ids read", [4, 8]]
+    pending, runner, did = _last_stage_step(monkeypatch, cpu_processor, deferring=True)
+    assert pending == runner_module.PP_OUTPUT_PENDING
+    assert did == [[4, 8]]
+
+    def fields(output):
+        return {
+            name: value.tolist() if isinstance(value, np.ndarray) else value
+            for name, value in vars(output).items()
+        }
+
+    assert fields(runner.pp_collect_output()) == fields(expected)
+    assert expected.token_ids == [(11,), (12,)]
 
 
 @pytest.mark.parametrize("relay", [False, True])

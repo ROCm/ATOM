@@ -11,7 +11,7 @@ import queue
 import time
 from collections import deque
 
-from atom.distributed.pp_ipc import pp_ipc_enabled
+from atom.distributed.pp_ipc import pp_ipc_enabled, single_rank_pd_producer
 from atom.distributed.pp_transport import (
     PPStageTransport,
     stages_push_load_terminals,
@@ -44,6 +44,23 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
     return envs.ATOM_PP_MAX_INFLIGHT or (2 * pp_size if ipc_boundary else pp_size)
 
 
+def pp_last_async_out(config, ipc_boundary: bool) -> bool:
+    """Whether the last stage collects a batch's sampled ids after launching the
+    next forward: over the IPC boundary, or where ATOM_PP_LAST_ASYNC_OUT asks.
+
+    Over NCCL the next forward's receive is ordered behind the work already on
+    the stage's stream, as it is behind a middle prefill chunk's."""
+    if ipc_boundary or not envs.ATOM_PP_LAST_ASYNC_OUT:
+        return ipc_boundary
+    if single_rank_pd_producer(config):
+        return True
+    logger.warning(
+        "ATOM_PP_LAST_ASYNC_OUT ignored: this server is not a P/D prefill "
+        "producer with one rank a PP stage"
+    )
+    return False
+
+
 class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
@@ -57,9 +74,7 @@ class PPEngineCoreProc(EngineCore):
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
         self.pp_max_inflight = pp_max_inflight(self.pp_size, ipc)
-        # Over the IPC boundary the last stage collects a batch's sampled ids
-        # after launching the next forward (`_downstream_busy_loop`).
-        self.pp_last_async_out = self.is_last and ipc
+        self.pp_last_async_out = self.is_last and pp_last_async_out(config, ipc)
         super().__init__(config, input_address, output_address)
         self.pp_transport = PPStageTransport(
             self.pp_rank,
@@ -529,8 +544,8 @@ class PPEngineCoreProc(EngineCore):
         shutdown = False
         metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
         next_metrics_push = 0.0
-        # (batch, forward output) not reported yet, oldest first: over the IPC
-        # boundary the last stage reports a batch after launching the next one.
+        # (batch, forward output) not reported yet, oldest first: under
+        # `pp_last_async_out` a batch is reported after the next one's launch.
         async_last = getattr(self, "pp_last_async_out", False)
         if async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
