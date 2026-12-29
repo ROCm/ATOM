@@ -36,9 +36,9 @@ def _fabric_supported() -> bool:
 def _gfx() -> str:
     """The chip this is running on, imported on use: a non-GPU install carries
     `aiter` without `aiter.jit`, and this module has to import there."""
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx()
+    return get_gfx_runtime()
 
 
 def _uses_tr_hybrid(atom_config) -> bool:

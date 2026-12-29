@@ -899,3 +899,32 @@ def test_shared_head_only_binds_picks_and_leaves_ratio_to_the_sampler(
     m.ModelRunner._bind_verify_head(runner)
     bind.assert_called_once_with(mock.ANY, 48)
     assert m.RejectionSampler.ids_agree(False, lossless) is agrees
+
+
+def test_apply_carryover_status_maps_rejected_and_bonus_counts():
+    mapped = []
+    proc = SimpleNamespace(
+        carries_over=False,
+        prev_batch=SimpleNamespace(total_seqs_num=1),
+        prev_rejected_num=None,
+        prev_bonus_num=None,
+        spec_status_owed=False,
+        _status_locs=None,
+        num_rejected=None,
+        num_bonus=None,
+        _map_spec_status=lambda: mapped.append(True),
+        recv_spec_status=lambda: (np.array([2], np.int32), np.array([1], np.int32)),
+    )
+    batch = SimpleNamespace(
+        produces_output=lambda: True,
+        num_rejected=np.zeros(1, np.int32),
+        num_bonus=np.zeros(1, np.int32),
+    )
+    locs = SimpleNamespace(deferred_curr=[0])
+    runner_module.tokenIDProcessor.apply_carryover_status(
+        proc, batch, locs, defer_spec_status=True
+    )
+    assert proc.carries_over is True
+    assert proc.spec_status_owed is True
+    assert proc._status_locs is locs
+    assert mapped == [True]

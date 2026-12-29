@@ -271,7 +271,7 @@ support_draft_model_arch_dict = {
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
     # --method dspark (Muse-Spark-Open). The native DFlash2 drafter (--method
     # dflash) builds its profile's model instead (`DFlash2Proposer`).
-    DFLASH2_ARCHITECTURE: "atom.models.muse_spark_dflash2.MuseSparkDFlash2",
+    DFLASH2_ARCHITECTURE: "atom.models.muse_spark.dflash2.MuseSparkDFlash2",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
 }
 
