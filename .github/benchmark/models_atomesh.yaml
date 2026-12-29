@@ -1081,8 +1081,9 @@ models:
         ATOM_ENABLE_REPLAYSSM: "0"
       prefill: {}
       decode:
-        # No Mooncake decode here has a non-DCP prefill, the only kind that
-        # lands, so the MLA landing pool would only take 256 MiB per GPU.
+        # No DCP decode here has a non-DCP Mooncake prefill, the only kind
+        # that lands, so the MLA landing pool would only take 256 MiB per GPU;
+        # a cell that pairs them must set this back to "1".
         ATOM_PD_MLA_LANDING: "0"
     server:
       common_args:
