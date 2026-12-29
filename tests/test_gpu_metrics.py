@@ -449,23 +449,27 @@ def test_launch_log_is_off_by_default(monkeypatch, launch_log):
 
 
 def test_launch_log_names_the_pass_and_counts_dummies(launch_log, monkeypatch):
-    monkeypatch.setattr("time.time", lambda: 1234.5)  # what workers share a clock on
+    now = {"time": 1234.5, "perf_counter": 50.0, "thread_time": 7.0}
+    monkeypatch.setattr("time.time", lambda: now["time"])
+    monkeypatch.setattr("time.perf_counter", lambda: now["perf_counter"])
+    monkeypatch.setattr("time.thread_time", lambda: now["thread_time"])
     metrics = GPUForwardMetrics(
         Event, dp_rank=1, pp_rank=2, tp_rank=3, engine_role="prefill"
     )
     with metrics.measure(logged_batch(dummy=True)):  # the peers ran a real one
         pass
-    with metrics.measure(logged_batch(prefill=1, decode=0)):
-        pass
+    with metrics.measure(logged_batch(prefill=1, decode=0)):  # the launch itself
+        now["time"] += 9
+        now["perf_counter"] += 0.5
+        now["thread_time"] += 0.25
     metrics.poll()
     assert not launch_lines(launch_log)  # its GPU time is not known yet
     complete_event(metrics)
     metrics.poll()
     (line,) = launch_lines(launch_log)
-    assert re.fullmatch(
-        r"fwd launch: prefill dp1 pp2 tp3 n=2 t0=1234\.500000 host=\d+\.\d cpu=\d+\.\d "
-        r"gpu=8\.0 done_at_return=0 tokens=300 reqs=1",
-        line,
+    assert line == (
+        "fwd launch: prefill dp1 pp2 tp3 n=2 t0=1234.500000 host=500.0 cpu=250.0 "
+        "gpu=8.0 done_at_return=0 tokens=300 reqs=1"
     )
 
 
