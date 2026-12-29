@@ -59,6 +59,24 @@ def _sample(
 
 
 def granule_homes(plane):
+    """A warm probe can hide the two latency populations. Retry once cold."""
+    offset, homes = _measure(plane)
+    if len(homes) >= 16 and np.count_nonzero(homes) < len(homes) // 2:
+        # A memset of zero can be compressed. Touch distinct lines with
+        # nonuniform data and read them back before measuring the plane.
+        try:
+            buf = torch.arange(256 << 20, device=plane.device, dtype=torch.int32)
+            buf.bitwise_xor_(0x5A357C11)
+            del buf
+        except torch.cuda.OutOfMemoryError:
+            return offset, homes
+        _, cold = _measure(plane)
+        if np.count_nonzero(cold) > np.count_nonzero(homes):
+            homes = cold
+    return offset, homes
+
+
+def _measure(plane):
     """A signed preference per complete 16KiB granule. Zero means unknown."""
     start = plane.data_ptr()
     lo = (-start) % GRANULE
