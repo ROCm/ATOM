@@ -3826,7 +3826,10 @@ class Scheduler:
             admission.num_running = len(self.running)
             admission.num_parked_remote_kv = self._num_parked_remote_kv
             if self._muse_admission:
-                if len(self.running) >= self.max_num_seqs:
+                # Stop before `take_shortest` pulls a request out of the middle
+                # of `waiting`: a held step must leave the order unchanged.
+                if len(self.running) >= seat_cap:
+                    held_by_soft_cap = seat_cap < self.max_num_seqs
                     break
                 seq = self.admission_policy.take_shortest(self)
             else:

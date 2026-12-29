@@ -71,9 +71,10 @@ class SoftSeatCap:
         open once the oldest waiting request has waited
         `ATOM_MNS_ESCAPE2_WAIT_MS` (0 = never). A preempted request keeps its
         arrival time, so back in the queue it usually trips the age escape and
-        takes a seat again. Pure: no state changes. The depth escape reads at
-        most `ATOM_MNS_ESCAPE_DEPTH` entries; the age escapes read the whole
-        queue."""
+        takes a seat again. Pure: no state changes. The depth escape stops at
+        the `ATOM_MNS_ESCAPE_DEPTH`-th waiting request (status WAITING), so it
+        reads the whole queue when fewer are waiting; the age escapes always
+        read the whole queue."""
 
         def ready() -> Iterator[Sequence]:
             return (s for s in waiting if s.status == SequenceStatus.WAITING)

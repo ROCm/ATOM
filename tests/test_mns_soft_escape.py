@@ -14,7 +14,7 @@ from conftest import MockConfig
 from atom.kv_transfer.offload.load_wait import load_wait_tradeoff
 from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import Scheduler
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.sequence import Sequence, SequenceStatus
 
 
 def scheduler(**overrides):
@@ -459,3 +459,32 @@ def test_a_preempted_request_takes_its_seat_back_by_age(monkeypatch):
     assert old in sched.waiting
     assert sched._admission_seat_cap() == (2, "age")
     assert old.id in admit(sched)
+
+
+def test_a_held_step_keeps_the_waiting_order_under_shortest_first(monkeypatch):
+    # The shortest-first admission must stop at the soft cap before it takes a
+    # request out of the middle of `waiting`, or a held step would still move
+    # the shortest request to the head.
+    _soft(monkeypatch, soft=1, wait_ms=0, depth=0)
+    sched = scheduler(max_num_seqs=4)
+    sched._muse_admission = True  # the shortest-first pick (`take_shortest`)
+    _running_one(sched)
+    long, short = _fresh(seq(40, 500), seq(4, 900))
+    scheduled = admit(sched, long, short)
+    assert long.id not in scheduled and short.id not in scheduled
+    assert [s.id for s in sched.waiting] == [long.id, short.id]
+    assert sched.soft_seat_cap.stats["blocks"] == 1  # held by the soft cap
+
+
+def test_parked_tier_loads_open_no_seat(monkeypatch):
+    # Requests parked for a tier load are not ready to take a seat: neither the
+    # depth escape nor the age escape counts them.
+    _soft(monkeypatch, soft=1, wait_ms=800, depth=2)
+    sched = scheduler(max_num_seqs=4)
+    _running_one(sched)
+    parked = [seq(4, 500 + 100 * i) for i in range(3)]
+    for s in parked:
+        s.arrive_time = time.time() - 1.0
+        s.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched.waiting.append(s)
+    assert sched._admission_seat_cap() == (1, None)
