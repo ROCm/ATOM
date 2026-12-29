@@ -1606,6 +1606,7 @@ def _make_transfer_connector(prefill_data, captured):
     conn.pp_size = 1
     conn.pp_rank = 0
     conn.tp_size = 1
+    conn.tp_rank = 0
     conn.dcp_size = 1
     conn.transfer_engine = object()
     conn._transfer_refcount_lock = threading.Lock()
@@ -3536,7 +3537,7 @@ def _matched_rail_producer():
 
     conn = object.__new__(mc.MooncakeConnector)
     conn.dp_rank = 2
-    conn.pp_rank = 0
+    conn.pp_rank = conn.tp_rank = 0
     conn.pp_size = conn.tp_size = 1
     conn._completed_prefills = {}
     conn._kv_cache_ready_events = {}

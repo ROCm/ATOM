@@ -2,12 +2,13 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""How many releases a pipeline-parallel Mooncake prefill waits for.
+"""How many decode ranks each TP rank of a Mooncake prefill waits for.
 
-Such a prefill holds a finished request's blocks until the decode has the KV from
-every stage. Each decode rank then releases to the stage-0 TP rank that serves it,
-and to any that would hear from no decode rank, and the source is freed once every
-stage-0 rank has the releases it waits for.
+A pipeline-parallel prefill holds a finished request's blocks until the decode has
+the KV from every stage. Each decode rank then releases to the stage-0 TP rank that
+serves it, and to any that would hear from no decode rank, and the source is freed
+once every stage-0 rank has the releases it waits for. Without PP a rank frees its
+source with its last write, and only one no decode rank asks for KV gets a release.
 
 The real schedulers and connectors, on the AITER stand-ins.
 """
@@ -28,6 +29,7 @@ with stubbed_aiter():
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
 P_HOST, P_PORT, PP = "10.0.0.1", 6301, 2
+PROMPT = [1, 2, 3, 4]
 
 
 def engine_scheduler(role, tp, pp=1):
@@ -58,7 +60,8 @@ def worker(*, producer, tp, pp=(0, 1)):
     conn._side_channel_port = P_PORT + mc._port_offset(0, *tp, *pp, 1)
     conn._notification_port, conn._num_local_layers = 42001, 0
     conn._write_request_error = None
-    conn._enqueue_write_requests = lambda requests, fence: None
+    conn.asked = []
+    conn._enqueue_write_requests = lambda requests, fence: conn.asked.extend(requests)
     conn._record_write_fence = lambda: None
     conn.sent = []
     conn._send_on_socket = lambda addr, parts, repeat=1: conn.sent.append((addr, parts))
@@ -68,7 +71,7 @@ def worker(*, producer, tp, pp=(0, 1)):
 def prefilled(sched, ranks):
     """Run one request through its prefill and hand it off."""
     seq = Sequence(
-        [1, 2, 3, 4],
+        PROMPT,
         4,
         sampling_params=SamplingParams(max_tokens=1),
         kv_transfer_params={"do_remote_decode": True},
@@ -93,13 +96,27 @@ def prefilled(sched, ranks):
 
 
 def deliver(sent, ranks):
-    """Each release reaches the prefill rank that listens where it was sent."""
+    """Each message reaches the prefill rank that listens where it was sent."""
     for addr, (kind, payload) in sent:
-        assert kind == mc.MSG_RELEASE
         port = int(addr.removeprefix(f"tcp://{P_HOST}:"))
         (conn,) = (r for r in ranks if r._side_channel_port == port)
-        release = mc.msgpack.loads(payload)
-        conn._record_release(release["transfer_id"], release["consumer_tp_size"])
+        message = mc.msgpack.loads(payload)
+        if kind == mc.MSG_WRITE_REQUEST:
+            conn._execute_transfer(message)
+        else:
+            assert kind == mc.MSG_RELEASE
+            conn._record_release(message["transfer_id"], message["consumer_tp_size"])
+
+
+def received(p_seq, d_tp):
+    """The metadata a decode's workers get for the source of ``p_seq``."""
+    decode = engine_scheduler("kv_consumer", d_tp)
+    params = dict(p_seq.kv_transfer_params_output)
+    params["remote_dp_rank"] = params.pop("dp_rank")
+    d_seq = Sequence(PROMPT, 4, kv_transfer_params=params)
+    decode.add(d_seq)
+    batch, _ = decode.schedule()
+    return d_seq, batch.connector_meta_output
 
 
 @pytest.mark.parametrize(
@@ -115,23 +132,43 @@ def test_a_pp_prefill_frees_a_source_with_the_last_decode_ranks_release(p_tp, d_
     head = ranks[:p_tp]
     p_seq = prefilled(prefill, ranks)
 
-    decode = engine_scheduler("kv_consumer", d_tp)
-    params = dict(p_seq.kv_transfer_params_output)
-    params["remote_dp_rank"] = params.pop("dp_rank")
-    d_seq = Sequence(list(range(8)), 4, kv_transfer_params=params)
-    decode.add(d_seq)
-    batch, _ = decode.schedule()
-
+    d_seq, meta = received(p_seq, d_tp)
     aggregator = KVOutputAggregator(p_tp)
     for rank in range(d_tp):
         assert p_seq.block_table
         d_rank = worker(producer=False, tp=(rank, d_tp))
-        d_rank.start_load_kv(batch.connector_meta_output)
+        d_rank.start_load_kv(meta)
         nonce = d_rank._pending_recv_nonce[d_seq.id]
         for stage in range(PP):
             assert not d_rank.sent
             d_rank._record_write_done(d_seq.id, stage, rank % p_tp, nonce)
         deliver(d_rank.sent, ranks)
         done = aggregator.aggregate([conn.get_finished() for conn in head])
+        prefill._update_from_kv_xfer_finished(done)
+    assert not p_seq.block_table and not prefill.deferred_free_blocks
+
+
+@pytest.mark.parametrize("p_tp, d_tp", [(1, 2), (2, 2), (2, 3), (2, 4), (2, 1), (4, 2)])
+def test_a_prefill_without_pp_frees_a_source_with_its_last_write(p_tp, d_tp):
+    prefill = engine_scheduler("kv_producer", p_tp)
+    ranks = [worker(producer=True, tp=(rank, p_tp)) for rank in range(p_tp)]
+    for conn in ranks:  # the write itself; its engine and its peer are not here
+        conn.transfer_engine = object()
+        conn._execute_block_transfer = lambda *args, **kwargs: True
+        conn._notify_transfer_result = lambda request, *, success: None
+    p_seq = prefilled(prefill, ranks)
+
+    d_seq, meta = received(p_seq, d_tp)
+    aggregator = KVOutputAggregator(p_tp)
+    for rank in range(d_tp):
+        assert p_seq.block_table  # this rank's KV is still to be written
+        d_rank = worker(producer=False, tp=(rank, d_tp))
+        d_rank.start_load_kv(meta)
+        nonce = d_rank._pending_recv_nonce[d_seq.id]
+        deliver(d_rank.asked, ranks)
+        assert not d_rank.sent
+        d_rank._record_write_done(d_seq.id, 0, rank % p_tp, nonce)
+        deliver(d_rank.sent, ranks)
+        done = aggregator.aggregate([conn.get_finished() for conn in ranks])
         prefill._update_from_kv_xfer_finished(done)
     assert not p_seq.block_table and not prefill.deferred_free_blocks
