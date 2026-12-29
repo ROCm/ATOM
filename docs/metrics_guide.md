@@ -102,7 +102,7 @@ Observed in each scheduler; exported per DP rank. All carry
 | `atom:pd_admission_pending_requests` | Gauge, requests | Decode-side PD requests holding admission credits, by `state` (`receiving`, `ready`, `cancel_draining`). |
 | `atom:pd_admission_pending_kv_bytes` | Gauge, bytes | Physical receive-target bytes those requests hold, per D rank. |
 | `atom:pd_admission_deferred` | Counter, requests | Requests deferred by an admission limit, once per admission wait and `reason` (`bytes`, `free_kv`). |
-| `atom:prefill_admission_stops` | Counter, passes | Scheduling passes that left a request waiting for admission, one per pass, by the `reason` admission stopped (see below). `pp_inflight` counts each PP head pass skipped at its in-flight cap. |
+| `atom:prefill_admission_stops` | Counter, passes | Scheduling passes that left a request waiting for admission, one per pass, by the `reason` admission stopped (see below), and PP head passes skipped at the in-flight cap while a request waited (`pp_inflight`). |
 | `atom:prefill_admission_gate_seconds` | Counter, s | Wall seconds each admission `gate` (the same names as `reason`) was closed while a request waited, charged from one scheduling pass to the next. Gates closed together each count the whole interval. |
 | `atom:decode_batch_size` | Histogram, requests | Real decode request rows per forward (`ScheduledBatch.total_seqs_num_decode`). Excludes dummy work and graph padding. |
 | `atom:prefill_request_tokens` | Histogram, tokens | `num_prompt_tokens - batch.num_cached_tokens` at first local prefill dispatch, floored at 0. Once per request. |
@@ -168,14 +168,14 @@ that does not fit yet; that head was set aside for `state_slots`, `kv_blocks`,
 | `kv_blocks` | The KV pages do not fit, including the pages held for the decode reserve (`reserved_decode_blocks`) and the private pages a receive into a cached prefix needs; or `allocate` refused. |
 | `max_num_seqs` | Running requests, or the prefill rows of this pass, reached `max_num_seqs`. |
 | `load_parked_cap` | A request needing an external KV load would take a seat: running plus parked loads reached `max_num_seqs`. |
-| `token_budget` | The pass's prefill token budget is spent, or the next chunk does not fit it (an atomic prefill, a replay below its resume point, or the dynamic chunk limit). |
+| `token_budget` | The pass's prefill token budget is spent or kept for the long prompts in progress, or the next chunk does not fit it (an atomic prefill, a replay below its resume point, or the dynamic chunk limit). |
 | `cost_limit` | The DP prefill cost balance binds below the token budget. |
 | `decode_reserve` | The decode reserve left no prefill budget, or P/D admission (`pd_admission`) deferred a receive for its `bytes` or `free_kv` limit (also counted in `atom:pd_admission_deferred`). |
 | `tier_lookup` | Set aside: its offload tier lookup is unanswered, or the state offload holds it for a verdict. |
-| `inflight_prefix_wait` | Set aside: its prefix is still being computed or copied in elsewhere. |
+| `inflight_prefix_wait` | Set aside: a running prefill is still computing its prefix, or the prefix is still being copied in from another rank's pool or the store. |
 | `decode_not_ready` | Set aside: the P/D connector's `admission_ready` said no. |
 | `prefill_delay` | The prefill delayer, `scheduler_delay_factor` or the shortest-first admission interval held prefill this pass. |
-| `pp_inflight` | A PP head pass skipped: the pipeline held `pp_max_inflight` batches. One stop per skipped head iteration, so the count scales with the head's poll rate. |
+| `pp_inflight` | No pass ran: the PP head's pipeline held `pp_max_inflight` batches while a request waited. One stop per skipped head iteration, so the count scales with the head's poll rate. |
 | `other` | Any other take-back (a declined lookup detach, a failed disown or state-leg drop), a bypass bound spent on parked loads, or a request the short-first order (`ATOM_PREFILL_SHORT_FIRST_ROWS`) keeps behind the long prompts in progress. |
 
 Gate seconds are reported once per pass: with a waiting request, `state_slots`

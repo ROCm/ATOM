@@ -280,8 +280,8 @@ class KVConnectorSchedulerBase(ABC):
         ...
 
     def holds_for_send(self, seq: Any) -> bool:
-        """Whether a P/D send is among what still defers `seq`'s free; asked at
-        each metrics push for every deferred request."""
+        """Whether a P/D send is among what still defers `seq`'s free; asked
+        about the deferred requests at each metrics push."""
         return self.is_producer and self.should_defer_free(seq)
 
     @abstractmethod

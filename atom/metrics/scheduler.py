@@ -160,7 +160,7 @@ class SchedulerMetrics:
         self._deferred_free_charged_at = time.perf_counter()
         stops = Counter(
             "atom:prefill_admission_stops",
-            "Prefill admission passes that left a request waiting, one per pass, by the reason admission stopped; pp_inflight counts each PP head pass skipped at its in-flight cap.",
+            "Prefill admission passes that left a request waiting, one per pass, by the reason admission stopped; pp_inflight: a PP head skipped the pass at its in-flight cap.",
             [*labels, "reason"],
             registry=registry,
         )
