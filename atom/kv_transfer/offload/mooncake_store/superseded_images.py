@@ -136,9 +136,10 @@ class SupersededImages:
             self._probes[landed] = None
 
     def stats(self) -> dict[str, int]:
-        """Counters for the periodic `state checkpoints:` line. The last two are
-        questions: a successor that a worker did not find, and one without an
-        answer from every worker."""
+        """Counters for the periodic `state checkpoints:` line.
+        `successors_gone`: successors a question found gone, which then left the
+        index; `probes_unanswered`: questions that no worker found gone and not
+        every worker answered."""
         return {
             "images_retired": self.images_retired,
             "successors_gone": self.successors_gone,

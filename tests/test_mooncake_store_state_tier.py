@@ -1573,7 +1573,7 @@ def test_waiting_touches_and_questions_take_turns(k3_worker, answers_late):
     sent: list[str] = []  # the kind of every batch so far
     asked: dict[str, int] = {}  # key -> the step it went out in
     waited: dict[str, int] = {}  # touched key -> question batches it waited for
-    answered = longest = 0  # question batches; the queue
+    answered = longest = 0  # question batches; both queues
 
     def batch_out() -> None:
         wait_until(worker._touch_inflight[1].done, "the Store's answer")
@@ -1598,7 +1598,7 @@ def test_waiting_touches_and_questions_take_turns(k3_worker, answers_late):
                 asked[name] = step
                 if kind == "exists":
                     waited[name] += answered
-        longest = max(longest, len(worker._touch_queue))
+        longest = max(longest, len(worker._touch_queue + worker._probe_queue))
     for step in range(10):
         assert asked.get(key(step), 99) <= step + 2
         assert asked[key(1000 + step)] <= step + 2 and waited[key(1000 + step)] <= 1
@@ -1608,7 +1608,8 @@ def test_waiting_touches_and_questions_take_turns(k3_worker, answers_late):
 def test_a_question_and_a_touch_of_one_image_queue_beside_each_other(
     k3_worker, monkeypatch
 ):
-    """While `exists` hangs: a touch the question replaced would grant no lease."""
+    """While `exists` hangs: a touch the question replaced would grant no lease.
+    A repeat of either is not queued."""
     worker, _backend, _store = k3_worker()
     master = threading.Event()
 
@@ -1617,12 +1618,14 @@ def test_a_question_and_a_touch_of_one_image_queue_beside_each_other(
         return [TouchResult.REFRESHED] * len(hashes)
 
     monkeypatch.setattr(worker._state_tier.codec, "touch_many", touch_many)
-    probe = superseded_images.StateProbeId(9, 0, 0.0)
-    for touch in (StateTouchId(1, 0), probe, StateTouchId(9, 1), StateTouchId(9, 2)):
+    probe, again = (superseded_images.StateProbeId(9, n, 0.0) for n in range(2))
+    touches = [StateTouchId(1, 0), probe, StateTouchId(9, 1), StateTouchId(9, 2), again]
+    for touch in touches:
         worker._touch_states(
             SimpleNamespace(state_touches=[touch], state_removes=[], state_stores=[])
         )
-    assert worker._touch_queue == [probe, StateTouchId(9, 1)]
+    assert worker._touch_queue == [StateTouchId(9, 1)]
+    assert worker._probe_queue == [probe]
     master.set()
 
 

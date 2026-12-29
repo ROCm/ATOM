@@ -422,6 +422,7 @@ class MooncakeStoreStateConnector(
         # exit with.
         self._touch_executor = DaemonExecutor("state-touch")
         self._touch_queue: list = []
+        self._probe_queue: list[StateProbeId] = []
         self._touch_inflight: tuple[list, Future] | None = None
         self._probed_last = True  # the kind of the last batch (`_send_touches`)
         # ATOM_STORE_STATE_DROP_SUPERSEDED: one remove batch at a time on its
@@ -515,22 +516,27 @@ class MooncakeStoreStateConnector(
     def _touch_states(self, metadata) -> None:
         """A step's touches in one `exists` on the touch thread: on the Store
         each is a master round trip with no timeout, not a dict move as on
-        LMCache. Touches made while one batch is out ride the next, one per
+        LMCache. Queued touches go with the next batch of their kind, one per
         hash: another for a queued hash is answered as a failed touch is, kept
         unrefreshed, so a hung master cannot grow the queue. The retention
-        policy's questions (`StateProbeId`) go the same way, in one `probe`."""
+        policy's questions (`StateProbeId`) have a queue of their own and go in
+        one `probe`; touches and questions take turns (`_send_touches`)."""
         self._remove_states(metadata)
         touches = getattr(metadata, "state_touches", None)
         if not touches or self._state_tier is None:
             super()._touch_states(metadata)
             return
-        queued = {(type(touch), touch.prefix_hash) for touch in self._touch_queue}
+        touched = {touch.prefix_hash for touch in self._touch_queue}
+        probed = {probe.prefix_hash for probe in self._probe_queue}
         for touch in touches:
-            if (type(touch), touch.prefix_hash) in queued:
+            queue, queued = self._touch_queue, touched
+            if isinstance(touch, StateProbeId):
+                queue, queued = self._probe_queue, probed
+            if touch.prefix_hash in queued:
                 self._touch_verdicts[touch] = TouchResult.PRESENT
             else:
-                queued.add((type(touch), touch.prefix_hash))
-                self._touch_queue.append(touch)
+                queued.add(touch.prefix_hash)
+                queue.append(touch)
         self._send_touches()
 
     def _remove_states(self, metadata) -> None:
@@ -607,23 +613,26 @@ class MooncakeStoreStateConnector(
             )
 
     def _send_touches(self) -> None:
-        if self._touch_inflight is not None or not self._touch_queue:
+        if self._touch_inflight is not None:
+            return
+        if not (self._touch_queue or self._probe_queue):
             return
         # One kind a batch, so that neither fails with the other, and by turns when
         # both are queued: a touch, which an admission may wait for, waits for one
         # batch of the policy's questions at most, and a question for one of touches.
-        probes = [t for t in self._touch_queue if isinstance(t, StateProbeId)]
-        touches = [t for t in self._touch_queue if not isinstance(t, StateProbeId)]
-        both = probes and touches
-        self._probed_last = not self._probed_last if both else bool(probes)
+        self._probed_last = bool(self._probe_queue) and not (
+            self._touch_queue and self._probed_last
+        )
+        codec = self._state_tier.codec
         if self._probed_last:
-            batch, self._touch_queue = probes, touches
-            ask = self._state_tier.codec.probe_many
+            touches, self._probe_queue = self._probe_queue, []
+            ask = codec.probe_many
         else:
-            batch, self._touch_queue = touches, probes
-            ask = self._state_tier.codec.touch_many
-        future = self._touch_executor.submit(ask, [t.prefix_hash for t in batch])
-        self._touch_inflight = (batch, future)
+            touches, self._touch_queue = self._touch_queue, []
+            ask = codec.touch_many
+        hashes = [touch.prefix_hash for touch in touches]
+        future = self._touch_executor.submit(ask, hashes)
+        self._touch_inflight = (touches, future)
 
     def _emit_touch_verdicts(self, out) -> None:
         """Also the verdicts of a batch of touches or questions that finished
