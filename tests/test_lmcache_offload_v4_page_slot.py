@@ -418,6 +418,22 @@ class _RejectingExecutor:
         raise RuntimeError("executor unavailable")
 
 
+class _QueuesThenRaisesOnceExecutor(_DeferredExecutor):
+    """`ThreadPoolExecutor.submit` queues the job before it starts the thread the
+    OS may refuse; the next submit's thread then runs both jobs."""
+
+    def submit(self, fn, *args):
+        super().submit(fn, *args)
+        if len(self.calls) == 1:
+            raise RuntimeError("can't start new thread")
+
+
+class _RunsThenRaisesExecutor(_InlineExecutor):
+    def submit(self, fn, *args):
+        super().submit(fn, *args)
+        raise RuntimeError("can't start new thread")
+
+
 class _FirstDeferredThenRejectExecutor:
     def __init__(self, order: list[str]) -> None:
         self.order = order
@@ -1576,6 +1592,157 @@ def test_extra_staging_row_allows_save_after_batch_load_reservation(monkeypatch)
     assert connector._done_load == {23}
     assert connector._slot_admission.released == [1, 0]
     assert connector._slot_admission.num_free == 2
+
+
+def _step(*requests) -> LMCacheOffloadMetadata:
+    metadata = LMCacheOffloadMetadata()
+    for request in requests:
+        metadata.add_request(request)
+    return metadata
+
+
+def _run_next(executor) -> None:
+    fn, args = executor.calls.pop(0)
+    fn(*args)
+
+
+def _deferred_loads(monkeypatch, order, **kwargs):
+    """A worker whose loads run one by one, when the test says (`_run_next`)."""
+    _patch_rpc_cuda(monkeypatch, order)
+    connector = _worker(order, **kwargs)
+    connector._load_executor = _DeferredExecutor(order)
+    connector._slot_store.get_result = _sidecar_blob()
+    return connector, connector._load_executor
+
+
+def test_a_load_that_runs_after_its_submit_raised_touches_nothing(monkeypatch):
+    order: list[str] = []
+    connector, _ = _deferred_loads(monkeypatch, order)
+    loads = connector._load_executor = _QueuesThenRaisesOnceExecutor(order)
+    connector.start_load_kv(_step(_load_request(req_id=23), _load_request(req_id=24)))
+    assert connector._failed_load == {23}
+    _run_next(loads)
+    assert "retrieve" not in order and "restore" not in order
+    # Not given back under the load that still has to run.
+    assert connector._slot_admission.released == []
+    _run_next(loads)
+    assert connector._done_load == {24} and connector._failed_load == {23}
+    assert connector._engine.unpinned == ["23", "24"]
+    assert connector._slot_admission.released == [0]
+
+
+@pytest.mark.parametrize("page", [True, False])
+def test_a_save_that_runs_after_its_submit_raised_does_nothing(monkeypatch, page):
+    """Its row is another save's by then: its bytes would be published under this
+    save's key, with a valid CRC."""
+    order: list[str] = []
+    _patch_rpc_cuda(monkeypatch, order)
+    connector = _worker(order)
+    connector._save_admission = threading.BoundedSemaphore(2)
+    saves = connector._save_executor = _QueuesThenRaisesOnceExecutor(order)
+    connector.start_load_kv(_step(_save_request(page=page)))
+    assert connector._failed_sidecar_save == {17}
+    assert connector._failed_page_save == ({17} if page else set())
+    assert connector._slot_admission.released == [0]
+
+    later = _save_request(page=page)
+    later.req_id = 18
+    connector.start_load_kv(_step(later))
+    before = list(order)
+    _run_next(saves)
+    assert order == before  # no copy, no release, no store, no report
+    assert connector._slot_admission.num_free == 0
+    _run_next(saves)
+    assert connector._done_sidecar_save == {18}
+    assert connector._failed_sidecar_save == {17}
+    assert len(connector._slot_store.put_calls) == 1
+    assert connector._slot_admission.released == [0, 0]
+    # Each gave its admission back once.
+    assert connector._save_admission.acquire(blocking=False)
+    assert connector._save_admission.acquire(blocking=False)
+    assert not connector._save_admission.acquire(blocking=False)
+
+
+@pytest.mark.parametrize("leg", ["load", "save"])
+def test_a_page_job_that_runs_after_its_submit_raised_does_nothing(monkeypatch, leg):
+    """Its blocks were given back: a load would write another request's, a save
+    store their bytes under this one's key."""
+    order: list[str] = []
+    _patch_rpc_cuda(monkeypatch, order)
+    connector = _worker(order)
+    request = _load_request() if leg == "load" else _save_request()
+    request.slot_load_spec = request.slot_save_spec = None
+    jobs = _QueuesThenRaisesOnceExecutor(order)
+    setattr(connector, f"_{leg}_executor", jobs)
+    connector.start_load_kv(_step(request))
+    assert connector._failed_load == ({23} if leg == "load" else set())
+    assert connector._failed_page_save == ({17} if leg == "save" else set())
+    before = list(order)
+    _run_next(jobs)
+    assert order == before
+    assert connector._engine.store_calls == connector._engine.retrieve_calls == []
+
+
+def test_a_save_that_had_started_when_its_submit_raised_reports_for_itself(
+    monkeypatch,
+):
+    """With more than one save thread, a thread that comes free takes the job
+    before `submit` has raised."""
+    order: list[str] = []
+    _patch_rpc_cuda(monkeypatch, order)
+    connector = _worker(order)
+    connector._save_admission = threading.BoundedSemaphore(1)
+    connector._save_executor = _RunsThenRaisesExecutor(order)
+    connector.start_load_kv(_step(_save_request()))
+    assert connector._done_sidecar_save == {17}
+    assert connector._failed_sidecar_save == connector._failed_page_save == set()
+    assert connector._slot_admission.released == [0]
+    assert connector._save_admission.acquire(blocking=False)
+
+
+@pytest.mark.parametrize("leg", ["load", "save"])
+def test_a_job_still_running_when_its_submit_raised_keeps_its_row(monkeypatch, leg):
+    """A thread took the job before `submit` raised and is still at it: nobody
+    reports it failed, and no later save gets its row before it is done."""
+    order: list[str] = []
+    connector, _ = _deferred_loads(monkeypatch, order)
+    running, go_on = threading.Event(), threading.Event()
+    threads = []
+    job = "_do_load_req" if leg == "load" else "_run_save_req"
+    real = getattr(connector, job)
+
+    def held(*args):
+        running.set()
+        assert go_on.wait(timeout=30)
+        real(*args)
+
+    class _RaisesOnceTheJobRuns:
+        def submit(self, fn, *args):
+            threads.append(threading.Thread(target=fn, args=args))
+            threads[0].start()
+            assert running.wait(timeout=30)
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(connector, job, held)
+    setattr(connector, f"_{leg}_executor", _RaisesOnceTheJobRuns())
+    connector.start_load_kv(
+        _step(_load_request(req_id=23) if leg == "load" else _save_request())
+    )
+    assert connector._failed_load == connector._failed_sidecar_save == set()
+    assert connector._slot_admission.released == []
+
+    monkeypatch.setattr(connector, job, real)
+    connector._save_executor = _InlineExecutor(order)
+    later = _save_request()
+    later.req_id = 18
+    connector.start_load_kv(_step(later))
+    assert connector._failed_sidecar_save == {18}
+
+    go_on.set()
+    threads[0].join(timeout=30)
+    assert connector._slot_admission.released == [0]
+    assert connector._done_load == ({23} if leg == "load" else set())
+    assert connector._done_sidecar_save == (set() if leg == "load" else {17})
 
 
 def test_wait_for_publication_polls_until_visible_without_busy_spin():

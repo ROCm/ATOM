@@ -20,7 +20,7 @@ import threading
 import time
 import weakref
 from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -297,6 +297,31 @@ def build_offload_engine(
     engine.fmt = opaque_record_format()
     engine.post_init()
     return engine, cfg, meta
+
+
+def submit_job(executor, fn, *args) -> Future | None:
+    """`executor.submit`, but a job it raises for never runs later.
+
+    `ThreadPoolExecutor.submit` queues the job before it starts a thread for it,
+    which the OS may refuse. The queued job would then still run on a later
+    thread, when it was reported failed and the memory it uses is another
+    request's. Whoever takes `claim` first decides: the job as it starts, or the
+    refusal. A job that had started reports for itself: no raise then, and None
+    for the future `submit` did not return.
+    """
+    claim = threading.Lock()
+
+    def run(*args) -> None:
+        if claim.acquire(blocking=False):
+            fn(*args)
+
+    try:
+        return executor.submit(run, *args)
+    except Exception:
+        if claim.acquire(blocking=False):
+            raise
+        logger.warning("KV offload: submit raised for a job that runs", exc_info=True)
+        return None
 
 
 class LoadExecutor(ThreadPoolExecutor):

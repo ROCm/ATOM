@@ -17,7 +17,11 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
-from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_producer_fence
+from atom.kv_transfer.offload._offload_common import (
+    SaveLifecycle,
+    submit_job,
+    wait_producer_fence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +98,10 @@ class StateOffloadTier:
         on completion.  The callback fires on the worker thread (or inline on
         the submitting thread if the future is already done), so we must not
         call ``fut.result()`` while holding ``self._lock`` to avoid a deadlock.
+        None: the job runs, but its submit returned no future (`submit_job`).
         """
+        if fut is None:
+            return
         with self._lock:
             self._inflight.add(fut)
 
@@ -133,11 +140,20 @@ class StateOffloadTier:
         """
         with self._lock:
             self._store_submitted_at[op] = monotonic()
-        self._register(
-            self._store_executor.submit(
-                self._do_store, op, unit_ids, producer_event, deadline
+        try:
+            future = submit_job(
+                self._store_executor,
+                self._do_store,
+                op,
+                unit_ids,
+                producer_event,
+                deadline,
             )
-        )
+        except BaseException:
+            with self._lock:
+                self._store_submitted_at.pop(op, None)
+            raise
+        self._register(future)
 
     def submit_load(
         self, req_id: str, h: int, slot: int, producer_event, deadline=None
@@ -155,7 +171,8 @@ class StateOffloadTier:
         with self._lock:
             self._loads_unreported.add(req_id)
         try:
-            future = self._load_executor.submit(
+            future = submit_job(
+                self._load_executor,
                 self._do_load,
                 req_id,
                 h,
