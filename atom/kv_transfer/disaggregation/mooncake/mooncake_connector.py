@@ -443,6 +443,22 @@ def _receive_block_offset(
     return cached
 
 
+class MooncakeConnectorMetadata(ConnectorMetadata):
+    """A step's snapshot; a producer's withdrawn sources and a consumer's receives
+    to release ride along."""
+
+    WORK_FIELDS = ConnectorMetadata.WORK_FIELDS + ("withdrawn_sends", "reqs_to_release")
+
+    def __init__(self) -> None:
+        super().__init__()
+        # P: finished sources no decode took in time, for every rank to stop
+        # serving and report safe (`MooncakeConnector._withdraw_sources`).
+        self.withdrawn_sends: set[ReqId] = set()
+        # D: receives ended before they were allocated, whose producer still holds
+        # their source.
+        self.reqs_to_release: dict[ReqId, ReqMeta] = {}
+
+
 class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
@@ -658,7 +674,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         now = time.monotonic()
         for seq, deadline in list(self._chunked_waiting.values()):
             self._expire_chunked_admission(seq, deadline, now)
-        meta = ConnectorMetadata()
+        meta = MooncakeConnectorMetadata()
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
         meta.chunked_admissions = self._pending_chunked_admissions
         self._pending_chunked_admissions = {}

@@ -479,9 +479,9 @@ class PPEngineCoreProc(EngineCore):
             kvoutput.finished_loading
             or kvoutput.failed_loading
             or kvoutput.finished_saving
-            # Connector channels include offload state events and chunked P/D
-            # source-read completion. They all span every PP
-            # stages, so they must reach the aggregator rather than the
+            # Connector channels include offload state events and P/D
+            # source-read completion (chunked or withdrawn sources). They all
+            # span every PP stage, so they must reach the aggregator, not the
             # scheduler directly -- and count as "offload work" so this poll
             # does not early-return and strand them.
             or kvoutput.connector_completions

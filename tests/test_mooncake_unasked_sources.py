@@ -232,7 +232,7 @@ def test_a_receive_ended_before_allocation_releases_its_source(clock, how, pp_si
 
 def test_each_rank_of_a_wider_decode_releases_its_share():
     params = {"transfer_id": 9, "remote_host": P_HOST, "tp_size": 2}
-    meta = ConnectorMetadata()
+    meta = mc.MooncakeConnectorMetadata()
     meta.reqs_to_release = {
         7: ConnectorMetadata._build_req_meta(
             7, [], {**params, "remote_handshake_port": P_PORT}
@@ -422,7 +422,7 @@ def test_a_send_process_withdraws_for_its_stage(monkeypatch):
     link.poll_done = lambda: {reports.pop() for _ in list(reports)}
     stage._send_process = link
 
-    meta = ConnectorMetadata()
+    meta = mc.MooncakeConnectorMetadata()
     meta.withdrawn_sends = {9}
     stage.start_load_kv(meta)
     assert not stage.get_finished().connector_completions

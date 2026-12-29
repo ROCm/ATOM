@@ -476,7 +476,7 @@ def test_real_consumer_offers_page_landing_and_waits_for_scatter(monkeypatch, ch
     h.recv._partitions.clear()
     h.recv._unassigned = list(range(h.recv._pool_slots))
     d._send_release = MagicMock()
-    meta = protocol.ConnectorMetadata()
+    meta = mc.MooncakeConnectorMetadata()
     meta.add_new_req_to_recv(
         21,
         [2, 0, 3],

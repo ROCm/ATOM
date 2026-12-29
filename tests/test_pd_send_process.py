@@ -948,7 +948,7 @@ def test_the_stage_hands_ready_saved_and_close_to_its_link(monkeypatch):
     stage.record_kv_cache_ready([])
     event.record.assert_called_once_with(stream)
     link.ready.assert_called_once_with(event, [5, 6])
-    meta = protocol.ConnectorMetadata()
+    meta = mc.MooncakeConnectorMetadata()
     meta.add_new_req_to_save(9, [4, 5], {"transfer_id": "xfer-b"})
     stage.start_load_kv(meta)
     link.saved.assert_called_once_with(
@@ -969,7 +969,7 @@ def test_a_pp_stage_keeps_no_saved_prefill(send_process, pp_rank):
     if send_process:
         stage.__class__ = sp.stage_class()
         stage._send_process = MagicMock()
-    meta = protocol.ConnectorMetadata()
+    meta = mc.MooncakeConnectorMetadata()
     meta.add_new_req_to_save(9, [4, 5], {"transfer_id": "xfer-b"})
     stage.start_load_kv(meta)
     assert stage._completed_prefills == {}

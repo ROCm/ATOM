@@ -1173,11 +1173,9 @@ def test_d_never_arrives_for_a_finished_source(monkeypatch, seq_factory):
 def test_late_write_request_before_p_allocation_is_not_expired(monkeypatch):
     """D can reach P's listener while P still queues the request (gated
     early request). Registration keeps it from being retired as an orphan."""
-    from atom.kv_transfer.disaggregation.types import ConnectorMetadata
-
     pw, request, _, _ = idle_producer()
     request["transfer_id"] = TRANSFER
-    meta = ConnectorMetadata()
+    meta = mc.MooncakeConnectorMetadata()
     meta.chunked_admissions = {7: TRANSFER}
     pw.start_load_kv(meta)
     with pw._completed_prefills_lock:
@@ -1197,12 +1195,10 @@ def test_worker_reports_a_retired_transfers_source_safe():
     (no reader can acquire it), so the worker reports the send claim safe;
     `continue`-ing silently left the finished request's blocks and state slot
     deferred forever (c2048 hang)."""
-    from atom.kv_transfer.disaggregation.types import ConnectorMetadata
-
     pw, _, _, _ = idle_producer()
     with pw._completed_prefills_lock:
         pw._retire_chunked_transfer(TRANSFER)
-    meta = ConnectorMetadata()
+    meta = mc.MooncakeConnectorMetadata()
     meta.add_new_req_to_save(
         7,
         [0, 1, 2],
