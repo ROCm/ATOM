@@ -24,7 +24,7 @@ token, and a hit that counts for anything is credited one token at least.
 | Input | Source |
 | --- | --- |
 | `prompt_tokens` | The request's tokens (`--model-path` or `--tokenizer-path`, prompts up to `--prepare-max-tokenize-bytes`); without them, its text bytes / 4. |
-| `cached_tokens` | The KV event index (`--kv-events`): the leading prompt tokens each worker's GPU cache holds, and with `--kv-storage-weight` what its engine will load from the store it reads. A store that gives no answer (past its deadline, its pools not answering, its breaker open, too many requests out, or unreadable) counts for nothing in that decision. A request the index cannot match (no tokens, media, or no candidate's events indexed) uses a text tree of past placements: the healthy candidate with the longest text match is credited `prompt_tokens` times the share of the text it matched. The tree shares `--eviction-interval` and `--max-tree-size` (a per-worker cap) with `cache_aware`. |
+| `cached_tokens` | The KV event index (`--kv-events`): the leading prompt tokens each worker's GPU cache holds, and with `--kv-storage-weight` what its engine will load from the stores it reads. Where a store that could add to a worker's device gives no answer (past its deadline, its pools not answering, its breaker open, too many requests out, or unreadable), and none before it adds, the worker's stores count for nothing in that decision. A request the index cannot match (no tokens, media, a vLLM `cache_salt`, or no candidate's events indexed) uses a text tree of past placements: the healthy candidate with the longest text match is credited `prompt_tokens` times the share of the text it matched. A request a vLLM engine reads no cached block for (prompt logprobs) is credited nothing by either. The tree shares `--eviction-interval` and `--max-tree-size` (a per-worker cap) with `cache_aware`. |
 | `inflight_prefill_tokens` | Tokens charged to the worker whose prefill has not finished, `mesh_worker_prefill_tokens{worker}`. |
 | `inflight_requests` | `mesh_worker_requests_active{worker}`. |
 | `request_token_equivalent` | `--agentic-request-token-equivalent` (512). Keep it equal to the engine's `ATOM_DP_LB_REQ_EQUIV`. |
@@ -50,7 +50,7 @@ engine loads is not known and the decision carries no estimate.
 | --- | --- |
 | `hit`, `relocate`, `miss` | By the index: the selected worker is credited the most, its store's tokens counted at their weight; another worker is credited more but its queue outweighs the reuse, whatever the selected one loads; no candidate holds anything that counts. |
 | `text_hit`, `text_relocate`, `text_miss` | The same, by the text tree. |
-| `unmatched` | Neither tokens nor text. |
+| `unmatched` | Neither tokens nor text, or a request a vLLM engine reads no cached block for (prompt logprobs): nothing is credited, and the whole prompt is charged. |
 
 ## Requirements and limits
 

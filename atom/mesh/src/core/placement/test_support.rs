@@ -10,8 +10,8 @@ use super::traits::{PolicySource, WorkerSource};
 use super::types::RequestDescriptor;
 use crate::core::{BasicWorkerBuilder, ConnectionMode, HashRing, RuntimeType, Worker, WorkerType};
 use crate::policies::{
-    LoadBalancingPolicy, RoundRobinPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
-    NO_HEALTHY_WORKERS,
+    LoadBalancingPolicy, PrefixCacheUse, RoundRobinPolicy, RouteDecision, SampledLoads,
+    SelectWorkerInfo, NO_HEALTHY_WORKERS,
 };
 
 #[derive(Debug, Clone)]
@@ -20,6 +20,8 @@ pub struct RecordedSelectInfo {
     pub tokens: Option<Vec<u32>>,
     pub headers: Option<HeaderMap>,
     pub hash_ring: Option<Arc<HashRing>>,
+    pub carries_media: bool,
+    pub prefix_cache: PrefixCacheUse,
     pub candidate_urls: Vec<String>,
 }
 
@@ -201,6 +203,8 @@ impl LoadBalancingPolicy for RecordingPolicy {
             tokens: info.tokens.map(|t| t.to_vec()),
             headers: info.headers.cloned(),
             hash_ring: info.hash_ring.clone(),
+            carries_media: info.carries_media,
+            prefix_cache: info.prefix_cache,
             candidate_urls: workers.iter().map(|w| w.url().to_string()).collect(),
         });
         self.inner.select_with_decision(workers, info).await
@@ -480,6 +484,7 @@ mod fixture_smoke_tests {
             session_counts: None,
             hash_ring: None,
             carries_media: false,
+            prefix_cache: PrefixCacheUse::ByTokens,
         };
         let _ = policy.select_worker(&workers, &info).await;
         let calls = policy.calls();

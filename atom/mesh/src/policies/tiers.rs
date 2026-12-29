@@ -78,8 +78,9 @@ impl KvTiers {
     }
 }
 
-/// Sets what each worker's engine will load of `tokens` from the store it reads, past what
-/// its device cache will hold by `hits`: None where that store does not answer.
+/// Sets what each worker's engine will load of `tokens` from the stores it reads, past what
+/// its device cache will hold by `hits`: None where a store that could add to it gave no
+/// answer, and none before it adds.
 async fn ask_stores(
     stores: &StorageSources,
     tokens: &[u32],

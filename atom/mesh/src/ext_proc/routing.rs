@@ -6,7 +6,7 @@ use crate::{
         placement::{
             registry_adapters::PolicyRegistryAdapter,
             traits::{PdPlanner, PolicySource},
-            types::{PlacementPlan, Protocol, RequestDescriptor},
+            types::PlacementPlan,
         },
         Worker, WorkerLoadGuard,
     },
@@ -146,15 +146,7 @@ impl EndpointRouter {
             workers = candidates;
         }
         let planner = self.routing.planner(workers, self.policies.clone());
-        let descriptor = RequestDescriptor {
-            model_id: model,
-            protocol: Some(Protocol::Http),
-            text: Some(&input.text),
-            tokens: input.tokens.as_deref(),
-            headers: Some(&request.headers),
-            stream: input.stream,
-            media_count: input.media_count,
-        };
+        let descriptor = (input.metadata).descriptor(input.tokens.as_deref(), &request.headers);
         let plan = planner.plan(&descriptor).await.map_err(|e| {
             ProcessingError::from(crate::routers::comm::error::IngressError::placement(
                 e, model,

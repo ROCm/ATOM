@@ -59,9 +59,10 @@ pub struct RouteDecision {
     pub match_ratio: Option<f64>,
     /// Expected prefix cache hit ratio on the selected worker, reconciled with the
     /// cached tokens its response reports. `cache_aware`'s tree branches set it only
-    /// when the selected worker is the best candidate, its KV event branch unless the
-    /// store the worker loads from does not answer; `agentic` sets it when it knows the
-    /// selected worker's hit, under the same condition; other policies leave it None.
+    /// when the selected worker is the best candidate, its KV event branch unless a
+    /// store the worker reads that could add to its device gave no answer, and none
+    /// before it adds; `agentic` sets it when it knows the selected worker's hit, under
+    /// the same condition; other policies leave it None.
     pub estimated_hit_ratio: Option<f64>,
     /// Prompt tokens the selected worker still has to prefill, for policies that
     /// estimate its cache reuse. `None` charges the whole prompt.
@@ -300,6 +301,43 @@ pub struct SelectWorkerInfo<'a> {
     pub hash_ring: Option<Arc<HashRing>>,
     /// The request has media, so its tokens cannot match the KV event index.
     pub carries_media: bool,
+    /// What its engine's prefix cache is to the request.
+    pub prefix_cache: PrefixCacheUse,
+}
+
+/// What an engine's prefix cache is to a request, as ingress read it of the request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PrefixCacheUse {
+    /// The engine keys the prompt's blocks by its tokens: the KV event index and the
+    /// stores can match them.
+    #[default]
+    ByTokens,
+    /// By its tokens and a salt of the request's (a vLLM `cache_salt`): no block of it
+    /// has the key its tokens give, and only requests with its salt share its blocks.
+    Salted,
+    /// The engine reads no cached block for the request (vLLM, for prompt logprobs): it
+    /// computes the whole prompt on whichever worker it runs.
+    Unread,
+}
+
+impl<'a> SelectWorkerInfo<'a> {
+    /// The request's tokens where the KV event index and the stores can match them:
+    /// none for a request with media, nor for one whose blocks its engine keys by more
+    /// than its tokens or does not read.
+    pub(crate) fn matchable_tokens(&self) -> Option<&'a [u32]> {
+        (self.tokens)
+            .filter(|tokens| !tokens.is_empty())
+            .filter(|_| !self.carries_media && self.prefix_cache == PrefixCacheUse::ByTokens)
+    }
+
+    /// The request's text where a worker that served a prompt it starts with holds
+    /// something its engine will use: none for a request its engine reads no cached
+    /// block for. The text of a request with a salt starts with the salt's digest.
+    pub(crate) fn matchable_text(&self) -> Option<&'a str> {
+        (self.request_text)
+            .filter(|text| !text.is_empty())
+            .filter(|_| self.prefix_cache != PrefixCacheUse::Unread)
+    }
 }
 
 #[cfg(test)]
