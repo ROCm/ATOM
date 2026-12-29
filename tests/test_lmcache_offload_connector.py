@@ -3861,6 +3861,7 @@ def test_aborted_parked_load_defers_owned_resources_until_terminal(
         has_per_req_cache=True,
         state_slot=3,
         _counted_as_inflight_load=True,
+        handoff=None,
     )
 
     class _Connector(_OffloadMixinStub):
@@ -3932,6 +3933,7 @@ def test_aborted_parked_load_consumes_already_queued_terminal(queued_field):
         has_per_req_cache=True,
         state_slot=4,
         _counted_as_inflight_load=True,
+        handoff=None,
     )
 
     class _Connector(_OffloadMixinStub):
@@ -4001,6 +4003,7 @@ def test_abort_cleans_load_whose_terminal_was_already_consumed(
         has_per_req_cache=True,
         state_slot=5,
         _counted_as_inflight_load=True,
+        handoff=None,
         num_cached_tokens=4,
         num_tokens=8,
         offload_loaded_tokens=4,
@@ -4654,6 +4657,7 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
         ("loads", 32, 12, 16),
         ("fails", 16, 12, 0),
         ("refused", 16, 12, 0),
+        ("aborted", 16, 12, 0),
         ("late", 32, 12, 8),
         ("no slot", 40, 12, 0),
         ("ends", 40, 12, 0),
@@ -4727,6 +4731,9 @@ def test_an_unaligned_handoff_is_accounted_once(
     elif outcome == "refused":
         tier._min_load_tokens = 40
         step(seq)
+    elif outcome == "aborted":
+        engine.schedule()  # parks
+        assert engine.abort_request(seq.id)
     else:
         park = tier.should_park_partial_prefill_for_load
         tier.should_park_partial_prefill_for_load = lambda _: False
@@ -4741,9 +4748,8 @@ def test_an_unaligned_handoff_is_accounted_once(
             load("failed_loading")
     while engine.running:
         step(seq)
-    # Its prefill had ended: with its first output token.
-    full = 41 if outcome in ("no slot", "ends") else 40
-    assert (stats.total_requests, stats.total_full_tokens) == (1, full)
+    assert (stats.total_requests, stats.total_full_tokens) == (1, 40)
+    assert seq.prefix_cache_hit_tokens == hbm_hit + tier_hit
     assert (stats.total_cached_tokens, stats.total_offload_tokens) == (
         hbm_hit,
         tier_hit,

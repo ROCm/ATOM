@@ -73,6 +73,7 @@ from atom.model_engine.prefill_order import (
 from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
+    Handoff,
     Replay,
     Sequence,
     SequenceStatus,
@@ -4620,6 +4621,8 @@ class Scheduler:
         A preempted request may already have run before this rejection.
         """
         self._early_load.note_gone(seq.id, aborted=True)
+        if seq.handoff is not None:
+            self._settle_handoff(seq)
         if self.pd_admission is not None:
             self.pd_admission.cancel(seq)
         self._inflight_prefix_wait.pop(seq.id, None)
@@ -5350,12 +5353,10 @@ class Scheduler:
             return seq.num_cached_tokens
         return max(seq.num_cached_tokens, seq.replay_until)
 
-    def _record_cache_reuse(
-        self, seq: Sequence, handoff: tuple[int, int] | None = None
-    ) -> None:
-        """Account local prefix reuse at prefill or first PD decode admission.
-        `handoff`: the HBM hit and the loaded tokens of a `seq` that computed
-        the tokens between them."""
+    def _record_cache_reuse(self, seq: Sequence, loaded: int = 0) -> None:
+        """Account local prefix reuse at prefill or first PD decode admission. A
+        `seq.handoff` computed the tokens between its HBM hit and the `loaded`
+        ones."""
         if self.engine_stats.cache_enabled:
             # Hit counts are in hash blocks — one block_table entry spans
             # `block_size * dcp_world_size` tokens — so scaling by block_size
@@ -5367,8 +5368,10 @@ class Scheduler:
             # is never a reuse candidate and no cache can be charged for it.
             # Floored at 0 for a sequence shorter than one hash block, whose
             # ceiling is genuinely zero — nothing about it is reusable.
-            n_hash_blocks = (seq.num_tokens + hbs - 1) // hbs
-            num_reusable_tokens = min(max(n_hash_blocks - 1, 0) * hbs, seq.num_tokens)
+            handoff = seq.handoff
+            num_tokens = seq.num_tokens if handoff is None else handoff.num_tokens
+            n_hash_blocks = (num_tokens + hbs - 1) // hbs
+            num_reusable_tokens = min(max(n_hash_blocks - 1, 0) * hbs, num_tokens)
             # `num_cached_tokens` sits above the HBM walk once a load landed
             # -- that is the feature. Those tokens are not paged-pool reuse, so
             # they go in their own series rather than inflating `cached` and
@@ -5376,14 +5379,14 @@ class Scheduler:
             # deliberately NOT clamped: the forward must skip what was loaded.
             wanted_tokens = seq.num_wanted_hit_blocks * hbs
             if handoff is not None:
-                hbm_cached_tokens, offload_tokens = handoff
+                hbm_cached_tokens, offload_tokens = handoff.hbm_hit, loaded
             else:
                 cached_tokens = self._resumed_at(seq)
                 hbm_cached_tokens = min(cached_tokens, wanted_tokens)
                 offload_tokens = cached_tokens - hbm_cached_tokens
             self.engine_stats.update_cache(
                 hbm_cached_tokens,
-                seq.num_tokens,
+                num_tokens,
                 seq.num_compressed_hit_blocks * hbs,
                 wanted_tokens,
                 num_reusable_tokens,
@@ -5404,9 +5407,9 @@ class Scheduler:
             self.admission_policy.note_fresh_admission(seq.id)
         self._early_load.note_prefill(seq.id)
         if self._handoff_load_pending(seq):
-            seq.handoff_hbm_hit = self._resumed_at(seq)  # recorded once it settled
-        elif seq.handoff_hbm_hit is not None:
-            loaded = self._resumed_at(seq) - seq.handoff_load_start
+            seq.handoff = Handoff(self._resumed_at(seq), seq.num_tokens)
+        elif seq.handoff is not None:
+            loaded = self._resumed_at(seq) - seq.handoff.load_start
             self._settle_handoff(seq, max(loaded, 0))
         else:
             self._record_cache_reuse(seq)
@@ -5510,13 +5513,13 @@ class Scheduler:
         return pending is not None and pending(seq)
 
     def _settle_handoff(self, seq: Sequence, loaded: int = 0) -> None:
-        """Record the reuse of a `seq` that prefilled to a chunk boundary to park
-        there for a load: its HBM hit and the `loaded` tokens. Once, when the load
-        landed, failed or was refused, or its prefill ended without a restore
-        slot."""
-        self._record_cache_reuse(seq, (seq.handoff_hbm_hit, loaded))
+        """Record the reuse of `seq.handoff`: its HBM hit and the `loaded` tokens.
+        Once, when the load landed, failed or was refused, its prefill ended
+        without a restore slot, or it left."""
+        seq.prefix_cache_hit_tokens = seq.handoff.hbm_hit + loaded
+        self._record_cache_reuse(seq, loaded)
         self._note_dp_reuse(seq)
-        seq.handoff_hbm_hit = None
+        seq.handoff = None
 
     def _note_dp_reuse(self, seq: Sequence) -> None:
         """Report, once, how much of its prompt `seq` reused, if `share_cache`
@@ -6263,9 +6266,9 @@ class Scheduler:
         # Routing credit describes the old allocation, which is surrendered.
         # A new admission must recheck HBM and tier availability.
         seq.dp_est_cached_tokens = 0
-        if self._handoff_load_pending(seq):
+        if seq.handoff is not None:
             self.kv_connector.cancel_pending_load(seq)
-        seq.handoff_hbm_hit = None
+            seq.handoff = None
         seq.status = SequenceStatus.WAITING
         # Strip the placeholder tokens postprocess appended, so the recompute
         # restarts from real context only.
@@ -7205,7 +7208,7 @@ class Scheduler:
         # without sampled output and requests without a stream queue.
         seq.leave_reason = reason
         if self.kv_connector is not None:
-            if seq.handoff_hbm_hit is not None:
+            if seq.handoff is not None:
                 self._settle_handoff(seq)
             if self.stages_state_on_finish:
                 # Before `request_finished`, which advertises the slot.
@@ -7530,9 +7533,9 @@ class Scheduler:
         while self.running:
             seq = self.running.popleft()
             should_park = self.kv_connector.should_park_partial_prefill_for_load(seq)
-            if seq.handoff_hbm_hit is not None:
+            if seq.handoff is not None:
                 if should_park:
-                    seq.handoff_load_start = seq.num_cached_tokens
+                    seq.handoff.load_start = seq.num_cached_tokens
                 # Refused, or prefilled to the end without a restore slot.
                 elif not (seq.is_partial_prefill and self._handoff_load_pending(seq)):
                     self._settle_handoff(seq)

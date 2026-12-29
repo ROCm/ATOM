@@ -523,6 +523,7 @@ class TestSchedule:
             offload_loaded=False,
             offload_load_failed=False,
             _counted_as_inflight_load=True,
+            handoff=None,
         )
         sched = Scheduler.__new__(Scheduler)
         sched._early_load = EarlyLoadState()
@@ -614,6 +615,7 @@ class TestSchedule:
             block_table=[1],
             has_per_req_cache=False,
             _counted_as_inflight_load=True,
+            handoff=None,
         )
         events = []
 
@@ -1541,13 +1543,13 @@ class TestSchedule:
             id=1,
             status=SequenceStatus.RUNNING,
             is_partial_prefill=False,
-            handoff_hbm_hit=None,
+            handoff=None,
         )
         ready = SimpleNamespace(
             id=2,
             status=SequenceStatus.RUNNING,
             is_partial_prefill=True,
-            handoff_hbm_hit=None,
+            handoff=None,
             _counted_as_inflight_load=False,
         )
         sched.running = deque([keep, ready])
