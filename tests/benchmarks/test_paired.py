@@ -345,11 +345,22 @@ def test_pier_limits_output_before_transfer(shell_environment):
     assert output.startswith("Exit 7\nit's ok\n000")
 
 
-def test_pier_timeout_stops_descendants(shell_environment, tmp_path, monkeypatch):
-    monkeypatch.setattr(deepswe, "COMMAND_SECONDS", 0.5)
-    command = "touch ready; (sleep 1; touch late) >/dev/null 2>&1 & wait"
+@pytest.mark.parametrize("timeout", [False, True])
+def test_pier_stops_detached_descendants(
+    shell_environment, tmp_path, monkeypatch, timeout
+):
+    # The child has its own session and keeps no output descriptors open.
+    command = """python3 -I -S -c '
+import subprocess as sp
+sp.Popen(["bash", "-c", "sleep 1; touch late"], start_new_session=True,
+         stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+' && touch ready"""
+    if timeout:
+        monkeypatch.setattr(deepswe, "COMMAND_SECONDS", 0.5)
+        command += " && sleep 3"
     output, timed_out = asyncio.run(deepswe.run_command(shell_environment, command))
-    assert timed_out and output == "Command timed out."
+    assert timed_out == timeout
+    assert output == ("Command timed out." if timeout else "Exit 0\n")
     assert (tmp_path / "ready").is_file()
     time.sleep(1)
     assert not (tmp_path / "late").exists()

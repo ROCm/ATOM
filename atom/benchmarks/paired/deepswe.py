@@ -8,6 +8,7 @@ import hashlib
 import json
 import random
 import shlex
+from pathlib import Path
 from time import monotonic
 
 from .client import digest
@@ -15,38 +16,7 @@ from .client import digest
 OUTPUT_LIMIT = 16_000
 COMMAND_SECONDS = 60
 
-# GNU timeout creates a process group. Its deadline kills the whole group,
-# including timeout itself. Send the command's own exit code as a trailer so
-# even a normal exit 137 is distinguishable from the watchdog firing.
-_SHELL = r"""
-timeout --signal=KILL "$1" bash -c '
-    bash -c "$1" 2>&1 | { head -c "$2"; cat >/dev/null; }
-    printf "\n%d" "${PIPESTATUS[0]}"
-' paired "$2" "$3" &
-group=$!
-wait "$group" 2>/dev/null
-status=$?
-
-# Stop any remaining writers before returning. Orphaned zombies cannot write
-# and may linger in containers without a reaping init process.
-if kill -0 -- "-$group" 2>/dev/null; then
-    kill -KILL -- "-$group" 2>/dev/null || true
-    set -o pipefail
-    for attempt in {1..20}; do
-        if ps -eo pgid=,state= | awk -v g="$group" '
-            $1 == g && $2 != "Z" { live = 1 }
-            END { exit live }
-        '; then break; fi
-        if [ "$attempt" = 20 ]; then exit 1; fi
-        sleep 0.05
-    done
-fi
-case "$status" in
-    0) ;;
-    137) printf '\ntimeout' ;;
-    *) exit 1 ;;
-esac
-"""
+_SHELL = Path(__file__).with_name("shell_runner.py").read_text(encoding="utf-8")
 
 
 def cases(root, seed):
@@ -83,10 +53,10 @@ async def run_command(environment, command, deadline=None):
     if deadline is not None:
         seconds = min(seconds, deadline - monotonic())
         if seconds <= 0:
-            # A zero duration disables GNU timeout. Never start an expired call.
+            # A zero interval would disarm the container timer.
             return "Command timed out.", True
     script = shlex.join(
-        ["bash", "-c", _SHELL, "paired", str(seconds), command, str(OUTPUT_LIMIT)]
+        ["python3", "-I", "-S", "-c", _SHELL, str(seconds), command, str(OUTPUT_LIMIT)]
     )
     # Pier's own timeout only terminates the Compose client. Never continue
     # after losing that transport without confirmation from the container.
