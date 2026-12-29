@@ -277,6 +277,7 @@ def _instance(role):
         kv_transfer_config=(
             {"kv_connector": "mooncake", "kv_role": role} if pd else None
         ),
+        pipeline_parallel_size=1,
     )
 
 
@@ -314,6 +315,10 @@ def test_the_kv_budget_reserves_the_prefill_token_graphs(
     # a recorded bucket.
     buckets = {3072: 3, 512: 2, 0: 0}[largest]
     assert reserve == int(2 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
+    # A pipeline stage holds its own layers' graphs alone: 2 / stages of them.
+    runner.config.pipeline_parallel_size = 8
+    reserve = model_runner.ModelRunner._prefill_token_graph_overhead(runner, 8 * gib)
+    assert reserve == int(2 * 8 * gib * largest / 12000 + buckets * 0.05 * gib)
 
 
 @pytest.mark.parametrize(

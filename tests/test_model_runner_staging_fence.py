@@ -280,8 +280,8 @@ def test_no_launch_lead_without_the_switch_or_the_pipeline(lead, pp_size):
 
 def test_a_replaying_pass_stages_into_the_graph_slot_the_rest_in_turn():
     """ATOM_PP_PREFILL_GRAPHS: a stage's prefill graphs read the forward_vars
-    slot they were recorded on, one past the stage count's, so a pass that
-    replays them stages there; every other pass keeps its turn."""
+    slot they were recorded on, the ring's last, so a pass that replays them
+    stages there; every other pass takes the other slots in turn."""
     runner = SimpleNamespace(
         config=SimpleNamespace(pipeline_parallel_size=4),
         enforce_eager=True,
@@ -297,11 +297,11 @@ def test_a_replaying_pass_stages_into_the_graph_slot_the_rest_in_turn():
         logger=SimpleNamespace(info=lambda *_: None),
         torch=SimpleNamespace(cuda=SimpleNamespace(Event=object)),
     )(runner)
-    assert (len(runner._fv_ring), runner._pp_graph_slot) == (5, 4)
+    assert (len(runner._fv_ring), runner._pp_graph_slot) == (4, 3)
     picked = []
     runner._select_forward_vars = lambda: picked.append(runner._fv_idx)
     runner._replays_pp_prefill_graph = lambda replays: replays
     advance = _function("_advance_forward_vars", ScheduledBatch=object)
     for replays in (False, True, True, False, False, True, False, False):
         advance(runner, replays)
-    assert picked == [1, 4, 4, 2, 3, 4, 0, 1]
+    assert picked == [1, 3, 3, 2, 0, 3, 1, 2]

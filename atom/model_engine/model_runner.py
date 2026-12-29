@@ -2090,15 +2090,18 @@ class ModelRunner:
                 for k, v in src.items()
             }
 
-        # ATOM_PP_PREFILL_GRAPHS: one slot more, the one the prefill token graphs
-        # are recorded on and every replay stages into, as their segments read
-        # its buffers (`batch_info`'s row count, ...) where they were recorded.
+        # ATOM_PP_PREFILL_GRAPHS: the ring's last slot is the one the prefill token
+        # graphs are recorded on and every replay stages into, as their segments
+        # read its buffers (`batch_info`'s row count, ...) where they were
+        # recorded; eager forwards take the others in turn, two at least.
         # shortcut: one such slot, so a replay stages only once the replay before
         # it has run; record a second set on a second slot if back-to-back small
         # passes show that wait.
-        slots = pp_size + envs.ATOM_PP_PREFILL_GRAPHS
+        slots = pp_size
+        self._fv_turns = pp_size
         if envs.ATOM_PP_PREFILL_GRAPHS:
-            self._pp_graph_slot = pp_size
+            slots = max(pp_size, 3)
+            self._fv_turns = self._pp_graph_slot = slots - 1
         self._fv_ring = [self.forward_vars] + [
             _clone_slot(self.forward_vars) for _ in range(slots - 1)
         ]
@@ -2236,7 +2239,7 @@ class ModelRunner:
             self._fv_idx = self._pp_graph_slot
         else:
             # The other slots in turn, whichever forwards replayed in between.
-            self._fv_turn = (self._fv_turn + 1) % self.config.pipeline_parallel_size
+            self._fv_turn = (self._fv_turn + 1) % self._fv_turns
             self._fv_idx = self._fv_turn
         self._select_forward_vars()
 
@@ -2521,7 +2524,10 @@ class ModelRunner:
         allocator. Kimi-K3.1 TP8 + DCP8, per GPU: its five buckets up to 1536
         rows held 1.75 GiB (pool 0.75, graphs 1.0) against 1.9 reserved;
         eleven up to 3072 held 3.7 (pool 1.6, 1.7 times the scaled
-        activations; graphs 2.1), with BF16 KV and FP8 KV alike."""
+        activations; graphs 2.1), with BF16 KV and FP8 KV alike. A pipeline
+        stage records its own layers alone, so the graphs take 2 / stages of
+        that: Kimi-K3.1 PP8 (ATOM_PP_PREFILL_GRAPHS), five buckets, a stage held
+        1.0 to 1.35 GiB (pool 0.8 to 1.1, graphs 0.22)."""
         builder = self.attn_metadata_builder
         # shortcut: only a builder that declares its buckets (Kimi-K3.1's, where
         # the factors were measured) reserves them; the variable's default
@@ -2538,7 +2544,8 @@ class ModelRunner:
         if not sizes:
             return 0
         pool = 2 * activation_bytes * sizes[0] / self.warmup_tokens
-        return int(pool + len(sizes) * 0.2 * (1 << 30))
+        graph = 0.2 * (1 << 30) * min(1.0, 2 / self.config.pipeline_parallel_size)
+        return int(pool + len(sizes) * graph)
 
     def freeze_gc_heap(self) -> int:
         """RPC target: freeze this worker's startup heap. Pauses here reached
