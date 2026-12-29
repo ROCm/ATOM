@@ -91,6 +91,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
 )
+from atom.model_engine.profile_window import ProfileWindow
 from atom.model_engine.recapture import RunnerRecapture
 from atom.model_engine.run_labels import build_run_label
 from atom.model_engine.scheduler import (
@@ -952,6 +953,14 @@ def _profile_runner_stage(method):
         stage_label = label
         if name == "forward":
             batch = args[0] if args else kwargs["batch"]
+            window = getattr(self, "profile_window", None)
+            if window is not None:
+                if window.is_closed():
+                    # Everything the window keeps is captured: stop before
+                    # this forward (never mid-step) and run it unprofiled.
+                    self.stop_profiler()
+                    return method(self, *args, **kwargs)
+                window.record_forward(has_prefill=batch.total_seqs_num_prefill > 0)
             stage_label += (
                 f" tokens={batch.total_tokens_num}"
                 f" prefill={batch.total_seqs_num_prefill}"
@@ -1771,6 +1780,11 @@ class ModelRunner:
                 on_trace_ready=_on_trace_ready,
             )
             self.profiler.__enter__()
+            self.profile_window = None
+            if envs.ATOM_PROFILER_DECODE_STEPS or envs.ATOM_PROFILER_MAX_FORWARDS:
+                self.profile_window = ProfileWindow(
+                    envs.ATOM_PROFILER_DECODE_STEPS, envs.ATOM_PROFILER_MAX_FORWARDS
+                )
             logger.info(
                 "Rank %d: profiler started "
                 "(record_shapes=%s, with_stack=%s, profile_memory=%s, dir=%s)",
@@ -1798,6 +1812,7 @@ class ModelRunner:
             logger.exception("Rank %d: profiler stop failed", self.rank)
         finally:
             self.profiler = None
+            self.profile_window = None
         elapsed = round(time.monotonic() - t0, 1)
         logger.info(
             "Rank %d: profiler stop completed in %.1fs",

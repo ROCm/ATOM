@@ -50,6 +50,15 @@ if [ "$TYPE" == "launch" ]; then
   # Clear stale compile cache to avoid NameError from outdated generated code
   echo "Clearing compile cache..."
   rm -rf ~/.cache/atom/*
+  # Opt-in GPU trace collection (perf_trace_request.py): record input shapes,
+  # and on PYTHONPATH a sitecustomize that clears the inherited ROCm profiler
+  # registration in every process, or Kineto can miss the GPU activity
+  # (ROCm/rocm-systems#17494). From ROCm/ATOM#4835.
+  if [ "${ATOM_PR_SHAPES:-false}" = "true" ]; then
+    export ENABLE_TORCH_PROFILER=1
+    export ATOM_PROFILER_RECORD_SHAPES=1
+    export PYTHONPATH="$PWD/.github/scripts/torch_profile_startup${PYTHONPATH:+:$PYTHONPATH}"
+  fi
   PROFILER_ARGS=""
   if [ "${ENABLE_TORCH_PROFILER:-0}" == "1" ]; then
     PROFILER_ARGS="--torch-profiler-dir /app/trace --mark-trace"
