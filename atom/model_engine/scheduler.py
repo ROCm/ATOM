@@ -45,6 +45,7 @@ from atom.model_engine import f1_diag as _f1_diag
 from atom.model_engine.block_manager import (
     AdmissionProbe,
     BlockManager,
+    ResidueClassBlockManager,
     draft_kv_lookahead,
 )
 from atom.model_engine.block_pool import RetainingBlockPool
@@ -71,7 +72,7 @@ from atom.model_engine.prefill_order import (
     choose_prefill_order,
 )
 from atom.model_engine.queue_retention import WaitingRetention
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import SERVER_ABORT_REASON, RequestOutput
 from atom.model_engine.sequence import (
     Replay,
     Sequence,
@@ -1202,8 +1203,13 @@ class Scheduler:
         wanted = bool(
             envs.ATOM_SCHED_RETAIN_WAITING_PREFIX and config.enable_prefix_caching
         )
-        retain = wanted and self.uses_waiting_retention
-        self.block_manager = BlockManager(
+        # Blocks placed by residue class (a split index cache) need their own
+        # manager and pool, which orders no claims; every other deployment
+        # keeps `BlockManager`.
+        by_class = config.kv_block_residue_classes > 1
+        retain = wanted and self.uses_waiting_retention and not by_class
+        manager = ResidueClassBlockManager if by_class else BlockManager
+        self.block_manager = manager(
             config,
             state_runtime=state_runtime,
             kv_connector=self.kv_connector,
@@ -1219,10 +1225,20 @@ class Scheduler:
                     f"the connector's block pool "
                     f"({type(self.block_manager.kv).__name__}) orders no claims"
                     if retain
-                    else f"{type(self).__name__} admits outside the scheduling pass"
+                    else (
+                        "blocks are placed by residue class (a split index cache)"
+                        if by_class
+                        else f"{type(self).__name__} admits outside the scheduling pass"
+                    )
                 ),
             )
         self.stages_state_on_finish = self.block_manager.num_state_transfer_slots > 0
+        if by_class:
+            # Blocks placed by residue class hold a split index cache, whose
+            # ranks cannot run the prefill indexer: a KV change is refused
+            # rather than preempting what runs, and no prompt is prefilled here
+            # (`_local_prefill_refusal`).
+            self.can_recompute_prompts = False
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.config = config
@@ -2014,6 +2030,18 @@ class Scheduler:
             return _REQUEUE
         if remote_ready_for_decode:
             return AdmissionDecision(AdmissionAction.FIRST_DECODE)
+        refusal = self._local_prefill_refusal(seq)
+        if refusal is not None:
+            if not admission.is_walk:
+                # A server abort is not logged where the request is returned
+                # (`EngineCoreMgr`), so it is logged here.
+                logger.warning(
+                    "seq %s (%d output tokens) ended: %s",
+                    seq.id,
+                    seq.num_completion_tokens,
+                    refusal,
+                )
+            return AdmissionDecision(AdmissionAction.REJECT, reason=refusal)
 
         conn = self.kv_connector
         offload_resume = self._is_offload_prefill_resume(seq)
@@ -4206,10 +4234,8 @@ class Scheduler:
                 continue
             blocked_by_pinned_save = False
             preempted_current = False
-            while not self.block_manager._has_page_units(
-                self.block_manager.append_blocks_needed(
-                    seq, num_new_tokens, self.draft_lookahead
-                )
+            while not self.block_manager.can_append(
+                seq, num_new_tokens, self.draft_lookahead
             ):
                 if self._preempt_one_running(seq):
                     continue
@@ -4503,6 +4529,30 @@ class Scheduler:
             seq.num_forwards += 1
 
     # -- Remote KV / offload admission helpers ------------------------------
+    def _local_prefill_refusal(self, seq: Sequence) -> str | None:
+        """Why `seq` cannot be prefilled on this engine, or None.
+
+        An engine that cannot recompute a prompt (`can_recompute_prompts`)
+        admits only a request whose KV a producer sends. One that would
+        prefill here -- preempted, its transfer failed, or never routed
+        through a producer -- is finished with this reason instead of taking
+        the engine down at its forward.
+
+        A server abort (`SERVER_ABORT_REASON`): a preempted request has already
+        streamed part of its output, and ending it as an ordinary finish would
+        hand the client a completion cut short with no error. The client is
+        answered 503 (an error frame on a stream) and can retry it whole.
+        """
+        if self.can_recompute_prompts:
+            return None
+        if (seq.kv_transfer_params or {}).get("do_remote_prefill"):
+            return None
+        return (
+            f"{SERVER_ABORT_REASON}this engine cannot recompute a prompt "
+            "(can_recompute_prompts): a preempted request or a failed KV "
+            "transfer is not prefilled here; retry it"
+        )
+
     def _resolve_waiting_remote_kv(
         self, seq: Sequence, skipped_waiting_requests: deque[Sequence]
     ) -> bool | None:
@@ -4862,7 +4912,7 @@ class Scheduler:
         )
         if keep is None:
             return True
-        return bm.lower_hit_to_receive(probe, keep)
+        return bm.lower_hit_to_receive(probe, keep, seq)
 
     def _admission_probe(
         self, seq: Sequence
@@ -8178,10 +8228,8 @@ class DecodeScheduler(Scheduler):
                 # logger.warning("decode state: waiting=%d prefill_waiting=%d prefill_done=%d running=%d free_blocks=%d",
                 #     len(self.waiting), len(self.prefill_waiting), len(self.prefill_done),
                 #     len(self.running), self.block_manager.kv.num_free)
-                while not self.block_manager._has_page_units(
-                    self.block_manager.append_blocks_needed(
-                        seq, self.mtp_k + 1, self.draft_lookahead
-                    )
+                while not self.block_manager.can_append(
+                    seq, self.mtp_k + 1, self.draft_lookahead
                 ):
                     logger.warning("Cannot allocate")
                     if self.running:
