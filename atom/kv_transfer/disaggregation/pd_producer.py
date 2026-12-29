@@ -135,6 +135,14 @@ def producer_chunked_transfer(connector: dict) -> bool:
     )
 
 
+def hands_over_last_pass() -> bool:
+    """Whether a P/D producer hands an early request over from the pass on that ends its
+    prompt (ATOM_PD_EARLY_HANDOFF_LAST_PASS), rather than from its first one."""
+    return (
+        envs.ATOM_PD_EARLY_HANDOFF and envs.ATOM_PD_EARLY_HANDOFF_LAST_PASS is not None
+    )
+
+
 def index_staging_pool_size(config) -> int:
     """Slots for one Mooncake producer's send-worker concurrency.
 

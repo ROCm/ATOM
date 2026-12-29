@@ -16,11 +16,17 @@ the Store, on the head and on every stage, and
   waits for something that has not happened;
 - a decode (`Decode`): it asks every stage for a request's KV some time after prefill
   answered, some of the prompt in its own cache, and compares each byte it received.
+
+`last_pass` is ATOM_PD_EARLY_HANDOFF_LAST_PASS, None for unset. `beside`: the Store's loads
+go beside the passes and between them, as with ATOM_STORE_LOAD_SIDE_STREAM (an unpack
+waits for the passes that use its blocks) and ATOM_PP_HEAD_LOADS_BETWEEN (the head's step
+is `LoadsBetween`'s); else behind all launched passes, in the rhythm of the batches.
 """
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import pickle
 import struct
 import threading
@@ -43,11 +49,13 @@ from atom.sampling_params import SamplingParams
 
 with stubbed_aiter():
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+    from atom.model_engine.pp_engine_core import pipeline_has_room, report_batch
+    from atom.model_engine.pp_loads_between import LoadsBetween
 
 STAGES, UNIT = stage_tests.STAGES, stage_tests.UNIT
 TOKEN_BYTES = BYTES_PER_BLOCK // BLOCK
 STATE_BYTES = 3 * UNIT
-FIRST_TOKEN = 7
+JUNK_TOKEN = 99_999  # what a row samples whose prompt goes on: nobody may take it
 # Addresses of nothing: a stage's KV blocks and state slots, and the decode's, where
 # each stage has a region of its own.
 P_KV, P_SLOT, D_KV, D_SLOT, REGION = 1 << 40, 1 << 41, 1 << 50, 1 << 51, 1 << 44
@@ -79,6 +87,10 @@ def state_of(chain, end, rank):
     return struct.pack("<3Q", h, h ^ rank + 1, end)
 
 
+def first_token_of(chain):
+    return 100_000 + chain[-1] % 50_000
+
+
 # --- the device ----------------------------------------------------------------------
 
 
@@ -90,12 +102,21 @@ class Gpu:
         self.work: deque = deque()
         self.launched = self.done = 0
         self.pass_ends: list[int] = []  # by pass: the work it ends with
+        self.uses: list[tuple[set, set]] = []  # by pass: its blocks and state slots
 
     def launch(self, fn, is_pass=False):
         self.work.append((fn, len(self.pass_ends) if is_pass else None))
         self.launched += 1
         if is_pass:
             self.pass_ends.append(self.launched)
+
+    def run_users(self, blocks, slots):
+        """The passes that use one of these are done."""
+        for end, (used_blocks, used_slots) in zip(self.pass_ends, self.uses):
+            if end > self.done and (
+                not used_blocks.isdisjoint(blocks) or not used_slots.isdisjoint(slots)
+            ):
+                self.run(end)
 
     def step(self):
         fn, number = self.work.popleft()
@@ -210,6 +231,8 @@ class Decode:
 
     def __init__(self, stages, rng, *, asks=1.0):
         self.stages, self.rng, self.asks = stages, rng, asks
+        # Whether it takes the hand-off from the last stage alone, where P offers it.
+        self.from_last_stage = True
         self.memory: dict[int, bytes] = {}  # by address: a block, or a slot
         self.answered: dict[str, float] = {}  # when prefill let its router answer
         self.asked: dict[str, SimpleNamespace] = {}
@@ -223,6 +246,7 @@ class Decode:
         """`EarlyAnswerSender.send`: from here on the router knows."""
         assert transfer_id not in self.answered, "answered twice"
         self.answered[transfer_id] = self.stages.clock.now
+        self.stages.on_answer(self.stages.by_transfer[transfer_id])
         if self.rng.random() < self.asks:
             self.todo.append(partial(self._admit, transfer_id))
 
@@ -260,6 +284,8 @@ class Decode:
             "consumer_slot_base_addrs": [D_SLOT + REGION * r for r in range(STAGES)],
             "consumer_slot_bps": [STATE_BYTES] * STAGES,
         }
+        if self.stages.last_pass is not None and self.from_last_stage:
+            request["handoff_from_last_stage"] = True  # as the answer says
         for rank in range(STAGES):
             self.todo.append(partial(self.stages.write_request, rank, dict(request)))
 
@@ -280,9 +306,18 @@ class Decode:
         if not all(ok for ok, _, _ in reports):
             self.failed.append(transfer)
             return
-        handoffs = [handoff for _, _, handoff in reports]
-        assert handoffs == handoffs[:1] * STAGES
-        assert handoffs[0]["first_token_id"] == FIRST_TOKEN
+        reports = self.asked[transfer].reports
+        handoffs = {rank: handoff for rank, (_, _, handoff) in reports.items()}
+        last = handoffs[STAGES - 1]
+        seq = self.asked[transfer].seq
+        assert last["first_token_id"] == first_token_of(self.stages.tokens[seq.id])
+        assert last["draft_token_ids"] == []
+        assert last["prefix_cache_hit_tokens"] == seq.prefix_cache_hit_tokens
+        alone = self.stages.last_pass is not None and self.from_last_stage
+        assert all(
+            handoff == (None if alone and rank < STAGES - 1 else last)
+            for rank, handoff in handoffs.items()
+        )
         self._compare(self.asked[transfer])
         self.complete.append(transfer)
 
@@ -338,15 +373,29 @@ class Nic:
 class PdStages(stage_tests.Pipeline):
     """The Store's eight stages as a P/D producer; see the module's docstring.
 
-    `send_workers`: the producer's `num_worker_threads`. `reads_ahead`: a later stage's
-    reader takes out of the head's metadata what need not wait for the passes in front
-    of it (`pp_load_ahead`), a function of the metadata.
+    `send_workers`: the producer's `num_worker_threads`. `asks`: the share of the answered
+    requests whose decode ever asks.
     """
 
     def __init__(
-        self, monkeypatch, cluster, seed, *, blocks, stall=0.0, send_workers=4, asks=1.0
+        self,
+        monkeypatch,
+        cluster,
+        seed,
+        *,
+        blocks,
+        stall=0.0,
+        last_pass=None,
+        beside=True,
+        send_workers=4,
+        asks=1.0,
     ):
         self.monkeypatch, self.num_blocks = monkeypatch, blocks
+        self.last_pass, self.beside = last_pass, beside
+        if last_pass is None:
+            monkeypatch.delenv("ATOM_PD_EARLY_HANDOFF_LAST_PASS", raising=False)
+        else:
+            monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF_LAST_PASS", str(last_pass))
         self.now_at = 0
         monkeypatch.setattr(mc, "get_ip", lambda: "127.0.0.1")
         monkeypatch.setattr(mc, "get_open_port", lambda: 6400)
@@ -370,7 +419,7 @@ class PdStages(stage_tests.Pipeline):
         self.decode = self.pd._early_answer = Decode(self, self.rng, asks=asks)
         self.by_transfer: dict[str, Sequence] = {}
         self.send_workers = send_workers
-        self.jobs: list[Jobs] = []
+        self.jobs: list[list[Jobs]] = []  # by stage
         self.senders = [self._sender(rank) for rank in range(STAGES)]
         for rank in range(STAGES):
             self._behind_the_passes(rank)
@@ -379,10 +428,31 @@ class PdStages(stage_tests.Pipeline):
             self.workers[rank] = worker
         self.head.runner_mgr.call_func_with_aggregation = lambda _: self._finished(0)
         self.head.pp_transport.send_metadata = self._send_metadata
+        self.head._ingested_seqs = 0
+        if beside:
+            self.head._pp_head_step = LoadsBetween(self.head, pipeline_has_room).step
         self.launched = [0] * STAGES
+        # By stage: the requests whose last pass it has launched.
+        self.ended_on: list[set[int]] = [set() for _ in range(STAGES)]
+        # Whether a stage has taken the metadata of the batch it launches next.
+        self.opened = [False] * STAGES
         self.tokens: dict[int, list[int]] = {}
-        self.read_ahead: list[deque] = [deque() for _ in range(STAGES)]
         self.passes_checked = 0
+        # What the last stage's engine has to report: a batch and its sampled tokens.
+        self.sampled: deque = deque()
+        last = self.senders[-1]
+        self.last_engine = SimpleNamespace(
+            _ends_transfers=last_pass is not None,
+            runner_mgr=SimpleNamespace(
+                call_func=lambda name, *a: getattr(last, name)(*a)
+            ),
+            pp_transport=SimpleNamespace(
+                send_completion=lambda ids, out=None: self.outputs.append(
+                    (list(ids), out)
+                )
+            ),
+        )
+        self.in_front: list[int] = []  # of each answer: the passes before its last one
 
     # The Store's scheduler half, with the P/D connector in front of it: what the
     # base class builds is what the scheduler gets.
@@ -469,7 +539,11 @@ class PdStages(stage_tests.Pipeline):
         )
         c._completed_prefills_cv = threading.Condition(c._completed_prefills_lock)
         c._send_executor = Jobs(self.send_workers)
-        self.jobs.append(c._send_executor)
+        self.jobs.append([c._send_executor])
+        if self.last_pass is not None:  # as `MooncakeConnector.__init__`
+            c._handover_executor = Jobs(mc.HANDOVER_THREADS)
+            c._write_slots = threading.BoundedSemaphore(self.send_workers)
+            self.jobs[rank].append(c._handover_executor)
         real = c._notify_transfer_result
 
         def notify(data, *, success, started_writes=None):
@@ -486,14 +560,20 @@ class PdStages(stage_tests.Pipeline):
 
     def _behind_the_passes(self, rank):
         """The Store's unpacks into a stage's blocks and slots run behind the passes it
-        has launched, and its packs behind the fence they were given."""
+        has launched (`beside`: those that use them), its packs behind their fence."""
         worker, gpu = self.workers[rank], self.gpus[rank]
         kv, unpack = worker._gpu_connector, worker._gpu_connector.batched_to_gpu
         pack, codec = kv.batched_from_gpu, worker._state_tier.codec
 
-        def to_gpu(*args, **kwargs):
-            gpu.run()
-            return unpack(*args, **kwargs)
+        def to_gpu(slots, starts, ends, *, block_ids):
+            if self.beside:
+                into = [
+                    block_ids[s // BLOCK : e // BLOCK] for s, e in zip(starts, ends)
+                ]
+                gpu.run_users(set(itertools.chain.from_iterable(into)), ())
+            else:
+                gpu.run()
+            return unpack(slots, starts, ends, block_ids=block_ids)
 
         def from_gpu(*args, producer_event=None, **kwargs):
             if producer_event is not None:
@@ -503,9 +583,9 @@ class PdStages(stage_tests.Pipeline):
         kv.batched_to_gpu, kv.batched_from_gpu = to_gpu, from_gpu
         get = codec.get
 
-        def get_behind(*args, **kwargs):
-            gpu.run()
-            return get(*args, **kwargs)
+        def get_behind(h, slot, *args, **kwargs):
+            gpu.run_users((), {slot})  # as today, with or without the switches
+            return get(h, slot, *args, **kwargs)
 
         codec.get = get_behind
 
@@ -541,7 +621,13 @@ class PdStages(stage_tests.Pipeline):
             for k, (i, end) in enumerate(zip(batch.req_ids, batch.context_lens))
         ]
         self.gpus[rank].launch(partial(self._compute, rank, batch, rows), is_pass=True)
+        self.gpus[rank].uses.append(
+            (set(batch.used_kv_blocks().tolist()), set(batch.used_state_slots()))
+        )
         self.launched[rank] += 1
+        self.ended_on[rank].update(
+            i for i, final in zip(batch.req_ids, batch.is_final_chunk) if final
+        )
         self.workers[rank].publish_prefill_chunks(batch)
 
     def _compute(self, rank, batch, rows):
@@ -578,18 +664,18 @@ class PdStages(stage_tests.Pipeline):
         if rank == STAGES - 1:
             ids, output = list(batch.req_ids), None
             if batch.produces_output():
-                tokens = [(FIRST_TOKEN,)] * len(ids)
+                tokens = [
+                    (first_token_of(self.tokens[i]) if final else JUNK_TOKEN,)
+                    for i, final in zip(ids, batch.is_final_chunk)
+                ]
                 output = ScheduledBatchOutput(ids, tokens, None, None, None)
-            if output is not None or batch.pp_completion_ack:
-                self.outputs.append((ids, output))
+            self.sampled.append((batch, output))
 
     # -- the stages' engines
     def _send_metadata(self, batch):
         payload = pickle.dumps(batch)
         for rank in range(1, STAGES):
-            batch = pickle.loads(payload)
-            self.sent[rank].append(batch)
-            self.read_ahead[rank].append(batch)
+            self.sent[rank].append(pickle.loads(payload))
 
     def _call_first_stage(self, name, *args, **_):
         if name == "forward_would_wait":
@@ -597,8 +683,11 @@ class PdStages(stage_tests.Pipeline):
         if name == "process_kvconnector_output":
             self._start(0, pickle.loads(pickle.dumps(args[0])))
         elif name == "forward":
-            while self.gpus[0].passes_left > 1:  # the launch lead, inside the call
+            # Inside the call: the launch lead, and what other threads do meanwhile.
+            while self.gpus[0].passes_left > 1:
                 self.gpus[0].step()
+            for job in self.jobs_of(0):
+                job.resume()
             self.now_at = 0
             self._launch(0, pickle.loads(pickle.dumps(args[0])))
         return None
@@ -612,24 +701,24 @@ class PdStages(stage_tests.Pipeline):
         return self.workers[rank].get_finished()
 
     def _later_stage(self, rank):
-        """A turn of `_downstream_busy_loop`: the next batch in order, once the stage
-        before has launched it and the launch lead allows, and a poll."""
+        """A turn of `_downstream_busy_loop`: the next batch's metadata, or its launch
+        once the stage before has launched it and the launch lead allows, and a poll."""
         sent = self.sent[rank]
-        if sent and not (
-            sent[0].req_ids
-            and (
-                self.launched[rank - 1] <= self.launched[rank]
-                or self.gpus[rank].passes_left > 1
-            )
+        if sent and not self.opened[rank]:
+            self.opened[rank] = True
+            if sent[0].connector_meta_output is not None:
+                self._start(rank, sent[0].connector_meta_output)
+            if not sent[0].req_ids:
+                sent.popleft()
+                self.opened[rank] = False
+        elif (
+            sent
+            and self.launched[rank - 1] > self.launched[rank]
+            and self.gpus[rank].passes_left <= 1
         ):
-            batch = sent.popleft()
-            if self.read_ahead[rank] and self.read_ahead[rank][0] is batch:
-                self.read_ahead[rank].popleft()
-            if batch.connector_meta_output is not None:
-                self._start(rank, batch.connector_meta_output)
-            if batch.req_ids:
-                self.now_at = rank
-                self._launch(rank, batch)
+            self.now_at = rank
+            self._launch(rank, sent.popleft())
+            self.opened[rank] = False
         self.status.append((rank, self._finished(rank)))
 
     def write_request(self, rank, request):
@@ -657,12 +746,14 @@ class PdStages(stage_tests.Pipeline):
             },
         )
         self.by_transfer[transfer], self.tokens[seq.id] = seq, _chain(tokens)
+        self.head._ingested_seqs += 1
         self.scheduler.add(seq)
         self.offload.offer_lookups([seq])
         return seq
 
-    def _runnable_jobs(self):
-        return [job for jobs in self.jobs for job in jobs.runnable()]
+    def jobs_of(self, rank):
+        """The sends of stage `rank` that wait for nothing."""
+        return [job for jobs in self.jobs[rank] for job in jobs.runnable()]
 
     def step(self):
         rng = self.rng
@@ -672,14 +763,29 @@ class PdStages(stage_tests.Pipeline):
             if busy:
                 return rng.choice(busy).step()
         elif kind < 0.25:
-            jobs = self._runnable_jobs()
+            jobs = [job for rank in range(STAGES) for job in self.jobs_of(rank)]
             if jobs:
                 return rng.choice(jobs).resume()
         elif kind < 0.35 and self.decode.todo:
             return self.decode.todo.pop(rng.randrange(len(self.decode.todo)))()
-        elif kind < 0.4:
-            return self._read_ahead(rng.randrange(1, STAGES))
+        elif kind < 0.4 and self.sampled:
+            return report_batch(self.last_engine, *self.sampled.popleft())
         return super().step()
+
+    def on_answer(self, seq):
+        """An answer leaves: with the setting, not before the pass that ends the prompt
+        is scheduled, and with no more passes in front of it than it says."""
+        if self.last_pass is None:
+            return
+        assert str(seq.id) in self.pd._awaiting_send, "answered, its blocks not claimed"
+        before = 0
+        for batch, _, _ in self.head._in_flight:
+            ends = dict(zip(batch.req_ids, batch.is_final_chunk or ()))
+            if ends.get(seq.id):
+                break
+            before += 1  # all of them, if the last pass is being put together now
+        assert before <= self.last_pass
+        self.in_front.append(before)
 
     @staticmethod
     def _may_run(gpu):
@@ -691,17 +797,54 @@ class PdStages(stage_tests.Pipeline):
             and gpu.before.done >= gpu.before.pass_ends[number]
         )
 
-    def _read_ahead(self, rank):
-        """A later stage's reader thread: today it leaves the P/D sends in order."""
-
     def busy(self):
+        for rank in range(STAGES):
+            self.jobs_of(rank)  # the ended ones leave their threads
         return bool(
             super().busy()
             or any(gpu.work for gpu in self.gpus)
+            or self.sampled
             or self.decode.todo
-            or any(jobs.queue or jobs.runnable() for jobs in self.jobs)
-            or any(job for jobs in self.jobs for job in jobs.running if not job.ended)
+            or any(jobs.queue or jobs.running for own in self.jobs for jobs in own)
         )
+
+    # -- by hand
+    def fill(self):
+        """The head launches while the pipeline has room, and no stage follows; the
+        decode asks for what is answered."""
+        idle = 0
+        while pipeline_has_room(self.head) and idle < 5:
+            for thread in self.threads:
+                while thread.tasks:
+                    thread.step()
+            self.gpus[0].run()
+            before = self.launched[0]
+            self.clock.now += 0.01
+            self.head._pp_head_step()
+            idle = 0 if self.launched[0] > before else idle + 1
+        self.send()
+
+    def send(self):
+        """Every send goes as far as it can, and the decode takes note of it."""
+        while self.decode.todo or any(map(self.jobs_of, range(STAGES))):
+            while self.decode.todo:
+                self.decode.todo.pop(0)()
+            for rank in range(STAGES):
+                for job in self.jobs_of(rank):
+                    job.resume()
+
+    def run_through(self, seq):
+        """The pass that ends `seq`'s prompt goes through all stages, and those before
+        it; what the head has sent behind it stays queued on them."""
+        for rank in range(1, STAGES):
+            while seq.id not in self.ended_on[rank]:
+                self.gpus[rank].run()
+                self._later_stage(rank)
+                self.send()
+        self.gpus[-1].run()
+        while self.sampled:
+            report_batch(self.last_engine, *self.sampled.popleft())
+        self.send()
 
     # -- at the end
     def assert_nothing_left(self):
@@ -709,24 +852,25 @@ class PdStages(stage_tests.Pipeline):
         sched, bm, pd = self.scheduler, self.bm, self.pd
         assert not sched.waiting and not sched.running
         assert not sched.deferred_free_blocks and not sched._num_parked_remote_kv
-        for held in (
-            pd._awaiting_send,
-            pd._early_sources,
-            pd._pending_early_answers,
-            pd._spec_pins,
-            pd._spec_state_pins,
-            pd._answered,
-            pd._chunked_waiting,
-            pd._reqs_need_save,
-            pd._pending_chunked_admissions,
-            pd._producer_admission_undo,
-        ):
-            assert not held
+        kept = (
+            "_awaiting_send _early_sources _pending_early_answers _spec_pins "
+            "_spec_state_pins _answered _chunked_waiting _reqs_need_save "
+            "_pending_chunked_admissions _producer_admission_undo _source_tables "
+            "_answers_due"
+        )
+        left = {name: getattr(pd, name) for name in kept.split() if getattr(pd, name)}
+        assert not left, left
         assert not pd._pinned_pages
-        for sender in self.senders:
-            assert not sender._chunked_prefills and not sender._chunked_local_ids
-            assert not sender._chunked_admissions
-            assert not sender._pending_chunked_requests
-        assert bm.state.num_free() == bm.state.num_slots
+        for rank, sender in enumerate(self.senders):
+            kept = (
+                "_chunked_prefills _chunked_local_ids _chunked_admissions "
+                "_pending_chunked_requests"
+            )
+            left = {name: getattr(sender, name) for name in kept.split()}
+            assert not any(left.values()), (rank, left)
+        # A request aborted while its state load was parked leaves its slot aside until
+        # the reclaim of lost reports, with or without a P/D connector.
+        aside = sum(map(len, bm._orphan_load_slots.values()))
+        assert bm.state.num_free() + aside == bm.state.num_slots
         images = bm.paged_state_checkpoints.store
         assert bm.kv.num_used == len(images.records) * images.units_per_checkpoint

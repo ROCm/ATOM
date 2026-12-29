@@ -372,6 +372,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
+    # With ATOM_PD_EARLY_HANDOFF: a request is handed over from the pass on that ends its
+    # prompt, not from its first one; until then P treats it as one without early handoff.
+    # P answers once at most this many passes are in front of that pass in the pipeline
+    # (0: once it is the next to come out; at least ATOM_PP_MAX_INFLIGHT: when it is
+    # scheduled). Every pipeline stage then ends its part of the transfer by itself, right
+    # behind that pass on its own GPU, and the last one adds the first token. Unset
+    # (default): answer with the first pass; every stage's part ends with the head's
+    # metadata for the finished request.
+    "ATOM_PD_EARLY_HANDOFF_LAST_PASS": lambda: _optional_int_env(
+        "ATOM_PD_EARLY_HANDOFF_LAST_PASS", min_value=0
+    ),
     # P/D producer (`kv_producer`, PP=1) whose attention keeps recurrent state
     # (Kimi-K3, GDN hybrids, DeepSeek-V4.1 CSA2): 1 = defer output like every
     # other role, holding each handoff request's T0 in flight instead of

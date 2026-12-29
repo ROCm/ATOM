@@ -6116,6 +6116,7 @@ class Scheduler:
         """
         for req_id in self._pp_inflight_req_ids(batch):
             self._inflight_token_block.add(req_id)
+        self._tell_connector_of_pass("note_pass_launched")
 
     def release_pp_inflight(self, batch: ScheduledBatch) -> None:
         """Head: release seqs blocked by mark_pp_inflight after postprocess.
@@ -6126,6 +6127,14 @@ class Scheduler:
         """
         for req_id in self._pp_inflight_req_ids(batch):
             self._inflight_token_block.discard(req_id)
+        self._tell_connector_of_pass("note_pass_ended")
+
+    def _tell_connector_of_pass(self, hook: str) -> None:
+        """Head: one pass more, or less, in the pipeline (a P/D producer answers by the
+        number in front of a prompt's last pass)."""
+        note = getattr(getattr(self, "kv_connector", None), hook, None)
+        if callable(note):
+            note()
 
     def _batch_seq_lookup(self, seqs: Iterable[Sequence] | None) -> dict[int, Sequence]:
         """Look up batch seqs directly; falls back to ``running`` if None."""

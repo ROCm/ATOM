@@ -11,6 +11,7 @@ KV cache data from producer (prefill) to consumer (decode) nodes.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import heapq
 import logging
@@ -67,6 +68,7 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
+    hands_over_last_pass,
     producer_chunked_transfer,
     send_worker_count,
     staging_slot_count,
@@ -128,6 +130,9 @@ logger = logging.getLogger("atom")
 # Remember terminal IDs without retaining source blocks. This bounds memory
 # even when a consumer disappears, while rejecting delayed requests promptly.
 CHUNKED_RETIRED_TRANSFER_LIMIT = 65536
+# Transfers one producer rank may have under way (ATOM_PD_EARLY_HANDOFF_LAST_PASS): a
+# thread each, started as needed, that mostly waits for its request's pass.
+HANDOVER_THREADS = 256
 
 # ---------------------------------------------------------------------------
 # Mooncake availability check
@@ -507,6 +512,11 @@ def _receive_block_offset(
 
 
 class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
+    # ATOM_PD_EARLY_HANDOFF_LAST_PASS on a producer: an early request is handed over from
+    # the pass on that ends its prompt, and answered once at most this many passes are in
+    # front of that one (`_note_last_passes`). None: from its first pass on.
+    _last_pass_ahead: int | None = None
+
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
         self.is_producer = (
@@ -571,6 +581,12 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # A chunked source's blocks as its workers know them, until its first forward:
         # a tier load that fails meanwhile may change them (`_send_changed_table`).
         self._source_tables: dict[ReqId, list[int]] = {}
+        if early_handoff:
+            self._last_pass_ahead = envs.ATOM_PD_EARLY_HANDOFF_LAST_PASS
+        # The passes a pipeline's head has launched and has got back, and the answers
+        # not due yet: how many must be back first, and whose they are.
+        self._passes_launched = self._passes_back = 0
+        self._answers_due: deque[tuple[int, Sequence]] = deque()
         self._early_answer = (
             EarlyAnswerSender(early_answer_address(self.base_handshake_port))
             if early_handoff
@@ -786,6 +802,25 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             self._chunked_ready.add(seq.id)
 
     def update_state_after_alloc(self, seq: Sequence) -> None:
+        if self._not_handed_over_yet(seq):
+            return
+        self._note_allocation(seq)
+
+    def _not_handed_over_yet(self, seq: Sequence) -> bool:
+        """With ATOM_PD_EARLY_HANDOFF_LAST_PASS: whether `seq` is an early request whose
+        last pass is not scheduled. P treats it as one without early handoff: it pins
+        nothing, no worker knows of it, and it may be taken back, preempted or aborted,
+        and lose or change its blocks, as such a one."""
+        params = seq.kv_transfer_params or {}
+        return (
+            self._last_pass_ahead is not None
+            and bool(params.get("pd_early_handoff"))
+            # Set with that pass (`_note_last_passes`). Not the send claim: the stages may
+            # have sent all of it before the head learns that the prompt has ended.
+            and "num_prefilled_tokens" not in params
+        )
+
+    def _note_allocation(self, seq: Sequence) -> None:
         if self.is_producer:
             self._producer_admission_undo.setdefault(
                 seq.id,
@@ -914,6 +949,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             # One that failed on its first token (`structured_output_error`) has none to
             # hand off either; the front end reports it as failed.
             aborted = produced_no_handoff(seq) or not seq.output_tokens
+            if aborted and self._not_handed_over_yet(seq):
+                seq.kv_transfer_params_output = None
+                return  # neither a worker nor D knows of it
             self._pop_waiting(seq.id)
             self._chunked_ready.discard(seq.id)
             self._source_tables.pop(seq.id, None)
@@ -1052,8 +1090,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 seq.id not in self._answered
             ), "An answered early request must retain its dispatched send claim"
             # Not answered yet, so D knows nothing of it: nothing is
-            # registered and no admission clock runs.
-            return self._may_allocate_before_d(seq)
+            # registered and no admission clock runs. One that is handed over with
+            # its last pass waits on D for nothing before it, as without early handoff.
+            return self._last_pass_ahead is not None or self._may_allocate_before_d(seq)
         now = time.monotonic()
         if seq.id not in self._chunked_waiting:
             self._register_waiting(seq, now)
@@ -1116,6 +1155,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         for an early Store load on a HOLD tick. Empty/zero-work ticks expose
         no request to D and start no admission or lookup timeout.
         """
+        if self._last_pass_ahead is not None:
+            self._note_last_passes(scheduled_seqs, num_scheduled_tokens)
+            return
         pending = self._pending_early_answers
         if not pending and not self._source_tables:
             return
@@ -1141,6 +1183,57 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         table = list(seq.block_table)
         if self._prompt_block_ids(seq, told) != self._prompt_block_ids(seq, table):
             self._reqs_need_save[seq.id] = (seq, table, seq.state_slot)
+
+    # -------------------------------------------------- answering at the last pass
+    #
+    # With ATOM_PD_EARLY_HANDOFF_LAST_PASS a request is handed over from the pass on that
+    # ends its prompt. Its blocks and state slot are final then, whatever loads failed or
+    # were taken back before, and what is left of its prefill is one trip through the
+    # pipeline: under a shortest-first order the passes of a long prompt may lie far
+    # apart, and D would hold its pages and a seat for all that time. The workers get the
+    # source with that very pass, each stage in its turn (`_open_last_pass`), and end
+    # their part of the transfer by themselves behind it.
+
+    def _note_last_passes(
+        self, scheduled_seqs: dict[ReqId, Sequence], num_scheduled_tokens: list[int]
+    ) -> None:
+        """Hand over the requests whose prompt this batch ends, before its dispatch;
+        answer those that have few enough passes in front of it."""
+        in_front = self._passes_launched - self._passes_back
+        for seq, count in zip(scheduled_seqs.values(), num_scheduled_tokens):
+            if count <= 0 or seq.status == SequenceStatus.ABORTED:
+                continue
+            if not self._not_handed_over_yet(seq):
+                self._send_changed_table(seq)  # a source D asked for first
+                continue
+            start = int(seq.num_cached_tokens)
+            if start + int(count) < seq.num_tokens:
+                continue
+            params = seq.kv_transfer_params
+            params["num_prefilled_tokens"] = start
+            params["prefill_cache_hit_tokens"] = int(seq.prefix_cache_hit_tokens or 0)
+            self._note_allocation(seq)
+            if in_front <= self._last_pass_ahead:
+                self._answer(seq)
+            else:
+                due = self._passes_launched - self._last_pass_ahead
+                self._answers_due.append((due, seq))
+
+    def note_pass_launched(self) -> None:
+        """A pipeline's head has launched the batch it put together last."""
+        self._passes_launched += 1
+
+    def note_pass_ended(self) -> None:
+        """A pipeline's head has got its oldest pass back: answer the requests that have
+        few enough in front of their last one now."""
+        self._passes_back += 1
+        while self._answers_due and self._answers_due[0][0] <= self._passes_back:
+            _, seq = self._answers_due.popleft()
+            if (
+                self._pending_early_answers.get(seq.id) is seq
+                and seq.status != SequenceStatus.ABORTED
+            ):
+                self._answer(seq)
 
     # ---------------------------------------------- allocation before D's report
     #
@@ -1380,6 +1473,8 @@ class _PendingHandoff:
 
     metadata: dict | None = None
     failed: bool = False
+    # Whether the last stage alone sends it (`ReqMeta.handoff_from_last_stage`).
+    from_last_stage: bool = False
     # A landing receive settles in LandingReceiver, outside the write-done
     # tables, so its stages are counted here before their handoffs fold in.
     landing_nonce: int | None = None
@@ -1388,6 +1483,8 @@ class _PendingHandoff:
 
     def fold(self, req_id: ReqId, success: bool, handoff: dict | None) -> bool:
         """Fold one stage's result in; returns whether the receive still holds."""
+        if success and handoff is None and self.from_last_stage:
+            return not self.failed  # a stage that has only its writes to report
         if success:
             try:
                 PrefillHandoff.from_wire(req_id, handoff)
@@ -1638,6 +1735,13 @@ class MooncakeConnector(KVConnectorBase):
         )
         if self.is_producer:
             self._send_executor = self._make_send_executor()
+            if hands_over_last_pass():
+                self._handover_executor = ThreadPoolExecutor(
+                    max_workers=HANDOVER_THREADS,
+                    thread_name_prefix="mooncake-handover",
+                    initializer=self._init_send_thread,
+                )
+                self._write_slots = threading.BoundedSemaphore(self._num_send_workers)
         else:
             # Consumer: write requests queue here and one daemon worker posts
             # them, in issue order, once the GPU work queued ahead of each
@@ -1890,6 +1994,11 @@ class MooncakeConnector(KVConnectorBase):
     # Class-level so a connector built without __init__ keeps the per-token
     # paths; register_kv_caches sets the instance values.
     _kv_staging: torch.Tensor | None = None
+    # With ATOM_PD_EARLY_HANDOFF_LAST_PASS: the threads of the transfers under way, and
+    # the permits to write, `num_worker_threads` of them. A thread waits for its
+    # request's pass most of the time, and holds no permit meanwhile.
+    _handover_executor: ThreadPoolExecutor | None = None
+    _write_slots: Any = contextlib.nullcontext()
     _landing: LandingReceiver | None = None
     _index_landing: Any = None
     # None: every stage's write request goes out at once.
@@ -2399,13 +2508,50 @@ class MooncakeConnector(KVConnectorBase):
             return
         event = torch.cuda.Event()
         event.record(torch.cuda.current_stream(self._cuda_device))
+        slots = None
         with self._completed_prefills_lock:
             for i, req_id in enumerate(batch.req_ids[: batch.total_seqs_num_prefill]):
                 transfer_id = self._chunked_local_ids.get(req_id)
                 state = self._chunked_prefills.get(transfer_id)
-                if state is not None:
-                    state.publish(int(batch.context_lens[i]), event)
+                if state is None:
+                    continue
+                slot = -1
+                if state.last_pass:
+                    if slots is None:
+                        slots = dict(zip(batch.state_rows, batch.state_slots_committed))
+                    slot = slots.get(i, -1)
+                state.publish(int(batch.context_lens[i]), event, slot)
         self._dispatch_ready_chunked_requests()
+
+    def _open_last_pass(self, state: ChunkedPrefill, meta: Any) -> None:
+        """A source that comes with the pass that ends its prompt
+        (ATOM_PD_EARLY_HANDOFF_LAST_PASS): the KV in front of that pass, from earlier
+        passes, loads and hits, is there once what this stage has launched is done."""
+        state.last_pass = True
+        state.cache_hit_tokens = meta.prefill_cache_hit_tokens
+        if meta.num_prefilled_tokens:
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(self._cuda_device))
+            state.publish(meta.num_prefilled_tokens, event)
+
+    def note_first_tokens(self, tokens: dict[ReqId, int]) -> None:
+        """The last pipeline stage has sampled the first tokens of prompts whose last
+        pass it ran: its part of their transfer ends with them. The head's metadata for
+        the same is handled behind the passes queued on this stage, one trip through the
+        pipeline later."""
+        with self._completed_prefills_lock:
+            for req_id, token in tokens.items():
+                transfer_id = self._chunked_local_ids.get(req_id)
+                state = self._chunked_prefills.get(transfer_id)
+                if state is not None and state.last_pass:
+                    state.finish(
+                        {
+                            "first_token_id": int(token),
+                            # A producer never drafts (`Scheduler.use_spec`).
+                            "draft_token_ids": [],
+                            "prefix_cache_hit_tokens": state.cache_hit_tokens,
+                        }
+                    )
 
     def record_kv_cache_ready(self, req_ids: list[ReqId]) -> None:
         """Record when this prefill batch's KV writes become visible to staging."""
@@ -2555,6 +2701,8 @@ class MooncakeConnector(KVConnectorBase):
                             )
                             self._chunked_prefills[meta.transfer_id] = state
                             self._chunked_local_ids[req_id] = meta.transfer_id
+                            if meta.num_prefilled_tokens is not None:
+                                self._open_last_pass(state, meta)
                         elif meta.prefill_handoff is None and not meta.prefill_aborted:
                             # The same source in other blocks (`_send_changed_table`),
                             # or allocated anew after a failed tier load.
@@ -2709,6 +2857,11 @@ class MooncakeConnector(KVConnectorBase):
                 "consumer_dcp_rank": self.dcp_rank,
                 "consumer_dcp_interleave": self.dcp_interleave_size,
             }
+            # A landing receive settles stage by stage in a receiver that knows of no
+            # such stages.
+            from_last_stage = meta.handoff_from_last_stage and self._landing is None
+            if from_last_stage:
+                request_body["handoff_from_last_stage"] = True
             if index_pages is not None:
                 # Where the producer's index page of each `dst_block_ids` goes: the
                 # `INDEX_LANDING_ROLE` regions are addressed by these instead.
@@ -2828,7 +2981,9 @@ class MooncakeConnector(KVConnectorBase):
                     self._pending_recv_nonce[req_id] = write_nonce
                     self._pending_recv_stall_watch[req_id] = time.monotonic()
                     if meta.chunked_transfer:
-                        self._pending_handoffs[req_id] = _PendingHandoff()
+                        self._pending_handoffs[req_id] = _PendingHandoff(
+                            from_last_stage=from_last_stage
+                        )
             self._pending_recv.add(req_id)
             # Only delta blocks need fencing; reused prefix blocks are coherent.
             self._pending_recv_blocks[req_id] = list(dst_block_ids)
@@ -3754,13 +3909,16 @@ class MooncakeConnector(KVConnectorBase):
         for data, state in submissions:
             if envs.ATOM_PD_LOG_DESCRIPTORS:
                 data["_submitted_at"] = time.monotonic()
-            self._send_executor.submit(self._execute_chunked_transfer, data, state)
+            (self._handover_executor or self._send_executor).submit(
+                self._execute_chunked_transfer, data, state
+            )
 
     def _execute_chunked_transfer(
         self, request_data: dict, state: ChunkedPrefill
     ) -> None:
         """Send an already-claimed source; only the dispatcher admits readers."""
         self._send_transfer.posted = False
+        sent = False
         timing = _ChunkedSendTiming() if envs.ATOM_PD_LOG_DESCRIPTORS else None
         try:
             # The admission deadline covers waiting for P capacity. Start the
@@ -3828,30 +3986,35 @@ class MooncakeConnector(KVConnectorBase):
                     dst_block_offset : dst_block_offset + num_chunk_dst_blocks
                 ]
                 request_data["_transfer_dst_offset"] = dst_block_offset
-                if has_slots:
-                    ok = self._execute_block_slot_transfer(
-                        request_data,
-                        target,
-                        chunk_src_block_ids,
-                        chunk_dst_block_ids,
-                        prefill_data,
-                        req_id,
-                        kv_cache_ready_event=event,
-                        engine=engine,
-                        blocks_only=True,
-                    )
-                else:
-                    ok = self._execute_block_transfer(
-                        request_data,
-                        target,
-                        chunk_src_block_ids,
-                        chunk_dst_block_ids,
-                        req_id,
-                        event,
-                        engine=engine,
-                    )
+                with self._write_slots:
+                    if has_slots:
+                        ok = self._execute_block_slot_transfer(
+                            request_data,
+                            target,
+                            chunk_src_block_ids,
+                            chunk_dst_block_ids,
+                            prefill_data,
+                            req_id,
+                            kv_cache_ready_event=event,
+                            engine=engine,
+                            blocks_only=True,
+                        )
+                    else:
+                        ok = self._execute_block_transfer(
+                            request_data,
+                            target,
+                            chunk_src_block_ids,
+                            chunk_dst_block_ids,
+                            req_id,
+                            event,
+                            engine=engine,
+                        )
                 if not ok:
                     raise RuntimeError("chunk RDMA write failed")
+                if state.last_pass:
+                    # Every write posted so far is done: a cancellation from here on
+                    # leaves none that could still land, and D need not hold its pages.
+                    self._send_transfer.posted = False
                 if timing is not None:
                     timing.add("write")
                     timing.chunks += 1
@@ -3860,30 +4023,40 @@ class MooncakeConnector(KVConnectorBase):
                 dst_block_offset += num_chunk_dst_blocks
             if timing is not None:
                 timing.mark()
-            handoff = state.wait_handoff()
-            if timing is not None:
-                timing.add("handoff_wait")
-            if has_slots:
-                prefill_data = {
-                    "slot_index": state.slot_index,
-                    "swa_block_ids": state.swa_block_ids,
-                }
-                # Mutable recurrent/SWA state is sent exactly once, after the
-                # final forward and sampling, including all local PP layers.
-                if not self._execute_block_slot_transfer(
-                    request_data,
-                    target,
-                    [],
-                    [],
-                    prefill_data,
-                    req_id,
-                    engine=engine,
-                ):
-                    raise RuntimeError("final state RDMA write failed")
+            # Mutable recurrent/SWA state is sent exactly once. The prompt's last pass is
+            # behind this stage's GPU and left it in the slot it ran with, which nothing
+            # writes any more; a source that was handed over before that pass waits for
+            # the head to name its slot, after the final forward and sampling.
+            slot = state.final_slot
+            if has_slots and state.last_pass:
+                self._send_final_state(
+                    request_data, target, slot, [slot] if slot >= 0 else [], engine
+                )
+                self._send_transfer.posted = False
                 if timing is not None:
                     timing.add("state_write")
+            handoff = None
+            if not (
+                state.last_pass
+                and self.pp_rank < self.pp_size - 1
+                and request_data.get("handoff_from_last_stage")
+            ):
+                handoff = state.wait_handoff()
+                if timing is not None:
+                    timing.add("handoff_wait")
+                if has_slots and not state.last_pass:
+                    self._send_final_state(
+                        request_data,
+                        target,
+                        state.slot_index,
+                        state.swa_block_ids,
+                        engine,
+                    )
+                    if timing is not None:
+                        timing.add("state_write")
             request_data["prefill_handoff"] = handoff
             self._notify_transfer_result(request_data, success=True)
+            sent = True
             if timing is not None:
                 timing.add("notify")
                 timing.log(
@@ -3899,7 +4072,24 @@ class MooncakeConnector(KVConnectorBase):
             self._notify_transfer_result(request_data, success=False)
         finally:
             self._send_transfer.posted = True
-            state.release()
+            state.release(sent)
+
+    def _send_final_state(
+        self, request_data: dict, target: str, slot: int, swa_block_ids: list, engine
+    ) -> None:
+        """This stage's share of a request's per-request state, whole, from ``slot``."""
+        with self._write_slots:
+            ok = self._execute_block_slot_transfer(
+                request_data,
+                target,
+                [],
+                [],
+                {"slot_index": slot, "swa_block_ids": swa_block_ids},
+                request_data["request_id"],
+                engine=engine,
+            )
+        if not ok:
+            raise RuntimeError("final state RDMA write failed")
 
     def _consumer_region_map(
         self,
@@ -5580,7 +5770,9 @@ class MooncakeConnector(KVConnectorBase):
                 # still writes it. Wait for every stage's terminal result.
                 if len(stages) < expected:
                     return False
-                success = not pending_handoff.failed
+                success = (
+                    not pending_handoff.failed and pending_handoff.metadata is not None
+                )
             if not success:
                 self._pending_recv_failed.add(req_id)
             stages = self._pending_recv_stages.setdefault(req_id, set())

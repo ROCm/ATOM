@@ -1130,11 +1130,12 @@ class _TokenTiming:
 # P offers it in /kv_transfer_info (`early_handoff`), D declares what it can
 # receive (`chunked_receive`), and the router asks P for it per request
 # (`kv_transfer_params.early_handoff`) only for a compatible pair. P then
-# answers when its scheduler first schedules the request's prefill (the
-# Mooncake scheduler connector says when, over `early_answer`): an NDJSON body
-# whose line 1 is the usual prefill response with chunked-transfer metadata
-# and whose line 2 is written when the prefill ends, so the router holds P's
-# load for the whole prefill and sees a P failure after the early answer.
+# answers when its scheduler first schedules the request's prefill, or with its
+# last pass (ATOM_PD_EARLY_HANDOFF_LAST_PASS); the Mooncake scheduler connector
+# says when, over `early_answer`. The answer is an NDJSON body whose line 1 is
+# the usual prefill response with chunked-transfer metadata and whose line 2 is
+# written when the prefill ends, so the router holds P's load for the whole
+# prefill and sees a P failure after the early answer.
 EARLY_HANDOFF_HEADER = "x-atom-pd-early-handoff"
 EARLY_HANDOFF_DONE_KEY = "atom_pd_prefill_done"
 # Wire version of `early_handoff` / `chunked_receive`.
@@ -1272,7 +1273,9 @@ def _early_handoff_answer(transfer_id: str, dp_rank: int) -> dict[str, Any]:
     """What the router relays to D: P's endpoint, the transfer and the DP rank
     (`dp_rank`, renamed to `remote_dp_rank` by the relay). No first token: D
     takes it, and the drafts, from the transfer's final handoff."""
-    return {
+    from atom.kv_transfer.disaggregation.pd_producer import hands_over_last_pass
+
+    answer = {
         **_early_handoff_endpoint(),
         "do_remote_prefill": True,
         "do_remote_decode": False,
@@ -1280,6 +1283,10 @@ def _early_handoff_answer(transfer_id: str, dp_rank: int) -> dict[str, Any]:
         "transfer_id": transfer_id,
         "dp_rank": dp_rank,
     }
+    if hands_over_last_pass() and answer.get("remote_pp_size", 1) > 1:
+        # Each stage ends its part by itself; D asks for that in its write request.
+        answer["handoff_from_last_stage"] = True
+    return answer
 
 
 def _prefill_succeeded(finish_reason: str | None) -> bool:
