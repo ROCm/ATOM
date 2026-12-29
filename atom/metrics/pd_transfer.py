@@ -121,22 +121,24 @@ class PDSendMetrics:
             "pp_rank": str(pp_rank),
             "tp_rank": str(tp_rank),
         }
-        # Bound on first use: a rank that never fails exports no failed series.
         self._children: dict[tuple[str, str], Histogram] = {}
+        self._child("total", "failed")  # from zero: a rate needs the baseline
         self._warned = False
+
+    def _child(self, phase: str, outcome: str) -> Histogram:
+        """One series, exported from its first use."""
+        child = self._children.get((phase, outcome))
+        if child is None:
+            child = self._histogram.labels(**self.ranks, phase=phase, outcome=outcome)
+            self._children[(phase, outcome)] = child
+        return child
 
     def record(self, timer: SendTimer, ok: bool) -> None:
         """Observe one send's phases. Never raises: a send outlives its metrics."""
         outcome = "ok" if ok else "failed"
         try:
             for phase, seconds in timer.phases(ok).items():
-                child = self._children.get((phase, outcome))
-                if child is None:
-                    child = self._histogram.labels(
-                        **self.ranks, phase=phase, outcome=outcome
-                    )
-                    self._children[(phase, outcome)] = child
-                child.observe(seconds)
+                self._child(phase, outcome).observe(seconds)
         except Exception:
             if not self._warned:
                 self._warned = True

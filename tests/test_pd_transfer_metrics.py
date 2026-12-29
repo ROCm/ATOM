@@ -55,7 +55,7 @@ def _observed(registry, phase, outcome="ok"):
     """(count, sum) of one series, or None where it was never observed."""
     labels = {**RANKS, "phase": phase, "outcome": outcome}
     count = registry.get_sample_value(f"{NAME}_count", labels)
-    if count is None:
+    if not count:
         return None
     return count, registry.get_sample_value(f"{NAME}_sum", labels)
 
@@ -100,6 +100,17 @@ def test_a_failed_send_keeps_the_phases_it_ended_and_totals_to_the_failure():
         {"queue": 0.5, "lookup": 0.25, "total": 2.5}
     )
     assert clock.done
+
+
+def test_a_ranks_failures_are_exported_from_zero():
+    registry = CollectorRegistry()
+    _metrics(registry)
+    exported = [
+        s for m in registry.collect() for s in m.samples if s.name == f"{NAME}_count"
+    ]
+    (failures,) = exported
+    assert failures.value == 0
+    assert failures.labels == {**RANKS, "phase": "total", "outcome": "failed"}
 
 
 def test_a_rank_records_its_series_by_phase_and_outcome():

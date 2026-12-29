@@ -212,8 +212,9 @@ chunked receive, so a producer exports no series when every pair chunks, and
 only the other pairs' sends when some do.
 
 Each producer rank, or its send process, records under its own ranks. A rank's
-series appear with its first send, and `failed` ones only after a failure: 125
-exposition lines a rank without failures. Buckets run to the 120 s transfer
+failed `total` is there from the start, at zero, so a rate over it shows the first
+failure; its other series appear with their first send: 150 exposition lines a rank
+without failures. Buckets run to the 120 s transfer
 deadline and are finer than the shared latency bounds between 15 and 75 ms.
 Recording costs four `time.monotonic()` reads and five histogram observations
 per send, after the write-done, so it is off the request's latency. The
