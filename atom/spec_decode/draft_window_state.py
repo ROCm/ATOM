@@ -40,6 +40,7 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
 from atom.spec_decode.draft_kv import DRAFT_KV_ROWS, DraftKvBuilder
 from atom.spec_decode.draft_window import DraftWindow
 from atom.utils import CpuGpuBuffer, envs
+from atom.utils.region_graph import TokenGraph
 
 logger = logging.getLogger("atom")
 
@@ -56,6 +57,10 @@ _VERIFY_REPORT_BATCHES = 256
 # M tile of the context write's GEMMs at a prefill's row counts, which costs the
 # same in part.
 _ROW_TILE = 256
+# Consecutive rows of a step `ReadRows` keeps or leaves together: the most the
+# target's sparse prefill attention takes as one tile, whose rows it sums in an
+# order that follows from all of them (aiter `pa_sparse_prefill_nvfp4`).
+READ_TILE = 8
 
 
 class RingRows(NamedTuple):
@@ -70,6 +75,30 @@ class RingRows(NamedTuple):
     """``[n]`` int64: each row's ring slot, -1 for the padding."""
     step_rows: int
     """The row count of the whole step."""
+
+
+class ReadRows(NamedTuple):
+    """The rows of a prefill step that are read behind the target's last layer: by
+    the draft, the ones that go to a ring, and by the LM head, each request's last
+    one (`minimax_m3.last_rows`). In whole tiles of `READ_TILE` rows of the step, so
+    a request may have two runs of them: its last rows, and its first few where the
+    request in front of it ends in their tile."""
+
+    index: torch.Tensor
+    """``[n]`` int64: the rows, ascending, then the last one again as padding to a
+    recorded token-graph bucket."""
+    rows: int
+    """The rows without the padding."""
+    count: torch.Tensor
+    """``[1]`` int32: ``rows`` on the device."""
+    cu_seqlens: torch.Tensor
+    """``[runs + 1]`` int32: where each run starts in ``index``, and the end."""
+    seq_lens: torch.Tensor
+    """``[runs]`` int32: the request's tokens up to each run's last row."""
+    requests: torch.Tensor
+    """``[runs]`` int32: the batch row of each run's request."""
+    longest: int
+    """The rows of the longest run."""
 
 
 class DraftWindowStateBuilder(DraftKvBuilder):
@@ -111,6 +140,9 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._ring_columns = None  # j % ring_blocks for each table column j
         # `ring_rows`: the rows staged for this step and those of all of it, or None
         self._ring_rows: tuple[int, int] | None = None
+        # The step's `ReadRows`, which its metadata carries to the target
+        # (`AttentionMetadataBuilder.build`); None: the last layer computes every row.
+        self.read_rows: ReadRows | None = None
         # ATOM_STATE_IMAGE_VERIFY (`_verify_copies`): each image's sums by
         # (region, entry) as stored, by prefix hash; on the device, the
         # restores whose ring disagreed; restores of an image never summed
@@ -569,6 +601,15 @@ class DraftWindowStateBuilder(DraftKvBuilder):
             forward_vars["draft_ring_rows"] = CpuGpuBuffer(
                 3 * tokens, dtype=torch.int64, **kwargs
             )
+        if envs.ATOM_MINIMAX_M3_LAST_LAYER_RING_ROWS:
+            forward_vars["draft_read_index"] = CpuGpuBuffer(
+                tokens, dtype=torch.int64, **kwargs
+            )
+            # `ReadRows`' count, cu_seqlens, seq_lens and requests, a row each: at
+            # most two runs a request, every row 16-byte aligned
+            forward_vars["draft_read_runs"] = CpuGpuBuffer(
+                4, -(-(2 * rows + 1) // 4) * 4, dtype=torch.int32, **kwargs
+            )
         # device-only: the stream orders each step's build after earlier readers
         forward_vars["draft_block_tables"] = torch.zeros(
             rows, cols, dtype=torch.int32, device=device
@@ -610,6 +651,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         ring_slots.np[scheduled:running_tokens] = -1
         group.set_count(ring_slots, running_tokens)
         self._stage_ring_rows(var, group, scheduled, running_tokens)
+        self._stage_read_rows(var, group, cu, running_tokens)
         group.publish()
         # Column j of a row holding a ring: start + j % ring_blocks; all 0 without
         # one. On the stream the starts went up on, ahead of the draft reading it.
@@ -654,6 +696,54 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         staged = self.model_runner.forward_vars["draft_ring_rows"].gpu[: 3 * rows]
         return RingRows(*staged.view(3, rows), step_rows)
 
+    def _stage_read_rows(self, var, group, cu: np.ndarray, running_tokens: int) -> None:
+        """Set `read_rows` for this step and count its buffers into ``group``, where
+        a smaller recorded pass holds them; ``cu``: where each batch row's rows
+        start (`stage_step`)."""
+        self.read_rows = None
+        index = var.get("draft_read_index")
+        scheduled, ring = int(cu[-1]), self.window.ring_tokens
+        if index is None or scheduled <= ring:
+            return
+        read = var["draft_ring_slots"].np[:scheduled] >= 0
+        # As `_stage_ring_rows`: fewer rows may take kernels of another sum order.
+        if np.count_nonzero(read) < ring:
+            return
+        read[cu[1:][np.diff(cu) > 0] - 1] = True
+        tiles = np.logical_or.reduceat(read, np.arange(0, scheduled, READ_TILE))
+        rows = np.flatnonzero(np.repeat(tiles, READ_TILE)[:scheduled])
+        # A size the server recorded has every kernel built.
+        size = TokenGraph.bucket(rows.size, "prefill")
+        size = size or -(-rows.size // _ROW_TILE) * _ROW_TILE
+        if size >= running_tokens:
+            return
+        index.acquire_write()
+        index.np[: rows.size] = rows
+        index.np[rows.size : size] = rows[-1]
+        seq, at = var["batch_id_per_q_token"].np[rows], var["positions"].np[rows]
+        starts = np.flatnonzero(
+            np.concatenate(([True], (np.diff(seq) != 0) | (np.diff(at) != 1)))
+        )
+        n = starts.size
+        runs = var["draft_read_runs"]
+        runs.acquire_write()
+        runs.np[0, 0] = rows.size
+        runs.np[1, :n], runs.np[1, n] = starts, rows.size
+        ends = runs.np[1, 1 : n + 1]
+        runs.np[2, :n] = at[ends - 1] + 1
+        runs.np[3, :n] = seq[starts]
+        group.set_count(index, size)
+        group.set_count(runs, 4)
+        self.read_rows = ReadRows(
+            index=index.gpu[:size],
+            rows=rows.size,
+            count=runs.gpu[0, :1],
+            cu_seqlens=runs.gpu[1, : n + 1],
+            seq_lens=runs.gpu[2, :n],
+            requests=runs.gpu[3, :n],
+            longest=int((ends - starts).max()),
+        )
+
 
 def _unit_regions(regions) -> tuple[np.ndarray, np.ndarray]:
     """`KVTransferRegion`s as `(base, stride)` arrays: unit i of region r at
@@ -666,4 +756,4 @@ def _unit_regions(regions) -> tuple[np.ndarray, np.ndarray]:
     )
 
 
-__all__ = ["DRAFT_STATE_GROUP", "DraftWindowStateBuilder", "RingRows"]
+__all__ = ["DRAFT_STATE_GROUP", "DraftWindowStateBuilder", "ReadRows", "RingRows"]

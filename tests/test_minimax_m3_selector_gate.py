@@ -313,11 +313,22 @@ class TestOneWaveSelector:
         return selector
 
     def _launch(
-        self, m, monkeypatch, *, wins=True, serves=True, queries=QUERIES, decode=0, **kw
+        self,
+        m,
+        monkeypatch,
+        *,
+        wins=True,
+        serves=True,
+        queries=QUERIES,
+        decode=0,
+        asked=None,
+        **kw,
     ):
-        """One `_launch_select`; how often aiter's per-row selector ran."""
-        ran = []
-        monkeypatch.setattr(m, "_aiter_selector_wins", lambda *args, **kw: wins)
+        """One `_launch_select`; how often aiter's per-row selector ran. ``asked``: what `_aiter_selector_wins` got."""
+        ran, asked = [], [] if asked is None else asked
+        monkeypatch.setattr(
+            m, "_aiter_selector_wins", lambda *args, **kw: asked.append(kw) or wins
+        )
         monkeypatch.setattr(m, "_aiter_serves", lambda *args: serves)
         monkeypatch.setattr(
             m, "_select_with_aiter", lambda *args: ran.append(1) or True
@@ -407,19 +418,43 @@ class TestOneWaveSelector:
         )
         assert (fused is None, chunk) == ((True, 0) if stands_in else (False, 32))
 
+    def test_some_rows_of_a_step_are_selected_as_all_of_them(self, m, monkeypatch, fly):
+        """`step_rows`: both launches that settle ties are picked for the whole step."""
+        op, asked, idx_q = ModuleType("aiter.ops.flydsl.index_score_prefill"), [], None
+        op.index_topk_prefill_nvfp4 = op.index_topk_prefill_chunk_blocks = None
+        op.index_topk_prefill_nvfp4_supported = lambda q, *args: q is idx_q
+        op.index_topk_prefill_nvfp4_preferred = lambda q, blocks: q.shape[0] >= 100
+        monkeypatch.setitem(sys.modules, op.__name__, op)
+        monkeypatch.setenv("ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL", "1")
+        monkeypatch.setenv("ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS", "1")
+        idx_q = torch.zeros(self.QUERIES, self.HEADS, 8)
+        args = (idx_q, None, "scale", *[None] * 4, 1.0, self.QUERIES, 16, 64, True)
+        assert m._flydsl_prefill_topk(*args) is None
+        assert m._flydsl_prefill_topk(*args, 99) is None
+        assert m._flydsl_prefill_topk(*args, 100) == (None, 0)
+
+        for step, rows in ((None, self.QUERIES), (100, 100)):
+            self._launch(m, monkeypatch, asked=asked, step_rows=step)
+            assert asked.pop()["selector_rows"] == self.HEADS * rows
+
     @pytest.mark.parametrize("fused, later_ties", [((None, 0), True), (None, False)])
+    @pytest.mark.parametrize("step_rows", [None, 100])
     def test_the_caller_says_when_it_is_in_the_fused_ops_place(
-        self, m, monkeypatch, fly, fused, later_ties
+        self, m, monkeypatch, fly, fused, later_ties, step_rows
     ):
         seen, rows, page = [], self.QUERIES, 128
         monkeypatch.setattr(m.triton, "cdiv", lambda a, b: -(-a // b))
         monkeypatch.setattr(m, "_prefill_topk_block_size_k", lambda *args: 256)
-        monkeypatch.setattr(m, "_flydsl_prefill_topk", lambda *args: fused)
+        monkeypatch.setattr(
+            m, "_flydsl_prefill_topk", lambda *args: seen.append(args[-1]) or fused
+        )
         monkeypatch.setattr(
             m, "_flydsl_prefill_scorer", lambda *args: lambda *args, **kw: None
         )
         monkeypatch.setattr(
-            m, "_launch_select", lambda *args, **kw: seen.append(kw["later_ties"])
+            m,
+            "_launch_select",
+            lambda *args, **kw: seen.extend((kw["later_ties"], kw["step_rows"])),
         )
         m.minimax_m3_index_topk(
             torch.zeros(rows, self.HEADS, 128, dtype=torch.bfloat16),
@@ -438,5 +473,6 @@ class TestOneWaveSelector:
             emit_sparse_block_table=True,
             index_kv_scale=torch.zeros(2, page, 8, dtype=torch.uint8),
             pages_per_block=1,
+            step_rows=step_rows,
         )
-        assert seen == [later_ties]
+        assert seen == [step_rows, later_ties, step_rows]

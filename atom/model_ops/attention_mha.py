@@ -1731,10 +1731,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
     def forward_rows(self, q, k, v, position, qkv, q_scale, rows, mxfp8_out):
         """`forward_impl` of a prefill whose output only ``rows`` read
-        (`last_rows.LogitRows`; None: nobody): the cache writes of every row, then a
-        decode step's block selection and attention for those rows. O_proj's MXFP8
-        input ``(codes, scales)`` with ``mxfp8_out``, else the BF16 output, a row of
-        ``rows`` each. ``q_scale`` comes with an MXFP8 ``qkv`` only."""
+        (`last_rows.LayerRows`; None: nobody): the cache writes of every row, then the
+        block selection and attention of those rows, by the decode's or the prefill's
+        kernels as their metadata is. O_proj's MXFP8 input ``(codes, scales)`` with
+        ``mxfp8_out``, else the BF16 output, a row of ``rows`` each. ``q_scale`` comes
+        with an MXFP8 ``qkv`` only."""
         fwd_ctx = get_forward_context()
         self._fused_x_scale = q_scale
         q, k, v, *caches = self.rope_cache(
@@ -1753,14 +1754,14 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         index_q = index_q.index_select(0, rows.index)
         self._stash_index_q(index_q, q.shape[0], index_q.dtype, q.device)
         args = (q, k, v, *caches, replace(fwd_ctx, attn_metadata=rows.metadata))
+        prefill = rows.metadata.prefill is not None
+        attend = self._sparse_prefill if prefill else self._sparse_decode
         width = self.num_heads * self.head_dim
         if not mxfp8_out:
-            return self._sparse_decode(*args).view(-1, width)
+            return attend(*args).view(-1, width)
         codes = q.new_empty((q.shape[0], width), dtype=aiter.dtypes.fp8)
         scales = q.new_empty((q.shape[0], width // 32), dtype=torch.float8_e8m0fnu)
-        self._sparse_decode(
-            *args, quantized_output=codes.view(q.shape), output_scale=scales
-        )
+        attend(*args, quantized_output=codes.view(q.shape), output_scale=scales)
         return codes, scales
 
     def _aq1_decode(self, num_tokens):
@@ -2902,6 +2903,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 index_kv_scale=index_scale,
                 score_reserve=self._prefill_score_reserve(),
                 score_block_table=score_table,
+                step_rows=prefill_md.step_rows,
                 **self._select_kwargs(),
             )
             topk_idx, sparse_bt, sparse_ctx = self._selection_triple(selected)

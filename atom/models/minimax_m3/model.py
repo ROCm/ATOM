@@ -2716,7 +2716,7 @@ class MiniMaxM3SparseAttention(nn.Module):
 
     def attend_rows(self, positions, hidden_states, hidden_states_scale, rows):
         """`_attention` of a prefill whose output only ``rows`` read
-        (`last_rows.LogitRows`; None: nobody): the K, V and index keys of every row
+        (`last_rows.LayerRows`; None: nobody): the K, V and index keys of every row
         written, those rows attended."""
         q, k, v, qkv, q_scale = self._qkv_inputs(hidden_states, hidden_states_scale)
         return self.attn.impl.forward_rows(
@@ -2805,8 +2805,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
     # Stage O's seam name (`launch_a.bind`, set in `__init__`); None: the
     # production post-attention path (also for a layer built without it).
     launch_a_seam: str | None = None
-    # The model's last layer, where the LM head alone reads its rows: the name its op
-    # finds it by (`MiniMaxM3Model._bind_last_rows`).
+    # The model's last layer, where the LM head and a draft's rings alone read its
+    # rows: the name its op finds it by (`MiniMaxM3Model._bind_last_rows`).
     last_rows: str | None = None
 
     def __init__(
@@ -3167,8 +3167,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 return hidden_states, residual, aux_hidden_state
             return hidden_states, residual
         if self.last_rows is not None:
-            # The LM head alone reads this layer: the two calls below and the model's
-            # final norm in one op, on a prefill for the rows the head takes.
+            # The LM head and a draft's rings alone read this layer: the two calls below
+            # and the model's final norm in one op, on a prefill for the rows they take.
             hidden_states = torch.ops.aiter.minimax_m3_last_layer(
                 positions, hidden_states, hidden_states_scale, residual, self.last_rows
             )
@@ -3371,7 +3371,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         the tap rows after the hook, and the layer's tail stays deferred into it. The
         eager forward a decode graph records while its taps are kept (``keep_taps``,
         ``MiniMaxM3Model.runs_eager``) knows its size here: the hook writes nothing.
+        Nor behind the last layer's op, which writes the tap itself.
         """
+        if self.last_rows is not None:
+            return None
         if isinstance(output, sp_prefill.GatheredLayerOutput):
             return output[0]
         hidden_states, residual = output[0], output[1]
@@ -3615,8 +3618,14 @@ class MiniMaxM3Model(nn.Module):
     def set_aux_hidden_state_rows(self, layer_ids, buffers) -> None:
         """The drafter's tap buffers (spec decode ``arm_aux_capture``): a MoE layer's tap
         then goes through the next all-reduce at decode sizes
-        (``MiniMaxM3DecoderLayer.tap_via_next_ar``)."""
-        self.compute_every_row()
+        (``MiniMaxM3DecoderLayer.tap_via_next_ar``), the last layer's through its op
+        where that takes it (`last_rows.LastLayer.take_tap`)."""
+        op = self._last_rows_op()
+        tap = dict(zip(layer_ids, buffers)).get(self.end_layer - 1)
+        if op is not None and op.tapped and tap is not None:
+            op.take_tap(tap)
+        else:
+            self.compute_every_row()
         for lid, buf in zip(layer_ids, buffers):
             if 0 <= lid < len(self.layers):
                 layer = self.layers[lid]
@@ -3731,45 +3740,60 @@ class MiniMaxM3Model(nn.Module):
         )
 
     def _bind_last_rows(self, atom_config: Config, name: str) -> None:
-        """ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS: give the last layer (``name``) its
-        op, which on a prefill runs the rows the LM head reads (`last_rows`), where
-        nothing else reads that layer (`last_rows.conditions`)."""
+        """Give the last layer (``name``) its op, which on a prefill runs the rows that
+        are read (`last_rows`): those of the LM head (LOGIT_ROWS), or also those a
+        draft's rings keep (RING_ROWS), where nothing else reads that layer
+        (`last_rows.conditions`). No deployment meets the conditions of both."""
         layer = self.layers[self.end_layer - 1]
-        if not (
-            envs.ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS
-            and isinstance(layer, MiniMaxM3DecoderLayer)
+        if not isinstance(layer, MiniMaxM3DecoderLayer):
+            return
+        op_name = f"{name}.last_rows"
+        for tapped, on, what in (
+            (
+                False,
+                envs.ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS,
+                "last layer on its logit rows (ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS)",
+            ),
+            (
+                True,
+                envs.ATOM_MINIMAX_M3_LAST_LAYER_RING_ROWS,
+                "last layer on the ring rows (ATOM_MINIMAX_M3_LAST_LAYER_RING_ROWS)",
+            ),
         ):
-            return
-        conditions = last_rows.conditions(atom_config, layer)
-        _log_conditions_once(
-            "last layer on its logit rows (ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS)",
-            conditions,
-            name,
-        )
-        if not all(conditions.values()):
-            return
-        name = f"{name}.last_rows"
-        static_context = atom_config.compilation_config.static_forward_context
-        if name in static_context:
-            raise ValueError(f"Duplicate layer name: {name}")
-        static_context[name] = last_rows.LastLayer(
-            layer, self._final_norm, atom_config.max_model_len
-        )
-        layer.last_rows = name
+            if not on:
+                continue
+            conditions = last_rows.conditions(
+                atom_config, layer, self.end_layer - 1, tapped
+            )
+            _log_conditions_once(what, conditions, name)
+            if not all(conditions.values()):
+                continue
+            static_context = atom_config.compilation_config.static_forward_context
+            if op_name in static_context:
+                raise ValueError(f"Duplicate layer name: {op_name}")
+            static_context[op_name] = last_rows.LastLayer(
+                layer, self._final_norm, atom_config.max_model_len, tapped
+            )
+            layer.last_rows = op_name
+
+    def _last_rows_op(self) -> "last_rows.LastLayer | None":
+        """What the last layer's op runs, None where the layer has none."""
+        name = getattr(self.layers[self.end_layer - 1], "last_rows", None)
+        if name is None:
+            return None
+        config = get_current_atom_config().compilation_config
+        return config.static_forward_context[name]
 
     def compute_every_row(self) -> None:
         """Back to every row on a prefill, for a reader of the last layer or of the
-        model's output besides the LM head (a tap, a hidden-state export)."""
-        layer = self.layers[self.end_layer - 1]
-        name = getattr(layer, "last_rows", None)
-        if name is None:
+        model's output besides the LM head and the draft's rings (another tap, a
+        hidden-state export)."""
+        op = self._last_rows_op()
+        if op is None:
             return
-        layer.last_rows = None
+        self.layers[self.end_layer - 1].last_rows = None
         # Code compiled before this call keeps the op, which then runs every row.
-        static_context = (
-            get_current_atom_config().compilation_config.static_forward_context
-        )
-        static_context[name].every_row = True
+        op.every_row = True
 
     def post_load(self) -> None:
         """Bind aiter's chain row predicate when some layer did enable the QKV chain
@@ -3905,19 +3929,19 @@ class MiniMaxM3Model(nn.Module):
                 hidden_states, residual, self.norm
             )
         elif getattr(self.layers[self.end_layer - 1], "last_rows", None) is None:
-            hidden_states = self._final_norm(hidden_states, residual)
+            hidden_states, _ = self._final_norm(hidden_states, residual)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
 
     def _final_norm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor
-    ) -> torch.Tensor:
-        """The norm behind the last layer (run by its op where it has one)."""
-        hidden_states, _ = fused_allreduce_gemma_rms_norm(
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The norm behind the last layer (run by its op where it has one), and the
+        residual stream it normed."""
+        return fused_allreduce_gemma_rms_norm(
             hidden_states, residual, self.norm, reduced=self.norm_input_reduced
         )
-        return hidden_states
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         num_fused_shared = getattr(self.config, "n_shared_experts", 0) or 0
