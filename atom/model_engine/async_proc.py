@@ -135,6 +135,8 @@ class AsyncIOProc:
     # apart from the RPC loop's, and the failure the RPC loop raises for it.
     _kv_meta_lock = nullcontext()
     _side_kv_error: BaseException | None = None
+    # Forwards this rank has run, for `recv_side_kv`.
+    _num_forwards = 0
 
     def __init__(
         self,
@@ -261,7 +263,12 @@ class AsyncIOProc:
         """Run, on this thread, the KV connector metadata the engine sends
         beside the RPC stream: loads it starts while this worker is inside a
         forward. Submitting a load only queues copy jobs. A failure ends the
-        channel and is raised by the RPC loop at its next call."""
+        channel and is raised by the RPC loop at its next call.
+
+        With rank 0's reply a forward is launched for the engine, and a load it
+        sends then may go into what that forward uses. A TP rank that is still
+        launching it finishes first: only then can a load tell what it uses
+        (`ModelRunner._record_kv_cache_ready`)."""
         with (
             zmq.Context() as ctx,
             make_zmq_socket(ctx, addr, zmq.PULL, bind=False, linger=0) as socket,
@@ -269,7 +276,9 @@ class AsyncIOProc:
             while getattr(self, "still_running", True):
                 if not socket.poll(timeout=1000):
                     continue
-                meta = pickle.loads(socket.recv())
+                num_forwards, meta = pickle.loads(socket.recv())
+                while self._num_forwards < num_forwards:
+                    time.sleep(1e-4)
                 try:
                     with self._kv_meta_lock:
                         for runner in self.runners:
@@ -328,6 +337,7 @@ class AsyncIOProc:
                             out = func(*call_args)
                     else:
                         out = func(*call_args)
+                        self._num_forwards += func_name in _FORWARD_RPCS
                 if need_barrier and self.all_ranks_barrier is not None:
                     try:
                         self.all_ranks_barrier.wait()
@@ -464,6 +474,8 @@ class AsyncIOProcManager:
     # each time `wake` is called meanwhile.
     while_forward = None
     _wake_queued = False
+    # Forwards `call_func` has a reply for, for `send_side_kv`.
+    _num_forwards = 0
 
     # The public collective_rpc runs only these.
     _PUBLIC_RPC_METHODS: ClassVar[frozenset[str]] = COLLECTIVE_RPC_METHODS
@@ -1030,6 +1042,7 @@ class AsyncIOProcManager:
                 ret = self.outputs_queue.get()
             if isinstance(ret, SystemExit):
                 raise ret
+            self._num_forwards += func_name in _FORWARD_RPCS
             return ret
 
     def wake(self) -> None:
@@ -1048,8 +1061,9 @@ class AsyncIOProcManager:
 
     def send_side_kv(self, meta) -> None:
         """Hand KV connector metadata to every worker's side channel, which a
-        worker reads while it runs a forward (`AsyncIOProc.recv_side_kv`)."""
-        payload = pickle.dumps(meta)
+        worker reads while it runs a forward, unless that forward has its reply
+        (`AsyncIOProc.recv_side_kv`)."""
+        payload = pickle.dumps((self._num_forwards, meta))
         for sock in self.side_kv_sockets:
             sock.send(payload)
 
