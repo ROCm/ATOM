@@ -18,12 +18,9 @@ def stub_kernels():
 def test_mono_marks_experts_before_loading(
     monkeypatch, single_rank, engine_config, build_v41, entrypoint
 ):
-    from atom.models.deepseek_v41 import moe
-
     engine_config.tensor_parallel_size = 4
     from atom.models.deepseek_v41.mono import gfx1250
 
-    monkeypatch.setattr(moe, "is_sglang", lambda: False)
     monkeypatch.setattr(gfx1250, "enabled", lambda: True)
     monkeypatch.setattr(gfx1250, "refusal", lambda config: None)
 

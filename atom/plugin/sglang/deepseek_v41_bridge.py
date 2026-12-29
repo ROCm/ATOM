@@ -745,6 +745,13 @@ def _make_builder_cls():
     return SGLangDeepseekV41MetadataBuilder
 
 
+def mark_v41_moe_compaction_readers(model: Any) -> None:
+    """Keep MoE weights unplaced at load so ``compact_v41_moe_buffers`` can copy them."""
+    for module in model.modules():
+        if isinstance(getattr(module, "w13_weight", None), torch.nn.Parameter):
+            module.has_inplace_expert_reader = True
+
+
 def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     """Re-materialize every MoE layer's expert tensors, one layer at a time,
     once SGLang has post-processed the weights and before its memory profile.
