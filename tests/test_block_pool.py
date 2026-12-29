@@ -599,7 +599,24 @@ class PinnedOrderedDictPool(OrderedDictPool):
                 half[block_id] = block.given_back
                 for b in sorted(half, key=half.get):
                     half.move_to_end(b)
+        kept = len(self._cached)
         self._trim_protected()
+        self.demoted = list(self._cached)[kept:]
+
+
+def assert_put_back_in_time(was, order, demoted):
+    """`order`, (id, release time) of a cached half that was `was`: what came back
+    sits between an older and a newer block, the others as they did, and what SLRU
+    `demoted` since is last. Its earlier ones sit out of time order, so a sorted
+    half is no reference."""
+    end = len(order) - len(demoted)
+    assert [b for b, _ in order[end:]] == demoted
+    back = {b for b, _ in order[:end]} - set(was)
+    assert [b for b, _ in order[:end] if b not in back] == was
+    for i, (b, released) in enumerate(order[:end]):
+        if b in back:
+            assert i == 0 or order[i - 1][1] <= released
+            assert i + 1 == end or released <= order[i + 1][1]
 
 
 def snapshot(pool: BlockPool):
@@ -714,11 +731,21 @@ class TestPoolMatchesTheOrderedDictPool:
                     p.pin(ids)
             elif pins:
                 ids, pinned_at = pins.pop(rng.randrange(len(pins)))
+                was = list(new._cached)
                 for p in pools:
                     p.unpin(ids, pinned_at)
-                if policy == "slru":  # its demoted blocks sit out of time order
-                    assert set(new._cached) == set(ref._cached)
-                    ref._cached = OrderedDict(new._cached.items())
+                if policy == "slru":
+                    order = list(new._cached.items())
+                    assert_put_back_in_time(was, order, ref.demoted)
+                    assert {b for b, _ in order} == set(ref._cached)
+                    # `clear_index` moves a pinned block to the cached half with the
+                    # time that half has of it: no hit can reach it any more.
+                    assert all(
+                        ref._cached[b] == released
+                        for b, released in order
+                        if new.lookup(new.blocks[b].hash) == b
+                    )
+                    ref._cached = OrderedDict(order)
             assert snapshot(new) == snapshot(ref), f"step {step}"
             # `_take_named` and `_unindex` look in `_protected` only for these.
             assert set(new._protected) <= new._reused

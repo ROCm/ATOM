@@ -333,11 +333,9 @@ def make_block_pool(
         )
         if pool is not None:
             return pool
-    from atom.model_engine import block_pool as pools
-    from atom.utils import envs
+    from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
 
-    plain = pools.PinningBlockPool if envs.ATOM_STORE_LAZY_SAVE else pools.BlockPool
-    return (pools.RetainingBlockPool if retain_waiting_prefix else plain)(
+    return (RetainingBlockPool if retain_waiting_prefix else BlockPool)(
         num_blocks,
         on_evict=on_evict,
         cache_policy=cache_policy,

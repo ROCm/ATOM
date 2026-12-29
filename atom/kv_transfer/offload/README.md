@@ -581,8 +581,9 @@ reverse).
   so a hit is the run of chunks the Store holds from where HBM's ends. A failed
   save pauses them all for 1 s, doubling to 30 s. An engine that stops, sleeps or
   pauses waits for the saves in flight and starts none: the rest of HBM is not
-  stored. Refused with pipeline parallelism; the other limits and refusals are in
-  `docs/environment_variables.md`.
+  stored. A drain that only closes admission (`POST /recapture`) ends once what is
+  left of the horizon is stored. Refused with pipeline parallelism; the other
+  limits and refusals are in `docs/environment_variables.md`.
 - `batch_is_exist` gives each present key a 10 s read lease (master default),
   and only the lease keeps it from eviction; ATOM itself removes objects only
   with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)
@@ -768,7 +769,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `mooncake_store.session_migrate_margin` | unset | With DP session affinity, lets a session move off its owner once the owner holds `max(1, margin × mean)` requests above the per-rank mean and another rank is as far below it; the new rank may then reuse the session's saved chunks from the Store, as much of the history its new prompt still starts with (by prompt hash chain), past the new rank's own cached prefix, as clears the load floor (`OFFLOAD_MIN_LOAD_TOKENS`) in whole chunks and, for a model whose per-request state resumes only at a checkpoint or replays below the hit, up to where the load can restore that state; routing charges it the rest as prefill. Unset keeps sessions pinned. Needs one shared pool (refused with `pools` on distinct masters) and a role that both saves and loads (`offload` / `kv_both`; otherwise ignored, with a warning). With DP across nodes, every rank must reach that same Store: each node checks only its own config. Must be >= 0. |
 | `mooncake_store.lease_ttl_s` | 10 | The master's read lease (its `--default_kv_lease_ttl`), in seconds. Only `ATOM_STORE_LAZY_SAVE` reads it: a waiting request's lookup answer older than this is asked for again. |
-| `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
+| `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way; six in all with `ATOM_STORE_LAZY_SAVE`). |
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,
 `OFFLOAD_PROFILE` and the `OFFLOAD_GPU_STAGING_*` knobs apply as for the dense

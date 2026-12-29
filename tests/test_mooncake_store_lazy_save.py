@@ -18,8 +18,9 @@ from test_muse_plan_c_sa import _muse_hybrid
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.mooncake_store import config as store
 from atom.kv_transfer.offload.mooncake_store import lazy_save
-from atom.model_engine.block_pool import PinningBlockPool, RetainingBlockPool
+from atom.model_engine.block_pool import PinningBlockPool
 from atom.model_engine.sequence import SequenceStatus
+from atom.utils import envs
 
 aiter_arch = offload.aiter_arch
 cluster = offload.cluster
@@ -172,11 +173,11 @@ def test_two_copies_of_a_chunk_are_stored_once(lazy):
 
 @pytest.mark.parametrize("slots", [6, 1])
 def test_prompts_that_part_inside_a_chunk_are_stored_by_two_saves(
-    lazy, cluster, make_worker, monkeypatch, slots
+    lazy, cluster, make_worker, slots
 ):
     """They share its first block, and a save cannot read one block twice."""
     scheduler, pool, _ = lazy
-    monkeypatch.setattr(lazy_save, "_MAX_SAVES", slots)
+    scheduler._max_saves = slots
     first, second = _released(lazy), _seq(2, 4 * CHUNK)
     table, own = first.block_table[:-1], pool.pop()
     second.token_ids[-1] += 1
@@ -190,6 +191,7 @@ def test_prompts_that_part_inside_a_chunk_are_stored_by_two_saves(
     scheduler._horizon, order = 32, list(pool.coldest())
     worker, _ = make_worker(namespace=scheduler._namespace)
     while requests := _step(scheduler):
+        assert len(requests) <= slots
         assert all(len(set(r.block_ids)) == len(r.block_ids) for r in requests)
         _save(scheduler, worker, *requests)
     for seq in (first, second):
@@ -220,8 +222,7 @@ def test_saves_go_on_until_the_horizon_is_clean_or_a_drain(
     an engine that stops, sleeps or pauses waits for pending work to end."""
     scheduler, pool, _ = lazy
     monkeypatch.setattr(lazy_save, "_CHUNKS_PER_SAVE", 1)
-    monkeypatch.setattr(lazy_save, "_MAX_SAVES", 1)  # each look leaves more
-    scheduler._horizon = 32
+    scheduler._horizon, scheduler._max_saves = 32, 1  # each look leaves more
     _released(lazy)
     _fill(pool)
     for _ in range(4):
@@ -389,6 +390,35 @@ def test_an_answer_older_than_its_lease_is_asked_for_again(lazy, monkeypatch, by
     assert client.query_started(sid) > asked
 
 
+def test_a_lease_shorter_than_a_step_holds_no_request_for_good(lazy, monkeypatch):
+    """Every look then asks again, and all of them are one wait."""
+    scheduler, now, asked = lazy[0], [0.0], [0.0]
+    scheduler._store_cfg = replace(scheduler._store_cfg, lease_ttl_s=1e-3)
+    waiting = _seq(2, CHUNK + 1, status=SequenceStatus.WAITING)
+    client = SimpleNamespace(  # it answers between two looks
+        is_pending=lambda sid: asked[0] == now[0],
+        poll=lambda sid: False,
+        query_started=lambda sid: asked[0],
+        submit=lambda seq, sid: asked.__setitem__(0, now[0]),
+    )
+    held = []
+    with monkeypatch.context() as patch:
+        patch.setattr(scheduler, "_lookup_client", client)
+        patch.setattr(lazy_save.time, "monotonic", lambda: now[0])
+        for _ in range(4):
+            now[0] += 0.4 * envs.OFFLOAD_LOOKUP_DEFER_S
+            held.append(scheduler.lookup_pending(waiting))
+    assert held == [True, True, True, False]
+
+
+@pytest.mark.parametrize("cap, saves", [(None, 6), (2, 2), (9, 6)])
+def test_a_configured_save_cap_only_lowers_the_limit(cluster, monkeypatch, cap, saves):
+    extra = offload._extra() | ({} if cap is None else {"max_pending_saves": cap})
+    scheduler = _make(monkeypatch, _config(extra=extra))
+    scheduler.close()
+    assert scheduler._max_saves == saves
+
+
 def _bound(monkeypatch, *, ranks=1, **config):
     # One rank may take any routing: there is no other whose chunks it misses.
     scheduler = _make(monkeypatch, _config(dp_load_balance="share_cache"))
@@ -396,6 +426,7 @@ def _bound(monkeypatch, *, ranks=1, **config):
     bm = checkpoint.make_block_manager(
         checkpoint.paged_copy_config(num_kvcache_blocks=16, **config),
         state_runtime=checkpoint.PAGED_COPY_RUNTIME,
+        kv_connector=scheduler,
     )
     return scheduler, bm
 
@@ -434,6 +465,7 @@ def test_a_released_request_is_stored_through_the_real_block_manager(
         ("role", _config, {"role": "kv_producer"}),
         ("pipeline", _config, {"pp": 2}),
         ("COEVICT_ORPHANS", _config, {}),
+        ("RETAIN_WAITING_PREFIX", _config, {}),
         ("margin", _config, {"extra": offload._extra(session_migrate_margin=0.5)}),
         ("share_cache", _config, {"dp_load_balance": "share_cache"}),
         ("prefix_spread", _config, {"dp_load_balance": "prefix_spread"}),
@@ -444,19 +476,18 @@ def test_a_released_request_is_stored_through_the_real_block_manager(
 )
 def test_what_it_cannot_run_with_is_refused(cluster, monkeypatch, why, build, fields):
     monkeypatch.setenv("ATOM_STORE_COEVICT_ORPHANS", str(int("ORPHANS" in why)))
+    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", str(int("RETAIN" in why)))
     config = build(**fields)
     config.parallel_config = SimpleNamespace(data_parallel_size=8)
     with pytest.raises(ValueError, match=why):
         _make(monkeypatch, config)
 
 
-def test_a_block_manager_it_cannot_read_is_refused(cluster, monkeypatch):
-    for why in ("enable_prefix_caching", "RetainingBlockPool"):
-        scheduler, bm = _bound(monkeypatch, enable_prefix_caching="Pool" in why)
-        bm.kv = RetainingBlockPool(16)
-        with pytest.raises(ValueError, match=why):
-            scheduler.bind_block_manager(bm)
-        scheduler.close()
+def test_an_engine_without_prefix_caching_is_refused(cluster, monkeypatch):
+    scheduler, bm = _bound(monkeypatch, enable_prefix_caching=False)
+    with pytest.raises(ValueError, match="enable_prefix_caching"):
+        scheduler.bind_block_manager(bm)
+    scheduler.close()
 
 
 def test_ranks_without_session_affinity_are_warned_about(cluster, monkeypatch, caplog):

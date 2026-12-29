@@ -65,6 +65,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             self.close()
             raise ValueError(f"ATOM_STORE_LAZY_SAVE {reason}")
         self._horizon = 0
+        self._max_saves = min(_MAX_SAVES, self._max_pending_saves or _MAX_SAVES)
         self._chunk_blocks = self.chunk_size // self.block_size
         # block id -> (chunk digest, block ids, block hashes) of the released chunk
         # it was part of; the block may hold something else by now.
@@ -98,6 +99,8 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         if envs.ATOM_STORE_COEVICT_ORPHANS:
             # It removes chunks behind a missing head: here the head is in HBM only.
             return "does not run with ATOM_STORE_COEVICT_ORPHANS"
+        if envs.ATOM_SCHED_RETAIN_WAITING_PREFIX:
+            return "does not run with ATOM_SCHED_RETAIN_WAITING_PREFIX"
         routing = config.dp_load_balance
         ranks = config.parallel_config.data_parallel_size
         if self._store_cfg.session_migrate_margin is not None:
@@ -106,16 +109,13 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             return None
         return f"does not run with {routing}: the Store lacks what other ranks hold"
 
+    def make_block_pool(self, config, num_blocks, **kwargs):
+        return PinningBlockPool(num_blocks, **kwargs)
+
     def bind_block_manager(self, block_manager) -> None:
         super().bind_block_manager(block_manager)
         if not block_manager.enable_prefix_caching:
             raise ValueError("ATOM_STORE_LAZY_SAVE needs --enable_prefix_caching")
-        pool = block_manager.kv
-        if type(pool) is not PinningBlockPool:
-            raise ValueError(
-                "ATOM_STORE_LAZY_SAVE needs ATOM's own block pool, without "
-                f"ATOM_SCHED_RETAIN_WAITING_PREFIX, not a {type(pool).__name__}"
-            )
         ranks = self._config.parallel_config.data_parallel_size
         if ranks > 1 and not envs.ATOM_DP_SESSION_AFFINITY:
             logger.warning(
@@ -124,7 +124,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             )
         # 3/16: what a burst of admissions evicts while saves wait has to fit. At
         # 1/16, 19% of a measured load's evicted chunks left unsaved, here 3%.
-        blocks = pool.num_usable_blocks
+        blocks = block_manager.kv.num_usable_blocks
         self._horizon = envs.ATOM_STORE_LAZY_SAVE_HORIZON or blocks * 3 // 16
         logger.info("[OFFLOAD-LAZY] horizon %d of %d blocks", self._horizon, blocks)
         block_manager.on_release = self._note_released
@@ -178,7 +178,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         want = self._horizon - vacant - pinned
         # At least a quarter of the free blocks stay for the requests.
         room = ((pool.num_free + pinned) * 3 // 4 - pinned) // self._chunk_blocks
-        room = min(room, (_MAX_SAVES - len(self._pinned)) * _CHUNKS_PER_SAVE)
+        room = min(room, (self._max_saves - len(self._pinned)) * _CHUNKS_PER_SAVE)
         if want <= 0 or room <= 0 or not self._may_emit_save():
             return
         taken = pool.blocks_evicted - vacant
@@ -237,7 +237,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
                     if len(group) < _CHUNKS_PER_SAVE and reads.isdisjoint(ids):
                         break
                 else:
-                    if len(self._pinned) + len(saves) >= _MAX_SAVES:
+                    if len(self._pinned) + len(saves) >= self._max_saves:
                         self._clean_at = None
                         continue
                     group, reads = [], set()

@@ -34,7 +34,8 @@ class ReleaseOrder:
     lists add no int objects of their own, and being built with the pool they
     fall under the startup `gc.freeze()` like `BlockPool.blocks`. The times
     stay an `array("d")`: they are written when an id is linked while
-    stamping, and copied on SLRU demotion.
+    stamping, and copied on SLRU demotion (`PinningBlockPool.free` also writes
+    that of an id still held).
 
     Setting an id already present keeps its position and replaces its time,
     as assigning to an existing `OrderedDict` key does.
@@ -182,8 +183,9 @@ class BlockPool(KVBlockPool):
     Both cached containers map a block to the `monotonic()` time it was
     released, so the PAGE checkpoint store can weigh the next cached block
     against its coldest image (`next_reusable_release`) instead of always
-    spending the cached block first. Only that store reads the time, so it is
-    taken only once a store is attached (`stamp_release`); otherwise it is 0.
+    spending the cached block first. Only that store and `PinningBlockPool` read
+    the time, so it is taken only with one of them (`stamp_release`); otherwise
+    it is 0.
 
     Same-hash copies: with `dedupe` the older copy of a block that a recompute
     (or a load) published again is freed at once if nobody holds it
@@ -882,7 +884,8 @@ class BlockPool(KVBlockPool):
 
 class PinningBlockPool(BlockPool):
     """`BlockPool` whose blocks a reader can hold while it copies them out, and
-    give back without changing what is evicted when (`ATOM_STORE_LAZY_SAVE`)."""
+    give back without changing what is evicted when, except for one SLRU demoted
+    (`unpin`). For `ATOM_STORE_LAZY_SAVE`."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
