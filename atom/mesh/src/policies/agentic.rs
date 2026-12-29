@@ -210,9 +210,10 @@ enum Hits {
 /// would copy in from its share group is not counted. The worker selected is charged
 /// what it computes, the prompt less both, up to the cap on a request's charge
 /// (`--agentic-prefill-charge-cap`). Others (without tokens,
-/// with media, or with no candidate's events indexed) take their hits from a text tree
-/// of the requests this policy placed, which only credits the healthy candidate holding
-/// the longest text match.
+/// with media or a salt, or with no candidate's events indexed) take their hits from a
+/// text tree of the requests this policy placed, which only credits the healthy candidate
+/// holding the longest text match. A request its engine reads no cached block for is
+/// credited nothing, by the index or by the tree.
 #[derive(Debug)]
 pub struct AgenticPolicy {
     cost: AgenticCost,
@@ -319,11 +320,13 @@ impl LoadBalancingPolicy for AgenticPolicy {
             (None, Some(text)) => estimated_tokens(text.len()),
             (None, None) => 0,
         };
-        // The index cannot match media.
-        let matchable = tokens.filter(|_| !info.carries_media);
+        // The index and the stores match neither media nor a prompt whose blocks its
+        // engine keys with a salt or does not read.
+        let matchable = info.matchable_tokens();
         // What each worker's engine will take the prompt's start from: its device cache
-        // and, where a store counts, the store it reads, None there where that store gave
-        // no answer. At a weight of 0, the default, no store is asked.
+        // and, where a store counts, the stores it reads, None there where one that could
+        // add to its device gave no answer, and none before it adds. At a weight of 0, the
+        // default, no store is asked.
         let tiered = match matchable.zip(self.kv_tiers.get()) {
             Some((tokens, tiers)) => {
                 let hits = tiers.tiered_hits(tokens, workers).await;
@@ -344,7 +347,10 @@ impl LoadBalancingPolicy for AgenticPolicy {
             hits.iter().map(|hit| hit.as_ref().map(credited)).collect()
         });
         let tree = text.map(|_| self.tree(workers[healthy[0]].as_ref()));
-        let (source, hits) = match (index_hits, text.zip(tree.as_deref())) {
+        // A request its engine reads no cached block for is credited nothing a worker
+        // holds; the tree still learns where it went.
+        let credited = info.matchable_text().zip(tree.as_deref());
+        let (source, hits) = match (index_hits, credited) {
             (Some(hits), _) => (Hits::Index, hits),
             (None, Some((text, tree))) => (
                 Hits::Text,
@@ -390,8 +396,9 @@ impl LoadBalancingPolicy for AgenticPolicy {
         // The selected worker computes what neither its device cache holds nor its engine
         // loads from its store, and its queue is charged that alone, up to the cap on a
         // request's charge: a load waits on a store while the GPU serves others. Its engine
-        // reports both cached. A store that did not answer is taken to hold nothing, and
-        // the decision then carries no estimate: what the engine loads from it is not known.
+        // reports both cached. Where a store it reads that could add to its device gave no
+        // answer, and none before it adds, its stores are taken to hold nothing, and the
+        // decision carries no estimate: what the engine loads is not known.
         let held = tiered_hit(selection.worker_index);
         let cached = match held {
             Some(hit) => (hit.cached().unwrap_or(hit.device) as usize).min(prompt_tokens),
@@ -475,7 +482,10 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
 
     use super::{
-        super::tiers::testing::{stores, Pool},
+        super::{
+            tiers::testing::{stores, Pool},
+            PrefixCacheUse,
+        },
         *,
     };
     use crate::{core::BasicWorkerBuilder, kv_index::PrefixMatchProvider, kv_tiers::TierWeights};
@@ -877,6 +887,78 @@ mod tests {
         // estimate: b by what its device holds.
         let unanswered = (Some(1), "hit", None, Some(40));
         assert_eq!(decided(0.5, false).await, (unanswered, 1));
+    }
+
+    /// A request whose blocks its engine keys by more than its tokens, a salt or media,
+    /// is credited nothing by its tokens: the index is not asked, nor a store, and no
+    /// block is predicted. The tree places it by its text. One its engine reads no cached
+    /// block for is credited nothing by its text either, and the tree still learns where
+    /// it went.
+    #[tokio::test]
+    async fn a_request_is_credited_only_what_its_engine_will_use() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        // By its tokens b, whose device holds 60 of them, loads 20 more from the store.
+        let index = index(vec![(A, 20), (B, 60)]);
+        let pool = pool(8);
+        let policy = storing(&index, &pool, &[A, B], 10, 0.5).await;
+        let matched = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let loads = (Some(1), "hit", Some(0.8), Some(20));
+        assert_eq!(decide(&policy, &workers, &matched).await, loads);
+        let consulted = || {
+            let asked = index.asked.lock().unwrap().len();
+            let routed = index.routed.lock().unwrap().len();
+            (asked, pool.asked.load(Ordering::Relaxed), routed)
+        };
+        assert_eq!(consulted(), (1, 1, 1));
+
+        let texts = ["a".repeat(400), "b".repeat(400), "c".repeat(400)];
+        let unmatched = [
+            SelectWorkerInfo {
+                prefix_cache: PrefixCacheUse::Salted,
+                ..matched.clone()
+            },
+            SelectWorkerInfo {
+                carries_media: true,
+                ..matched.clone()
+            },
+        ];
+        for (info, text) in unmatched.iter().zip(&texts) {
+            // Without text nothing is credited: the whole prompt is charged.
+            let (_, branch, estimate, charged) = decide(&policy, &workers, info).await;
+            assert_eq!((branch, estimate, charged), ("unmatched", None, Some(100)));
+            let with_text = SelectWorkerInfo {
+                request_text: Some(text.as_str()),
+                ..info.clone()
+            };
+            let (_, branch, estimate, charged) = decide(&policy, &workers, &with_text).await;
+            assert_eq!((branch, estimate, charged), ("text_miss", None, Some(100)));
+            let (_, branch, estimate, charged) = decide(&policy, &workers, &with_text).await;
+            assert_eq!(
+                (branch, estimate, charged),
+                ("text_hit", Some(1.0), Some(0))
+            );
+        }
+        let unread = SelectWorkerInfo {
+            prefix_cache: PrefixCacheUse::Unread,
+            request_text: Some(texts[2].as_str()),
+            ..matched.clone()
+        };
+        for _ in 0..2 {
+            let (_, branch, estimate, charged) = decide(&policy, &workers, &unread).await;
+            assert_eq!((branch, estimate, charged), ("unmatched", None, Some(100)));
+        }
+        // The tree learned where it went: the same text without tokens is that worker's.
+        let known = SelectWorkerInfo {
+            request_text: Some(texts[2].as_str()),
+            ..Default::default()
+        };
+        let (_, branch, estimate, _) = decide(&policy, &workers, &known).await;
+        assert_eq!((branch, estimate), ("text_hit", Some(1.0)));
+        assert_eq!(consulted(), (1, 1, 1));
     }
 
     /// A worker selected because the queue of one that is credited more outweighs the

@@ -29,6 +29,7 @@ pub async fn apply_policy(
         session_counts: None,
         hash_ring,
         carries_media: descriptor.carries_media(),
+        prefix_cache: descriptor.prefix_cache,
     };
     let (idx, decision) = policy.select_with_decision(candidates, &info).await;
     let selected = idx.map(|idx| candidates[idx].clone());

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use http::HeaderMap;
 use thiserror::Error;
 
-use crate::core::Worker;
+use crate::{core::Worker, policies::PrefixCacheUse};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -21,6 +21,9 @@ pub struct RequestDescriptor<'a> {
     pub stream: bool,
     /// Media items in the request, as ingress counted them.
     pub media_count: usize,
+    /// What its engine's prefix cache is to the request, as ingress read it of the
+    /// request (`InferenceMetadata::prefix_cache`).
+    pub prefix_cache: PrefixCacheUse,
 }
 
 impl RequestDescriptor<'_> {

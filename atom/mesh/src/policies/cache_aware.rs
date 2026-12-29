@@ -65,8 +65,9 @@
     (ATOM's umbp_pool), at --kv-share-weight each, and with --kv-storage-weight
     above 0, those it will load from the Mooncake Store it reads, at that weight
     each. The tree places all other requests:
-    those at or below the threshold, those with media, those under imbalanced
-    load, and those whose candidates have no indexed events.
+    those at or below the threshold, those with media or a salt, those under
+    imbalanced load, and those whose candidates have no indexed events. A request
+    its engine reads no cached block for goes by load: no match is of use to it.
 */
 
 use std::sync::{Arc, OnceLock};
@@ -336,8 +337,9 @@ impl CacheAwarePolicy {
     /// in from its share group counted at `--kv-share-weight`, and each it will load from
     /// its store at `--kv-storage-weight`, the weights of its `KvTiers`; the highest first,
     /// then the lower load. `kv_shared` where the worker counts copies. None leaves the
-    /// request to the tree: it has no tokens or has media, or no candidate's match rate is
-    /// above `cache_threshold`.
+    /// request to the tree: it has no tokens the tiers can match
+    /// (`SelectWorkerInfo::matchable_tokens`), or no candidate's match rate is above
+    /// `cache_threshold`.
     async fn select_by_kv_events(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -345,9 +347,7 @@ impl CacheAwarePolicy {
         healthy_indices: &[usize],
         model_id: &str,
     ) -> Option<(Option<usize>, RouteDecision)> {
-        let tokens = info
-            .tokens
-            .filter(|tokens| !tokens.is_empty() && !info.carries_media)?;
+        let tokens = info.matchable_tokens()?;
         let tiers = self.kv_tiers.get()?;
         let weights = tiers.weights();
         let hits = tiers.tiered_hits(tokens, workers).await;
@@ -399,12 +399,11 @@ impl CacheAwarePolicy {
     /// not those of a request with media, whose blocks an engine keys by the media (ATOM
     /// every block, by the media and the text up to the last, DeepSeek-V4.1 also by the
     /// prompt's length, which the routing text's front digest does not see; vLLM and
-    /// SGLang the blocks from the media on).
+    /// SGLang the blocks from the media on), nor those of one whose blocks its engine
+    /// keys with a salt or does not read: what that engine then holds, the index learns
+    /// from its events.
     fn routed(&self, info: &SelectWorkerInfo<'_>, worker: &dyn Worker) {
-        let tokens = info
-            .tokens
-            .filter(|tokens| !tokens.is_empty() && !info.carries_media);
-        if let (Some(tiers), Some(tokens)) = (self.kv_tiers.get(), tokens) {
+        if let (Some(tiers), Some(tokens)) = (self.kv_tiers.get(), info.matchable_tokens()) {
             tiers.on_routed(tokens, worker);
         }
     }
@@ -476,7 +475,10 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 workers,
                 healthy_indices: &healthy_indices,
             };
-            let result = tree.prefix_match_in(text, &candidates);
+            // A request its engine reads no cached block for has no use for a match: it
+            // goes by load, and the tree learns where.
+            let matchable = info.matchable_text().unwrap_or("");
+            let result = tree.prefix_match_in(matchable, &candidates);
             let match_rate = if result.input_char_count == 0 {
                 0.0
             } else {
@@ -578,7 +580,10 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::{
-        super::tiers::testing::{stores, Pool},
+        super::{
+            tiers::testing::{stores, Pool},
+            PrefixCacheUse,
+        },
         *,
     };
     use crate::{
@@ -924,6 +929,13 @@ mod tests {
             ..info.clone()
         };
         decide(&policy, &workers, &media).await;
+        for prefix_cache in [PrefixCacheUse::Salted, PrefixCacheUse::Unread] {
+            let apart = SelectWorkerInfo {
+                prefix_cache,
+                ..info.clone()
+            };
+            decide(&policy, &workers, &apart).await;
+        }
         let urls: Vec<_> = placed.iter().map(|&idx| workers[idx].url()).collect();
         assert_eq!(*routed.0.lock(), urls);
     }
@@ -970,6 +982,17 @@ mod tests {
             decide(&events, &workers, &text).await,
             (1, "affinity", Some(1.0))
         );
+        // A request its engine reads no cached block for has no use for it: it goes by
+        // load, to another worker than the one that holds the text.
+        let unread = SelectWorkerInfo {
+            prefix_cache: PrefixCacheUse::Unread,
+            ..text.clone()
+        };
+        workers[1].increment_load();
+        let (idx, branch, match_ratio) = decide(&events, &workers, &unread).await;
+        assert_eq!((branch, match_ratio), ("relocate", Some(0.0)));
+        assert_ne!(idx, 1);
+        workers[1].decrement_load();
         assert_eq!(
             decide(&policy(Some(vec![])), &workers, &info).await.1,
             "relocate"
@@ -980,6 +1003,15 @@ mod tests {
         };
         let held = || policy(Some(vec![("http://w1:8000", 90)]));
         assert_eq!(decide(&held(), &workers, &media).await.1, "relocate");
+        // Nor do the tiers match a prompt whose blocks its engine keys with a salt or
+        // does not read.
+        for prefix_cache in [PrefixCacheUse::Salted, PrefixCacheUse::Unread] {
+            let apart = SelectWorkerInfo {
+                prefix_cache,
+                ..info.clone()
+            };
+            assert_eq!(decide(&held(), &workers, &apart).await.1, "relocate");
+        }
 
         workers[1].increment_load();
         let tied = policy(Some(vec![("http://w1:8000", 60), ("http://w2:8000", 60)]));
