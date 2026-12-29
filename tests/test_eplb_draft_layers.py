@@ -365,6 +365,28 @@ def test_initialize_refuses_target_layers_whose_moe_method_does_not_place_expert
         eplb.initialize_eplb_runtime(_owner(None, target))
 
 
+def test_initialize_refuses_slot_order_on_a_moe_method_that_does_not_read_it(
+    runtime,
+):
+    """`slot_order` serves a kernel that reads a GPU's slot order (MegaMoE,
+    `reads_slot_order`); on any other method's layers it is refused at
+    startup, and taken where every placed layer's method reads it."""
+    cfg = runtime(False)
+    cfg.eplb_config.slot_order = "remote_first"
+    reads = types.SimpleNamespace(places_experts=True, reads_slot_order=True)
+    target = [_target_layer(i) for i in TARGET_IDS]
+    for layer in target:
+        layer.quant_method = reads
+    target[0].quant_method = types.SimpleNamespace(
+        places_experts=True, reads_slot_order=False
+    )
+    with pytest.raises(RuntimeError, match="slot_order") as refused:
+        eplb.initialize_eplb_runtime(_owner(None, target))
+    assert f"[{TARGET_IDS[0]}]" in str(refused.value)
+    target[0].quant_method = reads
+    assert eplb.initialize_eplb_runtime(_owner(None, target)) is not None
+
+
 # --- the draft placement's plan, map and record ----------------------------
 
 
