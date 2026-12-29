@@ -48,7 +48,7 @@ class SupersededImages:
     successor: its store or a load of it landed, or every worker found it when
     asked, within the index's verified window. A prompt-end image lands before
     its request decodes, often longer ago than that, so the release asks for it
-    (`take_questions`), and H goes when the answers are in. An unanswered
+    (`take_probes`), and H goes when the answers are in. An unanswered
     question says nothing: H waits for the next evidence, and with a successor
     found gone it stays. Until then H is the fallback, so a resume normally has
     one of the two. Not always: the Store may evict the successor between that
@@ -77,12 +77,14 @@ class SupersededImages:
         self._fresh: OrderedDict[int, float] = OrderedDict()
         # Images to ask the Store for with the next metadata; an idle engine does
         # not step for them alone.
-        self._questions: OrderedDict[int, None] = OrderedDict()
+        self._probes: OrderedDict[int, None] = OrderedDict()
         self._generation = count()
         self.retired: OrderedDict[int, None] = OrderedDict()
         # retired image -> `time.monotonic()` its removal is due, soonest first
         self._pending: OrderedDict[int, float] = OrderedDict()
         self.images_retired = 0
+        self.successors_gone = 0
+        self.probes_unanswered = 0
 
     # -- index events ------------------------------------------------------
     def load_landed(self, index, req_id, h: int) -> None:
@@ -131,11 +133,17 @@ class SupersededImages:
         # Ask the Store for the deepest that landed: the next turn resumes from it.
         landed = next((h for h in reversed(newer) if h in index.hashes), None)
         if landed is not None:
-            self._questions[landed] = None
+            self._probes[landed] = None
 
     def stats(self) -> dict[str, int]:
-        """Counters for the periodic `state checkpoints:` line."""
-        return {"images_retired": self.images_retired}
+        """Counters for the periodic `state checkpoints:` line. The last two are
+        questions: a successor that a worker did not find, and one without an
+        answer from every worker."""
+        return {
+            "images_retired": self.images_retired,
+            "successors_gone": self.successors_gone,
+            "probes_unanswered": self.probes_unanswered,
+        }
 
     def forgotten(self, h: int) -> None:
         # Out of the index: earlier residency evidence no longer holds, and a
@@ -143,25 +151,29 @@ class SupersededImages:
         self._fresh.pop(h, None)
 
     # -- questions ---------------------------------------------------------
-    def take_questions(self) -> list[StateProbeId]:
+    def take_probes(self) -> list[StateProbeId]:
         """What to ask the Store with this step, each handed over once."""
-        if not self._questions:
+        if not self._probes:
             return []
         now = time.monotonic()
-        probes = [StateProbeId(h, next(self._generation), now) for h in self._questions]
-        self._questions.clear()
+        probes = [StateProbeId(h, next(self._generation), now) for h in self._probes]
+        self._probes.clear()
         return probes
 
-    def present(self, index, probe: StateProbeId) -> None:
-        """Every worker found the image."""
-        self._resident(index, probe.prefix_hash)
-
-    def gone(self, index, probe: StateProbeId) -> None:
-        """A worker did not: the image leaves the index, unless it was stored or
-        loaded after the question went out."""
+    def apply_probe_verdict(
+        self, index, probe: StateProbeId, resident: bool | None
+    ) -> None:
+        """A question came back: every worker found the image (`resident`), one
+        did not, or not every worker answered (None), which says nothing. A gone
+        image leaves the index, unless it was stored or loaded after the question
+        went out."""
         h = probe.prefix_hash
-        if h in index.hashes and self._fresh.get(h, -inf) <= probe.asked_at:
-            index.touch_misses += 1
+        if resident is None:
+            self.probes_unanswered += 1
+        elif resident:
+            self._resident(index, h)
+        elif h in index.hashes and self._fresh.get(h, -inf) <= probe.asked_at:
+            self.successors_gone += 1
             index.forget(h)
 
     # -- removals ----------------------------------------------------------

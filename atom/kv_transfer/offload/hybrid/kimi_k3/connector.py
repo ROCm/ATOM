@@ -781,8 +781,7 @@ class KimiK3StateScheduling(StateOffloadFace):
         return verdicts
 
     def get_statistics(self) -> dict[str, int]:
-        # Touches that only confirmed presence, without refreshing the LRU; on the
-        # Mooncake Store, touches and questions that were not answered.
+        # Touches that only confirmed presence, without refreshing the LRU.
         return {
             **super().get_statistics(),
             "state_touches_unrefreshed": self._state_touches_unrefreshed,

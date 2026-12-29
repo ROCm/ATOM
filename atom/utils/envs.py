@@ -748,7 +748,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Then only an image that ranks share (a common system prompt, a turn that
     # children on other ranks fork from) can go while another rank wants it;
     # without an id, an image another rank would resume from can go too. Either
-    # costs that rank a recompute. Off by default.
+    # costs that rank a recompute. Needs the batch_probe_key and batch_remove
+    # bindings. Off by default.
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),

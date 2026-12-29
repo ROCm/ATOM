@@ -423,6 +423,7 @@ class MooncakeStoreStateConnector(
         self._touch_executor = DaemonExecutor("state-touch")
         self._touch_queue: list = []
         self._touch_inflight: tuple[list, Future] | None = None
+        self._probed_last = True  # the kind of the last batch (`_send_touches`)
         # ATOM_STORE_STATE_DROP_SUPERSEDED: one remove batch at a time on its
         # own thread (touches never wait behind it); hashes asked while one is
         # out ride the next, up to `_REMOVE_QUEUE_CAP` (the rest are left to
@@ -608,16 +609,19 @@ class MooncakeStoreStateConnector(
     def _send_touches(self) -> None:
         if self._touch_inflight is not None or not self._touch_queue:
             return
-        # One kind a batch, the touches first: an admission may wait for one. One in
-        # the queue neither waits for a question of the policy nor fails with it;
-        # one that comes while a question is out goes with the next batch.
+        # One kind a batch, so that neither fails with the other, and by turns when
+        # both are queued: a touch, which an admission may wait for, waits for one
+        # batch of the policy's questions at most, and a question for one of touches.
         probes = [t for t in self._touch_queue if isinstance(t, StateProbeId)]
-        batch = [t for t in self._touch_queue if not isinstance(t, StateProbeId)]
-        ask = self._state_tier.codec.touch_many
-        if not batch:
-            batch, probes = probes, []
+        touches = [t for t in self._touch_queue if not isinstance(t, StateProbeId)]
+        both = probes and touches
+        self._probed_last = not self._probed_last if both else bool(probes)
+        if self._probed_last:
+            batch, self._touch_queue = probes, touches
             ask = self._state_tier.codec.probe_many
-        self._touch_queue = probes
+        else:
+            batch, self._touch_queue = touches, probes
+            ask = self._state_tier.codec.touch_many
         future = self._touch_executor.submit(ask, [t.prefix_hash for t in batch])
         self._touch_inflight = (batch, future)
 
@@ -723,27 +727,24 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def process_completions(self, output):
         if self._superseded is not None:
-            self._take_answers(output.connector_completions)
+            self._take_probe_verdicts(output.connector_completions)
         return super().process_completions(output)
 
-    def _take_answers(self, completions: set) -> None:
+    def _take_probe_verdicts(self, completions: set) -> None:
         """Take the answers to the retention policy's questions out of a step's
         completions. Both touch channels report one once every worker has, in the
         same output; an image a worker found gone is not reported unrefreshed."""
-        answers = {c for c in completions if isinstance(c.operation_id, StateProbeId)}
-        completions.difference_update(answers)
+        verdicts = {c for c in completions if isinstance(c.operation_id, StateProbeId)}
+        completions.difference_update(verdicts)
         index = self._block_manager.state_offload
-        for answer in answers:
-            if answer.channel != STATE_TOUCH_CHANNEL:
+        for verdict in verdicts:
+            if verdict.channel != STATE_TOUCH_CHANNEL:
                 continue
-            probe = answer.operation_id
+            probe, resident = verdict.operation_id, verdict.succeeded
             answered = ConnectorCompletion(STATE_TOUCH_REFRESH_CHANNEL, probe, True)
-            if not answer.succeeded:
-                self._superseded.gone(index, probe)
-            elif answered in answers:
-                self._superseded.present(index, probe)
-            else:
-                self._state_touches_unrefreshed += 1
+            if resident and answered not in verdicts:
+                resident = None  # a worker did not answer
+            self._superseded.apply_probe_verdict(index, probe, resident)
 
     def has_pending_work(self) -> bool:
         policy = self._superseded
@@ -756,7 +757,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         policy = self._superseded
         if policy is not None:
             meta.state_removes = policy.take_removes()
-            meta.state_touches += policy.take_questions()
+            meta.state_touches += policy.take_probes()
         if meta.state_stores or meta.state_loads:
             meta.state_dispatched_at = self._state_dispatched_at
             meta.state_dispatch_clock = monotonic_clock_id()

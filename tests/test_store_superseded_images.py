@@ -130,9 +130,9 @@ def test_a_release_after_a_long_answer_asks_for_the_newest_image_that_landed(clo
     clock.now += 60.0
     index.on_release("r1", 4, (9, 7, 12), _shared(), _prompt)  # 12 has not landed
     assert index.could_serve(4) and not policy.retired
-    [probe] = policy.take_questions()
-    assert probe.prefix_hash == 9 and policy.take_questions() == []
-    policy.present(index, probe)
+    [probe] = policy.take_probes()
+    assert probe.prefix_hash == 9 and policy.take_probes() == []
+    policy.apply_probe_verdict(index, probe, True)
     assert policy.take_removes() == [4] and index.could_serve(9)
 
 
@@ -143,8 +143,8 @@ def test_one_question_answers_for_every_image_waiting_on_the_successor(clock):
     clock.now += 60.0
     index.on_release("r1", 4, (9,), _shared(), _prompt)
     index.on_release("r2", 5, (9,), _shared(), _prompt)
-    [probe] = policy.take_questions()
-    policy.present(index, probe)
+    [probe] = policy.take_probes()
+    policy.apply_probe_verdict(index, probe, True)
     assert policy.take_removes() == [4, 5]
 
 
@@ -161,7 +161,7 @@ def test_no_question_where_its_answer_would_retire_nothing(clock, why):
         index.retention = None
     is_shared = _shared(4) if why == "shared" else _shared()
     index.on_release("r1", 4, (9,), is_shared, _prompt)
-    assert policy.take_questions() == []
+    assert policy.take_probes() == []
     assert list(policy.retired) == ([4] if why == "fresh" else [])
 
 
@@ -176,7 +176,7 @@ def test_questions_and_the_touches_of_admissions_do_not_replace_each_other(clock
     assert index.take_touches() == [9]
     clock.now += 0.1
     index.on_release("r1", 4, (9,), _shared(), _prompt)
-    assert [probe.prefix_hash for probe in policy.take_questions()] == [9]
+    assert [probe.prefix_hash for probe in policy.take_probes()] == [9]
     assert index.take_touches() == []  # the release wants none
     clock.now += 0.45  # 0.55 s after the touch, 0.45 s after the question
     index.want_touch(9)
@@ -190,13 +190,13 @@ def test_an_answer_counts_for_the_releases_within_the_window(clock, age, retired
         index.note_stored(h)
     clock.now += 60.0
     index.on_release("r0", 3, (9,), _shared(), _prompt)
-    [probe] = policy.take_questions()
-    policy.present(index, probe)
+    [probe] = policy.take_probes()
+    policy.apply_probe_verdict(index, probe, True)
     assert policy.take_removes() == [3]
     clock.now += age
     index.on_release("r1", 4, (9,), _shared(), _prompt)
     assert policy.take_removes() == retired
-    assert len(policy.take_questions()) == (not retired)
+    assert len(policy.take_probes()) == (not retired)
 
 
 @pytest.mark.parametrize("stored_again", [False, True])
@@ -206,15 +206,18 @@ def test_a_successor_found_gone_leaves_the_old_image_in_place(clock, stored_agai
     index.note_stored(9)
     clock.now += 60.0
     index.on_release("r1", 4, (9,), _shared(), _prompt)
-    [probe] = policy.take_questions()
+    [probe] = policy.take_probes()
     clock.now += 0.1
     if stored_again:  # after the Store was asked: the answer is out of date
         index.note_stored(9)
-    policy.gone(index, probe)
+    policy.apply_probe_verdict(index, probe, False)
     assert index.could_serve(9) is stored_again
     assert index.could_serve(4) is not stored_again
-    policy.gone(index, probe)  # a second answer: the image is counted once
-    assert index.touch_misses == (0 if stored_again else 1)
+    # A second answer: the image is counted once, and not as a touch's miss.
+    policy.apply_probe_verdict(index, probe, False)
+    stats = index.stats()
+    assert stats["successors_gone"] == (0 if stored_again else 1)
+    assert stats["touch_misses"] == stats["probes_unanswered"] == 0
     index.note_stored(9)
     assert policy.take_removes() == [4]
 

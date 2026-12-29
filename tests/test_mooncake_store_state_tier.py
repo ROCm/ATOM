@@ -1340,7 +1340,7 @@ def test_retired_images_ride_the_metadata_once_and_leave_discovery(
     try:
         index = _bind_state(scheduler)
         policy = index.retention
-        assert isinstance(policy, store_k3.SupersededImages)
+        assert isinstance(policy, superseded_images.SupersededImages)
         seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
         chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)
         index.note_stored(chain[5])
@@ -1490,7 +1490,7 @@ def asked_store(cluster, k3_worker, monkeypatch, offload_clock, remove_clock):
 
 
 @pytest.mark.parametrize(
-    "codes, retired, unrefreshed",
+    "codes, retired, unanswered",
     [
         ((1, 1), [4], 0),
         ((1, store_client.RPC_FAIL), [], 1),
@@ -1500,7 +1500,7 @@ def asked_store(cluster, k3_worker, monkeypatch, offload_clock, remove_clock):
     ],
 )
 def test_the_old_image_goes_once_every_rank_has_the_newer_one(
-    asked_store, codes, retired, unrefreshed
+    asked_store, codes, retired, unanswered
 ):
     engine = asked_store()
     key = engine.workers[0]._state_tier.codec.key(9)
@@ -1519,9 +1519,12 @@ def test_the_old_image_goes_once_every_rank_has_the_newer_one(
     assert engine.index.could_serve(4) is (not retired)
     # Gone on one rank is gone; an unanswered question says nothing.
     assert engine.index.could_serve(9) is (0 not in codes)
-    assert engine.index.touch_misses == (0 in codes)
-    stats = engine.scheduler.get_statistics()
-    assert stats["state_touches_unrefreshed"] == unrefreshed
+    stats = engine.index.stats()
+    assert stats["successors_gone"] == (0 in codes)
+    assert stats["probes_unanswered"] == unanswered
+    # The touch counters are about touches.
+    assert stats["touch_misses"] == 0
+    assert engine.scheduler.get_statistics()["state_touches_unrefreshed"] == 0
     # Asked once per release, whatever the answer.
     assert engine.scheduler.build_connector_meta().state_touches == []
 
@@ -1555,7 +1558,51 @@ def test_a_failed_question_costs_an_admissions_touch_nothing(asked_store):
     for store in engine.stores:
         assert store.calls == [("exists", [codec.key(9)]), ("probe", [codec.key(9)])]
     assert engine.index.could_serve(4)  # the touch is no answer to the question
-    assert engine.scheduler.get_statistics()["state_touches_unrefreshed"] == 1
+    assert engine.index.stats()["probes_unanswered"] == 1
+    assert engine.scheduler.get_statistics()["state_touches_unrefreshed"] == 0
+
+
+@pytest.mark.parametrize("answers_late", [False, True])
+def test_waiting_touches_and_questions_take_turns(k3_worker, answers_late):
+    """Every step brings a touch and a question, and sees one batch answered
+    (`answers_late`: the first only a step later). A question is asked within two
+    steps, and a touch waits for one batch of questions at most."""
+    worker, _backend, store = k3_worker()
+    key = worker._state_tier.codec.key
+    store.calls.clear()
+    sent: list[str] = []  # the kind of every batch so far
+    asked: dict[str, int] = {}  # key -> the step it went out in
+    waited: dict[str, int] = {}  # touched key -> question batches it waited for
+    answered = longest = 0  # question batches; the queue
+
+    def batch_out() -> None:
+        wait_until(worker._touch_inflight[1].done, "the Store's answer")
+
+    for step in range(12):
+        touch = StateTouchId(1000 + step, step)
+        probe = superseded_images.StateProbeId(step, step, 0.0)
+        waited[key(1000 + step)] = -answered
+        worker._touch_states(
+            SimpleNamespace(
+                state_touches=[touch, probe], state_removes=[], state_stores=[]
+            )
+        )
+        batch_out()
+        if step or not answers_late:
+            answered += store.calls[-1][0] == "probe"
+            worker._emit_touch_verdicts(KVConnectorOutput())
+            batch_out()
+        for kind, names in store.calls[len(sent) :]:
+            sent.append(kind)
+            for name in names:
+                asked[name] = step
+                if kind == "exists":
+                    waited[name] += answered
+        longest = max(longest, len(worker._touch_queue))
+    for step in range(10):
+        assert asked.get(key(step), 99) <= step + 2
+        assert asked[key(1000 + step)] <= step + 2 and waited[key(1000 + step)] <= 1
+    assert longest <= 3
 
 
 def test_a_question_and_a_touch_of_one_image_queue_beside_each_other(
@@ -1676,7 +1723,7 @@ def test_a_producer_that_cannot_load_still_retires_superseded_images(
     try:
         index = _bind_state(scheduler, can_load=False)
         assert scheduler._lookup_client.backend.image_probe is None
-        assert isinstance(index.retention, store_k3.SupersededImages)
+        assert isinstance(index.retention, superseded_images.SupersededImages)
     finally:
         scheduler.close()
 
@@ -1860,7 +1907,7 @@ def test_retention_counters_reach_the_stats_lines(k3_worker, caplog, monkeypatch
     import logging
 
     index = state_offload.StateOffloadIndex()
-    policy = index.retention = store_k3.SupersededImages()
+    policy = index.retention = superseded_images.SupersededImages()
     index.note_stored(4)
     index.on_release("r1", 4, (9,), lambda h: False, lambda: (9,))
     index.note_stored(9)
