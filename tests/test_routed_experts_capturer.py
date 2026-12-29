@@ -278,6 +278,21 @@ def test_prefix_hit_segment_reads_cached_slots():
     np.testing.assert_array_equal(new[:, 0, :], [[5, 6]])
 
 
+def test_a_long_prefix_is_gathered_in_chunks(monkeypatch):
+    """Chunk edges inside a segment and between two leave the rows as they were."""
+    capturer = RoutedExpertsCapturer(16, 1, 1, _device())
+    capturer.buffer[:16, 0, 0] = torch.arange(100, 116, dtype=torch.int32)
+    slots = torch.arange(14, 16, device=_device())
+    prefix = tuple(np.array(v) for v in ([7], [0], [14], range(14)))
+    whole = capturer.gather_step(slots, [7], [14], [2], prefix=prefix)
+    monkeypatch.setattr(cap_mod, "GATHER_CHUNK_ROWS", 5)
+    chunked = capturer.gather_step(slots, [7], [14], [2], prefix=prefix)
+    assert chunked.rows.dtype == torch.int16
+    assert chunked.rows.flatten().tolist() == list(range(100, 116))
+    assert torch.equal(chunked.rows, whole.rows)
+    assert chunked.offsets.tolist() == whole.offsets.tolist() == [0, 14, 16]
+
+
 def test_gather_step_tags_every_segment_with_its_requests_epoch():
     """A cached-prefix segment carries the epoch of the request it belongs to,
     not of the batch position it lands at; untagged steps carry None."""

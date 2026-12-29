@@ -35,6 +35,9 @@ UNCAPTURED = -1
 # The exported routes are int16: the gather casts before the copy to the host.
 # The cost is `layers * top_k * 4` bytes per KV slot.
 CAPTURE_DTYPE = torch.int32
+# Rows gathered at once. A prefix-cache hit asks for its whole cached prefix in
+# one step; this bounds the int32 temporary of casting it to int16.
+GATHER_CHUNK_ROWS = 16384
 
 
 class RoutedExpertsPatch(NamedTuple):
@@ -363,7 +366,15 @@ class RoutedExpertsCapturer:
             req_ids = np.concatenate([prefix_req_ids, req_ids])
             starts = np.concatenate([prefix_starts, starts])
             lens = np.concatenate([prefix_lens, lens])
-        rows = self.buffer[rows_at].to(dtype=torch.int16)
+        rows = torch.empty(
+            (int(rows_at.shape[0]), *self.buffer.shape[1:]),
+            dtype=torch.int16,
+            device=self.buffer.device,
+        )
+        for chunk, slots in zip(
+            rows.split(GATHER_CHUNK_ROWS), rows_at.split(GATHER_CHUNK_ROWS)
+        ):
+            chunk.copy_(self.buffer[slots])
         offsets = np.zeros(len(lens) + 1, dtype=np.int64)
         np.cumsum(lens, out=offsets[1:])
         return RoutedExpertsPatch(req_ids, starts, offsets, rows, epochs)

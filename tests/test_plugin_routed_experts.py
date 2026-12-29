@@ -6,6 +6,7 @@ of ATOM's expert ids to the host's collector. The hosts themselves are stood in.
 
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -205,6 +206,54 @@ def test_an_sglang_without_the_hook_point_is_refused(sglang):
     del sglang.ModelRunner.init_routed_experts_capturer
     with pytest.raises(RuntimeError, match="init_routed_experts_capturer"):
         host.install_sglang_routed_experts()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_sglangs_flag_reaches_atoms_config(monkeypatch, enabled):
+    """The translation itself, with SGLang and ATOM's `Config` stood in."""
+    from atom import config as config_module
+    from atom.plugin import config as plugin_config
+
+    for name in (
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.configs",
+        "sglang.srt.configs.load_config",
+        "sglang.srt.configs.model_config",
+        "sglang.srt.configs.modelopt_config",
+        "sglang.srt.distributed",
+        "sglang.srt.distributed.parallel_state",
+        "sglang.srt.server_args",
+        "atom.plugin.sglang.deepseek_v41_bridge",
+    ):
+        monkeypatch.setitem(sys.modules, name, MagicMock())
+    bridge = sys.modules["atom.plugin.sglang.deepseek_v41_bridge"]
+    bridge.is_deepseek_v41_config.return_value = False
+    server_args = MagicMock(
+        enable_return_routed_experts=enabled,
+        model_loader_extra_config=None,
+        json_model_override_args=None,
+        max_prefill_tokens=0,
+        chunked_prefill_size=0,
+        ep_size=1,
+    )
+    monkeypatch.setattr(plugin_config, "get_sglang_server_args", lambda: server_args)
+    monkeypatch.setattr(
+        plugin_config, "_normalize_sglang_parallel_config", lambda **_: (1, 1, 1, 0, 0)
+    )
+    for name in (
+        "_get_sglang_prefill_cp_config",
+        "_get_sglang_tbo_flags",
+    ):
+        monkeypatch.setattr(plugin_config, name, lambda *_: (False, False))
+    monkeypatch.setattr(plugin_config, "_build_sglang_parallel_config", MagicMock())
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    atom_config = MagicMock()
+    monkeypatch.setattr(config_module, "Config", atom_config)
+
+    plugin_config._generate_atom_config_from_sglang_config(None)
+
+    assert atom_config.call_args.kwargs["enable_return_routed_experts"] is enabled
 
 
 @pytest.mark.parametrize("server", ["openai", "atomesh"])
