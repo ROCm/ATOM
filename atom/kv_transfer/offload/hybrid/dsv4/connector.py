@@ -1023,15 +1023,15 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         """Reserve one connector-owned row for a save without issuing a GPU copy
         yet, or None and who holds them."""
 
-        with self._lock:
-            try:
+        try:
+            with self._lock:
                 _, _, admission = self._require_slot_components()
                 staging_id = admission.try_acquire()
                 if staging_id is None:
                     return None, self._slot_rows_held_by_locked()
                 return staging_id, "none"
-            except Exception:  # noqa: BLE001
-                return None, "none"
+        except Exception:  # noqa: BLE001
+            return None, "none"
 
     def _snapshot_reserved_slot_save(
         self,
