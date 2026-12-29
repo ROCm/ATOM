@@ -136,8 +136,9 @@ RETIRED_SEND_LIMIT = 65536
 # an entry never names a later request. It refuses the source's late write
 # requests at once. Past the limit a late write request waits
 # `PREFILL_LOOKUP_TIMEOUT` for a save and is refused. A source let go before
-# this stage's save of it arrived is kept apart until that save comes
-# (`_UnpulledSends.let_go_before_save`), so the save never takes it.
+# this stage's save of it arrived is kept apart until that save comes, or for
+# at most `RETIRED_SEND_REFUSE_S` (`_UnpulledSends.let_go_before_save`), so
+# the save never takes it.
 PP_LET_GO_LIMIT = 65536
 # PP stage 0 asks a later stage that has not said it stopped writing a source
 # it retires again this often (`_expire_unpulled_sends`).
@@ -1392,9 +1393,14 @@ class _UnpulledSends:
     source_of: dict[ReqId, TransferId] = field(default_factory=dict)
     # PP: the sources this stage let go, newest last (`PP_LET_GO_LIMIT`).
     let_go_ids: OrderedDict[TransferId, None] = field(default_factory=OrderedDict)
-    # A later PP stage: sources let go before their save reached it, until
-    # that save does (`_await_release`); not capped, so it is never taken.
-    let_go_before_save: set[TransferId] = field(default_factory=set)
+    # A later PP stage: sources let go before their save reached it, and
+    # when, until that save does (`_await_release`). Not capped by count, so
+    # the save never takes it; an entry whose save never comes (a repeated
+    # retire ask after the let-go record dropped a saved source) goes after
+    # `RETIRED_SEND_REFUSE_S`.
+    let_go_before_save: OrderedDict[TransferId, float] = field(
+        default_factory=OrderedDict
+    )
     # PP stage 0: sources it retires, until every later stage said no write of
     # it runs there.
     retiring: dict[TransferId, _Retiring] = field(default_factory=dict)
@@ -1410,6 +1416,14 @@ class _UnpulledSends:
         """PP: this stage no longer holds ``transfer_id``; refuse it at once."""
         self.held.discard(transfer_id)
         _add_capped(self.let_go_ids, transfer_id, None, PP_LET_GO_LIMIT)
+
+    def note_let_go_before_save(self, transfer_id: TransferId) -> None:
+        """A later PP stage let ``transfer_id`` go before its save came."""
+        now = time.monotonic()
+        record = self.let_go_before_save
+        while record and now - next(iter(record.values())) > RETIRED_SEND_REFUSE_S:
+            record.popitem(last=False)
+        record[transfer_id] = now
 
     def forget_owner(self, transfer_id: TransferId) -> ReqId | None:
         """PP: drop ``transfer_id``'s request maps; its request, if known."""
@@ -2497,8 +2511,7 @@ class MooncakeConnector(KVConnectorBase):
         state = self._unpulled
         with self._completed_prefills_cv:
             for transfer_id, req_id in dict(sources).items():
-                if transfer_id in state.let_go_before_save:
-                    state.let_go_before_save.discard(transfer_id)
+                if state.let_go_before_save.pop(transfer_id, None) is not None:
                     continue
                 if transfer_id in state.let_go_ids:
                     continue
@@ -2568,7 +2581,7 @@ class MooncakeConnector(KVConnectorBase):
         state = self._unpulled
         with self._completed_prefills_cv:
             if not (transfer_id in state.held or transfer_id in state.let_go_ids):
-                state.let_go_before_save.add(transfer_id)  # its save comes
+                state.note_let_go_before_save(transfer_id)  # its save comes
             state.let_go(transfer_id)
             req_id = state.forget_owner(transfer_id)
             self._completed_prefills_cv.notify_all()

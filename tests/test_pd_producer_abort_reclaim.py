@@ -858,10 +858,35 @@ def test_pp_a_save_behind_a_full_let_go_record_does_not_take_its_source(
     for other in ("x.1", "x.2", "x.3"):
         pp.stage1._on_retire_source(other, answer=False)
     assert pp.tid(seq) not in pp.stage1._unpulled.let_go_ids
-    pp.stage1._unpulled.let_go_before_save -= {"x.1", "x.2", "x.3"}  # no save
+    for other in ("x.1", "x.2", "x.3"):  # no save comes for these
+        del pp.stage1._unpulled.let_go_before_save[other]
     pp.catch_up()
     pp.assert_forgotten()
     assert _served_by(pp, monkeypatch, seq) == []
+
+
+def test_pp_a_retire_ask_after_the_let_go_record_dropped_a_saved_source(
+    pp, monkeypatch
+):
+    """Stage 1 took the save, let the source go, and its let-go record has
+    since dropped it. A retire ask repeated now reads as one ahead of its
+    save; that record, whose save never comes, goes after
+    `RETIRED_SEND_REFUSE_S`, so such records do not pile up."""
+    monkeypatch.setattr(mc, "PP_LET_GO_LIMIT", 2)
+    seq = pp.finish_prefill()
+    pp.worker._record_release(pp.tid(seq), 1)
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    pending = pp.stage1._unpulled.let_go_before_save
+    for other in ("x.1", "x.2", "x.3"):
+        pp.stage1._on_retire_source(other, answer=False)
+    assert pp.tid(seq) not in pp.stage1._unpulled.let_go_ids
+    pp.stage1._on_retire_source(pp.tid(seq), answer=True)
+    pp.poll()
+    assert list(pending) == ["x.1", "x.2", "x.3", pp.tid(seq)]
+    pp.advance(mc.RETIRED_SEND_REFUSE_S + 1)
+    pp.stage1._on_retire_source("x.4", answer=False)
+    assert list(pending) == ["x.4"]
 
 
 def test_pp_a_write_request_ahead_of_its_save_waits_for_it(pp, monkeypatch):
