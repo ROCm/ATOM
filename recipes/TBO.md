@@ -21,7 +21,30 @@ The two ubatches' compute and communication are fully interleaved: while ubatch 
 
 - **Best fit**: DP attention + Expert Parallel ([MORI](https://github.com/ROCm/mori) all-to-all) on large MoE models, especially multi-node where communication cost is high
 - **Also works**: DP attention + all_gather/reduce_scatter (without EP)
-- **Requires**: `--enable-dp-attention` and at least 2 GPUs (`-tp 2` or higher)
+- **Also works**: pure TP, prefill (see below)
+- **Requires** at least 2 GPUs.
+
+### EP MegaMoE
+
+With DP attention, `--enable-expert-parallel --moe-backend mega` supports
+prefill TBO (`--enable-tbo prefill`) and decode TBO (`--enable-tbo all`).
+Each MegaMoE launch runs alone. The compute stream waits for outstanding
+communication, and the communication stream waits for the kernel to finish.
+
+### Pure TP
+
+Without DP attention, `--enable-tbo prefill` overlaps each ubatch's TP all-reduce with the other ubatch's compute. It covers models whose all-reduces are a `RowParallelLinear` reduce or a fused all-reduce + RMSNorm, except models whose config refuses it: DeepSeek-V4.1 (prefill TBO needs DP attention), GLM-5.3-Flash, and linear-attention hybrids (GDN / KDA), which refuse TBO in every mode.
+
+TP MegaMoE (MiniMax-M3 / M3.1 with `--moe-backend mega`) supports prefill TBO only. Each launch runs alone. With `ATOM_M3_SP_PREFILL=1`, `ATOM_M3_SP_MEGA_MOE_TBO` picks the MoE path of an SP prefill step that is also a TBO step: `native` (default), SP prefill's own MoE path, whose collectives overlap the other ubatch; or `exclusive`, MegaMoE's sequence-parallel mode, each launch alone.
+
+```bash
+--enable-tbo prefill
+ATOM_TBO_PREFILL_MIN_TOKENS=8192    # a prefill step splits from this many tokens (default 8192)
+ATOM_TBO_TP_AR_MODE=overlap         # default: the all-reduce runs on the comm stream
+ATOM_TBO_TP_AR_MODE=inline          # no overlap: the fused all-reduce kernel on the compute stream
+```
+
+Unsplit steps keep the fused all-reduce kernel, and so does decode under `--enable-tbo prefill`. With `--enable-tbo all`, split decode steps hand off their all-reduces the same way; that combination is not yet validated on GPU.
 
 ## CLI usage
 
@@ -92,7 +115,7 @@ python -m atom.entrypoints.openai_server \
 Tips:
 - `MORI_SHMEM_MODE=ISOLATION` is required when using `--enable-expert-parallel`.
 - `TORCH_NCCL_BLOCKING_WAIT=1` is recommended for the non-EP path (all_gather/reduce_scatter).
-- `--torch-profiler-dir ./log` can be added to collect traces for performance analysis.
+- `--torch-profiler-dir ./log` can be added to collect traces for performance analysis, with `ROCPROFILER_REGISTER_ENABLED=1`: the image sets 0, and at 0 the trace has no GPU kernels.
 
 ## Performance baseline
 

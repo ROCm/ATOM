@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""What an engine and its workers support, so a caller can ask instead of guess.
+"""Collective-safe capabilities exposed by an engine and all of its workers.
 
-LumenRL currently probes ATOM with ``hasattr(self.engine, ...)`` in four places
-and otherwise hard-codes behaviour per backend. That works only while the two
-repos move together; the moment they do not, a missing method is discovered as a
-runtime failure mid-rollout rather than at negotiation time.
+Callers use this public contract to negotiate optional collective operations
+before starting them. Required in-tree engine methods are called directly;
+capabilities describe whether every rank can participate in an optional
+operation, not whether a Python attribute happens to exist.
 
 Two layers, answering different questions:
 
@@ -30,6 +30,20 @@ from dataclasses import dataclass, field
 # that pins a version can refuse to negotiate rather than fail mid-collective.
 COLLECTIVE_RPC_PROTOCOL_VERSION = 1
 
+# The weight syncs a runner may be unable to take, as keys of a capability
+# report's ``unavailable``: a full-precision reload in place (direct, SHM,
+# IPC), a stream over the trainer's RDMA group, and a sync in the
+# checkpoint's own format (IPC), written without requantizing.
+WEIGHT_RELOAD_FEATURE = "weight_reload"
+RDMA_WEIGHT_RECEIVE_FEATURE = "rdma_weight_receive"
+# A joint target+draft publication needs the draft to be reloadable too.
+DRAFT_WEIGHT_RELOAD_FEATURE = "draft_weight_reload"
+CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE = "checkpoint_format_weight_update"
+# Releases that free storage. A resident sleep can keep even weights that
+# cannot be reloaded.
+KV_RELEASE_FEATURE = "kv_release"
+WEIGHT_RELEASE_FEATURE = "weight_release"
+
 
 def pcp_group_size_of(config) -> int:
     """Ranks in AITER's PCP process group, which Ulysses SP runs over too.
@@ -40,6 +54,31 @@ def pcp_group_size_of(config) -> int:
         int(getattr(config, "prefill_context_parallel_size", 1) or 1),
         int(getattr(config, "sequence_parallel_size", 1) or 1),
     )
+
+
+def forward_dp_size(config) -> int:
+    """DP ranks one forward runs together: 1 under DWDP, whose engines never
+    wait on a peer, else every DP rank."""
+    if config.enable_dwdp:
+        return 1
+    return config.parallel_config.data_parallel_size
+
+
+def dp_lockstep(config) -> bool:
+    """Whether the DP engines step together, one collective every step."""
+    return forward_dp_size(config) > 1
+
+
+def peers_share_memory(config) -> bool:
+    """Whether every DP engine reads its peers' memory as it runs (DWDP: the
+    experts of every layer), so one engine's death stops them all."""
+    return config.enable_dwdp
+
+
+def forward_pulls_peer_weights(config) -> bool:
+    """Whether every forward pulls weights from the peers (DWDP), so a forward
+    run only to surface output deferred from the last one costs a whole pull."""
+    return config.enable_dwdp
 
 
 @dataclass(frozen=True)

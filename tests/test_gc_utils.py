@@ -23,6 +23,7 @@ from atom.utils.gc_utils import (
     arm_reclaim_watch,
     freeze_gc_heap,
     gc_census,
+    gc_paused,
     reclaim_watch,
     tune_gc,
     unfreeze_gc_heap,
@@ -56,6 +57,19 @@ def _leave_gc_as_found():
     gc_utils._reclaim_baseline, gc_utils._reclaim_warned = baseline, warned
     if was_enabled:
         gc.enable()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_pause_leaves_the_collector_as_it_found_it(enabled):
+    """A recorder pauses inside `ModelRunner`'s pause: turning the collector on
+    there would leave the rest of that capture unguarded."""
+    (gc.enable if enabled else gc.disable)()
+    with gc_paused():
+        assert not gc.isenabled()
+    assert gc.isenabled() is enabled
+    with pytest.raises(RuntimeError), gc_paused():
+        raise RuntimeError
+    assert gc.isenabled() is enabled
 
 
 def test_freezing_takes_the_live_heap_out_of_the_collectors_reach():
@@ -141,11 +155,16 @@ def test_freezing_twice_is_additive_and_harmless():
     exists -- it is built later in `DecodeEngineCore.__init__`, after the base
     freeze has already run."""
     freeze_gc_heap("first")
-    first = gc.get_freeze_count()
     later = [object() for _ in range(64)]
+    assert any(o is later for o in gc.get_objects())
     freeze_gc_heap("second")
 
-    assert gc.get_freeze_count() > first, "the second freeze caught nothing"
+    # Not `get_freeze_count() > first`: any frozen object that dies in between (a
+    # pytest-xdist worker's other thread frees some) shrinks the count. A frozen
+    # object is outside every generation `gc.get_objects()` lists.
+    assert not any(
+        o is later for o in gc.get_objects()
+    ), "the second freeze caught nothing"
     assert len(later) == 64  # and did not disturb what it froze
 
 

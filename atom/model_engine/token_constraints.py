@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Sampling constraints shared by required channels and structured output.
 
@@ -9,8 +10,6 @@ when their masks run and when accepted tokens advance their state. Neither
 backend is converted to a Python list of vocabulary IDs.
 """
 
-import torch
-
 from atom.model_ops.required_channel import DeviceChannel
 
 
@@ -18,13 +17,6 @@ def has_constraints(batch):
     """Query the batch without creating instances or GPU work."""
     return batch is not None and (
         bool(batch.structured_requests) or batch.required_channel is not None
-    )
-
-
-def needs_constraint_snapshot(batch, metadata):
-    """Whether logprob capture must copy the logits before they are masked."""
-    return bool(batch.structured_requests) or (
-        batch.required_channel is not None and metadata is None
     )
 
 
@@ -44,8 +36,9 @@ def constraint_errors(runner):
     return dict(grammar.errors) if grammar is not None else None
 
 
-def apply_required_channel(runner, batch, logits, metadata=None, target=None):
-    """GPU-only required-channel backend, also used by disaggregated prefill."""
+def apply_required_channel(runner, batch, logits, metadata=None):
+    """GPU-only required-channel backend, also used by disaggregated prefill:
+    masks the step's tokens' ``logits`` in place."""
     channel = batch.required_channel
     if channel is None:
         return None
@@ -64,11 +57,13 @@ def apply_required_channel(runner, batch, logits, metadata=None, target=None):
         logits,
         carried_from=tp.decode_src.gpu[:bs] if carried else None,
         carried_states=tp.prev_channel_states if carried else None,
-        target_logits=target,
         cu_num_draft_tokens=None if metadata is None else metadata.cu_num_draft_tokens,
         input_ids=None if metadata is None else metadata.input_ids,
         target_logits_indices=(
             None if metadata is None else metadata.target_logits_indices
+        ),
+        bonus_logits_indices=(
+            None if metadata is None else metadata.bonus_logits_indices
         ),
     )
     return device_channel, base
@@ -78,14 +73,15 @@ class TokenConstraints:
     """One constrained sampling step, committed only after token broadcasts.
 
     The no-constraint path returns None without allocating a step or GPU buffers.
-    Logprobs preserve the pre-mask model distribution. Speculative channel masks
-    operate on gathered copies.
+    Both backends mask the step's logits in place, at the tokens they are read
+    at and each token's vocab shards where the LM head laid them (``(num_tokens,
+    num_vocab_shards, vocab_shard_size)``), so every sampling path reads one
+    layout. Logprobs preserve the
+    pre-mask model distribution through a copy taken before (`has_constraints`).
     """
 
-    def __init__(self, runner, batch, logits, metadata):
+    def __init__(self, runner, batch, metadata):
         self.runner, self.batch, self.metadata = runner, batch, metadata
-        self.source = logits
-        self.logits = self.target = None
         self.grammar = self.channel = None
         self.prefixes = {}
 
@@ -93,21 +89,18 @@ class TokenConstraints:
     def apply(cls, runner, batch, logits, metadata):
         if not has_constraints(batch):
             return None
-        step = cls(runner, batch, logits, metadata)
+        step = cls(runner, batch, metadata)
         if batch.structured_requests:
             step.grammar = runner.structured_output
             if step.grammar is None:
                 raise ValueError("Structured output must be prepared before enqueue")
-            if logits.shape[-1] != step.grammar.vocab_size:
+            if logits.shape[1] * logits.shape[2] != step.grammar.vocab_size:
                 raise ValueError(
                     "Target logits do not match the prepared structured vocabulary"
                 )
             step.prefixes = step.grammar.apply(logits, batch, metadata)
-        step.gather()
         if batch.required_channel is not None:
-            step.channel = apply_required_channel(
-                runner, batch, step.logits, metadata, step.target
-            )
+            step.channel = apply_required_channel(runner, batch, logits, metadata)
         return step
 
     def commit(self, sampled_tokens, batch, deferred):
@@ -123,14 +116,3 @@ class TokenConstraints:
         if self.prefixes:
             self.grammar.commit(sampled_tokens, batch, self.prefixes)
         return channel_states
-
-    def gather(self):
-        if self.metadata is None:
-            self.logits = self.source[: self.batch.total_seqs_num]
-        else:
-            self.logits = torch.index_select(
-                self.source, 0, self.metadata.bonus_logits_indices
-            )
-            self.target = torch.index_select(
-                self.source, 0, self.metadata.target_logits_indices
-            )

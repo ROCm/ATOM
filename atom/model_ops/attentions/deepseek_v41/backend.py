@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM scheduling adapter for the eager CSA2 paged runtime."""
 
 import logging
+from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import numpy as np
 import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.model_hooks import DecodeRound
+from atom.model_engine.model_hooks import CaptureBatch, DecodeRound
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_loader.weight_utils import local_model_dir
 from atom.model_ops.attentions.backends import (
@@ -21,6 +24,7 @@ from atom.model_ops.attentions.backends import (
 from atom.model_ops.attentions.deepseek_v4_attn import (
     DeepseekV4AttentionMetadataBuilder,
 )
+from atom.model_ops.attentions.deepseek_v41.prefill_tile import _prefill_query_tile
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_pool, state_pool
 from atom.model_ops.deepseek_v41.score_workspace import ScoreWorkspace
 from atom.model_ops.engram.device.hashing import (
@@ -34,7 +38,7 @@ from atom.model_ops.engram.device.staging import (
     EngramStep,
     engram_staging,
 )
-from atom.model_ops.v4_kernels import make_compress_plans
+from atom.model_ops.v4_kernels import make_compress_plans, move_compress_plans
 from atom.models.deepseek_v41.bounded_replay import (
     ReplayPlan,
     decoder_replay_unsupported,
@@ -52,12 +56,30 @@ from atom.utils.forward_context import (
 )
 from atom.utils.tbo import NUM_TBO_UBATCHES
 
+from .a8w4_attention import configured_a8w4_attention
 from .cache import PagedAttentionCache
 from .checkpoints import StateCopies
-from .metadata import RequestSpan, prepare_batch_step, visible_buffer_name
+from .metadata import (
+    RequestSpan,
+    prepare_batch_step,
+    stage_positions,
+    visible_buffer_name,
+)
 from .score_planner import ScorePlanner
 
 logger = logging.getLogger("atom")
+
+
+def _single_step_planned(model_runner) -> bool:
+    """Whether the gfx1250 single-launch decode step will wrap this runner's
+    model (``mono.gfx1250``). Taken once, here: its install, right after this
+    builder is made, reads the builder's copy."""
+    from atom.models.deepseek_v41.mono import gfx1250
+
+    return gfx1250.single_step_planned(
+        model_runner.config, getattr(model_runner, "drafter", None)
+    )
+
 
 # the forward_vars buffer of Engram's live count and dead flags (``EngramStep``)
 ENGRAM_ROWS = "v41_engram_rows"
@@ -73,6 +95,23 @@ def _compress_plan_buffer_names(ratio):
     }
 
 
+@dataclass
+class _Unsettled:
+    """A step staged before the previous verify's status (`_prepare_step`),
+    finished once it is taken (`take_spec_status`): its requests' final heads
+    (``final_heads`` takes the status), what restages over them, and the
+    group that publishes the step. ``state_owed``: `prepare_model_inputs`
+    left the state that reads the heads (`prepare_state`) to the settle."""
+
+    batch: object
+    spans: list
+    metadata: object
+    final_heads: Callable
+    planners: tuple
+    group: object
+    state_owed: bool = False
+
+
 class DeepseekV41Backend(AttentionBackend):
     @staticmethod
     def get_name():
@@ -83,8 +122,21 @@ class DeepseekV41Backend(AttentionBackend):
         return DeepseekV41MetadataBuilder
 
 
+# Where the fused SWA window producer was measured (`_prefill_window_fusion`).
+_WINDOW_FUSION_ARCHES = ("gfx950", "gfx1250")
+
+
+def _gfx_runtime():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
+
+
 class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     tbo_comm_stream_priority = -1
+    # the step staged before the previous verify's status, until it is taken
+    # (`take_spec_status`)
+    _unsettled: _Unsettled | None = None
 
     # Reuse V4's publisher and staging contract, including fixed addresses and
     # running_bs padding. Only pool-slot -> physical-row geometry differs.
@@ -92,13 +144,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     _populate_state_slot_mappings = (
         DeepseekV4AttentionMetadataBuilder._populate_state_slot_mappings
     )
-    # Borrowed the same way, and for the same reason: it reads
-    # `_unique_compress_ratios_overlap` and the `v4_*_plan_{ratio}` buffers,
-    # which the property and `__init__` below supply under V4's names.
-    _build_compress_plans = DeepseekV4AttentionMetadataBuilder._build_compress_plans
-    # An index key is rotated at its compression group's first token, not at
-    # its own, so the plan has to publish those positions.
-    _publishes_key_rope = True
 
     def h2d_group_members(self) -> dict[str, tuple[str, ...]]:
         # Plans, state slots and step rows: one group for a prefill's and a
@@ -176,6 +221,19 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.max_num_batched_tokens,
             )
             self.add_step_planner(score_planner)
+        # Producer-side SWA window fusion for FP8 KV and A8W4 (FP4 KV) prefill,
+        # TP or DP attention, decoder bounded replay on or off, on the arches it
+        # was measured on. Plugins publish their own steps, and TBO and
+        # disaggregated decode were not measured: those keep the plain snapshot
+        # and the deferred commit.
+        fp8 = self.geometry.kv_dtype == "fp8"
+        self._prefill_window_fusion = (
+            model_runner.config.plugin_config is None
+            and not model_runner.config.disagg_is_decode
+            and not model_runner.config.enable_tbo
+            and _gfx_runtime() in _WINDOW_FUSION_ARCHES
+            and (fp8 or configured_a8w4_attention(model_runner.config, self.device))
+        )
         # Prefill TBO microbatches publish their steps into `ub{i}_` copies of
         # the step buffers, owned by the runner like every other builder's
         # (V4, MLA, MHA): one set per microbatch. Reuse is fenced twice. The
@@ -255,6 +313,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if score_planner is not None:
             score_planner.workspace = self.score_workspace
+        # the single-launch decode step's one verdict: the Engram staging below
+        # and the step's install (``install_single_step``) both read it
+        self.single_step_planned = _single_step_planned(model_runner)
         self.cache = self.copies = self.engram = None
         self.dummy_weights = bool(model_runner.config.load_dummy)
         if not self.dummy_weights and self.config.engram_layer_ids:
@@ -263,6 +324,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.config,
                 self.max_num_batched_tokens,
                 self.device,
+                # a persistent single-launch decode step (gfx1250 mono) cannot
+                # share the GPU with a side-stream collective: decided here,
+                # before the staging's storage and IPC registration
+                side_stream_collective=not self.single_step_planned,
             )
 
     step_planners = ()
@@ -291,14 +356,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         self.model_runner.forward_vars.update(planner.buffers(self.device, "v41_step"))
         self.step_planners = (*self.step_planners, planner)
 
-    # V4's plan builder asks for the ratio set under this name.
-    _unique_compress_ratios_overlap = property(
-        lambda self: self.geometry.compress_ratios
-    )
-
     @staticmethod
     def _compress_plan_buffers(geometry, max_num_batched_tokens, max_bs, device):
-        """Fixed-address plan buffers under V4's names, sized for prefill.
+        """Fixed-address plan buffers, sized for prefill.
 
         A forward writes into these and slices the grid down; the pointers
         never move, which is what lets a captured graph replay another step's
@@ -359,6 +419,44 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             key_rope.copy_to_gpu()
             buffers[names["key_rope"]] = key_rope
         return buffers
+
+    def _plan_buffers(self, buffers):
+        """`make_compress_plans`'s ``plan_buffers`` among ``buffers``, by ratio
+        and role."""
+        return {
+            ratio: {
+                role: buffers[name]
+                for role, name in _compress_plan_buffer_names(ratio).items()
+            }
+            for ratio, _ in self.geometry.compress_ratios
+        }
+
+    def _compress_plans(
+        self,
+        spans,
+        buffers,
+        *,
+        group,
+        extra_write,
+        write_from,
+        running_bs=None,
+        max_q_len=None,
+    ):
+        """``spans``' compression plans (`make_compress_plans`), staged into
+        ``buffers``' plan buffers and counted into ``group``. ``running_bs`` /
+        ``max_q_len``: the fixed grid of a step a graph records; neither for a
+        prefill's tight one."""
+        return make_compress_plans(
+            np.asarray([span.length for span in spans], dtype=np.int32),
+            np.asarray([span.end for span in spans], dtype=np.int32),
+            self.geometry.compress_ratios,
+            plan_buffers=self._plan_buffers(buffers),
+            group=group,
+            running_bs=running_bs,
+            max_q_len=max_q_len,
+            extra_write=extra_write,
+            write_from=write_from,
+        )
 
     @staticmethod
     def _engram_rows_buffer(max_num_batched_tokens, device):
@@ -440,6 +538,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         return {}
 
     def allocate_per_req_cache(self, entries):
+        # The arena is allocated here rather than carved from the runner's
+        # paged buffer (`paged_pool_bytes` is zero), so this is where a pool a
+        # KV connector provides has to be taken from. ATOM's own pool keeps
+        # the cache's allocations as they are.
+        memory = self.model_runner._kv_pool_memory()
         self.cache = PagedAttentionCache(
             self.geometry,
             self.num_blocks,
@@ -448,11 +551,52 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             max_tokens=self.max_num_batched_tokens,
             workspace=self.score_workspace,
             prefill_window_staging=self._prefill_window_staging,
+            allocate_backing=memory.allocate if memory.single_allocation else None,
         )
         self.copies = StateCopies(
             self.cache, self.model_runner.state_runtime.checkpoint_spec, self.max_bs
         )
         return {}
+
+    def owned_pool_layout(self):
+        """`(arena, PAGE regions)` of the pool this builder allocated itself.
+
+        A PAGE unit is one scheduler block: its main page and its rows in every
+        index plane (`PagedAttentionCache.unit_regions`). The STATE slots after
+        the paged extent are not in any region -- a block's bytes are the PAGE
+        alone, which is all a prefix hit reuses under encoder bounded replay.
+        """
+        from atom.kv_transfer.disaggregation.types import KVTransferRegion
+
+        cache = self.cache
+        # `arena` is the one allocation a connector's memory handed out (the
+        # BF16 arena, or the slab the quantized source buffers are cut from);
+        # None when the pool is ATOM's own.
+        if cache is None or cache.arena is None:
+            return None
+        regions = [
+            KVTransferRegion(base, cache.num_pages * unit, unit)
+            for base, unit in cache.unit_regions()
+        ]
+        return cache.arena, regions
+
+    def copy_paged_blocks(self, copies):
+        """Every region of a PAGE unit (`unit_regions`: its main pages and its
+        rows in each index plane), from `copies[i][0]` to `copies[i][1]`: one
+        gather and one scatter per region."""
+        # Staged through pinned memory: a pageable host-to-device copy waits
+        # for the device, which here would stall the step's whole launch.
+        ids = torch.tensor(copies, dtype=torch.int64).t().contiguous()
+        if self.device != "cpu":
+            ids = ids.pin_memory()
+        ids = ids.to(self.device, non_blocking=True)
+        src, dst = ids[0], ids[1]
+        cache = self.cache
+        planes = [view for _, view in cache.page_regions] + [
+            plane for owned in cache.index_planes.values() for plane in owned
+        ]
+        for plane in planes:
+            plane.index_copy_(0, dst, plane.index_select(0, src))
 
     def state_entry_views(self, slot):
         return self.copies.entries(slot)
@@ -524,14 +668,17 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # The STATE slot travels as one slot-indexed region the connector
         # writes straight across (`src_slot * unit` to `dst_slot * unit`). The
         # consumer posts the write only once its device ran the in-flight step
-        # of the slot's previous tenant (`MooncakeConnector._post_write_requests`).
+        # of the slot's previous tenant
+        # (`MooncakeConnector._post_queued_write_requests`,
+        # `MoRIIOFabricConnector._start_gated_recvs`).
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+        from atom.models.deepseek_v41.config import V41_PD_CONNECTORS
 
         states = self.cache.state_regions
-        p_d = any(
-            name == "mooncake"
-            for name, _ in (KVConnectorFactory.leaf_connectors(runner.config) or [])
-        )
+        # MoRIIO is admitted only with `moriio_backend` fabric (`moriio_fabric`),
+        # which moves these in the PAGE batch.
+        leaves = KVConnectorFactory.leaf_connectors(runner.config) or ()
+        p_d = not V41_PD_CONNECTORS.isdisjoint(name for name, _ in leaves)
         return KVTransferTensors(
             pages=pages,
             # `lmcache_mp` moves STATE through `execute_paged_state_copies`.
@@ -563,11 +710,23 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     def warmup_per_req_cache(self):
         self.copies.warmup()
 
+    @property
+    def kv_release_refusal(self) -> str | None:
+        return (
+            "DeepSeek-V4.1's arena and runner-held buffers sit outside what "
+            "a release frees"
+        )
+
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and
         # ubatch indptrs are persistent, already counted in the KV budget.
         # H2D publication retains their fixed addresses across sleep/wake.
         self.cache = self.copies = None
+
+    def recapture_block_reason(self) -> str | None:
+        if self.cache is None:
+            return "KV cache is not bound (e.g. engine is sleeping)"
+        return None
 
     def close(self):
         if self.engram is not None:
@@ -587,11 +746,14 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         start_positions=None,
         engram_live=True,
         ubatch_slices=None,
+        final_heads=None,
     ):
         """``engram_live`` False: Engram's forward kernels run on no token (a
         capture: they record on serving's buffers, touching none).
         ``ubatch_slices``: a TBO prefill's micro-batches, each a step of its
-        own staged and published with this one."""
+        own staged and published with this one.
+        ``final_heads``: returns the requests' heads once they are known; the
+        step is staged at ``start_positions`` until then (`_settle_heads`)."""
         spans, rows, offset, next_page = [], [], 0, 0
         slots = batch.state_slots_committed
         if not batch.is_dummy_run and len(slots) != batch.total_seqs_num:
@@ -600,18 +762,23 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             zip(batch.req_ids, batch.num_scheduled_tokens, batch.context_lens)
         ):
             length, end = int(length), int(end)
+            # A fabricated request stands where its batch puts it (a warmup
+            # verify comes with its prefix): it has no previous verdict to
+            # shift its start (`start_positions`) or settle it later.
+            position = (
+                end - length
+                if start_positions is None or batch.is_dummy_run
+                else int(start_positions[i])
+            )
             if batch.is_dummy_run:
-                # Warmup uses private scratch. A dummy rank may never mutate
-                # a live slot or PAGE, even when its fabricated block ID is 0.
-                position = 0
-                count = -(-length // self.block_size)
+                # Only its storage differs: private scratch, since a dummy
+                # rank may never mutate a live slot or PAGE, even when its
+                # fabricated block ID is 0.
+                count = -(-(position + length) // self.block_size)
                 blocks = np.arange(next_page, next_page + count, dtype=np.int32)
                 next_page += count
                 slot = len(spans)
             else:
-                position = (
-                    end - length if start_positions is None else int(start_positions[i])
-                )
                 blocks = batch.block_tables[i]
                 slot = slots[i]
             spans.append(RequestSpan(request_id, position, offset, length, slot))
@@ -653,6 +820,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             engram_live=engram_live,
             replay_layout=(resumes, floors, cached_until, histories),
             ubatch_slices=ubatch_slices,
+            final_heads=final_heads,
         )
 
     def _step_group(self, name):
@@ -678,9 +846,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         engram_live=True,
         replay_layout=(None, None, None, None),
         ubatch_slices=None,
+        final_heads=None,
     ):
         """``replay_layout``: ``_replay_layout``'s (resumes, floors,
-        cached_until, histories) for a resumed prefill, else all None."""
+        cached_until, histories) for a resumed prefill, else all None.
+        ``final_heads``: `_prepare`'s, taken before the step is published."""
         resumes, floors, cached_until, histories = replay_layout
         offset = sum(span.length for span in spans)
         token_mask = self._token_mask(batch, spans, offset)
@@ -723,18 +893,19 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # `extra_write`: CSA2's K_pool is 1 or 2, narrower than a verify step,
         # so without the slack the plan drops what a rejection re-exposes.
         # A lean step (`RoundService.LEAN`) has none: nothing it runs reads them.
+        lean = service >= RoundService.LEAN
         plans = (
             None
-            if service >= RoundService.LEAN
-            else self._build_compress_plans(
-                np.asarray([span.length for span in spans], dtype=np.int32),
-                np.asarray([span.end for span in spans], dtype=np.int32),
+            if lean
+            else self._compress_plans(
+                spans,
+                self.model_runner.forward_vars,
+                group=group,
+                # Idle ranks replay the same write grid as verifying peers.
+                extra_write=self.geometry.speculative_tokens if tentative else 0,
                 write_from=resumes,
                 running_bs=None if max_q_len is None else running_bs,
                 max_q_len=max_q_len,
-                # Idle ranks replay the same write grid as verifying peers.
-                extra_write=self.geometry.speculative_tokens if tentative else 0,
-                group=group,
             )
         )
         live = offset if engram_live and not batch.is_dummy_run else 0
@@ -755,7 +926,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             state_slot_out=state_slot_out,
             plans=plans,
             planners=self.step_planners,
-            lean=service >= RoundService.LEAN,
+            lean=lean,
             floors=floors,
             cached_until=cached_until,
             finals=(
@@ -767,7 +938,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             publication_group=group,
             query_prefix_ready=True,
         )
+        step.prefill_window_fusion = self._prefill_window_fusion and is_prefill
         step.request_resumes = resumes
+        if not step.decode:
+            step.query_tile = _prefill_query_tile(running_bs)
         ubatch_slices = ubatch_slices or ()
         ubatch_groups = tuple(
             f"ub{i}_prefill_metadata" for i in range(len(ubatch_slices))
@@ -777,9 +951,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             self._stage_ubatch_step(step, rows, cache, ub_idx, ub)
             for ub_idx, ub in enumerate(ubatch_slices)
         ]
-        for staged in (group, *map(self._step_group, ubatch_groups)):
-            if staged is not None:
-                staged.publish()
+        # A step owing the previous verify's status is published once its heads
+        # settle (`take_spec_status`), the rest of its preparation first
+        if final_heads is None:
+            for staged in (group, *map(self._step_group, ubatch_groups)):
+                if staged is not None:
+                    staged.publish()
         # A serving prefill, an idle rank's included; not a warmup's, which
         # computes every row.
         if self._decoder_replays and is_prefill and cache is self.cache:
@@ -799,7 +976,70 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             ]
         if decode_round is not None:
             decode_round.laid_out(metadata)
+        # every step's: none left over from one that never reached the take
+        planners = () if lean else self.step_planners
+        self._unsettled = (
+            None
+            if final_heads is None
+            else _Unsettled(batch, spans, metadata, final_heads, planners, group)
+        )
         return metadata, step.positions
+
+    def take_spec_status(self, processor) -> None:
+        """The status the step owes, then the step finished with it
+        (`_settle`)."""
+        unsettled, self._unsettled = self._unsettled, None
+        if unsettled is not None:
+            self._settle(unsettled)
+        processor.take_deferred_spec_status()
+
+    def _settle(self, u: "_Unsettled") -> None:
+        """An unsettled step at its final heads: the requests moved there
+        (`_settle_heads`), the step published, then the state that reads where
+        they start prepared (``state_owed``: `prepare_model_inputs` left it)."""
+        metadata = u.metadata
+        step = metadata.step
+        self._settle_heads(u.batch, u.spans, step, u.final_heads(), u.planners)
+        metadata.max_seqlen_k = max((span.end for span in step.requests), default=0)
+        if u.group is not None:
+            u.group.publish()
+        if u.state_owed:
+            self._prepare_state(metadata, on_device=True)
+
+    def _settle_heads(self, batch, spans, step, heads, planners):
+        """Move ``spans`` (in place) and their staged ``step`` to ``heads``,
+        before the step is published, restaging what a position decides: the
+        positions, visible counts and the planners' tables over them
+        (`stage_positions`), and the compress plans' positions and boundaries
+        (`move_compress_plans`). Nothing else a step stages depends on where
+        its requests start."""
+        if batch.is_dummy_run:  # fabricated requests have no verdict to move them
+            return
+        moved = False
+        for i, (span, head) in enumerate(zip(spans, heads.tolist())):
+            if span.position != head:
+                spans[i] = replace(span, position=head)
+                moved = True
+        if not moved:
+            return
+        buffers = self.model_runner.forward_vars
+        step.request_positions, _, step.planned_host = stage_positions(
+            spans,
+            buffers,
+            buffers["cu_seqlens_q"].np,
+            np.asarray([span.length for span in spans], dtype=np.int32),
+            step.running_tokens,
+            tuple(ratio for ratio, _ in self.geometry.compress_ratios),
+            planners,
+        )
+        if step.plans:
+            step.plans = move_compress_plans(
+                step.plans,
+                self._plan_buffers(buffers),
+                buffers["positions"].np[: step.scheduled_tokens],
+                step.request_resumes,
+            )
+        step.requests = tuple(spans)
 
     def _publish_decoder(self, step, rows, cache, running_bs):
         """The `ReplayPlan` of the rows a replaying prefill's decoder runs on:
@@ -857,6 +1097,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             group.publish()
         tail.request_floors = tail.request_positions.astype(np.int32)
         tail.request_cached_until = np.zeros(len(spans), np.int32)
+        # The tile the whole step took: the tail's last layer queries one row a
+        # request of ``running_bs``, not of the finishing requests alone.
+        tail.query_tile = step.query_tile
         # This tail runs prefill attention, but bypasses cache.begin_step().
         # Bind the same reserved source before eager execution or graph capture.
         cache._reserve_prefill_window(tail)
@@ -1122,21 +1365,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if cache.workspace is not None:
             step.tile_workspace = cache.workspace.tile_slice(ts)
+        step.query_tile = parent.query_tile
         step.prefill_window_staging = self._ubatch_prefill_window_staging[ubatch_idx]
-        step.plans = make_compress_plans(
-            np.asarray([span.length for span in spans], dtype=np.int32),
-            np.asarray([span.end for span in spans], dtype=np.int32),
-            self.geometry.compress_ratios,
-            plan_buffers={
-                ratio: {
-                    role: buffers[name]
-                    for role, name in _compress_plan_buffer_names(ratio).items()
-                }
-                for ratio, _ in self.geometry.compress_ratios
-            },
-            group=group,
-            extra_write=0,
-            write_from=resumes,
+        step.plans = self._compress_plans(
+            spans, buffers, group=group, extra_write=0, write_from=resumes
         )
         step.request_floors = parent.request_floors[rs].copy()
         step.request_cached_until = parent.request_cached_until[rs].copy()
@@ -1171,21 +1403,36 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         self, batch, running_bs, running_tokens, max_seqlen_q, decode_ubatch_slices=None
     ):
         # The config refuses decode TBO (`deepseek_v41.config`): never sliced.
-        starts = None
+        heads = final_heads = None
         if self.geometry.speculative_tokens and batch.total_seqs_num:
             # The scheduler reserves a full draft span, including placeholders
             # from the previous step. Ragged verification takes its head.
-            starts = self.model_runner.tokenID_processor.verify_ctx_lens(
-                np.asarray(batch.context_lens) - (batch.num_spec_step + 1)
-            )
+            processor = self.model_runner.tokenID_processor
+            span_heads = np.asarray(batch.context_lens) - (batch.num_spec_step + 1)
+            heads = processor.verify_ctx_lens(span_heads)
+            if (
+                processor.spec_status_owed
+                and not self.model_runner.spec_status_deferred
+            ):
+                # `heads` count no draft rejected until the status is taken.
+                def final_heads():
+                    processor.take_deferred_spec_status()
+                    return processor.verify_ctx_lens(span_heads)
+
         return self._prepare(
             batch,
             running_bs,
             running_tokens,
             max_q_len=max_seqlen_q,
             tentative=bool(self.geometry.speculative_tokens),
-            start_positions=starts,
+            start_positions=heads,
+            final_heads=final_heads,
         )
+
+    def settles_spec_status(self, batch, max_seqlen_q) -> bool:
+        """A decode verify is staged before the previous verify's status and
+        moves its requests' heads once that is taken (`_settle_heads`)."""
+        return bool(self.geometry.speculative_tokens) and not batch.has_prefill
 
     def _engram_batch(self, step, cache, metadata, tokens):
         """This forward on the device, for the Engram kernels.
@@ -1267,15 +1514,20 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             else self._engram_batch(step, cache, metadata, tokens)
         )
         on_device = not metadata.dummy and (staged is not None or batch is not None)
-        if metadata.dummy:
-            histories = np.full(
-                (step.scheduled_bs, self.geometry.history_size), -1, np.int64
-            )
-        elif metadata.served_by_round is RoundService.DEVICE:
-            # its start is the device's: no probe (`prepare_device_round_state`)
-            histories = cache.prepare_device_round_state(step, histories=not on_device)
+        # A step staged for the forward to look its rows up (``staged``) runs
+        # nothing here that reads its published buffers or where its requests
+        # start but its state: that waits for the heads (`take_spec_status`).
+        # Any other path reads them here (the host its histories, the device
+        # batch its positions): the step settles now, the status with it.
+        unsettled = self._unsettled
+        if unsettled is not None and staged is None:
+            self._unsettled = None
+            self._settle(unsettled)
+        if unsettled is not None and staged is not None:
+            unsettled.state_owed = True
+            histories = None
         else:
-            histories = cache.prepare_state(step, histories=not on_device)
+            histories = self._prepare_state(metadata, on_device)
         if self.engram is not None:
             prepared = self.engram.prepare(
                 step.requests,
@@ -1319,8 +1571,25 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             self._write_engram_cursor(step, cache, batch)
         elif staged is None and not metadata.dummy and not step.tentative:
             cache.advance_cursor(step, histories)
+
+    def _prepare_state(self, metadata, on_device: bool):
+        """The step's state before any layer writes it
+        (`PagedAttentionCache.prepare_state`): its restored histories, None
+        where the device works them out (``on_device``), a tentative step's
+        pending state told so."""
+        step, cache = metadata.step, metadata.cache
+        if metadata.dummy:
+            return np.full(
+                (step.scheduled_bs, self.geometry.history_size), -1, np.int64
+            )
+        if metadata.served_by_round is RoundService.DEVICE:
+            # its start is the device's: no probe (`prepare_device_round_state`)
+            histories = cache.prepare_device_round_state(step, histories=not on_device)
+        else:
+            histories = cache.prepare_state(step, histories=not on_device)
         if on_device and step.tentative:
             cache.pending.staged_on_device = True
+        return histories
 
     def commit_speculative_state(self, metadata, last_token_indices):
         # A served step whose forward committed it already, at these anchors
@@ -1351,7 +1620,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         geometry = self.cache.geometry
         start = geometry.window_size
         pages = -(-(start + max_q_len) // self.block_size)
-        batch = SimpleNamespace(
+        batch = CaptureBatch(
             is_dummy_run=False,
             req_ids=tuple(range(bs)),
             num_scheduled_tokens=(max_q_len,) * bs,
@@ -1442,7 +1711,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             raise RuntimeError("Allocate the serving cache before graph capture")
         count, tokens = len(lengths), sum(lengths)
         pages = -(-max(lengths) // self.block_size)
-        batch = SimpleNamespace(
+        batch = CaptureBatch(
             is_dummy_run=False,
             req_ids=tuple(range(count)),
             num_scheduled_tokens=lengths,

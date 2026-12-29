@@ -3,21 +3,24 @@
 
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
+from test_mixed_budget_consistency import _decode
 
+from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.kv_transfer.disaggregation.chunked_prefill import PrefillHandoff
 from atom.kv_transfer.disaggregation.pd_admission import (
-    DecodeGrowthReserve,
     PdAdmissionController,
     ReceivePlan,
+    receives_remote_prefill,
+)
+from atom.kv_transfer.disaggregation.pd_producer import (
+    pd_roles,
 )
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
-from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.prefill_delayer import PrefillDecision
-from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler, _HeldGrowth
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
 
@@ -38,12 +41,13 @@ def build(monkeypatch, mooncake_module, seq_factory):
         prefix=False,
         connector_wrapper=None,
         chunked=False,
-        backend="mooncake",
+        role="kv_consumer",
         **overrides,
     ):
         config = MockConfig(
             num_kvcache_blocks=64,
             pool_entry_bytes={"kv": 1024},
+            pool_entries_per_req={"kv": 0},
             tensor_parallel_size=4,
             pipeline_parallel_size=1,
             parallel_config=SimpleNamespace(
@@ -52,8 +56,8 @@ def build(monkeypatch, mooncake_module, seq_factory):
             ),
             enable_prefix_caching=prefix,
             kv_transfer_config={
-                "kv_connector": backend,
-                "kv_role": "kv_consumer",
+                "kv_connector": "mooncake",
+                "kv_role": role,
                 "enable_chunked_transfer": chunked,
                 # By default, exactly one 8-token request (2 blocks) fits.
                 "pd_admission": (
@@ -65,16 +69,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
         )
         for k, v in overrides.items():
             setattr(config, k, v)
-        if backend == "moriio":
-            with stubbed_aiter():
-                moriio = pytest.importorskip(
-                    "atom.kv_transfer.disaggregation.moriio.moriio_connector"
-                )
-            monkeypatch.setattr(moriio, "get_open_port", lambda: 30000)
-            monkeypatch.setattr(moriio, "get_ip", lambda: "127.0.0.1")
-            connector = moriio.MoRIIOConnectorScheduler(config)
-        else:
-            connector = mooncake_module.MooncakeConnectorScheduler(config)
+        connector = mooncake_module.MooncakeConnectorScheduler(config)
         if connector_wrapper:
             connector = connector_wrapper(connector)
         monkeypatch.setattr(
@@ -137,9 +132,7 @@ def standalone(max_bytes, *, reserve_tokens=None, free_blocks=0):
     connector = SimpleNamespace(pd_receive_block_offset=lambda seq, n, cached: 0)
     block_manager = SimpleNamespace(
         num_pool_blocks=lambda tokens: tokens,
-        num_pool_blocks_many=lambda lengths: np.asarray(lengths),
         draft_lookahead_blocks=lambda tokens: 0,
-        _has_page_units=lambda count, protected_hash=None: count <= free_blocks,
         kv=SimpleNamespace(lookup=lambda h: -1, num_free=free_blocks),
     )
     return PdAdmissionController(
@@ -150,14 +143,9 @@ def standalone(max_bytes, *, reserve_tokens=None, free_blocks=0):
 def try_admit(policy, seq, *, running=()):
     # No local hit: every block of the request is new.
     probe = SimpleNamespace(
-        num_cached_blocks=0,
-        block_hashes=[],
-        num_new_blocks=len(seq),
-        protected_hash=None,
+        num_cached_blocks=0, block_hashes=[], num_new_blocks=len(seq)
     )
-    admitted, plan = policy.check(
-        seq, probe, held=running, held_blocks=policy.reserve.held_need(running)
-    )
+    admitted, plan = policy.check(seq, probe, running=running)
     if admitted:
         policy.commit(seq, plan)
     return admitted
@@ -219,10 +207,7 @@ def test_fraction_uses_physical_pool_bytes(build, fraction):
     sched, _ = build(options=options)
     # 64 blocks of 1024 bytes; the default fraction is 0.15.
     assert sched.pd_admission.max_bytes == int(64 * 1024 * (fraction or 0.15))
-    assert (
-        sched.pd_admission.reserve.tokens
-        == sched.pd_admission.reserve.first_decode_tokens
-    )
+    assert sched.pd_admission.reserve_tokens is None
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -234,7 +219,7 @@ def test_decode_reserve_keeps_room_for_running_requests(build, chunked):
     )
     # Setting one limit drops the default byte budget.
     assert sched.pd_admission.max_bytes is None
-    assert sched.pd_admission.reserve.tokens == 8
+    assert sched.pd_admission.reserve_tokens == 8
     a, b, c = request(), request(), request()
     sched.extend([a, b, c])
     batch, _ = sched.schedule()
@@ -333,16 +318,20 @@ def test_decode_reclaims_cached_blocks_before_preempting(build, seq_factory, chu
     assert not b.block_table
 
 
-def test_decode_reserve_sums_the_held_rows_and_the_candidate():
+def test_decode_reserve_counts_each_growing_request_once():
     policy = standalone(None, reserve_tokens=4, free_blocks=100)
     ready = SizedSeq(id=1, block_table=[1])
+    cancelled = SizedSeq(id=2, block_table=[2])
+    assert try_admit(policy, ready) and try_admit(policy, cancelled)
+    policy.cancel(cancelled)
     nearly_done = SizedSeq(
         id=3, block_table=[3], max_tokens=10, num_completion_tokens=9
     )
     candidate = SizedSeq(id=4, block_table=[4])
-    # NEARLY_DONE may emit one more token; the others grow by the reserve.
-    held = policy.reserve.held_need([ready, nearly_done])
-    assert held + policy.reserve.need(candidate, len(candidate)) == 4 + 1 + 4
+    # READY is pending and already RUNNING: counted once. CANCELLED drains
+    # without decoding. NEARLY_DONE may emit one more token.
+    reserve = policy._growth_reserve(candidate, len(candidate), [ready, nearly_done])
+    assert reserve == 4 + 1 + 4
 
 
 def test_decode_reserve_starts_from_the_blocks_a_request_holds():
@@ -355,10 +344,7 @@ def test_decode_reserve_starts_from_the_blocks_a_request_holds():
     spent = SizedSeq(id=3, block_table=[9, 10, 11], num_tokens=1, max_tokens=1)
     candidate = SizedSeq(id=4, block_table=[12])
     running = [ahead, lagging, spent]
-    reserve = policy.reserve
-    assert reserve.held_need(running) + reserve.need(candidate, len(candidate)) == (
-        2 + 5 + 0 + 4
-    )
+    assert policy._growth_reserve(candidate, len(candidate), running) == 2 + 5 + 0 + 4
 
 
 @pytest.mark.parametrize(
@@ -388,14 +374,14 @@ def test_decode_reserve_counts_the_draft_lookahead_once(
     )
     bm = sched.block_manager
     assert bm.draft_lookahead_blocks(8) == 1
-    assert sched.pd_admission.reserve.first_decode_tokens == 8
+    assert sched.pd_admission.first_decode_tokens == 8
     a, b = request(), request(b_tokens)
     b.max_tokens = b_max_tokens
     sched.extend([a, b])
     sched.schedule()
     # A receives its two prompt blocks; its lookahead block waits for its
     # first decode. A first decode takes 8 tokens past the prompt (T0, 3
-    # verify slots, then `can_append`'s 4-token reach), so A and B each
+    # verify slots, then `append_blocks_needed`'s 4-token reach), so A and B each
     # reserve two more blocks however little B has left: B is admitted with
     # none to spare in the larger pool and deferred in the smaller. Charging
     # B's lookahead now, or reserving it on top of the growth, defers the 8-
@@ -442,8 +428,8 @@ def test_decode_reserve_below_a_first_decode_rejected(
     with pytest.raises(ValueError, match="first decode"):
         reserve(first_decode_tokens - 1)
     sched, _ = reserve(first_decode_tokens)
-    assert sched.pd_admission.reserve.first_decode_tokens == first_decode_tokens
-    assert sched.pd_admission.reserve.tokens == first_decode_tokens
+    assert sched.pd_admission.first_decode_tokens == first_decode_tokens
+    assert sched.pd_admission.reserve_tokens == first_decode_tokens
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -550,7 +536,7 @@ def test_prefix_hits_charge_only_receive_targets(
 
 
 @pytest.mark.parametrize("chunked", [False, True])
-def test_overlapping_receive_targets_charge_their_physical_union(
+def test_full_transfers_over_one_hit_never_share_a_receive_target(
     build, seq_factory, chunked
 ):
     sched, request = build(
@@ -569,10 +555,101 @@ def test_overlapping_receive_targets_charge_their_physical_union(
         seq.kv_transfer_params["block_size"] = 8
     sched.extend([a, b])
     batch, _ = sched.schedule()
-    # A holds {p, x}; B adds only y, so {p, x, y} fills the three-block W.
-    assert set(batch.connector_meta_output.reqs_to_recv) == {a.id, b.id}
-    assert a.block_table[0] == b.block_table[0]
-    assert sched.pd_admission.pending_bytes == 3072
+    # A full transfer writes the hit block, so admission lowers A's hit to
+    # nothing (`Scheduler._lower_hbm_hit_for_receive`): A takes a private
+    # block for it and its two blocks are charged. B would write two more:
+    # past the three-block W, so it waits.
+    assert set(batch.connector_meta_output.reqs_to_recv) == {a.id}
+    assert all(bm.kv.block(block).hash == -1 for block in a.block_table)
+    assert a.num_cached_tokens == 0
+    assert sched.pd_admission.pending_bytes == 2048
+
+
+def _live_hit_and_full_receive(build, seq_factory, chunked):
+    """Five free pages, and a four-page full transfer whose first three pages
+    hit the prefix of a request still holding them."""
+    sched, request = build(
+        chunked=chunked,
+        prefix=True,
+        options={"enabled": True, "num_reserved_decode_tokens": 4},
+        num_kvcache_blocks=8,
+    )
+    bm = sched.block_manager
+    holder = seq_factory(list(range(12)))
+    assert bm.allocate(holder, bm.can_allocate(holder))
+    bm.hash_blocks(holder, holder.num_tokens)
+    assert bm.pool_occupancy()["free"] == 5
+    seq = request(16)
+    # Another page size on the producer: no usable geometry, a full transfer.
+    seq.kv_transfer_params["block_size"] = 8
+    probe = sched._probe_hbm_prefix(seq)
+    assert (probe.num_cached_blocks, probe.num_new_blocks) == (3, 1)
+    return sched, holder, seq, probe
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_full_transfer_over_a_live_hit_is_charged_its_private_copies(
+    build, seq_factory, chunked
+):
+    from copy import copy
+
+    sched, holder, seq, probe = _live_hit_and_full_receive(build, seq_factory, chunked)
+    unlowered = copy(probe)
+    # Charged as one new page, the receive would pass the growth reserve and
+    # then take four (its three live hit pages are made private), leaving one.
+    admitted, _ = sched.pd_admission.check(seq, unlowered, running=[holder])
+    assert admitted
+    # Lowered to the prefix it keeps, it is charged all four, and waits.
+    assert sched._lower_hbm_hit_for_receive(seq, probe)
+    assert (probe.num_cached_blocks, probe.num_new_blocks) == (0, 4)
+    admitted, _ = sched.pd_admission.check(seq, probe, running=[holder])
+    assert not admitted
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_admission_holds_a_full_transfer_whose_private_copies_break_the_reserve(
+    build, seq_factory, chunked
+):
+    """The same request through `schedule`: the holder is an admitted receive
+    whose growth the reserve covers. Charged one page, the request would be
+    admitted and leave one free page for two pages of growth."""
+    sched, holder, seq, _ = _live_hit_and_full_receive(build, seq_factory, chunked)
+    sched.pd_admission.commit(holder, ReceivePlan(3, 3))
+    sched.add(seq)
+    result = sched.schedule()
+    recv = (result[0].connector_meta_output.reqs_to_recv or {}) if result else {}
+    assert seq.id not in recv
+    assert seq.status == SequenceStatus.WAITING and not seq.block_table
+    assert sched.block_manager.pool_occupancy()["free"] == 5
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_full_transfer_over_a_live_hit_waits_for_the_decode_reserve(
+    build, seq_factory, chunked
+):
+    sched, _, seq, probe = _live_hit_and_full_receive(build, seq_factory, chunked)
+    bm = sched.block_manager
+    bm.reserved_decode_blocks = 2  # the unlowered demand, 1 + 2, fits in 5
+    assert not sched._lower_hbm_hit_for_receive(seq, probe)  # 4 + 2 does not
+    assert (probe.num_cached_blocks, probe.num_new_blocks) == (3, 1)
+    bm.reserved_decode_blocks = 1
+    assert sched._lower_hbm_hit_for_receive(seq, probe)
+    assert (probe.num_cached_blocks, probe.num_new_blocks) == (0, 4)
+
+
+def test_a_receives_lowered_hit_must_fit_beside_what_the_walk_took(build, seq_factory):
+    """Five free blocks. The receive's hit lowered needs four, so it fits after
+    a walk took one block for a request ahead of it, not after it took two."""
+    sched, _, seq, probe = _live_hit_and_full_receive(build, seq_factory, False)
+    bm = sched.block_manager
+    with bm.admission_walk():
+        bm.take_for_walk(seq_factory(list(range(100, 108))))  # two blocks
+        assert not sched._lower_hbm_hit_for_receive(seq, probe)
+        assert (probe.num_cached_blocks, probe.num_new_blocks) == (3, 1)
+    with bm.admission_walk():
+        bm.take_for_walk(seq_factory(list(range(100, 104))))  # one block
+        assert sched._lower_hbm_hit_for_receive(seq, probe)
+        assert (probe.num_cached_blocks, probe.num_new_blocks) == (0, 4)
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -920,6 +997,36 @@ def test_unsupported_layout_rejected(build, override):
         build(**override)
 
 
+def test_a_state_class_is_admitted_beside_the_pages(build):
+    """A per-request state class is one slot a request; only pages are credited."""
+    scheduler, _ = build(
+        pool_entry_bytes={"kv": 1024, "state": 64},
+        pool_entries_per_req={"kv": 0, "state": 1},
+    )
+    assert scheduler.pd_admission.block_bytes == 1024
+
+
+def test_a_state_receive_keeps_its_delta(build, seq_factory):
+    """The state moves whole as a slot: blocks the decode holds are skipped."""
+    scheduler, _ = build()
+    seq = seq_factory(list(range(8)))
+    seq.has_per_req_cache = True
+    assert scheduler.kv_connector._receive_prefix(seq, 1, (4, 1)) == (1, 1)
+
+
+def test_the_block_manager_asks_the_connector_whether_state_comes_whole(
+    build, seq_factory
+):
+    """A Mooncake consumer supplies the state of a state model's receive only."""
+    scheduler, _ = build()
+    seq = seq_factory(list(range(8)), kv_transfer_params={"do_remote_prefill": True})
+    assert not scheduler.block_manager.receives_state_whole(seq)
+    seq.has_per_req_cache = True
+    assert scheduler.block_manager.receives_state_whole(seq)
+    seq.kv_transfer_params = {}
+    assert not scheduler.block_manager.receives_state_whole(seq)
+
+
 def test_physical_targets_are_deduplicated_and_release_is_idempotent():
     policy = PdAdmissionController(4096, 1024, connector=None, block_manager=None)
     a = SimpleNamespace(id=1, block_table=[1, 2])
@@ -945,7 +1052,7 @@ def test_a_request_over_both_limits_counts_under_both(build):
             "num_reserved_decode_tokens": 8,
         }
     )
-    assert (sched.pd_admission.max_bytes, sched.pd_admission.reserve.tokens) == (
+    assert (sched.pd_admission.max_bytes, sched.pd_admission.reserve_tokens) == (
         1024,
         8,
     )
@@ -971,42 +1078,37 @@ def test_rejected_deferred_request_leaves_no_marker():
     assert not policy._deferred_by
 
 
-def admission_series(sched):
-    """The admission series a scrape serves, through the engine's DP aggregation."""
+def test_admission_state_is_exported_from_the_metrics_snapshot(build):
     from queue import Queue
 
     from atom.metrics.exporter import _AtomMetricsCollector
     from atom.model_engine.engine_utility import EngineUtilityHandler
     from atom.model_engine.llm_engine import LLMEngine
+    from atom.model_engine.recapture import EngineRecapture
 
+    sched, request = build()
     handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
     exporter = SimpleNamespace(stream_silence=lambda: 0.0, other_processes_gc=list)
-    engine = SimpleNamespace(
-        core_mgr=SimpleNamespace(
-            latest_metrics={0: handler.collect_metrics()},
-            get_dp_router_statistics=dict,
-        )
-    )
-    snapshot = LLMEngine.get_metrics_statistics(engine)
-    return {
-        (sample.name, tuple(sorted(sample.labels.items()))): sample.value
-        for family in _AtomMetricsCollector(exporter)._collect((snapshot, 0, 0.0))
-        for sample in family.samples
-        if sample.name.startswith("atom:pd_admission_")
-    }
-
-
-# A plain `Scheduler` reports no role, which aggregation exports as "default".
-SERIES_LABELS = (("dp_rank", "0"), ("engine_role", "default"))
-
-
-def test_admission_state_is_exported_from_the_metrics_snapshot(build):
-    sched, request = build()
 
     def exported():
-        return admission_series(sched)
+        """The admission series a scrape serves, through the engine's DP aggregation."""
+        engine = SimpleNamespace(
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(
+                latest_metrics={0: handler.collect_metrics()},
+                get_dp_router_statistics=dict,
+            ),
+        )
+        snapshot = LLMEngine.get_metrics_statistics(engine)
+        return {
+            (sample.name, tuple(sorted(sample.labels.items()))): sample.value
+            for family in _AtomMetricsCollector(exporter)._collect((snapshot, 0, 0.0))
+            for sample in family.samples
+            if sample.name.startswith("atom:pd_admission_")
+        }
 
-    labels = SERIES_LABELS
+    # A plain `Scheduler` reports no role, which aggregation exports as "default".
+    labels = (("dp_rank", "0"), ("engine_role", "default"))
     pending_bytes = ("atom:pd_admission_pending_kv_bytes", labels)
     deferred = "atom:pd_admission_deferred_total"
     # Cumulative: B deferred once by bytes, never by the free-KV reserve.
@@ -1040,263 +1142,553 @@ def test_admission_state_is_exported_from_the_metrics_snapshot(build):
     assert exported() == pending() | {pending_bytes: 0, **counters}
 
 
-def free_kv_deferrals(sched):
-    """The decode reserve's deferrals, wherever this D keeps it."""
-    if sched.pd_admission is None:
-        return sched.receive_reserve_deferred
-    return sched.pd_admission.deferred["free_kv"]
+# --- P/D receives bypass the prefill delayer ---------------------------------
+# While the prefill delayer holds prefill, a P/D decode instance still admits
+# remote KV receives and moves a landed receive to its first decode; a local
+# prefill still waits for the delayer.
 
 
-# The same reserve with the controller off and with only its byte limit set.
-RESERVE_OWNERS = pytest.mark.parametrize(
-    "options",
-    [{"enabled": False}, {"enabled": True, "max_pending_kv_bytes": 1 << 20}],
-    ids=["no_controller", "controller"],
+class HoldingDelayer:
+    """A delayer that vetoes (or allows) prefill every tick."""
+
+    is_local = False
+    max_queue_ms = None
+    ttft_max_ticks = 8
+    rank_prefill_costs = ()
+
+    def __init__(self, allow=False):
+        self.allow = allow
+        self.calls = 0
+
+    def protects_decode(self, running_decode_batch):
+        return False
+
+    def should_allow_prefill(self, **_):
+        self.calls += 1
+        return PrefillDecision(allow=self.allow, prefillable_ranks=0)
+
+
+def _held_scheduler(build, monkeypatch, *, allow=False, role="kv_consumer"):
+    sched, request = build(options={"enabled": False}, role=role)
+    delayer = HoldingDelayer(allow=allow)
+    sched.set_prefill_delayer(delayer)
+    return sched, request, delayer
+
+
+# A Mooncake decode on kv_both builds itself a consumer.
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_both"])
+def test_held_delayer_still_admits_a_receive_and_its_first_decode(
+    build, monkeypatch, role
+):
+    sched, request, delayer = _held_scheduler(build, monkeypatch, role=role)
+    seq = request()
+    sched.add(seq)
+    batch, _ = sched.schedule()
+    assert delayer.calls == 1
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert set(batch.connector_meta_output.reqs_to_recv) == {seq.id}
+
+    sched._update_from_kv_xfer_finished(receive_success(seq))
+    batch, _ = sched.schedule()
+    assert seq.status == SequenceStatus.RUNNING
+    assert seq.id in batch.req_ids
+    assert batch.total_seqs_num_prefill == 0  # a decode, not a prefill
+
+
+def test_local_prefill_still_waits_for_the_delayer(build, monkeypatch, seq_factory):
+    sched, request, delayer = _held_scheduler(build, monkeypatch)
+    local = seq_factory(list(range(8)))  # no remote prefill: prefills here
+    remote = request()
+    sched.extend([local, remote])
+    batch, _ = sched.schedule()
+    assert local.status == SequenceStatus.WAITING and not local.block_table
+    assert remote.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert batch.total_seqs_num_prefill == 0
+    assert sched.waiting[0] is local  # it kept its place in line
+
+    delayer.allow = True
+    batch, _ = sched.schedule()
+    assert local.id in batch.req_ids
+    assert batch.total_seqs_num_prefill == 1
+
+
+@pytest.mark.parametrize(
+    "role, bypasses",
+    [("kv_consumer", True), ("kv_both", True), ("kv_producer", False)],
 )
+def test_only_a_pd_decode_connector_admits_without_prefill(
+    build, seq_factory, role, bypasses
+):
+    """The P/D transport, not the Scheduler, says which requests run no
+    prefill forward (`runs_no_prefill`): a decode instance's receives
+    (`kv_both` builds a consumer), never a prefill server's requests."""
+    sched, request = build(role=role, options={"enabled": False})
+    hook = sched.kv_connector.runs_no_prefill
+    assert (hook is not None) is bypasses
+    if bypasses:
+        assert hook(request()) and not hook(seq_factory(list(range(8))))
+    # The other hook, by the same role: a prefill server walks past a head it
+    # cannot admit yet, and the Scheduler takes that walk.
+    walk = sched.kv_connector.blocked_head_walk
+    assert isinstance(walk, BlockedHeadWalk) is not bypasses
+    assert sched.blocked_head_walk is walk
 
 
-def finish(sched, seq, batch):
-    assert sched.abort_request(seq.id)
-    sched.postprocess([], ScheduledBatchOutput([], [], None, None, None), batch=batch)
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_a_multi_pd_and_store_connector_passes_the_pd_hooks_on(
+    build, monkeypatch, seq_factory, role
+):
+    """The P/D + Store multi connector this PR serves with hands the Scheduler
+    its P/D sub's hooks: the producer's walk, the decode's receive rule."""
+    from test_multi_connector import FakeSchedSub
 
+    from atom.kv_transfer.disaggregation.multi import multi_connector
 
-@RESERVE_OWNERS
-@pytest.mark.parametrize("chunked", [False, True])
-def test_a_receive_leaves_the_held_rows_their_first_decode(build, options, chunked):
-    # Two 2-block prompts in 5 blocks: both fit, but not both first decodes. A
-    # P/D row preempted at its first decode drops its KV and replays its prompt.
-    sched, request = build(options=options, chunked=chunked, num_kvcache_blocks=5)
-    a, b = request(), request()
-    sched.extend([a, b])
-    batch, _ = sched.schedule()
-    assert set(batch.connector_meta_output.reqs_to_recv) == {a.id}
-    assert not b.block_table
-    sched.schedule()
-    assert free_kv_deferrals(sched) == 1
+    store = FakeSchedSub(is_offload=True, offload_methods=True, has_state_tier=False)
+    store.admission_ready = lambda seq: True
+    store.process_pd_completions = lambda output: output
+    subs = {}
 
-    sched._update_from_kv_xfer_finished(receive_success(a))
-    batch, _ = sched.schedule()
-    assert a.id in batch.req_ids
-    assert not b.block_table
-    assert sched.total_preemptions == 0
+    def wrap(pd):
+        subs["pd"] = pd
+        monkeypatch.setattr(
+            multi_connector, "_build_subconnectors", lambda *args, **kwargs: [store, pd]
+        )
+        return multi_connector.MultiConnectorScheduler(SimpleNamespace())
 
-    # Once A leaves, B is received, not prefilled here.
-    finish(sched, a, batch)
-    batch, _ = sched.schedule()
-    assert set(batch.connector_meta_output.reqs_to_recv) == {b.id}
-    assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-    assert free_kv_deferrals(sched) == 1
-
-
-@RESERVE_OWNERS
-@pytest.mark.parametrize("chunked", [False, True])
-def test_the_reserve_covers_a_speculative_first_decode(build, options, chunked):
     sched, request = build(
-        options=options,
-        chunked=chunked,
-        num_kvcache_blocks=7,
+        connector_wrapper=wrap, role=role, options={"enabled": False}
+    )
+    pd = subs["pd"]
+    assert sched.blocked_head_walk is pd.blocked_head_walk
+    if role == "kv_producer":
+        assert isinstance(sched.blocked_head_walk, BlockedHeadWalk)
+        assert sched.kv_connector.runs_no_prefill is None
+    else:
+        assert sched.blocked_head_walk is None
+        receive = sched.kv_connector.runs_no_prefill
+        assert receive(request()) and not receive(seq_factory(list(range(8))))
+
+
+def test_a_connector_without_receives_admits_nothing_while_held():
+    """Every other connector (an offload tier among them) keeps the default:
+    every request prefills here, so a held tick admits nothing, as on main."""
+    from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
+
+    assert KVConnectorSchedulerBase.runs_no_prefill is None
+
+
+def test_a_multi_connector_asks_the_subs_that_have_receives():
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        MultiConnectorScheduler,
+    )
+
+    multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+    multi._connectors = [SimpleNamespace(runs_no_prefill=None)]
+    assert multi.runs_no_prefill is None
+    multi._connectors.append(SimpleNamespace(runs_no_prefill=lambda seq: seq == 1))
+    assert multi.runs_no_prefill(1) and not multi.runs_no_prefill(2)
+
+
+def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
+    """Built from the config: a P/D decode lets receives pass the delayer and
+    keeps FIFO admission; a P/D prefill server walks past blocked heads."""
+    consumer, _ = build()
+    assert consumer.kv_connector.runs_no_prefill is not None
+    assert consumer.blocked_head_walk is None
+    producer, _ = build(
+        kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    )
+    assert isinstance(producer.blocked_head_walk, BlockedHeadWalk)
+
+
+@pytest.mark.parametrize(
+    "transfer_config, prefill_server",
+    [
+        ({"kv_connector": "mooncake"}, True),  # P/D, default role kv_producer
+        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, False),
+        # A save-only Store tier: an offload role, not a P/D prefill server.
+        ({"kv_connector": "mooncake_store", "kv_role": "kv_producer"}, False),
+    ],
+)
+def test_a_pd_prefill_server_is_told_by_its_transport(transfer_config, prefill_server):
+    """A P/D prefill server, as the late anchor reads it, is the P/D role by
+    connector name (`pd_roles`), not any kv_producer role."""
+    roles = pd_roles(SimpleNamespace(kv_transfer_config=transfer_config))
+    assert roles.producer is prefill_server
+
+
+def test_a_receive_is_told_by_its_pd_key(seq_factory):
+    receive = seq_factory(
+        list(range(8)), kv_transfer_params={"do_remote_prefill": True}
+    )
+    assert receives_remote_prefill(receive)
+    receive.kv_transfer_params["do_remote_prefill"] = False  # queued
+    receive.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert receives_remote_prefill(receive)
+    # A local prefill carries no P/D key.
+    assert not receives_remote_prefill(seq_factory(list(range(8))))
+
+
+def test_a_pd_consumer_beside_an_offload_tier_is_refused():
+    """The receive bypass never meets an offload tier's loads: config
+    validation refuses that pairing."""
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        validate_multi_config,
+    )
+
+    with pytest.raises(ValueError, match="P/D consumer with an offload tier"):
+        validate_multi_config(
+            {
+                "kv_connector": "multi",
+                "connectors": [
+                    {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+                    {"kv_connector": "mooncake_store", "kv_role": "kv_both"},
+                ],
+            }
+        )
+
+
+def test_a_remote_request_left_to_prefill_locally_waits(build, monkeypatch):
+    # A remote-prefill request the connector will not load (its receive is
+    # gone) falls back to a local prefill: that waits for the delayer too.
+    sched, request, delayer = _held_scheduler(build, monkeypatch)
+    monkeypatch.setattr(
+        sched, "_query_connector_prefill_match", lambda seq, skip=False: False
+    )
+    seq = request()
+    sched.add(seq)
+    batch, _ = sched.schedule()
+    assert seq.status == SequenceStatus.WAITING and not seq.block_table
+    assert batch.total_seqs_num_prefill == 0
+    assert sched.waiting[0] is seq
+    delayer.allow = True
+    batch, _ = sched.schedule()
+    assert seq.id in batch.req_ids
+
+
+@pytest.mark.parametrize("parked_ahead", [False, True])
+def test_a_held_tick_walks_past_at_most_the_bypass_bound_of_local_prefills(
+    build, monkeypatch, seq_factory, parked_ahead
+):
+    """Held by the delayer, a P/D decode walks past local prefills to reach
+    receives, but each one spends a bypass credit, once: a tick looks at most
+    `_prefix_bypass_limit` of them deep and leaves their order alone, also
+    behind a receive parked on a shared-prefix fetch (whose wait makes the
+    loop head charge them). A receive behind more of them is admitted on a
+    tick the delayer allows."""
+    sched, request = build(
+        options={"enabled": False}, max_num_seqs=64, max_num_batched_tokens=4096
+    )
+    delayer = HoldingDelayer()
+    sched.set_prefill_delayer(delayer)
+    bound = sched._prefix_bypass_limit()
+    assert bound == 16
+    parked = [request()] if parked_ahead else []
+    locals_ = [seq_factory(list(range(4))) for _ in range(bound + 4)]
+    remote = request()
+    queue = [*parked, *locals_, remote]
+    sched.extend(queue)
+    pending = {seq.id for seq in parked}
+    shared_prefix_pending = sched.block_manager.shared_prefix_pending
+    monkeypatch.setattr(
+        sched.block_manager,
+        "shared_prefix_pending",
+        lambda seq: seq.id in pending or shared_prefix_pending(seq),
+    )
+    looked_at = []
+    decide = sched._admission_decision
+
+    def phase_2_decision(seq, admission):
+        if not admission.is_walk:
+            looked_at.append(seq)
+        return decide(seq, admission)
+
+    monkeypatch.setattr(sched, "_admission_decision", phase_2_decision)
+    # `bound` walked past, the next one looked at and left in place.
+    walked = locals_[: bound + 1]
+
+    for _ in range(2):  # the next held tick looks no deeper
+        looked_at.clear()
+        batch, _ = sched.schedule()
+        assert [seq for seq in looked_at if seq in locals_] == walked
+        assert batch.total_seqs_num_prefill == 0
+        assert list(sched.waiting) == queue  # order kept
+        assert remote.status == SequenceStatus.WAITING
+        assert not remote.block_table
+
+    pending.clear()  # the parked receive's prefix has landed
+    delayer.allow = True
+    batch, _ = sched.schedule()
+    assert all(seq.id in batch.req_ids for seq in locals_)
+    assert remote.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert remote.id in set(batch.connector_meta_output.reqs_to_recv)
+
+
+@pytest.mark.parametrize("trial", range(100))
+def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, trial):
+    """Generated queues on a P/D decode: receives (parked for their load, no
+    prefill rows; some of a source with fewer blocks than their hit, which
+    write part of it into private blocks), local prefills, decode legs whose media stayed on the
+    prefill side (finished, not prefilled) and receives whose client left
+    while they held blocks (finished when the abort arrives, which frees them),
+    beside running decodes that hold none, some or all of the seats, under
+    budgets on and off the 16-token grid, in a pool tight enough that a parked
+    receive's blocks bind, with prefix caching on or off (a shared prefix cached and free, or held) and a draft
+    lookahead or none.
+    The local probe, the head probe and the DP cost estimate each take exactly
+    the prefill rows Phase 2 then admits (`_admission_decision`)."""
+    import random
+
+    rng = random.Random(trial)
+    sched, request = build(
+        options={"enabled": False},
+        max_num_seqs=rng.choice([2, 4, 64]),
+        max_num_batched_tokens=rng.choice([16, 21, 50, 64, 100, 256]),
+        num_kvcache_blocks=rng.choice([17, 64]),
+        prefix=rng.random() < 0.5,
+        speculative_config=rng.choice(
+            [None, SimpleNamespace(num_speculative_tokens=3, use_dspark=lambda: True)]
+        ),
+    )
+    bm = sched.block_manager
+    for seed in range(rng.choice([0, 0, 1, 2, 4])):
+        _decode(sched, 1000 + 10 * seed)
+    if bm.enable_prefix_caching:
+        # Requests share leading tokens: a cached-free prefix, and one another
+        # request holds (a receive's hit then takes private blocks).
+        held = seq_factory(list(range(rng.randint(4, 40))))
+        hit = bm.can_allocate(held)
+        if hit >= 0 and bm.allocate(held, hit):
+            bm.hash_blocks(held, held.num_tokens)
+            if rng.random() < 0.5:
+                bm.deallocate(held)
+    for kind in rng.choices("rlma", k=rng.randint(1, 12)):
+        if kind == "l":
+            seq = seq_factory(list(range(rng.randint(1, 60))))
+        else:
+            seq = request(rng.randint(1, 40))
+            source = seq.kv_transfer_params["remote_block_ids"]
+            if rng.random() < 0.5:
+                del source[rng.randint(1, len(source)) :]
+        if kind == "m":
+            seq.kv_transfer_params["do_remote_prefill"] = False
+            seq.media_on_prefill_instance = True
+        sched.add(seq)
+        hit = bm.can_allocate(seq)
+        if kind == "a" and hit >= 0:
+            assert bm.allocate(seq, hit)
+            assert sched.abort_request(seq.id)
+    limits = sched._unreserved_prefill_limits  # Phase 2's, with mixed off
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
+    head = sched._can_admit_head_prefill(limits)
+    waiting = {seq.id for seq in sched.waiting}
+    out = sched.schedule()
+    rows = []
+    if out is not None:
+        batch, seqs = out
+        rows = [
+            (seqs[req_id].num_cached_tokens, int(n))
+            for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
+            if req_id in waiting
+        ]
+    assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
+    assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
+    assert head is prefillable is bool(rows)
+
+
+@pytest.mark.parametrize("num_kvcache_blocks", range(6, 13))
+def test_the_probes_lower_a_receives_hit_as_phase_2_does(
+    build, seq_factory, num_kvcache_blocks
+):
+    """With prefix caching, a receive whose hit another request holds takes
+    private blocks past the prefix it keeps (`_lower_hbm_hit_for_receive`), so
+    in a pool too small for them Phase 2 stops at it. The probes lower its hit
+    the same way and count no local prefill behind it that Phase 2 does not
+    admit."""
+    sched, request = build(
+        options={"enabled": False},
+        prefix=True,
+        num_kvcache_blocks=num_kvcache_blocks,
+        max_num_batched_tokens=64,
+    )
+    bm = sched.block_manager
+    holder = seq_factory(list(range(16)))
+    assert bm.allocate(holder, bm.can_allocate(holder))
+    bm.hash_blocks(holder, holder.num_tokens)  # its hit stays held
+    receive, local = request(16), seq_factory(list(range(100, 104)))
+    # A source of fewer blocks than the hit: the receive keeps no prefix and
+    # writes all four blocks (`pd_receive_block_offset`).
+    receive.kv_transfer_params["remote_block_ids"] = [0, 1]
+    sched.add(receive)
+    sched.add(local)
+    limits = sched._unreserved_prefill_limits
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
+    head = sched._can_admit_head_prefill(limits)
+    out = sched.schedule()
+    rows = []
+    if out is not None:
+        batch, seqs = out
+        rows = [
+            (seqs[req_id].num_cached_tokens, int(n))
+            for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
+            if req_id == local.id
+        ]
+    assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
+    assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
+    assert head is prefillable is bool(rows)
+
+
+@pytest.mark.parametrize("num_kvcache_blocks", range(4, 13))
+def test_the_probes_leave_a_receives_lookahead_to_its_first_decode(
+    build, seq_factory, num_kvcache_blocks
+):
+    """A receive parked for its load allocates its prompt's blocks only; the
+    draft lookahead past it waits for its first decode
+    (`_allocate_prefill_draft_lookahead`). The probes take the same blocks
+    for it, so a local prefill behind it that fits in what Phase 2 leaves is
+    counted, and one that does not is not."""
+    sched, request = build(
+        options={"enabled": False},
+        num_kvcache_blocks=num_kvcache_blocks,
+        max_num_batched_tokens=64,
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3, use_dspark=lambda: True
         ),
     )
-    a, b = request(), request()
-    sched.extend([a, b])
-    sched.schedule()
-    # A first decode takes 8 tokens past an 8-token prompt (T0, 3 verify slots,
-    # then a 4-token reach): two more blocks each. One block per held row
-    # would admit B, and A's first decode would then preempt it.
-    assert len(a.block_table) == 2
-    assert not b.block_table
-    sched._update_from_kv_xfer_finished(receive_success(a))
-    batch, _ = sched.schedule()
-    assert a.id in batch.req_ids
-    assert sched.block_manager.draft_writes_allocated(a)
-    assert not b.block_table
-    finish(sched, a, batch)
-    sched.schedule()
-    sched._update_from_kv_xfer_finished(receive_success(b))
-    batch, _ = sched.schedule()
-    assert b.id in batch.req_ids
-    assert sched.total_preemptions == 0
-    assert free_kv_deferrals(sched) == 1
+    assert sched.block_manager.draft_lookahead_blocks(8) == 1
+    receive, local = request(8), seq_factory(list(range(100, 108)))
+    sched.add(receive)
+    sched.add(local)
+    limits = sched._unreserved_prefill_limits
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
+    head = sched._can_admit_head_prefill(limits)
+    out = sched.schedule()
+    rows = []
+    if out is not None:
+        batch, seqs = out
+        rows = [
+            (seqs[req_id].num_cached_tokens, int(n))
+            for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
+            if req_id == local.id
+        ]
+    assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
+    assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
+    assert head is prefillable is bool(rows)
 
 
-def test_the_reserve_sizes_every_row_in_one_pass_at_dcp():
-    # DCP8, 4-token blocks, rank 0: a row of n tokens holds ceil(ceil(n / 8) / 4).
-    bm = BlockManager(
-        MockConfig(
-            num_kvcache_blocks=64, kv_cache_block_size=4, decode_context_parallel_size=8
-        )
+def _probe_rows(sched):
+    """`(rows, requests)` the local probe counts for this tick."""
+    _prefillable, rows, requests, _stopped = sched._probe_local_prefill_work(
+        sched._unreserved_prefill_limits
     )
-
-    def pool_blocks(n):
-        local = (n + 7) // 8
-        return (local + 3) // 4
-
-    lengths = [1, 7, 8, 9, 100, 1000, 4097]
-    assert bm.num_pool_blocks_many(lengths).tolist() == [
-        pool_blocks(n) for n in lengths
-    ]
-    rows = [SizedSeq(num_tokens=n, block_table=[0] * pool_blocks(n)) for n in lengths]
-    reserve = DecodeGrowthReserve(bm, tokens=40, first_decode_tokens=8)
-    expected = sum(pool_blocks(n + 40) - pool_blocks(n) for n in lengths)
-    own = reserve.need(rows[0], pool_blocks(lengths[0]))
-    assert own + reserve.held_need(rows[1:]) == expected
+    return rows, requests
 
 
-def test_a_moriio_receive_is_never_deferred_into_a_local_prefill(build):
-    # MoRIIO answers its match query once, so a receive deferred after it would
-    # return as a local prefill into the blocks its RDMA writes.
-    sched, request = build(
-        options={"enabled": False}, backend="moriio", num_kvcache_blocks=5
-    )
-    a, b = request(), request()
-    sched.extend([a, b])
-    for _ in range(3):
-        batch, _ = sched.schedule()
-        receiving = set(batch.connector_meta_output.reqs_to_recv)
-        assert not receiving & set(batch.req_ids)
-    assert a.status == b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+def test_a_receive_waits_for_a_seat_beside_the_parked_ones(build, seq_factory):
+    """A receive takes a parked seat until its load lands: with one decode
+    running and one receive parked of two seats, Phase 2 stops at the next
+    receive and allocates nothing for it."""
+    sched, request = build(options={"enabled": False}, max_num_seqs=2)
+    _decode(sched, 1)
+    parked, waiting = request(), request()
+    sched.add(parked)
+    sched.add(waiting)
+    sched.schedule()
+    assert parked.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert waiting.status == SequenceStatus.WAITING and not waiting.block_table
+    assert sched._num_parked_remote_kv == 1
 
 
-def test_a_draining_cancelled_receive_keeps_the_decoder_from_idling(build):
-    sched, request = build(options={"enabled": False}, num_kvcache_blocks=2)
-    seq = request()  # its prompt takes the whole pool
-    probe = SimpleNamespace(num_new_blocks=2, protected_hash=None)
-    assert sched._receive_leaves_decode_room(
-        seq, probe, _HeldGrowth(sched)
-    ), "an idle D may"
-    # A cancelled receive leaves the decode rows but holds its blocks until it drains.
-    sched._parked_loads[99] = SimpleNamespace(status=SequenceStatus.FINISHED)
-    assert not sched._receive_leaves_decode_room(seq, probe, _HeldGrowth(sched))
-
-
-def test_without_the_controller_a_lone_receive_may_take_the_whole_pool(build):
-    # Nothing else is held, so waiting would free nothing.
-    sched, request = build(options={"enabled": False}, num_kvcache_blocks=2)
-    a = request()
-    sched.add(a)
+def test_the_probes_give_a_landed_receive_its_seat(build, seq_factory):
+    """A receive that has landed goes to its first decode and takes a running
+    seat, the last one here: neither the probes nor Phase 2 admits the local
+    prefill behind it."""
+    sched, request = build(options={"enabled": False}, max_num_seqs=2)
+    _decode(sched, 1)
+    landed = request()
+    sched.add(landed)
+    sched.schedule()
+    sched._update_from_kv_xfer_finished(receive_success(landed))
+    local = seq_factory(list(range(100, 108)))
+    sched.add(local)
+    assert _probe_rows(sched) == (0, 0)
+    assert not sched._can_admit_head_prefill(sched._unreserved_prefill_limits)
     batch, _ = sched.schedule()
-    assert set(batch.connector_meta_output.reqs_to_recv) == {a.id}
-    assert free_kv_deferrals(sched) == 0
+    assert landed.status == SequenceStatus.RUNNING
+    assert local.status == SequenceStatus.WAITING
+    assert batch.total_seqs_num_prefill == 0
 
 
-class _GroupDelayer:
-    """The other DP ranks have nothing to prefill: a group prefill tick happens
-    only when this rank reports prefillable work."""
-
-    is_local = False
-    max_queue_ms = None
-
-    def protects_decode(self, running_decode_batch: int) -> bool:
-        return False
-
-    def should_allow_prefill(self, prefillable, **kwargs):
-        return PrefillDecision(allow=True, prefillable_ranks=int(prefillable))
-
-
-@RESERVE_OWNERS
-@pytest.mark.parametrize("chunked", [False, True])
-def test_a_deferred_receive_keeps_no_dp_rank_off_decode(build, options, chunked):
-    sched, request = build(options=options, chunked=chunked, num_kvcache_blocks=5)
-    # A rank in a group prefill tick runs no decode, and with token graphs
-    # every rank joins a peer's prefill.
-    sched.prefill_token_graphs = True
-    sched.set_prefill_delayer(_GroupDelayer())
-    a, b = request(), request()
-    sched.add(a)
+def test_the_probes_free_the_parked_seat_of_a_landed_receive(build, seq_factory):
+    """A landed receive gives its parked seat up for the running one, so of
+    two seats one is left for the next receive, and the local prefill behind
+    it runs in the other running one: counting the landed one twice would stop
+    at the receive."""
+    sched, request = build(options={"enabled": False}, max_num_seqs=2)
+    landed = request()
+    sched.add(landed)
     sched.schedule()
-    sched._update_from_kv_xfer_finished(receive_success(a))
-    sched.add(b)
-    # B fits the pool, not beside A's first decode. Reported prefillable, it
-    # would start a group prefill tick that admits nothing and skips A's
-    # decode, on every tick, while only that decode can free B's room.
-    assert not sched._can_admit_head_prefill()
-    assert sched._probe_local_prefill_work() == (False, 0)
-    assert sched._estimate_prefill_chunk_cost() == 0
-    for _ in range(3):
-        batch, _ = sched.schedule()
-        assert a.id in batch.req_ids
-        assert not b.block_table
-    assert sched.total_preemptions == 0
-
-
-@RESERVE_OWNERS
-def test_a_local_prefill_admitted_between_receives_counts_toward_the_reserve(
-    build, options
-):
-    # One Phase 2 pass over [receive A, local prefill L, receive B]: L runs
-    # from mid-pass, so B must leave A, L and itself room to grow.
-    sched, request = build(options=options, num_kvcache_blocks=8)
-    a, local, b = request(), request(), request()
-    local.kv_transfer_params = None
-    sched.extend([a, local, b])
+    sched._update_from_kv_xfer_finished(receive_success(landed))
+    receive, local = request(), seq_factory(list(range(100, 108)))
+    sched.add(receive)
+    sched.add(local)
+    assert _probe_rows(sched) == (8, 1)
     batch, _ = sched.schedule()
-    assert set(batch.connector_meta_output.reqs_to_recv) == {a.id}
-    assert local.id in batch.req_ids
-    assert not b.block_table
+    assert receive.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert list(batch.req_ids)[: batch.total_seqs_num_prefill] == [local.id]
 
 
-def _record_fits(sched, monkeypatch):
-    """The probe each `can_allocate_memoized` call gets: None is main's fit."""
-    fits, fit = [], sched.block_manager.can_allocate_memoized
-
-    def recorded(seq, probe=None):
-        fits.append(probe)
-        return fit(seq, probe)
-
-    monkeypatch.setattr(sched.block_manager, "can_allocate_memoized", recorded)
-    return fits
-
-
-@RESERVE_OWNERS
-def test_a_local_prefill_beside_a_reserve_is_probed_as_on_main(
-    build, options, monkeypatch
-):
-    # The reserve checks P/D receives only: where it defers a receive (the
-    # test above), a local prefill of the same size stays prefillable.
-    sched, request = build(options=options, num_kvcache_blocks=5)
-    sched.prefill_token_graphs = True
-    sched.set_prefill_delayer(_GroupDelayer())
-    a, b = request(), request()
-    sched.add(a)
+def test_a_receive_whose_media_stayed_on_the_prefill_side_is_admitted(build):
+    """An image request's decode leg receives its KV, so it needs no media: it
+    parks for its load and is not finished as one that would prefill here."""
+    sched, request = build(options={"enabled": False})
+    seq = request()
+    seq.media_on_prefill_instance = True
+    sched.add(seq)
     sched.schedule()
-    sched._update_from_kv_xfer_finished(receive_success(a))
-    b.kv_transfer_params = None
-    sched.add(b)
-    fits = _record_fits(sched, monkeypatch)
-    assert sched._can_admit_head_prefill()
-    assert sched._probe_local_prefill_work()[0]
-    assert sched._estimate_prefill_chunk_cost() > 0
-    assert fits and all(probe is None for probe in fits)
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert not sched._rejected
 
 
-def test_a_moriio_receive_is_probed_as_on_main(build, monkeypatch):
-    # No reserve exists, so the DP probes and the chunk estimate make main's
-    # call and never reach `_head_fit_blocks`.
-    sched, request = build(options={"enabled": False}, backend="moriio")
-    assert sched.pd_admission is None and sched._receive_reserve is None
-    sched.add(request())
-    fits = _record_fits(sched, monkeypatch)
-    monkeypatch.setattr(
-        sched, "_head_fit_blocks", lambda *_: pytest.fail("not main's fit")
-    )
-    sched._can_admit_head_prefill()
-    sched._probe_local_prefill_work()
-    sched._estimate_prefill_chunk_cost()
-    assert fits and all(probe is None for probe in fits)
-
-
-def test_reserve_deferrals_are_exported_without_the_controller(build):
-    sched, request = build(options={"enabled": False}, num_kvcache_blocks=5)
-    deferred = (
-        "atom:pd_admission_deferred_total",
-        (*SERIES_LABELS, ("reason", "free_kv")),
-    )
-    # Exported from 0, so a counter rate sees the first deferral.
-    assert admission_series(sched) == {deferred: 0}
-    a, b = request(), request()
-    sched.extend([a, b])
+def test_the_probes_charge_a_receive_its_parked_seat(build, seq_factory):
+    """With one decode running of two seats, the first receive takes the
+    other: Phase 2 stops at the second, and the probes count no local prefill
+    behind it."""
+    sched, request = build(options={"enabled": False}, max_num_seqs=2)
+    _decode(sched, 1)
+    local = seq_factory(list(range(100, 108)))
+    for seq in (request(), request(), local):
+        sched.add(seq)
+    assert _probe_rows(sched) == (0, 0)
     sched.schedule()
+    assert local.status == SequenceStatus.WAITING and local in sched.waiting
+
+
+def test_a_failed_receive_is_left_to_admission_by_the_probes(build):
+    """Whether a failed receive's recompute fits only admission can tell: the
+    head probe answers prefillable, so the delayer does not hold the tick that
+    would resolve it."""
+    sched, request = build(options={"enabled": False})
+    seq = request()
+    sched.add(seq)
     sched.schedule()
-    assert admission_series(sched) == {deferred: 1}
+    limits = sched._unreserved_prefill_limits
+    assert not sched._can_admit_head_prefill(limits)  # still in flight
+    sched.failed_recving_kv_req_ids.append(str(seq.id))
+    assert sched._can_admit_head_prefill(limits)
+
+
+def test_a_receive_does_not_wait_for_a_prefix_being_prefilled_here(build):
+    """Its KV comes from the prefill side, so a coalescing server parks it for
+    its load whatever a local prefill is about to cache."""
+    sched, request = build(options={"enabled": False})
+    sched._local_prefill_coalescing = True
+    sched._wait_for_inflight_prefix = lambda seq, cached: True
+    seq = request()
+    sched.add(seq)
+    sched.schedule()
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS

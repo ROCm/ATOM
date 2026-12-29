@@ -10,9 +10,19 @@ import torch
 import triton
 import triton.language as tl
 
-from atom.config import _is_minimax_m3_config
+from atom.config import _is_minimax_m3_config, kv_cache_torch_dtype
 from atom.distributed.ulysses_sp import local_num_kv_heads
+from atom.model_engine.page_unit_checkpoint import (
+    PagedStateCheckpointSpec,
+    checkpoint_copy_ops_per_batch,
+)
 from atom.model_engine.scheduler import ScheduledBatch
+from atom.model_engine.swa_window import (
+    SWA_POOL_CLASS,
+    swa_hybrid_reason,
+    swa_pool_plan,
+    swa_window_of,
+)
 from atom.model_ops.attention_mha import PagedAttentionImpl, use_pa_decode_bf16_asm
 from atom.model_ops.minimax_m3.index_buffers import allocate_index_scorers
 from atom.model_ops.minimax_m3.sparse_attn import (
@@ -27,6 +37,7 @@ from atom.utils.block_convert import (
 )
 from atom.utils.block_tables import block_table_state
 from atom.utils.forward_context import AttentionMetaData, Context, get_forward_context
+from atom.utils.h2d import h2d_producer
 from atom.utils.tbo import UBatchSlice
 
 from .backends import (
@@ -36,8 +47,10 @@ from .backends import (
 )
 from .mha_kv_pool import MhaKvPool
 from .pool_layout.entry_arena import EntryField, carve
+from .pool_layout.layer_major_page_unit_geometry import layer_major_page_unit_bytes
 from .pool_layout.pool_rows import KvGeometry
-from .pool_layout.sub_pool_spec import SubPoolSpec, page_pool
+from .pool_layout.sub_pool_spec import SubPoolSpec, page_pool, state_pool
+from .swa_window_copy import SwaWindowCopier
 from .token_layout.batch_ids import build_cu_seqlens
 from .token_layout.decode import (
     decode_positions,
@@ -47,6 +60,21 @@ from .token_layout.decode import (
 from .token_layout.slots import slot_mapping
 
 logger = logging.getLogger("atom")
+
+
+def _dense_decode_metadata_read(model_runner) -> bool:
+    """Whether a decode step's dense-attention metadata, `kv_indices` and the
+    FlyDSL work plan, has a reader.
+
+    The model and its drafter each say (`reads_dense_decode_metadata`): a model
+    whose attention layers all find their pages another way, or a drafter that
+    builds its own, says no. One that does not say reads them.
+    """
+    model = getattr(model_runner, "model", None)
+    drafter = getattr(model_runner, "drafter", None)
+    return getattr(model, "reads_dense_decode_metadata", True) or (
+        drafter is not None and getattr(drafter, "reads_dense_decode_metadata", True)
+    )
 
 
 def cdiv(a, b):
@@ -131,6 +159,69 @@ def _mtp_prepare_decode_metadata_kernel(
         tl.store(slot_mapping_ptr + seq, slot, mask=mask)
 
 
+@triton.jit
+def _swa_assign_kernel(
+    smap_ptr,
+    ids_ptr,
+    pages_ptr,
+    n,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    ids = tl.load(ids_ptr + offs, mask=mask, other=0)
+    pages = tl.load(pages_ptr + offs, mask=mask, other=0)
+    tl.store(smap_ptr + ids, pages, mask=mask)
+
+
+@triton.jit
+def _muse_expand_pages_kernel(
+    blocks_ptr,
+    out_ptr,
+    out_swa_ptr,
+    smap_ptr,
+    rows,
+    cols,
+    block_stride,
+    out_stride,
+    swa_stride,
+    RATIO: tl.constexpr,
+    HAS_SWA: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < cols
+    block = tl.load(blocks_ptr + row * block_stride + col, mask=mask, other=0)
+    base = row * out_stride + col * RATIO
+    for j in tl.static_range(RATIO):
+        tl.store(out_ptr + base + j, block * RATIO + j, mask=mask)
+    if HAS_SWA:
+        page = tl.load(smap_ptr + block, mask=mask, other=0)
+        base_swa = row * swa_stride + col * RATIO
+        for j in tl.static_range(RATIO):
+            tl.store(out_swa_ptr + base_swa + j, page * RATIO + j, mask=mask)
+
+
+@triton.jit
+def _swa_slot_mapping_kernel(
+    slot_ptr,
+    out_ptr,
+    smap_ptr,
+    n,
+    block_size,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    s = tl.load(slot_ptr + offs, mask=mask, other=-1)
+    valid = mask & (s >= 0)
+    blk = tl.where(valid, s // block_size, 0)
+    page = tl.load(smap_ptr + blk, mask=valid, other=0)
+    mapped = page.to(tl.int64) * block_size + s % block_size
+    tl.store(out_ptr + offs, tl.where(valid, mapped, -1), mask=mask)
+
+
 class AiterBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
@@ -195,6 +286,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # another the day the two stop agreeing.
     BACKEND: ClassVar[type[AiterBackend]] = AiterBackend
     BLOCK_TABLE_EXTENDER: ClassVar[list[list[int]]] = [[]]
+    # The device side of the window checkpoint (`swa_window_copy.py`), built when the pools exist
+    _swa_window_copier: SwaWindowCopier | None = None
     # EagleProposer fuses the per-draft-step position bump into
     # prepare_mtp_decode's kernel when this is set (block-paged MHA draft).
     fuse_mtp_decode_position_update = True
@@ -213,6 +306,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._has_sparse_attention = bool(sparse_cfg) and _is_minimax_m3_config(
             hf_config
         )
+        self._dense_decode_metadata_read = _dense_decode_metadata_read(model_runner)
+        if not self._dense_decode_metadata_read:
+            logger.info(
+                "decode steps build no kv_indices / FlyDSL work plan: neither "
+                "the model nor its drafter reads them"
+            )
         # The backend's own, from the one rule `make_kv_pool` also reads, so a
         # draft resolving here gets it from its own config the same way.
         # `CommonAttentionBuilder` holds it to dividing the scheduler's.
@@ -233,6 +332,73 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     model_runner.block_size,
                 )
         super().__init__(model_runner)
+        # Muse FP8 reads the cache through unified_attention, whose block table is in kernel pages (block_size // block_ratio
+        # tokens each): keep a persistent expansion of block_tables, refreshed outside the CUDA graph like kv_indices.
+        self._muse_page_tables = None
+        if self.block_ratio > 1 and self._muse_fp8_cache():
+            self._muse_page_tables = torch.zeros(
+                (self.max_bs, self.block_table_cols * self.block_ratio),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            self._muse_page_offsets = torch.arange(
+                self.block_ratio, dtype=torch.int32, device=self.device
+            )
+        # Hybrid KV (atom/model_engine/swa_window.py): the SWA layers read a second, small pool through swa_map, a per-block indirection the
+        # scheduler's `ScheduledBatch.swa_assign` keeps current. Persistent like `_muse_page_tables`: refreshed outside the CUDA graph.
+        self._swa_hybrid = False
+        self._swa_map = None
+        self._muse_page_tables_swa = None
+        self._swa_slots = None
+        if self._muse_page_tables is not None:
+            reason = swa_hybrid_reason(model_runner.config)
+            self._swa_hybrid = reason is None
+            if getattr(model_runner, "rank", 0) == 0:
+                connector = getattr(model_runner.config, "kv_transfer_config", None)
+                if self._swa_hybrid:
+                    together = (
+                        f" together with the {connector.get('kv_connector')} offload connector"
+                        if connector
+                        else ""
+                    )
+                    layout = "ON" + together
+                else:
+                    layout = f"off: {reason}"
+                logger.info("[SWA-HYBRID] hybrid KV layout %s", layout)
+            if self._swa_hybrid:
+                self._muse_page_tables_swa = torch.zeros_like(self._muse_page_tables)
+                # Persistent pinned staging for this step's (block id, SWA page)
+                # pairs: uploaded in the phase's packed H2D beside the rest of
+                # the metadata instead of a fresh pin_memory + copy every step.
+                # The scheduler's window covering pairs (whole window plus
+                # lookahead per request) are not bounded by the step's token
+                # budget, so size for running_bs x window blocks as well.
+                window = int(swa_window_of(model_runner.config))
+                window_blocks = -(-max(window - 1, 0) // max(self.block_size, 1))
+                self._swa_assign_capacity = max(
+                    self.max_num_batched_tokens,
+                    self.max_bs * (window_blocks + 4),
+                )
+                self.model_runner.forward_vars.update(
+                    {
+                        "swa_assign_ids": CpuGpuBuffer(
+                            self._swa_assign_capacity,
+                            dtype=torch.int32,
+                            device=self.device,
+                            publication_group="seq_metadata",
+                        ),
+                        "swa_assign_pages": CpuGpuBuffer(
+                            self._swa_assign_capacity,
+                            dtype=torch.int32,
+                            device=self.device,
+                            publication_group="seq_metadata",
+                        ),
+                    }
+                )
+        self._swa_assign_capacity = getattr(
+            self, "_swa_assign_capacity", max(self.max_num_batched_tokens, 1)
+        )
+        self._staged_swa_n = None
         # Keyed by `KvGeometry` and filled by
         # `allocate_kv_cache_tensors`, which runs long after construction --
         # on the P/D decode side too, over the imported pool.
@@ -351,6 +517,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             "kv_indptr",
             "positions",
         )
+        if getattr(self, "_swa_hybrid", False):
+            swa_members = ("swa_assign_ids", "swa_assign_pages")
+            members["decode_metadata"] = members["decode_metadata"] + swa_members
+            members["prefill_metadata"] = (
+                members.get("prefill_metadata", ()) + swa_members
+            )
         return members
 
     def _ubatch_buffer_shapes(self) -> dict[str, tuple[int, ...]]:
@@ -395,9 +567,123 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         )
         return work
 
+    @staticmethod
+    def _is_swa_geometry(geometry) -> bool:
+        return bool(getattr(getattr(geometry, "layout", None), "swa_pool", False))
+
     def sub_pool_specs(self) -> list[SubPoolSpec]:
-        """One paged KV pool, priced by the declaration it is built from."""
-        return [page_pool(self._paged_entry_bytes())]
+        """One paged KV pool, priced by the declaration it is built from; with the hybrid layout the SWA layers' pool is a second,
+        fixed-size STATE class (window pages of the running requests + a few retained tails), not part of the per-block price.
+        """
+        specs = [page_pool(self._paged_entry_bytes())]
+        swa = [
+            p for g, p in self._declare_kv_pools().items() if self._is_swa_geometry(g)
+        ]
+        if swa:
+            cfg = self.model_runner.config
+            per_req, extra = swa_pool_plan(
+                cfg.max_num_seqs,
+                cfg.max_num_batched_tokens,
+                swa_window_of(cfg),
+                self.model_runner.block_size,
+                checkpoint=self._swa_checkpoint_on(),
+                tail_from_image=self._swa_tail_from_image(),
+            )
+            specs.append(
+                state_pool(
+                    SWA_POOL_CLASS,
+                    sum(p.entry_bytes for p in swa),
+                    entries_per_req=per_req,
+                    extra_entries=extra,
+                )
+            )
+        return specs
+
+    def _swa_checkpoint_on(self) -> bool:
+        """Whether the windows a finished request leaves are kept as checkpoints in the paged pool (`swa_window_checkpoint.py`) rather than as
+        tails the SWA pool is sized for: the unified pool, with the hybrid layout and prefix caching to resume from.
+        """
+        # Builders constructed without __init__ (lightweight CPU test stubs) have no model_runner/config or SWA attributes.
+        config = getattr(getattr(self, "model_runner", None), "config", None)
+        if config is None:
+            return False
+        return bool(
+            getattr(self, "_swa_hybrid", False)
+            and getattr(config, "swa_window_checkpoint", False)
+            and getattr(config, "enable_prefix_caching", False)
+        )
+
+    def _swa_tail_from_image(self) -> bool:
+        """Whether the offload tier reads its SWA tails out of the window images (`muse_swa.py`), so that no save pins a window of the SWA pool and the pool
+        reserves nothing for holds (`swa_pool_plan`): with the checkpoint on, unless `--no-swa-tail-from-image`.
+        """
+        return self._swa_checkpoint_on() and bool(
+            getattr(self.model_runner.config, "swa_tail_from_image", True)
+        )
+
+    def _swa_window_pools(self) -> list[MhaKvPool]:
+        return [
+            pool
+            for geometry, pool in self._declare_kv_pools().items()
+            if self._is_swa_geometry(geometry)
+        ]
+
+    def swa_window_blocks(self) -> int:
+        """Blocks of the window behind a boundary (`SwaWindowManager.back_blocks`), in scheduler blocks."""
+        return -(
+            -(swa_window_of(self.model_runner.config) - 1)
+            // self.model_runner.block_size
+        )
+
+    def swa_window_checkpoint_spec(self) -> PagedStateCheckpointSpec | None:
+        """Geometry of a window checkpoint: the bytes of `swa_window_blocks()` window pages, in units of the paged pool's published bytes a
+        block; None when the engine keeps tails instead (`_swa_checkpoint_on`).  Everything follows the block size: Muse at block 64 is
+        32 pages x 1,507,328 B = 92 units of 524,288 B, at block 256 8 pages x 6,029,312 B = 23 units of 2,097,152 B.
+        """
+        if not self._swa_checkpoint_on():
+            return None
+        blocks = self.swa_window_blocks()
+        page_bytes = layer_major_page_unit_bytes(self._swa_window_pools())
+        unit_bytes = self.checkpoint_page_unit_bytes()
+        image = blocks * page_bytes
+        return PagedStateCheckpointSpec(
+            page_unit_bytes=unit_bytes,
+            slot_bytes=image,
+            image_bytes=image,
+            layout_id=f"swa-window-v1:b{blocks}:s{page_bytes}:u{unit_bytes}",
+        )
+
+    def _window_copier(self) -> SwaWindowCopier:
+        copier = self._swa_window_copier
+        if copier is None:
+            config = self.model_runner.config
+            spec = config.swa_window_checkpoint_spec
+            window_pools = [
+                pool
+                for geometry, pool in self.kv_pools.items()
+                if self._is_swa_geometry(geometry)
+            ]
+            page_pools = [
+                pool
+                for geometry, pool in self.kv_pools.items()
+                if not self._is_swa_geometry(geometry)
+            ]
+            copier = self._swa_window_copier = SwaWindowCopier(
+                window_pools,
+                page_pools,
+                spec,
+                self.swa_window_blocks(),
+                checkpoint_copy_ops_per_batch(config.max_num_seqs),
+                self.device,
+                num_window_pages=int(config.pool_entries[SWA_POOL_CLASS]),
+                num_units=int(config.num_kvcache_blocks),
+            )
+        return copier
+
+    def execute_swa_window_copies(self, store_ops, restore_ops) -> None:
+        """Scatter windows into PAGE units and gather them back (the stores of a batch first), on the compute stream before the forward."""
+        if store_ops or restore_ops:
+            self._window_copier().execute(store_ops, restore_ops)
 
     def paged_pool_bytes(self, blocks: int) -> int:
         """The same declaration, times the blocks the budget bought."""
@@ -405,7 +691,21 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
     def _paged_entry_bytes(self) -> int:
         """What one scheduler block costs, over every pool this model needs."""
-        return sum(pool.entry_bytes for pool in self._declare_kv_pools().values())
+        return sum(
+            pool.entry_bytes
+            for g, pool in self._declare_kv_pools().items()
+            if not self._is_swa_geometry(g)
+        )
+
+    def checkpoint_page_unit_bytes(self) -> int:
+        """Bytes one block publishes, its fields without their alignment: the
+        unit a draft's per-request state stores its checkpoints in."""
+        # The hybrid layout's SWA pool is no part of a block: its pages are not addressed by block id
+        return layer_major_page_unit_bytes(
+            pool
+            for g, pool in self._declare_kv_pools().items()
+            if not self._is_swa_geometry(g)
+        )
 
     def _module_kinds(self, module) -> tuple:
         """A KV row keyed by the module's own geometry, and an indexer row.
@@ -437,8 +737,6 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         a second geometry sharing one block-id space, which is what sizing
         summed for it all along. Nothing here asks which model it is.
         """
-        from aiter import dtypes
-
         runner = self.model_runner
         # `INDEX_ROWS` is a row space, not a pool: the indexer keys ride the
         # first geometry's pool, since declaring them per pool would charge for
@@ -466,11 +764,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 head_dim=geometry.head_dim,
                 # An FP4 (MXFP4 / NVFP4) layout declares its own bytes (uint8 pages);
                 # the dtype is read only by the dtype-wide cache, which FP4 is not.
-                kv_dtype=(
-                    torch.uint8
-                    if geometry.layout is not None
-                    else dtypes.d_dtypes[runner.config.kv_cache_dtype]
-                ),
+                kv_dtype=kv_cache_torch_dtype(runner.config.kv_cache_dtype),
                 extra_fields=extra_fields,
                 layout=geometry.layout,
             )
@@ -487,7 +781,6 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         """
         if not self._has_sparse_attention:
             return None
-        from aiter import dtypes
 
         config = self.model_runner.config
         text_config = getattr(config.hf_config, "text_config", config.hf_config)
@@ -527,7 +820,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 "index_cache_dtype must be 'bf16', 'fp8', 'fp4' or 'nvfp4', got "
                 f"{index_dtype!r}"
             )
-        dtype = dtypes.d_dtypes[index_dtype]
+        dtype = kv_cache_torch_dtype(index_dtype)
         return _IndexCacheSpec(
             rows,
             (entry_tokens * dim * dtype.itemsize,),
@@ -560,11 +853,51 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         was.
         """
         self.kv_pools = self._declare_kv_pools()
-        pools = list(self.kv_pools.values())
+        pools = [p for g, p in self.kv_pools.items() if not self._is_swa_geometry(g)]
         regions = carve(buf, [pool.pool_bytes(blocks) for pool in pools])
         for pool, region in zip(pools, regions):
             pool.allocate(blocks, self.model_runner.device, buf=region)
         self.num_blocks = blocks * self.block_ratio
+        if self._swa_hybrid:
+            # block id -> SWA page; 0 = the scratch page (padded rows, dummy runs). Entries of blocks outside every window are stale on purpose.
+            self._swa_map = torch.zeros(blocks, dtype=torch.int32, device=self.device)
+            if "slot_mapping" in self.model_runner.forward_vars:
+                self._swa_slot_buffer(None)  # persistent before any graph capture
+
+    def allocate_per_req_cache(self, entries):
+        swa = [p for g, p in self.kv_pools.items() if self._is_swa_geometry(g)]
+        if swa:
+            n = int(entries.get(SWA_POOL_CLASS, 0))
+            if n < 8:
+                raise ValueError(f"hybrid KV layout was sized with {n} SWA pages")
+            for pool in swa:
+                # zeros, not empty: a first-use page must not hold NaN-pattern bytes a masked tail could read
+                pool.allocate(
+                    n,
+                    self.device,
+                    buf=torch.zeros(
+                        pool.pool_bytes(n), dtype=torch.uint8, device=self.device
+                    ),
+                )
+            self.swa_num_pages = n
+            logger.info(
+                "[SWA-HYBRID] SWA pool: %d pages x %d B = %.2f GiB per rank (%d layers)",
+                n,
+                sum(p.entry_bytes for p in swa),
+                n * sum(p.entry_bytes for p in swa) / (1 << 30),
+                sum(
+                    len(self.pool_rows[g])
+                    for g in self.kv_pools
+                    if self._is_swa_geometry(g)
+                ),
+            )
+        per_req = super().allocate_per_req_cache(entries)
+        if swa and getattr(
+            self.model_runner.config, "swa_window_checkpoint_spec", None
+        ):
+            # Both pools exist now: compile the copy kernel and allocate its staging before a request needs them
+            self._window_copier().warm()
+        return per_req
 
     def allocate_kv_cache_tensors(self, *, blocks: int, buf) -> dict:
         """Allocate this model's MHA pools inside the runner's paged region.
@@ -729,7 +1062,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         index = self._index_cache_spec(self.block_size * self.block_ratio)
         index_rows = self.pool_rows.get(INDEX_ROWS, {})
         pages = []
+        is_swa_geometry = getattr(self, "_is_swa_geometry", None)
         for geometry, pool in self.kv_pools.items():
+            if is_swa_geometry is not None and is_swa_geometry(geometry):
+                continue  # hybrid layout: not addressable by scheduler block id (the Mooncake Store offload moves it through its own codec: kv_transfer/offload/muse_swa.py)
             # Each unit names its layer, so a PP stage's match the unsplit
             # model's; M3's sparse layers view their cache in page-16 SHUFFLE.
             modules = sorted(self.pool_rows[geometry], key=self.pool_rows[geometry].get)
@@ -755,12 +1091,28 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 ],
                 extra,
             )
+        swa_tail_from_image = getattr(self, "_swa_tail_from_image", None)
+        window_copier = getattr(self, "_window_copier", None)
+        window_export = None
+        if (
+            swa_tail_from_image is not None
+            and window_copier is not None
+            and swa_tail_from_image()
+            and getattr(
+                getattr(getattr(self, "model_runner", None), "config", None),
+                "swa_window_checkpoint_spec",
+                None,
+            )
+        ):
+            window_export = window_copier().export()
         return KVTransferTensors(
             pages=pages,
             # GQA/MQA KV heads are sharded or only partially replicated across
             # TP. In particular MiniMax-M3 must keep one stored shard per rank;
             # whole-object TP collapse is unsafe for this PAGE layout.
             tp_replication_factor=1,
+            # the window images' reader for the Store offload's tails (None unless the tails are read out of the images)
+            window_export=window_export,
         )
 
     def refresh_flydsl_plan(self, context_lens, *, create=False):
@@ -944,6 +1296,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
                 index_scorer=self._index_scorers.get(""),
+                # a warmup's attention is skipped: nothing would consume the codes
+                qkv_chain=not skip_update,
             )
         # Same short-circuit as the metadata launch above. A dummy step would
         # refresh the live work_info from synthetic lengths, but every real
@@ -956,17 +1310,203 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         )
         return workinfos
 
+    def _muse_fp8_cache(self):
+        cfg = self.model_runner.config
+        return cfg.kv_cache_dtype == "fp8" and (
+            getattr(cfg.hf_config, "model_type", "")
+            in ("muse_spark", "muse_spark_text")
+            or "MuseSparkForConditionalGeneration"
+            in getattr(cfg.hf_config, "architectures", ())
+        )
+
+    def _muse_page_table_buffers(self, prefix: str = ""):
+        table = getattr(self, "_muse_page_tables", None)
+        pages_table = getattr(self, "_muse_page_tables_swa", None)
+        if table is None or not prefix:
+            return table, pages_table
+        cache = getattr(self, "_muse_ubatch_page_tables", None)
+        if cache is None:
+            cache = {}
+            self._muse_ubatch_page_tables = cache
+        pair = cache.get(prefix)
+        if pair is None:
+            pair = (
+                torch.zeros_like(table),
+                torch.zeros_like(pages_table) if pages_table is not None else None,
+            )
+            cache[prefix] = pair
+        return pair
+
+    def _muse_expand_pages(self, attn_metadata, prefix: str = ""):
+        """block_tables (scheduler blocks) -> page_tables (kernel pages), into the persistent buffers.
+
+        One Triton launch expands both the full-attention page table and the SWA
+        page table (through ``swa_map``); one more maps the step's slot_mapping
+        into the SWA pool. Replaces the torch ``.long()`` / gather / remainder /
+        mul / add / full_like / where / per-table ``copy_`` chain that issued
+        ~20 tiny int64 kernels and DtoD copies per decode step in prepare_model.
+        ``prefix`` isolates TBO micro-batches (``ub0_`` / ``ub1_``) so later
+        ubatches never overwrite an earlier ubatch's page tables or SWA slots
+        before forward runs.
+        """
+        table, pages_table = self._muse_page_table_buffers(prefix)
+        blocks = getattr(attn_metadata, "block_tables", None)
+        if table is None or blocks is None:
+            return
+        rows, cols = blocks.shape
+        ratio = self.block_ratio
+        out = table[:rows, : cols * ratio]
+        smap = getattr(self, "_swa_map", None)
+        has_swa = smap is not None and pages_table is not None
+        out_swa = pages_table[:rows, : cols * ratio] if has_swa else out
+        if rows > 0 and cols > 0:
+            _muse_expand_pages_kernel[(rows, triton.cdiv(cols, 256))](
+                blocks,
+                out,
+                out_swa,
+                smap if has_swa else blocks,
+                rows,
+                cols,
+                blocks.stride(0),
+                out.stride(0),
+                out_swa.stride(0),
+                RATIO=ratio,
+                HAS_SWA=has_swa,
+                BLOCK=256,
+                num_warps=4,
+            )
+        attn_metadata.page_tables = table[:rows]
+        if not has_swa:
+            return
+        attn_metadata.page_tables_swa = pages_table[:rows]
+        slot = getattr(attn_metadata, "slot_mapping", None)
+        if slot is not None:
+            n = slot.numel()
+            buf = self._swa_slot_buffer(slot, prefix)
+            if n > 0:
+                _swa_slot_mapping_kernel[(triton.cdiv(n, 256),)](
+                    slot,
+                    buf,
+                    smap,
+                    n,
+                    self.model_runner.block_size,
+                    BLOCK=256,
+                    num_warps=4,
+                )
+            attn_metadata.slot_mapping_swa = buf[:n]
+
+    def _swa_slot_buffer(self, like, prefix: str = "") -> torch.Tensor:
+        if not prefix:
+            slots = getattr(self, "_swa_slots", None)
+            if slots is None:
+                full = self.model_runner.forward_vars["slot_mapping"].gpu
+                slots = torch.zeros(full.numel(), dtype=full.dtype, device=self.device)
+                self._swa_slots = slots
+            return slots
+        cache = getattr(self, "_swa_ubatch_slots", None)
+        if cache is None:
+            cache = {}
+            self._swa_ubatch_slots = cache
+        slots = cache.get(prefix)
+        if slots is None or slots.numel() < like.numel():
+            full = self.model_runner.forward_vars["slot_mapping"].gpu
+            size = max(full.numel(), like.numel())
+            slots = torch.zeros(size, dtype=like.dtype, device=like.device)
+            cache[prefix] = slots
+        return slots
+
+    def _stage_swa_assign(self, batch, group):
+        """Write this step's (block id, SWA page) pairs into the persistent
+        pinned staging buffers and count them into the phase publication.
+
+        A step whose window pairs exceed the staging capacity falls back to
+        ``_swa_apply_assign``'s dynamic host upload instead of failing."""
+        if not getattr(self, "_swa_hybrid", False):
+            self._staged_swa_n = None
+            return
+        assign = getattr(batch, "swa_assign", None)
+        if assign is None:
+            self._staged_swa_n = 0
+            return
+        ids, pages = assign
+        n = int(ids.shape[0])
+        capacity = getattr(self, "_swa_assign_capacity", self.max_num_batched_tokens)
+        if n > capacity:
+            self._staged_swa_n = None
+            return
+        if n:
+            var = self.model_runner.forward_vars
+            var["swa_assign_ids"].np[:n] = ids
+            var["swa_assign_pages"].np[:n] = pages
+            group.set_counts({"swa_assign_ids": n, "swa_assign_pages": n})
+        self._staged_swa_n = n
+
+    @h2d_producer("seq_metadata", "positions", runner="model_runner")
+    def stage_prefill(self, batch, running_bs, running_tokens, group):
+        self._stage_swa_assign(batch, group)
+        return super().stage_prefill(batch, running_bs, running_tokens, group)
+
+    def _swa_apply_assign(self, batch):
+        """Scatter this step's (block id, SWA page) pairs into swa_map, before the tables are derived from it."""
+        smap = getattr(self, "_swa_map", None)
+        assign = getattr(batch, "swa_assign", None)
+        n = getattr(self, "_staged_swa_n", None)
+        self._staged_swa_n = None
+        if smap is None or assign is None:
+            return
+        if n is not None:
+            if n == 0:
+                return
+            var = self.model_runner.forward_vars
+            ids = var["swa_assign_ids"].gpu[:n]
+            pages = var["swa_assign_pages"].gpu[:n]
+            _swa_assign_kernel[(triton.cdiv(n, 256),)](
+                smap, ids, pages, n, BLOCK=256, num_warps=4
+            )
+            return
+        # Direct caller outside prepare_prefill/prepare_decode (tests, fused
+        # metadata routes): stay self-contained.
+        ids, pages = assign
+        both = (
+            torch.from_numpy(np.concatenate([ids, pages]).astype(np.int32))
+            .pin_memory()
+            .to(self.device, non_blocking=True)
+        )
+        n = ids.shape[0]
+        smap[both[:n].long()] = both[n:]
+
     def _prefill_block_table_rows(self, batch, running_bs, has_cached):
         # Sparse attention and `prefill_attention_triton` read the paged KV
         # cache, so they need the block tables even with no cached tokens.
         if self._has_sparse_attention or (
-            envs.ATOM_USE_UNIFIED_ATTN and batch.block_tables
+            (
+                envs.ATOM_USE_UNIFIED_ATTN
+                or (
+                    self.model_runner.config.kv_cache_dtype == "fp8"
+                    and (
+                        getattr(self.model_runner.config.hf_config, "model_type", "")
+                        in ("muse_spark", "muse_spark_text")
+                        or "MuseSparkForConditionalGeneration"
+                        in getattr(
+                            self.model_runner.config.hf_config, "architectures", ()
+                        )
+                    )
+                )
+            )
+            and batch.block_tables
         ):
             return running_bs
         return super()._prefill_block_table_rows(batch, running_bs, has_cached)
 
+    def finish_prefill(self, batch, attn_metadata, running_bs, running_tokens):
+        self._swa_apply_assign(
+            batch
+        )  # before the tables are derived from swa_map (`_finish_prefill_batch`)
+        super().finish_prefill(batch, attn_metadata, running_bs, running_tokens)
+
     def _finish_prefill_batch(self, batch, attn_metadata, prefix=""):
         super()._finish_prefill_batch(batch, attn_metadata, prefix)
+        self._muse_expand_pages(attn_metadata, prefix)
         if self._has_sparse_attention:
             bs = batch.scheduled_bs
             sparse_block_tables = self._get_sparse_attention_block_tables(
@@ -1040,6 +1580,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
         # Before the slots, not after: `slot_mapping` reads this packed table.
         self.prepare_block_tables(batch, running_bs)
+        self._stage_swa_assign(batch, group)
 
         var = self.model_runner.forward_vars
         scheduled_tokens = batch.total_tokens_num_decode
@@ -1111,32 +1652,35 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 running_bs, self.model_runner.forward_vars["max_qlen"]
             ).items():
                 setattr(attn_metadata, name, value)
-        kv_indices_generate_triton(
-            attn_metadata.block_tables,
-            attn_metadata.kv_indices,
-            attn_metadata.kv_indptr,
-            self.block_ratio,
-            max_seqlen_k,
-        )
-        attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
-            attn_metadata.context_lens
-        )
+        if self._dense_decode_metadata_read:
+            kv_indices_generate_triton(
+                attn_metadata.block_tables,
+                attn_metadata.kv_indices,
+                attn_metadata.kv_indptr,
+                self.block_ratio,
+                max_seqlen_k,
+            )
+        self._swa_apply_assign(batch)
+        self._muse_expand_pages(attn_metadata)
+        if self._dense_decode_metadata_read:
+            attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
+                attn_metadata.context_lens
+            )
         if self._has_sparse_attention:
             # Plain decode (q==1) and eagle3 spec-verify (q==num_spec+1) both run
             # the DECODE sparse path; the decode kernels handle q>1 per-token
             # causal internally via max_query_len.
-            # The FP4 scorer takes its batch off the rows of idx_q, which a DP step
-            # can make more or fewer than `running_bs * q`; `_sparse_decode` slices q /
-            # idx_q to this batch. The other index caches keep the padded batch.
-            index_bs = running_bs
-            if "" in self._index_scorers:  # an FP4 (MXFP4 / NVFP4) index cache
-                index_bs = min(running_bs, running_tokens // max_seqlen_q)
-                if index_bs < batch.total_seqs_num_decode:
-                    raise ValueError(
-                        f"FP4 index decode: {running_tokens} rows of {max_seqlen_q} "
-                        f"query tokens do not cover the {batch.total_seqs_num_decode} "
-                        "scheduled requests"
-                    )
+            # A DP or packed (DSpark token-bucket) step can hand this rank more or
+            # fewer rows than `running_bs * q` (`ForwardMode`): for every index cache
+            # the decode metadata is the requests the rows cover, and `_sparse_decode`
+            # slices q / idx_q to it.
+            index_bs = min(running_bs, running_tokens // max_seqlen_q)
+            if index_bs < batch.total_seqs_num_decode:
+                raise ValueError(
+                    f"sparse index decode: {running_tokens} rows of {max_seqlen_q} "
+                    f"query tokens do not cover the {batch.total_seqs_num_decode} "
+                    "scheduled requests"
+                )
             sparse_block_tables = self._get_sparse_attention_block_tables(
                 attn_metadata.block_tables[:index_bs],
                 attn_metadata.context_lens[:index_bs],
@@ -1167,12 +1711,16 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         ub_attn: AttentionMetaData,
         max_seqlen_q: int,
     ) -> None:
-        super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
+        # The base's work is the micro-batch's kv_indices, built only for a
+        # reader (`_dense_decode_metadata_read`).
+        if self._dense_decode_metadata_read:
+            super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
         running_bs = ub.running_bs
         if self.block_size in (256, 1024):
             self.set_aiter_persistent_worker_buffers(
                 running_bs, max_seqlen_q, f"ub{ubatch_idx}_"
             )
+        self._muse_expand_pages(ub_attn, f"ub{ubatch_idx}_")
         if self._has_sparse_attention:
             if max_seqlen_q > 1:
                 raise NotImplementedError(
@@ -1199,6 +1747,45 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 index_scorer=self._index_scorers.get(f"ub{ubatch_idx}_"),
             )
 
+    @property
+    def supports_token_graph(self) -> bool:
+        """MiniMax-M3 sizes every launch outside its attention by the token
+        count alone, so its prefill may pad to a recorded token-graph bucket;
+        its attention impls keep to the step's rows themselves. Their cache
+        writes take the bucket's rows and skip the pads' -1 slots; the sparse
+        one runs its index top-k and attention on the rows the prefill
+        metadata covers (`SparseMHAPagedAttentionImpl._metadata_rows`), a
+        dense layer's attends the scheduled rows
+        (`MiniMaxM3DenseAttentionImpl`).
+        Only a MiniMax-M3 config with its sparse attention sets
+        `_has_sparse_attention`, so the other models this builder serves keep
+        eager prefills.
+
+        Not under DP: a decoding or idle rank would replay the prefill
+        recording (`ForwardMode._pad_to_token_graph`), whose regions serve a
+        prefill alone. Nor under Ulysses SP, whose attention records inline
+        into the decode token graphs on the premise that no prefill one is
+        recorded (`sp_attention`). Nor under PCP: a bucket is recorded on a
+        dummy step, whose MoE skips the PCP all-reduce a live prefill needs."""
+        config = self.model_runner.config
+        return (
+            self._has_sparse_attention
+            and config.parallel_config.data_parallel_size == 1
+            and config.sequence_parallel_size == 1
+            and config.prefill_context_parallel_size == 1
+        )
+
+    def step_needs_eager(self, batch: ScheduledBatch) -> bool:
+        # the batch's own fields first: only a prefill carrying images
+        # evaluates `supports_token_graph`
+        if (
+            batch.multimodal_data
+            and batch.total_tokens_num_prefill > 0
+            and self.supports_token_graph
+        ):
+            return True
+        return super().step_needs_eager(batch)
+
     def build_for_cudagraph_capture(
         self, bs: int, *, decode_ubatch_slices=None
     ) -> AttentionMetaData:
@@ -1223,6 +1810,13 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             max_seqlen_k=max_seqlen_k,
             **ctx_pa_ps,
         )
+        if self._muse_page_tables is not None:
+            attn_metadata.page_tables = self._muse_page_tables[:bs]
+        if self._muse_page_tables_swa is not None:
+            attn_metadata.page_tables_swa = self._muse_page_tables_swa[:bs]
+            attn_metadata.slot_mapping_swa = self._swa_slot_buffer(None)[
+                :scheduled_tokens
+            ]
         if self._has_sparse_attention:
             seq_lens = attn_metadata.context_lens
             # Both plain decode (q==1) and eagle3 spec-verify (q==num_spec+1) use

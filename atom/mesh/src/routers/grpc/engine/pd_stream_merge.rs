@@ -26,6 +26,7 @@ pub fn merge_pd_streams(
         prefill: Some(prefill),
         decode: Some(decode),
         state,
+        prefill_ended: false,
     })
 }
 
@@ -33,6 +34,8 @@ struct PdMerger {
     prefill: Option<TokenHandle>,
     decode: Option<TokenHandle>,
     state: State,
+    /// P's stream gave its Complete, an error or its close.
+    prefill_ended: bool,
 }
 
 enum State {
@@ -63,6 +66,7 @@ impl Stream for PdMerger {
                             continue;
                         }
                         Poll::Ready(Some(Ok(TokenChunk::Complete { input_logprobs, .. }))) => {
+                            this.prefill_ended = true;
                             this.state = State::Streaming {
                                 pending_input_logprobs: input_logprobs,
                             };
@@ -86,6 +90,14 @@ impl Stream for PdMerger {
                 State::Streaming {
                     pending_input_logprobs,
                 } => {
+                    // P is drained beside D, so a load P's leg holds ends with P; D decides.
+                    while let (false, Some(prefill)) = (this.prefill_ended, this.prefill.as_mut()) {
+                        match Pin::new(prefill).poll_next(cx) {
+                            Poll::Pending => break,
+                            Poll::Ready(Some(Ok(TokenChunk::Partial { .. }))) => {}
+                            Poll::Ready(_) => this.prefill_ended = true,
+                        }
+                    }
                     let decode = this
                         .decode
                         .as_mut()

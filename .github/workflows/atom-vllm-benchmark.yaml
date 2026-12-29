@@ -168,6 +168,18 @@ jobs:
       actions: read
       contents: read
     steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
       - name: Wait for older workflow_dispatch runs
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -324,12 +336,15 @@ jobs:
           PREBUILT_RESOLUTION_TYPE=""
           RESOLVED_NIGHTLY_TAG=""
 
+          # LLM-Booster upload is off on schedule: checking out ROCm/LLM-Booster
+          # with LLM_BOOSTER_DEPLOY_KEY fails with "Repository not found" (since
+          # 2026-11-12). Set it back to true once the repo / deploy key work again.
           if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
             PUBLISH_TO_DASHBOARD=true
-            UPLOAD_TO_CUSTOM_DASHBOARD=true
+            UPLOAD_TO_CUSTOM_DASHBOARD=false
           else
             PUBLISH_TO_DASHBOARD="${INPUT_PUBLISH_TO_DASHBOARD:-true}"
-            UPLOAD_TO_CUSTOM_DASHBOARD="${INPUT_UPLOAD_TO_CUSTOM_DASHBOARD:-true}"
+            UPLOAD_TO_CUSTOM_DASHBOARD="${INPUT_UPLOAD_TO_CUSTOM_DASHBOARD:-false}"
           fi
 
           BENCHMARK_CLIENT="${INPUT_BENCHMARK_CLIENT:-InferenceMax bench}"

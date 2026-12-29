@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``GDNCore``: the gated-delta-net mixer between its two linears (Qwen3.8-Flash-Next).
 
-For a ``GDNGeometry`` (``geo``: k_dim = v_dim = 128, a 4-tap conv, fp32 state; k-head ``h // rep``
+For a ``GDNGeometry`` (``geo``: k_dim = v_dim = 128, a 4-tap conv, fp32 or BF16 state; k-head ``h // rep``
 serves v-head ``h``), per request ``b`` (rows ``b * S .. b * S + S - 1`` of the step,
 consecutive tokens):
 
@@ -28,7 +29,7 @@ Input: the BF16 channel ``proj`` = in_proj_qkv (q | k | v) | z, HF row order.
 State (plain memory, Atom's pools; every address goes through the
 helpers under "state pools" so a layout change touches one place):
 
-- ``ssm_pool`` fp32 [slots, v_heads, K=128, V=128] (V contiguous); ``ssm_read`` int32
+- ``ssm_pool`` fp32 or BF16 [slots, v_heads, K=128, V=128] (V contiguous); ``ssm_read`` int32
   [batch]: each request's state before the step; ``ssm_write`` int32 [rows]: the
   slot receiving the state after each row (an accepted prefix commits by slot);
 - ``conv_pool`` bf16 [slots, 2 + S, conv_dim] (token-major); ``conv_slot`` /
@@ -109,11 +110,12 @@ from atom.models.qwen38.mono.kernels.device.ops import (
     bf_lo,
     butterfly,
     fp8_pack4,
-    fresh,
-    fresh_s64,
     hw_rsq,
+    lane_amax,
     lane_gather,
     ld_i32,
+    pin_s64,
+    pin_v,
     readlane,
     rsrc,
     traced,
@@ -129,7 +131,7 @@ WAVES = THREADS // WAVE
 GROUP = 32  # MXFP8 group
 ZERO_CODE = 127
 
-# The geometry the device code supports (lane mappings, the 4-tap conv, fp32 state); head counts
+# The geometry the device code supports (lane mappings, the 4-tap conv, fp32 or BF16 state); head counts
 # and eps come from the ``GDNGeometry`` (``GDNPlan.geo``).
 KD = 128  # k_dim
 VD = 128  # v_dim
@@ -148,14 +150,14 @@ FLASH_NUMERICS = ("tap_bf16", "sigmoid", "div_sqrt")
 
 
 def check_geometry(geo: GDNGeometry) -> None:
-    """Raise unless the device code supports ``geo`` (k_dim = v_dim = 128, a 4-tap conv, fp32 state)."""
+    """Raise unless the device code supports ``geo`` (k_dim = v_dim = 128, a 4-tap conv, fp32 or bf16 state)."""
     if (geo.k_dim, geo.v_dim, geo.conv_kernel) != (
         KD,
         VD,
         HIST + 1,
-    ) or geo.state_dtype != torch.float32:
+    ) or geo.state_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError(
-            f"GDNCore supports k_dim = v_dim = {KD}, conv_kernel {HIST + 1}, fp32 state; got {geo}"
+            f"GDNCore supports k_dim = v_dim = {KD}, conv_kernel {HIST + 1}, fp32 or bf16 state; got {geo}"
         )
 
 
@@ -176,12 +178,24 @@ def ssm_index(h, kk, v):
     return (h * KD + kk) * VD + v
 
 
-def load_state(base, idx, n, nbytes=None, cm=0):
-    """``n`` fp32 state elements (4 or 8) at a slot base (Int64) + element index
-    (``nbytes``: the resource's size, ``slot_bytes``; ``cm``: the loads' cache policy).
+def load_state(base, idx, n, nbytes=None, cm=0, bf16=False):
+    """``n`` state elements (4 or 8) at a slot base (Int64) + element index, as f32
+    (``nbytes``: the resource's size, ``slot_bytes``; ``cm``: the loads' cache policy;
+    ``bf16``: the pool stores bf16, packed pairs at word ``idx / 2``, ``idx`` even).
     """
     r = rsrc(base, nbytes)
     out = []
+    if bf16:
+        for q in range(0, n, 8):
+            w = min(8, n - q) // 2
+            v = fx.Vector(
+                bo.buffer_load(
+                    r, _dv(idx + q, 2), vec_width=w, dtype=T.i32, cache_modifier=cm
+                )
+            )
+            for e in range(w):
+                out += [bf_lo(v[e]), bf_hi(v[e])]
+        return out
     for q in range(0, n, 4):
         w = min(4, n - q)
         v = fx.Vector(
@@ -191,9 +205,22 @@ def load_state(base, idx, n, nbytes=None, cm=0):
     return out
 
 
-def store_state(base, idx, vals, cm, nbytes=None):
-    """f32 ``vals`` (a multiple of 4) at a slot base + element index."""
+def store_state(base, idx, vals, cm, nbytes=None, bf16=False):
+    """f32 ``vals`` (a multiple of 4) at a slot base + element index (``bf16``: rounded
+    to bf16, RNE, and stored as packed pairs at word ``idx / 2``)."""
     r = rsrc(base, nbytes)
+    if bf16:
+        for q in range(0, len(vals), 8):
+            m = min(8, len(vals) - q) // 2
+            words = fx.Vector.from_elements(
+                [
+                    bf16_pair(vals[q + 2 * e], vals[q + 2 * e + 1]).bitcast(fx.Int32)
+                    for e in range(m)
+                ],
+                fx.Int32,
+            )
+            bo.buffer_store(words, r, _dv(idx + q, 2), cache_modifier=cm)
+        return
     for q in range(0, len(vals), 4):
         words = fx.Vector.from_elements(vals[q : q + 4], fx.Float32).bitcast(fx.Int32)
         bo.buffer_store(words, r, idx + q, cache_modifier=cm)
@@ -304,8 +331,12 @@ class GDNPlan:
         return self.conv
 
     @property
-    def slot_nbytes(self) -> int:  # bytes of one fp32 state slot [v_heads, K, V]
-        return self.vh * KD * VD * 4
+    def is_state_bf16(self) -> bool:  # the state pool stores bf16 (else fp32)
+        return self.geo.state_dtype == torch.bfloat16
+
+    @property
+    def slot_nbytes(self) -> int:  # bytes of one state slot [v_heads, K, V]
+        return self.vh * KD * VD * (2 if self.is_state_bf16 else 4)
 
     @property
     def vs(self) -> int:  # V columns per task
@@ -470,7 +501,7 @@ class GDNPlan:
 def _arg(k, name):
     """Pointer-table entry ``name`` behind an opaque copy: its buffer descriptor is
     built at the use, not hoisted out of the task loop and held in SGPRs."""
-    return fresh_s64(k.args[name])
+    return pin_s64(k.args[name])
 
 
 def _mbox(k, region):
@@ -478,7 +509,7 @@ def _mbox(k, region):
     (``mailbox.res``) holds only its base (every other field kept: a dual region's too).
     """
     a = k.mb[region]
-    return dataclasses.replace(a, base=fresh_s64(a.base))
+    return dataclasses.replace(a, base=pin_s64(a.base))
 
 
 def _dv(x, d: int):
@@ -1012,7 +1043,7 @@ def _snapshot_row(c: GDNPlan, k, lane, st, sw, task: _Task, t, ecol):
     L = c.L
     g = _dv(lane, 16)
     n = _md(lane, 16)
-    wk = uniform(_dv(fresh(k.tid), WAVE))  # nwk == 8: K-group = wave
+    wk = uniform(_dv(pin_v(k.tid), WAVE))  # nwk == 8: K-group = wave
     kk0 = c.kpw * wk + c.steps * g
     v0 = task.s * c.vs + c.vw * n
     dec = fx.ptr_load(k.ldsf + (L["gt"] + 2 * t))
@@ -1022,7 +1053,14 @@ def _snapshot_row(c: GDNPlan, k, lane, st, sw, task: _Task, t, ecol):
     nbytes = slot_bytes(slot, c.slot_nbytes)
     for i in range(c.steps):
         st[i] = [_fma(kv[i], ecol[cc], dec * st[i][cc]) for cc in range(c.cw)]
-        store_state(base, ssm_index(task.h, kk0 + i, v0), st[i], STATE_CM, nbytes)
+        store_state(
+            base,
+            ssm_index(task.h, kk0 + i, v0),
+            st[i],
+            STATE_CM,
+            nbytes,
+            c.is_state_bf16,
+        )
 
 
 # ---- phase E (wave 0): gated norm, MXFP8, core puts
@@ -1078,7 +1116,7 @@ def _epilogue(c: GDNPlan, k, lane, nw, task: _Task, put=True, finish=True):
         am = fmath.absf(y[0])
         for e in range(1, 4):
             am = fx.max(am, fmath.absf(y[e]))
-        am = butterfly(am, (1, 2, 4), fx.max)
+        am = lane_amax(am, 8)
         code = e8m0_code(am)
         inv = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)  # 2^(127 - code)
         word = fp8_pack4(*[y[e] * inv for e in range(4)])
@@ -1216,7 +1254,7 @@ def _replay_loads(c: GDNPlan, k, slot, task: _Task):
     """Phase A, ReplaySSM: the cursor and the records a step can replay (``rmax``: k rows, u over this slice's
     columns, g), one word an item over the CTA's threads (staged into LDS by ``_records_to_lds``).
     """
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     h = ld_i32(_arg(k, "write_pos"), fx.max(slot, 0))
     got = []
     for r, (n, gword) in zip(_record_blocks(c, k, slot, task), _rec_items(c, task)):
@@ -1228,7 +1266,7 @@ def _replay_loads(c: GDNPlan, k, slot, task: _Task):
 
 def _records_to_lds(c: GDNPlan, k, got):
     """Phase B: the loaded record words into ``rec`` (k, then u, then g)."""
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     i, off = 0, c.L["rec"]
     for n in c.rec_words:
         for m in range(-(-n // THREADS)):
@@ -1290,7 +1328,14 @@ def _flush_if(c: GDNPlan, k, flush, st, slot, task: _Task, kk0, v0):
         base = ssm_slot(c, _arg(k, "ssm_pool"), slot)
         nbytes = slot_bytes(slot, c.slot_nbytes)
         for i in range_constexpr(c.steps):
-            store_state(base, ssm_index(task.h, kk0 + i, v0), st[i], STATE_CM, nbytes)
+            store_state(
+                base,
+                ssm_index(task.h, kk0 + i, v0),
+                st[i],
+                STATE_CM,
+                nbytes,
+                c.is_state_bf16,
+            )
 
 
 def _records(c: GDNPlan, k, lane, slot, base, task: _Task):
@@ -1374,7 +1419,7 @@ def _tail_replay(c: GDNPlan, k, wave, lane, st, nw, conv_slot, base, task: _Task
 def _task(c: GDNPlan, k, task: _Task):
     L = c.L
     S = c.spec
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     lane = _md(tid, WAVE)
     wave = uniform(_dv(tid, WAVE))
     wk = _md(wave, c.nwk)
@@ -1427,7 +1472,14 @@ def _task(c: GDNPlan, k, task: _Task):
     kk0 = c.kpw * wk + c.steps * g
     nbytes = slot_bytes(rd_ssm, c.slot_nbytes)
     st = [
-        load_state(src, ssm_index(task.h, kk0 + i, v0), c.cw, nbytes, STATE_LD_CM)
+        load_state(
+            src,
+            ssm_index(task.h, kk0 + i, v0),
+            c.cw,
+            nbytes,
+            STATE_LD_CM,
+            c.is_state_bf16,
+        )
         for i in range(c.steps)
     ]
     if c.replay:
@@ -1472,7 +1524,7 @@ def _task(c: GDNPlan, k, task: _Task):
     ba_parts = _ba_partials(c, k, task, wave, lane, bw)
     got = mb.poll(specs, k.tag)
     gpu.barrier()  # earlier tasks' LDS readers are done
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     for m in range(len(got)):
         _store_unit(c, k.lds, tid + m * THREADS, got[m])
     _ba_store(c, k, _md(tid, WAVE), ba_parts)
@@ -1485,7 +1537,7 @@ def _task(c: GDNPlan, k, task: _Task):
     # this task's conv history is consumed (in LDS): the q / k writer may overwrite it
     hr = _mbox(k, f"{k.names['block']}.hr")
     _put_if(
-        fresh(k.tid) == 0,
+        pin_v(k.tid) == 0,
         hr,
         (task.b * c.vh + task.h) * c.splits + task.s,
         fx.Int32(1),
@@ -1496,7 +1548,7 @@ def _task(c: GDNPlan, k, task: _Task):
             # this slice's copy of the records is in LDS (before the barrier): slice 0 may now overwrite them
             rr = _mbox(k, f"{k.names['block']}.rr")
             _put_if(
-                fresh(k.tid) == 0,
+                pin_v(k.tid) == 0,
                 rr,
                 (task.b * c.vh + task.h) * c.splits + task.s,
                 fx.Int32(1),
@@ -1505,7 +1557,7 @@ def _task(c: GDNPlan, k, task: _Task):
         st, rbase = _replay_fold(c, k, st, rd_ssm, rec_h, task, kk0, v0)
 
     # (C) conv + SiLU, gates, the v window
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     for m in range(len(taps)):
         _conv_if(c, k, tid + m * THREADS, taps[m])
     _gates_if(c, k, tid, a_log, dt_bias)
@@ -1521,11 +1573,11 @@ def _task(c: GDNPlan, k, task: _Task):
     gpu.barrier()  # the matmul reads q / k from cv
 
     # (D) state matmul + Gram
-    lane = _md(fresh(k.tid), WAVE)
+    lane = _md(pin_v(k.tid), WAVE)
     _matmul(c, k, st, wk, wc, lane)
     gpu.barrier()
     # (R) cross-wave reduction
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     for m in range(-(-(c.vs * -(-2 * S // 4)) // THREADS)):
         _reduce_if(c, k, tid + m * THREADS)
     # Gram items and the q diagonal start on the next wave boundaries (else at small S all
@@ -1537,7 +1589,7 @@ def _task(c: GDNPlan, k, task: _Task):
     _reduce_qdiag_if(c, k, tid - (-(-(g0 + gitems) // WAVE) * WAVE) % THREADS)
     gpu.barrier()
     # (S, W) the recurrence and the snapshots; wave 0 also (E, F)
-    lane = _md(fresh(k.tid), WAVE)
+    lane = _md(pin_v(k.tid), WAVE)
     if c.replay:
         _tail_replay(c, k, wave, lane, st, nw, cslot, rbase, task)
     elif c.exchange_first:
@@ -1611,7 +1663,7 @@ class GDNCore(Block):
     """The GDN mixer core: ``proj`` (BF16 channel) and ``ba`` (the mixed row's BF16 channel) -> ``core``
     (MXFP8 channel).
 
-    ``geo``: the ``GDNGeometry`` (head counts, fp32 state, eps; ``check_geometry``).
+    ``geo``: the ``GDNGeometry`` (head counts, state dtype, eps; ``check_geometry``).
     ``args``: local arg name -> pointer-table name, for ``ARGS`` (state pools and
     slots, plain memory) and ``WEIGHTS`` + ``BA_WEIGHTS`` (``pack``); defaults ``<name>.<local>``.
     ``retained``: local weight name -> ``QuantizedLayer.retained`` name (default ``RETAINED``).

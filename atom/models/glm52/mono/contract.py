@@ -107,6 +107,13 @@ def kv_caches_ok(
     """
     try:
         need(shared.numel() >= samples, "sparse index capacity")
+        # None until ``allocate_kv_cache`` publishes the caches: the startup
+        # memory-profile forward (``ModelRunner.warmup_model``) drafts steps 1+
+        # decode-shaped before that. Every rank is in that phase together, so
+        # the refusal is TP-uniform; the graph captures come after the
+        # allocation and see the caches.
+        caches = fwd.kv_cache_data
+        need(caches is not None, "KV caches not allocated yet")
         fp8_dtypes = {
             dtype
             for dtype in (
@@ -116,7 +123,7 @@ def kv_caches_ok(
             if dtype is not None
         }
         for layer in layers:
-            cache = fwd.kv_cache_data[f"layer_{layer.layer_idx}"].k_cache
+            cache = caches[f"layer_{layer.layer_idx}"].k_cache
             expected_dtype = (
                 cache.dtype in fp8_dtypes
                 if kv_cache_dtype == "fp8"

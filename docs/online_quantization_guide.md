@@ -51,7 +51,7 @@ is one of:
 | _(none, i.e. BF16/FP16 model)_ | Quantized directly from float weights. |
 | `fp8` (block FP8, `QuantType.per_1x128`) | FP8 block weights are dequantized to BF16 first, then re-quantized. |
 | `quark` / `modelopt` with NVFP4 layers | Packed group-16 NVFP4 weights are decoded with their E4M3 block scales and required FP32 global weight scales, then converted to MXFP4. This source currently supports only an `mxfp4` online target; direct NVFP4 inference is rejected. |
-| `mxfp4` | **Not re-quantized.** Source MXFP4 weights are currently passed through unchanged — there is no dequant path for `per_1x32`, so the requested target format does not take effect on these layers. |
+| `mxfp4` | MXFP4 MoE experts are dequantized to BF16 first, then re-quantized; experts with hidden padding or an expert bias are rejected. MXFP4 dense linears are rejected. |
 
 ## Configuration syntax
 
@@ -239,13 +239,34 @@ identical to the `--online_quant_config` flag documented in § 2. Omitting it
 leaves weights at their source precision. As with the standalone flag, online
 quantization activates only for a supported source format (see § 1).
 
+When launching `vllm serve` on an **unquantized float (BF16/FP16) checkpoint**
+without `--additional-config '{"online_quant_config": ...}'`, the vLLM plugin
+also bridges vLLM's standard online FP8 flags directly into ATOM's online
+quantizer:
+
+- `--quantization fp8` → `ptpc_fp8`
+- `--quantization fp8_per_channel` → `ptpc_fp8`
+- `--quantization fp8_per_tensor` → `ptpc_fp8`
+
+ATOM's online quantizer does not expose a per-tensor FP8 target, so both `fp8`
+and `fp8_per_tensor` run with finer-grained per-token activation / per-channel
+weight scaling (`ptpc_fp8`), keeping sensitive modules (`lm_head`, embeddings,
+MoE router gates, `conv1d`, separate GDN `a`/`b`/`ba` projections, `*.eh_proj`,
+`mtp.*`, vision towers, and any vLLM `ignored_layers`) in checkpoint precision.
+Pre-quantized checkpoints are unaffected, and an explicit
+`--additional-config '{"online_quant_config": ...}'` (including `null` to opt
+out) always takes precedence. For `per_block_fp8`, `mxfp4`, or custom per-layer
+mixed-precision recipes, pass `online_quant_config` through `--additional-config`
+as shown above.
+
 ## Verifying the result
 
 When online quantization runs, rank 0 writes
 `online_quant_info_<timestamp>_<ns>.json` to:
 
-1. `$ATOM_TORCH_PROFILER_DIR` if the env var is set, otherwise
-2. the current working directory.
+1. `$ATOM_ONLINE_QUANT_INFO_DIR` if the env var is set, otherwise
+2. `$ATOM_TORCH_PROFILER_DIR` if that one is set, otherwise
+3. the current working directory.
 
 A representative payload:
 

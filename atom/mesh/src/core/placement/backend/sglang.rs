@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use super::super::types::AdapterError;
-use super::{BackendAdapter, PairCtx};
+use super::{BackendAdapter, PairCtx, PdFlow, PdProfile};
 use crate::core::Worker;
 
 pub struct SglangAdapter;
@@ -30,6 +30,13 @@ fn port_to_value(port: Option<u16>) -> Value {
 }
 
 impl BackendAdapter for SglangAdapter {
+    fn profile(&self) -> PdProfile {
+        PdProfile {
+            flow: PdFlow::Dual,
+            owns_worker_request_id: false,
+        }
+    }
+
     fn prepare_pair(
         &self,
         prefill: &dyn Worker,

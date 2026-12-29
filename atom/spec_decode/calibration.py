@@ -8,18 +8,38 @@ from itertools import pairwise
 from pathlib import Path
 
 import torch
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+
+from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
+
+
+def _model_file_digests(model: Path) -> dict[str, str]:
+    """sha256 of the checkpoint's `config.json` and of its tensor layout.
+
+    The layout is the shard index's bytes when the checkpoint has one, so
+    profiles measured before still match. A snapshot without the index hashes
+    the map built from its shard headers instead, under its own key.
+    """
+    digests = {
+        "config.json": hashlib.sha256((model / "config.json").read_bytes()).hexdigest()
+    }
+    index = model / SAFE_WEIGHTS_INDEX_NAME
+    if index.is_file():
+        digests[SAFE_WEIGHTS_INDEX_NAME] = hashlib.sha256(
+            index.read_bytes()
+        ).hexdigest()
+    else:
+        layout = json.dumps(safetensors_weight_map(model), sort_keys=True)
+        digests["safetensors_weight_map"] = hashlib.sha256(layout.encode()).hexdigest()
+    return digests
 
 
 def calibration_identity(config, device):
-    model = Path(config.model)
-    files = ("config.json", "model.safetensors.index.json")
     spec = config.speculative_config
     draft_dtype = spec.draft_kv_dtype if spec is not None else config.kv_cache_dtype
     identity = {
-        "model_files": {
-            name: hashlib.sha256((model / name).read_bytes()).hexdigest()
-            for name in files
-        },
+        # `--model` may be a hub id: hash the snapshot it resolves to.
+        "model_files": _model_file_digests(Path(local_model_dir(config.model))),
         "model_type": config.hf_config.model_type,
         "tensor_parallel_size": config.tensor_parallel_size,
         "kv_cache_dtype": config.kv_cache_dtype,

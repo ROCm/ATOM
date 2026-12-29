@@ -1,11 +1,16 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM model wrappers for SGLang external model loading.
 
 Registers model architecture classes via SGLANG_EXTERNAL_MODEL_PACKAGE,
 replacing sglang's built-in implementations with ATOM-optimized versions.
 
-To add a new model, append its architecture class name to _MODEL_NAMES.
+To add a new model, add its architecture to ``MODEL_ARCH_SPECS`` in
+``atom/plugin/sglang/runtime/model_arch.py``.
 """
 
+import functools
 import inspect
 import logging
 from collections.abc import Iterable
@@ -18,6 +23,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
+from atom.plugin.sglang.patches.sglang_version_guard import missing_source_needles
 from atom.plugin.sglang.runtime import (
     MODEL_ARCH_SPECS,
     SGLangForwardBatchMetadata,
@@ -26,7 +32,9 @@ from atom.plugin.sglang.runtime import (
     get_current_forward_batch,
     get_model_arch_spec,
     plugin_runtime_scope,
+    resolve_model_arch_spec,
 )
+from atom.plugin.sglang.runtime.model_arch import DEEPSEEK_V41_ARCH
 from atom.plugin.sglang.tbo import (
     SGLangPluginUBatchWrapper,
     prepare_sglang_tbo_forward_inputs,
@@ -44,12 +52,13 @@ __all__ = [
 ]
 
 
-class _ComputeLogitsHeadAdapter(nn.Module):
-    """Expose ATOM `compute_logits` through SGLang's lm_head call contract."""
+class LogitsHeadAdapter:
+    """An ``lm_head`` that SGLang calls for the logits.
 
-    def __init__(self, model: nn.Module) -> None:
-        super().__init__()
-        self.model = model
+    SGLang's ``LogitsProcessor._compute_lm_head`` calls a head only if it has
+    ``set_lora`` and ``apply_lora``, its test for a LoRA-wrapped one. It multiplies the
+    weight of a plain head itself. ATOM applies no LoRA here, so both are no-ops.
+    """
 
     def set_lora(self, *args: Any, **kwargs: Any) -> None:
         return None
@@ -57,8 +66,51 @@ class _ComputeLogitsHeadAdapter(nn.Module):
     def apply_lora(self, *args: Any, **kwargs: Any) -> None:
         return None
 
+
+# That rule in the source of ``_compute_lm_head``: its first test, and the call.
+_COMPUTE_LM_HEAD_NEEDLES = (
+    '\n        if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):\n',
+    "\n            logits = lm_head(hidden_states)\n",
+)
+
+
+def _upstream_shape_error(logits_processor_cls: type) -> str | None:
+    """Why SGLang's source does not show the rule above, or None where it does."""
+    if not hasattr(logits_processor_cls, "_compute_lm_head"):
+        return "LogitsProcessor defines no _compute_lm_head"
+    missing = missing_source_needles(
+        logits_processor_cls._compute_lm_head, _COMPUTE_LM_HEAD_NEEDLES
+    )
+    if missing is None:
+        return "LogitsProcessor._compute_lm_head has no source"
+    if missing:
+        return f"LogitsProcessor._compute_lm_head no longer reads {missing}"
+    return None
+
+
+@functools.cache
+def sglang_calls_adapters(logits_processor_cls: type) -> bool:
+    """Whether SGLang's source still has the rule that ``LogitsHeadAdapter`` relies on.
+
+    An adapter that also has the head's ``weight`` must ask: under another rule SGLang
+    would multiply that weight without an error. Without a ``weight`` it would fail.
+    """
+    reason = _upstream_shape_error(logits_processor_cls)
+    if reason is not None:
+        logger.warning("SGLang keeps its own LM head projection: %s", reason)
+    return reason is None
+
+
+class _ComputeLogitsHeadAdapter(LogitsHeadAdapter, nn.Module):
+    """Expose ATOM `compute_logits` through SGLang's lm_head call contract."""
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.model.compute_logits(hidden_states)
+        logits = self.model.compute_logits(hidden_states)
+        return logits.reshape(logits.shape[0], -1)
 
 
 class _AtomCausalLMBaseForSglang(nn.Module):
@@ -96,7 +148,13 @@ class _AtomCausalLMBaseForSglang(nn.Module):
         self.unpadded_vocab_size = vocab_size
         self.model_arch = getattr(config, "architectures", [""])[0]
         self.model_arch_spec = get_model_arch_spec(self.model_arch)
+        # SGLang renames DeepSeek-V4.1 to V4: resolve it by model_type.
+        resolved_arch, resolved_spec = resolve_model_arch_spec(config)
+        if resolved_arch == DEEPSEEK_V41_ARCH:
+            self.model_arch, self.model_arch_spec = resolved_arch, resolved_spec
         self.capture_aux_hidden_states = False
+        # V4.1 + DSpark only (`install_v41_dspark_target_surface`).
+        self._v41_dspark = None
         self.atom_tbo_wrapper: SGLangPluginUBatchWrapper | None = None
         self._tbo_fallback_reasons_logged: set[str] = set()
 
@@ -124,31 +182,12 @@ class _AtomCausalLMBaseForSglang(nn.Module):
         if hasattr(self.model, "end_layer"):
             self.end_layer = self.model.end_layer
 
-        if self.model_arch == "LlamaForCausalLMEagle3" and hasattr(
-            self.model, "compute_logits"
-        ):
-            self.logits_head = _ComputeLogitsHeadAdapter(self.model)
-            logits_head_handles_all_gather = True
-        elif hasattr(self.model, "lm_head"):
-            self.logits_head = self.model.lm_head
-            logits_head_handles_all_gather = False
-        elif hasattr(self.model, "compute_logits"):
-            self.logits_head = _ComputeLogitsHeadAdapter(self.model)
-            logits_head_handles_all_gather = True
-        else:
-            raise AttributeError(
-                f"ATOM model {type(self.model).__name__} must define lm_head "
-                "or compute_logits for SGLang logits processing"
-            )
-
-        # Under SGLang dp-attention, ATOM runtime interprets non-MoE modules
-        # like lm_head with tp=1 semantics, so plugin logits must not perform
-        # an extra TP all-gather after local lm_head matmul.
-        plugin_skip_all_gather = bool(
-            self.model.atom_config.enable_dp_attention or logits_head_handles_all_gather
+        self.logits_head, self._logits_skip_all_gather = self._resolve_logits_head(
+            self.model
         )
         self.logits_processor = LogitsProcessor(
-            config, skip_all_gather=plugin_skip_all_gather
+            config,
+            skip_all_gather=self._logits_skip_all_gather,
         )
         self.load_lm_head_from_target = getattr(
             self.model, "load_lm_head_from_target", False
@@ -160,6 +199,18 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
                 self.model_arch_spec.install_adapters(self.model)
 
+        if self.model_arch == DEEPSEEK_V41_ARCH:
+            from atom.plugin.sglang.deepseek_v41_bridge import (
+                is_v41_dspark_atom_config,
+            )
+
+            if is_v41_dspark_atom_config(self.atom_config):
+                from atom.plugin.sglang.deepseek_v41_dspark import (
+                    install_v41_dspark_target_surface,
+                )
+
+                install_v41_dspark_target_surface(self)
+
         if self.atom_config.enable_tbo:
             if self.model_arch in ("DeepseekV3ForCausalLM", "DeepseekV32ForCausalLM"):
                 self.atom_tbo_wrapper = SGLangPluginUBatchWrapper(self.model)
@@ -169,6 +220,36 @@ class _AtomCausalLMBaseForSglang(nn.Module):
                     "using the normal SGLang forward path",
                     self.model_arch,
                 )
+
+    def _resolve_logits_head(self, model: nn.Module) -> tuple[Any, bool]:
+        if self.model_arch == "LlamaForCausalLMEagle3" and hasattr(
+            model, "compute_logits"
+        ):
+            head, handles_all_gather = _ComputeLogitsHeadAdapter(model), True
+        elif hasattr(model, "lm_head"):
+            head, handles_all_gather = model.lm_head, False
+        elif hasattr(model, "compute_logits"):
+            head, handles_all_gather = _ComputeLogitsHeadAdapter(model), True
+        else:
+            raise AttributeError(
+                f"ATOM model {type(model).__name__} must define lm_head "
+                "or compute_logits for SGLang logits processing"
+            )
+        # Under SGLang dp-attention, ATOM runtime interprets non-MoE modules
+        # like lm_head with tp=1 semantics, so plugin logits must not perform
+        # an extra TP all-gather after local lm_head matmul.
+        skip_all_gather = bool(
+            self.atom_config.enable_dp_attention or handles_all_gather
+        )
+        return head, skip_all_gather
+
+    def _rebind_logits_head(self, model: nn.Module) -> None:
+        self.logits_head, new_skip = self._resolve_logits_head(model)
+        if new_skip != self._logits_skip_all_gather:
+            self._logits_skip_all_gather = new_skip
+            self.logits_processor = LogitsProcessor(
+                self.config, skip_all_gather=new_skip
+            )
 
     def _log_tbo_fallback_once(self, reason: str) -> None:
         if reason in self._tbo_fallback_reasons_logged:
@@ -381,6 +462,7 @@ class _AtomCausalLMBaseForSglang(nn.Module):
                 input_embeds=input_embeds,
                 set_forward_context=not self.model_arch_spec.wrapper_binds_gdn_context,
                 save_kv_cache=model_kwargs.get("save_kv_cache"),
+                expand_forward_inputs=self.model_arch_spec.expand_forward_inputs,
             ) as runtime:
                 if self.model_arch_spec.bind_cache_views is not None:
                     self.model_arch_spec.bind_cache_views(self.model, runtime)
@@ -399,6 +481,7 @@ class _AtomCausalLMBaseForSglang(nn.Module):
                     "inputs_embeds": runtime.input_embeds,
                 }
 
+                v41_dspark_aux = None
                 with SGLangForwardBatchMetadata.bind(metadata):
                     if self.model_arch == "LlamaForCausalLMEagle3":
                         hidden_states = self._forward_eagle3_draft_model(
@@ -425,12 +508,22 @@ class _AtomCausalLMBaseForSglang(nn.Module):
                                 get_embedding=get_embedding,
                                 pp_proxy_tensors=pp_proxy_tensors,
                             )
+                        if self._v41_dspark is not None:
+                            self._v41_dspark.begin_forward()
                         if tbo_output is None:
                             hidden_states = self.model(
                                 **self._filter_model_forward_kwargs(model_inputs)
                             )
                         else:
                             hidden_states = tbo_output
+                        if self._v41_dspark is not None:
+                            # Inside this forward's ATOM context: the draft's
+                            # context KV is written under the step that ran.
+                            v41_dspark_aux = self._v41_dspark.finish_forward(
+                                hidden_states,
+                                runtime.positions,
+                                runtime.forward_batch,
+                            )
                     else:
                         model_call_kwargs = dict(
                             model_inputs,
@@ -446,6 +539,8 @@ class _AtomCausalLMBaseForSglang(nn.Module):
                 hidden_states, aux_hidden_states = self._split_aux_hidden_states(
                     hidden_states
                 )
+                if self._v41_dspark is not None:
+                    aux_hidden_states = v41_dspark_aux
                 hidden_states = runtime.trim_output(hidden_states)
                 aux_hidden_states = self._trim_aux_hidden_states(
                     runtime, aux_hidden_states
@@ -529,12 +624,25 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             self.model.hot_token_id = None
             return result
 
-        from atom.model_loader.loader import load_model_in_plugin_mode
+        from atom import extensions
+        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
+        orig_model = self.model
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            return load_model_in_plugin_mode(
-                model=self.model, config=self.atom_config, prefix="model."
+            loaded, installed = load_and_install_model_in_plugin_mode(
+                orig_model, self.atom_config, prefix="model."
             )
+            if extensions.loaded_extensions():
+                if installed is not orig_model:
+                    self.model = installed
+                    if hasattr(installed, "start_layer"):
+                        self.start_layer = installed.start_layer
+                    if hasattr(installed, "end_layer"):
+                        self.end_layer = installed.end_layer
+                    if self.atom_tbo_wrapper is not None:
+                        self.atom_tbo_wrapper = SGLangPluginUBatchWrapper(installed)
+                self._rebind_logits_head(self.model)
+        return loaded
 
 
 EntryClass = []

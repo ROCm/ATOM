@@ -101,7 +101,7 @@ Observed in each scheduler; exported per DP rank. All carry
 | `atom:pd_kv_transfer_seconds` | Histogram, s | Decode-side PD KV load wait until all workers report completion; includes dispatch, handshake and notification. Successful loads only. |
 | `atom:pd_admission_pending_requests` | Gauge, requests | Decode-side PD requests holding admission credits, by `state` (`receiving`, `ready`, `cancel_draining`). |
 | `atom:pd_admission_pending_kv_bytes` | Gauge, bytes | Physical receive-target bytes those requests hold, per D rank. |
-| `atom:pd_admission_deferred` | Counter, requests | Requests deferred by an admission limit, once per admission wait and `reason` (`bytes`, `free_kv`). Without `pd_admission`, D still reports the decode reserve's `free_kv` deferrals once it has deferred one. |
+| `atom:pd_admission_deferred` | Counter, requests | Requests deferred by an admission limit, once per admission wait and `reason` (`bytes`, `free_kv`). |
 | `atom:decode_batch_size` | Histogram, requests | Real decode request rows per forward (`ScheduledBatch.total_seqs_num_decode`). Excludes dummy work and graph padding. |
 | `atom:prefill_request_tokens` | Histogram, tokens | `num_prompt_tokens - batch.num_cached_tokens` at first local prefill dispatch, floored at 0. Once per request. |
 | `atom:prefill_batch_tokens` | Histogram, tokens | `total_tokens_num_prefill` per real forward. One sample per chunk; excludes cached prefix, decode tokens and padding. |
@@ -216,7 +216,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
-| `atom:dp_affinity_new` | Counter | New sticky DP sessions assigned to a load-aware cache owner. |
+| `atom:dp_affinity_new` | Counter | New sticky DP sessions assigned to a load-aware cache owner, or with `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS` to the rank that holds their prefix. |
 | `atom:dp_affinity_owner_hit` | Counter | Requests routed to an existing session cache owner. |
 | `atom:dp_affinity_spill` | Counter | Existing sessions moved off their cache owner; strict affinity keeps this at 0. |
 | `atom:dp_affinity_parent_ignored` | Counter | New child sessions placed independently instead of inheriting a parent owner. |
@@ -232,7 +232,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 | `atom:dp_prefix_index_tokens` | Gauge, tokens | `prefix_spread` and `share_cache` (one shared index). Tokens currently indexed (unique intervals). The budget is `PrefixSpreadRouter.CAP` tokens; eviction only runs when this exceeds it. |
 | `atom:dp_requests_routed` | Counter, requests | Cumulative requests per rank. Label: `rank`. |
 | `atom:dp_inflight_requests` | Gauge, requests | In-flight requests charged to each rank. Label: `rank`. |
-| `atom:dp_queued_prefill_tokens` | Gauge, tokens | Estimated uncached prefill-token debt per rank; sticky follow-up turns charge only positive prompt growth. Label: `rank`. |
+| `atom:dp_queued_prefill_tokens` | Gauge, tokens | Estimated uncached prefill-token debt per rank. A later sticky turn on its owner is charged what no longer matches the session's previous prompt (all of a shorter prompt without hash chains); a session moved off a crowded owner, what its new rank neither holds nor loads. For a state resumed only at a checkpoint or replayed below the hit, also what a resume cannot restore. Label: `rank`. |
 | `atom:dp_sessions` | Gauge, sessions | Sticky sessions owned by each rank. Label: `rank`. |
 
 ### LMCache offload

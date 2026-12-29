@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """``--api-server-count``: the hub / worker plumbing in
 ``atom.entrypoints.openai.frontend_workers``, over real ZMQ sockets in one
@@ -14,6 +15,7 @@ import time
 from concurrent.futures import TimeoutError as FuturesTimeout
 
 import pytest
+from wait_helpers import WAIT_S, wait_until
 
 from atom.entrypoints.openai import frontend_workers as fw
 from atom.model_engine.request import RequestOutput
@@ -58,15 +60,6 @@ class _FakeCoreManager:
         self.aborted.append(req_id)
 
 
-def _wait(cond, timeout=5.0):
-    end = time.time() + timeout
-    while time.time() < end:
-        if cond():
-            return True
-        time.sleep(0.01)
-    return False
-
-
 @pytest.fixture
 def hub_and_worker():
     core = _FakeCoreManager()
@@ -89,11 +82,14 @@ def test_outputs_reach_the_worker_that_sent_the_request(hub_and_worker):
     seq.stream_callback = got.append
     worker.add_request([seq])
 
-    assert _wait(lambda: len(got) == 2)
+    # The worker flushes after a message's callbacks, so both are waited for.
+    wait_until(
+        lambda: len(got) == 2 and flushes,
+        "the worker to flush its stream batch after each hub message",
+    )
     assert core.added == [seq.id]
     assert [o.output_tokens for o in got] == [[7], [8]]
     assert got[-1].finished
-    assert flushes, "worker must flush its stream batch after each hub message"
     # The finished output released the worker's callback.
     assert seq.id not in worker._seq_id_to_callback
     assert worker.max_pool_tokens == 1234
@@ -103,7 +99,7 @@ def test_abort_is_forwarded_and_drops_the_local_callback(hub_and_worker):
     core, _hub, worker = hub_and_worker
     worker._seq_id_to_callback[42] = lambda _o: None
     worker.abort_request(42)
-    assert _wait(lambda: core.aborted == [42])
+    wait_until(lambda: core.aborted == [42], "the abort to reach the core")
     assert 42 not in worker._seq_id_to_callback
 
 
@@ -116,7 +112,7 @@ def test_a_rejected_request_still_ends(hub_and_worker):
     seq = _Seq(fw.worker_seq_id_base(1) + 9)
     seq.stream_callback = got.append
     worker.add_request([seq])
-    assert _wait(lambda: len(got) == 1)
+    wait_until(lambda: len(got) == 1, "the rejected request's final output")
     assert got[0].finished and got[0].finish_reason == "abort"
 
 
@@ -191,7 +187,7 @@ def test_hub_waits_until_every_worker_serves(hub_and_worker):
         procs = [_Proc(), _Proc()]
         threading.Timer(0.2, worker.announce_ready).start()
         threading.Timer(0.3, other.announce_ready).start()
-        hub.wait_for_workers(procs, timeout=5)
+        hub.wait_for_workers(procs, timeout=WAIT_S)
         assert hub.dead_workers() == []
         procs[1].exitcode = -9
         assert hub.dead_workers() == [1]
@@ -205,7 +201,7 @@ def test_hub_fails_the_launch_if_a_worker_exits_before_serving(hub_and_worker):
     worker.announce_ready()  # worker 1 is fine
     threading.Timer(0.2, lambda: setattr(procs[0], "exitcode", 1)).start()
     with pytest.raises(RuntimeError, match="worker 0 exited with code 1"):
-        hub.wait_for_workers(procs, timeout=5)
+        hub.wait_for_workers(procs, timeout=WAIT_S)
 
 
 def test_hub_fails_the_launch_if_a_worker_never_serves(hub_and_worker):
@@ -249,10 +245,10 @@ def test_hub_fails_the_launch_if_a_worker_dies_after_serving(hub_and_worker):
         procs = [_Proc(), _Proc()]
         other.announce_ready()
         worker.announce_ready()
-        assert _wait(lambda: len(hub._ready) == 2)
+        wait_until(lambda: len(hub._ready) == 2, "both workers to announce ready")
         procs[0].exitcode = 1  # announced, then died
         with pytest.raises(RuntimeError, match=r"\[0\] exited after starting"):
-            hub.wait_for_workers(procs, timeout=5)
+            hub.wait_for_workers(procs, timeout=WAIT_S)
     finally:
         other.close()
 
@@ -323,7 +319,7 @@ def test_structured_admission_is_answered_by_the_hub_engine():
         seq = _Seq(fw.worker_seq_id_base(0) + 1)
         seq.stream_callback = got.append
         worker.add_request([seq])
-        assert _wait(lambda: len(got) == 2)
+        wait_until(lambda: len(got) == 2, "both outputs after the replies")
     finally:
         worker.close()
         hub.close()
@@ -372,10 +368,12 @@ def test_hub_close_does_not_wait_for_a_reply_in_flight():
     # and its late reply is dropped instead of touching a closed socket.
     started = threading.Event()
     release = threading.Event()
+    returned = threading.Event()
 
     def prepare(params, kv_transfer, multimodal):
         started.set()
-        release.wait(5)
+        release.wait(WAIT_S)
+        returned.set()
 
     core = _FakeCoreManager()
     hub = fw.FrontendHub(core, num_workers=1, prepare_structured=prepare)
@@ -394,12 +392,13 @@ def test_hub_close_does_not_wait_for_a_reply_in_flight():
     fw._STRUCTURED_TIMEOUT_S, saved = 1.0, fw._STRUCTURED_TIMEOUT_S
     try:
         caller.start()
-        assert started.wait(5)
-        t0 = time.monotonic()
+        assert started.wait(WAIT_S)
         hub.close()
-        assert time.monotonic() - t0 < 2.0
+        # Nothing releases the preflight before this line, so close() came
+        # back with it still running.
+        assert not returned.is_set(), "close() waited for the reply in flight"
         release.set()  # the late reply finds the sockets closed
-        caller.join(5)
+        caller.join(WAIT_S)
         # The caller gave up on its own timeout; no reply ever reached it.
         assert len(outcome) == 1 and isinstance(outcome[0], FuturesTimeout)
         # The drop half: a send after close neither raises nor touches the

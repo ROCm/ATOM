@@ -2,16 +2,19 @@
 # Tests for atom/utils/envs.py — lazy env var evaluation
 
 import logging
+from pathlib import Path
 
 import pytest
 
 # All ATOM_* env vars that could affect default-value tests
 _ATOM_ENV_VARS = [
     "ATOM_ENABLE_OTEL_TRACE",
+    "ATOM_PREFILL_INITIAL_RAMP",
     "ATOM_TRACE_VERSION",
     "ATOM_DP_RANK",
     "ATOM_DP_RANK_LOCAL",
     "ATOM_DP_SIZE",
+    "ATOM_DP_SYNC_INTERVAL",
     "ATOM_DP_MASTER_IP",
     "ATOM_DP_MASTER_PORT",
     "ATOM_DP_BASE_PORT",
@@ -25,10 +28,14 @@ _ATOM_ENV_VARS = [
     "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION",
     "ATOM_ENABLE_GLUON_FUSED_AR",
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST",
+    "ATOM_GDN_FUSED_GATE",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_SILU_MUL_QUANT",
     "ATOM_USE_MODEL_SENSITIVE_RMSNORM",
     "ATOM_TORCH_PROFILER_DIR",
+    "ATOM_ONLINE_QUANT_INFO_DIR",
+    "ATOM_ENGRAM_CACHE_DIR",
+    "ATOM_RTL_TRACE_DIR",
     "ATOM_ENABLE_METRICS_DEVICE_TIMER",
     "ATOM_METRICS_UPDATE_INTERVAL_S",
     "ATOM_SHUTDOWN_TIMEOUT_S",
@@ -68,8 +75,41 @@ def _get_envs():
     return envs
 
 
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (None, 1),
+        ("1", 1),
+        ("16", 16),
+        ("0", 1),
+        ("-5", 1),
+        ("bad", None),
+        ("", None),
+        ("1.5", None),
+        ("99", 99),  # past 16: rejected by every rank together (startup)
+    ],
+)
+def test_dp_sync_interval_env(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("ATOM_DP_SYNC_INTERVAL", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_DP_SYNC_INTERVAL", raw)
+    assert _get_envs().ATOM_DP_SYNC_INTERVAL == expected
+
+
 class TestEnvsDefaults:
     """Test default values when env vars are NOT set."""
+
+    def test_initial_ramp_default(self):
+        assert _get_envs().ATOM_PREFILL_INITIAL_RAMP is False
+
+    @pytest.mark.parametrize(
+        "value,expected",
+        [("1", True), ("true", True), ("TRUE", True), ("0", False), ("false", False)],
+    )
+    def test_initial_ramp_boolean(self, monkeypatch, value, expected):
+        monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", value)
+        assert _get_envs().ATOM_PREFILL_INITIAL_RAMP is expected
 
     def test_dp_rank_default(self):
         assert _get_envs().ATOM_DP_RANK == 0
@@ -110,6 +150,17 @@ class TestEnvsDefaults:
     def test_torch_profiler_dir_default(self):
         assert _get_envs().ATOM_TORCH_PROFILER_DIR is None
 
+    def test_online_quant_info_dir_default(self):
+        assert _get_envs().ATOM_ONLINE_QUANT_INFO_DIR is None
+
+    def test_engram_cache_dir_default(self):
+        assert _get_envs().ATOM_ENGRAM_CACHE_DIR == str(
+            Path.home() / ".cache" / "atom" / "engram"
+        )
+
+    def test_rtl_trace_dir_default(self):
+        assert _get_envs().ATOM_RTL_TRACE_DIR is None
+
     def test_metrics_device_timer_default_disabled(self):
         assert _get_envs().ATOM_ENABLE_METRICS_DEVICE_TIMER is False
 
@@ -148,6 +199,9 @@ class TestEnvsDefaults:
 
     def test_atom_enable_gdn_decode_lossy_fast_default(self):
         assert _get_envs().ATOM_ENABLE_GDN_DECODE_LOSSY_FAST is False
+
+    def test_atom_gdn_fused_gate_default(self):
+        assert _get_envs().ATOM_GDN_FUSED_GATE is True
 
     def test_use_flydsl_gather_kv_b_proj_default(self):
         assert _get_envs().ATOM_USE_FLYDSL_GATHER_KV_B_PROJ is True
@@ -189,6 +243,48 @@ class TestEnvsOverrides:
     def test_torch_profiler_dir_override(self, monkeypatch):
         monkeypatch.setenv("ATOM_TORCH_PROFILER_DIR", "/tmp/prof")
         assert _get_envs().ATOM_TORCH_PROFILER_DIR == "/tmp/prof"
+
+    def test_empty_torch_profiler_dir_reads_as_unset(self, monkeypatch):
+        # `VAR=` is how a launcher clears it inline. Handing "" to Config would
+        # abort startup on os.makedirs("") instead.
+        monkeypatch.setenv("ATOM_TORCH_PROFILER_DIR", "")
+        assert _get_envs().ATOM_TORCH_PROFILER_DIR is None
+
+    def test_online_quant_info_dir_override(self, monkeypatch):
+        monkeypatch.setenv("ATOM_ONLINE_QUANT_INFO_DIR", "/tmp/oq")
+        assert _get_envs().ATOM_ONLINE_QUANT_INFO_DIR == "/tmp/oq"
+
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_online_quant_info_dir_reads_only_its_own_variable(
+        self, monkeypatch, value
+    ):
+        # The knob reports its own variable and nothing else; the fallback to
+        # ATOM_TORCH_PROFILER_DIR lives at the loader's one call site
+        # (tests/test_online_quant_info_dir.py pins the effective directory).
+        if value is not None:
+            monkeypatch.setenv("ATOM_ONLINE_QUANT_INFO_DIR", value)
+        monkeypatch.setenv("ATOM_TORCH_PROFILER_DIR", "/tmp/prof")
+        assert _get_envs().ATOM_ONLINE_QUANT_INFO_DIR is None
+
+    def test_engram_cache_dir_override(self, monkeypatch):
+        monkeypatch.setenv("ATOM_ENGRAM_CACHE_DIR", "/tmp/engram")
+        assert _get_envs().ATOM_ENGRAM_CACHE_DIR == "/tmp/engram"
+
+    def test_empty_engram_cache_dir_reads_as_its_default(self, monkeypatch):
+        # Path("") is the working directory, so an empty value would otherwise
+        # drop the compressed-vocab cache beside wherever the server started.
+        monkeypatch.setenv("ATOM_ENGRAM_CACHE_DIR", "")
+        assert _get_envs().ATOM_ENGRAM_CACHE_DIR == str(
+            Path.home() / ".cache" / "atom" / "engram"
+        )
+
+    def test_rtl_trace_dir_override(self, monkeypatch):
+        monkeypatch.setenv("ATOM_RTL_TRACE_DIR", "/tmp/rtl")
+        assert _get_envs().ATOM_RTL_TRACE_DIR == "/tmp/rtl"
+
+    def test_empty_rtl_trace_dir_reads_as_unset(self, monkeypatch):
+        monkeypatch.setenv("ATOM_RTL_TRACE_DIR", "")
+        assert _get_envs().ATOM_RTL_TRACE_DIR is None
 
     def test_profiler_more_enabled(self, monkeypatch):
         monkeypatch.setenv("ATOM_PROFILER_MORE", "1")
@@ -288,11 +384,39 @@ class TestEnvsOverrides:
         monkeypatch.setenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "1")
         assert _get_envs().ATOM_ENABLE_GDN_DECODE_LOSSY_FAST is True
 
+    def test_atom_gdn_fused_gate_disabled(self, monkeypatch):
+        monkeypatch.setenv("ATOM_GDN_FUSED_GATE", "0")
+        assert _get_envs().ATOM_GDN_FUSED_GATE is False
+
     def test_use_flydsl_gather_kv_b_proj_disabled(self, monkeypatch):
         # The interesting lever now that the default is on: "1" would pass even
         # against a hard-coded True, so assert the opt-out instead.
         monkeypatch.setenv("ATOM_USE_FLYDSL_GATHER_KV_B_PROJ", "0")
         assert _get_envs().ATOM_USE_FLYDSL_GATHER_KV_B_PROJ is False
+
+    def test_offload_load_event_wait_default_enabled(self, monkeypatch):
+        monkeypatch.delenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", raising=False)
+        assert _get_envs().ATOM_OFFLOAD_LOAD_EVENT_WAIT is True
+
+    @pytest.mark.parametrize("value", ["0", "off", ""])
+    def test_offload_load_event_wait_opt_out(self, monkeypatch, value):
+        monkeypatch.setenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", value)
+        assert _get_envs().ATOM_OFFLOAD_LOAD_EVENT_WAIT is False
+
+    def test_offload_load_wait_hold_default_enabled(self, monkeypatch):
+        monkeypatch.delenv("ATOM_OFFLOAD_LOAD_WAIT_HOLD", raising=False)
+        assert _get_envs().ATOM_OFFLOAD_LOAD_WAIT_HOLD is True
+
+    @pytest.mark.parametrize("value", ["0", "off", ""])
+    def test_offload_load_wait_hold_opt_out(self, monkeypatch, value):
+        monkeypatch.setenv("ATOM_OFFLOAD_LOAD_WAIT_HOLD", value)
+        assert _get_envs().ATOM_OFFLOAD_LOAD_WAIT_HOLD is False
+
+    def test_offload_midforward_load_default_off(self, monkeypatch):
+        monkeypatch.delenv("ATOM_OFFLOAD_MIDFORWARD_LOAD", raising=False)
+        assert _get_envs().ATOM_OFFLOAD_MIDFORWARD_LOAD is False
+        monkeypatch.setenv("ATOM_OFFLOAD_MIDFORWARD_LOAD", "1")
+        assert _get_envs().ATOM_OFFLOAD_MIDFORWARD_LOAD is True
 
     def test_use_flydsl_gather_kv_b_proj_only_one_enables(self, monkeypatch):
         monkeypatch.setenv("ATOM_USE_FLYDSL_GATHER_KV_B_PROJ", "true")
@@ -348,7 +472,7 @@ def test_offload_env_vars_are_documented():
     offload = [
         name
         for name in envs.environment_variables
-        if name.startswith(("OFFLOAD_", "LMCACHE_"))
+        if name.startswith(("OFFLOAD_", "LMCACHE_", "ATOM_OFFLOAD_", "ATOM_STORE_"))
     ]
     assert offload
     assert [name for name in offload if f"**{name}**" not in doc] == []
@@ -362,6 +486,7 @@ def test_offload_env_vars_are_documented():
         ("OFFLOAD_COPY_WORKERS", 1),
         ("OFFLOAD_LOAD_WORKERS", 1),
         ("OFFLOAD_MIN_SAVE_TOKENS", 8192),
+        ("OFFLOAD_MAX_FAILED_SAVE_RETRIES", 3),
     ],
 )
 def test_empty_offload_knob_reads_as_its_default(monkeypatch, name, default):

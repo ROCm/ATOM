@@ -1,6 +1,7 @@
 """SGLang-ATOM Flash MTP wiring: draft rewrite, HC flatten, QSA pool mapping."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -20,8 +21,6 @@ from atom.plugin.sglang.patches.qwen4_exp_recognition_patch import (
     rewrite_qwen4_exp_draft_hf_config,
 )
 from atom.plugin.sglang.patches.qwen4_exp_rocm_patch import (
-    _hip_topk1_tree_builder,
-    _hip_verify_tree_greedy,
     bf16_config_avoiding_gfx950_hipblaslt,
     note_qwen4_exp_from_identity,
 )
@@ -258,6 +257,27 @@ def test_bind_qsa_caches_uses_explicit_layer_mapping(model_type, pool_layer):
     assert model._atom_qwen4_exp_qsa_bound is True
 
 
+def test_qsa_side_caches_include_kv_padding_page():
+    layer = _QsaLayer(layer_num=48)
+    model = SimpleNamespace(
+        modules=lambda: [layer], parameters=lambda: iter([torch.zeros(1)])
+    )
+    pool = _Pool(layers=1)
+    pool._bufs[0] = (torch.zeros(128, 2, 4), torch.zeros(128, 2, 4))
+    fb = SimpleNamespace(token_to_kv_pool=pool, page_size=64)
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="qwen4_exp_mtp", indexer_compress_ratio=4, indexer_head_dim=8
+        )
+    )
+    bind_qsa_caches(model, fb, config)
+    k, v, raw, compressed = layer.bound
+    assert k.shape[0] == v.shape[0] == raw.shape[0] == compressed.shape[0] == 2
+    # The last physical page remains addressable despite pool.size == 64.
+    raw[1].fill_(7)
+    assert raw[1].min() == 7
+
+
 def test_target_qsa_missing_layer_does_not_fall_back_to_zero():
     layer = _QsaLayer(layer_num=48)
     model = SimpleNamespace(
@@ -342,17 +362,17 @@ def test_draft_rewrite_rejects_unsupported_native_layout(layers, types):
     assert hf.num_hidden_layers == 48
 
 
-def test_qwen4_exp_identity_arms_hip_divert_without_is_qwen_qsa():
+def test_qwen4_exp_identity_arms_flash_workarounds_without_is_qwen_qsa():
     """#2427 returns before the is_qwen_qsa hook, so prepare_model arms this."""
-    rocm_patch._qwen4_exp_hip = False
+    rocm_patch._qwen4_exp_loaded = False
     note_qwen4_exp_from_identity("DeepseekV4ForCausalLM", "deepseek_v4")
-    assert rocm_patch._qwen4_exp_hip is False
+    assert rocm_patch._qwen4_exp_loaded is False
     note_qwen4_exp_from_identity("Qwen4ExpForConditionalGeneration")
-    assert rocm_patch._qwen4_exp_hip is True
-    rocm_patch._qwen4_exp_hip = False
+    assert rocm_patch._qwen4_exp_loaded is True
+    rocm_patch._qwen4_exp_loaded = False
     note_qwen4_exp_from_identity("", "qwen4_exp")
-    assert rocm_patch._qwen4_exp_hip is True
-    rocm_patch._qwen4_exp_hip = False
+    assert rocm_patch._qwen4_exp_loaded is True
+    rocm_patch._qwen4_exp_loaded = False
 
 
 def test_qwen4_gfx950_bf16_hipblaslt_falls_back_to_torch():
@@ -373,79 +393,52 @@ def test_qwen4_gfx950_bf16_hipblaslt_falls_back_to_torch():
     )
 
 
-def test_hip_topk1_tree_build_uses_triton_only_for_qwen4_exp():
-    calls = []
+def test_qwen4_gfx950_bf16_bypass_reads_the_gpu_arch_once(monkeypatch):
+    """The installed config hook runs on every BF16 GEMM. It queries the device
+    properties once per process and still rewrites each hipBLASLt row."""
+    arch = {"name": "gfx950:sramecc+:xnack-"}
+    queries = []
 
-    def original(*args, **kwargs):
-        calls.append(("kernel", args[8], int(args[11])))
+    def device_properties(index):
+        queries.append(index)
+        return SimpleNamespace(gcnArchName=arch["name"])
 
-    def triton_impl(*args, **kwargs):
-        topk = kwargs["topk"] if "topk" in kwargs else args[8]
-        calls.append(("triton", topk))
-
-    wrapped = _hip_topk1_tree_builder(original, triton_impl, bitpack_mode=2)
-    args = (None,) * 8
-    previous = rocm_patch._qwen4_exp_hip
+    tuned = {"libtype": "hipblaslt", "solidx": 21738, "kernelName": ""}
+    tuned_gemm = SimpleNamespace(get_GEMM_A16W16_config=lambda **kwargs: tuned)
+    fake_aiter = ModuleType("aiter")
+    fake_aiter.tuned_gemm = tuned_gemm
+    monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
+    monkeypatch.setattr(torch.version, "hip", "7.2", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", device_properties)
+    monkeypatch.setattr(rocm_patch, "_qwen4_exp_loaded", True)
+    rocm_patch._live_gfx.cache_clear()
     try:
-        rocm_patch._qwen4_exp_hip = False
-        wrapped(*args, 1, 2, 3, 0)
-        rocm_patch._qwen4_exp_hip = True
-        wrapped(*args, 1, 2, 3, 0)
-        wrapped(*args, topk=1, tree_mask_mode=1)
-        wrapped(*args, 4, 3, 8, 0)
-        wrapped(*args, 1, 2, 3, 2)
+        rocm_patch._install_gfx950_bf16_hipblaslt_bypass()
+        lookup = tuned_gemm.get_GEMM_A16W16_config
+        for _ in range(5):
+            assert lookup(M=1056, N=324, K=10240) == {
+                "libtype": "torch",
+                "solidx": 0,
+                "kernelName": "",
+            }
+        assert queries == [0]
+        assert tuned["libtype"] == "hipblaslt"
+
+        # Other models keep their hipBLASLt rows; no further device query.
+        monkeypatch.setattr(rocm_patch, "_qwen4_exp_loaded", False)
+        assert lookup(M=1056, N=324, K=10240) is tuned
+        assert queries == [0]
+
+        # A gfx942 process (fresh cache) keeps the row.
+        monkeypatch.setattr(rocm_patch, "_qwen4_exp_loaded", True)
+        arch["name"] = "gfx942:sramecc+:xnack-"
+        rocm_patch._live_gfx.cache_clear()
+        assert lookup(M=1056, N=324, K=10240) is tuned
+        assert lookup(M=2112, N=513, K=2560) is tuned
+        assert queries == [0, 0]
     finally:
-        rocm_patch._qwen4_exp_hip = previous
-    assert calls == [
-        ("kernel", 1, 0),
-        ("triton", 1),
-        ("triton", 1),
-        ("kernel", 4, 0),
-        ("kernel", 1, 2),
-    ]
-
-
-def test_hip_verify_tree_greedy_uses_triton_only_for_qwen4_exp():
-    seen = {}
-    original_calls = []
-
-    def original(*args, **kwargs):
-        original_calls.append(kwargs.get("topk", args[8] if len(args) > 8 else None))
-        return args[0], args[1], args[2]
-
-    def triton_impl(**kwargs):
-        seen.update(kwargs)
-        kwargs["predicts"][:] = 7
-
-    wrapped = _hip_verify_tree_greedy(original, triton_impl)
-    predicts = torch.zeros(3, dtype=torch.int32)
-    accept_index = torch.full((1, 3), -1, dtype=torch.int32)
-    accept_num = torch.empty(1, dtype=torch.int32)
-    tensors = (
-        predicts,
-        accept_index,
-        accept_num,
-        torch.zeros(1, 3, dtype=torch.long),
-        torch.zeros(1, 3, dtype=torch.long),
-        torch.zeros(1, 3, dtype=torch.long),
-        torch.zeros(1, 3, dtype=torch.long),
-        torch.zeros(1, 3, dtype=torch.long),
-    )
-    previous = rocm_patch._qwen4_exp_hip
-    try:
-        rocm_patch._qwen4_exp_hip = False
-        stayed = wrapped(*tensors, topk=1)
-        rocm_patch._qwen4_exp_hip = True
-        out = wrapped(*tensors, topk=1)
-    finally:
-        rocm_patch._qwen4_exp_hip = previous
-    assert original_calls == [1]
-    assert stayed[0] is predicts
-    assert seen["predicts"] is predicts
-    assert seen["retrieve_index"].shape == (1, 3)
-    assert out[0][0].item() == 7
-    assert out[1] is accept_index
-    assert out[2] is accept_num
+        rocm_patch._live_gfx.cache_clear()
 
 
 def test_stacked_loader_sees_only_the_routed_ep_range():

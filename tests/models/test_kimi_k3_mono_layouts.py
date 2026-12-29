@@ -1,48 +1,29 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""``atom.models.kimi_k3.mono.layouts`` against the AITER functions it inverts.
+# Copyright (c) 2026 ATOM Project Contributors
+"""``atom.models.kimi_k3.mono.layouts`` and the K3 mono weight bind.
 
-A round trip is the whole claim: these two inverses exist so the K3 mono bind
-can dequantize the latent MoE projections ATOM stores shuffled, and an inverse
-that is subtly wrong produces a weight that is uncorrelated noise rather than an
-error. AITER is imported inside the test so the module still collects where it
-is absent.
+The inverses exist so the K3 mono bind can dequantize the latent MoE
+projections ATOM stores shuffled; their round trips against the AITER
+functions they invert are in
+tests/compile_only/models/test_kimi_k3_mono_layouts.py.
+Here: their refusals, and the bind's handling of unshuffled and BF16 planes.
 """
 
 import types
 
 import pytest
 import torch
+from kimi_k3_mono_mxfp4_planes import (
+    GATE_COLS,
+    GATE_ROWS,
+    dequant_reference,
+    mxfp4_module,
+)
 
 from atom.models.kimi_k3.mono.config import EXPERTS, HEAD_DIM, HIDDEN, LATENT, Dims
 from atom.models.kimi_k3.mono.layouts import unshuffle_scale, unshuffle_weight
 from atom.mono.runtime.consensus import MonoUnsupported
-
-# (rows, packed columns) of the planes K3's bind actually undoes, and two small
-# shapes that exercise the tiling on its own
-WEIGHT_SHAPES = [(32, 64), (16, 32), (896, 1792), (3584, 3584)]
-# (rows, E8M0 groups): the latent up- and down-projections, then a padded one
-SCALE_SHAPES = [(896, 112), (3584, 224), (64, 12), (32, 8)]
-
-
-@pytest.mark.parametrize(("rows", "cols"), WEIGHT_SHAPES)
-def test_unshuffle_weight_round_trips(rows, cols):
-    shuffle = pytest.importorskip("aiter.ops.shuffle")
-    w = torch.randint(0, 256, (rows, cols), dtype=torch.uint8)
-    shuffled = shuffle.shuffle_weight(w, layout=(16, 16))
-    assert not torch.equal(shuffled.view(torch.uint8), w), "shuffle was a no-op"
-    back = unshuffle_weight(shuffled.view(torch.uint8))
-    assert torch.equal(back, w)
-
-
-@pytest.mark.parametrize(("rows", "groups"), SCALE_SHAPES)
-def test_unshuffle_scale_round_trips(rows, groups):
-    fp4_utils = pytest.importorskip("aiter.utility.fp4_utils")
-    s = torch.randint(0, 256, (rows, groups), dtype=torch.uint8)
-    shuffled = fp4_utils.e8m0_shuffle(s)
-    back = unshuffle_scale(shuffled, rows, groups)
-    assert back.shape == (rows, groups)
-    assert torch.equal(back, s)
 
 
 def test_unshuffle_weight_refuses_an_untiled_shape():
@@ -53,33 +34,6 @@ def test_unshuffle_weight_refuses_an_untiled_shape():
 def test_unshuffle_scale_refuses_a_wrong_sized_plane():
     with pytest.raises(ValueError, match="bytes"):
         unshuffle_scale(torch.zeros(32 * 7, dtype=torch.uint8), 32, 8)
-
-
-# A tile-aligned plane: 256 rows and 8 groups are exactly what `unshuffle_scale`
-# pads up to, so inverse-permuting one that was never permuted raises nothing.
-# That is why the un-gated un-shuffle was silent on the routed-expert planes.
-GATE_ROWS, GATE_COLS = 256, 256
-
-
-def _mxfp4_module(packed: torch.Tensor, scale: torch.Tensor, *, shuffled: bool):
-    """A stand-in for a loaded latent-MoE projection: a ``weight`` Parameter
-    carrying ``is_shuffled`` and the ``weight_scale`` beside it."""
-    weight = torch.nn.Parameter(packed, requires_grad=False)
-    weight.is_shuffled = shuffled
-    return types.SimpleNamespace(
-        weight=weight, weight_scale=torch.nn.Parameter(scale, requires_grad=False)
-    )
-
-
-def _reference(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    from atom.model_ops.quant_v4 import dequant_fp4_e2m1
-
-    return dequant_fp4_e2m1(
-        packed.view(torch.int8),
-        scale.view(torch.float8_e8m0fnu),
-        32,
-        torch.bfloat16,
-    )
 
 
 def test_unshuffled_scale_is_not_inverse_permuted():
@@ -97,34 +51,13 @@ def test_unshuffled_scale_is_not_inverse_permuted():
     scale = torch.randint(120, 136, (GATE_ROWS, groups), dtype=torch.uint8)
 
     got = _mxfp4_to_bf16(
-        _mxfp4_module(packed, scale, shuffled=False), "w_up", (GATE_ROWS, GATE_COLS)
+        mxfp4_module(packed, scale, shuffled=False), "w_up", (GATE_ROWS, GATE_COLS)
     )
-    assert torch.equal(got, _reference(packed, scale))
+    assert torch.equal(got, dequant_reference(packed, scale))
     # the permuted reading really is a different answer, not an equal one
     assert not torch.equal(
-        got, _reference(packed, unshuffle_scale(scale, GATE_ROWS, groups))
+        got, dequant_reference(packed, unshuffle_scale(scale, GATE_ROWS, groups))
     )
-
-
-def test_shuffled_scale_is_still_inverse_permuted():
-    """The gate must not cost the default path: a preshuffled weight still has
-    both layouts undone."""
-    shuffle = pytest.importorskip("aiter.ops.shuffle")
-    fp4_utils = pytest.importorskip("aiter.utility.fp4_utils")
-    from atom.models.kimi_k3.mono.weights import _mxfp4_to_bf16
-
-    torch.manual_seed(0)
-    groups = GATE_COLS // 32
-    packed = torch.randint(0, 256, (GATE_ROWS, GATE_COLS // 2), dtype=torch.uint8)
-    scale = torch.randint(120, 136, (GATE_ROWS, groups), dtype=torch.uint8)
-
-    module = _mxfp4_module(
-        shuffle.shuffle_weight(packed, layout=(16, 16)).view(torch.uint8),
-        fp4_utils.e8m0_shuffle(scale),
-        shuffled=True,
-    )
-    got = _mxfp4_to_bf16(module, "w_up", (GATE_ROWS, GATE_COLS))
-    assert torch.equal(got, _reference(packed, scale))
 
 
 def _bf16(*shape):
@@ -136,7 +69,7 @@ def _norm(n):
 
 
 def _lin(*shape):
-    return types.SimpleNamespace(weight=_bf16(*shape))
+    return types.SimpleNamespace(weight=_bf16(*shape), bias=None)
 
 
 def _moe_layer(dims, plane):

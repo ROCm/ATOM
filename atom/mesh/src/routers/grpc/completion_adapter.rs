@@ -22,7 +22,7 @@ use crate::{
         generate::{GenerateFinishReason, GenerateRequest, GenerateResponse},
         sampling_params::SamplingParams,
     },
-    routers::comm::error,
+    routers::{comm::error, prepare::capabilities::Capabilities},
 };
 
 /// Build a synthetic SGLang `GenerateRequest` from an OpenAI `CompletionRequest`.
@@ -114,6 +114,23 @@ pub(crate) fn completion_to_generate(c: &CompletionRequest) -> Result<GenerateRe
         return_bytes: false,
         return_entropy: false,
         rid: None,
+    })
+}
+
+/// `completion_to_generate` for workers taking `caps`: where they serve no completion
+/// logprobs (ATOM's HTTP /v1/completions answers them null), the generate asks for none.
+pub(crate) fn completion_to_generate_for(
+    c: &CompletionRequest,
+    caps: &Capabilities,
+) -> Result<GenerateRequest, String> {
+    let generate = completion_to_generate(c)?;
+    if caps.completion_logprobs {
+        return Ok(generate);
+    }
+    Ok(GenerateRequest {
+        return_logprob: Some(false),
+        top_logprobs_num: None,
+        ..generate
     })
 }
 

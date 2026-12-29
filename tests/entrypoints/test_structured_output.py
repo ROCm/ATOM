@@ -23,6 +23,16 @@ from atom.structured_output.validation import (
 pytest.importorskip("jsonschema")
 
 
+@pytest.fixture(autouse=True)
+def _structured_output_installed(monkeypatch):
+    """These cases stub the engine and the grammar backend: they describe a
+    deployment with the backend available, whatever this environment installed.
+    Its absence is covered in test_structured_output_availability.py."""
+    from atom import structured_output
+
+    monkeypatch.setattr(structured_output, "available", lambda: True)
+
+
 @pytest.mark.parametrize(
     "name", ["$ref", "$dynamicRef", "const", "enum", "default", "examples"]
 )
@@ -395,6 +405,17 @@ def test_strict_tool_schemas_keep_only_strict_functions():
         },
     ]
     assert strict_tool_schemas(tools) == {"weather": STRICT}
+    # A name a message declares again keeps its top-level schema, the one
+    # every prompt shows.
+    redeclared = {**STRICT, "properties": {"zip": {"type": "string"}}}
+    again = {
+        "type": "function",
+        "function": {
+            **_function()["function"],
+            "parameters": {**redeclared, "required": ["zip"]},
+        },
+    }
+    assert strict_tool_schemas([*tools, again]) == {"weather": STRICT}
 
 
 @pytest.mark.parametrize(

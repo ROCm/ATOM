@@ -10,7 +10,8 @@ use super::traits::{PolicySource, WorkerSource};
 use super::types::RequestDescriptor;
 use crate::core::{BasicWorkerBuilder, ConnectionMode, HashRing, RuntimeType, Worker, WorkerType};
 use crate::policies::{
-    LoadBalancingPolicy, RoundRobinPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
+    LoadBalancingPolicy, RoundRobinPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
+    NO_HEALTHY_WORKERS,
 };
 
 #[derive(Debug, Clone)]
@@ -97,6 +98,7 @@ pub struct MockPolicySource {
     pub regular_per_model: HashMap<String, Arc<dyn LoadBalancingPolicy>>,
     pub prefill: Arc<dyn LoadBalancingPolicy>,
     pub decode: Arc<dyn LoadBalancingPolicy>,
+    pub encode: Arc<dyn LoadBalancingPolicy>,
 }
 
 impl Default for MockPolicySource {
@@ -106,7 +108,8 @@ impl Default for MockPolicySource {
             regular: rr.clone(),
             regular_per_model: HashMap::new(),
             prefill: rr.clone(),
-            decode: rr,
+            decode: rr.clone(),
+            encode: rr,
         }
     }
 }
@@ -153,6 +156,9 @@ impl PolicySource for MockPolicySource {
     }
     fn decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         self.decode.clone()
+    }
+    fn encode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
+        self.encode.clone()
     }
 }
 
@@ -216,7 +222,7 @@ impl LoadBalancingPolicy for RecordingPolicy {
         self.inner.on_request_complete(worker_url, success);
     }
 
-    fn update_loads(&self, loads: &HashMap<String, isize>) {
+    fn update_loads(&self, loads: &SampledLoads) {
         self.inner.update_loads(loads);
     }
 
@@ -405,12 +411,10 @@ pub fn make_descriptor<'a>(
 ) -> RequestDescriptor<'a> {
     RequestDescriptor {
         model_id,
-        protocol: None,
         text,
         tokens,
         headers,
-        stream: false,
-        carries_media: false,
+        ..Default::default()
     }
 }
 
@@ -473,6 +477,7 @@ mod fixture_smoke_tests {
             request_text: Some("hi"),
             tokens: Some(&[1, 2, 3]),
             headers: Some(&hm),
+            session_counts: None,
             hash_ring: None,
             carries_media: false,
         };
@@ -516,8 +521,9 @@ mod fixture_smoke_tests {
                 assert!(success);
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
-            fn update_loads(&self, loads: &HashMap<String, isize>) {
-                assert_eq!(loads["worker"], 2);
+            fn update_loads(&self, loads: &SampledLoads) {
+                assert_eq!(loads.loads["worker"], 2);
+                assert_eq!(loads.request_unit, Some(1000));
                 self.0.fetch_add(2, Ordering::SeqCst);
             }
             fn reset(&self) {
@@ -532,7 +538,10 @@ mod fixture_smoke_tests {
         assert!(wrapped.needs_tokens());
         assert!(wrapped.needs_request_text());
         wrapped.on_request_complete("worker", true);
-        wrapped.update_loads(&HashMap::from([("worker".into(), 2)]));
+        wrapped.update_loads(&SampledLoads::new(
+            HashMap::from([("worker".into(), 2)]),
+            Some(1000),
+        ));
         wrapped.reset();
         assert_eq!(delegate.0.load(Ordering::SeqCst), 7);
     }

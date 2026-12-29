@@ -84,6 +84,10 @@ impl PolicySource for PolicyRegistryAdapter {
     fn decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         self.registry.get_decode_policy()
     }
+
+    fn encode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
+        self.registry.get_encode_policy()
+    }
 }
 
 #[cfg(test)]

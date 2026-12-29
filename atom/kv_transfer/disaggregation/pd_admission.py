@@ -7,8 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-import numpy as np
-
+from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.capabilities import pcp_group_size_of
 
 logger = logging.getLogger("atom")
@@ -55,58 +54,6 @@ class ReceivePlan:
     num_blocks: int
 
 
-class DecodeGrowthReserve:
-    """Free KV a P/D receive leaves for the held requests to grow by. The
-    controller applies it in `check`; without the controller the scheduler does."""
-
-    def __init__(self, block_manager, *, tokens, first_decode_tokens):
-        self._block_manager = block_manager
-        # Decode tokens kept free for each admitted request to grow by, and
-        # the fewest any request is given: what a first decode takes.
-        self.tokens = tokens
-        self.first_decode_tokens = first_decode_tokens
-
-    def leaves_room(self, seq, probe, held_blocks: int) -> bool:
-        """Whether `seq` may take its prompt's blocks and leave itself and the held
-        rows (`held_blocks`: `held_need`) room to grow. An idle D is exempt."""
-        block_manager = self._block_manager
-        # What this request takes off the free list now: the prompt's share
-        # of the allocator's demand, where a hit on a cached-but-free block
-        # counts and one on a block another request holds does not. A P/D
-        # receive takes the demand's draft lookahead only at its first
-        # decode, which the reserve below covers.
-        demand = probe.num_new_blocks - block_manager.draft_lookahead_blocks(len(seq))
-        own = self.need(seq, block_manager.num_pool_blocks(len(seq)))
-        # The hit's checkpoint is pinned by `allocate`, so it cannot fund either.
-        return block_manager._has_page_units(
-            demand + own + held_blocks, probe.protected_hash
-        )
-
-    def need(self, seq, num_blocks=None) -> int:
-        """Blocks `seq` (holding `num_blocks`, else its block table) needs to grow."""
-        if num_blocks is None:
-            num_blocks = len(seq.block_table)
-        return self._need([seq], [num_blocks])
-
-    def held_need(self, rows) -> int:
-        """`need` summed over the held `rows`, in one pool pass."""
-        return self._need(rows, [len(s.block_table) for s in rows])
-
-    def _need(self, rows, held) -> int:
-        # At least a first decode, at most what is left to generate.
-        lengths = np.fromiter((len(s) for s in rows), np.int64, len(rows))
-        left = np.fromiter(
-            (s.max_tokens - s.num_completion_tokens for s in rows), np.int64, len(rows)
-        )
-        tokens = np.maximum(
-            np.minimum(self.tokens, np.maximum(left, 0)), self.first_decode_tokens
-        )
-        need = self._block_manager.num_pool_blocks_many(lengths + tokens) - np.asarray(
-            held, np.int64
-        )
-        return int(np.maximum(need, 0).sum())
-
-
 class PdAdmissionController:
     """Credits never free KV or decide whether a remote writer is safe."""
 
@@ -131,8 +78,13 @@ class PdAdmissionController:
             or pcp_group_size_of(config) != 1
         ):
             raise ValueError("pd_admission requires D PP=1, DCP=1, PCP=1 and SP=1")
-        # Credits are counted in pages, so the paged KV must be the only pool.
-        entry_bytes = list(config.pool_entry_bytes.values())
+        # Credits are counted in pages, so the paged KV must be the only paged
+        # pool. A per-request state class is a slot `can_allocate` admits.
+        entry_bytes = [
+            size
+            for name, size in config.pool_entry_bytes.items()
+            if not config.pool_entries_per_req.get(name)
+        ]
         if len(entry_bytes) != 1 or entry_bytes[0] <= 0:
             raise ValueError("pd_admission requires a single paged KV pool layout")
         block_bytes = entry_bytes[0]
@@ -143,8 +95,7 @@ class PdAdmissionController:
         byte_limit = _positive_int(
             "max_pending_kv_bytes", options.get("max_pending_kv_bytes")
         )
-        # The byte budget is opt-in (0.15 only when no limit is set); the decode
-        # reserve is always on, `num_reserved_decode_tokens` only raises it.
+        # Each limit is opt-in; the 0.15 byte budget applies only when none is set.
         fraction = _fraction(
             "max_pending_kv_fraction",
             options.get("max_pending_kv_fraction", None if limits else 0.15),
@@ -187,13 +138,10 @@ class PdAdmissionController:
         # allocator's destination table; neither is the scheduler's to know.
         self._connector = connector
         self._block_manager = block_manager
-        # The configured growth per request; unset, the reserve keeps what a
-        # first decode takes.
-        self.reserve = DecodeGrowthReserve(
-            block_manager,
-            tokens=reserve_tokens or first_decode_tokens,
-            first_decode_tokens=first_decode_tokens,
-        )
+        # Decode tokens kept free for each admitted request to grow by, and
+        # the fewest any request is given: what a first decode takes.
+        self.reserve_tokens = reserve_tokens
+        self.first_decode_tokens = first_decode_tokens
         self.pending: dict[str, PendingReceive] = {}
         self._block_refs: dict[int, int] = {}
         # Requests deferred, once per admission wait and limit, for the metrics
@@ -205,7 +153,7 @@ class PdAdmissionController:
             "reserved_decode_tokens=%s per request, block_bytes=%d; credits held "
             "until first forward",
             max_bytes,
-            self.reserve.tokens,
+            reserve_tokens,
             block_bytes,
         )
 
@@ -226,16 +174,13 @@ class PdAdmissionController:
                 states["receiving"] += 1
         return states
 
-    def check(
-        self, seq, probe, *, held, held_blocks
-    ) -> tuple[bool, ReceivePlan | None]:
+    def check(self, seq, probe, *, running) -> tuple[bool, ReceivePlan | None]:
         """Whether `seq` may allocate now, and the range a later `commit` charges.
 
         Takes no credit and publishes no receive; it only records a deferral.
         A caller that does not reach `commit` (allocation or detach declined)
         just drops the result. The plan is `None` when this is not a PD
-        receive. `held` is what the scheduler holds for decode on this D rank:
-        its running requests and parked loads; `held_blocks` their growth.
+        receive. `running` is the scheduler's running requests on this D rank.
         """
         num_blocks = self._block_manager.num_pool_blocks(len(seq))
         offset = self._connector.pd_receive_block_offset(
@@ -250,11 +195,27 @@ class PdAdmissionController:
         # With no pending receive, one request may pass the byte budget, so a
         # prompt larger than it is not starved.
         if self.pending and self.max_bytes is not None:
-            receive_blocks = num_blocks - offset - self._charged_hits(probe, offset)
+            # Every block from `offset` on is the receive's own: admission
+            # lowered the hit to it (`Scheduler._lower_hbm_hit_for_receive`),
+            # so no credit already held covers one.
+            receive_blocks = num_blocks - offset
             if self.pending_bytes + receive_blocks * self.block_bytes > self.max_bytes:
                 hit.append("bytes")
-        if not self.leaves_decode_room(seq, probe, held=held, held_blocks=held_blocks):
-            hit.append("free_kv")
+        # The reserve is growth room for every admitted request, including
+        # those past their first batch and so no longer pending. Only an idle D
+        # admits below it, so a request that alone exceeds it is not starved.
+        if (self.pending or running) and self.reserve_tokens is not None:
+            # What this request takes off the free list now: the prompt's share
+            # of the allocator's demand, where a hit on a cached-but-free block
+            # counts and one on a block another request holds does not. A P/D
+            # receive takes the demand's draft lookahead only at its first
+            # decode, which the reserve below covers.
+            demand = probe.num_new_blocks - self._block_manager.draft_lookahead_blocks(
+                len(seq)
+            )
+            reserve = self._growth_reserve(seq, num_blocks, running)
+            if self._block_manager.kv.num_free - demand < reserve:
+                hit.append("free_kv")
         if not hit:
             return True, plan
         # One deferral per admission wait and limit, however many passes it
@@ -269,33 +230,41 @@ class PdAdmissionController:
                 self.deferred[reason] += 1
         return False, plan
 
-    def leaves_decode_room(self, seq, probe, *, held, held_blocks) -> bool:
-        """The reserve half of `check`, recording nothing. Only an idle D admits
-        below it, so a request that alone exceeds it is not starved. `held`
-        already lists the pending receives, as parked loads."""
-        if not (self.pending or held):
-            return True
-        return self.reserve.leaves_room(seq, probe, held_blocks)
+    def _growth_reserve(self, seq, num_blocks, running) -> int:
+        """Blocks `seq` and every admitted request need to grow by the reserve.
 
-    def _charged_hits(self, probe, offset: int) -> int:
-        """Prefix hits inside the receive range that pending credits already hold.
-
-        Only a full transfer (offset 0) over a local hit writes into hit
-        blocks; fresh and cached-but-free blocks hold no credit.
+        An admitted request is pending or running, counted once: a ready one
+        can already be RUNNING. A cancelled receive drains without decoding. A
+        request parked for an offload tier or replay load is neither: it holds
+        its blocks but counts only once it runs.
         """
-        lookup = self._block_manager.kv.lookup
-        return sum(
-            lookup(h) in self._block_refs
-            for h in probe.block_hashes[offset : probe.num_cached_blocks]
-        )
+        growing = {s.id: s for s in running}
+        for entry in self.pending.values():
+            if not entry.cancelled:
+                growing.setdefault(entry.sequence.id, entry.sequence)
+        # `seq` will hold just its prompt's `num_blocks`; `check` left its
+        # draft lookahead to this reserve.
+        reserve = self._growth_blocks(seq, num_blocks)
+        for admitted in growing.values():
+            reserve += self._growth_blocks(admitted, len(admitted.block_table))
+        return reserve
+
+    def _growth_blocks(self, seq, held: int) -> int:
+        # Past the blocks `seq` holds, which can lead its length by a draft
+        # lookahead already allocated or trail it by the block this step's
+        # decode has yet to take. No more than it may still generate, but no
+        # less than a first decode takes whatever is left.
+        left = max(0, seq.max_tokens - seq.num_completion_tokens)
+        tokens = max(min(self.reserve_tokens, left), self.first_decode_tokens)
+        return max(0, self._block_manager.num_pool_blocks(len(seq) + tokens) - held)
 
     def commit(self, seq, plan: ReceivePlan) -> None:
         """Charge the range `check` approved, before the receive is published.
 
-        That range is exact only while `allocate` keeps the probe's hit and
-        block count. It does for the layouts `from_config` accepts; supporting
-        per-request state (a joint boundary, a disowned prefix) has to
-        re-measure the receive from `seq.block_table` here.
+        That range is exact while `allocate` keeps the probe's hit and block
+        count, which it does: a receive's hit is KV-only, so no per-request
+        state gate moves it (`KVConnectorSchedulerBase.supplies_state`), and
+        admission already lowered it to the prefix the receive keeps.
         """
         key = str(seq.id)
         if key in self.pending:
@@ -346,3 +315,32 @@ class PdAdmissionController:
                 self._block_refs[block] = refs
             else:
                 del self._block_refs[block]
+
+
+def receives_remote_prefill(seq) -> bool:
+    """A P/D decode request whose prompt was prefilled remotely: it carries
+    the P/D `do_remote_prefill` key (cleared, not removed, once its receive is
+    queued). A request without it (a local prefill fallback) is not one.
+    Admitting one allocates and parks, and a landed one goes to its first
+    decode: neither runs a prefill forward (a P/D consumer's
+    `runs_no_prefill`)."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    params = seq.kv_transfer_params or {}
+    if "do_remote_prefill" not in params:
+        return False
+    return bool(params["do_remote_prefill"]) or (
+        seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    )
+
+
+def set_pd_admission_hooks(connector) -> None:
+    """A P/D transport's scheduler-side admission hooks, by its role
+    (`is_producer`): a prefill server walks past a head it cannot admit yet
+    (`blocked_head_walk`); a decode instance (`kv_both` included) has its
+    receives, which run no prefill forward here, admitted while the prefill
+    delayer holds (`runs_no_prefill`)."""
+    if connector.is_producer:
+        connector.blocked_head_walk = BlockedHeadWalk()
+    else:
+        connector.runs_no_prefill = receives_remote_prefill
