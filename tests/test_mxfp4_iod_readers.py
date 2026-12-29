@@ -147,6 +147,7 @@ def test_readers_reject_placed_weights(modules, monkeypatch, stage):
     slots = modules.load("atom.model_ops.iod_placement")
     for mod in (modules.iod, modules.moe, planes, slots):
         set_(mod, "is_placed", lambda t: t.data_ptr() == weight.data_ptr())
+    set_(slots, "read_experts", lambda *a: None)
     with pytest.raises(planes.MonoUnsupported, match="IOD-placed"):
         planes.routed_experts(layer)
     with pytest.raises(RuntimeError, match="IOD-placed"):

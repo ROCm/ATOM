@@ -236,10 +236,11 @@ of `4 * ep_size` (e.g. 128 on EP4 or 64 on EP16) to place both stages.
 With `--eplb-enable`, both sync and async EPLB move placed experts through
 AITER `read_experts` / `write_experts`
 ([#10389](https://github.com/ROCm/aiter/pull/10389)), so ranks with different
-placements exchange the same bytes. Before KV cache sizing, each placed scale
-uses at least a 128 MiB contiguous allocation (about 4.7 GiB/rank over 40 MoE
-layers at 128 experts/rank), and EPLB allocates one layer of send buffers
-(about 2.2 GiB/rank) next to its temp buffers.
+placements exchange the same bytes. Before KV cache sizing, each Compact-placed
+scale uses at least a 128 MiB contiguous allocation (up to about 4.7 GiB/rank
+over 20 MoE layers / 40 placed scales at 128 experts/rank; LOC1 places scales in
+place), and EPLB allocates one layer of send buffers (2.24 GiB/rank) next to its
+temp buffers.
 
 DP attention shares Engram tables through memfd by default. These tables
 remain userptr-backed and page migration can still evict GPU queues, even
