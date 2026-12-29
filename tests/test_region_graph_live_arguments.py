@@ -184,3 +184,16 @@ def test_a_permuted_input_keeps_its_strides_in_every_bucket(monkeypatch):
     held = graph.inputs(((4, 3, 2),))[0]
     assert held.stride() == bank(4, 0.0).stride()
     assert torch.equal(held, bank(4, 2.0))
+
+
+def test_a_recorded_later_stage_hands_back_its_intermediate_tensors():
+    """A non-last pipeline stage's recording returns `IntermediateTensors`: the
+    replay hands back the same keys over the same storage, none of it held."""
+    from atom.models.utils import IntermediateTensors
+
+    out = IntermediateTensors({"hidden_states": torch.ones(2, 4)})
+    weak = region_graph._weak_output(out)
+    assert isinstance(weak, IntermediateTensors)
+    assert weak.tensors.keys() == out.tensors.keys()
+    assert weak["hidden_states"].data_ptr() == out["hidden_states"].data_ptr()
+    assert region_graph._weak_output(None) is None

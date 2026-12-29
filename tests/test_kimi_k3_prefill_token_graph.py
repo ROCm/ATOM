@@ -1313,6 +1313,8 @@ def _on_k31_kernel(layer, model, monkeypatch, calls):
         return o
 
     monkeypatch.setattr(model._k31_kern, "kda", kda)
+    # A pipeline stage's recordings break at the kernel (ATOM_PP_PREFILL_GRAPHS).
+    monkeypatch.setenv("ATOM_PP_PREFILL_GRAPHS", "1")
     layer.o_norm.quant_type = None
     layer.o_norm.weight, layer.o_norm.variance_epsilon = None, 1e-6
     layer.__dict__.update(
@@ -1412,6 +1414,19 @@ def test_a_k31_split_runs_the_recurrence_where_the_kernel_does_not_serve(monkeyp
     torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
     assert len(writes) == 2
     torch.testing.assert_close(writes[1], writes[0])
+
+
+def test_only_a_pipeline_stages_recording_breaks_at_the_k31_kernel(monkeypatch):
+    """Without ATOM_PP_PREFILL_GRAPHS a recording keeps the break it had: the
+    recurrence (`_kda_recurrence`), o_norm in the graph."""
+    model = _kimi_model()
+    calls = []
+    layer = _on_k31_kernel(_kda_layer(model, calls), model, monkeypatch, calls)
+    _kda_step(monkeypatch, model, layer, _kda_metadata(), calls)
+    monkeypatch.setenv("ATOM_PP_PREFILL_GRAPHS", "0")
+    hidden = torch.randn(8, HIDDEN)
+    layer._forward_prefill_split(hidden, None)
+    assert [n for n, _ in calls] == ["conv", "kda"]
 
 
 def test_the_kda_recordings_dummy_step_touches_no_state(monkeypatch):

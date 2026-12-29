@@ -440,7 +440,7 @@ Related fields on `Config`:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enforce_eager` | `bool` | `False` | Force eager execution, skip all compilation and CUDA graphs. |
+| `enforce_eager` | `bool` | `False` | Force eager execution, skip all compilation and CUDA graphs (but a pipeline stage's prefill graphs under `ATOM_PP_PREFILL_GRAPHS`). |
 | `capture_sizes` | `Optional[list[int]]` | `None` | Final list of batch sizes for CUDA graph capture (computed from `CompilationConfig`). |
 | `compilation_config` | `CompilationConfig` | `CompilationConfig()` | The compilation configuration dataclass. |
 

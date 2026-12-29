@@ -35,7 +35,7 @@ Defined in `atom/config.py`. The root dataclass that the engine consumes.
 | `max_model_len` | `int \| None` | `None` | Maximum context length; defaults to `hf_config.max_position_embeddings` (capped by it when set) |
 | `gpu_memory_utilization` | `float` | `0.9` | Fraction of GPU memory available for KV cache and weights (0.0 — 1.0) |
 | `tensor_parallel_size` | `int` | `1` | Number of tensor-parallel GPUs (1 — 8) |
-| `enforce_eager` | `bool` | `False` | Disable compilation and CUDA graphs; run in eager mode |
+| `enforce_eager` | `bool` | `False` | Disable compilation and CUDA graphs; run in eager mode (but a pipeline stage's prefill graphs under `ATOM_PP_PREFILL_GRAPHS`) |
 | `parallel_config` | `ParallelConfig` | `ParallelConfig()` | Data-parallel configuration (see Section 4) |
 | `kv_cache_block_size` | `int` | `16` | Block size for paged KV cache; must be a multiple of 16 or exactly 1. The DeepSeek-V4 FP4 sparse indexer requires exactly 64; MiniMax-M3's MXFP4 / NVFP4 KV and index caches require exactly 128 |
 | `num_kvcache_blocks` | `int` | `-1` | Number of KV cache blocks (`-1` = auto) |

@@ -382,3 +382,118 @@ def test_the_graph_slot_is_gated_on_its_uploads_alone():
             )
         )
     assert recorded == [0, 1]
+
+
+def _recording_stage(sizes_here, sizes_everywhere, *, ipc=True, declared=(256,)):
+    """`_record_pp_prefill_graphs` on a stage whose recording records nothing,
+    the buckets ``sizes_here`` here and ``sizes_everywhere`` on the stages."""
+    import contextlib
+
+    log = []
+    builder = SimpleNamespace(
+        prefill_token_graph_sizes=declared,
+        blank_cache_write_targets=lambda: log.append("blank"),
+        reset_cache_after_capture=lambda: log.append("reset"),
+    )
+    runner = SimpleNamespace(
+        _pp_ipc=ipc,
+        attn_metadata_builder=builder,
+        _fv_idx=1,
+        _pp_graph_slot=3,
+        h2d_owner=SimpleNamespace(begin=lambda: None, finish=lambda: None),
+        _record_prefill_graphs=lambda: log.append(("record", runner._fv_idx)),
+    )
+    runner._select_forward_vars = lambda: log.append(("slot", runner._fv_idx))
+
+    def gather(out, sizes, group):
+        out[:] = [sizes, *sizes_everywhere]
+
+    fn = _function(
+        "_record_pp_prefill_graphs",
+        gc=SimpleNamespace(
+            collect=lambda: None, disable=lambda: None, enable=lambda: None
+        ),
+        retain_eager_cache=lambda primed: contextlib.nullcontext(),
+        graph_capture=contextlib.nullcontext,
+        get_pp_group=lambda: SimpleNamespace(
+            world_size=1 + len(sizes_everywhere), cpu_group=None
+        ),
+        TokenGraph=SimpleNamespace(captured_sizes=lambda phase: sizes_here),
+        torch=SimpleNamespace(distributed=SimpleNamespace(all_gather_object=gather)),
+    )
+    return runner, log, lambda: fn(runner, True)
+
+
+def test_a_stage_records_on_the_graph_slot_and_returns_to_its_turn():
+    runner, log, record = _recording_stage((256, 512), [(256, 512)])
+    record()
+    assert log == [("slot", 3), "blank", ("record", 3), "reset", ("slot", 1)]
+    assert runner._fv_idx == 1
+
+
+def test_stages_that_recorded_other_buckets_stop_the_server():
+    """What one stage sends padded to a bucket the next must replay too."""
+    _, _, record = _recording_stage((256, 512), [(256,)])
+    with pytest.raises(RuntimeError, match="unequal prefill buckets"):
+        record()
+
+
+@pytest.mark.parametrize("ipc, declared", [(False, (256,)), (True, None)])
+def test_the_switch_refuses_a_setup_it_was_not_measured_on(ipc, declared):
+    """Not over the IPC boundary, or a builder that declares no buckets (whose
+    graphs the KV budget leaves out): the server does not start."""
+    _, log, record = _recording_stage((256,), [(256,)], ipc=ipc, declared=declared)
+    with pytest.raises(RuntimeError, match="serves Kimi-K3.1"):
+        record()
+    assert not log
+
+
+def test_a_later_stage_records_on_the_bank_it_will_receive():
+    """A later stage over the IPC boundary receives a full block-major bank
+    (`PPIpcReceiver._bank`); its recording reads one laid out the same."""
+    import torch
+
+    from atom.models.utils import IntermediateTensors
+
+    got = {}
+
+    class Model:
+        def __call__(self, ids, positions, **kw):
+            got.update(kw)
+
+        @staticmethod
+        def make_empty_intermediate_tensors(rows, dtype, device):
+            return IntermediateTensors(
+                {
+                    "hidden_states": torch.zeros(rows, 8),
+                    "block_residual": torch.zeros(rows, 1, 8),
+                }
+            )
+
+        @staticmethod
+        def pp_ipc_bank_blocks():
+            return 3
+
+    runner = SimpleNamespace(
+        running_tokens_per_dp_rank=None,
+        config=SimpleNamespace(torch_dtype=torch.float32),
+        device="cpu",
+        h2d_owner=SimpleNamespace(check_sealed=lambda: None),
+        forward_vars={
+            "input_ids": SimpleNamespace(gpu=torch.zeros(16, dtype=torch.long))
+        },
+        model=Model(),
+        pp_aux_relay=None,
+    )
+    forward = SimpleNamespace(tr_graph=None)
+    fn = _function(
+        "_run_capture_prefill",
+        set_forward_context=lambda **kw: None,
+        get_forward_context=lambda: forward,
+        get_pp_group=lambda: SimpleNamespace(is_first_rank=False),
+    )
+    context = SimpleNamespace(scheduled_tokens=4, positions=torch.zeros(4))
+    fn(runner, None, context, "record")
+    bank = got["intermediate_tensors"]["block_residual"]
+    assert bank.shape == (4, 3, 8)
+    assert bank.stride() == torch.zeros(3, 4, 8).transpose(0, 1).stride()

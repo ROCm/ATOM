@@ -53,7 +53,7 @@ from atom.distributed.pp_comm import (
     commit_pp_send_work,
     recv_intermediate_tensors,
 )
-from atom.distributed.pp_ipc import _is_kimi_k3, pp_ipc_enabled
+from atom.distributed.pp_ipc import pp_ipc_enabled
 from atom.distributed.ulysses_sp import (
     get_sp_world_size,
     local_num_kv_heads,
@@ -2078,7 +2078,8 @@ class ModelRunner:
         assert self.enforce_eager, (
             "pipeline_parallel_size > 1 requires eager execution "
             "(--enforce-eager): the forward_vars ring swaps metadata "
-            "buffers per microbatch, which is incompatible with CUDAGraph replay."
+            "buffers per microbatch, which is incompatible with CUDAGraph replay "
+            "(ATOM_PP_PREFILL_GRAPHS replays prefill graphs on a slot of its own)."
         )
 
         def _clone_slot(src: dict) -> dict:
@@ -5901,12 +5902,16 @@ class ModelRunner:
         """Record the prefill token graphs (`_record_prefill_graphs`) on their
         forward_vars slot, as `capture_cudagraph` does with no decode buckets,
         the same buckets on every stage."""
-        if not (self._pp_ipc and _is_kimi_k3(self.config.hf_config)):
-            # The one setup measured (accuracy and the KV reserve): another model's
-            # builder may record graphs the budget leaves out, and the NCCL boundary
-            # sends a replay's outputs by another path.
+        if not (
+            self._pp_ipc
+            and self.attn_metadata_builder.prefill_token_graph_sizes is not None
+        ):
+            # The one setup measured (accuracy and the KV reserve): a builder that
+            # declares no buckets records graphs the budget leaves out
+            # (`_prefill_token_graph_overhead`), and the NCCL boundary sends a
+            # replay's outputs by another path.
             raise RuntimeError(
-                "ATOM_PP_PREFILL_GRAPHS serves Kimi-K3 over the PP IPC boundary "
+                "ATOM_PP_PREFILL_GRAPHS serves Kimi-K3.1 over the PP IPC boundary "
                 "(ATOM_PP_IPC_K3=1, one rank a stage) alone"
             )
         turn = self._fv_idx

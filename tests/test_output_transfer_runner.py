@@ -594,3 +594,53 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None
     aux = ["wait aux", ("pack", "aux in", 4)] if relay else []
     assert seen == ["received", *aux, (out, "aux out" if relay else None)]
+
+
+def test_a_middle_stage_sends_copies_of_a_replays_outputs(monkeypatch):
+    """A prefill graph's replay (ATOM_PP_PREFILL_GRAPHS) leaves its outputs in
+    the graph pool, which the next replay rewrites while the copy stream may
+    still read them: the sender gets copies, and the relay packs a replay."""
+    seen = []
+    mode = SimpleNamespace(
+        assert_shape_contract=lambda *args: None,
+        sync=SimpleNamespace(prefill_across_dp=[True]),
+        use_cudagraph=False,
+        token_graph=True,
+        running_tokens=4,
+        scheduled_tokens=4,
+        pcp_groups=None,
+    )
+    context = SimpleNamespace(
+        scheduled_bs=1, running_bs=1, is_prefill=True, positions=None, forward_mode=mode
+    )
+    forward = SimpleNamespace(context=context, attn_metadata=None, ubatch_slices=None)
+    monkeypatch.setattr(runner_module, "get_forward_context", lambda: forward)
+    monkeypatch.setattr(runner_module, "build_run_label", lambda **kwargs: "prefill")
+    stage = SimpleNamespace(world_size=4, is_first_rank=False, is_last_rank=False)
+    monkeypatch.setattr(runner_module, "get_pp_group", lambda: stage)
+    pooled = torch.arange(32.0).view(4, 8)
+    out = runner_module.IntermediateTensors({"hidden_states": pooled})
+    rx = SimpleNamespace(recv=lambda: ("received", "aux in"), finish_aux=lambda: None)
+    runner = SimpleNamespace(
+        config=SimpleNamespace(prefill_context_parallel_size=1),
+        sp_mega_moe=None,
+        _detailed_label_suffix=lambda batch: "",
+        _setup_pp_shared_indexer=lambda: None,
+        _dynamic_chunking=mock.Mock(),
+        model=lambda *args, **kw: out,
+        _pp_ipc=True,
+        _pp_ipc_rx=rx,
+        _pp_ipc_receiver=lambda: rx,
+        _pp_ipc_sender=lambda: SimpleNamespace(send=lambda *sent: seen.append(sent)),
+        pp_aux_relay=SimpleNamespace(
+            pack=lambda aux, rows, replayed: seen.append(("pack", replayed))
+            or "aux out"
+        ),
+    )
+    runner._finish_pp_aux = lambda: None
+    runner_module.ModelRunner.run_model(runner, torch.zeros(4))
+    assert seen[0] == ("pack", True)
+    sent, aux = seen[1]
+    assert aux == "aux out"
+    assert sent.tensors["hidden_states"].data_ptr() != pooled.data_ptr()
+    assert torch.equal(sent.tensors["hidden_states"], pooled)

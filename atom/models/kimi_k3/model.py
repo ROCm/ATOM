@@ -2586,7 +2586,7 @@ class KimiKDAAttention(nn.Module):
                 conv_state,
                 ssm_state,
             )
-            if kda_metadata.num_prefills > 0
+            if kda_metadata.num_prefills > 0 and _k31_kern.kda is not None
             else None
         )
         if o is not None:
@@ -3133,13 +3133,16 @@ class KimiKDAAttention(nn.Module):
     ) -> torch.Tensor:
         """A prefill token-graph recording of the mixer: everything but the
         recurrence (`_kda_recurrence`) is recorded at the bucket's rows. On the
-        K3.1 P kernel, which norms in its call, the break is the kernel and
-        o_norm (`_kda_k31_recurrence`), as the eager forward runs them."""
+        K3.1 P kernel, which norms in its call, a pipeline stage's break is the
+        kernel and o_norm (`_kda_k31_recurrence`), as the eager forward runs
+        them."""
         mixed_qkv, out_gate, beta, gate = self._project_in(
             hidden_states, hidden_states_scale
         )
         cache = get_forward_context().kv_cache_data[f"layer_{self.layer_num}"]
-        if self._k31_conv(cache) is not None:
+        # A pipeline stage's recordings alone (ATOM_PP_PREFILL_GRAPHS): another
+        # server's keep the break they were measured with.
+        if envs.ATOM_PP_PREFILL_GRAPHS and self._k31_conv(cache) is not None:
             o = _kda_k31_recurrence(mixed_qkv, gate, beta, out_gate, self.layer_name)
             return self.o_proj(rearrange(o, "t h d -> t (h d)"))
         out = _kda_recurrence(mixed_qkv, gate, beta, self.layer_name)

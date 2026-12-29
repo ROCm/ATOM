@@ -14,7 +14,7 @@
 | NCCL hang / timeout | [NCCL](#nccl--distributed) |
 | Weight loading failure | [Weight Loading & Quantization](#weight-loading--quantization) |
 
-> **First step for any model execution issue:** Run with `--level 0 --enforce-eager` to disable both torch.compile and CUDA graphs. This eliminates an entire class of problems. (`--enforce-eager` alone only disables CUDA graphs; Dynamo tracing still runs.)
+> **First step for any model execution issue:** Run with `--level 0 --enforce-eager` (and `ATOM_PP_PREFILL_GRAPHS` unset) to disable both torch.compile and CUDA graphs. This eliminates an entire class of problems. (`--enforce-eager` alone only disables CUDA graphs; Dynamo tracing still runs.)
 
 ## General Debugging Methodology
 
@@ -48,7 +48,7 @@
 
 - **[CRITICAL] Never modify `@support_torch_compile` decorated models.** This breaks Dynamo tracing. Find all: `grep -rn "@support_torch_compile" atom/models/`
   - Currently decorated: `deepseek_v2.py`, `deepseek_mtp.py`, `qwen3.py`, `qwen3_moe.py`, `qwen3_next.py`, `llama.py`, `mixtral.py`, `glm4_moe.py`, `gpt_oss.py`
-- **[CRITICAL] `--enforce-eager` and `--level 0` are independent.** `--enforce-eager` disables CUDA graphs only. `--level 0` disables torch.compile only. Debug instrumentation requires **both**: `--level 0 --enforce-eager`
+- **[CRITICAL] `--enforce-eager` and `--level 0` are independent.** `--enforce-eager` disables CUDA graphs only (a pipeline stage still replays its prefill graphs under `ATOM_PP_PREFILL_GRAPHS`; unset it). `--level 0` disables torch.compile only. Debug instrumentation requires **both**: `--level 0 --enforce-eager`
 - **[CRITICAL] Do NOT add debug code in `run_model()`.** It runs during CUDA graph warmup within a Dynamo-traced context. Class variables and `forward_context` attribute access trigger `InternalTorchDynamoError`. **Put debug code in `forward()` instead** (has `@torch.inference_mode()`), guarded by `not batch.is_dummy_run`
 - **Instrument at call sites.** Add checks in `EagleProposer._propose()` for MTP, or `ModelRunner.forward()` for target model — never inside compiled model code
 - **Clear compile cache after accidental modification:** `rm -rf ~/.cache/atom/torch_compile_cache/`
@@ -63,7 +63,7 @@
 
 ## Compilation
 
-- **Levels:** 0=eager (no torch.compile), 1=dynamo-eager, 2=dynamo-inductor, 3=piecewise (default). `--level 0` disables torch.compile; `--enforce-eager` disables CUDA graphs. For full eager mode use both: `--level 0 --enforce-eager`
+- **Levels:** 0=eager (no torch.compile), 1=dynamo-eager, 2=dynamo-inductor, 3=piecewise (default). `--level 0` disables torch.compile; `--enforce-eager` disables CUDA graphs (with `ATOM_PP_PREFILL_GRAPHS` unset). For full eager mode use both: `--level 0 --enforce-eager`
 - **Cold start slow?** Cache key = config hash + traced code hash + compiler hash. **Any** change invalidates. Clear: `rm -rf ~/.cache/atom/torch_compile_cache/`
 - **"vLLM failed to compile the model":** Usually corrupted cache. Clear and retry
 - **[RARE] Piecewise compilation stall:** `PiecewiseBackend` lazily compiles new batch sizes on first encounter. Check logs for "Compiling a graph for shape" messages

@@ -2257,7 +2257,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pipeline parallelism under --enforce-eager: each stage records the prefill
     # token graphs (`ATOM_TOKEN_GRAPH_SIZES`, else the backend's buckets) and a
     # prefill-only pass that fits one replays them; decode and larger passes stay
-    # eager (opt-in).
+    # eager (opt-in). Kimi-K3.1 over the IPC boundary (ATOM_PP_IPC_K3, one rank a
+    # stage) alone: any other setup refuses to start.
     "ATOM_PP_PREFILL_GRAPHS": lambda: os.getenv("ATOM_PP_PREFILL_GRAPHS", "0") == "1",
     # "lo,div", pipeline parallelism only: a pass takes about 1/div of the new tokens
     # that running and waiting requests are expected to need, a power of two from lo
