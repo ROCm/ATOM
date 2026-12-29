@@ -9,7 +9,11 @@ not a git repository are not."""
 import os
 import subprocess
 
-from atom.utils.aiter_jit_check import stale_modules
+from atom.utils.aiter_jit_check import stale_modules as _stale
+
+
+def stale_modules(*a, **kw):
+    return _stale(*a, **kw)[0]
 
 
 def _git(root, *args):
@@ -76,5 +80,9 @@ def test_stale_modules(tmp_path):
     ]
     os.utime(src, (1_000_002_400, 1_000_002_400))
     assert stale_modules(str(jit), str(root), srcs.get) == []
+    # how many were compared: the two with known sources, of three
+    assert _stale(str(jit), str(root), srcs.get)[1:] == (2, 3)
+    # no budget: nothing compared, nothing reported
+    assert _stale(str(jit), str(root), srcs.get, budget=0) == ([], 0, 3)
     # no git checkout: nothing reported
     assert stale_modules(str(jit), str(tmp_path / "nowhere"), srcs.get) == []

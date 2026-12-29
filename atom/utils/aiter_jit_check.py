@@ -12,8 +12,8 @@ older than its sources (the files its build lists, and the headers beside them):
 than the last commit that touched them in the AITER git checkout, or, for a source
 with uncommitted changes, than that file's mtime. Read-only: nothing is rebuilt,
 moved or changed. An AITER without a git checkout (installed in an image) is not
-checked. Two git calls for all modules, within a time budget; past it the check is
-skipped (debug log).
+checked. Listing the modules' sources and two git calls for all of them share a time
+budget; what it leaves unchecked is counted in the closing log line.
 """
 
 import datetime
@@ -44,14 +44,18 @@ def _git(root, args, deadline):
 
 
 def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
-    """(name, the .so's mtime, its sources' newest time) of every ``module_*.so`` in
-    `jit_dir` older than its sources in the git checkout `root`: a source's time is
-    its last commit's, or its mtime where it has uncommitted changes.
-    `srcs_of(name)`: the module's source paths, None if unknown. Raises TimeoutError
-    past `budget` seconds."""
+    """`(stale, checked, total)`: `stale` the (name, the .so's mtime, its sources'
+    newest time) of every ``module_*.so`` in `jit_dir` older than its sources in the
+    git checkout `root` -- a source's time is its last commit's, or its mtime where it
+    has uncommitted changes; `checked` how many of the `total` modules were compared.
+    `srcs_of(name)`: the module's source paths, None if unknown. Everything, the
+    listing included, stops at `budget` seconds."""
     deadline = time.monotonic() + budget
+    sos = sorted(glob.glob(os.path.join(jit_dir, "module_*.so")))
     modules = {}  # name -> (.so path, its sources and the headers beside them)
-    for so in sorted(glob.glob(os.path.join(jit_dir, "module_*.so"))):
+    for so in sos:
+        if time.monotonic() > deadline:
+            return [], 0, len(sos)
         name = os.path.basename(so)[: -len(".so")]
         paths = set()
         for src in srcs_of(name) or ():
@@ -67,23 +71,29 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
         if paths:
             modules[name] = (so, paths)
     if not modules:
-        return []
-    top = _git(root, ["rev-parse", "--show-toplevel"], deadline)
-    if top is None:  # no git checkout: nothing to compare with
-        return []
-    top = os.path.realpath(top.strip())
-    every = sorted(set().union(*(p for _, p in modules.values())))
-    # newest commit time of each path (a file, or a directory: any file under it)
-    log = _git(root, ["log", "--format=%x00%ct", "--name-only", "--", *every], deadline)
+        return [], 0, len(sos)
+    try:
+        top = _git(root, ["rev-parse", "--show-toplevel"], deadline)
+        if top is None:  # no git checkout: nothing to compare with
+            return [], 0, len(sos)
+        log = None
+        top = os.path.realpath(top.strip())
+        every = sorted(set().union(*(p for _, p in modules.values())))
+        # newest commit time of each path (a file, or a directory: any file under it)
+        log = _git(
+            root, ["log", "--format=%x00%ct", "--name-only", "--", *every], deadline
+        )
+        status = _git(root, ["status", "--porcelain", "--", *every], deadline) or ""
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return [], 0, len(sos)
     if log is None:
-        return []
+        return [], 0, len(sos)
     committed = {}
     for entry in log.split("\0")[1:]:
         when, *files = entry.split("\n")
         for f in files:
             if f and f not in committed:
                 committed[f] = int(when)
-    status = _git(root, ["status", "--porcelain", "--", *every], deadline) or ""
     changed = {line[3:].strip() for line in status.splitlines() if len(line) > 3}
 
     def newest(path):
@@ -102,7 +112,7 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
         built, latest = os.path.getmtime(so), max(newest(p) for p in paths)
         if latest > built:
             stale.append((name, built, latest))
-    return stale
+    return stale, len(modules), len(sos)
 
 
 def check_aiter_jit():
@@ -119,10 +129,22 @@ def check_aiter_jit():
             except Exception:  # noqa: BLE001 -- not a module of AITER's build config
                 return None
 
-        stale = stale_modules(jit_dir, root, srcs_of)
+        t0 = time.monotonic()
+        stale, checked, total = stale_modules(jit_dir, root, srcs_of)
     except Exception as e:  # noqa: BLE001 -- a check must never stop a server
         logger.debug("AITER JIT check skipped: %r", e)
         return []
+    logger.info(
+        "AITER JIT check of %s: %d of %d modules checked (%d not: unknown sources, no "
+        "git checkout or the %.0f s budget), %d older than their sources, %.1f s",
+        jit_dir,
+        checked,
+        total,
+        total - checked,
+        BUDGET_S,
+        len(stale),
+        time.monotonic() - t0,
+    )
 
     def utc(t):
         return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime(
