@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import threading
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
 import msgpack
 import pytest
+import torch
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 from test_moriio_fabric import (
@@ -59,6 +61,8 @@ class Clock:
 
     def monotonic(self) -> float:
         return self.now
+
+    perf_counter = monotonic
 
     def time(self) -> float:
         # Unlike `monotonic`, so a test sees which one a deadline is on.
@@ -122,8 +126,8 @@ class _Stop(Exception):
     """Ends `hear`'s run of the listener."""
 
 
-def hear(conn, messages):
-    """``messages`` reach ``conn``'s handshake listener."""
+def hear(conn, messages) -> list:
+    """``messages`` reach ``conn``'s handshake listener; what it answers."""
     socket = mock.MagicMock()
     received = [[b"peer", *frames] for frames in messages]
     socket.__enter__.return_value.recv_multipart.side_effect = [*received, _Stop]
@@ -131,7 +135,27 @@ def hear(conn, messages):
         mock.patch.object(moriio_connector, "_zmq_ctx", return_value=socket),
         pytest.raises(_Stop),
     ):
-        conn._handshake_listener(None, threading.Event(), P_PORT, 0, 0, {})
+        conn._handshake_listener(
+            getattr(conn, "metadata", None), threading.Event(), P_PORT, 0, 0, {}
+        )
+    sends = socket.__enter__.return_value.send_multipart.call_args_list
+    return [list(call.args[0][1:]) for call in sends]
+
+
+def shake_hands(d_rank, p_rank):
+    """``d_rank``'s handshake with a prefill that registered one layer."""
+    p_rank._start_handshake_listener = partial(setattr, p_rank, "metadata")
+    layer = SimpleNamespace(
+        per_request_state=False, k_cache=torch.zeros(4, 8), v_cache=torch.zeros(4, 8)
+    )
+    p_rank.register_kv_caches({"layer": layer})
+    socket = mock.MagicMock()
+    socket.__enter__.return_value.recv_multipart.side_effect = hear(
+        p_rank, [[MoRIIOConstants.GET_META_MSG]]
+    )
+    with mock.patch.object(moriio_connector, "_zmq_ctx", return_value=socket):
+        peer = d_rank._engine_name_with_dp(f"{P_HOST}:{P_PORT}", 0)
+        d_rank._execute_handshake(P_HOST, P_PORT, 1, peer)
 
 
 def prefilled(sched, abort=False, req_id=None):
@@ -380,26 +404,79 @@ def test_the_prefill_starts_no_push_it_could_not_finish(
 
 
 @pytest.mark.parametrize("restarted", [False, True])
-def test_a_release_counts_only_for_the_prefill_that_answered(clock, worker, restarted):
-    """Request ids start over with the prefill: after a restart, the one a decode
-    kept names another request."""
+@pytest.mark.parametrize(
+    "message, cls",
+    [
+        ("release", MoRIIOConnector),
+        ("push", MoRIIOConnector),
+        ("push", MoRIIOFabricConnector),
+    ],
+)
+def test_a_message_counts_only_for_the_prefill_that_answered(
+    clock, worker, message, cls, restarted
+):
+    """After a restart the blocks and the request id a decode kept are another
+    request's."""
     prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
-    p_rank, d_rank = worker("kv_producer"), worker("kv_consumer")
+    p_rank, d_rank = worker("kv_producer", cls), worker("kv_consumer", cls)
     seq = prefilled(prefill)
-    decode = engine_scheduler("kv_consumer", num_kvcache_blocks=100)
-    d_seq = Sequence(list(range(8)), 4, kv_transfer_params=relayed(seq))
-    decode.add(d_seq)
-    assert decode.abort_request(d_seq.id)
-    d_rank.start_load_kv(decode.kv_connector.build_connector_meta())
+    params = relayed(seq)
     if restarted:
         clock.now += 1
+        p_rank = worker("kv_producer", cls)
         prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
-        p_rank = worker("kv_producer")
         seq = prefilled(prefill, req_id=seq.id)
+    if message == "release":
+        decode = engine_scheduler("kv_consumer", num_kvcache_blocks=100)
+        d_seq = Sequence(list(range(8)), 4, kv_transfer_params=params)
+        decode.add(d_seq)
+        assert decode.abort_request(d_seq.id)
+        d_rank.start_load_kv(decode.kv_connector.build_connector_meta())
+    else:
+        receive = ConnectorMetadata._build_req_meta("d1", [5], params)
+        d_rank._request_write("d1", receive)
     hear(p_rank, d_rank.sent)
-    poll(prefill, p_rank.get_finished())
+    pushed = mock.MagicMock(return_value=[])
+    with mock.patch.multiple(
+        p_rank, _write_target_ready=lambda _: True, _write_blocks=pushed
+    ):
+        poll(prefill, p_rank.get_finished())
+    assert pushed.called == (message == "push" and not restarted)
+    if message == "push":
+        ((_, report),) = p_rank.sent
+        assert msgpack.loads(report)["ok"] != restarted
     assert bool(seq.block_table) == restarted
     assert admits_another(prefill) != restarted
+
+
+def test_a_decode_reads_nothing_from_a_prefill_that_restarted(clock, prefill, worker):
+    """The prefill cannot refuse a read, so its handshake says when it started."""
+    d_rank = worker("kv_consumer", mode="read")
+    d_rank._read_blocks = mock.MagicMock()
+    receive = ConnectorMetadata._build_req_meta("d1", [5], relayed(prefilled(prefill)))
+    receive.remote_engine_id = f"{P_HOST}:{P_PORT}"
+
+    shake_hands(d_rank, worker("kv_producer"))
+    d_rank._issue_read_for_req("d1", receive)
+    d_rank._read_blocks.assert_called_once()
+    assert not d_rank._failed_before_read
+    clock.now += 1
+    shake_hands(d_rank, worker("kv_producer"))
+    d_rank._issue_read_for_req("d2", receive)
+    d_rank._read_blocks.assert_called_once()
+    assert d_rank._failed_before_read == {"d2"}
+
+
+def test_a_clock_set_back_does_not_refuse_the_prefills_own_requests(clock, worker):
+    p_rank = worker("kv_producer")
+    prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
+    clock.now -= 500
+    seq, d_rank = prefilled(prefill), worker("kv_consumer")
+    d_rank._notify_producer(
+        "d1", ConnectorMetadata._build_req_meta("d1", [5], relayed(seq))
+    )
+    hear(p_rank, d_rank.sent)
+    assert p_rank.get_finished().finished_sending == {seq.id}
 
 
 def test_a_decode_reads_nothing_past_the_deadline(clock, prefill, worker):

@@ -154,6 +154,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
         conn._failed_before_read = set()
         conn._recving_transfers = {}
         conn.request_id_to_transfer_id = {}
+        conn.remote_moriio_metadata = {}
         conn.moriio_wrapper = types.SimpleNamespace(
             lock=threading.Lock(),
             send_notify=lambda transfer_id, host, port: notified.append(transfer_id),
@@ -1234,6 +1235,7 @@ class SchedulerSlotTest(unittest.TestCase):
         sched._awaiting_send = set()
         sched._source_expiry = {}
         sched._source_timeout_s = 0.0
+        sched._started_at = 0
         sched._receives_to_release = {}
         sched.request_id_to_transfer_id = {}
         sched.transfer_id_to_request_id = {}
