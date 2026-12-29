@@ -69,20 +69,21 @@ def pack_token_ids(ids: Any) -> Any:
     A request carries its whole prompt's ids for as long as it is in flight,
     and a gen-2 GC pass visits every element of a list, delivering no output
     meanwhile. A pass visits an array's type only. Ids `PromptTokenIds`
-    converts (``5.0``, ``"5"``) are packed converted. Anything an int32 array
-    cannot hold is returned as it came.
+    converts (``5.0``, ``"5"``) are packed converted. An id an int32 cannot
+    hold raises ValueError. Anything else is returned as it came;
+    `resolve_prompt_token_ids` refuses malformed ids.
     """
     if not isinstance(ids, list) or not ids:
         return ids
     try:
-        return array.array("i", ids)
-    except OverflowError:
-        return ids
-    except TypeError:
         try:
+            return array.array("i", ids)
+        except TypeError:
             return array.array("i", _PROMPT_TOKEN_IDS_ADAPTER.validate_python(ids))
-        except (OverflowError, ValidationError):
-            return ids
+    except ValidationError:
+        return ids
+    except OverflowError as e:
+        raise ValueError("a prompt token id does not fit in an int32") from e
 
 
 def _dump_token_ids(ids: Any) -> Any:
@@ -547,7 +548,7 @@ class CompletionRequest(BaseModel):
     # may also be an array of token ids; that form is accepted and routed to the
     # pre-tokenized path (see get_prompt_or_tokens). The nested
     # array-of-token-arrays (batch) form is not supported.
-    prompt: Annotated[str | list[int] | None, _PACK, _UNPACK] = None
+    prompt: Annotated[str | PromptTokenIds | None, _PACK, _UNPACK] = None
     temperature: float | None = DEFAULT_TEMPERATURE
     top_k: int | None = DEFAULT_TOP_K
     top_p: float | None = DEFAULT_TOP_P
@@ -576,12 +577,8 @@ class CompletionRequest(BaseModel):
             return ids
         if self.prompt is None:
             raise ValueError("either 'prompt' or 'prompt_token_ids' is required")
-        if isinstance(self.prompt, list):
-            # OpenAI-spec `prompt` as an array of token ids: same meaning as
-            # prompt_token_ids, so take the pre-tokenized path.
-            if not self.prompt:
-                raise ValueError("'prompt' was given as a token array but is empty")
-            return self.prompt
+        if self.prompt == []:
+            raise ValueError("'prompt' was given as a token array but is empty")
         return self.prompt
 
     def get_max_tokens(self) -> int:

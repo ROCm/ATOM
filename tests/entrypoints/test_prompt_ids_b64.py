@@ -27,7 +27,6 @@ from atom.entrypoints.openai.protocol import (
     resolve_prompt_token_ids,
 )
 from atom.entrypoints.openai.reasoning import prompt_tokens_start_in_reasoning
-from atom.entrypoints.openai.serving_anthropic import AnthropicMessagesRequest
 from atom.model_engine.sequence import Sequence
 
 PROMPT_IDS = [0, 101, 102, 129279, 2**31 - 1]
@@ -449,8 +448,12 @@ class TestPackedJsonIds:
         assert json.loads(req.model_dump_json())[field] == PROMPT_IDS
 
     @pytest.mark.parametrize("model, field", PACKED_FIELDS)
-    def test_beyond_int32_stays_a_list(self, model, field):
-        assert getattr(_with_ids(model, field, [1, 2**31]), field) == [1, 2**31]
+    @pytest.mark.parametrize("ids", [[1, 2**31], [1.0, 2.0**31], [1, -2]])
+    def test_ids_an_int32_cannot_hold_and_negative_ids_are_refused(
+        self, model, field, ids
+    ):
+        with pytest.raises(ValidationError, match=r"int32|greater than or equal to 0"):
+            _with_ids(model, field, ids)
 
     @pytest.mark.parametrize("ids", [[1, -2], array.array("i", [1, -2])])
     def test_a_negative_id_echoed_in_kv_is_refused_packed_or_not(self, ids):
@@ -461,13 +464,16 @@ class TestPackedJsonIds:
     def test_ids_that_convert_are_packed_converted(self, ids):
         assert pack_token_ids(ids) == array.array("i", [5, 6])
 
-    @pytest.mark.parametrize("ids", [["a"], [1.5], ["-1"], [str(2**31)]])
+    @pytest.mark.parametrize("ids", [["a"], [1.5], ["-1"]])
     def test_ids_that_do_not_convert_stay_as_they_came(self, ids):
         assert pack_token_ids(ids) is ids
 
-    @pytest.mark.parametrize(
-        "model", [ChatCompletionRequest, CompletionRequest, AnthropicMessagesRequest]
-    )
+    @pytest.mark.parametrize("ids", [[2**31], [-(2**31) - 1], [str(2**31)]])
+    def test_an_id_an_int32_cannot_hold_is_not_packed(self, ids):
+        with pytest.raises(ValueError, match="does not fit in an int32"):
+            pack_token_ids(ids)
+
+    @pytest.mark.parametrize("model", [ChatCompletionRequest, CompletionRequest])
     def test_packed_ids_echoed_in_kv_dump_as_a_list(self, model):
         prompt = {"prompt": "hi"} if model is CompletionRequest else {}
         req = model.model_validate(
@@ -489,7 +495,7 @@ class TestPackedJsonIds:
         with pytest.raises(ValidationError) as refused:
             CompletionRequest.model_validate({"prompt": [[1, 2]]})
         locs = [error["loc"] for error in refused.value.errors()]
-        assert locs == [("prompt", "str"), ("prompt", "list[int]", 0)]
+        assert locs == [("prompt", "str"), ("prompt", "list[constrained-int]", 0)]
 
     def test_packed_ids_are_not_copied(self):
         ids = array.array("i", PROMPT_IDS)

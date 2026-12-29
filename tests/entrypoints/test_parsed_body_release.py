@@ -169,12 +169,13 @@ def _decode_leg_body(path, ids, i, field="prompt_token_ids", stream=True):
     return json.dumps(body).encode()
 
 
-def _text_body(path, stream):
-    """A request whose prompt the server tokenizes itself."""
+def _text_body(path, ids, stream):
+    """A request whose prompt the server tokenizes itself, whatever ids it echoes."""
     if path == "/v1/responses":
         body = {"input": "x", "max_output_tokens": 64}
     else:
         body = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 64}
+    body["kv_transfer_params"] = {"prompt_token_ids": ids}
     return json.dumps({"model": "m", "stream": stream, **body}).encode()
 
 
@@ -258,7 +259,7 @@ def test_an_in_flight_request_holds_no_token_sized_list(
         ids = list(range(3, NUM_PROMPT_TOKENS + 3))
         bodies = [
             (
-                _text_body(path, stream)
+                _text_body(path, ids, stream)
                 if field is None
                 else _decode_leg_body(path, ids, i, field, stream)
             )
@@ -304,16 +305,18 @@ ROUTES = [
     ("/beta/chat/completions", {"messages": [{"role": "user", "content": "x"}]}),
     ("/v1/completions", {"prompt": "x"}),
     ("/beta/completions", {"prompt": "x"}),
-    (
-        "/v1/messages",
-        {"messages": [{"role": "user", "content": "x"}], "max_tokens": 8},
-    ),
-    ("/v1/responses", {"input": "x"}),
 ]
+MESSAGES_ROUTE = (
+    "/v1/messages",
+    {"messages": [{"role": "user", "content": "x"}], "max_tokens": 8},
+)
+RESPONSES_ROUTE = ("/v1/responses", {"input": "x"})
 
 
-@pytest.mark.parametrize("path, body", ROUTES)
-def test_every_route_releases_the_parsed_body(server, monkeypatch, path, body):
+@pytest.mark.parametrize("path, body", [*ROUTES, MESSAGES_ROUTE])
+def test_every_route_with_a_model_releases_the_parsed_body(
+    server, monkeypatch, path, body
+):
     released = []
     release = api_server._release_parsed_body
 
@@ -333,31 +336,43 @@ def test_every_route_releases_the_parsed_body(server, monkeypatch, path, body):
     assert released == [True]
 
 
-@pytest.mark.parametrize("path, body", [*ROUTES, (api_server.PD_LATE_KV_PATH, None)])
-def test_every_route_packs_the_ids_echoed_in_kv_transfer_params(
-    server, monkeypatch, path, body
+PACKED = array.array("i", [5, 6, 7])
+
+
+@pytest.mark.parametrize(
+    "path, body, expected",
+    [
+        *((*route, PACKED) for route in ROUTES),
+        (api_server.PD_LATE_KV_PATH, None, PACKED),
+        (*MESSAGES_ROUTE, "dropped"),
+        (*RESPONSES_ROUTE, "dropped"),
+    ],
+)
+def test_ids_echoed_in_kv_transfer_params_are_packed_or_dropped_if_not_read(
+    server, monkeypatch, path, body, expected
 ):
     monkeypatch.setenv("ATOM_PD_LATE_KV", "1")
     held = []
 
     def spy(params, _max_model_len):
-        held.append(params["prompt_token_ids"])
-        raise RuntimeError("packed")
+        held.append(params.get("prompt_token_ids", "dropped"))
+        raise RuntimeError("checked")
 
     monkeypatch.setattr(api_server, "check_media_handoff", spy)
-    kv = {"kv_transfer_params": {"prompt_token_ids": [5, 6, 7]}}
+    echoed = {"do_remote_prefill": True, "prompt_token_ids": [5, 6, 7]}
+    kv = {"kv_transfer_params": echoed}
     if body is None:  # the handoff is a second line
         head = {"model": "m", "messages": [{"role": "user", "content": "x"}]}
         data = b"".join(json.dumps(part).encode() + b"\n" for part in (head, kv))
     else:
         data = json.dumps({"model": "m", **body, **kv}).encode()
-    with pytest.raises(RuntimeError, match="packed"):
+    with pytest.raises(RuntimeError, match="checked"):
         asyncio.run(_open_stream(path, data, [], 0))
-    assert held == [array.array("i", [5, 6, 7])]
+    assert held == [expected]
 
 
-@pytest.mark.parametrize("path, body", ROUTES[:4])
-@pytest.mark.parametrize("ids", [["a"], [1, -2], [1.5], 7, []])
+@pytest.mark.parametrize("path, body", ROUTES)
+@pytest.mark.parametrize("ids", [["a"], [1, -2], [1.5], 7, [], [1, 2**31]])
 def test_malformed_ids_echoed_in_kv_transfer_params_are_a_400(server, path, body, ids):
     sent = []
     data = {"model": "m", **body, "kv_transfer_params": {"prompt_token_ids": ids}}

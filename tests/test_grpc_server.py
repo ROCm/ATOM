@@ -329,6 +329,17 @@ def test_n_above_1_with_kv_transfer_params_is_a_400(serve):
     assert engine.preprocessed == []
 
 
+@pytest.mark.parametrize("echoed", [False, True])
+def test_an_id_an_int32_cannot_hold_is_a_400(serve, echoed):
+    engine, prompt = FakeEngine(), {"prompt_token_ids": [1, 2**31]}
+    if echoed:
+        kv = json.dumps(prompt)
+        prompt = {"prompt_token_ids": [], "kv_transfer_params_json": kv}
+    error = _error(_generate(serve(engine), **prompt))
+    assert error.http_status == 400 and "int32" in error.message
+    assert engine.preprocessed == []
+
+
 EARLY_KV = {"do_remote_decode": True, "do_remote_prefill": False, "early_handoff": True}
 EARLY_ENDPOINT = {"remote_host": "10.0.0.1", "remote_handshake_port": 6301}
 

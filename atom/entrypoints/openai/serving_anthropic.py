@@ -18,7 +18,6 @@ from typing import Any
 from pydantic import BaseModel
 
 from .images import NO_FILES_API
-from .protocol import KvTransferParams
 from .reasoning import ReasoningChannel
 from .sse import event_frame
 from .tool_parser import ToolCallStreamParser
@@ -61,8 +60,7 @@ class AnthropicMessagesRequest(BaseModel):
     metadata: dict | None = None
     output_config: dict | None = None
     thinking: dict | None = None  # {"type":"enabled","budget_tokens":N}
-    # PD handoff metadata, as on chat
-    kv_transfer_params: KvTransferParams | None = None
+    kv_transfer_params: dict | None = None  # PD handoff metadata, as on chat
 
 
 # ── Format Conversion ──────────────────────────────────────────────────

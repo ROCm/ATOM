@@ -1453,7 +1453,6 @@ async def generate_async(
     all_token_ids = new_token_ids()
     all_logprobs = [] if sampling_params.logprobs else None
     finish_reason: str | None = None
-    seq = None
     kv_transfer_output_meta_info = None
     num_cached_tokens_seen = 0
 
@@ -1587,11 +1586,10 @@ async def generate_async(
         #      non-stream requests -- without an unconditional pop, every
         #      completed non-stream request leaks a Sequence (pending grows
         #      forever). Streaming pops via cleanup_stream instead.
-        if seq is not None:
-            if not _finished_ok:
-                with contextlib.suppress(Exception):
-                    engine.core_mgr.abort_request(seq.id)
-            engine.io_processor.requests.pop(seq.id, None)
+        if not _finished_ok:
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+        engine.io_processor.requests.pop(seq.id, None)
 
     raise_for_server_abort(finish_reason)
     decoded = decode and not sampling_params.logprobs
@@ -1608,7 +1606,7 @@ async def generate_async(
     }
     if kv_transfer_output_meta_info is not None:
         response["kv_transfer_output_meta_info"] = kv_transfer_output_meta_info
-    if return_token_ids and seq is not None:
+    if return_token_ids:
         # Convert the token array to a JSON-serializable list.
         response["prompt_token_ids"] = list(seq.prompt_token_ids)
     yield response
@@ -1634,7 +1632,6 @@ async def generate_async_multimodal(
     timing = _TokenTiming(time.time())
     all_token_ids = new_token_ids()
     finish_reason: str | None = None
-    seq = None
     kv_transfer_output_meta_info = None
     num_cached_tokens_seen = 0
 
@@ -1698,20 +1695,17 @@ async def generate_async_multimodal(
                 break
     finally:
         # See generate_async: abort on early exit, always pop to avoid leak.
-        if seq is not None:
-            if not _finished_ok:
-                with contextlib.suppress(Exception):
-                    engine.core_mgr.abort_request(seq.id)
-            engine.io_processor.requests.pop(seq.id, None)
+        if not _finished_ok:
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+        engine.io_processor.requests.pop(seq.id, None)
 
     raise_for_server_abort(finish_reason)
     response = {
         "text": delivered_text(all_token_ids),
         "token_ids": all_token_ids,
         "finish_reason": finish_reason,
-        "num_tokens_input": (
-            seq.num_prompt_tokens if seq is not None else len(token_ids)
-        ),
+        "num_tokens_input": seq.num_prompt_tokens,
         "num_tokens_output": len(all_token_ids),
         **timing.usage(time.time()),
         "num_cached_tokens": num_cached_tokens_seen,
@@ -1723,7 +1717,7 @@ async def generate_async_multimodal(
             "cache_seed": seq.cache_seed,
             "mrope_position_delta": seq.mrope_position_delta,
         }
-    if return_token_ids and seq is not None:
+    if return_token_ids:
         response["prompt_token_ids"] = list(seq.prompt_token_ids)
     yield response
 
@@ -1941,7 +1935,8 @@ def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
 
     Every endpoint that takes `kv_transfer_params` calls this first. A prompt
     echoed in them is held packed from here on (`pack_token_ids`): the request
-    keeps the dict for as long as it runs.
+    keeps the dict for as long as it runs. `/v1/messages` and `/v1/responses`,
+    which do not read the echo, drop it before this call.
     """
     if not params:
         return
@@ -2812,9 +2807,9 @@ def _release_parsed_body(raw_request: Request | None) -> None:
     handler returns: for the whole generation. A pre-tokenized prompt is a
     JSON list there, one boxed int per prompt token (and a second one when the
     router echoes the prefill's ids in ``kv_transfer_params``), and every gen-2
-    pass in this process visits each of them. The validated model holds its
-    own copy, packed. A later ``request.json()`` parses the still-cached raw
-    body anew.
+    pass in this process visits each of them. The handler keeps the ids it
+    reads, packed. A later ``request.json()`` parses the still-cached raw body
+    anew.
     """
     if raw_request is not None:
         raw_request.__dict__.pop("_json", {}).clear()
@@ -3716,6 +3711,8 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     Anthropic-compatible tools to use ATOM as a backend.
     """
     _release_parsed_body(raw_request)
+    # This route does not read the ids echoed in kv_transfer_params.
+    request.kv_transfer_params = _engine_kv_transfer_params(request.kv_transfer_params)
     _validate_kv_transfer_params(request.kv_transfer_params)
     # One validator over the shape both endpoints share: this path already
     # converts, so validating the conversion leaves a single rule rather than
@@ -3807,7 +3804,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
 
         request_id = uuid.uuid4().hex[:24]
         set_request_id(request_id)
-        kv_transfer_params = _engine_kv_transfer_params(request.kv_transfer_params)
+        kv_transfer_params = request.kv_transfer_params
         try:
             engine_input, multimodal_data, starts_in_reasoning = (
                 await _prepare_engine_input(
@@ -4141,9 +4138,6 @@ async def responses_create(raw_request: Request):
             },
         )
 
-    body = dict(body)  # this handler's own: the release empties the parsed one
-    _release_parsed_body(raw_request)
-
     # PD handoff metadata rather than a Responses parameter: take it out before
     # the body is checked against the Responses schema.
     kv_transfer_params = body.pop("kv_transfer_params", None)
@@ -4158,8 +4152,8 @@ async def responses_create(raw_request: Request):
                 }
             },
         )
-    _validate_kv_transfer_params(kv_transfer_params)
     kv_transfer_params = _engine_kv_transfer_params(kv_transfer_params)
+    _validate_kv_transfer_params(kv_transfer_params)
 
     compatibility = api_compatibility_for(custom_message_encoder)
     body = compatibility.responses_body(body)
