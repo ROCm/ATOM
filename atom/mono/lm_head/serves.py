@@ -7,7 +7,7 @@ memory. The runner asks it before it loads the launch (``head``), so a
 deployment the head does not serve never imports its kernels;
 ``head.MonoLmHead.refusal`` adds what the launch's own shapes decide."""
 
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.config import get_current_atom_config
 from atom.mono.runtime.deployment import fixed_grid_refusals, peer_memory_refusals
@@ -44,7 +44,7 @@ def deployment_refusal(tp: int) -> str | None:
     deployment settings across the TP group."""
     if not envs.ATOM_MONO_ENABLE:
         return "ATOM_MONO_ENABLE is off"
-    if get_gfx() != ARCH:
+    if get_gfx_runtime() != ARCH:
         return f"built for {ARCH}"
     if tp not in SERVED_TPS:
         return f"TP {tp}: built for {SERVED_TPS}"

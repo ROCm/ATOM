@@ -107,13 +107,12 @@ def test_mla_out_gate_gets_the_o_proj_e8m0_switch():
     assert _is_self_attr(_keyword(call, "e8m0_scale"), "o_proj_e8m0_scale")
 
 
-# GPU_ARCHS names gfx1250 last, which get_gfx() would follow: the live GPU decides
+# GPU_ARCHS names gfx1250 last, a build target: the live GPU decides
 @pytest.mark.parametrize("live, saturates", [("gfx950", True), ("gfx1250", False)])
 def test_inf_as_nan_follows_the_live_gpu_not_gpu_archs(monkeypatch, live, saturates):
     monkeypatch.setenv("GPU_ARCHS", "gfx950;gfx1250")
     chip_info = types.ModuleType("aiter.jit.utils.chip_info")
     chip_info.get_gfx_runtime = lambda: live
-    chip_info.get_gfx = lambda: "gfx1250"
     monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip_info)
     quantization.fp8_cast_saturates_inf.cache_clear()
     try:

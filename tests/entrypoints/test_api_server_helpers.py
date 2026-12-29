@@ -1348,7 +1348,7 @@ def fake_aiter(monkeypatch):
     package = types.ModuleType("aiter")
     package.dtypes = SimpleNamespace(d_dtypes={"fp8": torch.float8_e4m3fn})
     chip_info = types.ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx = lambda: "gfx950"
+    chip_info.get_gfx_runtime = lambda: "gfx950"
     for name, module in (
         ("aiter", package),
         ("aiter.jit", types.ModuleType("aiter.jit")),
