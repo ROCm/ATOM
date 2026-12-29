@@ -718,7 +718,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 |---|---|
 | `draft_q_slots.py` | `DraftQSlots` — which `SparseQStore` rows each live request's draft `q` occupies across steps |
 | `draft_q_staging.py` | `DraftQStaging` — the host staging of each step's Philox key and q row bases (the draft reads the target's own temperatures and filters) |
-| `dspark_lossless.py` | `DSparkLossless` — arms the feature for `DSparkProposer` and owns its `q` store, scratch and staged inputs |
+| `dspark_lossless.py` | `DSparkLossless` — arms the feature for `DSparkProposer` and owns its `q` store, scratch and staged inputs; `SerialDraftLossless` — the same for `EagleProposer` with a `SampledMTPDraft`, plus its draft steps' sampled passes and heads |
 
 ### `atom/model_ops/attentions/`
 

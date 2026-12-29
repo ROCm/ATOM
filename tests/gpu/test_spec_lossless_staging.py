@@ -278,7 +278,7 @@ def test_the_greedy_pair_stays_when_not_armed(monkeypatch, kwargs):
 
 def test_a_block_narrower_than_the_verify_keeps_the_greedy_pair(monkeypatch, caplog):
     """A window caps the drafted rows below `mtp_k`, which the verify walks;
-    q rows that short would let the verify read into the next slot."""
+    the verify would read q rows the block never wrote."""
     model = FakeDraftModel()
     model.window_size = MTP_K - 1
     with caplog.at_level("WARNING", logger="atom"):

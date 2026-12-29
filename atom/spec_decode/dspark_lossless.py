@@ -98,8 +98,8 @@ def lossless_unsupported_reason(drafter) -> str | None:
         return (
             "needs the draft block to be as wide as the verify "
             f"(draft_tokens_per_seq={drafter.draft_tokens_per_seq}, "
-            f"mtp_k={drafter.mtp_k}): the verify would read q rows past each "
-            "request's slot."
+            f"mtp_k={drafter.mtp_k}): the verify would read q rows the "
+            "block never wrote."
         )
     if not AITER_TOPK_TOPP_AVAILABLE:
         # A prefill's next id is still `Sampler`'s sample: its native fallback

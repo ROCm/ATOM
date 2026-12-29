@@ -353,22 +353,25 @@ def test_a_refused_arming_keeps_greedy_drafts(m, monkeypatch, caplog):
     assert "not implemented under PCP" in caplog.text
 
 
+@pytest.mark.parametrize("k", [1, 3])
 @pytest.mark.parametrize("bs, temp", [(2, 0.0), (0, 0.0), (2, 1.0)])
-def test_under_dp_every_rank_runs_the_same_step_passes(m, monkeypatch, bs, temp):
+def test_under_dp_every_rank_runs_the_same_step_passes(m, monkeypatch, bs, temp, k):
     """The greedy pass may exchange vocab shards with the DP peers, so which
-    pass a rank runs cannot hang on its own requests."""
+    pass or head a rank runs cannot hang on its own requests; one draft a step
+    declares no pass and takes the sampled head too."""
     draft = Draft(torch.randn(V + 1, V))
-    p = make_proposer(m, monkeypatch, draft, 4, dp=8, k=3)
-    assert [s.variant for s in p.draft_graphs] == ["sampled1", "sampled2"]
-    assert p.draft_graphs[0] is p.step
-    ran, run = [], type(p.step).run
+    p = make_proposer(m, monkeypatch, draft, 4, dp=8, k=k)
+    passes = [f"sampled{i}" for i in range(1, k)]
+    assert [s.variant for s in p.draft_graphs] == passes
+    assert p.step is (p.draft_graphs[0] if passes else None)
+    ran, run = [], m.eagle.DraftGraph.run
     monkeypatch.setattr(
-        type(p.step),
+        m.eagle.DraftGraph,
         "run",
         lambda self, n, **staged: ran.append(self.variant) or run(self, n, **staged),
     )
     propose(m, monkeypatch, p, batch([temp] * bs), running_bs=4, drafts=bs > 0)
-    assert ran == ["sampled1", "sampled2"] and draft.greedy_heads == 0
+    assert ran == passes and (draft.greedy_heads, draft.sampled_heads) == (0, k)
 
 
 def test_one_draft_a_step_warms_the_sampler_at_every_size(m, monkeypatch):
