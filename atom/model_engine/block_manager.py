@@ -2855,8 +2855,8 @@ class BlockManager:
 
     def cancel_state_load(self, seq: Sequence) -> bool:
         """Withdraw a load requested this pass, before anything was issued.
-        Only legal before `take_state_loads` handed it over; afterwards the
-        bytes are on their way and the slot must be held. The boundary is
+        Only legal before `take_state_loads` or `take_state_loads_of` handed it
+        over; afterwards the bytes are on their way and the slot must be held. The boundary is
         disowned exactly as `allocate` would have -- including privatising the
         claimed prefix (finding #2) so the recompute cannot tear a shared
         decode.

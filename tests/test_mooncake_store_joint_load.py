@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """A joint load on the Mooncake Store's state tier: its KV leg and its state
 image leave the engine in one metadata, whatever builds it."""

@@ -815,7 +815,7 @@ class KimiK3StateScheduling(StateOffloadFace):
         its state load, sent later, would write a slot that is already running.
         """
         kv_legs = {req.req_id for req in meta.requests if req.load_spec is not None}
-        if kv_legs and self._block_manager is not None:
+        if kv_legs:
             self.enqueue_state_loads(self._block_manager.take_state_loads_of(kv_legs))
 
     def _may_emit_save(self) -> bool:
