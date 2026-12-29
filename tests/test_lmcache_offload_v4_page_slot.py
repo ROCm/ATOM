@@ -1787,7 +1787,9 @@ def test_a_refused_submit_leaves_the_row_to_the_loads_that_hold_it(monkeypatch):
 
 def test_a_load_that_runs_after_its_submit_raised_touches_nothing(monkeypatch):
     order: list[str] = []
-    connector, _ = _deferred_loads(monkeypatch, order)
+    _patch_rpc_cuda(monkeypatch, order)
+    connector = _worker(order)
+    connector._slot_store.get_result = _sidecar_blob()
     loads = connector._load_executor = _QueuesThenRaisesOnceExecutor(order)
     connector.start_load_kv(_step(_load_request(req_id=23), _load_request(req_id=24)))
     assert connector._failed_load == {23}
