@@ -33,13 +33,14 @@ def _sources_digest():
     from atom.models.deepseek_v41.mono.gfx1250.kernels import (
         attention,
         device,
+        dims,
         index_plan,
         index_standalone,
         topk,
     )
 
     h = hashlib.sha1()
-    for m in (index_standalone, index_plan, topk, device, attention):
+    for m in (index_standalone, index_plan, topk, device, dims, attention):
         h.update(Path(m.__file__).read_bytes())
     return h.hexdigest()[:16]
 
@@ -70,7 +71,8 @@ class Gfx1250MonoIndexer:
     # ------------------------------------------------------------------ binding
     def _bind(self):
         from atom.models.deepseek_v41.mono.gfx1250.weights.planes import (
-            checkpoint_weight,
+            checkpoint_bytes,
+            stored_preshuffled,
         )
 
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -99,7 +101,7 @@ class Gfx1250MonoIndexer:
                 raise MonoUnsupported("V4.1 gfx1250 indexer geometry")
             if abs(ix.weights_scale - 1.0 / 64.0) > 1e-12:
                 raise MonoUnsupported("V4.1 gfx1250 indexer: weights_scale")
-            wq = checkpoint_weight(ix.wq_b)
+            wq = checkpoint_bytes(ix.wq_b.weight.data, stored_preshuffled(ix.wq_b))
             ws = ix.wq_b.weight_scale.data
             ww = ix.weights_proj.weight.data
             if (
