@@ -22,6 +22,8 @@ def is_native_dflash2_draft(method: str | None, architectures) -> bool:
     DSpark draft, which runs under ``--method dspark``. `SpeculativeConfig` and
     the vLLM plugin's target matcher both decide by this one rule."""
     return method == "dflash" and tuple(architectures or ()) == (DRAFT_ARCHITECTURE,)
+
+
 MLA_GEOMETRY_FIELDS = (
     "q_lora_rank",
     "kv_lora_rank",

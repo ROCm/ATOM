@@ -1814,7 +1814,9 @@ class DFlash2Proposer(DSparkProposer):
         (`SpeculativeConfig.dflash2_profile`)."""
         from atom.utils import resolve_obj_by_qualname
 
-        return resolve_obj_by_qualname(self.speculative_config.dflash2_profile.model_class)
+        return resolve_obj_by_qualname(
+            self.speculative_config.dflash2_profile.model_class
+        )
 
     def load_weights(self) -> set[str]:
         """Load the draft checkpoint; refuse one that loaded no tensor into a
