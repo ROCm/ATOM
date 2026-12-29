@@ -46,9 +46,10 @@ def _abi(key: build.IndexerBuild):
     return build.ABI
 
 
-# filed under the files ``SOURCES`` names and the variables they read
-# (``build_key.CLOSURE_ENV``; ``ATOM_MONO_POLL_SLEEP_UNITS``: ``polling.py``
-# bakes it into the kernels' ``s_sleep``)
+# filed under the files ``SOURCES`` names and the variables baked into the
+# kernels (``build_key.CLOSURE_ENV``: ``ROCM_PATH``, and
+# ``ATOM_MONO_POLL_SLEEP_UNITS``, which ``polling.py`` bakes into their
+# ``s_sleep``)
 KERNELS = AotKernels(
     what="V4.1 Mono indexer",
     name="atom_v41_mono_indexer",

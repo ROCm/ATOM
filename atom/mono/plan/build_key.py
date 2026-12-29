@@ -64,19 +64,11 @@ HOST_PACKAGES = (
     "atom.utils",
 )
 
-# The variables a closure's files read where a build could depend on them,
-# which a cache filed under the closure declares (aiter refuses to build an
-# entry whose sources read one its cache does not): the ROCm install
-# (``ROCM_PATH``; ``ROCM_HOME``, ``HIP_PATH`` and ``GPU_ENABLE_WGP_MODE``
-# read by aiter's JIT helpers, ``aiter.jit.utils``, which V4.1's closure
-# reaches) and the poll spacing the kernels bake (``polling_env.ENV``).
-CLOSURE_ENV = (
-    "ROCM_PATH",
-    "ROCM_HOME",
-    "HIP_PATH",
-    "GPU_ENABLE_WGP_MODE",
-    polling_env.ENV,
-)
+# The variables a cache filed under a closure declares: the ROCm install
+# (``ROCM_PATH``) and the poll spacing the kernels bake (``polling_env.ENV``).
+# aiter refuses to build an entry whose sources read a variable the cache
+# neither declares nor finds in aiter's ``ENV_NOT_CODE``.
+CLOSURE_ENV = ("ROCM_PATH", polling_env.ENV)
 
 
 def is_host_module(name: str) -> bool:
@@ -98,10 +90,7 @@ def _installed_dir(package: str) -> Path | None:
     """Installed package ``package``'s directory, from its import spec
     (nothing imported); None where it is not installed (the CPU suite's
     aiter)."""
-    try:
-        spec = importlib.util.find_spec(package)
-    except (ImportError, ValueError):
-        return None
+    spec = importlib.util.find_spec(package)
     locations = None if spec is None else spec.submodule_search_locations
     return Path(next(iter(locations))).resolve() if locations else None
 

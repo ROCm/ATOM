@@ -24,8 +24,8 @@ kernel code and the aiter FlyDSL helpers it is traced with. So one
   the key's arguments (``kernels.abi``), after importing ``modules`` -- the
   modules that register the runner's key types, which a build process that
   unpickles only the key would not import;
-- the cache filed under the same files and the variables they read
-  (``build_key.CLOSURE_ENV``: the ROCm install's and the poll spacing).
+- the cache filed under the same files and the variables baked into the
+  kernels (``build_key.CLOSURE_ENV``: ``ROCM_PATH`` and the poll spacing).
 
 ``step_keys`` is a runner's keys at its steps, widest first: the ones a cold
 start waits on longest come first. ``start`` starts a runner's preloader on
