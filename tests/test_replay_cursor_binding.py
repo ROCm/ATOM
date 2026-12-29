@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026-2027, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The ReplaySSM cursor comes from the builder, once; each layer carries its records."""
 
@@ -21,7 +22,7 @@ def lift(path, cls, name, **scope):
                 if isinstance(item, ast.FunctionDef) and item.name == name:
                     scope = {"torch": torch, **scope}
                     code = compile(ast.Module([item], []), str(path), "exec")
-                    exec(code, scope)  # noqa: S102
+                    exec(code, scope)
                     return scope[name]
     raise AssertionError(f"{cls}.{name} not found in {path}")
 
