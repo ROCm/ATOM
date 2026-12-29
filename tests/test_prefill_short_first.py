@@ -808,7 +808,7 @@ def test_key_is_the_work_left_after_the_prefix_hit(monkeypatch, seq_factory):
 
 
 def _under_cost_target(
-    monkeypatch, seq_factory, rows, others, long_prompts=1, shorts=2
+    monkeypatch, seq_factory, rows, others, long_prompts=1, shorts=2, min_tokens=1
 ):
     """A rank under DP cost balancing whose own prefill costs more than the
     group's target: a long prompt 256 tokens in and two short requests of 64
@@ -817,11 +817,11 @@ def _under_cost_target(
     new / 2): a short request 2,048, the long prompt's whole chunk 98,304, and
     the 64 held for it, sized one token up for the rounding, 18,752.5.
     `others`: the cost each other rank reports. `long_prompts`: that many in
-    progress, each 256 tokens further in than the next. Returns the scheduler
-    and the tokens the step takes."""
+    progress, each 256 tokens further in than the next. `min_tokens`: the
+    balancing floor. Returns the scheduler and the tokens the step takes."""
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT", "0")
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_SLACK", "0.1")
-    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", "1")
+    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", str(min_tokens))
     sched = _sched(
         monkeypatch,
         rows=rows,
@@ -1043,3 +1043,17 @@ def test_the_order_is_bound_once(monkeypatch):
     # A later change of the environment does not reach a running scheduler.
     monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_ROWS", "0")
     assert sched.prefill_order is order
+
+
+@pytest.mark.parametrize("floor_across", ["0", "1"])
+def test_admission_up_to_the_balancing_floor_leaves_the_held_tokens(
+    monkeypatch, seq_factory, floor_across
+):
+    """The target is below the cost of the held tokens and the two short requests
+    would fill the floor: they are not admitted past the target, the floor is
+    the long prompt's."""
+    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS", floor_across)
+    _, taken = _under_cost_target(
+        monkeypatch, seq_factory, rows=64, others=[1.0] * 7, min_tokens=128
+    )
+    assert taken == [128]

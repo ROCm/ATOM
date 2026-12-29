@@ -1180,10 +1180,6 @@ class Scheduler:
         self._balance_token_weight = envs.ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT
         self._balance_slack = envs.ATOM_DP_PREFILL_BALANCE_SLACK
         self._balance_min_tokens = envs.ATOM_DP_PREFILL_BALANCE_MIN_TOKENS
-        # What admission may fill past the target cost (0: nothing).
-        self._balance_admit_tokens = (
-            self._balance_min_tokens if envs.ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS else 0
-        )
         # This tick's prefill cost limit and what admission has spent of it;
         # see `_prefill_room`.
         self._tick_cost_limit = math.inf
@@ -2313,6 +2309,16 @@ class Scheduler:
             room = int(math.sqrt(a * a + 2.0 * left) - a)
         room = max(room, self._balance_min_tokens - batched_tokens)
         return max(min(room, cap_room), 0)
+
+    def _cost_admits(self, batched_tokens: int) -> bool:
+        """Whether the step's target cost lets another waiting request in. Past
+        it, ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS fills the step to the balancing
+        floor, unless the prefill order holds tokens for prompts in progress."""
+        return self._tick_cost < self._tick_cost_limit or (
+            envs.ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS
+            and batched_tokens < self._balance_min_tokens
+            and not self.prefill_order.held
+        )
 
     def _decode_candidates(self):
         """Running rows eligible for decode in this step, in scheduling order."""
@@ -3798,13 +3804,7 @@ class Scheduler:
             and heads_left > 0
             and num_seqs_prefill < self.max_num_seqs
             and num_batched_tokens < prefill_budget
-            # Past the target cost, ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS still
-            # fills the step to the balancing floor, as `_prefill_room` does
-            # within one request.
-            and (
-                self._tick_cost < self._tick_cost_limit
-                or num_batched_tokens < self._balance_admit_tokens
-            )
+            and self._cost_admits(num_batched_tokens)
         ):
             admission.num_batched_tokens = num_batched_tokens
             admission.num_running = len(self.running)
