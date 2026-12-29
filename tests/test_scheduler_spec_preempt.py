@@ -70,15 +70,18 @@ def test_preempt_before_first_deferred_output_drops_all_placeholders():
 def test_preemptions_are_logged_the_first_ones_and_every_hundredth(caplog, monkeypatch):
     monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
     sched, seq = setup_request()
+    batch, active = sched.schedule()
+    sched.postprocess(list(active.values()), output(seq, [20, 21, 22]), batch=batch)
     with caplog.at_level(logging.WARNING, logger="atom"):
         preempt(sched, seq)
+        assert seq.num_prompt_tokens == 4 and seq.num_tokens == 7
         assert f"Preempted request {seq.id}" in caplog.text
-        assert "its 4 tokens" in caplog.text
+        assert "its 7 tokens" in caplog.text
         assert "(preemption 1, 1 waiting)" in caplog.text
-        for total, logged in ((16, True), (17, False), (99, False), (200, True)):
+        for total in (16, 17, 50, 99, 100, 101, 150, 200):
             caplog.clear()
             _log_preemption(seq, total, 0)
-            assert bool(caplog.records) is logged
+            assert bool(caplog.records) is (total in (16, 100, 200))
 
 
 def test_preempt_middle_prefill_never_strips_prompt_tokens():
