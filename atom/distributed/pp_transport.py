@@ -22,8 +22,8 @@
 #
 # The objects moved here (ScheduledBatch, ScheduledBatchOutput, KVConnectorOutput)
 # are the same ones already pickled to broadcast to workers, so no bespoke wire
-# format is needed — pickle round-trips them verbatim. With the tracepoints armed
-# the head sends a batch's number beside it, as a second frame.
+# format is needed — pickle round-trips them verbatim. The head pickles a batch
+# with its tracepoint number: (ScheduledBatch, int), 0 for a batch without one.
 #
 # Bind/connect convention: the RECEIVER binds, the SENDER connects (PUSH/PULL,
 # so connect-before-bind is fine; ZMQ queues at the sender).
@@ -59,10 +59,6 @@ class PPStageTransport:
         ctx: optional shared zmq.Context (one is created if omitted).
     """
 
-    # Tracepoints: the head's number of the last batch it sent armed; downstream,
-    # that of the last batch received, 0 if the head was not armed.
-    batch_seq = 0
-
     def __init__(
         self,
         pp_rank: int,
@@ -80,6 +76,9 @@ class PPStageTransport:
         self.is_last = pp_rank == pp_size - 1
         self._ctx = ctx or zmq.Context.instance()
         self._owns_ctx = ctx is None
+        # Tracepoints: on the head, the number of the last batch it numbered;
+        # downstream, that of the last batch received, 0 if it has none.
+        self.batch_seq = 0
 
         self._meta_send: list[zmq.Socket] = []
         self._meta_recv: zmq.Socket | None = None
@@ -116,14 +115,15 @@ class PPStageTransport:
     # ---- head side ----------------------------------------------------------
     def send_metadata(self, batch: Any) -> None:
         """Head: broadcast the scheduled batch to every downstream stage."""
-        frames = [pickle.dumps(batch)]
+        batch_seq = 0
         if tracepoints.ON and batch.req_ids:
             self.batch_seq += 1
-            frames.append(b"%d" % self.batch_seq)
+            batch_seq = self.batch_seq
             # Before the first send, so no stage's receive precedes it.
-            tracepoints.note(tracepoints.PP_BATCH, self.batch_seq, len(batch.req_ids))
+            tracepoints.note(tracepoints.PP_BATCH, batch_seq, len(batch.req_ids))
+        payload = pickle.dumps((batch, batch_seq))
         for sock in self._meta_send:
-            sock.send_multipart(frames, copy=False)
+            sock.send(payload, copy=False)
 
     def recv_completion(self, timeout_ms: int | None = None) -> Any:
         """Head: block for the last stage's ``(req_ids, output)`` completion.
@@ -155,9 +155,7 @@ class PPStageTransport:
         """Downstream: block for the head's scheduled batch."""
         if timeout_ms is not None and not self._meta_recv.poll(timeout_ms):
             return None
-        payload, *batch_seq = self._meta_recv.recv_multipart()
-        batch = pickle.loads(payload)
-        self.batch_seq = int(batch_seq[0]) if batch_seq else 0
+        batch, self.batch_seq = pickle.loads(self._meta_recv.recv())
         if tracepoints.ON and batch.req_ids:
             tracepoints.note(tracepoints.PP_STAGE_RECV, self.batch_seq, self.pp_rank)
         return batch

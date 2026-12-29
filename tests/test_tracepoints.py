@@ -357,6 +357,11 @@ def test_pp_head_numbers_batches_and_stages_note_them():
                 for _ in range(3):
                     batch = stage.recv_metadata(timeout_ms=2000)
                     got.append((stage.pp_rank, stage.batch_seq, len(batch.req_ids)))
+            tp.disarm()
+            head.send_metadata(make_batch())  # unarmed again: not numbered
+            for stage in stages:
+                stage.recv_metadata(timeout_ms=2000)
+            after_disarm = [stage.batch_seq for stage in stages]
         finally:
             tp.disarm()
             for t in transports:
@@ -365,6 +370,7 @@ def test_pp_head_numbers_batches_and_stages_note_them():
     assert got == [
         (s, seq, rows) for s in (1, 2) for seq, rows in ((0, 5), (0, 0), (1, 5))
     ]
+    assert after_disarm == [0, 0]
     assert notes == [
         (tp.PP_BATCH, 1, 5),
         (tp.PP_STAGE_RECV, 0, 1),  # the batch sent before the head was armed
@@ -378,11 +384,18 @@ def test_pp_head_notes_a_batch_before_its_first_send():
     events = []
 
     class Sock:
-        def send_multipart(self, frames, copy):
+        def bind(self, addr):
+            pass
+
+        def connect(self, addr):
+            pass
+
+        def send(self, payload, copy):
             events.append("send")
 
-    head = pp_transport.PPStageTransport.__new__(pp_transport.PPStageTransport)
-    head._meta_send = [Sock(), Sock()]
+    head = pp_transport.PPStageTransport(
+        0, 3, ["", "s1", "s2"], "token", ctx=SimpleNamespace(socket=lambda _: Sock())
+    )
     tp.arm(lambda kind, a, b: events.append((kind, a, b)))
     try:
         head.send_metadata(make_batch())
