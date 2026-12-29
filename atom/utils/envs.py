@@ -1122,6 +1122,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
     # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
+    # Once lossless sampling arms, verify each sampled request's drafts as one
+    # block (Sun et al. 2024) rather than token by token: SGLang's
+    # --speculative-use-block-verification. Unset keeps the draft flavor's own
+    # choice (`DSparkDraftModel.lossless_block_verify`); "1" / "0" force it.
+    "ATOM_SPEC_BLOCK_VERIFY": lambda: _optional_flag_env("ATOM_SPEC_BLOCK_VERIFY"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
     # instead of the top-n draft. Unset selects the qualified architectures.

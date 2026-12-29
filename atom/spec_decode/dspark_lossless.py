@@ -404,8 +404,13 @@ class DSparkLossless:
         vocab_size = int(model.vocab_size)
         shard = model.lossless_sample_shard()
         # Only the sharded op distributes the owner's q rows to all ranks.
+        # Verify a sampled request's drafts as one block where
+        # ATOM_SPEC_BLOCK_VERIFY says so, else where the flavor does.
+        block_verify = envs.ATOM_SPEC_BLOCK_VERIFY
+        if block_verify is None:
+            block_verify = bool(model.lossless_block_verify)
         self.ratio_spec = RatioVerifySpec(
-            block=bool(model.lossless_block_verify),
+            block=block_verify,
             ids_agree=shard is not None,
             synthetic_rates=synthetic_cond_rates(
                 drafter.speculative_config.synthetic_acceptance_rates
