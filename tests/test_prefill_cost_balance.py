@@ -368,6 +368,13 @@ def test_cross_request_floor_respects_other_token_bounds(
     assert _prefill_tokens(sched) == expected
 
 
+def test_admission_past_the_target_ends_at_a_full_floor(monkeypatch):
+    sched = _sched(monkeypatch, min_tokens=32, dp_size=2, floor_across=True)
+    sched._tick_cost_limit = sched._tick_cost = 10.0
+    assert sched._cost_admits(31)
+    assert not sched._cost_admits(32)
+
+
 def test_cheaper_rank_keeps_its_chunk_without_room_to_grow(monkeypatch, seq_factory):
     sched = _sched(monkeypatch)
     sched.set_prefill_delayer(_Delayer(others=[1e9] * 7))
