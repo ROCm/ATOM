@@ -52,6 +52,16 @@ def pcp_group_size_of(config) -> int:
     )
 
 
+def resident_seqs_of(config) -> int:
+    """Requests one rank holds at once, each with its KV blocks and its slot of
+    per-request state: ``--max-num-seqs``. ``config.max_num_seqs`` is the widest
+    batch, which ``--max-num-decode-seqs`` sets below it.
+
+    Read with defaults: also called on bare stand-in configs.
+    """
+    return getattr(config, "max_num_resident_seqs", None) or config.max_num_seqs
+
+
 def forward_dp_size(config) -> int:
     """DP ranks one forward runs together: 1 under DWDP, whose engines never
     wait on a peer, else every DP rank."""

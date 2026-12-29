@@ -2582,6 +2582,13 @@ class Config:
     # them while every rank can fill one (prefill_delayer.py, "Initial ramp").
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
+    # A P/D decode (`--max-num-decode-seqs`): how many requests decode at once on a
+    # rank, where fewer than `--max-num-seqs`, how many it holds. `max_num_seqs`
+    # is this number from `_split_decode_seqs` on.
+    max_num_decode_seqs: int | None = None
+    # The requests a rank holds then; None: `max_num_seqs`. Read by
+    # `capabilities.resident_seqs_of`.
+    max_num_resident_seqs: int | None = field(default=None, init=False)
     max_model_len: int | None = None
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
@@ -3670,6 +3677,8 @@ class Config:
                     f"num_speculative_tokens must be between 1 and {max_spec}, "
                     f"got {num_spec}."
                 )
+        # Before the rounding below, which is of what decodes together.
+        self._split_decode_seqs()
         self._even_decode_requests()
 
         # DeepSeek V4: paper §3.6.1 mandates classical KV cache block_size =
@@ -4097,6 +4106,53 @@ class Config:
             )
             self.enable_tbo = False
             self.enable_tbo_decode = False
+
+    def _split_decode_seqs(self) -> None:
+        """``--max-num-decode-seqs``: a P/D decode rank holds more requests than
+        decode at once.
+
+        ``max_num_seqs`` is the widest batch to all that is sized by it, ATOM's and
+        an extension's: step buffers, workspaces, capture sizes, the rows an expert
+        kernel is built for. It becomes the number that decodes, so a step costs
+        what it does on a server with that ``--max-num-seqs``. The number held
+        bounds admission (`Scheduler.max_num_resident_seqs`) and sizes the
+        per-request state (`ModelRunner.get_num_blocks`)."""
+        decoding, resident = self.max_num_decode_seqs, self.max_num_seqs
+        if decoding is None:
+            return
+        if type(decoding) is not int or not 1 <= decoding <= resident:
+            raise ValueError(
+                f"--max-num-decode-seqs must be between 1 and --max-num-seqs="
+                f"{resident}, got {decoding!r}"
+            )
+        from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+
+        reason = None
+        if disaggregated_kv_role(self) != "kv_consumer":
+            reason = "only a P/D decode holds requests that do not decode"
+        elif len(KVConnectorFactory.leaf_connectors(self) or ()) != 1:
+            reason = (
+                "a connector beside the P/D one resumes a received request with a "
+                "prefill, which needs a decoding seat"
+            )
+        elif self.pipeline_parallel_size != 1:
+            reason = "it needs pipeline_parallel_size 1"
+        elif self.enable_mixed_prefill_decode:
+            reason = "--enable-mixed-prefill-decode seats received requests itself"
+        elif self.enable_rapidserve:
+            reason = "--enable-rapidserve has a scheduler of its own"
+        if reason is not None:
+            raise ValueError(f"--max-num-decode-seqs: {reason}")
+        if decoding == resident:
+            return
+        self.max_num_resident_seqs, self.max_num_seqs = resident, decoding
+        logger.info(
+            "P/D decode: a rank holds %d requests, %d of them decode at once "
+            "(--max-num-decode-seqs); max_num_seqs, which sizes the batch, is %d",
+            resident,
+            decoding,
+            decoding,
+        )
 
     def _even_decode_requests(self) -> None:
         """Under decode TBO a decode splits into two halves of as many

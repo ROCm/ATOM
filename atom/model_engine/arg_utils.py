@@ -193,6 +193,7 @@ class EngineArgs:
     scheduler_delay_factor: float = 0.0
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
+    max_num_decode_seqs: int | None = None
     gpu_memory_utilization: float = 0.9
     cudagraph_capture_sizes: str = "[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"
     level: int = 3
@@ -832,6 +833,16 @@ class EngineArgs:
             type=int,
             default=512,
             help="Maximum number of sequences to batch together",
+        )
+        parser.add_argument(
+            "--max-num-decode-seqs",
+            type=int,
+            default=None,
+            help="P/D decode (kv_consumer) only: how many requests decode at once "
+            "on a rank, where fewer than --max-num-seqs. The others receive their "
+            "KV or have it and wait, first come first served, for one to finish. "
+            "Each costs its KV pages and a state slot; graphs, buffers and a "
+            "step's rows are those of this number. Defaults to --max-num-seqs.",
         )
         parser.add_argument(
             "--gpu-memory-utilization",

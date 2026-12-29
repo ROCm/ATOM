@@ -45,7 +45,10 @@ from atom.model_engine.block_manager import (
     draft_kv_lookahead,
 )
 from atom.model_engine.block_pool import RetainingBlockPool
-from atom.model_engine.capabilities import forward_pulls_peer_weights
+from atom.model_engine.capabilities import (
+    forward_pulls_peer_weights,
+    resident_seqs_of,
+)
 from atom.model_engine.dynamic_chunking import (
     CALIBRATION_SWEEP_RATIO,
     USEFUL_SHRINK_REFERENCE_CHUNKS,
@@ -1040,6 +1043,10 @@ class Scheduler:
     # whatever `ATOM_SCHED_RETAIN_WAITING_PREFIX` says.
     uses_waiting_retention = True
     pd_admission: PdAdmissionController | None = None
+    # Requests this rank holds past the `max_num_seqs` of a batch
+    # (`--max-num-decode-seqs`): receives, waiting for their KV or, with it here, for
+    # a running decode to end. 0: every request held has a seat in the batch.
+    extra_resident_seqs: int = 0
     # Who gets the prefill tokens of a step first (`prefill_order.py`); chosen
     # once in `__init__`.
     prefill_order: ArrivalOrder = ARRIVAL_ORDER
@@ -1065,6 +1072,7 @@ class Scheduler:
             prefill_token_graphs and not config.enable_mixed_prefill_decode
         )
         self.max_num_seqs = config.max_num_seqs
+        self.extra_resident_seqs = resident_seqs_of(config) - config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self._unreserved_prefill_limits = PrefillLimits(self.max_num_batched_tokens)
         # DP prefill cost balancing, on whenever DP attention runs more than
@@ -2198,10 +2206,22 @@ class Scheduler:
             return self.block_manager.can_allocate_memoized(seq) >= 0
         return False
 
+    @property
+    def max_num_resident_seqs(self) -> int:
+        """The most requests this rank holds: running, or parked for a transfer
+        into the blocks they own."""
+        return self.max_num_seqs + self.extra_resident_seqs
+
+    def _is_resident_full(self) -> bool:
+        """Whether this rank holds as many requests as it may, so that none parks."""
+        resident = len(self.running) + self._num_parked_remote_kv
+        return resident >= self.max_num_resident_seqs
+
     def _admits_as_remote_decode(self, seq: Sequence) -> bool:
         """Whether Phase 2 admits `seq` as a decode, with no prefill forward:
         its remote KV is loading or landed, or its connector will load it
-        (`remote_prefill_pending`). ATOM_DP_ROBUST only."""
+        (`remote_prefill_pending`). For ATOM_DP_ROBUST, and for a full batch on a
+        rank that holds more (`extra_resident_seqs`)."""
         if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
             return True
         conn = self.kv_connector
@@ -3402,8 +3422,23 @@ class Scheduler:
                 continue
 
             if len(self.running) >= self.max_num_seqs:
-                self.waiting.appendleft(seq)
-                break
+                # The batch is full. A rank that holds more requests than a batch
+                # goes on with its receives, which need no seat until they decode.
+                # It stops at the first request that prefills here: with receives
+                # admitted past it, a landed one would take every seat that frees.
+                if not (
+                    self.extra_resident_seqs and self._admits_as_remote_decode(seq)
+                ):
+                    self.waiting.appendleft(seq)
+                    break
+                if (
+                    seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                    and not self._still_loading(seq)
+                ):
+                    # Landed: it keeps its place, and holds up no other receive.
+                    prefix_waiters.append(seq)
+                    early_waiting += 1
+                    continue
 
             if seq.id in self._early_load.entries and self._still_loading(seq):
                 # Its early load is in flight: nothing to prefill yet. Keep its
@@ -3569,10 +3604,7 @@ class Scheduler:
                 self._uncount_inflight_load(seq)
                 continue
 
-            if (
-                needs_remote_load
-                and len(self.running) + self._num_parked_remote_kv >= self.max_num_seqs
-            ):
+            if needs_remote_load and self._is_resident_full():
                 self.waiting.appendleft(seq)
                 break
 
@@ -3601,7 +3633,7 @@ class Scheduler:
             if (
                 seq.replay_kv_load
                 and not needs_remote_load
-                and len(self.running) + self._num_parked_remote_kv >= self.max_num_seqs
+                and self._is_resident_full()
             ):
                 # A replay that loads its KV first parks for that load like any
                 # remote load (`needs_remote_load` knew only the state-carrying
@@ -3865,13 +3897,18 @@ class Scheduler:
         if self._num_parked_remote_kv > 0 and self._schedule_tick % 1000 == 0:
             logger.info(
                 "PD backpressure: parked=%d, waiting=%d, running=%d, "
-                "resident=%d/%d, kv_usage=%.2f",
+                "resident=%d/%d, kv_usage=%.2f%s",
                 self._num_parked_remote_kv,
                 len(self.waiting),
                 len(self.running),
                 len(self.running) + self._num_parked_remote_kv,
-                self.max_num_seqs,
+                self.max_num_resident_seqs,
                 self._kv_usage(),
+                (
+                    f", landed={len(self.finished_recving_kv_req_ids)}"
+                    if self.extra_resident_seqs
+                    else ""
+                ),
             )
 
         if self._schedule_tick % 100 == 0:
@@ -7079,7 +7116,7 @@ class Scheduler:
           A settled early load stays where it is unless trigger two holds.
         * The head is blocked while an early load is settled and waiting
           behind it. The head is the first entry Phase 2 would try; it is
-          blocked on slots (`len(running) + parked >= max_num_seqs`) or on
+          blocked on slots (`_is_resident_full`) or on
           blocks (`can_allocate_memoized(head) < 0`). Then the settled early
           loads move ahead too, so the owner can run and release its
           blocks/slot. This can happen on a later tick than the completion,
@@ -7094,7 +7131,8 @@ class Scheduler:
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
         A P/D-only receive is only reordered here; admission resolves it before
-        its first decode.
+        its first decode. Where it may find the batch full (`extra_resident_seqs`),
+        the receives are kept in the order they landed in.
         """
         if not self.waiting:
             return
@@ -7137,11 +7175,9 @@ class Scheduler:
                 ),
                 None,
             )
-            slots_full = (
-                len(self.running) + self._num_parked_remote_kv >= self.max_num_seqs
-            )
             head_blocked = head is not None and (
-                slots_full or self.block_manager.can_allocate_memoized(head) < 0
+                self._is_resident_full()
+                or self.block_manager.can_allocate_memoized(head) < 0
             )
         # A settled early load waiting behind a head that can run stays put.
         if not recving and not head_blocked:
@@ -7169,6 +7205,13 @@ class Scheduler:
                 ready.append(seq)
             else:
                 blocked.append(seq)
+        if self.extra_resident_seqs:
+            # Some wait here for a seat: the first whose KV landed gets the next one.
+            landed = {
+                str(req_id): order
+                for order, req_id in enumerate(self.finished_recving_kv_req_ids)
+            }
+            ready = sorted(ready, key=lambda seq: landed.get(str(seq.id), -1))
         self.waiting.clear()
         self.waiting.extend(ready)
         self.waiting.extend(blocked)

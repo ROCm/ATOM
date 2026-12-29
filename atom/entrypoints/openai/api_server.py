@@ -62,6 +62,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     producer_endpoint,
 )
 from atom.model_engine.arg_utils import EngineArgs
+from atom.model_engine.capabilities import resident_seqs_of
 from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
@@ -4616,16 +4617,22 @@ def server_info_body() -> dict:
     """/server_info's body, which gRPC's GetServerInfo also carries; a DP rank's
     slots and KV pool (the smallest rank's) bound atomesh's dp_session placement.
     Without them that router places a session with no seat bound, no cache model
-    and no context term, and says so once, in a warning."""
+    and no context term, and says so once, in a warning. A decode that holds more
+    requests than it decodes at once reports the number it holds as its slots, and
+    the other as ``max_num_decode_seqs``."""
     cfg = engine.config
-    return {
+    resident_seqs = resident_seqs_of(cfg)
+    info = {
         "model_id": model_name,
         "served_model_name": model_name,
         "tp_size": cfg.tensor_parallel_size,
         "dp_size": cfg.parallel_config.data_parallel_size,
-        "max_num_seqs": cfg.max_num_seqs,
+        "max_num_seqs": resident_seqs,
         "max_pool_tokens": _get_engine_max_pool_tokens(),
     }
+    if resident_seqs != cfg.max_num_seqs:
+        info["max_num_decode_seqs"] = cfg.max_num_seqs
+    return info
 
 
 def _model_weight_reply(why: list[str], done: str, said: dict):

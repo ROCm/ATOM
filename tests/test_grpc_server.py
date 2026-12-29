@@ -1932,6 +1932,11 @@ def test_server_info_reports_a_dp_rank_s_capacity(monkeypatch):
         16,
         1_000_000,
     )
+    assert "max_num_decode_seqs" not in info
+    # A decode of 13 at once that holds 16 (`--max-num-decode-seqs`): its slots are 16.
+    engine.config.max_num_seqs, engine.config.max_num_resident_seqs = 13, 16
+    info = api_server.server_info_body()
+    assert (info["max_num_seqs"], info["max_num_decode_seqs"]) == (16, 13)
 
 
 def test_the_session_refuses_sampling_with_generate_s_message(serve):

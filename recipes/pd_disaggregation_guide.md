@@ -60,6 +60,40 @@ the reserve until its load lands and it runs. D must have PP=1, DCP=1, PCP=1,
 SP=1 and a single paged KV pool. Metrics are listed under `atom:pd_admission_*`
 in the [metrics guide](../docs/metrics_guide.md#scheduler).
 
+## More requests than decode at once
+
+A request on D holds its KV blocks from admission on, and with a recurrent model its
+state slot, but it needs no row in a step before its KV is here. It counts against
+`--max-num-seqs` all the same, so D decodes fewer requests than it could while others
+receive. That shows most with early handoff, where D takes a request while P still
+computes it.
+
+`--max-num-decode-seqs N` on the consumer splits the two numbers:
+
+- At most `N` requests decode at once on a rank. A request whose KV has landed takes
+  the next seat that comes free, in the order the KV landed.
+- `--max-num-seqs` bounds the requests a rank holds: decoding, receiving, or received
+  and waiting for a seat. `/server_info` reports it to the router as the rank's slots,
+  and `N` beside it as `max_num_decode_seqs`.
+
+```bash
+--max-num-seqs 16 --max-num-decode-seqs 13 --cudagraph-capture-sizes "[$(seq -s, 1 13)]"
+```
+
+The step does not change: its buffers, workspaces, graphs and kernel plans, an
+extension's among them, are those of a server with `--max-num-seqs N`. What each
+further request costs is its KV blocks and a state slot, both out of the KV pool
+(Kimi-K3.1 at TP1 with FP32 states, 24 ReplaySSM records and 6 drafts: 634 MiB a slot,
+the KV of 43,000 tokens). `num_reserved_decode_tokens` keeps room for it to grow as
+well. Give every node of a DP group the same two numbers, as with `--max-num-seqs`
+alone: all ranks replay the graph of the busiest one.
+
+A request that has to prefill on D, as one preempted there does, also waits for a seat.
+No new receive is admitted past it, so it gets one after the requests that D held
+already. `atom:pd_admission_pending_requests{state="ready"}` counts the requests whose KV
+is here and that have not run yet. The setting needs PP=1 and a P/D consumer that is the
+only connector, and refuses `--enable-mixed-prefill-decode` and `--enable-rapidserve`.
+
 ## Producer state transfer slots
 
 A producer of a KDA/GDN model (Kimi-K3, Qwen3-Next) holds a
