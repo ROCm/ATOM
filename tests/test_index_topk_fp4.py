@@ -391,3 +391,31 @@ def test_the_kernels_room_grows_with_a_step(mods):
         assert room(rows, requests) <= room(rows, requests + 1)
     # Never more than the logits of these rows at a context of 32,768 keys.
     assert room(16384, 32) <= 16384 * 32768
+
+
+def test_a_padded_replay_scores_the_rows_its_step_planned(mods, monkeypatch):
+    """A token graph hands over all rows of its bucket. AITER's launch refuses a query
+    of more rows than its plan, and a rank without a request has planned no band."""
+    seen = []
+
+    def scorer(q, q_scale, *args, row_ends, **kwargs):
+        assert len(q) == len(q_scale) == len(row_ends)
+        seen.append(q)
+
+    monkeypatch.setitem(sys.modules, mods.opus.__name__, mods.opus)
+    monkeypatch.setattr(mods.opus, "mqa_logits_mxfp4", scorer)
+    values = torch.arange(42 * 32 * 64).view(42, 1, 32, 64)
+    scales = torch.empty(42, 1, 32, 4, dtype=torch.uint8)
+    weights, out = torch.empty(42, 32, dtype=torch.bfloat16), torch.empty(42, 64)
+    cache = SimpleNamespace(values=None, scales=None, layout=mods.rows.MFMA)
+    for planned in ([21], [21, 7], []):
+        seen.clear()
+        bands = tuple({"row_ends": torch.ones(n, dtype=torch.int32)} for n in planned)
+        rows = SimpleNamespace(fp4_bands=bands)
+        for band in range(2):  # as many as the graph was recorded with
+            result = mods.score._fp4_band_logits(
+                values, scales, weights, cache, out, None, 1.0, band, rows
+            )
+            assert result is out
+        assert [len(q) for q in seen] == planned
+        assert all(torch.equal(q, values[: len(q), 0]) for q in seen)

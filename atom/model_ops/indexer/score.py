@@ -747,8 +747,14 @@ def _fp4_band_logits(
     values, scales, weights, cache, scores, offsets, weight_scale, band, rows
 ):
     """FP4 band `band`'s logits into `scores`, launched as the step planned it
-    (`IndexRows.fp4_bands`): a token graph's break. `offsets`: packed rows."""
+    (`IndexRows.fp4_bands`): a token graph's break. `offsets`: packed rows. A replay
+    hands over every row of its bucket, of which a padded step planned only the first
+    ones, and the step of a rank without a request none."""
+    if band >= len(rows.fp4_bands):
+        return scores
     launch = rows.fp4_bands[band]
+    planned = launch["row_ends"].shape[0]
+    values, scales = values[:planned], scales[:planned]
     if cache.layout in (NATURAL, MFMA):
         from aiter.ops.opus.pa_mqa_logits_mxfp4 import mqa_logits_mxfp4
 
