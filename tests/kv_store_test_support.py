@@ -39,7 +39,6 @@ from atom.kv_transfer.offload.chunked_scheduler import (
 from atom.kv_transfer.offload.kv_store import keys
 from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
 from atom.kv_transfer.offload.metadata import LMCacheReqMeta, LoadSpec, SaveSpec
-from atom.model_engine.sequence import SequenceStatus
 
 BLOCK = 4  # tokens per KV block
 CHUNK = 8  # tokens per store chunk: two blocks
@@ -237,7 +236,6 @@ def seq(req_id, num_prompt_tokens, *, offset=0, cached=0, **fields):
         block_table=list(range(-(-num_prompt_tokens // BLOCK))),
         offload_loaded=False,
         offload_load_failed=False,
-        status=SequenceStatus.WAITING,
     )
     for name, value in fields.items():
         setattr(request, name, value)

@@ -11,6 +11,7 @@ is never polled, its blocks are never freed, and its save is never reported.
 import time
 from types import SimpleNamespace
 
+import pytest
 from aiter_stub import stubbed_aiter
 
 with stubbed_aiter():
@@ -35,6 +36,8 @@ class FakeConnector:
     def build_connector_meta(self):
         self.builds += 1
         return SimpleNamespace(requests=list(self.requests))
+
+    build_drain_meta = build_connector_meta
 
 
 class FakeScheduler:
@@ -182,6 +185,15 @@ def test_idle_drain_reports_the_last_stage_save():
     assert proc.scheduler.outputs[-1].finished_saving == {"a"}
     assert proc.scheduler.released_sending() == set()
     assert proc.has_pending_kv_work() is False
+
+
+@pytest.mark.parametrize("engine", [_engine, lambda **kw: _head(2, **kw)])
+def test_only_a_drain_asks_for_metadata_that_starts_nothing(engine):
+    for drain, unasked in enumerate(("build_drain_meta", "build_connector_meta")):
+        connector = FakeConnector(pending=True)
+        setattr(connector, unasked, None)
+        engine(connector=connector)._advance_idle_kv_transfer(not drain)
+        assert connector.builds == 1
 
 
 def test_idle_drain_ships_metadata_to_every_stage():

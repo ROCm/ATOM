@@ -1113,7 +1113,9 @@ class EngineCore:
         # parked on its lease renewal).
         if dispatch_new:
             publish_idle_state_work(self.scheduler)
-        meta = connector.build_connector_meta()
+            meta = connector.build_connector_meta()
+        else:
+            meta = connector.build_drain_meta()
         if not connector_metadata_has_work(meta):
             return
         self.runner_mgr.call_func("process_kvconnector_output", meta)

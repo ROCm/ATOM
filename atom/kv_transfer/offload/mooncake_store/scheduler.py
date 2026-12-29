@@ -176,8 +176,7 @@ class _StoreLookup(StoreLookupBase):
         self.window_probe = None
         self._found_windows: OrderedDict[str, list[bytes]] = OrderedDict()
         self._found_lock = threading.Lock()
-        # Lookup id -> which chunks every rank has in the Store, a byte each, for
-        # a scheduler whose hits need not start at chunk 0 (`lazy_save`).
+        # `lazy_save`: lookup id -> which chunks every rank has, a byte each.
         self.presence: OrderedDict[str, bytes] | None = None
         # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
         self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)

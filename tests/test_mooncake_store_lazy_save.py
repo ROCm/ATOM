@@ -4,53 +4,30 @@
 """`ATOM_STORE_LAZY_SAVE` (`mooncake_store.lazy_save`), on CPU with the fake
 Store: what is stored, when, from which blocks, and where a hit starts."""
 
-# ruff: noqa: F811
-
-from __future__ import annotations
-
 import time
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from test_mooncake_store_offload import (  # noqa: F401  # fixtures
-    BLOCK,
-    CHUNK,
-    MASTER,
-    _await_store_lookup,
-    _config,
-    _extra,
-    _key,
-    _quiescent,
-    _seq,
-    _store,
-    aiter_arch,
-    cluster,
-    make_worker,
-)
+import test_mooncake_store_offload as offload
+import test_state_checkpoint as checkpoint
+from test_mooncake_store_offload import BLOCK, CHUNK, _config, _seq, _store
 from test_mooncake_store_state_tier import _k3_config
 from test_muse_plan_c_sa import _muse_hybrid
-from test_state_checkpoint import (
-    PAGED_COPY_RUNTIME,
-    make_block_manager,
-    paged_copy_config,
-    run_prompt,
-    stateful_seq,
-)
 
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.mooncake_store import config as store
 from atom.kv_transfer.offload.mooncake_store import lazy_save
-from atom.kv_transfer.offload.mooncake_store.lazy_save import (
-    LazyMooncakeStoreScheduler,
-)
-from atom.kv_transfer.offload.mooncake_store.scheduler import (
-    MooncakeStoreOffloadScheduler,
-)
-from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
+from atom.model_engine.block_pool import PinningBlockPool, RetainingBlockPool
 from atom.model_engine.sequence import SequenceStatus
 
+aiter_arch = offload.aiter_arch
+cluster = offload.cluster
+make_worker = offload.make_worker
+
 SIZE = CHUNK // BLOCK  # blocks of a chunk
+DENSE = "glm_moe_dsa"
+m3_too = pytest.mark.parametrize("lazy", [DENSE, "minimax_m3"], indirect=True)
 
 
 def _make(monkeypatch, config):
@@ -59,12 +36,13 @@ def _make(monkeypatch, config):
 
 
 @pytest.fixture
-def lazy(cluster, monkeypatch):
-    scheduler = _make(monkeypatch, _config(extra=_extra(lease_ttl_s=60)))
-    assert type(scheduler) is LazyMooncakeStoreScheduler
+def lazy(cluster, monkeypatch, request):
+    config = _config(extra=offload._extra(lease_ttl_s=60))
+    config.hf_config.model_type = getattr(request, "param", DENSE)
+    scheduler = _make(monkeypatch, config)
+    assert type(scheduler) is lazy_save.LazyMooncakeStoreScheduler
     scheduler._horizon, scheduler._min_load_tokens = 8, 0
-    pool, chains = BlockPool(32, cache_policy="slru"), {}
-    pool.stamp_release = True  # as `bind_block_manager` does
+    pool, chains = PinningBlockPool(32, cache_policy="slru"), {}
 
     def prefix_hit_blocks(seq):
         return [*map(pool.index_get, chains[seq.id]), None].index(None)
@@ -91,9 +69,8 @@ def _released(lazy, tokens=4 * CHUNK):
     return seq
 
 
-def _step(scheduler, allocated=1):
-    """What the next look at the cold end stores, `allocated` blocks later."""
-    scheduler._block_manager.kv.blocks_allocated += allocated
+def _step(scheduler):
+    """What the next look at the cold end stores."""
     builds = [scheduler.build_connector_meta() for _ in range(lazy_save._EVERY)]
     return [request for meta in builds for request in meta.requests]
 
@@ -116,26 +93,34 @@ def _evict(pool, blocks):
         pool.allocate(b)
 
 
-def _settle(scheduler, worker):
+def _save(scheduler, worker, *requests):
+    for request in requests:
+        worker._do_save_req(request)
     scheduler.process_completions(worker.get_finished())
 
 
-# -- what is stored ----------------------------------------------------------------
+def _report(scheduler, request, stored=True):
+    """What the workers say of a save none of them reads for any more."""
+    scheduler.connector_completion(_store(request.save_operation, stored))
+    if not stored:
+        scheduler.connector_completion(offload._quiescent(request.save_operation))
 
 
 def test_a_request_stores_its_own_prompt_only_without_the_switch(lazy, monkeypatch):
     monkeypatch.delenv("ATOM_STORE_LAZY_SAVE")
     eager = store.store_scheduler_class(_config())(_config())
-    assert type(eager) is MooncakeStoreOffloadScheduler
+    assert type(eager) is offload.MooncakeStoreOffloadScheduler
     for scheduler in (eager, lazy[0]):
         seq = _seq(1, 4 * CHUNK)
         scheduler.update_state_after_alloc(seq)
         seq.num_cached_tokens = 4 * CHUNK
-        stored = scheduler.build_connector_meta().requests
+        # In a drain too, as before.
+        stored = scheduler.build_drain_meta().requests
         assert bool(stored) is (scheduler is eager)
     eager.close()
 
 
+@m3_too
 def test_chunks_near_eviction_are_stored_under_their_prompts_keys(
     lazy, cluster, make_worker
 ):
@@ -148,23 +133,20 @@ def test_chunks_near_eviction_are_stored_under_their_prompts_keys(
     order = [b for c in (3, 2, 1) for b in table[c * SIZE : (c + 1) * SIZE]]
     assert request.block_ids == order and not set(order) & pool._free
     assert _step(scheduler) == [] and scheduler.has_pending_work()  # once
-    namespace = scheduler._namespace
-    worker, _ = make_worker(namespace=namespace)
-    worker._do_save_req(request)
-    _settle(scheduler, worker)
+    setup = {"config": scheduler._config, "namespace": scheduler._namespace}
+    _save(scheduler, make_worker(**setup)[0], request)
     assert not scheduler.has_pending_work()
     assert list(pool.coldest()) == table[::-1]  # back where they were
     assert pool.lookup(chains[first.id][-1]) == table[-1]  # still a hit
     digests = prompt_chunk_hashes(first, CHUNK)
-    assert set(cluster.objects[MASTER]) == {
-        _key(digests, c, namespace=namespace) for c in (1, 2, 3)
+    assert set(cluster.objects[offload.MASTER]) == {
+        offload._key(digests, c, namespace=scheduler._namespace) for c in (1, 2, 3)
     }
     assert scheduler.total_saved_tokens == 3 * CHUNK
     backend = scheduler._lookup_client.backend
     backend._world = 2  # a chunk counts once every rank has it
     for rank, held in ((0, [0, 0, 0, 0]), (1, [0, 1, 1, 1])):
-        other, _ = make_worker(rank=rank, world=2, namespace=namespace)
-        other._do_save_req(request)
+        make_worker(rank=rank, world=2, **setup)[0]._do_save_req(request)
         backend.lookup(first, lookup_id="x")
         assert backend.presence["x"] == bytes(held)
 
@@ -209,12 +191,11 @@ def test_prompts_that_part_inside_a_chunk_are_stored_by_two_saves(
     worker, _ = make_worker(namespace=scheduler._namespace)
     while requests := _step(scheduler):
         assert all(len(set(r.block_ids)) == len(r.block_ids) for r in requests)
-        for request in requests:
-            worker._do_save_req(request)
-            _settle(scheduler, worker)
+        _save(scheduler, worker, *requests)
     for seq in (first, second):
-        key = _key(prompt_chunk_hashes(seq, CHUNK), 3, namespace=scheduler._namespace)
-        assert key in cluster.objects[MASTER]
+        digests = prompt_chunk_hashes(seq, CHUNK)
+        key = offload._key(digests, 3, namespace=scheduler._namespace)
+        assert key in cluster.objects[offload.MASTER]
     assert list(pool.coldest()) == order
 
 
@@ -229,39 +210,29 @@ def test_demotions_leave_free_blocks_to_the_requests(lazy):
     assert scheduler._pinned and pool.num_free >= free // 4
 
 
-def test_a_load_only_build_stores_nothing(lazy):
-    """`build_load_meta` is sent inside a forward, where no save may leave."""
-    _released(lazy)
-    _fill(lazy[1], vacant=2)
-    for _ in range(2 * lazy_save._EVERY):
-        assert not lazy[0].build_load_meta().requests
-    assert _step(lazy[0], allocated=0)  # still to be stored, by a step
-
-
+@pytest.mark.parametrize("build", ["build_load_meta", "build_drain_meta"])
 @pytest.mark.parametrize("stored", [True, False])
-def test_pending_work_ends_soon_after_the_last_allocation(lazy, monkeypatch, stored):
-    """An engine that stops, sleeps or pauses waits for it to end. Not at once: a
-    long prompt allocates all its blocks first, and saves catch up behind it."""
+def test_saves_go_on_until_the_horizon_is_clean_or_a_drain(
+    lazy, monkeypatch, build, stored
+):
+    """Also while nothing is allocated: a long prompt allocates all its blocks
+    first, and saves catch up as it prefills. None may leave inside a forward, and
+    an engine that stops, sleeps or pauses waits for pending work to end."""
     scheduler, pool, _ = lazy
     monkeypatch.setattr(lazy_save, "_CHUNKS_PER_SAVE", 1)
     monkeypatch.setattr(lazy_save, "_MAX_SAVES", 1)  # each look leaves more
     scheduler._horizon = 32
     _released(lazy)
     _fill(pool)
-    clock, quiet = [time.monotonic()], lazy_save._QUIET_S
-    monkeypatch.setattr(lazy_save.time, "monotonic", lambda: clock[0])
-    for later, allocated, saves in ((0, 1, 1), (1, 0, 1), (quiet, 0, 0), (0, 1, 1)):
-        clock[0] += later
-        requests = _step(scheduler, allocated)
-        assert len(requests) == saves
-        assert scheduler.has_pending_work() is bool(saves)
-        for request in requests:
-            scheduler.connector_completion(_store(request.save_operation, stored))
-            scheduler.connector_completion(_quiescent(request.save_operation))
+    for _ in range(4):
+        [request] = _step(scheduler)
+        assert scheduler.has_pending_work()
+        _report(scheduler, request, stored)
         scheduler._saves_paused_until = 0.0
-
-
-# -- failures ------------------------------------------------------------------------
+        for _ in range(2 * lazy_save._EVERY):
+            assert not getattr(scheduler, build)().requests
+        assert not scheduler.has_pending_work()
+    assert bool(_step(scheduler)) is not stored  # a failed chunk is still to go
 
 
 def test_saves_start_in_time_after_a_cache_reset(lazy):
@@ -272,7 +243,7 @@ def test_saves_start_in_time_after_a_cache_reset(lazy):
     _fill(pool)
     while requests := _step(scheduler):  # until all of the cold end was looked at
         for request in requests:
-            scheduler._demotion_stored(request.save_operation)
+            _report(scheduler, request)
     evicted = pool.blocks_evicted
     pool.clear_index()
     assert not _step(scheduler)
@@ -281,26 +252,21 @@ def test_saves_start_in_time_after_a_cache_reset(lazy):
     assert _step(scheduler)
 
 
-def test_failed_demotions_are_tried_again_after_a_pause(
-    lazy, make_worker, monkeypatch, caplog
-):
+def test_failed_demotions_are_tried_again_after_a_pause(lazy, monkeypatch, caplog):
     """A longer one each time, counted once for the saves that fail together."""
     caplog.set_level("INFO", "atom")
     scheduler, pool, _ = lazy
     monkeypatch.setattr(lazy_save, "_CHUNKS_PER_SAVE", 1)
     scheduler._horizon = 32
     table = _released(lazy).block_table
-    worker, _ = make_worker()
     for pause in (1, 2, 4, 0):
         scheduler._saves_paused_until = 0.0
         requests = _step(scheduler)
         assert {b for r in requests for b in r.block_ids} == set(table)
+        if not pause:  # another one failed meanwhile: a stored save ends the pause
+            scheduler._saves_paused_until = time.monotonic() + 9
         for request in requests:
-            if pause:
-                worker._record_save_failure(request, source_quiescent=True)
-            else:
-                worker._record_store_terminal(request, True)
-        _settle(scheduler, worker)
+            _report(scheduler, request, stored=not pause)
         left = scheduler._saves_paused_until - time.monotonic()
         assert round(max(left, 0)) == pause and set(table) <= pool._free
         scheduler._next_log = 0.0
@@ -310,37 +276,30 @@ def test_failed_demotions_are_tried_again_after_a_pause(
     assert scheduler.total_saved_tokens == 4 * CHUNK
 
 
-@pytest.mark.parametrize(
-    "report",
-    [
-        lambda save: None,
-        lambda save: _store(save, False),
-        lambda save: replace(_quiescent(save), succeeded=False),
-        lambda save: replace(_quiescent(save), channel="other"),
-    ],
-    ids=["none", "failed", "a rank still reads", "another channel"],
-)
+@pytest.mark.parametrize("report", ["none", "failed", "a rank still reads"])
 def test_blocks_some_rank_may_still_read_are_held_for_the_abandon_window(
     lazy, monkeypatch, report
 ):
     scheduler, pool, _ = lazy
     first = _released(lazy)
     request = _demotion(lazy)
-    if report(request.save_operation) is not None:
-        scheduler.connector_completion(report(request.save_operation))
-    scheduler.build_connector_meta()
+    save = request.save_operation
+    if report == "failed":
+        scheduler.connector_completion(_store(save, False))
+    elif report != "none":
+        still = replace(offload._quiescent(save), succeeded=False)
+        scheduler.connector_completion(still)
+    scheduler.build_drain_meta()
     assert not set(request.block_ids) & pool._free
     late = time.monotonic() + scheduler.save_abandon_timeout_s() + 1
     monkeypatch.setattr(lazy_save.time, "monotonic", lambda: late)
-    scheduler.build_connector_meta()
+    scheduler.build_drain_meta()
     assert set(first.block_table) <= pool._free and not scheduler.has_pending_work()
-    scheduler.connector_completion(_store(request.save_operation))  # after all
+    scheduler.connector_completion(_store(save))  # after all
     assert set(first.block_table) <= pool._free and not scheduler._stored_at
 
 
-# -- hits ----------------------------------------------------------------------------
-
-
+@m3_too
 def test_a_hit_starts_where_hbms_ends(lazy):
     scheduler, pool, chains = lazy
     seq = _released(lazy)
@@ -362,16 +321,17 @@ def test_a_hit_starts_where_hbms_ends(lazy):
     assert sid not in scheduler._load_specs  # nor the load it armed
 
 
-def _waiting(lazy, first):
-    """A request over `first`'s prompt whose lookup answered while it queues."""
+def _waiting(lazy):
+    """A request over a released prompt whose lookup answered while it queues."""
     scheduler, _, chains = lazy
-    waiting = _seq(2, 4 * CHUNK + 3)
+    first = _released(lazy)
+    waiting = _seq(2, 4 * CHUNK + 3, status=SequenceStatus.WAITING)
     chains[waiting.id] = chains[first.id]
-    client, sid = scheduler._lookup_client, str(waiting.id)
-    _await_store_lookup(scheduler, waiting)
-    return waiting, client, sid
+    offload._await_store_lookup(scheduler, waiting)
+    return first, waiting, str(waiting.id)
 
 
+@m3_too
 @pytest.mark.parametrize("armed", [False, True])
 def test_a_prefix_evicted_while_its_request_queues_is_asked_for_again(
     lazy, make_worker, armed
@@ -379,21 +339,19 @@ def test_a_prefix_evicted_while_its_request_queues_is_asked_for_again(
     """The Store is asked on arrival, when HBM still holds the prefix and the
     Store nothing; by admission the prefix has moved from one to the other."""
     scheduler, pool, _ = lazy
-    first = _released(lazy)
-    waiting, client, sid = _waiting(lazy, first)
+    first, waiting, sid = _waiting(lazy)
     assert not scheduler.lookup_pending(waiting)  # nothing moved: the answer holds
     if armed:
         scheduler._get_num_new_matched_tokens(waiting)
         scheduler._load_specs[sid] = SimpleNamespace(lmcache_cached_tokens=CHUNK)
-    worker, _ = make_worker(namespace=scheduler._namespace)
-    worker._do_save_req(_demotion(lazy))
-    _settle(scheduler, worker)
+    worker, _ = make_worker(config=scheduler._config, namespace=scheduler._namespace)
+    _save(scheduler, worker, _demotion(lazy))
     _evict(pool, first.block_table[SIZE:])  # chunks 1 to 3 leave HBM
-    asked = client.query_started(sid)
+    asked = scheduler._lookup_client.query_started(sid)
     scheduler.lookup_pending(waiting)
     assert sid not in scheduler._load_specs
-    _await_store_lookup(scheduler, waiting)
-    assert client.query_started(sid) > asked
+    offload._await_store_lookup(scheduler, waiting)
+    assert scheduler._lookup_client.query_started(sid) > asked
     assert not scheduler.lookup_pending(waiting)
     assert scheduler._get_num_new_matched_tokens(waiting) == (4 * CHUNK, True)
     assert scheduler._counts["asked_again"] == 1
@@ -402,40 +360,42 @@ def test_a_prefix_evicted_while_its_request_queues_is_asked_for_again(
 
 
 @pytest.mark.parametrize("by", ["prefetch_lookups", "lookup_pending"])
-def test_an_answer_older_than_its_lease_is_asked_for_again(lazy, by):
+def test_an_answer_older_than_its_lease_is_asked_for_again(lazy, monkeypatch, by):
     scheduler, _, _ = lazy
-    waiting, client, sid = _waiting(lazy, _released(lazy))
-    ask, about = getattr(scheduler, by), waiting
-    if by == "prefetch_lookups":
-        about = [waiting]
+    _, waiting, sid = _waiting(lazy)
+    client, ask = scheduler._lookup_client, getattr(scheduler, by)
+    about = [waiting] if by == "prefetch_lookups" else waiting
     client.asked_at[sid] -= 30  # of the 60 the fixture sets
     ask(about)
-    assert scheduler._counts["asked_again"] == 0
     client.asked_at[sid] -= 30
+    # Not one whose load is out, has landed or failed, nor while the Store answers.
+    for hold in (
+        lambda m: m.setattr(waiting, "status", SequenceStatus.WAITING_FOR_REMOTE_KVS),
+        lambda m: m.setattr(waiting, "offload_loaded", True),
+        lambda m: m.setitem(scheduler._load_failed_seqs, sid, waiting),
+        lambda m: m.setattr(client, "is_pending", lambda _: True),
+    ):
+        with monkeypatch.context() as patch:
+            hold(patch)
+            ask(about)
+        assert scheduler._counts["asked_again"] == 0
     asked = client.query_started(sid)
     # A wait that stopped looking left its clock: it is not the new query's.
     scheduler._lookup_defer_since[sid] = 0.0
-    waiting.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
-    ask(about)
-    assert client.query_started(sid) == asked  # its load is out
-    waiting.status = SequenceStatus.WAITING
     ask(about)
     assert scheduler._counts["asked_again"] == 1
     assert scheduler._lookup_defer_since.get(sid) != 0.0
-    _await_store_lookup(scheduler, waiting)
+    offload._await_store_lookup(scheduler, waiting)
     assert client.query_started(sid) > asked
-
-
-# -- where it applies ------------------------------------------------------------------
 
 
 def _bound(monkeypatch, *, ranks=1, **config):
     # One rank may take any routing: there is no other whose chunks it misses.
     scheduler = _make(monkeypatch, _config(dp_load_balance="share_cache"))
     scheduler._config.parallel_config = SimpleNamespace(data_parallel_size=ranks)
-    bm = make_block_manager(
-        paged_copy_config(num_kvcache_blocks=16, **config),
-        state_runtime=PAGED_COPY_RUNTIME,
+    bm = checkpoint.make_block_manager(
+        checkpoint.paged_copy_config(num_kvcache_blocks=16, **config),
+        state_runtime=checkpoint.PAGED_COPY_RUNTIME,
     )
     return scheduler, bm
 
@@ -447,11 +407,10 @@ def test_a_released_request_is_stored_through_the_real_block_manager(
     release hook is what the whole policy hangs on."""
     monkeypatch.setenv("ATOM_STORE_LAZY_SAVE_HORIZON", "10")
     scheduler, bm = _bound(monkeypatch)
-    bm.kv._stamp_release = False  # its state store turned it on
     scheduler.bind_block_manager(bm)
-    assert scheduler._horizon == 10 and bm.kv.stamp_release
-    seq = stateful_seq(list(range(4 * CHUNK)))
-    run_prompt(bm, seq)
+    assert scheduler._horizon == 10
+    seq = checkpoint.stateful_seq(list(range(4 * CHUNK)))
+    checkpoint.run_prompt(bm, seq)
     seq.num_cached_tokens = seq.num_prompt_tokens
     digests, last = prompt_chunk_hashes(seq, CHUNK), seq.block_table[-1]
     bm.deallocate(seq)
@@ -459,11 +418,12 @@ def test_a_released_request_is_stored_through_the_real_block_manager(
     scheduler.close()
     assert request.chunk_hashes[:16] == digests[48:]  # its tail first
     # HBM holds all of the prompt a load could bring, whatever the Store holds.
-    again, longer = (stateful_seq(list(range(4 * CHUNK + n))) for n in (0, 3))
+    again = checkpoint.stateful_seq(list(range(4 * CHUNK)))
+    longer = checkpoint.stateful_seq(list(range(4 * CHUNK + 3)))
     scheduler._presence[str(again.id)] = b"\1" * 4
     assert scheduler._answer_from_tier_hit(again, str(again.id), 0) == (0, False)
     assert scheduler._first_missing_chunk(longer) == 4
-    scheduler._demotion_stored(request.save_operation)
+    _report(scheduler, request)
     _evict(bm.kv, [last])
     assert scheduler._first_missing_chunk(longer) == 3
 
@@ -472,8 +432,9 @@ def test_a_released_request_is_stored_through_the_real_block_manager(
     "why, build, fields",
     [
         ("role", _config, {"role": "kv_producer"}),
+        ("pipeline", _config, {"pp": 2}),
         ("COEVICT_ORPHANS", _config, {}),
-        ("migrate_margin", _config, {"extra": _extra(session_migrate_margin=0.5)}),
+        ("margin", _config, {"extra": offload._extra(session_migrate_margin=0.5)}),
         ("share_cache", _config, {"dp_load_balance": "share_cache"}),
         ("prefix_spread", _config, {"dp_load_balance": "prefix_spread"}),
         ("state images", _k3_config, {}),
@@ -490,15 +451,12 @@ def test_what_it_cannot_run_with_is_refused(cluster, monkeypatch, why, build, fi
 
 
 def test_a_block_manager_it_cannot_read_is_refused(cluster, monkeypatch):
-    scheduler, bm = _bound(monkeypatch, enable_prefix_caching=False)
-    with pytest.raises(ValueError, match="enable_prefix_caching"):
-        scheduler.bind_block_manager(bm)
-    scheduler.close()
-    scheduler, bm = _bound(monkeypatch)
-    bm.kv = RetainingBlockPool(16)
-    with pytest.raises(ValueError, match="RetainingBlockPool"):
-        scheduler.bind_block_manager(bm)
-    scheduler.close()
+    for why in ("enable_prefix_caching", "RetainingBlockPool"):
+        scheduler, bm = _bound(monkeypatch, enable_prefix_caching="Pool" in why)
+        bm.kv = RetainingBlockPool(16)
+        with pytest.raises(ValueError, match=why):
+            scheduler.bind_block_manager(bm)
+        scheduler.close()
 
 
 def test_ranks_without_session_affinity_are_warned_about(cluster, monkeypatch, caplog):

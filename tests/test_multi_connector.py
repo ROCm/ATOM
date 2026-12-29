@@ -545,6 +545,8 @@ def test_build_connector_meta_wraps_subs_in_order():
     meta = sched.build_connector_meta()
     assert isinstance(meta, MultiConnectorMetadata)
     assert meta.metas == [a.meta, b.meta]
+    a.build_drain_meta, b.build_drain_meta = (lambda: "a"), (lambda: "b")
+    assert sched.build_drain_meta().metas == ["a", "b"]
 
 
 def test_role_attrs_aggregate():

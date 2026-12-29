@@ -213,6 +213,11 @@ class KVConnectorSchedulerBase(ABC):
         """Build a metadata snapshot of pending transfer requests."""
         ...
 
+    def build_drain_meta(self) -> ConnectorMetadata:
+        """`build_connector_meta` while the engine waits for what is in flight to
+        end: a connector must start no transfer of its own accord here."""
+        return self.build_connector_meta()
+
     @abstractmethod
     def update_state_after_alloc(self, seq: Any) -> None:
         """Update internal state after the scheduler allocates blocks."""

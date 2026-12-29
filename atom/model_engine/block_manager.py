@@ -641,8 +641,7 @@ class BlockManager:
         # (`align_anchor_to_tier_chunk`, `ATOM_SCHED_ANCHOR_TIER_CHUNK`).
         self._anchor_chunk_tokens = 0
         self.state_offload: StateOffloadIndex | None = None
-        # Told of each sequence whose blocks are about to be freed (an offload
-        # tier that stores what the pool evicts).
+        # Told of each sequence whose blocks are about to be freed (`lazy_save`).
         self.on_release: Callable[[Sequence], None] | None = None
         # (req_id, hash, target_group) admitted this pass and not yet handed to
         # the connector. Kept here rather than in the index because the slot
@@ -2042,8 +2041,8 @@ class BlockManager:
         return self._evaluate(seq, self._memoised_walk_of(), False, None, probe)
 
     def prefix_hit_blocks(self, seq: Sequence) -> int:
-        """Leading blocks of `seq` HBM holds, before any state gate. The last
-        block never counts: a hit leaves at least one to compute."""
+        """Leading blocks of `seq` HBM holds, before any state gate; never all of
+        them, since a hit leaves at least one to compute."""
         return len(self._memoised_walk_of()(seq).ids)
 
     @property

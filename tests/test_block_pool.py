@@ -17,7 +17,7 @@ from collections import OrderedDict
 import pytest
 
 from atom.model_engine import block_pool
-from atom.model_engine.block_pool import BlockPool, ReleaseOrder
+from atom.model_engine.block_pool import BlockPool, PinningBlockPool, ReleaseOrder
 
 
 def toks(*ids: int) -> array.array:
@@ -476,7 +476,6 @@ class OrderedDictPool(BlockPool):
         super().__init__(*args, **kwargs)
         self._cached = OrderedDict()
         self._protected = OrderedDict()
-        self.given_back = {}  # block -> when a share of it other than a pin was
 
     def next_reusable_release(self):
         cached = self._cached
@@ -550,13 +549,12 @@ class OrderedDictPool(BlockPool):
             )
         block = self.blocks[block_id]
         block.ref_count -= 1
-        released = block_pool.monotonic() if self.stamp_release else 0.0
-        self.given_back[block_id] = released
         if block.ref_count:
             return
         self._used.remove(block_id)
         self._free.add(block_id)
         if block.hash != -1:
+            released = block_pool.monotonic() if self.stamp_release else 0.0
             if block_id in self._reused:
                 self._protected[block_id] = released
                 self._trim_protected()
@@ -573,24 +571,35 @@ class OrderedDictPool(BlockPool):
         for block_id in block_ids:
             self.free(block_id)
 
-    def unpin(self, block_ids, pinned_at):
-        for block_id in block_ids:
-            self.blocks[block_id].ref_count -= 1
-            if not self.blocks[block_id].ref_count:
-                self._used.remove(block_id)
-                self._free.add(block_id)
-                half = self._protected if block_id in self._reused else self._cached
-                half[block_id] = self.given_back[block_id]
-                for b in sorted(half, key=half.get):
-                    half.move_to_end(b)
-        self._trim_protected()
-
     def _trim_protected(self):
         limit = int(self.num_usable_blocks * self.protected_ratio)
         while len(self._protected) > limit:
             block_id, released = self._protected.popitem(last=False)
             self._reused.discard(block_id)
             self._cached[block_id] = released
+
+
+class PinnedOrderedDictPool(OrderedDictPool):
+    """The reference for `PinningBlockPool`: giving a block back sorts its half."""
+
+    pin, stamp_release = PinningBlockPool.pin, True
+
+    def free(self, block_id):
+        self.blocks[block_id].given_back = block_pool.monotonic()
+        super().free(block_id)
+
+    def unpin(self, block_ids, pinned_at):
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+            block.ref_count -= 1
+            if not block.ref_count:
+                self._used.remove(block_id)
+                self._free.add(block_id)
+                half = self._protected if block_id in self._reused else self._cached
+                half[block_id] = block.given_back
+                for b in sorted(half, key=half.get):
+                    half.move_to_end(b)
+        self._trim_protected()
 
 
 def snapshot(pool: BlockPool):
@@ -613,12 +622,13 @@ class TestPoolMatchesTheOrderedDictPool:
     `OrderedDict` pool it had before: every hand-out, eviction and release
     time has to come out the same."""
 
-    @pytest.mark.parametrize("stamp_from", [0, 1500, None])
+    @pytest.mark.parametrize("stamp_from", [0, 1500, None, "pins"])
     @pytest.mark.parametrize("policy", ["lru", "slru"])
     @pytest.mark.parametrize("seed", range(6))
     def test_random_interleaved_churn(self, monkeypatch, policy, seed, stamp_from):
         # Stamping is switched on part-way through as a checkpoint store
-        # attaching would, from the start, or never.
+        # attaching would, from the start, or never; "pins": from the start, with
+        # blocks pinned and given back all along.
         clock = [0.0]
         monkeypatch.setattr(block_pool, "monotonic", lambda: clock[0])
         num_blocks = 24
@@ -629,7 +639,11 @@ class TestPoolMatchesTheOrderedDictPool:
                 cache_policy=policy,
                 protected_ratio=0.25,
             )
-            for cls in (BlockPool, OrderedDictPool)
+            for cls in (
+                (PinningBlockPool, PinnedOrderedDictPool)
+                if stamp_from == "pins"
+                else (BlockPool, OrderedDictPool)
+            )
         ]
         rng = random.Random(seed)
         held: list[int] = []
@@ -692,7 +706,7 @@ class TestPoolMatchesTheOrderedDictPool:
             elif op < 0.93:
                 for p in pools:
                     p.clear_index()
-            elif op < 0.97 and new.stamp_release and len(pins) < 3:
+            elif op < 0.97 and stamp_from == "pins" and len(pins) < 3:
                 full = [b.block_id for b in new.blocks if b.hash != -1]
                 ids = rng.sample(full, min(len(full), 4))
                 pins.append((ids, clock[0]))
@@ -710,8 +724,6 @@ class TestPoolMatchesTheOrderedDictPool:
             assert set(new._protected) <= new._reused
             # `free` links an id without checking: `_cached` is free ids only.
             assert set(new._cached) <= new._free
-            # `free` takes a time for a shared block only while this counts one.
-            assert new._pins == sum(len(ids) for ids, _ in pins)
         for p in pools:
             p.free_many(reversed(held))
         assert snapshot(new) == snapshot(ref)
@@ -781,11 +793,6 @@ class TestPoolMatchesTheOrderedDictPool:
         pool.stamp_release = True
         published(pool, pool.pop(), 2)
         assert list(pool._cached.items())[-1] == (pool.lookup(2), 7.0)
-        # With no pin about, a share that leaves others is not worth a clock read.
-        monkeypatch.setattr(block_pool, "monotonic", None)
-        for _ in range(2):
-            pool.claim(pool.lookup(2))
-        pool.free(pool.lookup(2))
         with pytest.raises(ValueError):
             pool.stamp_release = False
         assert pool.stamp_release is True

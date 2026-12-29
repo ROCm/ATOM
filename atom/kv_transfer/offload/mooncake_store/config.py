@@ -61,8 +61,7 @@ class MooncakeStoreOffloadConfig:
     # rank is as far below it, and loads its history from the Store; None
     # keeps sessions pinned.
     session_migrate_margin: float | None = None
-    # The master's read lease (its --default_kv_lease_ttl): how long an answer
-    # protects the chunks it found. Read by ATOM_STORE_LAZY_SAVE.
+    # The master's read lease (its --default_kv_lease_ttl): ATOM_STORE_LAZY_SAVE.
     lease_ttl_s: float = 10.0
 
     @property

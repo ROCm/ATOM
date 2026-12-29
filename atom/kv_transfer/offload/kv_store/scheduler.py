@@ -331,14 +331,11 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
 
     def _store_finished(self, operation: SaveOperationId, *, succeeded: bool) -> None:
         if succeeded:
-            self._resume_saves()
+            # Saves run concurrently, so this one may report after another
+            # failed and paused them: the store takes saves again.
+            self._failed_saves_in_a_row = 0
+            self._saves_paused_until = 0.0
         super()._store_finished(operation, succeeded=succeeded)
-
-    def _resume_saves(self) -> None:
-        # Saves run concurrently, so one may be stored after another failed and
-        # paused them: the store takes saves again.
-        self._failed_saves_in_a_row = 0
-        self._saves_paused_until = 0.0
 
     def _retry_or_retire_failed_save(self, operation: SaveOperationId) -> bool:
         """Pace the retry the base sets up; see `_SAVE_RETRY_BASE_S`.
