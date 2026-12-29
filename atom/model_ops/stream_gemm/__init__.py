@@ -448,12 +448,16 @@ def _attn_res_function(h: int, banks: int, adds: int, device: int) -> ctypes.c_v
 
 
 def attn_res_serves(prefix, bank, score_weight, adds, out_norm_weight, banks) -> bool:
-    """Whether ``attn_res`` runs this call of ``_apply_attn_res_impl``: decode rows of
-    plain BF16, all rows unit-stride and 16-byte aligned."""
+    """Whether ``attn_res`` runs this call of ``_apply_attn_res_impl``: decode rows (any
+    rows with ATOM_KIMI_K3_ATTN_RES_HIP_PREFILL) of plain BF16, all rows unit-stride
+    and 16-byte aligned."""
+    from atom.utils import envs
+
     rows = [prefix, *adds]
     return (
         prefix.is_cuda
-        and 0 < prefix.size(0) <= MAX_ROWS
+        and 0 < prefix.size(0)
+        and (prefix.size(0) <= MAX_ROWS or envs.ATOM_KIMI_K3_ATTN_RES_HIP_PREFILL)
         and 1 <= banks <= ATTN_RES_MAX_BANKS
         and prefix.size(1) % 512 == 0
         and out_norm_weight is not None
