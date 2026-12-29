@@ -1668,7 +1668,7 @@ class MooncakeConnector(KVConnectorBase):
         # PP-prefill: consumer stashes stage-0's release address per request, and
         # the producer (stage-0) counts releases to defer freeing the shared page
         # table until every stage has written the KV out.
-        self._release_targets: dict[ReqId, tuple[str, int, int]] = {}
+        self._release_targets: dict[ReqId, tuple[str, TransferId, int]] = {}
         self._release_count: dict[TransferId, int] = {}
         self._released_transfers: set[TransferId] = set()
         # Filled in by the listener thread once it has actually bound. Picking a

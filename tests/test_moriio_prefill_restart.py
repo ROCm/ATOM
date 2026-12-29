@@ -200,6 +200,32 @@ def test_a_message_counts_only_for_the_prefill_that_answered(
     assert bool(seq.block_table) == restarted
 
 
+@pytest.mark.parametrize("cls", [MoRIIOConnector, MoRIIOFabricConnector])
+@pytest.mark.parametrize("report_by", ["same", "restarted", "older-prefill"])
+def test_a_report_counts_only_for_the_decode_that_asked(worker, cls, report_by):
+    """The decode's request ids start over with it too."""
+    p_rank, asked_by = worker("kv_producer", cls), worker("kv_consumer", cls)
+    asked_by._request_write("d1", receive_of(prefilled(prefill_scheduler())))
+    hear(p_rank, asked_by.sent)
+    with mock.patch.multiple(
+        p_rank, _write_target_ready=lambda _: True, _write_blocks=lambda *_: []
+    ):
+        p_rank.get_finished()
+    ((kind, report),) = p_rank.sent
+    if report_by == "older-prefill":
+        fields = msgpack.loads(report)
+        del fields["decode_server_id"]
+        report = msgpack.dumps(fields)
+    decode = asked_by
+    if report_by == "restarted":
+        decode = worker("kv_consumer", cls)
+        decode._server_id = "d2d2"
+        decode._request_write("d1", receive_of(prefilled(prefill_scheduler())))
+    hear(decode, [[kind, report]])
+    done = decode.get_finished().finished_recving
+    assert done == (set() if report_by == "restarted" else {"d1"})
+
+
 def test_an_id_no_prefill_gave_is_dropped(worker):
     p_rank, d_rank = worker("kv_producer"), worker("kv_consumer")
     seq = prefilled(prefill_scheduler())
@@ -293,6 +319,24 @@ def test_a_read_whose_handshake_was_dropped_again_waits_for_the_next(worker):
     assert d_rank.get_finished().failed_recving == {"old"}
     (read,) = d_rank._read_blocks.call_args_list
     assert read.kwargs["request_id"] == "new"
+
+
+def test_an_old_answer_fails_without_a_handshake_once_its_server_is_known_replaced(
+    worker,
+):
+    d_rank = worker("kv_consumer", mode="read")
+    d_rank._read_blocks = mock.MagicMock()
+    d_rank._initiate_background_handshake = mock.MagicMock()
+    peer = d_rank._engine_name_with_dp(f"{P_HOST}:{P_PORT}", 0)
+    for server_id in (P_ID, NEXT_ID):
+        shake_hands(d_rank, worker("kv_producer", server_id=server_id))
+        d_rank._remote_agents[peer] = {"agent"}
+    meta = ConnectorMetadata()
+    meta.reqs_to_recv["old"] = receive_of(prefilled(prefill_scheduler()))
+    d_rank.start_load_kv(meta)
+    assert d_rank.get_finished().failed_recving == {"old"}
+    d_rank._initiate_background_handshake.assert_not_called()
+    assert peer in d_rank._remote_agents and not d_rank._read_blocks.called
 
 
 @pytest.mark.parametrize("cls", [MoRIIOConnector, MoRIIOFabricConnector])

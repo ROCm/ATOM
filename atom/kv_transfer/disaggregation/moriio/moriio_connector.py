@@ -249,6 +249,10 @@ class MoRIIOConnector(KVConnectorBase):
         self._ready_requests: queue.Queue[
             tuple[ReqId, ReqMeta, BaseException | None]
         ] = queue.Queue()
+        # The server each peer was at our last handshake with it, and those that a
+        # later handshake found replaced.
+        self._peer_servers: dict[EngineId, str] = {}
+        self._replaced_servers: set[str] = set()
         # MoRIIO is not guaranteed to be thread-safe, limit to 1 worker.
         self._handshake_executor = ThreadPoolExecutor(
             max_workers=1,
@@ -729,9 +733,12 @@ class MoRIIOConnector(KVConnectorBase):
             with self._handshake_lock:
                 known = peer in self._remote_agents
             if known and not self._answered_by(peer, meta):
-                # The answer or our handshake is from before a restart: ask.
-                self._forget_peer(peer)
-                known = False
+                # The answer or our handshake is from before a restart: ask, unless
+                # a later handshake has shown that it is the answer.
+                _, server_id = read_transfer_id(meta.transfer_id)
+                if server_id not in self._replaced_servers:
+                    self._forget_peer(peer)
+                    known = False
             if known:
                 self._issue_read_for_req(req_id, meta)
                 continue
@@ -1033,6 +1040,7 @@ class MoRIIOConnector(KVConnectorBase):
         request = {
             "transfer_id": self.request_id_to_transfer_id.get(req_id, meta.transfer_id),
             "decode_req_id": req_id,
+            "decode_server_id": self._server_id,
             "decode_host": self.local_ip,
             "decode_handshake_port": self.base_handshake_port,
             "decode_dp_rank": self.dp_rank,
@@ -1872,6 +1880,8 @@ class MoRIIOConnector(KVConnectorBase):
             "decode_req_id": request["decode_req_id"],
             "ok": ok,
         }
+        if "decode_server_id" in request:  # not in an older consumer's
+            report["decode_server_id"] = request["decode_server_id"]
         if ok and "state_digest" in request:
             report["state_digest"] = request["state_digest"]
         return report
@@ -2040,8 +2050,18 @@ class MoRIIOConnector(KVConnectorBase):
                     try:
                         report = msgpack.loads(parts[2])
                         req_id, ok = report["decode_req_id"], bool(report["ok"])
+                        # None from a producer of an older version.
+                        asked_by = report.get("decode_server_id")
                     except Exception:
                         logger.exception("Dropping undecodable WRITE_DONE")
+                        continue
+                    if asked_by not in (None, self._server_id):
+                        logger.warning(
+                            "Ignoring the report on req %s: not this decode (%s) but "
+                            "one before it asked for the push",
+                            req_id,
+                            self._server_id,
+                        )
                         continue
                     with self._write_reports_lock:
                         self._write_reports[req_id] = ok
@@ -2143,6 +2163,10 @@ class MoRIIOConnector(KVConnectorBase):
                     msgpack.loads(buf)
                 )
                 self.remote_moriio_metadata[expected_engine_id] = metadata
+                before = self._peer_servers.get(expected_engine_id)
+                if before not in (None, metadata.server_id):
+                    self._replaced_servers.add(before)
+                self._peer_servers[expected_engine_id] = metadata.server_id
             setup_agent_time = time.perf_counter()
             logger.debug(
                 "MoRIIO handshake: add agent took: %s",
