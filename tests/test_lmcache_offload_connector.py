@@ -4700,7 +4700,7 @@ def test_an_unaligned_handoff_is_accounted_once(
     engine.engine_stats = stats = EngineStats(enable_prefix_caching=True)
     tier._lookup_client = _LookupClient(hit=32)
     # "ends": it finishes in the step that ends its prefill.
-    params = SamplingParams(max_tokens=1 if outcome == "ends" else 2)
+    params = SamplingParams(max_tokens=1 if outcome == "ends" else 3)
     seq = seq_factory(list(range(40)), sampling_params=params)
     seq.dp_est_cached_tokens = 32
     engine.add(seq)
@@ -4748,6 +4748,8 @@ def test_an_unaligned_handoff_is_accounted_once(
             load("failed_loading")
     while engine.running:
         step(seq)
+        # Or the load of a next admission would be taken for this one.
+        assert not (stats.total_requests and engine._handoff_load_pending(seq))
     assert (stats.total_requests, stats.total_full_tokens) == (1, 40)
     assert seq.prefix_cache_hit_tokens == hbm_hit + tier_hit
     assert (stats.total_cached_tokens, stats.total_offload_tokens) == (

@@ -38,7 +38,8 @@ class EngineCoreRequestType(enum.Enum):
     # change or an update was applied; read by `share_cache` DP routing.
     PREFILL_BACKLOG = b"\x0a"
     # [(seq id, prompt tokens reused)] of requests `share_cache` placed on an
-    # estimated prefix, sent ahead of their first output.
+    # estimated prefix, sent ahead of their first output, or later when a tier
+    # load they prefilled to a chunk boundary for never started.
     DP_REUSE = b"\x0b"
     # Absolute cached-prefix estimate corrections, sent after the seq's ADD.
     DP_PREFIX_CREDIT = b"\x0c"

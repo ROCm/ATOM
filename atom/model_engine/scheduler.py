@@ -7538,6 +7538,7 @@ class Scheduler:
                     seq.handoff.load_start = seq.num_cached_tokens
                 # Refused, or prefilled to the end without a restore slot.
                 elif not (seq.is_partial_prefill and self._handoff_load_pending(seq)):
+                    self.kv_connector.cancel_pending_load(seq)
                     self._settle_handoff(seq)
             if should_park:
                 if seq.is_partial_prefill:
