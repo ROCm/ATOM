@@ -39,7 +39,9 @@ def routing(monkeypatch, plugin):
     )
     monkeypatch.setattr(plugin, "replayssm_flush_wait", lambda: "wait")
     monkeypatch.setattr(
-        plugin, "replayssm_materialize", lambda *args: calls.append(args)
+        plugin,
+        "replayssm_materialize",
+        lambda *args, suffix_weights: calls.append((*args, suffix_weights)),
     )
     monkeypatch.setattr(plugin, "install_sglang_replayssm_commit", lambda: None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -102,7 +104,7 @@ def test_materialize_rows_offsets_padding_and_readiness(
     )
     assert len(routing) == 1
     assert pool.reads == [17, 3, 8]
-    ckpt, bk, bu, bg, cursor, got_src, got_dst, got_steps, window = routing[0]
+    ckpt, bk, bu, bg, cursor, got_src, got_dst, got_steps, window, _ = routing[0]
     assert ckpt.shape == (15, 2, 3, 4)
     assert bk.shape == (15, 2, 8, 3)
     assert bu.shape == (15, 2, 8, 4)
@@ -125,6 +127,31 @@ def test_materialize_rows_offsets_padding_and_readiness(
         SimpleNamespace(req_to_token_pool=pool), src, dst, steps
     )
     assert routing[1][0].data_ptr() == replacement.data_ptr()
+
+
+@pytest.mark.parametrize("vk", [False, True], ids=["kv", "vk"])
+def test_vk_checkpoint_swaps_the_record_buffers(routing, plugin, vk):
+    """A VK state is sum(u k^T), so u takes the kernel's k argument, and the records
+    are weighted as aiter's verify weights them."""
+    pool = Pool()
+    pool.mamba_pool.mamba_cache.temporal = torch.zeros(3, 5, 2, 4, 4)
+    kwargs = {
+        "num_v_heads": 2,
+        "head_k_dim": 4,
+        "head_v_dim": 4,
+        "max_query_len": 4,
+        "activation": torch.empty(1, dtype=torch.bfloat16),
+    }
+    plugin.prepare_layer(17, pool, **kwargs, vk_checkpoint=vk)
+    ids = torch.tensor([0], dtype=torch.int32)
+    linear = SimpleNamespace(req_to_token_pool=pool)
+    plugin._materialize_track_states(linear, ids, ids, ids)
+    k, u, _, _ = plugin.replay_runtime().layer_major_bufs
+    got = [t.data_ptr() for t in routing[0][1:3]]
+    assert got == [t.data_ptr() for t in ((u, k) if vk else (k, u))]
+    assert routing[0][-1] is vk
+    with pytest.raises(RuntimeError, match="layout changed after allocation"):
+        plugin.prepare_layer(17, pool, **kwargs, vk_checkpoint=not vk)
 
 
 def test_empty_or_unallocated_ring_does_not_launch(routing, plugin):

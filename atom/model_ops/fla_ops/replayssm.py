@@ -269,6 +269,7 @@ def _replay_tiles_kmajor(
     BK: tl.constexpr,
     BH: tl.constexpr,
     IS_KDA: tl.constexpr,
+    SUFFIX_WEIGHTS: tl.constexpr = False,
 ):
     """`_replay_tiles` with the k side already transposed, for a [BK, BV] state.
 
@@ -293,6 +294,9 @@ def _replay_tiles_kmajor(
     The scalar-gate branch also keeps the gate as a [BH] vector rather than
     broadcasting it to [BH, BK] first: the weights are per-record, so the wide
     tile made the cumsum and BK-1 of every BK exponentials redundant.
+
+    ``SUFFIX_WEIGHTS`` (scalar gate only) sums the gates after each record
+    directly instead of as total minus prefix: see `replayssm_materialize`.
     """
     o_h = tl.arange(0, BH)
     m_h = o_h < h
@@ -342,6 +346,17 @@ def _replay_tiles_kmajor(
             other=0.0,
         ).to(tl.float32)
         b_w, b_ctot1 = _replay_gate_weights(b_g1)
+        if SUFFIX_WEIGHTS:
+            # C - C_j is the sum of the gates from record j + 1 on.
+            b_next = tl.load(
+                buf_g
+                + slot * stride_bufg_slot
+                + (o_h + 1) * stride_bufg_pos
+                + i_hv * stride_bufg_hv,
+                mask=o_h + 1 < h,
+                other=0.0,
+            ).to(tl.float32)
+            b_w = exp(tl.cumsum(b_next, axis=0, reverse=True))
         b_kw = b_kt * b_w[None, :]
         b_decay = exp(b_ctot1) + tl.zeros([BK], dtype=tl.float32)
     return b_kw, b_u, b_decay
@@ -613,6 +628,7 @@ def _replayssm_materialize_kernel(
     stride_bufg_hv: tl.constexpr,
     DOT_MODE: tl.constexpr,
     IS_KDA: tl.constexpr,
+    SUFFIX_WEIGHTS: tl.constexpr,
 ):
     # Rows on axis 0: layers x sequences x heads outgrows axis 1's limit.
     i_nh, i_v = tl.program_id(0), tl.program_id(1)
@@ -674,6 +690,7 @@ def _replayssm_materialize_kernel(
         BK,
         BH,
         IS_KDA,
+        SUFFIX_WEIGHTS,
     )
     b_h = b_s0 * b_decay[:, None] + _replay_dot(b_kw, b_ru, True, DOT_MODE)
     p_dst = ckpt + dst * stride_ckpt_slot + off
@@ -690,6 +707,7 @@ def replayssm_materialize(
     dst_idx: torch.Tensor,
     step_idx: torch.Tensor,
     max_query_len: int,
+    suffix_weights: bool = False,
 ) -> None:
     """Write the state after verify step ``step_idx[i]`` of ``slot_idx[i]``
     into checkpoint slot ``dst_idx[i]``. GDN (scalar gate, ``[HV, K, V]``) or
@@ -710,6 +728,10 @@ def replayssm_materialize(
         dst_idx: ``[>= N]`` destination slot per sequence
         step_idx: ``[>= N]`` verify step to snapshot, ``-1`` for none
         max_query_len: the verify window, as passed to the forward
+        suffix_weights: weight each record by the sum of the decays after it, as
+            aiter's fused verify does, instead of by total minus prefix, as the
+            Triton verifies do. In fp32 the latter loses the small decays that
+            follow a large one, so a snapshot has to match its verify. GDN only.
     """
     n = slot_idx.numel()
     if n == 0:
@@ -717,6 +739,7 @@ def replayssm_materialize(
     if not ckpt.is_contiguous():
         raise ValueError("replayssm_materialize requires a contiguous checkpoint")
     is_kda = buf_g.ndim == 4
+    assert not (is_kda and suffix_weights)
     # The records name the head dims; the checkpoint's axis order is layout.
     HV, K, V = ckpt.shape[1], buf_k.shape[-1], buf_u.shape[-1]
     assert ckpt[0, 0].numel() == K * V, "checkpoint and records disagree on K, V"
@@ -759,6 +782,7 @@ def replayssm_materialize(
         stride_bufg_hv=buf_g.stride(1),
         DOT_MODE=_replay_dot_mode(buf_u.dtype),
         IS_KDA=is_kda,
+        SUFFIX_WEIGHTS=suffix_weights,
         num_warps=1,
         num_stages=3,
     )
