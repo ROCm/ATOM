@@ -716,6 +716,7 @@ class _PPRig(_Rig):
                 or state.owner
                 or state.source_of
                 or state.active
+                or state.let_go_before_save
             )
             assert not worker._release_count and not worker._transfer_refcount
             assert not worker._kv_cache_ready_events
@@ -836,6 +837,29 @@ def test_pp_a_later_stage_behind_stage_0_never_takes_a_freed_source(
     pp.poll()
     pp.assert_reclaimed(seq)
     pp.catch_up()  # its save, then the later steps
+    pp.assert_forgotten()
+    assert _served_by(pp, monkeypatch, seq) == []
+
+
+def test_pp_a_save_behind_a_full_let_go_record_does_not_take_its_source(
+    pp, monkeypatch
+):
+    """Stage 1 lets a source go before its save arrived, then lets go more
+    sources than the let-go record keeps. The save that comes after does not
+    take the freed source."""
+    monkeypatch.setattr(mc, "PP_LET_GO_LIMIT", 2)
+    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 0.1)  # its write waits
+    pp.stage1_behind = True
+    seq = pp.finish_prefill()
+    assert pp.sched.abort_request(seq.id) is True
+    pp.dispatch()
+    pp.poll()
+    pp.assert_reclaimed(seq)
+    for other in ("x.1", "x.2", "x.3"):
+        pp.stage1._on_retire_source(other, answer=False)
+    assert pp.tid(seq) not in pp.stage1._unpulled.let_go_ids
+    pp.stage1._unpulled.let_go_before_save -= {"x.1", "x.2", "x.3"}  # no save
+    pp.catch_up()
     pp.assert_forgotten()
     assert _served_by(pp, monkeypatch, seq) == []
 

@@ -134,10 +134,10 @@ RETIRED_SEND_LIMIT = 65536
 # A PP stage's newest let-go sources (oldest dropped first). A PP source has a
 # transfer id of its own (`MooncakeConnectorScheduler._source_transfer_id`), so
 # an entry never names a later request. It refuses the source's late write
-# requests at once, and stops this stage's own save of it, arriving after
-# stage 0 freed it, from taking it. Past the limit a late write request waits
-# `PREFILL_LOOKUP_TIMEOUT` for a save and is refused, and a save that trails
-# its free by this many later let-gos would take a freed source again.
+# requests at once. Past the limit a late write request waits
+# `PREFILL_LOOKUP_TIMEOUT` for a save and is refused. A source let go before
+# this stage's save of it arrived is kept apart until that save comes
+# (`_UnpulledSends.let_go_before_save`), so the save never takes it.
 PP_LET_GO_LIMIT = 65536
 # PP stage 0 asks a later stage that has not said it stopped writing a source
 # it retires again this often (`_expire_unpulled_sends`).
@@ -1392,6 +1392,9 @@ class _UnpulledSends:
     source_of: dict[ReqId, TransferId] = field(default_factory=dict)
     # PP: the sources this stage let go, newest last (`PP_LET_GO_LIMIT`).
     let_go_ids: OrderedDict[TransferId, None] = field(default_factory=OrderedDict)
+    # A later PP stage: sources let go before their save reached it, until
+    # that save does (`_await_release`); not capped, so it is never taken.
+    let_go_before_save: set[TransferId] = field(default_factory=set)
     # PP stage 0: sources it retires, until every later stage said no write of
     # it runs there.
     retiring: dict[TransferId, _Retiring] = field(default_factory=dict)
@@ -2494,6 +2497,9 @@ class MooncakeConnector(KVConnectorBase):
         state = self._unpulled
         with self._completed_prefills_cv:
             for transfer_id, req_id in dict(sources).items():
+                if transfer_id in state.let_go_before_save:
+                    state.let_go_before_save.discard(transfer_id)
+                    continue
                 if transfer_id in state.let_go_ids:
                     continue
                 state.held.add(transfer_id)
@@ -2561,6 +2567,8 @@ class MooncakeConnector(KVConnectorBase):
         stage 0) is let go too, so that save does not take it."""
         state = self._unpulled
         with self._completed_prefills_cv:
+            if not (transfer_id in state.held or transfer_id in state.let_go_ids):
+                state.let_go_before_save.add(transfer_id)  # its save comes
             state.let_go(transfer_id)
             req_id = state.forget_owner(transfer_id)
             self._completed_prefills_cv.notify_all()
