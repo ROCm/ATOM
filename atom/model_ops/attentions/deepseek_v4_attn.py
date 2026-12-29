@@ -299,9 +299,9 @@ class AttentionMetaData_DSV4(AttentionMetaData):
     """[>=T] int32 GPU — `batch_id_per_q_token` over every row a window write is
     handed: under PCP the whole token axis, not this rank's share of it, on a
     mixed step without the mask over the prefill rows, and in SGLang's graphs
-    with one over the padding requests. Read only for its -1, a padding token's,
-    whose row is not written. A mixed step's fused write alone reads
-    `batch_id_per_q_token`, for that mask."""
+    -1 for the padding requests, 0 for the others. Read only for its -1, a
+    padding token's, whose row is not written. A mixed step's fused write alone
+    reads `batch_id_per_q_token`, for that mask."""
     compress_plans: dict[int, Any] | None = None
     """dict[ratio:int -> CompressPlan] — packed plan tensors per
     compress_ratio (4=CSA, 128=HCA)."""

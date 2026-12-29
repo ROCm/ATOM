@@ -80,24 +80,23 @@ def test_live_requests_of_a_replay_view(bridge, view, live):
     assert bridge.graph_live_requests(view, tokens_per_req=2) == live
 
 
-def _replay_view(load, graph, live_bs):
+def _replay_view(load, graph, live_bs, bs, q):
     """What ``graph`` is replayed on for ``live_bs`` live requests: its buffers
     padded to the graph's batch, a padding request's rows at position 0."""
-    q, _ = GRAPHS[graph]
-    live, total = live_bs * q, GRAPH_BS * q
+    live, total = live_bs * q, bs * q
     positions = torch.zeros(total, dtype=torch.int64)
     positions[:live] = (SEQ_LEN - q + torch.arange(q)).repeat(live_bs)
-    is_live = torch.arange(GRAPH_BS) < live_bs
+    is_live = torch.arange(bs) < live_bs
     seq_lens = torch.where(is_live, SEQ_LEN, q).to(torch.int32)
     padded = {
         "positions": positions,
-        "req_pool_indices": torch.arange(GRAPH_BS) * is_live,
+        "req_pool_indices": torch.arange(bs) * is_live,
         "seq_lens": seq_lens,
         "seq_lens_cpu": seq_lens,
         "out_cache_loc": torch.zeros(total, dtype=torch.int64),
     }
     view = SimpleNamespace(
-        batch_size=GRAPH_BS,
+        batch_size=bs,
         forward_mode=_mode(draft_extend=graph == "draft_extend"),
         spec_info=SimpleNamespace(num_tokens_per_req=q),
         out_cache_loc=torch.zeros(live, dtype=torch.int64),
@@ -108,7 +107,7 @@ def _replay_view(load, graph, live_bs):
         backend = module.ATOMDeepseekV4BackendForSgl
         runner = SimpleNamespace(buffers=SimpleNamespace(**padded))
         return backend._build_draft_extend_replay_metadata_view(None, view, runner)
-    view.num_padding = GRAPH_BS - live_bs
+    view.num_padding = bs - live_bs
     view.actual_forward_mode = _mode(idle=not live_bs)
     if graph != "draft":  # The draft's is padded with the rest.
         del padded["out_cache_loc"]
@@ -123,7 +122,8 @@ def graph(request):
 
 @pytest.fixture
 def build(monkeypatch, load, bridge, graph):
-    """``build(live_bs)``: the metadata of ``graph`` replayed for that many."""
+    """``build(live_bs)``: the metadata of ``graph`` replayed for that many. The
+    pool, and so the buffers, take a graph of twice the requests too."""
     utils = load("atom.utils")
     unpinned = partial(utils.CpuGpuBuffer, pin_memory=False)
     monkeypatch.setattr(utils, "CpuGpuBuffer", unpinned)
@@ -134,10 +134,11 @@ def build(monkeypatch, load, bridge, graph):
         ("atom.plugin.vllm.deepseek_v4_ops", "write_v4_decode_hca_compress_tail"),
     ):
         monkeypatch.setattr(load(module), name, lambda **kwargs: None)
-    ratios = GRAPHS[graph][1]
+    tokens_per_req, ratios = GRAPHS[graph]
+    slots = 2 * GRAPH_BS
     pool = bridge.ATOMDeepSeekV4ProxyKVPool(
-        max_num_reqs=GRAPH_BS,
-        num_req_slots=GRAPH_BS,
+        max_num_reqs=slots,
+        num_req_slots=slots,
         swa_size=8,
         c4_size=64 if CSA in ratios else 0,
         c128_size=3 if HCA in ratios else 0,
@@ -155,12 +156,12 @@ def build(monkeypatch, load, bridge, graph):
     )
     pool._atom_v4_index_topk = 4
     # Request i's first KV block is i.
-    req_to_token = torch.arange(GRAPH_BS * PAGE).reshape(GRAPH_BS, PAGE)
+    req_to_token = torch.arange(slots * PAGE).reshape(slots, PAGE)
     kind = "decode" if graph in ("decode", "draft") else "verify"
     builder = getattr(bridge, f"build_atom_v4_{kind}_graph_metadata_from_sglang")
 
-    def build(live_bs):
-        view = _replay_view(load, graph, live_bs)
+    def build(live_bs, bs=GRAPH_BS, q=tokens_per_req):
+        view = _replay_view(load, graph, live_bs, bs, q)
         return builder(
             view,
             view.positions,
@@ -192,8 +193,7 @@ def test_a_graph_s_padding_requests_write_nothing(monkeypatch, load, build, grap
         uploads.clear()
         replayed = build(live_bs)
 
-        masked = requests.masked_fill(requests >= live_bs, -1)
-        assert torch.equal(replayed.swa_batch_ids, masked.int())
+        assert torch.equal(replayed.swa_batch_ids, -(requests >= live_bs).int())
         # A graph reads what it recorded by address.
         assert torch.equal(write_ids, replayed.swa_batch_ids)
         assert (write_ids.data_ptr() in uploads) == changed
@@ -212,3 +212,24 @@ def test_a_graph_s_padding_requests_write_nothing(monkeypatch, load, build, grap
         if graph in ("decode", "draft"):
             for name in ("swa", "csa", "hca"):
                 assert (getattr(replayed, f"kv_indptr_{name}").diff() > 0).all()
+
+
+@pytest.mark.parametrize(
+    "graph, q", [("decode", 2), ("target_verify", 4)], indirect=["graph"]
+)
+def test_the_write_map_follows_the_graph(build, q):
+    """Graphs of other sizes share the buffers. The first two have as many rows
+    and live requests, but not rows a request; the last two as many live rows."""
+    buffers = set()
+    for bs, live, rows in ((4, 3, q), (8, 3, q // 2), (4, 4, q), (2, 2, q), (4, 2, q)):
+        write_ids = build(live, bs, rows).swa_batch_ids
+        assert write_ids.tolist() == [0] * live * rows + [-1] * (bs - live) * rows
+        buffers.add(write_ids.data_ptr())
+    assert len(buffers) == 1
+
+
+def test_a_repeated_write_map_is_not_built(monkeypatch, bridge):
+    held = SimpleNamespace(gpu=torch.arange(4))
+    bufs = SimpleNamespace(swa_batch_ids=held, swa_batch_ids_rows=(4, 3))
+    monkeypatch.setattr(bridge, "np", None)
+    assert bridge._stage_swa_batch_ids(bufs, 4, 3).data_ptr() == held.gpu.data_ptr()

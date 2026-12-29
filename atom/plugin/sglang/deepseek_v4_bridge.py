@@ -1301,6 +1301,7 @@ class _V4SGLangDecodeGraphBuffers:
         self.n_csa = i32(s)
         self.batch_id = i32(t)
         self.swa_batch_ids = i32(t)
+        self.swa_batch_ids_rows = None  # What `_stage_swa_batch_ids` last staged.
         self.swa_dest_rows = {ratio: i32(t) for ratio in _V4_SWA_DEST_RATIOS}
         self.csa_n_committed_per_token = i32(t)
         self.block_tables_per_token = i32(t, self.max_blocks)
@@ -1396,6 +1397,7 @@ class _V4SGLangVerifyGraphBuffers:
         self.n_csa = i32(s)
         self.batch_id = i32(t)
         self.swa_batch_ids = i32(t)
+        self.swa_batch_ids_rows = None  # What `_stage_swa_batch_ids` last staged.
         self.block_tables = i32(s, self.max_blocks)
 
         self.indptr_extend = i32(t + 1)
@@ -1455,15 +1457,15 @@ def graph_live_requests(forward_batch, tokens_per_req: int = 1) -> int:
     return live
 
 
-def _stage_swa_batch_ids(bufs, batch_ids: np.ndarray, live_requests: int):
-    """``swa_batch_ids``: ``batch_ids`` with the padding requests at -1, since
-    their rows write nothing. Most steps repeat the last map, which the buffer
-    then still holds (its host and device sides both start at zero)."""
-    ids = np.where(batch_ids < live_requests, batch_ids, -1)
-    buf = bufs.swa_batch_ids
-    if np.array_equal(buf.np[: ids.size], ids):
-        return buf.gpu[: ids.size]
-    return bufs.stage(buf, ids)
+def _stage_swa_batch_ids(bufs, rows: int, live_rows: int):
+    """``swa_batch_ids``, which is read only for its -1: that on the rows past
+    the live requests', since padding writes nothing, and 0 before. The two
+    counts are the whole map, and most steps repeat the last one's."""
+    if bufs.swa_batch_ids_rows != (rows, live_rows):
+        ids = np.where(np.arange(rows) < live_rows, 0, -1)
+        bufs.stage(bufs.swa_batch_ids, ids)
+        bufs.swa_batch_ids_rows = (rows, live_rows)
+    return bufs.swa_batch_ids.gpu[:rows]
 
 
 def _make_decode_graph_compress_plans(extend_lens_cpu, context_lens_cpu, bufs):
@@ -1703,6 +1705,7 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
     positions_numel = int(positions.numel())
     scheduled_bs = graph_live_requests(forward_batch)
+    live_rows = scheduled_bs
     total = max(scheduled_bs, positions_numel)
     t_pad = bs
 
@@ -1782,6 +1785,7 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
             pos_np = live_pos
             if total > bs:
                 repeats = max(1, total // max(1, bs))
+                live_rows *= repeats
                 batch_np = np.repeat(np.arange(bs, dtype=np.int64), repeats)[:total]
             else:
                 batch_np = np.arange(total, dtype=np.int64)
@@ -1826,7 +1830,7 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     md.batch_id_per_q_token = bufs.stage(bufs.batch_id, batch_pad, t_pad)
     # Padding requests still read, under the numbers above: the attention leaves
     # the output of a row without KV unwritten.
-    md.swa_batch_ids = _stage_swa_batch_ids(bufs, batch_pad, scheduled_bs)
+    md.swa_batch_ids = _stage_swa_batch_ids(bufs, t_pad, live_rows)
     n_csa = (seq_np // CSA_RATIO).astype(np.int32)
     md.n_committed_csa_per_seq_cpu = n_csa
     md.n_committed_csa_per_seq = bufs.stage(bufs.n_csa, n_csa, bs)
@@ -2194,7 +2198,7 @@ def build_atom_v4_verify_graph_metadata_from_sglang(
     md.batch_id_per_q_token = bufs.stage(bufs.batch_id, batch_np, total)
     # The map above keeps the padding requests' numbers, since the index builders
     # index by it and test for no -1. The compress plans below have no such row.
-    md.swa_batch_ids = _stage_swa_batch_ids(bufs, batch_np, scheduled_bs)
+    md.swa_batch_ids = _stage_swa_batch_ids(bufs, total, scheduled_tokens)
 
     n_csa = (seq_np // CSA_RATIO).astype(np.int32)
     md.n_committed_csa_per_seq_cpu = n_csa
