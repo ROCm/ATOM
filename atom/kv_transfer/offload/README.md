@@ -579,11 +579,13 @@ reverse).
   prompt: the chunks closest to eviction are pinned, stored by an ordinary save
   of the workers, and given back where they were. HBM evicts a prompt tail first,
   so a hit is the run of chunks the Store holds from where HBM's ends. A failed
-  save pauses them all for 1 s, doubling to 30 s. An engine that stops, sleeps or
-  pauses waits for the saves in flight and starts none: the rest of HBM is not
-  stored. A drain that only closes admission (`POST /recapture`) ends once what is
-  left of the horizon is stored. Refused with pipeline parallelism; the other
-  limits and refusals are in `docs/environment_variables.md`.
+  save pauses them all for 1 s, doubling to 30 s. `[OFFLOAD-LAZY]` counts these
+  saves (`in_flight`), the `save_inflight` of `[KV-OCC]` does not. An engine that
+  stops, sleeps or pauses waits for the saves in flight and starts none: the rest
+  of HBM is not stored. A drain that only closes admission (`POST /recapture`)
+  ends once what is left of the horizon is stored. Refused with pipeline
+  parallelism; the other limits and refusals are in
+  `docs/environment_variables.md`.
 - `batch_is_exist` gives each present key a 10 s read lease (master default),
   and only the lease keeps it from eviction; ATOM itself removes objects only
   with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)
@@ -1869,7 +1871,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_COPY_WORKERS` | 1 | SAVE daemon threads. |
 | `OFFLOAD_LOAD_WORKERS` | 1 | LOAD daemon threads. One is enough until the CPU tier serves real traffic; past that, requests park inside `retrieve` and the scheduler admits fewer of them. Each thread costs one more `gpu_staging_buffer_bytes` per rank. |
 | `OFFLOAD_MAX_PENDING_SAVES` | `max(2, 2 × OFFLOAD_COPY_WORKERS)`, × `pipeline_parallel_size` on Kimi-K3's connector | Positive integer bound on total admitted worker saves (running + queued), acquired before SLOT snapshot or executor submission. |
-| `OFFLOAD_MAX_FAILED_SAVE_RETRIES` | 3 | Retries of one request's failed chunked save since its last stored save before the save is dropped and the request's blocks are released without it; 0 drops at the first failure. |
+| `OFFLOAD_MAX_FAILED_SAVE_RETRIES` | 3 | Retries of one request's failed chunked save since its last stored save before the save is dropped and the request's blocks are released without it; 0 drops at the first failure. Not used with `ATOM_STORE_LAZY_SAVE`, which sends a failed chunk again until HBM evicts it. |
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
 | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |
 | `OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER` | 0 | Free the staging buffer after each transfer (lower idle HBM, higher churn). |

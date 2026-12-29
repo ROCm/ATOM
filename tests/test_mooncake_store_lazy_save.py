@@ -10,11 +10,16 @@ from types import SimpleNamespace
 
 import pytest
 import test_mooncake_store_offload as offload
+import test_multi_connector as multi
 import test_state_checkpoint as checkpoint
 from test_mooncake_store_offload import BLOCK, CHUNK, _config, _seq, _store
 from test_mooncake_store_state_tier import _k3_config
 from test_muse_plan_c_sa import _muse_hybrid
 
+from atom.kv_transfer.disaggregation.types import (
+    ConnectorMetadata,
+    KVConnectorOutput,
+)
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.mooncake_store import config as store
 from atom.kv_transfer.offload.mooncake_store import lazy_save
@@ -192,6 +197,8 @@ def test_prompts_that_part_inside_a_chunk_are_stored_by_two_saves(
     worker, _ = make_worker(namespace=scheduler._namespace)
     while requests := _step(scheduler):
         assert len(requests) <= slots
+        pinned = {b for request in requests for b in request.block_ids}
+        assert scheduler.pinned_save_blocks() == len(pinned)
         assert all(len(set(r.block_ids)) == len(r.block_ids) for r in requests)
         _save(scheduler, worker, *requests)
     for seq in (first, second):
@@ -457,6 +464,46 @@ def test_a_released_request_is_stored_through_the_real_block_manager(
     _report(scheduler, request)
     _evict(bm.kv, [last])
     assert scheduler._first_missing_chunk(longer) == 3
+
+
+def test_beside_a_pd_producer_a_request_is_stored_after_its_send(cluster, monkeypatch):
+    """Under `multi`, through the engine's own scheduler: the producer holds the
+    blocks of a finished request until they are sent."""
+    monkeypatch.setenv("ATOM_STORE_LAZY_SAVE_HORIZON", "40")
+    scheduler = _make(monkeypatch, _config())
+    once = offload.SamplingParams(max_tokens=1)
+    seq = offload.Sequence(list(range(4 * CHUNK)), BLOCK, sampling_params=once)
+    producer, sending = multi._InheritingPDSched((0, False)), {seq.id}
+    producer.is_producer = True
+    producer.should_defer_free = lambda seq: seq.id in sending
+    producer.send_finished = sending.discard
+    producer.build_connector_meta = ConnectorMetadata
+    both = multi._sched([producer, scheduler])
+    monkeypatch.setattr("atom.utils.forward_context.get_kvconnector", lambda *_: both)
+    engine = offload.Scheduler(
+        offload.MockConfig(num_kvcache_blocks=40, enable_prefix_caching=True)
+    )
+
+    def stored(build):
+        metas = [build() for _ in range(lazy_save._EVERY)]
+        return [request for meta in metas for request in meta.metas[1].requests]
+
+    engine.add(seq)
+    batch, _ = engine.schedule()
+    output = offload.ScheduledBatchOutput(
+        req_ids=[seq.id],
+        token_ids=[(7,)],
+        num_rejected=None,
+        num_bonus=None,
+        draft_token_ids=None,
+    )
+    engine.postprocess([seq], output, batch=batch)
+    assert seq.id in engine.deferred_free_blocks
+    engine._update_from_kv_xfer_finished(KVConnectorOutput(finished_sending={seq.id}))
+    assert not stored(both.build_drain_meta)
+    [request] = stored(both.build_connector_meta)
+    assert len(request.block_ids) == 4 * SIZE
+    scheduler.close()
 
 
 @pytest.mark.parametrize(

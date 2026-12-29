@@ -296,6 +296,9 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
     def has_pending_work(self) -> bool:
         return bool(self._pinned) or super().has_pending_work()
 
+    def pinned_save_blocks(self) -> int:
+        return len(set().union(*(ids for ids, _ in self._pinned.values())))
+
     def _maybe_log(self) -> None:
         now = time.monotonic()
         if now < self._next_log:
