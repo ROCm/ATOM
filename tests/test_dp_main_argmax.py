@@ -381,7 +381,7 @@ def test_head_that_bypasses_the_dispatch_has_no_bound(monkeypatch, bound):
     """A head whose own forward never takes the DP-sharded dispatch
     (`dp_sharded_dispatch = False`, e.g. MuseSparkLMHead) gets no bound and is
     not calibrated at warmup, even where the vocab would shard over DP."""
-    from atom.models.muse_spark import MuseSparkLMHead
+    from atom.models.muse_spark.model import MuseSparkLMHead
 
     _set_head_envs(monkeypatch, "all2all", bound)
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)

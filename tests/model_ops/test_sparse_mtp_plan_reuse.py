@@ -213,6 +213,7 @@ def test_a_capture_forgets_the_templates_around_its_sparse_mtp_plan():
         _indexer_fp4=False,
         kv_format=None,
         dtype_q=torch.bfloat16,
+        _sparse_verify_reads_dense_plan=True,
     )
     planned = []
 
