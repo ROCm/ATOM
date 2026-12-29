@@ -566,7 +566,7 @@ class _StoreLookup(StoreLookupBase):
 
         Right before a load reads them: the leases of the lookup behind it may
         have run out while the request waited for KV blocks. Returns how many
-        of the chunk objects some pool holds; the load goes ahead whatever the
+        of those objects some pool holds; the load goes ahead whatever the
         answer, and its gets fail on an object the Store lost.
         A pool that fails is paused as after a lookup.
         """
@@ -576,17 +576,15 @@ class _StoreLookup(StoreLookupBase):
         pools = self._pools_to_ask() if first < last else []
         if not pools:
             return 0
-        keys = self._rank_keys(hashes, first, last)
-        answers = [a for a in self._exists_on(pools, [*keys, *others]) if a is not None]
-        held = [1 in codes for codes in zip(*answers)]
-        return sum(held[: len(keys)])
+        keys = [*self._rank_keys(hashes, first, last), *others]
+        answers = [a for a in self._exists_on(pools, keys) if a is not None]
+        return sum(1 for codes in zip(*answers) if 1 in codes)
 
-    # The two below serve only the asynchronous renewal (ATOM_STORE_ASYNC_RENEW).
     def renew_key_snapshot(
         self, seq: Any, start: int, end: int, *others: str
     ) -> tuple[str, ...]:
-        """Snapshot keys on the scheduler thread before background renewal."""
-        # `renew`'s range math, repeated so that `renew` stays main's code.
+        """`renew`'s keys, built on the scheduler thread before the background
+        renewal (ATOM_STORE_ASYNC_RENEW)."""
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
         first = int(start) // self._chunk_tokens
         last = min(int(end) // self._chunk_tokens, len(hashes) // DIGEST_BYTES)
@@ -850,7 +848,8 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         read lease, which a request waiting for KV blocks outlives, so for a
         hit older than ``_LOOKUP_REUSE_S``, or one answered from the memo, the
         chunks the load reads, ``[hbm, transfer_end)`` of every rank, are asked
-        for again: that renews their leases right before the get.
+        for again: that renews their leases right before the get. The same call
+        asks for what else it reads (`_keys_beside_chunks`).
 
         The answer does not decide the load. The engine parked the request
         when it admitted it, before this dispatch, and only the load's report
@@ -891,11 +890,12 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         """
         held = self._lookup_client.renew(seq, start, end, *others)
         logger.debug(
-            "[OFFLOAD-LOOKUP] seq=%s renewed the leases of tokens [%d, %d): the "
-            "Store holds %d of their objects; dispatched whatever it holds",
+            "[OFFLOAD-LOOKUP] seq=%s renewed the leases of tokens [%d, %d) and %d "
+            "other keys: the Store holds %d objects; dispatched whatever it holds",
             seq.id,
             start,
             end,
+            len(others),
             held,
         )
         return True

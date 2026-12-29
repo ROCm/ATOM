@@ -34,7 +34,6 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     _seq,
     aiter_arch,
     cluster,
-    scheduler_clock,
 )
 from test_offload_load_fence import PendingForward
 from wait_helpers import WAIT_S, wait_until
@@ -373,52 +372,33 @@ def test_a_loads_renewal_asks_for_its_state_image_too(cluster, load_hash):
         )
         image = _image_keys(scheduler, 123) if load_hash == 123 else []
         cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(kv, b"x"))
-        # An image the Store lost does not stop the load, and does not count.
+        # An image the Store lost does not stop the load.
         spec = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=40)
         assert scheduler._ensure_lookup_pin(seq, "1", spec)
         assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *kv, *image]]
-        backend = scheduler._lookup_client.backend
-        assert backend.renew(seq, 0, 40, *image) == len(kv)
     finally:
         scheduler.close()
 
 
-@pytest.mark.parametrize("age", [0.0, 3.0])
-def test_a_state_load_without_a_kv_leg_renews_its_image(
-    cluster, scheduler_clock, monkeypatch, age
-):
+def test_a_state_load_without_a_kv_leg_renews_its_image(cluster):
     """HBM still holds the KV, so no KV leg's renewal asks for the image: the build
-    that sends the load does, unless a lookup asked within the last second."""
-    monkeypatch.setattr(
-        store_k3, "time", SimpleNamespace(monotonic=lambda: scheduler_clock.now)
-    )
+    that sends the load does. A save of the same request is no such leg."""
     scheduler = store_k3.MooncakeStoreStateScheduler(
         _k3_config(offload_min_load_tokens=0)
     )
     try:
         _bind_state(scheduler)
         seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
-        found = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)[7]
-        other = 123  # known to this engine, asked for by no lookup
-        kv = keys.chunk_keys(
-            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
-        )
-        cluster.objects.setdefault(MASTER, {}).update(
-            dict.fromkeys([*kv, *_image_keys(scheduler, found)], b"x")
-        )
-        _completed_match(scheduler, seq)
-        asked = len(_exists_calls(cluster))
-        scheduler_clock.now += age
-        scheduler.enqueue_state_loads([(1, found, 0), (2, other, 1)])
+        seq.num_cached_tokens = 40
+        scheduler.update_state_after_alloc(seq)
+        scheduler.enqueue_state_loads([(1, 11, 0), (2, 22, 1)])
 
         meta = scheduler.build_connector_meta()
 
-        assert meta.requests == [] and len(meta.state_loads) == 2
-        stale = [found, other] if age else [other]
-        assert _exists_calls(cluster)[asked:] == [
-            [keys.STORE_TAINT_KEY]
-            + [key for h in stale for key in _image_keys(scheduler, h)]
-        ]
+        assert [(r.req_id, r.load_spec) for r in meta.requests] == [(1, None)]
+        assert len(meta.state_loads) == 2
+        images = _image_keys(scheduler, 11) + _image_keys(scheduler, 22)
+        assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *images]]
     finally:
         scheduler.close()
 

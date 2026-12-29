@@ -37,7 +37,6 @@ from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.async_lookup import DaemonExecutor
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
-    _LOOKUP_REUSE_S,
     MooncakeStoreOffloadScheduler,
     monotonic_clock_id,
 )
@@ -807,11 +806,6 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     # ATOM_STORE_STATE_DROP_SUPERSEDED's policy (`bind_block_manager`).
     _superseded: SupersededImages | None = None
 
-    def __init__(self, config) -> None:
-        super().__init__(config)
-        # Image -> when the last lookup that found it asked the Store.
-        self._images_asked_at: dict[int, float] = {}
-
     def can_partially_deallocate_state(self, seq) -> bool:
         """A finished request's state slot is not a source of anything queued.
 
@@ -923,15 +917,13 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         return keys
 
     def _renew_lone_images(self, meta) -> None:
-        """Renew the images of the state loads in `meta` that have no KV leg (HBM
-        still holds the KV), whose renewal would have asked for them, except where
-        a lookup asked within `_LOOKUP_REUSE_S`."""
-        stale = time.monotonic() - _LOOKUP_REUSE_S
+        """Renew the images of the state loads in `meta` that have no KV leg, whose
+        renewal would ask for them: HBM still holds the KV."""
         kv_legs = {req.req_id for req in meta.requests if req.load_spec is not None}
         keys = [
             key
             for req_id, h, _slot in meta.state_loads
-            if req_id not in kv_legs and self._images_asked_at.get(h, 0.0) < stale
+            if req_id not in kv_legs
             for key in self._lookup_client.backend.image_probe.image_keys(h)
         ]
         if keys:
@@ -941,15 +933,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         matched = super().get_num_new_matched_tokens(seq)
         # The lookup's found images, indexed before admission weighs them.
         policy = self._superseded
-        sid = str(seq.id)
-        found = self._lookup_client.backend.take_found_images(sid)
-        if found:
-            # Older ones are asked again anyway (`_renew_lone_images`).
-            stale = time.monotonic() - _LOOKUP_REUSE_S
-            asked = {h: at for h, at in self._images_asked_at.items() if at >= stale}
-            asked.update(dict.fromkeys(found, self._looked_up_at.get(sid, 0.0)))
-            self._images_asked_at = asked
-        for h in found:
+        for h in self._lookup_client.backend.take_found_images(str(seq.id)):
             if policy is None or h not in policy.retired:
                 # Adopted, not stored: no residency evidence for the
                 # retention policy and no revival of a pending retirement.

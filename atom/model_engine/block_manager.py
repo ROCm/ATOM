@@ -3103,8 +3103,7 @@ class BlockManager:
         """`take_state_loads` for the requests `req_ids` alone, whose KV legs
         leave in the metadata being built."""
         taken = [entry for entry in self._state_loads if entry[0] in req_ids]
-        if taken:
-            self._state_loads = [e for e in self._state_loads if e[0] not in req_ids]
+        self._state_loads = [e for e in self._state_loads if e[0] not in req_ids]
         return taken
 
     def _chain_parent_hash(self, seq: Sequence, start: int) -> int | None:

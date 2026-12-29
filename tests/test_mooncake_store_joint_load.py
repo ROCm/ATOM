@@ -30,6 +30,7 @@ from atom.model_engine.state_offload import StateOffloadIndex
 
 aiter_arch = offload.aiter_arch
 cluster = offload.cluster
+scheduler_clock = offload.scheduler_clock
 CHUNK, BLOCK = offload.CHUNK, offload.BLOCK
 PROMPT = 48
 
@@ -89,11 +90,14 @@ def _park_joint_load(cluster, state_engine, monkeypatch):
     return seq, h
 
 
-def test_a_build_without_a_publish_ships_both_legs(cluster, state_engine, monkeypatch):
+def test_a_build_without_a_publish_ships_both_legs(
+    cluster, state_engine, monkeypatch, scheduler_clock
+):
     """A drain (`dispatch_new=False`) builds without publishing the state loads
     first. Its KV leg alone would resume the request before the image landed."""
     engine, tier = state_engine.engine, state_engine.tier
     seq, h = _park_joint_load(cluster, state_engine, monkeypatch)
+    asked = state_tier._exists_calls(cluster)
 
     meta = tier.build_connector_meta()
 
@@ -101,6 +105,9 @@ def test_a_build_without_a_publish_ships_both_legs(cluster, state_engine, monkey
     assert kv.req_id == seq.id
     assert int(kv.load_spec.lmcache_cached_tokens) == 5 * CHUNK
     assert [(rid, int(hh)) for rid, hh, _slot in meta.state_loads] == [(seq.id, h)]
+    # The hit is as fresh as its lookup: the KV leg asks for nothing again, and
+    # its image is not renewed apart, as one loaded without KV is.
+    assert state_tier._exists_calls(cluster) == asked
     # Handed over once: neither a publish nor the next build repeats it.
     engine._publish_state_loads()
     assert tier.build_connector_meta().state_loads == []
@@ -109,14 +116,18 @@ def test_a_build_without_a_publish_ships_both_legs(cluster, state_engine, monkey
 def test_a_build_leaves_other_state_loads_for_the_publish(
     cluster, state_engine, monkeypatch
 ):
-    """A queued state load whose KV leg is not in the metadata stays queued."""
+    """A queued state load whose KV leg is not in the metadata stays queued, also
+    when a save of its request is."""
     engine, tier = state_engine.engine, state_engine.tier
     seq, _h = _park_joint_load(cluster, state_engine, monkeypatch)
     other, h = stateful_seq(list(range(PROMPT))), 0x123
     state_engine.index.note_stored(h)
     assert engine.block_manager._attach_state_slots(other, h)
+    other.block_table, other.num_cached_tokens = [*range(100, 112)], PROMPT
+    tier.update_state_after_alloc(other)
 
     meta = tier.build_connector_meta()
 
+    assert [r.req_id for r in meta.requests if r.load_spec is None] == [other.id]
     assert [rid for rid, _h, _slot in meta.state_loads] == [seq.id]
     assert engine.block_manager.take_state_loads() == [(other.id, h, other.state_slot)]

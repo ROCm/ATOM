@@ -809,10 +809,10 @@ class KimiK3StateScheduling(StateOffloadFace):
         """Queue the state load of every joint load whose KV leg `meta` carries.
 
         The scheduler publishes a pass's state loads right before it builds, but
-        a drain that starts no new transfer builds without publishing. The
-        workers park a joint load only for legs of one metadata
-        (`_arm_joint_loads`): a KV leg sent alone would resume the request, and
-        its state load, sent later, would write a slot that is already running.
+        a drain (`dispatch_new=False`) builds without publishing. The workers
+        park a joint load only for legs of one metadata (`_arm_joint_loads`): a
+        KV leg sent alone would resume the request, and its state load, sent
+        later, would write a slot that is already running.
         """
         kv_legs = {req.req_id for req in meta.requests if req.load_spec is not None}
         if kv_legs:
