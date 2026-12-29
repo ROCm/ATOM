@@ -1663,10 +1663,33 @@ def _expert_parallel_deployment(
     )
 
 
+@pytest.fixture
+def fused_limit(monkeypatch):
+    """AITER's `fused_limit_violation`, recording what it is asked and
+    answering `violation`."""
+    state = SimpleNamespace(asked=[], violation=None)
+
+    def fused_limit_violation(**layout):
+        state.asked.append(layout)
+        return state.violation
+
+    name = "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config"
+    module = ModuleType(name)
+    module.fused_limit_violation = fused_limit_violation
+    monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(
+        sys.modules["aiter.jit.utils.chip_info"],
+        "get_gfx_runtime",
+        lambda: "gfx950",
+        raising=False,
+    )
+    return state
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("finish_order", [(0, 2), (2, 0)])
 def test_mega_slots_follow_layer_construction(
-    monkeypatch, atom_modules, streaming, finish_order
+    monkeypatch, atom_modules, fused_limit, streaming, finish_order
 ):
     """Ranks that finish quantizing the same layers in opposite orders agree on slots."""
     from atom.model_loader.online_quant_streaming import OnlineQuantStreamer
@@ -1765,30 +1788,6 @@ def _build_kimi_k3_experts(
         )
 
 
-@pytest.fixture
-def fused_limit(monkeypatch):
-    """AITER's `fused_limit_violation`, recording what it is asked and
-    answering `violation`."""
-    state = SimpleNamespace(asked=[], violation=None)
-
-    def fused_limit_violation(**layout):
-        state.asked.append(layout)
-        return state.violation
-
-    name = "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config"
-    module = ModuleType(name)
-    module.fused_limit_violation = fused_limit_violation
-    monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.setattr(
-        sys.modules["aiter.jit.utils.chip_info"],
-        "get_gfx_runtime",
-        lambda: "gfx950",
-        raising=False,
-    )
-    state.module = module
-    return state
-
-
 @pytest.mark.parametrize("quant", ["a8w4", "a4w4"])
 def test_situv2_experts_ask_aiters_limits_at_construction(
     monkeypatch, atom_modules, fused_limit, quant
@@ -1822,14 +1821,6 @@ def test_situv2_experts_past_aiters_limits_fail_construction(
         _build_kimi_k3_experts(monkeypatch, atom_modules)
 
 
-def test_situv2_experts_need_an_aiter_with_the_fused_limits(
-    monkeypatch, atom_modules, fused_limit
-):
-    del fused_limit.module.fused_limit_violation
-    with pytest.raises(ImportError, match="fused_limit_violation"):
-        _build_kimi_k3_experts(monkeypatch, atom_modules)
-
-
 @pytest.mark.parametrize(
     ("online_quant", "intermediate_size", "padded"),
     [(False, 3200, 3200), (True, 3200, 3328)],
@@ -1849,18 +1840,20 @@ def test_situv2_limits_are_asked_at_the_padded_intermediate_size(
     if online_quant:
         monkeypatch.setattr(layer, "_online_quant_row_local_batched", lambda **kw: None)
         layer._online_quant()
-    # What `init_prepare_finalize` builds `MegaFusedExperts` with.
+    # The weights' size, and what `init_prepare_finalize` builds MegaMoE with.
     assert isinstance(layer.quant_method, atom_modules.moe.MegaMxfp4MoEMethod)
     assert layer.quant_method.intermediate_size == padded
+    layer.quant_method.init_prepare_finalize(layer)
+    backend = layer.quant_method.fused_experts
+    assert (backend._model_dim, backend._inter_dim) == (3584, padded)
 
 
-def test_situv2_limits_are_asked_at_the_unpadded_hidden_size(
+def test_experts_whose_hidden_size_needs_padding_fail_construction(
     monkeypatch, atom_modules, fused_limit
 ):
-    # The rows arrive at this width, and nothing pads them for MegaMoE.
-    layer = _build_kimi_k3_experts(monkeypatch, atom_modules, hidden_size=3500)
-    assert fused_limit.asked[0]["model_dim"] == 3500
-    assert layer.quant_method.hidden_size == 3584
+    # The rows arrive at 3500, and nothing pads them for MegaMoE.
+    with pytest.raises(ValueError, match="hidden_size=3500 would be padded to 3584"):
+        _build_kimi_k3_experts(monkeypatch, atom_modules, hidden_size=3500)
 
 
 @pytest.mark.parametrize(
@@ -1877,14 +1870,33 @@ def test_situv2_experts_without_a_usable_beta_fail_construction(
 
 
 @pytest.mark.parametrize(
-    "unaffected",
-    [{"activation": ActivationType.Silu}, {"moe_backend": "standard"}],
+    ("activation", "act"),
+    [(ActivationType.Silu, "silu"), (ActivationType.Swiglu, "swigluoai")],
 )
-def test_other_experts_and_backends_are_not_asked(
-    monkeypatch, atom_modules, fused_limit, unaffected
+def test_other_mega_experts_ask_aiters_limits_too(
+    monkeypatch, atom_modules, fused_limit, activation, act
 ):
+    build = {"activation": activation, "betas": (None, None)}
+    _build_kimi_k3_experts(monkeypatch, atom_modules, **build)
+    assert [layout["act"] for layout in fused_limit.asked] == [act]
     fused_limit.violation = "refused"
-    _build_kimi_k3_experts(monkeypatch, atom_modules, betas=(None, None), **unaffected)
+    with pytest.raises(ValueError, match="experts: refused"):
+        _build_kimi_k3_experts(monkeypatch, atom_modules, **build)
+
+
+def test_an_activation_mega_does_not_run_fails_construction(
+    monkeypatch, atom_modules, fused_limit
+):
+    with pytest.raises(ValueError, match="experts: it runs SiLU.*got activation="):
+        _build_kimi_k3_experts(monkeypatch, atom_modules, activation="gelu")
+    assert fused_limit.asked == []
+
+
+def test_the_standard_backend_is_not_asked(monkeypatch, atom_modules, fused_limit):
+    fused_limit.violation = "refused"
+    _build_kimi_k3_experts(
+        monkeypatch, atom_modules, betas=(None, None), moe_backend="standard"
+    )
     assert fused_limit.asked == []
 
 

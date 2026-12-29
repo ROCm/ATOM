@@ -139,6 +139,7 @@ def _layer(modules, **overrides):
         "moe_parallel_config": SimpleNamespace(pcp_merge=False, dp_logical_ratio=1),
         "hidden_size": 64,
         "intermediate_size_per_partition": 32,
+        "activation": "silu",
         "swiglu_limit": 7.0,
     }
     values.update(overrides)

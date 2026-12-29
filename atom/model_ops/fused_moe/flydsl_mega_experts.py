@@ -103,19 +103,18 @@ def mega_act(layer) -> str:
     ``"silu"``."""
     from aiter import ActivationType
 
-    activation = getattr(layer, "activation", None)
-    if activation == ActivationType.Swiglu:
+    if layer.activation == ActivationType.Swiglu:
         return "swigluoai"
-    if activation == ActivationType.Situv2:
+    if layer.activation == ActivationType.Situv2:
         return "situv2"
     return "silu"
 
 
 def mega_situ_betas(layer) -> tuple[float, float]:
-    """A SiTUv2 layer's ``(beta, linear_beta)``, from its model config. AITER
-    compiles both into GEMM1, so a layer without them is refused rather than
-    run with made-up constants, and so is one whose betas are not positive and
-    finite."""
+    """A SiTUv2 layer's ``(beta, linear_beta)``, from its model config.
+    ``MegaMoEV2`` refuses missing or non-positive betas itself, at the first
+    forward. Checked here too so that ``refuse_unsupported_mega_layer`` refuses
+    them before the checkpoint loads, and because AITER takes non-finite ones."""
     beta, linear_beta = layer.activation_situ_beta, layer.activation_situ_linear_beta
     if not all(
         value is not None and math.isfinite(value) and value > 0
@@ -129,53 +128,53 @@ def mega_situ_betas(layer) -> tuple[float, float]:
     return float(beta), float(linear_beta)
 
 
-def refuse_unsupported_situv2(layer) -> None:
-    """Refuse at model construction, before any weight is read, SiTUv2 experts
-    MegaMoE cannot run: no usable betas, or a layout past the fused kernels' limits
-    (AITER's ``fused_limit_violation``, which it otherwise raises from the
-    first forward). Layers of another activation are not asked about."""
-    if mega_act(layer) != "situv2":
-        return
-    mega_situ_betas(layer)
+def refuse_unsupported_mega_layer(layer) -> None:
+    """Refuse at model construction, before any weight is read, experts MegaMoE
+    cannot run: another activation, unusable SiTUv2 betas, a hidden size that
+    needs padding, or a layout past the fused kernels' limits (AITER's
+    ``fused_limit_violation``, which ``MegaMoEV2`` asks itself at the first
+    forward)."""
+    from aiter import ActivationType
     from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    # An AITER before ROCm/aiter#9558 has no such function: it also lacks the
-    # w1 / w1_scale setters, and would run every layer's GEMM1 on the first
-    # layer's weights.
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         fused_limit_violation,
     )
 
     from atom.model_ops.moe import MegaMxfp4MoEMethod
-    from atom.model_ops.utils import padded_partition_size
 
+    where = f"--moe-backend mega cannot run the experts of {layer.prefix}"
+    acts = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
+    if layer.activation not in acts:
+        raise ValueError(
+            f"{where}: it runs SiLU, SwiGLU-OAI or SiTUv2 gating, got "
+            f"activation={layer.activation}"
+        )
+    act = mega_act(layer)
+    if act == "situv2":
+        mega_situ_betas(layer)
+    model_dim, inter_dim = MegaMxfp4MoEMethod.mega_dims(layer)
+    if model_dim != layer.hidden_size:
+        raise ValueError(
+            f"{where}: hidden_size={layer.hidden_size} would be padded to "
+            f"{model_dim}, but the rows reach MegaMoE unpadded"
+        )
     moe = layer.moe_config
-    # Experts that quantize online still hold their source method here; the Mega
-    # method they switch to keeps its default alignment.
-    method = layer.quant_method
-    if not isinstance(method, MegaMxfp4MoEMethod):
-        method = MegaMxfp4MoEMethod
     violation = fused_limit_violation(
         arch=get_gfx_runtime(),
         world_size=moe.ep_size,
-        # Not padded: MegaMoE gets the rows at this width, so a layout whose
-        # hidden size needs padding must stay refused.
-        model_dim=layer.hidden_size,
-        inter_dim=padded_partition_size(
-            layer.intermediate_size_per_partition, method.pad_align
-        ),
+        model_dim=model_dim,
+        inter_dim=inter_dim,
         experts=moe.num_experts,
         topk=moe.experts_per_token,
         quant=MegaMxfp4MoEMethod.mega_quant(moe),
         swiglu_limit=mega_swiglu_limit(layer),
-        act="situv2",
+        act=act,
         mtpr=moe.max_num_tokens,
     )
     if violation is not None:
         raise ValueError(
-            f"--moe-backend mega cannot run the SiTUv2 experts of {layer.prefix}: "
-            f"{violation} (max_tok_per_rank is --max-num-batched-tokens, times the "
-            "DP size when no all-to-all backend is in use)"
+            f"{where}: {violation} (max_tok_per_rank is --max-num-batched-tokens, "
+            "times the DP size when no all-to-all backend is in use)"
         )
 
 
@@ -667,12 +666,6 @@ def get_or_build_mega_moe(
             )
         from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
-        # Only a SiTUv2 build passes its betas.
-        situ_betas = (
-            {"situ_beta": situ_beta, "situ_linear_beta": situ_linear_beta}
-            if act == "situv2"
-            else {}
-        )
         # MegaMoEV2 picks its fused route and GEMM tiles per call from
         # max_tokens; no gemm2_tile / enable_fused / tune-table args.
         # The per-layer slots cost memory only on a capacity that builds the
@@ -693,9 +686,10 @@ def get_or_build_mega_moe(
                 max_tok_per_rank=mtpr,
                 swiglu_limit=swiglu_limit,
                 act=act,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
                 large_m_state_slots=_mega_layer_slots(),
                 combine_wire=combine_wire,
-                **situ_betas,
             )
         _MEGA_CACHE[key] = m
         if rank == 0:
@@ -858,25 +852,16 @@ class MegaFusedExperts:
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         global_num_experts: int = -1,
-        activation=None,
         apply_router_weight_on_input: bool = False,
         expert_map: torch.Tensor | None = None,
         x_scale: torch.Tensor | None = None,
         **_ignored,
     ) -> torch.Tensor:
-        from aiter import ActivationType
-
         # The method declares no routed-rows wire: MegaMoE quantizes bf16 rows.
         assert x_scale is None, "MegaMoE takes bf16 rows, not pre-quantized ones"
         if apply_router_weight_on_input:
             raise NotImplementedError(
                 "mega does not support apply_router_weight_on_input=True"
-            )
-        acts = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
-        if activation is not None and activation not in acts:
-            raise NotImplementedError(
-                "mega runs SiLU, SwiGLU-OAI or SiTUv2 gating; got "
-                f"activation={activation}"
             )
         # w1/w2 are the emptied AITER staging buffers -- mega reads layer._mega_*.
         # expert_map is intentionally unused: Mega consumes backend dispatch ids,

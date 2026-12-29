@@ -2943,6 +2943,22 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             _log_draft_keeps_checkpoint_quant(checkpoint, quant)
         return checkpoint
 
+    @staticmethod
+    def mega_dims(layer: torch.nn.Module) -> tuple[int, int]:
+        """The ``(model_dim, inter_dim)`` ``layer``'s MegaMoEV2 is built with:
+        its sizes padded as ``create_weights`` pads the weights. Experts that
+        quantize online hold their source method until they do; the Mega method
+        they switch to keeps the class's alignment."""
+        method = layer.quant_method
+        if not isinstance(method, MegaMxfp4MoEMethod):
+            method = MegaMxfp4MoEMethod
+        return (
+            padded_partition_size(layer.hidden_size, method.pad_align),
+            padded_partition_size(
+                layer.intermediate_size_per_partition, method.pad_align
+            ),
+        )
+
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(quant_config, moe)
         # Mega owns the weight layout and the complete routed-MoE execution.
@@ -3002,10 +3018,11 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         from atom.model_ops.fused_moe.flydsl_mega_experts import MegaFusedExperts
 
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        model_dim, inter_dim = self.mega_dims(layer)
         self.fused_experts = MegaFusedExperts(
             layer,
-            model_dim=self.hidden_size,
-            inter_dim=self.intermediate_size,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
             mtpr=self.moe.max_num_tokens,
             quant=self.mega_quant(self.moe),
         )
@@ -4372,11 +4389,11 @@ class FusedMoE(torch.nn.Module):
             or self._online_quant_method_cls() is MegaMxfp4MoEMethod
         ):
             from atom.model_ops.fused_moe.flydsl_mega_experts import (
-                refuse_unsupported_situv2,
+                refuse_unsupported_mega_layer,
                 register_mega_layer,
             )
 
-            refuse_unsupported_situv2(self)
+            refuse_unsupported_mega_layer(self)
             register_mega_layer(self)
 
         # Interleave the synthetic logits across the token-shard (DP) axis only

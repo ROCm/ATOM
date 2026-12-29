@@ -50,6 +50,7 @@ def _layer(value=0, layer_id=0, *, pcp_merge=False, top_k=6, prefix=None):
         _shared_in_expert=None,
         local_num_experts=48,
         top_k=top_k,
+        activation="silu",
         **{
             name: torch.full((48, 4), value, dtype=torch.uint8)
             for name in ("_mega_w1", "_mega_w1_scale", "_mega_w2", "_mega_w2_scale")
@@ -623,7 +624,7 @@ def test_situv2_experts_build_with_their_betas_and_share_only_on_equal_ones(runt
     ] == [("situv2", *pair) for pair in betas[:3]]
 
 
-def test_other_activations_build_without_situ_betas(runtime):
+def test_other_activations_build_with_no_situ_betas(runtime):
     for layer_id, activation in enumerate(("silu", "swiglu")):
         layer = _layer(layer_id=layer_id)
         layer.activation = activation
@@ -631,7 +632,8 @@ def test_other_activations_build_without_situ_betas(runtime):
 
     assert [m.kwargs["act"] for m in mega._MEGA_CACHE.values()] == ["silu", "swigluoai"]
     for m in mega._MEGA_CACHE.values():
-        assert not {"situ_beta", "situ_linear_beta"} & set(m.kwargs)
+        assert m.kwargs["situ_beta"] is None
+        assert m.kwargs["situ_linear_beta"] is None
 
 
 def _backend(layer, **kwargs):
