@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from conftest import MockConfig
+from conftest import MockConfig, _MockHFConfig
 
 from atom.kv_transfer.offload.load_wait import load_wait_tradeoff
 from atom.model_engine.prefill_delayer import PrefillDecision
@@ -442,7 +442,8 @@ def test_a_tier_load_wait_counts_no_seat_while_the_soft_cap_holds(monkeypatch):
     _running_one(sched)
     (loading,) = _fresh(seq(4, 500))
     sched.add(loading)
-    monkeypatch.setattr(sched, "_still_loading", lambda s: s is loading)
+    loading.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert sched._still_loading(loading)
     assert load_wait_tradeoff(sched, [loading]) == (0, 1)  # no seat: no gain
 
 
@@ -461,13 +462,23 @@ def test_a_preempted_request_takes_its_seat_back_by_age(monkeypatch):
     assert old.id in admit(sched)
 
 
+def _shortest_first_scheduler(**overrides):
+    """A scheduler whose config selects the shortest-first admission policy."""
+    return scheduler(
+        hf_config=_MockHFConfig(
+            model_type="muse_spark_text",
+            architectures=["MuseSparkForConditionalGeneration"],
+        ),
+        **overrides,
+    )
+
+
 def test_a_held_step_keeps_the_waiting_order_under_shortest_first(monkeypatch):
     # The shortest-first admission must stop at the soft cap before it takes a
     # request out of the middle of `waiting`, or a held step would still move
     # the shortest request to the head.
     _soft(monkeypatch, soft=1, wait_ms=0, depth=0)
-    sched = scheduler(max_num_seqs=4)
-    sched._muse_admission = True  # the shortest-first pick (`take_shortest`)
+    sched = _shortest_first_scheduler(max_num_seqs=4)
     _running_one(sched)
     long, short = _fresh(seq(40, 500), seq(4, 900))
     scheduled = admit(sched, long, short)
@@ -488,3 +499,29 @@ def test_parked_tier_loads_open_no_seat(monkeypatch):
         s.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
         sched.waiting.append(s)
     assert sched._admission_seat_cap() == (1, None)
+
+
+def test_a_kv_stop_below_the_soft_cap_is_not_counted_as_held(monkeypatch):
+    # Only the seat-cap stop counts as held: a head the KV pool cannot hold
+    # yet stops the pass with seats still free under the soft cap.
+    _soft(monkeypatch, soft=3, wait_ms=0, depth=0)
+    sched = scheduler(max_num_seqs=4, num_kvcache_blocks=10)
+    (big,) = _fresh(seq(24, 10))
+    assert admit(sched, big) == [big.id]  # 6 of 10 blocks
+    (head,) = _fresh(seq(20, 500))  # 5 blocks: fits only once `big` is done
+    assert head.id not in admit(sched, head)
+    assert sched.soft_seat_cap.stats["blocks"] == 0
+
+
+def test_a_full_house_under_shortest_first_is_not_counted_as_held(monkeypatch):
+    # The escape opened every seat, so a stop at --max-num-seqs is not the
+    # soft cap's doing.
+    _soft(monkeypatch, soft=1, wait_ms=0, depth=2)
+    sched = _shortest_first_scheduler(max_num_seqs=2)
+    _running_one(sched)
+    long, short = _fresh(seq(40, 500), seq(4, 900))
+    assert admit(sched, long, short) == [short.id]  # shortest first, last seat
+    (third,) = _fresh(seq(4, 1000))
+    assert third.id not in admit(sched, third)
+    assert sched._admission_seat_cap() == (2, "depth")
+    assert sched.soft_seat_cap.stats["blocks"] == 0
