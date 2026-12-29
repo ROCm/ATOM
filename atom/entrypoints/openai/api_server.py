@@ -714,7 +714,8 @@ async def _client_stream(
 
 
 class _ClientStreamingResponse(StreamingResponse):
-    """A response over `_client_stream` that closes it when the response ends.
+    """A streamed response that closes its generator, then calls `on_end`, when
+    it ends.
 
     Starlette cancels the response when the client leaves. While a frame is being
     sent, the generator is not running but suspended at its `yield`, so the
@@ -723,18 +724,18 @@ class _ClientStreamingResponse(StreamingResponse):
 
     A client that left while its request was being set up is seen before the
     stream is first read. A generator that never started has no `finally` to
-    run, so the request is ended here (`_end_unread_stream`)."""
+    run, so `on_end` ends the request; it does nothing for one that has ended."""
 
-    def __init__(self, content, request_id: str, **kwargs) -> None:
+    def __init__(self, content, on_end: Callable[[], None], **kwargs) -> None:
         super().__init__(content, **kwargs)
-        self.request_id = request_id
+        self.on_end = on_end
 
     async def __call__(self, scope, receive, send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
             await self.body_iterator.aclose()
-            _end_unread_stream(self.request_id)
+            self.on_end()
 
 
 # ============================================================================
@@ -1468,18 +1469,15 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
         return JSONResponse(content=body)
 
     async def lines():
-        try:
-            yield json.dumps(body, separators=(",", ":")) + "\n"
-            done = await asyncio.shield(early.task)
-            yield json.dumps({EARLY_HANDOFF_DONE_KEY: done}) + "\n"
-        except BaseException:
-            # The router disconnected (D failed, or its client left), or the
-            # drain failed: nobody will read this prefill.
-            early.abort()
-            raise
+        yield json.dumps(body, separators=(",", ":")) + "\n"
+        done = await asyncio.shield(early.task)
+        yield json.dumps({EARLY_HANDOFF_DONE_KEY: done}) + "\n"
 
-    return StreamingResponse(
+    # A router that disconnects (D failed, or its client left) before line 2:
+    # nobody will read this prefill.
+    return _ClientStreamingResponse(
         lines(),
+        early.abort,
         media_type="application/x-ndjson",
         headers={EARLY_HANDOFF_HEADER: "1"},
     )
@@ -3331,7 +3329,7 @@ async def _chat_completions(
                 )
             return _ClientStreamingResponse(
                 _client_stream(gen, request_id),
-                request_id,
+                partial(_end_unread_stream, request_id),
                 media_type="text/event-stream",
             )
 
@@ -3749,7 +3747,7 @@ async def _completions(
                 )
             return _ClientStreamingResponse(
                 _client_stream(gen, request_id),
-                request_id,
+                partial(_end_unread_stream, request_id),
                 media_type="text/event-stream",
             )
 
@@ -4143,7 +4141,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
 
             return _ClientStreamingResponse(
                 _client_stream(generate_anthropic_stream(), request_id),
-                request_id,
+                partial(_end_unread_stream, request_id),
                 media_type="text/event-stream",
                 headers={
                     "anthropic-version": "2023-06-01",
@@ -4548,7 +4546,7 @@ async def responses_create(raw_request: Request):
 
             return _ClientStreamingResponse(
                 _client_stream(generate_responses_stream(), request_id),
-                request_id,
+                partial(_end_unread_stream, request_id),
                 media_type="text/event-stream",
                 headers={"x-request-id": request_id},
             )
