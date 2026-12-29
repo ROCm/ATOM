@@ -275,7 +275,9 @@ class KVConnectorSchedulerBase(ABC):
         """Whether this connector still owns the request's source blocks.
 
         A pure predicate used for preemption and final block release. Producers
-        retain advertised blocks until their send claim is retired.
+        retain advertised blocks until their send claim is retired, except that
+        a finished source may give back the leading blocks an `unread_prefix`
+        report names before then.
         """
         ...
 

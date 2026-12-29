@@ -3155,6 +3155,8 @@ class Scheduler:
             or blocks <= 0
             or getattr(seq, "_unread_prefix_released", False)
             or getattr(seq, "_awaiting_aborted_load_cleanup", False)
+            # The SWA layout's finish reads the table by block position.
+            or self.block_manager.swa is not None
             or self.kv_connector.deferring_legs(seq) != ("send",)
         ):
             return

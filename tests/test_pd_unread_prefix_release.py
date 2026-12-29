@@ -21,7 +21,7 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.sequence import Sequence, SequenceStatus
 
 with stubbed_aiter():
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
@@ -208,10 +208,6 @@ def _pending_save(sched, seq):
     sched.kv_connector.saving.add(str(seq.id))
 
 
-def _aborted_load(sched, seq):
-    seq._awaiting_aborted_load_cleanup = True
-
-
 def _sent(sched, seq):
     _report(sched, finished_sending={seq.id})
 
@@ -220,11 +216,10 @@ def _sent(sched, seq):
     ("before", "blocks"),
     [
         (_pending_save, 2),
-        (_aborted_load, 2),
         (_sent, 2),
         (None, 0),
     ],
-    ids=["send-and-save", "aborted-load-cleanup", "after-done-sending", "k=0"],
+    ids=["send-and-save", "after-done-sending", "k=0"],
 )
 def test_nothing_is_freed_unless_only_the_send_holds_the_source(before, blocks):
     sched = _scheduler()
@@ -241,6 +236,41 @@ def test_nothing_is_freed_unless_only_the_send_holds_the_source(before, blocks):
     assert pool.num_free == free
     assert _refs(pool, table) == refs
     assert list(seq.block_table) == ([] if before is _sent else table)
+    assert sched.kv_connector.stalled_releases == []
+
+
+def test_an_aborted_request_whose_load_is_in_flight_frees_nothing(
+    monkeypatch, seq_factory
+):
+    """The load still writes the blocks: the abort path, not a test, sets the flag."""
+    from test_scheduler_early_load import _make
+
+    sched, _, (seq,) = _make(monkeypatch, seq_factory)
+    sched.kv_connector.deferring_legs = lambda seq: ("send",)
+    sched.schedule()
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert sched.abort_request(seq.id)
+    pool = sched.block_manager.kv
+    table = list(seq.block_table)
+    free = pool.num_free
+
+    _report(sched, unread_prefix={seq.id: 2})
+
+    assert pool.num_free == free and list(seq.block_table) == table
+
+
+def test_the_swa_layout_keeps_the_prefix_until_the_send_ends():
+    """Its finish reads the table by block position, so the table stays whole."""
+    sched = _scheduler()
+    pool = sched.block_manager.kv
+    seq = _finished(sched)
+    sched.block_manager.swa = object()  # the release reads only `is not None`
+    table = list(seq.block_table)
+    free = pool.num_free
+
+    _report(sched, unread_prefix={seq.id: 2})
+
+    assert pool.num_free == free and list(seq.block_table) == table
     assert sched.kv_connector.stalled_releases == []
 
 
