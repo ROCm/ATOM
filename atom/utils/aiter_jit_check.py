@@ -10,7 +10,10 @@ the old code, with no error: an OPUS logits module built before it learned an
 output argument silently never wrote that output. A module is reported when it is
 older than its sources (the files its build lists, and the headers beside them):
 than the last commit that touched them in the AITER git checkout, or, for a source
-with uncommitted changes, than that file's mtime. Read-only: nothing is rebuilt,
+with uncommitted changes, than that file's mtime. A commit dates a source, not its
+arrival: a module built before a pull brought in a commit made earlier than the build
+is not reported (file mtimes would catch it, but would flag every module of a JIT dir
+older than a fresh clone). Read-only: nothing is rebuilt,
 moved or changed. An AITER without a git checkout (installed in an image) is not
 checked. Listing the modules' sources and the three git calls for all of them share a
 time budget; what it leaves unchecked is counted in the closing log line.
