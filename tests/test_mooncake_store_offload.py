@@ -4759,9 +4759,10 @@ def test_a_metrics_port_base_that_is_no_port_is_refused(base):
         parse_mooncake_store_config(_extra(worker_metrics_port_base=base))
 
 
-def test_a_metrics_port_past_the_last_is_refused_at_startup(cluster):
-    config = _config(extra=_extra(worker_metrics_port_base=65535), pp=2)
-    config.parallel_config.data_parallel_size = 1
+@pytest.mark.parametrize("dp,pp,tp", [(2, 1, 1), (1, 2, 1), (1, 1, 2)])
+def test_a_metrics_port_past_the_last_is_refused_at_startup(cluster, dp, pp, tp):
+    config = _config(extra=_extra(worker_metrics_port_base=65535), pp=pp, tp=tp)
+    config.parallel_config.data_parallel_size = dp
     with pytest.raises(ValueError, match="last of 2 workers port 65536"):
         MooncakeStoreOffloadConnector(config)
 
