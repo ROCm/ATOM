@@ -2691,8 +2691,8 @@ class ModelRunner:
                     # Not in the graph estimate; without the plan they come out of
                     # the 2% share, so the plan keeps that share for them.
                     (
-                        "token_graphs",
-                        safety_margin if self._records_token_graphs() else 0,
+                        "prefill_graphs",
+                        safety_margin if self._records_prefill_graphs() else 0,
                     ),
                     ("extra", extra_reserve),
                     (CONNECTOR_RESERVE, connector_bytes),
@@ -2836,15 +2836,24 @@ class ModelRunner:
                 f"reserved={plan.reserved_bytes[name] / (1 << 30):.2f}GB"
             )
 
+        # Under the plan the margin and named reserves replace the 2% share, and
+        # `free` is what is left after the runtime's needs.
+        if memory is None:
+            free_label, held = "free", f"safety={safety_margin / (1 << 30):.2f}GB"
+        else:
+            free_label = "free_after_runtime"
+            held = f"margin={memory.margin / (1 << 30):.2f}GB, reserves=" + "/".join(
+                f"{name}:{nbytes / (1 << 30):.2f}GB" for name, nbytes in memory.reserves
+            )
         logger.info(
             f"Memory budget: total_gpu={total / (1 << 30):.2f}GB, "
-            f"free={free / (1 << 30):.2f}GB, "
+            f"{free_label}={free / (1 << 30):.2f}GB, "
             f"utilization={config.gpu_memory_utilization}, "
             f"budget={budget / (1 << 30):.2f}GB, "
             f"peak_torch={peak_torch / (1 << 30):.2f}GB, "
             f"non_torch={non_torch / (1 << 30):.2f}GB, "
             f"cudagraph_est={cudagraph_overhead / (1 << 30):.2f}GB, "
-            f"safety={safety_margin / (1 << 30):.2f}GB, "
+            f"{held}, "
             f"extra_reserve={extra_reserve / (1 << 30):.2f}GB, "
             f"available_for_kv={available_for_kv / (1 << 30):.2f}GB, "
             f"block_bytes={block_bytes}, "
@@ -2891,8 +2900,8 @@ class ModelRunner:
             f"peak_torch={peak_torch / (1 << 30):.2f}GB, "
             f"non_torch={non_torch / (1 << 30):.2f}GB, "
             f"cudagraph_est={cudagraph_overhead / (1 << 30):.2f}GB, "
-            f"safety={safety_margin / (1 << 30):.2f}GB, "
-            f"free={free / (1 << 30):.2f}GB)"
+            f"{held}, "
+            f"{free_label}={free / (1 << 30):.2f}GB)"
         )
         # get_num_blocks runs in the RUNNER subprocess, so nothing it writes
         # to `config` is visible to the engine process that builds
@@ -5978,13 +5987,15 @@ class ModelRunner:
         # graphs' pool; nothing holds them now.
         release_eager_cache()
 
-    def _records_token_graphs(self) -> bool:
-        """Whether capture will record any prefill token bucket (`_record_tr_graphs`)."""
-        if (
-            self.config.enforce_eager
-            or self.config.disagg_is_decode
-            or not self.attn_metadata_builder.supports_token_graph
-        ):
+    def _records_prefill_graphs(self) -> bool:
+        """Whether capture will record any prefill graph (`_record_prefill_graphs`):
+        a token bucket or a request bucket."""
+        if self.config.enforce_eager or self.config.disagg_is_decode:
+            return False
+        builder = self.attn_metadata_builder
+        if builder.prefill_req_graph_sizes:
+            return True
+        if not builder.supports_token_graph:
             return False
         limit = self.warmup_max_tokens()
         return any(0 < n <= limit for n in envs.ATOM_TOKEN_GRAPH_SIZES)

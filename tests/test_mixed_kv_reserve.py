@@ -1808,6 +1808,7 @@ def _budgeted_runner(
         sub_pool_specs=runner._sub_pool_specs,
         keeps_request_state=lambda: keeps_request_state,
         supports_token_graph=False,
+        prefill_req_graph_sizes=(),
     )
 
     def profile(runner):
@@ -2002,14 +2003,21 @@ def test_the_memory_plan_sizes_the_pool_and_reaches_the_settle_and_report(
 
 
 @pytest.mark.parametrize(
-    "sizes, records", [("256,512", True), ("", False), ("8192", False)]
+    "sizes, req_sizes, records",
+    [
+        ("256,512", (), True),
+        ("", (), False),
+        ("8192", (), False),
+        ("", (1, 2), True),
+    ],
 )
-def test_the_memory_plan_keeps_a_reserve_for_recorded_prefill_token_graphs(
-    monkeypatch, runner_module, sizes, records
+def test_the_memory_plan_keeps_a_reserve_for_recorded_prefill_graphs(
+    monkeypatch, caplog, runner_module, sizes, req_sizes, records
 ):
-    """The prefill token buckets are outside the graph estimate: under the plan
-    they get the 2% share they otherwise come out of, and the KV pool shrinks by
-    it; nothing when no bucket will be recorded (none set, or all over the limit)."""
+    """The prefill token and request buckets are outside the graph estimate: under
+    the plan they get the 2% share they otherwise come out of, and the KV pool
+    shrinks by it; nothing when no bucket will be recorded (none set, or all token
+    buckets over the limit)."""
     import torch
 
     gib = 1 << 30
@@ -2028,13 +2036,23 @@ def test_the_memory_plan_keeps_a_reserve_for_recorded_prefill_token_graphs(
         runner.label, runner.rank = "stage0", 0
         runner.warmup_max_tokens = lambda: 4096
         runner.attn_metadata_builder.supports_token_graph = supports_token_graph
+        if supports_token_graph:
+            runner.attn_metadata_builder.prefill_req_graph_sizes = req_sizes
         plans = []
         measure = runner._measured_memory_plan
         runner._measured_memory_plan = lambda *a: plans.append(measure(*a)) or plans[0]
         runner.get_num_blocks()
         return plans[0]
 
-    without, memory = plan(False), plan(True)
+    without = plan(False)
+    caplog.clear()
+    with caplog.at_level("INFO", logger="atom"):
+        memory = plan(True)
     reserve = int(200 * gib * 0.02) if records else 0
-    assert dict(memory.reserves)["token_graphs"] == reserve
+    assert dict(memory.reserves)["prefill_graphs"] == reserve
+    # The budget line names the plan's margin and reserves, not the 2% share.
+    (line,) = [r.message for r in caplog.records if "Memory budget:" in r.message]
+    assert "safety=" not in line and "free_after_runtime=" in line
+    assert f"margin={memory.margin / gib:.2f}GB" in line
+    assert f"prefill_graphs:{reserve / gib:.2f}GB" in line
     assert without.kv_by_budget - memory.kv_by_budget == reserve

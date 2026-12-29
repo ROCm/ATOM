@@ -71,6 +71,20 @@ def test_startup_fails_closed_when_the_worst_step_would_not_fit(
     runner._settle_memory_plan("CUDA graph capture")
 
 
+@pytest.mark.parametrize("eager", [True, False])
+def test_the_eager_cache_warmup_settles_the_plan_only_under_enforce_eager(
+    runner_module, monkeypatch, eager
+):
+    """Without capture the eager cache warmup is the last startup allocation."""
+    runner = _settling_runner(runner_module, monkeypatch, 288 * GIB)
+    runner.config.enforce_eager = eager
+    monkeypatch.setattr(runner_module, "warmup_mixed_cache", lambda runner: True)
+    settled = []
+    monkeypatch.setattr(runner, "_settle_memory_plan", settled.append, raising=False)
+    assert runner.warmup_kv_cache() is True
+    assert settled == (["the eager cache warmup"] if eager else [])
+
+
 def test_the_remedy_names_a_utilization_that_shrinks_the_pool_by_the_shortfall(
     runner_module, monkeypatch
 ):
