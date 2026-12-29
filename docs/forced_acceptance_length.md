@@ -200,7 +200,8 @@ cached per device. On rejection it emits the target's argmax as the correction
 token, keeping the output layout and `num_bonus_tokens` semantics identical to
 the real path.
 
-**With lossless sampling** (`ATOM_SPEC_LOSSLESS_SAMPLING=1` and a DSpark draft)
+**With lossless sampling** (`ATOM_SPEC_LOSSLESS_SAMPLING=1` and a DSpark draft, or
+an MTP draft that samples, `SpeculativeConfig._SAMPLED_MTP_ARCHS`)
 requests keep their own sampling, as under vLLM's and SGLang's forced
 acceptance: the draft samples from them and a step with a sampled row runs the
 whole probability-ratio verify (`atom/model_ops/spec_sampling/verify/`), its

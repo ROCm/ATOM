@@ -74,12 +74,16 @@ def load():
 
 def speculative_config(k, length=None, method="dspark"):
     """The `SpeculativeConfig` `EngineArgs` builds from ``--method`` /
-    ``--num-speculative-tokens`` / ``--spec-decode-acceptance-length``."""
+    ``--num-speculative-tokens`` / ``--spec-decode-acceptance-length``.
+    ``method`` "mtp <model_type>": an MTP draft of that target."""
+    method, _, model_type = method.partition(" ")
+    draft = LlamaConfig()
+    draft.model_type = model_type or draft.model_type
     return SpeculativeConfig(
         method=method,
         num_speculative_tokens=k,
         synthetic_acceptance_length=length,
-        draft_model_hf_config=LlamaConfig(),
+        draft_model_hf_config=draft,
     )
 
 
@@ -226,13 +230,18 @@ def test_a_producer_keeps_the_greedy_pair_under_forced_acceptance(
     [
         # Forced acceptance with a sampling draft: requests keep their sampling.
         ("dspark", True, True, False),
+        ("mtp glm_moe_dsa", True, True, False),
+        ("mtp glm5_next_text", True, True, False),
         # Forced acceptance with a greedy draft: admitted greedy, as before.
         ("dspark", False, True, True),
+        ("mtp glm_moe_dsa", False, True, True),
+        ("mtp deepseek_v4", True, True, True),
         ("mtp", True, True, True),
         ("mtp", False, True, True),
         # Real acceptance: nothing is overridden.
         ("dspark", True, False, False),
         ("dspark", False, False, False),
+        ("mtp glm_moe_dsa", True, False, False),
         ("mtp", True, False, False),
         ("mtp", False, False, False),
     ],
@@ -241,7 +250,7 @@ def test_forced_acceptance_forces_greedy_only_where_the_draft_is_greedy(
     load, monkeypatch, method, flag, forced, greedy
 ):
     """`SpeculativeConfig.synthetic_forces_greedy` over method x flag x forced
-    acceptance; a non-DSpark method (MTP) keeps its behavior."""
+    acceptance; an MTP draft without a sampled head keeps its behavior."""
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1" if flag else "0")
     spec = speculative_config(4, GOLDEN_AL[4] if forced else None, method)
     assert spec.synthetic_forces_greedy() is greedy
@@ -271,15 +280,16 @@ def _admitted(spec):
     return {"temperature": seq.temperature, "top_k": seq.top_k, "top_p": seq.top_p}
 
 
+@pytest.mark.parametrize("method", ["dspark", "mtp glm_moe_dsa"])
 @pytest.mark.parametrize("k", K)
 def test_the_engine_keeps_a_sampled_request_where_the_draft_samples(
-    load, monkeypatch, k
+    load, monkeypatch, k, method
 ):
     """The InferenceX run: `LLMEngine` no longer admits every request greedy,
     so the sampled draft and the ratio verify see the request's own
     temperature / top-k / top-p."""
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
-    assert _admitted(speculative_config(k, GOLDEN_AL[k])) == SAMPLED
+    assert _admitted(speculative_config(k, GOLDEN_AL[k], method)) == SAMPLED
 
 
 @pytest.mark.parametrize(

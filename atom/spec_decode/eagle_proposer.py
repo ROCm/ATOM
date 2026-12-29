@@ -1,5 +1,6 @@
 import copy
 import logging
+from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -17,9 +18,11 @@ from atom.distributed.pcp_utils import (
 )
 from atom.model_ops.attentions.backends import PAD_SLOT_ID
 from atom.model_ops.embed_head import empty_token_ids
+from atom.models.sampled_mtp import SampledMTPDraft
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
 from atom.spec_decode.draft_kv import draft_kv_builder
 from atom.spec_decode.drafter import Drafter
+from atom.spec_decode.dspark_lossless import SerialDraftLossless
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
@@ -79,6 +82,11 @@ class EagleProposer(Drafter):
     flavor is its sibling ``DSparkProposer``; both share the ``Drafter`` base.
     """
 
+    #: Once lossless sampling arms, the pass of each draft step >= 1 with the
+    #: sampled head, and whether every step takes it (`_declare_draft_graphs`).
+    sampled_steps: tuple[DraftGraph, ...] = ()
+    _always_samples = False
+
     def __init__(self, atom_config, device: torch.device, runner):
         super().__init__(atom_config, device, runner)
         # GLM-5.2 draft index sharing: step 0 runs the MTP indexer, steps 1+
@@ -110,6 +118,31 @@ class EagleProposer(Drafter):
     def _resolve_mtp_k(self) -> int:
         return self.speculative_config.num_speculative_tokens or 0
 
+    def _arm_lossless_draft(self) -> SerialDraftLossless | None:
+        """Sampled drafts for a model that has them (`SampledMTPDraft`); any
+        other keeps its greedy drafts and says so."""
+        if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
+            return None
+        if not isinstance(self.model, SampledMTPDraft):
+            logger.warning(
+                "ATOM_SPEC_LOSSLESS_SAMPLING is set but %s has no sampled draft. "
+                "Keeping greedy proposal with exact-match acceptance.",
+                type(self.model).__name__,
+            )
+            return None
+        self.model.build_zero_tables(self.config.max_num_seqs, self.device)
+        lossless = SerialDraftLossless.arm(self)
+        if lossless is None:  # refused, its reason logged
+            self.model.drop_zero_tables()
+        return lossless
+
+    def _samples_drafts(self) -> bool:
+        """Whether this propose drafts through the sampled head, every step
+        of it: some request samples a q, or no greedy pass is declared."""
+        return self.lossless is not None and (
+            self._always_samples or self.lossless.staging.samples_q
+        )
+
     def _declare_draft_graphs(self):
         """The mid-step pass: draft steps 1..k-1, one row per sequence.
 
@@ -131,8 +164,16 @@ class EagleProposer(Drafter):
         A draft model that sets ``draft_graph_supports_mrope`` is the exception:
         ``StagedInput.batch_dim`` stages them with the batch at axis 1. Other
         MRoPE drafts have not been validated with draft graphs and stay eager.
+
+        Armed lossless sampling adds a sampled pass for each step: a recording
+        bakes which q row it writes and its noise offset. They stage into
+        ``step``'s buffers, and a step no request samples on runs ``step``.
+        Under DP only the sampled ones are declared: whether a request samples
+        is this rank's own fact, while the greedy head may exchange vocab
+        shards with the DP peers. The sampled head exchanges none, and drafts
+        the argmax for a request without a q.
         """
-        self.step = None
+        self.step, self.sampled_steps = None, ()
         # Whether the drafter takes the `forward_with_head` /
         # `compute_draft_ids_from_head` / `forward_draft_kv` contract (see
         # `_step_forward`). Read once, here, like `_reuse_step_buffers`: a
@@ -179,14 +220,30 @@ class EagleProposer(Drafter):
         self._reuse_step_buffers = getattr(
             self.model, "reuse_draft_graph_step_buffers", False
         )
-        self.step = DraftGraph(
+        declare = partial(
+            DraftGraph,
             forward=self._step_forward,
-            epilogue=self._step_head,
             capture_epilogue=True,
             inputs=inputs,
             warmup_inputs=self._step_warmup_inputs,
         )
-        return (self.step,)
+        if self.lossless is None:
+            self.step = declare(epilogue=self._step_head)
+            return (self.step,)
+        self._always_samples = self.config.parallel_config.data_parallel_size > 1
+        if not self._always_samples:
+            self.step = declare(epilogue=self._step_head)
+        for i in range(1, self.mtp_k):
+            sampled = declare(
+                epilogue=partial(self._sampled_step_head, i),
+                variant=f"sampled{i}",
+                buffers_of=self.step,
+            )
+            self.step = self.step or sampled
+            self.sampled_steps += (sampled,)
+        if self._always_samples:
+            return self.sampled_steps
+        return (self.step, *self.sampled_steps)
 
     def _step_forward(self, running_bs, *, input_ids, positions, hidden_states):
         """One mid-step draft forward at ``running_bs`` rows.
@@ -238,6 +295,15 @@ class EagleProposer(Drafter):
         # pool -- where `argmax`'s result landed before.
         ids = empty_token_ids(fwd_out)
         return fwd_out, self.model.compute_draft_ids(fwd_out, out=ids)
+
+    def _sampled_step_head(
+        self, position, fwd_out, running_bs, *, input_ids, hidden_states, **_
+    ):
+        """`_step_head`, its ids sampled from draft ``position``'s q. A
+        `SampledMTPDraft` reuses the step buffers."""
+        hidden_states.copy_(fwd_out[:running_bs])
+        self.model.sample_draft_ids(hidden_states, position, out=input_ids)
+        return hidden_states, input_ids
 
     def _build_draft_model(self, model_class) -> nn.Module:
         draft_model_hf_config = self.speculative_config.draft_model_hf_config
@@ -476,6 +542,11 @@ class EagleProposer(Drafter):
                 # Only the recorded steps 1+ skip; every later draft forward
                 # (step 0, compute_draft_kv) runs the indexer.
                 self.model.set_skip_topk(False)
+        if self.lossless is not None and self.step is None:
+            # One draft a step declares no pass, so nothing above built the
+            # sampler's kernels.
+            for bs in sorted(self.runner.capture_sizes):
+                self.model.warmup_sampler(bs, self.dtype)
 
     def _step_warmup_inputs(self, running_bs, **staged):
         """Put the warmup context into the shape a mid-step sees.
@@ -752,8 +823,10 @@ class EagleProposer(Drafter):
         # Mid-steps run padded and may replay; step 0 does neither, so it is
         # labelled as the plain batch it is.
         step0_label = f"bs={scheduled_bs}"
+        samples = self._samples_drafts()
+        step_pass = self.sampled_steps[0] if samples and self.step else self.step
         mid_label = (
-            self.step.label(scheduled_bs, running_bs) if self.step else step0_label
+            step_pass.label(scheduled_bs, running_bs) if step_pass else step0_label
         )
         try:
             for i in range(self.mtp_k):
@@ -814,10 +887,12 @@ class EagleProposer(Drafter):
                         else None
                     )
                     if i and self.step is not None:
+                        if samples:
+                            step_pass = self.sampled_steps[i - 1]
                         # Steps 1+ are the declared pass: one row per sequence, at
                         # a batch the startup sweep already warmed. The head rides
                         # in the recording, so this hands back both of its outputs.
-                        ret_hidden_states, graphed_ids = self.step.run(
+                        ret_hidden_states, graphed_ids = step_pass.run(
                             running_bs,
                             **self._stage_step_inputs(
                                 running_bs, d_input_ids, d_positions, d_hidden
@@ -880,6 +955,11 @@ class EagleProposer(Drafter):
                     elif head_input is not None:
                         next_input_ids = self.model.compute_draft_ids_from_head(
                             head_input, out=exported
+                        )
+                    elif samples:
+                        # Step 0, or a step 1+ no pass covers.
+                        next_input_ids = self.model.sample_draft_ids(
+                            sample_hidden_states, i, out=exported
                         )
                     else:
                         # Every draft model EagleProposer can build implements this

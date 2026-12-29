@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Lossless speculative sampling for `DSparkProposer` (ATOM_SPEC_LOSSLESS_SAMPLING).
+"""Lossless speculative sampling (ATOM_SPEC_LOSSLESS_SAMPLING) for `DSparkProposer`,
+and for `EagleProposer` with an MTP draft that samples (`SerialDraftLossless`).
 
 `DSparkLossless.arm` returns None, and the greedy pair stays, unless the flag
 is set, the flavor has a sampled entry point and the engine can run it
@@ -63,7 +64,7 @@ from atom.utils import CpuGpuBuffer, envs
 logger = logging.getLogger("atom")
 
 #: Persistent q slots, as a multiple of `max_num_seqs`; one slot holds one
-#: request's block of `draft_tokens_per_seq` q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
+#: request's block of `q_rows_per_seq` q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
 #: the headroom above the live set is what makes the expired entry usually a
 #: finished request rather than a running one.
 _Q_SLOT_OVERSUBSCRIBE = 2
@@ -82,7 +83,7 @@ def lossless_unsupported_reason(drafter) -> str | None:
     with it and keeps the greedy pair.
     """
     config = drafter.config
-    if drafter.draft_tokens_per_seq != drafter.mtp_k:
+    if drafter.draft_tokens_per_seq != drafter.mtp_k and drafter.is_block_drafter:
         # The store holds `draft_tokens_per_seq` q rows per slot but the verify
         # walks `mtp_k`: a narrower draft would read into the next slot.
         return (
@@ -196,7 +197,7 @@ def _sampling_buffer(
 
 
 class DSparkLossless:
-    """An armed DSpark drafter's lossless state: the draft's q store, work
+    """An armed drafter's lossless state: the draft's q store, work
     buffers and `DraftSampling`, and its host `DraftQStaging`. The verify's
     own state is `RejectionSampler`'s."""
 
@@ -262,14 +263,14 @@ class DSparkLossless:
         op the block calls depends on the head the draft shares with its
         target, bound at load."""
         max_bs = drafter.config.max_num_seqs
-        draft_tokens_per_seq = drafter.draft_tokens_per_seq
+        q_rows_per_seq = self.q_rows_per_seq(drafter)
         vocab_size = int(drafter.model.vocab_size)
         device = drafter.device
         q_slots = _Q_SLOT_OVERSUBSCRIBE * max_bs
         # One q row block per live request, not per batch slot: the verify
         # reads it a step later, after the batch may have been reordered.
         self.q_store = SparseQStore.allocate(
-            q_slots * draft_tokens_per_seq, num_q_candidates_for(vocab_size), device
+            q_slots * q_rows_per_seq, num_q_candidates_for(vocab_size), device
         )
         # Members of the runner's `sampling` publication, uploaded by the H2D
         # `prepare_sample` issues; its `begin()` waits out the previous upload.
@@ -302,11 +303,17 @@ class DSparkLossless:
         self.race_work = None
         self.race_verify = None
         self.staging = DraftQStaging(
-            DraftQSlots(q_slots, draft_tokens_per_seq),
+            DraftQSlots(q_slots, q_rows_per_seq),
             seed=self.seed.np,
             q_row_base=self.q_row_base.np,
             verify_q_row_base=self.verify_q_row_base.np,
         )
+
+    @staticmethod
+    def q_rows_per_seq(drafter) -> int:
+        """The q rows a sequence's drafts of one step take: a block drafter's
+        one pass drafts them all."""
+        return drafter.draft_tokens_per_seq
 
     def _arm_race(self, drafter, vocab_size: int, shard) -> None:
         """The race draft's work and slot map and its verify's work, this
@@ -455,13 +462,13 @@ class DSparkLossless:
         )
         if drafter.runner.rank == 0:
             num_draft_tokens, num_q_candidates = self.q_store.ids.shape
-            draft_tokens_per_seq = drafter.draft_tokens_per_seq
+            q_rows_per_seq = self.q_rows_per_seq(drafter)
             logger.info(
                 "Lossless speculative sampling armed: draft q store %d slots x "
                 "[%d, top %d of %d] (%.1f MiB) + %.1f MiB draft work buffers "
                 "(%s)",
-                num_draft_tokens // draft_tokens_per_seq,
-                draft_tokens_per_seq,
+                num_draft_tokens // q_rows_per_seq,
+                q_rows_per_seq,
                 num_q_candidates,
                 vocab_size,
                 self.q_store.nbytes() / 2**20,
@@ -554,3 +561,11 @@ class DSparkLossless:
         self.staging.clear_destinations()
         self.q_row_base.gpu.fill_(-1)
         self.race_row_base.gpu.fill_(-1)
+
+
+class SerialDraftLossless(DSparkLossless):
+    """`DSparkLossless` for a drafter that runs a pass a draft (`EagleProposer`)."""
+
+    @staticmethod
+    def q_rows_per_seq(drafter) -> int:
+        return drafter.mtp_k
