@@ -107,7 +107,8 @@ _ERROR_NAMES = {
 
 # Seconds after posting a key's transfer that Mooncake stops waiting for it,
 # leaving the RDMA work it posted running (transfer_task.cpp,
-# wait_for_completion; timed on the wall clock).
+# wait_for_completion; timed on the wall clock). MC_SLICE_TIMEOUT does not shorten
+# it: the Store takes a slice past that for one still under way.
 BATCH_WAIT_S = 60.0
 
 # Seconds after which Mooncake closes the socket of a TCP transfer that makes no

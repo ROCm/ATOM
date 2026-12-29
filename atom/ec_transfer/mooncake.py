@@ -348,7 +348,7 @@ class MooncakeEcReader:
             )
             if ret != 0:
                 if (
-                    clock.seconds() >= mooncake_transfer.sync_transfer_timeout_s()
+                    clock.seconds() >= mooncake_transfer.sync_transfer_give_up_s()
                     or size > self._one_round_bytes
                 ):
                     self._retired_buffers.append(self._buf)

@@ -191,6 +191,7 @@ def test_read_returns_none_on_foreign_seed_or_failed_read(engines):
 def timed_out(monkeypatch):
     """Every transfer takes as long as Mooncake's default timeout."""
     monkeypatch.delenv("MC_TRANSFER_TIMEOUT", raising=False)
+    monkeypatch.delenv("MC_SLICE_TIMEOUT", raising=False)
     monkeypatch.setattr(mooncake_transfer.CallClock, "seconds", lambda _self: 30.0)
 
 
@@ -243,17 +244,36 @@ def test_a_reader_retires_only_so_many_buffers(engines, timed_out):
     assert len(engine.regions) == ec.MAX_RETIRED_BUFFERS
 
 
-@pytest.mark.parametrize("timeout", [None, "300"])
+def _set_timeouts(monkeypatch, transfer_timeout, slice_timeout, call_seconds):
+    """Mooncake's two settings, None for unset, and how long every read takes."""
+    for name, value in (
+        ("MC_TRANSFER_TIMEOUT", transfer_timeout),
+        ("MC_SLICE_TIMEOUT", slice_timeout),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        mooncake_transfer.CallClock, "seconds", lambda _self: call_seconds
+    )
+
+
+@pytest.mark.parametrize(
+    ("transfer_timeout", "slice_timeout", "call_seconds"),
+    [
+        (None, None, 5.0),
+        ("300", None, 30.0),
+        ("300", "60", 30.0),
+        (None, "0", 5.0),  # Mooncake ignores it
+    ],
+)
 def test_a_read_that_fails_before_the_timeout_keeps_the_buffer(
-    engines, monkeypatch, timeout
+    engines, monkeypatch, transfer_timeout, slice_timeout, call_seconds
 ):
     """An encoder that is gone: Mooncake gives up on the handshake after 5 s, with
     nothing posted. The reads from a healthy one go on."""
-    if timeout is None:
-        monkeypatch.delenv("MC_TRANSFER_TIMEOUT", raising=False)
-    else:
-        monkeypatch.setenv("MC_TRANSFER_TIMEOUT", timeout)
-    monkeypatch.setattr(mooncake_transfer.CallClock, "seconds", lambda _self: 5.0)
+    _set_timeouts(monkeypatch, transfer_timeout, slice_timeout, call_seconds)
     pool = writer(4096, clock=Clock())
     reader = ec.MooncakeEcReader(1024, "cpu")
     params = pool.put(11, rows(1))
@@ -262,6 +282,24 @@ def test_a_read_that_fails_before_the_timeout_keeps_the_buffer(
         assert reader.get(gone, 11, torch.bfloat16) is None
     assert torch.equal(reader.get(params, 11, torch.bfloat16), rows(1))
     assert len(engines[-1].regions) == 1
+
+
+@pytest.mark.parametrize(
+    ("transfer_timeout", "slice_timeout", "call_seconds"),
+    [("5", None, 5.0), (None, "5", 5.0), ("300", "60", 60.0), ("5", "60", 5.0)],
+)
+def test_a_read_that_took_the_shorter_timeout_retires_the_buffer(
+    engines, monkeypatch, transfer_timeout, slice_timeout, call_seconds
+):
+    _set_timeouts(monkeypatch, transfer_timeout, slice_timeout, call_seconds)
+    pool = writer(4096, clock=Clock())
+    reader = ec.MooncakeEcReader(1024, "cpu")
+    params = pool.put(11, rows(1))
+    engines[-1].fail_reads = True
+    assert reader.get(params, 11, torch.bfloat16) is None
+    engines[-1].fail_reads = False
+    assert torch.equal(reader.get(params, 11, torch.bfloat16), rows(1))
+    assert len(engines[-1].regions) == 2
 
 
 def test_a_retired_buffer_is_replaced_once_memory_allows(

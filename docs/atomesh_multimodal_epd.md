@@ -545,7 +545,8 @@ carries it), a malformed handle or a generation of 0, a failed read, a
 given-up or reused slot, or rows larger than its buffer make it return
 `None`. Each such read is logged with its reason and the running counts per
 reason (`MooncakeEcReader.fallbacks`). Mooncake gives up on a read at
-`MC_TRANSFER_TIMEOUT` without cancelling it, so it may still write the buffer:
+`MC_TRANSFER_TIMEOUT` (or at `MC_SLICE_TIMEOUT`, if that is set lower) without
+cancelling it, so it may still write the buffer:
 the reader never reads into that buffer again, keeps it registered, and takes
 a new one for the next read. After `MAX_RETIRED_BUFFERS` (4) of them every
 read returns `None`. Rows of more than 15 MiB are read in parts that Mooncake
