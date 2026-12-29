@@ -17,6 +17,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Collection
 from typing import Any
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -175,6 +176,8 @@ class _StoreLookup(StoreLookupBase):
         # found ones kept by lookup id.
         self.window_probe = None
         self._found_windows: OrderedDict[str, list[bytes]] = OrderedDict()
+        # Both kinds a lookup found, and so leased, by lookup id.
+        self._leased_beside: OrderedDict[str, set[int | bytes]] = OrderedDict()
         self._found_lock = threading.Lock()
         # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
         self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
@@ -247,11 +250,15 @@ class _StoreLookup(StoreLookupBase):
                 hit,
                 (time.perf_counter() - started) * 1000,
             )
-        if probe is not None and lookup_id is not None:
-            self._keep_found_images(lookup_id, probe.present(images, image_codes))
-        if window_probe is not None and lookup_id is not None:
-            self._keep_found_windows(
-                lookup_id, window_probe.present(windows, window_codes)
+        if lookup_id is not None:
+            self._keep_found(
+                lookup_id,
+                None if probe is None else probe.present(images, image_codes),
+                (
+                    None
+                    if window_probe is None
+                    else window_probe.present(windows, window_codes)
+                ),
             )
         return hit
 
@@ -279,20 +286,23 @@ class _StoreLookup(StoreLookupBase):
             return None
         return hit_chunks, held
 
-    def _keep_found_images(self, lookup_id: str, found: list[int]) -> None:
+    def _keep_found(
+        self, lookup_id: str, images: list[int] | None, windows: list[bytes] | None
+    ) -> None:
+        """Keep what a lookup found beside the chunks; None: it has no such probe."""
         with self._found_lock:
-            self._found_images[lookup_id] = found
-            self._found_images.move_to_end(lookup_id)
-            # A lookup whose request never reaches admission leaves one.
-            while len(self._found_images) > _FOUND_IMAGES_CAP:
-                self._found_images.popitem(last=False)
-
-    def _keep_found_windows(self, lookup_id: str, found: list[bytes]) -> None:
-        with self._found_lock:
-            self._found_windows[lookup_id] = found
-            self._found_windows.move_to_end(lookup_id)
-            while len(self._found_windows) > _FOUND_IMAGES_CAP:
-                self._found_windows.popitem(last=False)
+            for found, kept in (
+                (images, self._found_images),
+                (windows, self._found_windows),
+                ({*(images or ()), *(windows or ())}, self._leased_beside),
+            ):
+                if found is None:
+                    continue
+                kept[lookup_id] = found
+                kept.move_to_end(lookup_id)
+                # A lookup whose request never reaches admission leaves one.
+                while len(kept) > _FOUND_IMAGES_CAP:
+                    kept.popitem(last=False)
 
     # -- ATOM_STORE_COEVICT_ORPHANS ----------------------------------------
     def _lookup_coevict(
@@ -409,11 +419,15 @@ class _StoreLookup(StoreLookupBase):
                 (time.perf_counter() - started) * 1000,
             )
         probe = self.image_probe
-        if probe is not None and lookup_id is not None:
-            self._keep_found_images(lookup_id, probe.present(images, image_codes))
-        if window_probe is not None and lookup_id is not None:
-            self._keep_found_windows(
-                lookup_id, window_probe.present(windows, window_codes)
+        if lookup_id is not None:
+            self._keep_found(
+                lookup_id,
+                None if probe is None else probe.present(images, image_codes),
+                (
+                    None
+                    if window_probe is None
+                    else window_probe.present(windows, window_codes)
+                ),
             )
         return hit
 
@@ -549,6 +563,12 @@ class _StoreLookup(StoreLookupBase):
                 "orphan_remove_skipped=%d",
                 *counts,
             )
+
+    def take_leased_beside(self, lookup_id: str) -> set[int | bytes]:
+        """The images (by hash) and tails (by digest) that `lookup_id`'s last
+        lookup found and so leased, once."""
+        with self._found_lock:
+            return self._leased_beside.pop(lookup_id, set())
 
     def take_found_images(self, lookup_id: str) -> list[int]:
         """The state images `lookup_id`'s last lookup found, once."""
@@ -866,6 +886,12 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             and looked_up_at is not None
             and time.monotonic() - looked_up_at <= _LOOKUP_REUSE_S
         ):
+            # Its lookup leased the chunks just now, but of what else the load
+            # reads only what it asked for.
+            leased = self._lookup_client.backend.take_leased_beside(sid)
+            missed = self._keys_beside_chunks(seq, spec, leased)
+            if missed:
+                self._lookup_client.renew_beside_chunks(missed)
             return True
         start = int(spec.hbm_cached_tokens)
         end = int(
@@ -876,8 +902,11 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         others = self._keys_beside_chunks(seq, spec)
         return self._renew_before_load(seq, sid, start, end, *others)
 
-    def _keys_beside_chunks(self, seq: Any, spec: LoadSpec) -> list[str]:
-        """The keys of what else ``seq``'s load reads: `renew` asks for them too."""
+    def _keys_beside_chunks(
+        self, seq: Any, spec: LoadSpec, leased: Collection[int | bytes] = ()
+    ) -> list[str]:
+        """The keys of what else ``seq``'s load reads, but for what is ``leased``
+        already: `renew` asks for them too."""
         return []
 
     def _renew_before_load(

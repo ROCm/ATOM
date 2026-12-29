@@ -168,7 +168,7 @@ class StoreTailProbe:
 
     The lookup runs on the scheduler's lookup thread and `known` and `saving` (reads of the scheduler's own index) are only read there. A tail
     this process is saving is not asked for (its first object is there before its last), and of those it knows only the prompt's last, where a
-    load resumes when the hit reaches it: its lease is then as fresh as the chunks'. A load that resumes at an older one gets no new lease here.
+    load resumes when the hit reaches it: its lease is then as fresh as the chunks'. A load that resumes at an older one renews that one itself.
     """
 
     def __init__(self, namespace: str, world: int, known, saving) -> None:
@@ -1299,15 +1299,16 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         return meta
 
     # -- loads -------------------------------------------------------------------------------------------------------------------------
-    def _keys_beside_chunks(self, seq, spec) -> list[str]:
+    def _keys_beside_chunks(self, seq, spec, leased=()) -> list[str]:
         """The tail at the load's boundary, whose lease its renewal renews too: the lookup's may have run out in the wait."""
-        keys = super()._keys_beside_chunks(seq, spec)
+        keys = super()._keys_beside_chunks(seq, spec, leased)
         if self._swa_on:
             digest = self._digest(
                 prompt_chunk_hashes(seq, self.chunk_size),
                 int(spec.lmcache_cached_tokens),
             )
-            keys += self._lookup_client.backend.window_probe.tail(digest)
+            if digest not in leased:
+                keys += self._lookup_client.backend.window_probe.tail(digest)
         return keys
 
     def _build_load_request(self, seq, load_spec, load_operation, transfer_end):

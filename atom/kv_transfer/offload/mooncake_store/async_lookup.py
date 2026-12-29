@@ -369,9 +369,9 @@ class AsyncStoreLookup(LookupClient):
         ``others`` in the same call; 0 if it is not done in time."""
         return self._renew_now(f"seq={seq.id}", self._renew, seq, start, end, *others)
 
-    def renew_images(self, keys):
-        """`renew` for state images whose loads read no chunks."""
-        return self._renew_now("state images", self._renew_keys, keys)
+    def renew_beside_chunks(self, keys):
+        """`renew` for what a load reads beside chunks, without its chunks."""
+        return self._renew_now("state images or tails", self._renew_keys, keys)
 
     def _renew_now(self, what, renew, *args):
         """``renew(*args)`` on the renewal executor; 0 if it is not done in time.

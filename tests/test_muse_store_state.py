@@ -19,6 +19,7 @@ import torch
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     BLOCK,
     CHUNK,
+    MASTER,
     _config,
     _seq,
     aiter_arch,
@@ -350,6 +351,51 @@ def test_the_bound_lookup_asks_for_the_last_known_tail_and_none_being_saved(
         scheduler._adopt_found_tails(seq)
         assert scheduler.swa_stats["tail_found"] == 2
         assert set(scheduler._swa_tails) == {*tails} - {tails[3]}
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("resumes_at_the_last", [True, False])
+def test_a_fresh_hit_renews_only_the_tail_its_lookup_did_not_lease(
+    cluster, monkeypatch, resumes_at_the_last
+):
+    """The lookup asks for the last of the tails the engine knows. A hit that ends
+    before it resumes at an older one, which the load then renews itself."""
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    monkeypatch.delenv("ATOM_STORE_COEVICT_ORPHANS", raising=False)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        backend = scheduler._lookup_client.backend
+        tails = {n: scheduler._digest(hashes, CHUNK * n) for n in (2, 4)}
+        scheduler._swa_tails.update({tails[2]: 0.0, tails[4]: 0.0})
+        held = keys.chunk_keys(scheduler._namespace, 0, 2, hashes, 0, 5)
+        held += keys.chunk_keys(scheduler._namespace, 1, 2, hashes, 0, 5)
+        if not resumes_at_the_last:  # one rank lost the fourth chunk
+            held.remove(keys.chunk_keys(scheduler._namespace, 1, 2, hashes, 3, 4)[0])
+        for tail in tails.values():
+            held += backend.window_probe.tail(tail)
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(held, b""))
+        scheduler._lookup_starting("1")
+        hit = backend.lookup(seq, "1")
+        assert hit == (5 if resumes_at_the_last else 3) * CHUNK
+        scheduler._lookup_results["1"] = (seq, hit)
+        boundary = scheduler._swa_hit_cap(seq, hit)
+        assert boundary == (4 if resumes_at_the_last else 2) * CHUNK
+        store = cluster.stores[-1]
+        before = len(store.calls)
+
+        load = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=boundary)
+        assert scheduler._ensure_lookup_pin(seq, "1", load) is True
+
+        asked = [c[1] for c in store.calls[before:] if c[0] == "exists"]
+        want = [] if resumes_at_the_last else backend.window_probe.tail(tails[2])
+        assert [k for rpc in asked for k in rpc if k != keys.STORE_TAINT_KEY] == want
     finally:
         scheduler.close()
 

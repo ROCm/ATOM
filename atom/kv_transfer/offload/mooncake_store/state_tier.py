@@ -907,12 +907,12 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         if self._superseded is not None:
             probe.skip = self._superseded.retired
 
-    def _keys_beside_chunks(self, seq, spec) -> list[str]:
+    def _keys_beside_chunks(self, seq, spec, leased=()) -> list[str]:
         """The joint load's image: only its lookup's or last touch's lease kept it
         from eviction while the request waited for blocks, as with the chunks."""
-        keys = super()._keys_beside_chunks(seq, spec)
+        keys = super()._keys_beside_chunks(seq, spec, leased)
         h = seq.offload_joint.load_hash
-        if h != -1:
+        if h != -1 and h not in leased:
             keys += self._lookup_client.backend.image_probe.image_keys(h)
         return keys
 
@@ -927,7 +927,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             for key in self._lookup_client.backend.image_probe.image_keys(h)
         ]
         if keys:
-            self._lookup_client.renew_images(keys)
+            self._lookup_client.renew_beside_chunks(keys)
 
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)

@@ -72,12 +72,15 @@ def _tier_holds(cluster, tier, seq, *, chunks):
     return chain[blocks - 1]
 
 
-def _park_joint_load(cluster, state_engine, monkeypatch):
+def _park_joint_load(cluster, state_engine, monkeypatch, *, image_in_store=True):
     """Admit a request with a joint load on a tick that builds no metadata: the
     rank yields its decode to a peer's prefill, so `schedule` returns None."""
     engine, tier = state_engine.engine, state_engine.tier
     seq = stateful_seq(list(range(PROMPT)))
     h = _tier_holds(cluster, tier, seq, chunks=5)
+    if image_in_store:
+        for key in tier._lookup_client.backend.image_probe.image_keys(h):
+            cluster.objects[offload.MASTER][key] = b"image"
     state_engine.index.note_stored(h)
     engine.add(seq)
     offload._await_store_lookup(tier, seq)
@@ -105,12 +108,27 @@ def test_a_build_without_a_publish_ships_both_legs(
     assert kv.req_id == seq.id
     assert int(kv.load_spec.lmcache_cached_tokens) == 5 * CHUNK
     assert [(rid, int(hh)) for rid, hh, _slot in meta.state_loads] == [(seq.id, h)]
-    # The hit is as fresh as its lookup: the KV leg asks for nothing again, and
-    # its image is not renewed apart, as one loaded without KV is.
+    # The hit is as fresh as its lookup, which leased the image too: the KV leg
+    # asks for nothing again, and its image is not renewed apart, as one loaded
+    # without KV is.
     assert state_tier._exists_calls(cluster) == asked
     # Handed over once: neither a publish nor the next build repeats it.
     engine._publish_state_loads()
     assert tier.build_connector_meta().state_loads == []
+
+
+def test_a_fresh_hit_asks_for_an_image_its_lookup_did_not_find(
+    cluster, state_engine, monkeypatch, scheduler_clock
+):
+    tier = state_engine.tier
+    _seq, h = _park_joint_load(cluster, state_engine, monkeypatch, image_in_store=False)
+    asked = state_tier._exists_calls(cluster)
+
+    tier.build_connector_meta()
+
+    [renewal] = state_tier._exists_calls(cluster)[len(asked) :]
+    image = tier._lookup_client.backend.image_probe.image_keys(h)
+    assert [key for key in renewal if key != keys.STORE_TAINT_KEY] == image
 
 
 def test_a_build_leaves_other_state_loads_for_the_publish(
