@@ -358,11 +358,19 @@ class GPUSendBuffer:
             self._ptr = 0
 
 
+def _wait_for_queued_work(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
 def _new_like(buf: HostBuffer | GPUReceiveBuffer | GPUSendBuffer):
     if isinstance(buf, HostBuffer):
         return HostBuffer(buf.size)
     new = type(buf)(buf.size, device=buf.device)
     new.initialize()
+    # The allocator may reuse memory that a queued kernel still writes, and the NIC
+    # does not wait for the GPU.
+    _wait_for_queued_work(new.device)
     return new
 
 

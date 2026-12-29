@@ -310,6 +310,21 @@ def test_a_get_that_left_nothing_keeps_the_gpu_buffer(build):
     assert store._store.registered == registered
 
 
+def test_a_new_gpu_buffer_waits_for_the_work_queued_on_its_memory(build, monkeypatch):
+    waited_for = []
+    monkeypatch.setattr(
+        eagle_mooncake_store, "_wait_for_queued_work", waited_for.append
+    )
+    store = build(gpu_direct=True)
+    store._store.failures = [TRANSFER_FAIL]
+    _put(store, 1)
+    _put(store, 2)
+    store._store.failures = [TRANSFER_FAIL]
+    for _ in range(2):
+        _assert_is_row(_get(store, 1), 1)
+    assert waited_for == [torch.device("cpu")] * 2
+
+
 def test_gpu_direct_gets_go_on_however_many_buffers_are_retired(build):
     store = build(gpu_direct=True)
     mooncake = store._store
