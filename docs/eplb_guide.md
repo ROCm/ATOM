@@ -120,10 +120,10 @@ That a GPU's slot order is worth choosing was first proposed in ROCm/ATOM#4770.
 
 - It wraps `naive` and `biased`: which GPU holds an expert and its replica
   counts stay the policy's (a kept layer keeps its live replica map). The load
-  is the plan's own. Only the layers EPLB places are ordered. `swap` keeps its own order (a moved layer's
-  ranks cold first) and refuses the key. A draft placement
-  (`include_draft_layers`) has no replicas, and `naive` already writes it in
-  this order.
+  is the plan's own. Only the layers EPLB places are ordered. `swap` keeps its
+  own order (a moved layer's ranks cold first) and refuses the key. A draft
+  placement (`include_draft_layers`) has no replicas, and `naive` already
+  writes it in this order.
 - Only a MoE method whose kernel reads the order takes the key (MegaMoE,
   `reads_slot_order`); EPLB refuses it at startup on any other.
 - Without replicas the order is `naive`'s own, so there it changes nothing.
