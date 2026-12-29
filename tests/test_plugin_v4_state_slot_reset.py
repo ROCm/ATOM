@@ -62,13 +62,14 @@ def _compressor_states(attns):
     )
 
 
-def _check_compressor_states(attns, fresh_slot):
-    """``fresh_slot`` is reset in every state and no other; then filled again."""
+def _check_compressor_states(attns, fresh_slots):
+    """``fresh_slots`` are reset in every state and no other slot is."""
     kv_states, score_states = _compressor_states(attns)
     for states, reset_value in ((kv_states, 0.0), (score_states, float("-inf"))):
         for state in states:
-            assert (state[fresh_slot] == reset_value).all()
-            state[fresh_slot] = FILL_FP32
+            for fresh_slot in fresh_slots:
+                assert (state[fresh_slot] == reset_value).all()
+                state[fresh_slot] = FILL_FP32
             assert (state == FILL_FP32).all()
 
 
@@ -129,20 +130,29 @@ def _sglang_windows(pool, slot):
     return [plane[slot].view(torch.uint8) for plane in planes]
 
 
-@pytest.mark.parametrize("fresh_slot", [FRESH_SLOT, FRESH_SLOT_PAST_ONE_RING])
-def test_a_fresh_sglang_slot_is_cleared_and_no_other_byte_changes(
-    bridges, sglang_bound, fresh_slot
+@pytest.mark.parametrize(
+    "fresh_slots",
+    [
+        {FRESH_SLOT},
+        {FRESH_SLOT_PAST_ONE_RING},
+        {FRESH_SLOT, FRESH_SLOT_PAST_ONE_RING},
+    ],
+    ids=["one", "one-past-a-ring", "two"],
+)
+def test_fresh_sglang_slots_are_cleared_and_no_other_byte_changes(
+    bridges, sglang_bound, fresh_slots
 ):
     model, attns, pool = sglang_bound
-    bridges.sglang.reset_deepseek_v4_state_slots(model, {fresh_slot})
+    bridges.sglang.reset_deepseek_v4_state_slots(model, fresh_slots)
 
     for window in _sglang_windows(pool, LIVE_SLOT):
         assert (window == FILL_BYTE).all(), "wrote into a live request's window"
-    for window in _sglang_windows(pool, fresh_slot):
-        assert not window.any(), "the fresh request's window was not cleared"
-        window.fill_(FILL_BYTE)
+    for fresh_slot in fresh_slots:
+        for window in _sglang_windows(pool, fresh_slot):
+            assert not window.any(), "the fresh request's window was not cleared"
+            window.fill_(FILL_BYTE)
     assert (pool.raw_arena == FILL_BYTE).all()
-    _check_compressor_states(attns, fresh_slot)
+    _check_compressor_states(attns, fresh_slots)
 
 
 @pytest.fixture(params=[None, 0, 4], ids=["no-draft", "dense-draft", "csa-draft"])
@@ -203,22 +213,26 @@ def vllm_bound(request, bridges, monkeypatch):
     return target, attns, pool_bytes
 
 
-def test_a_fresh_vllm_slot_is_cleared_in_the_target_and_its_draft(bridges, vllm_bound):
+@pytest.mark.parametrize("slot_groups", [(1,), (1, 3)], ids=["one", "two"])
+def test_fresh_vllm_slots_are_cleared_in_the_target_and_its_draft(
+    bridges, vllm_bound, slot_groups
+):
     target, attns, pool_bytes = vllm_bound
     geometry = target._atom_v4_geometry
-    fresh_slot = geometry.physical_slot(1)
-    bridges.vllm.reset_deepseek_v4_state_slots(target, {fresh_slot})
+    fresh_slots = {geometry.physical_slot(group) for group in slot_groups}
+    bridges.vllm.reset_deepseek_v4_state_slots(target, fresh_slots)
 
     for attn in attns:
         row_idx = [
             geometry.window_index(attn.layer_id, fresh_slot, ring_pos)
+            for fresh_slot in fresh_slots
             for ring_pos in range(RING_SLOTS)
         ]
         for plane in (attn.swa_plane, attn.swa_plane_rope):
             plane_bytes = plane.view(torch.uint8)
             assert not plane_bytes[row_idx].any(), f"layer {attn.layer_id} not cleared"
             plane_bytes[row_idx] = FILL_BYTE
-    _check_compressor_states(attns, fresh_slot)
+    _check_compressor_states(attns, fresh_slots)
     # The states are carved from the same bytes, so this covers every other slot,
     # the blocks and the index cache.
     assert (pool_bytes == FILL_BYTE).all()
