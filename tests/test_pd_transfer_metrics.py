@@ -122,7 +122,7 @@ def test_a_rank_records_its_series_by_phase_and_outcome():
 
     metrics.record(ok, ok=True)
 
-    # No failed series exist until a send fails.
+    # Nothing is counted as failed until a send fails.
     _assert_one_send(
         registry,
         "ok",

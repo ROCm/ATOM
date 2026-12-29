@@ -208,14 +208,15 @@ Chunked transfers (`enable_chunked_transfer`, or early handoff through
 `ATOM_PD_EARLY_HANDOFF`, on by default) are **not measured**: their writes
 wait for prefill chunks, so a phase would hold prefill compute. Early handoff
 applies per request, only when the router asks for it and the decode accepts a
-chunked receive, so a producer exports no series when every pair chunks, and
-only the other pairs' sends when some do.
+chunked receive, so a producer counts no send when every pair chunks (its failed
+`total` stays at zero and says nothing about those sends), and only the other
+pairs' sends when some do.
 
 Each producer rank, or its send process, records under its own ranks. A rank's
 failed `total` is there from the start, at zero, so a rate over it shows the first
 failure; its other series appear with their first send: 150 exposition lines a rank
-without failures. Buckets run to the 120 s transfer
-deadline and are finer than the shared latency bounds between 15 and 75 ms.
+without failures. Buckets run to the 120 s transfer deadline and are finer than the
+shared latency bounds between 15 and 75 ms.
 Recording costs four `time.monotonic()` reads and five histogram observations
 per send, after the write-done, so it is off the request's latency. The
 decode-side end-to-end wait is `atom:pd_kv_transfer_seconds` (Scheduler).
