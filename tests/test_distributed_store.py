@@ -87,6 +87,7 @@ def core_manager(monkeypatch):
             kv_events_config=KVEventsConfig(),
             enable_dwdp=False,
             pipeline_parallel_size=1,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
         ),
         label="test",
         local_engine_count=0,

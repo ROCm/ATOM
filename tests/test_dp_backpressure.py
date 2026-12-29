@@ -131,6 +131,7 @@ def _init_with_strategy(strategy):
             dp_load_balance=strategy,
             enable_dwdp=False,
             pipeline_parallel_size=1,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
             max_num_seqs=1536,
             keep_finished_outputs=False,
             asyncio_mode=False,

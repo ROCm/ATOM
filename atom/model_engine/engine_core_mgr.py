@@ -30,6 +30,7 @@ from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
 from atom.model_engine.capabilities import (
+    dp_lockstep,
     pcp_group_size_of,
     peers_share_memory,
 )
@@ -391,10 +392,12 @@ class CoreManager:
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
         # A pipeline stage that dies leaves the head waiting on batches no
-        # stage will finish, so it stops the whole pipeline too.
+        # stage will finish, and a lockstep DP rank leaves its peers in a
+        # collective with no partner, so either stops every engine too.
         self._stop_all_on_rank_death = (
             peers_share_memory(config)
             or config.pipeline_parallel_size > 1
+            or dp_lockstep(config)
             or self.engines_depend_on_each_other
         )
         self.local_engine_count = local_engine_count
@@ -2912,8 +2915,8 @@ class CoreManager:
     def _on_engine_rank_dead(self, dp_rank: int) -> None:
         """Mark the manager unhealthy, then stop the dead rank -- or, where the
         engines read each other's memory (`peers_share_memory`), form one
-        pipeline or depend on each other (`engines_depend_on_each_other`),
-        every rank."""
+        pipeline, step together (`dp_lockstep`) or depend on each other
+        (`engines_depend_on_each_other`), every rank."""
         self._engine_failed.set()
         if self._closed:
             return  # close() is already stopping every rank

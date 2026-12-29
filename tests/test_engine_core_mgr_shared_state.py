@@ -85,6 +85,7 @@ def _bare_manager(cls, **kwargs):
             kv_events_config=KVEventsConfig(),
             enable_dwdp=kwargs.get("enable_dwdp", False),
             pipeline_parallel_size=kwargs.get("pp", 1),
+            parallel_config=SimpleNamespace(data_parallel_size=kwargs.get("dp", 1)),
         ),
         label=cls.__name__,
         local_engine_count=kwargs.get("local_engine_count", 2),
@@ -216,12 +217,13 @@ class OutputThreadStateTest(unittest.TestCase):
 class RankDeathTest(unittest.TestCase):
     """One engine's death stops only that engine -- except under DWDP, where
     every engine reads the others' memory, under pipeline parallelism, where
-    no stage runs without the others, and in the prefill/decode pair: there
-    all of them must stop."""
+    no stage runs without the others, under lockstep data parallelism, where
+    every rank enters a collective each step, and in the prefill/decode pair:
+    there all of them must stop."""
 
-    def _manager(self, enable_dwdp, pp=1, cls=CoreManager, engines=4):
+    def _manager(self, enable_dwdp, pp=1, cls=CoreManager, engines=4, dp=1):
         mgr = _bare_manager(
-            cls, local_engine_count=engines, enable_dwdp=enable_dwdp, pp=pp
+            cls, local_engine_count=engines, enable_dwdp=enable_dwdp, pp=pp, dp=dp
         )
         self.addCleanup(mgr.ctx.term)
         mgr.input_sockets = [object()] * engines
@@ -244,9 +246,14 @@ class RankDeathTest(unittest.TestCase):
         finally:
             sender.close(linger=0)
 
-    def test_a_rank_that_reports_its_death_stops_every_rank_under_dwdp(self):
-        for enable_dwdp, expected in ((False, [2]), (True, [0, 1, 2, 3])):
-            mgr, stopped = self._manager(enable_dwdp)
+    def test_a_rank_that_reports_its_death_stops_every_rank_under_dwdp_or_dp(self):
+        for enable_dwdp, dp, expected in (
+            (False, 1, [2]),
+            (True, 4, [0, 1, 2, 3]),
+            # Lockstep DP: the survivors would wait in a collective forever.
+            (False, 4, [0, 1, 2, 3]),
+        ):
+            mgr, stopped = self._manager(enable_dwdp, dp=dp)
             self._send_shutdown_from_rank(mgr, 2)
             self.assertFalse(mgr.is_healthy())
             self.assertEqual(stopped, expected)
@@ -318,7 +325,7 @@ class RankDeathTest(unittest.TestCase):
         self.assertEqual(stopped, [0, 1, 2, 3])
         self.assertEqual([p.is_alive() for p in procs], [False] * 4)
 
-    def test_without_dwdp_or_pp_no_process_watch_is_started(self):
+    def test_without_dwdp_pp_or_dp_no_process_watch_is_started(self):
         import threading
 
         mgr, _ = self._manager(enable_dwdp=False)
@@ -348,12 +355,14 @@ class _FakeSocket:
         pass
 
 
-@pytest.mark.parametrize("enable_dwdp,pp", [(False, 1), (True, 1), (False, 2)])
-def test_launch_starts_the_rank_death_watch_only_under_dwdp_or_pp(
-    monkeypatch, enable_dwdp, pp
+@pytest.mark.parametrize(
+    "enable_dwdp,pp,dp", [(False, 1, 1), (True, 1, 2), (False, 2, 1), (False, 1, 2)]
+)
+def test_launch_starts_the_rank_death_watch_only_under_dwdp_pp_or_dp(
+    monkeypatch, enable_dwdp, pp, dp
 ):
     """`CoreManager.__init__` arms the process watch once its engines are up;
-    the watch starts a thread under DWDP or pipeline parallelism only."""
+    the watch starts a thread under DWDP, pipeline or data parallelism only."""
     import torch
 
     from atom.model_engine import engine_core_mgr as ecm
@@ -394,7 +403,7 @@ def test_launch_starts_the_rank_death_watch_only_under_dwdp_or_pp(
     )
     config = SimpleNamespace(
         pipeline_parallel_size=pp,
-        parallel_config=SimpleNamespace(is_multinode_dp=False, data_parallel_size=2),
+        parallel_config=SimpleNamespace(is_multinode_dp=False, data_parallel_size=dp),
         enable_dp_attention=False,
         is_multinode_tp=False,
         dp_load_balance="round_robin",
@@ -410,7 +419,7 @@ def test_launch_starts_the_rank_death_watch_only_under_dwdp_or_pp(
     try:
         assert len(mgr.engine_core_processes) == 2 * pp
         assert [n for n in started if n.endswith("-rank-death")] == (
-            ["Engine Core Mgr-rank-death"] if enable_dwdp or pp > 1 else []
+            ["Engine Core Mgr-rank-death"] if enable_dwdp or pp > 1 or dp > 1 else []
         )
     finally:
         mgr._finalizer.detach()
