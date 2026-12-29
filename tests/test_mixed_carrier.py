@@ -262,8 +262,10 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
     from unittest.mock import Mock
 
     # The stand-in config has no PP fields; keep the HIP IPC boundary
-    # (ATOM_PP_IPC, on by default) out of this runner.
+    # (ATOM_PP_IPC, on by default) and the check of AITER's JIT modules out of
+    # this runner.
     monkeypatch.setenv("ATOM_PP_IPC", "0")
+    monkeypatch.setenv("ATOM_CHECK_AITER_JIT", "0")
 
     from atom.model_engine import model_runner as mr
     from atom.model_engine import model_setup
