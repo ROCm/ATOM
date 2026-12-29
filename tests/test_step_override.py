@@ -165,7 +165,10 @@ def test_prepare_model_never_offers_prefill_or_dummy_to_override(monkeypatch, mo
     mode.is_prefill = True
     monkeypatch.setattr(mod, "ForwardMode", SimpleNamespace(decide=lambda **_: mode))
     mod.ModelRunner.prepare_model(
-        runner, SimpleNamespace(num_spec_step=7, is_mixed=False, is_dummy_run=False)
+        runner,
+        SimpleNamespace(
+            num_spec_step=7, is_mixed=False, is_dummy_run=False, total_seqs_num=1
+        ),
     )
     mode.is_prefill = False
     mod.ModelRunner.prepare_model(
