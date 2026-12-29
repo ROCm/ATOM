@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ import inspect
 import sys
 import textwrap
 import types
+import weakref
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -29,6 +31,7 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import DSV4PageSlotCodec
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+from atom.model_ops.attentions.pool_layout.entry_arena import plan_field_planes
 from atom.model_ops.attentions.pool_layout.v4_pool_fields import (
     fp4_indexer_block_fields,
     fp8_indexer_block_fields,
@@ -130,7 +133,6 @@ def _stub_v4_runtime_imports():
     aiter_jit_utils = types.ModuleType("aiter.jit.utils")
     aiter_jit_utils.__path__ = []
     chip_info = types.ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx = lambda: "gfx950"
     chip_info.get_gfx_runtime = lambda: "gfx950"
     # Replaced, not reused: other test modules leave their own, narrower
     # parallel_state stub in sys.modules.
@@ -158,6 +160,9 @@ def _stub_v4_runtime_imports():
         "CommonAttentionBuilder",
     ):
         setattr(backends, name, type(name, (), {}))
+    # The V4 class extends this set at import time. Transfer tests do not
+    # publish H2D metadata, so the stub needs no publication groups of its own.
+    backends.CommonAttentionBuilder.mixed_prefill_groups = frozenset()
 
     kernels = types.ModuleType("atom.model_ops.v4_kernels")
     for name in (
@@ -217,6 +222,13 @@ def _stub_v4_runtime_imports():
 
 @pytest.fixture(scope="module")
 def v4_builder_cls():
+    return load_v4_builder_cls()
+
+
+def load_v4_builder_cls():
+    """The real `DeepseekV4AttentionMetadataBuilder`, loaded by path against
+    `_stub_v4_runtime_imports` (also the builder of
+    tests/compile_only/test_deepseek_v4_transfer_regions.py)."""
     module_name = "_atom_test_deepseek_v4_attn"
     module_path = (
         Path(__file__).parents[1]
@@ -724,26 +736,53 @@ def test_invalid_transfer_topology_fails_before_staging_allocation(
         uses_pd_staging(transfer_config)
 
 
-def _prepare_cpu_allocation(builder, row_widths, monkeypatch):
-    module_globals = builder.allocate_per_req_cache.__globals__
-
-    class _Arena:
-        entry_bytes = 64
-
-        def view(self, name):
-            return None
-
-    monkeypatch.setitem(
-        module_globals, "EntryMajorArena", lambda *args, **kwargs: object()
+def _cpu_pool_builder(builder_cls, *, kv_dtype="fp8", indexer_fp4=True, **kwargs):
+    """Use the transfer layout but size real compressor fields on a fresh runner."""
+    builder, geo, _, widths = _transfer_builder(
+        builder_cls, kv_dtype=kv_dtype, indexer_fp4=indexer_fp4, **kwargs
     )
-    monkeypatch.setitem(module_globals, "SplitEntryMajorArena", lambda arenas: _Arena())
-    builder._swa_dtype = torch.bfloat16
+    builder.block_ratio = 1
+    builder.num_layers = geo.num_layers
+    builder.hca_layers = [1]
+    builder.layer_id_to_csa_pos = {0: 0, 2: 1}
+    builder._swa_dtype = builder._classical_dtype
     builder._state_dtype = torch.float32
-    builder._field_window_layers = set()
-    builder._arena_planes = [[]]
-    builder.num_layers = 3
-    builder._plane_row_widths = lambda: row_widths
-    builder.model_runner.device = torch.device("cpu")
+    builder._field_window_layers = ()
+    builder._field_window_dtype = None
+    builder.csa_main_state_shape = (8, 2 * builder.head_dim)
+    builder.csa_idx_state_shape = (8, 2 * builder.index_head_dim)
+    builder.hca_main_state_shape = (128, builder.head_dim)
+    builder._arena_planes, rows = plan_field_planes(builder._state_fields(), widths)
+    builder.pool_geometry = UnifiedPoolGeometry(
+        geo.ratios,
+        geo.num_blocks,
+        geo.num_slots,
+        geo.ring_slots,
+        geo.block_size,
+        arena_rows=rows,
+        slot_align_rows=32,
+    )
+    builder._invalidate_pool_caches()
+    runner = builder.model_runner
+    runtime = runner.state_runtime
+    spec = replace(
+        runtime.checkpoint_spec,
+        slot_bytes=builder.pool_geometry.slot_bytes(sum(widths)),
+        image_bytes=builder.checkpoint_image_bytes(),
+    )
+    builder.model_runner = SimpleNamespace(
+        config=runner.config,
+        pool_plan=runner.pool_plan,
+        device=torch.device("cpu"),
+        state_runtime=replace(runtime, checkpoint_spec=spec),
+    )
+    return builder
+
+
+def _allocate_cpu_pools(builder, blocks):
+    runner = builder.model_runner
+    vars(runner).update(builder.allocate_kv_cache_tensors(blocks=blocks, buf=None))
+    vars(runner).update(builder.allocate_per_req_cache(runner.pool_plan.entries))
 
 
 @pytest.mark.parametrize(
@@ -756,21 +795,91 @@ def _prepare_cpu_allocation(builder, row_widths, monkeypatch):
 )
 def test_allocate_per_req_cache_sizes_pd_staging_for_transfer_topology(
     v4_builder_cls,
-    monkeypatch,
     transfer_config,
     expected_pool_size,
 ):
-    builder, _, _, row_widths = _transfer_builder(
+    builder = _cpu_pool_builder(
         v4_builder_cls,
         kv_dtype="bf16",
+        indexer_fp4=False,
         transfer_config=transfer_config,
     )
-    _prepare_cpu_allocation(builder, row_widths, monkeypatch)
+    _allocate_cpu_pools(builder, builder.num_blocks)
+    runner = builder.model_runner
 
-    allocated = builder.allocate_per_req_cache({STATE_SLOT_CLASS: 2})
+    assert runner.v4_state_pool_size == expected_pool_size
+    assert (
+        runner.v4_state_pool.nbytes
+        == expected_pool_size * runner.v4_state_arena.entry_bytes
+    )
 
-    assert allocated["v4_state_pool_size"] == expected_pool_size
-    assert allocated["v4_state_pool"].numel() == expected_pool_size * 16
+
+@pytest.mark.parametrize("indexer_fp4", [False, True])
+def test_release_private_pools_for_sleep(v4_builder_cls, indexer_fp4):
+    builder = _cpu_pool_builder(v4_builder_cls, indexer_fp4=indexer_fp4)
+    runner = builder.model_runner
+    before = set(vars(runner))
+    _allocate_cpu_pools(builder, builder.num_blocks)
+    assert builder.has_private_kv_pools
+    slots = [weakref.ref(view) for slot in builder._slot_views() for view in slot]
+    assert len(slots) == 2 * builder.num_state_slots
+    assert builder._page_unit_regions()[0][0] == runner.v4_kv_plane.data_ptr()
+
+    builder.release_kv_pools()
+    assert not builder.has_private_kv_pools
+    assert set(vars(runner)) == before
+    assert all(view() is None for view in slots)
+    assert not builder._page_unit_region_owners
+    assert builder._page_unit_region_cache is None
+    builder.release_kv_pools()  # close after sleep
+
+
+@pytest.mark.parametrize("indexer_fp4", [False, True])
+@pytest.mark.parametrize("error", [torch.OutOfMemoryError, KeyboardInterrupt])
+def test_failed_state_allocation_releases_indexer(
+    v4_builder_cls, monkeypatch, indexer_fp4, error
+):
+    builder = _cpu_pool_builder(v4_builder_cls, indexer_fp4=indexer_fp4)
+    runner = builder.model_runner
+    blocks = builder.num_blocks
+    vars(runner).update(builder.allocate_kv_cache_tensors(blocks=blocks, buf=None))
+    owners = [weakref.ref(pool) for pool, _ in builder._indexer_page_pools()]
+    assert not builder.has_private_kv_pools  # Not ready for reset.
+
+    def fail(*args, **kwargs):
+        raise error("state arena")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "zeros", fail)
+        with pytest.raises(error, match="state arena"):
+            builder.allocate_per_req_cache(runner.pool_plan.entries)
+    assert not builder.has_private_kv_pools
+    assert all(pool() is None for pool in owners)
+    _allocate_cpu_pools(builder, blocks)
+    builder.reset_cache_after_capture()
+    assert runner.v4_csa_idx_kv.shape[1] == blocks
+
+
+def test_failed_profile_state_allocation_raises_its_own_error(
+    v4_builder_cls, monkeypatch
+):
+    # The failed allocation already removed the indexer the profile published.
+    builder = _cpu_pool_builder(v4_builder_cls)
+    runner = builder.model_runner
+    before, plan = set(vars(runner)), runner.pool_plan
+    plan.with_paged_entries = lambda blocks: plan
+
+    def oom(entries):
+        raise torch.OutOfMemoryError("state arena")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(builder, "_allocate_state_pools", oom)
+    with (
+        pytest.raises(torch.OutOfMemoryError, match="state arena"),
+        builder.temporary_profile_cache(builder.num_blocks),
+    ):
+        pass
+    assert set(vars(runner)) == before
 
 
 @pytest.fixture(scope="module")
@@ -782,6 +891,7 @@ def mooncake_page_writer():
     from dataclasses import dataclass
 
     from atom.kv_transfer.disaggregation.port_offset import consumer_region_indices
+    from atom.kv_transfer.disaggregation.sharded_transfer import coalesce_contiguous
 
     path = Path(__file__).parents[1] / (
         "atom/kv_transfer/disaggregation/mooncake/mooncake_connector.py"
@@ -793,6 +903,8 @@ def mooncake_page_writer():
         "_block_plan",
         "_RdmaBatch",
         "_UnitPlan",
+        "_rdma_chunk_units",
+        "_block_runs",
     }
     methods = [
         node
@@ -801,6 +913,7 @@ def mooncake_page_writer():
     ]
     namespace = {
         "KVTransferRegion": KVTransferRegion,
+        "coalesce_contiguous": coalesce_contiguous,
         "dataclass": dataclass,
         "np": np,
         "consumer_region_indices": consumer_region_indices,
@@ -814,7 +927,7 @@ def mooncake_page_writer():
     return namespace
 
 
-def _fp4_pd_pair(builder_cls, writer, kv_dtype="fp8", coalesce=False):
+def _fp4_pd_pair(builder_cls, writer, kv_dtype="fp8"):
     from dataclasses import asdict
 
     builders = [
@@ -840,20 +953,26 @@ def _fp4_pd_pair(builder_cls, writer, kv_dtype="fp8", coalesce=False):
         _block_head_major_runs=(),
         _per_block_bytes_list=[r.unit_bytes for r in src.block_regions],
         _MAX_RDMA_ENTRIES_PER_BATCH=4096,
+        _MAX_RDMA_CHUNK_BYTES=2 * 1024 * 1024 * 1024 - 64 * 1024,
         _block_mr_ends=[[r.total_bytes] for r in src.block_regions],
         _swa_block_regions=src.swa_block_regions,
         _slot_regions=[],
         _slot_region_consumer_indices=None,
         _slot_region_tp_segments=None,
         _slot_region_tp_replicated=None,
-        _coalesce_blocks=coalesce,
         _trace_transfers=False,
         _num_local_layers=4,
         _start_layer=0,
         pp_size=1,
         tp_rank=0,
     )
-    for name in ("_execute_block_slot_transfer", "_consumer_region_map", "_block_plan"):
+    for name in (
+        "_execute_block_slot_transfer",
+        "_consumer_region_map",
+        "_block_plan",
+        "_rdma_chunk_units",
+        "_block_runs",
+    ):
         setattr(conn, name, types.MethodType(writer[name], conn))
     req = {
         # FP4 consumers advertise under the FP4-only key (version fence).
@@ -870,17 +989,11 @@ def _fp4_pd_pair(builder_cls, writer, kv_dtype="fp8", coalesce=False):
     return builders, src, dst, conn, req
 
 
-@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
-@pytest.mark.parametrize("coalesce", [False, True])
-@pytest.mark.parametrize("src_ids,dst_ids", [([2, 0], [0, 2]), ([0, 1], [1, 2])])
-def test_fp4_pd_copies_data_scales_and_swa_without_touching_other_blocks(
-    v4_builder_cls, mooncake_page_writer, kv_dtype, coalesce, src_ids, dst_ids
-):
+def _fp4_copy(src, dst, conn, req, src_ids, dst_ids):
+    """Run the producer over real memory; check every byte of D and return
+    the descriptors it posted as ``(src, dst, size)``."""
     import ctypes
 
-    owners, src, dst, conn, req = _fp4_pd_pair(
-        v4_builder_cls, mooncake_page_writer, kv_dtype, coalesce
-    )
     src_regions = [*src.block_regions, *src.swa_block_regions]
     dst_regions = [*dst.block_regions, *dst.swa_block_regions]
     expected = []
@@ -916,9 +1029,11 @@ def test_fp4_pd_copies_data_scales_and_swa_without_touching_other_blocks(
         assert engine is selected_engine
         calls.append(kind)
         for s, d, size in zip(sources, destinations, sizes, strict=True):
+            descriptors.append((s, d, size))
             ctypes.memmove(d, s, size)
         return True
 
+    descriptors = []
     conn._rdma_write = write
     assert conn._execute_block_slot_transfer(
         req,
@@ -932,7 +1047,91 @@ def test_fp4_pd_copies_data_scales_and_swa_without_touching_other_blocks(
     assert calls == ["block"]
     for region, wanted in zip(dst_regions, expected, strict=True):
         assert ctypes.string_at(region.base_addr, region.total_bytes) == wanted
+    return descriptors
+
+
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize(
+    "src_ids,dst_ids,runs",
+    [([2, 0], [0, 2], 2), ([0, 1], [1, 2], 1), ([0, 1, 2], [0, 1, 2], 1)],
+)
+def test_fp4_pd_copies_data_scales_and_swa_without_touching_other_blocks(
+    v4_builder_cls, mooncake_page_writer, kv_dtype, src_ids, dst_ids, runs
+):
+    owners, src, dst, conn, req = _fp4_pd_pair(
+        v4_builder_cls, mooncake_page_writer, kv_dtype
+    )
+    descriptors = _fp4_copy(src, dst, conn, req, src_ids, dst_ids)
+    # Blocks consecutive on both sides go as one descriptor per page region;
+    # one SWA block each.
+    assert len(descriptors) == runs * len(src.block_regions) + len(
+        src.swa_block_regions
+    )
     assert owners  # Keep all tensor allocations alive through the copy.
+
+
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+def test_fp4_pd_block_runs_stop_at_every_mr_chunk_on_both_sides(
+    v4_builder_cls, mooncake_page_writer, kv_dtype
+):
+    owners, src, dst, conn, req = _fp4_pd_pair(
+        v4_builder_cls, mooncake_page_writer, kv_dtype
+    )
+    # MR chunks of two blocks in the widest region (more in narrower ones),
+    # so a three-block run must split there.
+    conn._MAX_RDMA_CHUNK_BYTES = 2 * max(r.unit_bytes for r in src.block_regions)
+    ids = [0, 1, 2]
+    descriptors = _fp4_copy(src, dst, conn, req, ids, ids)
+
+    def chunk_of(region, addr):
+        # The chunks registration takes from the region base (both sides).
+        offset, ends = addr - region.base_addr, []
+        for size in KVTransferRegion.chunk_sizes(
+            region.total_bytes, region.unit_bytes, conn._MAX_RDMA_CHUNK_BYTES
+        ):
+            ends.append((ends[-1] if ends else 0) + size)
+        return next(i for i, end in enumerate(ends) if offset < end)
+
+    split = 0
+    for sr, dr in zip(src.block_regions, dst.block_regions, strict=True):
+        mine = [
+            (s, d, n)
+            for s, d, n in descriptors
+            if sr.base_addr <= s < sr.base_addr + sr.total_bytes
+        ]
+        assert sum(n for *_, n in mine) == len(ids) * sr.unit_bytes
+        for s, d, n in mine:
+            assert chunk_of(sr, s) == chunk_of(sr, s + n - 1)
+            assert chunk_of(dr, d) == chunk_of(dr, d + n - 1)
+        split += len(mine) > 1
+    assert split  # The widest region did split at its chunk.
+    assert owners
+
+
+def test_fp4_pd_padded_consumer_blocks_fail_before_any_byte_moves(
+    v4_builder_cls, mooncake_page_writer
+):
+    """A D whose blocks are wider than P's (padded) is refused, not written
+    with P's stride."""
+    import ctypes
+
+    owners, _src, dst, conn, req = _fp4_pd_pair(v4_builder_cls, mooncake_page_writer)
+    req["consumer_block_bpb"] = [b + 64 for b in req["consumer_block_bpb"]]
+    regions = [*dst.block_regions, *dst.swa_block_regions]
+    for region in regions:
+        ctypes.memset(region.base_addr, 255, region.total_bytes)
+    calls = []
+    conn._rdma_write = lambda *args, **kwargs: calls.append(args) or True
+    with pytest.raises(RuntimeError, match="byte-size mismatch"):
+        conn._execute_block_slot_transfer(
+            req, "test", [0, 1], [1, 2], {"slot_index": -1, "swa_block_ids": [1]}, "p"
+        )
+    assert not calls
+    for region in regions:
+        assert ctypes.string_at(region.base_addr, region.total_bytes) == (
+            b"\xff" * region.total_bytes
+        )
+    assert owners
 
 
 @pytest.mark.parametrize(
@@ -1106,67 +1305,6 @@ def _prefill_step(builder, module, monkeypatch, positions, rows, n_committed):
 
 def _batch_ids(rows):
     return torch.repeat_interleave(torch.arange(rows.shape[0]), torch.from_numpy(rows))
-
-
-@pytest.mark.parametrize("state", ["DECODE", "PREFILL_NATIVE", "PREFILL_PREFIX"])
-@pytest.mark.parametrize("layout", ["fp4-gfx950-opus", "fp4-gfx1250-natural"])
-def test_opus_index_rows_keep_request_starts_and_split(
-    v4_builder_cls, monkeypatch, layout, state
-):
-    rows = pytest.importorskip("atom.model_ops.indexer.rows", exc_type=ImportError)
-    module = v4_builder_cls._index_rows.__globals__
-    monkeypatch.setitem(module, "fp4_rows", rows.fp4_rows)
-    monkeypatch.setitem(module, "Fp4MqaRaggedMetadata", rows.Fp4MqaRaggedMetadata)
-
-    class Config:
-        block_table_width = 2
-
-        def schedule_buffers(self):
-            return object()
-
-    cfg, schedule = Config(), object()
-    monkeypatch.setitem(
-        sys.modules,
-        "aiter.ops.opus.pa_mqa_logits_mxfp4",
-        SimpleNamespace(
-            mqa_logits_mxfp4_config=lambda *a, **kw: cfg,
-            mqa_logits_mxfp4_schedule=lambda *a, **kw: schedule,
-        ),
-    )
-    builder = v4_builder_cls.__new__(v4_builder_cls)
-    builder._indexer_fp4 = True
-    builder.indexer_layout = layout
-    builder.index_logits_workspace = None
-    builder.index_n_heads = 64
-    builder.csa_rows_per_block = 64
-    builder._fp4_launches = rows.Fp4LaunchStorages("cpu", 3, 2)
-    metadata = SimpleNamespace(
-        max_seqlen_q=9,
-        block_tables=torch.tensor([[2], [5]], dtype=torch.int32),
-        state=module["AttnState"][state],
-    )
-    starts = torch.tensor([0, 1, 3], dtype=torch.int32)
-    ends = torch.tensor([65, 7, 8], dtype=torch.int32)
-    split = rows.RowSplit.striped(13, 2, 4)
-
-    result = builder._index_rows(
-        metadata,
-        ends,
-        128,
-        query_start_loc=starts,
-        max_qlen=2,
-        split=split,
-        recorded_as="" if state == "DECODE" else None,
-    )
-
-    assert result.split is split
-    assert result.bands == ((0, 3),)
-    [launch] = result.fp4_bands
-    assert launch["cfg"] is cfg
-    assert launch["schedule"] is (schedule if state == "DECODE" else None)
-    assert launch["query_start_loc"].tolist() == starts.tolist()
-    assert launch["row_ends"].tolist() == ends.tolist()
-    assert launch["block_tables"].tolist() == [[2, 0], [5, 0]]
 
 
 @pytest.mark.parametrize("fp4", [True, False], ids=["fp4", "fp8"])
@@ -1448,14 +1586,20 @@ def test_the_split_world_follows_the_run(
     role, wherever it is listed (a role on `multi` alone reaches no
     sub-connector, which runs as a producer). Reading the world is no collective: the
     startup gather is the builder's `__init__`'s (`_warm_split_gather`)."""
-    module = v4_builder_cls._indexer_qsplit_world_size.__globals__
-    monkeypatch.setitem(module, "get_tensor_model_parallel_world_size", lambda: 8)
+    # `tp_indexer_qsplit_world` imports the TP and PCP reads at call time.
     monkeypatch.setitem(
-        module,
-        "get_tp_group",
-        lambda: SimpleNamespace(rank_in_group=3, device_group="tp"),
+        sys.modules,
+        "aiter.dist.parallel_state",
+        SimpleNamespace(
+            get_tensor_model_parallel_world_size=lambda: 8,
+            get_tp_group=lambda: SimpleNamespace(rank_in_group=3, device_group="tp"),
+        ),
     )
-    monkeypatch.setitem(module, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.distributed.pcp_utils",
+        SimpleNamespace(get_pcp_world_size=lambda: 1),
+    )
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 8)
     gathers = []
     monkeypatch.setattr(

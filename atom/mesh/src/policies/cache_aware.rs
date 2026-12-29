@@ -23,11 +23,11 @@
     instead of token IDs to avoid tokenization overhead.
 
     Process:
-    a. For each request, find the worker with the highest prefix match
+    a. For each request, find the healthy candidate with the highest prefix match
     b. If match rate > cache_threshold:
     Route to the worker with highest match (likely has relevant data cached)
     c. If match rate ≤ cache_threshold:
-    Route to the worker with smallest tree size (most available cache capacity)
+    Route to the least-loaded candidate
     d. Background maintenance:
     Periodically evict least recently used leaf nodes to prevent memory overflow
 
@@ -40,7 +40,7 @@
     ------------------------
     1. cache_threshold: (float, 0.0 to 1.0)
     Minimum prefix match ratio to use highest-match routing.
-    Below this threshold, routes to worker with most available cache space.
+    At or below this threshold, routes to the least-loaded candidate.
 
     2. balance_abs_threshold: (integer)
     Absolute difference threshold for load imbalance detection.
@@ -55,12 +55,16 @@
     Interval between LRU eviction cycles for the approximate trees.
 
     5. max_tree_size: (integer)
-    Maximum nodes per tree. When exceeded, LRU leaf nodes are evicted
-    during the next eviction cycle.
+    Maximum characters each worker may hold in a tree. Above it, that worker's
+    LRU leaves are evicted during the next eviction cycle.
 
     With --kv-events, a request the router can tokenize goes to the worker whose
     device cache, as its KV events show, holds the largest share of its tokens,
-    if that share is above cache_threshold. The tree places all other requests:
+    if that share is above cache_threshold. A worker's share also counts the
+    tokens its engine will copy in from the device pools of its share group
+    (ATOM's umbp_pool), at --kv-share-weight each, and with --kv-storage-weight
+    above 0, those it will load from the Mooncake Store it reads, at that weight
+    each. The tree places all other requests:
     those at or below the threshold, those with media, those under imbalanced
     load, and those whose candidates have no indexed events.
 */
@@ -74,33 +78,28 @@ use rand::Rng;
 use tracing::debug;
 
 use super::{
-    get_healthy_worker_indices, normalize_model_key, tree::Tree, utils::PeriodicTask,
+    get_healthy_worker_indices, normalize_model_key,
+    tiers::KvTiers,
+    tree::{Candidates, Tree},
+    utils::PeriodicTask,
     CacheAwareConfig, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
 };
 use crate::{
     core::{Worker, WorkerType},
-    kv_index::PrefixMatchProvider,
+    kv_tiers::effective_cached,
 };
-
-/// Prefill and decode workers hold entirely different cache state for the same
-/// model: P owns the prompt prefix, D owns the generated suffix. Sharing one
-/// radix tree between them makes a P hit look like a D hit and routes on
-/// fiction, so each pool gets its own tree. Mirrors SGLang Model Gateway.
-fn pool_tag(worker_type: &WorkerType) -> &'static str {
-    match worker_type {
-        WorkerType::Regular => "regular",
-        WorkerType::Prefill { .. } => "prefill",
-        WorkerType::Decode => "decode",
-    }
-}
 
 fn make_tree_key(pool: &str, model: &str) -> String {
     format!("{}::{}", pool, model)
 }
 
+/// Prefill and decode workers hold entirely different cache state for the same
+/// model: P owns the prompt prefix, D owns the generated suffix. Sharing one
+/// radix tree between them makes a P hit look like a D hit and routes on
+/// fiction, so each pool gets its own tree. Mirrors SGLang Model Gateway.
 fn tree_key_for_worker(worker: &dyn Worker) -> String {
     make_tree_key(
-        pool_tag(worker.worker_type()),
+        worker.worker_type().as_str(),
         normalize_model_key(worker.model_id()),
     )
 }
@@ -117,8 +116,24 @@ pub struct CacheAwarePolicy {
     /// Tree keys already reported as missing, so the request-path warning
     /// fires once per key instead of once per request.
     missing_tree_warned: Arc<DashSet<String>>,
-    kv_events: OnceLock<Arc<dyn PrefixMatchProvider>>,
+    kv_tiers: OnceLock<KvTiers>,
     _eviction_task: Option<PeriodicTask>,
+}
+
+/// The URLs of the healthy candidates, which a tree match may credit.
+struct HealthyUrls<'a> {
+    workers: &'a [Arc<dyn Worker>],
+    healthy_indices: &'a [usize],
+}
+
+impl Candidates for HealthyUrls<'_> {
+    fn count(&self) -> usize {
+        self.healthy_indices.len()
+    }
+
+    fn name(&self, index: usize) -> &str {
+        self.workers[self.healthy_indices[index]].url()
+    }
 }
 
 /// The least loaded of `healthy_indices`, ties broken at random so that equally loaded
@@ -175,14 +190,16 @@ impl CacheAwarePolicy {
             config,
             trees,
             missing_tree_warned: Arc::new(DashSet::new()),
-            kv_events: OnceLock::new(),
+            kv_tiers: OnceLock::new(),
             _eviction_task: eviction_task,
         }
     }
 
-    /// Places requests the router can tokenize by the KV event index from now on.
-    pub(crate) fn set_kv_events(&self, provider: Arc<dyn PrefixMatchProvider>) {
-        let _ = self.kv_events.set(provider);
+    /// What the KV tiers below a worker's device cache count for here: the weights of the
+    /// tiers the policy was handed, None before it has any.
+    #[cfg(test)]
+    pub(crate) fn tier_weights(&self) -> Option<super::TierWeights> {
+        self.kv_tiers.get().map(|tiers| *tiers.weights())
     }
 
     /// Initialize the tree with worker URLs (used only during initial setup)
@@ -225,10 +242,7 @@ impl CacheAwarePolicy {
         // This URL-only API has no WorkerType, so it seeds the regular pool.
         // It must still use the namespaced key: a raw model_id would build a
         // tree that select_worker never looks up, silently disabling affinity.
-        let tree_key = make_tree_key(
-            pool_tag(&WorkerType::Regular),
-            normalize_model_key(model_id),
-        );
+        let tree_key = make_tree_key(WorkerType::Regular.as_str(), normalize_model_key(model_id));
         let tree = self
             .trees
             .entry(tree_key)
@@ -317,11 +331,14 @@ impl CacheAwarePolicy {
         Some(min_load_idx)
     }
 
-    /// The tree's affinity branch, with the match rate of the KV event index: the share of
-    /// the request's tokens a worker's device cache holds, the highest first, then the
-    /// lower load. None leaves the request to the tree: it has no tokens or has media, or no
-    /// candidate holds more of them than `cache_threshold`.
-    fn select_by_kv_events(
+    /// The tree's affinity branch, with the match rate of the KV tiers: the share of the
+    /// request's tokens a worker's device cache holds, each token its engine will then copy
+    /// in from its share group counted at `--kv-share-weight`, and each it will load from
+    /// its store at `--kv-storage-weight`, the weights of its `KvTiers`; the highest first,
+    /// then the lower load. `kv_shared` where the worker counts copies. None leaves the
+    /// request to the tree: it has no tokens or has media, or no candidate's match rate is
+    /// above `cache_threshold`.
+    async fn select_by_kv_events(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
@@ -331,16 +348,30 @@ impl CacheAwarePolicy {
         let tokens = info
             .tokens
             .filter(|tokens| !tokens.is_empty() && !info.carries_media)?;
-        let hits = self.kv_events.get()?.match_workers(tokens, workers);
-        let (idx, cached) = healthy_indices
+        let tiers = self.kv_tiers.get()?;
+        let weights = tiers.weights();
+        let hits = tiers.tiered_hits(tokens, workers).await;
+        let cached = |idx: usize| Some(effective_cached(&hits[idx]?, weights));
+        let score = healthy_indices
             .iter()
-            .filter_map(|&idx| Some((idx, hits[idx]?)))
-            .max_by_key(|&(idx, cached)| (cached, std::cmp::Reverse(workers[idx].load())))?;
-        let match_rate = f64::from(cached) / tokens.len() as f64;
+            .filter_map(|&idx| cached(idx))
+            .max_by(f64::total_cmp)?;
+        let match_rate = score / tokens.len() as f64;
         // Below it, the tree, which learns every placement, may know where the prompt went.
+        // A prompt no worker has cached ends here, before the candidates are collected.
         if match_rate <= f64::from(self.config.cache_threshold) {
             return None;
         }
+        // The workers that would have the most of the prompt cached share its requests by
+        // load, and at equal load at random: the ranks of one share group score alike at a
+        // share weight of 1, and a maximum over the workers hands every tie to the last.
+        let best: Vec<usize> = healthy_indices
+            .iter()
+            .copied()
+            .filter(|&idx| cached(idx).is_some_and(|cached| cached.total_cmp(&score).is_eq()))
+            .collect();
+        let idx = least_loaded(workers, &best)?;
+        let hit = hits[idx]?;
         // The tree keeps learning, for requests without tokens.
         let tree = self.trees.get(model_id).map(|entry| entry.value().clone());
         if let (Some(text), Some(tree)) = (info.request_text, tree) {
@@ -348,22 +379,33 @@ impl CacheAwarePolicy {
         }
         self.routed(info, workers[idx].as_ref());
         workers[idx].increment_processed();
+        let estimate = hit
+            .cached()
+            .map(|cached| f64::from(cached) / tokens.len() as f64);
+        let branch = if hit.shared > 0 {
+            "kv_shared"
+        } else {
+            "kv_affinity"
+        };
         let decision = RouteDecision {
             match_ratio: Some(match_rate),
-            estimated_hit_ratio: Some(match_rate),
-            ..RouteDecision::branch("kv_affinity")
+            estimated_hit_ratio: estimate,
+            ..RouteDecision::branch(branch)
         };
         Some((Some(idx), decision))
     }
 
     /// Where the tree learns a request's text, the KV event index predicts its tokens, but
-    /// not those of a request with media, whose blocks an engine keys by the media.
+    /// not those of a request with media, whose blocks an engine keys by the media (ATOM
+    /// every block, by the media and the text up to the last, DeepSeek-V4.1 also by the
+    /// prompt's length, which the routing text's front digest does not see; vLLM and
+    /// SGLang the blocks from the media on).
     fn routed(&self, info: &SelectWorkerInfo<'_>, worker: &dyn Worker) {
         let tokens = info
             .tokens
             .filter(|tokens| !tokens.is_empty() && !info.carries_media);
-        if let (Some(provider), Some(tokens)) = (self.kv_events.get(), tokens) {
-            provider.on_routed(tokens, worker);
+        if let (Some(tiers), Some(tokens)) = (self.kv_tiers.get(), tokens) {
+            tiers.on_routed(tokens, worker);
         }
     }
 }
@@ -414,8 +456,8 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             return (selected, RouteDecision::branch("imbalanced"));
         }
 
-        if let Some(selected) = self.select_by_kv_events(workers, info, &healthy_indices, &model_id)
-        {
+        let by_kv_events = self.select_by_kv_events(workers, info, &healthy_indices, &model_id);
+        if let Some(selected) = by_kv_events.await {
             return selected;
         }
 
@@ -427,60 +469,42 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         let tree = self.trees.get(&model_id).map(|entry| entry.value().clone());
 
         if let Some(tree) = tree {
-            // Now we work with the tree without holding the HashMap lock
-            // Use prefix_match_with_counts to avoid redundant chars().count() calls
-            let result = tree.prefix_match_with_counts(text);
+            // Match among the healthy candidates only. Other tenants may be alive outside
+            // them (another DP rank under idx2idx, or an ext-proc subset), so they stay in
+            // the tree; removed workers leave it through `remove_worker_by_url`.
+            let candidates = HealthyUrls {
+                workers,
+                healthy_indices: &healthy_indices,
+            };
+            let result = tree.prefix_match_in(text, &candidates);
             let match_rate = if result.input_char_count == 0 {
                 0.0
             } else {
                 result.matched_char_count as f32 / result.input_char_count as f32
             };
-            let affinity = match_rate > self.config.cache_threshold;
-            let tenant_url: &str = &result.tenant;
+            let holder = result.candidate.map(|index| healthy_indices[index]);
+            let tenant_idx = holder.filter(|_| match_rate > self.config.cache_threshold);
+            let idx = tenant_idx
+                .or_else(|| least_loaded(workers, &healthy_indices))
+                .unwrap_or(healthy_indices[0]);
+
+            // Update the tree with this request (use worker URL directly, no allocation)
+            tree.insert(text, workers[idx].url());
+            self.routed(info, workers[idx].as_ref());
+
+            // Increment processed counter
+            workers[idx].increment_processed();
+
             let decision = RouteDecision {
                 match_ratio: Some(match_rate as f64),
-                ..RouteDecision::branch(if affinity { "affinity" } else { "relocate" })
+                estimated_hit_ratio: (holder == Some(idx)).then_some(match_rate as f64),
+                ..RouteDecision::branch(if tenant_idx.is_some() {
+                    "affinity"
+                } else {
+                    "relocate"
+                })
             };
-
-            // Select worker without String allocation
-            let selected_idx = if affinity {
-                // Cache hit path: find worker by URL (compare &str directly, no allocation)
-                workers
-                    .iter()
-                    .position(|w| w.url() == tenant_url)
-                    .filter(|&idx| workers[idx].is_healthy())
-            } else {
-                // Low cache match: use the least loaded worker.
-                least_loaded(workers, &healthy_indices)
-            };
-
-            if let Some(idx) = selected_idx {
-                // Update the tree with this request (use worker URL directly, no allocation)
-                tree.insert(text, workers[idx].url());
-                self.routed(info, workers[idx].as_ref());
-
-                // Increment processed counter
-                workers[idx].increment_processed();
-
-                let decision = RouteDecision {
-                    estimated_hit_ratio: (workers[idx].url() == tenant_url)
-                        .then_some(match_rate as f64),
-                    ..decision
-                };
-                return (Some(idx), decision);
-            }
-
-            // Selected worker no longer exists or unhealthy, remove stale tenant from tree
-            if affinity {
-                tree.remove_tenant(tenant_url);
-                debug!("Removed stale worker {} from cache tree", tenant_url);
-            }
-
-            // Fallback to first healthy worker
-            (
-                healthy_indices.first().copied(),
-                RouteDecision::branch("stale_tenant"),
-            )
+            (Some(idx), decision)
         } else {
             // No tree for this key: cache affinity is dead and every request is
             // placed at random, which is indistinguishable from "cache_aware is
@@ -529,7 +553,13 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
     }
 
     fn wants_tokens(&self) -> bool {
-        self.kv_events.get().is_some()
+        self.kv_tiers.get().is_some()
+    }
+
+    /// Places requests the router can tokenize by the KV tiers from now on: the KV event
+    /// index, and the stores the workers read.
+    fn set_kv_tiers(&self, tiers: &KvTiers) {
+        let _ = self.kv_tiers.set(tiers.clone());
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -545,8 +575,17 @@ impl Default for CacheAwarePolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::core::{BasicWorkerBuilder, WorkerType};
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        super::tiers::testing::{stores, Pool},
+        *,
+    };
+    use crate::{
+        core::{BasicWorkerBuilder, WorkerType},
+        kv_index::PrefixMatchProvider,
+        kv_tiers::{TierWeights, TieredHit},
+    };
 
     #[tokio::test]
     async fn seeded_prefill_pool_routes_a_repeated_prefix_to_one_worker() {
@@ -763,10 +802,11 @@ mod tests {
             select("hello, friend").await,
             (first, "relocate", (ratio(5.0, 13.0), ratio(5.0, 13.0)))
         );
+        // An unhealthy tenant's match does not count; the healthy worker is credited its own.
         workers[first].set_healthy(false);
         assert_eq!(
             select("hello world").await,
-            (1 - first, "stale_tenant", (None, None))
+            (1 - first, "relocate", (ratio(3.0, 11.0), ratio(3.0, 11.0)))
         );
         workers[first].set_healthy(true);
         for _ in 0..20 {
@@ -778,15 +818,34 @@ mod tests {
         );
     }
 
-    /// Hits of the KV event index, by worker URL.
+    /// A hit of `device` tokens on the worker's device, and in no other tier.
+    fn device_hit(device: u32) -> TieredHit {
+        TieredHit {
+            device,
+            shared: 0,
+            stored: Some(0),
+        }
+    }
+
+    /// The KV tiers of an index alone, as where no worker reads a store.
+    fn index(index: impl PrefixMatchProvider + 'static) -> KvTiers {
+        KvTiers::new(Arc::new(index), None, TierWeights::default())
+    }
+
+    /// Device hits of the KV event index, by worker URL.
     #[derive(Debug)]
     struct Hits(Vec<(&'static str, u32)>);
 
     impl PrefixMatchProvider for Hits {
-        fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        fn tiered_hits(
+            &self,
+            _tokens: &[u32],
+            workers: &[Arc<dyn Worker>],
+            _: &TierWeights,
+        ) -> Vec<Option<TieredHit>> {
             let hit = |worker: &Arc<dyn Worker>| {
                 let found = self.0.iter().find(|(url, _)| *url == worker.url());
-                found.map(|&(_, hit)| hit)
+                found.map(|&(_, hit)| device_hit(hit))
             };
             workers.iter().map(hit).collect()
         }
@@ -806,10 +865,15 @@ mod tests {
     struct Routed(parking_lot::Mutex<Vec<String>>);
 
     impl PrefixMatchProvider for Routed {
-        fn match_workers(&self, tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        fn tiered_hits(
+            &self,
+            tokens: &[u32],
+            workers: &[Arc<dyn Worker>],
+            _: &TierWeights,
+        ) -> Vec<Option<TieredHit>> {
             let routed = self.0.lock();
             let held = |worker: &Arc<dyn Worker>| routed.iter().any(|url| url == worker.url());
-            let held = |worker| held(worker).then_some(tokens.len() as u32);
+            let held = |worker| held(worker).then(|| device_hit(tokens.len() as u32));
             workers.iter().map(held).collect()
         }
 
@@ -832,7 +896,7 @@ mod tests {
         });
         policy.init_workers(&workers);
         let routed = Arc::new(Routed::default());
-        policy.set_kv_events(routed.clone());
+        policy.set_kv_tiers(&KvTiers::new(routed.clone(), None, TierWeights::default()));
         let tokens: Vec<u32> = (0..100).collect();
         let info = SelectWorkerInfo {
             request_text: Some("hello world"),
@@ -878,7 +942,7 @@ mod tests {
             });
             policy.init_workers(&workers);
             if let Some(hits) = hits {
-                policy.set_kv_events(Arc::new(Hits(hits)));
+                policy.set_kv_tiers(&index(Hits(hits)));
             }
             policy
         };
@@ -941,6 +1005,201 @@ mod tests {
             decide(&held(), &workers, &info).await,
             (2, "imbalanced", None)
         );
+    }
+
+    #[tokio::test]
+    async fn kv_candidates_equal_in_match_and_load_share_the_requests() {
+        let urls = ["http://w1:8000", "http://w2:8000", "http://w3:8000"];
+        let workers: Vec<Arc<dyn Worker>> = urls
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            cache_threshold: 0.5,
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        policy.init_workers(&workers);
+        // As the ranks of one share group at a share weight of 1: each would have as much
+        // of the prompt cached, whichever of them holds it.
+        policy.set_kv_tiers(&index(Hits(urls.map(|url| (url, 80)).to_vec())));
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            request_text: Some("hello world"),
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let mut placed = [0usize; 3];
+        for _ in 0..300 {
+            let (idx, branch, match_ratio) = decide(&policy, &workers, &info).await;
+            assert_eq!((branch, match_ratio), ("kv_affinity", Some(0.8)));
+            placed[idx] += 1;
+        }
+        // 300 draws among three leave one out with a chance of 3 * (2/3)^300.
+        assert!(placed.iter().all(|&count| count > 0), "{placed:?}");
+        // The lower load still decides before the draw.
+        workers[0].increment_load();
+        workers[2].increment_load();
+        for _ in 0..20 {
+            assert_eq!(decide(&policy, &workers, &info).await.0, 1);
+        }
+    }
+
+    const URLS: [&str; 2] = ["http://w1:8000", "http://w2:8000"];
+
+    fn two_workers() -> Vec<Arc<dyn Worker>> {
+        URLS.into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect()
+    }
+
+    /// A policy over `workers` that keeps no eviction task.
+    fn over(workers: &[Arc<dyn Worker>]) -> CacheAwarePolicy {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        policy.init_workers(workers);
+        policy
+    }
+
+    #[tokio::test]
+    async fn the_kv_match_rate_weighs_what_the_engine_loads_from_a_store() {
+        let workers = two_workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // Both workers read a store of chunks of 10 tokens and load no fewer than 40. w1's
+        // device cache holds 60 of the 100 tokens and w2's none. Of the 90 the store holds,
+        // w2's engine will load all, and w1's none: 30 more are too few.
+        for (devices, held, answers, weight, want) in [
+            // At weight 0 the store is not asked: the device caches alone.
+            ([60, 0], 9, true, 0.0, Some((0, 0.6, Some(0.6)))),
+            // A loaded token weighing 1 is worth one on the device, and 0.5 half of it.
+            ([60, 0], 9, true, 1.0, Some((1, 0.9, Some(0.9)))),
+            ([60, 0], 9, true, 0.5, Some((0, 0.6, Some(0.6)))),
+            // A store that does not answer adds nothing, and leaves no estimate.
+            ([60, 0], 9, false, 1.0, Some((0, 0.6, None))),
+            // At most cache_threshold of the prompt, the tree places it.
+            ([30, 0], 5, true, 1.0, None),
+        ] {
+            let pool = Arc::new(Pool::default());
+            pool.held.store(held, Ordering::Relaxed);
+            pool.fail.store(!answers, Ordering::Relaxed);
+            let stores = stores(pool.clone(), &URLS, 10, 40).await;
+            let weights = TierWeights {
+                stored: weight,
+                ..Default::default()
+            };
+            let policy = over(&workers);
+            let hits = Hits(URLS.into_iter().zip(devices).collect());
+            policy.set_kv_tiers(&KvTiers::new(Arc::new(hits), Some(stores), weights));
+            let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+            let got = (decision.branch == "kv_affinity").then(|| {
+                let match_rate = decision.match_ratio.unwrap();
+                (selected.unwrap(), match_rate, decision.estimated_hit_ratio)
+            });
+            assert_eq!(got, want);
+            // The store is asked once a selection, and not at all where it counts for nothing.
+            let asked = pool.asked.load(Ordering::Relaxed);
+            assert_eq!(asked, usize::from(weight > 0.0), "at weight {weight}");
+        }
+    }
+
+    /// Each worker's device hit and what its device cache will hold once its engine copies
+    /// in from its share group.
+    #[derive(Debug)]
+    struct Shared(Vec<(u32, u32)>);
+
+    impl PrefixMatchProvider for Shared {
+        fn tiered_hits(
+            &self,
+            _: &[u32],
+            _: &[Arc<dyn Worker>],
+            _: &TierWeights,
+        ) -> Vec<Option<TieredHit>> {
+            let hit = |&(device, held): &(u32, u32)| TieredHit {
+                shared: held - device,
+                ..device_hit(device)
+            };
+            self.0.iter().map(hit).map(Some).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_kv_match_rate_weighs_what_the_engine_copies_from_its_share_group() {
+        let workers = two_workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // w1's device cache holds 60 of the 100 tokens; w2's 20, and its share group 80.
+        let shared = || Shared(vec![(60, 60), (20, 80)]);
+        for (shared, weight, want) in [
+            // w2's 20 + 0.9 * 60 beats w1's 60, and its engine reports the copies cached.
+            (shared(), 0.9, Some((1, "kv_shared", 0.74, Some(0.8)))),
+            (shared(), 0.5, Some((0, "kv_affinity", 0.6, Some(0.6)))),
+            // At most cache_threshold of the prompt, the tree places it.
+            (Shared(vec![(10, 10), (0, 40)]), 0.9, None),
+        ] {
+            let weights = TierWeights {
+                shared: weight,
+                ..Default::default()
+            };
+            let policy = over(&workers);
+            policy.set_kv_tiers(&KvTiers::new(Arc::new(shared), None, weights));
+            let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+            let got = decision.branch.starts_with("kv_").then(|| {
+                let match_rate = decision.match_ratio.unwrap();
+                let estimate = decision.estimated_hit_ratio;
+                (selected.unwrap(), decision.branch, match_rate, estimate)
+            });
+            assert_eq!(got, want);
+        }
+    }
+
+    /// A worker's tiers add up in one match rate, and its store adds to what its device
+    /// cache will hold once the copies are in: of the 90 tokens the store holds, w2's
+    /// engine, with 20 on its device and 40 to copy in, loads the 30 past those, unless
+    /// it loads no fewer than 40.
+    #[tokio::test]
+    async fn the_kv_match_rate_adds_up_the_tiers_a_worker_takes_the_prompt_from() {
+        let workers = two_workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let weights = TierWeights {
+            shared: 0.9,
+            stored: 0.5,
+        };
+        for (min_load_tokens, want) in [
+            // 20 + 0.9 * 40 + 0.5 * 30 beats w1's 60, and the engine reports all 90 cached.
+            (20, (1, "kv_shared", 0.71, Some(0.9))),
+            // 20 + 0.9 * 40 does not.
+            (40, (0, "kv_affinity", 0.6, Some(0.6))),
+        ] {
+            let pool = Arc::new(Pool::default());
+            pool.held.store(9, Ordering::Relaxed);
+            // w1 reads no store.
+            let stores = stores(pool, &URLS[1..], 10, min_load_tokens).await;
+            let policy = over(&workers);
+            let shared = Shared(vec![(60, 60), (20, 60)]);
+            policy.set_kv_tiers(&KvTiers::new(Arc::new(shared), Some(stores), weights));
+            let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+            let (match_rate, estimate) = (decision.match_ratio, decision.estimated_hit_ratio);
+            let got = (
+                selected.unwrap(),
+                decision.branch,
+                match_rate.unwrap(),
+                estimate,
+            );
+            assert_eq!(got, want, "loading no fewer than {min_load_tokens}");
+        }
     }
 
     #[tokio::test]

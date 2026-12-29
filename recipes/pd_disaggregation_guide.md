@@ -60,6 +60,19 @@ the reserve until its load lands and it runs. D must have PP=1, DCP=1, PCP=1,
 SP=1 and a single paged KV pool. Metrics are listed under `atom:pd_admission_*`
 in the [metrics guide](../docs/metrics_guide.md#scheduler).
 
+## Producer state transfer slots
+
+A producer of a KDA/GDN model (Kimi-K3, Qwen3-Next) holds a
+finished request's state slots until the decode takes its KV, which can fill
+P's state pool and block new prefills when D is full. Set the key in a MoRIIO
+producer's top-level `--kv-transfer-config`:
+
+| Option | Meaning |
+| --- | --- |
+| `state_transfer_slots` | State slots per rank kept past the live ones. A finished request's state moves to one and its live slots return to admission. Each costs one state slot's bytes from the KV budget. Only a MoRIIO producer of a KDA/GDN model, as the only connector, uses them; set anywhere else, the key sizes nothing and logs a warning. A non-negative integer; default `0`. |
+
+See the [scheduling guide](../docs/scheduling_kv_cache_guide.md#pd-producer-state-transfer-slots).
+
 ## Prerequisites
 
 - Two nodes with AMD MI300X GPUs (8 GPUs each for TP=8)
@@ -125,9 +138,17 @@ GPU memory and does not need this setting.
   `ib_hca_count - 1`, skipping missing devices and duplicates.
 - `ib_hca_count` defaults to `8` and must be positive when automatic alternate
   HCA selection is enabled. It is an index range to scan, not a guarantee that
-  eight HCAs will be selected. Automatic selection checks `rdmaN`, then
-  `ionic_N`, for each physical GPU/HCA index; GPU masking is resolved through
-  `HIP_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES`.
+  eight HCAs will be selected. The scan checks `rdmaN`, then `ionic_N`, for
+  each index. Other names, such as `mlx5_N`, are not scanned, so on those nodes
+  alternate-HCA mode adds nothing to the GPU-local HCA.
+- The GPU-local HCA is the ACTIVE HCA sharing the GPU's PCIe switch in sysfs,
+  found from the PCI address of the GPU the rank drives, so `*_VISIBLE_DEVICES`
+  masks need no mapping. It is not `rdma<GPU index>`: HIP numbers GPUs in KFD
+  order, not PCI order (HIP GPU 0 of an MI355X node can be bus `0x75`, behind
+  `rdma3`). Where the topology names no single ACTIVE HCA behind the GPU's
+  switch, or the closest one is closer to another GPU (the GPU's own HCA is
+  down or missing), startup fails and asks for `ib_device` rather than taking
+  another GPU's HCA.
 - An explicit `ib_device` in the connector config, or
   `ATOM_MOONCAKE_IB_DEVICE` in the environment, overrides automatic selection.
   Comma-separated lists are trimmed and deduplicated; the first device is used
@@ -270,24 +291,51 @@ V4-specific env vars:
 V4.1 hands each request's PAGE units (main KV + index planes) plus its whole
 STATE slot to the decode node: every layer's window ring (including the
 decoder's bounded-replay tail and the DSpark context layers), the compressor
-rings and the cursor, written straight into the consumer's slot. Only Mooncake
-is admitted (MoRI-IO is refused), and `kv_role` must be explicit on both sides.
-Prefill and decode must run the same model and spec config: a consumer
-refuses a producer whose slot size differs on first contact, before anything is
-written (DSpark widens the rings).
+rings and the cursor, written straight into the consumer's slot. Mooncake and
+standalone MoRIIO over the scale-up fabric (`"moriio_backend": "fabric"`, equal
+TP on prefill and decode, and `"moriio_mode": "write"` on the consumer; RDMA
+MoRIIO and `multi` with MoRIIO are refused) are admitted, and `kv_role` must be
+explicit on both sides. Prefill and decode must run the same model and spec
+config (DSpark widens the rings): on Mooncake, the consumer validates the
+peer's PAGE/SLOT layout on first contact; on MoRIIO fabric write mode, the
+producer (`MoRIIOFabricConnector._execute_handshake`) validates the peer's
+descriptor, vPOD, and PAGE/SLOT layout on first contact and caches an
+incompatible or RDMA peer for `ATOM_MORIIO_HANDSHAKE_TIMEOUT_S` (default 300 s)
+so consecutive requests refuse without re-handshaking before anything is
+written, while a peer restarted with a fixed config on the same host:port can
+recover once the window expires. An RDMA producer facing a fabric consumer
+still handshakes, fails the write with a `ValueError` on missing RDMA
+descriptors, forgets the peer, and retries on subsequent requests.
 
-A Mooncake consumer asks the producer to write only after its own device has
-finished everything already launched (all models): with deferred output the
-step after a request's last one is still running and writes the slot and
-blocks it just freed, and an RDMA into them is ordered against no stream.
-Measured on DeepSeek-V4-Flash 1P1D (gsm8k, each received slot compared with
-what the producer sent): 33 of 1231 transfers arrived partly overwritten
-without the wait, 0 of 1225 with it. The wait runs off the engine loop; one
-device synchronize covers every write request queued before it, so a burst of
-new requests adds about one decode step to TTFT.
+Both Mooncake and MoRIIO fabric consumers ask the producer to write only after
+their own device has finished everything already launched (all models): with
+deferred output the step after a request's last one is still running and writes
+the slot and blocks it just freed, and an RDMA or fabric copy into them is
+ordered against no stream. Measured on DeepSeek-V4-Flash 1P1D over Mooncake
+(gsm8k, each received slot compared with what the producer sent): 33 of 1231
+transfers arrived partly overwritten without the wait, 0 of 1225 with it.
+Mooncake polls per-request stream events off the engine loop
+(`_record_write_fence` / `_post_queued_write_requests`); MoRIIO fabric records
+one event per step on the runner's stream in `start_load_kv`
+(`record_stream_fence` / `MoRIIOFabricConnector._start_gated_recvs`, leaving
+RDMA MoRIIO consumers unchanged) and dispatches each queued batch of `WRITE_REQ`
+messages once it completes.
 
-Validated 1P1D: each side one TP2 instance on MI355X, DeepSeek-V4.1-Flash-1017,
-bf16 KV, fp4 index, decoder and encoder SWA bounded replay on, DSpark 5.
+Validated 1P1D setups:
+- **Mooncake (RDMA):** each side one TP2 instance on MI355X,
+  DeepSeek-V4.1-Flash-1017, bf16 KV, fp4 index, decoder and encoder SWA bounded
+  replay on, DSpark 5.
+- **MoRIIO fabric (UALoE):** two MI455X nodes, each side one DEP4 instance
+  (TP1 DP4 EP4, `-tp 4 --enable-dp-attention --enable-expert-parallel`),
+  DeepSeek-V4.1-Flash, fp4 KV, fp4 index, CUDA graphs (`--level 0` with
+  `--cudagraph-capture-sizes`), `ATOM_MORI_V2=1`, DSpark 5 (`--method dspark
+  --num-speculative-tokens 5`), `ATOM_ENGRAM_UVA=0` (uses host Engram gather to
+  skip memfd page-locking during accuracy validation; not required by MoRIIO
+  fabric), decoder and encoder SWA bounded replay on, GSM8K 3-shot 0.9227
+  strict / 0.9227 flexible (± 0.0074). Producer uses
+  `{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "handshake_port": 7301}`
+  and consumer uses
+  `{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "moriio_mode": "write", "handshake_port": 7301}`.
 
 ### Step 1: Start Producer (prefill node)
 
@@ -361,9 +409,9 @@ that otherwise dominate prefill.
 ### Mechanism
 
 `ATOM_NUMA_BIND` runs at the top of `AsyncIOProc.__init__` — before any large
-allocation or native (mooncake) thread spawn — calling `sched_setaffinity` +
-libnuma `numa_set_preferred`. Child threads inherit the mask and Linux
-first-touch lands memory on the local node. See `atom/utils/numa_utils.py` and
+allocation or native (mooncake) thread spawn — calling `sched_setaffinity` on
+every thread of the worker + libnuma `numa_set_preferred`. Later threads
+inherit the mask and Linux first-touch lands memory on the local node. See `atom/utils/numa_utils.py` and
 `atom/model_engine/async_proc.py`. This replaces hand-rolled `taskset` / the old
 NUMA-blind `ATOM_CPU_AFFINITY` linear slice.
 
@@ -371,23 +419,29 @@ NUMA-blind `ATOM_CPU_AFFINITY` linear slice.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ATOM_NUMA_BIND` | `0` (off) | Master switch; `=1` enables binding |
-| `ATOM_NUMA_NODE` | empty (auto) | Explicit node id(s); empty = auto-detect (amdsmi → sysfs) |
-| `ATOM_AUTO_NUMA_BIND` | `1` | Auto-detect toggle (rarely changed) |
-| `ATOM_CRASH_ON_NUMA_BIND_FAILURE` | `0` | Raise instead of warn on bind failure |
+| `ATOM_NUMA_BIND` | `1` (on) | Master switch; `=0` disables binding |
+| `ATOM_NUMA_NODE` | empty (auto) | Explicit node id(s) by local GPU index; empty = the node of the GPU's PCI address (sysfs) |
+
+A failed bind warns and leaves the worker unbound.
 
 ### Check the topology first
 
 ```bash
-# GPU -> NUMA node (amdsmi if present, else sysfs)
-for d in /sys/class/drm/card*/device; do
-  [ -e "$d/numa_node" ] && echo "$(basename $(realpath $d)) node=$(cat $d/numa_node)"
-done | sort
+# HIP GPU index (under this shell's HIP_VISIBLE_DEVICES) -> PCI address -> NUMA node
+python -c "
+from atom.utils.numa_utils import pci_numa_node
+from atom.utils.pci_topology import gpu_pci_bdf
+import torch
+for i in range(torch.cuda.device_count()):
+    print(i, gpu_pci_bdf(i), 'node', pci_numa_node(gpu_pci_bdf(i)))"
 # cpus per node
 for n in /sys/devices/system/node/node*/cpulist; do echo "$n: $(cat $n)"; done
 ```
 
-Example (2-socket, 8-GPU box): physical GPU 0–3 → node 0, 4–7 → node 1.
+HIP numbers GPUs in KFD order, not in PCI order (`rocm-smi`, `/sys/class/drm`),
+so read the node by HIP index as above, not from a PCI-sorted card list.
+Example (an 8-GPU MI355X box): HIP 0–3 are buses 0x75, 0x05, 0x65, 0x15, all on
+node 0; HIP 4–7 are 0xF5, 0x85, 0xE5, 0x95, all on node 1.
 
 ### Per-process configuration
 
@@ -494,18 +548,16 @@ atomesh launch \
 
 ### Indexing rule (important under HIP_VISIBLE_DEVICES masking)
 
-- **auto** (no `ATOM_NUMA_NODE`): resolves through `_physical_index()`, mapping
-  the process-local rank back to the real physical GPU via `HIP_VISIBLE_DEVICES`
-  before querying its node. Masking is handled correctly — **prefer auto when
-  amdsmi is available; it is portable and zero-config.**
-- **explicit** `ATOM_NUMA_NODE`: does **not** go through `_physical_index`; it is
-  indexed by **process-local rank** (`0..tp-1`). Write the node(s) of the GPUs
-  visible to *this* process, in local-rank order. A single value applies to all
+- **auto** (no `ATOM_NUMA_NODE`): the node sysfs gives the PCI address HIP
+  itself reports for the worker's device (`atom.utils.pci_topology.gpu_pci_bdf`
+  -> `/sys/bus/pci/devices/<BDF>/numa_node`). No ordinal is translated, so any
+  `HIP_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES` mask is handled. **Prefer
+  auto: it is portable and zero-config.** A GPU sysfs reports no node for
+  (`-1`) is left unbound.
+- **explicit** `ATOM_NUMA_NODE`: indexed by the **process-local GPU index**
+  (`0..tp-1`, HIP's numbering under the masks). Write the node(s) of the GPUs
+  visible to *this* process, in that order. A single value applies to all
   ranks — convenient when a process's GPUs are all on one node.
-
-> If amdsmi is not installed, auto falls back to a sysfs scan (works when ROCm
-> enumerates GPUs in PCI-BDF order). When the node layout is fixed and known,
-> explicit `ATOM_NUMA_NODE` is the most deterministic choice.
 
 ### Verify
 

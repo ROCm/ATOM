@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """ATOM diffusion server.
 
@@ -120,6 +121,10 @@ def config_from_args(args: argparse.Namespace) -> DiffusionConfig:
         output_dir=args.output_dir,
         seed=args.seed,
         warmup=args.warmup,
+        log_level=args.log_level,
+        # frozen when each model is constructed: one backend for every rank,
+        # or a replica split across two kernels is silently inconsistent
+        attention_backend=args.attn_backend or None,
     )
 
 
@@ -135,20 +140,17 @@ def build_app(engine: DiffusionEngine):
 
 
 def apply_atom_log_level(log_level: str | None) -> str:
-    """Give the atom loggers of this process and of its workers one level.
+    """Give the atom loggers of this process one level.
 
     basicConfig() only sets the root logger's level, and atom.* records never
     consult it: they are filtered by the atom logger's own level, then printed
-    by the root handler main() installs. The workers configure their atom
-    logger from ATOM_LOG_LEVEL when they import atom.utils after spawn, so an
-    explicit --log-level is exported there; this process imported atom.utils
-    before parsing argv, so its atom logger is set directly. Without
-    --log-level, ATOM_LOG_LEVEL (or INFO) stays in charge. Returns the
+    by the root handler main() installs. This process imported atom.utils
+    before parsing argv, so its atom logger is set directly; the workers get
+    an explicit --log-level through their config (``DiffusionConfig.log_level``).
+    Without --log-level, ATOM_LOG_LEVEL (or INFO) stays in charge. Returns the
     canonical name of the level applied.
     """
-    if log_level is not None:
-        os.environ["ATOM_LOG_LEVEL"] = log_level
-    return set_atom_log_level(envs.ATOM_LOG_LEVEL)
+    return set_atom_log_level(envs.ATOM_LOG_LEVEL if log_level is None else log_level)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -158,14 +160,6 @@ def main(argv: list[str] | None = None) -> int:
         level=log_level,
         format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
     )
-
-    if args.attn_backend:
-        from atom.diffusion.attention import ATTENTION_BACKEND_ENV
-
-        # Set before the workers are spawned so they inherit it: the backend is
-        # frozen when each model is constructed, and a replica split across two
-        # kernels would be silently inconsistent.
-        os.environ[ATTENTION_BACKEND_ENV] = args.attn_backend
 
     engine = DiffusionEngine(config_from_args(args))
     logger.info("loading %s on %d GPU(s) ...", args.model, args.num_gpus)

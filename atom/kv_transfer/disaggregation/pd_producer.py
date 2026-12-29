@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 from atom.kv_transfer.disaggregation.factory import (
     _DEFAULT_BACKEND,
@@ -14,10 +14,8 @@ from atom.kv_transfer.disaggregation.factory import (
     KVConnectorFactory,
 )
 from atom.kv_transfer.disaggregation.types import DEFAULT_SHARDED_STAGING_WORKERS
+from atom.utils import envs
 
-# Connectors that push KV across the P/D boundary. Offload backends are not
-# producers even when ``kv_role`` is omitted (they default to ``offload``).
-_PD_TRANSFER_CONNECTORS = frozenset({"mooncake", "moriio"})
 # Only Mooncake consumes staging callbacks / pool slots (DSA index and MLA).
 _MOONCAKE_CONNECTORS = frozenset({"mooncake"})
 # KV staging: one slot of this size per send worker, the pool capped in bytes
@@ -111,8 +109,36 @@ def disaggregated_kv_role(config) -> str | None:
     return None
 
 
+class PDRoles(NamedTuple):
+    """The roles this config's P/D transports put the engine in (`pd_roles`)."""
+
+    #: A P/D transport leaf on ``kv_producer`` (the default role): a prefill
+    #: server.
+    producer: bool
+    #: A P/D transport leaf on any other role, ``kv_both`` included, as the
+    #: transports build themselves (``is_consumer = not is_producer``): a
+    #: decode instance.
+    consumer: bool
+
+
+def pd_roles(config) -> PDRoles:
+    """The P/D roles of `config`: its P/D transport leaves (`multi` expanded,
+    by canonical connector name) and their ``kv_role``. An offload tier's
+    ``kv_producer`` / ``kv_consumer`` is not a P/D role."""
+    producer = consumer = False
+    for name, leaf in KVConnectorFactory.leaf_connectors(config) or ():
+        if name not in PD_TRANSFER_BACKENDS:
+            continue
+        if leaf.kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer":
+            producer = True
+        else:
+            consumer = True
+    return PDRoles(producer, consumer)
+
+
 def pd_producer_configured(config) -> bool:
-    return bool(_producer_connectors(config, _PD_TRANSFER_CONNECTORS))
+    """Whether any configured transport makes this a prefill-only producer."""
+    return pd_roles(config).producer
 
 
 def mooncake_pd_producer_configured(config) -> bool:
@@ -122,6 +148,14 @@ def mooncake_pd_producer_configured(config) -> bool:
 def mooncake_producer_connectors(config) -> tuple[dict, ...]:
     """Configured ``kv_producer`` entries of the Mooncake connector."""
     return _producer_connectors(config, _MOONCAKE_CONNECTORS)
+
+
+def producer_chunked_transfer(connector: dict) -> bool:
+    """Whether a ``kv_producer`` entry runs chunked transfer: configured, or
+    turned on by ATOM_PD_EARLY_HANDOFF."""
+    return bool(
+        connector.get("enable_chunked_transfer", False) or envs.ATOM_PD_EARLY_HANDOFF
+    )
 
 
 def index_staging_pool_size(config) -> int:

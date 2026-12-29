@@ -14,12 +14,14 @@ import logging
 import random
 import threading
 import time
-from asyncio import AbstractEventLoop, Event
+from asyncio import AbstractEventLoop, Event, TimerHandle, get_running_loop
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 from atom.model_engine.sequence import new_token_ids
+
+from .protocol import raise_for_server_abort
 
 logger = logging.getLogger("atom")
 
@@ -44,6 +46,11 @@ _LATEST_WINS = ("finish_reason", "kv_transfer_params", "num_cached_tokens")
 # it carries no marker any dialect or tool-call format intercepts, so it reaches
 # the client whatever the model is.
 SYNTHETIC_TOKEN_TEXT = "synthetic "
+
+# A coalescing collector (`stream_interval` > 0) publishes what it holds once no
+# chunk has arrived for this long. Steady decode delivers a chunk every few tens
+# of milliseconds, so it only fires when a stream goes quiet.
+IDLE_FLUSH_SECONDS = 0.1
 
 # One audit per thousand reuses, which is what the shipped 1.7x was measured at.
 DEFAULT_AUDIT_EVERY = 1000
@@ -362,6 +369,16 @@ def enable_delta_reuse(
     return _DELTA_REUSE.enabled
 
 
+def call_soon_unless_closed(loop: AbstractEventLoop, callback, *args) -> None:
+    """`loop.call_soon_threadsafe(callback, *args)`, dropped once `loop` has closed: a
+    stopped gRPC server's loop, whose aborted seqs' last outputs no one reads."""
+    try:
+        loop.call_soon_threadsafe(callback, *args)
+    except RuntimeError:
+        if not loop.is_closed():
+            raise
+
+
 def merge_chunk(into: dict, new: dict) -> None:
     """Fold ``new`` into the chunk already waiting. ``into`` is modified.
 
@@ -392,19 +409,38 @@ class StreamOutputCollector:
     and socket writing. Detokenizer state is advanced only by ``get()``, on the
     event loop; the engine output threads never decode collector-bound chunks.
 
-    There is no timer or minimum batch size: get() can consume any pending
-    delta immediately. Merging covers only unread chunks, but decoding runs
-    synchronously on the event loop, so this is not a delivery-latency bound.
-    Large backlogs can delay other consumers while their text is decoded.
+    By default every delta is published as it arrives and get() consumes it
+    immediately. ``stream_interval`` > 0 coalesces: a tag's first token, a chunk
+    without tokens (the role announcement and the like) and its final chunk are
+    still published at once, but in between a delta is held back until it has
+    buffered ``stream_interval`` token ids. A held delta is not left to wait for
+    the next token: once no chunk has arrived for ``idle_flush_s`` seconds the
+    collector publishes everything it holds, so a stream that goes quiet
+    (a short answer, a stalled engine) is never kept from the client. The timer
+    needs a running event loop and is skipped without one. Merging covers only
+    unread chunks, but decoding runs synchronously on the event loop, so this
+    is not a delivery-latency bound. Large backlogs can delay other consumers
+    while their text is decoded.
 
     ``tag`` is the fan-out sibling index (``SamplingParams.n>1``) or ``None`` for
     a plain single-sequence stream. Chunks merge per tag, so siblings never mix.
     """
 
-    def __init__(self, request_id: str = "") -> None:
+    def __init__(
+        self,
+        request_id: str = "",
+        *,
+        stream_interval: int = 0,
+        idle_flush_s: float = IDLE_FLUSH_SECONDS,
+    ) -> None:
         self.request_id = request_id
+        self._interval = stream_interval
+        self._idle_flush_s = idle_flush_s
         self._pending: dict[Any, dict] = {}
         self._ready = Event()
+        self._unpublished = {}
+        self._started = set()
+        self._idle_timer: TimerHandle | None = None
 
     def put_nowait(self, payload: dict | tuple[int, dict]) -> None:
         """Accept one prepared chunk. Called on the event loop, never off it."""
@@ -412,17 +448,54 @@ class StreamOutputCollector:
             tag, chunk = payload
         else:
             tag, chunk = None, payload
-        waiting = self._pending.get(tag)
-        if waiting is None:
-            # A merge extends this list, so it has to be ours. The scheduler
-            # already copies per step, but that is too far away to rely on.
-            chunk["token_ids"] = list(chunk.get("token_ids") or ())
+        buffered = self._unpublished.get(tag)
+        if buffered is None:
+            buffered = dict(chunk)
+            buffered["token_ids"] = list(chunk.get("token_ids") or ())
             if chunk.get("logprobs") is not None:
-                chunk["logprobs"] = list(chunk["logprobs"])
-            self._pending[tag] = chunk
+                buffered["logprobs"] = list(chunk["logprobs"])
+            self._unpublished[tag] = buffered
         else:
-            merge_chunk(waiting, chunk)
+            merge_chunk(buffered, chunk)
+        if (
+            self._interval > 0
+            and chunk.get("token_ids")
+            and not buffered.get("finished")
+            and tag in self._started
+            and len(buffered["token_ids"]) < self._interval
+        ):
+            self._arm_idle_flush()
+            return
+        self._publish(tag)
+
+    def _publish(self, tag: Any) -> None:
+        """Hand the delta held for ``tag`` to the consumer."""
+        buffered = self._unpublished.pop(tag)
+        if buffered["token_ids"]:
+            self._started.add(tag)
+        if tag in self._pending:
+            merge_chunk(self._pending[tag], buffered)
+        else:
+            self._pending[tag] = buffered
         self._ready.set()
+        if not self._unpublished and self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _arm_idle_flush(self) -> None:
+        """(Re)start the quiet-stream timer; every held chunk pushes it back."""
+        try:
+            loop = get_running_loop()
+        except RuntimeError:
+            return
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+        self._idle_timer = loop.call_later(self._idle_flush_s, self._flush_idle)
+
+    def _flush_idle(self) -> None:
+        self._idle_timer = None
+        for tag in list(self._unpublished):
+            self._publish(tag)
 
     async def get(self) -> dict | tuple[int, dict]:
         """Await the next chunk, carrying whatever merged into it."""
@@ -432,6 +505,10 @@ class StreamOutputCollector:
         del self._pending[tag]
         if not self._pending:
             self._ready.clear()
+        # For every stream alike: its generator tells the client in its own
+        # API's words (`ServerAborted`).
+        if chunk.get("finish_reason") is not None:
+            raise_for_server_abort(chunk["finish_reason"])
         state = chunk.pop("_detokenizer", None)
         if state is not None:
             try:
@@ -635,7 +712,7 @@ class StreamBatchDispatcher:
             by_loop.setdefault(item.loop, []).append(item)
 
         for loop, items in by_loop.items():
-            loop.call_soon_threadsafe(self._deliver, items)
+            call_soon_unless_closed(loop, self._deliver, items)
 
     def _deliver(self, items: list[_BufferedChunk]) -> None:
         """Run on the target event loop and hand a whole step to its collectors.

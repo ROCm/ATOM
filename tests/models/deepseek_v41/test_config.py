@@ -1,4 +1,11 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""V4.1's HF config, quantization formats, attention topology and parallel
+shards. The quantization parsers that resolve AITER quant types are checked in
+tests/compile_only/models/deepseek_v41/test_config.py (the published block's
+group32 spec) and tests/gpu/models/deepseek_v41/test_config.py."""
+
 import json
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
@@ -10,12 +17,11 @@ from atom.models.deepseek_v41.config import (
     AttentionMode,
     build_attention_topology,
     normalize_hf_config,
-    validate_native_quantization,
+    quantization_format,
 )
-from atom.quant_spec import get_quant_parser
 from atom.utils.selector import Family, attn_family, get_attn_backend_cls
 
-from .reference import FIXTURES
+from .reference import FIXTURES, FP4PTPC_QUANTIZATION, fp4ptpc_config
 
 
 @pytest.fixture
@@ -47,49 +53,48 @@ def test_hf_config_preserves_text_vision_quantization_and_root_tokens(raw_config
     config.validate_parallelism(8, 8)
 
 
-def test_the_published_quantization_block_is_accepted(raw_config):
-    validate_native_quantization(raw_config["quantization_config"])
+def test_the_published_quantization_blocks_are_accepted(raw_config):
+    assert quantization_format(raw_config["quantization_config"]) == "native"
+    assert quantization_format(FP4PTPC_QUANTIZATION) == "fp4ptpc"
 
 
-def test_the_published_block_parses_to_the_group32_spec(raw_config):
-    """The parser resolves AITER quant types, so it needs the runtime."""
-    pytest.importorskip("aiter", reason="the FP8 parser resolves AITER quant types")
-    parsed = get_quant_parser("fp8").parse(raw_config["quantization_config"])
-    assert parsed.global_spec.quant_type.name == "per_1x32"
-    assert parsed.global_spec.weight_block_size == (32, 32)
-    for shape, expected in [
-        ([1, 32], "per_1x32"),
-        ([1, 128], "per_1x128"),
-        ([128, 128], "per_1x128"),
-    ]:
-        cfg = {**raw_config["quantization_config"], "weight_block_size": shape}
-        assert (
-            get_quant_parser("fp8").parse(cfg).global_spec.quant_type.name == expected
-        )
-
-
+@pytest.mark.parametrize("fmt", ["native", "fp4ptpc"])
 @pytest.mark.parametrize(
     "field,value,message",
     [
-        ("quant_method", "awq", "native FP8 checkpoint format"),
+        ("quant_method", "awq", "native FP8 checkpoint format or FP4PTPC"),
         ("weight_block_size", [128, 128], "weight_block_size must be"),
-        ("scale_fmt", "e8m0", "dense scales must be ue8m0"),
-        ("activation_scheme", "static", "dynamic per-32 FP8 activations"),
+        ("scale_fmt", "e8m0", "native scales must be ue8m0"),
+        ("activation_scheme", "static", "dynamic FP8 activations"),
         ("expert_dtype", "fp8", "routed experts must use native fp4"),
     ],
 )
 def test_every_unsupported_quantization_field_is_refused(
-    raw_config, field, value, message
+    raw_config, fmt, field, value, message
 ):
-    """Each of the five is a separate refusal, not one collapsed check.
+    """Each is a separate refusal, not one collapsed check, in both formats.
 
-    The kernels read exactly one format, so a checkpoint declaring another has
-    no slower path to fall back to -- and a refusal that named only the first
-    wrong field would send the next one back for a second round trip.
+    The kernels read exactly these formats, so a checkpoint declaring another
+    has no slower path to fall back to -- and a refusal that named only the
+    first wrong field would send the next one back for a second round trip.
     """
-    cfg = {**raw_config["quantization_config"], field: value}
+    if fmt == "fp4ptpc" and field == "weight_block_size":
+        pytest.skip("FP4PTPC declares no block size")
+    base = (
+        raw_config["quantization_config"] if fmt == "native" else FP4PTPC_QUANTIZATION
+    )
     with pytest.raises(ValueError, match=message):
-        validate_native_quantization(cfg)
+        quantization_format({**base, field: value})
+
+
+def test_fp4ptpc_reads_as_native_outside_its_converted_linears(raw_config):
+    """The rest of the model reads FP4PTPC through the native contract;
+    `fp4ptpc` alone marks the converted linears."""
+    native = normalize_hf_config(raw_config)
+    ptpc = fp4ptpc_config()
+    assert native.fp4ptpc is False and ptpc.fp4ptpc is True
+    assert native.quantization_config == raw_config["quantization_config"]
+    assert quantization_format(ptpc.quantization_config) == "native"
 
 
 def test_topology_resolves_four_physical_owners(raw_config):

@@ -3,7 +3,8 @@
 
 """Admission and memory budgets for validated staging/landing configurations.
 
-The MLA switches gate supported recipes here, not transport algorithms.
+The MLA, Kimi-K3 and MiniMax switches gate supported recipes here, not
+transport algorithms.
 Runtime plans select ownership using peer topology and declared region layouts.
 """
 
@@ -19,9 +20,11 @@ from atom.kv_transfer.disaggregation.pd_producer import (
     send_worker_count,
     staging_pool_bytes,
 )
-from atom.kv_transfer.disaggregation.transfer_plan import TOKEN_UNITS
+from atom.kv_transfer.disaggregation.transfer_plan import PAGE_UNITS, TOKEN_UNITS
 from atom.utils import envs, get_hf_text_config
 from atom.utils.selector import Family, attn_family
+
+MINIMAX_SCATTER_SEGMENTS = 4096
 
 
 def plain_mla_model(config) -> bool:
@@ -30,8 +33,10 @@ def plain_mla_model(config) -> bool:
     One latent row per token and no per-request state (``Family.MLA``), which
     is what the producer stages and a DCP consumer lands. DeepSeek-V4 carries
     a ``kv_lora_rank`` too (its V3 schema defaults one) but is its own family,
-    and the MLA hybrids register slot regions, which both paths skip, so
-    reserving for either would hold back HBM nothing uses.
+    and the MLA hybrids keep per-request state in slot regions. Neither path
+    skips a model for its slot regions, so this test alone keeps both out.
+    Kimi-K3, the one hybrid whose rows the slot path stages, has its own gate
+    (``kimi_mla_admitted``); ``mla_rows_staged`` asks both.
     """
 
     hf_config = getattr(config, "hf_config", None)
@@ -40,18 +45,26 @@ def plain_mla_model(config) -> bool:
     return attn_family(get_hf_text_config(hf_config)) == Family.MLA
 
 
+def mla_rows_staged(config) -> bool:
+    """Whether a producer with ``config`` stages MLA token rows: plain MLA on
+    the block-only path, Kimi-K3 on the slot path."""
+
+    return plain_mla_model(config) or kimi_mla_admitted(config)
+
+
 def mla_staging_reserve_bytes(config) -> int:
     """HBM to hold back from the KV budget for Mooncake MLA staging pools.
 
     An upper bound of what ``MooncakeConnector`` allocates after the KV cache
-    is sized: every Mooncake producer entry on a plain MLA model without
-    producer DCP gets ``staging_pool_bytes``, which its slots fit into.
+    is sized: every Mooncake producer entry on a model whose MLA rows are
+    staged (``mla_rows_staged``) without producer DCP gets
+    ``staging_pool_bytes``, which its slots fit into.
     """
 
     if (
         not envs.ATOM_PD_MLA_STAGING
         or getattr(config, "decode_context_parallel_size", 1) > 1
-        or not plain_mla_model(config)
+        or not mla_rows_staged(config)
     ):
         return 0
     return sum(
@@ -93,25 +106,97 @@ def mla_landing_table_segments(config) -> int:
     return segment_table_capacity(LANDING_POOL_SLOTS * (pages_per_slot + 64))
 
 
+def minimax_landing_admitted(config) -> bool:
+    """Whether ``ATOM_PD_MINIMAX_LANDING`` admits ``config``: MiniMax-M3 without
+    DCP, the only model the PAGE head-cut staging and landing ran on."""
+    from atom.config import _is_minimax_m3_config
+
+    return bool(
+        envs.ATOM_PD_MINIMAX_LANDING
+        and getattr(config, "decode_context_parallel_size", 1) == 1
+        and _is_minimax_m3_config(getattr(config, "hf_config", None))
+    )
+
+
+def minimax_page_staging(config) -> bool:
+    """Whether a Mooncake connector with ``config`` stages its MiniMax head cuts.
+
+    Only a TP1 (PP) producer cuts heads for a TP-sharded decode, and the
+    producer role is decided as Mooncake decides it
+    (``mooncake_producer_connectors``), so the reserve and the connector agree.
+    """
+
+    return bool(
+        minimax_landing_admitted(config)
+        and getattr(config, "tensor_parallel_size", 1) == 1
+        and mooncake_producer_connectors(config)
+    )
+
+
+def minimax_staging_reserve_bytes(config) -> int:
+    """HBM to hold back from the KV budget for MiniMax head-cut staging pools."""
+
+    if not minimax_page_staging(config):
+        return 0
+    return sum(
+        staging_pool_bytes(send_worker_count(connector))
+        for connector in mooncake_producer_connectors(config)
+    )
+
+
+def minimax_landing_configured(config) -> bool:
+    """Whether a Mooncake connector with ``config`` gets a MiniMax landing pool."""
+
+    return bool(
+        minimax_landing_admitted(config)
+        and getattr(config, "tensor_parallel_size", 1) > 1
+        and config.kv_transfer_config.get("kv_role") == "kv_consumer"
+    )
+
+
 @dataclass(frozen=True)
 class LandingSpec:
     units_per_page: int
     table_segments: int
     wire_layout: str
+    supports_chunks: bool = False
 
 
 def landing_spec(config):
+    # MLA lands only with DCP and MHA only without it, so at most one applies.
     if mla_landing_configured(config):
         return LandingSpec(
             config.kv_cache_block_size,
             mla_landing_table_segments(config),
             TOKEN_UNITS,
         )
+    if minimax_landing_configured(config):
+        return LandingSpec(
+            1, MINIMAX_SCATTER_SEGMENTS, PAGE_UNITS, supports_chunks=True
+        )
     return None
 
 
+def kimi_k3_model(config) -> bool:
+    """Whether ``config`` is Kimi-K3 (text ``model_type`` ``kimi_linear``)."""
+
+    hf_config = getattr(config, "hf_config", None)
+    if hf_config is None:
+        return False
+    return getattr(get_hf_text_config(hf_config), "model_type", None) == "kimi_linear"
+
+
+def kimi_mla_admitted(config) -> bool:
+    """Whether the slot path stages ``config``'s MLA rows: Kimi-K3 only.
+
+    GLM-5.3-Flash shares the attention family but not the gate.
+    """
+
+    return kimi_k3_model(config)
+
+
 def staging_reserve_bytes(config):
-    return mla_staging_reserve_bytes(config)
+    return mla_staging_reserve_bytes(config) + minimax_staging_reserve_bytes(config)
 
 
 def landing_reserve_bytes(config):

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """DeepSeek V4 hybrid-attention backend.
 
@@ -41,7 +42,8 @@ import logging
 import math
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import numpy as np
@@ -51,7 +53,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -62,6 +64,7 @@ from atom.distributed.pcp_utils import (
     pcp_pad_len,
 )
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.page_unit_checkpoint import (
     CheckpointRestoreOp,
     CheckpointStoreOp,
@@ -134,7 +137,11 @@ from atom.model_ops.indexer import (
     fp4_rows,
     fp8_rows,
 )
-from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace, indexer_qsplit_world
+from atom.model_ops.sparse_indexer_chunk import (
+    LogitsWorkspace,
+    tp_indexer_qsplit_world,
+    warm_qsplit_gather,
+)
 from atom.model_ops.v4_kernels import (
     build_v4_paged_decode_indptr,
     fp4_indexer_enabled,
@@ -165,16 +172,6 @@ def _uses_pd_staging(kv_transfer_config: dict | None) -> bool:
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
     return KVConnectorFactory.topology_uses_pd_staging(kv_transfer_config)
-
-
-def _is_pd_consumer(kv_transfer_config: dict | None) -> bool:
-    """A P/D decode instance: its P/D connector, `multi`'s sub-connector
-    included, is a `kv_consumer`. A load-only offload node, also
-    `kv_consumer`, has no P/D connector and is not one."""
-    from atom.kv_transfer.disaggregation.factory import pd_transfer_config
-
-    pd = pd_transfer_config(kv_transfer_config)
-    return pd is not None and pd.get("kv_role") == "kv_consumer"
 
 
 def _validate_fp4_indexer_transfer(kv_transfer_config: dict) -> None:
@@ -425,6 +422,137 @@ class AttentionMetaData_DSV4(AttentionMetaData):
     """[total_tokens + 1] int32 GPU — packed cumsum of `extend_count`."""
 
 
+@dataclass
+class MixedAttentionMetaData_DSV4(AttentionMetaData_DSV4):
+    """Whole-batch carrier for independently published attention segments."""
+
+    is_mixed = True
+
+    prefill_attn_metadata: "AttentionMetaData_DSV4 | None" = None
+    decode_attn_metadata: "AttentionMetaData_DSV4 | None" = None
+    num_prefill_tokens: int = 0
+    num_prefill_seqs: int = 0
+    num_decode_tokens: int = 0
+    sampled_token_indices: torch.Tensor | None = None
+
+
+def _mixed_carrier_spans(
+    prefill_meta,
+    decode_meta,
+    n_p_seqs: int,
+    n_d_seqs: int,
+    n_p_tokens: int,
+    running_bs: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A mixed carrier's whole-batch `(cu_seqlens_q, state_slot_out)`.
+
+    The target forward never reads these on a mixed step: each segment runs
+    under `_segment_forward_context`, which swaps in its own metadata. What
+    reads the carrier is everything around it -- the LM head's mixed gather,
+    and the DSpark drafter (`write_context_kv`, `Drafter.prepare_inputs`, the
+    block pass), which index the whole `[prefill | decode]` batch by request.
+    Built on the device from the two published halves: no H2D, so nothing is
+    published twice.
+
+    `cu_seqlens_q` is the prefill spans, then the decode spans shifted past the
+    prefill tokens; its first `n_p_seqs + 1` entries ARE the prefill spans,
+    which is all the LM head reads. Both tensors cover `running_bs`: under DP
+    that is the group's ladder rung and can exceed this rank's batch. Padded
+    requests have empty spans and slot 0, so the draft context writer skips
+    them. The draft block also masks those rows' writes (`prepare_block`).
+    """
+    cu_seqlens_q = torch.cat(
+        [
+            prefill_meta.cu_seqlens_q[: n_p_seqs + 1],
+            decode_meta.cu_seqlens_q[1 : n_d_seqs + 1] + n_p_tokens,
+        ]
+    )
+    n = n_p_seqs + n_d_seqs
+    if running_bs > n:
+        cu_seqlens_q = torch.cat(
+            [cu_seqlens_q, cu_seqlens_q[-1:].expand(running_bs - n)]
+        )
+    state_slot_out = torch.zeros(
+        max(running_bs, n),
+        dtype=prefill_meta.state_slot_out.dtype,
+        device=prefill_meta.state_slot_out.device,
+    )
+    state_slot_out[:n_p_seqs] = prefill_meta.state_slot_out[:n_p_seqs]
+    state_slot_out[n_p_seqs:n] = decode_meta.state_slot_out[:n_d_seqs]
+    return cu_seqlens_q, state_slot_out
+
+
+def _mixed_carrier(
+    prefill_meta: "AttentionMetaData_DSV4",
+    decode_meta: "AttentionMetaData_DSV4",
+    n_p_seqs: int,
+    n_d_seqs: int,
+    n_p_tokens: int,
+    n_d_tokens: int,
+    running_bs: int,
+) -> "AttentionMetaData_DSV4":
+    """The top-level metadata of a mixed batch, or of a TBO ubatch of one.
+
+    The one place it is assembled: `prepare_mixed` builds it for the whole
+    batch and its straddling micro-batch, and a
+    field added to one and not the other is what a second copy invites.
+    """
+    if (
+        prefill_meta.state is AttnState.DECODE
+        or decode_meta.state is not AttnState.DECODE
+    ):
+        raise ValueError("mixed attention requires prefill then decode metadata")
+    cu_seqlens_q, state_slot_out = _mixed_carrier_spans(
+        prefill_meta, decode_meta, n_p_seqs, n_d_seqs, n_p_tokens, running_bs
+    )
+    merged = MixedAttentionMetaData_DSV4(
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=None,
+        max_seqlen_q=max(prefill_meta.max_seqlen_q, decode_meta.max_seqlen_q),
+        max_seqlen_k=max(prefill_meta.max_seqlen_k, decode_meta.max_seqlen_k),
+        min_seqlen_q=0,
+        dropout_p=0.0,
+        has_cached=prefill_meta.has_cached,
+        total_kv=(prefill_meta.total_kv or 0) + (decode_meta.total_kv or 0),
+        state=AttnState.PREFILL_PREFIX,  # mixed always carries a prefill row
+    )
+    merged.prefill_attn_metadata = prefill_meta
+    merged.decode_attn_metadata = decode_meta
+    merged.state_slot_out = state_slot_out
+    # Marker the forward reads to take the mixed branch.
+    merged.num_prefill_tokens = n_p_tokens
+    merged.num_prefill_seqs = n_p_seqs
+    merged.num_decode_tokens = n_d_tokens
+    merged.sampled_token_indices = torch.cat(
+        [
+            cu_seqlens_q[1 : n_p_seqs + 1] - 1,
+            torch.arange(
+                n_p_tokens,
+                n_p_tokens + n_d_tokens,
+                dtype=cu_seqlens_q.dtype,
+                device=cu_seqlens_q.device,
+            ),
+        ]
+    )
+    # One QK-norm/RoPE launch for the whole batch. Negative row IDs mask
+    # prefill's SWA stores: its prefix must survive until prefill attention
+    # finishes. Decode stores remain fused, including in the mixed TBO tail.
+    if decode_meta.swa_dest_rows is not None:
+        merged.batch_id_per_q_token = torch.cat(
+            [
+                torch.full(
+                    (n_p_tokens,), -1, dtype=torch.int32, device=cu_seqlens_q.device
+                ),
+                decode_meta.batch_id_per_q_token[:n_d_tokens],
+            ]
+        )
+        merged.swa_dest_rows = {
+            ratio: torch.cat([rows.new_zeros(n_p_tokens), rows[:n_d_tokens]])
+            for ratio, rows in decode_meta.swa_dest_rows.items()
+        }
+    return merged
+
+
 class DeepseekV4Backend(AttentionBackend):
     """Backend selector entry for V4 hybrid attention.
 
@@ -461,12 +589,24 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
     # instead of waiting for the compute queue to drain.
     tbo_comm_stream_priority = -1
 
-    block_size = 256
+    # The prefill builder also publishes compressor/indexer metadata. TBO
+    # rebuilds need their own input, state, indexer and plan groups, but never
+    # the decode-only destination/attention buffers or sampling/input-id groups.
+    mixed_prefill_groups = frozenset(
+        (
+            "early",
+            "seq_metadata",
+            "positions",
+            "v4_state",
+            "v4_indexer",
+            "v4_prefill",
+            "v4_plans",
+            "ub0_metadata",
+            "ub1_metadata",
+        )
+    )
 
-    # Set by a subclass that rotates an index key at its compression group's
-    # first token instead of at its own. V4's rotate at their own, so its
-    # plans carry no such positions and it declares no buffer for them.
-    _publishes_key_rope = False
+    block_size = 256
 
     def __init__(self, model_runner):
         super().__init__(model_runner)
@@ -546,15 +686,15 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._classical_dtype,
             (self.rope_head_dim, torch.bfloat16) if self._kv_fp8 else None,
         )
-        # FP4 indexer cache (the native single-node default except on gfx942).
-        # When enabled, the CSA Indexer KV is
+        # FP4 indexer cache (the native single-node default except on
+        # `NO_FP4_INDEX_ARCHS`). When enabled, the CSA Indexer KV is
         # stored as packed FP4 E2M1 + per-group(32) e8m0 scale. The writer and
         # scorer use the same architecture/backend layout policy.
         # Explicit fp8 keeps the existing FP8 (+fp32 scale) path byte-identical.
         # `--index_cache_dtype` remains an explicit override. This is the
         # authoritative decision re-asserted onto every Indexer in
         # `build_kv_cache_tensor`.
-        # `warn=True`: the gfx942 fallback message is emitted here only, since the
+        # `warn=True`: the FP8 fallback message is emitted here only, since the
         # builder is constructed once while `Indexer.__init__` runs per CSA layer.
         # Shared predicate (see `fp4_indexer_enabled`) so the builder and
         # `Indexer.__init__` cannot drift apart.
@@ -1178,42 +1318,14 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         `_page_unit_region_cache` is deliberately not in it: half of what it
         holds comes from pools this method's caller does not own, so being on
         the list would make it look covered when it is not. It keys on its own
-        addresses instead.
+        addresses instead. Temporary profiling also clears that key explicitly
+        on exit because serving allocations can reuse scratch addresses.
         """
         self._slot_view_cache = None
         self._checkpoint_range_cache = None
         self._checkpoint_plan_cache = None
         self._checkpoint_slot_base_cache = None
         self._checkpoint_staging_cache = None
-
-    def warmup_per_req_cache(self) -> None:
-        """Run one checkpoint copy now, so the first real one is only a copy.
-
-        `execute_paged_state_copies` is reachable only from `build()`, so
-        everything it builds lazily -- the copy plan, the slot views, the slot
-        base table, the tiling's upload, the pinned descriptor, and the Triton
-        JIT of `_copy_tiles_kernel` -- otherwise lands inside the batch of
-        whichever request first crosses a rung. Hundreds of milliseconds, once,
-        on one unlucky request.
-
-        Slot 0 into the pool's first units. Both are real addresses, which is
-        the point: a warmup on scratch would compile a kernel and fill nothing.
-        The bytes it writes are read by nobody -- a KV block is written before
-        it is read, and this runs before any block has been handed out.
-        """
-        if self.model_runner.state_runtime.checkpoint_spec is None:
-            return
-        plan = self._checkpoint_copy_plan()
-        if not plan.num_spans:
-            return
-        units = self.model_runner.state_runtime.checkpoint_spec.units_per_checkpoint
-        staging = self._checkpoint_staging()
-        plan.write_descriptor(
-            staging.rows(0)[: plan.num_spans],
-            self._checkpoint_slot_bases()[:1],
-            self._page_unit_bases([list(range(units))]),
-        )
-        launch_copy_descriptor(staging.upload(0, plan.num_spans), plan)
 
     def _checkpoint_descriptor_device(self) -> torch.device:
         return self._kv_planes()[0].device
@@ -1292,9 +1404,9 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         be an invariant this cache cannot check and the next reader cannot
         see. The key is the two planes and the one or two indexer pools, so
         finding out costs four `data_ptr()`s against a copy path measured in
-        milliseconds, and the
-        failure it removes is a scatter into whatever the allocator handed
-        that address range to next.
+        milliseconds. An address change invalidates the cached regions.
+        Temporary profiling clears the key on exit as well: an allocator can reuse a scratch
+        address with a different per-layer stride for the serving pool.
         """
         planes = self._kv_planes()
         pools = [pool for pool, _ in self._indexer_page_pools()]
@@ -1436,6 +1548,23 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         assert len(planes) == len(self._plane_row_widths())
         return planes
 
+    @property
+    def has_private_kv_pools(self) -> bool:
+        """The last state view is published only when all pools can be reset."""
+        return hasattr(self.model_runner, "v4_kv_plane")
+
+    def release_kv_pools(self) -> None:
+        """Drop the views published by both allocation hooks and cached addresses."""
+        self._invalidate_pool_caches()
+        self._page_unit_region_owners = ()
+        self._page_unit_region_cache = None
+        # Either publication can stop after any one of its assignments.
+        views = vars(self.model_runner)
+        for name in vars(self).pop("_state_pool_names", ()):
+            views.pop(name, None)
+        views.pop("v4_csa_idx_kv", None)
+        views.pop("v4_csa_idx_kv_scale", None)
+
     def reset_cache_after_capture(self) -> None:
         """Give back the cache the capture's warmups wrote, as allocation left it.
 
@@ -1470,6 +1599,67 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
                 ),
             ]
         return [(runner.v4_csa_idx_kv, "dsv4.csa_indexer")]
+
+    @contextmanager
+    def temporary_profile_cache(self, blocks: int):
+        """Bind scratch KV before sizing the serving pool; no graph uses it."""
+        runner = self.model_runner
+        old_plan = runner.pool_plan
+        old_geometry, old_blocks = self.pool_geometry, self.num_blocks
+        missing = object()
+        saved_runner = {}
+        saved_modules = []
+        try:
+            runner.pool_plan = old_plan.with_paged_entries(blocks)
+            pools = self.allocate_kv_cache_tensors(blocks=blocks, buf=None)
+            for name, value in pools.items():
+                saved_runner[name] = getattr(runner, name, missing)
+                setattr(runner, name, value)
+            pools = self.allocate_per_req_cache(runner.pool_plan.entries)
+            for name, value in pools.items():
+                saved_runner[name] = getattr(runner, name, missing)
+                setattr(runner, name, value)
+            del pools, value
+            self.warmup_per_req_cache()
+
+            @contextmanager
+            def preserve_binding(module):
+                before = dict(module.__dict__)
+                buffers = dict(module._buffers)
+                try:
+                    yield
+                finally:
+                    changes = {
+                        name: before.get(name, missing)
+                        for name, value in module.__dict__.items()
+                        if value is not before.get(name, missing)
+                    }
+                    saved_modules.append((module, changes, buffers))
+
+            for _ in kv_cache_bindings(runner, preserve_binding):
+                pass
+            yield
+        finally:
+            torch.cuda.synchronize()
+            for module, changes, buffers in reversed(saved_modules):
+                for name, value in changes.items():
+                    if value is missing:
+                        delattr(module, name)
+                    else:
+                        setattr(module, name, value)
+                module._buffers.clear()
+                module._buffers.update(buffers)
+            self._invalidate_pool_caches()
+            # Serving allocations may reuse scratch addresses with new strides.
+            self._page_unit_region_owners = ()
+            for name, value in saved_runner.items():
+                if value is missing:
+                    # A failed state allocation already removed the indexer.
+                    vars(runner).pop(name, None)
+                else:
+                    setattr(runner, name, value)
+            self.pool_geometry, self.num_blocks = old_geometry, old_blocks
+            runner.pool_plan = old_plan
 
     def allocate_kv_cache_tensors(self, *, blocks: int, buf) -> dict[str, torch.Tensor]:
         """Allocate KV pools that depend only on `num_blocks`.
@@ -1528,6 +1718,16 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         }
 
     def allocate_per_req_cache(self, entries: dict[str, int]) -> dict[str, object]:
+        try:
+            return self._allocate_state_pools(entries)
+        except BaseException:
+            # ModelRunner already published the indexer. A failed wake must
+            # give it back before retrying, even without a shared paged pool.
+            if not self.has_private_kv_pools:
+                self.release_kv_pools()
+            raise
+
+    def _allocate_state_pools(self, entries: dict[str, int]) -> dict[str, object]:
         """Carve the two KV planes + the compressor arena out of one allocation.
 
         One `torch.zeros` holds every per-request pool, in this order:
@@ -1696,9 +1896,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             pool_size = 0
             state_pool = torch.empty(0, dtype=self._state_dtype, device=device)
 
-        return {
+        pools = {
             "v4_state_arena": arena,
-            "v4_kv_plane": kv_plane,
             "v4_kv_plane_rope": kv_plane_rope,
             "v4_unified_kv": unified_kv,
             "v4_unified_kv_rope": unified_kv_rope,
@@ -1711,7 +1910,12 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             "v4_state_pool": state_pool,
             "v4_state_pool_size": pool_size,
             "v4_state_slot_stride": state_slot_stride,
+            "v4_kv_plane": kv_plane,  # Published last for has_private_kv_pools.
         }
+        # Keep names only: the runner publishes these on allocation and drops
+        # them on sleep. Even one surviving state view pins both KV planes.
+        self._state_pool_names = tuple(pools)
+        return pools
 
     def _compress_block_view(
         self, plane: torch.Tensor, layer_id: int, width: int
@@ -2270,37 +2474,18 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._warm_split_gather(self._indexer_qsplit_world)
 
     def _indexer_qsplit_world_size(self, config) -> int:
-        """See `indexer_qsplit_world`; read once, its inputs are fixed per run."""
-        tp = get_tensor_model_parallel_world_size()
-        if tp <= 1:
-            return 1
-        return indexer_qsplit_world(
-            tp,
-            physical_tp=torch.distributed.get_world_size(get_tp_group().device_group),
+        """See `tp_indexer_qsplit_world`; read once, its inputs are fixed per
+        run."""
+        return tp_indexer_qsplit_world(
+            config,
+            dcp=int(config.decode_context_parallel_size),
             enabled=envs.ATOM_V4_INDEXER_QSPLIT,
             gfx1250_opus=self.indexer_layout == FP4_GFX1250_NATURAL,
-            dp_attention=bool(config.enable_dp_attention),
-            # A TBO run's prefill does not split: its ubatches' rows do not take
-            # the split yet.
-            tbo=bool(config.enable_tbo),
-            pcp=get_pcp_world_size(),
-            dcp=int(config.decode_context_parallel_size),
-            kv_consumer=_is_pd_consumer(config.kv_transfer_config),
         )
 
     def _warm_split_gather(self, world: int) -> None:
-        """Gather once on the TP group's ProcessGroup before the memory
-        profile. Warmup's sampled-id broadcast would build its communicator
-        anyway, but RCCL also allocates on its first all-gather (hundreds of
-        MiB a GPU at TP 8): taken here it is counted, not left to the first
-        split prefill, past the KV budget."""
-        group = get_tp_group()
-        probe = torch.zeros(world, dtype=torch.int32, device=self.device)
-        torch.distributed.all_gather_into_tensor(
-            probe,
-            probe[group.rank_in_group : group.rank_in_group + 1],
-            group=group.device_group,
-        )
+        """The split's startup gather on the TP group (`warm_qsplit_gather`)."""
+        warm_qsplit_gather(get_tp_group(), world, self.device)
 
     def _index_rows(
         self,
@@ -2503,6 +2688,181 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         #   - v4 indexer meta (Indexer — only present when ratio == 4)
         return {}
 
+    def _get_mixed_prefill_bank(self):
+        """Return the preallocated metadata publication bank for this ring slot.
+
+        Prefill uploads and decode staging use separate buffers. The bank shares
+        the slot lifetime; uploads and forward reads are ordered on its stream."""
+        return self._mixed_prefill_banks[self.model_runner._fv_idx]
+
+    def build_mixed_prefill_banks(self) -> None:
+        """Allocate V4 prefill metadata banks before warmup so memory profiling includes them."""
+        runner = self.model_runner
+        ring = runner._fv_ring
+        private_groups = self.mixed_prefill_groups
+        banks = {}
+        for slot, forward_vars in enumerate(ring):
+            # `clone()` carries `pin_memory`: an unpinned source would make
+            # `copy_(non_blocking=True)` synchronous.
+            private = {
+                name: val.clone()
+                for name, val in forward_vars.items()
+                if isinstance(val, CpuGpuBuffer)
+                and (
+                    val.publication_group in private_groups
+                    or name == "batch_id_per_q_token"
+                )
+            }
+            variables = {**forward_vars, **private}
+            # Binding a shared buffer again would steal it from the live
+            # slot's owner. Only the clones belong to this publication slot.
+            owner, groups = runner.build_h2d_slot(
+                private, torch.cuda.Event(), partial=True
+            )
+            banks[slot] = (variables, owner, groups)
+        self._mixed_prefill_banks = banks
+
+    @contextmanager
+    def mixed_prefill_bank_selected(self):
+        """Select and restore the V4 prefill bank and its H2D publication state."""
+        runner = self.model_runner
+        variables, owner, groups = self._get_mixed_prefill_bank()
+        saved = (
+            runner.forward_vars,
+            runner.h2d_owner,
+            runner.h2d_groups,
+        )
+        runner.forward_vars = variables
+        runner.h2d_owner, runner.h2d_groups = owner, groups
+        try:
+            yield variables
+        finally:
+            # Restore even on error so a failed mixed build can't leave the
+            # runner pointed at the bank.
+            runner.forward_vars = saved[0]
+            runner.h2d_owner, runner.h2d_groups = saved[1], saved[2]
+
+    @contextmanager
+    def mixed_prefill_bank_active(self, batch: ScheduledBatch):
+        """Build the prefill half of a mixed batch inside the bank.
+
+        Selects the bank, and opens one publication epoch on its owner, sealed
+        on exit, so the prefill producers publish into it under the same ledger
+        rules as an ordinary step. A failure fails the bank's owner, as it would
+        the runner's.
+
+        Also publishes the bank's `cu_seqlens_q`. It is the one buffer the
+        prefill path READS rather than fills (`prepare_prefill` cross-checks
+        against it), and `publish_query_metadata` gives the runner's own copy the
+        decode segment's spans on a mixed step -- so the prefill segment's spans
+        are written here, from the same `num_scheduled_tokens`.
+        """
+        _, owner, _ = self._get_mixed_prefill_bank()
+        owner.begin()
+        try:
+            with self.mixed_prefill_bank_selected() as variables:
+                n_p_seqs = batch.total_seqs_num_prefill
+                self.publish_query_metadata(
+                    np.asarray(batch.num_scheduled_tokens[:n_p_seqs], dtype=np.int32),
+                    n_p_seqs,
+                    batch.total_tokens_num_prefill,
+                )
+                yield variables
+        except BaseException:
+            owner.fail()
+            raise
+        else:
+            owner.finish()
+
+    def prepare_mixed(self, batch, running_bs, running_tokens, ubatch_slices=None):
+        """Build each segment once using the ordinary stage/publish/finish path.
+
+        Mixed TBO cuts inside prefill, leaving decode entirely in the last
+        micro-batch. Build the prefill children in their private bank and
+        attach that same decode metadata to the last child.
+        """
+        n_p = batch.total_seqs_num_prefill
+        n_d = batch.total_seqs_num_decode
+        t_p = batch.total_tokens_num_prefill
+        t_d = batch.total_tokens_num_decode
+        prefill_batch = batch.slice_rows(0, n_p)
+        decode_batch = batch.slice_rows(n_p, batch.total_seqs_num)
+        prefill_slices = None
+        if ubatch_slices:
+            if any(ub.token_slice.stop >= t_p for ub in ubatch_slices[:-1]):
+                raise ValueError("mixed TBO must keep decode in its final micro-batch")
+            prefill_slices = tuple(
+                replace(
+                    ub,
+                    request_slice=slice(
+                        ub.request_slice.start, min(ub.request_slice.stop, n_p)
+                    ),
+                    token_slice=slice(
+                        ub.token_slice.start, min(ub.token_slice.stop, t_p)
+                    ),
+                    scheduled_token_slice=slice(
+                        ub.token_slice.start, min(ub.token_slice.stop, t_p)
+                    ),
+                    running_bs=ub.num_prefill_seqs,
+                    num_prefill_tokens=None,
+                    num_prefill_seqs=None,
+                )
+                for ub in ubatch_slices
+            )
+        with self.mixed_prefill_bank_active(prefill_batch):
+            prefill_meta, prefill_positions = self.prepare_prefill(
+                prefill_batch, n_p, t_p, prefill_slices, None
+            )
+
+        if decode_batch.block_table_rows != list(
+            range(n_d)
+        ) or decode_batch.state_rows != list(range(n_d)):
+            raise ValueError("V4 decode rows must each have KV pages and a state slot")
+        rejected = self.model_runner.tokenID_processor.num_rejected
+        if rejected is not None and len(rejected) != batch.total_seqs_num:
+            raise ValueError("num_rejected is not aligned with mixed batch rows")
+        rejected = rejected[n_p:] if batch.num_spec_step else None
+        lengths = np.asarray(decode_batch.num_scheduled_tokens, dtype=np.int32)
+        cu = self.model_runner.forward_vars["cu_seqlens_q"].np[: n_d + 1]
+        if cu[0] != 0 or not np.array_equal(cu[1:], np.cumsum(lengths)):
+            raise RuntimeError("cu_seqlens_q does not contain decode-local spans")
+        max_q = int(lengths.max())
+        group = self.model_runner.h2d_groups["decode_metadata"]
+        decode_meta, decode_positions = self.stage_decode(
+            decode_batch,
+            n_d,
+            t_d,
+            max_q,
+            group,
+            num_rejected=rejected,
+        )
+        group.publish()
+        self.finish_decode(decode_batch, decode_meta, n_d, t_d, max_q)
+        merged = _mixed_carrier(
+            prefill_meta, decode_meta, n_p, n_d, t_p, t_d, running_bs
+        )
+        if ubatch_slices:
+            children = list(prefill_meta.ubatches)
+            last = ubatch_slices[-1]
+            children[-1] = _mixed_carrier(
+                children[-1],
+                decode_meta,
+                last.num_prefill_seqs,
+                n_d,
+                last.num_prefill_tokens,
+                t_d,
+                last.running_bs,
+            )
+            merged.ubatches = children
+        positions = torch.cat((prefill_positions[:t_p], decode_positions[:t_d]))
+        return merged, positions
+
+    def publish_draft_state(self, metadata):
+        """Publish whole-batch state slots to the draft graph's fixed input buffer."""
+        slots = metadata.state_slot_out
+        buf = self.model_runner.forward_vars["v4_meta_state_slot_out"].gpu
+        buf[: slots.shape[0]].copy_(slots)
+
     def stage_decode(
         self,
         batch: ScheduledBatch,
@@ -2510,6 +2870,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         running_tokens: int,
         max_seqlen_q: int,
         group,
+        *,
+        num_rejected: np.ndarray | None = None,
     ):
         """V4-style decode staging: positions, context lens, block tables, the
         state slots and the compression plans, counted into ``group``."""
@@ -2526,14 +2888,15 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # MTP: `seq.num_tokens` runs past this fwd's window by
         # `verify_ctx_lens()` (`num_rejected` deferred, 1 undeferred/PP);
         # roll ctx back so positions overwrite last fwd's rejected-draft slots.
-        # None on dummy runs and before the first sampler output.
+        # Counts are absent before the first sampler output; idle DP steps
+        # have no request contexts to shift.
         # The rolled-back ctx is also what anchors `positions` (at `ctx -
         # full_q`, below), and every compress count is now `visible_*(pos)`, so
         # a rejected slot's KV falls out of range on its own — `block_tables`
         # needs no truncation here.
-        if max_seqlen_q > 1:
+        if num_rejected is not None or max_seqlen_q > 1:
             context_lens_np = self.model_runner.tokenID_processor.verify_ctx_lens(
-                context_lens_np
+                context_lens_np, num_rejected
             )
         # DSpark q-shrink: anchor the forwarded q tokens to the draft span HEAD
         # (ctx-full_q), not the tail, so they stay in [ctx-full_q .. ctx-1] (never
@@ -3410,7 +3773,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             hca_persist.prepare_if_usable(
                 kv_fp8=self._kv_fp8,
                 heads=self._local_heads,
-                gfx=get_gfx(),
+                gfx=get_gfx_runtime(),
                 device=self.device,
             )
 
@@ -3579,11 +3942,10 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # ----- Write SWA / CSA / HCA window-prefix paged offsets (1 kernel) -----
         # Kernel computes `n = min(positions[t]+1, win)` and ring-index
         # `(positions[t] - n + 1 + i) % cs` inline — no window_topk staging.
-        # See `write_v4_paged_decode_indices` docstring and plan
-        # `sequential-noodling-turing.md` for the motivation. Reads only
-        # persistent forward_vars buffers — no allocator churn (the prior
-        # `index_copy_` chain raced under MTP-3 long-prefill; this kernel
-        # also fixes that, see skill `debug-agent-locate-kernel`).
+        # See the `write_v4_paged_decode_indices` docstring. Reads only
+        # persistent forward_vars buffers — no allocator churn (an
+        # `index_copy_` chain over transient tensors races under MTP-3 long
+        # prefill).
         swa_indices_gpu = var[f"{buf_prefix_ubatch}v4_kv_indices_swa"]
         csa_indices_gpu = var[f"{buf_prefix_ubatch}v4_kv_indices_csa"]
         dest_rows = self._dest_row_buffers(buf_prefix_ubatch)
@@ -3973,8 +4335,6 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         extend_lens_np,
         context_lens_np,
         *,
-        running_bs: int | None = None,
-        max_q_len: int | None = None,
         running_tokens: int | None = None,
         buf_prefix_ubatch: str = "",
         extra_write: int,
@@ -4001,10 +4361,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         stays under `running_tokens // ratio` plus one per sequence there can
         be.
 
-        `running_bs` / `max_q_len`, instead: V4.1's decode (which borrows this
-        method), its capacities `running_bs * per_seq_bound` per ratio.
-
-        Leave all None for eager prefill — the plans are sliced to the actual
+        Leave it None for eager prefill — the plans are sliced to the actual
         `n_compress` / `n_write` (smallest grid, no padding).
         """
         if not self._unique_compress_ratios_overlap:
@@ -4020,17 +4377,13 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             "— passing torch.Tensor here would trigger a hidden D2H sync"
         )
         var = self.model_runner.forward_vars
-        plan_buffers = {}
-        for ratio, _ in self._unique_compress_ratios_overlap:
-            ratio_buffers = {
+        plan_buffers = {
+            ratio: {
                 "compress": var[f"{buf_prefix_ubatch}v4_compress_plan_{ratio}"],
                 "write": var[f"{buf_prefix_ubatch}v4_write_plan_{ratio}"],
             }
-            if self._publishes_key_rope:
-                ratio_buffers["key_rope"] = var[
-                    f"{buf_prefix_ubatch}v41_key_rope_positions_{ratio}"
-                ]
-            plan_buffers[ratio] = ratio_buffers
+            for ratio, _ in self._unique_compress_ratios_overlap
+        }
         token_capacity = None
         if running_tokens is not None:
             sequences = min(running_tokens, self.model_runner.config.max_num_seqs)
@@ -4044,8 +4397,6 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._unique_compress_ratios_overlap,
             plan_buffers=plan_buffers,
             group=group,
-            running_bs=running_bs,
-            max_q_len=max_q_len,
             decode_capacity_per_ratio=token_capacity,
             decode_write_capacity=running_tokens,
             extra_write=extra_write,

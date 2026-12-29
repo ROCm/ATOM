@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Reject unsupported FP4 KV before a backend allocates its cache."""
 
 import ast
@@ -9,6 +11,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 from transformers import PretrainedConfig
 
 from atom import config as config_module
@@ -83,7 +86,6 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def chip(monkeypatch):
     chip = ModuleType("aiter.jit.utils.chip_info")
-    chip.get_gfx = Mock(side_effect=AssertionError("build target queried"))
     chip.get_gfx_runtime = Mock(return_value="gfx950")
     monkeypatch.setitem(sys.modules, chip.__name__, chip)
     monkeypatch.setenv("GPU_ARCHS", "gfx950;gfx1250")
@@ -148,7 +150,6 @@ def test_config_preserves_fp4_sizing_and_reports_performance(
     assert (message in caplog.text) == warns
     if warns:
         assert "--kv_cache_dtype fp8" in caplog.text
-    chip.get_gfx.assert_not_called()
     # Worker startup must not reinterpret the already sized allocation.
     worker = pickle.loads(pickle.dumps(cfg))
     worker._check_kv_cache_dtype()
@@ -205,3 +206,17 @@ def test_invalid_a8w4_mode_fails_at_startup_before_loading(monkeypatch):
     with pytest.raises(ValueError, match="ATOM_DSV41_A8W4_ATTN must be auto or off"):
         Config(model="unused-local-config")
     loader.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["fp4", "nvfp4"])
+def test_an_fp4_kv_cache_is_stored_as_uint8(name):
+    assert config_module.kv_cache_torch_dtype(name) is torch.uint8
+
+
+@pytest.mark.parametrize("name", ["bf16", "fp8"])
+def test_other_kv_cache_dtypes_are_aiters_entry(monkeypatch, name):
+    table = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
+    aiter = ModuleType("aiter")
+    aiter.dtypes = SimpleNamespace(d_dtypes=table)
+    monkeypatch.setitem(sys.modules, "aiter", aiter)
+    assert config_module.kv_cache_torch_dtype(name) is table[name]

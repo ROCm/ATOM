@@ -809,7 +809,8 @@ class AtomDeepseekV41ProxyMetadataBuilder(AttentionMetadataBuilder):
             common_attn_metadata,
             page_group=getattr(proxy, "_atom_v41_page_group_id", None),
         )
-        model = getattr(proxy, "_atom_v41_model", None)
+        owner = getattr(proxy, "atom_v41_owner", None)
+        model = None if owner is None else owner.model
         builder = getattr(proxy, "_atom_v41_builder", None)
         if model is None or builder is None:
             return common_attn_metadata

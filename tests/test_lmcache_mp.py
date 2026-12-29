@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -49,7 +50,6 @@ from atom.kv_transfer.offload.mp import (
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp import worker as mp_worker
-from atom.kv_transfer.offload.mp.token_shipping import token_list
 from atom.model_engine.sequence import SequenceStatus
 from tests.lmcache_mp_support import bare_mp_scheduler as _bare_mp_scheduler
 from tests.lmcache_mp_support import close_workers, cpu_step_events  # noqa: F401
@@ -57,6 +57,7 @@ from tests.lmcache_mp_support import settle as _settle
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 from tests.lmcache_mp_support import start_transfers as _start_transfers
 from tests.lmcache_mp_support import step_event as _step_event
+from tests.lmcache_mp_support import worker_request as _worker_request
 
 
 def _config(
@@ -135,6 +136,62 @@ def test_mp_config_rejects_unsupported_topologies(kwargs, message):
         deployment._validate_mp_config(_config(**kwargs))
 
 
+def _with_dspark_draft(config, arch):
+    """`config` with a DSpark draft of `arch` (a GQA, so MHA-family, stack): the
+    released sliding-window draft, whose KV a Kimi target keeps in its window
+    ring, or a GQA draft that keeps its own paged pool."""
+    config.kv_cache_block_size = 64
+    config.dspark = SimpleNamespace(draft_window_state=False)
+    config.speculative_config = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        draft_kv_dtype="fp8",
+        draft_model_hf_config=SimpleNamespace(
+            architectures=[arch],
+            model_type="qwen3",
+            num_hidden_layers=5,
+            num_key_value_heads=16,
+            num_attention_heads=96,
+            hidden_size=7168,
+            head_dim=64,
+            sliding_window=2048,
+        ),
+    )
+    return config
+
+
+def test_k3_dcp8_admits_the_ring_draft_and_refuses_a_paged_pool_draft(monkeypatch):
+    """lmcache_mp at K3 TP8/DCP8 takes a draft whose KV rides the KDA state
+    slot (no PAGE region of its own) and refuses one that adds paged regions."""
+    import atom.config
+    from atom.spec_decode.draft_kv import draft_owns_paged_kv_pool
+
+    # aiter's fp8 dtype, without aiter.
+    monkeypatch.setattr(
+        atom.config, "kv_cache_torch_dtype", lambda d: torch.float8_e4m3fn
+    )
+
+    def k3(arch):
+        return _with_dspark_draft(
+            _config(model_type="kimi_linear", tp=8, dcp=8, kv_lora_rank=512), arch
+        )
+
+    ring = k3("K3DSparkGQASWAModel")
+    assert not draft_owns_paged_kv_pool(ring)
+    assert deployment._validate_mp_config(ring) == (8, 1)
+    pooled = k3("K3DSparkGQAModel")
+    assert draft_owns_paged_kv_pool(pooled)
+    with pytest.raises(NotImplementedError, match="does not support DCP"):
+        deployment._validate_mp_config(pooled)
+    # A paged-pool draft also keeps an MLA target's PAGE object from counting
+    # as TP-replicated (its regions are per-rank shards).
+    glm = _config(model_type="glm_moe_dsa", tp=8, kv_lora_rank=512)
+    assert deployment._config_has_fully_replicated_tp_pages(glm)
+    assert not deployment._config_has_fully_replicated_tp_pages(
+        _with_dspark_draft(glm, "K3DSparkGQAModel")
+    )
+
+
 def test_mp_config_accepts_arbitrary_model_type():
     assert deployment._validate_mp_config(_config(model_type="ordinary_mha")) == (
         2,
@@ -162,7 +219,7 @@ def test_dcp8_keeps_shards_and_uses_global_block_boundaries(monkeypatch, nested)
 
     worker = mp_worker.LMCacheMPConnector(config)
     assert worker.block_size == 512
-    req = LMCacheReqMeta(req_id=1, token_ids=list(range(1536)), block_ids=[7, 3, 9])
+    req = _worker_request(req_id=1, token_ids=list(range(1536)), block_ids=[7, 3, 9])
     assert worker._block_slice(req, 0, 1536) == [7, 3, 9]
     assert worker._block_slice(req, 512, 1024) == [3]
     with pytest.raises(ValueError, match="align"):
@@ -334,8 +391,8 @@ def test_parallel_strategy_collapses_fully_replicated_mla(monkeypatch):
 
 
 def test_auto_rank_collapse_is_off_for_a_draft_with_its_own_pool(monkeypatch):
-    """A DSpark draft whose backend owns a KV pool appends per-rank PAGE
-    regions, so a replicated MLA target no longer collapses."""
+    """A DSpark draft whose attention family is in `DRAFT_POOL_FAMILIES` appends
+    per-rank PAGE regions, so a replicated MLA target no longer collapses."""
     from atom.utils import selector
 
     owns_pool = {"value": True}
@@ -712,11 +769,7 @@ def test_build_cache_views_groups_opaque_layouts():
 
 
 def test_build_cache_views_publishes_float8_pages_as_raw_bytes():
-    fp8 = getattr(torch, "float8_e4m3fn", None)
-    if fp8 is None:
-        pytest.skip("torch build has no float8_e4m3fn")
-
-    page = torch.empty((2, 4, 32), dtype=fp8)
+    page = torch.empty((2, 4, 32), dtype=torch.float8_e4m3fn)
     page.view(torch.uint8).copy_(
         torch.arange(page.numel(), dtype=torch.uint8).reshape(page.shape)
     )
@@ -1409,7 +1462,7 @@ def test_worker_save_settles_off_the_step_thread(fake_lmcache_modules):
     # Queued as `start_load_kv` queues it.
     worker._dispatch(
         worker._submit_save,
-        LMCacheReqMeta(
+        _worker_request(
             req_id=77,
             token_ids=list(range(8)),
             block_ids=[70, 71],
@@ -1485,7 +1538,7 @@ def test_worker_uses_transfer_boundary_and_exact_completion(
     adapter = _WorkerAdapter()
     worker = _worker(adapter, off_step=off_step)
     operation = LoadOperationId(req_id=5, generation=3)
-    request = LMCacheReqMeta(
+    request = _worker_request(
         req_id=5,
         token_ids=list(range(8)),
         block_ids=[10, 11],
@@ -1520,7 +1573,7 @@ def test_a_load_landing_during_the_forward_is_reported_that_step(
     adapter = _WorkerAdapter()
     worker = _worker(adapter)
     operation = LoadOperationId(req_id=7, generation=1)
-    request = LMCacheReqMeta(
+    request = _worker_request(
         req_id=7,
         token_ids=list(range(8)),
         block_ids=[30, 31],
@@ -1566,7 +1619,7 @@ def test_worker_reports_failed_load_from_future(fake_lmcache_modules, off_step):
     adapter = _WorkerAdapter()
     worker = _worker(adapter, off_step=off_step)
     operation = LoadOperationId(req_id=6, generation=4)
-    request = LMCacheReqMeta(
+    request = _worker_request(
         req_id=6,
         token_ids=list(range(8)),
         block_ids=[20, 21],
@@ -1589,7 +1642,7 @@ def test_worker_future_query_exception_preserves_inflight_transfers(
     load_operation = LoadOperationId(req_id=10, generation=1)
     save_operation = SaveOperationId(req_id=11, generation=2)
     worker._submit_load(
-        LMCacheReqMeta(
+        _worker_request(
             req_id=10,
             token_ids=list(range(8)),
             block_ids=[50, 51],
@@ -1599,7 +1652,7 @@ def test_worker_future_query_exception_preserves_inflight_transfers(
         _step_event(worker),
     )
     worker._submit_save(
-        LMCacheReqMeta(
+        _worker_request(
             req_id=11,
             token_ids=list(range(8)),
             block_ids=[60, 61],
@@ -1649,7 +1702,7 @@ def test_worker_unhealthy_preserves_pending_until_device_futures_are_terminal(
     load_operation = LoadOperationId(req_id=12, generation=1)
     save_operation = SaveOperationId(req_id=13, generation=1)
     worker._submit_load(
-        LMCacheReqMeta(
+        _worker_request(
             req_id=12,
             token_ids=list(range(8)),
             block_ids=[70, 71],
@@ -1659,7 +1712,7 @@ def test_worker_unhealthy_preserves_pending_until_device_futures_are_terminal(
         _step_event(worker),
     )
     worker._submit_save(
-        LMCacheReqMeta(
+        _worker_request(
             req_id=13,
             token_ids=list(range(8)),
             block_ids=[80, 81],
@@ -1706,7 +1759,7 @@ def test_worker_pre_submit_drops_are_immediately_terminal(
     load_operation = LoadOperationId(req_id=14, generation=1)
     save_operation = SaveOperationId(req_id=15, generation=1)
     worker._submit_load(
-        LMCacheReqMeta(
+        _worker_request(
             req_id=14,
             token_ids=list(range(8)),
             block_ids=[90, 91],
@@ -1716,7 +1769,7 @@ def test_worker_pre_submit_drops_are_immediately_terminal(
         _step_event(worker),
     )
     worker._submit_save(
-        LMCacheReqMeta(
+        _worker_request(
             req_id=15,
             token_ids=list(range(8)),
             block_ids=[100, 101],
@@ -1726,6 +1779,7 @@ def test_worker_pre_submit_drops_are_immediately_terminal(
         _step_event(worker),
     )
 
+    _settle(worker)
     output = worker.get_finished()
 
     assert output.failed_loading == {load_operation}
@@ -1736,14 +1790,14 @@ def test_worker_pre_submit_drops_are_immediately_terminal(
 
 def _unprovable_request(kind: str) -> LMCacheReqMeta:
     if kind == "load":
-        return LMCacheReqMeta(
+        return _worker_request(
             req_id=16,
             token_ids=list(range(16)),
             block_ids=[100, 101, 102, 103],
             load_spec=LoadSpec(0, 16, can_load=True),
             load_operation=LoadOperationId(req_id=16, generation=1),
         )
-    return LMCacheReqMeta(
+    return _worker_request(
         req_id=16,
         token_ids=list(range(16)),
         block_ids=[100, 101, 102, 103],
@@ -1902,7 +1956,7 @@ def test_worker_save_slices_chunk_blocks_and_preserves_operation(
     adapter = _WorkerAdapter()
     worker = _worker(adapter, off_step=off_step)
     operation = SaveOperationId(req_id=8, generation=2)
-    request = LMCacheReqMeta(
+    request = _worker_request(
         req_id=8,
         token_ids=list(range(16)),
         block_ids=[30, 31, 32, 33],
@@ -1929,7 +1983,7 @@ def test_worker_reports_chunk_source_safe_before_store_terminal(
     adapter = _WorkerAdapter()
     worker = _worker(adapter, off_step=off_step)
     operation = SaveOperationId(req_id=81, generation=2)
-    request = LMCacheReqMeta(
+    request = _worker_request(
         req_id=81,
         token_ids=list(range(16)),
         block_ids=[30, 31, 32, 33],
@@ -1958,7 +2012,7 @@ def test_non_writer_completes_save_without_submitting(fake_lmcache_modules, off_
     worker = _worker(adapter, off_step=off_step)
     worker._is_kv_writer = False
     operation = SaveOperationId(req_id=9, generation=2)
-    request = LMCacheReqMeta(
+    request = _worker_request(
         req_id=9,
         token_ids=list(range(8)),
         block_ids=[40, 41],
@@ -1984,7 +2038,7 @@ def test_collapsed_tp_early_release_waits_only_for_the_single_writer_dma(
     fake_lmcache_modules, off_step
 ):
     operation = SaveOperationId(req_id=91, generation=1)
-    request = LMCacheReqMeta(
+    request = _worker_request(
         req_id=91,
         token_ids=list(range(16)),
         block_ids=[40, 41, 42, 43],
@@ -2029,7 +2083,7 @@ def test_worker_tracks_two_load_generations_for_one_raw_request(
     ]
     for operation in operations:
         worker._submit_load(
-            LMCacheReqMeta(
+            _worker_request(
                 req_id=20,
                 token_ids=list(range(8)),
                 block_ids=[70, 71],
@@ -2059,7 +2113,7 @@ def test_worker_tracks_two_save_generations_for_one_raw_request(
     ]
     for operation in operations:
         worker._submit_save(
-            LMCacheReqMeta(
+            _worker_request(
                 req_id=21,
                 token_ids=list(range(8)),
                 block_ids=[80, 81],
@@ -2086,7 +2140,7 @@ def test_worker_load_and_save_coexist_for_same_raw_request(
     load_operation = LoadOperationId(req_id=22, generation=4)
     save_operation = SaveOperationId(req_id=22, generation=5)
     worker._submit_load(
-        LMCacheReqMeta(
+        _worker_request(
             req_id=22,
             token_ids=list(range(8)),
             block_ids=[90, 91],
@@ -2096,7 +2150,7 @@ def test_worker_load_and_save_coexist_for_same_raw_request(
         _step_event(worker),
     )
     worker._submit_save(
-        LMCacheReqMeta(
+        _worker_request(
             req_id=22,
             token_ids=list(range(8)),
             block_ids=[90, 91],
@@ -2124,7 +2178,7 @@ def test_worker_rejects_exact_operation_replay(fake_lmcache_modules, kind, off_s
         if kind == "load"
         else SaveOperationId(req_id=23, generation=6)
     )
-    request = LMCacheReqMeta(
+    request = _worker_request(
         req_id=23,
         token_ids=list(range(8)),
         block_ids=[100, 101],
@@ -2166,7 +2220,7 @@ def test_worker_rejects_duplicate_while_operation_is_submitting(
         if kind == "load"
         else SaveOperationId(req_id=27, generation=1)
     )
-    request = LMCacheReqMeta(
+    request = _worker_request(
         req_id=27,
         token_ids=list(range(8)),
         block_ids=[140, 141],
@@ -2222,7 +2276,7 @@ def test_worker_terminal_operation_tombstones_are_bounded(
             if kind == "load"
             else SaveOperationId(req_id=24, generation=generation)
         )
-        return LMCacheReqMeta(
+        return _worker_request(
             req_id=24,
             token_ids=list(range(8)),
             block_ids=[110, 111],
@@ -2271,14 +2325,14 @@ def test_worker_immediate_operation_tombstones_reject_replay(
     load_operation = LoadOperationId(req_id=25, generation=1)
     save_operation = SaveOperationId(req_id=26, generation=1)
     # Too few blocks for the range: provably never sent, so immediately terminal.
-    load_request = LMCacheReqMeta(
+    load_request = _worker_request(
         req_id=25,
         token_ids=list(range(8)),
         block_ids=[120],
         load_spec=LoadSpec(0, 8, can_load=True),
         load_operation=load_operation,
     )
-    save_request = LMCacheReqMeta(
+    save_request = _worker_request(
         req_id=26,
         token_ids=list(range(4)),
         block_ids=[130],
@@ -2474,18 +2528,18 @@ def test_pages_are_read_only_through_the_derived_lists():
         transfer.block_tensor_views.append(transfer.block_tensor_views[0])
 
 
-def test_merge_pages_appends_a_draft_and_takes_the_gcd_replication():
+def test_merging_a_draft_appends_its_pages_and_takes_the_gcd_replication():
     target = KVTransferTensors(
         pages=[page_region(torch.zeros(2, 4, dtype=torch.uint8), semantic_role="t")],
         tp_replication_factor=8,
     )
-    target.merge_pages(KVTransferTensors(tp_replication_factor=1))
+    target.merge_pages_and_slot_regions(KVTransferTensors(tp_replication_factor=1))
     assert target.tp_replication_factor == 8  # nothing merged, nothing changes
     draft = KVTransferTensors(
         pages=[page_region(torch.zeros(2, 2, dtype=torch.uint8), semantic_role="d")],
         tp_replication_factor=1,
     )
-    target.merge_pages(draft)
+    target.merge_pages_and_slot_regions(draft)
     assert [r.semantic_role for r in target.block_regions] == ["t", "d"]
     assert len(target.block_tensor_views) == 2
     assert target.tp_replication_factor == 1
@@ -2529,7 +2583,7 @@ def _send(worker, *reqs):
     meta.requests = list(reqs)
     sent = pickle.loads(pickle.dumps(meta))
     _start(worker, sent)
-    worker._received.extend(token_list(r.token_ids) for r in sent.requests)
+    worker._received.extend(r.token_ids.toarray() for r in sent.requests)
 
 
 def test_incremental_tokens_round_trip_through_the_worker_shell():
@@ -2556,8 +2610,8 @@ def test_incremental_tokens_round_trip_through_the_worker_shell():
         _send(shell, save)
     assert sizes == [256, 256, 0, 232]
     assert [len(t) for t in received] == [256, 512, 768, 512, 1000]
-    assert all(t == list(range(len(t))) for t in received)
-    assert all(type(t) is list for t in received)
+    assert all(list(t) == list(range(len(t))) for t in received)
+    assert all(type(t) is array.array for t in received)
     # Raw bytes on the wire, not a pickled list of ints.
     assert len(pickle.dumps(save.token_ids)) < 232 * 4 + 200
 
@@ -2779,7 +2833,7 @@ def test_the_base_worker_carries_a_checkpoint_image_with_its_page_kv(
     _settled(
         worker,
         worker._submit_save,
-        LMCacheReqMeta(
+        _worker_request(
             req_id=8,
             token_ids=list(range(24)),
             block_ids=[1, 2, 3, 4, 5, 6],
@@ -2797,7 +2851,7 @@ def test_the_base_worker_carries_a_checkpoint_image_with_its_page_kv(
     _settled(
         worker,
         worker._submit_load,
-        LMCacheReqMeta(
+        _worker_request(
             req_id=5,
             token_ids=list(range(24)),
             block_ids=[1, 2, 3, 4, 5, 6],
@@ -2816,7 +2870,7 @@ def test_the_base_worker_carries_a_checkpoint_image_with_its_page_kv(
 
 
 def _checkpointed_load(state):
-    return LMCacheReqMeta(
+    return _worker_request(
         req_id=5,
         token_ids=list(range(16)),
         block_ids=[1, 2, 3, 4],
@@ -2866,7 +2920,7 @@ def test_a_page_only_worker_refuses_an_image_transfer(fake_lmcache_modules, off_
 def _load_step(req_id: int) -> LMCacheOffloadMetadata:
     metadata = LMCacheOffloadMetadata()
     metadata.add_request(
-        LMCacheReqMeta(
+        _worker_request(
             req_id=req_id,
             token_ids=list(range(16)),
             block_ids=[100, 101, 102, 103],
@@ -3151,11 +3205,11 @@ def test_the_vllm_plugin_path_resolves_shipped_tokens():
     seq = SimpleNamespace(id=9, token_ids=array.array("i", range(300)))
     save = sched._build_save_request(seq, 0, 256, None, [0], False)
     _send(worker, save)
-    assert received == [list(range(256))]
+    assert [list(t) for t in received] == [list(range(256))]
 
 
 def test_resolve_does_not_copy_the_prefix():
-    """`resolve` only extends the worker copy; the list is built where a
+    """`resolve` only extends the worker copy; the tokens are copied where a
     transfer is submitted, and the prefix it names survives later shipments."""
     import array
 
@@ -3169,5 +3223,5 @@ def test_resolve_does_not_copy_the_prefix():
     assert isinstance(first.token_ids, TokenPrefix) and len(first.token_ids) == 256
     later = SimpleNamespace(req_id=7, token_ids=sched._token_shipper.ship(seq, 600))
     worker._tokens.resolve(SimpleNamespace(requests=[later]))
-    assert token_list(first.token_ids) == list(range(256))
-    assert token_list(later.token_ids) == list(range(600))
+    assert list(first.token_ids.toarray()) == list(range(256))
+    assert list(later.token_ids.toarray()) == list(range(600))

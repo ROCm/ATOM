@@ -114,9 +114,14 @@ def _f32(t, spec):
 @layout("aiter.a8w4.moe")
 def _a8w4_moe(t, spec):
     e, n, kb = spec.shape
-    if n % 32 or (kb * 2) % 256:
+    params = dict(spec.params)
+    # ATOM's own tensors keep K % 128: a stored K that is not a multiple of 256 has its scale codes' K padded past the
+    # weights (``aiter_moe.scale_k_stored``), so their spec carries ``k_weights`` (``Experts.weight_specs``),
+    # ``GateMode.SEPARATED`` gate_up included
+    k_align = 128 if "k_weights" in params else 256
+    if n % 32 or (kb * 2) % k_align:
         raise LayoutError(
-            f"{spec.arg}: {spec.layout} needs N % 32 == 0 and K % 256 == 0, got {spec.shape}"
+            f"{spec.arg}: {spec.layout} needs N % 32 == 0 and K % {k_align} == 0, got {spec.shape}"
         )
     _moe_units(t, spec, e, n, kb * 2, "weights")
 
@@ -136,6 +141,33 @@ def _e8m0_moe(t, spec):
     _moe_units(t, spec, e, spec.shape[0] // e, spec.shape[1] * 32, "scales")
 
 
+@layout("aiter.fp8blk.moe")
+def _fp8blk_moe(t, spec):
+    """ATOM's block-FP8 experts (``Fp8MoEMethod`` per_1x128, shuffled by aiter's ``shuffle_weight(layout=(16, 16))``,
+    ``is_shuffled``): [E, N, K] E4M3, N and K multiples of 128. The shuffle is a permutation within 16 x 32 tiles, so
+    the bytes alone do not tell it; the attribute does (``WeightSpec.attrs``)."""
+    if t.dim() != 3 or t.shape[1] % 128 or t.shape[2] % 128:
+        raise LayoutError(
+            f"{spec.arg}: {spec.layout} is [E, N, K] with N and K multiples of 128, got {tuple(t.shape)}"
+        )
+
+
+@layout("f32.blk.moe")
+def _f32_blk_moe(t, spec):
+    """The block-FP8 experts' scales [E, N / 128, K / 128] fp32 (row-major): the first and last experts' are finite
+    and positive (a scale of 0 or garbage means the layout is not this one)."""
+    if t.dim() != 3:
+        raise LayoutError(
+            f"{spec.arg}: {spec.layout} is [E, N / 128, K / 128], got {tuple(t.shape)}"
+        )
+    for x in sorted({0, t.shape[0] - 1}):
+        s = t[x]
+        if not bool(torch.isfinite(s).all() & (s > 0).all()):
+            raise LayoutError(
+                f"{spec.arg}: expert {x}'s block scales are not all finite and positive"
+            )
+
+
 def _moe_units(t, spec, e, n_stored, k_stored, what):
     """The used units of the first and the last expert hold data, the padding is zero."""
     from atom.models.qwen38.mono.kernels.weights import aiter_moe
@@ -145,12 +177,15 @@ def _moe_units(t, spec, e, n_stored, k_stored, what):
         raise LayoutError(
             f"{spec.arg}: {spec.layout} needs params gate_up, n, k, got {spec.params}"
         )
-    want = aiter_moe.used_units(p["gate_up"], p["n"], p["k"], n_stored, k_stored)
+    # ATOM's own tensors (``k_weights``): the scale codes' K padding past the weights is aiter's E8M0 1.0, not
+    # zero; only the units the weights hold are compared
+    k_weights = p.get("k_weights", k_stored)
+    want = aiter_moe.used_units(p["gate_up"], p["n"], p["k"], n_stored, k_weights)
     for x in sorted({0, e - 1}):
         if what == "weights":
             got = aiter_moe.unit_mask(t, x).cpu()
         else:
-            got = aiter_moe.scale_mask(t, e, x).cpu()
+            got = aiter_moe.scale_mask(t, e, x).cpu()[:, : k_weights // 128]
         if not torch.equal(got, want):
             bad = (got != want).nonzero()[:4].tolist()
             raise LayoutError(

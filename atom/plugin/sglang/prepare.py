@@ -5,6 +5,7 @@ import logging
 from contextlib import nullcontext
 from typing import Any
 
+from atom import extensions
 from atom.plugin.prepare import _set_framework_backbone
 
 logger = logging.getLogger("atom")
@@ -31,6 +32,10 @@ def prepare_model(config: Any):
     """Prepare an ATOM model for SGLang plugin mode."""
     logger.info("Prepare model for plugin mode, the upper engine is sglang")
     _set_framework_backbone("sglang")
+    extensions.load_extensions()
+    from atom.plugin.sglang.register import _scope_sglang_compile_cache
+
+    _scope_sglang_compile_cache()
 
     from atom.plugin.sglang.runtime import resolve_model_arch_spec
 
@@ -47,7 +52,22 @@ def prepare_model(config: Any):
         getattr(config, "model_type", ""),
         getattr(text_cfg, "model_type", "") if text_cfg is not None else "",
     )
-    if model_arch == "DeepseekV4ForCausalLM":
+    if model_arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"):
+        from atom.plugin.sglang.qwen4_exp_pd import install_qwen4_exp_pd_patch
+
+        install_qwen4_exp_pd_patch()
+    elif model_arch == "DeepseekV41ForCausalLM":
+        from atom.plugin.sglang.deepseek_v41_bridge import (
+            install_deepseek_v41_proxy_pool_patch,
+        )
+        from atom.plugin.sglang.patches.triton_constexpr_helpers_patch import (
+            apply_triton_constexpr_helpers_patch,
+        )
+
+        # V4.1's mHC kernel needs Triton's next_power_of_2; others keep SGLang's.
+        apply_triton_constexpr_helpers_patch()
+        install_deepseek_v41_proxy_pool_patch()
+    elif model_arch == "DeepseekV4ForCausalLM":
         from atom.plugin.sglang.deepseek_v4_bridge import (
             install_deepseek_v4_proxy_pool_patch,
         )

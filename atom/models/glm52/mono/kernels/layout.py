@@ -25,6 +25,7 @@ from atom.models.glm52.mono.kernels.geometry import (
     QKV_A_TILE,
     ROUTER_TILE,
     ROW_TILE,
+    THREADS,
     UG_TILE,
     UK_TILE,
     UV_TILE,
@@ -146,7 +147,7 @@ def indexer_uses_tiles(index_max_seq: int, indexer_cp: bool) -> bool:
 # valid entries, so the merged input is dense and in index order, and a global
 # winner is always inside its own list's top-``topk``, so no level drops one.
 # The tree ends at the level holding a single list.  This is DeepSeek-V4.1's
-# design (``atom/models/deepseek_v41/mono/index_plan.py:95-154``) at GLM's
+# design (``atom/mono/dsa_indexer/plan.py``, ``lists``) at GLM's
 # constants: INDEX_SEG 16384, topk 2048 -> fan 8 -> two merge levels reach
 # 16384 * 8 * 8 = 1048576, with no LDS beyond today's.
 INDEX_SEG = INDEX_LOCAL_LDS_CAPACITY
@@ -238,10 +239,133 @@ def dn_tile(samples: int, expert_mxfp4: bool = False) -> int:
     return 32 if samples == 1 or (samples > 4 and expert_mxfp4) else HIDDEN // BLOCKS
 
 
-def sparse_keys_per_task(samples: int, heads: int = WAVES) -> int:
-    """Use narrower sparse tiles when samples or attention heads fill LDS."""
+# The most routed-down units a wave walks whose indices stay vector
+# (``down_index_vector``): each unit's vector index holds a few VGPRs across the
+# tile loop, and past this many units a wave they are taken on scalars instead,
+# which costs scalar instructions a unit where the vector form fits.
+DOWN_VECTOR_INDEX_UNITS = 32
 
-    return 32 if heads > 2 * WAVES or (heads == WAVES and samples > 4) else 64
+# The most VGPRs the input projection may hold prefetch-first
+# (``qkv_prefetch_vgprs``): past it the x values are normalized before the
+# weights are issued, so the two sets are not live together.
+QKV_PREFETCH_FIRST_VGPRS = 160
+
+# Samples the input projection takes a tile (``qkv_sample_tile_for``): 6,
+# and 8 at exactly 8 rows on block-FP8 attention at TP8 outside the in-launch
+# indexer builds.
+QKV_SAMPLE_TILE = 6
+QKV_SAMPLE_TILE_8_ROWS = 8
+
+# The static LDS a workgroup may hold, in 4-byte words: 163,840 B, what gfx950
+# reports as ``shared_memory_per_block``.
+LDS_BUDGET_WORDS = 40960
+
+
+def down_waves_per_row_group(samples: int, expert_mxfp4: bool = False) -> int:
+    """Waves sharing one 16-row group of a down tile (a tile touches
+    ``(dn_tile + 15) // 16`` groups, its waves split evenly over them)."""
+
+    return WAVES // ((dn_tile(samples, expert_mxfp4) + 15) // 16)
+
+
+def down_shared_hoisted(samples: int, expert_mxfp4: bool = False, dn_shared_hoist: bool = True) -> bool:
+    """Whether the shared expert leaves the down's indexed stream: only where
+    every wave owns whole samples."""
+
+    return bool(dn_shared_hoist) and samples > 1 and samples % down_waves_per_row_group(samples, expert_mxfp4) == 0
+
+
+def down_units_per_wave(
+    samples: int, expert_inter: int, expert_mxfp4: bool = False, dn_shared_hoist: bool = True
+) -> int:
+    """The routed down's units (one expert's 128-k chunk of one (sample, slot)
+    pair) a wave walks."""
+
+    slots = TOP_K if down_shared_hoisted(samples, expert_mxfp4, dn_shared_hoist) else MOE_SLOTS
+    units = samples * slots * (expert_inter // 128)
+    waves = down_waves_per_row_group(samples, expert_mxfp4)
+    return (units + waves - 1) // waves
+
+
+def down_index_vector(
+    samples: int, expert_inter: int, expert_mxfp4: bool = False, dn_shared_hoist: bool = True
+) -> bool:
+    """Whether the down's unit indices are vector (main's form) rather than
+    scalar: where a wave owns whole samples they fold into one per-wave value
+    and build-time offsets; otherwise up to ``DOWN_VECTOR_INDEX_UNITS`` units a
+    wave."""
+
+    return down_shared_hoisted(samples, expert_mxfp4, dn_shared_hoist) or (
+        down_units_per_wave(samples, expert_inter, expert_mxfp4, dn_shared_hoist) <= DOWN_VECTOR_INDEX_UNITS
+    )
+
+
+def qkv_sample_tile_rows(samples: int, attention_bf16_rows: bool, qkv_sample_tile: int) -> int:
+    """Samples the input projection takes a tile (the row-major BF16 weight is
+    read once up to 8 samples)."""
+
+    return samples if attention_bf16_rows and samples <= 8 else min(samples, qkv_sample_tile)
+
+
+def qkv_sample_tile_for(samples: int, with_indexer: bool, block_fp8: bool, heads: int) -> int:
+    """The input projection's sample tile a build uses: 8 only in the build it
+    was measured in, at exactly 8 samples (two k3 requests) on block-FP8
+    (128x128) attention with one attention head a wave (TP8) outside the
+    in-launch indexer, where one tile reads the weight once (measured as
+    part of the C2 runs); 6 everywhere else. At other widths an 8-sample tile
+    would still read the weight twice (8+2 at 10 samples, 8+4 at 12); FP8 PTPC
+    and BF16 attention, TP4 and DCP were not measured with it; and the
+    in-launch indexer adds SAMPLE_TILE * 4608 words of LDS, where an 8-sample
+    tile exceeds ``LDS_BUDGET_WORDS``."""
+
+    measured = samples == 8 and block_fp8 and heads == WAVES and not with_indexer
+    return QKV_SAMPLE_TILE_8_ROWS if measured else QKV_SAMPLE_TILE
+
+
+def qkv_prefetch_vgprs(
+    samples: int, attention_bf16_rows: bool, k_chunks_per_unit: int, qkv_sample_tile: int
+) -> int:
+    """VGPRs the prefetch-first input projection holds: every unit's two 16-byte
+    weight loads, beside the f32 x values the input norm reduces."""
+
+    units = HIDDEN // 64 // (k_chunks_per_unit * WAVES)
+    return units * 2 * 4 + qkv_sample_tile_rows(samples, attention_bf16_rows, qkv_sample_tile) * HIDDEN // THREADS
+
+
+def qkv_prefetch_first(
+    samples: int, attention_bf16_rows: bool, k_chunks_per_unit: int, qkv_sample_tile: int
+) -> bool:
+    """Whether the input projection issues its weights before the input norm."""
+
+    return samples <= qkv_sample_tile and (
+        qkv_prefetch_vgprs(samples, attention_bf16_rows, k_chunks_per_unit, qkv_sample_tile)
+        <= QKV_PREFETCH_FIRST_VGPRS
+    )
+
+
+def q_b_stage_words(samples: int, attention_ptpc: bool) -> int:
+    """LDS words of q_b's staged activations (FP8 under PTPC, BF16 pairs otherwise)."""
+
+    return samples * Q_LORA // (4 if attention_ptpc else 2)
+
+
+def o_stage_words(samples: int, heads: int, attention_ptpc: bool) -> int:
+    """LDS words of o's staged activations (FP8 under PTPC, BF16 pairs otherwise)."""
+
+    return samples * heads * V_DIM // (4 if attention_ptpc else 2)
+
+
+def sparse_keys_per_task(samples: int, heads: int = WAVES) -> int:
+    """Use narrower sparse tiles when samples or attention heads fill LDS.
+
+    One head group a wave (TP8) narrows to 32-key tiles above 4 samples,
+    except at exactly 8 samples, the two requests of a k3 verify step: there
+    64-key tiles split the selection into half as many tasks, measured as
+    part of the C2 runs (block-FP8, TP8). 5-7 and 9-12 samples were not
+    measured at 64 keys and keep 32.
+    """
+
+    return 32 if heads > 2 * WAVES or (heads == WAVES and samples > 4 and samples != 8) else 64
 
 
 def sample_wave_batches(samples: int) -> int:
@@ -282,7 +406,7 @@ def ptpc_stage_chunk(samples: int) -> int:
     """How many (sample, group) cells ``stage_x_pairs_ptpc`` stages together.
 
     The helper's two per-cell costs are per-*call* costs: ``poll`` resolves a
-    whole batch in one round trip and ``block_maxs`` reduces a whole list in
+    whole batch in one round trip and ``block_amaxs`` reduces a whole list in
     two barriers.  Batching cells is bit-identical and removes a clean O(S)
     term from ``q_b``, ``uk`` and ``o`` -- stages whose task count and weight
     bytes do not depend on ``S`` at all.
@@ -313,6 +437,122 @@ def ptpc_stage_chunk(samples: int) -> int:
 
 def down_x_words(samples: int, inter: int, expert_mxfp4: bool, native_fp4_mfma: bool = False) -> int:
     return samples * MOE_SLOTS * inter // (4 if native_fp4_mfma or not expert_mxfp4 else 2)
+
+
+def lds_arena(
+    samples: int,
+    heads: int,
+    topk: int,
+    *,
+    output_heads: int,
+    sample_tile: int,
+    with_indexer: bool,
+    index_max_seq: int,
+    indexer_cp: bool,
+    attention_ptpc: bool,
+    absorb_ptpc: bool,
+    inter: int,
+    native_fp4_mfma: bool,
+    expert_mxfp4: bool,
+    moe_dedup: bool,
+) -> dict[str, int]:
+    """The monokernel's static LDS arena, in 4-byte words: the strides and
+    region offsets ``build_glm5_monokernel`` lays its work array out with, and
+    ``WORK_WORDS``, the array's size. ``sample_tile`` is the input projection's
+    SAMPLE_TILE (``qkv_sample_tile_rows`` of ``qkv_sample_tile_for``)."""
+
+    S, H, L = samples, heads, output_heads
+    SPLIT_KEYS = sparse_keys_per_task(S, H)
+    N_SPLIT = topk // SPLIT_KEYS
+    TILED_INDEXER = with_indexer and indexer_uses_tiles(index_max_seq, indexer_cp)
+    LOCAL_INDEX_CAPACITY = min(index_max_seq, INDEX_LOCAL_LDS_CAPACITY)
+    QK_DIM = KV_LORA + PE_DIM
+    # split LDS: bf16 q of all heads, then the KV latent / k_pe tiles (bf16 pairs); row
+    # strides are padded by 4 words so the MFMA operand rows spread over the banks
+    QS = QK_DIM // 2 + 4
+    KS = KV_LORA // 2 + 4
+    PS = PE_DIM // 2 + 4
+    KT_OFF = H * QS
+    PT_OFF = KT_OFF + SPLIT_KEYS * KS
+    # Per-sample strides of the MoE FP8 activation tile and its block scales,
+    # in LDS.  ``HIDDEN // 4`` (1536) and ``XQ_GROUPS`` (192) are both multiples
+    # of the 32 LDS banks, so when the up/gate MFMA's B column is the SAMPLE --
+    # which is what one expert serving many rows means -- all 16 columns start
+    # on the same bank and the read is a 16-way conflict.  Skewing each stride
+    # by one bank group spreads them; +4 words is optimal for the 16-byte
+    # activation read (16 lanes x 4 banks needs two cycles regardless) and +1
+    # makes the one-word scale read conflict-free.  Neither changes LDS size:
+    # ``X_WORDS`` is set by sparse attention, not by this tile.
+    XQ_X_STRIDE = HIDDEN // 4 + 4
+    XQ_S_STRIDE = (XQ_GROUPS if native_fp4_mfma else XQ_BLOCKS) + 1
+    INDEX_BF16_OFF = sample_tile * HIDDEN // 4
+    INDEX_Q_BF16_OFF = S * Q_LORA // 4
+    RED_WORDS = WAVES * 64 * 4
+    LDS_KEYS = max(264 if with_indexer else 0, SPLIT_KEYS, S * MOE_SLOTS)
+
+    # TileRT lineage: use one phase-overlaid arena instead of summing every
+    # stage's LDS requirement.  The Kimi kernel reuses this same fusion pattern.
+    # The largest X users are the four-sample input projection, all-sample MoE FP8
+    # activations, and sparse attention.  Metadata, reductions, and outputs live
+    # after that common X region because they are simultaneously live in GEMVs.
+    SPLIT_X_WORDS = PT_OFF + SPLIT_KEYS * PS
+    index_lds_words = LOCAL_INDEX_CAPACITY if with_indexer and (not TILED_INDEXER or indexer_cp) else 0
+    X_WORDS = max(
+        sample_tile * HIDDEN // 2,
+        S * XQ_X_STRIDE,
+        q_b_stage_words(S, attention_ptpc),
+        o_stage_words(S, L, attention_ptpc),
+        SPLIT_X_WORDS,
+        index_lds_words,
+        (INDEX_BF16_OFF + sample_tile * HIDDEN // 2) if with_indexer and attention_ptpc else 0,
+        (INDEX_Q_BF16_OFF + S * Q_LORA // 2) if with_indexer and attention_ptpc else 0,
+        down_x_words(S, inter, expert_mxfp4, native_fp4_mfma),
+    )
+    MISC_OFF = X_WORDS
+    MISC_WORDS = max(
+        8 + S * XQ_S_STRIDE,
+        S * MOE_SLOTS * (inter // (32 if native_fp4_mfma else 128)),
+        N_SPLIT + 2 + (4 if absorb_ptpc else 0),
+    )
+    KEYS_OFF = MISC_OFF + MISC_WORDS
+    DNW_OFF = KEYS_OFF + LDS_KEYS
+    RED_OFF = DNW_OFF + S * MOE_SLOTS
+    OUT_OFF = RED_OFF + RED_WORDS
+    # UK writes its 128-row result straight from the reduction tile to q_lat;
+    # all remaining stages need at most these compact output tiles.
+    OUT_WORDS = max(S * ROW_TILE, S * 2 * UG_TILE)
+    # ---- expert-group table (``moe_dedup``)
+    # The routed (sample, slot) units of one step name only ``UG_GROUPS``
+    # DISTINCT experts, so the up/gate stage visits each expert once and gives
+    # its rows the MFMA's own N columns instead of re-reading the weight tile
+    # per row.  ROUTED units at a time: a lead flag, a member mask (one nibble
+    # per sample, slot + 1, zero = this sample does not route here), then the
+    # compacted (expert, mask) list the task loop walks, then the count.
+    UG_ROUTED = S * TOP_K
+    UG_MASK_WORDS = (S * 4 + 31) // 32
+    UG_GROUP_WORDS = UG_ROUTED * (2 + 2 * UG_MASK_WORDS) + 1 if moe_dedup and S > 1 else 0
+    GRP_OFF = OUT_OFF + OUT_WORDS
+    WORK_WORDS = GRP_OFF + UG_GROUP_WORDS
+    return dict(
+        QS=QS,
+        KS=KS,
+        PS=PS,
+        KT_OFF=KT_OFF,
+        PT_OFF=PT_OFF,
+        XQ_X_STRIDE=XQ_X_STRIDE,
+        XQ_S_STRIDE=XQ_S_STRIDE,
+        INDEX_BF16_OFF=INDEX_BF16_OFF,
+        INDEX_Q_BF16_OFF=INDEX_Q_BF16_OFF,
+        MISC_OFF=MISC_OFF,
+        KEYS_OFF=KEYS_OFF,
+        DNW_OFF=DNW_OFF,
+        RED_OFF=RED_OFF,
+        OUT_OFF=OUT_OFF,
+        GRP_OFF=GRP_OFF,
+        UG_ROUTED=UG_ROUTED,
+        UG_MASK_WORDS=UG_MASK_WORDS,
+        WORK_WORDS=WORK_WORDS,
+    )
 
 
 def dcp_softmax_weights(maxima, sums):

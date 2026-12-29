@@ -101,7 +101,8 @@ python3 -m pip install --no-deps \
   "transformers-stream-generator" "zstandard" "pillow" "pyyaml" "sympy" \
   "latex2sympy2" "mpmath" "Jinja2" "openpyxl" "loguru" "math-verify" \
   "wandb==0.25.0" "tiktoken" "pydantic" "packaging" "pre-commit" "zss" \
-  "protobuf" "python-dotenv" "qwen-vl-utils>=0.0.14" "decord"
+  "protobuf" "python-dotenv" "qwen-vl-utils>=0.0.14" "decord" \
+  "filelock>=3.16,<4"  # lmms-eval imports filelock._api, removed in filelock 4
 ```
 
 ### MMStar

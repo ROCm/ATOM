@@ -33,6 +33,7 @@ def _runner(slots: int = 4):
         replayssm_buf_k=torch.zeros((2, slots, 1, 4, 2)),
         replayssm_buf_u=torch.zeros((2, slots, 1, 4, 2)),
         replayssm_buf_g=torch.zeros((2, slots, 1, 4, 2)),
+        replayssm_flush_arrivals=torch.zeros((2, slots, 1), dtype=torch.int32),
         replayssm_write_pos=torch.full((slots,), -1, dtype=torch.int32),
     )
 
@@ -80,7 +81,10 @@ def test_each_layer_binds_its_own_pool_rows(path, cls, replayssm):
     runner = _runner()
     layer = _Layer()
     builder = types.SimpleNamespace(
-        model_runner=runner, replayssm=replayssm, pool_rows={rows: {layer: 1}}
+        model_runner=runner,
+        replayssm=replayssm,
+        replayssm_flush_wait=None,
+        pool_rows={rows: {layer: 1}},
     )
     tensor = build(builder, layer)
     assert tensor.per_request_state

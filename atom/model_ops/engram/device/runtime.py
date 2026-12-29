@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Engram's device-side runtime: the UVA lookup, and the inputs a forward gets.
 
 `EngramUva` is the half of `host.EngramHost` that reaches Triton -- hashing
@@ -7,6 +9,7 @@ The host builds one only after it has registered that shard, which is why
 nothing here re-decides whether UVA is on.
 """
 
+import functools
 from contextlib import ExitStack
 from dataclasses import dataclass
 
@@ -15,7 +18,7 @@ import torch
 
 from atom.model_ops.engram.device.hashing import EngramHashTables, engram_row_indices
 from atom.model_ops.engram.device.staging import EngramStaging
-from atom.model_ops.engram.device.uva import uva_gather_into
+from atom.model_ops.engram.device.uva import UvaGather
 from atom.model_ops.engram.host import EngramHost, EngramPrefetcher, EngramRequest
 from atom.utils import CpuGpuBuffer, envs
 
@@ -32,18 +35,41 @@ class EngramUva:
     projection that consumes it is replicated.
     """
 
-    def __init__(self, host, num_hash_heads):
+    def __init__(self, host, num_hash_heads, side_stream_collective=True):
         self.host = host
         self.hash_tables = EngramHashTables.from_mapping(
             host.prefetcher._hash_mapping, host.device
         )
-        # One buffer for every layer: a layer's rows are consumed by its own
-        # gather before the next layer is hashed.
+        # every layer's hashed row ids, [layer, row, heads]: the overlap hashes
+        # and looks up every layer in one launch each where it forks the
+        # lookup (`EngramStaging.start`; inline, its snapshot looks the rows
+        # up without them); `stage` takes a layer at a time through the first
+        # plane, consumed by its own gather before the next layer is hashed
         self.row_ids = torch.empty(
-            host.max_num_tokens, num_hash_heads, dtype=torch.int64, device=host.device
+            len(host.layer_ids),
+            host.max_num_tokens,
+            num_hash_heads,
+            dtype=torch.int64,
+            device=host.device,
         )
         self._ids_staging = None
-        self.overlap = EngramStaging(self) if envs.ATOM_ENGRAM_OVERLAP else None
+        # a layer's gather (`stage`, a layer at a time); the overlap's is
+        # every layer's in one launch (`EngramStaging.gather`)
+        self.gathers = {
+            layer: UvaGather(
+                {layer: host.prefetcher._tables[layer]},
+                host.device,
+                head_start=host.head_start,
+                local_heads=host.local_heads,
+                total_heads=host.total_heads,
+            )
+            for layer in host.layer_ids
+        }
+        self.overlap = (
+            EngramStaging(self, side_stream_collective)
+            if envs.ATOM_ENGRAM_OVERLAP
+            else None
+        )
 
     def _rows_from_host(self, requests, rows):
         """Hash on the host and stage the indices through pinned memory.
@@ -81,7 +107,7 @@ class EngramUva:
                 batch.cu_seqlens,
                 batch.history,
                 batch.history_index,
-                self.row_ids[:rows],
+                self.row_ids[0, :rows],
             )
 
         return hashed
@@ -112,13 +138,8 @@ class EngramUva:
                 dtype=buffer.gpu.dtype,
                 device=host.device,
             )
-            uva_gather_into(
-                table,
-                ids,
-                flat.view(rows, host.local_heads, table.head_dim),
-                head_start=host.head_start,
-                local_heads=host.local_heads,
-                total_heads=host.total_heads,
+            self.gathers[layer](
+                ids[None], flat.view(1, rows, host.local_heads, table.head_dim)
             )
             out = flat
             if host._tp_group is not None:
@@ -158,7 +179,9 @@ class EngramInputPreparer:
         self.mapping, self.host, self.resources = mapping, host, resources
 
     @classmethod
-    def from_checkpoint(cls, directory, config, max_tokens, device):
+    def from_checkpoint(
+        cls, directory, config, max_tokens, device, side_stream_collective=True
+    ):
         from transformers import AutoTokenizer
 
         from atom.model_loader.deepseek_v41 import engram_tables
@@ -185,7 +208,9 @@ class EngramInputPreparer:
                 engram_config.num_hash_heads,
                 engram_config.head_dim,
                 device,
-                device_lookup=EngramUva,
+                device_lookup=functools.partial(
+                    EngramUva, side_stream_collective=side_stream_collective
+                ),
             )
             resources.callback(host.shutdown)
             return cls(mapping, host, resources)

@@ -1,24 +1,25 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``quantize_weight_to_fp8_128x128_blockscale`` with E8M0 scales gives every block the
 exact power of two it rounds up to.
 
 The scale used to be built with an fp32 ``torch.ldexp``, which is one ulp low at some
 exponents on gfx950 (torch 2.10 / ROCm 7.2.4). The exponents below cover those ranges
-plus a few ordinary ones. The test runs on the CPU and, when there is one, on the GPU.
+plus a few ordinary ones. This file runs the test on the CPU;
+tests/gpu/test_fp8_blockscale_e8m0_exact.py runs it on the GPU, where the bug was.
 """
 
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
-DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 EXPONENTS = list(range(-46, -33)) + list(range(16, 33)) + [49] + [-20, -8, -1, 0, 1, 7]
 FP8 = torch.float8_e4m3fn
 E8M0 = torch.float8_e8m0fnu
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", ["cpu"])
 @pytest.mark.parametrize("top", [448.0, 256.0], ids=["exact", "rounded_up"])
 def test_e8m0_block_scales_are_exact_powers_of_two(monkeypatch, device, top):
     assert torch.finfo(FP8).max == 448.0
