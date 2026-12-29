@@ -2041,6 +2041,11 @@ class BlockManager:
         """
         return self._evaluate(seq, self._memoised_walk_of(), False, None, probe)
 
+    def prefix_hit_blocks(self, seq: Sequence) -> int:
+        """Leading blocks of `seq` HBM holds, before any state gate. The last
+        block never counts: a hit leaves at least one to compute."""
+        return len(self._memoised_walk_of()(seq).ids)
+
     @property
     def fetches_shared_prefix(self) -> bool:
         """Whether `shared_prefix_pending` can hold a request: a prefix copied

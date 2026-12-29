@@ -476,6 +476,7 @@ class OrderedDictPool(BlockPool):
         super().__init__(*args, **kwargs)
         self._cached = OrderedDict()
         self._protected = OrderedDict()
+        self.given_back = {}  # block -> when a share of it other than a pin was
 
     def next_reusable_release(self):
         cached = self._cached
@@ -549,12 +550,13 @@ class OrderedDictPool(BlockPool):
             )
         block = self.blocks[block_id]
         block.ref_count -= 1
+        released = block_pool.monotonic() if self.stamp_release else 0.0
+        self.given_back[block_id] = released
         if block.ref_count:
             return
         self._used.remove(block_id)
         self._free.add(block_id)
         if block.hash != -1:
-            released = block_pool.monotonic() if self.stamp_release else 0.0
             if block_id in self._reused:
                 self._protected[block_id] = released
                 self._trim_protected()
@@ -570,6 +572,18 @@ class OrderedDictPool(BlockPool):
         # That version had no batch release: callers looped over `free`.
         for block_id in block_ids:
             self.free(block_id)
+
+    def unpin(self, block_ids, pinned_at):
+        for block_id in block_ids:
+            self.blocks[block_id].ref_count -= 1
+            if not self.blocks[block_id].ref_count:
+                self._used.remove(block_id)
+                self._free.add(block_id)
+                half = self._protected if block_id in self._reused else self._cached
+                half[block_id] = self.given_back[block_id]
+                for b in sorted(half, key=half.get):
+                    half.move_to_end(b)
+        self._trim_protected()
 
     def _trim_protected(self):
         limit = int(self.num_usable_blocks * self.protected_ratio)
@@ -619,6 +633,7 @@ class TestPoolMatchesTheOrderedDictPool:
         ]
         rng = random.Random(seed)
         held: list[int] = []
+        pins: list[tuple[list[int], float]] = []
         next_hash = 1
         for step in range(3000):
             clock[0] = float(step + 1)
@@ -665,7 +680,7 @@ class TestPoolMatchesTheOrderedDictPool:
                         for block_id in hits:
                             p.claim(block_id)
                 held.extend(hits)
-            elif op < 0.86:
+            elif op < 0.86 and not pins:  # a pinned block cannot be renamed
                 outs = [p.retire_top() for p in pools]
                 assert outs[0] == outs[1]
                 if outs[0] is not None and outs[0].moved_to >= 0:
@@ -677,11 +692,26 @@ class TestPoolMatchesTheOrderedDictPool:
             elif op < 0.93:
                 for p in pools:
                     p.clear_index()
+            elif op < 0.97 and new.stamp_release and len(pins) < 3:
+                full = [b.block_id for b in new.blocks if b.hash != -1]
+                ids = rng.sample(full, min(len(full), 4))
+                pins.append((ids, clock[0]))
+                for p in pools:
+                    p.pin(ids)
+            elif pins:
+                ids, pinned_at = pins.pop(rng.randrange(len(pins)))
+                for p in pools:
+                    p.unpin(ids, pinned_at)
+                if policy == "slru":  # its demoted blocks sit out of time order
+                    assert set(new._cached) == set(ref._cached)
+                    ref._cached = OrderedDict(new._cached.items())
             assert snapshot(new) == snapshot(ref), f"step {step}"
             # `_take_named` and `_unindex` look in `_protected` only for these.
             assert set(new._protected) <= new._reused
             # `free` links an id without checking: `_cached` is free ids only.
             assert set(new._cached) <= new._free
+            # `free` takes a time for a shared block only while this counts one.
+            assert new._pins == sum(len(ids) for ids, _ in pins)
         for p in pools:
             p.free_many(reversed(held))
         assert snapshot(new) == snapshot(ref)
@@ -751,6 +781,11 @@ class TestPoolMatchesTheOrderedDictPool:
         pool.stamp_release = True
         published(pool, pool.pop(), 2)
         assert list(pool._cached.items())[-1] == (pool.lookup(2), 7.0)
+        # With no pin about, a share that leaves others is not worth a clock read.
+        monkeypatch.setattr(block_pool, "monotonic", None)
+        for _ in range(2):
+            pool.claim(pool.lookup(2))
+        pool.free(pool.lookup(2))
         with pytest.raises(ValueError):
             pool.stamp_release = False
         assert pool.stamp_release is True

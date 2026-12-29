@@ -11,7 +11,8 @@ holds, and mostly not what HBM lost. Here no request stores its own prompt:
   its block ids and their content hashes (`_note_released`).
 * Every few steps the chunks among the blocks the next allocations would evict
   are pinned and stored (`_demote`), an ordinary save request to the workers,
-  then given back where they were found (`BlockPool.unpin`).
+  then given back where they were found (`BlockPool.unpin`). A few seconds after
+  the last allocation no save starts any more.
 * HBM evicts a prompt tail first, so its head is in HBM and its tail in the
   Store. A lookup keeps which chunks the Store holds, and the hit is the run
   that starts where HBM's ends. An answer is asked for again when HBM handed
@@ -19,11 +20,9 @@ holds, and mostly not what HBM lost. Here no request stores its own prompt:
   (`_ask_again_if_outdated`).
 
 A chunk evicted before it was stored is recomputed, never misread: a key names
-its tokens, and a pinned block cannot be handed out. What HBM still holds when
-the engine stops is not stored.
-
-Another engine or DP rank finds a prefix only once this one's HBM evicted it, so
-this is for conversations that stay on one rank (``ATOM_DP_SESSION_AFFINITY``).
+its tokens, and a pinned block cannot be handed out. Another engine or DP rank
+finds a prefix only once this one's HBM evicted it, so this is for conversations
+that stay on one rank (``ATOM_DP_SESSION_AFFINITY``).
 """
 
 from __future__ import annotations
@@ -33,8 +32,11 @@ import time
 from collections import OrderedDict
 
 from atom.kv_transfer.disaggregation.types import SaveOperationId
-from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_STORE_CHANNEL
-from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
+from atom.kv_transfer.offload.chunked_scheduler import (
+    DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL,
+    DENSE_PAGE_STORE_CHANNEL,
+)
+from atom.kv_transfer.offload.kv_store.keys import chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import (
     monotonic_clock_id,
     prompt_chunk_hashes,
@@ -51,12 +53,15 @@ logger = logging.getLogger("atom")
 
 #: The request ID of the demotions: no request holds their blocks.
 LAZY_SAVE_REQ_ID = "lazy-save"
-#: Chunks of one demotion, and demotions in flight: past them the rest waits,
-#: and the horizon absorbs it.
+#: Chunks of one demotion: it pins its blocks until the last of them is stored.
 _CHUNKS_PER_SAVE = 128
+#: Demotions in flight: past them the rest waits, and the horizon absorbs it.
 _MAX_SAVES = 6
-#: Steps between two looks at the cold end.
+#: Steps between two looks at the cold end: they allocate little beside the horizon.
 _EVERY = 4
+#: No save starts this long after the last allocation: sleep waits 30 s for those
+#: in flight. Not at once, a prefill that allocates nothing is when saves catch up.
+_QUIET_S = 5.0
 _LOG_INTERVAL_S = 60.0
 #: Stored chunks remembered: more than a rank stores while a request queues.
 _STORED_CAP = 1 << 18
@@ -87,6 +92,8 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         # How far allocations had come when the whole horizon was last looked at:
         # the cold end is walked again once they spent a part of it.
         self._clean_at: int | None = None
+        # `pool.blocks_allocated`, and when it was last seen to move.
+        self._allocated, self._allocated_at = -1, 0.0
         self._counts = dict.fromkeys(
             ("demoted", "stale", "failed", "reclaimed", "asked_again"), 0
         )
@@ -106,7 +113,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
                 "leave a prompt's head in HBM only, and the other removes every "
                 "stored chunk behind a missing head"
             )
-        routing = getattr(config, "dp_load_balance", None)
+        routing = config.dp_load_balance
         ranks = config.parallel_config.data_parallel_size
         if self._store_cfg.session_migrate_margin is not None:
             routing = "mooncake_store.session_migrate_margin"
@@ -136,7 +143,8 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
                 "Mooncake Store offload: lazy saves without ATOM_DP_SESSION_AFFINITY: "
                 "a conversation that changes rank misses what its last rank holds"
             )
-        # 3/16: what one admission evicts at once has to fit; see the env table.
+        # 3/16: what a burst of admissions evicts while saves wait has to fit. At
+        # 1/16, 19% of a measured load's evicted chunks left unsaved, here 3%.
         self._horizon = (
             envs.ATOM_STORE_LAZY_SAVE_HORIZON or pool.num_usable_blocks * 3 // 16
         )
@@ -170,22 +178,19 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             hashes = tuple([blocks[b].hash for b in ids])
             if -1 in hashes or index(hashes[-1]) != ids[-1]:
                 continue  # not published, or another block is the canonical one
-            entry = (
-                digests[chunk * DIGEST_BYTES : (chunk + 1) * DIGEST_BYTES],
-                ids,
-                hashes,
-            )
+            entry = (chunk_digest(digests, chunk), ids, hashes)
             for b in ids:
                 released[b] = entry
 
     # -- demotion ----------------------------------------------------------------
     def build_connector_meta(self):
         meta = super().build_connector_meta()
-        self._tick += 1
-        if self._block_manager is not None:
-            self._reclaim_demotions()
+        self._reclaim_demotions()
+        if self._do_save:  # not `build_load_meta`: saves leave with a step's own
+            self._tick += 1
             if self._tick % _EVERY == 0:
                 self._demote(meta)
+                self._maybe_log()
         return meta
 
     def _demote(self, meta) -> None:
@@ -193,6 +198,9 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         # Vacant blocks go first, and those being stored come back at the front.
         vacant = pool.num_free - pool.num_reusable_free
         pinned = sum(len(ids) for ids, _ in self._pinned.values())
+        if vacant >= self._horizon:
+            self._clean_at = None  # nothing left in it, as after a cache reset
+            return
         want = self._horizon - vacant - pinned
         # A pinned block cannot be allocated: a quarter of the free ones, at
         # least, stay for the requests.
@@ -202,15 +210,19 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         room = min(room, (_MAX_SAVES - len(self._pinned)) * _CHUNKS_PER_SAVE)
         if want <= 0 or room <= 0 or not self._may_emit_save():
             return
+        now = time.monotonic()
+        if pool.blocks_allocated != self._allocated:
+            self._allocated, self._allocated_at = pool.blocks_allocated, now
+        elif now - self._allocated_at >= _QUIET_S:
+            return
         taken = pool.blocks_evicted - vacant
+        # A look walks the whole horizon: one per sixteenth of it spent.
         if self._clean_at is not None and taken - self._clean_at < self._horizon // 16:
             return
         self._clean_at = taken
-        now = time.monotonic()
         for group, _ in self._pick(pool, want, room):
             ids = [b for _, chunk_ids, _ in group for b in chunk_ids]
-            for b in ids:
-                pool.pin(b)
+            pool.pin(ids)
             operation = SaveOperationId(LAZY_SAVE_REQ_ID, self._save_nonce)
             self._save_nonce += 1
             self._pinned[operation] = (ids, now)
@@ -231,7 +243,6 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
                 )
             )
             self._counts["demoted"] += len(group)
-        self._maybe_log(pool)
 
     def _pick(self, pool, want: int, room: int) -> list[tuple[list, set]]:
         """At most `room` noted chunks among the `want` coldest blocks, as saves
@@ -286,12 +297,15 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             or operation.req_id != LAZY_SAVE_REQ_ID
         ):
             return super().connector_completion(completion)
-        if completion.channel != DENSE_PAGE_STORE_CHANNEL:
-            self._unpin(operation)  # no rank reads its blocks any more
-        elif completion.succeeded:
+        channel, succeeded = completion.channel, completion.succeeded
+        if channel == DENSE_PAGE_STORE_CHANNEL and succeeded:
             self._demotion_stored(operation)
-        else:
+        elif channel == DENSE_PAGE_STORE_CHANNEL:
             self._demotion_failed(operation)
+        elif channel == DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL and succeeded:
+            self._unpin(operation)  # no rank reads its blocks any more
+        else:
+            return False
         return None
 
     def _demotion_stored(self, operation) -> None:
@@ -339,7 +353,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
     def has_pending_work(self) -> bool:
         return bool(self._pinned) or super().has_pending_work()
 
-    def _maybe_log(self, pool) -> None:
+    def _maybe_log(self) -> None:
         now = time.monotonic()
         if now < self._next_log:
             return
@@ -349,15 +363,13 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             "saves_reclaimed=%d lookups_again=%d in_flight=%d blocks_evicted=%d",
             *self._counts.values(),
             len(self._pinned),
-            pool.blocks_evicted,
+            self._block_manager.kv.blocks_evicted,
         )
 
     # -- hits ----------------------------------------------------------------------
     def _first_missing_chunk(self, seq) -> int:
         """The chunk in which HBM's run of `seq`'s prompt ends."""
-        get = self._block_manager.kv.index_get
-        chain = self._block_manager.full_prompt_chain(seq)
-        held = next((i for i, h in enumerate(chain) if get(h) is None), len(chain))
+        held = self._block_manager.prefix_hit_blocks(seq)
         return held * self.block_size // self.chunk_size
 
     def _lease_ran_out(self, sid: str) -> bool:
@@ -372,8 +384,8 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             return False
         if next(reversed(self._stored_at.values())) < asked:
             return False
-        at = self._first_missing_chunk(seq) * DIGEST_BYTES
-        digest = prompt_chunk_hashes(seq, self.chunk_size)[at : at + DIGEST_BYTES]
+        digests = prompt_chunk_hashes(seq, self.chunk_size)
+        digest = chunk_digest(digests, self._first_missing_chunk(seq))
         return self._stored_at.get(digest, 0.0) >= asked
 
     def _ask_again_if_outdated(self, seq, outdated) -> None:
@@ -382,7 +394,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         sid = str(seq.id)
         client = self._lookup_client
         if (
-            getattr(seq, "status", None) != SequenceStatus.WAITING
+            seq.status != SequenceStatus.WAITING
             or sid in self._reqs_need_recv
             or sid in self._active_load_operations
             or resumes_offload_prefill(seq)
@@ -423,10 +435,12 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             first = self._first_missing_chunk(seq)
             end = presence.find(b"\0", first) if first < len(presence) else first
             end = len(presence) if end < 0 else end
-            hit = end * self.chunk_size if end > first else 0
-            if not hit and sid not in self._reqs_need_recv:
-                # A load an earlier, longer answer armed is no longer there.
-                self._load_specs.pop(sid, None)
+            hit = self._loadable_hit(end * self.chunk_size, seq.num_prompt_tokens)
+            if hit <= first * self.chunk_size:
+                hit = 0
+                if sid not in self._reqs_need_recv:
+                    # A load an earlier, longer answer armed is no longer there.
+                    self._load_specs.pop(sid, None)
         return super()._answer_from_tier_hit(seq, sid, hit)
 
     def request_finished(self, seq) -> None:

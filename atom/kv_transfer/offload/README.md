@@ -580,8 +580,11 @@ reverse).
   of the workers, and given back where they were. HBM evicts a prompt tail
   first, so a hit is the run of chunks the Store holds from where HBM's ends. A
   failed save pauses them all for 1 s, doubling to 30 s; its chunks are tried
-  again while HBM holds them. What HBM holds at shutdown is not stored.
-  Without evictions from HBM it stores nothing and changes nothing.
+  again while HBM holds them. Saves start once the blocks without content are
+  fewer than the horizon and end 5 s after the last allocation: what HBM holds
+  at shutdown is not stored. At most six are in flight, `max_pending_saves` and
+  `OFFLOAD_MAX_PENDING_SAVES` do not apply. atomesh counts what the Store holds
+  of a prompt from chunk 0, which HBM evicts last, so it finds near 0 here.
 - `batch_is_exist` gives each present key a 10 s read lease (master default),
   and only the lease keeps it from eviction; ATOM itself removes objects only
   with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)

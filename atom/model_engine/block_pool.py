@@ -34,7 +34,8 @@ class ReleaseOrder:
     lists add no int objects of their own, and being built with the pool they
     fall under the startup `gc.freeze()` like `BlockPool.blocks`. The times
     stay an `array("d")`: they are written when an id is linked while
-    stamping, and copied on SLRU demotion.
+    stamping or, with a pin held, when a share of a used block is given back,
+    and copied on SLRU demotion.
 
     Setting an id already present keeps its position and replaces its time,
     as assigning to an existing `OrderedDict` key does.
@@ -251,6 +252,7 @@ class BlockPool(KVBlockPool):
         self.cache_policy = cache_policy
         self.protected_ratio = protected_ratio
         self._stamp_release = False
+        self._pins = 0  # shares `pin` holds
         self._reused: set[int] = set()
         # `max_blocks` is how far `extend` may go, and so how many Block
         # objects exist. It is the pool's share of a fixed plane rather than
@@ -613,14 +615,9 @@ class BlockPool(KVBlockPool):
         it: `allocate`'s reset would drop the hash and destroy the entry for
         every other request that could still hit it.
         """
-        if self.cache_policy == "slru" and self.blocks[block_id].hash != -1:
-            self._reused.add(block_id)
-        return self.pin(block_id)
-
-    def pin(self, block_id: int) -> Block:
-        """`claim` for a holder that only copies the block out: not a cache hit,
-        so SLRU does not count it as one. Given back with `unpin`."""
         block = self.blocks[block_id]
+        if self.cache_policy == "slru" and block.hash != -1:
+            self._reused.add(block_id)
         if block_id in self._used:
             block.ref_count += 1
         else:
@@ -638,7 +635,7 @@ class BlockPool(KVBlockPool):
         block = self.blocks[block_id]
         block.ref_count -= 1
         if block.ref_count:
-            if self._stamp_release:  # where `unpin` puts it, if a pin is what is left
+            if self._pins:  # where `unpin` puts it, if a pin is what is left
                 order = self._protected if block_id in self._reused else self._cached
                 order.times[block_id] = monotonic()
             return
@@ -681,20 +678,30 @@ class BlockPool(KVBlockPool):
         yield from self._cached
         yield from self._protected
 
+    def pin(self, block_ids: Iterable[int]) -> None:
+        """Hold blocks with content for a reader that only copies them out: not
+        a cache hit, so SLRU does not count it as one. `unpin` gives them back."""
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+            if not block.ref_count:
+                self._take_named(block_id)
+                self._used.add(block_id)
+            block.ref_count += 1
+            self._pins += 1
+
     def unpin(self, block_ids: Iterable[int], pinned_at: float) -> None:
         """Give back blocks `pin` took at `pinned_at`. A block whose last share
         this is goes where its release time belongs in its half, so copying it
-        out does not change what is evicted when. Needs `stamp_release`."""
+        out does not change what is evicted when (one SLRU demoted from the
+        protected half moves ahead of the newer ones it waited behind). Needs
+        `stamp_release`, and a pool without `dedupe`."""
         back: tuple[list[int], list[int]] = ([], [])
         for block_id in block_ids:
+            self._pins -= 1
             block = self.blocks[block_id]
-            if block.ref_count > 1:
-                block.ref_count -= 1  # not a release: `free` would stamp one
+            block.ref_count -= 1  # not through `free`: this is not a release
+            if block.ref_count:
                 continue
-            if self.dedupe and self._hash_to_block_id.get(block.hash) != block_id:
-                self.free(block_id)
-                continue
-            block.ref_count = 0
             self._used.remove(block_id)
             self._free.add(block_id)
             # The pool's own int; see `free`.

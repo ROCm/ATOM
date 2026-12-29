@@ -466,7 +466,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         return tier_lookup_kwargs(seq)
 
     def _lookup_in_flight(self, seq) -> bool:
-        """Submitted, not answered; advances the client, starts no clock."""
+        """Submitted, not answered; advances the client, starts no clock. A
+        tier whose answers go out of date may drop one here and ask again."""
         client = self._lookup_client
         sid = str(seq.id)
         return client is not None and client.is_pending(sid) and not client.poll(sid)
