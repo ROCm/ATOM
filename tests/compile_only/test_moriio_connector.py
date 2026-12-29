@@ -486,6 +486,7 @@ class WritePathTest(unittest.TestCase):
 
         from atom.kv_transfer.disaggregation.types import KVTransferTensors
 
+        conn._config.hf_config = types.SimpleNamespace(model_type="kimi_linear")
         conn.kv_cache_shape = None
         conn.blocks_per_chunk = None
         conn.layer_name_to_local_kv_cache_metadata = {}
@@ -1065,39 +1066,6 @@ class WritePathTest(unittest.TestCase):
         conn.transfer_mode = "read"
         with self.assertRaises(NotImplementedError):
             self.register(conn, self.hybrid_caches())
-
-    def test_replayssm_records_and_cursor_are_registered_as_state(self):
-        conn = self.make(producer=True)
-        advertised = self.register(conn, *self.replay_caches())
-
-        layer = ["k", "v", "replay_k", "replay_u", "replay_g"]
-        self.assertEqual(
-            list(conn._state_tensors),
-            [f"layer_0.{part}" for part in layer]
-            + [f"layer_3.{part}" for part in layer]
-            + [moriio_connector.REPLAY_CURSOR],
-        )
-        # One int32 per slot, registered once for every layer.
-        self.assertEqual(advertised.state_slot_bytes[moriio_connector.REPLAY_CURSOR], 4)
-        self.assertEqual(advertised.state_slot_bytes["layer_3.replay_g"], 256)
-        self.assertEqual(advertised.num_state_slots, 6)
-
-    def test_replayssm_records_without_their_cursor_are_refused(self):
-        conn = self.make(producer=True)
-        caches, _cursor = self.replay_caches()
-        with self.assertRaises(ValueError) as caught:
-            self.register(conn, caches)
-        self.assertIn("replay_cursor()", str(caught.exception))
-
-    def test_a_state_builder_without_records_is_asked_for_no_cursor(self):
-        # A draft's state builder (`DraftWindowStateBuilder`) has no such method.
-        from atom.kv_transfer.disaggregation.types import KVTransferTensors
-
-        conn = self.make(producer=True)
-        conn._num_state_slots = 6
-        conn._state_tensors = {"layer_0.k": (b"k", 48, None)}
-        conn._register_replay_cursor(KVTransferTensors(state_backend=object()))
-        self.assertEqual(list(conn._state_tensors), ["layer_0.k"])
 
     def test_the_cursor_is_pushed_and_digested_with_the_slot(self):
         import types

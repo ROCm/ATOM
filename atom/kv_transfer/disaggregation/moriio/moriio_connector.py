@@ -61,11 +61,13 @@ from atom.kv_transfer.disaggregation.utils import (
 from atom.model_engine.sequence import Sequence
 from atom.utils import (
     envs,
+    get_hf_text_config,
     get_open_port,
     make_zmq_path,
     zmq_socket_ctx,
 )
 from atom.utils.network import get_ip
+from atom.utils.selector import Family, attn_family
 
 if _MORIIO_AVAILABLE:
     from mori.io import (
@@ -707,6 +709,14 @@ class MoRIIOConnector(KVConnectorBase):
         records = [name for name in self._state_tensors if ".replay_" in name]
         if not records:
             return
+        family = attn_family(get_hf_text_config(self._config.hf_config))
+        if family is not Family.KIMI_MLA:
+            # GDN's records (under MTP) have had no P/D run on a GPU yet.
+            raise NotImplementedError(
+                f"{len(records)} ReplaySSM record tensors (first {records[0]}): "
+                "MoRIIO moves them for a KDA model only; serve this one's P/D "
+                "with ATOM_ENABLE_REPLAYSSM=0"
+            )
         backend = None if transfer_tensors is None else transfer_tensors.state_backend
         cursor = None if backend is None else backend.replay_cursor()
         if cursor is None:

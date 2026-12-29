@@ -25,7 +25,7 @@ from atom.kv_transfer.disaggregation.factory import (
     requested_state_transfer_slots,
     warn_unsized_state_transfer_slots,
 )
-from atom.kv_transfer.disaggregation.types import ConnectorMetadata
+from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVTransferTensors
 
 with atom_without_aiter() as load:
     moriio = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
@@ -463,10 +463,18 @@ def stage(conn, stages):
         conn.note_state_stages(stages)
 
 
-def registered_worker(transfer_slots: int, *, live: int = 6):
+def registered_worker(
+    transfer_slots: int,
+    *,
+    live: int = 6,
+    records: bool = False,
+    state_backend=None,
+    model_type: str = "kimi_linear",
+):
     """The worker connector from its own `__init__` (RDMA engine, process groups
-    and address faked), after `register_kv_caches` of one KDA layer holding
-    `live + transfer_slots` state slots and one MLA layer."""
+    and address faked), after `register_kv_caches` of two KDA layers holding
+    `live + transfer_slots` state slots and one MLA layer. `records`: ReplaySSM
+    on, each KDA layer with its records; `state_backend` holds their cursor."""
     import torch
 
     group = types.SimpleNamespace(rank_in_group=0, world_size=1)
@@ -478,6 +486,7 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
         kv_transfer_config={"kv_role": "kv_producer", "moriio_mode": "write"},
         kv_cache_block_size=2,
         state_transfer_slots=transfer_slots,
+        hf_config=types.SimpleNamespace(model_type=model_type),
     )
     with mock.patch.multiple(
         moriio,
@@ -492,23 +501,32 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
         conn = moriio.MoRIIOConnector(config)
     conn._handshake_listener = lambda *args: None
     slots = live + transfer_slots
-    state = types.SimpleNamespace(
-        k_cache=torch.zeros((slots, 3, 8), dtype=torch.bfloat16),
-        v_cache=torch.zeros((slots, 2, 4, 4), dtype=torch.float32),
-        replay_buf_k=None,
-        replay_buf_u=None,
-        replay_buf_g=None,
-        per_request_state=True,
-    )
+
+    def kda():
+        k, u, g = (torch.zeros((slots, 2, 4, 8)) if records else None for _ in "kug")
+        return types.SimpleNamespace(
+            k_cache=torch.zeros((slots, 3, 8), dtype=torch.bfloat16),
+            v_cache=torch.zeros((slots, 2, 4, 4), dtype=torch.float32),
+            replay_buf_k=k,
+            replay_buf_u=u,
+            replay_buf_g=g,
+            per_request_state=True,
+        )
+
     mla = types.SimpleNamespace(
         k_cache=torch.zeros((16, 1, 4), dtype=torch.uint8),
         v_cache=None,
         per_request_state=False,
     )
-    conn.register_kv_caches({"layer_0": state, "layer_1": mla})
-    conn._handshake_listener_thread.join(timeout=5)
-    conn._handshake_executor.shutdown(wait=False)
-    conn.zmq_context.term()
+    try:
+        conn.register_kv_caches(
+            {"layer_0": kda(), "layer_1": mla, "layer_2": kda()},
+            KVTransferTensors(state_backend=state_backend),
+        )
+        conn._handshake_listener_thread.join(timeout=5)
+    finally:
+        conn._handshake_executor.shutdown(wait=False)
+        conn.zmq_context.term()
     return conn
 
 
@@ -519,6 +537,39 @@ def test_registering_the_caches_locates_the_transfer_slots(transfer_slots):
     assert conn._has_transfer_slots is (transfer_slots > 0)
     bound = vars(conn).get("get_finished")
     assert (bound == conn._get_finished_forgetting_stages) is (transfer_slots > 0)
+
+
+def test_replayssm_records_are_registered_with_the_builders_one_cursor():
+    import torch
+
+    cursor = torch.full((6,), -1, dtype=torch.int32)
+    builder = types.SimpleNamespace(replay_cursor=lambda: cursor)
+    conn = registered_worker(0, records=True, state_backend=builder)
+    parts = ("k", "v", "replay_k", "replay_u", "replay_g")
+    layers = [f"layer_{i}.{part}" for i in (0, 2) for part in parts]
+    assert list(conn._state_tensors) == layers + [moriio.REPLAY_CURSOR]
+    _desc, slot_bytes, tensor = conn._state_tensors[moriio.REPLAY_CURSOR]
+    assert tensor is cursor and slot_bytes == 4
+
+
+def test_a_layer_without_records_asks_its_builder_for_no_cursor():
+    # A draft's state builder (`DraftWindowStateBuilder`) has no such method.
+    conn = registered_worker(0, state_backend=object())
+    assert moriio.REPLAY_CURSOR not in conn._state_tensors
+
+
+@pytest.mark.parametrize(
+    "model_type, error, reason",
+    [
+        # Pushed alone they would land under the slot's previous cursor.
+        ("kimi_linear", ValueError, "without their cursor"),
+        ("qwen3_next", NotImplementedError, "ATOM_ENABLE_REPLAYSSM=0"),
+    ],
+)
+def test_records_the_push_cannot_carry_are_refused(model_type, error, reason):
+    builder = types.SimpleNamespace(replay_cursor=lambda: None)
+    with pytest.raises(error, match=reason):
+        registered_worker(0, records=True, state_backend=builder, model_type=model_type)
 
 
 def test_transfer_slots_start_past_the_live_ones():
