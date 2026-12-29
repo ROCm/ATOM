@@ -49,6 +49,13 @@ class Owner:
         return out.view(x.shape)
 
     @region_graph.eager_region()
+    def returns_a_transpose(self, x):
+        out = region_graph.region_output(x.shape[::-1], dtype=x.dtype, device=x.device)
+        torch.add(x.t(), 1, out=out)
+        self.results.append(out)
+        return out.t()
+
+    @region_graph.eager_region()
     def asks_twice(self, x):
         parts = [
             region_graph.region_output(x.shape, dtype=x.dtype, device=x.device)
@@ -61,9 +68,11 @@ class Owner:
 
     @region_graph.eager_region()
     def returns_another(self, x):
-        # neither a tensor of another size nor one of another dtype is the target
+        # no tensor of another size, dtype or device is the target
         row = region_graph.region_output((1, 4), dtype=x.dtype, device=x.device)
         ids = region_graph.region_output(x.shape, dtype=torch.int32, device=x.device)
+        away = region_graph.region_output(x.shape, dtype=x.dtype, device="meta")
+        assert away.is_meta
         self.results += [row, ids]
         row.fill_(7)
         ids.fill_(1)
@@ -97,6 +106,17 @@ def test_a_region_may_shape_the_buffer_its_own_way(recorder, monkeypatch):
     assert owner.results[1].data_ptr() == target.data_ptr()
 
 
+def test_a_result_of_another_layout_is_copied(recorder, monkeypatch):
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_DIRECT_OUTPUT", "1")
+    owner, x = Owner(), torch.arange(8.0).view(2, 4)
+    target = owner.returns_a_transpose(x)
+    assert not target.is_contiguous()
+    x += 10
+    recorder._steps[-1]()
+    assert torch.equal(target, x + 1)
+    assert owner.results[1].data_ptr() != target.data_ptr()
+
+
 def test_the_buffer_is_handed_out_once(recorder, monkeypatch):
     monkeypatch.setenv("ATOM_TOKEN_GRAPH_DIRECT_OUTPUT", "1")
     owner, x = Owner(), torch.arange(8.0).view(2, 4)
@@ -116,3 +136,6 @@ def test_a_result_the_region_allocated_is_copied(recorder, monkeypatch):
     recorder._steps[-1]()
     assert torch.equal(target, x + 8)
     assert all(t.data_ptr() != target.data_ptr() for t in owner.results)
+    # nor does the buffer the region left wait for a call outside a replay
+    later = region_graph.region_output(x.shape, dtype=x.dtype, device=x.device)
+    assert later.data_ptr() != target.data_ptr()
