@@ -12,7 +12,7 @@ import torch
 
 from atom.ec_transfer import EcStoreFull, create_reader, create_writer
 from atom.ec_transfer import mooncake as ec
-from atom.utils import mooncake_hca
+from atom.utils import mooncake_hca, mooncake_transfer
 
 LEASE_S = 10.0
 
@@ -185,6 +185,108 @@ def test_read_returns_none_on_foreign_seed_or_failed_read(engines):
     )
     engines[-1].fail_reads = True
     assert reader.get(params, 11, torch.bfloat16) is None
+
+
+@pytest.fixture
+def timed_out(monkeypatch):
+    """Every transfer takes as long as Mooncake's default timeout."""
+    monkeypatch.setattr(mooncake_transfer.CallClock, "seconds", lambda _self: 30.0)
+
+
+def test_a_late_read_never_reaches_the_rows_of_the_next(
+    engines, timed_out, monkeypatch
+):
+    """Mooncake gives up on a read without cancelling it. The rows land while the
+    next entry's lie in the buffer."""
+    pool = writer(4096, clock=Clock())
+    reader = ec.MooncakeEcReader(1024, "cpu")
+    first, second = pool.put(11, rows(1)), pool.put(12, rows(2))
+    engine = engines[-1]
+    read = engine.transfer_sync_read
+    late = []
+
+    def read_in_time(session, dst, src, length):
+        ret = read(session, dst, src, length)
+        if late and length == ec._SLOT:  # the last read before the rows are copied
+            read(*late.pop())
+        return ret
+
+    monkeypatch.setattr(
+        engine, "transfer_sync_read", lambda *args: late.append(args) or -1
+    )
+    assert reader.get(first, 11, torch.bfloat16) is None
+    monkeypatch.setattr(engine, "transfer_sync_read", read_in_time)
+    assert torch.equal(reader.get(second, 12, torch.bfloat16), rows(2))
+    assert not late  # it landed, in memory that is still registered
+    # The new buffer stays in use.
+    assert torch.equal(reader.get(first, 11, torch.bfloat16), rows(1))
+    assert len(engine.regions) == 2
+
+
+def test_a_reader_retires_only_so_many_buffers(engines, timed_out):
+    pool = writer(4096, clock=Clock())
+    reader = ec.MooncakeEcReader(1024, "cpu")
+    params = pool.put(11, rows(1))
+    engine = engines[-1]
+    engine.fail_reads = True
+    for _ in range(ec.MAX_RETIRED_BUFFERS):
+        assert reader.get(params, 11, torch.bfloat16) is None
+    assert len(engine.regions) == ec.MAX_RETIRED_BUFFERS
+
+    engine.fail_reads = False
+    assert reader.get(params, 11, torch.bfloat16) is None
+    assert reader.fallbacks == {
+        "read failed (ret=-1)": ec.MAX_RETIRED_BUFFERS,
+        f"{ec.MAX_RETIRED_BUFFERS} read buffers may still be written": 1,
+    }
+    assert len(engine.regions) == ec.MAX_RETIRED_BUFFERS
+
+
+def test_a_retired_buffer_is_replaced_once_memory_allows(
+    engines, timed_out, monkeypatch
+):
+    pool = writer(4096, clock=Clock())
+    reader = ec.MooncakeEcReader(1024, "cpu")
+    params = pool.put(11, rows(1))
+    engine = engines[-1]
+    engine.fail_reads = True
+    assert reader.get(params, 11, torch.bfloat16) is None
+    engine.fail_reads = False
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "register_memory", lambda *_: -1)
+        assert reader.get(params, 11, torch.bfloat16) is None
+    assert torch.equal(reader.get(params, 11, torch.bfloat16), rows(1))
+
+
+@pytest.mark.parametrize(
+    ("max_wr", "num_buffers"),
+    [
+        ("17", 1),  # a part of 64 bytes is posted whole or not at all
+        ("8", 2),  # nothing is
+    ],
+)
+def test_a_read_that_fails_at_once_keeps_a_buffer_it_cannot_write(
+    engines, monkeypatch, max_wr, num_buffers
+):
+    monkeypatch.setenv("MC_MAX_WR", max_wr)
+    monkeypatch.setenv("MC_SLICE_SIZE", "64")
+    pool = writer(4096, clock=Clock())
+    reader = ec.MooncakeEcReader(1024, "cpu")
+    params = pool.put(11, rows(1))  # 256 bytes
+    engine = engines[-1]
+    read = engine.transfer_sync_read
+    lengths = []
+
+    def fail_the_last_part(session, dst, src, length):
+        lengths.append(length)
+        return -1 if sum(lengths) == 256 else read(session, dst, src, length)
+
+    monkeypatch.setattr(engine, "transfer_sync_read", fail_the_last_part)
+    assert reader.get(params, 11, torch.bfloat16) is None
+    assert lengths == ([64] * 4 if max_wr == "17" else [256])
+    monkeypatch.setattr(engine, "transfer_sync_read", read)
+    assert torch.equal(reader.get(params, 11, torch.bfloat16), rows(1))
+    assert len(engine.regions) == num_buffers
 
 
 def test_reader_grows_to_fit_larger_rows(engines):

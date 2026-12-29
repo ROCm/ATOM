@@ -544,7 +544,13 @@ only if the slot's generation, address and length are the handle's. A
 carries it), a malformed handle or a generation of 0, a failed read, a
 given-up or reused slot, or rows larger than its buffer make it return
 `None`. Each such read is logged with its reason and the running counts per
-reason (`MooncakeEcReader.fallbacks`). A reader that cannot start
+reason (`MooncakeEcReader.fallbacks`). Mooncake gives up on a read at
+`MC_TRANSFER_TIMEOUT` without cancelling it, so it may still write the buffer:
+the reader never reads into that buffer again, keeps it registered, and takes
+a new one for the next read. After `MAX_RETIRED_BUFFERS` (4) of them every
+read returns `None`. Rows of more than 15 MiB are read in parts that Mooncake
+posts whole or not at all, so that a read that fails at once leaves nothing
+behind and keeps its buffer. A reader that cannot start
 (`create_reader` raises: unknown transport, Mooncake missing, no memory or
 HCA) is recorded as unavailable for that transport, and the rank's verdict
 is `None` as for a failed read.

@@ -53,7 +53,6 @@ from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
-from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
 )
@@ -454,7 +453,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             except BaseException:
                 self._release_once_device_idle(pool, slots)
                 raise
-            clock = store_client.CallClock()
+            clock = CallClock()
             try:
                 clock_codes = client.put(
                     keys[lo : lo + len(part)],
@@ -658,7 +657,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
                 raise
             if hi == nobj:
                 release()
-            clock = store_client.CallClock()
+            clock = CallClock()
             try:
                 clock_codes = client.put(
                     keys[lo:hi],
@@ -777,7 +776,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
                 )
                 return False
             slots = pool.acquire("load", len(idx))
-            clock = store_client.CallClock()
+            clock = CallClock()
             try:
                 codes = client.get(
                     [keys[i] for i in idx],

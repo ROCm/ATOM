@@ -52,6 +52,7 @@ from atom.kv_transfer.offload.mooncake_store.worker import (
 from atom.model_engine.prefix_hash import chained_block_hashes
 from atom.model_engine.state_offload import state_tier_chunk_tokens
 from atom.utils import envs
+from atom.utils.mooncake_transfer import CallClock
 
 logger = logging.getLogger("atom")
 
@@ -274,7 +275,7 @@ class StoreStateCodec:
         # `pack` synchronized its stream: the units are no longer read.
         if on_source_released is not None:
             on_source_released()
-        clock = store_client.CallClock()
+        clock = CallClock()
         try:
             [code] = self._client.put(
                 [key],
@@ -302,7 +303,7 @@ class StoreStateCodec:
         if self._past(deadline, h, "load"):
             self._free.put(lane)
             return False
-        clock = store_client.CallClock()
+        clock = CallClock()
         try:
             [code] = self._client.get(
                 [self.key(h)], [self._lanes[lane].data_ptr()], [self.entry_bytes]

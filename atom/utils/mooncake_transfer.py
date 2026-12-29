@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""What a failed Mooncake transfer may have left posted.
+
+Mooncake gives up on a transfer without cancelling it, so a buffer whose
+transfer failed may still be read or written by the NIC. How large the transfer
+was and how long the call took tell when it may not.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import time
+
+# One round of the RDMA transport on a queue pair: MC_MAX_WR slices of
+# MC_SLICE_SIZE bytes (rdma_transport.cpp, submitTransferTask), at Mooncake's
+# defaults.
+_ROUND_SLICES = 256
+_SLICE_BYTES = 64 << 10
+# Slices of a round not counted on: one also ends where a registration does.
+_SPARE_SLICES = 16
+
+
+def mooncake_setting(name: str, default: int) -> int:
+    """A Mooncake setting as it parses it (``atoi``, the default for what is not
+    above zero), and at most ``default``: the NIC may cap a higher
+    ``MC_MAX_WR``, which nothing here would see."""
+    digits = re.match(r"\s*\+?\d+", os.environ.get(name, ""))
+    return min(int(digits[0]) or default, default) if digits else default
+
+
+def one_round_bytes(protocol: str) -> int:
+    """The largest transfer Mooncake posts whole or not at all.
+
+    A larger one goes to the NIC in several rounds, and fails with the earlier
+    ones posted when the NIC goes down between two. TCP has no rounds.
+    """
+    if protocol == "tcp":
+        return sys.maxsize
+    slices = mooncake_setting("MC_MAX_WR", _ROUND_SLICES) - _SPARE_SLICES
+    return max(slices, 0) * slice_bytes()
+
+
+def slice_bytes() -> int:
+    """What Mooncake posts of a key at a time; its last slice may hold less."""
+    return mooncake_setting("MC_SLICE_SIZE", _SLICE_BYTES)
+
+
+class CallClock:
+    """Times one Mooncake call at least as long as Mooncake's own wait counts it.
+
+    Mooncake times that wait on the wall clock, which a clock step moves: the
+    longer of the monotonic and the wall-clock span never comes out shorter.
+    """
+
+    __slots__ = ("_monotonic", "_wall")
+
+    def __init__(self) -> None:
+        self._monotonic = time.monotonic()
+        self._wall = time.time()
+
+    def seconds(self) -> float:
+        """Seconds since the clock was made."""
+        return max(time.monotonic() - self._monotonic, time.time() - self._wall)

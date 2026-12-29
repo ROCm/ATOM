@@ -113,6 +113,7 @@ from atom.model_engine.arg_utils import (
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
+from atom.utils.mooncake_transfer import CallClock
 
 MASTER = "10.0.0.1:26051"
 METADATA = "http://10.0.0.1:26080/metadata"
@@ -482,7 +483,7 @@ def make_worker(cluster):
 def slow_calls(monkeypatch):
     """Every Store call takes as long as Mooncake's batch wait."""
     monkeypatch.setattr(
-        store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
+        CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
     )
 
 
@@ -1328,11 +1329,11 @@ def test_a_put_that_stalled_may_still_write_its_owner(
 
 
 def test_call_clock_counts_a_wall_clock_step(monkeypatch):
-    clock = store_client.CallClock()
+    clock = CallClock()
     assert 0 <= clock.seconds() < 1
     # Mooncake's batch wait runs on the wall clock: a step forward shortens it.
     wall = time.time()
-    monkeypatch.setattr(store_client.time, "time", lambda: wall + 61)
+    monkeypatch.setattr(time, "time", lambda: wall + 61)
     assert clock.seconds() >= 61
 
 
@@ -3333,7 +3334,7 @@ def test_a_put_that_may_still_write_stops_every_later_load(
         store.put_codes[_key(request.chunk_hashes, 1)] = store_client.TRANSFER_FAIL
     if put == "batch_wait":
         monkeypatch.setattr(
-            store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
+            CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
         )
     with caplog.at_level(logging.ERROR, logger="atom"):
         for request in failing:
@@ -3428,7 +3429,7 @@ def test_a_put_that_may_still_write_marks_the_store_for_every_client(
     else:
         store.put_codes[_key(failing.chunk_hashes, 1)] = store_client.TRANSFER_FAIL
         monkeypatch.setattr(
-            store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
+            CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
         )
     worker._do_save_req(failing)
     store.raise_on = None
@@ -4103,7 +4104,7 @@ def test_a_tcp_put_that_stalled_frees_its_slot_and_taints_the_store(
 ):
     """Mooncake closes the socket after 30 s without progress, but the owner
     still writes what the kernel had buffered, by then into another key."""
-    monkeypatch.setattr(store_client.CallClock, "seconds", lambda _self: 30.0)
+    monkeypatch.setattr(CallClock, "seconds", lambda _self: 30.0)
     worker, _ = make_worker(save_slots=8)
     worker._do_save_req(_save_req(16, 16))
     request = _save_req(17, 16, offset=100)
@@ -4120,7 +4121,7 @@ def test_a_tcp_put_that_stalled_frees_its_slot_and_taints_the_store(
 
 
 def test_a_tcp_get_that_stalled_frees_its_slot(cluster, make_worker, monkeypatch):
-    monkeypatch.setattr(store_client.CallClock, "seconds", lambda _self: 30.0)
+    monkeypatch.setattr(CallClock, "seconds", lambda _self: 30.0)
     worker, _ = make_worker(load_slots=8)
     worker._do_save_req(_save_req(36, 16))
     request = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)))
@@ -5089,7 +5090,7 @@ def test_a_probe_put_failing_at_once_never_taints_the_store(
     # A dead owner, or this engine's own NIC, fails the put. The chunk takes
     # more than one round, after which a save would have to taint the Store and
     # stop the loads of every engine on it.
-    monkeypatch.setattr(store_client, "_one_round_bytes", lambda _protocol: 100)
+    monkeypatch.setattr(store_client, "one_round_bytes", lambda _protocol: 100)
     cluster.put_code = store_client.TRANSFER_FAIL
     worker = MooncakeStoreOffloadConnector(_registering_config())
     try:
@@ -5109,7 +5110,7 @@ def test_a_probe_put_failing_at_once_never_taints_the_store(
 def test_a_probe_put_that_stalled_over_tcp_taints_the_store(
     cluster, one_rank, monkeypatch
 ):
-    monkeypatch.setattr(store_client.CallClock, "seconds", lambda _self: 30.0)
+    monkeypatch.setattr(CallClock, "seconds", lambda _self: 30.0)
     cluster.put_code = store_client.TRANSFER_FAIL
     worker = MooncakeStoreOffloadConnector(_registering_config())
     try:
@@ -5125,7 +5126,7 @@ def test_a_probe_put_that_stalled_over_tcp_taints_the_store(
 def test_a_probe_get_failing_at_once_releases_the_pool(cluster, one_rank, monkeypatch):
     # Judged by the bytes the probe asked for, which fit one round, not by the
     # chunk's, which do not.
-    monkeypatch.setattr(store_client, "_one_round_bytes", lambda _protocol: 100)
+    monkeypatch.setattr(store_client, "one_round_bytes", lambda _protocol: 100)
     monkeypatch.setattr(
         FakeStore,
         "batch_get_into",
@@ -5168,7 +5169,7 @@ def test_a_probe_transfer_left_unsettled_keeps_the_pool(
     if failure == "batch_wait":
         cluster.put_code = store_client.TRANSFER_FAIL
         monkeypatch.setattr(
-            store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
+            CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
         )
     else:
         cluster.raise_on = "put"

@@ -35,7 +35,7 @@ from typing import Any
 import torch
 
 from atom.ec_transfer.base import EcStoreFull, dtype_name, handle_mismatch
-from atom.utils import envs, mooncake_hca
+from atom.utils import envs, mooncake_hca, mooncake_transfer
 from atom.utils.network import get_ip
 from atom.utils.pci_topology import gpu_pci_bdf
 
@@ -57,6 +57,12 @@ _ALIGN = 64  # entry start alignment in the pool
 # (hundreds of KiB), so space runs out before slots do; the table is 1/2048
 # of the region.
 BYTES_PER_SLOT = 64 << 10
+# The shortest wait Mooncake gives a synchronous transfer before it returns with
+# the transfer still posted: MC_TRANSFER_TIMEOUT, 30 s by default, at least 5 s.
+_SHORTEST_TIMEOUT_S = 5.0
+# Read buffers a reader sets aside at most because a failed read may still write
+# them. They stay allocated for the life of the process.
+MAX_RETIRED_BUFFERS = 4
 
 
 def _open_engine(
@@ -245,6 +251,11 @@ class MooncakeEcReader:
     """P's side: reads rows from E's pool into a registered buffer, which
     grows, at least doubling, up to ``max_bytes`` of rows.
 
+    A read that Mooncake gave up on may still write the buffer. That buffer is
+    never read into again, and stays registered and allocated; the next read
+    gets a new one. After ``MAX_RETIRED_BUFFERS`` of them every read returns
+    None.
+
     ``fallbacks`` counts the reads that returned None, by reason; each is
     logged with its reason and the running counts."""
 
@@ -272,6 +283,10 @@ class MooncakeEcReader:
             hca_count=int(kv.get("ib_hca_count", 8)),
         )
         _register(self._engine, self._buf)
+        self._one_round_bytes = mooncake_transfer.one_round_bytes(
+            protocol.strip().lower()
+        )
+        self._retired_buffers: list[torch.Tensor] = []
         self.fallbacks: Counter[str] = Counter()
 
     def _fallback(self, reason: str, session: Any = None) -> None:
@@ -284,26 +299,64 @@ class MooncakeEcReader:
             dict(self.fallbacks),
         )
 
+    def _is_retired(self) -> bool:
+        return any(buf is self._buf for buf in self._retired_buffers)
+
     def _fit(self, length: int) -> str | None:
         """Grow the buffer to hold ``length`` bytes of rows if ``max_bytes``
-        allows; why it cannot, or None when it holds them."""
+        allows, and replace a retired one; why it cannot, or None when the
+        buffer holds them."""
         capacity = self._buf.numel() - _SLOT
-        if length <= capacity:
+        retired = self._is_retired()
+        if length <= capacity and not retired:
             return None
         if length > self._max_bytes:
             return f"{length} bytes exceed the {self._max_bytes} byte read limit"
+        if retired and len(self._retired_buffers) >= MAX_RETIRED_BUFFERS:
+            return f"{MAX_RETIRED_BUFFERS} read buffers may still be written"
         old = self._buf
-        size = min(max(length, 2 * capacity), self._max_bytes)
+        size = capacity
+        if length > capacity:
+            size = min(max(length, 2 * capacity), self._max_bytes)
         try:
             buf = torch.zeros(size + _SLOT, dtype=torch.uint8, device=old.device)
             _register(self._engine, buf)
         except RuntimeError as e:
-            return f"cannot grow the read buffer: {e}"
+            return f"cannot allocate a read buffer: {e}"
         self._buf = buf
+        if retired:
+            return None
         ret = self._engine.unregister_memory(old.data_ptr())
         if ret != 0:
             logger.warning("Mooncake unregister_memory failed (ret=%d)", ret)
         return None
+
+    def _read(self, session: str, offset: int, address: int, length: int) -> int:
+        """Read ``length`` bytes at ``address`` into the buffer at ``offset``; 0
+        or Mooncake's error.
+
+        In parts that Mooncake posts whole or not at all, so one that fails at
+        once has nothing left posted. The buffer is retired when a part fails
+        that may have.
+        """
+        part_bytes = self._one_round_bytes or length
+        for start in range(0, length, part_bytes):
+            size = min(part_bytes, length - start)
+            clock = mooncake_transfer.CallClock()
+            ret = self._engine.transfer_sync_read(
+                session,
+                self._buf.data_ptr() + offset + start,
+                address + start,
+                size,
+            )
+            if ret != 0:
+                if (
+                    clock.seconds() >= _SHORTEST_TIMEOUT_S
+                    or size > self._one_round_bytes
+                ):
+                    self._retired_buffers.append(self._buf)
+                return ret
+        return 0
 
     def get(
         self, handle: dict[str, Any], key: int, dtype: torch.dtype
@@ -335,10 +388,9 @@ class MooncakeEcReader:
         # Work queued on this buffer (its zero fill, the previous read's
         # clone) must finish before the NIC writes into it.
         _sync(self._buf)
-        ptr = self._buf.data_ptr()
-        ret = self._engine.transfer_sync_read(session, ptr + _SLOT, address, length)
+        ret = self._read(session, _SLOT, address, length)
         if ret == 0:
-            ret = self._engine.transfer_sync_read(session, ptr, slot, _SLOT)
+            ret = self._read(session, 0, slot, _SLOT)
         if ret != 0:
             self._fallback(f"read failed (ret={ret})", session)
             return None

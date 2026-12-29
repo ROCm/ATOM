@@ -35,10 +35,6 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 from __future__ import annotations
 
 import logging
-import os
-import re
-import sys
-import time
 from typing import Any
 
 from atom.kv_transfer.offload.kv_store.client import (
@@ -46,6 +42,11 @@ from atom.kv_transfer.offload.kv_store.client import (
     CallStats,
     require_answer_per_key,
     require_unique_keys,
+)
+from atom.utils.mooncake_transfer import (
+    mooncake_setting,
+    one_round_bytes,
+    slice_bytes,
 )
 
 logger = logging.getLogger("atom")
@@ -109,13 +110,6 @@ _ERROR_NAMES = {
 # wait_for_completion; timed on the wall clock).
 BATCH_WAIT_S = 60.0
 
-# One round of the RDMA transport on a queue pair: MC_MAX_WR slices of
-# MC_SLICE_SIZE bytes (rdma_transport.cpp, submitTransferTask), at Mooncake's
-# defaults.
-_ROUND_SLICES = 256
-_SLICE_BYTES = 64 << 10
-# Slices of a round not counted on: one also ends where a registration does.
-_SPARE_SLICES = 16
 # Seconds after which Mooncake closes the socket of a TCP transfer that makes no
 # progress (MC_TCP_PROGRESS_TIMEOUT_SEC), or of a put the owner has not
 # acknowledged once all of it is sent (MC_TCP_STATUS_TIMEOUT_SEC).
@@ -188,57 +182,14 @@ def _ended(rc: int) -> bool:
     return int(rc) >= 0 or int(rc) in _SETTLED_FAILURES
 
 
-def _setting(name: str, default: int) -> int:
-    """A Mooncake setting as it parses it (``atoi``, the default for what is not
-    above zero), and at most ``default``: the NIC may cap a higher
-    ``MC_MAX_WR``, which nothing here would see."""
-    digits = re.match(r"\s*\+?\d+", os.environ.get(name, ""))
-    return min(int(digits[0]) or default, default) if digits else default
-
-
-def _one_round_bytes(protocol: str) -> int:
-    """The largest object in an owner's memory Mooncake posts whole or not at all.
-
-    A larger one goes to the NIC in several rounds, and fails with the earlier
-    ones posted when the NIC goes down between two. TCP has no rounds.
-    """
-    if protocol == "tcp":
-        return sys.maxsize
-    slices = _setting("MC_MAX_WR", _ROUND_SLICES) - _SPARE_SLICES
-    return max(slices, 0) * _slice_bytes()
-
-
-def _slice_bytes() -> int:
-    """What Mooncake posts of a key at a time; its last slice may hold less."""
-    return _setting("MC_SLICE_SIZE", _SLICE_BYTES)
-
-
 def _put_wait_s(protocol: str) -> float:
     """How long a failed put may have taken with nothing of it left to land."""
     if protocol != "tcp":
         return BATCH_WAIT_S
     return min(
-        _setting("MC_TCP_PROGRESS_TIMEOUT_SEC", _TCP_STALL_S),
-        _setting("MC_TCP_STATUS_TIMEOUT_SEC", _TCP_STALL_S),
+        mooncake_setting("MC_TCP_PROGRESS_TIMEOUT_SEC", _TCP_STALL_S),
+        mooncake_setting("MC_TCP_STATUS_TIMEOUT_SEC", _TCP_STALL_S),
     )
-
-
-class CallClock:
-    """Times one Store call at least as long as Mooncake's batch wait counts it.
-
-    Mooncake times that wait on the wall clock, which a clock step moves: the
-    longer of the monotonic and the wall-clock span never comes out shorter.
-    """
-
-    __slots__ = ("_monotonic", "_wall")
-
-    def __init__(self) -> None:
-        self._monotonic = time.monotonic()
-        self._wall = time.time()
-
-    def seconds(self) -> float:
-        """Seconds since the clock was made."""
-        return max(time.monotonic() - self._monotonic, time.time() - self._wall)
 
 
 def _new_distributed_store() -> Any:
@@ -267,7 +218,48 @@ def _new_marker_config(replicas: int) -> Any:
     return config
 
 
-class MooncakeStoreClient:
+class TransferSettlement:
+    """What the results of a Mooncake Store over ``protocol`` prove about the
+    transfers behind them."""
+
+    def __init__(self, protocol: str) -> None:
+        self.one_round_bytes = one_round_bytes(protocol)
+        self.put_wait_s = _put_wait_s(protocol)
+
+    def buffer_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
+        """Whether no NIC access can still reach a buffer whose key returned ``rc``.
+
+        ``call_seconds`` is how long the call that returned it took (see
+        :class:`CallClock`), ``nbytes`` the bytes asked for, or for a get what
+        :meth:`submission_bytes` says. Mooncake leaves RDMA
+        work behind a key in two cases: its batch wait gives up,
+        :data:`BATCH_WAIT_S` after posting it, or a submission fails after
+        posting part of it, which returns at once but takes more than
+        ``one_round_bytes``. Any other result is settled. In those two cases a
+        success and the ``_SETTLED_FAILURES`` are; TRANSFER_FAIL and any code
+        this module does not know are not, since a transfer that did end in
+        failure, as one to a dead owner, returns the same.
+        """
+        return _ended(rc) or (
+            call_seconds < BATCH_WAIT_S
+            and (nbytes <= self.one_round_bytes or int(rc) in _FAILED_BEFORE_POSTING)
+        )
+
+    def put_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
+        """Whether a put that returned ``rc`` can no longer write its owner.
+
+        As :meth:`buffer_settled` over RDMA. Over TCP Mooncake fails a stalled
+        put after ``put_wait_s`` and closes the socket. Its buffer is no longer
+        read, but the kernel still delivers what it had copied, and the owner
+        writes that to memory the Store has since given to another key. A put
+        that fails sooner got no connection, or the owner refused or reset it.
+        """
+        return self.buffer_settled(rc, call_seconds, nbytes) and (
+            _ended(rc) or call_seconds < self.put_wait_s
+        )
+
+
+class MooncakeStoreClient(TransferSettlement):
     """One ``MooncakeDistributedStore`` set up as a pure, zero-copy client.
 
     Implements :class:`~atom.kv_transfer.offload.kv_store.client.KVStoreClient`
@@ -284,12 +276,11 @@ class MooncakeStoreClient:
         protocol: str,
         rdma_devices: str,
     ) -> None:
+        super().__init__(protocol)
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
-        self.one_round_bytes = _one_round_bytes(protocol)
-        self.slice_bytes = _slice_bytes()
+        self.slice_bytes = slice_bytes()
         self._owners_use_disk = False  # until a replica says so
-        self.put_wait_s = _put_wait_s(protocol)
         self._calls = CallStats()
         store = _new_distributed_store()
         # Positional: pybind requires all seven. global_segment_size=0 mounts
@@ -435,38 +426,6 @@ class MooncakeStoreClient:
         read = sum(code for code in codes if code > 0)
         self._count("get", keys, read, codes, failed=lambda code: code < 0)
         return codes
-
-    def buffer_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
-        """Whether no NIC access can still reach a buffer whose key returned ``rc``.
-
-        ``call_seconds`` is how long the call that returned it took (see
-        :class:`CallClock`), ``nbytes`` the bytes asked for, or for a get what
-        :meth:`submission_bytes` says. Mooncake leaves RDMA
-        work behind a key in two cases: its batch wait gives up,
-        :data:`BATCH_WAIT_S` after posting it, or a submission fails after
-        posting part of it, which returns at once but takes more than
-        ``one_round_bytes``. Any other result is settled. In those two cases a
-        success and the ``_SETTLED_FAILURES`` are; TRANSFER_FAIL and any code
-        this module does not know are not, since a transfer that did end in
-        failure, as one to a dead owner, returns the same.
-        """
-        return _ended(rc) or (
-            call_seconds < BATCH_WAIT_S
-            and (nbytes <= self.one_round_bytes or int(rc) in _FAILED_BEFORE_POSTING)
-        )
-
-    def put_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
-        """Whether a put that returned ``rc`` can no longer write its owner.
-
-        As :meth:`buffer_settled` over RDMA. Over TCP Mooncake fails a stalled
-        put after ``put_wait_s`` and closes the socket. Its buffer is no longer
-        read, but the kernel still delivers what it had copied, and the owner
-        writes that to memory the Store has since given to another key. A put
-        that fails sooner got no connection, or the owner refused or reset it.
-        """
-        return self.buffer_settled(rc, call_seconds, nbytes) and (
-            _ended(rc) or call_seconds < self.put_wait_s
-        )
 
     def submission_bytes(self, keys: list[str], codes: list[int], nbytes: int) -> int:
         """The most a submission of a get that returned ``codes`` can have held.

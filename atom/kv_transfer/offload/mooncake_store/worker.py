@@ -73,6 +73,7 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
     require_monotonic_clock_id,
 )
 from atom.kv_transfer.offload.mooncake_store.taint import TaintMarker
+from atom.utils.mooncake_transfer import CallClock
 
 logger = logging.getLogger("atom")
 
@@ -313,7 +314,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         ``on_unsettled``, given for the put, is told why the owner may still be
         written.
         """
-        clock = store_client.CallClock()
+        clock = CallClock()
         try:
             [code] = call()
         except store_client.CallRefused:
@@ -349,7 +350,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         group_ids = chunk_group_ids(
             self._namespace, req.chunk_hashes, run.start, run.stop
         )
-        clock = store_client.CallClock()
+        clock = CallClock()
         codes = client.put(
             keys,
             [slot.ptr for slot in slots],
@@ -394,7 +395,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         slots: list[Slot],
     ) -> tuple[list[int], float, list[str]]:
         """Per key the bytes read or Mooncake's code, how long it took, the keys."""
-        clock = store_client.CallClock()
+        clock = CallClock()
         codes = client.get(
             keys,
             [slot.ptr for slot in slots],
