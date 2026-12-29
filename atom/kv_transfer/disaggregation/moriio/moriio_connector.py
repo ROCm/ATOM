@@ -788,7 +788,8 @@ class MoRIIOConnector(KVConnectorBase):
             except queue.Empty:
                 break
             # Gone if it already timed out below.
-            if self._awaiting_handshake.pop(req_id, None) is None:
+            waiting = self._awaiting_handshake.pop(req_id, None)
+            if waiting is None:
                 continue
             if error is not None:
                 logger.error(
@@ -798,6 +799,15 @@ class MoRIIOConnector(KVConnectorBase):
                     error,
                 )
                 self._fail_before_transfer(req_id, meta)
+                continue
+            peer = self._engine_name_with_dp(meta.remote_engine_id, meta.remote_dp_rank)
+            with self._handshake_lock:
+                known = peer in self._remote_agents
+            if not known:
+                # A request another prefill answered dropped it since: wait for the
+                # next one, no longer than before.
+                self._awaiting_handshake[req_id] = waiting
+                self._initiate_background_handshake(req_id, meta.remote_engine_id, meta)
                 continue
             self._issue_read_for_req(req_id, meta)
 

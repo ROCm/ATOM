@@ -799,6 +799,7 @@ class WritePathTest(unittest.TestCase):
             "bad": (time.monotonic() + 300, meta),
             "good": (time.monotonic() + 300, meta),
         }
+        conn._remote_agents["10.0.0.1:7301_dp0"] = {"agent"}
         conn._ready_requests.put(("bad", meta, RuntimeError("producer gone")))
         conn._ready_requests.put(("good", meta, None))
         with self.assertLogs("atom", "ERROR"):

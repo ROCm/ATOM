@@ -257,6 +257,41 @@ def test_a_decode_reads_only_what_the_running_prefill_answered(worker):
     assert peer not in d_rank._built_sessions
 
 
+def test_a_read_whose_handshake_was_dropped_again_waits_for_the_next(worker):
+    """An old answer reaches the decode after a new one, between the new one's
+    handshake and its read."""
+    d_rank = worker("kv_consumer", mode="read")
+    d_rank._read_blocks = mock.MagicMock()
+    peer = d_rank._engine_name_with_dp(f"{P_HOST}:{P_PORT}", 0)
+    asked = []
+    d_rank._initiate_background_handshake = lambda *entry: asked.append(entry)
+
+    def handshake_ends():
+        shake_hands(d_rank, worker("kv_producer", server_id=NEXT_ID))
+        d_rank._remote_agents[peer] = {"agent"}
+        while asked:
+            req_id, _, receive = asked.pop(0)
+            d_rank._ready_requests.put((req_id, receive, None))
+
+    def arrives(req_id, server_id):
+        meta = ConnectorMetadata()
+        seq = prefilled(prefill_scheduler(server_id))
+        meta.reqs_to_recv[req_id] = receive_of(seq)
+        d_rank.start_load_kv(meta)
+
+    arrives("new", NEXT_ID)
+    deadline, _ = d_rank._awaiting_handshake["new"]
+    handshake_ends()
+    arrives("old", P_ID)
+    assert not d_rank.get_finished().failed_recving
+    assert [req_id for req_id, *_ in asked] == ["old", "new"]
+    assert d_rank._awaiting_handshake["new"][0] == deadline
+    handshake_ends()
+    assert d_rank.get_finished().failed_recving == {"old"}
+    (read,) = d_rank._read_blocks.call_args_list
+    assert read.kwargs["request_id"] == "new"
+
+
 @pytest.mark.parametrize("version", ["this", "before"])
 def test_a_decode_reads_from_a_prefill_that_did_not_restart(worker, version):
     """One of a version before this check names no server, in either place."""
