@@ -991,13 +991,18 @@ class EagleMooncakeStore:
     def _take_receive_buffer(self, size):
         """A registered host buffer of ``size`` bytes or more for one get alone; None
         without memory for one."""
+        failed = self._failed_transfers.buffer_ptrs
         with self._receive_buffers_lock:
             if self._free_receive_buffers:
-                free = self._free_receive_buffers.pop()
+                # Rather one to use as it is, then one that only has to grow.
+                free = max(
+                    self._free_receive_buffers,
+                    key=lambda buf: (buf.ptr not in failed, buf.size >= size),
+                )
                 buf = self._buffer_to_fill(free, size)
                 if buf is None:
-                    self._free_receive_buffers.append(free)
                     return None
+                self._free_receive_buffers.remove(free)
                 if buf.size >= size:
                     return buf
                 self._unregister_buffer(buf.ptr)  # `free`, which nothing uses

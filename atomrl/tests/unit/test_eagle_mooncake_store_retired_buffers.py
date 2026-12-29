@@ -617,6 +617,22 @@ def test_two_gets_at_once_do_not_share_a_buffer(host_store, monkeypatch):
     assert len(mooncake.registered) == num_buffers + 2
 
 
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("other", ["failed", "too-small"])
+def test_a_get_takes_the_free_buffer_it_can_use_as_it_is(host_store, other, order):
+    mooncake = host_store._store
+    _put(host_store, 1)
+    good = host_store._take_receive_buffer(BUFFER_BYTES)
+    bad = host_store._take_receive_buffer(1 if other == "too-small" else BUFFER_BYTES)
+    if other == "failed":
+        host_store._failed_transfers.buffer_ptrs.add(bad.ptr)
+    host_store._free_receive_buffers = [good, bad][::order]
+    registered = dict(mooncake.registered)
+    _assert_is_row(_get(host_store, 1), 1)
+    assert mooncake.reads == [good.ptr]
+    assert mooncake.registered == registered
+
+
 def test_a_receive_buffer_grows_with_the_rows(host_store):
     mooncake = host_store._store
     num_buffers = len(mooncake.registered)
