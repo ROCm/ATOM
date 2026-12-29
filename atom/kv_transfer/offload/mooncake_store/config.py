@@ -300,8 +300,9 @@ def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> 
 
     Raises:
         ValueError: The model is not one of dense, M3, V4.1, Kimi-K3 or Muse
-            Spark, DCP > 1, the chunk is not a whole number of KV blocks, or a
-            worker's metrics port would lie past 65535.
+            Spark, DCP > 1, the chunk is not a whole number of KV blocks, or
+            worker metrics ports are asked for with prefill context
+            parallelism or would lie past 65535.
     """
     require_mooncake_layout(offcfg.select_offload_layout(config))
     check_store_engine(
