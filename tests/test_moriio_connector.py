@@ -177,8 +177,10 @@ class ConnectorSourceTest(unittest.TestCase):
         self.assertIn("MoRIIOConstants.WRITE_REQ", body)
         self.assertIn("MoRIIOConstants.WRITE_DONE", body)
         # The listener thread must not touch the RDMA engine.
-        self.assertIn("self._write_requests.put(", body)
-        self.assertNotIn("_write_blocks", body)
+        self.assertIn("self._queue_write_request(", body)
+        queued = self.segment("_queue_write_request")
+        self.assertIn("self._write_requests.put(", queued)
+        self.assertNotIn("_write_blocks", body + queued)
 
     def test_a_bad_write_frame_cannot_kill_the_listener(self):
         body = self.segment("_handshake_listener")
