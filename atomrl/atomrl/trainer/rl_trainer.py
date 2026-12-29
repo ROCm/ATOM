@@ -2365,6 +2365,16 @@ class RLTrainer:
                     "weight_sync.backend='rdma' for a separated topology, or a "
                     "colocated topology with one replica per actor for CUDA IPC."
                 )
+            if not self._actor_exports_files:
+                # check_setup refuses a separated rollout; this is a colocated
+                # layout whose endpoints do not match the actors.
+                raise RuntimeError(
+                    "weight_sync.backend='auto' syncs through files here "
+                    f"(separated={separated}, replicas={mgr.num_replicas}, "
+                    f"TP={getattr(mgr, 'tensor_parallel_size', 1)}, "
+                    f"actors={self._actor_wg.num_workers}), and the actor class "
+                    "does not declare 'weight_sync:shared_folder'."
+                )
             if ATOMRL_DEBUG:
                 logger.info(
                     "[DBG] _sync_weights_ipc: separated=%s replicas=%d workers=%d, using safetensors",
@@ -6893,6 +6903,11 @@ class RLTrainer:
         return capabilities is None or "weight_sync:ipc" in capabilities
 
     @property
+    def _actor_exports_files(self) -> bool:
+        capabilities = self._actor_capabilities
+        return capabilities is None or "weight_sync:shared_folder" in capabilities
+
+    @property
     def _sync_before_first_rollout(self) -> bool:
         """Whether a fresh start syncs the actor's weights before it rolls out.
 
@@ -7589,6 +7604,12 @@ class RLTrainer:
         """
         final_export = os.environ.get("ATOMRL_FINAL_EXPORT_DIR")
         if not final_export or self._actor_wg is None:
+            return
+        if not self._actor_exports_files:
+            logger.warning(
+                "Final export skipped: the actor class does not declare "
+                "'weight_sync:shared_folder'."
+            )
             return
         root = Path(final_export)
         logger.info("Final export: writing post-RL weights to %s", root)

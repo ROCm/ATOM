@@ -141,16 +141,51 @@ def test_holding_the_reference_is_a_declared_capability(tmp_path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("backend", "senders"),
+    ("backend", "rollout_workers", "senders"),
     [
-        ("auto", "['weight_sync:ipc', 'weight_sync:shared_folder']"),
-        ("rdma", "['weight_sync:rdma']"),
+        ("auto", 0, "['weight_sync:ipc', 'weight_sync:shared_folder']"),
+        ("auto", 4, "['weight_sync:shared_folder']"),
+        ("rdma", 4, "['weight_sync:rdma']"),
     ],
 )
-def test_the_weight_sync_needs_the_actors_sender(tmp_path, backend, senders) -> None:
-    cfg = _config(tmp_path, backend)
+def test_the_weight_sync_needs_the_actors_sender(
+    tmp_path, backend, rollout_workers, senders
+) -> None:
+    cfg = _config(
+        tmp_path, backend, **{"controller.ray.rollout.num_workers": rollout_workers}
+    )
     with pytest.raises(ValueError, match=re.escape(f"needs one of {senders}")):
         check_setup(cfg, _path(frozenset({"loss:grpo", "ref_in_actor"})))
+
+
+def test_auto_syncs_a_rollout_on_workers_of_its_own_through_files(tmp_path) -> None:
+    """There it has no replica on the actors' GPUs to send to by CUDA IPC."""
+    ipc_only = JAX_LIKE - {"weight_sync:shared_folder"} | {"weight_sync:ipc"}
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "'auto' with the rollout on workers of its own needs one of "
+            "['weight_sync:shared_folder']"
+        ),
+    ):
+        check_setup(_config(tmp_path, "auto"), _path(ipc_only))
+    colocated = _config(tmp_path, "auto", **{"controller.ray.rollout.num_workers": 0})
+    check_setup(colocated, _path(ipc_only))
+
+
+def test_an_atom_rollout_left_unsynced_needs_no_sender(tmp_path) -> None:
+    """weight_sync.enabled=false keeps an ATOM rollout on the checkpoint's
+    weights, and the driver sends it none; a vLLM rollout is synced either way."""
+    no_sender = frozenset({"loss:grpo", "ref_in_actor", "sampled_logprob_vocab_size"})
+    unsynced = {"weight_sync.enabled": False}
+    atom = {
+        "policy.generation_backend": "atom",
+        # Sleep that discards the weights would leave it none.
+        "policy.generation.vllm_cfg.sleep_level": 1,
+    }
+    check_setup(_config(tmp_path, **unsynced, **atom), _path(no_sender))
+    with pytest.raises(ValueError, match="needs one of"):
+        check_setup(_config(tmp_path, **unsynced), _path(no_sender))
 
 
 def test_another_actor_runs_only_on_rl_trainers_ray_path(tmp_path) -> None:

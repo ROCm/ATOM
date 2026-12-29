@@ -299,9 +299,26 @@ def _weight_sync_senders(cfg: AtomRLConfig) -> set[str]:
     """The actor capabilities, any one of which serves ``weight_sync.backend``."""
     backend = str(cfg.weight_sync.backend)
     if backend == "auto":
+        if cfg.controller.ray.rollout.num_workers > 0:
+            # A rollout on workers of its own has no replica on the actors'
+            # GPUs: the weights go through files.
+            return {"weight_sync:shared_folder"}
         # CUDA IPC to a replica on each actor's GPU, or else files.
         return {"weight_sync:ipc", "weight_sync:shared_folder"}
     return {f"weight_sync:{backend}"}
+
+
+def _sends_weights(cfg: AtomRLConfig, path: TrainerPath) -> bool:
+    """Whether the driver sends the actor's weights to the rollout: on the Ray
+    path, unless weight_sync.enabled is off for an ATOM rollout, which keeps the
+    checkpoint's weights. A vLLM rollout is synced either way."""
+    if not path.on_ray:
+        return False
+    return bool(
+        cfg.weight_sync.enabled
+        or path.rollout != "ray_http"
+        or cfg.policy.generation_backend.lower() != GenerationBackend.ATOM.value
+    )
 
 
 def refuse_actor_gaps(cfg: AtomRLConfig, path: TrainerPath) -> None:
@@ -335,12 +352,17 @@ def refuse_actor_gaps(cfg: AtomRLConfig, path: TrainerPath) -> None:
             "policy.training.sampled_logprob_vocab_size to, so the actor has to "
             "score over those columns alone"
         )
-    if path.on_ray:
+    if _sends_weights(cfg, path):
         senders = _weight_sync_senders(cfg)
         if not senders & capabilities:
+            sync_backend = str(cfg.weight_sync.backend)
+            separated = (
+                sync_backend == "auto" and cfg.controller.ray.rollout.num_workers > 0
+            )
             gaps.append(
-                f"weight_sync.backend={cfg.weight_sync.backend!r} needs one of "
-                f"{sorted(senders)}"
+                f"weight_sync.backend={sync_backend!r}"
+                + (" with the rollout on workers of its own" if separated else "")
+                + f" needs one of {sorted(senders)}"
             )
     if gaps:
         raise ValueError(
