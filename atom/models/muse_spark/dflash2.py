@@ -487,9 +487,17 @@ class CandidateSelector(nn.Module):
             and hidden_states.is_cuda
         )
 
-    def greedy_path_fused(
-        self, candidate_ids, unary_logits, hidden_states, anchor_token_ids
+    def path_fused(
+        self,
+        candidate_ids,
+        unary_logits,
+        hidden_states,
+        anchor_token_ids,
+        sampling=None,
     ):
+        """The walk in one kernel (`candidate_walk`): the greedy path, or with
+        ``sampling`` (a `DraftSampling`) each sampling row's draw, its q
+        published for the probability-ratio verify."""
         # hidden_states [B, T, H]; the per-position hidden projections are one GEMM (the walk only needs the products).
         b, t, h = hidden_states.shape
         proj = self.hidden_projection(hidden_states.reshape(b * t, h)).view(b, t, -1)
@@ -500,6 +508,7 @@ class CandidateSelector(nn.Module):
             self.predecessor_codebook.data,
             self.successor_codebook.data,
             anchor_token_ids,
+            sampling,
         )
 
 
@@ -855,9 +864,10 @@ class MuseSparkDFlash2(DSparkDraftModel):
     block_attention_is_mla = False
     supports_context_kv_graph = True
     kv_pool_spec = DraftKvPoolSpec()
-    # DFlash2 samples greedily through the candidate-selector walk; it does not
-    # use the Markov lossless path, so the proposer binds no sampling buffers.
-    supports_lossless_draft = False
+    # The candidate-selector walk samples and publishes q (`candidate_walk`
+    # with ``sampling``), the draft SGLang runs at T > 0. No Markov head: its q
+    # is the K candidates' softmax at the request's temperature.
+    supports_lossless_draft = True
 
     packed_modules_mapping: ClassVar[dict[str, tuple]] = {
         "q_proj": ("qkv_proj", "q"),
@@ -1159,10 +1169,19 @@ class MuseSparkDFlash2(DSparkDraftModel):
                 raw = self.lm_head(flat).view(b, n_pred, -1)
                 raw_vals, cand_ids = raw.topk(top_k, dim=-1)  # [B, T, k]
             unary_vals = self._transform_logits(raw_vals)
-            drafts = self.candidate_selector.greedy_path_fused(
-                cand_ids, unary_vals, hidden, anchor_ids
+            drafts = self.candidate_selector.path_fused(
+                cand_ids,
+                unary_vals,
+                hidden,
+                anchor_ids,
+                None if greedy else self.draft_sampling,
             )
             return drafts, None
+        if not greedy and self.draft_sampling is not None:
+            raise RuntimeError(
+                "Muse Spark DFlash2 samples its draft in the fused candidate walk "
+                "only (bf16 codebooks, power-of-two top-k and rank, on the GPU)"
+            )
         logits = self._transform_logits(
             self.lm_head(hidden.view(-1, hidden.shape[-1]))
         ).view(b, n_pred, -1)

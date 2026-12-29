@@ -782,13 +782,17 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
 #: responses) run greedy: ``temperature=0.0`` and, on the routes that take ``n``,
 #: one choice, as the outputs would otherwise be identical siblings. Muse's
 #: verify head implements the greedy pick path (its temperature scaling at
-#: ``T > 0`` differs), so the routes pin greedy sampling instead.
+#: ``T > 0`` differs), so the routes pin greedy sampling instead -- unless
+#: ``ATOM_SPEC_LOSSLESS_SAMPLING`` is set: the lossless DSpark verify then
+#: samples each request at its own temperature from the model's logits.
 _GREEDY_MODEL_TYPES = frozenset({"muse_spark", "muse_spark_text"})
 _greedy_sampling_logged = False
 
 
 def _serves_greedy_sampling() -> bool:
     """Whether the served model runs its generation routes greedy."""
+    if envs.ATOM_SPEC_LOSSLESS_SAMPLING:
+        return False
     config = _get_engine_config()
     hf_config = getattr(config, "hf_config", None)
     return getattr(hf_config, "model_type", None) in _GREEDY_MODEL_TYPES

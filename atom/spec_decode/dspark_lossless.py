@@ -82,9 +82,11 @@ def lossless_unsupported_reason(drafter) -> str | None:
     with it and keeps the greedy pair.
     """
     config = drafter.config
-    if drafter.draft_tokens_per_seq != drafter.mtp_k:
+    if drafter.draft_tokens_per_seq < drafter.mtp_k:
         # The store holds `draft_tokens_per_seq` q rows per slot but the verify
-        # walks `mtp_k`: a narrower draft would read into the next slot.
+        # walks `mtp_k`: a narrower draft would read into the next slot. A
+        # wider slot is fine (Muse Spark DFlash2's block row 0 is the anchor,
+        # so its 8 rows carry 7 drafts).
         return (
             "needs the draft block to be as wide as the verify "
             f"(draft_tokens_per_seq={drafter.draft_tokens_per_seq}, "
@@ -108,16 +110,20 @@ def lossless_unsupported_reason(drafter) -> str | None:
             f"has kernels for {', '.join(IMPLEMENTED_ARCHS)} only; this GPU is "
             f"{arch}."
         )
-    head = drafter.model.markov_head
-    weights = [head.markov_w1.weight, head.markov_w2.weight]
-    if weights[0].is_meta:
-        # Built ahead of its weights, which then land on the drafter's device:
-        # ask about weights like them there.
-        weights = [
-            torch.empty(0, *w.shape[1:], dtype=w.dtype, device=drafter.device)
-            for w in weights
-        ]
-    unsupported = sampled_weights_unsupported(*weights)
+    # A flavor that samples without a Markov head (Muse Spark DFlash2's
+    # candidate walk) has no fused Markov op to ask about.
+    head = getattr(drafter.model, "markov_head", None)
+    unsupported = None
+    if head is not None:
+        weights = [head.markov_w1.weight, head.markov_w2.weight]
+        if weights[0].is_meta:
+            # Built ahead of its weights, which then land on the drafter's
+            # device: ask about weights like them there.
+            weights = [
+                torch.empty(0, *w.shape[1:], dtype=w.dtype, device=drafter.device)
+                for w in weights
+            ]
+        unsupported = sampled_weights_unsupported(*weights)
     if unsupported is not None:
         # Checked once here so the sampled op never has to fail mid-serve.
         return f"cannot run the fused sampled draft ({unsupported})."
@@ -413,25 +419,30 @@ class DSparkLossless:
         )
         # The draft's own work: the verify reads q from the store, not from it.
         # Sized for the tables and the logits' dtype `sample_block` hands the op.
-        head = model.markov_head
-        args = (
-            self,
-            drafter.config.max_num_seqs,
-            vocab_size,
-            head.markov_w1.weight,
-            head.markov_w2.weight,
-            drafter.config.torch_dtype,
-            drafter.device,
-        )
-        if shard is None:
-            work = dspark_markov_sample_work(*args)
+        # A flavor without a Markov head (Muse Spark DFlash2) samples in its own
+        # walk, in registers: no work.
+        head = getattr(model, "markov_head", None)
+        if head is None:
+            work = ()
         else:
-            # The sample peer buffer is collective over the TP group: every
-            # rank's draft shares the same sharded head, so every rank
-            # allocates here.
-            work = dspark_markov_sample_work(
-                *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
+            args = (
+                self,
+                drafter.config.max_num_seqs,
+                vocab_size,
+                head.markov_w1.weight,
+                head.markov_w2.weight,
+                drafter.config.torch_dtype,
+                drafter.device,
             )
+            if shard is None:
+                work = dspark_markov_sample_work(*args)
+            else:
+                # The sample peer buffer is collective over the TP group: every
+                # rank's draft shares the same sharded head, so every rank
+                # allocates here.
+                work = dspark_markov_sample_work(
+                    *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
+                )
         # The race draft (architecture default, ``ATOM_SPEC_LOSSLESS_RACE``): q
         # dense, its store this rank's shard of each raced row's logits, by
         # the race's own slot map; the verify reads it (`race_verify`).

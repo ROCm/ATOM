@@ -681,6 +681,14 @@ class TestGreedyAdmission:
         self._serve(monkeypatch, "muse_spark")
         assert self._admit(monkeypatch, route, temperature=0.7, n=4).n == 1
 
+    @pytest.mark.parametrize("route", ["completions", "chat", "messages", "responses"])
+    def test_a_muse_model_keeps_the_requested_temperature_under_lossless_sampling(
+        self, monkeypatch, route
+    ):
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+        self._serve(monkeypatch, "muse_spark")
+        assert self._admit(monkeypatch, route, temperature=0.7).temperature == 0.7
+
     @pytest.mark.parametrize("route", ["completions", "chat"])
     def test_another_model_keeps_n_and_the_requested_temperature(
         self, monkeypatch, route
