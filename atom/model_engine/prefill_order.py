@@ -601,7 +601,13 @@ class ShortestFirstOrder(ArrivalOrder):
     answered while that one is still being stored, and would compute again what the
     tier holds long before its turn. So a request that near its turn whose answer
     is older than `stale` seconds is asked about once more first, loads and cold
-    prompts alike."""
+    prompts alike.
+
+    With `share` a prompt in progress past `max_wait` takes at most that many new
+    tokens of a step while somebody else is ready to compute in it (`_resume_aged`),
+    and `ahead` counts a request past the bound as that many tokens, not its whole
+    remainder: one long prompt past the bound would otherwise take every step alone
+    and hold back every load behind it."""
 
     SCAN = 256
     # Tier answers read in one step, and lookups sent anew in one.
@@ -621,9 +627,11 @@ class ShortestFirstOrder(ArrivalOrder):
         ahead: int = 0,
         stale: float = 2.0,
         max_wait: float | None = None,
+        share: int = 0,
     ) -> None:
         self.credit = credit
         self.max_wait = max_wait
+        self.share = share
         self.ahead = ahead
         self.stale = stale
         # When the tier's answer for each request of `waiting` was read.
@@ -634,6 +642,8 @@ class ShortestFirstOrder(ArrivalOrder):
         self._now = 0.0
         self._best: float | None = None
         self._placed: set[int] = set()
+        # The tokens of those with a place.
+        self._placed_tokens = 0
         self._spare = 0
         self._asks = self._again = 0
 
@@ -642,6 +652,11 @@ class ShortestFirstOrder(ArrivalOrder):
         if self.max_wait is not None and waited > self.max_wait:
             return self.AGED - waited
         return left - self.credit * waited
+
+    def _counted(self, key: float, left: int) -> int:
+        """The tokens of a request of `key` with `left` to compute that go before
+        those behind it in a step: `share` at most past the bound."""
+        return min(left, self.share) if self.share and key < self.AGED else left
 
     def resume(
         self,
@@ -657,14 +672,30 @@ class ShortestFirstOrder(ArrivalOrder):
         self.phase2_heads = math.inf
         self._again = self.AGAIN
         partials = self._partials(sched)
-        ahead, self.phase2_heads, tokens, _ = self._order_waiting(sched, partials)
-        self._spare = (
-            budget
-            - num_batched_tokens
-            - tokens
-            - sum(left for _, _, left, _ in partials)
-        )
+        aged: list[tuple[float, int, int, Sequence]] = []
+        if self.share:
+            # Past the bound: the lowest keys, first.
+            aged = [entry for entry in partials if entry[0] < self.AGED]
+            partials = partials[len(aged) :]
+        ahead, self.phase2_heads, tokens, _ = self._order_waiting(sched, partials, aged)
         counts = num_seqs_prefill, num_batched_tokens
+        if aged and (partials or self._placed):
+            counts = self._resume_aged(
+                sched,
+                aged,
+                partials,
+                scheduled_seqs,
+                num_scheduled_tokens,
+                counts,
+                budget,
+            )
+        elif aged:
+            # Nobody else is ready: they take the step as without the share.
+            partials = aged
+            self._best = aged[0][0]
+        self._spare = (
+            budget - counts[1] - tokens - sum(left for _, _, left, _ in partials)
+        )
         if not partials:
             return counts
         ordered = [seq for _, _, _, seq in partials]
@@ -675,6 +706,31 @@ class ShortestFirstOrder(ArrivalOrder):
         return sched._resume_partial_prefills(
             ordered, scheduled_seqs, num_scheduled_tokens, *counts, budget
         )
+
+    def _resume_aged(
+        self,
+        sched: Scheduler,
+        aged: list[tuple[float, int, int, Sequence]],
+        partials: list[tuple[float, int, int, Sequence]],
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        counts: tuple[int, int],
+        budget: int,
+    ) -> tuple[int, int]:
+        """The prompts in progress past the bound, the oldest first, while others are
+        ready: `share` tokens each, never less than one chunk unit so each moves on
+        every step, and the oldest also what the others will not take of the step
+        (the prompts in progress `partials` and the waiting requests with a place)."""
+        unit = sched._chunk_alignment()
+        need = sum(left for _, _, left, _ in partials) + self._placed_tokens
+        extra = max(0, budget - counts[1] - need - self.share * len(aged))
+        for _, _, _, seq in aged:
+            limit = counts[1] + max(self.share, unit) + extra
+            counts = sched._resume_partial_prefills(
+                [seq], scheduled_seqs, num_scheduled_tokens, *counts, min(budget, limit)
+            )
+            extra = 0
+        return counts
 
     def _partials(self, sched: Scheduler) -> list[tuple[float, int, int, Sequence]]:
         """The prompts in progress that may run, the best key first: each with its
@@ -787,7 +843,10 @@ class ShortestFirstOrder(ArrivalOrder):
         return seq.num_tokens - bm.replay_start(seq, hit, hit=True)
 
     def _order_waiting(
-        self, sched: Scheduler, partials: list[tuple[float, int, int, Sequence]]
+        self,
+        sched: Scheduler,
+        partials: list[tuple[float, int, int, Sequence]],
+        aged: list[tuple[float, int, int, Sequence]] = (),
     ) -> tuple[int, int, int, list[Sequence]]:
         """Put the head of `waiting` in this step's order. Returns how many requests
         Phase 2 has to see before the prompts in progress run, how many it may see at
@@ -801,7 +860,9 @@ class ShortestFirstOrder(ArrivalOrder):
         nothing would run again. So what is free is given out here, the best key
         first, and those left without go last, out of Phase 2's reach. So do the
         loads whose turn is far (`ahead`): `partials`, the prompts in progress, and
-        everybody of a better key count as going before."""
+        everybody of a better key count as going before. `aged`: the prompts in
+        progress past the bound that take their `share` of the step before all of
+        these; they count for loads only."""
         ended: list[Sequence] = []
         # Each with its key, its place in `waiting` and the tokens it takes: now for
         # those that run, after its load (True) for those that need one first.
@@ -843,11 +904,15 @@ class ShortestFirstOrder(ArrivalOrder):
         room = _Room(sched)
         starts: list[Sequence] = []
         blocked: list[Sequence] = []
-        work = sorted(entry[:3] for entry in [*partials, *runs]) if self.ahead else []
+        work = (
+            sorted(entry[:3] for entry in [*aged, *partials, *runs])
+            if self.ahead
+            else []
+        )
         done = before = 0
         for key, i, left, load, seq in takers:
             while done < len(work) and work[done][0] < key:
-                before += work[done][2]
+                before += self._counted(work[done][0], work[done][2])
                 done += 1
             near = before < self.ahead
             if near and self._ask_again(sched, seq, left):
@@ -862,7 +927,7 @@ class ShortestFirstOrder(ArrivalOrder):
                 starts.append(seq)  # takes no tokens: before those that do
             else:
                 runs.append((key, i, left, seq))
-            before += left
+            before += self._counted(key, left)
         runs.sort(key=lambda entry: (entry[0], entry[-1].arrive_time, entry[-1].id))
         first = [entry for entry in runs if partial is None or entry[0] < partial]
         order = ended + starts + [entry[3] for entry in first] + ask
@@ -870,6 +935,7 @@ class ShortestFirstOrder(ArrivalOrder):
         order += [entry[3] for entry in runs[len(first) :]] + parked + blocked
         tokens = sum(entry[2] for entry in first)
         self._placed = {entry[3].id for entry in runs}
+        self._placed_tokens = sum(entry[2] for entry in runs)
         if first:
             self._best = first[0][0]
         if len(self._answered) > 4 * self.SCAN:
@@ -894,6 +960,12 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     reserve_tokens = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
     credit = envs.ATOM_PREFILL_SHORTEST_FIRST_CREDIT
     max_wait = envs.ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S
+    share = envs.ATOM_PREFILL_AGED_SHARE_TOKENS
+    if share and max_wait is None:
+        # Nobody is past a bound that is not there.
+        raise ValueError(
+            "ATOM_PREFILL_AGED_SHARE_TOKENS needs ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S"
+        )
     if max_wait is not None and credit is None:
         # A bound of the order below, which nothing else would read.
         raise ValueError(
@@ -937,6 +1009,7 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             envs.ATOM_PREFILL_LOAD_AHEAD_TOKENS,
             envs.ATOM_PREFILL_LOOKUP_STALE_S,
             max_wait,
+            share,
         )
     elif rows == 0:
         # Refused where it has not been run: it was measured only with DP=1

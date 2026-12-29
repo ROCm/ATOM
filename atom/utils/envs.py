@@ -275,6 +275,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if os.getenv("ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S")
         else None
     ),
+    # With the bound: a request past it takes at most this many new tokens of a pass
+    # while another request is ready to compute, and the load-ahead gate counts it as
+    # this many. 0: off, it takes the whole pass.
+    "ATOM_PREFILL_AGED_SHARE_TOKENS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_AGED_SHARE_TOKENS", 0
+    ),
     # With it: a waiting request's tier load starts once less than this many tokens of
     # prefill go before it, on an answer of the tier not older than the seconds below.
     # 0: as soon as its lookup answers.

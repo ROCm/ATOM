@@ -780,3 +780,177 @@ def test_a_bound_nobody_reaches_changes_nothing(monkeypatch, seq_factory, credit
 def test_with_a_bound_every_request_is_computed(monkeypatch, seq_factory, seed):
     """A bound most requests pass: the random stream still finishes, once each."""
     _trace(monkeypatch, seq_factory, "0", "0.5", seed)
+
+
+SHARE = "ATOM_PREFILL_AGED_SHARE_TOKENS"
+
+
+def _aged_sched(monkeypatch, share, **overrides):
+    """No aging (credit 0), a bound of 5 s, and `share` (None: unset)."""
+    monkeypatch.setenv(MAX_WAIT, "5")
+    if share is None:
+        monkeypatch.delenv(SHARE, raising=False)
+    else:
+        monkeypatch.setenv(SHARE, share)
+    return _sched(monkeypatch, "0", **overrides)
+
+
+def test_share_off_by_default_and_needs_the_bound(monkeypatch):
+    assert _aged_sched(monkeypatch, None).prefill_order.share == 0
+    assert _aged_sched(monkeypatch, "64").prefill_order.share == 64
+    monkeypatch.delenv(MAX_WAIT)
+    with pytest.raises(ValueError, match=SHARE):
+        _sched(monkeypatch, "0")
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_share_zero_changes_nothing(monkeypatch, seq_factory, seed):
+    """A bound most requests pass, with the share unset or 0: the same batches,
+    step for step."""
+    monkeypatch.delenv(SHARE, raising=False)
+    unset = _trace(monkeypatch, seq_factory, "0", "0.5", seed)
+    monkeypatch.setenv(SHARE, "0")
+    assert _trace(monkeypatch, seq_factory, "0", "0.5", seed) == unset
+
+
+@pytest.mark.parametrize("share, first", [(None, 256), ("64", 64)])
+def test_an_aged_prompt_takes_its_share_while_others_wait(
+    monkeypatch, seq_factory, share, first
+):
+    sched = _aged_sched(monkeypatch, share)
+    a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 200)
+    c = _add(sched, seq_factory, 30_000, 200)
+    taken = _step(sched)
+    assert taken[0] == (a, first)
+    if share:
+        # The rest of the step goes to the others, the first to come first.
+        assert taken[1:] == [(b, 192)]
+        assert c.status == SequenceStatus.WAITING
+
+
+def test_what_the_others_leave_goes_back_to_it(monkeypatch, seq_factory):
+    sched = _aged_sched(monkeypatch, "64")
+    a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+    _step(sched)
+    b = _add(sched, seq_factory, 20_000, 64)
+    assert _step(sched) == [(a, 192), (b, 64)]
+
+
+def test_alone_an_aged_prompt_takes_the_whole_step(monkeypatch, seq_factory):
+    sched = _aged_sched(monkeypatch, "64")
+    a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+    for _ in range(3):
+        assert _step(sched) == [(a, 256)]
+
+
+@pytest.mark.parametrize("share, started", [(None, False), ("64", True)])
+def test_the_gate_counts_the_share(monkeypatch, seq_factory, share, started):
+    """Loads start 300 tokens ahead: behind the aged prompt's 1,744 tokens left
+    nothing loads, behind its share of 64 the load starts at once."""
+    monkeypatch.setenv(AHEAD, "300")
+    sched = _aged_sched(monkeypatch, share)
+    a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 1064, hit=1000)
+    assert _step(sched) == [(a, 256)]  # a load to start is not ready to compute
+    assert (b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS) is started
+    # Between two steps of a pipeline, by the same count.
+    sched = _aged_sched(monkeypatch, share)
+    a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+    _step(sched)
+    b = _add(sched, seq_factory, 20_000, 1064, hit=1000)
+    sched._query_connector_prefill_match(b, skip=False)
+    assert (sched.prefill_order.loads_due(sched) == [b]) is started
+
+
+def _load_starts(monkeypatch, seq_factory, share, with_aged):
+    """Eight requests of which six need a tier load (75 %), beside an aged prompt
+    of 2,000 tokens in progress or none: the step each load started in."""
+    monkeypatch.setenv(AHEAD, "1000")
+    sched = _aged_sched(monkeypatch, share)
+    if with_aged:
+        a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+        assert _step(sched) == [(a, 256)]
+    seqs = [
+        (
+            _add(sched, seq_factory, 10_000 * (i + 1), 1064, hit=1000 if i % 4 else 0)
+            if i % 4
+            else _add(sched, seq_factory, 10_000 * (i + 1), 300)
+        )
+        for i in range(8)
+    ]
+    started = {}
+    for step in range(6):
+        _step(sched)
+        for i, seq in enumerate(seqs):
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                started.setdefault(i, step)
+                _land(sched, seq)
+    return started
+
+
+def test_loads_start_beside_a_capped_prompt_as_without_it(monkeypatch, seq_factory):
+    """The load-ahead gate counts a capped aged prompt as its share: the loads of
+    the others start in the same steps as with no aged prompt at all; counted
+    whole, they wait behind it."""
+    alone = _load_starts(monkeypatch, seq_factory, "64", with_aged=False)
+    assert sorted(alone) == [1, 2, 3, 5, 6, 7]
+    assert _load_starts(monkeypatch, seq_factory, "64", with_aged=True) == alone
+    assert _load_starts(monkeypatch, seq_factory, None, with_aged=True) != alone
+
+
+def test_an_aged_prompt_moves_on_every_step(monkeypatch, seq_factory):
+    """A short request of a whole step arrives every step: the aged prompt takes
+    its share of each and is done in 1,744 / 64 = 28 steps after its first."""
+    sched = _aged_sched(monkeypatch, "64")
+    a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+    assert _step(sched) == [(a, 256)]
+    for step in range(28):
+        _add(sched, seq_factory, 100_000 + 1000 * step, 256)
+        taken = _step(sched)
+        assert taken[0] == (a, 64 if step < 27 else 1744 - 27 * 64)
+        assert len(taken) > 1  # the short requests get the rest
+    assert not a.is_partial_prefill
+
+
+def _stall(monkeypatch, seq_factory, share):
+    """A 500K prompt at 1/64 scale (8,000 tokens, 31 steps of 256) past the bound,
+    and a stream of short prompts: the longest run of steps in which no short prompt
+    got tokens, and the steps the long prompt took after its first."""
+    sched = _aged_sched(monkeypatch, share, max_model_len=16384)
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    rng = random.Random(0)
+    big = _add(sched, seq_factory, 1_000_000, 8000)
+    big.arrive_time = clock[0] - 10.0
+    gap = longest = steps = 0
+    done = False
+    for step in range(400):
+        clock[0] += 0.1
+        if step < 300:
+            short = _add(
+                sched, seq_factory, 5000 * (step + 1), rng.choice([64, 128, 192])
+            )
+            short.arrive_time = clock[0]
+        taken = _step(sched)
+        if not taken:
+            break
+        gap = 0 if any(seq is not big for seq, _ in taken) else gap + 1
+        longest = max(longest, gap)
+        if not done:
+            steps += 1
+            done = any(seq is big for seq, _ in taken) and not big.is_partial_prefill
+    assert done
+    return longest, steps
+
+
+def test_a_capped_prompt_no_longer_stalls_the_short_ones(monkeypatch, seq_factory):
+    stalled, _ = _stall(monkeypatch, seq_factory, None)
+    assert stalled >= 30  # the whole prompt, step after step
+    longest, steps = _stall(monkeypatch, seq_factory, "64")
+    # Only its first chunk, which Phase 2 admits whole from `waiting`.
+    assert longest == 1
+    # It still moves on every step: done within 8,000 / 64 steps.
+    assert steps <= 8000 // 64 + 1
