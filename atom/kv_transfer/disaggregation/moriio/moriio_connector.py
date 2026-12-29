@@ -2500,7 +2500,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 if not self._same_page_geometry(params):
                     logger.warning(
                         "req %s: producer block_size=%r dcp_size=%r, consumer "
-                        "%d/%d; receiving every block",
+                        "%d/%d: the prefix held here is not kept. An older "
+                        "producer names neither; else both ends must run the same",
                         seq.id,
                         params.get("block_size"),
                         params.get("dcp_size"),
