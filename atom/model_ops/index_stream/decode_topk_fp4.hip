@@ -251,7 +251,8 @@ D_ void barrier_lds() { lgkm0(); bar(); }  // what waves wrote to LDS is there f
 extern "C" __global__ __launch_bounds__(WAVES * 64) __attribute__((amdgpu_waves_per_eu(2, 2))) void index_decode4_scan(Step a) {
   const uint32_t lane = threadIdx.x & 63, wv = rfl(threadIdx.x >> 6), n = lane & 31, h = lane >> 5, me = blockIdx.x, mine = me * 8 + wv;
   const Run run = sget(a.run + me); if (!run.runs) return;
-  // Group k of the request's keys is the wave k / runs % 8 of run k % runs: what lies close together, as good keys do, is shared by all.
+  // Group k of the request's keys is the wave k / runs % 8 of run k % runs: what lies close together, as good keys do, is shared by all. (Not in a loop of just 64 runs keys, of which each run sees the same
+  // 64: one of them then has more than DIRECT to list in one row of 100 to 400 with 16 to 25 runs, one of 5 with 4.)
   const uint32_t r0 = run.b * NR, s0 = run.nth + run.runs * wv, hop = run.runs * WAVES; const int keys = run.keys, cnt = run.whole + (s0 < run.rest), clean = max(keys - NR + 1, 0) / 64;  // from group `clean` on not every row sees all
   // ---- the rows, the sample of row wv, the table's first entries and the first keys, asked for before anything waits
   RowsShare in; ask_rows(in, a, r0, lane, wv); const Sample sample = sample_of(keys - NR + 1); constexpr int NV = SLOTS / 256; v4i smp[NV]; sfor<0, NV>([&](auto c) { smp[c] = gload16(a.sample, ((r0 + min(wv, (uint32_t)NR - 1)) * SLOTS + c * 256 + lane * 4) * 4); });

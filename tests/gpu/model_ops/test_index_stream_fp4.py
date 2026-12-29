@@ -368,21 +368,60 @@ def test_decode_rows_without_weights_fill_no_list():
     assert all(TOPK <= listed <= HELD for listed in step.listed())
 
 
+@pytest.mark.parametrize("context, period", [(130000, 143), (300000, 91)])
+def test_no_loop_hides_from_the_sample(context, period):
+    """Periods that fall in with a sample taken at places that follow a rule: most of
+    the loop's keys are never seen, and the lists of some rows hold too few or too many.
+    """
+    step = DecodeStep((context,), 64, seed=6)
+    text = torch.arange(30000, context, device="cuda")
+    step.write(0, text, 7 + text % period)
+    step.run()
+    step.check()
+    assert all(TOPK <= listed <= HELD for listed in step.listed())
+
+
+def sampled_keys(count):
+    """The keys that `sampled_key` of sampled_key.h takes of the first `count`, up to
+    262,144: one in 128."""
+    sample = torch.arange(count // 128, device="cuda")
+    x = sample * 0x9E3779B1 % 2**32
+    x = (x ^ x >> 15) * 0x2C1B3C6D % 2**32
+    return sample * 128 + ((x ^ x >> 12) >> 25)
+
+
 def test_decode_rows_that_their_sample_misleads_are_scored_again():
-    """Every key that is sampled is the same poor one, every other the same good one.
-    `sampled_key` of decode_threshold.h says which those are."""
+    """Every key that is sampled is the same poor one, every other the same good one."""
     keys = 40000
     step = DecodeStep((keys + GROUP - 1,), seed=4)
     good, poor = (step.ranked(3, rank, among=keys) for rank in (100, 30000))
-    spread = torch.arange(keys // 128, device="cuda")
-    sampled = spread * 128 + (spread * 0x9E3779B1 % 2**32 >> 25)
     text = torch.arange(keys + GROUP - 1, device="cuda")
     wanted = torch.full_like(text, good)
-    wanted[sampled] = poor
+    wanted[sampled_keys(keys)] = poor
     step.write(0, text, wanted)
     step.run()
     step.check()
     assert step.listed()[3] > HELD
+
+
+def test_worse_keys_fill_no_decode_rows_list():
+    """Every key that is sampled is the same good one, which only every 40th of the
+    others is; the rest are a little worse. A small share of the lanes takes what is as
+    good as the sample: too few keys, and worse ones must not make up for that."""
+    keys = 40000
+    step = DecodeStep((keys + GROUP - 1,), seed=4)
+    logits = step.logits(slice(3, 4), step.keys[0][:keys])[0]
+    order = logits.argsort(descending=True)[4000:6000]
+    behind = -logits[order].diff() / logits[order[:-1]].abs()
+    place = ((behind > 5e-5) & (behind < 4e-4)).nonzero()[0, 0]
+    good, worse = order[place], order[place + 1]
+    text = torch.arange(keys + GROUP - 1, device="cuda")
+    wanted = torch.where(text % 40 == 0, good, worse)
+    wanted[sampled_keys(keys)] = good
+    step.write(0, text, wanted)
+    step.run()
+    step.check()
+    assert step.listed()[3] < TOPK
 
 
 def test_a_scale_that_is_none_harms_its_decode_row_or_key_only():

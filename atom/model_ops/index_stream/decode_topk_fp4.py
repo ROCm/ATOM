@@ -13,8 +13,9 @@ are an exact top-K, in no order, of logits within 2e-6 of a row's largest from t
 AITER's ``mqa_logits_mxfp4``. (Not so near where nearly all of a row's products cancel:
 the rounding follows the terms, not their sum.) Where a text repeats itself, thousands of
 keys have one logit: a row lists a share of those at its threshold
-(``decode_threshold.h``). A row whose lists hold too few keys or too many all the same,
-one in 10^5 or fewer, is scored again by one CU, 0.5 to 2 ms: exact, but slow.
+(``decode_threshold.h``). A row whose lists hold too few keys or too many all the same is
+scored again by one CU, 0.5 to 2 ms: exact, but slow. Fewer than one in 10^5 are, but one
+in 15 of a request that is the same key throughout.
 
 Nothing of a step is read on the host: how long the requests are is in ``row_ends``,
 where their keys lie in ``block_tables``. So a recorded step follows its requests."""
