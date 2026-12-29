@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """``ATOM_STORE_LAZY_SAVE``: the Store keeps the KV that HBM evicts.
 
@@ -370,19 +371,31 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         )
         return super()._lookup_in_flight(seq)
 
-    def _answer_from_tier_hit(self, seq, sid: str, hit: int):
-        """`hit` counts from chunk 0; the usable one starts where HBM's ends."""
+    def _hit_past_hbm(self, seq, sid: str) -> int | None:
+        """The end, in tokens, of the run of chunks the Store holds from where HBM's
+        ends; 0 if it holds none there, None before the Store answered."""
         presence = self._presence.get(sid)
-        if presence is not None:
-            first = self._first_missing_chunk(seq)
-            end = presence.find(b"\0", first) if first < len(presence) else first
-            end = len(presence) if end < 0 else end
-            hit = self._loadable_hit(end * self.chunk_size, seq.num_prompt_tokens)
-            if hit <= first * self.chunk_size:
-                hit = 0
-                # A load an earlier, longer answer armed is no longer there.
-                self._load_specs.pop(sid, None)
-        return super()._answer_from_tier_hit(seq, sid, hit)
+        if presence is None:
+            return None
+        first = self._first_missing_chunk(seq)
+        end = presence.find(b"\0", first) if first < len(presence) else first
+        end = len(presence) if end < 0 else end
+        hit = self._loadable_hit(end * self.chunk_size, seq.num_prompt_tokens)
+        return hit if hit > first * self.chunk_size else 0
+
+    def _answer_from_tier_hit(self, seq, sid: str, hit: int):
+        """`hit` counts from chunk 0, the usable one from where HBM's ends."""
+        usable = self._hit_past_hbm(seq, sid)
+        if usable == 0:
+            # A load an earlier, longer answer armed is no longer there.
+            self._load_specs.pop(sid, None)
+        return super()._answer_from_tier_hit(
+            seq, sid, hit if usable is None else usable
+        )
+
+    def peek_prefix_for_order(self, seq):
+        usable = self._hit_past_hbm(seq, str(seq.id))
+        return super().peek_prefix_for_order(seq) if usable is None else usable
 
     def request_finished(self, seq) -> None:
         self._presence.pop(str(seq.id), None)

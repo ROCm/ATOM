@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """`ATOM_STORE_LAZY_SAVE` (`mooncake_store.lazy_save`), on CPU with the fake
 Store: what is stored, when, from which blocks, and where a hit starts."""
@@ -60,10 +61,11 @@ def lazy(cluster, monkeypatch, request):
     scheduler.close()
 
 
-def _released(lazy, tokens=4 * CHUNK):
-    """A finished request: its prompt computed, published, and let go."""
+def _released(lazy, tokens=4 * CHUNK, prompt=None):
+    """A finished request: its prompt (all of it, or `prompt` tokens and an answer)
+    computed, published, and let go."""
     scheduler, pool, chains = lazy
-    seq = _seq(1, tokens)
+    seq = _seq(1, prompt or tokens)
     seq.block_table = [pool.pop() for _ in range(tokens // BLOCK)]
     chains[seq.id] = [1000 + i for i in range(tokens // BLOCK)]
     for b, h in zip(seq.block_table, chains[seq.id]):
@@ -165,6 +167,33 @@ def test_a_chunk_a_block_of_which_was_reused_is_not_stored(lazy):
     _evict(lazy[1], last[:1])  # its other blocks are still the indexed copies
     stored = _demotion(lazy).block_ids
     assert stored and not set(stored) & set(last)
+
+
+def test_generated_tokens_are_not_stored(lazy):
+    """A request preempted while it decoded computes its answer again as a prefix,
+    and no digest names those chunks: a save would put each under a wrong key."""
+    scheduler, pool, _ = lazy
+    scheduler._horizon = 32
+    seq = _released(lazy, 4 * CHUNK, prompt=3 * CHUNK)
+    _fill(pool)
+    [request] = _step(scheduler)
+    assert set(request.block_ids) == set(seq.block_table[: 3 * SIZE])
+    digests = prompt_chunk_hashes(seq, CHUNK)
+    assert request.chunk_hashes == digests[32:48] + digests[16:32] + digests[:16]
+
+
+def test_what_is_remembered_of_the_store_is_bounded(lazy, monkeypatch):
+    scheduler, _, _ = lazy
+    monkeypatch.setattr(lazy_save, "_STORED_CAP", 2)
+    module = "atom.kv_transfer.offload.mooncake_store.scheduler"
+    monkeypatch.setattr(f"{module}._FOUND_IMAGES_CAP", 2)
+    first, request = _released(lazy), _demotion(lazy)
+    _report(scheduler, request)
+    kept = [request.chunk_hashes[i : i + 16] for i in (16, 32)]
+    assert list(scheduler._stored_at) == kept  # the last two of three
+    for lookup_id in "abc":
+        scheduler._lookup_client.backend.lookup(first, lookup_id=lookup_id)
+    assert list(scheduler._presence) == ["b", "c"]
 
 
 def test_two_copies_of_a_chunk_are_stored_once(lazy):
@@ -321,7 +350,10 @@ def test_a_hit_starts_where_hbms_ends(lazy):
     def answer(chunks_in_store):
         scheduler._presence[sid] = bytes(chunks_in_store)
         scheduler._hit_save_floors.pop(sid, None)
-        return scheduler._answer_from_tier_hit(later, sid, 0)[0]
+        ranked_by = scheduler.peek_prefix_for_order(later)
+        hit = scheduler._answer_from_tier_hit(later, sid, 0)[0]
+        assert ranked_by == hit
+        return hit
 
     assert answer([0, 0, 0, 0]) == 0  # HBM holds it all, the Store nothing
     _evict(pool, seq.block_table[2 * SIZE :])
