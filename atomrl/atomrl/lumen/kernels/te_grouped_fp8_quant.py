@@ -7,21 +7,25 @@
 TE's ``GroupedLinear`` quantizes each expert's input (forward) and output
 gradient (backward) through ``tex.split_quantize``. Only delayed-scaling
 quantizers get a fused multi-tensor kernel there; under current (tensorwise)
-scaling every split runs ``zero_amax``, ``amax``, ``amax_final_reduce``,
-``compute_scale_from_amax`` and a cast on its own: five launches per local
-expert per GEMM input. A profile of training steps on MI355X shows 26-46 us for
-each launch, whatever the split's size; a call timed alone costs less.
-Qwen3-30B-A3B at EP8 (16 local experts) spends 12.9 s of a step's reference
-forward and 31.9 s of its update in them, more than its FP8 GEMMs save; at
-EP4 (32 local experts) about twice that.
+scaling every split with rows runs ``zero_amax``, ``amax``,
+``amax_final_reduce``, ``compute_scale_from_amax`` and a cast on its own: five
+launches per GEMM input for each local expert that got tokens. A profile of
+training steps on MI355X shows 26-46 us for each launch, whatever the split's
+size; a call timed alone costs less. Qwen3-30B-A3B at EP8 (16 local experts)
+spends 12.9 s of a step's reference forward and 31.9 s of its update in them,
+more than its FP8 GEMMs save; at EP4 (32 local experts) about twice that.
 
 This does the same for every split in three launches: an amax over tiles of
 rows, the scales of the splits from it, and a cast over the same tiles that also
 writes the transpose when the quantizer asks for one. The number of tiles
-follows the rows, so one long split does not slow the others down. The scale follows TE's ``compute_scale_from_amax``
-(``recipe_common.cuh``) and ``scale_inv`` its correctly rounded reciprocal,
-so the bytes match TE's split by split
-(``tests/unit/engine/test_te_grouped_fp8_quant.py``). A call it does not
+follows the rows, so one long split does not slow the others down. TE launches
+nothing for an empty split, so with every row on one expert its own path is the
+faster one: 2.89 against 3.20 ms for a ``GroupedLinear`` of 32 experts, 65,536
+rows, forward and backward.
+
+The scale follows TE's ``compute_scale_from_amax`` (``recipe_common.cuh``) and
+``scale_inv`` its correctly rounded reciprocal, so the bytes match TE's split by
+split (``tests/unit/engine/test_te_grouped_fp8_quant.py``). A call it does not
 cover -- other quantizers, mixed settings, ``use_existing_amax``, amax
 reduction, CPU offloading, fp16 input and the FNUZ formats of MI300X (neither
 compared with TE's bytes) -- goes to TE's own ``split_quantize``.

@@ -20,7 +20,7 @@
 | Qwen3-235B-A22B on-policy（64，MXFP8） | 156，285.2 | — | — |
 | Qwen3-235B-A22B on-policy（32，BF16 / MXFP8），参考 | 215 / 218 | 153 / 154 | +41% / +41% |
 
-- **口径。** NeMo-RL v0.8 的 tokens/s/GPU（一步的全部 token ÷ 步时 ÷ 全部卡数），10 步运行取第 3–8 步，计入运行的平均（每行两次以上，只有 Qwen3-8B 1-step off 的 MXFP8 生成是一次）。30B 的起点是刚和 NeMo-RL 对齐时的配置，同镜像、同代码基线、同种子；32B 和 235B 的起点是第一次按 NeMo-RL 配方跑通的配置（更早的代码、200 Gb/s 网络），所以它们的提升里包含了搜索中改的代码。8B 的起点是 2026 年 11 月 30 日的运行（各两次）；235B 在 64 卡上分离的起点是三次里过门槛的那一次。30B 的起点运行是 [measured/runs.csv](../measured/runs.csv) 里的 `b1-aligned` 和 `b2-aligned`，其余起点运行都在 [measured/start_runs.csv](../measured/start_runs.csv) 里，带提交号；其中 `Q235-ON-SEP-MX` 的起点（154）没过门槛。8B 没有找到更快的等价配置，提升来自第 2 节的两项设置。
+- **口径。** NeMo-RL v0.8 的 tokens/s/GPU（一步的全部 token ÷ 步时 ÷ 全部卡数），10 步运行取第 3–8 步，计入运行的平均（每行两次以上，只有 Qwen3-8B 1-step off 的 MXFP8 生成是一次）。30B 的起点是刚和 NeMo-RL 对齐时的配置，同镜像、同代码基线、同种子；32B 和 235B 的起点是第一次按 NeMo-RL 配方跑通的配置（更早的代码、200 Gb/s 网络），所以它们的提升里包含了搜索中改的代码。8B 的起点是 2026 年 11 月 30 日的运行（各两次）；235B 在 64 卡上分离的起点是三次里过门槛的那一次，在 32 卡上的两个起点是 6 步运行的第 3–6 步。30B 的起点运行是 [measured/runs.csv](../measured/runs.csv) 里的 `b1-aligned` 和 `b2-aligned`，其余起点运行都在 [measured/start_runs.csv](../measured/start_runs.csv) 里，带提交号；其中 `Q235-ON-SEP-MX` 的起点（154）没过门槛。8B 没有找到更快的等价配置，提升来自第 2 节的两项设置。
 - **布局。** 配方固定的是每步的工作量；每行的并行布局和训推分卡是搜出来的（第 2 节）。
 - **正确性。** 算法、每步样本数、长度、滞后步数和数值格式都没变。过门槛的 8B / 30B / 32B 运行门槛中位数在 1.013–1.074；权重相同时参考前向和训练前向第 1 步的参考 KL 是 −2.4e-9。B 级 kernel 改动单独标出。FP8 训练（表 2）和 Qwen3-8B 的 MXFP8 生成 on-policy 没有运行通过门槛，数字照列并标 †（没过门槛），只作性能参考。用训练用的学习率跑 200 步，表里的 Qwen3-8B、Qwen3-30B-A3B 配置 MATH-500 准确率提升 +0.052 到 +0.065，各生成精度一致。
 
@@ -42,7 +42,7 @@
 | 训推分离的行关掉 `expandable_segments` | A | `PYTORCH_ALLOC_CONF=` | 只改分配器的工作方式 | 训练端释放的显存回到空闲池，同步和训练都短一点 | 1-step off 各行 | 8B、30B +1.9% |
 | 235B 在 64 卡上共置，重写共置的权重接收 | A | `Q235-ON8`，生成用 TP4 | 只改布局和同步实现；每张卡收到的字节不变（测试） | 8 个副本各 64 条比 2 个副本各 256 条解码快；每个 4 GiB 桶在卡间接力，87 ms 而不是 492 ms | 235B BF16 | 生成引擎端同步 130 → 31–36 s；153 → 179（+17%，生成 TP4） |
 | 生成副本并行启动 | A | `ATOMRL_ATOM_PARALLEL_LAUNCH=1` | 只改启动顺序 | 原来逐个启动 | 全部 | 8B 启动 330 → 60 s；每步时间不变 |
-| 分组 FP8 量化 | A | `ATOMRL_TE_GROUPED_FP8_QUANT=1` | 结果和 TransformerEngine 的逐字节相同（GPU 测试） | 三次启动量化一次分组 GEMM 的所有专家的输入，原来每个专家五次 | 30B 的 FP8 训练（表 2，不计入） | 32 个专家、65,536 行：0.80–0.94 → 0.32 ms；这两行用的是较早的两次启动版本（见 4.2） |
+| 分组 FP8 量化 | A | `ATOMRL_TE_GROUPED_FP8_QUANT=1` | 结果和 TransformerEngine 的逐字节相同（GPU 测试） | 三次启动量化一次分组 GEMM 的所有专家的输入，原来每个分到 token 的专家五次 | 30B 的 FP8 训练（表 2，不计入） | 32 个专家、65,536 行：0.80–0.94 → 0.32 ms；这两行用的是较早的两次启动版本（见 4.2） |
 | Triton RMSNorm 反向 | B | 32B 各行 | 同一公式，归约顺序不同 | hidden 5120 没调过的反向要 0.88 ms，Triton 0.05 ms | 32B | 训练每步 −6.1 s（+2.3% / +4.9%）；门槛不变（1.016） |
 | 调优的 MXFP8 GEMM 表 | B | `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE` | 同一个 GEMM 换分块配置 | 默认分块对 32B 的 MLP 形状很慢 | 32B MXFP8 | 生成 155.4 → 98.0 s（+22%） |
 | 调优的按块 FP8 GEMM 表 | B | `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE` | 同一个 GEMM 换分块；表里 60 个 kernel 误差比例都是 0 | 镜像里没有这些形状的表 | 8B / 32B FP8 生成 | 32B +4.3%，8B +1.3% |

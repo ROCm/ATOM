@@ -54,7 +54,7 @@ The starting point is the first configuration that ran NeMo-RL's recipe after th
 | `expandable_segments` off on the separated rows | only the memory allocator's behavior changes | 8B 1-step off +1.9% (sync 2.3 → 0.5 s), 30B 1-step off also +1.9% |
 | 235B colocated on 64 GPUs, with the colocated weight receive rewritten | layout and sync implementation only; every GPU receives the same bytes (byte-for-byte test) | each 4 GiB bucket 492 → 87 ms, the generation engine's side of the sync 130 → 31-36 s; 64 GPUs separated 153 → colocated 193 at tensor parallelism 8 (not counted) and 179 at tensor parallelism 4 (counted) |
 | Generation replicas launched in parallel | start-up order only | 8B's 8 replicas 330 → 60 s; step time unchanged |
-| Grouped FP8 quantizer (Table 2's 30B rows, FP8 training): the inputs of every expert of a grouped GEMM quantized together | the bytes equal TransformerEngine's, split by split (GPU test) | 32 experts, 65,536 rows: 0.80-0.94 → 0.32 ms with three launches instead of five per expert. Table 2's rows ran an earlier version with two launches, and are not counted |
+| Grouped FP8 quantizer (Table 2's 30B rows, FP8 training): the inputs of every expert of a grouped GEMM quantized together | the bytes equal TransformerEngine's, split by split (GPU test) | 32 experts, 65,536 rows: 0.80-0.94 → 0.32 ms with three launches instead of five for each expert that got tokens. Table 2's rows ran an earlier version with two launches, and are not counted |
 
 ### Level B (numerical path changes, objective does not; marked wherever used)
 

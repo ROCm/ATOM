@@ -145,6 +145,77 @@ def test_a_real_te_rmsnorm_runs_tes_kernels_after_the_reset(monkeypatch):
         assert torch.equal(a, b)
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_real_te_takes_the_patch_and_runs_triton_in_backward_only(monkeypatch):
+    """Fails when a new TE no longer has what ``install`` looks for."""
+    pytest.importorskip("triton", exc_type=ImportError)
+    te = pytest.importorskip("transformer_engine.pytorch", exc_type=ImportError)
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.module import _common, layernorm_linear
+    from transformer_engine.pytorch.triton_kernels import rmsnorm
+
+    # Setting TE's own values makes monkeypatch put them back after the test.
+    choose = _common._get_normalization_func
+    monkeypatch.setattr(_common, "_get_normalization_func", choose)
+    for name in _TUNERS:
+        tuner = getattr(rmsnorm, name)
+        monkeypatch.setattr(tuner, "keys", list(tuner.keys))
+
+    monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "0")
+    layer = te.LayerNormLinear(
+        5120,
+        64,
+        normalization="RMSNorm",
+        bias=False,
+        params_dtype=torch.bfloat16,
+        device="cuda",
+    )
+    gen = torch.Generator(device="cuda").manual_seed(7)
+
+    def rand(rows, cols):
+        return torch.randn(rows, cols, device="cuda", generator=gen).bfloat16()
+
+    batches = [(rand(rows, 5120), rand(rows, 64)) for rows in (96, 160)]
+
+    def run():
+        out = []
+        for x, grad in batches:
+            x = x.clone().requires_grad_()
+            layer.zero_grad(set_to_none=True)
+            y = layer(x)
+            y.backward(grad)
+            out.append((y.detach(), x.grad, layer.layer_norm_weight.grad.clone()))
+        return out
+
+    own = run()
+    _switch_on(monkeypatch)
+    assert rn.install() is True
+
+    selector = _common._get_normalization_func
+    assert selector("RMSNorm", True) is tex.rmsnorm_fwd
+    triton_backward = layernorm_linear.te_rmsnorm_bwd_triton
+    assert selector("RMSNorm", False) is triton_backward
+
+    backwards = []
+
+    def counted(*args, **kwargs):
+        backwards.append(1)
+        return triton_backward(*args, **kwargs)
+
+    monkeypatch.setattr(layernorm_linear, "te_rmsnorm_bwd_triton", counted)
+    tuned = len(rmsnorm._rmsnorm_bwd_triton.cache)
+    ours = run()
+
+    assert len(backwards) == len(batches)
+    # one config sweep for the width, not one per row count
+    assert len(rmsnorm._rmsnorm_bwd_triton.cache) == tuned + 1
+    for (y, dx, dw), (y_te, dx_te, dw_te) in zip(ours, own):
+        assert torch.equal(y, y_te)
+        for a, b in ((dx, dx_te), (dw, dw_te)):
+            assert (a.float() - b.float()).abs().max() <= 0.01 * b.float().abs().max()
+
+
 @pytest.mark.parametrize(
     "te_switch, ours", [(None, None), ("1", None), ("1", "0"), (None, "1")]
 )

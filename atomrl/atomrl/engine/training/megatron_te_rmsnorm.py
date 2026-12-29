@@ -15,7 +15,9 @@ reference forward took 58 s); the kernels loop over the rows, so the width
 picks the config and is the key here.
 
 It is done here and not in TE so that it runs on the TE the release image
-already holds, and a TE that has moved on is left alone.
+already holds, and a TE that has moved on is left alone. After a change of the TE
+commit in ``release/versions.env``, run ``test_megatron_native_triton_rmsnorm.py``
+on a GPU: one test fails when the new TE no longer takes the patch.
 
 Opt-in with ``ATOMRL_TE_TRITON_RMSNORM_BACKWARD_ONLY=1`` next to TE's own
 ``NVTE_USE_RMSNORM_TRITON=1``, which alone keeps TE's meaning, both directions.
