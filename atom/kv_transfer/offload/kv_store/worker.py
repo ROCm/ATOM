@@ -72,6 +72,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     SaveOperationId,
     SaveSourceGroupId,
+    note_worker_loads,
 )
 from atom.kv_transfer.offload import _l1_stats, atom_lmcache_staging
 from atom.kv_transfer.offload._block_gpu_connector import (
@@ -1127,7 +1128,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 if pusher.try_send(output):
                     # A terminal kept for the poll is noted there.
                     if tracepoints.ON:
-                        tracepoints.note_worker_loads(output)
+                        note_worker_loads(output)
                     return
             (self._done_load if ok else self._failed_load).add(completion)
 

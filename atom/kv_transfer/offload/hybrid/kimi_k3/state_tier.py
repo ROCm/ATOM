@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
+from atom.kv_transfer.disaggregation.types import note_load
 from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_producer_fence
 from atom.utils import tracepoints
 
@@ -338,7 +339,7 @@ class StateOffloadTier:
             # advertises. The report below is what retracts the claim.
             logger.warning("state offload: load of hash %d failed", h, exc_info=True)
         if tracepoints.ON:
-            tracepoints.note_load(
+            note_load(
                 tracepoints.STATE_LOAD_OK if ok else tracepoints.STATE_LOAD_FAILED,
                 req_id,
             )

@@ -126,3 +126,18 @@ The review fixes after `072ef555` have CPU regression coverage, including PP
 phase accounting, but have not been rerun on a GPU. The MI325 performance
 measurements linked above apply to the earlier measured implementation; they
 are not a performance result for this revision. PP remains GPU-unqualified.
+
+## Tracepoints
+
+`atom/utils/tracepoints.py` is separate from the OpenTelemetry trace above: numbered
+notes `(kind, a, b)` on the P/D request path, the pipeline-parallel batch path and the
+offload loads, for an external profiler that follows a request across processes and nodes.
+
+They are off by default, and no flag or environment variable turns them on. A profiler's
+hook running inside the process calls `atom.utils.tracepoints.arm(sink)`; each note then
+goes to `sink(kind, a, b)` on the noting thread, until `disarm()`. The sink should only
+record: one that raises is logged and disarmed. A forked child starts disarmed.
+
+Recordings store the kind numbers, so a kind is never renumbered and the number of a
+removed kind is never reused. The table of kinds, with what `a` and `b` mean for each, is
+the module's docstring.

@@ -785,12 +785,12 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             transfer_id = params.get("transfer_id")
             if transfer_id is not None:
                 if tracepoints.ON:
-                    xfer_key = tracepoints.key(
+                    transfer_key = tracepoints.key(
                         params.get("remote_host"),
                         params.get("remote_handshake_port"),
                         transfer_id,
                     )
-                    tracepoints.note(tracepoints.D_RECV, xfer_key, seq.id)
+                    tracepoints.note(tracepoints.D_RECV, transfer_key, seq.id)
                 self.transfer_id_to_request_id[transfer_id] = seq.id
                 self.request_id_to_transfer_id[seq.id] = transfer_id
 
@@ -903,10 +903,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
         # Claim iff we will send: the same `do_remote_decode` gate that fills
         # `_reqs_need_save`.
-        hands_off = self.is_producer and (
-            getattr(seq, "kv_transfer_params", None) or {}
-        ).get("do_remote_decode")
-        if hands_off:
+        do_remote_decode = self.is_producer and params.get("do_remote_decode")
+        if do_remote_decode:
             self._awaiting_send.add(str(seq.id))
             # A non-chunked source is published only after prefill finishes.
             # Allocation may dispatch Store loads before the P forward; caching
@@ -952,9 +950,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
-        if tracepoints.ON and hands_off:
-            xfer_key = tracepoints.key(self.host_ip, self.base_handshake_port, seq.id)
-            tracepoints.note(tracepoints.PD_HANDOFF, seq.id, xfer_key)
+        if tracepoints.ON and do_remote_decode:
+            transfer_key = tracepoints.key(
+                self.host_ip, self.base_handshake_port, seq.id
+            )
+            tracepoints.note(tracepoints.PD_HANDOFF, seq.id, transfer_key)
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
             seq.id,
@@ -3046,7 +3046,7 @@ class MooncakeConnector(KVConnectorBase):
                             self._write_note(
                                 tracepoints.PD_SUBMIT,
                                 request_data,
-                                len(request_data.get("dst_block_ids") or ()),
+                                len(request_data["dst_block_ids"]),
                             )
                         if not request_data.get("chunked_transfer"):
                             request_data["_deadline"] = (
@@ -3180,7 +3180,7 @@ class MooncakeConnector(KVConnectorBase):
             self._write_note(
                 tracepoints.PD_EXEC,
                 request_data,
-                len(request_data.get("dst_block_ids") or ()),
+                len(request_data["dst_block_ids"]),
             )
         try:
             req_id = request_data["request_id"]
@@ -3417,17 +3417,20 @@ class MooncakeConnector(KVConnectorBase):
             if tracepoints.ON:
                 self._write_note(tracepoints.PD_DONE, request_data, notified)
 
-    def _xfer_key(self, request_data: dict) -> int:
+    def _transfer_key(self, request_data: dict) -> int:
         """The tracepoint key of a write request's P->D transfer."""
         return tracepoints.key(
-            self.local_ip, self.base_handshake_port, request_data.get("transfer_id")
+            self.local_ip, self.base_handshake_port, request_data["transfer_id"]
         )
 
     def _write_note(self, kind: int, request_data: dict, value: int) -> None:
-        """A write request's note: its xfer key, consumer TP rank << 32 | value
+        """A write request's note: its transfer key, consumer TP rank << 32 | value
         (the consumer TP ranks writing one transfer each send their own)."""
-        rank = request_data.get("consumer_tp_rank") or 0
-        tracepoints.note(kind, self._xfer_key(request_data), rank << 32 | int(value))
+        tracepoints.note(
+            kind,
+            self._transfer_key(request_data),
+            request_data["consumer_tp_rank"] << 32 | int(value),
+        )
 
     def _acquire_chunked_reader(
         self, state: ChunkedPrefill, request_data: dict

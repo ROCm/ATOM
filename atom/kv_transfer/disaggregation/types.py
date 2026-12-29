@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from atom.kv_transfer.disaggregation.chunked_prefill import PrefillHandoff
+from atom.utils import tracepoints
 
 # ---------------------------------------------------------------------------
 # Type aliases
@@ -133,6 +134,26 @@ def raw_req_id(completion: Any) -> ReqId:
 def req_id_of(completion: Any) -> str:
     """`raw_req_id` as a string key."""
     return str(raw_req_id(completion))
+
+
+def note_load(kind: int, completion: LoadCompletionId) -> None:
+    """The tracepoint note of a load's terminal: its request id and generation."""
+    req_id = raw_req_id(completion)
+    if type(req_id) is not int or not -(1 << 63) <= req_id < 1 << 63:
+        tracepoints.note(tracepoints.LOAD_IDENTITY_UNSUPPORTED, kind)
+        return
+    generation = (
+        completion.generation if isinstance(completion, LoadOperationId) else -1
+    )
+    tracepoints.note(kind, req_id, generation)
+
+
+def note_worker_loads(output: KVConnectorOutput) -> None:
+    """The tracepoint notes of the load terminals this rank reports in `output`."""
+    for completion in output.finished_loading:
+        note_load(tracepoints.LOAD_JOINT_OK, completion)
+    for completion in output.failed_loading:
+        note_load(tracepoints.LOAD_JOINT_FAILED, completion)
 
 
 @dataclass(frozen=True)

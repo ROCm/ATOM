@@ -4,6 +4,7 @@
 """Engine tracepoints (`atom.utils.tracepoints`): the module, and the notes the
 scheduler, the P/D connector and the PP transport emit once armed. CPU only."""
 
+import logging
 import os
 import tempfile
 import threading
@@ -20,7 +21,11 @@ from conftest import MockConfig
 from test_mixed_decode_view import make_batch
 
 from atom.distributed import pp_transport
-from atom.kv_transfer.disaggregation.types import KVConnectorOutput, LoadOperationId
+from atom.kv_transfer.disaggregation.types import (
+    KVConnectorOutput,
+    LoadOperationId,
+    note_load,
+)
 from atom.model_engine import scheduler as scheduler_mod
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import new_block_table
@@ -43,9 +48,10 @@ def notes():
     tp.disarm()
 
 
-def test_unarmed_note_is_a_no_op_and_sites_skip_it(monkeypatch, seq_factory):
+def test_unarmed_note_is_a_no_op_and_sites_skip_it(monkeypatch, seq_factory, caplog):
     assert tp.ON is False
-    tp.note(tp.REQ_ARRIVE, 1, 2)  # no sink: dropped, never raised
+    tp.note(tp.REQ_ARRIVE, 1, 2)  # no sink: dropped, neither raised nor logged
+    assert not caplog.records
     called = []
     monkeypatch.setattr(tp, "note", lambda *args: called.append(args))
     sched = Scheduler(MockConfig())
@@ -57,56 +63,59 @@ def test_unarmed_note_is_a_no_op_and_sites_skip_it(monkeypatch, seq_factory):
 def test_armed_sink_receives_kind_a_b(notes):
     tp.note(tp.PD_SUBMIT, 7, 3)
     tp.note(tp.D_FIRST, 9)
-    tp.note(tp.PD_DONE, None, True)
-    assert notes == [(tp.PD_SUBMIT, 7, 3), (tp.D_FIRST, 9, 0), (tp.PD_DONE, 0, 1)]
+    assert notes == [(tp.PD_SUBMIT, 7, 3), (tp.D_FIRST, 9, 0)]
 
 
-def test_a_raising_sink_never_reaches_the_site():
-    def refuse(kind, a, b):
-        raise OverflowError("not an int64")
+def test_a_raising_sink_is_logged_once_and_disarmed(caplog):
+    calls = []
+
+    def refuse(*note):
+        calls.append(note)
+        raise OverflowError("ring full")
 
     tp.arm(refuse)
     try:
-        tp.note(tp.REQ_ADMIT, 1 << 70, 0)
+        with caplog.at_level(logging.ERROR, logger="atom"):
+            tp.note(tp.REQ_ADMIT, 1, 6)  # never raises into the site
+            tp.note(tp.REQ_ADMIT, 2, 6)
+        assert tp.ON is False
     finally:
         tp.disarm()
+    assert calls == [(tp.REQ_ADMIT, 1, 6)]
+    assert [record.exc_info[0] for record in caplog.records] == [OverflowError]
 
 
 def test_kinds_and_names_are_the_wire_numbers():
-    names = [
-        "req.arrive",
-        "req.admit",
-        "pp.batch",
-        "pp.stage_recv",
-        "pp.stage_done",
-        "rpc.enq",
-        "rpc.deq",
-        "pd.submit",
-        "pd.exec",
-        "pd.done",
-        "d.landed",
-        "d.first",
-        "pd.handoff",
-        "d.recv",
-        "pd.notify",
-        "state.load_ok",
-        "state.load_failed",
-        "load.joint_ok",
-        "load.joint_failed",
-        "load.engine_ok",
-        "load.engine_failed",
-        "load.identity_unsupported",
-    ]
-    assert tp.NAMES == dict(enumerate(names, start=1))
-    assert (tp.REQ_ARRIVE, tp.PD_DONE, tp.PD_NOTIFY) == (1, 10, 15)
+    assert tp.NAMES == {  # 6, 7 and 15 stay free
+        1: "req.arrive",
+        2: "req.admit",
+        3: "pp.batch",
+        4: "pp.stage_recv",
+        5: "pp.stage_done",
+        8: "pd.submit",
+        9: "pd.exec",
+        10: "pd.done",
+        11: "d.landed",
+        12: "d.first",
+        13: "pd.handoff",
+        14: "d.recv",
+        16: "state.load_ok",
+        17: "state.load_failed",
+        18: "load.joint_ok",
+        19: "load.joint_failed",
+        20: "load.engine_ok",
+        21: "load.engine_failed",
+        22: "load.identity_unsupported",
+    }
+    assert (tp.REQ_ARRIVE, tp.PD_DONE, tp.D_RECV) == (1, 10, 14)
     assert (tp.STATE_LOAD_OK, tp.LOAD_IDENTITY_UNSUPPORTED) == (16, 22)
 
 
 def test_a_load_note_carries_the_generation_or_names_a_foreign_id(notes):
-    tp.note_load(tp.LOAD_ENGINE_OK, LoadOperationId(7, 0))
-    tp.note_load(tp.STATE_LOAD_OK, 7)  # a bare id has no generation
-    tp.note_load(tp.LOAD_JOINT_FAILED, "cmpl-7")
-    tp.note_load(tp.LOAD_JOINT_OK, LoadOperationId(1 << 63, 2))
+    note_load(tp.LOAD_ENGINE_OK, LoadOperationId(7, 0))
+    note_load(tp.STATE_LOAD_OK, 7)  # a bare id has no generation
+    note_load(tp.LOAD_JOINT_FAILED, "cmpl-7")
+    note_load(tp.LOAD_JOINT_OK, LoadOperationId(1 << 63, 2))
     assert notes == [
         (tp.LOAD_ENGINE_OK, 7, 0),
         (tp.STATE_LOAD_OK, 7, -1),
@@ -121,12 +130,8 @@ def test_key_is_stable_and_signed_64_bit():
     assert tp.key(7) == tp.key("7")
     assert tp.key("a", "b") != tp.key("ab")
     assert all(-(1 << 63) <= tp.key(i) < 1 << 63 for i in range(1000))
-
-    class Unprintable:
-        def __str__(self):
-            raise ValueError
-
-    assert tp.key(Unprintable()) == 0
+    # A lone surrogate, which strict UTF-8 refuses, still tells two ids apart.
+    assert len({tp.key("req-\ud800"), tp.key("cmpl-\ud800x"), 0}) == 3
 
 
 def test_disarm_stops_notes(notes):
@@ -137,7 +142,7 @@ def test_disarm_stops_notes(notes):
     assert notes == [(tp.D_FIRST, 1, 0)]
 
 
-def test_a_forked_child_starts_disarmed_with_its_own_instance(notes):
+def test_a_forked_child_starts_disarmed(notes):
     read, write = os.pipe()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
@@ -145,14 +150,13 @@ def test_a_forked_child_starts_disarmed_with_its_own_instance(notes):
     if pid == 0:
         os.close(read)
         tp.note(tp.D_FIRST, 3)  # the parent's sink must not see it
-        os.write(write, f"{int(tp.ON)} {tp.INSTANCE}".encode())
+        os.write(write, b"%d" % tp.ON)
         os._exit(0)
     os.close(write)
     with os.fdopen(read) as fh:
-        on, instance = fh.read().split()
+        on = fh.read()
     os.waitpid(pid, 0)
     assert on == "0"
-    assert int(instance) != tp.INSTANCE
     assert tp.ON is True and notes == []
 
 
@@ -161,10 +165,13 @@ def test_a_forked_child_starts_disarmed_with_its_own_instance(notes):
 
 def test_scheduler_notes_arrive_admit_first_token_and_landing(seq_factory):
     notes = []
-    scheduler_mod.tracepoints.arm(lambda kind, a, b: notes.append((kind, a, b)))
-    try:
-        sched = Scheduler(MockConfig(num_kvcache_blocks=16, kv_cache_block_size=4))
-        seq = seq_factory([1, 2, 3, 4, 5, 6], request_id="req-a")
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=16, kv_cache_block_size=4, enable_prefix_caching=True
+        )
+    )
+
+    def prefill(seq):
         sched.extend([seq])
         batch, _ = sched.schedule()
         sched.postprocess(
@@ -178,9 +185,15 @@ def test_scheduler_notes_arrive_admit_first_token_and_landing(seq_factory):
             ),
             batch=batch,
         )
+
+    prefill(seq_factory([1, 2, 3, 4, 5]))  # caches the block [1, 2, 3, 4]
+    scheduler_mod.tracepoints.arm(lambda kind, a, b: notes.append((kind, a, b)))
+    try:
+        seq = seq_factory([1, 2, 3, 4, 5, 6], request_id="req-a")
+        prefill(seq)
         assert notes == [
             (tp.REQ_ARRIVE, seq.id, tp.key("req-a")),
-            (tp.REQ_ADMIT, seq.id, 6),
+            (tp.REQ_ADMIT, seq.id, 2),  # past the 4 tokens the cache holds
             (tp.D_FIRST, seq.id, 0),
         ]
 
@@ -250,19 +263,19 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
     finally:
         mc.tracepoints.disarm()
 
-    xfer_key = tp.key("10.0.0.1", 7000, p_seq.id)
+    transfer_key = tp.key("10.0.0.1", 7000, p_seq.id)
     assert notes == [
-        (tp.PD_HANDOFF, p_seq.id, xfer_key),
-        (tp.D_RECV, xfer_key, d_seq.id),
-        (tp.D_RECV, xfer_key, d_seq.id),
+        (tp.PD_HANDOFF, p_seq.id, transfer_key),
+        (tp.D_RECV, transfer_key, d_seq.id),
+        (tp.D_RECV, transfer_key, d_seq.id),
         (tp.PD_HANDOFF, p_seq.id, tp.key("10.0.0.1", 7100, p_seq.id)),
     ]
-    assert notes[-1][2] != xfer_key
+    assert notes[-1][2] != transfer_key
     # P's send worker keys D's write request (which echoes transfer_id) alike,
     # and a send process gets every attribute the key reads.
     sender = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
     sender.local_ip, sender.base_handshake_port = "10.0.0.1", 7000
-    assert sender._xfer_key({"transfer_id": params["transfer_id"]}) == xfer_key
+    assert sender._transfer_key({"transfer_id": params["transfer_id"]}) == transfer_key
     assert {"local_ip", "base_handshake_port"} <= set(send_process.STATE_KEYS)
 
 
@@ -308,9 +321,14 @@ def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
     c._pending_chunked_requests = []
     c._dispatch_ready_chunked_requests = lambda: None
     c._send_executor = SimpleNamespace(submit=lambda fn, request: None)
-    request = {"request_id": "r", "consumer_host": "d", "consumer_rpc_port": 1}
+    request = {
+        "request_id": "r",
+        "consumer_host": "d",
+        "consumer_rpc_port": 1,
+        "consumer_tp_rank": 0,
+    }
     messages = [  # two consumer TP ranks write transfer 11
-        {**request, "transfer_id": 11, "dst_block_ids": [5, 6], "consumer_tp_rank": 0},
+        {**request, "transfer_id": 11, "dst_block_ids": [5, 6]},
         {**request, "transfer_id": 11, "dst_block_ids": [5, 6], "consumer_tp_rank": 1},
         {**request, "transfer_id": 12, "dst_block_ids": [7], "chunked_transfer": True},
     ]

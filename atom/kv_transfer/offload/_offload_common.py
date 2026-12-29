@@ -31,6 +31,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     LoadCompletionId,
     SaveCompletionId,
+    note_load,
     raw_req_id,
 )
 from atom.kv_transfer.offload import config as offcfg
@@ -770,7 +771,7 @@ class OffloadSchedulerMixin(ABC):
             if accept(value) is False:
                 continue
             if tracepoints.ON:
-                tracepoints.note_load(tracepoint_kind, value)
+                note_load(tracepoint_kind, value)
             accepted.add(raw_req_id(value))
         return accepted
 

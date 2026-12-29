@@ -4976,9 +4976,12 @@ class Scheduler:
 
     def _schedule_first_decode_after_remote_kv(self, seq: Sequence) -> None:
         """P/D path: a remote prefill completed, so schedule first decode."""
-        if tracepoints.ON:  # b: this decode's own kept prefix << 32 | prompt tokens
-            kept = seq.num_cached_tokens << 32 | seq.num_prompt_tokens
-            tracepoints.note(tracepoints.D_LANDED, seq.id, kept)
+        if tracepoints.ON:
+            tracepoints.note(
+                tracepoints.D_LANDED,
+                seq.id,
+                seq.num_cached_tokens << 32 | seq.num_prompt_tokens,
+            )
         # num_cached_tokens still describes this consumer's pre-existing prefix.
         # Received suffix blocks and the producer's inherited API hit are not
         # local hits. Record before appending the producer's first output token.
@@ -5456,8 +5459,9 @@ class Scheduler:
         P/D admission plan (if any) and tell the connector about the
         allocation."""
         if tracepoints.ON:
-            uncached = seq.num_tokens - seq.num_cached_tokens
-            tracepoints.note(tracepoints.REQ_ADMIT, seq.id, uncached)
+            tracepoints.note(
+                tracepoints.REQ_ADMIT, seq.id, seq.num_tokens - seq.num_cached_tokens
+            )
         # The hit the request kept, not the one `can_allocate` offered:
         # `allocate` may disown the boundary, and the probe's block count is the
         # pre-disown count. `seq.num_cached_tokens` also gets the unit right

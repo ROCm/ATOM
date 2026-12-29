@@ -61,6 +61,7 @@ from atom.kv_transfer.disaggregation import (
     kv_config_has_producer,
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
+from atom.kv_transfer.disaggregation.types import note_worker_loads
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
@@ -5098,7 +5099,7 @@ class ModelRunner:
         # whose free was deferred while a background save read their KV.
         if isinstance(finished, KVConnectorOutput):
             if tracepoints.ON:
-                tracepoints.note_worker_loads(finished)
+                note_worker_loads(finished)
             return finished
 
         # Legacy P/D connectors still return the old
