@@ -670,8 +670,9 @@ class PrefillDelayer:
         #   slot 14 = queued prefill tokens before decode reservation (SUM over
         #             prefillable ranks; tracks work growth for the stall bound)
         # With exchange_prefill_costs (DP prefill cost balancing), dp_size more:
-        #   slot `_FIXED_SLOTS` + r = rank r's prefill chunk cost (one-hot, SUM
-        #                → every rank's cost), read back as rank_prefill_costs
+        #   slot `_FIXED_SLOTS` + r = rank r's prefill chunk cost, rounded up
+        #                (one-hot, SUM → every rank's), read back as
+        #                rank_prefill_costs
         # With cost_gate (on top of the costs), a `_Gate` after them, from
         #   `_gate_at`: waiting requests, the rank's decode step in µs and its
         #   prefill time a cost unit in ps, ranks that timed both (the divisor
@@ -913,8 +914,8 @@ class PrefillDelayer:
                 rank flags the age guard; all ranks release after decode
                 protection. No waiting prefill / max_queue_ms=None → inactive.
             prefill_cost: this rank's estimated prefill chunk cost (0 if none).
-                With exchange_prefill_costs every rank's value is in
-                ``rank_prefill_costs`` after the call.
+                With exchange_prefill_costs every rank's value, rounded up, is
+                in ``rank_prefill_costs`` after the call.
             waiting_requests: requests on this rank a hold keeps waiting
                 (fresh prefills and resumable partials); read by the cost gate.
             arrived_requests: requests added to this rank since the previous
@@ -1002,6 +1003,8 @@ class PrefillDelayer:
         self._reduce_np[14] = int(queued_prefill_tokens) if prefillable else 0
         if self._cost_slots:
             self._reduce_np[_FIXED_SLOTS : self._gate_at] = 0
+            # Up: a target taken from the costliest rank must not fall below that
+            # rank's own chunk, which would then lose its last token to it.
             self._reduce_np[_FIXED_SLOTS + self._rank] = math.ceil(prefill_cost)
         # one scheduler step since the previous decision (0: none yet, or untimed)
         step_s = 0.0

@@ -1011,10 +1011,9 @@ def test_a_rank_never_reports_less_than_its_chunk_costs():
     group's target would lie below the costliest rank's own chunk, which then
     loses its last token to it (`Scheduler._prefill_room`)."""
     d = make_delayer(exchange_prefill_costs=True)
-    d.cpu_group = object()  # The other rank reports nothing.
     cost = 5001 * (1_150_000 + 0 + 5001 / 2)
     assert cost % 1 == 0.5
-    call(d, pending_tokens=5001, prefill_cost=cost, reduce=lambda *a, **k: None)
+    call(d, pending_tokens=5001, prefill_cost=cost)
     assert d.rank_prefill_costs == [cost + 0.5]
 
 
