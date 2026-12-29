@@ -593,6 +593,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS": lambda: _int_env(
         "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", 4096
     ),
+    # 1: a rank keeps admitting requests until its step holds MIN_TOKENS, also
+    # when the ones it has are already past the target cost. 0: the floor sizes
+    # one request's chunk only, and admission ends at the target.
+    "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS": lambda: _flag_env(
+        "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS"
+    ),
     # ATOM_DP_PREFILL_COST_ORDER=1 (default off; needs the cost balancing
     # above): no rank shrinks for it. Each rank takes its waiting requests in
     # the order that makes its chunk cost what the group's chunks cost on
