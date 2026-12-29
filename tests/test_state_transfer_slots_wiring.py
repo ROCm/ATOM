@@ -25,7 +25,7 @@ from atom.kv_transfer.disaggregation.factory import (
     requested_state_transfer_slots,
     warn_unsized_state_transfer_slots,
 )
-from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVTransferTensors
+from atom.kv_transfer.disaggregation.types import ConnectorMetadata
 
 with atom_without_aiter() as load:
     moriio = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
@@ -476,6 +476,8 @@ def registered_worker(
     `live + transfer_slots` state slots and one MLA layer. `records`: ReplaySSM
     on, each KDA layer with its records; `state_backend` holds their cursor."""
     import torch
+
+    from atom.kv_transfer.disaggregation.types import KVTransferTensors
 
     group = types.SimpleNamespace(rank_in_group=0, world_size=1)
     wrapper = mock.MagicMock()

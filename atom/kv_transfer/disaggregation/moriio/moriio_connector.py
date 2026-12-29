@@ -80,9 +80,6 @@ if _MORIIO_AVAILABLE:
 
 logger = logging.getLogger("atom")
 
-# State name of ReplaySSM's record cursor, one tensor shared by every layer.
-REPLAY_CURSOR = "replayssm.write_pos"
-
 # Bytes the verify digests widen to int64 at a time. The digests' memory is
 # bounded by this, not by the request: a whole-request widening (8 bytes a
 # byte, and as many weights) ran a C192 decode rank out of memory.
@@ -130,6 +127,10 @@ def _select_sum(view: Any, ids: Any) -> Any:
         part = view.index_select(0, ids[g : g + group]).reshape(-1).view(torch.uint8)
         total += _weighted_sum(part, g * row_bytes)
     return total
+
+
+# State name of ReplaySSM's record cursor, one tensor shared by every layer.
+REPLAY_CURSOR = "replayssm.write_pos"
 
 
 # ===================================================================
