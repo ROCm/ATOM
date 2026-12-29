@@ -258,11 +258,11 @@ mod b_policy_apply {
 
     use super::super::policy_apply::apply_policy;
     use super::super::test_support::*;
-    use super::super::types::PlacementError;
+    use super::super::types::{PlacementError, RequestDescriptor};
     use crate::core::{HashRing, Worker};
     use crate::policies::{
-        AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig,
-        PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
+        AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixCacheUse,
+        PrefixHashConfig, PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
     };
 
     fn two_workers() -> Vec<Arc<dyn Worker>> {
@@ -348,6 +348,37 @@ mod b_policy_apply {
         let calls = recorder.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tokens.as_deref(), Some(&tokens[..]));
+    }
+
+    /// What ingress read of a request reaches the policy: that it has media, and what
+    /// its engine's prefix cache is to it.
+    #[tokio::test]
+    async fn a_policy_is_told_what_ingress_read_of_the_request() {
+        let candidates = two_workers();
+        let recorder = RecordingPolicy::round_robin();
+        let tokens = [10u32, 20, 30];
+        let plain = make_descriptor(Some("m"), None, Some(&tokens), None);
+        let media = RequestDescriptor {
+            media_count: 2,
+            ..plain.clone()
+        };
+        let salted = RequestDescriptor {
+            prefix_cache: PrefixCacheUse::Salted,
+            ..plain.clone()
+        };
+        for descriptor in [&plain, &media, &salted] {
+            let _ = apply_policy(&candidates, &recorder, descriptor, None).await;
+        }
+        let told: Vec<_> = (recorder.calls().iter())
+            .map(|call| (call.carries_media, call.prefix_cache))
+            .collect();
+        let by_tokens = PrefixCacheUse::ByTokens;
+        let want = [
+            (false, by_tokens),
+            (true, by_tokens),
+            (false, PrefixCacheUse::Salted),
+        ];
+        assert_eq!(told, want);
     }
 
     #[tokio::test]
