@@ -37,6 +37,66 @@ def test_gpu_ragged_probabilities_match_cpu_reference():
         torch.testing.assert_close(result.cpu(), reference, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("bs", [32, 64])
+def test_decode_all_logprobs_reuses_gpu_logits(bs, monkeypatch):
+    from atom.model_engine.model_runner import ModelRunner
+    from atom.utils import CpuGpuBuffer
+
+    batch = SimpleNamespace(
+        total_seqs_num=bs,
+        total_seqs_num_prefill=0,
+        total_seqs_num_decode=bs,
+        temperatures=np.ones(bs, np.float32),
+        top_ks=np.full(bs, -1, np.int32),
+        top_ps=np.ones(bs, np.float32),
+        required_channel=None,
+        return_logprobs=[True] * bs,
+        any_logprobs=True,
+        logprob_requested=tuple(range(bs)),
+        top_logprobs=[5] * bs,
+    )
+    # Distinct logits within each row avoid ambiguity in the order of top-k IDs.
+    logits = torch.arange(bs * 257).view(bs, 1, 257).remainder(263).float() / 32
+    ids = torch.arange(bs, dtype=torch.int32)
+    reference = logits.double().log_softmax(-1)
+    sampled = reference.gather(-1, ids.long().view(bs, 1, 1))
+    top, top_ids = reference.topk(5)
+    ranks = (reference > sampled).sum(-1).int() + 1
+
+    runner = object.__new__(ModelRunner)
+    runner.verify_head = None
+    runner.forward_vars = {
+        "temperatures": CpuGpuBuffer(bs, dtype=torch.float32, device="cuda"),
+        "logprob_request_indices": CpuGpuBuffer(
+            3 * bs, dtype=torch.int64, device="cuda"
+        ),
+    }
+    counts = {}
+    runner.prepare_sample(batch, SimpleNamespace(set_counts=counts.update), bs)
+    for name, buf in runner.forward_vars.items():
+        buf.copy_to_gpu(counts[name])
+    assert batch.logprob_rows.identity
+
+    gpu_logits, gpu_ids = logits.cuda(), ids.cuda()
+    seen = []
+    normalize = torch.logsumexp
+
+    def observe(selected, *args, **kwargs):
+        # FP32 makes a redundant gather visible as a different storage address.
+        seen.append(selected.data_ptr() == gpu_logits.data_ptr())
+        return normalize(selected, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "logsumexp", observe)
+    values, candidates, actual_ranks = gather_token_logprobs(
+        gpu_logits, gpu_ids, batch, rows=batch.logprob_rows
+    )
+    assert seen == [True]
+    expected = torch.cat((sampled, top), dim=-1)
+    torch.testing.assert_close(values.cpu().double(), expected, atol=2e-5, rtol=1e-5)
+    torch.testing.assert_close(candidates.cpu(), top_ids.int())
+    torch.testing.assert_close(actual_ranks.cpu(), ranks)
+
+
 def test_scoring_batch_transitions_and_snapshot():
     # Exercise the scorer across the shapes a live mixed workload
     # changes between: prefill, zero-draft, ragged decode, and masked snapshots.
