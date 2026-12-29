@@ -711,6 +711,7 @@ class MuseSparkMoE(nn.Module):
             quant_config=atom_config.quant_config,
             prefix=f"{prefix}.post_expert_proj",
         )
+
     def _ep_slots_kind(self, method) -> str:
         """Which EP expert call takes the top-k ids directly, or "" for none.
 
