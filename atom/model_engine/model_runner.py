@@ -62,7 +62,7 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
-from atom.metrics.pp_stage import PPStageMetrics, worker_engine_role
+from atom.metrics.pp_stage import PPStageMetrics
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -964,39 +964,6 @@ def _profile_runner_stage(method):
     return wrapped
 
 
-def _pp_stage_step(method):
-    """Bracket a forward for `pp_stage_metrics` (a PP stage's TP rank 0)."""
-
-    @wraps(method)
-    def wrapped(self, batch, *args, **kwargs):
-        metrics = self.pp_stage_metrics
-        if metrics is None:
-            return method(self, batch, *args, **kwargs)
-        metrics.step_begin(batch)
-        output = method(self, batch, *args, **kwargs)
-        metrics.step_end()
-        return output
-
-    return wrapped
-
-
-def _pp_stage_part(part):
-    """Charge a runner method's wall time to `part` of `pp_stage_metrics`."""
-
-    def decorate(method):
-        @wraps(method)
-        def wrapped(self, *args, **kwargs):
-            metrics = self.pp_stage_metrics
-            if metrics is None:
-                return method(self, *args, **kwargs)
-            with metrics.timed(part):
-                return method(self, *args, **kwargs)
-
-        return wrapped
-
-    return decorate
-
-
 def _forward_cpu_groups():
     """The CPU groups of the ranks that run one request's forward together:
     its TP group, then its PCP group, each when it has more than one rank."""
@@ -1079,9 +1046,6 @@ class ModelRunner:
     # head output; whether this step deferred the previous verify's status
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
-    # A PP stage's step time by part (`PPStageMetrics.for_runner`), None through
-    # the warmup of `__init__`.
-    pp_stage_metrics: PPStageMetrics | None = None
     spec_status_deferred = False
     # ``StepOverrideModel`` state bound once at init; class defaults keep a runner built without ``__init__`` (tests)
     # safe: no step override, no step preparation hook, no served step, no output settle.
@@ -1394,30 +1358,22 @@ class ModelRunner:
                     self.drafter.model, fullgraph=True, backend="eager"
                 )
 
-        self._init_forward_metrics(config)
-
-    def _init_forward_metrics(self, config: Config) -> None:
         # Install after initialization warmup, which is not request traffic.
         # Graph capture runs later via RPC and bypasses run_model, so its
         # timing decorator does not run during capture.
-        timing_event = (
-            (lambda: torch.cuda.Event(enable_timing=True))
-            if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER
-            else None
-        )
         self.gpu_forward_metrics = None
-        if timing_event is not None:
+        if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER:
             self.gpu_forward_metrics = GPUForwardMetrics(
-                timing_event,
+                lambda: torch.cuda.Event(enable_timing=True),
                 dp_rank=config.parallel_config.data_parallel_rank,
                 pp_rank=config.parallel_config.pipeline_parallel_rank,
                 tp_rank=self.rank,
-                engine_role=worker_engine_role(config),
+                engine_role=(
+                    ("decode" if config.disagg_is_decode else "prefill")
+                    if config.enable_rapidserve
+                    else "default"
+                ),
             )
-        # PP runs eager, so no mark lands in a captured graph.
-        self.pp_stage_metrics = PPStageMetrics.for_runner(
-            config, self.rank, timing_event
-        )
 
     def _init_dp_argmax_head(self):
         """Under `ATOM_DP_LM_HEAD_MODE=argmax`, check for the model's one
@@ -1442,11 +1398,15 @@ class ModelRunner:
             )
         self.sampler = GreedyIdsOrSample(self.sampler)
 
+    def time_pp_stage(self) -> None:
+        """A PP stage's engine loop starts, with the device timer on: time
+        this stage's steps by part from here on (`PPStageMetrics.attach`)."""
+        if self.rank == 0:
+            PPStageMetrics.attach(self, lambda: torch.cuda.Event(enable_timing=True))
+
     def poll_forward_metrics(self):
         if self.gpu_forward_metrics is not None:
             self.gpu_forward_metrics.poll()
-        if self.pp_stage_metrics is not None:
-            self.pp_stage_metrics.poll()
 
     def _build_and_load_model(
         self, config: Config, model_class: type, device: torch.device
@@ -4113,15 +4073,11 @@ class ModelRunner:
 
                 pp_group = get_pp_group()
                 pp_enabled = pp_group.world_size > 1
-                pp_metrics = None
                 if pp_enabled:
                     self._setup_pp_shared_indexer()
-                    pp_metrics = self.pp_stage_metrics
 
                 intermediate_tensors = recv_aux = None
                 if pp_enabled and not pp_group.is_first_rank:
-                    if pp_metrics is not None:
-                        pp_metrics.recv_begin()
                     if self._pp_ipc:
                         # Its aux block (if any) is filled by `_finish_pp_aux`.
                         intermediate_tensors, recv_aux = self._pp_ipc_receiver().recv()
@@ -4142,8 +4098,6 @@ class ModelRunner:
                         self.pp_aux_relay.absorb(recv_aux, self.drafter)
 
                 # Time only the chunk computation between PP receive and send.
-                if pp_metrics is not None:
-                    pp_metrics.forward_begin()
                 chunk_sample = self._dynamic_chunking.start_sample(batch)
                 if pp_enabled:
                     model_output = self.model(
@@ -4159,8 +4113,6 @@ class ModelRunner:
                         input_ids, positions, inputs_embeds=inputs_embeds
                     )
                 self._dynamic_chunking.finish_sample(chunk_sample)
-                if pp_metrics is not None:
-                    pp_metrics.forward_end()
                 if pp_enabled and not pp_group.is_last_rank and self._pp_ipc:
                     aux = None
                     if self.pp_aux_relay is not None:
@@ -4172,8 +4124,6 @@ class ModelRunner:
                     # The forward's own outputs go straight into the next
                     # stage's ring: nothing is cloned.
                     self._pp_ipc_sender().send(model_output, aux)
-                    if pp_metrics is not None:
-                        pp_metrics.send_end()
                     hidden_states = None
                 elif pp_enabled and not pp_group.is_last_rank:
                     # GLM-5.2 IndexShare: carry top-k for next rank's shared layers.
@@ -4197,8 +4147,6 @@ class ModelRunner:
                     self._pp_pending_send = async_send_intermediate_tensors(
                         model_output, owned=(PP_AUX_KEY,)
                     )
-                    if pp_metrics is not None:
-                        pp_metrics.send_end()
                     hidden_states = None
                 elif self._is_pure_middle_chunk(batch):
                     if _pcp_tbo_balanced:
@@ -4766,11 +4714,9 @@ class ModelRunner:
     def pp_collect_output(self) -> ScheduledBatchOutput:
         """The oldest deferred last-stage output, once its copy has landed."""
         req_ids, errors = self._pp_pending_out.pop(0)
-        metrics = self.pp_stage_metrics
-        with metrics.timed("out_wait") if metrics is not None else nullcontext():
-            ids = self.tokenID_processor.recv_async_output(
-                self.tokenID_processor.token_ids_cpu
-            )
+        ids = self.tokenID_processor.recv_async_output(
+            self.tokenID_processor.token_ids_cpu
+        )
         bs = len(req_ids)
         return ScheduledBatchOutput(
             req_ids=req_ids,
@@ -4883,7 +4829,6 @@ class ModelRunner:
     @_profile_runner_stage
     @torch.inference_mode()
     @with_eplb_forward_monitor
-    @_pp_stage_step
     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
         # Make this forward's staging buffers safe to overwrite before
         # prepare_inputs writes them: rotate to a free slot if there is a ring,
@@ -5076,7 +5021,6 @@ class ModelRunner:
         # None under enforce_eager: nothing was recorded.
         return self.req_graph
 
-    @_pp_stage_part("connector")
     @torch.inference_mode()
     def process_kvconnector_output(self, connector_meta_output):
         """Dispatch KV connector metadata to initiate async KV loading. A P/D
@@ -5086,7 +5030,6 @@ class ModelRunner:
             if connector is not None:
                 connector.start_load_kv(connector_meta_output)
 
-    @_pp_stage_part("connector")
     @torch.inference_mode()
     def _process_kvconnector_output_relocating(self, connector_meta_output):
         """`process_kvconnector_output` for a producer with state transfer slots

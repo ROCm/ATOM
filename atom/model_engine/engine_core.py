@@ -594,7 +594,9 @@ class EngineCore:
         Starts no new transfer, except that with ``ATOM_STORE_ASYNC_RENEW`` the
         metadata build may dispatch the GET of a load parked on its lease
         renewal. Runs nothing while weights or the KV pool may be released.
+        A held engine admits nothing: no admission gate is charged for the hold.
         """
+        self.scheduler.metrics.report_gates(())
         if self._is_rl_weights_offloaded or self._is_rl_kv_offloaded:
             return
         if self.has_pending_kv_work():
@@ -713,7 +715,6 @@ class EngineCore:
         """End every request that waits as ``reason``; how many. Answered
         from here: a held engine runs no step to hand them out."""
         ended = self.scheduler.abort_waiting(reason)
-        self.scheduler.stop_charging_admission_gates()
         rejected = self.scheduler.take_rejected()
         if rejected:
             self._release_request_resources(rejected)
@@ -741,7 +742,6 @@ class EngineCore:
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.
                     self.scheduler.engine_stats.note_idle(now)
-                    self.scheduler.stop_charging_admission_gates()
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
@@ -759,7 +759,6 @@ class EngineCore:
                         yield_gil()
                 else:
                     self.scheduler.engine_stats.note_idle(now)
-                    self.scheduler.stop_charging_admission_gates()
                     if self.has_pending_kv_work():
                         # As the DP idle path: the last batch's checkpoint
                         # copies complete in the next `schedule()`, which an
@@ -1555,7 +1554,6 @@ class DPEngineCoreProc(EngineCore):
                 if global_held:
                     # Already engine-wide, which is what `note_idle` wants.
                     self.scheduler.engine_stats.note_idle(now)
-                    self.scheduler.stop_charging_admission_gates()
                     self._report_held_kv_work()
                     time.sleep(0.01)
                     continue
@@ -1564,7 +1562,6 @@ class DPEngineCoreProc(EngineCore):
                     # Global, not local: a locally idle rank reaching the pair
                     # below is running a dummy for its peers, which is work.
                     self.scheduler.engine_stats.note_idle(now)
-                    self.scheduler.stop_charging_admission_gates(unless_waiting=True)
                     if self.scheduler.prefill_delayer is not None:
                         self.scheduler.prefill_delayer.notify_idle()
                     # The PAGE checkpoint copies the last batch issued complete

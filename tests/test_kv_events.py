@@ -48,7 +48,6 @@ from atom.distributed.kv_events import (
     offset_endpoint,
     pack_token_ids,
 )
-from atom.metrics.pp_stage import PPLoopMetrics
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import new_token_ids
@@ -1045,7 +1044,6 @@ class TestPPLoopPublication:
             block_manager=SimpleNamespace(take_events=take_events),
             kv_event_publisher=SimpleNamespace(publish=publish or record),
             heartbeat_throughput=lambda _: None,
-            stop_charging_admission_gates=lambda: None,
             is_finished=lambda: work != "forward",
             shutdown_kv_events=lambda: None,
             close_kv_connector=lambda: None,
@@ -1067,7 +1065,6 @@ class TestPPLoopPublication:
             _drain_kv_work_at_exit=lambda: None,
             kv_transfer_enabled=False,
             pp_transport=SimpleNamespace(recv_metadata=recv_metadata),
-            pp_loop_metrics=PPLoopMetrics(1),
             runner_mgr=SimpleNamespace(call_func=lambda *_, **__: None),
             scheduler=scheduler,
         )

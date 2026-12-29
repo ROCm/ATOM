@@ -44,9 +44,6 @@ class FakeScheduler:
         self.outputs = []
         self.state_publishes = 0
 
-    def sample_deferred_legs(self):
-        pass
-
     def _publish_state_loads(self):
         self.state_publishes += 1
 

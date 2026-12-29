@@ -279,14 +279,10 @@ class KVConnectorSchedulerBase(ABC):
         """
         ...
 
-    def deferring_legs(self, seq: Any) -> tuple[str, ...]:
-        """Legs of this connector still holding `seq`'s blocks, for metrics:
-        "save" for an offload tier, "send" for a P/D producer."""
-        if not self.should_defer_free(seq):
-            return ()
-        if self.is_offload:
-            return ("save",)
-        return ("send",) if self.is_producer else ()
+    def holds_for_send(self, seq: Any) -> bool:
+        """Whether a P/D send is among what still defers `seq`'s free; asked at
+        each metrics push for every deferred request."""
+        return self.is_producer and self.should_defer_free(seq)
 
     @abstractmethod
     def send_finished(self, req_id: Any) -> None:

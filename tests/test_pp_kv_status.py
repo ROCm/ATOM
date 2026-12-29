@@ -25,15 +25,11 @@ with stubbed_aiter():
         StateStoreOperationId,
     )
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
-from atom.metrics.pp_stage import PPLoopMetrics
 
 
 class FakeScheduler:
     def __init__(self):
         self.outputs = []
-
-    def sample_deferred_legs(self):
-        pass
 
     def _update_from_kv_xfer_finished(self, out):
         self.outputs.append(out)
@@ -444,7 +440,6 @@ def test_downstream_reports_ready_without_waiting_for_a_forward(
 ):
     """D-ready arriving during metadata receive must promptly reach the head."""
     proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
-    proc.pp_loop_metrics = PPLoopMetrics(1)
     proc.kv_transfer_enabled = kv_enabled
     proc.scheduler = MagicMock()
     proc.scheduler.kv_connector = SimpleNamespace(
@@ -627,7 +622,10 @@ def test_a_pp_engine_core_takes_the_push_choice_from_its_config(
             {"kv_connector": connector, "kv_role": "kv_both"} if connector else {}
         ),
         parallel_config=SimpleNamespace(
-            pipeline_parallel_rank=0, pp_meta_addrs=[], pp_token_addr=""
+            pipeline_parallel_rank=0,
+            data_parallel_rank=0,
+            pp_meta_addrs=[],
+            pp_token_addr="",
         ),
     )
     head = PPEngineCoreProc(config, "in", "out")

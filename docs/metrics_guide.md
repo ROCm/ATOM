@@ -113,7 +113,7 @@ Observed in each scheduler; exported per DP rank. All carry
 | `atom:decode_request_context_tokens` | Gauge, tokens | Exact logical context length at the first real decode dispatch. One sample per request sequence, preserved across preemption. Additional labels: `request_id`, `sequence_id`, `started_at` (Unix seconds). |
 | `atom:scheduler_requests` | Gauge, requests | Requests by scheduler state. Label `state`: `running`, `waiting` (excludes KV waits), `waiting_kv` (external KV load or shared-cache prefill wait). |
 | `atom:scheduler_kv_cache_blocks` | Gauge, blocks | KV block pool by state. Label `state`: `used`, `evictable`, `vacant`, `total`, where `used + evictable + vacant = total`. |
-| `atom:requests_deferred_free_seconds` | Counter, request-seconds | Time finished or aborted requests sit in deferred free (`atom:requests_deferred_free`), by the `leg` holding each: `send` (a P/D producer's send), `save` (an offload save), `send_save` (both), `load` (an aborted load still writing into its blocks), `other` (deferred, but no connector names a leg). Its `rate()` is the mean number held. All five legs export 0 from startup. |
+| `atom:requests_deferred_free_seconds` | Counter, request-seconds | Time finished or aborted requests sit in deferred free (`atom:requests_deferred_free`), by the `leg` holding each: `send` (a P/D send, whatever else holds it too), `save` (an offload save alone), `load` (an aborted load still writing into its blocks). Sampled at each metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`): the time since the last push is charged to the requests held then. Its `rate()` is the mean number held. |
 
 Batch context histograms use fixed buckets through 8,589,934,592 tokens
 (1024 rows of 8,388,608 tokens). Uncached prompt token buckets end at 8,388,608.
@@ -121,18 +121,6 @@ This keeps long-context batch totals in finite buckets when computing
 percentiles. Prefill and decode request contexts are exact gauges.
 KV block partition counts are maintained as blocks change state; snapshot
 collection does not scan the free block pool.
-
-`atom:requests_deferred_free_seconds` is sampled, not traced. The scheduler
-classifies its held requests at the start of each scheduling pass and of each
-KV transfer poll, at most every 0.5 s while any are held, and charges each count
-until the next sample. The pass-start sample falls after the previous step's
-finished requests were added and before this step's releases. Releasing the
-last held request closes the interval at once, so an idle engine is not charged
-for its idle time. A sample asks the connector's `deferring_legs`, and so its
-`should_defer_free`, once per held request: that predicate must stay pure. Its
-cost is O(held requests × sub-connectors), and an offload connector's predicate
-also scans its in-flight saves. Every scheduler exports the five series,
-including the disaggregated prefill scheduler, which never holds a request.
 
 Both request context gauges are **disabled by default**. For a short diagnostic
 capture, pass `--enable-request-context-metrics` when starting the server.
@@ -194,20 +182,20 @@ Gate seconds are reported once per pass: with a waiting request, `state_slots`
 and `max_num_seqs` are each judged on their own condition, plus the counted
 stop and every set-aside reason. The time to the next report goes to every gate
 closed now, so shares can sum past 1 and are pass-granular (an interval
-includes the work between two passes, such as a forward). A held or idle
-engine, and one that ends its waiting requests outside a pass, charges no gate
-for that time; an idle DP rank whose blocked request still waits keeps its
-gates. Stops and seconds are summed in the scheduler and written at most once
-a second, and at once when no gate is charged. A scrape can miss up to the last
-second of them, and an idle DP rank's blocked request adds nothing until that
-rank's next pass.
+includes the work between two passes, such as a forward). No gate is charged
+while the engine is held or once no request waits, which an engine that runs no
+pass notices at its next metrics push; an idle DP rank whose blocked request
+still waits keeps its gates. Stops and seconds are summed in the scheduler and
+written at most once a second, and at once when no gate is charged. A scrape can miss up to the last second of them, and an idle DP rank's
+blocked request adds nothing until that rank's next pass.
 
-Only the base `Scheduler` exports these series, every reason from zero. The
-disaggregated `PrefillScheduler` and `DecodeScheduler` run their own loops and
-export none; a PP stage past the head exports zeros, as only the head admits.
-A pass that leaves a request waiting costs one scan of `waiting` to its first
-waiting request (longer on a decode with parked loads ahead of it) and the list
-of closed gates, 0.8 us at full seats; with none waiting, one condition.
+Every scheduler exports every reason from zero, and only the base `Scheduler`
+counts them: a RapidServe server (`--enable-rapidserve`), whose prefill and
+decode schedulers run their own loops, and a PP stage past the head, which
+admits nothing, stay at zero. A pass that leaves a request waiting costs one
+scan of `waiting` to its first waiting request (longer on a decode with parked
+loads ahead of it) and the list of closed gates; with none waiting, one
+condition.
 
 ### GPU forward timing
 
@@ -234,8 +222,8 @@ individual step timestamps or request records.
 ### PP stage time by part
 
 Counters on every stage of a pipeline-parallel engine, with
-`ATOM_ENABLE_METRICS_DEVICE_TIMER=1`. Labels: `dp_rank`, `engine_role`,
-`pp_rank`, plus `part` on the seconds.
+`ATOM_ENABLE_METRICS_DEVICE_TIMER=1`. Labels: `dp_rank`, `pp_rank`, plus `part`
+on the seconds.
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
@@ -273,15 +261,15 @@ Reading them:
   the send's enqueue). `gpu_forward` alone is the stage's compute.
 - Every series exists at zero from startup, and none without the timer. Stage 0
   has runner parts only: its engine loop is the scheduler's.
-- Only TP rank 0 of each stage records runner parts. The marks sit in
-  `run_model` and `forward` around `self.model`, never inside compiled code,
-  and PP requires `--enforce-eager`, so no step replays a graph.
-  `RapidServeModelRunner.forward` is not instrumented.
+- Only TP rank 0 of each stage records runner parts. When the stage's engine
+  loop starts, after the warmup, `PPStageMetrics.attach` wraps that runner's own
+  methods and hooks its model: `ModelRunner` holds no mark, and none runs inside
+  compiled code. PP requires `--enforce-eager`, so no step replays a graph.
 
-**Cost.** Without the timer a stage builds none of this. With it, per real
-forward on TP rank 0: up to six `perf_counter()` reads, one more while sums
-wait to be written, and one per runner part outside it. Per downstream loop
-iteration: one read per lap, two on an idle iteration. The seconds and steps
+**Cost.** Without the timer nothing is attached, and a loop lap is an empty
+method call. With it, per real forward on TP rank 0: up to six `perf_counter()`
+reads, one more while sums wait to be written, and two per runner part outside
+it. Per downstream loop iteration: one read per lap. The seconds and steps
 are summed in process and written at most once a second, since each write is a
 locked mmap store with multiprocess storage; an idle runner's last ones go out
 with the engine's metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`). The device
@@ -321,16 +309,13 @@ applies per request, only when the router asks for it and the decode accepts a
 chunked receive, so a producer exports no series when every pair chunks, and
 only the other pairs' sends when some do.
 
-Each producer rank, or its send process, records under its own ranks; nothing
-is summed across ranks. A series (rank, phase, outcome) is 25 lines: 22
-buckets, `+Inf`, `_sum` and `_count`. A rank's series appear with its first
-send, and `failed` ones only after a failure, so a PP8 TP1 producer with no
-failures exports 1,000 lines once every stage has sent. Buckets
-run from 0.5 ms to the 120 s transfer deadline, finer than the shared latency
-bounds between 15 and 75 ms. Recording costs at most four `time.monotonic()`
-reads and five histogram observations per send, after the
-write-done, so it is off the request's latency. The decode-side end-to-end
-wait is `atom:pd_kv_transfer_seconds` (Scheduler).
+Each producer rank, or its send process, records under its own ranks. A rank's
+series appear with its first send, and `failed` ones only after a failure: 125
+exposition lines a rank without failures. Buckets run to the 120 s transfer
+deadline and are finer than the shared latency bounds between 15 and 75 ms.
+Recording costs four `time.monotonic()` reads and five histogram observations
+per send, after the write-done, so it is off the request's latency. The
+decode-side end-to-end wait is `atom:pd_kv_transfer_seconds` (Scheduler).
 
 ### Prefix cache and KV reuse
 
@@ -414,7 +399,7 @@ keeps its own counters. With `--api-server-count` > 1 these series also carry a
 `process` label: `hub` for the process that owns the engine and `worker0`,
 `worker1`, ... for the front-end workers (published by each worker on the
 `ATOM_METRICS_UPDATE_INTERVAL_S` cadence). `gc_pause_seconds` covers the
-engine side instead: the pauses of every engine core and ModelRunner worker.
+engine side instead: the pauses of the engine cores and ModelRunner workers.
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
@@ -511,5 +496,6 @@ it on the event loop before rendering in a worker thread.
 | `metrics/pp_stage.py` | PP stage step and downstream engine-loop time by part. |
 | `metrics/pd_transfer.py` | P/D producer send phase timing and its Histogram. |
 | `metrics/gc_pause.py` | Engine core and worker GC pause timing: the `gc.callbacks` entry and its flush thread. |
+| `metrics/summed_counters.py` | Counter increments summed in process and written at most once a second. |
 | `metrics/histogram.py` | Shared latency bounds and the weighted ITL extension. |
 | `.github/scripts/atomesh/observability/` | Prometheus collection and HTML reporting. |

@@ -378,8 +378,7 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
         torch.cuda.empty_cache()
         fixed = torch.cuda.memory_allocated()
         metrics = runner.gpu_forward_metrics
-        stage_metrics = runner.pp_stage_metrics
-        runner.gpu_forward_metrics = runner.pp_stage_metrics = None
+        runner.gpu_forward_metrics = None
         try:
             for phase, long_context, sequence in sequences:
                 if phase == "priming_cache":
@@ -437,7 +436,6 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
                     retained_workspace = max(0, torch.cuda.memory_reserved() - fixed)
         finally:
             runner.gpu_forward_metrics = metrics
-            runner.pp_stage_metrics = stage_metrics
             _clear_synthetic_state(runner)
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
@@ -495,8 +493,7 @@ def warmup_mixed_cache(runner) -> bool:
         )
         return False
     metrics = runner.gpu_forward_metrics
-    stage_metrics = runner.pp_stage_metrics
-    runner.gpu_forward_metrics = runner.pp_stage_metrics = None
+    runner.gpu_forward_metrics = None
     cuda = torch.cuda
     cuda.synchronize()
     # Match the cold-cache priming pass used for KV budgeting. KV initialization
@@ -546,7 +543,6 @@ def warmup_mixed_cache(runner) -> bool:
             runner.attn_metadata_builder.reset_cache_after_capture()
             cuda.synchronize()
             runner.gpu_forward_metrics = metrics
-            runner.pp_stage_metrics = stage_metrics
     after = cuda.memory_stats()
     # The torch cap (ATOM_TORCH_CAP_HEADROOM_GIB) counts this toward the peak.
     runner.primed_cache_bytes = max(

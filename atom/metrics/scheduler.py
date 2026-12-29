@@ -59,33 +59,8 @@ TOKEN_BUCKETS = (
 # A batch sums many contexts. Keep fixed bounds across schedulers so their
 # histograms can be pooled, covering up to 1024 rows of 8M tokens each.
 BATCH_CONTEXT_BUCKETS = (*TOKEN_BUCKETS, *(2**power for power in range(24, 34)))
-# The connector leg holding a deferred-free request; one per request.
-DEFERRED_FREE_LEGS = ("send", "save", "send_save", "load", "other")
-# Seconds between samples of the held set while it is non-empty.
-_DEFERRED_SAMPLE_S = 0.5
-
-
-class TimeIntegral:
-    """Seconds each key was in force, from point reports: the time between two
-    reports goes, whole, to every key the earlier one named."""
-
-    def __init__(self):
-        self._keys: tuple[str, ...] = ()
-        self._since: float | None = None
-
-    @property
-    def keys(self) -> tuple[str, ...]:
-        """What the last report named, still charged until the next."""
-        return self._keys
-
-    def report(self, keys: Iterable[str], now: float) -> dict[str, float]:
-        """Hold `keys` from `now`; return the seconds charged to each key held
-        until then."""
-        held, since = self._keys, self._since
-        self._keys, self._since = tuple(keys), now
-        if since is None or now <= since:
-            return {}
-        return dict.fromkeys(held, now - since)
+# What holds a request in deferred free (`Scheduler.deferred_free_by_leg`).
+DEFERRED_FREE_LEGS = ("send", "save", "load")
 
 
 @dataclass
@@ -104,7 +79,6 @@ class SchedulerMetrics:
         engine_role="default",
         *,
         request_context_enabled=False,
-        admission=False,
         registry=None,
     ):
         labels = {"dp_rank": str(dp_rank), "engine_role": engine_role}
@@ -172,10 +146,10 @@ class SchedulerMetrics:
             enabled=request_context_enabled,
             registry=registry,
         )
+        # Every child from zero, as a rate() baseline.
         deferred_free_seconds = Counter(
             "atom:requests_deferred_free_seconds",
-            "Request-seconds finished or aborted requests sat in deferred free, "
-            "by the connector leg holding them; the rate is the mean number held.",
+            "Request-seconds finished or aborted requests sat in deferred free, by what holds them, sampled at each metrics push; the rate is the mean number held.",
             [*labels, "leg"],
             registry=registry,
         )
@@ -183,36 +157,31 @@ class SchedulerMetrics:
             leg: deferred_free_seconds.labels(**labels, leg=leg)
             for leg in DEFERRED_FREE_LEGS
         }
-        # Leg counts of the last sample and when it was taken.
-        self._deferred_held: dict[str, int] = {}
-        self._deferred_sampled_at: float | None = None
-        # Series only for the owner whose admission loop records them
-        # (`admission`), each from zero, so an absent series means not counted.
-        self._admission_stops = {}
-        self._gate_seconds = {}
-        if admission:
-            stops = Counter(
-                "atom:prefill_admission_stops",
-                "Prefill admission passes that left a request waiting, one per pass, by the reason admission stopped; pp_inflight counts each PP head pass skipped at its in-flight cap.",
-                [*labels, "reason"],
-                registry=registry,
-            )
-            self._admission_stops = {
-                reason: stops.labels(**labels, reason=reason)
-                for reason in ADMISSION_STOP_REASONS
-            }
-            gate_seconds = Counter(
-                "atom:prefill_admission_gate_seconds",
-                "Seconds each prefill admission gate was closed while a request waited, charged from one scheduling pass to the next; gates closed together each count.",
-                [*labels, "gate"],
-                registry=registry,
-            )
-            self._gate_seconds = {
-                gate: gate_seconds.labels(**labels, gate=gate)
-                for gate in ADMISSION_STOP_REASONS
-            }
-        self._gate_integral = TimeIntegral()
+        self._deferred_free_charged_at = time.perf_counter()
+        stops = Counter(
+            "atom:prefill_admission_stops",
+            "Prefill admission passes that left a request waiting, one per pass, by the reason admission stopped; pp_inflight counts each PP head pass skipped at its in-flight cap.",
+            [*labels, "reason"],
+            registry=registry,
+        )
+        self._admission_stops = {
+            reason: stops.labels(**labels, reason=reason)
+            for reason in ADMISSION_STOP_REASONS
+        }
+        gate_seconds = Counter(
+            "atom:prefill_admission_gate_seconds",
+            "Seconds each prefill admission gate was closed while a request waited, charged from one scheduling pass to the next; gates closed together each count.",
+            [*labels, "gate"],
+            registry=registry,
+        )
+        self._gate_seconds = {
+            gate: gate_seconds.labels(**labels, gate=gate)
+            for gate in ADMISSION_STOP_REASONS
+        }
         self._admission_sums = SummedCounters()
+        # The gates the last report named, charged from then to the next one.
+        self._closed_gates: tuple[str, ...] = ()
+        self._gates_since = 0.0
         # Only in-flight external loads are retained; removed on every terminal
         # path, including abort and fallback. Sequence timing dies with the seq.
         self._loads: dict[str, tuple[object, float]] = {}
@@ -253,7 +222,7 @@ class SchedulerMetrics:
     @property
     def charging_gates(self) -> bool:
         """Whether the last report named a gate, still charged until the next."""
-        return bool(self._gate_integral.keys)
+        return bool(self._closed_gates)
 
     def report_gates(self, closed: Iterable[str]) -> None:
         """The admission gates closed now, none when no request waits; the time
@@ -261,14 +230,15 @@ class SchedulerMetrics:
         again are settled only when a write is due."""
         closed = tuple(closed)
         sums = self._admission_sums
-        unchanged = closed == self._gate_integral.keys
+        unchanged = closed == self._closed_gates
         if unchanged and not closed and not sums.unwritten:
             return
         now = time.perf_counter()
         if closed and unchanged and not sums.due(now):
             return
-        for gate, seconds in self._gate_integral.report(closed, now).items():
-            sums.add(self._gate_seconds[gate], seconds)
+        for gate in self._closed_gates:
+            sums.add(self._gate_seconds[gate], now - self._gates_since)
+        self._closed_gates, self._gates_since = closed, now
         sums.write_due(now, force=not closed)
 
     def start_kv_wait(self, seq) -> None:
@@ -287,23 +257,14 @@ class SchedulerMetrics:
         if timing is not None and succeeded and timing.is_pd:
             self.pd_transfer.observe(now - started)
 
-    @property
-    def charging_deferred_free(self) -> bool:
-        """Whether the last sample held requests, still charged until the next."""
-        return bool(self._deferred_held)
-
-    def sample_deferred_legs(self, counts_now, *, force: bool = False) -> None:
-        """Charge the last sample's leg counts for the time since, then hold
-        `counts_now()`; at most every 0.5 s while any are held, unless forced."""
+    def charge_deferred_free(self, held: dict[str, int]) -> None:
+        """Charge the time since the last call to the requests `held` now, by leg."""
         now = time.perf_counter()
-        if self._deferred_sampled_at is not None:
-            elapsed = now - self._deferred_sampled_at
-            if not force and self._deferred_held and elapsed < _DEFERRED_SAMPLE_S:
-                return
-            for leg, held in self._deferred_held.items():
-                self.deferred_free_seconds[leg].inc(held * elapsed)
-        self._deferred_held = {leg: n for leg, n in counts_now().items() if n}
-        self._deferred_sampled_at = now
+        elapsed = now - self._deferred_free_charged_at
+        self._deferred_free_charged_at = now
+        for leg, count in held.items():
+            if count:
+                self.deferred_free_seconds[leg].inc(count * elapsed)
 
     def _record_request_context(self, metric, req_id, seq, tokens):
         if metric is None:

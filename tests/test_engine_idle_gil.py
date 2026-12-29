@@ -11,7 +11,6 @@ request's last chunk -- otherwise waits out CPython's switch interval (5 ms).
 
 import queue
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 from aiter_stub import stubbed_aiter
 
@@ -37,7 +36,6 @@ def _idle_engine(passes):
             heartbeat_throughput=lambda _: None,
             is_finished=lambda: True,  # nothing to schedule: every pass is idle
             engine_stats=SimpleNamespace(note_idle=lambda _: None),
-            stop_charging_admission_gates=MagicMock(),
             publish_kv_events=lambda: None,
             shutdown_kv_events=lambda: None,
             close_kv_connector=lambda: None,
@@ -49,12 +47,9 @@ def test_every_idle_pass_yields_the_gil(monkeypatch):
     yields = []
     monkeypatch.setattr(engine_core, "yield_gil", lambda: yields.append(True))
 
-    engine = _idle_engine(iter([False, False, True]))
-    EngineCore.busy_loop(engine)
+    EngineCore.busy_loop(_idle_engine(iter([False, False, True])))
 
     assert yields == [True, True], "one yield per idle pass, none at shutdown"
-    # An idle pass admits nothing: no gate is charged for it.
-    assert engine.scheduler.stop_charging_admission_gates.call_count == 2
 
 
 def test_postprocess_yields_after_queuing_its_outputs(monkeypatch):

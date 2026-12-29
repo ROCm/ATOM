@@ -5,15 +5,16 @@
 ATOM_ENABLE_METRICS_DEVICE_TIMER=1.
 
 A stage's runner, on its TP rank 0, splits each real forward into host parts
-and reads two device parts from completed events. A downstream stage's engine
-loop splits its own wall time into loop parts.
+and reads two device parts from completed events. The marks are attached to
+that one runner from outside (`PPStageMetrics.attach`): `ModelRunner` holds
+none. A downstream stage's engine loop splits its own wall time into loop parts.
 """
 
 import logging
 import math
 import time
 from collections import deque
-from contextlib import contextmanager
+from functools import wraps
 
 from prometheus_client import Counter
 
@@ -23,7 +24,7 @@ logger = logging.getLogger("atom")
 
 # A forward's host parts in order; each runs from its mark to the next one.
 HOST_PARTS = ("prepare", "recv_wait", "launch", "send", "post")
-# Runner time outside a forward (`PPStageMetrics.timed`).
+# Runner time outside a forward.
 RUNNER_PARTS = ("connector", "out_wait")
 # From device events, read once complete.
 DEVICE_PARTS = ("gpu_recv_wait", "gpu_forward")
@@ -40,42 +41,15 @@ LOOP_PARTS = (
 )
 
 _SECONDS_HELP = (
-    "Seconds a pipeline-parallel stage spent, by part. Host parts of each real "
-    "forward on the stage's TP rank 0: prepare (step inputs, until the upstream "
-    "receive or the model call), recv_wait (receiving the upstream hidden "
-    "states), launch (issuing the model forward), send (handing the outputs to "
-    "the next stage, including a wait for a free slot), post (the rest of the "
-    "forward; on a last stage without the IPC boundary it includes the host "
-    "wait for the sampled ids). Runner parts outside a forward: connector (KV "
-    "connector metadata dispatch), out_wait (the last stage over the IPC "
-    "boundary waiting for a step's sampled ids). Device parts: gpu_recv_wait "
-    "(from the receive to the model forward), gpu_forward (the model forward). "
-    "Loop parts of a downstream stage's engine loop, summing to its wall time: "
-    "loop_util (utility and input queues, metrics push, hold check), loop_held (held "
-    "ticks), loop_meta (a metadata receive that returned a batch), loop_idle "
-    "(metadata time-outs, idle KV polls and send flushes), loop_connector (KV "
-    "connector dispatch), loop_rpc (the forward RPC), loop_kv (the KV status "
-    "poll after a batch), loop_report (the last stage's completions)."
+    "Seconds a pipeline-parallel stage spent, by part (docs/metrics_guide.md): "
+    "the host and gpu_* device parts of its TP rank 0's real forwards, that "
+    "runner's connector dispatch and out_wait, and the loop_* parts of a "
+    "downstream stage's engine loop, which sum to the loop's wall time."
 )
 _STEPS_HELP = (
     "Real forwards a pipeline-parallel stage's runner completed on its TP rank "
     "0; dummy and empty steps excluded."
 )
-
-
-def worker_engine_role(config) -> str:
-    """The `engine_role` label of a model worker's metrics."""
-    if not config.enable_rapidserve:
-        return "default"
-    return "decode" if config.disagg_is_decode else "prefill"
-
-
-def _stage_labels(pp_rank, dp_rank, engine_role) -> dict:
-    return {
-        "dp_rank": str(dp_rank),
-        "engine_role": engine_role,
-        "pp_rank": str(pp_rank),
-    }
 
 
 def _seconds_by_part(labels: dict, parts, registry) -> dict:
@@ -94,22 +68,24 @@ class PPStageMetrics:
     def __init__(
         self,
         pp_rank,
+        pp_size,
         event_factory,
         *,
         dp_rank=0,
-        engine_role="default",
         clock=time.perf_counter,
         max_pending=256,
         registry=None,
     ):
-        labels = _stage_labels(pp_rank, dp_rank, engine_role)
+        labels = {"dp_rank": str(dp_rank), "pp_rank": str(pp_rank)}
         parts = HOST_PARTS + RUNNER_PARTS + DEVICE_PARTS
         self._seconds = _seconds_by_part(labels, parts, registry)
         self._steps = Counter(
             "atom:pp_stage_steps", _STEPS_HELP, list(labels), registry=registry
         ).labels(**labels)
         self._sums = SummedCounters()
-        self.clock = clock
+        # A last stage sends nothing: its post starts at the forward's end.
+        self._after_forward = "post" if pp_rank == pp_size - 1 else "send"
+        self._clock = clock
         self._event_factory = event_factory
         self._max_pending = max_pending
         # The host part accruing since `_since`; None outside a counted forward.
@@ -121,19 +97,35 @@ class PPStageMetrics:
         self._free = []
 
     @classmethod
-    def for_runner(cls, config, tp_rank, event_factory, **kwargs):
-        """A runner's metrics with the device timer on, on TP rank 0 of a
-        pipeline stage, else None."""
-        if event_factory is None or config.pipeline_parallel_size <= 1 or tp_rank != 0:
-            return None
-        parallel_config = config.parallel_config
-        return cls(
-            parallel_config.pipeline_parallel_rank,
+    def attach(cls, runner, event_factory, **kwargs) -> None:
+        """Time `runner`'s stage from here on: wrap its methods, on this
+        instance only, and hook its model. PP runs eager, so no mark lands in
+        a captured graph."""
+        config = runner.config
+        pp_rank = config.parallel_config.pipeline_parallel_rank
+        self = cls(
+            pp_rank,
+            config.pipeline_parallel_size,
             event_factory,
-            dp_rank=parallel_config.data_parallel_rank,
-            engine_role=worker_engine_role(config),
+            dp_rank=config.parallel_config.data_parallel_rank,
             **kwargs,
         )
+        runner.forward = self._timed_step(runner.forward)
+        if pp_rank > 0:
+            # The last thing `run_model` does before its receive.
+            runner._setup_pp_shared_indexer = _then(
+                runner._setup_pp_shared_indexer, self.recv_begin
+            )
+        runner.model.register_forward_pre_hook(lambda *_: self.forward_begin())
+        runner.model.register_forward_hook(lambda *_: self.forward_end())
+        # Nothing follows the send in it.
+        runner.run_model = _then(runner.run_model, self.send_end)
+        for part, name in (
+            ("connector", "process_kvconnector_output"),
+            ("out_wait", "pp_collect_output"),
+        ):
+            setattr(runner, name, self._timed(part, getattr(runner, name)))
+        runner.poll_forward_metrics = _then(runner.poll_forward_metrics, self.poll)
 
     def step_begin(self, batch) -> None:
         self.poll()
@@ -145,7 +137,7 @@ class PPStageMetrics:
             self._part = None
             return
         self._part = "prepare"
-        self._since = self.clock()
+        self._since = self._clock()
         if len(self._pending) < self._max_pending:
             self._events = [None, None, None]
 
@@ -162,7 +154,7 @@ class PPStageMetrics:
     def forward_end(self) -> None:
         if self._part != "launch":
             return
-        self._enter("send")
+        self._enter(self._after_forward)
         if self._events is not None:
             self._record(2)
             self._pending.append(self._events)
@@ -174,24 +166,36 @@ class PPStageMetrics:
 
     def step_end(self) -> None:
         """Close the forward; one that never reached `forward_end` is not counted."""
-        if self._part in ("send", "post"):
-            # A last stage sends nothing: its post starts at the forward's end.
-            self._part = "post"
+        if self._part == "post":
             self._enter(None)
             self._sums.add(self._steps)
             self._sums.write_due(self._since)
         self._part = None
 
-    @contextmanager
-    def timed(self, part: str):
-        """Charge the block's wall time to a runner part (`RUNNER_PARTS`)."""
-        start = self.clock()
-        try:
-            yield
-        finally:
-            now = self.clock()
-            self._sums.add(self._seconds[part], now - start)
-            self._sums.write_due(now)
+    def _timed_step(self, forward):
+        @wraps(forward)
+        def step(batch, *args, **kwargs):
+            self.step_begin(batch)
+            output = forward(batch, *args, **kwargs)
+            self.step_end()
+            return output
+
+        return step
+
+    def _timed(self, part: str, method):
+        """`method`, its wall time charged to a runner part (`RUNNER_PARTS`)."""
+
+        @wraps(method)
+        def timed(*args):
+            start = self._clock()
+            try:
+                return method(*args)
+            finally:
+                now = self._clock()
+                self._sums.add(self._seconds[part], now - start)
+                self._sums.write_due(now)
+
+        return timed
 
     def poll(self) -> None:
         """Count completed forwards' device parts, oldest first, never waiting,
@@ -211,10 +215,10 @@ class PPStageMetrics:
                 )
             self._free.extend(e for e in (recv, start, end) if e is not None)
         if self._sums.unwritten:
-            self._sums.write_due(self.clock())
+            self._sums.write_due(self._clock())
 
     def _enter(self, part) -> None:
-        now = self.clock()
+        now = self._clock()
         self._sums.add(self._seconds[self._part], now - self._since)
         self._part, self._since = part, now
 
@@ -226,6 +230,18 @@ class PPStageMetrics:
         self._events[slot] = event
 
 
+def _then(method, mark):
+    """`method`, followed by `mark`."""
+
+    @wraps(method)
+    def wrapped(*args, **kwargs):
+        result = method(*args, **kwargs)
+        mark()
+        return result
+
+    return wrapped
+
+
 class PPLoopMetrics:
     """A downstream stage's engine loop: each `lap` charges the time since the
     previous one to its part, so the parts sum to the loop's wall time."""
@@ -235,18 +251,14 @@ class PPLoopMetrics:
         pp_rank,
         *,
         dp_rank=0,
-        engine_role="default",
         clock=time.perf_counter,
         registry=None,
     ):
-        labels = _stage_labels(pp_rank, dp_rank, engine_role)
+        labels = {"dp_rank": str(dp_rank), "pp_rank": str(pp_rank)}
         self._seconds = _seconds_by_part(labels, LOOP_PARTS, registry)
         self._sums = SummedCounters()
         self._clock = clock
         self._since = clock()
-
-    def start(self) -> None:
-        self._since = self._clock()
 
     def lap(self, part: str) -> None:
         now = self._clock()
@@ -258,5 +270,4 @@ class PPLoopMetrics:
 class UntimedLoop:
     """A downstream stage's laps without the device timer: nothing."""
 
-    def start(self) -> None: ...
     def lap(self, part: str) -> None: ...

@@ -569,7 +569,6 @@ def test_last_pp_stage_defers_ids_and_collects_them_in_order(cpu_processor):
         structured_output=None,
         tokenID_processor=cpu_processor,
         forward_done_event=forward_done,
-        pp_stage_metrics=None,
     )
     defer = runner_module.ModelRunner._defer_pp_last_output
     for ids, tokens in (([7, 9], [11, 12]), ([8], [13])):
@@ -614,7 +613,6 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     )
     runner = SimpleNamespace(
         config=SimpleNamespace(prefill_context_parallel_size=1),
-        pp_stage_metrics=None,
         sp_mega_moe=None,
         _step_override=None,
         _detailed_label_suffix=lambda batch: "",

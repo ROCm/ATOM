@@ -21,7 +21,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     connector_metadata_has_work,
 )
-from atom.metrics.pp_stage import PPLoopMetrics, UntimedLoop, worker_engine_role
+from atom.metrics.pp_stage import PPLoopMetrics, UntimedLoop
 from atom.model_engine.engine_core import (
     HELD_POLL_S,
     EngineCore,
@@ -54,6 +54,7 @@ class PPEngineCoreProc(EngineCore):
         pc = config.parallel_config
         self.pp_rank = pc.pipeline_parallel_rank
         self.pp_size = config.pipeline_parallel_size
+        self.dp_rank = pc.data_parallel_rank
         self.is_head = self.pp_rank == 0
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
@@ -86,16 +87,6 @@ class PPEngineCoreProc(EngineCore):
         # scheduler already decides when a save is beyond hope; this is the
         # only way that decision reaches a dict it has no handle on.
         self.scheduler.on_save_abandoned = self._forget_pp_save_quorum
-        # Where a downstream stage's engine loop time goes (`_downstream_busy_loop`).
-        self.pp_loop_metrics = (
-            PPLoopMetrics(
-                self.pp_rank,
-                dp_rank=pc.data_parallel_rank,
-                engine_role=worker_engine_role(config),
-            )
-            if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER and not self.is_head
-            else UntimedLoop()
-        )
         logger.info(
             f"{self.label}: PP stage {self.pp_rank}/{self.pp_size} "
             f"(head={self.is_head}, last={self.is_last}, "
@@ -104,6 +95,9 @@ class PPEngineCoreProc(EngineCore):
 
     def busy_loop(self):
         try:
+            if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER:
+                # From here on the runners' forwards are traffic.
+                self.runner_mgr.call_func("time_pp_stage")
             if self.is_head:
                 self._head_busy_loop()
             else:
@@ -127,14 +121,12 @@ class PPEngineCoreProc(EngineCore):
                 if shutdown:
                     break
                 if self._is_engine_held():
-                    self.scheduler.stop_charging_admission_gates()
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
                 if self._in_flight or not self.scheduler.is_finished():
                     self._run_then_publish_kv_events(self._pp_head_step)
                 else:
-                    self.scheduler.stop_charging_admission_gates()
                     if self.has_pending_kv_work():
                         self._run_then_publish_kv_events(self._advance_idle_kv_transfer)
                     else:
@@ -234,7 +226,7 @@ class PPEngineCoreProc(EngineCore):
         launched = 0
         if len(self._in_flight) >= self.pp_max_inflight:
             # The admission pass a full pipeline skips; a pass that runs counts its own.
-            self.scheduler.count_pp_inflight_stop()
+            self.scheduler.count_skipped_pass("pp_inflight")
         while len(self._in_flight) < self.pp_max_inflight:
             result = self.scheduler.schedule()
 
@@ -455,9 +447,6 @@ class PPEngineCoreProc(EngineCore):
         if not self.kv_transfer_enabled:
             return
 
-        # A held head runs no `schedule()`: sample the deferred-free legs here too.
-        self.scheduler.sample_deferred_legs()
-
         # Reclaim any offload save whose completion report never came (worker
         # crash, dropped completion, LMCache force-unpin). This override fully
         # replaces the base `_poll_kv_transfer_progress`, whose getattr-guarded
@@ -554,8 +543,11 @@ class PPEngineCoreProc(EngineCore):
         if async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
         unreported: deque = deque()
-        laps = self.pp_loop_metrics
-        laps.start()
+        laps = (
+            PPLoopMetrics(self.pp_rank, dp_rank=self.dp_rank)
+            if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER
+            else UntimedLoop()
+        )
         try:
             while True:
                 self.utility_handler.process_queue(self.utility_queue, self)

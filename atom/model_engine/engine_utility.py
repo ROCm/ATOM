@@ -1714,6 +1714,8 @@ class EngineUtilityHandler:
 
             metrics = getattr(self.scheduler, "metrics", None)
             if metrics is not None:
+                if kv_pool is not None:
+                    self.scheduler.settle_time_counters()
                 parked = sum(
                     seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
                     for seq in self.scheduler.waiting

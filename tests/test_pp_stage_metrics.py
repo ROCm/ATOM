@@ -6,7 +6,6 @@ device events: host parts split a stage's forward, device parts are read only
 once complete, loop parts split a downstream engine loop's wall time."""
 
 import functools
-import inspect
 import logging
 import math
 from collections import deque
@@ -26,8 +25,6 @@ from atom.metrics.pp_stage import (
     RUNNER_PARTS,
     PPLoopMetrics,
     PPStageMetrics,
-    UntimedLoop,
-    worker_engine_role,
 )
 
 runner_module = None  # bound by `_engine_modules` for the whole file
@@ -98,11 +95,12 @@ class FakeEvent:
 
 
 def stage_metrics(pp_rank=1, gpu=None, **kw):
-    """Without `gpu`, on a device that never reaches an event."""
+    """Of four stages. Without `gpu`, on a device that never reaches an event."""
     registry, clock = CollectorRegistry(), FakeClock()
     gpu = gpu or FakeGpu(*[0.0] * 64)
     metrics = PPStageMetrics(
         pp_rank,
+        4,
         gpu.event,
         clock=clock,
         registry=registry,
@@ -138,118 +136,20 @@ def run_step(metrics, clock, durations, *, recv=True, send=True, batch=REAL):
 
 
 def test_every_series_starts_at_zero_with_its_labels():
-    registry = stage_metrics(
-        pp_rank=2, gpu=FakeGpu(), dp_rank=1, engine_role="prefill"
-    )[2]
+    registry = stage_metrics(pp_rank=2, gpu=FakeGpu(), dp_rank=1)[2]
     assert values(registry) == {
         **dict.fromkeys(HOST_PARTS + RUNNER_PARTS + DEVICE_PARTS, 0.0),
         "steps": 0.0,
     }
     labels = {
-        s.labels["pp_rank"] + s.labels["dp_rank"] + s.labels["engine_role"]
+        s.labels["pp_rank"] + s.labels["dp_rank"]
         for family in registry.collect()
         for s in family.samples
     }
-    assert labels == {"21prefill"}
+    assert labels == {"21"}
     loop_registry = CollectorRegistry()
     PPLoopMetrics(2, registry=loop_registry)
     assert values(loop_registry) == dict.fromkeys(LOOP_PARTS, 0.0)
-
-
-@pytest.mark.parametrize(
-    ("rapidserve", "decode", "role"),
-    [(False, True, "default"), (True, False, "prefill"), (True, True, "decode")],
-)
-def test_worker_engine_role(rapidserve, decode, role):
-    config = SimpleNamespace(enable_rapidserve=rapidserve, disagg_is_decode=decode)
-    assert worker_engine_role(config) == role
-
-
-def _config(pp_size, pp_rank=1):
-    return SimpleNamespace(
-        pipeline_parallel_size=pp_size,
-        tensor_parallel_size=1,
-        enable_rapidserve=False,
-        kv_transfer_config={},
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_rank=pp_rank,
-            data_parallel_rank=3,
-            pp_meta_addrs=[],
-            pp_token_addr="",
-        ),
-    )
-
-
-def test_a_timed_pp_stages_tp_rank_0_alone_builds_runner_metrics():
-    registry, event = CollectorRegistry(), FakeGpu().event
-    build = PPStageMetrics.for_runner
-    assert build(_config(2), 0, None, registry=registry) is None
-    assert build(_config(1), 0, event, registry=registry) is None
-    assert build(_config(2), 1, event, registry=registry) is None
-    assert values(registry) == {}
-    assert build(_config(2), 0, event, registry=registry) is not None
-    labels = [s.labels for f in registry.collect() for s in f.samples]
-    assert {(x["pp_rank"], x["dp_rank"], x["engine_role"]) for x in labels} == {
-        ("1", "3", "default")
-    }
-
-
-def test_the_runners_poll_reads_the_last_forwards_device_parts():
-    gpu = FakeGpu(0.0, 1.0, 3.0)
-    metrics, clock, registry = stage_metrics(gpu=gpu)
-    run_step(metrics, clock, [0.0] * 5)
-    assert values(registry)["gpu_forward"] == 0.0
-    gpu.reached = 3.0
-    runner = SimpleNamespace(gpu_forward_metrics=None, pp_stage_metrics=metrics)
-    runner_module.ModelRunner.poll_forward_metrics(runner)
-    assert values(registry)["gpu_forward"] == 2.0
-
-
-def test_the_runner_installs_its_forward_metrics_after_the_warmup():
-    source = inspect.getsource(runner_module.ModelRunner.__init__)
-    warmup = source.index("self._maybe_warmup()")
-    assert source.index("self._init_forward_metrics(config)") > warmup
-
-
-@pytest.mark.parametrize("pp_size, timer", [(1, 1), (2, 0), (2, 1)])
-def test_a_runner_installs_its_stages_metrics(monkeypatch, pp_size, timer):
-    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", str(timer))
-    monkeypatch.setattr(runner_module, "GPUForwardMetrics", mock.Mock())
-    built = functools.partial(PPStageMetrics.for_runner, registry=CollectorRegistry())
-    monkeypatch.setattr(
-        runner_module, "PPStageMetrics", SimpleNamespace(for_runner=built)
-    )
-    runner = SimpleNamespace(rank=0)
-    runner_module.ModelRunner._init_forward_metrics(runner, _config(pp_size))
-    assert (runner.pp_stage_metrics is not None) == (pp_size > 1 and timer == 1)
-
-
-@pytest.mark.parametrize("pp_rank, timer", [(0, 1), (1, 0), (1, 1)])
-def test_a_timed_downstream_stages_engine_core_builds_loop_metrics(
-    monkeypatch, pp_rank, timer
-):
-    def engine_core_init(self, config, input_address, output_address):
-        self.label = "pp"
-        self.scheduler = SimpleNamespace(
-            block_manager=SimpleNamespace(enable_prefix_caching=False)
-        )
-
-    built = []
-    core = pp_core_module.PPEngineCoreProc
-    monkeypatch.setenv("ATOM_PP_IPC", "0")
-    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", str(timer))
-    monkeypatch.setattr(core.__bases__[0], "__init__", engine_core_init)
-    monkeypatch.setattr(pp_core_module, "PPStageTransport", lambda *a, **k: None)
-    monkeypatch.setattr(
-        pp_core_module, "PPLoopMetrics", lambda *a, **k: built.append((a, k)) or "loop"
-    )
-    stage = core(_config(2, pp_rank), "in", "out")
-    timed = pp_rank == 1 and timer == 1
-    assert built == [((1,), {"dp_rank": 3, "engine_role": "default"})] * timed
-    if not timed:
-        assert isinstance(stage.pp_loop_metrics, UntimedLoop)
-        stage.pp_loop_metrics.start()
-        stage.pp_loop_metrics.lap("loop_util")
 
 
 def test_a_middle_stage_splits_its_forward_into_host_parts():
@@ -388,46 +288,39 @@ def test_invalid_device_timing_is_logged_and_not_counted(caplog):
     assert (got["gpu_recv_wait"], got["gpu_forward"]) == (0.0, 0.0)
 
 
-def test_runner_parts_are_timed_even_when_the_block_raises():
-    metrics, clock, registry = stage_metrics()
-    with metrics.timed("connector"):
-        clock.advance(0.75)
-    with pytest.raises(RuntimeError), metrics.timed("out_wait"):
-        clock.advance(0.5)
-        raise RuntimeError
-    got = values(registry)
-    assert (got["connector"], got["out_wait"], got["steps"]) == (0.75, 0.5, 0.0)
-
-
 def test_loop_laps_sum_to_the_loop_wall_time():
     registry, clock = CollectorRegistry(), FakeClock()
     clock.advance(100.0)
     laps = PPLoopMetrics(1, clock=clock, registry=registry)
-    clock.advance(5.0)
-    laps.start()
     for part, seconds in (("loop_util", 1.0), ("loop_rpc", 4.0), ("loop_util", 2.0)):
         clock.advance(seconds)
         laps.lap(part)
     got = values(registry)
     assert (got["loop_util"], got["loop_rpc"]) == (3.0, 4.0)
-    assert sum(got.values()) == clock.now - 105.0
+    assert sum(got.values()) == clock.now - 100.0
 
 
-# -- Runner wiring ------------------------------------------------------------
+# -- On a real runner ----------------------------------------------------------
 
 
-class Marks:
-    """Records `PPStageMetrics` marks into `seen` (a stand-in for the class)."""
+class _Model(torch.nn.Module):
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
 
-    def __init__(self, seen):
-        for name in ("recv_begin", "forward_begin", "forward_end", "send_end"):
-            setattr(self, name, lambda name=name: seen.append(name))
+    def forward(self, *args, **kwargs):
+        self.clock.advance(32)
+        return torch.zeros(4, 8)
 
 
-def _run_model(monkeypatch, *, first, last, ipc):
-    """`ModelRunner.run_model` on one eager PP prefill step; the marks and the
-    stage I/O it ran, in order."""
-    seen = []
+def _stage_runner(monkeypatch, pp_rank, *, ipc=False, gpu=None, state_slots=0):
+    """A `ModelRunner` of stage `pp_rank` of 4, timed: its own `forward` and
+    `run_model` over fakes that each take their own time."""
+    clock, registry = FakeClock(), CollectorRegistry()
+
+    def takes(seconds, value=None):
+        return lambda *args, **kwargs: clock.advance(seconds) or value
+
     mode = SimpleNamespace(
         assert_shape_contract=lambda *args: None,
         sync=SimpleNamespace(prefill_across_dp=[True]),
@@ -439,149 +332,151 @@ def _run_model(monkeypatch, *, first, last, ipc):
     context = SimpleNamespace(
         scheduled_bs=1, running_bs=1, is_prefill=True, positions=None, forward_mode=mode
     )
-    forward = SimpleNamespace(context=context, attn_metadata=None, ubatch_slices=None)
-    monkeypatch.setattr(runner_module, "get_forward_context", lambda: forward)
-    monkeypatch.setattr(runner_module, "build_run_label", lambda **kwargs: "prefill")
-    group = SimpleNamespace(world_size=4, is_first_rank=first, is_last_rank=last)
-    monkeypatch.setattr(runner_module, "get_pp_group", lambda: group)
-    monkeypatch.setattr(
-        runner_module,
-        "recv_intermediate_tensors",
-        lambda: seen.append("recv") or SimpleNamespace(tensors={}),
+    group = SimpleNamespace(
+        world_size=4, is_first_rank=pp_rank == 0, is_last_rank=pp_rank == 3
     )
-    monkeypatch.setattr(
-        runner_module, "commit_pp_send_work", lambda work: seen.append("commit")
+    for name, value in {
+        "get_forward_context": lambda: SimpleNamespace(
+            context=context,
+            attn_metadata=None,
+            ubatch_slices=None,
+            spec_decode_metadata=None,
+        ),
+        "reset_forward_context": lambda: None,
+        "build_run_label": lambda **kwargs: "prefill",
+        "get_pp_group": lambda: group,
+        "recv_intermediate_tensors": takes(16, SimpleNamespace(tensors={})),
+        "commit_pp_send_work": takes(64),
+        "async_send_intermediate_tensors": takes(128, "work"),
+        "_step_sampling": lambda *args: None,
+    }.items():
+        monkeypatch.setattr(runner_module, name, value)
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        pipeline_parallel_size=4,
+        prefill_context_parallel_size=1,
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_rank=pp_rank, data_parallel_rank=3, data_parallel_size=1
+        ),
     )
-    monkeypatch.setattr(
-        runner_module,
-        "async_send_intermediate_tensors",
-        lambda out, owned: seen.append("send") or "work",
-    )
+    runner.model = _Model(clock)
+    runner.gpu_forward_metrics = runner.sp_mega_moe = runner._step_override = None
+    runner.pp_aux_relay = None
+    runner._pp_share_indexer_ready = True
+    runner._pp_recv_needs_sparse = runner._pp_send_needs_sparse = False
+    runner._pp_ipc, runner._pp_pending_send = ipc, "previous step"
+    runner._pp_ipc_receiver = lambda: SimpleNamespace(recv=takes(16, (None, None)))
+    runner._pp_ipc_sender = lambda: SimpleNamespace(send=takes(128))
+    runner._dynamic_chunking = mock.Mock()
+    runner._detailed_label_suffix = lambda batch: ""
+    runner.prepare_model = takes(8, (torch.zeros(4), *[None] * 5))
+    runner.run_lm_head = takes(256)
+    runner.postprocess = takes(512, "sampled")
+    for name in (
+        "_advance_forward_vars",
+        "_gate_staging_reuse",
+        "_mark_staging_h2d_enqueued",
+        "_finish_pp_aux",
+        "_run_post_forward_state_stores",
+        "_kv_after_forward",
+        "_record_forward_vars_event",
+        "_record_kv_cache_ready",
+    ):
+        setattr(runner, name, lambda *args: None)
+    gpu = gpu or FakeGpu(*[0.0] * 64)
+    monkeypatch.setattr(runner_module, "is_deferred_pd_producer", lambda *a: False)
+    runner._bind_state_transfer_slots(SimpleNamespace(state_transfer_slots=state_slots))
+    monkeypatch.setattr(torch.cuda, "Event", lambda enable_timing: gpu.event())
+    attach = functools.partial(PPStageMetrics.attach, clock=clock, registry=registry)
+    monkeypatch.setattr(PPStageMetrics, "attach", attach)
+    runner.rank = 0
+    runner.time_pp_stage()
+    return runner, clock, registry
 
-    def model(*args, **kw):
-        seen.append("model")
-        return torch.zeros(4, 8)
 
-    rx = SimpleNamespace(recv=lambda: seen.append("recv") or ("received", None))
-    tx = SimpleNamespace(send=lambda *sent: seen.append("send"))
-    runner = SimpleNamespace(
-        config=SimpleNamespace(prefill_context_parallel_size=1),
-        sp_mega_moe=None,
-        _step_override=None,
-        _detailed_label_suffix=lambda batch: "",
-        _setup_pp_shared_indexer=lambda: None,
-        _dynamic_chunking=mock.Mock(),
-        model=model,
-        _pp_ipc=ipc,
-        _pp_ipc_receiver=lambda: rx,
-        _pp_ipc_sender=lambda: tx,
-        _pp_recv_needs_sparse=False,
-        _pp_send_needs_sparse=False,
-        _pp_pending_send="previous step",
-        _is_pure_middle_chunk=runner_module.ModelRunner._is_pure_middle_chunk,
-        pp_aux_relay=None,
-        pp_stage_metrics=Marks(seen),
+def _prefill(**fields):
+    return SimpleNamespace(
+        is_dummy_run=False,
+        req_ids=[3],
+        structured_requests=None,
+        total_seqs_num=1,
+        flush_prev=False,
+        produces_output=lambda: True,
+        **fields,
     )
-    runner_module.ModelRunner.run_model(runner, torch.zeros(4))
-    return seen
 
 
 @pytest.mark.parametrize("ipc", [False, True])
-def test_run_model_marks_a_middle_stage_around_its_receive_forward_and_send(
-    monkeypatch, ipc
+@pytest.mark.parametrize("pp_rank", [0, 1, 3])
+def test_a_timed_runner_charges_each_operation_of_its_forward(
+    monkeypatch, pp_rank, ipc
 ):
-    seen = _run_model(monkeypatch, first=False, last=False, ipc=ipc)
-    # Over NCCL the send part also commits the previous step's send.
-    send = ["send"] if ipc else ["commit", "send"]
-    assert seen == [
-        "recv_begin",
-        "recv",
-        "forward_begin",
-        "model",
-        "forward_end",
-        *send,
-        "send_end",
-    ]
+    gpu = FakeGpu(*((1.0, 4.0) if pp_rank == 0 else (0.0, 1.0, 4.0)))
+    runner, _, registry = _stage_runner(monkeypatch, pp_rank, ipc=ipc, gpu=gpu)
+    runner.forward(_prefill())
+    gpu.reached = 4.0
+    runner.poll_forward_metrics()
+    # Over NCCL a send also commits the previous step's.
+    send = 128 if ipc else 64 + 128
+    assert values(registry) == {
+        "prepare": 8,
+        "recv_wait": 0 if pp_rank == 0 else 16,
+        "launch": 32,
+        "send": 0 if pp_rank == 3 else send,
+        "post": 256 + 512 if pp_rank == 3 else 0,
+        "connector": 0,
+        "out_wait": 0,
+        "gpu_recv_wait": 0 if pp_rank == 0 else 1,
+        "gpu_forward": 3,
+        "steps": 1,
+    }
 
 
-def test_run_model_marks_the_first_and_last_stage(monkeypatch):
-    first = _run_model(monkeypatch, first=True, last=False, ipc=False)
-    assert first == [
-        "forward_begin",
-        "model",
-        "forward_end",
-        "commit",
-        "send",
-        "send_end",
-    ]
-    last = _run_model(monkeypatch, first=False, last=True, ipc=False)
-    assert last == ["recv_begin", "recv", "forward_begin", "model", "forward_end"]
-
-
-def test_forward_brackets_each_step_and_unwraps_to_its_body():
-    seen = []
-    stage = SimpleNamespace(
-        step_begin=lambda batch: seen.append(("begin", batch)),
-        step_end=lambda: seen.append("end"),
-    )
-
-    class Stop(Exception):
-        pass
-
-    def advance():
-        seen.append("body")
-        raise Stop
-
-    runner = SimpleNamespace(pp_stage_metrics=stage, _advance_forward_vars=advance)
-    with pytest.raises(Stop):
-        runner_module.ModelRunner.forward(runner, REAL)
-    # A forward that raises never reaches `step_end`.
-    assert seen == [("begin", REAL), "body"]
-
-    seen.clear()
-    step = runner_module._pp_stage_step(lambda self, batch: seen.append("body") or 7)
-    assert step(runner, REAL) == 7
-    assert seen == [("begin", REAL), "body", "end"]
-    runner.pp_stage_metrics = None
-    assert step(runner, REAL) == 7
-
-    # Profilers resolve a method by `inspect.unwrap(...).__code__`.
+def test_only_tp_rank_0s_own_runner_is_timed(monkeypatch):
     cls = runner_module.ModelRunner
-    for name in (
-        "forward",
-        "process_kvconnector_output",
-        "_process_kvconnector_output_relocating",
-    ):
-        assert inspect.unwrap(getattr(cls, name)).__code__.co_name == name
+    untouched = dict(vars(cls))
+    runner, _, registry = _stage_runner(monkeypatch, 1)
+    assert "forward" in vars(runner) and dict(vars(cls)) == untouched
+    labels = [s.labels for f in registry.collect() for s in f.samples]
+    assert {(x["pp_rank"], x["dp_rank"]) for x in labels} == {("1", "3")}
+    peer = cls.__new__(cls)
+    peer.rank = 1
+    peer.time_pp_stage()
+    assert vars(peer) == {"rank": 1}
 
 
-def test_connector_dispatch_is_a_runner_part(monkeypatch):
-    metrics, clock, registry = stage_metrics(pp_rank=2)
-    connector = SimpleNamespace(start_load_kv=lambda meta: clock.advance(0.25))
+@pytest.mark.parametrize("state_slots, seconds", [(0, 0.25), (2, 0.75)])
+def test_connector_dispatch_is_a_runner_part(monkeypatch, state_slots, seconds):
+    """The plain dispatch, or the one a producer with state transfer slots binds
+    over it, which copies the staged state first."""
+    runner, clock, registry = _stage_runner(monkeypatch, 1, state_slots=state_slots)
+    connector = SimpleNamespace(
+        start_load_kv=lambda meta: clock.advance(0.25),
+        note_state_stages=lambda stages: None,
+    )
     monkeypatch.setattr(runner_module, "get_kvconnector", lambda: connector)
-    runner = SimpleNamespace(pp_stage_metrics=metrics)
-    runner_module.ModelRunner.process_kvconnector_output(runner, object())
-    runner.pp_stage_metrics = None
-    runner_module.ModelRunner.process_kvconnector_output(runner, object())
-    assert values(registry)["connector"] == 0.25
+    builder = SimpleNamespace(relocate_state_slots=lambda stages: clock.advance(0.5))
+    monkeypatch.setattr(runner_module.ModelRunner, "state_builder", builder)
+    runner.process_kvconnector_output(SimpleNamespace(state_stages={3: (0, 1)}))
+    assert values(registry)["connector"] == seconds
+    monkeypatch.setattr(connector, "start_load_kv", mock.Mock(side_effect=OSError))
+    with pytest.raises(OSError):  # timed up to the failure
+        runner.process_kvconnector_output(SimpleNamespace(state_stages={3: (0, 1)}))
+    assert values(registry)["connector"] == 2 * seconds - 0.25
 
 
-def test_out_wait_is_the_wait_for_a_deferred_outputs_ids():
-    metrics, clock, registry = stage_metrics(pp_rank=3)
+def test_out_wait_is_the_wait_for_a_deferred_outputs_ids(monkeypatch):
+    runner, clock, registry = _stage_runner(monkeypatch, 3, ipc=True)
 
     def receive(_queue):
         clock.advance(0.5)
         return np.array([9, 8])
 
-    runner = SimpleNamespace(
-        _pp_pending_out=[([4, 5], None)],
-        pp_stage_metrics=metrics,
-        tokenID_processor=SimpleNamespace(
-            token_ids_cpu=None, recv_async_output=receive
-        ),
+    runner._pp_pending_out = [([4, 5], None)]
+    runner.tokenID_processor = SimpleNamespace(
+        token_ids_cpu=None, recv_async_output=receive
     )
-    out = runner_module.ModelRunner.pp_collect_output(runner)
-    assert out.token_ids == [(9,), (8,)]
+    assert runner.pp_collect_output().token_ids == [(9,), (8,)]
     assert values(registry)["out_wait"] == 0.5
 
 
@@ -593,8 +488,11 @@ def _downstream_loop(monkeypatch, script, *, kv=True, async_last=False):
     iteration, on a fake clock where every operation takes a fixed time; the
     loop parts it charged."""
     registry, clock = CollectorRegistry(), FakeClock()
+    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "1")
+    timed = functools.partial(PPLoopMetrics, clock=clock, registry=registry)
+    monkeypatch.setattr(pp_core_module, "PPLoopMetrics", timed)
     proc = pp_core_module.PPEngineCoreProc.__new__(pp_core_module.PPEngineCoreProc)
-    proc.pp_loop_metrics = PPLoopMetrics(3, clock=clock, registry=registry)
+    proc.pp_rank, proc.dp_rank = 3, 0
     proc.is_last = True
     proc.pp_last_async_out = async_last
     proc.kv_transfer_enabled = kv
@@ -697,3 +595,46 @@ def test_the_ipc_last_stage_reports_after_the_next_launch(monkeypatch):
         # A 0 ms poll that found nothing, then the last report.
         "loop_report": collect_and_send,
     }
+
+
+@pytest.mark.parametrize("timer", [0, 1])
+@pytest.mark.parametrize("pp_rank", [0, 1])
+def test_the_device_timer_times_a_stages_runners_and_a_later_stages_loop(
+    monkeypatch, pp_rank, timer
+):
+    """A real stage's constructor and busy loop, shut down in its first round."""
+
+    def engine_core_init(self, config, input_address, output_address):
+        self.label = "pp"
+        self.scheduler = mock.MagicMock()
+        self.utility_handler, self.utility_queue = mock.MagicMock(), None
+        self.runner_mgr = SimpleNamespace(
+            call_func=lambda name, *args, **kwargs: calls.append(name)
+        )
+        self.kv_transfer_enabled = False
+
+    calls, loops = [], []
+    core = pp_core_module.PPEngineCoreProc
+    monkeypatch.setenv("ATOM_PP_IPC", "0")
+    monkeypatch.setenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", str(timer))
+    monkeypatch.setattr(core.__bases__[0], "__init__", engine_core_init)
+    monkeypatch.setattr(core, "pull_and_process_input_queue", lambda self: True)
+    monkeypatch.setattr(core, "_drain_kv_work_at_exit", lambda self: None)
+    monkeypatch.setattr(pp_core_module, "PPStageTransport", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pp_core_module, "PPLoopMetrics", lambda *a, **k: loops.append((a, k))
+    )
+    config = SimpleNamespace(
+        pipeline_parallel_size=2,
+        tensor_parallel_size=1,
+        kv_transfer_config={},
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_rank=pp_rank,
+            data_parallel_rank=3,
+            pp_meta_addrs=[],
+            pp_token_addr="",
+        ),
+    )
+    core(config, "in", "out").busy_loop()
+    assert calls == ["time_pp_stage"] * timer + ["flush_pp_send"]
+    assert loops == [((1,), {"dp_rank": 3})] * (pp_rank * timer)

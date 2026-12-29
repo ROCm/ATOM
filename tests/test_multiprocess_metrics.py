@@ -23,9 +23,7 @@ def _observe(rank):
     from atom.metrics.pd_transfer import PDSendMetrics, SendTimer
     from atom.metrics.scheduler import SchedulerMetrics
 
-    scheduler = SchedulerMetrics(
-        rank, "prefill", request_context_enabled=True, admission=True
-    )
+    scheduler = SchedulerMetrics(rank, "prefill", request_context_enabled=True)
     for _ in range(5):
         scheduler.queue_time.observe(0.05 * (rank + 1))
     scheduler.record_admission_stop("kv_blocks")

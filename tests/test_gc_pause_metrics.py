@@ -5,7 +5,6 @@
 the flush, installed once in every engine core and ModelRunner worker."""
 
 import gc
-import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -16,8 +15,7 @@ from atom.metrics import gc_pause
 from atom.metrics.gc_pause import GCPauseMetrics
 
 with stubbed_aiter():
-    from atom.model_engine import async_proc
-    from atom.model_engine.engine_core import EngineCore
+    from atom.model_engine import async_proc, engine_core
 
 
 def _pauses(registry, suffix, generation, process="p"):
@@ -132,10 +130,23 @@ def test_install_never_fails_startup(not_installed, monkeypatch, tmp_path):
     assert gc_pause._installed is None
 
 
-def test_every_engine_core_and_worker_installs_it():
-    """Each `run_engine` goes through `_setup_engine_process`."""
-    for setup in (EngineCore._setup_engine_process, async_proc.AsyncIOProc.__init__):
-        assert "install_gc_pause_metrics(" in inspect.getsource(setup)
+def _patch_process_setup(monkeypatch, module):
+    """What an engine core or a worker does to its own process, not to this
+    test's; the labels it installs the metrics under."""
+    installed = []
+    monkeypatch.setattr("atom.utils.enable_orphan_reaping", lambda: None)
+    for helper in ("set_process_title", "tune_gc", "maybe_attach_gc_debug_callback"):
+        monkeypatch.setattr(module, helper, lambda *args: None)
+    monkeypatch.setattr(module, "install_gc_pause_metrics", installed.append)
+    return installed
+
+
+def test_an_engine_core_is_labelled_by_its_process_name(monkeypatch):
+    """`_setup_engine_process`, which every `run_engine` calls."""
+    installed = _patch_process_setup(monkeypatch, engine_core)
+    monkeypatch.setattr(engine_core.EngineCore, "_process_name", "")
+    engine_core.EngineCore._setup_engine_process("EngineCore_PP3")
+    assert installed == ["EngineCore_PP3"]
 
 
 class _QueueReached(Exception):
@@ -153,19 +164,13 @@ class _QueueReached(Exception):
 def test_a_worker_is_labelled_under_its_engine_core(
     monkeypatch, pp, pp_rank, dp, dp_rank, process
 ):
-    installed = []
-
     def queue_reached(*args):
         raise _QueueReached
 
-    # What a worker does to its own process, not to this test's.
-    monkeypatch.setattr("atom.utils.enable_orphan_reaping", lambda: None)
-    for helper in ("set_process_title", "tune_gc", "maybe_attach_gc_debug_callback"):
-        monkeypatch.setattr(async_proc, helper, lambda *args: None)
+    installed = _patch_process_setup(monkeypatch, async_proc)
     monkeypatch.setattr(async_proc, "local_device_index", lambda config, rank: rank)
     monkeypatch.setattr(async_proc, "numa_bind_to_node", lambda gpu, label: None)
     monkeypatch.setattr(async_proc, "cap_worker_threads", lambda config: None)
-    monkeypatch.setattr(async_proc, "install_gc_pause_metrics", installed.append)
     monkeypatch.setattr(
         async_proc, "MessageQueue", SimpleNamespace(create_from_handle=queue_reached)
     )

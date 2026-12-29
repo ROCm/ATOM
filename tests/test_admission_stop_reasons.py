@@ -3,8 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Prefill admission stops and gate seconds (`atom:prefill_admission_*`)."""
 
-import queue
 from collections import deque
+from queue import Queue
 from types import SimpleNamespace
 
 import pytest
@@ -13,18 +13,10 @@ from prometheus_client import CollectorRegistry
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
-from atom.metrics.scheduler import (
-    ADMISSION_STOP_REASONS,
-    SchedulerMetrics,
-    TimeIntegral,
-)
+from atom.metrics.scheduler import ADMISSION_STOP_REASONS, SchedulerMetrics
+from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.prefill_order import ShortFirstOrder
-from atom.model_engine.scheduler import (
-    DecodeScheduler,
-    PrefillScheduler,
-    ScheduledBatchOutput,
-    Scheduler,
-)
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
 
@@ -75,7 +67,7 @@ def _sched(**overrides):
     config.update(overrides)
     sched = Scheduler(MockConfig(**config))
     registry = CollectorRegistry()
-    sched.metrics = SchedulerMetrics(admission=True, registry=registry)
+    sched.metrics = SchedulerMetrics(registry=registry)
     return sched, registry
 
 
@@ -124,44 +116,20 @@ def _run(sched, seqs):
 # -- the instruments -------------------------------------------------------
 
 
-def test_every_reason_is_exported_from_zero_by_the_admitting_owner_only():
+def test_every_reason_is_exported_from_zero():
     registry = CollectorRegistry()
-    SchedulerMetrics(admission=True, registry=registry)
+    SchedulerMetrics(registry=registry)
     for reason in ADMISSION_STOP_REASONS:
         stops = {**LABELS, "reason": reason}
         gate = {**LABELS, "gate": reason}
         get = registry.get_sample_value
         assert get("atom:prefill_admission_stops_total", stops) == 0.0
         assert get("atom:prefill_admission_gate_seconds_total", gate) == 0.0
-    default = CollectorRegistry()
-    SchedulerMetrics(registry=default)
-    names = {family.name for family in default.collect()}
-    assert not any("admission" in name for name in names)
-
-
-@pytest.mark.parametrize(
-    "scheduler_cls, counts",
-    [(Scheduler, True), (PrefillScheduler, False), (DecodeScheduler, False)],
-)
-def test_only_the_base_scheduler_counts_admission(scheduler_cls, counts):
-    """The disaggregated schedulers run their own loops; an engine loop still
-    stops charging their gates."""
-    scheduler = scheduler_cls(MockConfig())
-    assert bool(scheduler.metrics._admission_stops) == counts
-    scheduler.stop_charging_admission_gates()
-
-
-def test_the_interval_between_reports_goes_whole_to_each_earlier_key():
-    integral = TimeIntegral()
-    assert integral.report(("a", "b"), 10.0) == {}  # nothing held before
-    assert integral.report(("a",), 13.0) == {"a": 3.0, "b": 3.0}
-    assert integral.report((), 14.5) == {"a": 1.5}
-    assert integral.report(("b",), 20.0) == {}  # nothing was closed
 
 
 def test_gates_closed_together_each_take_the_interval(clock):
     registry = CollectorRegistry()
-    metrics = SchedulerMetrics(admission=True, registry=registry)
+    metrics = SchedulerMetrics(registry=registry)
     metrics.report_gates(["kv_blocks", "max_num_seqs"])
     clock[0] += 3.0
     metrics.report_gates([])
@@ -173,7 +141,7 @@ def test_a_pass_writes_at_most_once_a_second_and_when_all_gates_open(
 ):
     monkeypatch.setattr("atom.metrics.summed_counters.WRITE_INTERVAL_S", 1.0)
     registry = CollectorRegistry()
-    metrics = SchedulerMetrics(admission=True, registry=registry)
+    metrics = SchedulerMetrics(registry=registry)
     metrics.report_gates(["kv_blocks"])
     clock[0] += 0.25
     metrics.report_gates(["kv_blocks"])  # the first write, at once
@@ -194,21 +162,14 @@ def test_a_pass_writes_at_most_once_a_second_and_when_all_gates_open(
 def test_unchanged_gates_are_settled_only_when_a_write_is_due(clock, monkeypatch):
     monkeypatch.setattr("atom.metrics.summed_counters.WRITE_INTERVAL_S", 1.0)
     registry = CollectorRegistry()
-    metrics = SchedulerMetrics(admission=True, registry=registry)
+    metrics = SchedulerMetrics(registry=registry)
     metrics.report_gates(["kv_blocks"])
     clock[0] += 0.5
     metrics.report_gates(["kv_blocks"])  # the first write
-    settled = []
-    report = metrics._gate_integral.report
-    monkeypatch.setattr(
-        metrics._gate_integral,
-        "report",
-        lambda keys, now: settled.append(now) or report(keys, now),
-    )
     for _ in range(3):
         clock[0] += 0.25
         metrics.report_gates(["kv_blocks"])
-    assert settled == []
+    assert not metrics._admission_sums.unwritten
     metrics.report_gates(["max_num_seqs"])  # other gates: the old one is settled
     clock[0] += 0.25
     metrics.report_gates([])
@@ -238,7 +199,7 @@ def test_a_spent_token_budget_stops_admission(clock):
     sched.schedule()
     assert _stops(registry) == {"token_budget": 1}
     clock[0] += 2.0
-    sched.stop_charging_admission_gates()
+    sched.metrics.report_gates(())
     assert _gates(registry) == {"token_budget": 2.0}
 
 
@@ -251,7 +212,7 @@ def test_seats_stop_admission_and_close_their_gate(clock):
     sched.schedule()
     assert _stops(registry) == {"max_num_seqs": 1}
     clock[0] += 1.0
-    sched.stop_charging_admission_gates()
+    sched.metrics.report_gates(())
     assert _gates(registry) == {"max_num_seqs": 1.0}
 
 
@@ -284,7 +245,7 @@ def test_a_full_state_pool_stops_admission_for_state_slots(clock):
     sched.schedule()
     assert _stops(registry) == {"state_slots": 1}
     clock[0] += 1.0
-    sched.stop_charging_admission_gates()
+    sched.metrics.report_gates(())
     assert _gates(registry) == {"state_slots": 1.0}
 
 
@@ -297,7 +258,7 @@ def test_a_waiter_that_owns_its_state_slots_is_not_short_of_them(clock):
     sched.block_manager.state.has_free = lambda n: False
     sched._report_gates(resumed, ("prefill_delay",))
     clock[0] += 1.0
-    sched.stop_charging_admission_gates()
+    sched.metrics.report_gates(())
     assert _gates(registry) == {"prefill_delay": 1.0}
 
 
@@ -493,10 +454,12 @@ def test_a_scheduler_delay_wins_over_a_budget_the_running_prefills_spent(monkeyp
 @pytest.mark.parametrize(
     "args, reason",
     [
-        ((False, 0, 0, 64), "prefill_delay"),  # the delayer held prefill
-        ((True, 4, 0, 64), "max_num_seqs"),
-        ((True, 0, 64, 64), "token_budget"),
-        ((True, 0, 0, 0), "decode_reserve"),  # no budget beside the decodes
+        ((False, 0, 4, 64, 64), "prefill_delay"),  # the delayer held prefill
+        ((True, 0, 4, 64, 64), "other"),  # the prefill order's heads ran out
+        ((True, 1, 4, 64, 64), "max_num_seqs"),
+        ((True, 1, 0, 64, 64), "token_budget"),
+        ((True, 1, 0, 0, 0), "decode_reserve"),  # no budget beside the decodes
+        ((True, 1, 0, 0, 64), "cost_limit"),
     ],
 )
 def test_a_loop_condition_names_the_exit(args, reason):
@@ -512,8 +475,6 @@ def test_a_binding_cost_balance_is_cost_limit_not_token_budget():
     assert sched._budget_stop(0, 0, 64, False) == "cost_limit"
     # The cost target does not hold back the step's first whole prefill.
     assert sched._budget_stop(0, 0, 64, True) == "token_budget"
-    sched._tick_cost_limit = sched._tick_cost = 1.0
-    assert sched._loop_exit_reason(True, 0, 0, 64) == "cost_limit"
 
 
 # -- set-asides ------------------------------------------------------------
@@ -578,7 +539,7 @@ def test_a_spent_bypass_names_a_prefix_waiters_reason(clock, monkeypatch):
     assert blocked in sched.waiting
     assert _stops(registry) == {"inflight_prefix_wait": 1}
     clock[0] += 1.0
-    sched.stop_charging_admission_gates()
+    sched.metrics.report_gates(())
     assert _gates(registry) == {"inflight_prefix_wait": 1.0, "decode_not_ready": 1.0}
 
 
@@ -595,7 +556,7 @@ def test_a_stop_with_a_waiter_behind_it_wins_over_a_set_aside(clock, monkeypatch
     sched.schedule()
     assert _stops(registry) == {"kv_blocks": 1}  # one stop per pass
     clock[0] += 1.0
-    sched.stop_charging_admission_gates()
+    sched.metrics.report_gates(())
     assert _gates(registry) == {"kv_blocks": 1.0, "inflight_prefix_wait": 1.0}
 
 
@@ -664,8 +625,29 @@ def test_a_spent_bypass_bound_stops_for_the_parked_heads_reason(monkeypatch):
     assert _stops(registry) == {"inflight_prefix_wait": 1}
 
 
-def test_a_held_tick_that_admits_only_receives_is_prefill_delay(monkeypatch):
+def test_a_bypass_bound_spent_on_a_parked_load_stops_as_other(monkeypatch):
+    """The load was admitted already: it set no waiter aside to name."""
     sched, registry = _sched()
+    sched.kv_connector = _Connector()
+    parked = _seq(8)
+    parked.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    monkeypatch.setattr(
+        sched.block_manager, "shared_prefix_pending", lambda seq: seq is parked
+    )
+    monkeypatch.setattr(sched, "_prefix_bypass_limit", lambda: 0)
+    sched.add(parked)
+    sched.add(_seq(8))
+    sched.schedule()
+    assert len(sched.waiting) == 2
+    assert _stops(registry) == {"other": 1}
+
+
+@pytest.mark.parametrize("bypass_limit", [0, 2])
+def test_a_held_tick_that_admits_only_receives_is_prefill_delay(
+    monkeypatch, bypass_limit
+):
+    sched, registry = _sched()
+    monkeypatch.setattr(sched, "_prefix_bypass_limit", lambda: bypass_limit)
     connector = _Connector()
     connector.runs_no_prefill = lambda seq: False
     sched.kv_connector = connector
@@ -738,124 +720,79 @@ def test_a_waiter_kept_behind_a_long_prompt_in_progress_is_other():
 # -- where no pass runs ----------------------------------------------------
 
 
-def test_an_idle_dp_rank_keeps_the_gate_of_a_blocked_request_only(clock):
-    """A DP rank's idle branch runs no pass: a waiter that is still blocked keeps
-    its gate, one that only a drain holds back is charged to none."""
-    sched, registry = _sched(max_num_seqs=1)
-    first = _seq(8)
-    sched.add(first)
-    _run(sched, [first])
-    sched.add(_seq(8))
-    sched.schedule()
-    clock[0] += 1.0
-    sched.stop_charging_admission_gates(unless_waiting=True)
-    clock[0] += 1.0
-    sched.admission_closed = True
-    sched.stop_charging_admission_gates(unless_waiting=True)
-    clock[0] += 300.0
-    sched.stop_charging_admission_gates()
-    assert _gates(registry) == {"max_num_seqs": 2.0}
-
-
-def test_waiting_ended_outside_a_pass_charges_the_idle_span_to_no_gate(clock):
-    from aiter_stub import stubbed_aiter
-
-    with stubbed_aiter():
-        from atom.model_engine.engine_core import EngineCore
-
-    sched, registry = _sched(max_num_batched_tokens=16)
-    sched.add(_seq(16))
-    sched.add(_seq(8))
-    sched.schedule()
-    clock[0] += 1.0
-    engine = SimpleNamespace(
-        scheduler=sched,
-        output_queue=queue.Queue(),
-        _release_request_resources=lambda seqs: None,
-    )
-    assert EngineCore._end_waiting(engine, "aborted") == 1
-    clock[0] += 300.0
-    sched.schedule()
-    assert _gates(registry) == {"token_budget": 1.0}
-
-
-@pytest.mark.parametrize("pp_head", [False, True])
-def test_a_held_engine_charges_its_hold_to_no_gate(clock, monkeypatch, pp_head):
+def _engine_loop(clock, monkeypatch, sched, *, held, pp_head, wait_s=300.0):
+    """Two rounds of a real engine loop over `sched`, which runs no pass: each
+    ends in a wait of `wait_s`."""
     from aiter_stub import stubbed_aiter
 
     with stubbed_aiter():
         from atom.model_engine import engine_core, pp_engine_core
 
-    def hold(seconds):
-        clock[0] += 300.0  # the weights stay parked for minutes
+    def wait(*_):
+        clock[0] += wait_s
 
-    timer = SimpleNamespace(monotonic=lambda: clock[0], sleep=hold)
+    timer = SimpleNamespace(monotonic=lambda: clock[0], sleep=wait)
     monkeypatch.setattr(engine_core, "time", timer)
     monkeypatch.setattr(pp_engine_core, "time", timer)
+    cls = pp_engine_core.PPEngineCoreProc if pp_head else engine_core.EngineCore
+    engine = cls.__new__(cls)
+    rounds = iter([False, False, True])
+    engine.utility_queue, engine._has_pending_utility = Queue(), False
+    engine.utility_handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
+    engine.scheduler = sched
+    engine.runner_mgr = SimpleNamespace(call_func=lambda *a, **k: None)
+    engine.pull_and_process_input_queue = lambda: next(rounds)
+    engine.has_pending_kv_work = lambda: False
+    engine._is_engine_held = lambda: held
+    engine._is_rl_weights_offloaded = engine._is_rl_kv_offloaded = False
+    engine._report_backlog = False
+    engine._in_flight = deque()
+    engine._wait_for_input = wait
+    engine._drain_kv_work_at_exit = lambda: None
+    (engine._head_busy_loop if pp_head else engine.busy_loop)()
+
+
+@pytest.mark.parametrize("pp_head", [False, True])
+def test_a_held_engine_charges_its_hold_to_no_gate(clock, monkeypatch, pp_head):
     sched, registry = _sched(max_num_batched_tokens=16)
     sched.add(_seq(16))
     sched.add(_seq(8))
     sched.schedule()
     clock[0] += 1.0
-    passes = iter([False, True])
-    engine = SimpleNamespace(
-        utility_queue=None,
-        utility_handler=SimpleNamespace(
-            process_queue=lambda *a: None, push_metrics=lambda **k: None
-        ),
-        scheduler=sched,
-        pull_and_process_input_queue=lambda: next(passes),
-        _is_engine_held=lambda: True,
-        _report_backlog=False,
-        _report_held_kv_work=lambda: None,
-        _drain_kv_work_at_exit=lambda: None,
-        runner_mgr=SimpleNamespace(call_func=lambda *a, **k: None),
-    )
-    if pp_head:
-        pp_engine_core.PPEngineCoreProc._head_busy_loop(engine)
-    else:
-        engine_core.EngineCore.busy_loop(engine)
+    _engine_loop(clock, monkeypatch, sched, held=True, pp_head=pp_head)
     sched.schedule()  # the first pass after the hold
     assert _gates(registry) == {"token_budget": 1.0}
 
 
-def test_an_idle_pp_head_charges_a_drain_to_no_gate(clock, monkeypatch):
-    """The last batch in flight is done and a drain holds the waiters back: the
-    head runs no pass, so the gate its last pass closed is charged no longer."""
-    from aiter_stub import stubbed_aiter
-
-    with stubbed_aiter():
-        from atom.model_engine import pp_engine_core
-
-    timer = SimpleNamespace(monotonic=lambda: clock[0])
-    monkeypatch.setattr(pp_engine_core, "time", timer)
+@pytest.mark.parametrize("pp_head", [False, True])
+def test_an_idle_engine_charges_a_drain_to_no_gate(clock, monkeypatch, pp_head):
+    """The engine has run what it had and a drain holds the waiter back: no pass
+    runs, so the gate the last one closed is charged no longer."""
     sched, registry = _sched()
     sched.add(_seq(8))
-    sched.count_pp_inflight_stop()
+    sched.count_skipped_pass("pp_inflight")
     clock[0] += 1.0
     sched.admission_closed = True
-
-    def wait_for_input():
-        clock[0] += 300.0
-
-    passes = iter([False, True])
-    engine = SimpleNamespace(
-        utility_queue=None,
-        utility_handler=SimpleNamespace(
-            process_queue=lambda *a: None, push_metrics=lambda **k: None
-        ),
-        scheduler=sched,
-        pull_and_process_input_queue=lambda: next(passes),
-        _is_engine_held=lambda: False,
-        _in_flight=deque(),
-        has_pending_kv_work=lambda: False,
-        _wait_for_input=wait_for_input,
-        _drain_kv_work_at_exit=lambda: None,
-        runner_mgr=SimpleNamespace(call_func=lambda *a, **k: None),
-    )
-    pp_engine_core.PPEngineCoreProc._head_busy_loop(engine)
-    sched.stop_charging_admission_gates()
+    _engine_loop(clock, monkeypatch, sched, held=False, pp_head=pp_head)
     assert _gates(registry) == {"pp_inflight": 1.0}
+
+
+def test_a_metrics_push_keeps_a_blocked_requests_gate(clock):
+    """An idle DP rank runs no pass; a request that still waits is as blocked as
+    its last pass left it."""
+    sched, registry = _sched()
+    seq = _seq(8)
+    sched.add(seq)
+    sched.count_skipped_pass("pp_inflight")
+    clock[0] += 1.0
+    sched.settle_time_counters()
+    assert sched.metrics.charging_gates
+    clock[0] += 1.0
+    sched.abort_request(seq.id)  # ends it outside a pass
+    sched.settle_time_counters()
+    clock[0] += 300.0
+    sched.metrics.report_gates(())
+    assert _gates(registry) == {"pp_inflight": 2.0}
 
 
 def _full_pp_head(scheduler):
@@ -887,5 +824,5 @@ def test_a_full_pp_pipeline_counts_pp_inflight_only_while_a_request_waits(clock)
     proc._pp_head_step()
     assert _stops(registry) == {"pp_inflight": 2}
     clock[0] += 0.5
-    sched.stop_charging_admission_gates()
+    sched.metrics.report_gates(())
     assert _gates(registry) == {"pp_inflight": 1.0}
