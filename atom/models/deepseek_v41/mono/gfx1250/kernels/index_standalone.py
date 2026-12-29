@@ -538,7 +538,7 @@ def stage_score3(c, isrx, iprod):
     og = sm + O_GRP
     # With IOD enabled a task is a pair of logical chunks. The two CTAs
     # sharing a ticket make the same deterministic swap decision below.
-    paired = c["score"] == 6 and not isrx
+    paired = c["score"] in (6, 7) and not isrx
     teams = CTAS // 2 if paired else CTAS
     if fx.const_expr(paired):
         ticket = hx.lload(sm, I32)
@@ -639,6 +639,17 @@ def score_rows_chunks4(c, r0, r1, rk, gbd, tb, c_lo, c_hi, isrx, iprod):
             page = hx.gload(tb + i64(kr0 // c["irpp"]) * 4, I32)
             flat = page * c["irpp"] + (kr0 % c["irpp"])
             flats = [i64(hx.lane_gather(flat, I32(2 * u) + n_ // 8) + n_ % 8) for u in range(8)]
+        elif fx.const_expr(c["score"] == 7):
+            # Both sides read just their own pre-resolved entry. The
+            # orientation bit restores logical order for selection.
+            rpp = 128 if iprod else 64
+            np = CHUNK // rpp
+            slot = chc * 2 + c["side"]
+            codes = [hx.gload(tb + i64(slot * np + u) * 4, I32) for u in range(np)]
+            chc = slot ^ (codes[0] >> 30)
+            ok = ok & (chc * CHUNK < gbd)
+            pages = [v & 0x3fffffff for v in codes]
+            flats = [i64(pages[(u * 16) // rpp]) * rpp + i64((u * 16) % rpp + n_) for u in range(8)]
         elif fx.const_expr(c["score"] == 6):
             # 128-token KV pages. Resolve both partners before swapping.
             # The odd tail's missing partner is never scored or stored.
@@ -1335,7 +1346,9 @@ def _emit(c, mode, lev, final, tok, j, k, lstride, cur, pbase, pos, bits, ii, se
             c["stx"](c["isel"] + fslot, real)
     else:
         lslot = (i64(tok) * i64(lstride) + i64(j * k + pos)) * 8
-        c["stx"](cur + lslot, fx.Vector.from_elements([(ii >= 0).select(bits, I32(0)), col], I32))
+        # A short survivor list feeds another radix round. A zero
+        # filler would outrank a real negative score in the next merge.
+        c["stx"](cur + lslot, fx.Vector.from_elements([(ii >= 0).select(bits, I32(-0x800000)), col], I32))
 
 
 @ASTRewriter.transform
@@ -1497,13 +1510,13 @@ def handoff_fenced(cnt, t):
         hx.fence_acquire("agent")
     gpu.barrier()
 
-def build(TR, kind, levels, wscale=1.0 / 64.0, sources="", stop=0, prof=False, kshare=True, sub=0, score=5):
+def build(TR, kind, levels, wscale=1.0 / 64.0, sources="", stop=0, prof=False, kshare=True, sub=0, score=5, preproject=False):
     """The indexer launch for a TR-row width (TR <= MAX_TR, a multiple of 16), a layer kind (KINDS) and an
     ``levels``-level selection tree. ``sources``: the kernel sources' digest (part of the JIT key)."""
     assert kind in KINDS and 0 < TR <= MAX_TR and TR % 16 == 0 and 1 <= levels <= IP.NLMAX
     # stop (profiling): 1 after the projection, 2 after the quant, 3 after the scores, 3 + p after select pass p
     keyed = (("TR", TR), ("kind", kind), ("levels", levels), ("wscale", wscale), ("sources", sources), ("stop", stop),
-             ("prof", prof), ("kshare", kshare), ("sub", sub), ("score", score))
+             ("prof", prof), ("kshare", kshare), ("sub", sub), ("score", score), ("preproject", preproject))
     isrx, iprod = kind == "rx", kind == "prod"
     passes = ([(lv, MODE_RX) for lv in range(1 if SEGS >= NCAND * 8 else levels)] if isrx else [(lv, MODE_SEL) for lv in range(levels)]) + (
         [(lv, MODE_BLK) for lv in range(levels)] if iprod else [])
@@ -1539,21 +1552,23 @@ def build(TR, kind, levels, wscale=1.0 / 64.0, sources="", stop=0, prof=False, k
             gi = b * THREADS + t
             if (gi < TR * KSEL) & (ilw // 8 >= KSEL):
                 hx.stx_dev(gmax_addr(c, gi // KSEL, gi % KSEL), I32(0))
-        if fx.const_expr(score == 6 and not isrx):
+        if fx.const_expr(score in (6, 7) and not isrx):
             if (b == 0) & (t < 2):
                 hx.stx_dev(cnt + i64(64) + i64(t) * 4, I32(0))
-        stage_iq(c)
-        stage_iw(c)
+        if fx.const_expr(not preproject):
+            stage_iq(c)
+            stage_iw(c)
         mark(1)
         if fx.const_expr(stop != 1):
             hx.handoff(cnt, t, True)
             mark(2)
-            if fx.const_expr(score == 6 and not isrx):
+            if fx.const_expr(score in (6, 7) and not isrx):
                 if t == 0:
                     side = (hx.xcc_id() >> 2) & 1
                     rank = hx.atomic_add(cnt + i64(64) + i64(side) * 4, 1)
                     hx.lstore(c["sm"], rank * 2 + side)
-            stage_iq4(c)
+            if fx.const_expr(not preproject):
+                stage_iq4(c)
             mark(3)
             if fx.const_expr(stop != 2):
                 hx.handoff(cnt + i64(4), t, True)

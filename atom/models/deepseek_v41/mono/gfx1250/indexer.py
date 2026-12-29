@@ -4,12 +4,13 @@
 ``BatchStep.indexer`` (``Attention._select``) where the single-launch step does not serve the step (DEP4, an FP4 index
 TP4 deployment, ``ATOM_MONO_ENABLE=0``, or a width it does not take).
 
-One persistent launch a selecting layer (``kernels.index_standalone``): the MXFP8 ``wq_b`` projection, the GPT-J RoPE
+One persistent launch per row tile of a selecting layer (``kernels.index_standalone``): the MXFP8 ``wq_b`` projection, the GPT-J RoPE
 of the index query, its MXFP4 quantization (aiter ``q_rope_mxfp4_quant``) and ``weights_proj``, the FP4 scores on the
 OPUS natural index plane (``mqa_logits_mxfp4``'s gfx1250 arithmetic) and the stable top-k / candidate blocks
 (``top_k_per_row_decode(stable=True)``). Each rank runs its own rows (world 1): under TP the ranks' steps are the same
-rows, under DP attention a rank's own. A step past ``MAX_TR`` rows, prefill, or a plane in another layout runs the
-native ``Indexer.project`` / ``score``.
+rows, under DP attention a rank's own. A step past 384 rows, prefill, or a plane in another layout runs the
+native ``Indexer.project`` / ``score``. In the opt-in tiled mode, project once at the original
+width before the persistent score and selection tiles.
 """
 
 import hashlib
@@ -47,14 +48,17 @@ def _sources_digest():
 
 
 class Gfx1250MonoIndexer:
-    """``model``'s V4.1 decode indexer on gfx1250 (``max_rows`` <= ``MAX_TR`` rows a step), at ``max_model_len``."""
+    """``model``'s V4.1 decode indexer on gfx1250 (``max_rows`` <= 384 rows a step), at ``max_model_len``."""
 
-    def __init__(self, model, max_model_len, max_rows=None, precompile=()):
+    def __init__(
+        self, model, max_model_len, max_rows=None, precompile=(), *, preproject=False
+    ):
         from atom.models.deepseek_v41.mono.gfx1250.kernels import index_standalone as K
 
         self.K = K
+        self.preproject = preproject
         self.model = model
-        self.max_rows = min(max_rows or K.MAX_TR, K.MAX_TR)
+        self.max_rows = min(max_rows or K.MAX_TR, 384)
         self.max_rows -= self.max_rows % ROW_STEP
         # a row's widest bound in index rows (a ratio's rows never outnumber the tokens)
         self.ilw = triton.cdiv(int(max_model_len), 128) * 128
@@ -63,6 +67,9 @@ class Gfx1250MonoIndexer:
         if self.score not in (1, 2, 3, 4, 5):
             raise MonoUnsupported("unsupported gfx1250 score implementation")
         self.iod = os.environ.get("ATOM_GFX1250_IX_IOD") == "1" and self.score == 5
+        self.resolve = (
+            self.iod and os.environ.get("ATOM_GFX1250_IX_RESOLVE", "0") == "1"
+        )
         self._homes = {}
         self._bind()
         self._sources = _sources_digest()
@@ -154,12 +161,13 @@ class Gfx1250MonoIndexer:
         self.q4 = torch.empty(T, HEADS, DIM // 2, device=dev, dtype=torch.uint8)
         self.qs4 = torch.empty(T, HEADS, 4, device=dev, dtype=torch.uint8)
         self.iwo = torch.empty(T, HEADS, device=dev, dtype=torch.bfloat16)
-        self.ilog = torch.empty(T + 1, self.ilw, device=dev, dtype=torch.float32)
+        scratch = min(T, K.MAX_TR)
+        self.ilog = torch.empty(scratch + 1, self.ilw, device=dev, dtype=torch.float32)
         self.ibmax = torch.empty(
-            T + 1, 2 * (self.ilw // 8), device=dev, dtype=torch.float32
+            scratch + 1, 2 * (self.ilw // 8), device=dev, dtype=torch.float32
         )  # [block maxima | floor groups]
         self.lvl = torch.empty(
-            K.lvl_bytes(T, self.ilw, self.levels), device=dev, dtype=torch.uint8
+            K.lvl_bytes(scratch, self.ilw, self.levels), device=dev, dtype=torch.uint8
         )
         self.selected = {
             lid: torch.full((T + 1, TOPK), -1, device=dev, dtype=torch.int32)
@@ -192,6 +200,14 @@ class Gfx1250MonoIndexer:
     def width(self, rows):
         return triton.cdiv(rows, ROW_STEP) * ROW_STEP
 
+    def tiles(self, rows):
+        # Keep complete six-token draft groups together. Only the last
+        # tile can be padded. A single tile retains the original width.
+        step = self.K.MAX_TR if rows <= self.K.MAX_TR else 48
+        for start in range(0, rows, step):
+            count = min(rows - start, step)
+            yield start, count, self.width(count)
+
     def _launcher(self, TR, kind):
         key = (TR, kind)
         b = self._builds.get(key)
@@ -211,7 +227,10 @@ class Gfx1250MonoIndexer:
                 prof=prof,
                 kshare=kshare,
                 sub=sub,
-                score=6 if self.iod and kind != "rx" else self.score,
+                preproject=self.preproject,
+                score=(7 if self.resolve else 6)
+                if self.iod and kind != "rx"
+                else self.score,
             )
         return b
 
@@ -220,7 +239,14 @@ class Gfx1250MonoIndexer:
 
         from atom.mono.runtime.compile import compile_only
 
-        widths = sorted({self.width(w) for w in widths if 0 < w <= self.max_rows})
+        widths = sorted(
+            {
+                width
+                for w in widths
+                if 0 < w <= self.max_rows
+                for _, _, width in self.tiles(w)
+            }
+        )
         start = time.monotonic()
         kinds = sorted(set(self.kinds.values()))
         dummy = [0] * len(self.K.ARGS) + [1, 1, self.ilw, 1]
@@ -242,8 +268,11 @@ class Gfx1250MonoIndexer:
         if not 0 < rows <= self.max_rows:
             return False
         if self._frozen:
-            w = self.width(rows)
-            return all((w, k) in self._builds for k in set(self.kinds.values()))
+            return all(
+                (w, k) in self._builds
+                for _, _, w in self.tiles(rows)
+                for k in set(self.kinds.values())
+            )
         return True
 
     # ------------------------------------------------------------------ a step
@@ -395,17 +424,59 @@ class Gfx1250MonoIndexer:
             if entry[1] is None:
                 return False
             homes = p(entry[1])
+            if self.resolve:
+                from .iod_table import resolve
+
+                table = resolve(table, entry[1], irpp)
+        self._join_staging()
+        q4, qs4, head_weights = self.q4, self.qs4, self.iwo
+        if self.preproject:
+            # Match the full-width native reduction tree before splitting
+            # the batch. Near BF16 midpoints a partial reduction can change
+            # the last selected key, even with otherwise identical logits.
+            (q, scales), weights = indexer.project(
+                hidden, qr, qr_scale, cache, step, rope
+            )
+            if self.padded:
+                q4[:live].copy_(q.view(live, HEADS, DIM // 2))
+                qs4[:live].copy_(scales.view(live, HEADS, 4))
+                head_weights[:live].copy_(weights)
+            else:
+                q4, qs4, head_weights = (
+                    q.contiguous(),
+                    scales.contiguous(),
+                    weights.contiguous(),
+                )
         args = (
             p(qr), p(qr_scale), p(hidden), p(wq), p(wqs), p(ww),
             p(positions), p(rope.cos_cache), p(rope.sin_cache),
-            p(self.iq), p(self.iwp), p(self.q4), p(self.qs4), p(self.iwo),
+            p(self.iq), p(self.iwp), p(q4), p(qs4), p(head_weights),
             p(units.values), p(units.scales),
             p(table), p(batch_ids), p(visible),
             p(self.ilog), p(selected), p(cands), p(self.ibmax), p(self.lvl), p(cnt), homes,
             table.stride(0), irpp, self.ilw, live,
         )  # fmt: skip
-        self._join_staging()
-        self._launch(rows, kind, args)
+        for start, count, width in self.tiles(live):
+            tile = list(args)
+            # ilog / ibmax / lvl / iwp are scratch. Inputs and results
+            # keep their step offsets. Batch IDs still index the full table.
+            for arg, stride in (
+                (0, 1280),
+                (1, 40),
+                (2, 5120 * 2),
+                (6, 8),
+                (9, HEADS * DIM * 2),
+                (11, HEADS * DIM // 2),
+                (12, HEADS * 4),
+                (13, HEADS * 2),
+                (17, 4),
+                (18, 4),
+                (20, TOPK * 4),
+                (21, NCAND * 4),
+            ):
+                tile[arg] += start * stride
+            tile[-1] = count
+            self._launch(width, kind, tuple(tile))
         indexer._publish(
             selected[:live], self.cand[lid][:live] if kind == "prod" else None, step
         )
@@ -432,10 +503,17 @@ class Gfx1250MonoIndexer:
 
 
 def standalone_rows(atom_config) -> int:
-    """The widest step the gfx1250 indexer takes (its decode graphs' rows capped at ``MAX_TR``)."""
-    from atom.models.deepseek_v41.mono.gfx1250.kernels.index_standalone import MAX_TR
+    """Decode limit in rows across all tiles."""
+    from .index_dispatch import MAX_ROWS
 
-    return MAX_TR
+    return (
+        MAX_ROWS
+        if any(
+            os.environ.get(k) == "1"
+            for k in ("ATOM_GFX1250_IX_HYBRID", "ATOM_GFX1250_IX_TILED")
+        )
+        else 64
+    )
 
 
 def describe(ix: Gfx1250MonoIndexer) -> SimpleNamespace:

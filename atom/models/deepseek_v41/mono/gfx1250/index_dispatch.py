@@ -8,6 +8,7 @@ the OPUS natural layout and that the single-launch step does not serve (DEP4/8/1
 ranks run the same rows, under DP attention their own, so no step needs another rank."""
 
 import logging
+import os
 
 import torch
 from torch import nn
@@ -18,7 +19,7 @@ from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
 
-MAX_ROWS = 64  # kernels.index_standalone.MAX_TR
+MAX_ROWS = 384  # 64 requests with five drafts plus the decode token
 
 
 def enabled() -> bool:
@@ -71,13 +72,23 @@ class Gfx1250IndexerModel(nn.Module):
         from atom.models.deepseek_v41.mono.indexer_dispatch import graph_widths
 
         self.model = wrapped
-        precompile = [w for w in graph_widths(atom_config) if 0 < w <= MAX_ROWS]
+        hybrid = os.environ.get("ATOM_GFX1250_IX_HYBRID") == "1"
+        tiled = os.environ.get("ATOM_GFX1250_IX_TILED") == "1"
+        self.max_rows = MAX_ROWS if hybrid or tiled else 64
+        precompile = [w for w in graph_widths(atom_config) if 0 < w <= self.max_rows]
         max_len = int(atom_config.max_model_len)
 
         def create():
+            if hybrid:
+                from .hybrid import HybridIndexer
+
+                return HybridIndexer(MAX_ROWS)
+
             from atom.models.deepseek_v41.mono.gfx1250.indexer import Gfx1250MonoIndexer
 
-            return Gfx1250MonoIndexer(raw, max_len, MAX_ROWS, precompile=precompile)
+            return Gfx1250MonoIndexer(
+                raw, max_len, self.max_rows, precompile=precompile, preproject=tiled
+            )
 
         self._ix = LazyRunner(create, "V4.1 gfx1250 indexer")
 
@@ -91,7 +102,7 @@ class Gfx1250IndexerModel(nn.Module):
 
         rows = input_ids.numel()
         if not (
-            step_supported(rows, MAX_ROWS, embeds=inputs_embeds is not None)
+            step_supported(rows, self.max_rows, embeds=inputs_embeds is not None)
             and self._ix.ready(rows)
         ):
             return self._native(input_ids, positions, inputs_embeds)
@@ -118,5 +129,8 @@ def install_indexer(model: nn.Module, atom_config) -> nn.Module:
     if why is not None:
         logger.info("V4.1 gfx1250 indexer off: %s", why)
         return model
-    logger.info("V4.1 gfx1250 indexer installed (decode steps up to %d rows)", MAX_ROWS)
-    return Gfx1250IndexerModel(model, model, atom_config)
+    wrapped = Gfx1250IndexerModel(model, model, atom_config)
+    logger.info(
+        "V4.1 gfx1250 indexer installed (decode steps up to %d rows)", wrapped.max_rows
+    )
+    return wrapped

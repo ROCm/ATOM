@@ -318,6 +318,90 @@ def test_gfx1250_indexer_short_contexts(rows, context, ratio):
     test_gfx1250_indexer_matches_native_and_graph(rows, context, ratio, False, False, 1)
 
 
+@pytest.mark.parametrize("rows", [72, 384])
+def test_tiled_graph_and_tail(rows, monkeypatch):
+    from atom.models.deepseek_v41.mono.gfx1250.indexer import Gfx1250MonoIndexer
+
+    monkeypatch.delenv("ATOM_GFX1250_IX_IOD", raising=False)
+    c = make_case(rows, 16512, 1, candidate=True, qlen=6, pad=False)
+    r = Gfx1250MonoIndexer(c.runner.model, 16640, 384, precompile=[rows])
+    assert r.prepare(rows) and not r.prepare(385)
+    assert r.ilog.shape[0] == 65
+
+    def run():
+        r.begin_step(rows, c.cache, c.step)
+        assert r.run(c.indexer, c.hidden, c.qr, c.qrs, c.cache, c.step, c.rope)
+
+    run()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run()
+    c.hidden.mul_(0.75)
+    c.table[:, :2] = c.table[:, :2].flip(1)
+    g.replay()
+    q = (r.q4[:rows].unsqueeze(1), r.qs4[:rows].unsqueeze(1))
+    _, _, _, (ref, ids) = c.native(q, r.iwo[:rows])
+    assert torch.equal(c.step.selected[20][0], ref)
+    assert torch.equal(c.step.candidates[20], ids)
+    assert r.timeouts() == 0
+
+
+@pytest.mark.parametrize("rpp", [64, 128])
+def test_resolved_table_graph_tail_and_stale_slots(rpp):
+    from atom.models.deepseek_v41.mono.gfx1250.iod_table import resolve
+
+    ids = torch.tensor([[2, 1, 4, 0, 3, -1, 5000, 0]], dtype=torch.int32, device="cuda")
+    votes = torch.tensor([-17, -16, 17, -15, 0], dtype=torch.int32, device="cuda")
+    source = ids[:, :7]
+    resolve(source, votes, rpp)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        table = resolve(source, votes, rpp)
+    for _ in range(2):
+        g.replay()
+        data = table.cpu().view(-1, 2, 128 // rpp)
+        for group in data:
+            flip = int(group[0, 0] >> 30)
+            assert (group >> 30 == flip).all()
+            if flip:
+                group.copy_(group.flip(0))
+        assert (data.flatten() & 0x3FFFFFFF).tolist() == [
+            x if 0 <= x < 5 else 0 for x in source.flatten().tolist()
+        ] + [0]
+        votes.neg_()
+
+
+@pytest.mark.parametrize("rows", [48, 96])
+def test_hybrid_projection_exact(rows):
+    from atom.model_ops.indexer.query import project_query_fp4
+    from atom.models.deepseek_v41.mono.gfx1250.kernels.ix_query import project
+
+    c = make_case(rows, 8192, 2, qlen=6, pad=False)
+    cs = torch.cat((c.rope.cos_cache, c.rope.sin_cache), dim=-1).contiguous()
+    c.rope.cos_sin_cache = cs
+    query = torch.randn((rows, 32, 128), dtype=torch.bfloat16, device="cuda")
+    expected, weights = project_query_fp4(query, c.rope, c.positions, c.hidden[0], c.iw)
+    got, actual = project(query, c.positions, cs, c.hidden, c.iw)
+    for a, b in zip(got, expected):
+        assert torch.equal(a, b)
+    assert torch.equal(weights, actual)
+
+
+def test_negative_score_merge_padding():
+    # Every weight is negative. Padded keys must never beat valid
+    # negative scores when merging the survivor lists.
+    c = make_case(6, 307200, 2, qlen=6, pad=False, max_len=1048576)
+    c.hidden.fill_(1.0)
+    c.iw.fill_(-0.001)
+    r = c.runner
+    r.begin_step(6, c.cache, c.step)
+    assert r.run(c.indexer, c.hidden, c.qr, c.qrs, c.cache, c.step, c.rope)
+    q = (r.q4[:6].unsqueeze(1), r.qs4[:6].unsqueeze(1))
+    _, _, _, (reference, _) = c.native(q, r.iwo[:6])
+    assert (reference >= 0).all()
+    assert torch.equal(c.step.selected[2][0], reference)
+
+
 def test_gfx1250_indexer_declines_wide_steps():
     case = make_case(8, 8192, 1)
     assert not case.runner.prepare(65)
