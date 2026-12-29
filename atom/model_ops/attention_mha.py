@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import inspect
+from dataclasses import replace
 from functools import cache
 from typing import TYPE_CHECKING
 
@@ -1727,6 +1728,40 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         return super().forward_impl(
             q, k, v, position=position, q_scale=q_scale, qkv=qkv, **kwargs
         )
+
+    def forward_rows(self, q, k, v, position, qkv, q_scale, rows, mxfp8_out):
+        """`forward_impl` of a prefill whose output only ``rows`` read
+        (`last_rows.LogitRows`; None: nobody): the cache writes of every row, then a
+        decode step's block selection and attention for those rows. O_proj's MXFP8
+        input ``(codes, scales)`` with ``mxfp8_out``, else the BF16 output, a row of
+        ``rows`` each. ``q_scale`` comes with an MXFP8 ``qkv`` only."""
+        fwd_ctx = get_forward_context()
+        self._fused_x_scale = q_scale
+        q, k, v, *caches = self.rope_cache(
+            q.view(-1, self.num_heads, self.head_dim),
+            k.view(-1, self.num_kv_heads, self.head_dim),
+            v.view(-1, self.num_kv_heads, self.head_dim),
+            qkv,
+            position,
+            fwd_ctx,
+        )
+        index_q = self._index_q
+        self._index_q = self._index_q_cache_key_info = None
+        if rows is None:
+            return None
+        q = q.index_select(0, rows.index)
+        index_q = index_q.index_select(0, rows.index)
+        self._stash_index_q(index_q, q.shape[0], index_q.dtype, q.device)
+        args = (q, k, v, *caches, replace(fwd_ctx, attn_metadata=rows.metadata))
+        width = self.num_heads * self.head_dim
+        if not mxfp8_out:
+            return self._sparse_decode(*args).view(-1, width)
+        codes = q.new_empty((q.shape[0], width), dtype=aiter.dtypes.fp8)
+        scales = q.new_empty((q.shape[0], width // 32), dtype=torch.float8_e8m0fnu)
+        self._sparse_decode(
+            *args, quantized_output=codes.view(q.shape), output_scale=scales
+        )
+        return codes, scales
 
     def _aq1_decode(self, num_tokens):
         """(decode metadata, max_seq_len, local) when this step's QKV chain and
