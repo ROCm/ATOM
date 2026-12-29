@@ -3,9 +3,14 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 import resource
+import runpy
+import sys
+from types import ModuleType
 
 import pytest
 
+import atom.process_env
+import atom.utils
 from atom.utils import raise_memlock_limit
 
 
@@ -46,3 +51,30 @@ def test_a_refused_raise_only_warns(monkeypatch, caplog):
     raise_memlock_limit()
 
     assert "Failed to raise RLIMIT_MEMLOCK" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "atomesh, server",
+    [
+        ("0", "atom.entrypoints.openai.api_server"),
+        ("1", "atom.entrypoints.atomesh.server"),
+    ],
+)
+def test_the_entry_point_raises_the_limit_before_the_server(
+    monkeypatch, atomesh, server
+):
+    """The engine processes inherit it only if it is raised before they spawn."""
+    calls = []
+    stub = ModuleType(server)
+    stub.main = lambda: calls.append("main")
+    monkeypatch.setitem(sys.modules, server, stub)
+    monkeypatch.setenv("USE_ATOMESH_ENTRYPOINTS", atomesh)
+    monkeypatch.setattr(atom.process_env, "setup_api_server_metrics", lambda: None)
+    monkeypatch.setattr(atom.utils, "set_ulimit", lambda: None)
+    monkeypatch.setattr(
+        atom.utils, "raise_memlock_limit", lambda: calls.append("raise")
+    )
+
+    runpy.run_module("atom.entrypoints.openai_server", run_name="__main__")
+
+    assert calls == ["raise", "main"]
