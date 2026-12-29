@@ -1636,6 +1636,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # read that instead of quantizing the bf16 row in a launch of their own (aiter
     # `moe_quantized_input`; steps past 8192 rows). The same bytes. Opt-in for A/B.
     "ATOM_MINIMAX_M3_NORM_FP4_ROWS": lambda: _flag_env("ATOM_MINIMAX_M3_NORM_FP4_ROWS"),
+    # MiniMax-M3 at TP 1 with one rank a MoE on gfx1250, with ATOM_MINIMAX_M3_FLY_NORM
+    # and ATOM_MINIMAX_M3_MOE_GLUE_FUSION: the routed MoE's gather-reduce (+ routed scale
+    # + shared add) runs in the next layer's input-norm launch
+    # (mono/gfx1250/kernels/gather_norm.py). The same bytes. Opt-in for A/B.
+    "ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM": lambda: _flag_env(
+        "ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM"
+    ),
     # MiniMax-M3 at TP 1 on gfx1250, with ATOM_M3_TP1_NORM_MXFP8, the fused router
     # (ATOM_MINIMAX_M3_MOE_FRONT_FUSION), ATOM_MINIMAX_M3_MOE_ROUTED_FIRST, the glue
     # epilogue and the dual stream: a MoE layer's post-attention residual add +
