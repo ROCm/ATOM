@@ -103,10 +103,13 @@ class SlotOrderPolicy(PlacementPolicy):
         self.inner = inner
         self.places_all_layers = inner.places_all_layers
         self.gated = inner.gated
-        # Layer -> (the row a plan of ours last gave it, the policy's own row
-        # it is a permutation of). A live row equal to the first is ours (a
+        # Layer -> (the row a committed plan of ours gave it, the policy's own
+        # row it is a permutation of). A live row equal to the first is ours (a
         # reset or restored placement is not).
         self._ordered: dict[int, tuple[list[int], list[int]]] = {}
+        # The same for the last plan, until its layers commit
+        # (`before_layers_commit`); a discarded plan's never do.
+        self._pending: dict[int, tuple[list[int], list[int]]] = {}
 
     # The rest of the policy interface is the inner policy's.
     def check_deployment(self, **kwargs) -> None:
@@ -119,6 +122,9 @@ class SlotOrderPolicy(PlacementPolicy):
         self.inner.stop(monitor)
 
     def before_layers_commit(self, layer_ids: list[int]) -> None:
+        for layer in layer_ids:
+            if layer in self._pending:
+                self._ordered[layer] = self._pending.pop(layer)
         self.inner.before_layers_commit(layer_ids)
 
     @staticmethod
@@ -135,6 +141,8 @@ class SlotOrderPolicy(PlacementPolicy):
 
     def plan(self, monitor: Any, ctx: PlanContext) -> PlacementPlan | None:
         live = ctx.live
+        # A plan before this one either committed or was discarded.
+        self._pending.clear()
         if not self.orders(monitor, int(live.ep_size)):
             return self.inner.plan(monitor, ctx)
         live_p2l = live.physical_to_logical_map
@@ -170,13 +178,13 @@ class SlotOrderPolicy(PlacementPolicy):
                 # stays in layer_ids if the policy listed it (an empty list
                 # stops rebalancing). The live row stays ours; the policy's own
                 # row is this plan's, which `_policy_row` hands it next time.
-                self._ordered[layer] = (old, new)
+                self._pending[layer] = (old, new)
                 new_rows[layer] = old
                 kept.append(layer)
                 continue
             order = remote_first_order(new, load[layer], count[layer], per_gpu)
             row = [new[slot] for slot in order]
-            self._ordered[layer] = (row, new)
+            self._pending[layer] = (row, new)
             new_rows[layer] = row
             orders[layer] = order
             if row != old:

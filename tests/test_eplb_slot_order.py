@@ -81,9 +81,12 @@ def _ctx(live):
     )
 
 
-def _commit(live, plan):
+def _commit(live, plan, policy=None):
     """The live placement after ``plan`` commits (``ExpertLocationMetadata``
-    as `EPLBManager._new_metadata` builds it); checks the maps agree."""
+    as `EPLBManager._new_metadata` builds it); checks the maps agree.
+    ``policy`` is told first, as `EPLBManager` does (`before_layers_commit`)."""
+    if policy is not None:
+        policy.before_layers_commit(plan.layer_ids)
     new = _live(
         plan.physical_to_logical,
         plan.logical_to_physical,
@@ -215,7 +218,7 @@ def test_same_experts_a_gpu_keep_their_live_order():
     live, load = _trivial(LOGICAL + 2 * GPUS), _load_of()
     wrapped = eplb.make_placement_policy("biased", "remote_first")
     monitor = _Monitor(load)
-    live = _commit(live, wrapped.plan(monitor, _ctx(live)))
+    live = _commit(live, wrapped.plan(monitor, _ctx(live)), wrapped)
     hot = torch.topk(load, 2, dim=1).indices
     other = _load_of(3).clamp(max=int(load.gather(1, hot).min()) - 1)
     other.scatter_(1, hot, load.gather(1, hot))
@@ -247,7 +250,7 @@ def test_biased_keeps_its_placement_as_without_a_slot_order(redundant, first, th
         for load in (first, then):
             monitor.load = torch.tensor([load])
             plan = policy.plan(monitor, _ctx(live))
-            live = _commit(live, plan)
+            live = _commit(live, plan, policy)
             rows.append(live.physical_to_logical_map[0].tolist())
         return rows
 
@@ -322,7 +325,33 @@ def test_a_kept_layer_hands_biased_the_policys_latest_row():
         for load in loads:
             monitor.load = torch.tensor([load])
             plan = policy.plan(monitor, _ctx(live))
-            live = _commit(live, plan)
+            live = _commit(live, plan, policy)
+            out.append(
+                (
+                    plan.replica_count[0].tolist(),
+                    _per_gpu(live.physical_to_logical_map[0].tolist(), 2),
+                )
+            )
+        return out
+
+    assert plans("remote_first") == plans("none")
+
+
+def test_a_discarded_plan_leaves_biased_the_committed_row():
+    # The second plan is cancelled before any layer commits: the third must
+    # see the policy's own row of the first, as the unwrapped policy does.
+    loads = ([100, 900, 900, 500], [900, 1, 900, 100], [20, 500, 20, 1])
+
+    def plans(slot_order_name):
+        live = _trivial(6, layers=1, logical=4, gpus=2)
+        policy = eplb.make_placement_policy("biased", slot_order_name)
+        monitor, out = _Monitor(torch.tensor([loads[0]])), []
+        for i, load in enumerate(loads):
+            monitor.load = torch.tensor([load])
+            plan = policy.plan(monitor, _ctx(live))
+            if i == 1:
+                continue  # discarded
+            live = _commit(live, plan, policy)
             out.append(
                 (
                     plan.replica_count[0].tolist(),
