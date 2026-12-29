@@ -67,7 +67,9 @@ def _decode(monkeypatch, mc, *, dcp=1, runtime=REPLAY_RUNTIME, num_blocks=128):
         pool_entries={"state": 8},
         state_checkpoint_interval_tokens=BLOCK * dcp,
         tensor_parallel_size=1,
-        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
+        ),
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer"},
     )
     connector = mc.MooncakeConnectorScheduler(config)

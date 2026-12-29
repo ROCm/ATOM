@@ -527,6 +527,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._chunked_ready: set[ReqId] = set()
         self._pending_chunked_admissions: dict[ReqId, TransferId] = {}
         self.host_ip = get_ip()
+        self._server_id = config.parallel_config.server_instance_id
 
         # Pending requests: req_id -> (Sequence, block ids, state slot).
         # Recv and chunked save entries hold the full block table; build_connector_meta
@@ -938,6 +939,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
+        if self.is_producer:
+            answer = seq.kv_transfer_params_output
+            answer["transfer_id"] = self._answered_transfer_id(answer["transfer_id"])
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
             seq.id,
@@ -948,6 +952,13 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             transfer_id = self.request_id_to_transfer_id.pop(seq.id, None)
             if transfer_id is not None:
                 self.transfer_id_to_request_id.pop(transfer_id, None)
+
+    def _answered_transfer_id(self, transfer_id: TransferId) -> str:
+        """The id a non-chunked answer names its source by: ``transfer_id`` and
+        this server's random id, which tells it from the same id of the prefill
+        that runs here after a restart (`MooncakeConnector._own_transfer_id`).
+        Decode sends it back unchanged."""
+        return f"{transfer_id}@{self._server_id}"
 
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
@@ -1389,6 +1400,7 @@ class MooncakeConnector(KVConnectorBase):
         self.dp_size = get_dp_group().world_size
         self.pp_rank = config.parallel_config.pipeline_parallel_rank
         self.pp_size = config.pipeline_parallel_size
+        self._server_id = config.parallel_config.server_instance_id
         self.num_hidden_layers = config.hf_config.num_hidden_layers
         self.block_size = config.kv_cache_block_size
         # The consumer ships its DCP topology in the write_request; the
@@ -3061,7 +3073,7 @@ class MooncakeConnector(KVConnectorBase):
                             self._dispatch_ready_chunked_requests()
                         else:
                             self._send_executor.submit(
-                                self._execute_transfer, request_data
+                                self._serve_write_request, request_data
                             )
 
                     elif msg_type == MSG_LANDING_CREDIT:
@@ -3078,9 +3090,11 @@ class MooncakeConnector(KVConnectorBase):
 
                     elif msg_type == MSG_RELEASE:
                         data = msgpack.loads(parts[2])
-                        self._record_release(
-                            data["transfer_id"], data.get("consumer_tp_size", 1)
-                        )
+                        transfer_id = self._own_transfer_id(data["transfer_id"])
+                        if transfer_id is not None:
+                            self._record_release(
+                                transfer_id, data.get("consumer_tp_size", 1)
+                            )
 
                     else:
                         logger.error("Unknown message type: %s", msg_type)
@@ -3146,6 +3160,34 @@ class MooncakeConnector(KVConnectorBase):
     # -----------------------------------------------------------------
     # Producer: execute RDMA write
     # -----------------------------------------------------------------
+
+    def _own_transfer_id(self, answered_id: Any) -> TransferId | None:
+        """The transfer id in that of a non-chunked answer
+        (`MooncakeConnectorScheduler._answered_transfer_id`); None if this prefill
+        did not give it. Request ids start over with the prefill, and a decode can
+        outlive it: the id alone would name another request's KV."""
+        transfer_id, _, server_id = str(answered_id).rpartition("@")
+        if server_id == self._server_id:
+            return int(transfer_id) if transfer_id.isdecimal() else transfer_id
+        logger.error(
+            "[PRODUCER] transfer_id=%s was not answered by this prefill (%s) but "
+            "by one before it; its KV is gone",
+            answered_id,
+            self._server_id,
+        )
+        return None
+
+    def _serve_write_request(self, request_data: dict) -> None:
+        """Serve a non-chunked write request, or fail it if this prefill did not
+        answer it."""
+        transfer_id = self._own_transfer_id(request_data.get("transfer_id"))
+        if transfer_id is None:
+            self._notify_transfer_result(
+                request_data, success=False, started_writes=False
+            )
+            return
+        request_data["transfer_id"] = transfer_id
+        self._execute_transfer(request_data)
 
     def _execute_transfer(self, request_data: dict) -> None:
         """Compute offsets and perform RDMA write for a single request."""

@@ -337,7 +337,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_MORIIO_HANDSHAKE_TIMEOUT_S", "300")
     ),
     # MoRIIO P/D write mode: a prefill starts no push this long after the
-    # decode asked for it.
+    # decode asked for it. In both modes also part of how long a source no
+    # decode took is kept (ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S).
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
@@ -1128,7 +1129,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Lossless speculative sampling: the DSpark draft samples its block from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
-    # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
+    # ATOM_ENABLE_RELAXED_MTP is refused. Muse Spark then also admits each
+    # request's own sampling, and its draft refuses to start where it cannot
+    # arm. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
