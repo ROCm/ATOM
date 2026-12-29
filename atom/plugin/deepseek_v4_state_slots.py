@@ -19,8 +19,6 @@ def reset_state_slots(attns, slots) -> None:
     ``ring_slots`` rows `WindowParams.index` gives, the same rows of the NoPE
     and the RoPE plane. Compressor state has the slot as its first axis.
     """
-    if not slots:
-        return
     slots = np.array(sorted(slots), dtype=np.int64)
     # Every layer of one compress ratio has the same window, so its rows are
     # listed and uploaded once.

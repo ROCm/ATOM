@@ -252,3 +252,12 @@ def test_an_unbound_model_is_left_alone(bridge):
     model = SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(attn=attn)]))
     bridge.reset_deepseek_v4_state_slots(model, {0})
     assert not attn.compressor.score_state.any()
+
+
+@pytest.mark.parametrize("slots", [None, set()])
+@pytest.mark.parametrize("host", ["sglang", "vllm"])
+def test_no_slot_to_reset_returns_first(bridges, host, slots, monkeypatch):
+    """SGLang's model wrappers ask on every forward, mostly with nothing to reset."""
+    bridge = getattr(bridges, host)
+    monkeypatch.setattr(bridge, "reset_state_slots", pytest.fail)
+    bridge.reset_deepseek_v4_state_slots(SimpleNamespace(), slots)

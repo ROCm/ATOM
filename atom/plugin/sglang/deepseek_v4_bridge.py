@@ -2687,4 +2687,6 @@ def maybe_get_proxy_pool_from_sglang_backend():
 
 def reset_deepseek_v4_state_slots(model, slots) -> None:
     """Clear SWA and compressor state for newly assigned fresh-prefill slots."""
+    if not slots:
+        return
     reset_state_slots((b.attn for b in _iter_deepseek_v4_cache_blocks(model)), slots)

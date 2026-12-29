@@ -1384,6 +1384,8 @@ def reset_deepseek_v4_state_slots(model, slots) -> None:
     chunks while still guaranteeing a brand-new request (or a slot left dirty by
     a finished request or a profiling forward) starts from clean state.
     """
+    if not slots:
+        return
     layers = getattr(getattr(model, "model", None), "layers", ())
     attns = [block.attn for block in layers]
     # Modules of another model (the MTP draft) bound into these same slots.
