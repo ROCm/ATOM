@@ -487,9 +487,16 @@ def test_captured_attend_publishes_once_and_reads_fixed_lists(monkeypatch, fill)
 
     step = SimpleNamespace(decode=False, attention_inputs=(False, None, "kv", None))
     result = attend(
-        owner, Query(), cache, step, None, rope="rope", fused=True,
-        out="out", out_scale=SimpleNamespace(view=lambda dtype: "scale"),
-    )  # fmt: skip
+        owner,
+        Query(),
+        cache,
+        step,
+        None,
+        rope="rope",
+        fused=True,
+        out="out",
+        out_scale=SimpleNamespace(view=lambda dtype: "scale"),
+    )
     assert result is None and not fell_back
     assert len(live) == (1 if fill else 0)
     ((args, kwargs),) = kernels

@@ -462,6 +462,7 @@ def test_gfx950_preserves_requested_cache_and_attention(
 @pytest.mark.parametrize("capture_empty", [False, True])
 @torch.inference_mode()
 @pytest.mark.parametrize("side_stream", [False, True])
+@pytest.mark.parametrize("mla_capture", [False, True], ids=["mla-eager", "mla-graph"])
 def test_native_token_graph_replays_different_request_counts(
     cache_dtype,
     backend,
@@ -469,9 +470,13 @@ def test_native_token_graph_replays_different_request_counts(
     capture_empty,
     side_stream,
     fused,
+    mla_capture,
     monkeypatch,
     single_rank,
 ):
+    """`mla_capture` records the MLA too, as a TP recording does: it reads the
+    graph's fixed CSR lists, over request metadata padded to one layout, and
+    must match the eager MLA of the same step."""
     from types import MethodType
 
     from atom.models.deepseek_v41.attention import Attention, _live_step
@@ -480,6 +485,8 @@ def test_native_token_graph_replays_different_request_counts(
 
     fused_a8w4 = backend == "asm"
     a8w4 = backend in ("opus", "asm")
+    if mla_capture and (capture_empty or not (fused and backend in ("fp8", "opus"))):
+        pytest.skip("the MLA is captured only with the fused window producer")
     torch.manual_seed(2989)
     width, ring = 256, 128
     heads = 64 if fused_a8w4 else 16
@@ -533,23 +540,27 @@ def test_native_token_graph_replays_different_request_counts(
         batch_ids.copy_(torch.arange(requests, device="cuda").repeat_interleave(length))
         cu.copy_(torch.tensor([0, length, width], device="cuda"))
         slots.copy_(torch.tensor([2, 0 if requests == 2 else -1], device="cuda"))
+        # A captured MLA fixes the staging layout: the builder pads every step
+        # of a bucket to the same request rows.
+        rows = 2 if mla_capture else requests
         step = BatchStep(
             tuple(
                 RequestSpan(b, ring, b * length, length, 2 if b == 0 else 0)
                 for b in range(requests)
             ),
             positions,
-            cu[: requests + 1],
-            slots[:requests],
+            cu[: rows + 1],
+            slots[:rows],
             batch_ids,
-            tables[:requests],
+            tables[:rows],
             scheduled_tokens=width,
             max_q_len=length,
             is_prefill=True,
-            swa_replay_start=floor[:requests],
-            swa_cached_until=floor[:requests],
+            swa_replay_start=floor[:rows],
+            swa_cached_until=floor[:rows],
             prefill_window_fusion=fuse,
         )
+        step.prefill_mla_graph = mla_capture
         cache._reserve_prefill_window(step)
         step.begin_forward()
         ctx.attn_metadata = SimpleNamespace(cache=cache, step=step, queries=None)
@@ -615,6 +626,17 @@ def test_native_token_graph_replays_different_request_counts(
     if fused_a8w4:
         for name in FUSED_ATTENTION_METHODS:
             setattr(owner, name, MethodType(getattr(Attention, name), owner))
+    if mla_capture:
+        # What a TP recording binds: the preparation captured in the graph, and
+        # the MLA reading its graph-owned Q and fixed CSR lists.
+        for name in ("_prefill_indices_live", "_stage_attention_inputs"):
+            setattr(owner, name, MethodType(getattr(Attention, name), owner))
+        owner._prepare_attention = owner._prepare_bounded_attention = MethodType(
+            Attention._prepare_bounded_attention, owner
+        )
+        owner._attend = owner._attend_captured = MethodType(
+            Attention._attend_captured, owner
+        )
 
     preparation_calls = []
     prepare_name = "norm_rope_quant_window" if norm_a8w4 else "rope_quant_window"
@@ -660,7 +682,9 @@ def test_native_token_graph_replays_different_request_counts(
         ctx.main_stream = torch.cuda.current_stream()
         live_preparation = cache_dtype == "fp8" or (cache_dtype == "fp4" and a8w4)
         expected_capture = (
-            [] if capture_empty and live_preparation else [not live_preparation]
+            [True]
+            if mla_capture
+            else ([] if capture_empty and live_preparation else [not live_preparation])
         )
         assert preparation_calls == expected_capture
         for requests in (2, 1, 2):
@@ -668,7 +692,9 @@ def test_native_token_graph_replays_different_request_counts(
             prepare(requests)
             preparation_calls.clear()
             got = graph.replay((fresh_q, fresh_kv)).clone()
-            assert preparation_calls == ([False] if live_preparation else [])
+            assert preparation_calls == (
+                [] if mla_capture else ([False] if live_preparation else [])
+            )
             if fused_a8w4:
                 assert got.shape == (width, owner.groups, 8 * owner.head_dim)
             committed = tuple(plane.clone() for plane in ring_planes())
