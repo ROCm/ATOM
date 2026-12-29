@@ -132,10 +132,10 @@ class LLMEngine:
             config, self.tokenizer, config.kv_cache_block_size
         )
         if config.kv_transfer_config:
-            # `lmcache.mp.owned_server`: up before the workers, stopped after them.
-            from atom.kv_transfer.offload.mp.owned_server import start_owned_server
+            # The offload connector's own processes: up before the workers.
+            from atom.kv_transfer.offload import start_owned_processes
 
-            self.owned_lmcache_server = start_owned_server(config.kv_transfer_config)
+            self.owned_processes = start_owned_processes(config.kv_transfer_config)
         if config.enable_rapidserve:
             self.core_mgr = DisaggCoreManager(config)
         else:
@@ -182,11 +182,10 @@ class LLMEngine:
         try:
             if hasattr(self, "core_mgr"):
                 self.core_mgr.close()
-        finally:  # even if the workers' shutdown failed
-            server = getattr(self, "owned_lmcache_server", None)
-            if server is not None:
-                self.owned_lmcache_server = None
-                server.stop()
+        finally:  # after the workers, even if their shutdown failed
+            owned, self.owned_processes = getattr(self, "owned_processes", []), []
+            for proc in reversed(owned):
+                proc.stop()
 
     def prepare_structured_request(self, params, kv_transfer=None, multimodal=False):
         if not is_structured(params):

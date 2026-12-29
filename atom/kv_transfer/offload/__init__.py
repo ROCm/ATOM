@@ -153,3 +153,12 @@ def register_backends(factory) -> None:
         # No state tier, so no `keeps_draft_window_state`: a draft window kept
         # as per-request state (`draft_window_refusal`) is refused with it.
     )
+
+
+def start_owned_processes(kv_transfer_config) -> list:
+    """The processes the configured offload connector owns, each with `stop()`:
+    the engine starts them before its workers and stops them after."""
+    from atom.kv_transfer.offload.mp.owned_server import start_owned_server
+
+    server = start_owned_server(kv_transfer_config)
+    return [] if server is None else [server]

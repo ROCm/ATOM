@@ -289,6 +289,8 @@ def test_starts_listens_on_both_ports_and_stops(fake_bin, tmp_path, multi):
         ([*L1, "--http-port", "5555"], {"lmcache.mp.port": 5555}, "--http-port"),
         (L1, {"lmcache.mp.host": "tcp://10.0.0.1"}, "loopback"),
         (L1, {"lmcache.mp.server_urls": "tcp://127.0.0.1:1"}, "server_urls"),
+        (L1, {"lmcache.mp.port": 0}, r"must be in \[1, 65535\]"),
+        (L1, {"lmcache.mp.port": 70000}, r"must be in \[1, 65535\]"),
         (L1, {"lmcache.mp.owned_server_timeout": float("nan")}, "finite"),
         (L1, {"lmcache.mp.owned_server_timeout": float("inf")}, "finite"),
         (L1, {"lmcache.mp.owned_server_timeout": 0}, "finite"),
@@ -410,6 +412,41 @@ def test_a_failed_prctl_fails_the_start(fake_bin, monkeypatch):
     port, http_port = _free_port(), _free_port()
     with pytest.raises(RuntimeError, match="exited with rc 1"):
         start_owned_server(_cfg(fake_bin, port, http_port=http_port))
+    _ports_free(port, http_port)
+
+
+def test_the_shim_quits_when_the_engine_is_already_gone():
+    """The engine died between the fork and prctl: the shim exits rather than
+    exec a server no death signal ties to an engine."""
+
+    def run(parent):
+        argv = [sys.executable, "-I", "-c", mod._DIE_WITH_PARENT, str(parent)]
+        return subprocess.call([*argv, sys.executable, "-c", "pass"])
+
+    assert run(os.getpid()) == 0  # its parent: the server is exec'd
+    assert run(os.getpid() + 1) == 1  # any other: it quits
+
+
+def test_the_lmcache_on_path_is_one_argument(fake_bin, tmp_path, monkeypatch):
+    """Found on PATH, the executable's path is kept whole, spaces and all;
+    only the `owned_server_bin` override is a command to split."""
+    bindir = tmp_path / "my env"
+    bindir.mkdir()
+    (bindir / "lmcache").write_text(f'#!/bin/sh\nexec {fake_bin} "$@"\n')
+    (bindir / "lmcache").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    cfg = _cfg(fake_bin, _free_port())
+    del cfg["kv_connector_extra_config"]["lmcache.mp.owned_server_bin"]
+    start_owned_server(cfg).stop()
+
+
+def test_no_lmcache_executable_is_refused(fake_bin, monkeypatch):
+    monkeypatch.setattr(mod.shutil, "which", lambda name: None)
+    port, http_port = _free_port(), _free_port()
+    cfg = _cfg(fake_bin, port, http_port=http_port)
+    del cfg["kv_connector_extra_config"]["lmcache.mp.owned_server_bin"]
+    with pytest.raises(FileNotFoundError, match="no `lmcache` executable"):
+        start_owned_server(cfg)
     _ports_free(port, http_port)
 
 
@@ -571,7 +608,7 @@ def test_the_engine_starts_its_server_before_its_workers(monkeypatch, offload):
     events, engine = _engine_start(monkeypatch, _cfg("x", 5555) if offload else {})
     want = ["server start", "core manager", "server stop"]
     assert events == (want if offload else want[1:2])
-    assert getattr(engine, "owned_lmcache_server", None) is None
+    assert getattr(engine, "owned_processes", []) == []
 
 
 def test_close_stops_the_server_after_the_workers_even_when_they_fail():
@@ -589,13 +626,14 @@ def test_close_stops_the_server_after_the_workers_even_when_they_fail():
     engine = LLMEngine.__new__(LLMEngine)
     engine._weight_session = False
     engine.core_mgr = Workers()
-    engine.owned_lmcache_server = SimpleNamespace(
-        stop=lambda: events.append("server stop")
-    )
+    engine.owned_processes = [
+        SimpleNamespace(stop=lambda name=name: events.append(f"{name} stop"))
+        for name in ("first", "second")
+    ]
     with pytest.raises(RuntimeError, match="workers"):
         engine.close()
-    assert events == ["workers close", "server stop"]
-    assert engine.owned_lmcache_server is None
+    assert events == ["workers close", "second stop", "first stop"]
+    assert engine.owned_processes == []
 
 
 def test_stop_kills_a_server_that_ignores_sigterm(fake_bin, monkeypatch):

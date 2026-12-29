@@ -107,15 +107,11 @@ def _server_args(value: Any) -> list[str]:
 
 def _endpoint(extra: Mapping[str, Any]) -> tuple[str, int]:
     if extra.get("lmcache.mp.server_urls") is not None:
-        raise ValueError(
-            f"{OWNED_SERVER_KEY} takes lmcache.mp.host/port, not server_urls"
-        )
+        raise ValueError(f"{OWNED_SERVER_KEY}: set lmcache.mp.host, not server_urls")
     host = str(extra.get("lmcache.mp.host", "tcp://localhost")).strip()
     host = urlsplit(host if "://" in host else f"tcp://{host}").hostname or ""
     if host not in _LOOPBACK:
-        raise ValueError(
-            f"{OWNED_SERVER_KEY}: lmcache.mp.host {host!r} is not loopback"
-        )
+        raise ValueError(f"{OWNED_SERVER_KEY}: host {host!r} is not loopback")
     port = int(extra.get("lmcache.mp.port", 5555))
     if not 1 <= port <= 65535:
         raise ValueError("lmcache.mp.port must be in [1, 65535]")
@@ -136,9 +132,7 @@ def _http_port(args: list[str], port: int) -> int:
 def _startup_timeout(extra: Mapping[str, Any]) -> float:
     timeout = float(extra.get("lmcache.mp.owned_server_timeout", 300.0))
     if not (math.isfinite(timeout) and timeout > 0):
-        raise ValueError(
-            f"lmcache.mp.owned_server_timeout must be finite and > 0, got {timeout!r}"
-        )
+        raise ValueError(f"owned_server_timeout must be finite and > 0: {timeout!r}")
     return timeout
 
 
@@ -421,11 +415,11 @@ def _start(extra, args, host, port, http_port, timeout, reservations):
                 f"{OWNED_SERVER_KEY}: port {p} already has a listener; the owned "
                 "server must start fresh"
             )
-    binary = extra.get("lmcache.mp.owned_server_bin") or shutil.which("lmcache")
-    if not binary:
+    override = extra.get("lmcache.mp.owned_server_bin")  # a command: split it
+    exe = shlex.split(str(override)) if override else [shutil.which("lmcache")]
+    if not exe or not exe[0]:
         raise FileNotFoundError(f"{OWNED_SERVER_KEY}: no `lmcache` executable on PATH")
-    cmd = [*shlex.split(str(binary)), "server", "--host", host, "--port", str(port)]
-    cmd += args
+    cmd = [*exe, "server", "--host", host, "--port", str(port), *args]
     log_path = extra.get("lmcache.mp.owned_server_log")
     logger.info("starting owned LMCache MP server: %s", shlex.join(cmd))
     log = None
