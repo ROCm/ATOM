@@ -6991,8 +6991,9 @@ def test_the_shells_no_impl_fallbacks_match_what_the_caller_unpacks():
     Drive the shell with an `_impl` that defines nothing, and hold each
     remaining fallback against the contract its caller relies on. The set is
     exactly the tier/policy methods that are OPTIONAL on an impl: the state face
-    (`take_state_reports`, `enqueue_state_*`), `chunk_size`, and the two prefill
-    hints. The save/load lifecycle is no longer here -- it is declared abstract
+    (`take_state_reports`, `enqueue_state_*`), `chunk_size`, and the prefill
+    hints (`should_park_partial_prefill_for_load`,
+    `adjust_prefill_chunk_after_alloc`, `cap_resumed_prefill_chunk`). The save/load lifecycle is no longer here -- it is declared abstract
     on `OffloadSchedulerMixin`, so those forwards are unconditional and every
     real impl defines them (proven by the two sibling sweeps); a no-`_impl`
     stub is not a valid impl for them.
@@ -7012,6 +7013,7 @@ def test_the_shells_no_impl_fallbacks_match_what_the_caller_unpacks():
     assert shell.should_park_partial_prefill_for_load(None) is False
     # Unchanged, so a connector with no opinion does not shrink the chunk.
     assert shell.adjust_prefill_chunk_after_alloc(None, 7) == 7
+    assert shell.cap_resumed_prefill_chunk(None, 0, 7) == 7
 
 
 def test_every_unconditional_shell_forward_exists_on_every_impl():

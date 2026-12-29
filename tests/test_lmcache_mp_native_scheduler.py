@@ -893,9 +893,17 @@ def test_engine_gates_a_prefetched_answer_while_every_restore_slot_is_taken(
     assert scheduled == ({seqs[2].id: seqs[2]} if runs else {})
 
 
-def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatch):
+@pytest.mark.parametrize("keep", ["0", "1"])
+def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(
+    monkeypatch, keep
+):
     """A hand-off reserves its load after admission, so `lookup_pending` never
-    weighed it: three of them must not dispatch past the two restore slots."""
+    weighed it: three of them must not dispatch past the two restore slots.
+
+    `OFFLOAD_KEEP_UNALIGNED_HIT` cuts a resumed hand-off chunk at its boundary
+    (8), but not once the prefill reached it: the third hand-off, still armed
+    for want of a slot, keeps prefilling rather than getting a 0-token chunk."""
+    monkeypatch.setenv("OFFLOAD_KEEP_UNALIGNED_HIT", keep)
     scheduler, _, _ = make_scheduler(monkeypatch)
     seqs = [sequence(1 + i, computed=0, token_offset=100 * i) for i in range(3)]
     for seq in seqs:
@@ -903,6 +911,9 @@ def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatc
         seq.num_cached_tokens = 4
         scheduler.update_state_after_alloc(seq)
         assert scheduler.should_park_for_load_after_alloc(seq) is False
+        assert scheduler.cap_resumed_prefill_chunk(seq, 4, 8) == (
+            4 if keep == "1" else 8
+        )
     assert scheduler._handoff_loads == {"1", "2", "3"}
 
     for seq in seqs:
@@ -916,6 +927,7 @@ def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatc
     assert (first.req_id, second.req_id) == (1, 2)
     assert scheduler._handoff_loads == {"3"}
     assert scheduler.should_park_partial_prefill_for_load(seqs[2]) is False
+    assert scheduler.cap_resumed_prefill_chunk(seqs[2], 8, 8) == 8
 
     assert scheduler.load_finished(first.load_operation)
     assert scheduler.should_park_partial_prefill_for_load(seqs[2]) is True
