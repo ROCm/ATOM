@@ -734,3 +734,39 @@ def test_eager_or_prefill_tbo_does_not_replay_a_split_recording():
     )
     assert prefill.tbo_collective_active and not prefill.req_graphs
     assert _split_bs(prefill) is None
+
+
+@pytest.mark.parametrize(
+    "tails,scheduled,finals,expected",
+    [
+        ((60, 64, 55, 1), (960, 1024, 2048, 128), (60, 64, 55, 1), 64),
+        ((47, 180, 0, 0), (2048, 768, 1000, 64), (47, 53, 0, 64), 192),
+        ((0, 180, 0, 0), (500, 768, 0, 64), (1, 53, 0, 64), 512),
+        ((30, 513, 0, 0), (2048, 768, 0, 64), (30, 53, 0, 64), 0),
+        ((0, 0, 0, 0), (128, 128, 0, 64), (1, 1, 0, 64), 0),
+    ],
+)
+def test_choose_mixed_decoder_width(tails, scheduled, finals, expected):
+    sync = types.SimpleNamespace(
+        backend_rows_per_dp_rank=np.array(tails),
+        scheduled_tokens_per_dp_rank=np.array(scheduled),
+        final_requests_per_dp_rank=np.array(finals),
+    )
+    assert ForwardMode._mixed_tail_bucket(sync, (64, 192, 512)) == expected
+
+
+@pytest.mark.parametrize("veto,expected", [(False, 192), (True, 0)])
+def test_recorded_tail_uses_request_key_and_live_width(veto, expected):
+    batch = _batch(seqs=60, tokens=1024, prefill_tokens=960)
+    batch.decoder_output_requests = lambda: 55
+    mode = _decide(
+        batch,
+        capture_sizes=[32, 64],
+        prefill_buckets=(1024,),
+        decoder_tail_buckets={32: (128,), 64: (64, 192, 512)},
+        backend_rows=100,
+        step_needs_eager=veto,
+    )
+    assert mode.decoder_tail_rows == expected
+    assert mode.uniform_decoder_tail == bool(expected)
+    assert mode.running_bs == 64 and mode.running_tokens == 1024

@@ -1043,6 +1043,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         )
         if s.strip()
     ),
+    # Experimental V4.1 mixed decoder recordings, e.g. 64x64,64x192.
+    "ATOM_MIXED_DECODER_GRAPH_SIZES": lambda: tuple(
+        tuple(map(int, spec.split("x")))
+        for spec in os.getenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "").split(",")
+        if spec.strip()
+    ),
     # Kimi-K3 DSpark draft: fuse the per-layer context-row KV write
     # (K3DSparkMLAAttention.write_context_kv) into one Triton kernel --
     # RMSNorm(kv_c) + rope(k_pe) + concat + paged-cache store, versus today's

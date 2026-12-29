@@ -197,6 +197,8 @@ class ForwardMode:
     # recorded prefill decoder's two stages. A decode-only peer gathers one
     # row per request into its tail and still samples its ordinary decode rows.
     uniform_decoder_tail: bool = False
+    # Zero for request-only graphs and the native compact eager path.
+    decoder_tail_rows: int = 0
     # The step's TBO micro-batches, cut once on the settled shape
     # (`ModelRunner._cut_ubatches`): the attention backends lay each
     # micro-batch's metadata out from it and the wrapper runs it. None when
@@ -232,6 +234,7 @@ class ForwardMode:
         tbo_decode_graphs: bool = False,
         backend_rows: int | None = None,
         decoder_peer_graph_sizes: Container[int] = (),
+        decoder_tail_buckets: dict[int, tuple[int, ...]] | None = None,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
 
@@ -379,6 +382,18 @@ class ForwardMode:
             and (token_graph or req_graphs)
             and running_bs in decoder_peer_graph_sizes
         )
+        decoder_tail_rows = 0
+        if (
+            decoder_tail_buckets
+            and not uniform_decoder_tail
+            and sync.any_rank_has_prefill
+            and (token_graph or req_graphs)
+            and running_bs in decoder_tail_buckets
+        ):
+            decoder_tail_rows = cls._mixed_tail_bucket(
+                sync, decoder_tail_buckets[running_bs]
+            )
+            uniform_decoder_tail = decoder_tail_rows > 0
         if token_graph:
             running_tokens = token_graph
         if unified:
@@ -399,7 +414,28 @@ class ForwardMode:
             prefill_token_graph=bool(token_graph),
             req_graphs=req_graphs or uniform_decoder_tail,
             uniform_decoder_tail=uniform_decoder_tail,
+            decoder_tail_rows=decoder_tail_rows,
         )
+
+    @staticmethod
+    def _mixed_tail_bucket(sync, widths: tuple[int, ...]) -> int:
+        """Select once from the existing all-gather, including non-mixed peers.
+
+        A positive backend row count is a mixed rank's exact tail. Decode
+        peers contribute their scheduled rows. A pure prefill finishing a
+        prompt contributes at most its unpadded input, otherwise nothing.
+        No rank may independently shrink the collective's two stages.
+        """
+        rows = sync.backend_rows_per_dp_rank
+        if rows is None or not rows.any():
+            return 0
+        required = max(
+            tail or (tokens if final else 0)
+            for tail, tokens, final in zip(
+                rows, sync.scheduled_tokens_per_dp_rank, sync.final_requests_per_dp_rank
+            )
+        )
+        return next((w for w in widths if w >= required), 0)
 
     @staticmethod
     def _pad_to_token_graph(graphable, sync, running_tokens_per_dp_rank) -> int:

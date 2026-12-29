@@ -58,7 +58,7 @@ class DecoderGraph:
         requests = plan.last.numel()
         # Captured collectives can read their peers' recorded addresses. A
         # rank with no tail must launch the same recording with zero live rows.
-        key = requests
+        key = (requests, plan.bucket_rows) if plan.bucket_rows else requests
         # A fused-quant `normed` (BF16 rows, their FP8 and e8m0 scales) travels
         # as three tensors, the scales as bytes: a gather moves bytes.
         fused = isinstance(normed, tuple)
@@ -84,7 +84,8 @@ class DecoderGraph:
                 stages = decoder_stages(
                     forward,
                     self.model.parallel_config,
-                    tail_width(bucket, self.model.window, self.model.tail_capacity),
+                    plan.bucket_rows
+                    or tail_width(bucket, self.model.window, self.model.tail_capacity),
                     bucket,
                     replaying=True,
                 )

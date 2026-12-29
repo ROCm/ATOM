@@ -1754,6 +1754,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         ubatch_slices: tuple[UBatchSlice, ...] | None = None,
         pcp_groups: "tuple[PcpBalGroup, ...] | None" = None,
         uniform_decoder_tail: bool = False,
+        decoder_tail_rows: int = 0,
     ):
         """Build this step's metadata at the shape `prepare_inputs` settled.
 
@@ -1795,6 +1796,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             )
         if state_ops.block_copies:
             self.copy_paged_blocks(state_ops.block_copies)
+        tail_args = (
+            {"decoder_tail_rows": decoder_tail_rows} if decoder_tail_rows else {}
+        )
         if batch.is_mixed:
             if uniform_decoder_tail:
                 return self.prepare_mixed(
@@ -1803,11 +1807,17 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
                     running_tokens,
                     ubatch_slices,
                     uniform_decoder_tail=True,
+                    **tail_args,
                 )
             return self.prepare_mixed(batch, running_bs, running_tokens, ubatch_slices)
         if is_prefill:
             built = self.prepare_prefill(
-                batch, running_bs, running_tokens, ubatch_slices, pcp_groups
+                batch,
+                running_bs,
+                running_tokens,
+                ubatch_slices,
+                pcp_groups,
+                **tail_args,
             )
         else:
             built = self.prepare_decode(

@@ -850,6 +850,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         final_heads=None,
         buffers=None,
         uniform_decoder_tail=False,
+        decoder_tail_rows=0,
     ):
         """``engram_live`` False: Engram's forward kernels run on no token (a
         capture: they record on serving's buffers, touching none).
@@ -926,6 +927,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             final_heads=final_heads,
             buffers=buffers,
             uniform_decoder_tail=uniform_decoder_tail,
+            decoder_tail_rows=decoder_tail_rows,
         )
 
     def _step_group(self, name):
@@ -951,6 +953,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         engram_live=True,
         replay_layout=(None, None, None, None),
         uniform_decoder_tail=False,
+        decoder_tail_rows=0,
         ubatch_slices=None,
         final_heads=None,
         buffers=None,
@@ -1077,6 +1080,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 running_bs,
                 num_prefills=num_prefills,
                 uniform_decoder_tail=uniform_decoder_tail,
+                decoder_tail_rows=decoder_tail_rows,
             )
         metadata = self._assemble_metadata(
             cache,
@@ -1167,6 +1171,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         *,
         num_prefills=None,
         uniform_decoder_tail=False,
+        decoder_tail_rows=0,
     ):
         """The `ReplayPlan` of finishing prefill tails and appended decode
         rows (`tail_spans`), laid out at their live shape on a native mixed
@@ -1181,7 +1186,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             num_prefills = len(step.requests)
         picks = tail_spans(step, window, num_prefills)
         lengths = np.asarray([n for _, n, _ in picks], dtype=np.int32)
-        if not uniform_decoder_tail and 0 < num_prefills < len(step.requests):
+        if decoder_tail_rows:
+            width = decoder_tail_rows
+            if width > self.max_num_batched_tokens or int(lengths.sum()) > width:
+                raise ValueError("V4.1 decoder tail does not fit the selected graph")
+        elif not uniform_decoder_tail and 0 < num_prefills < len(step.requests):
             # Without a decoder recording, only the last window
             # of a finishing prompt and each decode's anchor reach the tail.
             running_bs = len(picks)
@@ -1255,6 +1264,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             filled=layout.filled,
             filled_gpu=filled_gpu,
             finishing_gpu=finishing_gpu,
+            bucket_rows=decoder_tail_rows,
         )
 
     @staticmethod
@@ -1348,6 +1358,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         running_tokens,
         ubatch_slices=None,
         pcp_groups=None,
+        *,
+        decoder_tail_rows=0,
     ):
         return self._prepare(
             batch,
@@ -1355,6 +1367,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             running_tokens,
             is_prefill=True,
             ubatch_slices=ubatch_slices,
+            decoder_tail_rows=decoder_tail_rows,
         )
 
     def prepare_mixed(
@@ -1365,6 +1378,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         ubatch_slices=None,
         *,
         uniform_decoder_tail=False,
+        decoder_tail_rows=0,
     ):
         """A decode anchor is a one-token extend of its own committed prefix."""
         if self.geometry.speculative_tokens or (
@@ -1406,6 +1420,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             is_prefill=True,
             buffers={**buffers, "cu_seqlens_q": cu, "batch_id_per_q_token": ids},
             uniform_decoder_tail=uniform_decoder_tail,
+            decoder_tail_rows=decoder_tail_rows,
         )
         metadata.is_mixed = True
         metadata.batch_id_per_q_token = metadata.step.batch_ids
@@ -1414,7 +1429,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         return metadata, positions
 
-    def prepare_decoder_peer(self, metadata, running_bs):
+    def prepare_decoder_peer(self, metadata, running_bs, *, decoder_tail_rows=0):
         """Stage a decode-only rank's ordinary rows in the group's recorded
         decoder tail. Its encoder, compression and sampler keep the local
         decode layout. Every tail row sees its own committed window."""
@@ -1424,6 +1439,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             metadata.cache,
             running_bs,
             num_prefills=0,
+            decoder_tail_rows=decoder_tail_rows,
         )
 
     # Every launch outside the model's eager regions is sized by the token
@@ -1887,6 +1903,22 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             if n <= self.max_bs and n * window <= self.max_num_batched_tokens
         )
 
+    @property
+    def mixed_decoder_shapes(self):
+        """Extra (request slots, tail rows) independent of full-window buckets."""
+        if not self._decoder_replays or not self.geometry.index_fp4:
+            return ()
+        shapes = set()
+        for bs, rows in envs.ATOM_MIXED_DECODER_GRAPH_SIZES:
+            if (
+                0 < bs <= self.max_bs
+                and bs <= rows <= self.max_num_batched_tokens
+                and rows <= bs * self.geometry.window_size
+                and bs not in self.prefill_req_graph_sizes
+            ):
+                shapes.add((bs, rows))
+        return sorted(shapes, key=lambda shape: (shape[1], shape[0]), reverse=True)
+
     def build_for_token_graph_capture(self, tokens):
         """A prefill of ``tokens`` rows for recording that token-graph bucket:
         final requests from position 0 of one window each (the last takes the
@@ -1908,13 +1940,24 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         recording that request bucket of the decoder (`DecoderGraph`). Every
         request contributes its full window at capture; replay publishes the
         live tail rows, including an empty tail on an idle rank."""
+        if isinstance(running_bs, tuple):
+            requests, width = running_bs
+            if running_bs not in self.mixed_decoder_shapes:
+                raise ValueError("Invalid mixed decoder capture shape")
+            # Exercise all request slots and exactly width live rows. Real
+            # replays publish their own lengths, offsets and finishing counts.
+            q, rem = divmod(width, requests)
+            lengths = (q + 1,) * rem + (q,) * (requests - rem)
+            return self._build_for_prefill_capture(
+                lengths, finishing=True, decoder_tail_rows=width
+            )
         if running_bs * self.geometry.window_size > self.max_num_batched_tokens:
             raise ValueError("CSA2 request-graph shape exceeds the token buffer")
         return self._build_for_prefill_capture(
             (self.geometry.window_size,) * running_bs, finishing=True
         )
 
-    def _build_for_prefill_capture(self, lengths, finishing):
+    def _build_for_prefill_capture(self, lengths, finishing, *, decoder_tail_rows=0):
         """A prefill of requests of ``lengths`` from position 0, each
         ``finishing`` its prompt or not, on the serving pool."""
         if self.cache is None:
@@ -1936,7 +1979,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         self.publish_query_metadata(np.asarray(lengths, np.int32), count, tokens)
         metadata, positions = self._prepare(
-            batch, count, tokens, is_prefill=True, engram_live=False
+            batch,
+            count,
+            tokens,
+            is_prefill=True,
+            engram_live=False,
+            decoder_tail_rows=decoder_tail_rows,
         )
         metadata.dummy = True
         self.prepare_model_inputs(

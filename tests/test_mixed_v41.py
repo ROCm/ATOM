@@ -126,17 +126,19 @@ def test_sglang_pure_prefill_and_capture_publish_decoder(builder, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "bounded,finishing,recorded",
+    "bounded,finishing,recorded,width",
     [
-        (False, True, False),
-        (True, True, False),
-        (True, False, False),
-        (True, True, True),
-        (True, False, True),
+        (False, True, False, 0),
+        (True, True, False, 0),
+        (True, False, False, 0),
+        (True, True, True, 0),
+        (True, False, True, 0),
+        (True, True, True, 8),
+        (True, False, True, 4),
     ],
 )
 def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
-    builder, bounded, finishing, recorded
+    builder, bounded, finishing, recorded, width
 ):
     from atom.model_ops.attentions.deepseek_v41.backend import DECODER_ROWS
 
@@ -178,7 +180,13 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
     stage_query_layout(builder, [1], 1, 1)
     owner.begin()
     metadata, positions = builder.build(
-        batch, 4, 12, 6, is_prefill=True, uniform_decoder_tail=recorded
+        batch,
+        4,
+        12,
+        6,
+        is_prefill=True,
+        uniform_decoder_tail=recorded,
+        decoder_tail_rows=width,
     )
     builder.prepare_model_inputs(torch.arange(10), metadata)
     owner.finish()
@@ -201,7 +209,8 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
         assert builder.dp_step_rows(batch) == len(real_rows)
         # The encoder ran 12 tokens. The recorded decoder has four
         # request slots of four rows each, independently of that bucket.
-        assert tail.running_tokens == (16 if recorded else len(real_rows))
+        assert tail.running_tokens == ((width or 16) if recorded else len(real_rows))
+        assert plan.bucket_rows == width
         assert plan.last.numel() == (4 if recorded else (2 if finishing else 1))
         assert plan.filled == plan.filled_gpu.item() == len(real_rows)
         assert plan.tail_rows[: plan.filled].tolist() == real_rows
@@ -230,7 +239,13 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
     stage_query_layout(builder, [1, 1], 2, 2)
     owner.begin()
     metadata, positions = builder.build(
-        batch, 4, 12, 3, is_prefill=True, uniform_decoder_tail=recorded
+        batch,
+        4,
+        12,
+        3,
+        is_prefill=True,
+        uniform_decoder_tail=recorded,
+        decoder_tail_rows=width,
     )
     builder.prepare_model_inputs(torch.arange(12), metadata)
     owner.finish()
@@ -264,7 +279,8 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
             step=step, cache=cache, block_table_rows=[r.block_ids for r in reqs]
         )
         owner.begin()
-        builder.prepare_decoder_peer(peer, 4)
+        builder.prepare_decoder_peer(peer, 4, decoder_tail_rows=width)
+        assert step.decoder.tail.running_tokens == (width or 16)
         owner.finish()
         assert step.decode and step.decoder.tail.is_prefill
         assert live.tail.swa_replay_start.tolist() == [0, 0, 0, 0]

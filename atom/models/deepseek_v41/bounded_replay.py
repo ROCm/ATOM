@@ -247,6 +247,8 @@ class ReplayPlan:
     filled: int
     filled_gpu: torch.Tensor
     finishing_gpu: torch.Tensor
+    # Zero retains the original request-only key, even for a compact eager tail.
+    bucket_rows: int = 0
 
     def queries(self) -> QueryRows:
         """Layer 39's queries. Built where they are read, so a recording reads
