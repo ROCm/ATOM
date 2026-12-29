@@ -688,6 +688,8 @@ class ConnectorMetadata:
         "reqs_in_batch",
         "reqs_not_processed",
         "chunked_admissions",
+        "withdrawn_sends",
+        "reqs_to_release",
     )
 
     def __init__(self) -> None:
@@ -700,6 +702,11 @@ class ConnectorMetadata:
         # Register P logical requests before allocating source blocks. Workers
         # report D readiness through the existing TP/PP completion channel.
         self.chunked_admissions: dict[ReqId, TransferId] = {}
+        # P: finished sources no decode took in time, for every rank to stop
+        # serving and report safe. D: receives ended before they were allocated,
+        # whose producer still holds their source.
+        self.withdrawn_sends: set[ReqId] = set()
+        self.reqs_to_release: dict[ReqId, ReqMeta] = {}
 
     def has_work(self) -> bool:
         """Whether the worker has anything to do with this snapshot."""

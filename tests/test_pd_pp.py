@@ -229,6 +229,7 @@ def test_producer_publishes_only_the_prompt_blocks(
     sched.base_handshake_port = 6301
     sched.is_producer = True
     sched._awaiting_send = set()
+    sched._source_timeout_s = 0.0
     sched._reqs_need_save = {}
 
     seq = SimpleNamespace(
@@ -270,6 +271,7 @@ def test_finished_block_ids_are_lists_of_their_own(is_producer):
     sched.base_handshake_port = 6301
     sched.is_producer = is_producer
     sched._awaiting_send = set()
+    sched._source_timeout_s = 0.0
     sched._reqs_need_save = {}
     sched.request_id_to_transfer_id = {}
 
@@ -345,6 +347,8 @@ def _mooncake_consumer_scheduler(mc, block_size=64, dcp_size=1):
     sched.hash_block_size = block_size * dcp_size
     sched.request_id_to_transfer_id = {}
     sched.transfer_id_to_request_id = {}
+    sched._source_expiry = {}
+    sched._receives_to_release = {}
     sched._reqs_need_recv = {}
     sched._reqs_need_save = {}
     sched._producer_admission_undo = {}
@@ -578,7 +582,9 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
         )
         conn.start_load_kv(
             SimpleNamespace(
-                request_id_to_transfer_id={"r0": 9}, reqs_to_recv={"r0": meta}
+                request_id_to_transfer_id={"r0": 9},
+                reqs_to_recv={"r0": meta},
+                reqs_to_release={},
             )
         )
         # Nothing goes out on the engine thread: the request is posted by the
@@ -691,6 +697,7 @@ def _receive_two(conn, slot_index=False):
                 SimpleNamespace(
                     request_id_to_transfer_id={"r0": 0, "r1": 1},
                     reqs_to_recv={"r0": meta(0), "r1": meta(1)},
+                    reqs_to_release={},
                 )
             )
         except RuntimeError as e:

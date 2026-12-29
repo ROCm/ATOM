@@ -1,0 +1,433 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""A Mooncake prefill's source that no decode takes (non-chunked handoff).
+
+The source of a finished prefill, its blocks and its state slot, is held until
+a decode has it. A decode that ends the request before allocating its receive
+releases it; one that cannot (it crashed, or was never reached) or whose
+transfer failed leaves it to the prefill, which withdraws it after a while:
+every rank of every stage refuses later write requests, finishes the ones it is
+serving, and reports the source safe, and only then is it freed.
+
+The real schedulers and connectors, on the AITER stand-ins.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest import mock
+
+import msgpack
+import pytest
+from aiter_stub import stubbed_aiter
+from conftest import MockConfig
+
+from atom.kv_transfer.disaggregation.mooncake import send_process
+from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
+from atom.kv_transfer.disaggregation.types import (
+    ConnectorCompletion,
+    ConnectorMetadata,
+    KVConnectorOutput,
+)
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.sequence import Sequence
+from atom.sampling_params import SamplingParams
+
+with stubbed_aiter():
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+    from atom.model_engine.engine_core import EngineCore
+    from atom.model_engine.pp_engine_core import PPEngineCoreProc
+
+TIMEOUT_S = 30.0
+P_HOST, P_PORT = "10.0.0.1", 6301
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The connector module's clock, moved by hand (`clock.now`)."""
+    monkeypatch.setenv("ATOM_PD_SOURCE_TIMEOUT_S", str(TIMEOUT_S))
+    now = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(mc, "time", SimpleNamespace(monotonic=lambda: now.now))
+    return now
+
+
+def engine_scheduler(role, **overrides):
+    """A real scheduler with its real Mooncake half."""
+    fields = {
+        "tensor_parallel_size": 1,
+        "parallel_config": SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        "num_kvcache_blocks": 100,
+    }
+    config = MockConfig(**{**fields, **overrides})
+    # Built by hand below: the factory would import the connector anew.
+    sched = Scheduler(config)
+    config.kv_transfer_config = {"kv_role": role, "handshake_port": P_PORT}
+    with mock.patch.object(mc, "get_ip", lambda: P_HOST):
+        sched.kv_connector = mc.MooncakeConnectorScheduler(config)
+    return sched
+
+
+# One state slot, so a held source blocks admission.
+ONE_STATE_SLOT = {"pool_entries": {"state": 1}, "pool_entries_per_req": {"state": 1}}
+
+
+@pytest.fixture
+def prefill(clock):
+    return engine_scheduler("kv_producer", **ONE_STATE_SLOT)
+
+
+def rank(*, producer, pp=(0, 1), tp=(0, 1), cls=mc.MooncakeConnector):
+    """A worker as `__init__` leaves it, less its engine and threads. What it
+    sends is on ``sent``, and the write requests it transfers for on ``served``."""
+    conn = object.__new__(cls)
+    conn.is_producer = producer
+    conn._init_transfer_state()
+    conn.pp_rank, conn.pp_size = pp
+    conn.tp_rank, conn.tp_size = tp
+    conn.dp_rank = 0
+    conn._landing = None
+    conn._index_staging_pool_size = 0
+    conn._write_request_error = None
+    conn.sent, conn.served = [], []
+    conn._send_on_socket = lambda addr, parts, repeat=1: conn.sent.append((addr, parts))
+    conn._execute_transfer = conn.served.append
+    return conn
+
+
+def write_request(transfer_id):
+    return {
+        "request_id": "d1",
+        "transfer_id": transfer_id,
+        "notify_host": "10.0.0.2",
+        "notify_port": 42001,
+        "write_nonce": 3,
+    }
+
+
+class _Stop(Exception):
+    """Ends `ask`'s run of the write listener."""
+
+
+def ask(conn, transfer_id):
+    """A write request reaches ``conn``'s write listener, which serves it."""
+    frames = [[b"d", mc.MSG_WRITE_REQUEST, msgpack.dumps(write_request(transfer_id))]]
+
+    class Socket:
+        def poll(self, timeout):
+            return True
+
+        def recv_multipart(self):
+            if not frames:
+                raise _Stop
+            return frames.pop()
+
+    @contextmanager
+    def socket(*args, **kwargs):
+        yield Socket()
+
+    conn._side_channel_port = P_PORT
+    conn._send_executor = SimpleNamespace(submit=lambda fn, *args: fn(*args))
+    with mock.patch.object(mc, "zmq_socket_ctx", socket), pytest.raises(_Stop):
+        conn._write_listener()
+
+
+def prefilled(sched):
+    """Run one request through its prefill and hand it off."""
+    seq = Sequence(
+        [1, 2, 3, 4],
+        4,
+        sampling_params=SamplingParams(max_tokens=1),
+        has_per_req_cache=True,
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    sched.add(seq)
+    sched.schedule()
+    sched.postprocess(
+        list(sched.running),
+        ScheduledBatchOutput(
+            req_ids=[seq.id],
+            token_ids=[(10,)],
+            num_rejected=None,
+            num_bonus=None,
+            draft_token_ids=None,
+        ),
+    )
+    assert seq.block_table and seq.id in sched.deferred_free_blocks
+    return seq
+
+
+def admits_another(sched) -> bool:
+    seq = Sequence([5, 6, 7, 8], 4, has_per_req_cache=True)
+    return sched.block_manager.can_allocate(seq, record=False) >= 0
+
+
+def received(seq, prompt=range(8), **params):
+    """The decode's request, with the prefill's answer as the router relays it."""
+    relayed = dict(seq.kv_transfer_params_output)
+    relayed["remote_dp_rank"] = relayed.pop("dp_rank")
+    return Sequence(list(prompt), 4, kv_transfer_params={**relayed, **params})
+
+
+def poll(sched, *ranks):
+    """One idle tick of the prefill: its metadata reaches every rank, and what
+    all of them completed reaches the scheduler."""
+    meta = sched.kv_connector.build_connector_meta()
+    quorum = PPKVAggregator(len(ranks))
+    done = KVConnectorOutput()
+    for conn in ranks:
+        conn.start_load_kv(meta)
+    for stage, conn in enumerate(ranks):
+        out = conn.get_finished()
+        done.finished_sending |= out.finished_sending
+        out.finished_sending = set()
+        merged = quorum.ingest(stage, out)
+        done.connector_completions |= merged.connector_completions
+    sched._update_from_kv_xfer_finished(done)
+
+
+# -- The decode releases it --------------------------------------------------
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+@pytest.mark.parametrize("how", ["aborted", "unschedulable"])
+def test_a_receive_ended_before_allocation_releases_its_source(clock, how, pp_size):
+    prefill = engine_scheduler(
+        "kv_producer", pipeline_parallel_size=pp_size, **ONE_STATE_SLOT
+    )
+    p_seq = prefilled(prefill)
+    assert not admits_another(prefill)
+
+    decode = engine_scheduler("kv_consumer")
+    d_seq = received(p_seq, prompt=range(80 if how == "unschedulable" else 8))
+    decode.add(d_seq)
+    if how == "aborted":
+        assert decode.abort_request(d_seq.id)
+    batch, _ = decode.schedule()
+    assert decode.take_rejected() == [d_seq]
+    meta = batch.connector_meta_output
+    assert meta.has_work()
+
+    d_rank = rank(producer=False)
+    d_rank.start_load_kv(meta)
+    # Stage 0, on the port a write request for it would take.
+    ((addr, parts),) = d_rank.sent
+    port = P_PORT + mc._port_offset(0, 0, 1, 0, pp_size, 1)
+    assert addr == f"tcp://{P_HOST}:{port}" and parts[0] == mc.MSG_RELEASE
+    assert not d_rank.failed_recving  # the scheduler has finished the request
+    assert not decode.kv_connector.has_pending_work()
+
+    # It can beat the metadata that tells the prefill's worker of the handoff.
+    ranks = [rank(producer=True, pp=(i, pp_size)) for i in range(pp_size)]
+    release = msgpack.loads(parts[1])
+    ranks[0]._record_release(release["transfer_id"], release["consumer_tp_size"])
+    poll(prefill, *ranks)
+    assert not p_seq.block_table and admits_another(prefill)
+    assert not ranks[0]._completed_prefills
+
+
+def test_each_rank_of_a_wider_decode_releases_its_share():
+    params = {"transfer_id": 9, "remote_host": P_HOST, "tp_size": 2}
+    meta = ConnectorMetadata()
+    meta.reqs_to_release = {
+        7: ConnectorMetadata._build_req_meta(
+            7, [], {**params, "remote_handshake_port": P_PORT}
+        )
+    }
+    prefill = [rank(producer=True, tp=(r, 2)) for r in range(2)]
+    for d_tp in range(4):
+        conn = rank(producer=False, tp=(d_tp, 4))
+        conn.start_load_kv(meta)
+        ((addr, parts),) = conn.sent
+        p_rank = d_tp % 2
+        assert addr.endswith(str(P_PORT + mc._port_offset(0, p_rank, 2, 0, 1, 1)))
+        release = msgpack.loads(parts[1])
+        assert not prefill[p_rank].done_sending
+        prefill[p_rank]._record_release(9, release["consumer_tp_size"])
+    assert [p.done_sending for p in prefill] == [{9}, {9}]
+
+
+def test_an_allocated_receive_is_not_released(clock, prefill):
+    decode = engine_scheduler("kv_consumer")
+    d_seq = received(prefilled(prefill))
+    decode.add(d_seq)
+    batch, _ = decode.schedule()
+    assert set(batch.connector_meta_output.reqs_to_recv) == {d_seq.id}
+    decode.kv_connector.request_finished(d_seq)
+    assert not decode.kv_connector.has_pending_work()
+
+
+def test_params_naming_no_producer_do_not_stop_the_decode(caplog):
+    decode = engine_scheduler("kv_consumer")
+    params = {"do_remote_prefill": True, "remote_dp_rank": "first"}
+    d_seq = Sequence(list(range(8)), 4, kv_transfer_params=params)
+    decode.add(d_seq)
+    assert decode.abort_request(d_seq.id)
+    assert not decode.kv_connector.has_pending_work()
+    assert "name no producer" in caplog.text
+
+
+@pytest.mark.parametrize("cls", [EngineCore, PPEngineCoreProc])
+def test_an_idle_decode_still_sends_its_releases(clock, prefill, cls):
+    """No step follows the abort: the idle drain builds the metadata."""
+    decode = engine_scheduler("kv_consumer")
+    d_seq = received(prefilled(prefill))
+    decode.add(d_seq)
+    assert decode.abort_request(d_seq.id)
+    core = object.__new__(cls)
+    core.kv_transfer_enabled = True
+    core.scheduler = decode
+    core.runner_mgr = mock.MagicMock()
+    core.pp_transport = mock.MagicMock()
+    core._pp_kv_aggregator = None
+    assert core.has_pending_kv_work()
+    core._dispatch_idle_offload_work()
+    (_, meta), _ = core.runner_mgr.call_func.call_args
+    assert set(meta.reqs_to_release) == {d_seq.id}
+    assert not core.has_pending_kv_work()
+
+
+# -- The prefill withdraws it ------------------------------------------------
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_a_source_no_decode_takes_is_withdrawn(clock, caplog, pp_size):
+    prefill = engine_scheduler(
+        "kv_producer", pipeline_parallel_size=pp_size, **ONE_STATE_SLOT
+    )
+    ranks = [rank(producer=True, pp=(i, pp_size)) for i in range(pp_size)]
+    seq = prefilled(prefill)
+    poll(prefill, *ranks)
+    clock.now += TIMEOUT_S - 1
+    poll(prefill, *ranks)
+    assert seq.block_table and not admits_another(prefill)
+    clock.now += 1
+    poll(prefill, *ranks)
+    assert not seq.block_table and seq.id not in prefill.deferred_free_blocks
+    assert admits_another(prefill)
+    assert "ATOM_PD_SOURCE_TIMEOUT_S" in caplog.text
+    # No rank keeps its addresses, and each refuses a late write request.
+    for conn in ranks:
+        assert not conn._completed_prefills
+        ask(conn, seq.id)
+        assert not conn.served
+        ((_, parts),) = conn.sent
+        report = msgpack.loads(parts[1])
+        assert (report["success"], report["started_writes"]) == (False, False)
+
+
+def test_it_is_freed_only_once_no_stage_is_writing_it(clock):
+    """A stage serving a write request in time keeps the whole source."""
+    prefill = engine_scheduler(
+        "kv_producer", pipeline_parallel_size=2, **ONE_STATE_SLOT
+    )
+    ranks = [rank(producer=True, pp=(i, 2)) for i in range(2)]
+    seq = prefilled(prefill)
+    poll(prefill, *ranks)
+    writing, finish = threading.Event(), threading.Event()
+
+    def transfer(request):
+        writing.set()
+        assert finish.wait(10)
+
+    ranks[1]._execute_transfer = transfer
+    sender = threading.Thread(
+        target=ranks[1]._serve_write_request, args=(write_request(seq.id),)
+    )
+    sender.start()
+    assert writing.wait(10)
+    aggregator = PPKVAggregator(2)
+
+    def tick():
+        meta = prefill.kv_connector.build_connector_meta()
+        for conn in ranks:
+            conn.start_load_kv(meta)
+        for stage, conn in enumerate(ranks):
+            prefill._update_from_kv_xfer_finished(
+                aggregator.ingest(stage, conn.get_finished())
+            )
+
+    clock.now += TIMEOUT_S
+    tick()
+    assert seq.block_table and not admits_another(prefill)
+    finish.set()
+    sender.join(10)
+    tick()
+    assert not seq.block_table and admits_another(prefill)
+
+
+def test_a_source_whose_transfer_failed_is_withdrawn_too(clock, prefill):
+    """Without PP nothing else releases it: the decode aborts the request."""
+    conn = rank(producer=True)
+    seq = prefilled(prefill)
+    poll(prefill, conn)
+    ask(conn, seq.id)  # ends without a done mark
+    assert conn.served and not conn._send_readers
+    poll(prefill, conn)
+    assert seq.block_table
+    clock.now += TIMEOUT_S
+    poll(prefill, conn)
+    assert not seq.block_table and admits_another(prefill)
+
+
+def test_a_source_taken_in_time_is_not_withdrawn(clock, prefill, caplog):
+    conn = rank(producer=True)
+    seq = prefilled(prefill)
+    poll(prefill, conn)
+    conn.done_sending.add(seq.id)
+    poll(prefill, conn)
+    assert not seq.block_table and not prefill.kv_connector._source_expiry
+    clock.now += 1e6
+    assert not prefill.kv_connector.build_connector_meta().withdrawn_sends
+    assert "Withdrawing" not in caplog.text
+
+
+def test_zero_keeps_a_source_until_it_is_taken(clock, monkeypatch):
+    monkeypatch.setenv("ATOM_PD_SOURCE_TIMEOUT_S", "0")
+    prefill = engine_scheduler("kv_producer", **ONE_STATE_SLOT)
+    conn = rank(producer=True)
+    seq = prefilled(prefill)
+    clock.now += 1e6
+    poll(prefill, conn)
+    assert seq.id in prefill.deferred_free_blocks
+
+
+@pytest.mark.parametrize("value", ["-1", "inf", "never"])
+def test_a_bad_timeout_fails_the_prefills_start_only(monkeypatch, value):
+    monkeypatch.setenv("ATOM_PD_SOURCE_TIMEOUT_S", value)
+    with pytest.raises(ValueError, match="ATOM_PD_SOURCE_TIMEOUT_S"):
+        engine_scheduler("kv_producer")
+    engine_scheduler("kv_consumer")
+
+
+def test_a_send_process_withdraws_for_its_stage(monkeypatch):
+    """`ATOM_PD_SEND_PROCESS`: the send process serves the write requests, so it
+    is told, and its report comes back through the stage."""
+    import atom.kv_transfer.disaggregation.mooncake as package
+
+    monkeypatch.setitem(sys.modules, mc.__name__, mc)
+    monkeypatch.setattr(package, "mooncake_connector", mc, raising=False)
+    child = rank(producer=True, cls=send_process._connector_class())
+    child._ready = send_process.ReadyTable(4)
+    reports = []
+    child._done = reports.append
+    stage = rank(producer=True, cls=send_process.stage_class())
+    link = object.__new__(send_process.StageLink)
+    link._queue = mock.MagicMock()
+    link.poll_done = lambda: {reports.pop() for _ in list(reports)}
+    stage._send_process = link
+
+    meta = ConnectorMetadata()
+    meta.withdrawn_sends = {9}
+    stage.start_load_kv(meta)
+    assert not stage.get_finished().connector_completions
+    (message,), _ = link._queue.put.call_args
+    messages = iter([message, (send_process.STOP, None)])
+    send_process._follow_stage(child, SimpleNamespace(recv=lambda: next(messages)))
+    out = stage.get_finished()
+    assert out.connector_completions == {ConnectorCompletion("pd_source_safe", 9, True)}
+    assert not out.finished_sending

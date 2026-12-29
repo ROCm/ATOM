@@ -291,6 +291,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
+    # Mooncake P/D, prefill side, non-chunked handoff: how long after its answer a
+    # finished prefill's KV waits for a decode to take it before the prefill
+    # withdraws it. 0 = until a decode takes or releases it, however long.
+    "ATOM_PD_SOURCE_TIMEOUT_S": lambda: _finite_float_env(
+        "ATOM_PD_SOURCE_TIMEOUT_S", 3600.0, allow_zero=True
+    ),
     # Mooncake P/D consumer: order each receive's write request after the GPU
     # work pending on its destination memory (pages and staging row) with one
     # event on the compute stream per receive, recorded once that memory is
