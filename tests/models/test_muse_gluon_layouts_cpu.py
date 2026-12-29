@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The Python side of `muse_gluon`: the KV-cache load / shared-memory layouts and the
+"""The Python side of `gluon`: the KV-cache load / shared-memory layouts and the
 constants `AttentionConfig` derives, built here with layouts that record their
 arguments (there is no Gluon on this host).
 

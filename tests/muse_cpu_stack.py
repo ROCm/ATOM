@@ -12,14 +12,14 @@ import torch
 from aiter_stub import atom_under_stubs
 
 MODULES = (
-    "muse_fixed_fp8",
-    "muse_gluon",
-    "muse_triton",
-    "muse_balanced_attn",
-    "muse_qkvg",
-    "muse_k1_store",
-    "muse_attn_reduce_tune",
-    "muse_attn_split_tune",
+    "fixed_fp8",
+    "gluon",
+    "triton",
+    "balanced_attn",
+    "qkvg",
+    "k1_store",
+    "attn_reduce_tune",
+    "attn_split_tune",
 )
 
 
@@ -34,7 +34,7 @@ def muse_stack():
     with atom_under_stubs() as load:
         types = importlib.import_module("aiter.ops.triton.utils.types")
         types.e4m3_dtype = torch.float8_e4m3fn
-        yield {name: load(f"atom.models.{name}") for name in MODULES}
+        yield {name: load(f"atom.models.muse_spark.{name}") for name in MODULES}
 
 
 class Layout:
@@ -55,7 +55,7 @@ class Layout:
 
 @contextmanager
 def gluon_layout_helpers():
-    """`atom.models.muse_gluon` with its Python-side configuration code callable:
+    """`atom.models.muse_spark.gluon` with its Python-side configuration code callable:
     ``constexpr_function``, ``aggregate`` and ``gl.constexpr`` return what they are
     given and the layouts are `Layout`s.  Its kernels stay stand-ins -- no Gluon
     here."""
@@ -78,7 +78,7 @@ def gluon_layout_helpers():
         ):
             setattr(gl, name, type(name, (Layout,), {}))
         gl.DotOperandLayout = lambda *args: ("DotOperandLayout", *args)
-        module = load("atom.models.muse_gluon")
+        module = load("atom.models.muse_spark.gluon")
         # after the import: the module's own import of ``gl.amd.cdna4`` rebinds ``gl.amd``
         gl.amd = SimpleNamespace(AMDMFMALayout=type("AMDMFMALayout", (Layout,), {}))
         yield module
@@ -86,7 +86,7 @@ def gluon_layout_helpers():
 
 @contextmanager
 def triton_config_helpers():
-    """`atom.models.muse_triton` with its Python-side configuration classes callable
+    """`atom.models.muse_spark.triton` with its Python-side configuration classes callable
     (``aggregate`` and ``constexpr_function`` return what they are given)."""
     with atom_under_stubs() as load:
         types = importlib.import_module("aiter.ops.triton.utils.types")
@@ -96,7 +96,7 @@ def triton_config_helpers():
         ).strip_annotate = lambda cls: cls
         importlib.import_module("triton.language.core")._aggregate = lambda cls: cls
         importlib.import_module("triton").constexpr_function = lambda function: function
-        yield load("atom.models.muse_triton")
+        yield load("atom.models.muse_spark.triton")
 
 
 # ---- E4M3FN (finite-only, bias 7) reference -------------------------------------

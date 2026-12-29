@@ -22,10 +22,10 @@ N, K = 4608, 8192
 def stack():
     with atom_without_aiter() as load:
         yield {
-            "muse_qkvg_flydsl": load("atom.models.muse_qkvg_flydsl"),
-            "muse_qkvg": load("atom.models.muse_qkvg"),
-            "muse_fixed_fp8": load("atom.models.muse_fixed_fp8"),
-            "muse_spark": load("atom.models.muse_spark"),
+            "muse_qkvg_flydsl": load("atom.models.muse_spark.qkvg_flydsl"),
+            "muse_qkvg": load("atom.models.muse_spark.qkvg"),
+            "muse_fixed_fp8": load("atom.models.muse_spark.fixed_fp8"),
+            "muse_spark": load("atom.models.muse_spark.model"),
         }
 
 
@@ -183,7 +183,7 @@ def test_process_weights_after_loading_strict_scope_builds_shuffled_buffer(
     codes = torch.empty((16, 8), dtype=torch.float8_e4m3fn)
     scales = torch.empty((16, 1), dtype=torch.float32)
     monkeypatch.setattr(fixed, "encode_rows", lambda w: (codes, scales))
-    monkeypatch.setattr(spark, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(spark, "get_gfx_runtime", lambda: "gfx950")
     marker = torch.empty((8, 8))
     seen = []
     monkeypatch.setattr(fly, "_flydsl_available", lambda n, k: (True, "stub"))
@@ -214,7 +214,7 @@ def test_process_weights_after_loading_strict_scope_failure_is_fail_loud(
     codes = torch.empty((16, 8), dtype=torch.float8_e4m3fn)
     scales = torch.empty((16, 1), dtype=torch.float32)
     monkeypatch.setattr(fixed, "encode_rows", lambda w: (codes, scales))
-    monkeypatch.setattr(spark, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(spark, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(fly, "_flydsl_available", lambda n, k: (False, "no FlyDSL"))
     monkeypatch.setattr(fly, "flydsl_scope_active", lambda: True)
     monkeypatch.setattr(fly, "_decision_logged_key", None)
@@ -232,7 +232,7 @@ def test_process_weights_after_loading_non_strict_keeps_dev_arm(stack, monkeypat
     codes = torch.empty((16, 8), dtype=torch.float8_e4m3fn)
     scales = torch.empty((16, 1), dtype=torch.float32)
     monkeypatch.setattr(fixed, "encode_rows", lambda w: (codes, scales))
-    monkeypatch.setattr(spark, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(spark, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(
         fly, "_flydsl_available", lambda n, k: (False, "strict scope inactive")
     )
