@@ -75,10 +75,13 @@ def walk_step(c, model, rows, kv, kvs, st, after_mfmas):
 
 
 @traced
-def walk(c, model, rows, count, step_of, init):
+def walk(c, model, rows, count, step_of, init, step=walk_step):
     """This wave's ``count`` steps ``step_of(k)`` of ``rows``, off the keys
     ``init`` holds in flight: ``depth`` buffers of ``buffer`` words, then the
-    ``depth`` pages of the next trip."""
+    ``depth`` pages of the next trip. ``step(c, model, rows, kv, kvs, st,
+    after_mfmas)`` scores one step (``walk_step``: the model's burst /
+    combine / finish; a scorer whose step does not split that way passes its
+    own, the loop staying this one)."""
     depth, buffer, tiles = model.depth, model.buffer, model.tiles
     # (names bound out here must not be rebound in the loop body, or the
     # rewriter carries them as loop state)
@@ -106,7 +109,7 @@ def walk(c, model, rows, count, step_of, init):
                 pages.append(model.page(k + 2 * depth))
 
             mine = [state[i * buffer + e] for e in range(buffer)]
-            walk_step(c, model, rows, mine[:tiles], mine[tiles], step_of(k), refill)
+            step(c, model, rows, mine[:tiles], mine[tiles], step_of(k), refill)
         out = []
         for b in bufs:
             out += b
@@ -116,7 +119,7 @@ def walk(c, model, rows, count, step_of, init):
     for i in range_constexpr(depth - 1):
         if fx.Int32(i) < tail:
             mine = [carried[i * buffer + e] for e in range(buffer)]
-            walk_step(
+            step(
                 c, model, rows, mine[:tiles], mine[tiles], step_of(trips * depth + i),
                 lambda: None,
             )  # fmt: skip

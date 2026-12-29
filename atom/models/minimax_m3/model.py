@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Inference-only MiniMax-M3 model support for ATOM."""
 
@@ -231,14 +232,8 @@ def _tp_group_any(flag: bool) -> bool:
 
 
 def _mega_moe_tp():
-    """aiter's `MegaMoeTP` where it has the small-M entries that serve the
-    decode-size steps (`MiniMaxM3MoE.tp_small_rows`); None on an aiter
-    without them, where every step stays on the MegaMoE kernel. The check is
-    `atom.config._aiter_has_tp_small_moe`, which also keys the compile cache."""
-    from atom.config import _aiter_has_tp_small_moe
-
-    if not _aiter_has_tp_small_moe():
-        return None
+    """aiter's `MegaMoeTP`, whose small-M entries serve the decode-size steps
+    (`MiniMaxM3MoE.tp_small_rows`)."""
     from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
 
     return MegaMoeTP
@@ -277,6 +272,32 @@ def _tp_small_norm_ok(layer: nn.Module) -> bool:
     that also quantizes to MXFP8; not the per-token FP8 one."""
     quant = _fused_ar_rms_quant(layer.self_attn.qkv_proj, layer.input_ar_mxfp8)
     return quant is None or quant == _MXFP8_QUANT
+
+
+def _fire_paired_tap(block: nn.Module, positions: torch.Tensor, residual) -> None:
+    """The post-layer residual stream of the layer of TP MegaMoE ``block``,
+    delivered by the norm paired with it (`MiniMaxM3MoE.tp_small_layers`) from
+    that norm's residual out: the layer's all-reduced output plus its residual,
+    on a decode-size step as on a MegaMoE one, so a tap neither all-reduces nor
+    adds, and needs no MegaMoE step.
+
+    Only to the layer's output hooks marked ``takes_summed_output`` (a DSpark
+    tap, `install_aux_taps`; TorchSpec's hidden-state export), which read
+    ``(sum, None)`` (`sp_prefill.GatheredLayerOutput`); a marked hook takes
+    ``(module, inputs, output)``. On the layer's own
+    output such a hook kept nothing (`MiniMaxM3DecoderLayer.aux_hidden_state`
+    is None) or a value this call overwrites. Every other hook (the debug
+    dump) runs once, on the layer's own output."""
+    layer = block.tp_small_layers[0]
+    hooks = [
+        hook
+        for hook in layer._forward_hooks.values()
+        if getattr(hook, "takes_summed_output", False)
+    ]
+    if hooks:
+        out = sp_prefill.GatheredLayerOutput((residual, None))
+        for hook in hooks:
+            hook(layer, (positions,), out)
 
 
 def _minimax_m3_cos_sin_cache(
@@ -474,9 +495,14 @@ class MiniMaxM3MoE(nn.Module):
             # padded intermediate avoids backend pad-skip precision issues.
             self.experts.quant_method.intermediate_pad = 0
         self.experts.swiglu_limit = getattr(config, "swiglu_limit", 7.0)
+        # Under moe_backend=mega: combine in bf16.
+        self.experts.mega_combine_wire = "bf16"
         self.fuse_shared_experts = (
             getattr(self.experts, "num_fused_shared_experts", 0) > 0
         )
+        # Whether routing already folded routed_scaling_factor; `combine` then
+        # skips it. Read from where the layer decided it for its routing.
+        self.routing_folds_routed_scale = self.experts.routing_folds_routed_scale
         # TP MegaMoE: the shared expert in AITER's layout, and the backend
         # `initialize_sp_mega_moe` attaches.
         self.tp_mega = _tp_mega_layer(config, layer_id)
@@ -485,11 +511,13 @@ class MiniMaxM3MoE(nn.Module):
         # TP MegaMoE's decode-size steps (`tp_small_rows`) run aiter's chain of
         # ordinary launches (`MegaMoeTP.forward_small`), TP-partial: its
         # operands (`MegaMoeTP.small_weights`; None: the kernel on every step)
-        # and (this block's layer, the next one) -- a tuple, so neither
-        # registers as a submodule -- wired by the model where the next
-        # layer's input norm can all-reduce this block's output.
+        # and (this block's layer, the next one or None before the final norm,
+        # the norm that all-reduces this block's output) -- a tuple, so none
+        # registers as a submodule -- wired by the model where that norm can.
         self.tp_small: dict[str, torch.Tensor] | None = None
-        self.tp_small_layers: tuple[nn.Module, nn.Module] | None = None
+        self.tp_small_layers: tuple[nn.Module, nn.Module | None, nn.Module] | None = (
+            None
+        )
         if self.tp_mega:
             if self.fuse_shared_experts or not getattr(config, "n_shared_experts", 0):
                 raise ValueError(
@@ -532,13 +560,11 @@ class MiniMaxM3MoE(nn.Module):
     def _tp_small_weights(self, gate_up, down) -> dict[str, torch.Tensor] | None:
         """`MegaMoeTP.small_weights` of this block: what its decode-size chain
         keeps of the shared expert and the router. None: switched off, an
-        unpaired block, or an aiter / GPU without the chain."""
+        unpaired block, or a GPU without the chain."""
         bias = getattr(self, "e_score_correction_bias", None)
-        aiter = _mega_moe_tp()
         if (
             not envs.ATOM_M3_TP_SMALL_MOE
             or bias is None
-            or aiter is None
             or self.tp_small_layers is None
             # (an overridden clamp, top-k or expert count: only the MegaMoE
             # kernel takes them)
@@ -548,7 +574,7 @@ class MiniMaxM3MoE(nn.Module):
             or self.experts.scoring_func != "sigmoid"
         ):
             return None
-        small = aiter.small_weights(
+        small = _mega_moe_tp().small_weights(
             gate_up.weight.data,
             gate_up.weight_scale.data,
             down.weight.data,
@@ -581,17 +607,18 @@ class MiniMaxM3MoE(nn.Module):
         """Whether a ``rows``-row step runs `MegaMoeTP.forward_small` instead
         of the MegaMoE kernel, its output then TP-partial: a row count aiter
         serves that way (`MegaMoeTP.small_ok`), outside TBO (the two
-        micro-batches would share the chain's buffers) and not where a hook
-        reads this block's output as all-reduced (a DSpark tap on this layer,
-        a pre-hook on the next). A pure function of the step, so
-        `tp_mega_forward` and `tp_mega_next_norm` agree without any state."""
+        micro-batches would share the chain's buffers). A pure function of the
+        step, so `tp_mega_forward` and `tp_mega_next_norm` agree without any
+        state. (A DSpark tap on this layer reads the next norm's residual,
+        all-reduced either way: `MiniMaxM3DecoderLayer.aux_hidden_state`.)
+
+        Unsupported: a forward pre-hook on the paired next layer, which would
+        read this block's TP-partial output on a step taken here. No M3
+        producer registers one: M3's DSpark taps layer outputs (only
+        DeepSeek-V4.1's taps layer inputs)."""
         if self.tp_small is None:
             return False
-        layer, nxt = self.tp_small_layers
-        hooked = layer._forward_hooks or nxt._forward_pre_hooks
-        return (
-            _mega_moe_tp().small_ok(rows) and not ubatching.tbo_active() and not hooked
-        )
+        return _mega_moe_tp().small_ok(rows) and not ubatching.tbo_active()
 
     def _tp_small_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The block's TP-partial output of a decode-size step. A graph
@@ -627,7 +654,7 @@ class MiniMaxM3MoE(nn.Module):
             why = "switched off"
         elif self.tp_small is None:
             why = "no chain weights on this rank"
-        elif not _tp_small_norm_ok(nxt):
+        elif nxt is not None and not _tp_small_norm_ok(nxt):
             why = "the next layer's input norm quantizes per token"
         else:
             gate = self.gate.weight
@@ -660,12 +687,13 @@ class MiniMaxM3MoE(nn.Module):
     def tp_mega_next_norm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor, mxfp8: bool = False
     ) -> tuple[torch.Tensor, ...]:
-        """The next layer's input add + norm of this block's output (behind the
+        """The next layer's input add + norm of this block's output (or the final
+        norm's, after the last layer; behind the
         custom ops `tp_mega_next_norm` / `tp_mega_next_norm_mxfp8`): with the
         all-reduce fused in on a step `tp_small_rows` left TP-partial, without
         it on a MegaMoE step. ``mxfp8``: the norm that also quantizes to MXFP8
         -> (codes, scales, residual)."""
-        norm = self.tp_small_layers[1].input_layernorm
+        norm = self.tp_small_layers[2]
         reduced = not self.tp_small_rows(hidden_states.shape[0])
         if mxfp8:
             return fused_allreduce_gemma_rms_norm_quant(
@@ -710,7 +738,7 @@ class MiniMaxM3MoE(nn.Module):
     ) -> torch.Tensor:
         """The routed experts' output scaled, plus the shared expert's, in place on
         ``routed_output`` (SP prefill's FlyDSL chain output too)."""
-        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
+        if not self.routing_folds_routed_scale and self.routed_scaling_factor != 1.0:
             routed_output.mul_(self.routed_scaling_factor)
         if shared_output is not None:
             routed_output.add_(shared_output)
@@ -1116,10 +1144,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         return self.attn(q, k, v, positions, qkv=qkv)
 
     def _attn_qout(self) -> bool:
-        """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950 with
-        aiter's ``quant_out``, TP4) and with a native E4M3FN MXFP8 o_proj that does not run BF16, an NVFP4 KV
-        cache, no indexer CP, no TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by
-        ``post_load``, never in the traced forward (the aiter probes there are not traceable).
+        """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950, TP4) and
+        with a native E4M3FN MXFP8 o_proj that does not run BF16, an NVFP4 KV cache, no indexer CP, no
+        TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by ``post_load``, never in the
+        traced forward.
         """
         ok = bool(
             get_tensor_model_parallel_world_size() == 4
@@ -1369,6 +1397,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.input_layernorm,
                 reduced=self.input_reduced,
             )
+        if self.prev_tp_small_block is not None:
+            _fire_paired_tap(self.prev_tp_small_block[0], positions, residual)
 
         # Eagle3 aux hidden state = the all-reduced residual stream entering this
         # layer (post input-norm). Captured here, not as `hidden_states + residual`
@@ -1401,7 +1431,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return hidden_states, residual, aux_hidden_state
         return hidden_states, residual
 
-    def aux_hidden_state(self, output: tuple) -> torch.Tensor:
+    def aux_hidden_state(self, output: tuple) -> torch.Tensor | None:
         """This layer's output as a DSpark draft reads it: the residual stream
         after the layer, ``hidden + residual``.
 
@@ -1409,11 +1439,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
         which the next layer's fused all-reduce RMSNorm performs -- so it is
         reduced here first. That costs one all-reduce per tapped layer per
         target forward, only when a DSpark drafter taps this layer (and not
-        for a TP MegaMoE layer: a tapped layer's block runs no TP-partial
-        step, `MiniMaxM3MoE.tp_small_rows`).
+        for a TP MegaMoE layer, whose output is all-reduced on a MegaMoE step).
+        A TP MegaMoE block paired with the next norm (`tp_small_layers`) records
+        nothing here (None): that norm's residual out is the sum, all-reduced on
+        either kind of step, and `_fire_paired_tap` hands it to the hooks.
         """
         if isinstance(output, sp_prefill.GatheredLayerOutput):
             return output[0]
+        if self.is_moe_layer and self.block_sparse_moe.tp_small_layers is not None:
+            return None
         hidden_states, residual = output[0], output[1]
         if isinstance(hidden_states, tuple):  # a tp1_prefill MoE layer's pair
             hidden_states = tp1_prefill.materialize(*hidden_states)
@@ -1463,12 +1497,15 @@ class MiniMaxM3Model(nn.Module):
             layer_num_offset=0,
         )
         sp_prefill.attach_sp(self, quant_config)
-        self._wire_tp_small_moe()
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+        # (The last layer's TP MegaMoE block,) where the final norm all-reduces
+        # its decode-size steps (`_wire_tp_small_moe`); a tuple: not a submodule.
+        self.norm_tp_small_block: tuple[nn.Module] | None = None
+        self._wire_tp_small_moe()
         if tp1_prefill.model_enabled(atom_config, config.hidden_size):
             self._enable_tp1(f"{prefix}.layers")
 
@@ -1515,21 +1552,29 @@ class MiniMaxM3Model(nn.Module):
     def _wire_tp_small_moe(self) -> None:
         """TP MegaMoE's decode-size steps (`MiniMaxM3MoE.tp_small_rows`): pair
         each TP MegaMoE block with the next layer where that layer's input
-        norm is the bf16 add + norm (no fused quant), which can then take the
-        block's TP-partial output. A block without a pair (the last layer's,
-        or before a quantizing input norm) stays on MegaMoE on every step."""
+        norm is the bf16 add + norm or the one that also quantizes to MXFP8
+        (not the per-token FP8 one), or, after the last layer, with the final
+        norm; that norm then takes the block's TP-partial output. A block
+        without a pair (the last one of an earlier PP stage, or before a
+        per-token FP8 input norm) stays on MegaMoE on every step."""
         layers = list(self.layers[self.start_layer : self.end_layer])
-        for layer, nxt in itertools.pairwise(layers):
-            if not (layer.is_moe_layer and layer.block_sparse_moe.tp_mega):
+        pairs = list(itertools.pairwise(layers))
+        if get_pp_group().is_last_rank and layers:
+            pairs.append((layers[-1], None))
+        for layer, nxt in pairs:
+            block = layer.block_sparse_moe if layer.is_moe_layer else None
+            if block is None or not block.tp_mega:
                 continue
-            if not envs.ATOM_M3_TP_SMALL_MOE or _mega_moe_tp() is None:
+            if not envs.ATOM_M3_TP_SMALL_MOE:
                 return  # (nothing changes: no pair, every step on MegaMoE)
-            if not nxt.input_reduced:
+            if nxt is None:
+                block.tp_small_layers = (layer, None, self.norm)
+                self.norm_tp_small_block = (block,)
                 continue
-            if not _tp_small_norm_ok(nxt):
+            if not nxt.input_reduced or not _tp_small_norm_ok(nxt):
                 continue
-            layer.block_sparse_moe.tp_small_layers = (layer, nxt)
-            nxt.prev_tp_small_block = (layer.block_sparse_moe,)
+            block.tp_small_layers = (layer, nxt, nxt.input_layernorm)
+            nxt.prev_tp_small_block = (block,)
 
     def release_weight_memory(self) -> None:
         """Weight-discarding sleep: every layer drops its chain (see
@@ -1588,9 +1633,16 @@ class MiniMaxM3Model(nn.Module):
                 {"hidden_states": hidden_states, "residual": residual}
             )
 
-        hidden_states, _ = fused_allreduce_gemma_rms_norm(
-            hidden_states, residual, self.norm, reduced=self.norm_input_reduced
-        )
+        if self.norm_tp_small_block is not None:
+            block = self.norm_tp_small_block[0]
+            hidden_states, residual = tp_mega_next_norm_op(
+                hidden_states, residual, block.layer_name
+            )
+            _fire_paired_tap(block, positions, residual)
+        else:
+            hidden_states, _ = fused_allreduce_gemma_rms_norm(
+                hidden_states, residual, self.norm, reduced=self.norm_input_reduced
+            )
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1682,7 +1734,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         **_: object,
     ) -> torch.Tensor | IntermediateTensors:
         # Outside the compiled MiniMaxM3Model on purpose: a supported decode step of
-        # up to MAX_TOKENS tokens runs the mono kernels, everything else the
+        # up to MONO_MAX_ROWS tokens runs the mono kernels, everything else the
         # original model.
         if self._mono.supports(
             input_ids, positions, intermediate_tensors, inputs_embeds

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -349,6 +350,16 @@ class DynamicChunkingWorker:
                 f"over {calibrator.num_prefixes} prefixes"
             )
         return None
+
+    @contextmanager
+    def pause_calibration(self):
+        """Exclude synthetic real forwards from serving-time calibration."""
+        calibrator = self._calibrator
+        self._calibrator = None
+        try:
+            yield
+        finally:
+            self._calibrator = calibrator
 
     def start_sample(self, batch: ScheduledBatch | None) -> ChunkTimingSample | None:
         """Start timing ``batch`` if it is a single-request prefill worth a sample.

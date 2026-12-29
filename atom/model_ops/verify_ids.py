@@ -2,13 +2,15 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """A speculative verify from the ids a head picked itself (``verify_head``):
-a step laid out as ``B`` requests of ``rq`` rows (``rq - 1`` draft rows then
-the bonus row), its output ids [B, rq] and spec status [3, B] (accepted
+a step laid out as ``batch_size`` requests of ``num_tokens_per_req`` tokens
+(``num_tokens_per_req - 1`` draft tokens then the bonus token), its output ids
+[batch_size, num_tokens_per_req] and spec status [3, batch_size] (accepted
 drafts, rejected drafts, the anchor row) as the rejection sampler lays them
 out (``verify_kernels._verify_by_ids``), at fixed addresses a decode graph
-records. A head's ids are greedy picks or, for a sampled row, draws
-(``HeadDraw``): exact match on them is the sampler's sample-and-match."""
+records. A head's ids are greedy picks or, for a sampled token, samples
+(``HeadTemperatureSampling``): exact match on them is the sampler's sample-and-match."""
 
+from copy import copy
 from typing import NamedTuple
 
 import torch
@@ -19,8 +21,8 @@ from atom.model_ops.rejection_sampler import (
     _SYNTHETIC_RNG_BASE_SEED,
     _get_synthetic_cond_rates,
 )
-from atom.model_ops.sampler import SAMPLER_EPS
 from atom.model_ops.verify_kernels import _verify_by_ids
+from atom.sampling_params import SAMPLER_EPS
 
 
 @triton.jit
@@ -29,10 +31,10 @@ def _verify_ids_kernel(
     bonus_idx_ptr, head_ids_ptr, cond_rates_ptr, launches_ptr, seed_base,
     num_spec_steps, SP: tl.constexpr, SYNTHETIC: tl.constexpr,
 ):  # fmt: skip
-    """Program b, request b (``_verify_by_ids``). ``launches[0]``: the launch
-    count every width shares (the same on every rank: each replays the same
-    launches), the tag of the head's draws on this step's ids
-    (``IdVerifiers.draw``) and, ``SYNTHETIC``, of the uniforms (seeded
+    """Program ``req_idx``, request ``req_idx`` (``_verify_by_ids``).
+    ``launches[0]``: the launch count every ``num_tokens`` shares (the same on every rank: each replays the same
+    launches), the tag of the head's samples on this step's ids
+    (``IdVerifiers.temperature_sampling``) and, ``SYNTHETIC``, of the uniforms (seeded
     ``seed_base`` + it); the launch's last program to arrive
     (``launches[1]``) then bumps it."""
     tag = tl.load(launches_ptr)
@@ -50,86 +52,107 @@ def _verify_ids_kernel(
 class VerifyOutput(NamedTuple):
     """A verify step's outputs as the rejection sampler lays them out."""
 
-    # [requests, num_spec_steps + 1]: each request's accepted drafts, then its
-    # correction or bonus token, then -1
+    # [batch_size, num_spec_steps + 1]: each request's accepted drafts, then
+    # its correction or bonus token, then -1
     token_ids: torch.Tensor
-    # [3, requests]: accepted drafts, rejected drafts, the anchor row
+    # [3, batch_size]: accepted drafts, rejected drafts, the anchor row
     spec_status: torch.Tensor
 
 
-DRAW_SEED = 0x5EED_D4A3_0F1C_E5A7
+HEAD_SAMPLING_SEED = 0x5EED_D4A3_0F1C_E5A7
 
 
-class HeadDraw(NamedTuple):
-    """A verify head's draw of its rows' ids (the sampler's sample-and-match
-    rows), from the step's staged sampling: row r of temperature T =
-    ``temperatures[r // rq]`` > ``greedy_t`` takes one draw of softmax(logits /
-    T) (Gumbel-max) -- within its top-p (``top_ps[r // rq]``) where the head
-    draws it -- keyed by ``seed``, the step's ``tag`` (``launches[0]``, int64
-    on the device, the same on every TP rank), the row and the id; any other
-    row its greedy id."""
+class HeadTemperatureSampling(NamedTuple):
+    """A verify head's sampling of its tokens' ids (the sampler's
+    sample-and-match tokens), from the step's staged sampling: token
+    ``token_idx`` of temperature T =
+    ``temperatures[token_idx // num_tokens_per_req]`` > ``greedy_eps`` takes
+    one sample of softmax(logits / T) (Gumbel-max) -- within its top-p
+    (``top_ps[token_idx // num_tokens_per_req]``) where the head samples it --
+    keyed by ``seed``, the step's ``tag`` (``launches[0]``, int64 on the
+    device, the same on every TP rank), the token and the id; any other token
+    its greedy id."""
 
     temperatures: torch.Tensor
     top_ps: torch.Tensor
-    rq: int
+    num_tokens_per_req: int
     tag: torch.Tensor
     seed: int
-    greedy_t: float
+    greedy_eps: float
 
 
 class IdVerifier:
-    """The verify of a step of ``requests`` requests of ``rq`` rows each from
-    its head's ids, its rows' layout and outputs at fixed addresses (a
-    captured graph replays them): ``launch(head_ids, input_ids)`` ->
-    ``VerifyOutput``. ``cond_rates`` (forced
-    acceptance: the positions' conditional rates,
+    """The verify of a step of ``batch_size`` requests of
+    ``num_tokens_per_req`` tokens each from its head's ids, its tokens' layout
+    and outputs at fixed addresses (a captured graph replays them):
+    ``launch(head_ids, input_ids)`` -> ``VerifyOutput``. ``cond_rates``
+    (forced acceptance: the positions' conditional rates,
     ``rejection_sampler._get_synthetic_cond_rates``): its uniforms seeded from
     ``seed_base`` and ``launches`` (int64 [2] on the device:
-    ``_verify_ids_kernel``'s), the launch count every width shares; without
-    them the layout alone (a verify launched elsewhere: hi's post-verify)."""
+    ``_verify_ids_kernel``'s), the launch count every ``num_tokens`` shares;
+    without them the layout alone (a verify launched elsewhere: hi's
+    post-verify)."""
 
     def __init__(
-        self, requests: int, rq: int, device, cond_rates=None, seed_base: int = 0,
-        launches: torch.Tensor | None = None,
+        self, batch_size: int, num_tokens_per_req: int, device, cond_rates=None,
+        seed_base: int = 0, launches: torch.Tensor | None = None,
     ):  # fmt: skip
         i32 = {"dtype": torch.int32, "device": device}
-        s = rq - 1
-        self.requests, self.rq = requests, rq
+        num_spec_steps = num_tokens_per_req - 1
+        self.batch_size, self.num_tokens_per_req = batch_size, num_tokens_per_req
         self.cond_rates, self.seed_base, self.launches = cond_rates, seed_base, launches
-        self.out = torch.zeros(requests, rq, **i32)
-        self.spec_status = torch.zeros(3, requests, **i32)
-        self.cu = torch.arange(1, requests + 1, **i32) * s
-        self.target = torch.tensor(
-            [b * rq + j for b in range(requests) for j in range(s)],
-            dtype=torch.long,
-            device=device,
+        self.out = torch.zeros(batch_size, num_tokens_per_req, **i32)
+        self.spec_status = torch.zeros(3, batch_size, **i32)
+        self.cu = torch.arange(1, batch_size + 1, **i32) * num_spec_steps
+        indices = torch.arange(batch_size * num_tokens_per_req, device=device).view(
+            batch_size, num_tokens_per_req
         )
-        self.bonus = torch.tensor(
-            [b * rq + s for b in range(requests)], dtype=torch.long, device=device
+        self.target = indices[:, :-1].contiguous().view(-1)
+        self.bonus = indices[:, -1].contiguous()
+
+    def prefix(self, batch_size: int) -> "IdVerifier":
+        """Contiguous views over the widest prepared verifier. Index prefixes
+        agree because every request has the same slot count. Mutable output
+        and status storage overlaps across widths. Its consumers must finish
+        reading before the next verify writes it."""
+        assert 0 < batch_size <= self.batch_size
+        view = copy(self)
+        view.batch_size = batch_size
+        view.out = self.out[:batch_size]
+        view.spec_status = self.spec_status.view(-1)[: 3 * batch_size].view(
+            3, batch_size
         )
+        view.cu = self.cu[:batch_size]
+        view.target = self.target[: batch_size * (self.num_tokens_per_req - 1)]
+        view.bonus = self.bonus[:batch_size]
+        return view
 
     def launch(self, head_ids: torch.Tensor, input_ids: torch.Tensor) -> VerifyOutput:
         synthetic = self.cond_rates is not None
-        _verify_ids_kernel[(self.requests,)](
+        _verify_ids_kernel[(self.batch_size,)](
             self.out, self.spec_status, self.cu, input_ids, self.target,
             self.bonus, head_ids, self.cond_rates if synthetic else head_ids,
-            self.launches, self.seed_base, self.rq - 1,
-            SP=triton.next_power_of_2(self.rq), SYNTHETIC=synthetic, num_warps=1,
+            self.launches, self.seed_base, self.num_tokens_per_req - 1,
+            SP=triton.next_power_of_2(self.num_tokens_per_req),
+            SYNTHETIC=synthetic, num_warps=1,
         )  # fmt: skip
         return VerifyOutput(self.out, self.spec_status)
 
 
 class IdVerifiers:
-    """A head's verifies from its ids, an ``IdVerifier`` a width it serves
-    (whole requests of ``rq`` rows), made eagerly before a graph captures it.
-    ``synthetic_rates`` (forced acceptance, the speculative config's): their
-    conditional rates and one launch count every width shares, seeded as the
-    rejection sampler's. ``temperatures`` / ``top_ps``: the step's
-    per-request sampling on the device (callables: the runner's staging
-    buffers), that a head draws its rows' ids by (``draw``)."""
+    """A head's verifies from its ids, an ``IdVerifier`` a ``num_tokens`` it
+    serves (whole requests of ``num_tokens_per_req`` tokens), made eagerly
+    before a graph captures it. ``synthetic_rates`` (forced acceptance, the
+    speculative config's): their conditional rates and one launch count every
+    ``num_tokens`` shares, seeded as the rejection sampler's. ``temperatures``
+    / ``top_ps``: the step's per-request sampling on the device (callables:
+    the runner's staging buffers), that a head samples its tokens' ids by
+    (``temperature_sampling``)."""
 
-    def __init__(self, rq: int, device, synthetic_rates, temperatures, top_ps):
-        self.rq, self.device = rq, device
+    def __init__(
+        self, num_tokens_per_req: int, device, synthetic_rates, temperatures, top_ps
+    ):
+        self.num_tokens_per_req, self.device = num_tokens_per_req, device
         self.temperatures, self.top_ps = temperatures, top_ps
         self.cond_rates = (
             None
@@ -138,33 +161,47 @@ class IdVerifiers:
         )
         # the launch count, then its programs' arrivals (``_verify_ids_kernel``)
         self.launches = torch.zeros(2, dtype=torch.int64, device=device)
-        self.widths = {}
+        self.verifiers_by_num_tokens = {}
 
     @classmethod
     def from_spec(cls, spec, device, temperatures, top_ps) -> "IdVerifiers":
         """The verifies of ``spec``'s steps (``SpeculativeConfig``): a request
-        of its drafts and the bonus row, its forced acceptance if any."""
+        of its drafts and the bonus token, its forced acceptance if any."""
         return cls(
             spec.num_speculative_tokens + 1, device,
             spec.synthetic_acceptance_rates, temperatures, top_ps,
         )  # fmt: skip
 
-    def draw(self) -> HeadDraw:
-        """What a head draws its ids by (``HeadDraw``)."""
-        return HeadDraw(
-            self.temperatures(), self.top_ps(), self.rq, self.launches,
-            DRAW_SEED, SAMPLER_EPS,
+    def temperature_sampling(self) -> HeadTemperatureSampling:
+        """What a head samples its ids by (``HeadTemperatureSampling``)."""
+        return HeadTemperatureSampling(
+            self.temperatures(), self.top_ps(), self.num_tokens_per_req,
+            self.launches, HEAD_SAMPLING_SEED, SAMPLER_EPS,
         )  # fmt: skip
 
-    def serves(self, rows: int) -> bool:
-        return rows % self.rq == 0
+    def serves(self, num_tokens: int) -> bool:
+        return num_tokens % self.num_tokens_per_req == 0
 
-    def of(self, rows: int) -> IdVerifier:
-        """Width ``rows``' verifier (``serves``), made on its first call."""
-        verifier = self.widths.get(rows)
+    def prepare(self, max_num_tokens: int) -> None:
+        """Bind missing full-request widths as prefix views before capture.
+        Existing verifiers keep their captured addresses."""
+        stride = self.num_tokens_per_req
+        requests = max_num_tokens // stride
+        if requests:
+            full = self.of(requests * stride)
+            for batch_size in range(1, requests):
+                width = batch_size * stride
+                if width not in self.verifiers_by_num_tokens:
+                    self.verifiers_by_num_tokens[width] = full.prefix(batch_size)
+
+    def of(self, num_tokens: int) -> IdVerifier:
+        """The verifier of a step of ``num_tokens`` tokens (``serves``), made
+        on its first call."""
+        verifier = self.verifiers_by_num_tokens.get(num_tokens)
         if verifier is None:
-            verifier = self.widths[rows] = IdVerifier(
-                rows // self.rq, self.rq, self.device, self.cond_rates,
-                _SYNTHETIC_RNG_BASE_SEED, self.launches,
+            verifier = self.verifiers_by_num_tokens[num_tokens] = IdVerifier(
+                num_tokens // self.num_tokens_per_req, self.num_tokens_per_req,
+                self.device, self.cond_rates, _SYNTHETIC_RNG_BASE_SEED,
+                self.launches,
             )  # fmt: skip
         return verifier

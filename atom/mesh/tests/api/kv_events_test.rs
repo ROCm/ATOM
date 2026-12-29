@@ -22,7 +22,10 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
-use mesh::tokenizer::{traits::Tokenizer, HuggingFaceTokenizer};
+use mesh::{
+    config::BackendType,
+    tokenizer::{traits::Tokenizer, HuggingFaceTokenizer},
+};
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 use zeromq::{PubSocket, Socket, SocketSend, ZmqMessage};
@@ -33,10 +36,13 @@ use crate::common::{
 };
 
 const SAMPLES: &str = include_str!("../fixtures/kv_events/samples.jsonl");
+const VLLM_SAMPLES: &str = include_str!("../fixtures/kv_events/vllm_samples.jsonl");
+const VLLM_DSV41_SAMPLES: &str = include_str!("../fixtures/kv_events/vllm_dsv41_samples.jsonl");
 
 fn sample(name: &str) -> Bytes {
-    let sample = SAMPLES
-        .lines()
+    let sample = (SAMPLES.lines())
+        .chain(VLLM_SAMPLES.lines())
+        .chain(VLLM_DSV41_SAMPLES.lines())
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .find(|sample| sample["name"] == name)
         .unwrap();
@@ -68,8 +74,10 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-/// `/kv_events/sources` once `done` holds for it. With a publisher, the startup clear is
-/// published meanwhile: a subscription misses what is published before it arrives.
+/// `/kv_events/sources` once `done` holds for it. With a publisher, a clear is published at
+/// seq 0 meanwhile, as an ATOM publisher's startup clear: a subscription misses what is
+/// published before it arrives. A vLLM publisher sends no such clear; of the mock vLLM
+/// workers here it only tells that the subscription has arrived.
 async fn sources_once(
     app: &Router,
     mut publisher: Option<&mut PubSocket>,
@@ -188,6 +196,163 @@ async fn a_registered_worker_is_followed_until_removed() {
     let (status, _) = call(&app, "DELETE", &format!("/workers/{id}"), None).await;
     assert!(status.is_success(), "{status}");
     sources_once(&app, None, |sources| sources == &json!([])).await;
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
+/// A vLLM worker serves its publishers' configs at `/kv_event_sources`, with no block
+/// size: the router reads it from `/metrics`. A single-rank server launched as DP rank 1
+/// (`--data-parallel-rank 1`) is followed at that rank's only source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vllm_worker_is_followed_at_its_kv_event_sources() {
+    let mut publisher = PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    let source = json!({"enable_kv_cache_events": true, "publisher": "zmq",
+        "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+        "hwm": 100000, "max_queue_size": 100000, "topic": ""});
+    worker.set_kv_event_sources(json!({"1": source})).await;
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="64",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
+        .await;
+    let mut config = TestRouterConfig::random(3994);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, _) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    // The startup clears published meanwhile are rank 0's: dropped, they show the
+    // subscription receives.
+    let joined = |sources: &Value| sources[0]["dropped_batches"].as_u64() > Some(0);
+    let sources = sources_once(&app, Some(&mut publisher), joined).await;
+    let want = json!({"worker": url, "endpoint": format!("tcp://127.0.0.1:{port}"),
+        "dp_rank": 1, "block_size": 128, "connected": true});
+    for (key, value) in want.as_object().unwrap() {
+        assert_eq!(&sources[0][key], value, "{key}");
+    }
+    // The capture is rank 0's: its last byte, the batch's data_parallel_rank, made 1.
+    let mut payload = sample("cleared_then_stored_root").to_vec();
+    *payload.last_mut().unwrap() = 1;
+    publish(&mut publisher, 1, payload.into()).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 1).await;
+    assert_eq!(sources[0]["stored_blocks"], 26, "{sources}");
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
+/// A vLLM server with two DP ranks serves both ranks' sources. Registered without
+/// `--dp-aware` it is one worker, which follows one rank: the router warns to register
+/// it DP-aware and follows none of the two, not rank 0 alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vllm_dp_server_registered_without_dp_aware_is_not_followed() {
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    // As vLLM's DP2 server answers: each rank's port is the configured one plus its rank.
+    let source = |port: u16| {
+        json!({"enable_kv_cache_events": true, "publisher": "zmq",
+            "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+            "hwm": 100000, "max_queue_size": 100000, "topic": "kv"})
+    };
+    worker
+        .set_kv_event_sources(json!({"0": source(18760), "1": source(18761)}))
+        .await;
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="128",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
+        .await;
+    let mut config = TestRouterConfig::random(3995);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, created) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    // The job's status goes once every step of the registration ran, this one included.
+    registered(&app, &created).await;
+    let uri = format!("/workers/{}", created["worker_id"].as_str().unwrap());
+    let (status, worker_info) = call(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{worker_info}");
+    assert_eq!(worker_info["url"], url, "{worker_info}");
+    assert!(worker_info["job_status"].is_null(), "{worker_info}");
+    let (status, sources) = call(&app, "GET", "/kv_events/sources", None).await;
+    assert_eq!((status, sources), (StatusCode::OK, json!([])));
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
+/// Of a hybrid model on vLLM, as DeepSeek-V4.1 with its six KV cache groups, the worker's
+/// full-attention group is followed, the fifth: `/kv_events/sources` names it once a
+/// store has, and counts the other groups' events as dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hybrid_vllm_models_full_attention_group_is_followed() {
+    let mut publisher = PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    let source = json!({"enable_kv_cache_events": true, "publisher": "zmq",
+        "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+        "hwm": 100000, "max_queue_size": 100000, "topic": ""});
+    worker.set_kv_event_sources(json!({"0": source})).await;
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="128",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
+        .await;
+    let mut config = TestRouterConfig::random(3996);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, _) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    let joined = |sources: &Value| sources[0]["batches"].as_u64() > Some(0);
+    let sources = sources_once(&app, Some(&mut publisher), joined).await;
+    assert_eq!(sources[0]["block_size"], 128, "{sources}");
+    assert_eq!(sources[0]["kv_cache_group"], Value::Null, "{sources}");
+
+    // A prefill step and the session's next turn: three blocks of the full-attention
+    // group, and a store and two removals of a sliding-window group.
+    publish(&mut publisher, 1, sample("prefill_step_mla_attention")).await;
+    publish(&mut publisher, 2, sample("next_turn_mla_attention")).await;
+    let indexed = |sources: &Value| sources[0]["indexed_blocks"] == 3;
+    let sources = sources_once(&app, None, indexed).await;
+    let want = json!({"kv_cache_group": 4, "last_seq": 2, "stored_blocks": 3,
+        "removed_blocks": 0, "dropped_events": {"group": 3}, "trust": "exact"});
+    for (key, value) in want.as_object().unwrap() {
+        assert_eq!(&sources[0][key], value, "{key}");
+    }
+    // The group's own removal is followed.
+    publish(&mut publisher, 3, sample("eviction_mla_attention")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["indexed_blocks"] == 2).await;
+    assert_eq!(sources[0]["removed_blocks"], 1, "{sources}");
     ctx.shutdown().await;
     worker.stop().await;
 }
@@ -313,6 +478,85 @@ async fn each_rank_of_a_dp_aware_worker_is_followed_until_the_worker_is_removed(
     worker.stop().await;
 }
 
+/// Under `--dp-aware-pools prefill` a prefill engine is registered as its ranks and a decode
+/// engine as one worker, whose ranks' KV events are not followed, and which is removed
+/// under its own URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_left_out_of_dp_aware_pools_registers_its_engine_as_one_worker() {
+    let mut engines = Vec::new();
+    for worker_type in [WorkerType::Prefill, WorkerType::Decode] {
+        let mut worker = MockWorker::new(MockWorkerConfig {
+            port: 0,
+            worker_type,
+            health_status: HealthStatus::Healthy,
+            response_delay_ms: 0,
+            fail_rate: 0.0,
+        });
+        let url = worker.start().await.unwrap();
+        worker.set_dp_size(2).await;
+        engines.push((worker, url));
+    }
+    let (prefill, decode) = (engines[0].1.clone(), engines[1].1.clone());
+    let source = json!({"endpoint": "tcp://127.0.0.1:1", "topic": "", "block_size": 4});
+    engines[1]
+        .0
+        .set_kv_event_sources(json!({"0": source, "1": source}))
+        .await;
+    let mut config = TestRouterConfig::random(3989);
+    config.kv_events = true;
+    config.dp_aware = true;
+    config.dp_aware_pools = vec!["prefill".to_string()];
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let mut decode_id = String::new();
+    for (url, worker_type) in [(&prefill, "prefill"), (&decode, "decode")] {
+        let body = json!({"url": url, "worker_type": worker_type});
+        let (status, created) = call(&app, "POST", "/workers", Some(body)).await;
+        assert!(status.is_success(), "{status}");
+        registered(&app, &created).await;
+        decode_id = created["worker_id"].as_str().unwrap().to_string();
+    }
+    let listed = |workers: &Value| {
+        let mut urls: Vec<String> = workers["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|worker| worker["url"].as_str().unwrap().to_string())
+            .collect();
+        urls.sort();
+        urls
+    };
+    let (_, workers) = call(&app, "GET", "/workers", None).await;
+    let mut want = vec![
+        decode.clone(),
+        format!("{prefill}@0"),
+        format!("{prefill}@1"),
+    ];
+    want.sort();
+    assert_eq!(listed(&workers), want, "{workers}");
+    // The decode engine reports two ranks; neither is followed.
+    let (status, sources) = call(&app, "GET", "/kv_events/sources", None).await;
+    assert_eq!((status, sources), (StatusCode::OK, json!([])));
+
+    let (status, _) = call(&app, "DELETE", &format!("/workers/{decode_id}"), None).await;
+    assert!(status.is_success(), "{status}");
+    let mut left = Vec::new();
+    for _ in 0..1500 {
+        let (_, workers) = call(&app, "GET", "/workers", None).await;
+        left = listed(&workers);
+        if left.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(left, [format!("{prefill}@0"), format!("{prefill}@1")]);
+    ctx.shutdown().await;
+    for (mut worker, _) in engines {
+        worker.stop().await;
+    }
+}
+
 /// Registered again at its address, as a DP-aware service that restarted is, a worker
 /// reads only the store its ranks report now: none when they leave it out, or report no
 /// sources at all. An answer it cannot read changes nothing.
@@ -381,13 +625,18 @@ async fn served_by(app: &Router, uri: &str, body: &Value) -> String {
     response.headers()["x-worker-id"].to_str().unwrap().into()
 }
 
-/// Registers a worker and waits until it is listed among `listed` workers.
+/// Registers a worker and waits until it is listed among `listed` workers and every step
+/// of its registration ran.
 async fn register(app: &Router, url: &str, listed: usize) {
-    let (status, _) = call(app, "POST", "/workers", Some(json!({"url": url}))).await;
+    let (status, created) = call(app, "POST", "/workers", Some(json!({"url": url}))).await;
     assert!(status.is_success(), "{status}");
     for _ in 0..1500 {
         let (_, workers) = call(app, "GET", "/workers", None).await;
         if workers["workers"].as_array().map(Vec::len) == Some(listed) {
+            // Listed is not yet routed by its model's policy: the worker serves once
+            // activated, which does not wait for the step that makes the policy and its
+            // tree, and until then the default policy places its requests.
+            registered(app, &created).await;
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

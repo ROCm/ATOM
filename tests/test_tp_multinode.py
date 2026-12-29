@@ -4,12 +4,12 @@
 """One tensor-parallel group across nodes (atom/model_engine/tp_multinode.py)."""
 
 import sys
-import time
 from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 import torch.distributed as dist
+from wait_helpers import wait_until
 
 from atom.config import Config, ParallelConfig
 from atom.model_engine import arg_utils, tp_multinode
@@ -452,11 +452,8 @@ def test_the_engine_stops_when_a_worker_node_reports(monkeypatch):
     manager.exit = lambda: exited.append(True)
     manager.remote_ranks = SimpleNamespace(poll_s=0.01, failure=lambda: "lost")
     manager.monitor_procs()
-    for _ in range(500):
-        if exited:
-            break
-        time.sleep(0.01)
-    assert exited and reported
+    wait_until(lambda: exited, "the monitor to stop the engine")
+    assert reported
 
 
 class _Socket:

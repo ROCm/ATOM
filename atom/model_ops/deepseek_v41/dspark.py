@@ -674,7 +674,7 @@ def fused_draft_kv_tail(
     tail land in bf16 before the QAT, as the op chain's RMSNorm and RoPE
     outputs do. Only the fp32 reduction tree and `rsqrt` differ from the HIP
     kernel's, so a code moves only where that last-ulp difference crosses a
-    bf16 rounding boundary (`tests/model_ops/test_fused_dspark_ctx_kv.py`).
+    bf16 rounding boundary (`tests/gpu/model_ops/test_fused_dspark_ctx_kv.py`).
 
     aiter has nothing to reuse here: its fused RMSNorm+quant kernels emit a
     per-token or block scale rather than the group-32 ue8m0 ceil scale V4.1's

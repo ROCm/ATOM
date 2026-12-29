@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Reading checkpoint tensors off disk.
 
-Split out of `loader.py`, which imports AITER at module level: the unit test
-gate has no AITER build, and the shard-skipping logic here is worth covering
+Split out of `loader.py`, which imports AITER at module level: the CPU unit
+suite has no AITER build, and the shard-skipping logic here is worth covering
 against real files.
 """
 
@@ -81,6 +82,14 @@ def tensor_table(model_dir: str) -> dict[str, tuple]:
         for name, meta in parsed[0].items():
             table[name] = (meta["dtype"], tuple(meta["shape"]))
     return table
+
+
+def has_safetensors(model_dir: str) -> bool:
+    """Whether *model_dir* is a directory holding a shard `tensor_table` reads.
+    Lists the directory and reads its shard index, if any, to pick the shards
+    as `tensor_table` does; reads no shard header. A path that is not a
+    directory is not looked up on the hub."""
+    return os.path.isdir(model_dir) and bool(_weight_files(model_dir))
 
 
 def _read_shard(

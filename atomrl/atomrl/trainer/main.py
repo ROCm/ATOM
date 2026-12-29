@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from typing import Any
 
 import torch
 
@@ -88,6 +89,7 @@ def main() -> None:
     from atomrl.architecture.assembly.runtime_assembler import RuntimeAssembler
     from atomrl.core.config import AtomRLConfig
     from atomrl.core.types import AlgorithmName
+    from atomrl.insight.integration.bootstrap import bootstrap
     from atomrl.trainer.callbacks import (
         CheckpointCallback,
         EvalCallback,
@@ -165,24 +167,64 @@ def main() -> None:
 
     trainer.callbacks = cbs
 
+    # Insight starts before setup(), where the worker groups are launched.
+    insight = bootstrap(config)
+    _install_insight(trainer, insight)
+
+    run_state = "failed"
     try:
         trainer.setup()
         _replay = os.environ.get("LUMEN_REPLAY_DUMP")
         if _replay:
             trainer.replay_compare(_replay)
+            run_state = "complete"
             return
         trainer.train()
+        run_state = "complete"
     except KeyboardInterrupt:
+        run_state = "interrupted"
         logger.info("Training interrupted by user.")
     except Exception:
         logger.exception("Training failed.")
         sys.exit(1)
     finally:
+        _teardown(trainer, insight, run_state)
+
+    logger.info("AtomRL finished.")
+
+
+def _install_insight(trainer: Any, insight: Any) -> None:
+    """Give the trainer Insight's observer and launch hook, and its callback first.
+
+    The callback adds the engine's step metrics to the dict every later
+    callback receives, W&B's logger among them, so it has to run first. The
+    trainers only append callbacks after this, so it stays first.
+    """
+    trainer.observer = insight.observer
+    trainer.launch_hook = insight.launch_hook
+    if insight.callback is not None:
+        trainer.callbacks.insert(0, insight.callback)
+
+
+def _teardown(trainer: Any, insight: Any, run_state: str) -> None:
+    """Release the trainer and its process group, then close Insight.
+
+    Insight is closed even when teardown raises. A run whose training had
+    completed is then recorded as failed, or interrupted for Ctrl-C, and the
+    exception still propagates.
+    """
+    try:
+        insight.stop_collectors()
         trainer.cleanup()
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
-
-    logger.info("AtomRL finished.")
+    except BaseException as exc:
+        if run_state == "complete":
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            run_state = "interrupted" if interrupted else "failed"
+        raise
+    finally:
+        insight.close(run_state)
 
 
 if __name__ == "__main__":

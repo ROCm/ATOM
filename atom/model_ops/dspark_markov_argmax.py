@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2025-2026 ATOM Project Contributors
 
 """Fused DSpark Markov block-sampling step: low-rank bias GEMV + argmax.
 
@@ -17,8 +18,10 @@ This op keeps ``W2`` bf16, adds the base logits in the GEMM epilogue and
 reduces to ids in registers, so per block position the only large read is
 ``W2`` itself, exactly once.
 
-The sampled lossless draft shares the stage-1 GEMV and its launch
-(`dspark_markov_stage1`); it is `dspark_markov_sample.dspark_markov_sample`.
+The sampled lossless draft (`spec_sampling.draft.dspark_markov_sample`) does
+not share this op's stage-1 GEMV (`dspark_markov_stage1`): its own FlyDSL
+kernel (`markov_logits_and_tile_stats`) sums the same terms in another order,
+so where two logits nearly tie the two ops may pick different ids.
 
 Numerics. The reference does the GEMV as an fp32 matmul over an fp32 copy of
 bf16 data. Here ``tl.dot`` takes the bf16 operands directly into MFMA with an
@@ -84,8 +87,13 @@ from atom.model_ops.tile_argmax import argmax_lowest_id, argmax_of_tiles
 # the pointer, so a tensor whose largest element offset does not fit is
 # handed to torch instead of silently wrapping.
 _MAX_INT32 = 2**31 - 1
+PREVIOUS_ID_BUFFER_BYTES = 2**32
 # An id block is one of these two; both ends of this op index with it.
 _ID_DTYPES = (torch.int32, torch.int64)
+#: The first previous-ID element offset whose last ID exceeds the buffer.
+_PREVIOUS_ID_SPAN_LIMITS = {
+    dtype: PREVIOUS_ID_BUFFER_BYTES // dtype.itemsize - 1 for dtype in _ID_DTYPES
+}
 
 
 @triton.jit
@@ -291,8 +299,9 @@ def _torch_dspark_markov_argmax(
 def markov_weights_unsupported(
     markov_w1: torch.Tensor, markov_w2: torch.Tensor
 ) -> str | None:
-    """Why the fused Markov kernels cannot run these weights, or None. The one
-    check both ops, and lossless sampling's arming, ask."""
+    """Why the fused Markov kernels cannot run these weights, or None. The
+    check both ops ask; the sampled op and lossless sampling's arming ask it
+    through `dspark_markov_sample.sampled_weights_unsupported`."""
     if not markov_w1.is_cuda:
         return "the markov head is not on a GPU"
     # tl.dot wants one dtype for both operands, and bf16/fp16 are the only ones
@@ -317,20 +326,31 @@ def check_markov_inputs(
     markov_w1: torch.Tensor,
     markov_w2: torch.Tensor,
     out: torch.Tensor,
+    *,
+    tp_size: int = 1,
+    sampled: bool = False,
 ) -> None:
     """Raise ``ValueError`` unless the inputs are a ``[B, V]`` logits block,
     ``[B]`` previous and output ids, and ``[V, r]`` W1 / W2 tables over the
-    same V. Both ops index W2 by the logits' column, so a table of another
-    vocab would read the wrong rows or past the end."""
+    same vocabulary. A sharded head supplies its local logits and whole
+    tables. The sampled op also requires the previous-ID view to fit in
+    its 32-bit byte-addressed buffer."""
     if base_logits.dim() != 2 or markov_w1.dim() != 2 or markov_w2.dim() != 2:
         raise ValueError(f"{op} expects 2-D base_logits/w1/w2")
     num_rows, vocab_size = base_logits.shape
+    vocab_size *= tp_size
     rank = markov_w2.shape[1]
     if prev_ids.shape != (num_rows,) or prev_ids.dtype not in _ID_DTYPES:
         raise ValueError(
             f"prev_ids {tuple(prev_ids.shape)} {prev_ids.dtype} is not the "
             f"[{num_rows}] int32 or int64 an id block is made of"
         )
+    if (
+        sampled
+        and (num_rows - 1) * prev_ids.stride(0)
+        >= _PREVIOUS_ID_SPAN_LIMITS[prev_ids.dtype]
+    ):
+        raise ValueError(f"{op}: prev_ids must span less than 4 GiB")
     if markov_w2.shape[0] != vocab_size:
         raise ValueError(
             f"markov_w2 covers {markov_w2.shape[0]} ids but base_logits has "

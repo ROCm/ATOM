@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 from atomrl.models.dflash import DFlashModel
+from atomrl.models.dspark import DSparkModel
 from atomrl.models.eagle3 import Eagle3Model
 
 __all__ = [
     "DFlashModel",
+    "DSparkModel",
     "Eagle3Model",
 ]

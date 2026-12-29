@@ -21,7 +21,7 @@ One served step:
    then the Engram token-only halves (one launch, ``engram_kv_stages``) looked
    up from ATOM's page-locked host shards.
 2. ``layer``: the 40 layer launches, chained (a layer pushes its MoE partials,
-   the next one's seam A sums them), then the verify head (greedy, or one draw
+   the next one's seam A sums them), then the verify head (greedy, or one sample
    a sampled row; ``head.py``) on the last layer's pushed partials.
 3. ``end_step`` (one launch, ``_end_step_kernel``): the ring export (the
    step's ring rows back into ATOM's pool), the DSpark taps of layers 37-39, the last layer's gates planar and
@@ -73,10 +73,10 @@ packed from ATOM's own ``model.norm.weight`` / ``model.head.weight``. Its ids
 land in a persistent int32 buffer (``head_ids``) that the in-graph post-verify
 (``round.post_verify``) turns into the verify's output ids and spec status
 (``HiLayers.token_ids``). It samples (the hi runtime's
-``head_blocks(sample=True)``): per row, temperature 0 takes the greedy pick, else one draw of softmax(bf16 logits / T)
-in ATOM's top-p nucleus, the rows with top_p >= 1 drawn in the dot epilogue
+``head_blocks(sample=True)``): per row, temperature 0 takes the greedy pick, else one sample of softmax(bf16 logits / T)
+in ATOM's top-p nucleus, the rows with top_p >= 1 sampled in the dot epilogue
 (``race``); Philox counters keyed by the seed, the launch tag, the row and the
-id (the same draw on every rank). The rows' (T, top_p) are a persistent buffer
+id (the same sample on every rank). The rows' (T, top_p) are a persistent buffer
 (``head.par``) published with each served step's metadata
 (``set_head_sampling``, from the builder's routing decision,
 ``round.HiRound.service``). Under forced acceptance
@@ -623,11 +623,15 @@ class HiLayers(HiDraft, HiPrograms):
         # greedy, the seed after them)
         launches = {}
         for s in self.head_programs:
-            nb, rq = self.split[s]
-            for b in range(nb if self.head_mode[s] == "split" else 1):
-                launches[s, b] = (
-                    b * rq,
-                    rq if self.head_mode[s] == "split" else self.pwidth(s),
+            batch_size, num_tokens_per_req = self.split[s]
+            for req_idx in range(batch_size if self.head_mode[s] == "split" else 1):
+                launches[s, req_idx] = (
+                    req_idx * num_tokens_per_req,
+                    (
+                        num_tokens_per_req
+                        if self.head_mode[s] == "split"
+                        else self.pwidth(s)
+                    ),
                 )
         # a launch's block: (T, top_p) a row of its rows as f32 bits, then the seed's two words ([2 rows + 2]: the
         # head program's ``head.par``); every block in one buffer, the c1 width's first (its offset 0), staged from a
@@ -1068,7 +1072,7 @@ def check(model, atom_config, engram, draft, tp: int, rank: int) -> None:
     norms and ATOM's Engram host shards (their rows, read on the device through their device addresses). ``engram``:
     ATOM's Engram runtime (its hash mapping and host shards); ``draft``: ATOM's DSpark draft model.
     ``hi_dispatch.install_hi`` agrees on the verdict over the TP group before anything is built, so every rank builds
-    or every rank falls back with nothing built."""
+    or every rank raises with nothing built."""
     from .hi.v41 import draft as D
     from .hi.v41 import head as H
     from .hi.v41 import layer as L

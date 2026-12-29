@@ -15,10 +15,12 @@ from atom.model_loader.weight_names import (
     shared_expert_slot_name,
 )
 from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
+from atom.rollout.checkpoint_sync import CheckpointFormatSync
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
     REQUANTIZED_EXPERT_BUFFERS,
     ReloadPolicyMixin,
+    requantises_in_place,
     requantizes_synced_experts,
 )
 from atom.rollout.weight_bucket import bucket_entries, decode_bucket
@@ -123,6 +125,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
       - self.rank (int) — TP rank
       - self.world_size (int) — TP size
       - self.label (str)
+      - self.config (Config)
       - self.clear_kv_cache() — method
     and call ``_init_weight_updater()`` from its ``__init__``.
     """
@@ -142,6 +145,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         # Set by ModelRunner when it loads a checkpoint; a runner that builds
         # its weights another way leaves it None.
         self._checkpoint_param_names: frozenset[str] | None = None
+        # The checkpoint-format sync this rank is writing, and the tensors the
+        # checkpoint stores, read once (`_open_checkpoint_format_sync`).
+        self._checkpoint_sync: CheckpointFormatSync | None = None
+        self._checkpoint_table: dict[str, tuple] | None = None
 
     def _sync_target_model(self) -> torch.nn.Module:
         """The model the trainer's parameter names are relative to.
@@ -205,6 +212,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         self._packed_weight_accum.clear()
         self._expert_relayout_pending.clear()
         self._sync = None
+        self._checkpoint_sync = None
 
     def discard_failed_weight_sync(self) -> bool:
         """Worker RPC used to clear every peer after any one rank failed."""
@@ -369,8 +377,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     return "unwritten"
                 self._credit_requantised(module, param)
                 logger.debug(
-                    f"{self.label}: FP8 packed weight updated: {atom_name} "
-                    f"(composed from {len(expected)} shards)"
+                    "%s: FP8 packed weight updated: %s (composed from %d shards)",
+                    self.label,
+                    atom_name,
+                    len(expected),
                 )
                 return "updated"
             return "accumulated"
@@ -670,13 +680,16 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     ) -> bool:
         """Whether a sync requantizes a full-precision write into *param*
         rather than copying it as sent: an FP8 expert buffer of an MoE that
-        requantizes its synced experts, or an FP8 parameter of a quant type
-        ``FP8_REQUANTISERS`` covers. The one answer the refusal before a sync,
-        the expert writes and ``fp8_weight_update`` all read."""
+        requantizes its synced experts, or an FP8 parameter that
+        ``requantises_in_place`` covers (MXFP8 only on a native 1x32 linear).
+        The one answer the refusal before a sync, the expert writes and
+        ``fp8_weight_update`` all read."""
         if name in REQUANTIZED_EXPERT_BUFFERS and requantizes_synced_experts(module):
             return param.element_size() == 1
         quant_type = getattr(getattr(module, "quant_type", None), "name", None)
-        return self._is_fp8_param(module, param) and quant_type in FP8_REQUANTISERS
+        return self._is_fp8_param(module, param) and requantises_in_place(
+            module, quant_type
+        )
 
     def _requantizes_sent(
         self,
@@ -790,8 +803,6 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         if not pending:
             return
 
-        from atom.model_ops.utils import shuffle_expert_slices
-
         experts = 0
         buffers = 0
         settled = []
@@ -820,7 +831,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     # catch mid-flight: a half-permuted expert reads as
                     # plausible garbage.
                     self._await_readers_of(buffer)
-                    shuffle_expert_slices(buffer, complete)
+                    module.relayout_synced_experts(param_name, complete)
                     experts += len(complete)
                     buffers += 1
                 settled.append((module, param_name))
@@ -1057,10 +1068,15 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         weight_scale.data.copy_(scale.to(weight_scale.dtype))
 
         self._post_process_fp8_weight(module, param)
-        logger.debug(
-            f"{self.label}: FP8 requantized {param_name} on {type(module).__name__}, "
-            f"quant_type={quant_type}, scale_shape={weight_scale.shape}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s: FP8 requantized %s on %s, quant_type=%s, scale_shape=%s",
+                self.label,
+                param_name,
+                type(module).__name__,
+                quant_type,
+                weight_scale.shape,
+            )
         return True
 
     def _post_process_fp8_weight(
@@ -1143,16 +1159,28 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             if param is not weight_scale or native_group_rows is None:
                 shuffle_weights(param)
             elif native_group_rows == 1:
-                from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
+                from atom.model_ops.linear import native_1x32_scale_layout
 
-                param.data.copy_(shuffle_mxfp8_bpreshuffle_scale(param.data))
+                param.data.copy_(native_1x32_scale_layout(module, param.data))
+
+    def _check_sync_format(self, *, is_checkpoint_format: bool) -> None:
+        """Refuse an update in the other format than the sync this rank is
+        writing, either way round: only the writer that opened a sync can
+        complete its coverage and restore its layouts."""
+        other = self._sync if is_checkpoint_format else self._checkpoint_sync
+        if other is not None:
+            raise WeightReloadRefused(
+                f"{self.label}: cannot change weight format during a sync"
+            )
 
     def _open_sync(self) -> WeightSyncRecord:
         """The record of the sync this update belongs to, opened by its first.
 
-        A model whose weights a reload cannot rewrite is refused here, before
-        anything is written, whichever path carries the sync.
+        Refused here, before anything is written, whichever path carries the
+        sync: during a checkpoint-format sync (`_check_sync_format`), and for a
+        model whose weights a reload cannot rewrite.
         """
+        self._check_sync_format(is_checkpoint_format=False)
         if self._sync is None:
             refusal = self._reload_refusal()
             if refusal is not None:
@@ -1212,7 +1240,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 elif "weight_scale" in name or "input_scale" in name:
                     ignored_scales += 1
                 else:
-                    logger.debug(f"{self.label}: Unmatched parameter: {name}")
+                    logger.debug("%s: Unmatched parameter: %s", self.label, name)
                     skipped += 1
                 continue
 
@@ -1321,12 +1349,13 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 for expert, shards in arrived.items()
                 if _EXPERT_BUFFER_SHARDS[param_name] <= shards
             ]
-            relaid.append((params, complete))
+            relaid.append((params, complete, range(buffer.shape[0])))
         self._finalize_expert_weight_sync()
-        for params, experts in relaid:
+        for params, experts, every_expert in relaid:
+            # By the buffer's experts: an MXFP8 scale is (experts * rows, ...).
             for param in params:
                 for expert in experts:
-                    self._sync.credit_part(param, expert, range(param.shape[0]))
+                    self._sync.credit_part(param, expert, every_expert)
 
     def _complete_sync(self, require_full: bool, clear_kv_cache: bool = True) -> None:
         """Finish this rank's part of the open sync.
@@ -1525,6 +1554,69 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         finally:
             shm.close()
 
+    def _open_checkpoint_format_sync(self) -> CheckpointFormatSync:
+        """The checkpoint-format sync a bucket belongs to, opened by its first.
+
+        Refused here, before anything is written: during a full-precision sync
+        (`_check_sync_format`), for a runner `_checkpoint_format_refusal`
+        names (a checkpoint directory without safetensors among them), and by
+        `CheckpointFormatSync` itself for a layer it cannot restore or a
+        tensor routed to a missing parameter. Opening it writes no weight. The
+        checkpoint's tensor table is read by the first sync and kept.
+        """
+        self._check_sync_format(is_checkpoint_format=True)
+        if self._checkpoint_sync is not None:
+            return self._checkpoint_sync
+        refusal = self._checkpoint_format_refusal()
+        if refusal is not None:
+            raise WeightReloadRefused(
+                f"{self.label}: no checkpoint-format weight sync: {refusal}"
+            )
+        from atom.model_loader.loader import (
+            default_weight_loader,
+            shared_expert_fusion_rule,
+        )
+        from atom.model_loader.weight_iterator import tensor_table
+        from atom.model_loader.weight_utils import local_model_dir
+
+        if self._checkpoint_table is None:
+            self._checkpoint_table = tensor_table(local_model_dir(self.config.model))
+        model = self._sync_target_model()
+        self._checkpoint_sync = CheckpointFormatSync(
+            model,
+            self.config.hf_config,
+            self._checkpoint_table,
+            default_weight_loader=default_weight_loader,
+            fuse_shared_expert=shared_expert_fusion_rule(model),
+            # A device-wide synchronize, as CheckpointFormatSync requires.
+            fence=self._await_readers_of,
+            param_to_module=self._get_param_to_module_mapping(),
+        )
+        return self._checkpoint_sync
+
+    def _write_checkpoint_format_bucket(
+        self, sync: CheckpointFormatSync, views, is_last: bool
+    ) -> int:
+        """One bucket of a checkpoint-format sync; the last finishes it, which
+        restores the layers' load-time layouts.
+
+        Every such sync is a full one: `finish` refuses a sync that did not
+        resend every checkpoint tensor the load read.
+        """
+        for name, src in views:
+            # The loaders copy out of the buffer, so no clone of their own.
+            sync.apply(name, src.to(device=self.device))
+        if is_last:
+            num_finished_layers = sync.finish()
+            self._checkpoint_sync = None
+            self._after_weight_update()
+            self.clear_kv_cache()
+            logger.info(
+                f"{self.label}: checkpoint-format weight sync done, load-time "
+                f"layouts restored for {num_finished_layers} layer(s)"
+            )
+        return len(views)
+
     @_one_update
     @_discard_sync_state_on_error
     def update_weights_from_ipc(
@@ -1534,6 +1626,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         is_last: bool = True,
         ipc_handles: dict | None = None,
         require_full: bool = False,
+        is_checkpoint_format: bool = False,
     ) -> int:
         """Update model weights by reading tensor data from a CUDA IPC shared buffer.
 
@@ -1561,14 +1654,23 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             ipc_handles: Per-GPU IPC handles dict ``{device_index: handle}``.
                 When provided, each ModelRunner opens the handle for its own
                 GPU (same-GPU IPC, safe on ROCm).
-            require_full: See ``_complete_sync``.
+            require_full: See ``_complete_sync``. A checkpoint-format sync is
+                always a full one.
+            is_checkpoint_format: The buckets carry the checkpoint's own tensors
+                -- names, dtypes, FP8 weights with their scales -- for a model
+                loaded from that checkpoint; see `atom.rollout.checkpoint_sync`.
+                Every bucket of one sync has to say so.
 
         Returns:
-            Number of parameters successfully updated in this bucket.
+            Number of parameters successfully updated in this bucket; for a
+            checkpoint-format bucket, the number of tensors it carried.
 
         Raises:
             RuntimeError: a tensor named a parameter but could not be written
-                to it. Raised once the rest of the bucket is applied.
+                to it. Raised once the rest of the bucket is applied. A
+                checkpoint-format bucket raises what `CheckpointFormatSync`'s
+                `apply` raises at the tensor that fails, and on the last bucket
+                what its `finish` raises after the bucket's tensors.
         """
         with _refused_if_it_raises(self.label):
             # Cache the IPC buffer mapping: only open once per weight-update cycle.
@@ -1601,6 +1703,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     )
 
             views = decode_bucket(bucket_entries(bucket_meta), self._ipc_buffer)
+            checkpoint_sync = (
+                self._open_checkpoint_format_sync() if is_checkpoint_format else None
+            )
 
         def copy(src: torch.Tensor) -> torch.Tensor:
             # One at a time, so the sender can overwrite its buffer without
@@ -1609,6 +1714,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             return src.clone() if src.device == self.device else src.to(self.device)
 
         try:
+            if checkpoint_sync is not None:
+                return self._write_checkpoint_format_bucket(
+                    checkpoint_sync, views, is_last
+                )
             return self._write_batch(
                 "IPC",
                 views,
@@ -1617,6 +1726,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 prepare=copy,
             )
         finally:
+            # The caller writes its next bucket into this buffer as soon as every
+            # rank has returned, and the copies out of it are asynchronous.
+            _synchronize(self.device)
             # The mapping is held for the whole sync, and released at its end.
             if is_last:
                 self._ipc_buffer = None

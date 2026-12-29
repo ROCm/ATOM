@@ -21,7 +21,6 @@ import pickle
 import queue
 import threading
 import time
-from contextlib import nullcontext
 from typing import Self
 
 import zmq
@@ -34,7 +33,7 @@ from atom.diffusion.engine.protocol import (
     OutputType,
     RequestType,
 )
-from atom.process_env import scoped_env
+from atom.process_env import gpu_worker_env, scoped_env
 from atom.utils import get_open_port, get_open_zmq_ipc_path, make_zmq_socket
 
 logger = logging.getLogger(__name__)
@@ -95,11 +94,13 @@ class DiffusionCoreManager:
         context = mp.get_context("spawn")
         # A worker configures its atom logger as it imports atom.utils, before
         # its entrypoint runs: the level is in its environment from the start.
+        # It also opens the GPU through AITER/HIP as it starts, so it gets the
+        # model runner workers' GPU environment.
+        worker_env = gpu_worker_env()
         log_level = self.config.log_level
-        worker_env = (
-            nullcontext() if log_level is None else scoped_env(ATOM_LOG_LEVEL=log_level)
-        )
-        with worker_env:
+        if log_level is not None:
+            worker_env["ATOM_LOG_LEVEL"] = log_level
+        with scoped_env(**worker_env):
             for rank in range(self.config.num_gpus):
                 process = context.Process(
                     target=DiffusionEngineCore.run_worker,

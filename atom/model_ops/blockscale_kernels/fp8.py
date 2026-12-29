@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Pre-migration native FP8 kernels for AITER builds without group32 support.
 
 Keep the original packed-K and split-K launch policy as a compatibility path.
@@ -8,7 +10,7 @@ The preferred AITER backend owns subsequent tuning and configuration dispatch.
 import torch
 import triton
 import triton.language as tl
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.triton._triton_kernels.common.splitk_reduce import (
     _gemm_splitk_reduce_kernel,
@@ -175,7 +177,7 @@ def _select_fp8_tile(m: int, n: int, k: int, cu_num: int):
     """
     # Short reductions benefit from reusing A across adjacent N tiles. Keep
     # the grid large enough to fill the CUs before moving to a 128-wide tile.
-    if 32 < m <= 2048 and k <= 2048 and n >= 4096 and get_gfx() == "gfx950":
+    if 32 < m <= 2048 and k <= 2048 and n >= 4096 and get_gfx_runtime() == "gfx950":
         if m <= 64:
             if 8192 <= n < 32768:
                 return (
@@ -270,7 +272,7 @@ def gemm_fp8_local(
         return output
     packed_tile = (
         _select_fp8_packed_tile(m, n, k)
-        if weight_group_rows == 32 and split_k is None and get_gfx() == "gfx950"
+        if weight_group_rows == 32 and split_k is None and get_gfx_runtime() == "gfx950"
         else None
     )
     if packed_tile is not None:

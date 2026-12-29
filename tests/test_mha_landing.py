@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Byte-exact PP/TP1 -> TP PAGE gathering, landing, and chunk completion.
 
 Pages come from the MHA pool's unit layout on main. The NVFP4 M3 catalog
@@ -44,13 +46,6 @@ STAGES = (
     (3, (3, 2, 2, 1)),
 )
 SINGLE, LAST = STAGES[0], STAGES[3]
-
-
-@pytest.fixture(params=["cpu", "cuda"])
-def device(request):
-    if request.param == "cuda" and not torch.cuda.is_available():
-        pytest.skip("GPU gather/scatter")
-    return request.param
 
 
 @pytest.fixture(autouse=True)
@@ -274,9 +269,9 @@ def test_full_transfer_matches_the_consumers_head(stage, rank, offer):
         assert h.finished == [(21, False)]
 
 
-@pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("cached", [0, 1])
-def test_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, device):
+def check_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, device):
+    """The chunked-landing check, on a CPU harness here and on a GPU one in
+    tests/gpu/test_mha_landing.py."""
     h = Harness(LAST, rank, device=device)
     ids = [2, 0, 3][cached:]
     h.req["dst_block_ids"] = ids
@@ -293,8 +288,14 @@ def test_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, devi
 
 
 @pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("chunks", [False, True])
-def test_a_slot_one_destination_page_wide_stages_every_page(rank, chunks, device):
+@pytest.mark.parametrize("cached", [0, 1])
+def test_chunks_use_receive_global_page_offsets_and_sequences(rank, cached):
+    check_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, "cpu")
+
+
+def check_a_slot_one_destination_page_wide_stages_every_page(rank, chunks, device):
+    """The page-wide slot check, on a CPU harness here and on a GPU one in
+    tests/gpu/test_mha_landing.py."""
     h = Harness(LAST, rank, device=device)
     page_bytes = h.owned_page_bytes()
     # A full P PAGE is wider than its destination head slice, which alone has
@@ -320,6 +321,12 @@ def test_a_slot_one_destination_page_wide_stages_every_page(rank, chunks, device
     assert h.c._kv_staging_slots.free == [0]
     h.recv.stage_done(21, h.pp_rank, 3, True, h.req.get("_landed_slots", []))
     assert h.finished == [(21, False)]
+
+
+@pytest.mark.parametrize("rank", range(4))
+@pytest.mark.parametrize("chunks", [False, True])
+def test_a_slot_one_destination_page_wide_stages_every_page(rank, chunks):
+    check_a_slot_one_destination_page_wide_stages_every_page(rank, chunks, "cpu")
 
 
 def test_bad_unit_layout_fails_before_any_rdma():

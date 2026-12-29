@@ -16,11 +16,12 @@ from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
+from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S, EngineRecapture
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
 from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.registry import get_mrope_input_positions
-from atom.sampling_params import RequiredChannel, SamplingParams
+from atom.sampling_params import RequiredChannel, SamplingParams, is_greedy
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
     WorkerGrammarPreflight,
@@ -65,6 +66,10 @@ def prepare_config(model, tokenizer=None, **kwargs):
     # multi-node topology back to a single local rank.
     if "parallel_config" not in config_kwargs:
         config.parallel_config.data_parallel_size = data_parallel_size
+        if config.enable_dwdp:
+            # `ParallelConfig` resolved the local size from the default DP of
+            # 1; DWDP runs every engine on this node.
+            config.parallel_config.data_parallel_size_local = data_parallel_size
         if data_parallel_master_port is not None:
             config.parallel_config.data_parallel_master_port = data_parallel_master_port
     # Config validated SP before the legacy DP kwargs above landed.
@@ -73,6 +78,9 @@ def prepare_config(model, tokenizer=None, **kwargs):
         and config.parallel_config.data_parallel_size != 1
     ):
         raise ValueError("Ulysses SP currently requires data_parallel_size=1")
+    # After the legacy DP kwargs: DWDP's checks read the final DP topology.
+    if config.enable_dwdp:
+        config._init_dwdp()
     # PCP and DP-attention together are unverified. The refusal's original
     # cause, a DP all-gather of the hash-routing input ids sized for the
     # un-split token count, is gone: the MoE now routes before its DP
@@ -98,6 +106,7 @@ class LLMEngine:
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
+        self._recapture = EngineRecapture()
         # Whether this engine's launch uses a weight cache daemon: asked once,
         # before its engines start, whose ranks then map that daemon's weights.
         self._weight_session = (
@@ -119,7 +128,6 @@ class LLMEngine:
 
     def _start(self, config, kwargs) -> None:
         """The rest of `__init__`, once the weight cache session is asked."""
-        self.data_parallel_size = config.parallel_config.data_parallel_size
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
         )
@@ -127,6 +135,9 @@ class LLMEngine:
             self.core_mgr = DisaggCoreManager(config)
         else:
             self.core_mgr = CoreManager(config)
+        # CoreManager.__init__ calls layout_engines(config), which folds TP into
+        # data_parallel_size under --enable-dp-attention.
+        self.data_parallel_size = config.parallel_config.data_parallel_size
         if self._weight_session:
             # The daemon's `stop`, `load` and `restore` reach the engines from
             # here on, unless the session is no longer this engine's.
@@ -295,6 +306,17 @@ class LLMEngine:
 
     def is_finished(self):
         return not self.io_processor.has_pending_requests()
+
+    def recapture(
+        self,
+        timeout: float = 300.0,
+        capture_timeout: float = DEFAULT_CAPTURE_TIMEOUT_S,
+    ) -> dict:
+        """Drain the engines (`CoreManager.drained`), record their CUDA graphs
+        again over the KV pool they hold, and let the requests they held run."""
+        return self._recapture.run(
+            self, timeout=timeout, capture_timeout=capture_timeout
+        )
 
     def reset_prefix_cache(self) -> bool:
         """Drop all rank-local KV/prefix-cache state.
@@ -569,6 +591,7 @@ class LLMEngine:
 
         kv_total = summed("kv_blocks_total")
         kv_used = summed("kv_blocks_used")
+        faults = self._recapture.faults(self)
 
         mtp_rank_stats = [
             stats.get("mtp", {})
@@ -663,10 +686,12 @@ class LLMEngine:
             "preemptions": summed("preemptions"),
             "requests_deferred_free": summed("requests_deferred_free"),
             "kv_blocks_deferred_free": summed("kv_blocks_deferred_free"),
+            "state_slots_deferred_free": summed("state_slots_deferred_free"),
             "kv_blocks_used": kv_used,
             "kv_blocks_free": summed("kv_blocks_free"),
             "kv_blocks_total": kv_total,
             "kv_blocks_indexed": summed("kv_blocks_indexed"),
+            "graphs_degraded_engines": sum(f == "failed" for f in faults),
             "kv_cache_usage_ratio": kv_used / kv_total if kv_total else 0.0,
             "scheduler_metrics": [
                 {
@@ -728,9 +753,10 @@ class LLMEngine:
 
 def serves_greedy_ids(params: SamplingParams) -> bool:
     """Whether a request can take `ATOM_DP_LM_HEAD_MODE=argmax`'s greedy ids:
-    temperature 0, no logprobs, no structured output or required channel."""
+    greedy (`is_greedy`), no logprobs, no structured output or required
+    channel."""
     return (
-        params.temperature == 0
+        is_greedy(params.temperature)
         and not params.logprobs
         and not is_structured(params)
         and params.required_channel is None
@@ -1008,9 +1034,10 @@ class InputOutputProcessor:
             )
         # forced acceptance (``--spec-decode-acceptance-length``) decides each
         # draft by its configured rates: every row is a greedy pick, whatever
-        # the request's sampling
+        # the request's sampling, unless the draft samples
+        # (`SpeculativeConfig.synthetic_forces_greedy`)
         spec = getattr(self.config, "speculative_config", None)
-        if spec is not None and spec.synthetic_acceptance_rates is not None:
+        if spec is not None and spec.synthetic_forces_greedy():
             sampling_params = replace(
                 sampling_params, temperature=0.0, top_k=-1, top_p=1.0
             )

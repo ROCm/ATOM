@@ -13,8 +13,17 @@ Selects between aiter's C++/asm backend and Triton kernels based on the
 environment variable ``LUMEN_ATTN_KERNEL_BACKEND``:
 
     LUMEN_ATTN_KERNEL_BACKEND=auto    # (default) prefer csrc, fallback triton
-    LUMEN_ATTN_KERNEL_BACKEND=csrc    # force csrc, fallback triton if missing
+    LUMEN_ATTN_KERNEL_BACKEND=csrc    # force csrc, fallback triton per call
+    LUMEN_ATTN_KERNEL_BACKEND=opus    # same probes; selects the OPUS forward
     LUMEN_ATTN_KERNEL_BACKEND=triton  # always use triton
+
+The AITER build is a fixed dependency: the csrc / OPUS symbols and the Triton
+kernel modules imported below must exist, and an import error is not caught.
+
+Note that this variable only controls *kernel probing / preference* inside this
+module. Selecting the OPUS backend for a training run is done with
+``--lumen-attn-backend opus``, which routes through
+:func:`atomrl.lumen.ops.attention.attention.attention`.
 
 **Extending with new aiter kernels**
 
@@ -69,16 +78,6 @@ from atomrl.lumen.quantize.scaling_manager import ScalingManager
 logger = logging.getLogger(__name__)
 _torch_custom_op_wrapper = torch.library.custom_op
 
-if attn_fwd is None:
-    logger.warning(
-        "aiter block_scale_fp8_attention_kernel unavailable; FP8 Triton attention disabled "
-        "(csrc and BF16 backends unaffected)"
-    )
-if attn_fwd_mxfp8 is None:
-    logger.warning(
-        "aiter mxfp8_attention_kernel unavailable; MXFP8 Triton attention disabled"
-    )
-
 
 ###########################################################################
 # 1. Configuration
@@ -104,16 +103,39 @@ def _get_aiter_mha():
     return _aiter_mha
 
 
+# Symbols the csrc / OPUS backends call. They are part of the supported AITER
+# contract: a build without one is rejected at import, not worked around.
+_REQUIRED_AITER_CSRC_SYMBOLS = (
+    "_flash_attn_forward",
+    "_flash_attn_backward",
+    # OPUS gfx950 bf16 dense forward. Forward-only: there is no OPUS backward
+    # kernel, so the opus backend pairs this with the csrc (CK/asm) backward.
+    "fmha_fwd_bf16_opus_fwd",
+)
+
+
 def _initialize_aiter_csrc() -> None:
-    """Register the C++/ASM operations provided by the installed AITER build."""
-    if _BACKEND_PREF not in ("auto", "csrc"):
+    """Register the C++/ASM operations of the supported AITER build.
+
+    Raises ``ImportError`` when the installed AITER lacks one of
+    ``_REQUIRED_AITER_CSRC_SYMBOLS``, so an unsupported build fails here rather
+    than silently running a slower backend.
+    """
+    if _BACKEND_PREF not in ("auto", "csrc", "opus"):
         return
-    _get_aiter_mha()
+    mha = _get_aiter_mha()
+    missing = [n for n in _REQUIRED_AITER_CSRC_SYMBOLS if not hasattr(mha, n)]
+    if missing:
+        raise ImportError(
+            f"aiter.ops.mha is missing {missing}; Lumen attention requires the "
+            "supported AITER build (see atomrl/docker/Dockerfile.lumen)"
+        )
     _CSRC_OPS.update(
         {
             "flash_attn_fwd": True,
             "flash_attn_bwd": True,
             "flash_attn_fp8_pertensor_fwd": True,
+            "fmha_fwd_bf16_opus_fwd": True,
         }
     )
 
@@ -218,29 +240,6 @@ def get_strides_from_layout(q, layout):
     if layout == "bshd":
         return (q.stride(0), q.stride(2), q.stride(1), q.stride(3))
     raise ValueError(f"unsupported attention layout {layout!r}")
-
-
-def _mxfp8_flag_args(kernel, use_mxfp8):
-    """``(use_mxfp8,)`` for an MXFP8 kernel that still declares the switch, else ``()``.
-
-    Older aiter MXFP8 kernels took ``use_mxfp8`` (False pushed BF16 through the
-    same kernel). Current aiter dropped it: those kernels are always MXFP8. Both
-    callers in :mod:`atomrl.lumen.ops.attention` pass ``True``, so the only thing lost
-    is a mode nothing selects; fail loudly if that ever stops being true rather
-    than silently running MXFP8 on data the caller left unquantized.
-    """
-    if "use_mxfp8" in kernel.arg_names:
-        return (use_mxfp8,)
-    assert use_mxfp8, (
-        "this aiter's MXFP8 kernels have no use_mxfp8 switch; the Triton MXFP8 path "
-        "cannot run on unquantized inputs"
-    )
-    return ()
-
-
-def _mxfp8_flag_kwargs(kernel, use_mxfp8):
-    """Keyword form of :func:`_mxfp8_flag_args`."""
-    return {"use_mxfp8": use_mxfp8} if _mxfp8_flag_args(kernel, use_mxfp8) else {}
 
 
 ###########################################################################
@@ -499,6 +498,150 @@ if csrc_available("flash_attn_fp8_pertensor_fwd"):
             device=q.device,
         )
         return out, softmax_lse
+
+
+# ── 4.1c  opus – gfx950 bf16 dense forward (forward-only) ─────────────
+#
+# aiter has no OPUS backward kernel, so this only replaces the forward; the
+# opus backend reuses attention_aiter_csrc_backward_impl for the backward.
+# That pairing is sound because the OPUS LSE is the same quantity in the same
+# layout the CK/asm backward already consumes: log-sum-exp of the *scaled*
+# scores, natural log, float32, [B, H_q, S], contiguous along the query dim.
+
+
+def opus_forward_eligible(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dropout_p: float,
+    window_size_left: int,
+    window_size_right: int,
+    bias: torch.Tensor | None,
+    alibi_slopes: torch.Tensor | None,
+) -> bool:
+    """Whether the OPUS forward can serve this call.
+
+    Mirrors the gate ``aiter.ops.mha._flash_attn_forward`` applies before it
+    dispatches to ``fmha_fwd_bf16_opus_fwd`` (gfx950, bf16, dense, no
+    dropout / bias / alibi / sliding window), restricted to the shapes the
+    kernel implements: symmetric ``D_QK == D_V`` in {64, 128} and the
+    asymmetric ``D_QK=192 / D_V=128`` pair.
+    """
+    if dropout_p != 0.0 or bias is not None or alibi_slopes is not None:
+        return False
+    if window_size_left != -1 or window_size_right != -1:
+        return False
+    if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
+        return False
+    if q.dim() != 4 or not q.is_cuda or not is_cdna4():
+        return False
+    hdim_q, hdim_v = q.shape[3], v.shape[3]
+    if not (
+        (hdim_q == hdim_v and hdim_q in (64, 128)) or (hdim_q, hdim_v) == (192, 128)
+    ):
+        return False
+    if k.shape[3] != hdim_q or q.shape[2] % k.shape[2] != 0:
+        return False
+    if q.shape[0] != k.shape[0] or k.shape[:3] != v.shape[:3]:
+        return False
+    # The symmetric kernels address KV with a 32-bit byte offset; the 192/128
+    # kernel rebases its buffer descriptor per tile and has no such limit.
+    if hdim_q != 192:
+        kv_stride = max(k.stride(1), v.stride(1))
+        if k.shape[1] * kv_stride * k.element_size() >= 1 << 32:
+            return False
+    return True
+
+
+@_torch_custom_op_wrapper(
+    "lumen::attention_opus_forward_impl",
+    mutates_args=(),
+    device_types="cuda",
+)
+def attention_opus_forward_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+    causal: bool,
+    seq_major_out: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _mha = _get_aiter_mha()
+    batch, seqlen_q, nhead_q, _ = q.shape
+    hdim_v = v.shape[3]
+
+    # The kernel reads out's strides, so a seq-major buffer costs it nothing
+    # and lets a Megatron-style [s, b, ...] consumer transpose for free.
+    if seq_major_out:
+        out = torch.empty(
+            (seqlen_q, batch, nhead_q, hdim_v), dtype=q.dtype, device=q.device
+        ).permute(1, 0, 2, 3)
+    else:
+        out = torch.empty(
+            (batch, seqlen_q, nhead_q, hdim_v), dtype=q.dtype, device=q.device
+        )
+
+    softmax_lse = torch.empty(
+        (batch, nhead_q, seqlen_q), dtype=torch.float32, device=q.device
+    )
+
+    _mha.fmha_fwd_bf16_opus_fwd(
+        q,
+        k,
+        v,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        out=out,
+        lse=softmax_lse,
+    )
+    return out, softmax_lse
+
+
+@attention_opus_forward_impl.register_fake
+def _attention_opus_forward_impl_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+    causal: bool,
+    seq_major_out: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    batch, seqlen_q, nhead_q, _ = q.shape
+    hdim_v = v.shape[3]
+    if seq_major_out:
+        out = torch.empty(
+            (seqlen_q, batch, nhead_q, hdim_v), dtype=q.dtype, device=q.device
+        ).permute(1, 0, 2, 3)
+    else:
+        out = torch.empty(
+            (batch, seqlen_q, nhead_q, hdim_v), dtype=q.dtype, device=q.device
+        )
+    softmax_lse = torch.empty(
+        (batch, nhead_q, seqlen_q), dtype=torch.float32, device=q.device
+    )
+    return out, softmax_lse
+
+
+def opus_available(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dropout_p: float = 0.0,
+    window_size_left: int = -1,
+    window_size_right: int = -1,
+    bias: torch.Tensor | None = None,
+    alibi_slopes: torch.Tensor | None = None,
+) -> bool:
+    """Public eligibility probe for the OPUS forward.
+
+    False when the call has a feature or shape the kernel does not implement,
+    or when ``LUMEN_ATTN_KERNEL_BACKEND=triton`` turned the csrc probes off.
+    """
+    if not csrc_available("fmha_fwd_bf16_opus_fwd"):
+        return False
+    return opus_forward_eligible(
+        q, k, v, dropout_p, window_size_left, window_size_right, bias, alibi_slopes
+    )
 
 
 # ── 4.2  Triton – FP8 blockwise ────────────────────────────────────────
@@ -1266,6 +1409,8 @@ def attention_mxfp8_forward_triton_impl(
         window_size_left == -1 and window_size_right == -1
     ), "in triton attn kernel, window_size_left and window_size_right must be -1."
     assert is_cdna4(), "mxfp8 is only supported by gfx950 and newer version"
+    # AITER's MXFP8 kernels have no BF16 mode: they always run MXFP8.
+    assert use_mxfp8, "the Triton MXFP8 path cannot run on unquantized inputs"
     assert q.is_contiguous()
     assert k.is_contiguous()
     assert v.is_contiguous()
@@ -1450,7 +1595,6 @@ def attention_mxfp8_forward_triton_impl(
         q_scale,
         k_scale,
         v_scale,
-        *_mxfp8_flag_args(attn_fwd_mxfp8, use_mxfp8),
         sm_scale,
         softmax_lse,
         o,
@@ -1596,6 +1740,8 @@ def attention_triton_mxfp8_backward_triton_impl(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 
     assert is_cdna4(), "mxfp8 is only supported by gfx950 and newer version"
+    # AITER's MXFP8 kernels have no BF16 mode: they always run MXFP8.
+    assert use_mxfp8, "the Triton MXFP8 path cannot run on unquantized inputs"
     assert (
         window_size_left == -1 and window_size_right == -1
     ), "in triton attn kernel, window_size_left and window_size_right must be -1."
@@ -1790,7 +1936,6 @@ def attention_triton_mxfp8_backward_triton_impl(
         do_fp8,
         do_scale,
         delta,
-        *_mxfp8_flag_args(_bwd_preprocess_use_o_mxfp8, use_mxfp8),
         stride_oz,
         stride_oh,
         stride_om,
@@ -1947,7 +2092,6 @@ def attention_triton_mxfp8_backward_triton_impl(
         CAUSAL=causal,
         USE_EXP2=use_exp2,
         IS_VARLEN=is_varlen,
-        **_mxfp8_flag_kwargs(_bwd_kernel_dq_mxfp8, use_mxfp8),
         F8_BWD_DTYPE=get_tl_f8_bwd_dtype(),
         QUANT_BLOCK_SIZE=quant_block_size,
         QUANT_SIZE=quant_size,
@@ -2037,7 +2181,6 @@ def attention_triton_mxfp8_backward_triton_impl(
         CAUSAL=causal,
         USE_EXP2=use_exp2,
         IS_VARLEN=is_varlen,
-        **_mxfp8_flag_kwargs(_bwd_kernel_dkdv_mxfp8, use_mxfp8),
         F8_BWD_DTYPE=get_tl_f8_bwd_dtype(),
         QUANT_BLOCK_SIZE=quant_block_size,
         QUANT_SIZE=quant_size,

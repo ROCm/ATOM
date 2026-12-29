@@ -696,7 +696,7 @@ impl Routes {
     /// to abort. An Err fails the Session.
     fn route(&mut self, message: &Inbound<Vec<u8>>) -> Result<Vec<u64>, String> {
         match &message.body {
-            Body::Stream(batch) => self.step(batch),
+            Body::Stream(batch) => self.step(batch, message),
             Body::Completions(completions) => {
                 // Every item is read before any request ends. An item carries no ids:
                 // its request's StreamBatch entries did.
@@ -748,7 +748,11 @@ impl Routes {
 
     /// One engine step's entries: each request's ids, as one chunk when it streams,
     /// else kept for its Complete; the seq_ids of the streams it overflows.
-    fn step(&mut self, batch: &pb::StreamBatch) -> Result<Vec<u64>, String> {
+    fn step(
+        &mut self,
+        batch: &pb::StreamBatch,
+        message: &Inbound<Vec<u8>>,
+    ) -> Result<Vec<u64>, String> {
         let entries = batch.seq_ids.len();
         let counted: usize = batch.token_counts.iter().map(|&n| n as usize).sum();
         if batch.token_counts.len() != entries
@@ -759,12 +763,30 @@ impl Routes {
         }
         let (mut start, mut overflowed) = (0, Vec::new());
         let columns = batch.token_counts.iter().zip(&batch.num_cached_tokens);
-        for (seq_id, (&count, &cached)) in batch.seq_ids.iter().zip(columns) {
+        for (entry, (seq_id, (&count, &cached))) in batch.seq_ids.iter().zip(columns).enumerate() {
             let tokens = &batch.tokens[start..start + count as usize];
             start += count as usize;
+            // An entry carries kv_transfer_params before its request ends only as an
+            // early-handoff prefill's handoff, which its request reads as a chunk.
+            let handoff = batch
+                .kv_transfer_params_outputs
+                .get(&(entry as u32))
+                .map(|kv| json(kv, message))
+                .transpose()?;
             let Some(route) = self.open.get_mut(seq_id) else {
                 continue;
             };
+            if let Some(handoff) = handoff {
+                let chunk = GenerateStreamChunk {
+                    prompt_tokens: route.prompt_tokens,
+                    kv_transfer_params_json: Some(handoff.to_string()),
+                    ..Default::default()
+                };
+                if route.stream(chunk) {
+                    overflowed.push(*seq_id);
+                }
+                continue;
+            }
             route.completion_tokens += count;
             if cached > 0 {
                 route.cached_tokens = cached as u32;
@@ -776,6 +798,7 @@ impl Routes {
                     prompt_tokens: route.prompt_tokens,
                     completion_tokens: route.completion_tokens,
                     cached_tokens: route.cached_tokens,
+                    ..Default::default()
                 };
                 if route.stream(chunk) {
                     overflowed.push(*seq_id);

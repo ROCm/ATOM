@@ -118,7 +118,7 @@ lm_eval --model local-chat-completions \
 
 The model emits reasoning before its final answer, so allow enough output
 tokens to avoid truncation. The explicit stop string replaces GSM8K's default
-`Question:` stop, which can prematurely end a reasoning response.
+`Question:` stop, which can end a response early.
 The harness scores the final `content`, not `reasoning_content`.
 The timeout accommodates long requests under load; it does not change the
 generation limit or scoring. Set evaluation concurrency to suit the server's

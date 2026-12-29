@@ -10,11 +10,11 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import yaml
 from atomesh_workflow_helpers import github_expressions
+from wait_helpers import WAIT_S, wait_until
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
@@ -211,11 +211,9 @@ def test_every_accuracy_case_reaches_the_dashboard_with_its_models_threshold(
         )
 
 
-def _read_when_written(path, timeout=10):
-    deadline = time.monotonic() + timeout
-    while not (path.exists() and path.read_text()):
-        assert time.monotonic() < deadline, f"nothing written to {path}"
-        time.sleep(0.05)
+def _read_when_written(path):
+    """A server's log, which the stub may write after the launcher returns."""
+    wait_until(lambda: path.exists() and path.read_text(), f"a write to {path}")
     return path.read_text()
 
 
@@ -562,7 +560,9 @@ def test_the_unit_test_scope_follows_the_changed_files(tmp_path):
             "PULL_JSON": json.dumps({"draft": draft}),
             "FILES_JSON": json.dumps(files),
         }
-        subprocess.run(["bash", "-c", scope["run"]], env=env, check=True, timeout=10)
+        subprocess.run(
+            ["bash", "-c", scope["run"]], env=env, check=True, timeout=WAIT_S
+        )
         lines = output.read_text().splitlines()
         assert f"should_run={should_run}" in lines, (pr_number, draft, files)
 

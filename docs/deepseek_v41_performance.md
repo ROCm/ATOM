@@ -60,13 +60,14 @@ and buffer addresses remain fixed across steps. Padding tokens carry V4's
 
 The main pool accepts `kv_cache_dtype="fp8"` (the deployed configuration),
 `"bf16"` or `"fp4"`. The index plane is independent: `index_cache_dtype="fp8"`
-(default) or `"fp4"`.
+(default; E4M3 with a per-key power-of-two scale) or `"fp4"` (values and
+scales in two planes, `index_plane.py`).
 
 | Region | FP8 main-pool configuration | BF16 main-pool configuration | FP4 main-pool configuration |
 |---|---|---|---|
 | Main KV, 512 dimensions | MXFP8: separate E4M3 data and E8M0 scale planes, group 32 (512 + 16 B per logical row) | BF16 | Separate E2M1 FP4 data and E4M3 scale planes, group 16 (256 + 32 B per logical row) |
 | SWA, 512 dimensions | Same MXFP8 planes | BF16 | Separate E4M3 data and E8M0 scale planes, group 32 |
-| Index keys, 128 dimensions | Per `index_cache_dtype` | E4M3 FP8 with a per-key power-of-two scale | Same FP8 index format |
+| Index keys, 128 dimensions | Per `index_cache_dtype` | Per `index_cache_dtype` | Per `index_cache_dtype` |
 
 Each quantized CSA source and each layer's SWA source exposes contiguous
 data and scale planes. The 528 B MXFP8 cost is a logical row's total across
@@ -86,8 +87,21 @@ RoPE support; ATOM caches its answer per layer for that metadata.
 FP4PTPC, BF16 projections and other ineligible FP8 layers retain explicit
 query quantization and AITER's `mla_sparse_prefill_v41`
 (`fp8_attention.sparse_attn_v41_paged_2src`) over the same pool and window,
-prefill and decode alike. These paths describe the ordinary attention
-forward; eligible Mono decode has its own execution path.
+prefill and decode alike.
+
+Where AITER's MXFP8 sparse attention does not serve the device (gfx942 today;
+AITER's `get_mla_sparse_prefill_v41_backend` decides, through
+`fp8_attention.native_fp8_attention_on`), the cache hands out no MXFP8 query
+and these layers attend with the BF16 query over the same MXFP8 planes
+(`fp8_attention.sparse_attn_v41_paged_2src_bf16`). Split-KV launches and graph
+capture use a Triton kernel that decodes the MXFP8 rows in registers. A
+full-width prefill decodes the rows it names once into bounded BF16 scratch
+and runs V4's BF16 sparse attention; past the bound it takes the in-register
+kernel. The SGLang bridge still refuses FP8 KV on such a device. FP8 KV stays
+opt-in.
+
+These paths describe the ordinary attention forward; eligible Mono decode has
+its own execution path.
 
 The index writer stores scales as FP32 in preshuffled tiles. Global owner
 regions share block IDs while keeping separate index planes. FP32 compressor
@@ -96,10 +110,14 @@ semantics. `V41PoolGeometry` declares allocation sizes, alignment and image
 layout identity; memory planning and checkpoint copies use those declarations.
 
 For FP4 KV, `ATOM_DSV41_A8W4_ATTN=auto` (the default) asks AITER whether
-the live query can use A8W4 over NVFP4 CSA and MXFP8 SWA planes. On supported
-gfx950 configurations this is the native path. `off`, or an ineligible
-query/backend, uses the BF16 adapter. AITER's public V4.1 capability API is
-required by this revision.
+the live query can use A8W4 over NVFP4 CSA and MXFP8 SWA planes. On eligible
+gfx950 configurations, OPUS takes prequantized MXFP8 Q and returns BF16.
+On eligible gfx1250 configurations, `mla_sparse_prefill_v41_fused` takes raw
+BF16 Q and RoPE tables and writes inverse-rotated MXFP8 output for the grouped
+projection. `ATOM_DSV41_A8W4_NORM_ROPE=1` (the default) folds KV RoPE and
+quantization into the dual RMSNorm for supported layers and caches. Set it to
+`0` to keep the separate KV preparation launch. `ATOM_DSV41_A8W4_ATTN=off`,
+or an ineligible query/backend, uses the BF16 adapter.
 
 On that adapter, `packed_rows.py` decodes selected plane rows, and
 `packed_attention.py` uses bounded BF16 scratch and
