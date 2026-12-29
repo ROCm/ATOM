@@ -173,6 +173,7 @@ _TE_CALLS = {
     "three dimensions": {"tensor": _tensor(dims=3)},
     "a CPU tensor": {"tensor": _tensor(cuda=False)},
     "fp64": {"tensor": _tensor(dtype=torch.float64)},
+    "fp16": {"tensor": _tensor(dtype=torch.float16)},
     "another scaling": {"quantizers": [_Other(), _Other()]},
     "another scaling in one split": {"quantizers": [_Quantizer(), _Other()]},
     "no rowwise data": {

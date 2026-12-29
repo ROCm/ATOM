@@ -5,7 +5,7 @@
 
 ## 1. At a glance
 
-The starting point is the first configuration that ran NeMo-RL's recipe after the algorithm was aligned with NeMo-RL (same software, same code base, same seed for the 30B comparison); for Qwen3-8B it is the search's tables of 3 December 2026, two runs each. The runs behind it are `b1-aligned` and `b2-aligned` in [measured/runs.csv](../measured/runs.csv) for Qwen3-30B-A3B and, with their commits, [measured/start_runs.csv](../measured/start_runs.csv) for the rest. Earlier numbers are left out: before the alignment the runs did different work per step.
+The starting point is the first configuration that ran NeMo-RL's recipe after the algorithm was aligned with NeMo-RL (same software, same code base, same seed for the 30B comparison); for Qwen3-8B it is two runs each of 30 November 2026. The runs behind it are `b1-aligned` and `b2-aligned` in [measured/runs.csv](../measured/runs.csv) for Qwen3-30B-A3B and, with their commits, [measured/start_runs.csv](../measured/start_runs.csv) for the rest. Earlier numbers are left out: before the alignment the runs did different work per step.
 
 | Case (GPUs, generation) | Starting point: tokens/s/GPU | Final: tokens/s/GPU | Gain | Main levers |
 |---|---|---|---|---|

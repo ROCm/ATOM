@@ -23,8 +23,8 @@ follows the rows, so one long split does not slow the others down. The scale fol
 so the bytes match TE's split by split
 (``tests/unit/engine/test_te_grouped_fp8_quant.py``). A call it does not
 cover -- other quantizers, mixed settings, ``use_existing_amax``, amax
-reduction, CPU offloading, the FNUZ formats of MI300X (not compared with TE's
-bytes) -- goes to TE's own ``split_quantize``.
+reduction, CPU offloading, fp16 input and the FNUZ formats of MI300X (neither
+compared with TE's bytes) -- goes to TE's own ``split_quantize``.
 
 It wraps TE here, and does not change TE, so that it runs on the TE the release
 image already holds, built at the commit in ``release/versions.env``. After a
@@ -268,7 +268,7 @@ class _Fused:
             return self.left_to_te("no split, or not one quantizer a split")
         if tensor.dim() != 2 or not tensor.is_cuda:
             return self.left_to_te("not a 2-D tensor on the GPU")
-        if tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        if tensor.dtype not in (torch.bfloat16, torch.float32):
             return self.left_to_te(f"input {tensor.dtype}")
         q0 = quantizers[0]
         if type(q0) is not te.CurrentScaling:

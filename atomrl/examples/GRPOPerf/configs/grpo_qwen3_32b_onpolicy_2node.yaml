@@ -19,10 +19,10 @@
 # weights in host memory and the gradient buffers released while ATOM runs.
 # NeMo-RL's layout is TP2 x PP4 ([2,1,1,4]); TP collectives are slow on MI355X.
 # Rollout: ATOM BF16, TP=1 x 16 replicas (CUDA IPC sync), asleep while training.
-# TP2 x 8 decodes about as fast, and its sync used to be shorter (9 s against
-# 17-27 s); with the sync overlapping the driver's clearing of the trainers'
-# released memory, TP1 x 16 ran at 1,672 tokens/s/GPU against 1,557 at TP2 x 8
-# before that change.
+# Generation takes 136 s at TP2 x 8 against 122 s here. TP2's sync used to be
+# shorter (9 s against 17-27 s); with the sync overlapping the driver's clearing
+# of the trainers' released memory, TP1 x 16 ran at 1,672 tokens/s/GPU against
+# 1,557 at TP2 x 8 before that change.
 
 cluster:
   num_nodes: 2

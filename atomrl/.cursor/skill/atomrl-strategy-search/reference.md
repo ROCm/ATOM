@@ -328,6 +328,6 @@ All four tables: [report.en.md](../../../examples/GRPOPerf/report/report.en.md);
 | Collective-library tuning for the expert all-to-all (7 settings) | within 1%; the loss was load imbalance, fixed by expert placement |
 | Uneven 1-step-off splits on the rail-only network (14 + 18, 18 + 14) | `status=12`; PXN lets the all-to-all through but not the data-parallel ring |
 | 235B colocated on 32 GPUs | does not fit: about 118 GB a GPU for training plus about 59 GB of generation weights |
-| 32B: RMSNorm forward in Triton too; block recomputation of 40 layers | reference forward 30.7 -> 35.2 s; out of memory (each layer kept costs about 1.9 GB) |
+| 32B: RMSNorm forward in Triton too; block recomputation of only 40 of the 64 layers with fp32 gradient buffers | reference forward 30.7 -> 35.2 s; out of memory (each layer kept costs about 1.9 GB) |
 | Weight fan-out with one stream per destination GPU | 2.3x faster, against 5.7x for relaying the bucket along the GPUs |
 | 8B: larger micro batches; more reward workers; another attention kernel | out of memory at step 1; 83.3 vs 83.2 s; 86.1 vs 83.2 s |

@@ -212,7 +212,7 @@ measured for the report on earlier code. [examples.yaml](examples.yaml) lists th
 checks record the throughput without enforcing it.
 
 `prepare` downloads the case's models at the revisions `DAPO/tools/prepare_data.py` pins
-(the ones measured; Qwen3-235B-A22B is 438 GB)
+(the ones measured; Qwen3-235B-A22B is 470 GB)
 and builds NeMo-RL's data with [prepare_data.py](prepare_data.py): OpenMathInstruct-2
 `train_1M` at a pinned revision, its 95/5 split (seed 42) and `cot.txt` prompt, 950,000 /
 50,000 rows. A case takes 30-55 minutes, the Qwen3-235B-A22B cases on four hosts over 70.
