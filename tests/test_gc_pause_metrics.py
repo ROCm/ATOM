@@ -86,9 +86,9 @@ def test_a_full_collection_is_timed_as_generation_2():
     assert _pauses(registry, "sum", "2") > 0
 
 
-def test_install_is_once_a_process_with_one_flush_thread(
-    not_installed, monkeypatch, tmp_path
-):
+@pytest.fixture
+def started_threads(not_installed, monkeypatch, tmp_path):
+    """A process with a metrics directory; the options of each thread it starts."""
     started = []
 
     class _Thread:
@@ -100,17 +100,57 @@ def test_install_is_once_a_process_with_one_flush_thread(
 
     monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
     monkeypatch.setattr(gc_pause.threading, "Thread", _Thread)
+    return started
+
+
+def _install(monkeypatch, process):
+    registry = CollectorRegistry()
     monkeypatch.setattr(
         gc_pause,
         "GCPauseMetrics",
-        lambda process: GCPauseMetrics(process, registry=CollectorRegistry()),
+        lambda process: GCPauseMetrics(process, registry=registry),
     )
+    return gc_pause.install_gc_pause_metrics(process), registry
 
-    first = gc_pause.install_gc_pause_metrics("EngineCore")
-    assert gc_pause.install_gc_pause_metrics("EngineCore/TP0") is first
+
+def test_install_is_once_a_process_with_one_flush_thread(started_threads, monkeypatch):
+    first, _ = _install(monkeypatch, "EngineCore")
+    assert _install(monkeypatch, "EngineCore/TP0")[0] is first
     assert sum(cb is first for cb in gc.callbacks) == 1
-    assert [o["name"] for o in started] == ["gc-pause-metrics"]
-    assert started[0]["daemon"] is True
+    assert [o["name"] for o in started_threads] == ["gc-pause-metrics"]
+    assert started_threads[0]["daemon"] is True
+
+
+def test_the_flush_thread_observes_each_second_and_outlives_a_failed_flush(
+    started_threads, monkeypatch, caplog
+):
+    metrics, registry = _install(monkeypatch, "p")
+    gc.callbacks.remove(metrics)  # this process's own collections stay out
+    [thread] = started_threads
+
+    class _Stop(Exception):
+        pass
+
+    def fail(seconds):
+        raise OSError("metrics directory removed")
+
+    metrics._by_generation[1] = SimpleNamespace(observe=fail)
+    slept = []
+
+    def sleep(seconds):
+        """Each round's pause is of its own generation: 0, 1 (failing), 2."""
+        slept.append(seconds)
+        if len(slept) > 3:
+            raise _Stop
+        metrics("start", {})
+        metrics("stop", {"generation": len(slept) - 1})
+
+    monkeypatch.setattr(gc_pause.time, "sleep", sleep)
+    with pytest.raises(_Stop):
+        thread["target"](*thread["args"])
+    assert slept == [1.0] * 4
+    assert [_pauses(registry, "count", g) for g in "012"] == [1, 0, 1]
+    assert caplog.text.count("GC pause metrics: flush failed") == 1
 
 
 def test_install_without_a_metrics_directory_does_nothing(not_installed, monkeypatch):
