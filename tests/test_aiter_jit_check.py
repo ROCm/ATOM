@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2024-2025 ATOM Project Contributors
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """atom.utils.aiter_jit_check: a JIT module older than its sources' last commit is
 reported; one built after it, one whose sources are unknown, or a checkout that is

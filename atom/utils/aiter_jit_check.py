@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2024-2025 ATOM Project Contributors
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """A startup check of AITER's JIT cache (``ATOM_CHECK_AITER_JIT``, on by default).
 
@@ -39,6 +39,8 @@ def _git(root, args, deadline):
         text=True,
         timeout=left,
         check=False,
+        # read-only: `git status` would otherwise refresh and rewrite the index
+        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
     )
     return out.stdout if out.returncode == 0 else None
 
@@ -118,15 +120,24 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
 def check_aiter_jit():
     """Warns once about every stale AITER JIT module; returns their names."""
     try:
+        import json
+
         from aiter.jit import core
 
-        jit_dir = os.environ.get("AITER_JIT_DIR") or os.path.dirname(core.__file__)
-        root = os.path.dirname(os.path.dirname(os.path.abspath(core.__file__)))
+        jit_dir = core.get_user_jit_dir()
+        here = os.path.dirname(os.path.abspath(core.__file__))
+        root = os.path.dirname(here)
+        with open(os.path.join(here, "optCompilerConfig.json")) as f:
+            known = set(json.load(f))
 
         def srcs_of(name):
+            # a .so AITER's build config does not name (another tool's, a stale
+            # name) is skipped: asking AITER about it makes it complain
+            if name not in known:
+                return None
             try:
                 return core.get_args_of_build(name)["srcs"]
-            except Exception:  # noqa: BLE001 -- not a module of AITER's build config
+            except Exception:  # noqa: BLE001 -- a config entry it cannot resolve
                 return None
 
         t0 = time.monotonic()

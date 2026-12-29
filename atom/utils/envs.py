@@ -2534,7 +2534,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # git checkout (their last commit, or mtime where uncommitted): AITER reuses a
     # built module whatever its sources, so such a module may run old code silently
     # (utils/aiter_jit_check.py). Read-only, a 10 s budget; on by default, 0 skips it.
-    "ATOM_CHECK_AITER_JIT": lambda: os.getenv("ATOM_CHECK_AITER_JIT", "1") != "0",
+    "ATOM_CHECK_AITER_JIT": lambda: _flag_env("ATOM_CHECK_AITER_JIT", "1"),
 }
 
 
