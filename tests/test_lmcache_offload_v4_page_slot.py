@@ -1827,7 +1827,7 @@ def test_a_save_that_runs_after_its_submit_raised_does_nothing(monkeypatch, page
     before = list(order)
     _run_next(saves)
     assert order == before  # no copy, no release, no store, no report
-    assert connector._slot_admission.num_held == 1
+    assert connector._slot_admission.num_free == 0
     _run_next(saves)
     assert connector._done_sidecar_save == {18}
     assert connector._failed_sidecar_save == {17}
