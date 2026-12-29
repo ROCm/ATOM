@@ -184,6 +184,50 @@ class KVBlockPool(ABC):
     def free(self, block_id: int) -> None:
         """Drop one share of `block_id`."""
 
+    # ----------------------------- block runs ------------------------------ #
+    # Whole runs of the calls above (ATOM_KV_BLOCK_RUNS), each with the outcome
+    # of the calls made one by one. The defaults suit any pool.
+    def report_eviction_runs(
+        self, reporter: Callable[[], Callable[[list[int]], None] | None]
+    ) -> None:
+        """Offer the pool a way to report a run of evictions in one call.
+        `reporter()` gives a callable that does what `on_evict` of each hash
+        in turn would, or None while only `on_evict` itself will do."""
+
+    def take_prepared(self, count: int) -> list[int]:
+        """Up to `count` blocks for fresh content out of what `prepare` already
+        got, as `pop` and `allocate` would hand them out one by one. May be
+        short, or empty: the caller takes the rest that way."""
+        return []
+
+    def publish_received(
+        self,
+        block_ids: Sequence[int],
+        hashes: Sequence[int],
+        token_ids: array.array,
+        start: int,
+        block_size: int,
+    ) -> int:
+        """Index held blocks a P/D push filled: `block_ids[i]` under
+        `hashes[i]`, for the `block_size` tokens of `token_ids` from
+        `start + i * block_size` on. A block whose hash is indexed already only
+        takes the name. Returns the position of the first one whose tokens are
+        not those indexed under its hash (it and the rest are left as they
+        were), or -1."""
+        for i, (block_id, h) in enumerate(zip(block_ids, hashes, strict=True)):
+            tokens = token_ids[start : start + block_size]
+            start += block_size
+            block = self.block(block_id)
+            indexed = self.lookup(h)
+            if indexed == -1:
+                self.publish(block_id, h, tokens)
+                block.received = True
+            elif self.block(indexed).token_ids != tokens:
+                return i
+            else:
+                block.update(h, tokens)
+        return -1
+
     # ------------------------------ raw units ------------------------------ #
     @abstractmethod
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None: ...

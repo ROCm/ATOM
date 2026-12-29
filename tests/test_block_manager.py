@@ -5,10 +5,12 @@ import logging
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from conftest import MockConfig, _MockHFConfig
 
 from atom.model_engine import block_manager as bm_module
+from atom.model_engine import prefix_hash
 from atom.model_engine import state_offload as so
 from atom.model_engine.block_manager import BlockManager
 
@@ -916,13 +918,14 @@ class TestRegisterReceivedPrefix:
             bm.kv.block(block_id).hash for block_id in received.block_table[:2]
         ]
         computed_token_groups = []
-        compute_hash = bm.compute_hash
+        link = prefix_hash._link
 
-        def tracked_compute_hash(token_ids, prefix=-1):
-            computed_token_groups.append(list(token_ids))
-            return compute_hash(token_ids, prefix)
+        def tracked_link(prev, raw):
+            computed_token_groups.append(np.frombuffer(raw, np.int64).tolist())
+            return link(prev, raw)
 
-        monkeypatch.setattr(bm, "compute_hash", tracked_compute_hash)
+        # Under both ways to hash: block by block, and in one pass.
+        monkeypatch.setattr(prefix_hash, "_link", tracked_link)
 
         assert bm.register_received_prefix(received) == 2
         assert received.num_cached_tokens == 16

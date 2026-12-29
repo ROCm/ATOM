@@ -2837,6 +2837,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_COPY_KEEP_LANDED_S": lambda: _finite_float_env(
         "ATOM_POOL_COPY_KEEP_LANDED_S", 0.0, allow_zero=True
     ),
+    # Admission, the landing of a P/D prefix and what a grant evicts go to the KV
+    # pool as whole runs of blocks instead of block by block, where UMBP manages
+    # every block (a share ratio of 1). The same blocks, index, eviction order,
+    # events and UMBP calls, for less of the scheduler's thread. Opt-in.
+    "ATOM_KV_BLOCK_RUNS": lambda: _flag_env("ATOM_KV_BLOCK_RUNS"),
     # 0: the cached_first ordering probe starts no copy, so a request deep in
     # the queue does not pull its prefix in long before it can run; the early
     # copy (the first waiting requests) and admission start it. 1 as before.
