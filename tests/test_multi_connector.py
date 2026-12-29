@@ -123,6 +123,7 @@ class FakeSchedSub:
         return self.chunk_ret if self.chunk_ret is not None else chunk
 
     def cap_resumed_prefill_chunk(self, seq, start, chunk):
+        self.cap_args = (start, chunk)
         return self.chunk_ret if self.chunk_ret is not None else chunk
 
     def should_park_partial_prefill_for_load(self, seq):
@@ -578,7 +579,8 @@ def test_offload_methods_forwarded_to_owning_sub():
     assert sched.should_park_partial_prefill_for_load(seq) is True
     assert sched.should_defer_free(seq) is True
     assert sched.adjust_prefill_chunk_after_alloc(seq, 10) == 7
-    assert sched.cap_resumed_prefill_chunk(seq, 0, 10) == 7
+    assert sched.cap_resumed_prefill_chunk(seq, 3, 10) == 7
+    assert off.cap_args == (3, 10)
     sched.save_finished("r1")
     sched.load_failed("r2")
     assert off.saved == ["r1"]

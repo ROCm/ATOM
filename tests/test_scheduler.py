@@ -1548,7 +1548,8 @@ class TestSchedule:
             )
         )
         sched.kv_connector = _Connector()
-        handoff = seq_factory(list(range(20)))
+        # 14 tokens: resumed at 8 the chunk is 6, so start and chunk differ.
+        handoff = seq_factory(list(range(14)))
         sched.add(handoff)
         batch1, _ = sched.schedule()
         assert list(batch1.num_scheduled_tokens) == [8]

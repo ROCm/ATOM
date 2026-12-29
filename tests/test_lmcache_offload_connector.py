@@ -4697,6 +4697,9 @@ def test_a_prefill_past_its_handoff_boundary_hands_off_again(keep):
     assert "skip_unaligned_hbm_prefill" not in sched._perf_counters
     # Once the load is armed, resumed chunks are no longer cut.
     assert sched.cap_resumed_prefill_chunk(seq, 12, 8) == 8
+    # Preempted after the load (its boundary 12 left stale): no cut either.
+    seq.num_cached_tokens = 5
+    assert sched.cap_resumed_prefill_chunk(seq, 5, 8) == 8
 
 
 def test_a_prefill_past_its_handoff_boundary_drops_a_hit_below_min_load():
