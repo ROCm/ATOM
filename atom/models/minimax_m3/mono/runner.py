@@ -99,6 +99,11 @@ from atom.mono.runtime.uncached import uncached_bytes
 from atom.spec_decode.dspark_proposer import DSparkProposer
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+ext_kernels.take_aiter(globals(), "ops.flydsl.kernels.tensor_shim", "_run_compiled")
 
 logger = logging.getLogger("atom")
 

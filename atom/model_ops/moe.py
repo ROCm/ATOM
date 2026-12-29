@@ -19,23 +19,42 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 # the gfx1250 fused router GEMM + top-k, and the router-written MX rows
-from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-    moe_route_group_counts as _moe_route_group_counts,
-)
-from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-    moe_router_quant_rows as _moe_router_quant_rows,
-)
-from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-    router_quant_rows_buffers as _router_quant_rows_buffers,
-)
+try:
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+        moe_route_group_counts as _moe_route_group_counts,
+    )
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
+try:
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+        moe_router_quant_rows as _moe_router_quant_rows,
+    )
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
+try:
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+        router_quant_rows_buffers as _router_quant_rows_buffers,
+    )
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.flydsl.moe_front_gfx1250 import (
-    flydsl_moe_router_topk as _aiter_moe_router_topk,
-)
-from aiter.ops.flydsl.moe_front_gfx1250 import (
-    router_group_counts_shape as _router_group_counts_shape,
-)
-from aiter.ops.flydsl.moe_front_gfx1250 import router_split_k as _router_split_k
+
+try:
+    from aiter.ops.flydsl.moe_front_gfx1250 import (
+        flydsl_moe_router_topk as _aiter_moe_router_topk,
+    )
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
+try:
+    from aiter.ops.flydsl.moe_front_gfx1250 import (
+        router_group_counts_shape as _router_group_counts_shape,
+    )
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
+try:
+    from aiter.ops.flydsl.moe_front_gfx1250 import router_split_k as _router_split_k
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
 from aiter.ops.shuffle import (
     interleave_gate_up_rows,
     moe_shuffle_scale,
@@ -143,6 +162,25 @@ from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
 from atom.utils.tbo.ubatch_splitting import NUM_TBO_UBATCHES
 from atom.utils.tbo.ubatching import tbo_enabled, tbo_on_comm
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+ext_kernels.take_aiter(globals(), "fused_moe", "fused_moe")
+ext_kernels.take_aiter(
+    globals(),
+    "ops.flydsl.grouped_moe_gfx1250",
+    "moe_route_group_counts:_moe_route_group_counts",
+    "moe_router_quant_rows:_moe_router_quant_rows",
+    "router_quant_rows_buffers:_router_quant_rows_buffers",
+)
+ext_kernels.take_aiter(
+    globals(),
+    "ops.flydsl.moe_front_gfx1250",
+    "flydsl_moe_router_topk:_aiter_moe_router_topk",
+    "router_group_counts_shape:_router_group_counts_shape",
+    "router_split_k:_router_split_k",
+)
+ext_kernels.take_aiter(globals(), "tuned_gemm", "tgemm")
 
 logger = logging.getLogger("atom")
 
@@ -394,10 +432,12 @@ def _norm_router_ops():
     """aiter's fused norm + router (`flydsl_moe_norm_router_topk`,
     `norm_router_supported`), or None on an aiter without it."""
     try:
-        from aiter.ops.flydsl.moe_front_gfx1250 import (
-            flydsl_moe_norm_router_topk,
-            norm_router_supported,
-        )
+        flydsl_moe_norm_router_topk = ext_kernels.aiter(
+            "ops.flydsl.moe_front_gfx1250"
+        ).flydsl_moe_norm_router_topk
+        norm_router_supported = ext_kernels.aiter(
+            "ops.flydsl.moe_front_gfx1250"
+        ).norm_router_supported
     except ImportError:
         return None
     return flydsl_moe_norm_router_topk, norm_router_supported
@@ -2381,7 +2421,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     def activation_dtype(self, layer, tokens):
         """The activation dtype fused_moe quantizes `tokens` rows to."""
-        from aiter.fused_moe import resolve_activation_dtype
+        resolve_activation_dtype = ext_kernels.aiter(
+            "fused_moe"
+        ).resolve_activation_dtype
 
         return resolve_activation_dtype(
             self.quant_type,

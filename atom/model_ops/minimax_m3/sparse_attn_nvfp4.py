@@ -40,6 +40,7 @@ from aiter.jit.utils.chip_info import get_gfx
 
 from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import Nvfp4Cache
 from atom.utils import envs
+from atom.model_ops import ext_kernels
 
 logger = logging.getLogger("atom")
 
@@ -335,7 +336,8 @@ def _flydsl_attention(
     with several kv heads the (row, kv head) sequences write the row-major
     values and scales through ``[rows * Hkv, group * D // 32]`` views."""
     from aiter.ops.flydsl.pa_decode import pa_decode
-    from aiter.ops.flydsl.pa_decode_m31 import pa_decode_m31
+
+    pa_decode_m31 = ext_kernels.aiter("ops.flydsl.pa_decode_m31").pa_decode_m31
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
     from atom.model_ops.base_attention import (
@@ -395,10 +397,12 @@ def _flydsl_attention(
         and envs.ATOM_M3_SPARSE_PREFILL_REUSE
         and rows >= envs.ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS
     ):
-        from aiter.ops.flydsl.pa_sparse_prefill import (
-            pa_sparse_prefill_nvfp4,
-            pa_sparse_prefill_nvfp4_supported,
-        )
+        pa_sparse_prefill_nvfp4 = ext_kernels.aiter(
+            "ops.flydsl.pa_sparse_prefill"
+        ).pa_sparse_prefill_nvfp4
+        pa_sparse_prefill_nvfp4_supported = ext_kernels.aiter(
+            "ops.flydsl.pa_sparse_prefill"
+        ).pa_sparse_prefill_nvfp4_supported
 
         if pa_sparse_prefill_nvfp4_supported(q_view, k_view, table):
             # Prefill rows: a CTA walks the union of a tile of consecutive
@@ -492,8 +496,6 @@ def _flydsl_attention(
     if fused and partitions > 1:
         # The extension owns shape selection, not the plan or the scratch.
         # A planned direct call must keep aiter's original launch.
-        from atom.model_ops import ext_kernels
-
         pa_decode_m31 = ext_kernels.resolve(
             "minimax_m3.gfx1250.sparse_pa", "pa_decode_m31", pa_decode_m31
         )

@@ -40,6 +40,7 @@ from .decode_score_policy import (
     decode_score_num_warps,
     use_transposed_decode_score,
 )
+from atom.model_ops import ext_kernels
 
 SCORE_BLOCK_SIZE_Q = _prefill_policy.SCORE_BLOCK_SIZE_Q
 _prefill_score_config = _prefill_policy.prefill_score_config
@@ -2487,10 +2488,12 @@ def _flydsl_prefill_scorer(
         or max_query_len < envs.ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS
     ):
         return None
-    from aiter.ops.flydsl.index_score_prefill import (
-        index_score_prefill_nvfp4,
-        index_score_prefill_nvfp4_supported,
-    )
+    index_score_prefill_nvfp4 = ext_kernels.aiter(
+        "ops.flydsl.index_score_prefill"
+    ).index_score_prefill_nvfp4
+    index_score_prefill_nvfp4_supported = ext_kernels.aiter(
+        "ops.flydsl.index_score_prefill"
+    ).index_score_prefill_nvfp4_supported
 
     if not index_score_prefill_nvfp4_supported(
         idx_q,
@@ -2539,12 +2542,18 @@ def _flydsl_prefill_topk(
         or max_query_len < envs.ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS
     ):
         return None
-    from aiter.ops.flydsl.index_score_prefill import (
-        index_topk_prefill_chunk_blocks,
-        index_topk_prefill_nvfp4,
-        index_topk_prefill_nvfp4_preferred,
-        index_topk_prefill_nvfp4_supported,
-    )
+    index_topk_prefill_chunk_blocks = ext_kernels.aiter(
+        "ops.flydsl.index_score_prefill"
+    ).index_topk_prefill_chunk_blocks
+    index_topk_prefill_nvfp4 = ext_kernels.aiter(
+        "ops.flydsl.index_score_prefill"
+    ).index_topk_prefill_nvfp4
+    index_topk_prefill_nvfp4_preferred = ext_kernels.aiter(
+        "ops.flydsl.index_score_prefill"
+    ).index_topk_prefill_nvfp4_preferred
+    index_topk_prefill_nvfp4_supported = ext_kernels.aiter(
+        "ops.flydsl.index_score_prefill"
+    ).index_topk_prefill_nvfp4_supported
 
     # aiter decides both: what the op serves, and where it beats the scorer +
     # selector (short contexts and few rows go to those). The second by the shape alone,
@@ -2593,11 +2602,15 @@ def _flydsl_decode_index_topk(
     flag at 0)."""
     if index_kv_scale is None or not envs.ATOM_M3_DECODE_INDEX_TOPK_FLYDSL:
         return None
-    from aiter.ops.flydsl.index_score_decode import (
-        index_topk_decode_nvfp4,
-        index_topk_decode_nvfp4_supported,
-        index_topk_decode_score_plane,
-    )
+    index_topk_decode_nvfp4 = ext_kernels.aiter(
+        "ops.flydsl.index_score_decode"
+    ).index_topk_decode_nvfp4
+    index_topk_decode_nvfp4_supported = ext_kernels.aiter(
+        "ops.flydsl.index_score_decode"
+    ).index_topk_decode_nvfp4_supported
+    index_topk_decode_score_plane = ext_kernels.aiter(
+        "ops.flydsl.index_score_decode"
+    ).index_topk_decode_score_plane
 
     total_q, heads, _ = idx_q.shape
     score = index_topk_decode_score_plane(heads, total_q, max_block, idx_q.device)
@@ -2633,10 +2646,10 @@ class DecodeScorePlan:
         over these lengths and block table, or ``(None, False)`` with an aiter
         that has no shared plan."""
         try:
-            from aiter.ops.flydsl.index_score_decode import (
-                index_topk_decode_score_plan,
-            )
-        except ImportError:
+            index_topk_decode_score_plan = ext_kernels.aiter(
+                "ops.flydsl.index_score_decode"
+            ).index_topk_decode_score_plan
+        except (ImportError, AttributeError):
             return None, False
         key = (
             seq_lens.data_ptr(),

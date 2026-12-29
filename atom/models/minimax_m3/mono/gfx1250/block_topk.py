@@ -11,6 +11,7 @@ import functools
 from typing import NamedTuple
 
 import torch
+from atom.model_ops import ext_kernels
 
 #: The longest context, in blocks, the scorer + this selector take from aiter's fused scorer + top-16, whose scores
 #: never reach memory: 1M tokens, the model's longest, 4 GiB of scores for 32768 queries x 4 heads. The fused op stays
@@ -119,7 +120,8 @@ def block_topk(
         run = _RUNS[key] = make_block_topk(strips=strips, has_init=has_init, emit=emit)
 
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
 
     emission = (0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0)
     if table is not None:

@@ -13,6 +13,10 @@ from atom.model_ops.fused_moe.config import FusedMoEQuantConfig
 from atom.model_ops.fused_moe.utils import disable_inplace
 from atom.utils.forward_context import get_forward_context
 from atom.utils.tbo.ubatching import tbo_overlap_enabled
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "fused_moe", "fused_moe")
 
 
 class FusedMoEActivationFormat(Enum):

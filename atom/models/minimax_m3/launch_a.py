@@ -310,7 +310,7 @@ def _install_qkv_hook() -> None:
     deferred top-k / PA read. Not fusing runs it first."""
     if _S.get("qkv_hooked"):
         return
-    import aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 as qm
+    qm = ext_kernels.aiter("ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250")
 
     orig = qm.mxfp8_qkv_norm_rope_nvfp4_insert
 
@@ -426,13 +426,13 @@ def _traits_of(exe):
 def k5_maxit() -> int:
     """Production k5's poll bound (``AITER_K5_AR_MAXIT``, 2e7): a slow but alive peer is never cut
     off (a timed-out round misaligns every later all-reduce)."""
-    car = importlib.import_module("aiter.dist.device_communicators.custom_all_reduce")
+    car = ext_kernels.aiter("dist.device_communicators.custom_all_reduce")
     return int(getattr(car, "_K5_AR_MAXIT", 20000000))
 
 
 def _k5() -> K5 | None:
     """Production's k5 context (the one its custom all-reduce launches k5 with)."""
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     ca = getattr(get_tp_group().device_communicator, "ca_comm", None)
     ctx = int(getattr(ca, "_k5_ctx", 0) or 0) if ca is not None else 0
@@ -468,10 +468,10 @@ def _k5_gluon_route(residual: torch.Tensor, norm_w: torch.Tensor, mode: int) -> 
     got = _S["route"].get(key)
     if got is not None:
         return got
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     # not `import aiter.dist....communicator_cuda as cc`: the `aiter.dist` attribute is torch.distributed
-    cc = importlib.import_module("aiter.dist.device_communicators.communicator_cuda")
+    cc = ext_kernels.aiter("dist.device_communicators.communicator_cuda")
 
     comm = get_tp_group().device_communicator
     ca = getattr(comm, "ca_comm", None)

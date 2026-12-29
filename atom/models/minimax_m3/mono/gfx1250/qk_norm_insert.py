@@ -11,6 +11,7 @@ import functools
 import logging
 
 import torch
+from atom.model_ops import ext_kernels
 
 logger = logging.getLogger("atom")
 
@@ -142,7 +143,8 @@ def qk_norm_insert(
         )
 
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
 
     _run_compiled(
         run,

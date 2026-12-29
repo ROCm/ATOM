@@ -24,6 +24,7 @@ from atom.utils.selector import Family, get_attn_backend
 
 from .attention_mla import MLAAttention, MLAModules, _mla_output_width
 from .sp_attention import attention_fp8_fake, gather_heads, ulysses_attention
+from atom.model_ops import ext_kernels
 
 logger = logging.getLogger("atom")
 
@@ -504,9 +505,9 @@ def _flydsl_prepare_explicit_plan(
     Plans are window-free: the gate rejects sliding windows.
     """
     if m31:
-        from aiter.ops.flydsl.pa_decode_m31 import (
-            plan_pa_decode_m31 as plan_pa_decode,
-        )
+        plan_pa_decode = ext_kernels.aiter(
+            "ops.flydsl.pa_decode_m31"
+        ).plan_pa_decode_m31
     else:
         from aiter.ops.flydsl.pa_decode import plan_pa_decode
 

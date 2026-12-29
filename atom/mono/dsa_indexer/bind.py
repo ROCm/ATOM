@@ -44,6 +44,10 @@ from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import (
     get_forward_context,
 )
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "ops.flydsl.kernels.tensor_shim", "_run_compiled")
 
 logger = logging.getLogger("atom")
 

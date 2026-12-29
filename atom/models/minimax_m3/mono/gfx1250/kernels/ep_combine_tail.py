@@ -74,6 +74,14 @@ from .lanes import (
     _lds_barrier,
     _mx_code,
 )
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "ops.flydsl.kernels.gemm_common_gfx1250",
+    "workgroup_barrier",
+)
 
 MAX_BLOCKS = (
     512  # grid cap: every workgroup polls the barrier and takes one arrival atomic

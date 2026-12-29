@@ -22,6 +22,10 @@ from atom.model_engine.capabilities import pcp_group_size_of
 from atom.model_ops.topK import reassign_gathered_shared_ids
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
 
 if TYPE_CHECKING:
     from atom.model_ops.moe import FusedMoE

@@ -21,11 +21,14 @@ from .blockscale_kernels.quantization import (
     quantize_fp8_kernel,
     quantize_fp8_taps_kernel,
 )
+from atom.model_ops import ext_kernels
 
 
 def _get_aiter_fp8_gemm():
     try:
-        from aiter import gemm_a8w8_blockscale
+        gemm_a8w8_blockscale = ext_kernels.aiter(
+            "ops.gemm_op_a8w8"
+        ).gemm_a8w8_blockscale
     except ImportError:
         return None
     # The older same-named interface only supports FP32 128x128 scales.
@@ -42,6 +45,14 @@ def _get_aiter_fp8_gemm():
 
 
 _aiter_fp8_gemm = _get_aiter_fp8_gemm()
+
+
+def _set_aiter_fp8_gemm() -> None:
+    global _aiter_fp8_gemm
+    _aiter_fp8_gemm = _get_aiter_fp8_gemm()
+
+
+ext_kernels.when_bound(_set_aiter_fp8_gemm)
 
 
 def _check_quant_input(x, group):

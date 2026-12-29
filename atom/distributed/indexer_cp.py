@@ -32,6 +32,7 @@ from atom.distributed.group_agreement import group_agree, group_max_each
 from atom.mono.runtime.hip_ipc import check_hip_error, load_runtime
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
+from atom.model_ops import ext_kernels
 
 logger = logging.getLogger("atom")
 
@@ -63,7 +64,7 @@ def get_indexer_cp_group():
     Exactly the TP group: see the module docstring for why v1 requires the
     square ``tp_size == num_kv_heads`` case.
     """
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     return get_tp_group()
 
@@ -130,10 +131,12 @@ def _mailbox_runtime():
     gfx1250 hipIpc floor, applied on every arch); older ROCm or VMM setups take
     the collective fallback.
     """
-    from aiter.dist.device_communicators.custom_all_reduce import (
-        IPCBufferPool,
-        _should_use_vmm,
-    )
+    IPCBufferPool = ext_kernels.aiter(
+        "dist.device_communicators.custom_all_reduce"
+    ).IPCBufferPool
+    _should_use_vmm = ext_kernels.aiter(
+        "dist.device_communicators.custom_all_reduce"
+    )._should_use_vmm
 
     return IPCBufferPool, _should_use_vmm
 

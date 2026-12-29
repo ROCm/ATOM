@@ -40,6 +40,10 @@ from atom.mono.device.ops import CM_DEV, kernel_symbol, launcher, memrealtime, r
 from atom.mono.plan.build_key import key_tuple, source_digest
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import NUMA_PAGE, NUMA_RUN
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "ops.flydsl.kernels.tensor_shim", "_run_compiled")
 
 logger = logging.getLogger("atom")
 

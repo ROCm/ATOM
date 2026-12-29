@@ -21,6 +21,16 @@ from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
 from atom.utils.tbo.ubatching import mark_dp_sync_point
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "dist.communication_op",
+    "tensor_model_parallel_all_gather",
+)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+ext_kernels.take_aiter(globals(), "tuned_gemm", "tgemm")
 
 
 @triton.jit

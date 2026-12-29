@@ -121,6 +121,16 @@ from atom.models.minimax_m3.model import MiniMaxM3MLP
 from atom.spec_decode.dspark_proposer import stage_anchor_row
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "dist.communication_op",
+    "tensor_model_parallel_all_gather",
+)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+ext_kernels.take_aiter(globals(), "tuned_gemm", "tgemm")
 
 if TYPE_CHECKING:
     from atom.config import Config

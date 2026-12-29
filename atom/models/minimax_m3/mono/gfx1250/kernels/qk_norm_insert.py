@@ -32,7 +32,11 @@ from aiter.ops.flydsl.kernels.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
-from aiter.ops.flydsl.kernels.mxfp8_qkv_rope_nvfp4_gfx1250 import _gptr, _rsq
+
+try:
+    from aiter.ops.flydsl.kernels.mxfp8_qkv_rope_nvfp4_gfx1250 import _gptr, _rsq
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
@@ -40,6 +44,15 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .lanes import WAVE, _f2bf2, _fp8x4, _high_mask, _pair, _top
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "ops.flydsl.kernels.mxfp8_qkv_rope_nvfp4_gfx1250",
+    "_gptr",
+    "_rsq",
+)
 
 HEAD = 128  # head dim
 UNIT = 8  # heads a wave holds at once

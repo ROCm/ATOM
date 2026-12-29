@@ -32,6 +32,7 @@ from torch.library import Library
 
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
+from atom.model_ops import ext_kernels
 
 
 def _load_ops():
@@ -139,7 +140,7 @@ def gemm_mxfp8(
 ) -> torch.Tensor:
     """[m, k] e4m3 x the preshuffled MXFP8 weight -> bf16 [m, n]: the GEMM the
     generic linear runs (`native_quant_linear`)."""
-    from aiter import gemm_a8w8_blockscale
+    gemm_a8w8_blockscale = ext_kernels.aiter("ops.gemm_op_a8w8").gemm_a8w8_blockscale
 
     return gemm_a8w8_blockscale(
         xq, weight, xs.view(_E8M0), weight_scale, dtype=_BF16, isBpreshuffled=True

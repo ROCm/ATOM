@@ -41,6 +41,10 @@ from atom.model_ops.topK import (
 )
 from atom.plugin.prepare import is_sglang
 from atom.utils import envs
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
 
 logger = logging.getLogger("atom")
 

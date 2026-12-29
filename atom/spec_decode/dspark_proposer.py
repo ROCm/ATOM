@@ -24,6 +24,7 @@ from atom.utils import envs
 from atom.utils.block_convert import kv_indices_generate_triton
 from atom.utils.block_tables import block_table_state
 from atom.utils.forward_context import get_forward_context
+from atom.model_ops import ext_kernels
 
 if TYPE_CHECKING:
     from atom.model_ops.stream_gate import StreamGate
@@ -260,7 +261,9 @@ class DSparkProposer(Drafter):
         weight = getattr(getattr(self.model, "fc", None), "weight", None)
         if getattr(weight, "dtype", None) != torch.bfloat16:
             return
-        from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+        get_GEMM_A16W16_tuned_config = ext_kernels.aiter(
+            "tuned_gemm"
+        ).get_GEMM_A16W16_tuned_config
 
         n, k = weight.shape
         dtype = str(weight.dtype)

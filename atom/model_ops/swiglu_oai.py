@@ -36,6 +36,7 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from triton.language.extra.hip import libdevice
 
 from .blockscale_kernels.quantization import FP8_DTYPE, fp8_groups
+from atom.model_ops import ext_kernels
 
 # Widest per-rank intermediate size the quantizing kernel keeps in one program
 # (the row's amax needs the whole row).
@@ -370,7 +371,7 @@ def swiglu_oai_split_quant(
 
 
 def _claim_splitk_partials(gate_up: torch.Tensor) -> torch.Tensor | None:
-    from aiter import splitk_partials
+    splitk_partials = ext_kernels.aiter("ops.gemm_op_a8w8").splitk_partials
 
     return splitk_partials(gate_up)
 

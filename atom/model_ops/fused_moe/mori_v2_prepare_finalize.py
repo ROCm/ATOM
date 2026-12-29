@@ -36,6 +36,7 @@ import atom.model_ops.fused_moe.modular_kernel as mk
 from atom.model_ops.fused_moe.config import FusedMoEQuantConfig
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+from atom.model_ops import ext_kernels
 
 try:
     import mori
@@ -60,9 +61,9 @@ def _import_mega():
     whole layer -- dispatch, expert GEMM and combine are one object now, so ATOM
     configures and calls it instead of interleaving its own steps with it.
     """
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (  # type: ignore
-        MegaMoEGfx1250,
-    )
+    MegaMoEGfx1250 = ext_kernels.aiter(
+        "ops.flydsl.kernels.mega_moe_gfx1250"
+    ).MegaMoEGfx1250
 
     return MegaMoEGfx1250
 
@@ -71,13 +72,17 @@ def _import_mega():
 def _import_mega_recipe() -> SimpleNamespace:
     """aiter's MegaMoERecipe, its ExpertComputeConfig and MegaMoEGeometry, with
     the kinds a recipe picks."""
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (  # type: ignore
-        CombineKind,
-        DispatchKind,
-        ExpertComputeConfig,
-        MegaMoEGeometry,
-        MegaMoERecipe,
-    )
+    CombineKind = ext_kernels.aiter("ops.flydsl.kernels.mega_moe_gfx1250").CombineKind
+    DispatchKind = ext_kernels.aiter("ops.flydsl.kernels.mega_moe_gfx1250").DispatchKind
+    ExpertComputeConfig = ext_kernels.aiter(
+        "ops.flydsl.kernels.mega_moe_gfx1250"
+    ).ExpertComputeConfig
+    MegaMoEGeometry = ext_kernels.aiter(
+        "ops.flydsl.kernels.mega_moe_gfx1250"
+    ).MegaMoEGeometry
+    MegaMoERecipe = ext_kernels.aiter(
+        "ops.flydsl.kernels.mega_moe_gfx1250"
+    ).MegaMoERecipe
 
     return SimpleNamespace(
         Recipe=MegaMoERecipe,
