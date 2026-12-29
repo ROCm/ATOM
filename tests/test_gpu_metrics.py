@@ -422,9 +422,9 @@ def launch_lines(caplog):
     return [m for m in caplog.messages if m.startswith("fwd launch: ")]
 
 
-def logged_batch(tokens=300, **kwargs):
+def logged_batch(tokens=300, reqs=1, **kwargs):
     b = batch(**kwargs)
-    b.total_tokens_num = tokens
+    b.total_tokens_num, b.req_ids = tokens, list(range(1, reqs + 1))
     return b
 
 
@@ -458,7 +458,7 @@ def test_launch_log_names_the_pass_and_counts_dummies(launch_log, monkeypatch):
     )
     with metrics.measure(logged_batch(dummy=True)):  # the peers ran a real one
         pass
-    with metrics.measure(logged_batch(prefill=1, decode=0)):  # the launch itself
+    with metrics.measure(logged_batch(prefill=3, decode=0, reqs=3)):  # the launch
         now["time"] += 9
         now["perf_counter"] += 0.5
         now["thread_time"] += 0.25
@@ -469,7 +469,7 @@ def test_launch_log_names_the_pass_and_counts_dummies(launch_log, monkeypatch):
     (line,) = launch_lines(launch_log)
     assert line == (
         "fwd launch: prefill dp1 pp2 tp3 n=2 t0=1234.500000 host=500.0 cpu=250.0 "
-        "gpu=8.0 done_at_return=0 tokens=300 reqs=1"
+        "gpu=8.0 done_at_return=0 tokens=300 reqs=3"
     )
 
 

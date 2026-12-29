@@ -26,15 +26,28 @@ class _RequestTiming:
     total: float = 0.0
 
 
+@dataclass
+class _ForwardLaunch:
+    """What `ForwardLaunchLog` keeps of a launch until its GPU time is known."""
+
+    number: int
+    began_at: float  # wall clock, s
+    host_ms: float
+    cpu_ms: float
+    done_at_return: bool
+    num_tokens: int
+    num_reqs: int
+
+
 class ForwardLaunchLog:
     """`ATOM_FORWARD_LAUNCH_LOG`: one log line per timed target forward, written
     once its device events complete."""
 
     def __init__(self, engine_role, dp_rank, pp_rank, tp_rank):
-        self.rank = f"{engine_role} dp{dp_rank} pp{pp_rank} tp{tp_rank}"
+        self.rank_name = f"{engine_role} dp{dp_rank} pp{pp_rank} tp{tp_rank}"
         # Dummy forwards count too: under DP lockstep the same number is the same
         # pass on every rank of one engine role.
-        self.passes = 0
+        self.num_forwards = 0
         self.launches = deque()  # one per `GPUForwardMetrics.pending` entry
 
     @staticmethod
@@ -44,33 +57,33 @@ class ForwardLaunchLog:
     def launched(self, begin, batch, end):
         """The launch that began at the `clocks` ``begin`` has returned; ``end``
         is the event recorded behind it."""
+        began_at, host_began, cpu_began = begin
         _, host, cpu = self.clocks()
         self.launches.append(
-            (
-                self.passes,
-                begin[0],
-                (host - begin[1]) * 1e3,
-                (cpu - begin[2]) * 1e3,
-                end.query(),
-                batch.total_tokens_num,
-                len(batch.req_ids),
+            _ForwardLaunch(
+                number=self.num_forwards,
+                began_at=began_at,
+                host_ms=(host - host_began) * 1e3,
+                cpu_ms=(cpu - cpu_began) * 1e3,
+                done_at_return=end.query(),
+                num_tokens=batch.total_tokens_num,
+                num_reqs=len(batch.req_ids),
             )
         )
 
     def write(self, launch, gpu_ms):
-        n, wall, host_ms, cpu_ms, done, tokens, reqs = launch
         logger.info(
             "fwd launch: %s n=%d t0=%.6f host=%.1f cpu=%.1f gpu=%.1f "
             "done_at_return=%d tokens=%d reqs=%d",
-            self.rank,
-            n,
-            wall,
-            host_ms,
-            cpu_ms,
+            self.rank_name,
+            launch.number,
+            launch.began_at,
+            launch.host_ms,
+            launch.cpu_ms,
             gpu_ms,
-            done,
-            tokens,
-            reqs,
+            launch.done_at_return,
+            launch.num_tokens,
+            launch.num_reqs,
         )
 
 
@@ -188,7 +201,7 @@ class GPUForwardMetrics:
         self.poll()
         log = self.launch_log
         if log is not None:
-            log.passes += 1
+            log.num_forwards += 1
         if batch is None or batch.is_dummy_run or not batch.req_ids:
             yield
             return
