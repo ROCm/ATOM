@@ -72,6 +72,7 @@ from atom.models.muse_spark.math_ops import (
     post_expert_combine,
     residual_gate_coeffs,
 )
+from atom.models.muse_spark.ps11 import MuseSparkPs11Attention, use_muse_ps11
 from atom.models.muse_spark.slots import (
     has_native_slots,
     muse_native_slots,
@@ -352,8 +353,35 @@ class MuseSparkAttention(nn.Module):
             and not envs.ATOM_USE_UNIFIED_ATTN
             and not is_plugin_mode()
         )
+        # `--kv-cache-dtype fp8` on gfx1250: the PS11 FP8 cache. The impl takes
+        # the [q | k | v | gate] projection and returns the gated output.
+        self.use_ps11 = use_muse_ps11(atom_config)
+        if self.use_ps11 and not (
+            self.head_dim == 64
+            and atom_config.torch_dtype == torch.bfloat16
+            and atom_config.sequence_parallel_size == 1
+            and (
+                self.rotary_emb is None
+                or (
+                    hasattr(self.rotary_emb, "cos_cache")
+                    and hasattr(self.rotary_emb, "sin_cache")
+                    and self.rotary_emb.cos_cache.dtype == torch.bfloat16
+                )
+            )
+        ):
+            raise ValueError(
+                "Muse Spark's FP8 KV (PS11) needs head_dim 64, BF16 activations, "
+                "BF16 RoPE tables and no sequence parallelism"
+            )
         attention_kwargs = {}
-        if get_gfx_runtime() == "gfx950" and atom_config.kv_cache_dtype == "fp8":
+        if self.use_ps11:
+            attention_kwargs = {
+                "impl_cls": MuseSparkPs11Attention,
+                "rotary_emb": self.rotary_emb,
+                "muse_q_scale": self.qk_scale,
+                "muse_norm_eps": self.norm_eps,
+            }
+        elif get_gfx_runtime() == "gfx950" and atom_config.kv_cache_dtype == "fp8":
             from atom.models.muse_spark.fixed_fp8 import MuseFixedFp8Attention
 
             # The attention implementation runs the fused prologue itself (in the verify graph, one kernel with the cache store).
@@ -492,6 +520,15 @@ class MuseSparkAttention(nn.Module):
             gate = self.gate_proj(x)
         q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=-1)
         dtype = x.dtype
+        if self.use_ps11:
+            # Norms, scale, RoPE, FP8 cache write and the output gate all run in
+            # the attention (`MuseSparkPs11Attention`).
+            qkvg = (
+                projected
+                if self.qkvg_weight is not None
+                else torch.cat((qkv, gate), dim=-1)
+            )
+            return self.attn(q, k, v, positions, qkv=qkvg)
         gated = False
         if self.use_fused_rope_cache:
             o = self.attn(q, k, v, positions, qkv=qkv)
@@ -861,6 +898,28 @@ class MuseSparkTextModel(nn.Module):
         self._aux_taps: dict = {}
         # Row-sharded prefill: the engine-level reason it can never run (None = may run).
         self._sp_cfg_reason = sp_prefill.config_unsupported_reason(atom_config)
+        ps11 = [
+            layer.self_attn.attn.impl
+            for layer in self.layers[self.start_layer : self.end_layer]
+            if layer.self_attn.use_ps11
+        ]
+        if ps11:
+            from atom.models.muse_spark.ps11 import ps11_paged_prefill
+
+            sliding = [impl for impl in ps11 if impl.ps11_window >= 0]
+            logger.info(
+                "Muse PS11 FP8 attention: %d full + %d sliding layers "
+                "(%d in the SWA pool), block %d, prefill %s",
+                len(ps11) - len(sliding),
+                len(sliding),
+                sum(impl.swa_pool for impl in sliding),
+                atom_config.kv_cache_block_size,
+                (
+                    "paged fmha_fwd_mxfp8_asm"
+                    if ps11_paged_prefill()
+                    else "gather + FlyDSL a8w8"
+                ),
+            )
         # Fused attention-prologue / gate-boundary / post-expert-combine kernels (gfx950, Muse
         # TP4/EP4 shapes only; any other configuration keeps the original code path).
         tp = get_tensor_model_parallel_world_size()

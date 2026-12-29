@@ -3767,6 +3767,20 @@ class Config:
                     )
                     self.kv_cache_dtype = "bf16"
 
+        # Muse Spark's gfx1250 FP8 KV is AITER's PS11 cache (`models/muse_spark/ps11.py`),
+        # whose 256-token page is the scheduler block: the V4 override's mechanism.
+        if is_muse_spark_hf(self.hf_config) and self.kv_cache_dtype == "fp8":
+            from atom.models.muse_spark.ps11 import PS11_PAGE, use_muse_ps11
+
+            if use_muse_ps11(self) and self.kv_cache_block_size != PS11_PAGE:
+                logger.warning(
+                    "Muse Spark FP8 KV (PS11) pages %d tokens: --block-size %d -> %d",
+                    PS11_PAGE,
+                    self.kv_cache_block_size,
+                    PS11_PAGE,
+                )
+                self.kv_cache_block_size = PS11_PAGE
+
         # GLM-5.3-Flash's indexer caches one pooled key per `index_kpool`
         # tokens, so a KV block of B tokens needs only B // index_kpool index
         # rows. Those rows are what `deepgemm_fp8_paged_mqa_logits` pages over,
