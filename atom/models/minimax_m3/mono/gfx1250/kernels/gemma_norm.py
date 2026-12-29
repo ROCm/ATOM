@@ -10,6 +10,8 @@ A workgroup of eight waves holds one row and walks the rows ``blocks`` apart, so
 needs no more than ``MAX_BLOCKS`` workgroups and each reads the weight once.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels.buffer_ops import create_buffer_resource_from_addr
@@ -17,11 +19,11 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from . import norm_math as M
-from .lanes import BLOCK, _high_mask
+from .lanes import BLOCK, _high_mask, _lds_barrier
 
 HIDDEN = M.HIDDEN
 #: Workgroups at most, without and with ``write_bf16``: as many as the compute units of an MI455X hold at once. Half
-#: as many again leave most of them idle for the last round (16384 rows: 59 us at 1024, 67 at 1280).
+#: as many again leave most of them idle for the last round (16384 rows: 56 us at 1024, 63 at 1280).
 MAX_BLOCKS = {False: 1024, True: 1280}
 
 
@@ -71,7 +73,8 @@ def make_gemma_norm(*, max_rows: int, write_bf16: bool, write_fp4: bool = False)
         rs_q4s = create_buffer_resource_from_addr(
             addr_q4s, num_records_bytes=max_rows * (HIDDEN // 32)
         )
-        lds = M.words()
+        formats = [rs_qs, rs_q4s][: 1 + write_fp4]
+        lds = M.words(len(formats))
         tid = fx.Int32(fx.thread_idx.x)
         lane, wave, packs = M.place(tid)
         gain = M.gains(rs_w, packs)
@@ -92,7 +95,17 @@ def make_gemma_norm(*, max_rows: int, write_bf16: bool, write_fp4: bool = False)
                 s.append(sj)
                 M.store_pack(rs_res_out, at, packs[j], ro)
             y = M.normed(
-                s, gain, lane, wave, lds, aiter=write_bf16, eps=eps, columns=columns
+                s,
+                gain,
+                lane,
+                wave,
+                lds,
+                aiter=write_bf16,
+                eps=eps,
+                columns=columns,
+                before=functools.partial(
+                    M.store_scales, formats, lds, t - n_blocks, lane, wave
+                ),
             )
             if const_expr(write_bf16):
                 for j in range_constexpr(M.PACKS):
@@ -101,10 +114,13 @@ def make_gemma_norm(*, max_rows: int, write_bf16: bool, write_fp4: bool = False)
                     )
                     M.store_pack(rs_y, at, packs[j], row)
             tops = M.group_tops(y, high)
-            M.store_mx(rs_q, rs_qs, t, tid, y, tops, "fp8")
+            M.store_mx(rs_q, rs_qs, t, tid, y, tops, "fp8", lds)
             if const_expr(write_fp4):
-                M.store_mx(rs_q4, rs_q4s, t, tid, y, tops, "fp4")
+                M.store_mx(rs_q4, rs_q4s, t, tid, y, tops, "fp4", lds, 1)
             t = t + n_blocks
+        # the last row's
+        _lds_barrier()
+        M.store_scales(formats, lds, t - n_blocks, lane, wave)
 
     @flyc.jit
     def run(
