@@ -24,7 +24,7 @@ from atom.model_engine.routed_experts import (
     scheduler_output_hooks,
 )
 from atom.model_ops.fused_moe.routed_experts_capturer import (
-    ROUTES_VIEW_ATTR,
+    ROUTES_BINDING_ATTR,
     UNCAPTURED,
     capture_bytes_per_kv_block,
     capture_row_bytes,
@@ -74,7 +74,7 @@ def test_hooks_exist_only_with_the_flag(enabled):
 @pytest.mark.parametrize("rank", [0, 1])
 def test_only_tp_rank0_binds_the_capture_buffer(rank, monkeypatch):
     """Every rank plans the same geometry and turns HERD off, so the ranks run
-    the same experts; only rank 0 exports, so only its layers get a view."""
+    the same experts; only rank 0 exports, so only its layers are bound."""
     moes = [_moe(0), _moe(2)]
     hook = RoutedExpertsRunnerHook(_runner(monkeypatch, moes, rank))
 
@@ -84,11 +84,10 @@ def test_only_tp_rank0_binds_the_capture_buffer(rank, monkeypatch):
     if rank == 0:
         assert hook.capturer.buffer.shape == (2 * BLOCK_SIZE + 1, NUM_LAYERS, TOP_K)
         for moe, layer_id in zip(moes, (0, 2)):
-            view = getattr(moe, ROUTES_VIEW_ATTR)
-            assert view.data_ptr() == hook.capturer.buffer[:, layer_id].data_ptr()
+            assert getattr(moe, ROUTES_BINDING_ATTR) == (hook.capturer, layer_id)
     else:
         assert hook.capturer is None
-        assert not any(hasattr(moe, ROUTES_VIEW_ATTR) for moe in moes)
+        assert not any(hasattr(moe, ROUTES_BINDING_ATTR) for moe in moes)
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -219,13 +218,12 @@ def test_wake_binds_a_new_buffer_and_sleep_frees_the_old(monkeypatch):
     slept = hook.capturer
 
     runner._release_kv_cache()
-    assert hook.capturer is None and getattr(moe, ROUTES_VIEW_ATTR) is None
+    assert hook.capturer is None and getattr(moe, ROUTES_BINDING_ATTR) is None
 
     runner._resume_kv_cache(runner._kv_cache_num_blocks)
     assert hook.capturer is not slept
     assert hook.capturer.buffer.shape == slept.buffer.shape
-    view = getattr(moe, ROUTES_VIEW_ATTR)
-    assert view.data_ptr() == hook.capturer.buffer[:, 1].data_ptr()
+    assert getattr(moe, ROUTES_BINDING_ATTR) == (hook.capturer, 1)
 
 
 def test_the_forward_runs_its_hooks_before_the_drafter_and_the_sampler():

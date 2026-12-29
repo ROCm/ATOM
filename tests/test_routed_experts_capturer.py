@@ -65,7 +65,8 @@ def _quant_method():
 
 
 def _capture(capturer, layer_id, ids, slots, top_k=None):
-    """What a FusedMoE bound to ``layer_id`` does in a forward over ``slots``."""
+    """A forward over ``slots`` whose only MoE layer is ``layer_id``."""
+    capturer.unbind()
     layer = SimpleNamespace(
         prefix=f"model.layers.{layer_id}.mlp.experts",
         top_k=capturer.top_k if top_k is None else top_k,
@@ -329,8 +330,104 @@ def test_moe_hook_writes_its_layer_at_this_forwards_slots():
     assert (capturer.buffer[3, 0] == UNCAPTURED).all()
 
 
+def _bound_layers(capturer, layer_ids):
+    layers = {}
+    for i in layer_ids:
+        layers[i] = SimpleNamespace(
+            prefix=f"model.layers.{i}.mlp.experts",
+            top_k=capturer.top_k,
+            quant_method=_quant_method(),
+        )
+        capturer.bind(layers[i], i)
+    return layers
+
+
+def _layer_ids(layer_id, num_tokens, device):
+    ids = torch.arange(num_tokens * 2, dtype=torch.int32, device=device)
+    return ids.reshape(num_tokens, 2) + 100 * layer_id
+
+
+def test_the_last_moe_layer_writes_every_layer():
+    """Dense layers (0 and 3 here) keep UNCAPTURED; the buffer is untouched
+    until the last MoE layer, which writes them all."""
+    device = _device()
+    capturer = RoutedExpertsCapturer(num_slots=8, num_layers=5, top_k=2, device=device)
+    layers = _bound_layers(capturer, [1, 2, 4])
+    slots = torch.tensor([6, 3], device=device)
+    with _forward(slots):
+        for i in (1, 2):
+            maybe_capture_routed_experts(layers[i], _layer_ids(i, 2, device))
+        assert (capturer.buffer == UNCAPTURED).all()
+        maybe_capture_routed_experts(layers[4], _layer_ids(4, 2, device))
+    rows = capturer.buffer[slots]
+    for i in (1, 2, 4):
+        assert torch.equal(rows[:, i], _layer_ids(i, 2, device))
+    assert (rows[:, [0, 3]] == UNCAPTURED).all()
+    assert (capturer.buffer[[0, 1, 2, 4, 5, 7, 8]] == UNCAPTURED).all()
+
+
+def test_ids_in_a_buffer_every_layer_reuses_are_written_before_the_next_layer():
+    """A fused shared expert's routes are rows of one prefilled buffer
+    (`topk_meta_rows`): the next layer overwrites them."""
+    device = _device()
+    capturer = RoutedExpertsCapturer(num_slots=8, num_layers=3, top_k=2, device=device)
+    layers = _bound_layers(capturer, range(3))
+    shared = torch.zeros((16, 3), dtype=torch.int32, device=device)
+    slots = torch.tensor([6, 3], device=device)
+    with _forward(slots):
+        for i in range(3):
+            shared[:2, :2] = _layer_ids(i, 2, device)
+            maybe_capture_routed_experts(layers[i], shared[:2])
+    for i in range(3):
+        assert torch.equal(capturer.buffer[slots, i], _layer_ids(i, 2, device))
+
+
+def test_a_whole_id_buffer_reused_by_a_later_layer_is_refused():
+    capturer = RoutedExpertsCapturer(num_slots=8, num_layers=2, top_k=2, device="cpu")
+    layers = _bound_layers(capturer, range(2))
+    ids = _layer_ids(0, 2, "cpu")
+    with _forward(torch.tensor([0, 1])):
+        maybe_capture_routed_experts(layers[0], ids)
+        with pytest.raises(RuntimeError, match="one id buffer"):
+            maybe_capture_routed_experts(layers[1], ids)
+
+
+def test_interleaved_micro_batches_keep_their_own_routes():
+    device = _device()
+    capturer = RoutedExpertsCapturer(num_slots=8, num_layers=2, top_k=2, device=device)
+    layers = _bound_layers(capturer, range(2))
+    slots = torch.tensor([6, 3, 1], device=device)
+    halves = (slots[:2], slots[2:])
+    for i in range(2):
+        for half, base in zip(halves, (0, 1000)):
+            with _forward(half):
+                ids = _layer_ids(i, len(half), device) + base
+                maybe_capture_routed_experts(layers[i], ids)
+    for half, base in zip(halves, (0, 1000)):
+        for i in range(2):
+            want = _layer_ids(i, len(half), device) + base
+            assert torch.equal(capturer.buffer[half, i], want)
+
+
+def test_a_forward_missing_a_layer_raises():
+    capturer = RoutedExpertsCapturer(num_slots=8, num_layers=2, top_k=2, device="cpu")
+    layers = _bound_layers(capturer, range(2))
+    slots = torch.tensor([0, 1])
+    with _forward(slots):
+        with pytest.raises(RuntimeError, match=r"layers \[0\] returned no routes"):
+            maybe_capture_routed_experts(layers[1], _layer_ids(1, 2, "cpu"))
+        maybe_capture_routed_experts(layers[0], _layer_ids(0, 2, "cpu"))
+    with pytest.raises(RuntimeError, match="before its last MoE layer"):
+        capturer.gather_step(slots, [1], [0], [2])
+    # The next forward starts over.
+    with _forward(slots):
+        for i in range(2):
+            maybe_capture_routed_experts(layers[i], _layer_ids(i, 2, "cpu"))
+    assert capturer.gather_step(slots, [1], [0], [2]) is not None
+
+
 def test_moe_outside_the_target_model_never_captures():
-    """A drafter's MoE has a `layer_id` but is never bound a view."""
+    """A drafter's MoE has a `layer_id` but is never bound."""
     device = _device()
     capturer = RoutedExpertsCapturer(num_slots=8, num_layers=2, top_k=2, device=device)
 

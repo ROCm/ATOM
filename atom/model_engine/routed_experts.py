@@ -448,7 +448,7 @@ class RoutedExpertsRunnerHook:
         )
 
     def bind_kv_cache(self, num_kvcache_blocks: int) -> None:
-        """Allocate the buffer and hand each target FusedMoE its layer's view."""
+        """Allocate the buffer and bind each target FusedMoE to its layer of it."""
         num_layers, top_k = self.geometry()
         layers = self._layers()
         for moe, _ in layers:

@@ -5,8 +5,8 @@
 """CUDA-graph-safe MoE route capture indexed by physical KV slots.
 
 Matches the vLLM ``enable_return_routed_experts`` contract: scatter logical
-expert ids into ``buffer[slot, layer, :]`` during fused MoE, then gather this
-step's slots back in batch token order and hand the scheduler one
+expert ids into ``buffer[slot, layer, :]`` in the forward's last MoE layer, one
+write for all of them, then gather this step's slots back in batch token order and hand the scheduler one
 ``RoutedExpertsPatch`` per step. A prefix-cache hit adds the cached prefix's
 slots to the first step that forwards the request.
 """
@@ -22,9 +22,9 @@ import torch
 from atom.model_ops.attentions.token_layout.slots import slot_mapping
 from atom.utils.forward_context import get_forward_context
 
-# The FusedMoE attribute holding its layer's ``buffer[:, layer]``. Bound with
-# the KV cache and cleared with it on sleep.
-ROUTES_VIEW_ATTR = "routed_experts_view"
+# The FusedMoE attribute holding its `RoutesBinding`. Bound with the KV cache
+# and cleared with it on sleep.
+ROUTES_BINDING_ATTR = "routed_experts_binding"
 
 # Missed captures read as this, never as a valid expert id.
 UNCAPTURED = -1
@@ -165,14 +165,25 @@ def capture_bytes_per_kv_block(block_size: int, num_layers: int, top_k: int) -> 
     return int(block_size) * capture_row_bytes(num_layers, top_k)
 
 
+class RoutesBinding(NamedTuple):
+    """Where one FusedMoE's routes go."""
+
+    capturer: RoutedExpertsCapturer
+    layer_idx: int
+
+
 class RoutedExpertsCapturer:
     """Persistent GPU buffer: ``[num_kv_slots + 1, num_layers, top_k]``.
 
     The extra row is a sacrificial pad target: slots index the buffer directly,
-    so a graph dummy slot (``PAD_SLOT_ID``, -1) wraps to it. ``bind`` hands
-    each target FusedMoE its layer's view; each step's rows are gathered in
-    batch token order by ``gather_step``, which leaves them on the device for
-    the step's token copy to carry to the host.
+    so a graph dummy slot (``PAD_SLOT_ID``, -1) wraps to it. ``bind`` points
+    each target FusedMoE here; each step's rows are gathered in batch token
+    order by ``gather_step``, which leaves them on the device for the step's
+    token copy to carry to the host.
+
+    A forward's layers are written together by its last bound layer: prefill
+    runs eagerly, where a write per layer costs the host a launch per layer.
+    The write is still inside the forward, so a CUDA graph records it.
     """
 
     def __init__(
@@ -198,19 +209,73 @@ class RoutedExpertsCapturer:
             dtype=CAPTURE_DTYPE,
             device=device,
         )
-        self._bound_layers: list[Any] = []
+        self._bound_layers: dict[int, Any] = {}
+        # The forwards under way: slots address -> layer -> its ids, None where
+        # they are written already. Keyed by the slots because two TBO
+        # micro-batches interleave their layers, each over its own slots.
+        self._pending: dict[int, dict[int, torch.Tensor | None]] = {}
 
     def bind(self, layer: Any, layer_idx: int) -> None:
-        """Give ``layer``'s MoE hook its ``buffer[:, layer_idx]`` to write."""
-        setattr(layer, ROUTES_VIEW_ATTR, self.buffer[:, layer_idx])
-        self._bound_layers.append(layer)
+        """Have ``layer``'s MoE hook write ``buffer[:, layer_idx]``."""
+        setattr(layer, ROUTES_BINDING_ATTR, RoutesBinding(self, layer_idx))
+        self._bound_layers[layer_idx] = layer
         _capture_on_select(layer.quant_method)
 
     def unbind(self) -> None:
-        """Take the views back, so that dropping this frees the buffer."""
-        for layer in self._bound_layers:
-            setattr(layer, ROUTES_VIEW_ATTR, None)
+        """Take the bindings back, so that dropping this frees the buffer."""
+        for layer in self._bound_layers.values():
+            setattr(layer, ROUTES_BINDING_ATTR, None)
         self._bound_layers.clear()
+        self._pending.clear()
+
+    def capture(self, layer_idx: int, slots: torch.Tensor, ids: torch.Tensor) -> None:
+        """Take one layer's ``[num_tokens, top_k]`` ids; the last bound layer
+        writes the forward's.
+
+        Ids viewing a larger allocation are written at once: the prefilled
+        top-k rows of a fused shared expert are one buffer that every layer
+        routes into (``topk_meta_rows``). Ids that own their storage are held,
+        so nothing else is allocated there before the write.
+        """
+        key = slots.data_ptr()
+        if layer_idx == min(self._bound_layers):
+            # Also drops what a forward that raised midway left behind.
+            self._pending[key] = {}
+        pending = self._pending.setdefault(key, {})
+        if ids.untyped_storage().nbytes() != ids.nbytes:
+            self.buffer[:, layer_idx][slots] = ids
+            pending[layer_idx] = None
+        else:
+            pending[layer_idx] = ids
+        if layer_idx == max(self._bound_layers):
+            del self._pending[key]
+            self._write(slots, pending)
+
+    def _write(
+        self, slots: torch.Tensor, pending: dict[int, torch.Tensor | None]
+    ) -> None:
+        """Scatter a forward's held ids, one write per run of adjacent layers."""
+        if pending.keys() != self._bound_layers.keys():
+            missing = sorted(self._bound_layers.keys() - pending.keys())
+            raise RuntimeError(
+                f"routed-expert capture: MoE layers {missing} returned no routes "
+                "in this forward"
+            )
+        held = {i: ids for i, ids in pending.items() if ids is not None}
+        if len({ids.data_ptr() for ids in held.values()}) != len(held):
+            raise RuntimeError(
+                "routed-expert capture: MoE layers routed into one id buffer, so "
+                "a later layer overwrote an earlier one's routes"
+            )
+        runs: list[list[int]] = []
+        for i in sorted(held):
+            if runs and runs[-1][-1] == i - 1:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+        for run in runs:
+            layers = self.buffer[:, run[0] : run[-1] + 1]
+            layers[slots] = torch.stack([held[i] for i in run], dim=1)
 
     def gather_step(
         self,
@@ -234,6 +299,11 @@ class RoutedExpertsCapturer:
         staging buffer, and the next forward rewrites it in order after this
         stream only.
         """
+        if self._pending:
+            raise RuntimeError(
+                "routed-expert capture: the forward ended before its last MoE "
+                "layer, so its routes were never written"
+            )
         lens = np.asarray(lens, dtype=np.int64)
         total = int(lens.sum())
         if total == 0:
@@ -292,17 +362,19 @@ def _capture_on_select(quant_method: Any) -> None:
 
 
 def maybe_capture_routed_experts(layer: Any, topk_ids: torch.Tensor) -> None:
-    """Scatter ``layer``'s logical expert ids at this forward's slots.
+    """Hand ``layer``'s logical expert ids to its capturer for this forward's
+    slots.
 
-    A no-op on a layer with no bound view: capture off, a TP rank other than
+    A no-op on an unbound layer: capture off, a TP rank other than
     0, a drafter's MoE (which must not write over the target's routes), or
     before the KV cache is bound. Pad slots (``-1``) write the pad row. Only
     the layer's first ``top_k`` columns are routes; the rest are fused shared
     experts.
     """
-    view = getattr(layer, ROUTES_VIEW_ATTR, None)
-    if view is None:
+    binding = getattr(layer, ROUTES_BINDING_ATTR, None)
+    if binding is None:
         return
+    capturer = binding.capturer
     name = layer.prefix
     slots = current_slot_mapping()
     n = int(topk_ids.shape[0])
@@ -311,7 +383,7 @@ def maybe_capture_routed_experts(layer: Any, topk_ids: torch.Tensor) -> None:
             f"routed-expert capture: {name} routed {n} tokens but this "
             f"forward's slot_mapping has {int(slots.shape[0])} slots"
         )
-    width = int(view.shape[-1])
+    width = capturer.top_k
     k = int(layer.top_k)
     if not 0 < k <= width or int(topk_ids.shape[-1]) < k:
         raise RuntimeError(
@@ -321,9 +393,9 @@ def maybe_capture_routed_experts(layer: Any, topk_ids: torch.Tensor) -> None:
         )
     if n == 0:
         return
-    ids = topk_ids[:, :k].to(device=view.device, dtype=view.dtype)
+    ids = topk_ids[:, :k].to(device=capturer.buffer.device, dtype=CAPTURE_DTYPE)
     if k < width:
-        row = view.new_full((n, width), UNCAPTURED)
+        row = capturer.buffer.new_full((n, width), UNCAPTURED)
         row[:, :k] = ids
         ids = row
-    view[slots.reshape(-1)] = ids
+    capturer.capture(binding.layer_idx, slots.reshape(-1), ids)
