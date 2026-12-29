@@ -1077,6 +1077,10 @@ class ModelRunner:
         self.tp_world_size = config.tp_world_size
         self.rank = rank
         self.label = f"Model Runner{rank}/{self.tp_world_size}"
+        if rank == 0 and envs.ATOM_CHECK_AITER_JIT:
+            from atom.utils.aiter_jit_check import check_aiter_jit
+
+            check_aiter_jit()
         # Where the paged pool's bytes come from, resolved on first use
         # (`_kv_pool_memory`).
         self._kv_pool_memory_provider = None

@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
+
+"""atom.utils.aiter_jit_check: a JIT module older than its sources' last commit is
+reported; one built after it, one whose sources are unknown, or a checkout that is
+not a git repository are not."""
+
+import os
+import subprocess
+
+from atom.utils.aiter_jit_check import stale_modules
+
+
+def _git(root, *args):
+    env = dict(
+        os.environ,
+        GIT_AUTHOR_DATE="@1000000000 +0000",
+        GIT_COMMITTER_DATE="@1000000000 +0000",
+    )
+    subprocess.run(["git", "-C", root, *args], check=True, env=env, capture_output=True)
+
+
+def test_stale_modules(tmp_path):
+    root, jit = tmp_path / "aiter", tmp_path / "jit"
+    (root / "csrc" / "op").mkdir(parents=True)
+    jit.mkdir()
+    src, hdr = root / "csrc" / "op" / "op.cu", root / "csrc" / "op" / "op.cuh"
+    src.write_text("a")
+    hdr.write_text("b")
+    _git(root, "init", "-q")
+    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
+    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "op")
+    old, new, unknown = (jit / f"module_{n}.so" for n in ("old", "new", "unknown"))
+    for so, t in ((old, 999_999_000), (new, 1_000_001_000), (unknown, 1)):
+        so.write_text("")
+        os.utime(so, (t, t))
+    srcs = {"module_old": [str(src)], "module_new": [str(src)]}
+    found = stale_modules(str(jit), str(root), srcs.get)
+    assert [(n, int(c)) for n, _, c in found] == [("module_old", 1_000_000_000)]
+    # a change to a header beside a source counts too
+    hdr.write_text("c")
+    env = dict(
+        os.environ,
+        GIT_AUTHOR_DATE="@1000002000 +0000",
+        GIT_COMMITTER_DATE="@1000002000 +0000",
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qam",
+            "hdr",
+        ],
+        check=True,
+        env=env,
+    )
+    assert [n for n, _, _ in stale_modules(str(jit), str(root), srcs.get)] == [
+        "module_new",
+        "module_old",
+    ]
+    # no git checkout: nothing reported
+    assert stale_modules(str(jit), str(tmp_path / "nowhere"), srcs.get) == []
