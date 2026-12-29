@@ -219,7 +219,7 @@ def test_an_interrupt_while_the_child_starts_closes_the_log_once(
         def put(self, item):
             self._q.put(item)
 
-        def get(self):
+        def get(self, timeout=None):
             if not self._interrupted:
                 self._interrupted = True
                 raise KeyboardInterrupt
@@ -241,6 +241,44 @@ def test_an_interrupt_while_the_child_starts_closes_the_log_once(
     with pytest.raises(KeyboardInterrupt):
         start_owned_server(_cfg(fake_bin, port, http_port=http_port, **log))
     assert stopped and _wait_dead(stopped[0])
+    assert len(opened) == 1 and closed.count(opened[0]) == 1
+    _ports_free(port, http_port)
+
+
+@pytest.mark.parametrize("launched", [True, False])
+def test_an_interrupted_thread_start_leaves_no_server(
+    fake_bin, tmp_path, monkeypatch, launched
+):
+    """Ctrl-C inside Thread.start(): a watcher that was launched has its child
+    stopped; one that never was leaves nothing to wait for. Either way the log
+    is closed once and the error propagates."""
+
+    class InterruptedThread(threading.Thread):
+        def start(self):
+            if launched:
+                super().start()
+            raise KeyboardInterrupt
+
+    stopped = []
+    real_stop = mod.OwnedLMCacheServer.stop
+
+    def spy_stop(self):
+        stopped.append(self.proc.pid)
+        real_stop(self)
+
+    log_path = tmp_path / "l.log"
+    opened, closed = _spy_log_fd(monkeypatch, log_path)
+    monkeypatch.setattr(mod, "threading", SimpleNamespace(Thread=InterruptedThread))
+    monkeypatch.setattr(mod.OwnedLMCacheServer, "stop", spy_stop)
+    monkeypatch.setattr(mod, "_STOP_GRACE_S", 2.0)
+    port, http_port = _free_port(), _free_port()
+    log = {"lmcache.mp.owned_server_log": str(log_path)}
+    with pytest.raises(KeyboardInterrupt):
+        start_owned_server(_cfg(fake_bin, port, http_port=http_port, **log))
+    if launched:
+        assert stopped and _wait_dead(stopped[0])
+    else:
+        assert not stopped
     assert len(opened) == 1 and closed.count(opened[0]) == 1
     _ports_free(port, http_port)
 

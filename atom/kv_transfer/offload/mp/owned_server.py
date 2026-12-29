@@ -272,11 +272,14 @@ class OwnedLMCacheServer:
                 name=f"lmcache-owned-server-{port}",
                 daemon=True,
             )
-            self._watcher.start()
             try:
+                self._watcher.start()
                 result = started.get()
-            except BaseException:
-                result = started.get()  # the thread answers at once
+            except BaseException:  # a started thread answers at once
+                try:
+                    result = started.get(timeout=_STOP_GRACE_S)
+                except queue.Empty:
+                    pass  # it never started
                 raise
             if isinstance(result, BaseException):
                 raise result
@@ -410,11 +413,8 @@ def start_owned_server(kv_transfer_config: Any) -> OwnedLMCacheServer | None:
 def _start(extra, args, host, port, http_port, timeout, reservations):
     for p in (port, http_port):
         if _listener_inodes(p):
-            # A running server may still hold a previous engine's KV pool.
-            raise RuntimeError(
-                f"{OWNED_SERVER_KEY}: port {p} already has a listener; the owned "
-                "server must start fresh"
-            )
+            # Start fresh: a running server may hold a previous engine's KV pool.
+            raise RuntimeError(f"{OWNED_SERVER_KEY}: port {p} already has a listener")
     override = extra.get("lmcache.mp.owned_server_bin")  # a command: split it
     exe = shlex.split(str(override)) if override else [shutil.which("lmcache")]
     if not exe or not exe[0]:
@@ -456,7 +456,5 @@ def _wait_ready(server: OwnedLMCacheServer, timeout: float, log_path) -> None:
         if all(owners) and server.exit_status() is None:
             return
         if time.monotonic() > deadline:
-            raise TimeoutError(
-                f"owned LMCache server not on {where} within {timeout:.0f}s"
-            )
+            raise TimeoutError(f"owned server not on {where} within {timeout:.0f}s")
         time.sleep(0.5)
