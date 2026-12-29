@@ -13,6 +13,7 @@ from collections import deque
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
@@ -567,10 +568,17 @@ def test_connector_dispatch_is_a_runner_part(monkeypatch):
 
 def test_out_wait_is_the_wait_for_a_deferred_outputs_ids():
     metrics, clock, registry = stage_metrics(pp_rank=3)
-    done = SimpleNamespace(synchronize=lambda: clock.advance(0.5))
+
+    def receive(_queue):
+        clock.advance(0.5)
+        return np.array([9, 8])
+
     runner = SimpleNamespace(
-        _pp_pending_out=[([4, 5], torch.tensor([9, 8]), done, None)],
+        _pp_pending_out=[([4, 5], None)],
         pp_stage_metrics=metrics,
+        tokenID_processor=SimpleNamespace(
+            token_ids_cpu=None, recv_async_output=receive
+        ),
     )
     out = runner_module.ModelRunner.pp_collect_output(runner)
     assert out.token_ids == [(9,), (8,)]
