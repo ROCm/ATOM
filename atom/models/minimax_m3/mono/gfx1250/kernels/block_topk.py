@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The 16 highest-scored blocks of every selector row, one wave a row (gfx1250; host side: ``../block_topk.py``).
 
 aiter's ``topk_per_row_small_k`` gives a wave32 row a workgroup of 256 to 512 lanes, which meet at barriers. A

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The one-wave-a-row block selector (gfx1250, ATOM_MINIMAX_M3_FLY_BLOCK_TOPK) against an exact reference: the 16
 best columns by score, then by the larger column, in that order, with the forced columns first and -1 past a

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Host side of the one-wave-a-row block selector (``kernels/block_topk.py``), ATOM_MINIMAX_M3_FLY_BLOCK_TOPK: the
 top 16 blocks of each row of a prefill's scores and, in the same launch, the sparse attention's block table, for
 `index_topk._launch_select`.
