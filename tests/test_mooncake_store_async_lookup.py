@@ -22,6 +22,13 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 )
 
 
+class StoreBackend(LookupClient):
+    """What `AsyncStoreLookup` asks of the Store's lookup besides `lookup`."""
+
+    def clear_lookup_status(self, lookup_id):
+        """Nothing was kept."""
+
+
 def _counting_submits(monkeypatch, executor):
     """Count the tasks handed to `executor`."""
     submitted = []
@@ -112,7 +119,7 @@ def test_failed_lookup_warning_is_rate_limited_and_preserves_nonanswer(caplog):
 def test_async_query_is_bounded_and_cancellable():
     gate = Event()
 
-    class Backend(LookupClient):
+    class Backend(StoreBackend):
         def lookup(self, seq, lookup_id=None):
             assert gate.wait(WAIT_S)
             return 8192
@@ -168,7 +175,7 @@ def test_multi_prefetch_tier_is_the_offload_leaf():
 def test_answered_is_read_only_and_marks_lookup_ready():
     gate = Event()
 
-    class Backend(LookupClient):
+    class Backend(StoreBackend):
         def lookup(self, seq, lookup_id=None):
             gate.wait(WAIT_S)
             return 512
@@ -227,7 +234,7 @@ def test_renew_does_not_queue_behind_lookups_and_is_bounded(monkeypatch):
 
     entered, release = threading.Event(), threading.Event()
 
-    class Backend(LookupClient):
+    class Backend(StoreBackend):
         def lookup(self, seq, lookup_id=None):
             entered.set()
             release.wait(30)
@@ -341,7 +348,7 @@ def test_close_does_not_wait_for_a_hung_query():
 
     entered, release, returned = threading.Event(), threading.Event(), threading.Event()
 
-    class Backend(LookupClient):
+    class Backend(StoreBackend):
         def lookup(self, seq, lookup_id=None):
             entered.set()
             release.wait(30)
@@ -363,7 +370,7 @@ def test_batch_renewal_skips_a_stalled_backend_without_per_request_wait(monkeypa
 
     entered, release = Event(), Event()
 
-    class Backend(LookupClient):
+    class Backend(StoreBackend):
         def lookup(self, seq, lookup_id=None):
             entered.set()
             release.wait(WAIT_S)
@@ -392,7 +399,7 @@ def test_batch_renewal_skips_an_earlier_stalled_renewal(monkeypatch):
 
     release = Event()
 
-    class Backend(LookupClient):
+    class Backend(StoreBackend):
         def renew(self, seq, start, end):
             release.wait(WAIT_S)
             return 7
@@ -516,7 +523,7 @@ def test_cancelled_lookups_do_not_pile_up_behind_a_stalled_rpc():
 
     gate = threading.Event()
 
-    class Backend(LookupClient):
+    class Backend(StoreBackend):
         def lookup(self, seq, lookup_id=None):
             gate.wait(WAIT_S)
             return 0
@@ -609,7 +616,7 @@ def test_pending_store_fallback_never_blocks_the_admission_thread():
     gate = Event()
     entered = Event()
 
-    class Backend(LookupClient):
+    class Backend(StoreBackend):
         def lookup(self, seq, lookup_id=None):
             entered.set()
             assert gate.wait(WAIT_S)
