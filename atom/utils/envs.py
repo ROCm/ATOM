@@ -1248,6 +1248,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_METRICS_DEVICE_TIMER": lambda: (
         os.getenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "0") == "1"
     ),
+    # One log line per target forward, from the device timer's events, so it needs
+    # ATOM_ENABLE_METRICS_DEVICE_TIMER=1. Off by default: a line per step.
+    "ATOM_FORWARD_LAUNCH_LOG": lambda: _flag_env("ATOM_FORWARD_LAUNCH_LOG"),
     # Unset reads as None, and so does empty: `ATOM_TORCH_PROFILER_DIR=` is
     # how a launcher clears the variable inline, and Config would otherwise
     # abort startup on os.makedirs("") for the empty path.
