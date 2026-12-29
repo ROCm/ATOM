@@ -239,7 +239,11 @@ def _run_model(
     runner._dispatch_tr_hybrid = tr_hybrid
     runner._dynamic_chunking = mock.Mock()
     runner.model = lambda ids, pos: torch.zeros(ids.shape[0], 1)
-    runner.req_graph = mock.Mock(ran_eagerly=ran_eagerly)
+    # The graph says how the step ran only once it has replayed it.
+    runner.req_graph = mock.Mock(ran_eagerly=not ran_eagerly)
+    runner.req_graph.replay.side_effect = lambda **kw: setattr(
+        runner.req_graph, "ran_eagerly", ran_eagerly
+    )
     runner._padded_inputs = lambda mode: (
         torch.arange(scheduled_bs),
         torch.arange(scheduled_bs),
@@ -428,11 +432,20 @@ def test_a_request_graph_reports_a_step_it_ran_eagerly(monkeypatch, use_graph):
     graph.replay(key=(2, 1))
     assert graph.ran_eagerly is not use_graph
     assert replay.called is use_graph
+    # The same graph's next step goes the other way: the flag follows it.
+    engine.prepare_step.return_value = (None, None, (2, 1), not use_graph)
+    graph.replay(key=(2, 1))
+    assert graph.ran_eagerly is use_graph
 
 
-def test_the_constructor_installs_the_recorder_after_warmup(modules, monkeypatch):
+@pytest.mark.parametrize("tr_hybrid", [False, True])
+def test_the_constructor_installs_the_recorder_after_warmup(
+    modules, monkeypatch, tr_hybrid
+):
     """Through the real `ModelRunner.__init__`, its model build stubbed: no
-    recorder while the warmup runs, rank 0's recorder once it has run."""
+    recorder while the warmup runs, rank 0's recorder once it has run, and
+    the TR_HYBRID answer the recorder reads decided there."""
+    from atom.config import CUDAGraphMode
     from atom.model_engine import model_setup
     from atom.model_ops.attentions.deepseek_v4_attn import (
         DeepseekV4AttentionMetadataBuilder as Builder,
@@ -455,7 +468,7 @@ def test_the_constructor_installs_the_recorder_after_warmup(modules, monkeypatch
         ),
         kv_cache_block_size=4,
         kv_cache_dtype="bf16",
-        enforce_eager=True,
+        enforce_eager=not tr_hybrid,
         tensor_parallel_size=1,
         tp_world_size=1,
         torch_dtype=torch.bfloat16,
@@ -475,7 +488,9 @@ def test_the_constructor_installs_the_recorder_after_warmup(modules, monkeypatch
         enable_dwdp=False,
         enable_mixed_prefill_decode=False,
         enable_rapidserve=False,
-        compilation_config=types.SimpleNamespace(level=0, cudagraph_mode=None),
+        compilation_config=types.SimpleNamespace(
+            level=0, cudagraph_mode=CUDAGraphMode.TR_HYBRID if tr_hybrid else None
+        ),
     )
     for name, value in {
         "set_current_atom_config": lambda _: None,
@@ -547,4 +562,4 @@ def test_the_constructor_installs_the_recorder_after_warmup(modules, monkeypatch
         "recorder",
         {"dp_rank": 0, "pp_rank": 0, "engine_role": "default"},
     )
-    assert runner._dispatch_tr_hybrid is False
+    assert runner._dispatch_tr_hybrid is tr_hybrid
