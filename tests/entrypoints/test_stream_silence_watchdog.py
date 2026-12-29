@@ -255,12 +255,19 @@ class TestTheEndpointUsesIt:
         src = src.replace(p_to_router, "")
         src = src.replace("class _ClientStreamingResponse(StreamingResponse):", "")
         total = src.count("StreamingResponse(")
-        # The response that closes the generator when the client leaves.
-        wrapped = len(re.findall(r"_ClientStreamingResponse\(\s*_client_stream\(", src))
+        # The response that closes the generator when the client leaves, and ends
+        # its request if the generator never ran.
+        wrapped = len(
+            re.findall(
+                r"_ClientStreamingResponse\(\s*_client_stream\([^\n]*, request_id\),"
+                r"\s*partial\(_end_unread_stream, request_id\),",
+                src,
+            )
+        )
         assert total == 4, f"the endpoint count changed ({total}); check this test"
         assert wrapped == total, (
             f"{total - wrapped} of {total} StreamingResponse calls are served "
-            "from an unwrapped generator"
+            "from an unwrapped generator, or do not end an unread request"
         )
 
     def test_the_wrapper_actually_times_the_frame(self):

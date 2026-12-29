@@ -206,8 +206,17 @@ def test_a_client_gone_before_the_first_read_ends_the_request(engine, spec_versi
     assert list(api_server._request_start_times) == ["other"]
 
 
-def test_a_stream_that_ran_is_not_ended_twice(engine):
-    """Its own `finally` cleaned up: the response adds no abort."""
+def test_a_stream_that_ran_is_not_ended_twice(engine, monkeypatch):
+    """Its own `finally` cleaned up: the response adds no abort and no second
+    look for its choices."""
+    ended = []
+    cleanup_request = api_server.cleanup_request
+
+    def record(request_id):
+        ended.append(request_id)
+        cleanup_request(request_id)
+
+    monkeypatch.setattr(api_server, "cleanup_request", record)
 
     async def source():
         try:
@@ -228,6 +237,7 @@ def test_a_stream_that_ran_is_not_ended_twice(engine):
         await _response(source())(_scope("2.3"), receive, send)
 
     asyncio.run(run())
+    assert ended == ["r"]
     assert engine.aborted == []
     assert list(api_server._stream_loops) == ["other"]
 
