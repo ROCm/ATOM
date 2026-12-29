@@ -1267,6 +1267,7 @@ class WritePathTest(unittest.TestCase):
             "model dtype",
             "ATOM_REPLAYSSM_CACHE_LEN",
             "ATOM_GDN_SSM_DTYPE",
+            "mamba_ssm_dtype",
         ):
             self.assertIn(knob, str(caught.exception))
 

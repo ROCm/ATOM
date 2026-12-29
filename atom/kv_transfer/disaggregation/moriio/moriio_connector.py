@@ -1262,7 +1262,9 @@ class MoRIIOConnector(KVConnectorBase):
                     "same speculative decoding (--num-speculative-tokens, MTP or "
                     "DSpark; it sizes the conv state and turns ReplaySSM on by "
                     "default), model dtype, ATOM_ENABLE_REPLAYSSM, "
-                    "ATOM_REPLAYSSM_CACHE_LEN and, for KDA, ATOM_GDN_SSM_DTYPE"
+                    "ATOM_REPLAYSSM_CACHE_LEN and SSM state dtype "
+                    "(ATOM_GDN_SSM_DTYPE for KDA, the mamba_ssm_dtype of "
+                    "--hf-overrides for GDN)"
                 )
             unpack = self.moriio_wrapper.get_unpack_memory_metadata
             sessions = []
