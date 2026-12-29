@@ -1243,9 +1243,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             slot = block_tables[seq, (ctx-1)//B] * B + (ctx-1) % B,   B = block_size
 
         Returned under ``slot_mapping``, -1 on every row from ``bs`` on (on
-        every row of a dummy run), so EagleProposer skips its token-granular
-        (MLA physical block_size==1) flat-kv slot derivation, which would yield
-        a bare block id for ``B > 1``.
+        every row of a dummy run); EagleProposer writes the draft's KV at
+        exactly these slots.
 
         ``only_update`` / ``num_reject_tokens`` are MLA/V4-specific knobs and are
         unused here: there are no persistent worker buffers to roll over for

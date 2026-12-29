@@ -279,6 +279,18 @@ def mtp_prepare_decode_mla_kernel(
 _DRAFT_KV_WRITE_SLOTS_BLOCK = 256
 
 
+@triton.jit
+def _store_draft_kv_write_slots(
+    kv_indices_ptr, kv_indptr_ptr, out_ptr, rows, live, writes
+):
+    """``out[r] = kv_indices[kv_indptr[r + 1] - 1]`` on a row that writes, -1
+    (no KV write) on every other live row. A row that does not write never
+    reads its `kv_indptr` entry."""
+    end = tl.load(kv_indptr_ptr + 1 + rows, mask=writes, other=1)
+    slot = tl.load(kv_indices_ptr + (end - 1), mask=writes, other=-1)
+    tl.store(out_ptr + rows, slot, mask=live)
+
+
 # Both row counts are mask bounds only, so one compile serves them all: a
 # specialization per value (1, multiples of 16) would compile on the first
 # serving step that brings a new one.
@@ -286,37 +298,64 @@ _DRAFT_KV_WRITE_SLOTS_BLOCK = 256
 def _mla_draft_kv_write_slots_kernel(
     kv_indices_ptr,
     kv_indptr_ptr,
-    context_lens_ptr,
     out_ptr,
     num_rows,
     num_real_rows,
+    BLOCK: tl.constexpr,
+):
+    """A real row's slot, -1 on a pad row from ``num_real_rows`` on."""
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = rows < num_rows
+    _store_draft_kv_write_slots(
+        kv_indices_ptr,
+        kv_indptr_ptr,
+        out_ptr,
+        rows,
+        live,
+        live & (rows < num_real_rows),
+    )
+
+
+@triton.jit(do_not_specialize=["num_rows", "num_real_rows"])
+def _mla_dcp_draft_kv_write_slots_kernel(
+    kv_indices_ptr,
+    kv_indptr_ptr,
+    out_ptr,
+    num_rows,
+    num_real_rows,
+    context_lens_ptr,
     dcp_world_size,
     dcp_rank,
     cp_kv_cache_interleave_size,
-    IS_DCP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """``out[r] = kv_indices[kv_indptr[r + 1] - 1]`` for a real row, -1 (no KV
-    write) for a pad row from ``num_real_rows`` on. Under DCP (``IS_DCP``) a
-    real row whose newest token, at ``context_lens[r] - 1``, another rank
-    owns gets -1 too."""
+    """`_mla_draft_kv_write_slots_kernel` under DCP: a real row whose newest
+    token, at ``context_lens[r] - 1``, another rank owns gets -1 too."""
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = rows < num_rows
     real = live & (rows < num_real_rows)
-    if IS_DCP:
-        ctx = tl.load(context_lens_ptr + rows, mask=real, other=1)
-        owner = ((ctx - 1) // cp_kv_cache_interleave_size) % dcp_world_size
-        # A row this rank does not own may hold no local token at all, so its
-        # `kv_indptr` entry is never read.
-        real = real & (owner == dcp_rank)
-    end = tl.load(kv_indptr_ptr + 1 + rows, mask=real, other=1)
-    slot = tl.load(kv_indices_ptr + (end - 1), mask=real, other=-1)
-    tl.store(out_ptr + rows, slot, mask=live)
+    ctx = tl.load(context_lens_ptr + rows, mask=real, other=1)
+    owner = ((ctx - 1) // cp_kv_cache_interleave_size) % dcp_world_size
+    # A row this rank does not own may hold no local token at all, so its
+    # `kv_indptr` entry is never read.
+    _store_draft_kv_write_slots(
+        kv_indices_ptr,
+        kv_indptr_ptr,
+        out_ptr,
+        rows,
+        live,
+        real & (owner == dcp_rank),
+    )
 
 
 # Once a mid-step: a key compiled before skips Triton's per-call dispatch.
+# `fast_launch` keys every argument of every call, so the DCP arguments get
+# an entry of their own rather than riding on the default launch.
 _mla_draft_kv_write_slots_launch = fast_launch(
     _mla_draft_kv_write_slots_kernel, by_specialization=True
+)
+_mla_dcp_draft_kv_write_slots_launch = fast_launch(
+    _mla_dcp_draft_kv_write_slots_kernel, by_specialization=True
 )
 
 
@@ -341,7 +380,9 @@ def mla_draft_kv_write_slots(
     its `kv_indptr` grew for those alone, so a row writes its slot only on the
     rank owning the token at `context_lens - 1`, rank
     `((context_lens - 1) // cp_kv_cache_interleave_size) % dcp_world_size`
-    (interleave 1: round-robin), and -1 on every other rank.
+    (interleave 1: round-robin), and -1 on every other rank. That rule is
+    its own launch entry: without DCP the launch carries none of its
+    arguments.
 
     `draft_kv_write_slots` (GDN, MHA) reads the slot off `context_lens` and
     the block table instead; here that is not the same slot: the drafter
@@ -350,21 +391,25 @@ def mla_draft_kv_write_slots(
     """
     num_rows = out.shape[0]
     if num_rows:
-        is_dcp = dcp_world_size > 1
         block = _DRAFT_KV_WRITE_SLOTS_BLOCK
-        _mla_draft_kv_write_slots_launch[((num_rows + block - 1) // block,)](
-            kv_indices,
-            kv_indptr,
-            context_lens if is_dcp else kv_indptr,  # unread without DCP
-            out,
-            num_rows,
-            num_real_rows,
-            dcp_world_size,
-            dcp_rank,
-            cp_kv_cache_interleave_size,
-            IS_DCP=is_dcp,
-            BLOCK=block,
-        )
+        grid = ((num_rows + block - 1) // block,)
+        if dcp_world_size > 1:
+            _mla_dcp_draft_kv_write_slots_launch[grid](
+                kv_indices,
+                kv_indptr,
+                out,
+                num_rows,
+                num_real_rows,
+                context_lens,
+                dcp_world_size,
+                dcp_rank,
+                cp_kv_cache_interleave_size,
+                BLOCK=block,
+            )
+        else:
+            _mla_draft_kv_write_slots_launch[grid](
+                kv_indices, kv_indptr, out, num_rows, num_real_rows, BLOCK=block
+            )
     return out
 
 

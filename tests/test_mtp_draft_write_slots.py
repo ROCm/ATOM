@@ -9,12 +9,12 @@ The slots: an MLA builder returns them from ``prepare_mtp_decode``
 under DCP -1 on a row whose newest token another rank owns; Qwen4-exp's
 builder blanks its pad rows before its pools exist. The positions: the real
 ``_enter_decode_metadata`` with serving inputs (selected into the mid-step's
-staged buffer) and with warmup inputs (whose positions already are that
-buffer). On a host without a usable AITER (the CPU job) the modules load
-against its stand-ins. The slot launch is stubbed here with the kernel's
-arithmetic in torch, as the other launches are; the kernel itself is checked
-against the drafter's eager derivation in
-tests/gpu/test_mla_draft_kv_write_slots.py.
+staged buffer, 1-D positions only) and with warmup inputs (whose positions
+already are that buffer). On a host without a usable AITER (the CPU job) the
+modules load against its stand-ins. The two slot launches (the default entry
+and the DCP one) are stubbed here with each kernel's arithmetic in torch, as
+the other launches are; the kernels themselves are checked against the
+drafter's eager derivation in tests/gpu/test_mla_draft_kv_write_slots.py.
 """
 
 from __future__ import annotations
@@ -41,48 +41,72 @@ def m():
         )
 
 
-def _draft_kv_write_slots_kernel(
-    kv_indices,
-    kv_indptr,
-    context_lens,
-    out,
-    num_rows,
-    num_real_rows,
-    dcp_world_size,
-    dcp_rank,
-    cp_kv_cache_interleave_size,
-    *,
-    IS_DCP,
-    BLOCK,
-):
-    """`_mla_draft_kv_write_slots_kernel` in torch: a real row's last
-    `kv_indices` entry, -1 on a pad row and, under DCP, on a row whose newest
-    token another rank owns."""
-    writes = torch.arange(num_rows) < num_real_rows
-    if IS_DCP:
-        owner = (
-            (context_lens[:num_rows].long() - 1) // cp_kv_cache_interleave_size
-        ) % dcp_world_size
-        writes &= owner == dcp_rank
+def _store_slots(kv_indices, kv_indptr, out, num_rows, writes):
+    """`_store_draft_kv_write_slots` in torch: a writing row's last
+    `kv_indices` entry, -1 on every other row."""
     ends = kv_indptr[1 : num_rows + 1].long() - 1
     slots = kv_indices[ends.clamp(min=0)].to(out.dtype)
     out[:num_rows] = torch.where(writes, slots, -1)
 
 
+def _draft_kv_write_slots_kernel(
+    kv_indices, kv_indptr, out, num_rows, num_real_rows, *, BLOCK
+):
+    """`_mla_draft_kv_write_slots_kernel` in torch, its arguments alone: a
+    real row's last `kv_indices` entry, -1 on a pad row."""
+    writes = torch.arange(num_rows) < num_real_rows
+    _store_slots(kv_indices, kv_indptr, out, num_rows, writes)
+
+
+def _dcp_draft_kv_write_slots_kernel(
+    kv_indices,
+    kv_indptr,
+    out,
+    num_rows,
+    num_real_rows,
+    context_lens,
+    dcp_world_size,
+    dcp_rank,
+    cp_kv_cache_interleave_size,
+    *,
+    BLOCK,
+):
+    """`_mla_dcp_draft_kv_write_slots_kernel` in torch: as the default entry,
+    and -1 on a row whose newest token another rank owns."""
+    owner = (
+        (context_lens[:num_rows].long() - 1) // cp_kv_cache_interleave_size
+    ) % dcp_world_size
+    writes = (torch.arange(num_rows) < num_real_rows) & (owner == dcp_rank)
+    _store_slots(kv_indices, kv_indptr, out, num_rows, writes)
+
+
 @pytest.fixture(autouse=True)
 def slot_launch(m, monkeypatch):
-    """The slot launch, stubbed; records each launch's tensors and scalars."""
+    """Both slot launch entries, stubbed, each with its kernel's own
+    arguments; records each launch as (entry, positional arguments)."""
     launches = []
 
     class Launch:
+        def __init__(self, entry, kernel):
+            self.entry, self.kernel = entry, kernel
+
         def __getitem__(self, grid):
             def run(*args, **constexprs):
-                launches.append(args)
-                _draft_kv_write_slots_kernel(*args, **constexprs)
+                launches.append((self.entry, args))
+                self.kernel(*args, **constexprs)
 
             return run
 
-    monkeypatch.setattr(m.block_convert, "_mla_draft_kv_write_slots_launch", Launch())
+    monkeypatch.setattr(
+        m.block_convert,
+        "_mla_draft_kv_write_slots_launch",
+        Launch("default", _draft_kv_write_slots_kernel),
+    )
+    monkeypatch.setattr(
+        m.block_convert,
+        "_mla_dcp_draft_kv_write_slots_launch",
+        Launch("dcp", _dcp_draft_kv_write_slots_kernel),
+    )
     return launches
 
 
@@ -134,7 +158,8 @@ def test_the_mla_builder_writes_each_rows_last_kv_slot(
     """A real row's slot is the last entry of its `kv_indices` range, a pad
     row's -1 (int64, sign-extended), written into the step's `slot_mapping`
     rows and returned as those rows; the buffer past them is untouched. The
-    launch reads the `kv_indptr` view it is handed."""
+    launch is the default entry, carrying none of the DCP arguments, and
+    reads the `kv_indptr` view it is handed."""
     bs = len(num_tokens)
     kv_indices, kv_indptr = _flat_kv(num_tokens, running_bs)
     slot_mapping = torch.full((running_bs + 3,), UNTOUCHED, dtype=torch.int64)
@@ -145,8 +170,11 @@ def test_the_mla_builder_writes_each_rows_last_kv_slot(
 
     slots = _mla_builder(m, var)._draft_kv_write_slots(bs, running_bs, kv_indptr)
 
-    ((_, launched_kv_indptr, *_),) = slot_launch
-    assert launched_kv_indptr is kv_indptr
+    ((entry, args),) = slot_launch
+    assert entry == "default"
+    # kv_indices, kv_indptr, out, num_rows, num_real_rows: nothing else to key.
+    assert len(args) == 5
+    assert args[1] is kv_indptr
     assert slots.data_ptr() == slot_mapping.data_ptr()
     assert slots.shape == (running_bs,)
     expected = [int(kv_indices[int(kv_indptr[r + 1]) - 1]) for r in range(bs)]
@@ -179,7 +207,8 @@ def test_under_dcp2_the_mla_builder_writes_the_slots_its_rank_owns(
     last index is a stale slot on the others: a row writes its last
     `kv_indices` entry on the rank owning the token at `context_lens - 1`,
     `((ctx - 1) // interleave) % 2`, and -1 on the other; a pad row and a
-    dummy run's rows -1 on both."""
+    dummy run's rows -1 on both. The launch is the DCP entry, handed the
+    step's `context_lens` and the rank's DCP layout."""
     kv_indices, kv_indptr = _flat_kv([3, 1, 4, 2], 5)
     context_lens = torch.tensor([7, 8, 3, 6, 1], dtype=torch.int32)
     slot_mapping = torch.full((6,), UNTOUCHED, dtype=torch.int64)
@@ -197,8 +226,11 @@ def test_under_dcp2_the_mla_builder_writes_the_slots_its_rank_owns(
     slots = builder._draft_kv_write_slots(4, 5, kv_indptr)
 
     assert slots.data_ptr() == slot_mapping.data_ptr()
-    ((_, _, launched_context_lens, *_),) = slot_launch
+    ((entry, args),) = slot_launch
+    assert entry == "dcp"
+    launched_context_lens, *dcp_args = args[5:]
     assert launched_context_lens.data_ptr() == context_lens.data_ptr()
+    assert dcp_args == [2, dcp_rank, interleave_size]
     owners = [((c - 1) // interleave_size) % 2 for c in context_lens.tolist()[:4]]
     expected = [
         int(kv_indices[int(kv_indptr[r + 1]) - 1]) if owner == dcp_rank else -1
@@ -372,10 +404,13 @@ _MAX_ROWS = 8
 
 class _Step:
     """A declared mid-step pass: fixed buffers, and a run that records the
-    slots the step's KV write would go through."""
+    slots the step's KV write would go through. The positions buffer is
+    batch-last, `(_MAX_ROWS,)` or MRoPE's `(3, _MAX_ROWS)`; each buffer the
+    loop asks for is recorded."""
 
-    def __init__(self):
-        self.bufs = {"positions": torch.full((_MAX_ROWS,), -5, dtype=torch.int64)}
+    def __init__(self, positions_shape=(_MAX_ROWS,)):
+        self.bufs = {"positions": torch.full(positions_shape, -5, dtype=torch.int64)}
+        self.buffers_requested = []
         self.copied = []
         self.slots_seen = []
         self.positions_seen = []
@@ -384,7 +419,8 @@ class _Step:
         return f"bs={scheduled_bs}/{running_bs}"
 
     def buffer(self, role, bs):
-        return self.bufs[role][:bs]
+        self.buffers_requested.append(role)
+        return self.bufs[role][..., :bs]
 
     def stage(self, running_bs, srcs):
         out = {}
@@ -392,10 +428,10 @@ class _Step:
             if role not in self.bufs:
                 out[role] = src
                 continue
-            dst = self.bufs[role][:running_bs]
+            dst = self.bufs[role][..., :running_bs]
             if src.data_ptr() != dst.data_ptr():
                 self.copied.append(role)
-                dst[: src.shape[0]].copy_(src)
+                dst[..., : src.shape[-1]].copy_(src)
             out[role] = dst
         return out
 
@@ -512,13 +548,13 @@ def _forward_context(monkeypatch, m, *, scheduled_bs, running_bs, num_tokens):
 
 @pytest.mark.parametrize("dcp_world_size, dcp_rank", [(1, 0), (2, 0), (2, 1)])
 def test_a_mid_step_writes_each_draft_token_where_its_rank_holds_it(
-    m, monkeypatch, dcp_world_size, dcp_rank
+    m, monkeypatch, slot_launch, dcp_world_size, dcp_rank
 ):
     """Three sequences on four rows (one pad row), verify width 2, the second
     rejecting one token. Each row writes the last slot of its rebased KV range
     (the builder's slots, installed as they are); under DCP only on the rank
     owning the token at `context_lens - 1`, the others -1, and a pad row
-    writes nowhere on any rank."""
+    writes nowhere on any rank. Only DCP launches the DCP entry."""
     scheduled_bs, running_bs, width = 3, 4, 2
     num_tokens = scheduled_bs * width
     context_lens = [5, 7, 4]
@@ -564,10 +600,60 @@ def test_a_mid_step_writes_each_draft_token_where_its_rank_holds_it(
         for s, c in zip(last, ctx)
     ]
     assert slots.tolist() == expected + [-1]
+    assert [entry for entry, _ in slot_launch] == [
+        "dcp" if dcp_world_size > 1 else "default"
+    ]
     # Step 0 selected straight into the pass's positions buffer.
+    assert p.step.buffers_requested == ["positions"]
     assert "positions" not in p.step.copied
     (positions,) = p.step.positions_seen
     assert positions.tolist() == [103, 104, 107, 1]
+
+
+def test_step_0_asks_no_positions_buffer_for_mrope_positions(m, monkeypatch):
+    """MRoPE's `(3, num_tokens)` positions keep their own layout through step
+    0's selection, so the loop asks the pass for no positions buffer to
+    select into (each ask costs a `DraftGraph.buffer` call); the stage then
+    copies them into the pass's batch-last buffer, and the mid-step reads
+    each axis's position of every sequence's last token, plus two."""
+    scheduled_bs, running_bs, width = 3, 4, 2
+    num_tokens = scheduled_bs * width
+    context_lens = [5, 7, 4]
+    p, _ = _drafter(
+        m,
+        monkeypatch,
+        dcp_world_size=1,
+        dcp_rank=0,
+        context_lens=context_lens,
+        kv=_flat_kv(context_lens, running_bs),
+    )
+    p.step = _Step(positions_shape=(3, _MAX_ROWS))
+    _forward_context(
+        monkeypatch,
+        m,
+        scheduled_bs=scheduled_bs,
+        running_bs=running_bs,
+        num_tokens=num_tokens,
+    )
+    axis_offsets = torch.tensor([[0], [1000], [2000]])
+    target_positions = torch.arange(100, 100 + num_tokens) + axis_offsets
+
+    draft = p._propose(
+        torch.arange(num_tokens),
+        target_positions,
+        torch.randn(num_tokens, _HIDDEN),
+        torch.tensor([0, 1, 0], dtype=torch.int32),
+        torch.tensor([7, 8, 9]),
+        torch.tensor([1, 2, 5]),
+    )
+
+    assert draft.tolist() == [[5, 6]] * scheduled_bs
+    assert p.step.buffers_requested == []
+    assert p.step.copied == ["positions"]
+    (positions,) = p.step.positions_seen
+    assert positions.tolist() == [
+        [103 + offset, 104 + offset, 107 + offset, 1] for offset in (0, 1000, 2000)
+    ]
 
 
 def test_step_0_selects_serving_positions_into_the_given_buffer(m, monkeypatch):
