@@ -112,15 +112,13 @@ def _expected_rows(geometry, layer, requests):
     )
 
 
-@pytest.mark.parametrize("requests", [0, 1], ids=["idle", "scheduled"])
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-@pytest.mark.parametrize("layer", range(len(RATIOS)), ids=["dense", "csa", "hca"])
-def test_target_attention(monkeypatch, load, geometry, layer, fp8, requests):
+def _run_target_attention(monkeypatch, load, geometry, layer, fp8, requests):
+    """One target layer's prefill attention: its planes, and its output, which
+    is the attention kernel's own (all ones here)."""
     model = load("atom.models.deepseek_v4")
     fc = _forward_context(geometry, requests)
     monkeypatch.delenv("ATOM_V4_BYPASS_ATTN", raising=False)
     monkeypatch.setattr(model, "get_forward_context", lambda: fc)
-    monkeypatch.setattr(model, "_pcp_active", lambda: False)
     monkeypatch.setattr(
         model, "sparse_attn_v4_paged_2src", lambda *a, **k: torch.ones(ROWS, H, D)
     )
@@ -159,8 +157,37 @@ def test_target_attention(monkeypatch, load, geometry, layer, fp8, requests):
 
     out = model.DeepseekV4Attention._sparse_attention(attn, qkn, _positions(requests))
 
-    assert out.shape == (ROWS, H * D)
+    assert torch.equal(out, torch.ones(ROWS, H * D))
+    return planes
+
+
+@pytest.mark.parametrize("requests", [0, 1], ids=["idle", "scheduled"])
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+@pytest.mark.parametrize("layer", range(len(RATIOS)), ids=["dense", "csa", "hca"])
+def test_target_attention(monkeypatch, load, geometry, layer, fp8, requests):
+    model = load("atom.models.deepseek_v4")
+    monkeypatch.setattr(model, "_pcp_active", lambda: False)
+    planes = _run_target_attention(monkeypatch, load, geometry, layer, fp8, requests)
     assert _written_rows(planes) == _expected_rows(geometry, layer, requests)
+
+
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_an_idle_rank_still_joins_the_pcp_gather(monkeypatch, load, geometry, fp8):
+    """Its peers wait in that all-gather: only the write is skipped."""
+    model = load("atom.models.deepseek_v4")
+    gathers = []
+
+    def gather(tensors, world_size):
+        gathers.append(world_size)
+        return tensors
+
+    monkeypatch.setattr(model, "_pcp_active", lambda: True)
+    monkeypatch.setattr(model, "get_pcp_world_size", lambda: 2)
+    monkeypatch.setattr(model, "tbo_on_comm", lambda fn, *args: fn(*args))
+    monkeypatch.setattr(model, "pcp_allgather_rerange_many", gather)
+    planes = _run_target_attention(monkeypatch, load, geometry, 0, fp8, 0)
+    assert gathers == [2]
+    assert _written_rows(planes) == []
 
 
 @pytest.mark.parametrize("requests", [0, 1], ids=["idle", "scheduled"])
