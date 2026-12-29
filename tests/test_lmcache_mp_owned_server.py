@@ -5,6 +5,7 @@ as the engine's front process (CPU only; a fake `lmcache` stands in)."""
 
 import json
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -61,10 +62,34 @@ _FAKE = textwrap.dedent("""
 L1 = ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
 
 
+_PICKED: set[int] = set()
+
+
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A free port below the kernel's ephemeral range, new to this run.
+
+    Not bind(0): that hands out a port the kernel also gives to outgoing
+    connections, and on a busy host one of them takes it before the fake
+    server binds it (EADDRINUSE)."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            first_ephemeral = int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        first_ephemeral = 32768
+    low = 10000 if first_ephemeral > 11000 else 1024
+    rng = random.Random()
+    for _ in range(1000):
+        port = rng.randrange(low, first_ephemeral)
+        if port in _PICKED:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        _PICKED.add(port)
+        return port
+    pytest.fail(f"no free port in [{low}, {first_ephemeral})")
 
 
 @pytest.fixture
