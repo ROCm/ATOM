@@ -184,13 +184,13 @@ on the seconds.
 | Part | Recorded by | What it covers |
 | --- | --- | --- |
 | `prepare` | runner, host | From the start of `forward` to the upstream receive (stage 0: to the model call): staging, `prepare_model` and `run_model` up to the receive. |
-| `recv_wait` | runner, host | Receiving the upstream hidden states (IPC ring or NCCL), up to the model call. 0 on stage 0. |
+| `recv_wait` | runner, host | The host's side of the receive, up to the model call: waiting for the upstream stage's metadata, which it sends once it has launched its forward, and issuing the receive of the hidden states (IPC ring or NCCL). Their arrival is the device's wait (`gpu_recv_wait`). 0 on stage 0. |
 | `launch` | runner, host | Issuing the model forward. |
-| `send` | runner, host | Handing the outputs to the next stage. Over the IPC boundary: the aux pack and the ring copy, including a wait for a free slot. Over NCCL: the previous step's `commit_pp_send_work` and the async send. 0 on the last stage. |
-| `post` | runner, host | The rest of the forward: KV hooks and, on the last stage, LM head, sampling and postprocess. On a last stage without the IPC boundary it includes the host wait for the sampled ids (`.tolist()`), so there it follows device time. |
+| `send` | runner, host | The host's side of handing the outputs to the next stage. Over the IPC boundary: the aux pack and issuing the ring copy, whose wait for a free slot is the copy stream's. Over NCCL: the previous step's `commit_pp_send_work` and issuing this step's sends. 0 on the last stage. |
+| `post` | runner, host | The rest of the forward: KV hooks and, on the last stage, LM head, sampling and postprocess. On the last stage it includes the host wait for the sampled ids, so there it follows device time, unless `pp_collect_output` takes them later (`out_wait`). |
 | `connector` | runner, host | `process_kvconnector_output`, the KV connector metadata dispatch outside any forward. |
-| `out_wait` | runner, host | Last stage over the IPC boundary (`ATOM_PP_IPC`) only: the wait in `pp_collect_output` for a step's sampled ids to reach the host. 0 everywhere else. |
-| `gpu_recv_wait` | runner, device | Device time from the receive to the model forward's start, the wait for the upstream hidden states plus their copy-out. 0 on stage 0. |
+| `out_wait` | runner, host | `pp_collect_output`, mostly the wait for a step's sampled ids to reach the host. Only the last stage over the IPC boundary (`ATOM_PP_IPC`) calls it, outside any forward. 0 everywhere else. |
+| `gpu_recv_wait` | runner, device | Device time from the start of the receive to the model forward's start: the wait for the upstream hidden states and, over IPC, their copy out of the ring. 0 on stage 0. |
 | `gpu_forward` | runner, device | Device time of the model forward alone. |
 | `loop_util` | engine loop | Utility queue, metrics push, input queue and hold check. |
 | `loop_held` | engine loop | Iterations while the engine is held, including a held last stage's pending reports. |
@@ -203,13 +203,13 @@ on the seconds.
 
 Reading them:
 
-- Runner host parts sum to the wall time of the stage's counted forwards; loop
-  parts sum to a downstream engine loop's wall time. Never add the two: the
-  forward runs inside `loop_rpc`, and `out_wait` inside `loop_report` or
-  `loop_held`.
+- `prepare`, `recv_wait`, `launch`, `send` and `post` sum to the wall time of the
+  stage's counted forwards; the loop parts sum to a downstream engine loop's
+  wall time. Never add the two: the forward runs inside `loop_rpc`, and
+  `out_wait` inside `loop_report` or `loop_held`.
 - `atom:gpu_forward_seconds` times all of `run_model` from before the receive,
-  so on a downstream stage its sum covers `gpu_recv_wait` + `gpu_forward` (and
-  the send's enqueue). `gpu_forward` alone is the stage's compute.
+  so on a downstream stage its sum covers `gpu_recv_wait` + `gpu_forward`, and
+  what `run_model` queues around them. `gpu_forward` alone is the stage's compute.
 - Every series exists at zero from startup, and none without the timer. Stage 0
   has runner parts only: its engine loop is the scheduler's.
 - Only TP rank 0 of each stage records runner parts. When the stage's engine
