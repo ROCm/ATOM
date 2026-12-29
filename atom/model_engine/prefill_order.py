@@ -9,7 +9,9 @@ the remote-KV pass (`arrange_waiting`); for Phase 1 (`resume`), the partial
 prefills in progress, before Phase 2 admits from `waiting`; and once Phase 2 is
 done (`after_admission`). Phase 2 also asks it whether to leave a request for a
 later step (`passes_over`). Those calls, and what the order sets for the Phase 2
-between them (`held`, `phase2_heads`), are all the scheduler knows of it.
+between them (`held`, `phase2_heads`), are all the scheduler knows of it. The head of a
+pipeline also asks `ShortestFirstOrder` between two steps whose tier load is due
+(`loads_due`, `pp_loads_between.py`).
 
 `ArrivalOrder`, the default, leaves `waiting` as it stands, resumes the partial
 prefills in the order they run in, ahead of every waiting request, bounds
@@ -633,7 +635,7 @@ class ShortestFirstOrder(ArrivalOrder):
         self._best: float | None = None
         self._placed: set[int] = set()
         self._spare = 0
-        self._asks = 0
+        self._asks = self._again = 0
 
     def _key(self, seq: Sequence, left: int) -> float:
         waited = max(0.0, self._now - seq.arrive_time)
@@ -653,16 +655,9 @@ class ShortestFirstOrder(ArrivalOrder):
         self._now = time.time()
         self._deferred = []
         self.phase2_heads = math.inf
-        partials: list[tuple[float, int, int, Sequence]] = []
-        if sched._partial_prefill_count > 0:
-            holds = sched._checkpoint_holds
-            for i, seq in enumerate(sched.running):
-                if seq.is_partial_prefill and seq.id not in holds:
-                    left = seq.num_tokens - seq.num_cached_tokens
-                    partials.append((self._key(seq, left), i, left, seq))
-            partials.sort()
-        self._best = partials[0][0] if partials else None
-        ahead, self.phase2_heads, tokens = self._order_waiting(sched, partials)
+        self._again = self.AGAIN
+        partials = self._partials(sched)
+        ahead, self.phase2_heads, tokens, _ = self._order_waiting(sched, partials)
         self._spare = (
             budget
             - num_batched_tokens
@@ -680,6 +675,36 @@ class ShortestFirstOrder(ArrivalOrder):
         return sched._resume_partial_prefills(
             ordered, scheduled_seqs, num_scheduled_tokens, *counts, budget
         )
+
+    def _partials(self, sched: Scheduler) -> list[tuple[float, int, int, Sequence]]:
+        """The prompts in progress that may run, the best key first: each with its
+        key, its place in `running` and the tokens it has left."""
+        partials: list[tuple[float, int, int, Sequence]] = []
+        if sched._partial_prefill_count > 0:
+            holds = sched._checkpoint_holds
+            for i, seq in enumerate(sched.running):
+                if seq.is_partial_prefill and seq.id not in holds:
+                    left = seq.num_tokens - seq.num_cached_tokens
+                    partials.append((self._key(seq, left), i, left, seq))
+            partials.sort()
+        return partials
+
+    def loads_due(self, sched: Scheduler) -> list[Sequence]:
+        """Between two steps: the waiting requests whose tier load may start now, the
+        best key first, by a step's own rules (`ahead`, `_Room`).
+
+        A step does not count the requests that are loading as going before others, so
+        each step starts loads `ahead` tokens beyond them. This is asked many times in
+        the time of a step: it counts them. Answers are read as in a step; lookups go
+        out anew only as far as the last step left some of its `AGAIN`."""
+        self._now = time.time()
+        before = self._partials(sched)
+        for i, seq in enumerate(itertools.islice(sched.waiting, self.SCAN)):
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                left = sched.pending_prefill_tokens(seq)
+                before.append((self._key(seq, left), i, left, seq))
+        before.sort(key=lambda entry: entry[0])
+        return self._order_waiting(sched, before)[3]
 
     def after_admission(
         self,
@@ -763,10 +788,11 @@ class ShortestFirstOrder(ArrivalOrder):
 
     def _order_waiting(
         self, sched: Scheduler, partials: list[tuple[float, int, int, Sequence]]
-    ) -> tuple[int, int, int]:
+    ) -> tuple[int, int, int, list[Sequence]]:
         """Put the head of `waiting` in this step's order. Returns how many requests
         Phase 2 has to see before the prompts in progress run, how many it may see at
-        all, and the tokens of those among the first that have a number.
+        all, the tokens of those among the first that have a number, and the requests
+        whose tier load starts.
 
         Phase 2 ends at the first request that finds no seat, no state slot or no
         blocks, and a request whose load is done holds all three until it runs. A
@@ -783,9 +809,9 @@ class ShortestFirstOrder(ArrivalOrder):
         takers: list[tuple[float, int, int, bool, Sequence]] = []
         ask: list[Sequence] = []
         parked: list[Sequence] = []
-        partial = self._best
+        partial = self._best = partials[0][0] if partials else None
         head = list(itertools.islice(sched.waiting, self.SCAN))
-        self._asks, self._again = self.ASKS, self.AGAIN
+        self._asks = self.ASKS
         for i, seq in enumerate(head):
             if (
                 seq.status == SequenceStatus.ABORTED
@@ -811,7 +837,9 @@ class ShortestFirstOrder(ArrivalOrder):
                 takers.append((self._key(seq, after), i, after, True, seq))
             else:
                 ask.append(seq)
-        takers.sort(key=lambda entry: entry[:2])
+        # Equal keys: who came first. Not the place in `waiting`, which every call
+        # rewrites, one between two steps with fewer of the tier's answers too.
+        takers.sort(key=lambda entry: (entry[0], entry[-1].arrive_time, entry[-1].id))
         room = _Room(sched)
         starts: list[Sequence] = []
         blocked: list[Sequence] = []
@@ -835,7 +863,7 @@ class ShortestFirstOrder(ArrivalOrder):
             else:
                 runs.append((key, i, left, seq))
             before += left
-        runs.sort(key=lambda entry: entry[:2])
+        runs.sort(key=lambda entry: (entry[0], entry[-1].arrive_time, entry[-1].id))
         first = [entry for entry in runs if partial is None or entry[0] < partial]
         order = ended + starts + [entry[3] for entry in first] + ask
         ahead = len(order)
@@ -851,7 +879,7 @@ class ShortestFirstOrder(ArrivalOrder):
             for _ in head:
                 sched.waiting.popleft()
             sched.waiting.extendleft(reversed(order))
-        return ahead, len(order) - len(blocked), tokens
+        return ahead, len(order) - len(blocked), tokens, starts
 
 
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:

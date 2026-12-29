@@ -7,6 +7,7 @@
 # metadata and sampled tokens cross stages via ZMQ (pp_transport.py).
 
 import logging
+import math
 import queue
 import time
 from collections import deque
@@ -29,6 +30,7 @@ from atom.model_engine.engine_core import (
     yield_gil,
 )
 from atom.model_engine.pp_load_ahead import LoadAhead
+from atom.model_engine.pp_loads_between import LoadsBetween
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.observability import tracing
 from atom.utils import envs
@@ -105,6 +107,9 @@ class PPEngineCoreProc(EngineCore):
         # scheduler already decides when a save is beyond hope; this is the
         # only way that decision reaches a dict it has no handle on.
         self.scheduler.on_save_abandoned = self._forget_pp_save_quorum
+        if self.is_head and envs.ATOM_PP_HEAD_LOADS_BETWEEN:
+            # Bound only with the switch: without it the step is the class's.
+            self._pp_head_step = LoadsBetween(self, pipeline_has_room).step
         logger.info(
             f"{self.label}: PP stage {self.pp_rank}/{self.pp_size} "
             f"(head={self.is_head}, last={self.is_last}, "
@@ -238,9 +243,11 @@ class PPEngineCoreProc(EngineCore):
                 f"{len(self._in_flight)} batch(es) still in the pipeline"
             )
 
-    def _pp_head_step(self):
+    def _pp_head_step(self, max_launches: float = math.inf):
+        """Launch batches while the pipeline has room, `max_launches` at most, then
+        take the transfers' reports and the batches that came back."""
         launched = 0
-        while pipeline_has_room(self):
+        while launched < max_launches and pipeline_has_room(self):
             result = self.scheduler.schedule()
 
             rejected = self.scheduler.take_rejected()
@@ -294,8 +301,10 @@ class PPEngineCoreProc(EngineCore):
                 # that many passes: the pipeline then ran short of tokens.
                 break
 
-        # Flush deferred send when idle — otherwise it dangles until next forward.
-        if launched == 0:
+        # Flush deferred send when idle — otherwise it dangles until next forward. A
+        # head that may launch nothing yet is not idle: its next forward ends that
+        # send, and over NCCL a flush would wait here for the next stage to take it.
+        if launched == 0 and max_launches > 0:
             self.runner_mgr.call_func("flush_pp_send", wait_out=True)
 
         self._poll_kv_transfer_progress()
@@ -408,6 +417,8 @@ class PPEngineCoreProc(EngineCore):
         materializes while draining. Build the metadata directly instead, and
         ship it downstream too — otherwise the stages never save their layers
         and ``PPKVAggregator`` cannot reach a quorum.
+
+        ``LoadsBetween`` hands out the same way what is ready between two passes.
 
         ``dispatch_new`` gates publishing new state loads/stores exactly as in
         the base: a request parked only on its state load would otherwise wait

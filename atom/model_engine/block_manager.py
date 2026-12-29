@@ -716,7 +716,8 @@ class BlockManager:
 
         Idempotent, and safe with no pass in between: every op it completes
         was begun by `take_checkpoint_ops` for a batch that has since been
-        issued. An idle DP pass, which builds no batch, calls this alone.
+        issued. What builds no batch calls this alone: an idle DP pass, and the
+        pipeline head's turn between two passes (`pp_loads_between.py`).
         Not `state.release_pins`: that is a per-pass clock (a pin for the next
         batch survives exactly one call), so only a scheduling pass may tick it.
         """
@@ -1698,6 +1699,16 @@ class BlockManager:
         self._extend_hash_chain(seq, block_hashes)
         return num_cached_blocks
 
+    def joint_decision(
+        self, seq: Sequence, probe: AdmissionProbe
+    ) -> JointBoundaryDecision:
+        """The joint boundary that an admission of `seq` on `probe` would commit
+        (`record_allocation`); commits nothing itself."""
+        return self._fit_joint(
+            self._joint_kv_boundary(seq, probe.num_cached_blocks, probe.block_hashes),
+            probe,
+        )
+
     def _fit_joint(
         self, decision: JointBoundaryDecision, probe: AdmissionProbe
     ) -> JointBoundaryDecision:
@@ -2066,10 +2077,7 @@ class BlockManager:
         caller retries the request a pass later.
         """
         if self.enable_prefix_caching:
-            decision = self._joint_kv_boundary(
-                seq, probe.num_cached_blocks, probe.block_hashes
-            )
-            decision = self._fit_joint(decision, probe)
+            decision = self.joint_decision(seq, probe)
             if (
                 defer_unverified
                 and self.state_offload is not None

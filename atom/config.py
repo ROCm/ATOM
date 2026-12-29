@@ -3617,6 +3617,7 @@ class Config:
         self._resolve_dynamic_chunking()
         self._resolve_tbo()
         self._check_pp_support()
+        self._check_pp_head_loads_between()
         self._check_pp_mlp_shift()
         self._check_load_side_stream()
         self._check_tbo_support()
@@ -4222,6 +4223,13 @@ class Config:
                 "The DSpark confidence scheduler (confidence_schedule) is not "
                 "supported with pipeline_parallel_size > 1."
             )
+
+    def _check_pp_head_loads_between(self) -> None:
+        """Refuse ``ATOM_PP_HEAD_LOADS_BETWEEN`` on a server it is not for."""
+        if envs.ATOM_PP_HEAD_LOADS_BETWEEN:
+            from atom.model_engine.pp_loads_between import check_loads_between
+
+            check_loads_between(self)
 
     def _check_pp_mlp_shift(self) -> None:
         """Refuse ``ATOM_PP_MLP_SHIFT`` where no stage border can lie inside a layer."""

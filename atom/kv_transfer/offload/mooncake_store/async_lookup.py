@@ -32,7 +32,8 @@ def _ring_kv_progress(_future) -> None:
 
 
 # Called with no arguments, on the thread that completes it, each time a lookup
-# answers (`load_wait.OffloadLoadWait`). Must not block.
+# answers (`load_wait.OffloadLoadWait`, `pp_loads_between.LoadsBetween`). Must not
+# block.
 on_answer = None
 
 
@@ -428,8 +429,9 @@ class AsyncStoreLookup(LookupClient):
             future = self.renew_executor.submit(self._renew_keys, keys)
             if future is None or future.cancelled():
                 return "rejected"
-            # The load it holds back can leave now: wake an engine holding its
-            # step for it (`load_wait.OffloadLoadWait`); a no-op otherwise.
+            # The load it holds back can leave now: wake an engine that holds its
+            # step for it (`load_wait.OffloadLoadWait`) or lets it go between two
+            # passes (`pp_loads_between.LoadsBetween`); a no-op otherwise.
             future.add_done_callback(_ring_kv_progress)
             ticket = self._renewals[sid] = (ident, future, time.monotonic())
             # A renewal stalled to its timeout releases the load too: wake

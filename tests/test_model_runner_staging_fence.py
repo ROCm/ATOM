@@ -197,6 +197,7 @@ class _Events:
     def __init__(self):
         self.now = None
         self.log = []
+        self.begun = -1  # the last forward the GPU has begun
 
     def __call__(self):
         event = SimpleNamespace(forward=None)
@@ -207,6 +208,7 @@ class _Events:
 
         event.record = record
         event.synchronize = lambda: self.log.append((self.now, "wait", event.forward))
+        event.query = lambda: event.forward is None or event.forward <= self.begun
         return event
 
     def note(self, what):
@@ -253,6 +255,27 @@ def test_launch_lead_bounds_every_forward_of_a_stage(lead):
     _launch(_stage(events, lead), events, 20)
     waited = [entry[2] for entry in events.log if entry[1] == "wait"]
     assert waited == [None] * lead + list(range(20 - lead))
+
+
+@pytest.mark.parametrize("lead", [0, 1, 2, 8])
+def test_a_forward_would_wait_as_long_as_its_gate_would(lead):
+    """What the head asks before it puts a batch together (ATOM_PP_HEAD_LOADS_BETWEEN):
+    the same event as the gate's, looked at and not waited for."""
+    events = _Events()
+    runner = _stage(events, lead)
+    would_wait, gate, mark = map(
+        _function,
+        ("forward_would_wait", "_gate_staging_reuse", "_mark_staging_h2d_enqueued"),
+    )
+    for forward in range(20):
+        events.now = "asked"
+        for events.begun in range(max(-1, forward - lead - 1), forward):
+            begun = events.begun >= forward - lead
+            assert would_wait(runner) is not (not lead or forward < lead or begun)
+        events.now = forward
+        gate(runner)
+        mark(runner)
+    assert not [entry for entry in events.log if entry[0] == "asked"]
 
 
 def test_launch_lead_waits_first_and_records_after_the_uploads():

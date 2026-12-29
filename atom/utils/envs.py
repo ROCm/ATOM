@@ -2330,6 +2330,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # starts a step's tier loads when the step's metadata arrives, not behind
     # the passes queued ahead of it (`atom/model_engine/pp_load_ahead.py`).
     "ATOM_PP_LOAD_AHEAD": lambda: _flag_env("ATOM_PP_LOAD_AHEAD"),
+    # Default off. PP on the Mooncake Store with ATOM_PP_LAUNCH_LEAD and
+    # ATOM_PREFILL_SHORTEST_FIRST_CREDIT: the head puts a batch together only when its
+    # launch would not wait for the GPU, and between two passes it reads lookups and
+    # starts loads (`atom/model_engine/pp_loads_between.py`).
+    "ATOM_PP_HEAD_LOADS_BETWEEN": lambda: _flag_env("ATOM_PP_HEAD_LOADS_BETWEEN"),
     # Slots of the receiver's IPC ring (pp_ipc.SLOTS, default 3): 2 gives a slot's
     # bytes of every stage back to the KV pool; a sender then waits on the
     # next stage one batch earlier.

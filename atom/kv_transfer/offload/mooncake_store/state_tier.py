@@ -1047,7 +1047,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     # `multi` routes the state face to the sub that says it hosts the tier.
     has_state_tier = True
-    # Neither has run under a joint KV-and-state load.
+    # Neither has run under a joint KV-and-state load. A pipeline's head admits such a
+    # load early by itself (`pp_loads_between.start_due_loads`).
     supports_early_load = False
     _supports_early_block_release = False
     # A parked renewal would hold the KV leg while the state leg lands: with

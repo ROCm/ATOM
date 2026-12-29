@@ -245,6 +245,20 @@ def test_a_silent_lookup_holds_nobody(monkeypatch, seq_factory):
     assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
 
 
+def test_equal_keys_go_in_order_of_arrival(monkeypatch, seq_factory):
+    """Also when the tier answered for the later one a step earlier, and the step had
+    no tokens left for it: it waits in front of the other then."""
+    sched = _sched(monkeypatch)
+    short = [_add(sched, seq_factory, 10_000 * i, 90) for i in range(1, 4)]
+    first = _add(sched, seq_factory, 50_000, 96, age=2)
+    second = _add(sched, seq_factory, 60_000, 96, age=1)
+    sched.kv_connector.silent.add(first.id)
+    assert _step(sched) == [(short[0], 90), (short[1], 90), (short[2], 64)]
+    assert list(sched.waiting) == [second, first]
+    sched.kv_connector.silent.clear()
+    assert _step(sched) == [(short[2], 26), (first, 96), (second, 96)]
+
+
 def test_what_fits_goes_in_one_step(monkeypatch, seq_factory):
     sched = _sched(monkeypatch)
     a = _add(sched, seq_factory, 1000, 320)

@@ -2269,6 +2269,11 @@ class ModelRunner:
             self._fv_begun[0].synchronize()
         self.h2d_owner.begin()
 
+    def forward_would_wait(self) -> bool:
+        """Whether a forward sent now would first wait for the GPU to begin an earlier
+        one (`_gate_staging_reuse`, ATOM_PP_LAUNCH_LEAD). Waits for nothing itself."""
+        return bool(self._fv_begun) and not self._fv_begun[0].query()
+
     @_profile_runner_stage
     def _mark_staging_h2d_enqueued(self):
         """Close the window the gate above waits on.

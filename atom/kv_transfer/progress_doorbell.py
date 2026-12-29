@@ -28,7 +28,9 @@ worker has answered a completion query (`rearm`, called by the offload worker's
 costs one message, and none is lost: a completion recorded after `rearm` either
 is in that query's answer or rings again. In the engine process the offload
 load wait installs the local doorbell (`load_wait.OffloadLoadWait`) and counts
-the rings (`rings`). Uninstalled, `ring` is a no-op.
+the rings (`rings`); on a pipeline's head, which has no channel to its workers,
+`pp_loads_between.LoadsBetween` does, for the lease renewals of its own process.
+Uninstalled, `ring` is a no-op.
 """
 
 from __future__ import annotations
