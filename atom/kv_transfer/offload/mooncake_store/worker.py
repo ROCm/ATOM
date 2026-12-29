@@ -19,7 +19,7 @@ block GPU connector's fenced staging copies. This module adds:
 * every rank's object of a chunk is put in the chunk's Mooncake group;
 * a slot returns to the pool only once no NIC access can still reach it:
   Mooncake can fail a transfer with its RDMA work still posted, so a slot whose
-  result does not prove the transfer over is quarantined for good (``_settle``);
+  transfer is not known to be over is quarantined for good (``_settle``);
 * a put that leaves its slot quarantined may also still write the owner
   memory the Store took back, inside another key's object: from then on the
   worker loads nothing from the Store, and marks it tainted so that no client
@@ -216,25 +216,30 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         otherwise shows up only as every lookup missing. The probe's slots are
         settled as a save's and a load's are, so one its failed put or get
         may still reach stays quarantined when startup gives up.
+
+        Of a chunk that Mooncake posts in several rounds, only as much as fits
+        one is sent. A put that fails at once, as those faults make it, then has
+        nothing left posted, and does not taint a Store other engines use.
         """
         key = probe_key(namespace, rank, uuid.uuid4().hex)
-        nbytes = pool.chunk_bytes
+        nbytes = min(pool.chunk_bytes, client.one_round_bytes) or pool.chunk_bytes
         [source] = pool.acquire("save", 1)
         [target] = pool.acquire("load", 1)
         # The probe's slots no transfer may still reach.
         leased = [source, target]
         try:
-            source.tensor.copy_(
-                torch.randint(
-                    0, 256, (nbytes,), dtype=torch.uint8, device=source.tensor.device
-                )
+            sent, received = source.tensor[:nbytes], target.tensor[:nbytes]
+            sent.copy_(
+                torch.randint(0, 256, (nbytes,), dtype=torch.uint8, device=sent.device)
             )
-            target.tensor.zero_()
+            received.zero_()
             _synchronize(pool.device)
             put_rc = self._probe_transfer(
+                client,
                 pool,
                 leased,
                 source,
+                nbytes,
                 lambda: client.put([key], [source.ptr], [nbytes]),
                 # A put that may still write marks the Store before startup
                 # gives up.
@@ -255,9 +260,11 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                         "owner mounted and is the pool registered?"
                     )
                 get_rc = self._probe_transfer(
+                    client,
                     pool,
                     leased,
                     target,
+                    nbytes,
                     lambda: client.get([key], [target.ptr], [nbytes]),
                 )
                 if get_rc != nbytes:
@@ -266,7 +273,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                         f"{store_client.describe(get_rc)} for a {nbytes}-byte chunk"
                     )
                 _synchronize(pool.device)
-                if not torch.equal(source.tensor, target.tensor):
+                if not torch.equal(sent, received):
                     raise RuntimeError(
                         "Mooncake Store startup probe: the chunk read back differs "
                         "from the one written"
@@ -287,9 +294,11 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
 
     @staticmethod
     def _probe_transfer(
+        client: store_client.MooncakeStoreClient,
         pool: TransferSlotPool,
         leased: list[Slot],
         slot: Slot,
+        nbytes: int,
         call: Any,
         *,
         on_unsettled: Any = None,
@@ -310,7 +319,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             if on_unsettled is not None:
                 on_unsettled(f"the startup probe's transfer raised {exc!r}")
             raise
-        if not store_client.buffer_settled(code):
+        if not client.buffer_settled(code, clock.seconds(), nbytes):
             why = (
                 f"a startup probe transfer failed after {clock.seconds():.3f}s "
                 f"({store_client.describe(code)}) with its RDMA work possibly "
@@ -399,8 +408,8 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         )
 
     # -- slot settlement -----------------------------------------------------
-    @staticmethod
     def _settle(
+        self,
         pool: TransferSlotPool | SettlementTransaction,
         slots: list[Slot],
         codes: list[int],
@@ -408,13 +417,16 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     ) -> int:
         """Release each slot whose Store transfer is over; quarantine the rest.
 
-        ``call_seconds``, how long the call that returned ``codes`` took, is
-        for the message alone. Returns how many slots were quarantined.
+        ``call_seconds`` is how long the call that returned ``codes`` took: a
+        failure is unsettled after Mooncake's batch wait ran out, or at once
+        when the slot takes more than one round to post. Returns how many
+        slots were quarantined.
         """
         settled: list[Slot] = []
         unsettled: list[Slot] = []
         for slot, code in zip(slots, codes, strict=True):
-            if store_client.buffer_settled(code):
+            nbytes = slot.tensor.numel()
+            if self._client.buffer_settled(code, call_seconds, nbytes):
                 settled.append(slot)
             else:
                 unsettled.append(slot)

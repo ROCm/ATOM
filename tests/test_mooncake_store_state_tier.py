@@ -425,16 +425,25 @@ def test_the_tier_unregisters_its_lanes_at_close(k3_worker):
 def test_a_failed_store_returns_its_lane(k3_worker):
     worker, _backend, store = k3_worker()
     codec = worker._state_tier.codec
-    store.put_codes[codec.key(1)] = store_client.NO_AVAILABLE_HANDLE
+    store.put_codes[codec.key(1)] = store_client.TRANSFER_FAIL
     assert not codec.put(1, [0, 1])
     assert codec._free.qsize() == store_k3.STATE_LANES
     assert worker._store_distrusted is None
 
 
-def test_an_unsettled_store_retires_its_lane_and_taints_the_store(k3_worker):
+@pytest.mark.parametrize("unsettled", ["batch_wait", "posted_in_rounds"])
+def test_an_unsettled_store_retires_its_lane_and_taints_the_store(
+    k3_worker, monkeypatch, unsettled
+):
     worker, _backend, store = k3_worker()
     codec = worker._state_tier.codec
     store.put_codes[codec.key(1)] = store_client.TRANSFER_FAIL
+    if unsettled == "batch_wait":
+        monkeypatch.setattr(
+            store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
+        )
+    else:
+        monkeypatch.setattr(worker._client, "one_round_bytes", codec.entry_bytes - 1)
     assert not codec.put(1, [0, 1])
     assert codec._free.qsize() == store_k3.STATE_LANES - 1
     assert worker._store_distrusted is not None

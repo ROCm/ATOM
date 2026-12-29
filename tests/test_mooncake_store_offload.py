@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import shutil
+import sys
 import threading
 import time
 from collections import deque
@@ -426,6 +427,14 @@ def make_worker(cluster):
     yield build
     for worker in built:
         worker.close()
+
+
+@pytest.fixture
+def slow_calls(monkeypatch):
+    """Every Store call takes as long as Mooncake's batch wait."""
+    monkeypatch.setattr(
+        store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
+    )
 
 
 @pytest.fixture
@@ -1182,19 +1191,56 @@ def test_client_refuses_duplicate_keys_and_short_answers(cluster):
         client.get(["a"], [1], [8])
 
 
-def test_result_codes():
+def test_result_codes(cluster):
     assert store_client.describe(-704) == "OBJECT_NOT_FOUND(-704)"
     assert store_client.describe(-12345) == "rc=-12345"
+    client = _client()
+    settled = client.buffer_settled
+    wait, one_round = store_client.BATCH_WAIT_S, client.one_round_bytes
     # Returned only before the transfer is submitted or after it completed.
-    settled = (-10, -200, -400, -600, -601, -700, -702, -703, -704, -705, -706)
-    settled += (-707, -801, -900, -901, -1010, -1200, -1401, -1700, -1701)
-    for code in (0, 4096, *settled):
-        assert store_client.buffer_settled(code), code
+    over = (-10, -200, -400, -600, -601, -700, -702, -703, -704, -705, -706)
+    over += (-707, -801, -900, -901, -1010, -1200, -1401, -1700, -1701)
+    for code in (0, 4096, *over):
         assert code >= 0 or not store_client.describe(code).startswith("rc=")
+        for seconds in (0.001, wait - 0.01, wait, 3 * wait):
+            assert settled(code, seconds, one_round), code
+            assert settled(code, seconds, one_round + 1), code
     # TRANSFER_FAIL and INTERNAL_ERROR; FILE_READ_FAIL, which a direct DFS read
     # returns too; and a code Mooncake does not define.
-    for code in (-800, -1, -1102, -12345):
-        assert not store_client.buffer_settled(code), code
+    for code in (store_client.TRANSFER_FAIL, -1, -1102, -12345):
+        # Before the batch wait runs out a failed key has no transfer left:
+        # every piece of it completed or failed, or none was posted (a dead
+        # owner fails a get in 0.2-1.2 s) ...
+        assert settled(code, 1.2, one_round)
+        assert settled(code, wait - 0.01, one_round)
+        # ... unless it was posted in rounds, and the NIC went down between two.
+        assert not settled(code, 0.001, one_round + 1)
+        # After it, Mooncake may have given up without cancelling posted RDMA.
+        assert not settled(code, wait, one_round)
+        assert not settled(code, 3 * wait, one_round)
+
+
+@pytest.mark.parametrize(
+    ("protocol", "env", "one_round"),
+    [
+        ("rdma", {}, 15 << 20),
+        ("rdma", {"MC_MAX_WR": "128"}, 7 << 20),
+        ("rdma", {"MC_SLICE_SIZE": "4096"}, 240 * 4096),
+        # The NIC may cap a higher setting; Mooncake ignores one it cannot read.
+        ("rdma", {"MC_MAX_WR": "8192", "MC_SLICE_SIZE": "1048576"}, 15 << 20),
+        ("rdma", {"MC_MAX_WR": "", "MC_SLICE_SIZE": "auto"}, 15 << 20),
+        ("rdma", {"MC_MAX_WR": "8"}, 0),
+        ("tcp", {"MC_MAX_WR": "128"}, sys.maxsize),
+    ],
+)
+def test_a_client_knows_what_mooncake_posts_in_one_round(
+    cluster, monkeypatch, protocol, env, one_round
+):
+    for name in ("MC_MAX_WR", "MC_SLICE_SIZE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert _client(protocol=protocol).one_round_bytes == one_round
 
 
 def test_call_clock_counts_a_wall_clock_step(monkeypatch):
@@ -3126,7 +3172,25 @@ def test_put_failure_is_quiescent_and_reports_every_chunk(cluster, make_worker):
     assert worker._pool.quarantined("save") == 0  # no transfer left behind
 
 
-def test_a_put_transfer_failure_quarantines_only_its_slot(cluster, make_worker):
+def test_a_put_transfer_failure_before_the_batch_wait_frees_its_slots(
+    cluster, make_worker
+):
+    # A dead owner fails a put in about a second: nothing is left posted.
+    worker, _ = make_worker(save_slots=8)
+    request = _save_req(17, 16)
+    worker._client._store.put_codes[_key(request.chunk_hashes, 1)] = (
+        store_client.TRANSFER_FAIL
+    )
+    worker._do_save_req(request)
+    assert worker._pool.quarantined("save") == 0
+    assert _store(request.save_operation, False) in (
+        worker.get_finished().connector_completions
+    )
+
+
+def test_a_put_the_batch_wait_gave_up_on_quarantines_only_its_slot(
+    cluster, make_worker, slow_calls
+):
     worker, _ = make_worker(save_slots=8)
     request = _save_req(17, 16)
     worker._client._store.put_codes[_key(request.chunk_hashes, 1)] = (
@@ -3164,15 +3228,15 @@ def test_a_put_that_raises_quarantines_its_window(cluster, make_worker):
 @pytest.mark.parametrize(
     ("put", "distrusted"),
     [
-        # Mooncake may have failed it with the write still posted.
-        ("unsettled", True),
+        # Mooncake gave up after its batch wait, with the write still posted.
+        ("batch_wait", True),
         ("raised", True),
-        # The master had no space for it: nothing was posted.
-        ("refused", False),
+        # A dead owner failed it within a second: nothing is left posted.
+        ("settled", False),
     ],
 )
 def test_a_put_that_may_still_write_stops_every_later_load(
-    cluster, make_worker, caplog, put, distrusted
+    cluster, make_worker, monkeypatch, caplog, put, distrusted
 ):
     worker, _ = make_worker()
     stored = _save_req(50, 16)
@@ -3182,10 +3246,10 @@ def test_a_put_that_may_still_write_stops_every_later_load(
     if put == "raised":
         store.raise_on = "put"
     for request in failing:
-        store.put_codes[_key(request.chunk_hashes, 1)] = (
-            store_client.NO_AVAILABLE_HANDLE
-            if put == "refused"
-            else store_client.TRANSFER_FAIL
+        store.put_codes[_key(request.chunk_hashes, 1)] = store_client.TRANSFER_FAIL
+    if put == "batch_wait":
+        monkeypatch.setattr(
+            store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
         )
     with caplog.at_level(logging.ERROR, logger="atom"):
         for request in failing:
@@ -3264,9 +3328,9 @@ def test_a_get_refused_before_mooncake_has_it_frees_its_slots(
     assert worker.get_finished().failed_loading == {request.load_operation}
 
 
-@pytest.mark.parametrize("put", ["unsettled", "raised"])
+@pytest.mark.parametrize("put", ["batch_wait", "raised"])
 def test_a_put_that_may_still_write_marks_the_store_for_every_client(
-    cluster, make_worker, caplog, put
+    cluster, make_worker, monkeypatch, caplog, put
 ):
     # Another engine's worker on the same Store, which stored a prefix.
     other, _ = make_worker()
@@ -3279,6 +3343,9 @@ def test_a_put_that_may_still_write_marks_the_store_for_every_client(
         store.raise_on = "put"
     else:
         store.put_codes[_key(failing.chunk_hashes, 1)] = store_client.TRANSFER_FAIL
+        monkeypatch.setattr(
+            store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
+        )
     worker._do_save_req(failing)
     store.raise_on = None
     # The marker: hard-pinned, a replica asked on every segment, and made by
@@ -3306,7 +3373,7 @@ def test_a_put_that_may_still_write_marks_the_store_for_every_client(
 
 
 def test_a_marker_the_store_refuses_is_placed_again_until_it_lands(
-    cluster, make_worker, monkeypatch
+    cluster, make_worker, monkeypatch, slow_calls
 ):
     monkeypatch.setattr(taint_mod, "_RETRY_BASE_S", 0.01)
     worker, _ = make_worker()
@@ -3873,7 +3940,9 @@ def test_the_load_terminal_pusher_opens_only_for_one_rank_a_stage(
         worker.close()
 
 
-def test_a_failed_get_leaves_the_other_slots_to_the_next_load(cluster, make_worker):
+def test_load_transfer_failure_before_the_batch_wait_frees_its_slots(
+    cluster, make_worker
+):
     worker, _ = make_worker()
     worker._do_save_req(_save_req(36, 16))
     request = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)))
@@ -3881,54 +3950,55 @@ def test_a_failed_get_leaves_the_other_slots_to_the_next_load(cluster, make_work
         store_client.TRANSFER_FAIL
     )
     worker._do_load_req(request)
-    assert worker._pool.quarantined("load") == 1
-    # A late write of a get reaches this worker's slot alone: loads go on.
-    assert worker._store_distrusted is None
+    assert worker._pool.quarantined("load") == 0
     assert worker.get_finished().failed_loading == {request.load_operation}
+    # The next load of the same chunks finds every slot.
     del worker._client._store.get_codes[_key(request.chunk_hashes, 0)]
     again = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)), generation=1)
     worker._do_load_req(again)
     assert worker.get_finished().finished_loading == {again.load_operation}
 
 
-@pytest.mark.parametrize("failure", ["status_query", "partial_submit"])
 @pytest.mark.parametrize("operation", ["get", "put"])
 def test_a_late_transfer_never_reaches_a_reused_slot(
-    cluster, make_worker, monkeypatch, failure, operation
+    cluster, make_worker, monkeypatch, operation
 ):
-    """Mooncake answers TRANSFER_FAIL at once with payload work still posted: for
-    every key after a failed status query, for the first after a submission that
-    failed half way. That work lands once the slots are back in use."""
+    """A chunk posted in several rounds fails at once when the NIC goes down
+    between two, with the first still posted. That work lands once the slots are
+    back in use."""
     worker, _ = make_worker(save_slots=8, load_slots=8)
+    monkeypatch.setattr(worker._client, "one_round_bytes", CHUNK_BYTES // 2)
     store, pool = worker._client._store, worker._pool
     if operation == "get":
         worker._do_save_req(_save_req(36, 16))
         worker.get_finished()
     late = []
 
-    def fail_with_work_posted(keys, ptrs, sizes, *_args):
-        posted = list(zip(keys, ptrs, sizes, strict=True))
-        if failure == "partial_submit":
-            posted = posted[:1]
-        for key, ptr, size in posted:
-            wrote = store.objects[key] if operation == "get" else None
+    def fail_after_one_round(keys, ptrs, sizes, *_args):
+        for key, ptr in zip(keys, ptrs, strict=True):
+            size = worker._client.one_round_bytes
+            wrote = store.objects[key][:size] if operation == "get" else None
             late.append((ptr, size, wrote or ctypes.string_at(ptr, size)))
         return [store_client.TRANSFER_FAIL] * len(keys)
 
     if operation == "get":
         region = "load"
-        monkeypatch.setattr(store, "batch_get_into", fail_with_work_posted)
+        monkeypatch.setattr(store, "batch_get_into", fail_after_one_round)
         request = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)))
         worker._do_load_req(request)
         assert worker.get_finished().failed_loading == {request.load_operation}
+        # A late write of a get reaches this worker's slot alone: loads go on.
+        assert worker._store_distrusted is None
     else:
         region = "save"
-        monkeypatch.setattr(store, "batch_put_from", fail_with_work_posted)
+        monkeypatch.setattr(store, "batch_put_from", fail_after_one_round)
         request = _save_req(36, 16)
         worker._do_save_req(request)
         assert _store(request.save_operation, False) in (
             worker.get_finished().connector_completions
         )
+        # One of a put reaches the owner memory the Store took back.
+        assert keys.STORE_TAINT_KEY in cluster.objects[MASTER]
     assert late
 
     reused = pool.acquire(region, pool.usable(region))
@@ -3944,7 +4014,9 @@ def test_a_late_transfer_never_reaches_a_reused_slot(
     pool.release(reused)
 
 
-def test_a_finished_put_of_a_key_taken_over_keeps_slot_and_store(cluster, make_worker):
+def test_a_finished_put_of_a_key_taken_over_keeps_slot_and_store(
+    cluster, make_worker, slow_calls
+):
     """The master gives a key whose put takes too long to the next client that
     puts it. The first put's bytes still arrive, and its end is then refused."""
     worker, _ = make_worker(save_slots=8)
@@ -3971,11 +4043,11 @@ def test_a_finished_put_of_a_key_taken_over_keeps_slot_and_store(cluster, make_w
     "code",
     [
         store_client.INVALID_REPLICA,  # nothing was submitted
-        store_client.LEASE_EXPIRED,  # the bytes had arrived
+        store_client.CHECKSUM_MISMATCH,  # the bytes had arrived
     ],
 )
 def test_a_get_that_failed_before_or_after_its_transfer_frees_its_slot(
-    cluster, make_worker, code
+    cluster, make_worker, slow_calls, code
 ):
     worker, _ = make_worker(load_slots=8)
     worker._do_save_req(_save_req(36, 16))
@@ -3987,7 +4059,9 @@ def test_a_get_that_failed_before_or_after_its_transfer_frees_its_slot(
     assert worker._pool.quarantined("load") == 0
 
 
-def test_a_get_transfer_failure_quarantines_only_its_slot(cluster, make_worker):
+def test_a_load_the_batch_wait_gave_up_on_quarantines_only_its_slot(
+    cluster, make_worker, slow_calls
+):
     worker, _ = make_worker(load_slots=8)
     worker._do_save_req(_save_req(36, 16))
     request = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)))
@@ -4034,7 +4108,9 @@ def test_worker_close_releases_everything_once(cluster, make_worker):
     assert worker._pool is None and worker._client is None
 
 
-def test_worker_close_keeps_a_pool_a_transfer_may_still_reach(cluster, make_worker):
+def test_worker_close_keeps_a_pool_a_transfer_may_still_reach(
+    cluster, make_worker, slow_calls
+):
     worker, _ = make_worker(save_slots=8)
     request = _save_req(39, 16)
     worker._client._store.put_codes[_key(request.chunk_hashes, 1)] = (
@@ -4782,13 +4858,12 @@ def test_a_failed_probe_stops_startup_and_releases_the_pool(cluster, one_rank):
         worker.close()
 
 
-def test_a_probe_put_the_master_refuses_releases_the_pool(cluster, one_rank):
-    cluster.put_code = store_client.NO_AVAILABLE_HANDLE
+def test_a_probe_put_failing_at_once_releases_the_pool(cluster, one_rank):
+    # A dead owner fails the put before any RDMA work is posted.
+    cluster.put_code = store_client.TRANSFER_FAIL
     worker = MooncakeStoreOffloadConnector(_registering_config())
     try:
-        with pytest.raises(
-            RuntimeError, match=r"put of 128 bytes .*NO_AVAILABLE_HANDLE"
-        ):
+        with pytest.raises(RuntimeError, match=r"put of 128 bytes .*TRANSFER_FAIL"):
             worker.register_kv_caches(_kv_caches(), num_blocks=8)
         [store] = cluster.stores
         assert store.closed and store.registered == {}
@@ -4797,10 +4872,38 @@ def test_a_probe_put_the_master_refuses_releases_the_pool(cluster, one_rank):
         worker.close()
 
 
-@pytest.mark.parametrize("failure", ["code", "raise"])
-def test_a_probe_transfer_left_unsettled_keeps_the_pool(cluster, one_rank, failure):
-    if failure == "code":
+def test_a_probe_put_failing_at_once_never_taints_the_store(
+    cluster, one_rank, monkeypatch
+):
+    # A dead owner, or this engine's own NIC, fails the put. The chunk takes
+    # more than one round, after which a save would have to taint the Store and
+    # stop the loads of every engine on it.
+    monkeypatch.setattr(store_client, "_one_round_bytes", lambda _protocol: 100)
+    cluster.put_code = store_client.TRANSFER_FAIL
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    try:
+        with pytest.raises(RuntimeError, match=r"put of 100 bytes .*TRANSFER_FAIL"):
+            worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        [store] = cluster.stores
+        assert store.closed and store.registered == {}
+        assert keys.STORE_TAINT_KEY not in cluster.objects[MASTER]
+        # The same part of a chunk, once the path works, passes the probe.
+        cluster.put_code = None
+        worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        assert worker._chunk_bytes == 128
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("failure", ["batch_wait", "raise"])
+def test_a_probe_transfer_left_unsettled_keeps_the_pool(
+    cluster, one_rank, monkeypatch, failure
+):
+    if failure == "batch_wait":
         cluster.put_code = store_client.TRANSFER_FAIL
+        monkeypatch.setattr(
+            store_client.CallClock, "seconds", lambda _self: store_client.BATCH_WAIT_S
+        )
     else:
         cluster.raise_on = "put"
     worker = MooncakeStoreOffloadConnector(_registering_config())

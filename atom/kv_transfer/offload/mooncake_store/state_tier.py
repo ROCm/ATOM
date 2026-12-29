@@ -367,7 +367,7 @@ class StoreStateCodec:
 
     def _settle(self, lane: int, code: int, seconds: float) -> bool:
         """Free `lane` if no NIC access can still reach it, else retire it."""
-        if store_client.buffer_settled(code):
+        if self._client.buffer_settled(code, seconds, self.entry_bytes):
             self._free.put(lane)
             return True
         self._retire(

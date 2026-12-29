@@ -5,9 +5,9 @@
 
 The store-agnostic :class:`~atom.kv_transfer.offload.kv_store.pool.TransferSlotPool`,
 named for the Mooncake Store. The allocation sits on the worker's GPU: the NIC
-reads and writes the HBM directly (GPUDirect RDMA). Mooncake can
-fail a transfer with its RDMA work still posted, on a NIC whose completion
-queue stalls for one, which is what quarantine is for. Mooncake splits a large
+reads and writes the HBM directly (GPUDirect RDMA). Mooncake can fail a
+transfer with its RDMA work still posted, on a NIC whose completion queue
+stalls for one, which is what quarantine is for. Mooncake splits a large
 registration into pieces of at most ``MC_MAX_MR_SIZE``; the pool's page-aligned
 slots on a huge-page-aligned base keep a split from cutting a slot.
 """

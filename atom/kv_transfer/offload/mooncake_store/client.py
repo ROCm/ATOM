@@ -18,10 +18,10 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 * There is no per-call timeout. A key's transfer batch waits up to a hard-coded
   60 s after it was posted and then gives up *without cancelling* the RDMA
   work, so a buffer whose key failed that way may still be read or written by
-  the NIC. A failed status query, or a submission that failed after it posted
-  part of its work, returns the same ``TRANSFER_FAIL`` within milliseconds, so
-  only the result code tells whether a buffer is free (see
-  :func:`buffer_settled`).
+  the NIC. Sooner, a key fails only once every transfer of it has completed or
+  failed, or before one was posted, unless it is large enough to be posted in
+  several rounds: a NIC that goes down between two fails it at once, with the
+  earlier rounds still posted (see :meth:`MooncakeStoreClient.buffer_settled`).
 * The data, lookup, remove and ``setup`` calls release the GIL; ``close`` does
   not. A blocked call spins its thread's CPU core until the transfer is done.
 """
@@ -29,6 +29,9 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 from __future__ import annotations
 
 import logging
+import os
+import re
+import sys
 import time
 from typing import Any
 
@@ -91,6 +94,19 @@ _ERROR_NAMES = {
     TENANT_NOT_REGISTERED: "TENANT_NOT_REGISTERED",
 }
 
+# Seconds after posting a key's transfer that Mooncake stops waiting for it,
+# leaving the RDMA work it posted running (transfer_task.cpp,
+# wait_for_completion; timed on the wall clock).
+BATCH_WAIT_S = 60.0
+
+# One round of the RDMA transport on a queue pair: MC_MAX_WR slices of
+# MC_SLICE_SIZE bytes (rdma_transport.cpp, submitTransferTask), at Mooncake's
+# defaults.
+_ROUND_SLICES = 256
+_SLICE_BYTES = 64 << 10
+# Slices of a round not counted on: one also ends where a registration does.
+_SPARE_SLICES = 16
+
 # Most keys one `batch_is_exist` call carries.
 _LOOKUP_BATCH_KEYS = 8192
 # Why a batch must not name a key twice.
@@ -100,8 +116,8 @@ _DUPLICATE_KEYS = "a duplicate collapses onto one buffer while both report succe
 # buffer: every place a get or a put of one memory replica returns the code is
 # before the transfer is submitted or after it completed. A put answers its
 # BatchPutEnd's error only when the transfer succeeded: a failed one keeps its
-# own code. Left out, so quarantined: TRANSFER_FAIL; INTERNAL_ERROR, the
-# catch-all; and the file and DFS errors, which a direct DFS read returns too.
+# own code. Left out: TRANSFER_FAIL; INTERNAL_ERROR, the catch-all; and the
+# file and DFS errors, which a direct DFS read returns too.
 _SETTLED_FAILURES = frozenset(
     {
         # The master refused the put's start or the get's query.
@@ -142,26 +158,30 @@ def describe(rc: int) -> str:
     return f"{name}({rc})" if name is not None else f"rc={rc}"
 
 
-def buffer_settled(rc: int) -> bool:
-    """Whether ``rc`` proves that no transfer can still reach the key's buffer.
+def _setting(name: str, default: int) -> int:
+    """A Mooncake setting as it parses it (``atoi``), and at most ``default``:
+    the NIC may cap a higher ``MC_MAX_WR``, which nothing here would see."""
+    digits = re.match(r"\s*\d+", os.environ.get(name, ""))
+    return min(int(digits[0]) or default, default) if digits else default
 
-    A success and the failures of ``_SETTLED_FAILURES`` do. TRANSFER_FAIL,
-    INTERNAL_ERROR and any code this module does not know do not, however soon
-    the call returned: Mooncake answers TRANSFER_FAIL for a transfer that ended
-    in failure, but also for one it stopped watching -- its batch wait ran out,
-    a status query failed, or a submission failed after posting part of the
-    work -- and the code does not say which.
+
+def _one_round_bytes(protocol: str) -> int:
+    """The largest transfer Mooncake posts whole or not at all.
+
+    A larger one goes to the NIC in several rounds, and fails with the earlier
+    ones posted when the NIC goes down between two. TCP has no rounds.
     """
-    rc = int(rc)
-    return rc >= 0 or rc in _SETTLED_FAILURES
+    if protocol == "tcp":
+        return sys.maxsize
+    slices = _setting("MC_MAX_WR", _ROUND_SLICES) - _SPARE_SLICES
+    return max(slices, 0) * _setting("MC_SLICE_SIZE", _SLICE_BYTES)
 
 
 class CallClock:
-    """Times one Store call, for the messages about a transfer left unsettled.
+    """Times one Store call at least as long as Mooncake's batch wait counts it.
 
-    Mooncake times its batch wait on the wall clock, which a clock step moves:
-    the longer of the monotonic and the wall-clock span never reads shorter
-    than the wait that ran out.
+    Mooncake times that wait on the wall clock, which a clock step moves: the
+    longer of the monotonic and the wall-clock span never comes out shorter.
     """
 
     __slots__ = ("_monotonic", "_wall")
@@ -220,6 +240,7 @@ class MooncakeStoreClient:
     ) -> None:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
+        self.one_round_bytes = _one_round_bytes(protocol)
         self._calls = CallStats()
         store = _new_distributed_store()
         # Positional: pybind requires all seven. global_segment_size=0 mounts
@@ -365,6 +386,24 @@ class MooncakeStoreClient:
         read = sum(code for code in codes if code > 0)
         self._count("get", keys, read, codes, failed=lambda code: code < 0)
         return codes
+
+    def buffer_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
+        """Whether no NIC access can still reach a buffer whose key returned ``rc``.
+
+        ``call_seconds`` is how long the call that returned it took (see
+        :class:`CallClock`), ``nbytes`` the buffer's size. Mooncake leaves RDMA
+        work behind a key in two cases: its batch wait gives up,
+        :data:`BATCH_WAIT_S` after posting it, or a submission fails after
+        posting part of it, which returns at once but takes more than
+        ``one_round_bytes``. Any other result is settled. In those two cases a
+        success and the ``_SETTLED_FAILURES`` are; TRANSFER_FAIL and any code
+        this module does not know are not, since a transfer that did end in
+        failure, as one to a dead owner, returns the same.
+        """
+        rc = int(rc)
+        if rc >= 0 or rc in _SETTLED_FAILURES:
+            return True
+        return call_seconds < BATCH_WAIT_S and nbytes <= self.one_round_bytes
 
     def put_marker(self, key: str, nbytes: int, *, replicas: int) -> int:
         """Create ``key`` as a hard-pinned object nothing writes; 0 or a negative code.

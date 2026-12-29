@@ -1268,7 +1268,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         if failure is None:
             # And once after the last get: a mark placed while a get ran is
             # one the look before it missed, and that get may have read what
-            # the given-up put wrote. The load fails, so nothing it unpacked
+            # the unsettled put wrote. The load fails, so nothing it unpacked
             # is used.
             refusal = self._load_refusal(client)
             if refusal is not None:

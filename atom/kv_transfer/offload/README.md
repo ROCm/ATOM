@@ -636,39 +636,44 @@ reverse).
 - Every load ends in exactly one done or failed, all-or-nothing: any key whose
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
-- A slot returns to the pool only when no GPU or NIC access can still reach
-  it. A success, or a failure that Mooncake returns only before a transfer is
-  submitted or after it completed (no space, a missing object, `LEASE_EXPIRED`
-  after a read, `ILLEGAL_CLIENT` after a put whose key another client took
-  over, a failed master RPC), frees the slot. A `TRANSFER_FAIL`, an
-  `INTERNAL_ERROR` or an unknown code, a call that raised, or a GPU copy that
-  failed without a device fence quarantines its slots for good, however soon
-  the call returned: Mooncake answers `TRANSFER_FAIL` when its hard-coded 60 s
-  wait runs out, but also at once when a status query fails or a submission
-  fails after posting part of its work, and nothing bounds how late that work
-  can land (a NIC whose completion queue stalls holds it indefinitely). The
-  code does not tell those from a transfer that ended in failure, so an owner
-  that dies also costs the slots of the calls it fails. The startup probe's
-  put and get are settled the same way. A region with no usable slot left
-  fails its transfers at once (logged once as an error), and a pool with a
+- A slot returns to the pool only when no GPU or NIC access can still reach it.
+  Mooncake leaves RDMA work posted in two cases: a transfer runs out its
+  hard-coded 60 s wait, or a submission fails after it posted part of a
+  transfer. The second returns at once, but only a chunk that takes more than
+  one round of `MC_MAX_WR` (256) slices of `MC_SLICE_SIZE` (64 KiB) can meet
+  it: the NIC goes down between two rounds. The worker counts on 240 slices, so
+  15 MiB, less if either is set lower and no more if it is set higher (TCP has
+  no rounds). A chunk of at most that size frees its slot on any result of a
+  call shorter than 60 s, a `TRANSFER_FAIL` from a dead owner after a second
+  included. In the two cases a `TRANSFER_FAIL`, an `INTERNAL_ERROR` or an
+  unknown code quarantines the slot for good, since nothing bounds how late
+  that work can land (a NIC whose completion queue stalls holds it
+  indefinitely), and so do a call that raised and a GPU copy that failed
+  without a device fence. A failure that Mooncake returns only before a
+  transfer is submitted or after it completed (no space, a missing object,
+  `LEASE_EXPIRED` after a read, `ILLEGAL_CLIENT` after a put whose key another
+  client took over, a failed master RPC) always frees it. The startup probe's
+  put and get are settled the same way. A region with no usable slot left fails
+  its transfers at once (logged once as an error), and a pool with a
   quarantined or still-leased slot stays registered and allocated after
-  `close()` for the life of the process, while the Store client's teardown
-  ends its RDMA work. Re-creating the client after repeated stalls, which
-  would let the slots return, is a follow-up.
+  `close()` for the life of the process, while the Store client's teardown ends
+  its RDMA work. Re-creating the client after repeated stalls, which would let
+  the slots return, is a follow-up.
 - A put that quarantines its slot may also still write the owner memory it was
-  given, and that memory is no longer the put's. Mooncake revokes a failed
-  put before the call returns (`FinalizeBatchPut` sends
-  `BatchPutRevoke`), and the master frees the memory at once for the next put
-  that needs as much (`PutRevoke`). A late write would land inside another
-  key's object of the same size, of any namespace, which a load's size check
-  accepts. After such a put (or a startup probe put that raised or was left
-  unsettled) the worker loads nothing more from the Store, logged once as an
-  error, and marks the Store tainted, so no client of it loads from it again:
-  not the engine's other workers, not other engines on the same Store, and not
-  an engine restarted against it. A put whose owner died is one of them: its
-  `TRANSFER_FAIL` reads the same. A put refused before Mooncake was called
-  (duplicate keys, a `ReplicateConfig` the binding refuses) posts nothing and
-  fails only its save.
+  given, and that memory is no longer the put's. Mooncake revokes a failed put
+  before the call returns (`FinalizeBatchPut` sends `BatchPutRevoke`), and the
+  master frees the memory at once for the next put that needs as much
+  (`PutRevoke`). A late write would land inside another key's object of the
+  same size, of any namespace, which a load's size check accepts. After such a
+  put (or a startup probe put that raised or was left unsettled) the worker
+  loads nothing more from the Store, logged once as an error, and marks the
+  Store tainted, so no client of it loads from it again: not the engine's other
+  workers, not other engines on the same Store, and not an engine restarted
+  against it. A put of a chunk, or a state image, over the 15 MiB above is one
+  of them whenever it returns `TRANSFER_FAIL`, so there a dead owner taints the
+  Store too: keep a rank's chunk below it with `mooncake_store.chunk_tokens`. A
+  put refused before Mooncake was called (duplicate keys, a `ReplicateConfig`
+  the binding refuses) posts nothing and fails only its save.
 - The mark is one object, `atomkv/store-tainted`, outside every namespace.
   The master creates it on its own, through Mooncake's put session (no
   transfer, so it gets there while the fabric is stalled), hard-pinned
@@ -738,9 +743,10 @@ reverse).
   `deferred_free_blocks` until admission stalled: each retry restarts the
   reclaim clock, as it must, since the workers count a save's source read
   deadline from its dispatch.
-- At startup every worker sends one chunk of random bytes through the Store and
-  compares it back: an unregistered pool, an unreachable owner or a misrouted
-  NIC fails startup instead of turning every lookup into a miss.
+- At startup every worker sends one chunk of random bytes (at most the 15 MiB
+  above) through the Store and compares it back: an unregistered pool, an
+  unreachable owner or a misrouted NIC fails startup instead of turning every
+  lookup into a miss. A put that fails at once taints no Store.
 
 ### Configuration
 
