@@ -2,10 +2,11 @@
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2025-2026 ATOM Project Contributors
 
-"""Lossless speculative sampling: the sampled DSpark draft and the
-probability-ratio verify (`ATOM_SPEC_LOSSLESS_SAMPLING`).
+"""Lossless speculative sampling: the sampled draft (a DSpark block's or
+an MTP step's) and the probability-ratio verify (`ATOM_SPEC_LOSSLESS_SAMPLING`).
 
-- `draft`: the sampled draft, its token sampled from its Markov logits and
+- `draft`: the sampled draft, its token sampled from its Markov logits (an
+  MTP step's: its own, the Markov tables zeros) and
   the q it was sampled from stored.
 - `verify`: the probability-ratio verify of the stored q against the
   target's logits.

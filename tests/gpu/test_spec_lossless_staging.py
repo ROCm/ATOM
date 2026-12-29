@@ -584,8 +584,8 @@ def test_dspark_arms_lossless_sampling_under_synthetic_acceptance(
 
 
 def test_a_plain_drafter_starts_with_both_flags_set(monkeypatch):
-    """Only DSpark reads ATOM_SPEC_LOSSLESS_SAMPLING to arm, so an MTP/EAGLE
-    relaxed deployment that inherits it is not refused."""
+    """A drafter whose model has no sampled draft never arms, so its relaxed
+    deployment that inherits ATOM_SPEC_LOSSLESS_SAMPLING is not refused."""
     from atom.spec_decode import drafter as drafter_mod
 
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")

@@ -96,7 +96,7 @@ Key entry points:
   the slices both read, `top_p_logits`); forced
   acceptance admits every request greedy where the draft is greedy
   (`LLMEngine`, `SpeculativeConfig.synthetic_forces_greedy`; a lossless
-  DSpark draft keeps each request's sampling and the whole ratio verify, only
+  DSpark or MTP draft keeps each request's sampling and the whole ratio verify, only
   its accept decision forced); an attention builder may
   say a step consumes the previous verdict on the device
   (`AttentionMetadataBuilder.consumes_device_verdict`: the runner then takes
