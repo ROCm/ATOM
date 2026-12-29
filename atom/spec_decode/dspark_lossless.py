@@ -19,17 +19,17 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.distributed.pcp_utils import get_pcp_world_size
 from atom.kv_transfer.disaggregation import kv_config_has_producer
-from atom.model_ops.rejection_sampler import VerifySampling
+from atom.model_ops.rejection_sampler import StepSampling, synthetic_cond_rates
 from atom.model_ops.sampler import AITER_TOPK_TOPP_AVAILABLE
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
-    dspark_markov_sample_work,
     sampled_weights_unsupported,
 )
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import (
+    dspark_markov_sample_work,
+)
 from atom.model_ops.spec_sampling.draft.race_sample import (
-    RACE_ARCHS,
-    RACE_REF_SHARD,
     race_custom_gather,
-    race_enabled,
+    race_disabled_reason,
     race_max_rows,
     race_work,
 )
@@ -37,18 +37,24 @@ from atom.model_ops.spec_sampling.sparse_q_store import (
     SparseQStore,
     num_q_candidates_for,
 )
-from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
-from atom.model_ops.spec_sampling.verify.race_verify import SLOTS as RACE_VERIFY_SLOTS
+from atom.model_ops.spec_sampling.targets import (
+    IMPLEMENTED_ARCHS,
+)
+from atom.model_ops.spec_sampling.verify.race_plan import race_unsupported_reason
 from atom.model_ops.spec_sampling.verify.race_verify import (
+    RaceVerify,
     RaceVerifyWork,
-    race_verify_fixup,
     race_verify_warmup,
 )
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
     RatioVerifyInputs,
+    RatioVerifySpec,
     supports_logits_dtype,
 )
+from atom.model_ops.spec_sampling.verify.verify_step import VerifyStep
 from atom.models.dspark_draft import DraftSampling
+from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
+from atom.mono.runtime.deployment import first_refusal, resident_stream_refusals
 from atom.spec_decode.draft_q_slots import DraftQSlots
 from atom.spec_decode.draft_q_staging import DraftQStaging
 from atom.spec_decode.dspark_verify import require_ell_from_older_drafts
@@ -194,12 +200,8 @@ class DSparkLossless:
     buffers and `DraftSampling`, and its host `DraftQStaging`. The verify's
     own state is `RejectionSampler`'s."""
 
-    #: Whether every TP rank stores the same q rows and draws the same ids:
-    #: a draft sampled through the vocab-sharded op (`dspark_markov_sample_tp`,
-    #: its cross-rank launch hands every rank the owner's q row), set by
-    #: `bind_target`. A draft that samples gathered logits on each rank is not
-    #: shown to agree, so its verified ids are broadcast.
-    ids_agree = False
+    # Bound once the loaded head determines the draft's sampling op.
+    ratio_spec: RatioVerifySpec | None = None
 
     @classmethod
     def arm(cls, drafter) -> "DSparkLossless | None":
@@ -297,12 +299,8 @@ class DSparkLossless:
                 "draft_verify_race_row_base": self.verify_race_row_base,
             }
         )
-        # Verify a sampled request's drafts as one block, where the flavor
-        # says so (`DSparkDraftModel.lossless_block_verify`).
-        self.block_verify = bool(drafter.model.lossless_block_verify)
         self.race_work = None
-        self.race_verify_work = None
-        self.race_tp = None
+        self.race_verify = None
         self.staging = DraftQStaging(
             DraftQSlots(q_slots, draft_tokens_per_seq),
             seed=self.seed.np,
@@ -310,59 +308,55 @@ class DSparkLossless:
             verify_q_row_base=self.verify_q_row_base.np,
         )
 
-    @staticmethod
-    def race_unsupported_reason(
-        shard,
-        confidence_schedule: bool,
-        arch: str | None,
-        num_spec_steps: int,
-        vocab_size: int,
-    ) -> str | None:
-        """Why the race draft cannot arm here (None: it can). Its verify
-        reads the gathered ``[N, 1, V]`` logits of a TP head the draft keeps
-        sharded, every request verifying all its drafts, at most
-        ``RACE_VERIFY_SLOTS`` slots (drafts + bonus) a request; it pays only
-        on a vocab shard no wider than `RACE_REF_SHARD` ids (DeepSeek-V4.1 at
-        TP8: at TP4 and TP2 its c1 ITL was level or slower than the top-n
-        draft's); and it runs on the GPUs it was validated on (`RACE_ARCHS`,
-        ``arch`` this one)."""
-        if shard is None:
-            return "a draft that does not keep its LM head TP-sharded"
-        vocab_shard = vocab_size // shard.tp_size
-        if vocab_shard > RACE_REF_SHARD:
-            return (
-                f"a {vocab_shard}-id vocab shard: it pays on shards of at most "
-                f"{RACE_REF_SHARD} ids"
-            )
-        if confidence_schedule:
-            return "the DSpark confidence scheduler"
-        if num_spec_steps + 1 > RACE_VERIFY_SLOTS:
-            return (
-                f"{num_spec_steps} drafts a request: its verify takes at most "
-                f"{RACE_VERIFY_SLOTS - 1}"
-            )
-        if arch not in RACE_ARCHS:
-            return (
-                f"this GPU ({arch}): it is validated on "
-                f"{', '.join(RACE_ARCHS)} only"
-            )
-        return None
-
     def _arm_race(self, drafter, vocab_size: int, shard) -> None:
         """The race draft's work and slot map and its verify's work, this
         rank's vocab shard; the verify's peer buffer opened over the TP group
         (collective)."""
         max_bs = drafter.config.max_num_seqs
         steps = drafter.draft_tokens_per_seq
-        vocab_shard = vocab_size // shard.tp_size
+        vocab_shard_size = vocab_size // shard.tp_size
         race_rows = race_max_rows()
         race_slots = _RACE_SLOT_OVERSUBSCRIBE * race_rows
         group = get_tp_group()
+
+        # A build refusal on one rank must precede every peer rendezvous
+        # and every mutation of the draft's slot map.
+        def prepare():
+            arch = get_gfx_runtime()
+            reason = race_unsupported_reason(
+                shard.tp_size, drafter.uses_confidence_schedule, arch, steps, vocab_size
+            )
+            reason = reason or race_disabled_reason(arch)
+            if reason:
+                raise MonoUnsupported(reason)
+            reason = first_refusal(resident_stream_refusals(drafter.config))
+            if reason:
+                raise MonoUnsupported(reason)
+            work = RaceVerifyWork(
+                max_bs * (steps + 1),
+                steps,
+                vocab_shard_size,
+                drafter.device,
+                shard.tp_rank,
+                shard.tp_size,
+            )
+            race_verify_warmup(
+                work, self.ratio_spec.block, self.ratio_spec.synthetic_rates is not None
+            )
+
+            return work
+
+        try:
+            work = bind_agreed(prepare, group.cpu_group)
+        except MonoUnsupported as why:
+            logger.info("Race verify unavailable, using the top-n draft: %s", why)
+            return
+        work.open_peers(group.cpu_group)
         self.race_work = race_work(
             steps,
             race_rows,
             race_slots * steps,
-            vocab_shard,
+            vocab_shard_size,
             self.race_row_base.gpu,
             drafter.device,
             custom_all_gather=race_custom_gather(group, race_rows),
@@ -375,22 +369,11 @@ class DSparkLossless:
             self.race_row_base.np,
             self.verify_race_row_base.np,
         )
-        self.race_tp = (shard.tp_rank, shard.tp_size)
-        # A verify can hold raced requests at any batch size (a small block
-        # after a prefill, a batch that grew since its draft).
-        self.race_verify_work = RaceVerifyWork(
-            max_bs * (steps + 1), steps, vocab_shard, drafter.device
-        )
-        # The verify's records cross ranks in its own launches (the draft's
-        # by an all-gather a position).
-        self.race_verify_work.open_peers(group.cpu_group, shard.tp_rank, shard.tp_size)
-        race_verify_warmup(
-            self.race_verify_work,
+
+        self.race_verify = RaceVerify(
             self.race_work.store,
-            shard.tp_rank,
-            shard.tp_size,
-            self.block_verify,
-            drafter.device,
+            self.verify_race_row_base.gpu,
+            work,
         )
         store = self.race_work.store
         mib = sum(t.numel() * t.element_size() for t in store) / 2**20
@@ -402,7 +385,7 @@ class DSparkLossless:
                 race_rows,
                 race_slots,
                 steps,
-                vocab_shard,
+                vocab_shard_size,
                 mib,
                 "aiter's custom" if self.race_work.custom_all_gather else "RCCL",
             )
@@ -420,9 +403,26 @@ class DSparkLossless:
         model = drafter.model
         vocab_size = int(model.vocab_size)
         shard = model.lossless_sample_shard()
-        self.ids_agree = shard is not None
+        # Only the sharded op distributes the owner's q rows to all ranks.
+        self.ratio_spec = RatioVerifySpec(
+            block=bool(model.lossless_block_verify),
+            ids_agree=shard is not None,
+            synthetic_rates=synthetic_cond_rates(
+                drafter.speculative_config.synthetic_acceptance_rates
+            ),
+        )
         # The draft's own work: the verify reads q from the store, not from it.
-        args = (self, drafter.config.max_num_seqs, vocab_size, drafter.device)
+        # Sized for the tables and the logits' dtype `sample_block` hands the op.
+        head = model.markov_head
+        args = (
+            self,
+            drafter.config.max_num_seqs,
+            vocab_size,
+            head.markov_w1.weight,
+            head.markov_w2.weight,
+            drafter.config.torch_dtype,
+            drafter.device,
+        )
         if shard is None:
             work = dspark_markov_sample_work(*args)
         else:
@@ -432,36 +432,21 @@ class DSparkLossless:
             work = dspark_markov_sample_work(
                 *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
             )
-        # The race draft (on by default, ``ATOM_SPEC_LOSSLESS_RACE``): q
+        # The race draft (architecture default, ``ATOM_SPEC_LOSSLESS_RACE``): q
         # dense, its store this rank's shard of each raced row's logits, by
         # the race's own slot map; the verify reads it (`race_verify`).
         self.race_work = None
-        if race_enabled():
-            # Only where its verify reads the layout it was built for: a TP
-            # head the draft keeps sharded (the verify's logits gathered,
-            # ``[N, 1, V]``), every request verifying all its drafts (no
-            # confidence schedule: q buckets and ragged verifies shorten them).
-            unsupported = self.race_unsupported_reason(
-                shard,
-                drafter.uses_confidence_schedule,
-                get_gfx_runtime(),
-                drafter.draft_tokens_per_seq,
-                vocab_size,
+        self.race_verify = None
+        if shard is not None:
+            self._arm_race(drafter, vocab_size, shard)
+            self.ratio_spec = self.ratio_spec._replace(
+                race_armed=self.race_verify is not None
             )
-            if unsupported is not None:
-                # Not an operator error: the default draft for this layout.
-                if drafter.runner.rank == 0:
-                    logger.info(
-                        "ATOM_SPEC_LOSSLESS_RACE: the race draft does not "
-                        "apply with %s; the top-n lossless draft runs",
-                        unsupported,
-                    )
-            else:
-                self._arm_race(drafter, vocab_size, shard)
         model.draft_sampling = DraftSampling(
             q_store=self.q_store,
             q_row_base=self.q_row_base.gpu,
             seed=self.seed.gpu,
+            position_stride=self.q_row_base.gpu.shape[0] * vocab_size,
             work=work,
             temperatures=forward_vars["temperatures"].gpu,
             top_k=forward_vars["top_ks"].gpu,
@@ -487,7 +472,7 @@ class DSparkLossless:
                     else f"1 of {shard.tp_size} vocab shards"
                 ),
             )
-            if drafter.speculative_config.synthetic_acceptance_rates is not None:
+            if self.ratio_spec.synthetic_rates is not None:
                 # Forced acceptance keeps the sampled draft and the whole
                 # probability-ratio verify; only the accept decision follows
                 # the rates (`chain_speculative_sampling_from_renorm`).
@@ -538,14 +523,17 @@ class DSparkLossless:
             }
         )
 
-    def verify_inputs(self, bs: int, sampling: VerifySampling) -> RatioVerifyInputs:
+    def verify_inputs(self, bs: int, sampling: StepSampling) -> VerifyStep:
         """The probability-ratio verify's inputs for ``bs`` requests: the q
         store, each request's first q row (-1: none), the Philox step and the
         noise stream ids this forward staged, with the batch's temperatures and
         filters as `Sampler` took them (a uniform filter is a scalar). The
-        scratch is the verifier's (`RejectionSampler.arm_ratio`). Only for a
-        forward staged with ``verifies``: any other publishes no q rows."""
-        return RatioVerifyInputs(
+        scratch is the verifier's (`RejectionSampler.arm_ratio`; a verify
+        head's ratio verify, `VerifyHead.verify_step`, works in its
+        own). Only for a forward staged with ``verifies``: any other
+        publishes no q rows. All ranks must stage the same verify_races decision
+        before taking the optional dense path."""
+        ratio = RatioVerifyInputs(
             q_store=self.q_store,
             q_row_base=self.verify_q_row_base.gpu[:bs],
             step=int(self.seed.np[0]),
@@ -553,54 +541,11 @@ class DSparkLossless:
             temperatures=sampling.temperatures,
             top_ks=sampling.top_ks,
             top_ps=sampling.top_ps,
-            block=self.block_verify,
+            block=self.ratio_spec.block,
+            synthetic_rates=self.ratio_spec.synthetic_rates,
         )
-
-    def after_ratio_verify(
-        self,
-        metadata,
-        logits: torch.Tensor,
-        ratio: RatioVerifyInputs,
-        scratch,
-        synthetic_rates,
-        output_token_ids: torch.Tensor,
-        verify_outcome: torch.Tensor,
-    ) -> None:
-        """After `ratio_verify` (`RejectionSampler._verify_by_ratio`), the
-        race draft's requests re-decided from its dense q (`race_verify_fixup`:
-        their stop and token, every TP rank alike), in place in
-        ``output_token_ids`` / ``verify_outcome``. Nothing where the race is
-        not armed, or where no request of this verify was raced (the host's
-        staging, `DraftQStaging.verify_races`, the same on every rank). A
-        verify of any size can hold raced requests (a small block after a
-        prefill, a batch that grew since its draft) beside the top-n draft's;
-        each request's staged race row (-1: not raced), not the batch, says
-        which it is. ``scratch`` and ``synthetic_rates`` are the verifier's
-        (`RejectionSampler.arm_ratio`)."""
-        if self.race_work is None or not self.staging.verify_races:
-            return
-        batch_size, slots_per_req = output_token_ids.shape
-        # Opened in `_arm_race`, with the draft's, every rank at once.
-        work = self.race_verify_work
-        assert work.records.shape[0] >= batch_size * slots_per_req
-        tp_rank, tp_size = self.race_tp
-        race_verify_fixup(
-            output_token_ids,
-            verify_outcome,
-            logits,
-            metadata.target_logits_indices,
-            metadata.bonus_logits_indices,
-            scratch.work.renorm,
-            self.race_work.store,
-            self.verify_race_row_base.gpu[:batch_size],
-            ratio.temperatures,
-            ratio.noise_stream_ids,
-            ratio.step,
-            ratio.block,
-            synthetic_rates,
-            work,
-            tp_rank,
-            tp_size,
+        return VerifyStep(
+            ratio, self.race_verify if self.staging.verify_races else None
         )
 
     def clear_destinations(self) -> None:

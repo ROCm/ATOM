@@ -51,7 +51,7 @@ for MI308X, [gfx942 (MI308X)](#gfx942-mi308x).
 | Fused decode (mono) for decode and DSpark verify steps and the draft backbone | On by default (`ATOM_MONO_ENABLE`) on the deployments `config.config_refusal` and `config.atom_refusal` admit; see [Fused decode](#fused-decode-mono) |
 | Decoder SWA bounded replay (the decoder on each prompt's last window rows) | On by default (`--no-decoder-swa-bounded-replay`); see [the runtime guide](../docs/deepseek_v41_runtime.md#decoder-swa-bounded-replay) |
 | Encoder SWA bounded replay (no state checkpoints; a hit rebuilds one PAGE) | On by default (`--no-encoder-swa-bounded-replay`); see [the runtime guide](../docs/deepseek_v41_runtime.md#encoder-swa-bounded-replay) |
-| P/D disaggregation (Mooncake) | 1P1D TP2+TP2 validated with DSpark (gsm8k and AgentX c32); MoRI-IO not yet admitted. See [the PD guide](pd_disaggregation_guide.md#deepseek-v41-flash) |
+| P/D disaggregation (Mooncake, MoRIIO fabric) | Mooncake 1P1D TP2+TP2 validated with DSpark (gsm8k and AgentX c32); standalone MoRIIO with `moriio_backend: fabric`, explicit `kv_role`, and consumer `moriio_mode: write` validated on 2-node MI455X 1P1D DEP4+DEP4 (TP1 DP4 EP4 per side, fp4 KV/index, CUDA graphs, `ATOM_MORI_V2=1`, DSpark 5, `ATOM_ENGRAM_UVA=0` to skip memfd page-locking during accuracy validation — not required by fabric; GSM8K 3-shot 0.9227 strict / 0.9227 flexible ± 0.0074; RDMA MoRIIO and `multi` with MoRIIO stay refused). See [the PD guide](pd_disaggregation_guide.md#deepseek-v41-flash) |
 | TP4 with routed experts sharded across TP instead of whole-expert EP | Supported; relative throughput is workload-dependent |
 | TP2 no EP | GPU benchmark completed at level 3 FULL; see the [AgentX recipe](DeepSeek-V4.1-Flash-Agentic.md) for commands and measured points |
 | Other TP sizes | Configuration tests cover TP1/2/4/8 and dimension divisibility; this does not establish GPU or quality validation for TP1. TP8 starts on gfx950 through the shared expert's in-place K pad, 288 -> 320 (`fp8_group32_k_pad_align`; the pad goes away with ROCm/aiter#7967). GSM8K at TP8 (MI355X, 1,319 questions, 64 in flight, real acceptance): 0.9727 strict / 0.9719 flexible on ATOM's path |
@@ -226,6 +226,11 @@ python3 -m atom.entrypoints.openai_server \
 `--max-num-seqs` counts per DP rank. If the image's mori loads only
 `libamd_smi.so.<N>`, point `MORI_AMD_SMI_PATH` at it.
 
+DP attention shares Engram tables through memfd by default. These tables
+remain userptr-backed and page migration can still evict GPU queues, even
+when other pinned host allocations use GTT. Set `ATOM_ENGRAM_DP_IPC=1` on
+every DP rank to opt into GTT-backed table sharing through ROCr IPC.
+
 Validation on MI455X, GSM8K 3-shot on the full test set (`lm_eval
 local-completions`, `num_concurrent=32`):
 
@@ -391,13 +396,12 @@ DSpark proposer of a served step
   shared experts' FP8 planes (~0.4 GB). With the full embedding table and the LM
   head copies, the tensors derived from the weights take 4.43 GiB at TP4 with BF16
   KV. All of it is allocated after the KV cache is sized, outside its budget.
-- **Host memory.** On a ROCm runtime older than 10.3, start ATOM with
-  `HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0`: without them,
-  migrations of paged host memory evicted the GPU queues on gfx1250 (stalls,
-  and hangs of the persistent kernel). ATOM sets neither. Leave them
-  unset on ROCm 10.3, whose ROCr loads no code object with the first at `0`
-  (seen on MI355X, see
-  [environment_variables.md](../docs/environment_variables.md)).
+- **Host memory.** ATOM defaults `HSA_USERPTR_FOR_PAGED_MEM` and
+  `HSA_SVM_FOR_PAGED_MEM` to `0` before spawning native GPU workers when
+  neither is set. Both settings select GTT for paged host allocations.
+  With userptr backing, page migration evicted GPU queues on
+  gfx1250 and could stall or hang the persistent kernel. See
+  [environment_variables.md](../docs/environment_variables.md).
 - **Steps it does not serve** take the production path. Top-k, a table or index
   bound and a request count between two capture sizes log why once per kind
   (`not served (...)`), a width without objects logs `no prebuilt objects`; the

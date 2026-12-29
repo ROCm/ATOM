@@ -506,22 +506,26 @@ RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, inprocess=${LM
     "${VENV_PYTHON}" -m pip install \
         --extra-index-url "${ROCM_INDEX_URL}" \
         -r requirements/common.txt \
-        cupy-rocm-7-0 && \
+        -r requirements/rocm_core.txt && \
     # common.txt pins prometheus_client<=0.24.1, downgrading ATOM's required
     # >=0.25; restore ATOM's pin (lmcache only uses it for optional metrics).
     "${VENV_PYTHON}" -m pip install "prometheus_client==0.25.0" && \
     # cufile-python (from common.txt) ships a top-level `tests` package that
     # shadows ATOM's tests/.
-    rm -rf "$("${VENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/tests" && \
-    "${VENV_PYTHON}" -c "import torch; \
+    rm -rf "$("${VENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/tests"
+
+# Both LMCache wheels install into the same package. Check the installed
+# package with isolated Python so a source checkout cannot shadow it.
+RUN "${VENV_PYTHON}" -I -c "import torch; \
       torch.cuda.is_available = lambda: True; \
-      import lmcache, lmcache.cuda_ops; \
+      import lmcache, lmcache.cuda_ops, lmcache.lmcache_native; \
       from lmcache.integration.atom import AtomMPSchedulerAdapter, lmcache_chunk_hashes; \
       from lmcache.inprocess.v1.cache_engine import LMCacheEngineBuilder; \
       from lmcache.v1.memory_management import MemoryFormat; \
       from lmcache.inprocess.v1.lookup_client.factory import LookupClientFactory; \
       from lmcache.inprocess.v1.config import LMCacheEngineConfig; \
       from lmcache.inprocess.v1.metadata import LMCacheMetadata; \
+      from lmcache.v1.platform.devices.rocm import vmm_bindings; \
       assert AtomMPSchedulerAdapter.ACCEPTS_CALLER_CHUNK_HASHES; \
       assert 'rocm' in torch.__version__, torch.__version__; \
       assert lmcache.cuda_ops.__file__.endswith('.so'), lmcache.cuda_ops.__file__; \
@@ -550,6 +554,37 @@ RUN if [ "${INSTALL_AGENTX_HARNESS}" = "1" ]; then \
     else \
         echo "========== Skipped agentx-harness (INSTALL_AGENTX_HARNESS=0) =========="; \
     fi
+
+# ========== atom-mono (precompiled gfx950 decode kernels for DeepSeek V4.1 Flash) ==========
+# Optional: if any step fails, the log says which one and the image ships without the wheel,
+# on ATOM's own kernels. The check is one of them: a wheel that does not match this ATOM
+# would stop the V4.1 server at start. `all` loads the extensions that are installed and is
+# a no-op when there are none. Turn off at run time with ATOM_EXTENSIONS= .
+ARG INSTALL_ATOM_MONO=1
+ARG ATOM_MONO_WHEEL_URL="https://github.com/ROCm/ATOM/releases/download/atom-mono-wheels/atom_mono-0.1.1.dev15%2Bg2d2056f55-py3-none-any.whl"
+ARG ATOM_MONO_SHA256="13a28a7ae8e862ab336b1ae022e0ef1fac8703f2c8aff644bed9b32be422ae30"
+RUN if [ "${INSTALL_ATOM_MONO}" = "1" ]; then \
+        echo "========== [ATOM] Install atom-mono =========="; \
+        whl="/tmp/$(basename "${ATOM_MONO_WHEEL_URL}" | sed 's/%2B/+/')"; \
+        why=""; \
+        curl -fSL --retry 3 "${ATOM_MONO_WHEEL_URL}" -o "${whl}" || why="download failed"; \
+        [ -n "${why}" ] || echo "${ATOM_MONO_SHA256}  ${whl}" | sha256sum -c - \
+            || why="SHA-256 mismatch, the pinned file was replaced"; \
+        [ -n "${why}" ] || "${VENV_PYTHON}" -m pip install --no-cache-dir --no-deps "${whl}" \
+            || why="pip install failed"; \
+        [ -n "${why}" ] || "${VENV_PYTHON}" -m atom_mono.check \
+            || why="it does not match this ATOM, see the error above"; \
+        if [ -z "${why}" ]; then \
+            echo "atom-mono enabled"; \
+        else \
+            echo "WARNING: atom-mono NOT installed, V4.1 falls back to ATOM's own kernels: ${why}"; \
+            "${VENV_PYTHON}" -m pip uninstall -y atom-mono; \
+        fi; \
+        rm -f "${whl}"; \
+    else \
+        echo "========== Skipped atom-mono (INSTALL_ATOM_MONO=0) =========="; \
+    fi
+ENV ATOM_EXTENSIONS=all
 
 # ========== Final stack validation ==========
 # pip check ignores one known conflict: atom wants prometheus_client>=0.25,
