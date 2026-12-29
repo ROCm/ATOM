@@ -12,6 +12,7 @@ a decode's does. The writes run here through `swa_write`'s pure-PyTorch
 reference, on planes laid out by the real geometry, so no device is needed; the
 kernel against that reference is in tests/gpu/test_swa_write_ring.py."""
 
+import sys
 from functools import partial
 from types import SimpleNamespace
 
@@ -36,7 +37,17 @@ kv_dtypes = pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16", "fp8"]
 
 @pytest.fixture(scope="module")
 def load():
-    with atom_without_aiter() as load:
+    """The import function of `atom_without_aiter`, with a whole DSpark module.
+
+    `deepseek_v4_dspark` imports without AITER too, less its layer's names, and
+    `atom_without_aiter` keeps what an earlier test file imported. A copy
+    imported that way makes room here for one under the stand-ins; afterwards
+    `patch` puts it back in `sys.modules`, and `atom_without_aiter` on the
+    `atom.models` package."""
+    with atom_without_aiter() as load, pytest.MonkeyPatch.context() as patch:
+        dspark = load("atom.models.deepseek_v4_dspark")
+        if not dspark._ATOM_V4_AVAILABLE:
+            patch.delitem(sys.modules, dspark.__name__)
         yield load
 
 
