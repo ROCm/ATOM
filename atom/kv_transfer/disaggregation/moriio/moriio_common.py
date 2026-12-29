@@ -62,8 +62,7 @@ class MoRIIOAgentMetadata(
     state_slot_bytes: dict[str, int] | None = None
     num_state_slots: int = 0
     # `server_instance_id`: a read of a source another one answered would find
-    # other KV (`MoRIIOConnector._answered_by`). Set with per-layer registration,
-    # the only one that serves reads.
+    # other KV (`MoRIIOConnector._answered_by`).
     server_id: str = ""
     # Region-mode layout (JSON list of [name, kind, unit_bytes, total_bytes,
     # reverse_indexed, chunk_bytes]), or None for per-layer registration.

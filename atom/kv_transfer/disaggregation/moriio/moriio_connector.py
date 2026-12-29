@@ -542,6 +542,7 @@ class MoRIIOConnector(KVConnectorBase):
             engine_id=self.engine_id,
             agent_metadata=self.moriio_wrapper.get_agent_metadata(),
             region_layout=json.dumps([r.layout() for r in regions]),
+            server_id=self._server_id,
         )
 
     def _remote_regions(

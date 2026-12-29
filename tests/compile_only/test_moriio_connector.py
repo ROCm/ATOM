@@ -627,8 +627,7 @@ class WritePathTest(unittest.TestCase):
 
     def test_a_malformed_push_request_is_dropped_not_raised(self):
         conn = self.make(producer=True)
-        # Raising here would take down the producer rank's listener thread, and
-        # queueing it the worker loop.
+        # Queued, it would take down the producer rank's worker loop.
         with self.assertLogs("atom", "ERROR") as logs:
             for bad in (
                 {},

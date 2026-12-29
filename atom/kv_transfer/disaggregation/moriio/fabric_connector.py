@@ -221,6 +221,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             region_layout=json.dumps([r.layout() for r in self._page_regions]),
             page_desc=desc,
             page_offsets=self._page_offsets,
+            server_id=self._server_id,
         )
         self._start_handshake_listener(metadata)
 

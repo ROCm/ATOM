@@ -35,6 +35,9 @@ from test_moriio_fabric import (
 from atom.kv_transfer.disaggregation.types import (
     ConnectorMetadata,
     KVConnectorOutput,
+    KVTransferRegion,
+    KVTransferTensors,
+    PageRegion,
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
@@ -290,6 +293,20 @@ def test_a_read_whose_handshake_was_dropped_again_waits_for_the_next(worker):
     assert d_rank.get_finished().failed_recving == {"old"}
     (read,) = d_rank._read_blocks.call_args_list
     assert read.kwargs["request_id"] == "new"
+
+
+@pytest.mark.parametrize("cls", [MoRIIOConnector, MoRIIOFabricConnector])
+def test_a_prefill_registered_by_regions_names_its_server_too(worker, cls):
+    """No read is served from one. A decode that asks for one is told so, and not
+    that the prefill restarted."""
+    p_rank = worker("kv_producer", cls)
+    p_rank._start_handshake_listener = partial(setattr, p_rank, "metadata")
+    view = SimpleNamespace(device=SimpleNamespace(type="cuda", index=0))
+    page = PageRegion(region=KVTransferRegion(0x1040, 128, 16), view=view)
+    tensors = KVTransferTensors(pages=[page])
+    p_rank.register_kv_caches({}, transfer_tensors=tensors, num_blocks=8)
+    assert p_rank.metadata.region_layout
+    assert p_rank.metadata.server_id == P_ID
 
 
 @pytest.mark.parametrize("version", ["this", "before"])
