@@ -179,16 +179,25 @@ jobs:
       - id: load
         env:
           EVENT_NAME: ${{ github.event_name }}
+          # Opt-in perf-trace tags (.github/scripts/perf_trace_request.py) are
+          # read only from a same-repo PR's body, passed here as data.
+          PR_BODY: ${{ github.event.pull_request.body }}
+          SAME_REPO_PR: >-
+            ${{ github.event_name == 'pull_request'
+                && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           python3 << 'PY'
-          import json, os
+          import json, os, sys
+          sys.path.insert(0, ".github/scripts")
+          from perf_trace_request import filter_matrix
           event = os.environ["EVENT_NAME"]
           # pr → pr models only; push to main → pr+main; schedule/dispatch → all
           level_map = {"schedule": "nightly", "workflow_dispatch": "nightly", "push": "main"}
           current = level_map.get(event, "pr")
           allowed = {"pr": {"pr"}, "main": {"pr", "main"}, "nightly": {"pr", "main", "nightly"}}[current]
           models = json.load(open(".github/benchmark/models_accuracy.json", encoding="utf-8"))
-          filtered = [m for m in models if m.get("test_level", "nightly") in allowed]
+          body = os.environ.get("PR_BODY", "") if os.environ.get("SAME_REPO_PR") == "true" else ""
+          filtered = filter_matrix(models, allowed, body)
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"models_json={json.dumps(filtered)}\n")
           print(f"Event={event} level={current}: {len(filtered)}/{len(models)} models")
@@ -871,6 +880,104 @@ jobs:
           name: diag-${{ matrix.model_name }}
           path: accuracy_test_results/diag/
           if-no-files-found: ignore
+
+      # Opt-in (perf_trace_request.py): after scoring, relaunch this job's
+      # container with a benchmark recipe and profile a concurrency sweep.
+      - name: Resolve perf-trace request
+        id: perf-trace
+        if: >-
+          ${{ !cancelled() && github.event_name == 'pull_request'
+              && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          MODEL_NAME: ${{ matrix.model_name }}
+        run: |
+          python3 .github/scripts/perf_trace_request.py recipe "$MODEL_NAME" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Profile the benchmark recipe sweep
+        if: ${{ !cancelled() && steps.perf-trace.outputs.enabled == 'true' }}
+        timeout-minutes: 180
+        env:
+          CELL: ${{ steps.perf-trace.outputs.cell }}
+          RECIPE_MODEL_PATH: ${{ steps.perf-trace.outputs.model_path }}
+          SERVER_ARGS: ${{ steps.perf-trace.outputs.server_args }}
+          RECIPE_ENV_VARS: ${{ steps.perf-trace.outputs.env_vars }}
+          INPUT_LEN: ${{ steps.perf-trace.outputs.input_len }}
+          OUTPUT_LEN: ${{ steps.perf-trace.outputs.output_len }}
+          CONCURRENCIES: ${{ steps.perf-trace.outputs.concurrencies }}
+        run: |
+          set -euo pipefail
+          docker exec "$CONTAINER_NAME" bash -lc ".github/scripts/atom_test.sh stop" || true
+          docker exec "$CONTAINER_NAME" bash -lc "rm -rf /app/trace && mkdir -p /app/trace"
+          if [ -n "${MODEL_HOST_ROOT:-}" ] && docker exec "$CONTAINER_NAME" test -d /models; then
+            model_path="/models/${RECIPE_MODEL_PATH}"
+          else
+            model_path="${RECIPE_MODEL_PATH}"
+          fi
+          launch_args="${SERVER_ARGS}"
+          if [ -n "${DRAFT_MODEL_ID:-}" ] && docker exec "$CONTAINER_NAME" test -f "${DRAFT_MODEL_DIR}/config.json"; then
+            launch_args="${launch_args/--draft-model ${DRAFT_MODEL_ID}/--draft-model ${DRAFT_MODEL_DIR}}"
+            echo "Using cached draft model: ${DRAFT_MODEL_DIR}"
+          fi
+          recipe_env=()
+          while IFS= read -r line; do
+            [ -n "$line" ] && recipe_env+=(-e "$line")
+          done <<< "${RECIPE_ENV_VARS}"
+          echo "Recipe ${CELL}: ${launch_args}"
+          # The window keeps each concurrency's prefill phase plus 32
+          # steady-state decode steps (ATOM_PROFILER_DECODE_STEPS); 512 forwards
+          # is only a safety bound.
+          echo ".github/scripts/atom_test.sh launch $model_path $launch_args" | \
+            docker exec \
+              -e ATOM_PR_SHAPES=true \
+              -e ATOM_PROFILER_WITH_STACK=0 -e ATOM_PROFILER_PROFILE_MEMORY=0 \
+              -e ATOM_PROFILER_DECODE_STEPS=32 -e ATOM_PROFILER_MAX_FORWARDS=512 \
+              -e ATOM_PROFILER_TIMEOUT=1800 \
+              "${recipe_env[@]}" \
+              -i "$CONTAINER_NAME" bash -l
+          docker exec "$CONTAINER_NAME" python3 .github/scripts/profile_sweep.py \
+            --cell "$CELL" --input-len "$INPUT_LEN" --output-len "$OUTPUT_LEN" \
+            --concurrencies "$CONCURRENCIES" --trace-dir /app/trace \
+            --summary "/app/trace/${CELL}-sweep-summary.json"
+
+      - name: Copy perf traces before container cleanup
+        if: ${{ always() && steps.perf-trace.outputs.enabled == 'true' }}
+        env:
+          CELL: ${{ steps.perf-trace.outputs.cell }}
+        run: |
+          mkdir -p perf-traces
+          docker cp "$CONTAINER_NAME:/app/trace/." perf-traces/ || true
+          docker exec "$CONTAINER_NAME" cat /tmp/atom_server.log > "perf-traces/${CELL}-server.log" 2>/dev/null || true
+          du -sh perf-traces
+          find perf-traces -name '*.json.gz' | sed 's#/[^/]*$##' | sort | uniq -c
+
+      - name: Upload perf traces
+        if: ${{ always() && steps.perf-trace.outputs.enabled == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-traces-${{ steps.perf-trace.outputs.cell }}-${{ github.run_attempt }}
+          path: perf-traces/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Extract operator inputs, GPU launches and Linear shapes
+        if: ${{ always() && steps.perf-trace.outputs.enabled == 'true' }}
+        timeout-minutes: 30
+        env:
+          CELL: ${{ steps.perf-trace.outputs.cell }}
+        run: |
+          python3 .github/scripts/extract_atom_shapes.py perf-traces perf-shapes \
+            --config "$CELL" --require-profile
+
+      - name: Upload shape tables
+        if: ${{ always() && steps.perf-trace.outputs.enabled == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-shapes-${{ steps.perf-trace.outputs.cell }}-${{ github.run_attempt }}
+          path: perf-shapes/
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Clean Up
         if: always()

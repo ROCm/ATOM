@@ -1299,6 +1299,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_ENABLE_DETAILED_ANNOTATION", "0") == "1"
     ),
     "ATOM_PROFILER_TIMEOUT": lambda: float(os.getenv("ATOM_PROFILER_TIMEOUT", "300")),
+    # Bound a run-phase profile (atom/model_engine/profile_window.py); 0 is no
+    # bound, the default. DECODE_STEPS: stop once that many consecutive
+    # decode-only forwards follow the last prefill. MAX_FORWARDS: stop after
+    # that many forwards. Checked before a forward, never mid-step.
+    "ATOM_PROFILER_DECODE_STEPS": lambda: _nonnegative_int_env(
+        "ATOM_PROFILER_DECODE_STEPS", 0
+    ),
+    "ATOM_PROFILER_MAX_FORWARDS": lambda: _nonnegative_int_env(
+        "ATOM_PROFILER_MAX_FORWARDS", 0
+    ),
     "ATOM_LOG_MORE": lambda: int(os.getenv("ATOM_LOG_MORE", "0")) != 0,
     # Level name for the "atom" logger and its console handler (DEBUG, INFO,
     # WARNING, ...); applied by atom.utils.set_atom_log_level(), which turns
