@@ -431,6 +431,64 @@ def transfers_state(transfer_tensors) -> bool:
 # ===================================================================
 
 
+class _ChunkedSendTiming:
+    """Per-request timing of one stage's P->D send (the direct `_execute_transfer`
+    path or the chunked one), logged at INFO under ATOM_PD_LOG_DESCRIPTORS
+    (diagnostics only; nothing here changes the send)."""
+
+    __slots__ = ("chunks", "computed_blocks", "last", "parts", "src_blocks", "t0")
+
+    def __init__(self) -> None:
+        self.t0 = self.last = time.monotonic()
+        self.parts: dict[str, float] = {}
+        self.chunks = 0
+        self.src_blocks = 0
+        self.computed_blocks = 0
+
+    def mark(self) -> None:
+        self.last = time.monotonic()
+
+    def add(self, part: str) -> None:
+        now = time.monotonic()
+        self.parts[part] = self.parts.get(part, 0.0) + (now - self.last)
+        self.last = now
+
+    def log(
+        self,
+        req_id,
+        pp_rank: int,
+        request_data: dict,
+        block_bytes: int,
+        path: str = "chunked",
+    ) -> None:
+        submitted = request_data.get("_submitted_at")
+        pending = request_data.get("_pending_since")
+        p = self.parts
+        logger.info(
+            "[PRODUCER] %s send: req=%s, pp_rank=%d, computed_blocks=%d, "
+            "chunks=%d, src_blocks=%d, est_bytes=%d, pending=%.3f, executor=%.3f, "
+            "setup=%.3f, wait_chunk=%.3f, sync=%.3f, write=%.3f, handoff_wait=%.3f, "
+            "state_write=%.3f, notify=%.3f, total=%.3f",
+            path,
+            req_id,
+            pp_rank,
+            self.computed_blocks,
+            self.chunks,
+            self.src_blocks,
+            self.src_blocks * block_bytes,
+            (submitted - pending) if submitted is not None and pending else -1.0,
+            (self.t0 - submitted) if submitted is not None else -1.0,
+            p.get("setup", 0.0),
+            p.get("wait_chunk", 0.0),
+            p.get("sync", 0.0),
+            p.get("write", 0.0),
+            p.get("handoff_wait", 0.0),
+            p.get("state_write", 0.0),
+            p.get("notify", 0.0),
+            time.monotonic() - self.t0,
+        )
+
+
 def _receive_block_offset(
     num_blocks: int,
     num_source_blocks: int,
@@ -3213,6 +3271,8 @@ class MooncakeConnector(KVConnectorBase):
                                 )
                             self._dispatch_ready_chunked_requests()
                         else:
+                            if envs.ATOM_PD_LOG_DESCRIPTORS:
+                                request_data["_submitted_at"] = time.monotonic()
                             self._send_executor.submit(
                                 self._execute_transfer, request_data
                             )
@@ -3303,6 +3363,7 @@ class MooncakeConnector(KVConnectorBase):
     def _execute_transfer(self, request_data: dict) -> None:
         """Compute offsets and perform RDMA write for a single request."""
         self._send_transfer.posted = False
+        timing = _ChunkedSendTiming() if envs.ATOM_PD_LOG_DESCRIPTORS else None
         try:
             req_id = request_data["request_id"]
             transfer_id = request_data.get("transfer_id", req_id)
@@ -3449,6 +3510,11 @@ class MooncakeConnector(KVConnectorBase):
                         target,
                     )
 
+            if timing is not None:
+                timing.computed_blocks = request_data.get("num_computed_blocks", 0)
+                timing.src_blocks = len(src_block_ids)
+                timing.chunks = 1
+                timing.add("setup")
             if has_slot_data:
                 transfer_ok = self._execute_block_slot_transfer(
                     request_data,
@@ -3470,6 +3536,8 @@ class MooncakeConnector(KVConnectorBase):
                     kv_cache_ready_event,
                     engine=engine,
                 )
+            if timing is not None:
+                timing.add("write")
 
             if not transfer_ok:
                 logger.error(
@@ -3483,6 +3551,15 @@ class MooncakeConnector(KVConnectorBase):
 
             # Notify consumer — all data (blocks + slot state) is written.
             self._notify_transfer_result(request_data, success=True)
+            if timing is not None:
+                timing.add("notify")
+                timing.log(
+                    req_id,
+                    self.pp_rank,
+                    request_data,
+                    sum(self._per_block_bytes_list),
+                    path="direct",
+                )
 
             # Track refcount for multi-consumer TP fan-out.
             all_done = False
@@ -3636,6 +3713,8 @@ class MooncakeConnector(KVConnectorBase):
                     failures.append(data)
                 else:
                     if acquired:
+                        if envs.ATOM_PD_LOG_DESCRIPTORS:
+                            data["_pending_since"] = queued_at
                         submissions.append((data, state))
             self._pending_chunked_requests = pending
         for data in failures:
@@ -3644,6 +3723,8 @@ class MooncakeConnector(KVConnectorBase):
                 self._notify_transfer_result, data, success=False, started_writes=False
             )
         for data, state in submissions:
+            if envs.ATOM_PD_LOG_DESCRIPTORS:
+                data["_submitted_at"] = time.monotonic()
             self._send_executor.submit(self._execute_chunked_transfer, data, state)
 
     def _execute_chunked_transfer(
@@ -3651,6 +3732,7 @@ class MooncakeConnector(KVConnectorBase):
     ) -> None:
         """Send an already-claimed source; only the dispatcher admits readers."""
         self._send_transfer.posted = False
+        timing = _ChunkedSendTiming() if envs.ATOM_PD_LOG_DESCRIPTORS else None
         try:
             # The admission deadline covers waiting for P capacity. Start the
             # write window only once a send worker actually starts this reader.
@@ -3694,14 +3776,22 @@ class MooncakeConnector(KVConnectorBase):
             }
             # Relative offset in D's remaining (prefix-trimmed) block table.
             dst_block_offset = 0
+            if timing is not None:
+                timing.computed_blocks = request_data.get("num_computed_blocks", 0)
             while src_block_offset < len(state.block_ids):
+                if timing is not None:
+                    timing.mark()
                 chunk_src_block_ids, event, src_block_end = state.wait_chunk(
                     src_block_offset=src_block_offset,
                     src_blocks_per_dst_block=src_blocks_per_dst_block,
                 )
+                if timing is not None:
+                    timing.add("wait_chunk")
                 # Synchronize in this send thread, never the scheduling thread.
                 # This also protects plain RDMA reads, not only index staging.
                 event.synchronize()
+                if timing is not None:
+                    timing.add("sync")
                 num_chunk_dst_blocks = (
                     src_block_end - src_block_offset + src_blocks_per_dst_block - 1
                 ) // src_blocks_per_dst_block
@@ -3733,9 +3823,17 @@ class MooncakeConnector(KVConnectorBase):
                     )
                 if not ok:
                     raise RuntimeError("chunk RDMA write failed")
+                if timing is not None:
+                    timing.add("write")
+                    timing.chunks += 1
+                    timing.src_blocks += len(chunk_src_block_ids)
                 src_block_offset = src_block_end
                 dst_block_offset += num_chunk_dst_blocks
+            if timing is not None:
+                timing.mark()
             handoff = state.wait_handoff()
+            if timing is not None:
+                timing.add("handoff_wait")
             if has_slots:
                 prefill_data = {
                     "slot_index": state.slot_index,
@@ -3753,8 +3851,18 @@ class MooncakeConnector(KVConnectorBase):
                     engine=engine,
                 ):
                     raise RuntimeError("final state RDMA write failed")
+                if timing is not None:
+                    timing.add("state_write")
             request_data["prefill_handoff"] = handoff
             self._notify_transfer_result(request_data, success=True)
+            if timing is not None:
+                timing.add("notify")
+                timing.log(
+                    req_id,
+                    self.pp_rank,
+                    request_data,
+                    sum(self._per_block_bytes_list),
+                )
         except Exception:
             logger.exception(
                 "Chunked KV transfer failed for %s", request_data.get("transfer_id")

@@ -1490,6 +1490,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Write log lines on a thread of their own (`ThreadedConsoleHandler`), so that a
     # busy disk behind the log does not hold the thread that logs.
     "ATOM_LOG_THREAD": lambda: _flag_env("ATOM_LOG_THREAD"),
+    # Mooncake P/D producer diagnostics (default off): log each block hand-over's
+    # descriptor count, and one line per request and stage for a chunked send with
+    # its parts (pending, executor queue, wait for chunks, event sync, writes,
+    # hand-off wait, state write, notify), at INFO. Changes nothing it measures.
     "ATOM_PD_LOG_DESCRIPTORS": lambda: _flag_env("ATOM_PD_LOG_DESCRIPTORS"),
     # RTL (rocm-trace-lite) GPU kernel tracing. No Python code outside tests
     # consumes this value: it names the output directory that
