@@ -1422,13 +1422,13 @@ separate AOS1 object. Together they form one logical reusable boundary after
 PAGE coverage and SLOT publication both succeed.
 
 A SLOT is saved only when a prefill chunk ends exactly on its boundary, so the
-snapshot is of that completion frontier. Only the HBM checkpoint grid ends a
-prefill chunk on a SLOT boundary, and only with HBM prefix caching on; otherwise
-a SLOT is stored only where a chunk happens to end there. Boundaries at zero,
-beyond fully computed tokens, or without a valid request group are not emitted.
-The prefill does not wait. A boundary reached while an earlier SLOT of the
-request is still being saved is stored only if that save is reported done before
-the request's next forward is scheduled.
+snapshot is of that completion frontier. The scheduler ends a chunk there when
+it cuts one for an HBM state checkpoint at that position, which needs HBM prefix
+caching; otherwise a SLOT is saved only where a chunk happens to end there.
+Boundaries at zero, beyond fully computed tokens, or without a valid request
+group are not emitted. The prefill does not wait. A boundary reached while an
+earlier SLOT of the request is still being saved is stored only if that save is
+reported done before the request's next forward is scheduled.
 
 ## Correctness, fp8 & Failure Handling
 
