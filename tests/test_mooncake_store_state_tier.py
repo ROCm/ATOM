@@ -44,6 +44,7 @@ from wait_helpers import WAIT_S, wait_until
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
+    LoadOperationId,
     SaveOperationId,
     SaveSourceGroupId,
     StateStoreOperationId,
@@ -286,6 +287,31 @@ def test_a_failed_renewal_beside_a_load_is_only_logged(
         with caplog.at_level("WARNING", logger="atom"):
             assert len(scheduler.build_connector_meta().requests) == 1
             wait_until(lambda: "renew boom" in caplog.text, "the renewal's failure")
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("leg", ["state", "kv"])
+def test_no_save_leaves_while_a_load_of_its_request_is_out(cluster, leg):
+    """If that load fails, the request gives back the blocks such a save would read. A
+    request that ends meanwhile is held for the load alone: it has no save pending."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        seq = _joint_seq(6, 30)
+        scheduler.update_state_after_alloc(seq)
+        seq.num_cached_tokens = 16
+        assert scheduler._has_pending_save(seq)
+        if leg == "state":
+            seq.offload_joint.load_hash = 7
+        else:
+            scheduler._active_load_operations["6"] = (seq, LoadOperationId(6, 0))
+        assert scheduler.build_connector_meta().requests == []
+        assert not scheduler._has_pending_save(seq)
+        seq.offload_joint.load_hash = -1
+        scheduler._active_load_operations.clear()
+        [request] = scheduler.build_connector_meta().requests
+        assert request.save_spec.skip_leading_tokens == 0
+        assert request.chunk_hashes == prompt_chunk_hashes(seq, CHUNK)[: 2 * 16]
     finally:
         scheduler.close()
 
