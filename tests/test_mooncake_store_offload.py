@@ -4155,6 +4155,13 @@ def test_the_replicas_are_asked_for_only_where_the_answer_matters(cluster, monke
     assert not [call for s in cluster.stores for call in s.calls]
     store.replicas["c"] = ("local_disk",)
     assert client.submission_bytes(names, [fail] * 3, size) == 3 * size
+    # Each key is posted in slices of its own: 37 of these are within a round in
+    # bytes, but fill 259 slices of the 256 it takes.
+    names = [f"d{i}" for i in range(37)]
+    store.replicas["d0"] = ("local_disk",)
+    assert 37 * 422_400 < client.one_round_bytes
+    whole = client.submission_bytes(names, [fail] * 37, 422_400)
+    assert whole == 259 * client.slice_bytes > client.one_round_bytes
 
 
 def test_a_finished_put_of_a_key_taken_over_keeps_slot_and_store(

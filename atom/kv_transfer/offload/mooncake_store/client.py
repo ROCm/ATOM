@@ -191,7 +191,12 @@ def _one_round_bytes(protocol: str) -> int:
     if protocol == "tcp":
         return sys.maxsize
     slices = _setting("MC_MAX_WR", _ROUND_SLICES) - _SPARE_SLICES
-    return max(slices, 0) * _setting("MC_SLICE_SIZE", _SLICE_BYTES)
+    return max(slices, 0) * _slice_bytes()
+
+
+def _slice_bytes() -> int:
+    """What Mooncake posts of a key at a time; its last slice may hold less."""
+    return _setting("MC_SLICE_SIZE", _SLICE_BYTES)
 
 
 def _put_wait_s(protocol: str) -> float:
@@ -268,6 +273,7 @@ class MooncakeStoreClient:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
         self.one_round_bytes = _one_round_bytes(protocol)
+        self.slice_bytes = _slice_bytes()
         self.put_wait_s = _put_wait_s(protocol)
         self._calls = CallStats()
         store = _new_distributed_store()
@@ -451,9 +457,9 @@ class MooncakeStoreClient:
 
         An object in an owner's memory is a submission of its own, of
         ``nbytes``. All the keys an owner holds only on its disk are one, which
-        fails as a whole: then it is the bytes of every key that failed. Which
-        it was makes a difference only when those pass ``one_round_bytes`` and
-        one key does not. The master is asked then, and only an answer that has
+        fails as a whole: then it is the bytes of every key that failed, in the
+        whole slices each key is posted in. Which it was makes a difference only
+        when those pass ``one_round_bytes`` and one key does not. The master is asked then, and only an answer that has
         every replica of every such key in memory counts as the first.
 
         The answer is later than the get. A key read from disk and promoted to
@@ -461,17 +467,24 @@ class MooncakeStoreClient:
         too in between, and is in memory again, is taken for a memory one.
         """
         failed = [key for key, rc in zip(keys, codes) if not _ended(rc)]
-        if not nbytes <= self.one_round_bytes < nbytes * len(failed):
+        together = -(-nbytes // self.slice_bytes) * self.slice_bytes * len(failed)
+        if not nbytes <= self.one_round_bytes < together:
             return nbytes
         try:
             replicas = self._store.batch_get_replica_desc(failed)
-        except Exception:  # noqa: BLE001  # no answer: as on disk
+        except Exception:
+            logger.warning(
+                "Mooncake Store: the master did not say where %d chunks of a failed "
+                "get are; they are taken for chunks on an owner's disk",
+                len(failed),
+                exc_info=True,
+            )
             replicas = {}
         in_memory = all(
             replicas.get(key) and all(r.is_memory_replica() for r in replicas[key])
             for key in failed
         )
-        return nbytes if in_memory else nbytes * len(failed)
+        return nbytes if in_memory else together
 
     def put_marker(self, key: str, nbytes: int, *, replicas: int) -> int:
         """Create ``key`` as a hard-pinned object nothing writes; 0 or a negative code.
