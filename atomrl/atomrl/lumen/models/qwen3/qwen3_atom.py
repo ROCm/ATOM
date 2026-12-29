@@ -517,6 +517,10 @@ def _final_norm_forward(norm):
     return forward
 
 
+def _stacked_residual_stream(output: torch.Tensor) -> torch.Tensor:
+    return output[0] + output[1]
+
+
 def enable_atom_forward(model, *, fp8: bool = False):
     """Install the ATOM-matched forward on an HF Qwen3 or Qwen3-MoE causal LM, in place.
 
@@ -562,6 +566,9 @@ def enable_atom_forward(model, *, fp8: bool = False):
         else:
             mlp.forward = _mlp_forward(mlp, linear)
         layer.forward = _layer_forward(layer)
+        # The layer returns ``torch.stack((hidden, residual))``; the un-normed
+        # residual stream a draft taps is their sum (draft_capture reads this).
+        layer.aux_hidden_state = _stacked_residual_stream
     backbone.norm.forward = _final_norm_forward(backbone.norm)
     lm_head = model.lm_head
     lm_head.forward = lambda x: _bf16_linear(x, lm_head)

@@ -518,8 +518,9 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
     monkeypatch, armed, block
 ):
     """Armed, the runner binds the draft to its filters, keeps top-k ties and
-    arms the ratio verify (scratch and compile) for the model dtype and the
-    drafter's verify rule; unarmed it touches none of them."""
+    arms the ratio verify (scratch and compile) for the model dtype, the
+    drafter's verify rule and its q store's width; unarmed it touches none of
+    them."""
     import numpy as np
 
     top_ks = SimpleNamespace(gpu=torch.zeros(4, dtype=torch.int32), np=np.zeros(4))
@@ -529,6 +530,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
             ratio_spec=sys.modules[
                 runner_module.RejectionSampler.__module__
             ].RatioVerifySpec(block, True),
+            q_store=SimpleNamespace(ids=torch.empty(12, 16, dtype=torch.int32)),
         )
         if armed
         else None
@@ -558,6 +560,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         "cpu",
         spec=lossless.ratio_spec,
         vocab_shard_counts=(1,),
+        num_q_candidates=16,
     )
 
 

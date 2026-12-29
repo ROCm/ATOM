@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# Synchronous DSpark arm. Non-draft settings match sync_ar_bf16.yaml.
+cluster:
+  num_nodes: 1
+  gpus_per_node: 8
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    actor:
+      num_workers: 8
+      dispatch_mode: dp_compute_proto
+    rollout:
+      num_workers: 0
+
+policy:
+  model_name: "${oc.env:DATA_ROOT}/models/Qwen3-8B"
+  training_backend: fsdp2
+  generation_backend: atom
+  max_total_sequence_length: 20480
+  max_response_length: 16384
+  train_global_batch_size: 512
+  gen_batch_size: 32
+  train_micro_batch_size: 1
+  max_token_len_per_gpu: 20480
+  learning_rate: 1.0e-6
+  lr_warmup_steps: 5
+  weight_decay: 0.1
+  max_grad_norm: 1.0
+  lr_decay_style: constant
+  training:
+    optimizer_dtype: bf16
+    fsdp_cfg:
+      param_offload: false
+      optimizer_offload: false
+      reshard_after_forward: true
+  generation:
+    atom_cfg:
+      transport: ray_http
+      tensor_parallel_size: 1
+      data_parallel_size: 1
+      max_model_len: 20480
+      kv_cache_dtype: bf16
+      gpu_memory_utilization: 0.55
+      enable_prefix_caching: false
+      online_quant_config: null
+      engine_kwargs:
+        method: dspark
+        draft_model: "${oc.env:DATA_ROOT}/models/dspark_qwen3_8b_block7"
+        num_speculative_tokens: 7
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      max_model_len: 20480
+      max_num_batched_tokens: 32768
+      max_num_seqs: 64
+      dtype: bfloat16
+      enforce_eager: true
+      enable_chunked_prefill: true
+      calculate_log_probs: true
+      enable_sleep_mode: true
+      sleep_level: 2
+      update_weights_bucket_megabytes: 512
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+  draft:
+    enabled: true
+    model_name: "${oc.env:DATA_ROOT}/models/dspark_qwen3_8b_block7"
+    speculator_type: dspark
+    target_layer_ids: [1, 9, 17, 25, 33]
+    loss_weight: 1.0
+    learning_rate: 3.0e-5
+    weight_decay: 0.01
+    num_anchors: 64
+    ce_loss_alpha: 0.1
+    l1_loss_alpha: 0.9
+    confidence_loss_alpha: 1.0
+    loss_decay_gamma: 4.0
+    share_policy_embed_and_head: true
+
+algorithm:
+  name: grpo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  loss_agg_mode: token-mean
+  grpo:
+    num_generations: 16
+    kl_coeff: 0.0
+    clip_ratio: 0.2
+    num_ppo_epochs: 1
+    num_mini_batches: 1
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    enabled: false
+    rollout_is: token
+    rollout_is_threshold: "2.0"
+    rollout_is_batch_normalize: false
+    rollout_rs: ""
+    bypass_mode: false
+
+weight_sync:
+  enabled: true
+  backend: auto
+
+reward:
+  scorer: dapo
+  dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt4096/dapo-math-17k.filtered.parquet"
+  shuffle: true
+  shuffle_seed: 10086
+
+# val_batch_size=0 evaluates all 960 rows; completed steps 5 and 10 validate.
+val_dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt4096/aime-2024.filtered.parquet"
+val_steps: 5
+val_batch_size: 0
+eval:
+  enabled: false
+  num_samples: 0
+
+checkpointing:
+  checkpoint_dir: ""
+  save_steps: 1000
+  save_total_limit: 0
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 10
+seed: 10086
