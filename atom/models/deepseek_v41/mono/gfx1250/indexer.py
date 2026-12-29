@@ -76,7 +76,7 @@ class Gfx1250MonoIndexer:
 
     # ------------------------------------------------------------------ binding
     def _bind(self):
-        from atom.models.deepseek_v41.mono.gfx1250.weights.planes import (
+        from atom.models.deepseek_v41.mono.gfx1250.weights.fp8 import (
             checkpoint_bytes,
             stored_preshuffled,
         )

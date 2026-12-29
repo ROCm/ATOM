@@ -325,11 +325,19 @@ def test_gfx1250_indexer_declines_wide_steps():
 
 @pytest.mark.parametrize("world", [4, 8, 16])
 def test_dep_rank_local_decode(monkeypatch, world):
+    import sys
+
     from atom.models.deepseek_v41.mono import decode_step
     from atom.models.deepseek_v41.mono.gfx1250 import index_dispatch as dispatch
 
+    # A DEP worker has local TP1. Loading the whole-step expert planes
+    # would ask for a nonexistent TP1 manifest before the first launch.
+    monkeypatch.setitem(
+        sys.modules, "atom.models.deepseek_v41.mono.gfx1250.weights.planes", None
+    )
     config = SimpleNamespace(
-        tensor_parallel_size=world,
+        data_parallel_size=world,
+        tensor_parallel_size=1,
         enable_dp_attention=True,
         enable_expert_parallel=True,
         index_cache_dtype="fp4",
