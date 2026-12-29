@@ -2076,6 +2076,10 @@ def test_a_load_refused_for_a_save_leaves_its_boundary_to_the_next_request(
     boundaries, output = load(second)
     assert boundaries == ([] if lost else [8192])
     assert output.finished_loading == (set() if lost else {2})
+    answer = ConnectorCompletion(
+        DSV4_SLOT_KEPT_CHANNEL, StateTouchId(boundary_hash, 9), not lost
+    )
+    assert sched.connector_completion(answer) is None, "not a terminal save"
 
 
 def test_the_profile_says_how_long_loads_held_the_row(monkeypatch, caplog):
