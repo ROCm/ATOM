@@ -280,6 +280,9 @@ def test_starts_listens_on_both_ports_and_stops(fake_bin, tmp_path, multi):
         (["--l1-size-gb", "8"], {}, "needs --eviction-policy to size"),
         ("--chunk-size 256", {}, "needs --l1-size-gb and --eviction-policy"),
         (SIZE, {}, "needs --null-block-id -1"),
+        ([*L1, "--null-block-i", "0"], {}, "spell out --null-block-i in full"),
+        ([*L1, "--http-p=9000"], {}, "spell out --http-p in full"),
+        ([*L1, "--po", "1", "--hos", "0.0.0.0"], {}, "spell out --hos, --po in full"),
         ([*L1, "--null-block-id", "0"], {}, "needs --null-block-id -1"),
         ([*L1, "--port", "1"], {}, "--host/--port"),
         ([*L1, "--http-port", "5555"], {"lmcache.mp.port": 5555}, "--http-port"),
@@ -664,7 +667,9 @@ def test_a_server_that_exited_keeps_its_pid_until_stop_and_stop_runs_once(
     finally:
         server.stop()
     assert server.proc.returncode == 5
+    # Its pid is free now: stand in for another group that took the number.
     signals = []
+    monkeypatch.setattr(mod, "_group_alive", lambda pgid: True)
     monkeypatch.setattr(mod.os, "killpg", lambda *a: signals.append(a))
     server.stop()
     assert signals == []

@@ -35,6 +35,15 @@ EXAMPLE_ARGS = (
     "--chunk-size 256 --null-block-id -1 --separate-object-groups "
     "--supported-transfer-mode lmcache_driven --l1-size-gb 64 --eviction-policy LRU"
 )
+_CHECKED_FLAGS = (
+    "--host",
+    "--port",
+    "--http-port",
+    "--null-block-id",
+    "--l1-size-gb",
+    "--eviction-policy",
+    "--l1-manager",
+)
 _LOOPBACK = ("localhost", "127.0.0.1", "::1")
 _DEFAULT_HTTP_PORT = 8080
 _PR_SET_PDEATHSIG = 1
@@ -89,6 +98,19 @@ def _server_args(value: Any) -> list[str]:
             f"or a list of strings, e.g. {EXAMPLE_ARGS!r}; got {value!r}"
         )
     given = {a.split("=", 1)[0] for a in args}
+    # argparse reads an unambiguous prefix as the full option; the engine
+    # checks these by their full names only.
+    short = sorted(
+        g
+        for g in given
+        if g.startswith("--")
+        and g not in _CHECKED_FLAGS
+        and any(f.startswith(g) for f in _CHECKED_FLAGS)
+    )
+    if short:
+        raise ValueError(
+            f"{OWNED_SERVER_KEY}: spell out {', '.join(short)} in full; got {value!r}"
+        )
     if given & {"--host", "--port"}:
         raise ValueError(
             f"{OWNED_SERVER_KEY}: --host/--port come from lmcache.mp.host/port"
@@ -421,7 +443,8 @@ class OwnedLMCacheServer:
                 self.exit_status(),
             )
         proc.wait()  # the group is gone: its id may now be reused
-        self._stopped = True
+        self._stopped = True  # an interrupted stop leaves atexit to retry
+        atexit.unregister(self.stop)
         self._close_log()
         for lock in self._reservations:
             lock.close()  # after the server is gone: the ports are free
