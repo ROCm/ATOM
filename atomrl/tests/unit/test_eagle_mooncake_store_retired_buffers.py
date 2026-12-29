@@ -26,6 +26,7 @@ from atomrl.transfer.mooncake_config import MooncakeConfig
 TRANSFER_FAIL = -800
 NO_AVAILABLE_HANDLE = -200
 OBJECT_NOT_FOUND = -704
+INVALID_PARAMS = -600
 RAISES = None
 HIDDEN = 4
 LENGTH = 8
@@ -43,7 +44,7 @@ class _MooncakeStore:
         self.registered = {}
         self.objects = {}
         self.put_configs = []
-        self.direct_gets = 0
+        self.reads = []  # where each `batch_get_into` read to
         self.given = []  # the bytes each failed put was given
         self.sent = []  # the bytes its late read found
 
@@ -52,6 +53,10 @@ class _MooncakeStore:
 
     def register_buffer(self, ptr, size):
         self.registered[ptr] = size
+        return 0
+
+    def unregister_buffer(self, ptr):
+        del self.registered[ptr]
         return 0
 
     def _check_registered(self, ptr, size):
@@ -63,6 +68,15 @@ class _MooncakeStore:
         if code is RAISES:
             raise RuntimeError("no answer")
         return [code] * len(keys)
+
+    @property
+    def full_size_buffers(self):
+        """All but the host receive buffers, which have the size of a row."""
+        return {ptr for ptr, size in self.registered.items() if size == BUFFER_BYTES}
+
+    @property
+    def direct_gets(self):
+        return sum(ptr in self.full_size_buffers for ptr in self.reads)
 
     def run_late_transfers(self):
         while self.late:
@@ -89,15 +103,24 @@ class _MooncakeStore:
         self.objects.update(zip(keys, rows))
         return [0] * len(keys)
 
+    def get_size(self, key):
+        return len(self.objects[key]) if key in self.objects else OBJECT_NOT_FOUND
+
     def batch_get_into(self, keys, ptrs, sizes):
-        self.direct_gets += 1
-        rows = [self.objects[key] for key in keys]
-        writes = [partial(self._write, p, row) for p, row in zip(ptrs, rows)]
+        self.reads.append(ptrs[0])
+        results, writes = [], []
+        for key, ptr, size in zip(keys, ptrs, sizes):
+            row = self.objects.get(key)
+            if row is None or len(row) > size:
+                results.append(OBJECT_NOT_FOUND if row is None else INVALID_PARAMS)
+                continue
+            results.append(len(row))
+            writes.append(partial(self._write, ptr, row))
         if self.failures:
             return self._fail(keys, writes)
         for write in writes:
             write()
-        return [len(row) for row in rows]
+        return results
 
     def batch_get_buffer(self, keys):
         memory = [ctypes.create_string_buffer(self.objects[k]) for k in keys]
@@ -114,28 +137,28 @@ class _MooncakeStore:
         pass
 
 
-def _row(seed: int) -> dict[str, torch.Tensor]:
+def _row(seed: int, length: int = LENGTH) -> dict[str, torch.Tensor]:
     return {
-        "hidden_states": torch.full((LENGTH, HIDDEN), seed, dtype=torch.bfloat16),
-        "input_ids": torch.arange(seed, seed + LENGTH, dtype=torch.int64),
+        "hidden_states": torch.full((length, HIDDEN), seed, dtype=torch.bfloat16),
+        "input_ids": torch.arange(seed, seed + length, dtype=torch.int64),
     }
 
 
-def _put(store, seed):
-    store.put(f"row{seed}", **_row(seed))
+def _put(store, seed, length=LENGTH):
+    store.put(f"row{seed}", **_row(seed, length))
     store.flush()
 
 
-def _get(store, seed):
-    shapes = {"hidden_states": (LENGTH, HIDDEN), "input_ids": (LENGTH,)}
+def _get(store, seed, length=LENGTH):
+    shapes = {"hidden_states": (length, HIDDEN), "input_ids": (length,)}
     return store.get(
         f"row{seed}", shapes, {"hidden_states": torch.bfloat16}, torch.device("cpu")
     )
 
 
-def _assert_is_row(output, seed):
-    assert torch.equal(output.hidden_states, _row(seed)["hidden_states"])
-    assert torch.equal(output.input_ids, _row(seed)["input_ids"])
+def _assert_is_row(output, seed, length=LENGTH):
+    assert torch.equal(output.hidden_states, _row(seed, length)["hidden_states"])
+    assert torch.equal(output.input_ids, _row(seed, length)["input_ids"])
 
 
 @pytest.fixture
@@ -237,12 +260,12 @@ def test_a_late_read_of_a_failed_put_never_sends_another_row(
 
 def test_a_put_that_left_nothing_keeps_its_buffer(build, gpu_direct):
     store = build(gpu_direct=gpu_direct)
-    registered = dict(store._store.registered)
+    buffers = store._store.full_size_buffers
     store._store.failures = [NO_AVAILABLE_HANDLE]
     for seed in range(1, 6):
         _put(store, seed)
         _assert_is_row(_get(store, seed), seed)
-    assert store._store.registered == registered
+    assert store._store.full_size_buffers == buffers
 
 
 def test_puts_go_on_however_many_buffers_are_retired(build, gpu_direct):
@@ -250,13 +273,13 @@ def test_puts_go_on_however_many_buffers_are_retired(build, gpu_direct):
     latest failures still rest."""
     store = build(gpu_direct=gpu_direct)
     mooncake = store._store
-    num_buffers = len(mooncake.registered)
+    num_buffers = len(mooncake.full_size_buffers)
     num_failures = 3 * MAX_RETIRED_BUFFERS
     for seed in range(num_failures):
         mooncake.failures = [TRANSFER_FAIL]
         _put(store, seed)
         _assert_is_row(_get(store, seed), seed)
-    assert len(mooncake.registered) == num_buffers + MAX_RETIRED_BUFFERS
+    assert len(mooncake.full_size_buffers) == num_buffers + MAX_RETIRED_BUFFERS
 
     # Puts that succeed stay in the buffer they were given, and rotate no further.
     for seed in range(2 * MAX_RETIRED_BUFFERS):
@@ -301,13 +324,13 @@ def test_a_late_write_of_a_failed_get_never_reaches_the_next_row(build, code):
 
 def test_a_get_that_left_nothing_keeps_the_gpu_buffer(build):
     store = build(gpu_direct=True)
-    registered = dict(store._store.registered)
+    buffers = store._store.full_size_buffers
     _put(store, 1)
     store._store.failures = [OBJECT_NOT_FOUND]
     for _ in range(2):
         _assert_is_row(_get(store, 1), 1)
     assert store._store.direct_gets == 2
-    assert store._store.registered == registered
+    assert store._store.full_size_buffers == buffers
 
 
 def test_a_new_gpu_buffer_waits_for_the_work_queued_on_its_memory(build, monkeypatch):
@@ -328,26 +351,28 @@ def test_a_new_gpu_buffer_waits_for_the_work_queued_on_its_memory(build, monkeyp
 def test_gpu_direct_gets_go_on_however_many_buffers_are_retired(build):
     store = build(gpu_direct=True)
     mooncake = store._store
-    num_buffers = len(mooncake.registered)
+    num_buffers = len(mooncake.full_size_buffers)
     _put(store, 1)
     num_failures = 3 * MAX_RETIRED_BUFFERS
-    mooncake.failures = [TRANSFER_FAIL] * num_failures
-    for _ in range(num_failures + 1):
+    for _ in range(num_failures):
+        mooncake.failures = [TRANSFER_FAIL]
         _assert_is_row(_get(store, 1), 1)
+    _assert_is_row(_get(store, 1), 1)
     assert mooncake.direct_gets == num_failures + 1
-    assert len(mooncake.registered) == num_buffers + MAX_RETIRED_BUFFERS
+    assert len(mooncake.full_size_buffers) == num_buffers + MAX_RETIRED_BUFFERS
 
 
 @pytest.fixture(params=["allocate", "register"])
 def out_of_memory(request):
     """Makes a store unable to get another buffer, for a patch's lifetime."""
 
-    def refuse(_buf):
+    def refuse(*_args):
         raise RuntimeError("out of memory")
 
     def apply(patch, store):
         if request.param == "allocate":
             patch.setattr(eagle_mooncake_store, "_new_like", refuse)
+            patch.setattr(eagle_mooncake_store, "HostReceiveBuffer", refuse)
         else:
             patch.setattr(store._store, "register_buffer", lambda *_: -1)
 
@@ -358,13 +383,13 @@ def test_a_put_without_memory_for_a_new_buffer_goes_on_in_the_same(
     build, gpu_direct, monkeypatch, out_of_memory
 ):
     store = build(gpu_direct=gpu_direct)
-    registered = dict(store._store.registered)
+    buffers = store._store.full_size_buffers
     out_of_memory(monkeypatch, store)
     for seed in range(4):
         store._store.failures = [TRANSFER_FAIL]
         _put(store, seed)
         _assert_is_row(_get(store, seed), seed)
-    assert store._store.registered == registered
+    assert store._store.full_size_buffers == buffers
 
 
 def test_a_get_without_memory_for_a_new_buffer_uses_host_memory(
@@ -401,3 +426,227 @@ def test_the_client_closes_before_its_buffers_are_freed(build, monkeypatch):
     store.close()
     assert at_close[0] == 1 and all(at_close[1:])
     assert not store._retired_buffers and [b.ptr for b in buffers] == [0, 0]
+    assert not store._free_receive_buffers and not store._registered_buffers
+
+
+@pytest.fixture
+def host_store(build):
+    """A store that reads through host memory, as every trainer's does."""
+    return build(gpu_direct=False)
+
+
+def _after_next_read(monkeypatch, mooncake, action):
+    """Runs ``action`` between the next read's end and the copy out of its buffer."""
+    read = mooncake.batch_get_into
+
+    def read_then_act(*args):
+        monkeypatch.setattr(mooncake, "batch_get_into", read)
+        results = read(*args)
+        action()
+        return results
+
+    monkeypatch.setattr(mooncake, "batch_get_into", read_then_act)
+
+
+@pytest.mark.parametrize("code", [TRANSFER_FAIL, RAISES])
+@pytest.mark.parametrize("next_length", [LENGTH, 4 * LENGTH])
+def test_a_late_write_of_a_failed_host_read_never_reaches_the_next_row(
+    host_store, monkeypatch, code, next_length
+):
+    mooncake = host_store._store
+    _put(host_store, 1)
+    _put(host_store, 2, next_length)
+    mooncake.failures = [code]
+    if code is RAISES:
+        with pytest.raises(RuntimeError, match="no answer"):
+            _get(host_store, 1)
+    else:
+        _assert_is_row(_get(host_store, 1), 1)  # read again
+    assert mooncake.late
+    _after_next_read(monkeypatch, mooncake, mooncake.run_late_transfers)
+    _assert_is_row(_get(host_store, 2, next_length), 2, next_length)
+    assert not mooncake.late
+
+
+def test_host_reads_go_on_however_many_buffers_are_retired(host_store):
+    mooncake = host_store._store
+    num_buffers = len(mooncake.registered)
+    _put(host_store, 1)
+    for _ in range(3 * MAX_RETIRED_BUFFERS):
+        mooncake.failures = [TRANSFER_FAIL]
+        _assert_is_row(_get(host_store, 1), 1)
+    assert len(mooncake.registered) == num_buffers + MAX_RETIRED_BUFFERS + 1
+
+
+def test_a_longer_row_past_the_bound_never_gets_a_retired_buffer_too_small_for_it(
+    host_store,
+):
+    mooncake = host_store._store
+    _put(host_store, 1)
+    _put(host_store, 2, 4 * LENGTH)
+    for _ in range(MAX_RETIRED_BUFFERS):
+        mooncake.failures = [TRANSFER_FAIL]
+        _assert_is_row(_get(host_store, 1), 1)
+    mooncake.failures = [TRANSFER_FAIL]
+    num_reads = len(mooncake.reads)
+    _assert_is_row(_get(host_store, 2, 4 * LENGTH), 2, 4 * LENGTH)
+    assert len(mooncake.reads) == num_reads + 1  # then through Mooncake's memory
+    mooncake.run_late_transfers()
+
+
+def test_a_row_put_while_the_reader_waits_is_read(host_store, monkeypatch, sleeps):
+    def put_the_rest(seconds):
+        sleeps.append(seconds)
+        host_store._store.objects.update(ids)
+
+    _put(host_store, 1)
+    ids = {"row1_ids": host_store._store.objects.pop("row1_ids")}
+    monkeypatch.setattr(eagle_mooncake_store.time, "sleep", put_the_rest)
+    _assert_is_row(_get(host_store, 1), 1)
+    assert sleeps == [host_store.config.get_retry_wait_seconds]
+    assert len(host_store._store.reads) == 1  # none before all of it was there
+
+
+def test_a_row_that_never_comes_is_given_up_after_the_limit(host_store, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(eagle_mooncake_store.time, "time", lambda: now[0])
+    monkeypatch.setattr(
+        eagle_mooncake_store.time, "sleep", lambda _s: now.__setitem__(0, now[0] + 25.0)
+    )
+    host_store.config.get_retry_max_wait_seconds = 60.0
+    _put(host_store, 1)
+    del host_store._store.objects["row1_ids"]
+    with pytest.raises(
+        RuntimeError, match=r"^batch_get_buffer timed out for: row1_ids \(75\.0s\)$"
+    ):
+        _get(host_store, 1)
+
+
+@pytest.mark.parametrize("change", ["evicted", "longer"])
+def test_an_object_that_changed_after_its_size_was_asked_is_asked_for_again(
+    host_store, monkeypatch, sleeps, change
+):
+    mooncake = host_store._store
+    _put(host_store, 1)
+    ids = mooncake.objects["row1_ids"]
+    get_size = mooncake.get_size
+
+    def change_after(key):
+        size = get_size(key)
+        if key == "row1_ids" and not sleeps:
+            if change == "evicted":
+                del mooncake.objects[key]
+            else:
+                mooncake.objects[key] = ids * 9
+        return size
+
+    def put_back(seconds):
+        sleeps.append(seconds)
+        mooncake.objects["row1_ids"] = ids
+
+    monkeypatch.setattr(mooncake, "get_size", change_after)
+    monkeypatch.setattr(eagle_mooncake_store.time, "sleep", put_back)
+    _assert_is_row(_get(host_store, 1), 1)
+    assert len(sleeps) == 1 and len(mooncake.reads) == 2
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_a_longer_object_is_refused_at_once_or_read_from_its_start(
+    host_store, sleeps, verify
+):
+    host_store.verify_object_sizes = verify
+    _put(host_store, 1, 2 * LENGTH)
+    if verify:
+        with pytest.raises(RuntimeError, match="row1_hs holds 128 bytes.* needs 64"):
+            _get(host_store, 1)
+    else:
+        _assert_is_row(_get(host_store, 1), 1)
+    assert sleeps == []
+
+
+def test_a_shorter_object_is_not_read_past_the_buffer(host_store):
+    _put(host_store, 1, 1)
+    output = _get(host_store, 1, 100 * LENGTH)
+    assert output.input_ids[0] == 1
+    (buffer,) = host_store._free_receive_buffers
+    assert buffer.size >= 100 * LENGTH * (2 * HIDDEN + 8)
+
+    host_store.verify_object_sizes = True
+    with pytest.raises(RuntimeError, match="row1_hs holds 8 bytes"):
+        _get(host_store, 1)
+
+
+def test_two_gets_at_once_do_not_share_a_buffer(host_store, monkeypatch):
+    mooncake = host_store._store
+    num_buffers = len(mooncake.registered)
+    for seed in (1, 2):
+        _put(host_store, seed)
+    during = []
+    for _ in range(2):
+        _after_next_read(
+            monkeypatch, mooncake, lambda: during.append(_get(host_store, 2))
+        )
+        _assert_is_row(_get(host_store, 1), 1)
+        _assert_is_row(during.pop(), 2)
+    assert len(mooncake.registered) == num_buffers + 2
+
+
+def test_a_receive_buffer_grows_with_the_rows(host_store):
+    mooncake = host_store._store
+    num_buffers = len(mooncake.registered)
+    for seed, length in enumerate((1, 8, 64, 8)):
+        _put(host_store, seed, length)
+        _assert_is_row(_get(host_store, seed, length), seed, length)
+        assert len(mooncake.registered) == num_buffers + 1
+        # Its memory may come back with the next buffer, to be registered again.
+        assert host_store._registered_buffers == mooncake.registered
+
+
+def test_a_receive_buffer_is_not_pinned_through_the_gpu_runtime(
+    host_store, monkeypatch
+):
+    pinned = []
+    empty = torch.empty
+    _put(host_store, 1)
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda *args, pin_memory=False, **kw: pinned.append(pin_memory)
+        or empty(*args, **kw),
+    )
+    host_store._store.failures = [TRANSFER_FAIL]
+    _assert_is_row(_get(host_store, 1), 1)
+    assert pinned == [False, False]
+
+
+@pytest.mark.parametrize("missing_call", ["get_size", "batch_get_into"])
+def test_an_older_mooncake_reads_into_its_own_memory(
+    host_store, monkeypatch, missing_call
+):
+    monkeypatch.delattr(_MooncakeStore, missing_call)
+    _put(host_store, 1)
+    _assert_is_row(_get(host_store, 1), 1)
+    assert host_store._store.reads == []
+
+
+def test_a_get_without_memory_for_a_receive_buffer_uses_mooncakes(
+    host_store, monkeypatch, out_of_memory
+):
+    mooncake = host_store._store
+    _put(host_store, 1)
+    with monkeypatch.context() as patch:
+        out_of_memory(patch, host_store)
+        _assert_is_row(_get(host_store, 1), 1)
+    assert mooncake.reads == []
+
+    mooncake.failures = [RAISES]
+    with pytest.raises(RuntimeError, match="no answer"):
+        _get(host_store, 1)
+    (failed,) = host_store._free_receive_buffers
+    with monkeypatch.context() as patch:
+        out_of_memory(patch, host_store)
+        _assert_is_row(_get(host_store, 1), 1)
+    assert len(mooncake.reads) == 1
+    _assert_is_row(_get(host_store, 1), 1)
+    # Its memory was held all along: the read that failed may still write it.
+    assert list(host_store._retired_buffers[type(failed)]) == [failed]
