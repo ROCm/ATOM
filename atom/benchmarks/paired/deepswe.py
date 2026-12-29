@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Drive trusted local DeepSWE tasks through Pier's isolated trial lifecycle."""
 
 import hashlib
@@ -34,6 +36,22 @@ def cases(root, seed):
             if p.is_file()
         }
         yield folder.name, digest(files), folder
+
+
+async def run_command(environment, command):
+    """Return the shell tool response and whether the command timed out."""
+    timeout_sec = 60
+    try:
+        result = await environment.exec(command, timeout_sec=timeout_sec)
+    except (TimeoutError, RuntimeError) as exc:
+        # Pier 0.3.1's Docker backend wraps the timeout in a RuntimeError.
+        # Other backend failures must still abort the trial.
+        timeout_message = f"Command timed out after {timeout_sec} seconds"
+        if isinstance(exc, RuntimeError) and str(exc) != timeout_message:
+            raise
+        return "Command timed out.", True
+    output = f"Exit {result.return_code}\n{result.stdout or ''}\n{result.stderr or ''}"
+    return output, False
 
 
 def scores(rewards):

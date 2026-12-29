@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Offline tests for the paired evaluation CLI and scoring contracts."""
 
 import asyncio
@@ -286,8 +288,12 @@ def test_compaction_never_executes_summary(accepted):
     execute = AsyncMock(
         return_value=[{"role": "tool", "tool_call_id": "one", "content": "value"}]
     )
-    summary = (
-        Reply({"content": "short"}, "stop", 30, 2, {}) if accepted else action([CALL])
+    summary = Reply(
+        {"content": "short"} if accepted else {"tool_calls": [CALL]},
+        "stop" if accepted else "tool_calls",
+        30,
+        2,
+        {},
     )
     chat = AsyncMock(
         side_effect=[
@@ -301,7 +307,25 @@ def test_compaction_never_executes_summary(accepted):
     assert last[0] == prompt[0] and ("short" in str(last)) == accepted
     assert ("value" in str(last)) != accepted
     assert result["smoke_ok"] == accepted
+    assert result["counts"]["peak_prompt"] == 30
     execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError(), RuntimeError("Command timed out after 60 seconds")]
+)
+def test_pier_command_timeout(error):
+    environment = SimpleNamespace(exec=AsyncMock(side_effect=error))
+    output, timed_out = asyncio.run(deepswe.run_command(environment, "pwd"))
+    environment.exec.assert_awaited_once_with("pwd", timeout_sec=60)
+    assert timed_out and output == "Command timed out."
+
+
+def test_pier_command_propagates_backend_errors():
+    error = RuntimeError("Docker unavailable")
+    environment = SimpleNamespace(exec=AsyncMock(side_effect=error))
+    with pytest.raises(RuntimeError, match="Docker unavailable"):
+        asyncio.run(deepswe.run_command(environment, "pwd"))
 
 
 def test_verifier_and_collection(tmp_path):

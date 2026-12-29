@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Controller-side Pier agent. No model commands run on the controller."""
 
 from json import loads
@@ -7,6 +9,7 @@ from pier.agents.base import BaseAgent
 
 from .agent import interact
 from .client import Chat
+from .deepswe import run_command
 
 SHELL = {
     "type": "function",
@@ -60,12 +63,8 @@ class PairedAgent(BaseAgent):
                     invalid += 1
                     output = "Expected a non-empty command string."
                 else:
-                    try:
-                        result = await environment.exec(command, timeout_sec=60)
-                        output = f"Exit {result.return_code}\n{result.stdout or ''}\n{result.stderr or ''}"
-                    except TimeoutError:
-                        timeouts += 1
-                        output = "Command timed out."
+                    output, timed_out = await run_command(environment, command)
+                    timeouts += int(timed_out)
                 results.append(
                     {
                         "role": "tool",

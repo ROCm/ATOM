@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A bounded chat loop. Only a benchmark environment can execute actions."""
 
 import json
@@ -74,6 +76,7 @@ async def interact(chat, prompt, tools, execute, turns, compact_at=0):
             )
             counts["summary_tokens"] += summary.completion
             counts["summary_input_tokens"] += summary.prompt
+            counts["peak_prompt"] = max(counts["peak_prompt"], summary.prompt)
             body = (summary.message.get("content") or "").strip()
             if (
                 summary.finish == "stop"
