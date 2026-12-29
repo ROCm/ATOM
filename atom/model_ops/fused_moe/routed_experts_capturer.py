@@ -13,6 +13,7 @@ slots to the first step that forwards the request.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Sequence as AbcSequence
 from typing import Any, NamedTuple
 
@@ -170,6 +171,33 @@ class RoutesBinding(NamedTuple):
 
     capturer: RoutedExpertsCapturer
     layer_idx: int
+
+
+class HostRoutesBinding(NamedTuple):
+    """The host framework's collector of one FusedMoE's routes (plugin mode)."""
+
+    capture_fn: Callable[[torch.Tensor], None]
+
+
+def bind_host_capture(
+    layer: Any, capture_fn: Callable[[torch.Tensor], None] | None
+) -> None:
+    """Have ``layer`` hand each forward's ``[num_tokens, top_k]`` logical expert
+    ids to ``capture_fn``; None unbinds it."""
+    if capture_fn is None:
+        setattr(layer, ROUTES_BINDING_ATTR, None)
+        return
+    if layer.fused_route is not None:
+        raise ValueError(
+            f"enable_return_routed_experts: FusedMoE {layer.prefix!r} routes in "
+            "its own launch (`fused_route`), not in `select_experts`, where the "
+            "routes are captured"
+        )
+    # HERD drops one of K+1 candidates inside the kernel, so the ids it ran are
+    # never seen here. A host binds every TP rank, so all run the same experts.
+    layer.quant_method.use_flydsl_herd = False
+    setattr(layer, ROUTES_BINDING_ATTR, HostRoutesBinding(capture_fn))
+    _capture_on_select(layer.quant_method)
 
 
 class RoutedExpertsCapturer:
@@ -373,6 +401,10 @@ def maybe_capture_routed_experts(layer: Any, topk_ids: torch.Tensor) -> None:
     """
     binding = getattr(layer, ROUTES_BINDING_ATTR, None)
     if binding is None:
+        return
+    if isinstance(binding, HostRoutesBinding):
+        # The host knows its batch's rows; ATOM's slots are not its.
+        binding.capture_fn(topk_ids[:, : layer.top_k])
         return
     capturer = binding.capturer
     name = layer.prefix

@@ -1780,7 +1780,7 @@ class RLTrainer:
                     routes = routes[:expected]
                 if routes.ndim != 3 or routes.shape[0] != expected:
                     raise ValueError(
-                        "vLLM routed_experts shape mismatch: expected "
+                        "routed_experts shape mismatch: expected "
                         f"[{expected}, num_layers, top_k], got {tuple(routes.shape)}"
                     )
                 response_routes.append(routes.to(dtype=torch.int16, device="cpu"))

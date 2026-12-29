@@ -2624,10 +2624,35 @@ def _dwdp_gfx() -> str:
     return get_gfx_runtime()
 
 
+def _check_host_routed_experts(config: "Config") -> None:
+    """Refuse a host that would not collect every row ATOM routes."""
+    plugin = config.plugin_config
+    if plugin is None or not (plugin.is_vllm or plugin.is_sglang):
+        raise ValueError(
+            "enable_return_routed_experts in plugin mode requires vLLM or SGLang: "
+            "the host collects the routes, and no other host has a collector ATOM "
+            "binds to"
+        )
+    # vLLM checks this for its own platforms only and drops the routes on ATOM's.
+    if plugin.is_vllm and not getattr(plugin.vllm_config, "use_v2_model_runner", False):
+        raise ValueError(
+            "enable_return_routed_experts under vLLM requires Model Runner V2, "
+            "which collects the routes; set VLLM_USE_V2_MODEL_RUNNER=1"
+        )
+    if config.enable_tbo or config.enable_tbo_decode:
+        raise ValueError(
+            "enable_return_routed_experts does not support two-batch overlap in "
+            "plugin mode: the host's buffer is indexed by batch row, and both "
+            "micro-batches would write its first rows"
+        )
+
+
 def check_return_routed_experts(config: "Config") -> None:
     """Refuse topologies that cannot assemble a full [seq_len-1] route tensor.
 
-    Plugin mode, DCP / PCP, PP, Ulysses SP, KV transfer and RapidServe each
+    Under vLLM and SGLang the host collects the routes
+    (`atom/plugin/routed_experts.py`); `_check_host_routed_experts` holds what
+    only it needs. DCP / PCP, PP, Ulysses SP, KV transfer and RapidServe each
     leave rank 0's capture without the whole step's routes or without a buffer;
     DWDP runs undeferred, which returns no routes; TP MegaMoE routes without
     `select_experts`, where the capture is taken; and `--fake-eplb` replaces the
@@ -2637,11 +2662,7 @@ def check_return_routed_experts(config: "Config") -> None:
         return
     plugin = config.plugin_config
     if (plugin is not None and plugin.is_plugin_mode) or is_plugin_mode():
-        raise ValueError(
-            "enable_return_routed_experts is not supported in plugin mode: "
-            "capture lives in ATOM's ModelRunner, which a host framework does "
-            "not run"
-        )
+        _check_host_routed_experts(config)
     if (
         config.decode_context_parallel_size != 1
         or config.prefill_context_parallel_size != 1

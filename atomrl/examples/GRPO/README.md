@@ -14,7 +14,8 @@ RDMA. The recipes follow LMSYS MILES RL (GRPO 32×8, global batch 256, no KL).
 
 Each smoke runs 5 full-size steps of its long-run config, with validation and
 checkpointing off. The two Qwen3-30B-A3B configs are identical except for the rollout
-engine and R3 routing replay, which ATOM does not support.
+engine and R3 routing replay, which the ATOM config leaves off
+(`moe.r3.enabled: true` replays ATOM's expert ids).
 
 ## Results
 
@@ -30,7 +31,7 @@ Qwen3-30B-A3B on 2×8 MI355X, RoCE between the nodes, 5 steps, release image
 | Train accuracy, steps 1–5 | 0.35–0.48 | 0.32–0.49 |
 | `k3_kl` at step 1, all runs | 0.000818 / 0.000820 / 0.000815 / 0.000819 / 0.000821 | 0.00168 / 0.00171 |
 
-ATOM's higher `k3_kl` reflects the missing R3 routing replay. Its generation, 145–150 s per
+ATOM's higher `k3_kl` reflects a run with R3 routing replay off. Its generation, 145–150 s per
 step on the previous image, now matches vLLM's.
 
 ## Run

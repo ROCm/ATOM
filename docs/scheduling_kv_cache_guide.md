@@ -327,6 +327,13 @@ of it is in `atom/model_engine/routed_experts.py`: a runner hook
 (`ModelRunner.step_hooks`) and a scheduler hook (`Scheduler.output_hooks`). With
 the flag off both tuples are empty and every `extra_output` is `None`.
 
+Under vLLM and SGLang the host's own `--enable-return-routed-experts` turns it on
+and the host collects and returns the routes, in its own format; none of the hooks
+below run. ATOM's MoE layers only hand their logical expert ids to the host's
+collector (`atom/plugin/routed_experts.py`). vLLM needs Model Runner V2
+(`VLLM_USE_V2_MODEL_RUNNER=1`), and two-batch overlap is refused on both. The
+rest of this section is native ATOM.
+
 - **Capture.** `allocate_kv_cache` has the hook allocate one buffer indexed by
   KV slot, `[num_slots + 1, num_hidden_layers, top_k]` (the extra row absorbs
   CUDA-graph pad slots), and bind each target `FusedMoE` to its layer of it on

@@ -84,6 +84,15 @@ def test_config_flag_defaults_off():
     assert field.default is False
 
 
+def _host(is_vllm=True, is_sglang=False, v2=True):
+    return SimpleNamespace(
+        is_plugin_mode=True,
+        is_vllm=is_vllm,
+        is_sglang=is_sglang,
+        vllm_config=SimpleNamespace(use_v2_model_runner=v2) if is_vllm else None,
+    )
+
+
 def _r3_config(**overrides):
     base = {
         "enable_return_routed_experts": True,
@@ -93,6 +102,8 @@ def _r3_config(**overrides):
         "sequence_parallel_size": 1,
         "kv_transfer_config": {},
         "enable_rapidserve": False,
+        "enable_tbo": False,
+        "enable_tbo_decode": False,
         "fake_eplb": False,
         "plugin_config": None,
         "enable_dwdp": False,
@@ -114,7 +125,10 @@ def _r3_config(**overrides):
         ({"fake_eplb": True}, "fake-eplb"),
         ({"enable_dwdp": True}, "enable-dwdp"),
         ({"moe_backend": "mega"}, "moe-backend mega"),
-        ({"plugin_config": SimpleNamespace(is_plugin_mode=True)}, "plugin mode"),
+        ({"plugin_config": _host(is_vllm=False)}, "requires vLLM or SGLang"),
+        ({"plugin_config": _host(v2=False)}, "Model Runner V2"),
+        ({"plugin_config": _host(), "enable_tbo": True}, "two-batch overlap"),
+        ({"plugin_config": _host(), "pipeline_parallel_size": 2}, "pipeline_parallel"),
     ],
 )
 def test_unsupported_topologies_fail_closed(overrides, match):
@@ -138,6 +152,10 @@ def test_servers_refuse_the_flag():
 
 def test_supported_topologies_pass():
     check_return_routed_experts(_r3_config())
+    check_return_routed_experts(_r3_config(plugin_config=_host()))
+    check_return_routed_experts(
+        _r3_config(plugin_config=_host(is_vllm=False, is_sglang=True))
+    )
     check_return_routed_experts(_r3_config(enable_dp_attention=True))
     check_return_routed_experts(
         _r3_config(moe_backend="mega", enable_expert_parallel=True)

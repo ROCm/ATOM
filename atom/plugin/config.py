@@ -529,6 +529,7 @@ def _vllm_online_quant_config(config: Any) -> dict[str, Any] | None:
 
 def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
     from atom.config import CompilationConfig, Config
+    from atom.plugin.routed_experts import host_flag_enabled
 
     vllm_model_config = config.model_config
     vllm_scheduler_config = config.scheduler_config
@@ -648,11 +649,7 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         plugin_config=plugin_config,
         speculative_config=atom_speculative_config,
         online_quant_config=_vllm_online_quant_config(config),
-        # Carried across so Config refuses it: ATOM's MoE replaces the layer
-        # vLLM's own capture hooks, and ATOM's capture needs its ModelRunner.
-        enable_return_routed_experts=(
-            getattr(vllm_model_config, "enable_return_routed_experts", False) is True
-        ),
+        enable_return_routed_experts=host_flag_enabled("vllm", config),
     )
 
 
@@ -679,6 +676,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
     )
 
     from atom.config import CompilationConfig, Config
+    from atom.plugin.routed_experts import host_flag_enabled
 
     # sglang's ModelRunner already parsed and stored ServerArgs globally
     # before OOT model loading, so we can retrieve it directly.
@@ -920,10 +918,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
         online_quant_config=online_quant_config,
         hf_overrides=hf_overrides,
         speculative_config=atom_speculative_config,
-        # Carried across so Config refuses it, as for vLLM.
-        enable_return_routed_experts=(
-            getattr(server_args, "enable_return_routed_experts", False) is True
-        ),
+        enable_return_routed_experts=host_flag_enabled("sglang", server_args),
     )
 
 

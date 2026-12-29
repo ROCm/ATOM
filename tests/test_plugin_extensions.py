@@ -833,6 +833,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     v41_hf_cfg = types.SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])
     v41_atom_cfg = types.SimpleNamespace(
         hf_config=v41_hf_cfg,
+        enable_return_routed_experts=False,
         quant_config=types.SimpleNamespace(
             remap_layer_name=lambda *a, **kw: None,
             apply_exclude_name_mapping=lambda *a, **kw: None,
@@ -1149,6 +1150,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     v4_hf_cfg = types.SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
     v4_atom_cfg = types.SimpleNamespace(
         hf_config=v4_hf_cfg,
+        enable_return_routed_experts=False,
         quant_config=types.SimpleNamespace(
             remap_layer_name=lambda *a, **kw: None,
             apply_exclude_name_mapping=lambda *a, **kw: None,

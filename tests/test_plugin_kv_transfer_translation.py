@@ -117,7 +117,7 @@ def test_a_connector_is_carried_through_without_its_name(name, shape):
     assert original["kv_connector"] == name
 
 
-def _plugin_config(monkeypatch, transfer, *, v41=False):
+def _plugin_config(monkeypatch, transfer, *, v41=False, **vllm_fields):
     """The plugin's ATOM `Config` for a small TP1 model, built as it is under vLLM
     but for the V4.1 bridge, which imports vLLM, and the quantization parser."""
     from atom import config as config_module
@@ -163,8 +163,25 @@ def _plugin_config(monkeypatch, transfer, *, v41=False):
             compilation_config=SimpleNamespace(mode=0),
             quant_config=None,
             kv_transfer_config=transfer,
+            **vllm_fields,
         )
     )
+
+
+@pytest.mark.parametrize("v2", [True, False])
+def test_vllms_routed_experts_flag_reaches_the_config_and_its_checks(monkeypatch, v2):
+    """vLLM keeps the flag in `aux_output_config`. Under Model Runner V1 it would
+    drop the routes of a plugin platform, so ATOM's `Config` refuses that."""
+    fields = {
+        "aux_output_config": SimpleNamespace(enable_return_routed_experts=True),
+        "use_v2_model_runner": v2,
+    }
+    if not v2:
+        with pytest.raises(ValueError, match="Model Runner V2"):
+            _plugin_config(monkeypatch, None, **fields)
+        return
+    assert _plugin_config(monkeypatch, None, **fields).enable_return_routed_experts
+    assert not _plugin_config(monkeypatch, None).enable_return_routed_experts
 
 
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both"])
