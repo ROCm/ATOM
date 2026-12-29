@@ -32,6 +32,7 @@ ATOM = pathlib.Path(ext_kernels.__file__).resolve().parents[1]  # atom/
 def _fresh_state(monkeypatch):
     monkeypatch.setattr(ext_kernels, "_MODULES", {})
     monkeypatch.setattr(ext_kernels, "_AITER", {})
+    monkeypatch.setattr(ext_kernels, "_INSTALLED", {})
     monkeypatch.setattr(ext_kernels, "_AITER_SOURCE", {})
     monkeypatch.setattr(ext_kernels, "_TAKEN", [])
     monkeypatch.setattr(ext_kernels, "_WHEN_BOUND", [])
@@ -40,16 +41,17 @@ def _fresh_state(monkeypatch):
 
 
 class _Log:
-    """Stands for the module's logger: the warnings, as their text."""
+    """Stands for the module's logger: its lines, as their text."""
 
     def __init__(self):
         self.warnings = []
+        self.infos = []
 
     def warning(self, text, *args):
         self.warnings.append(text % args)
 
     def info(self, text, *args):
-        pass
+        self.infos.append(text % args)
 
 
 @pytest.fixture
@@ -118,10 +120,25 @@ def test_a_module_neither_has_is_an_import_error(monkeypatch):
     assert ext_kernels.aiter_sources() == {MODULE: "missing"}
 
 
-def test_a_module_is_found_once_a_process(monkeypatch, installed):
+def test_an_extensions_module_is_found_once_a_process(monkeypatch, installed, provided):
+    ext_kernels.register(f"aiter.{MODULE}", EXTENSION)
+    assert ext_kernels.aiter(MODULE) is provided
+    monkeypatch.setitem(sys.modules, EXTENSION, None)  # a second import would fail
+    assert ext_kernels.aiter(MODULE) is provided
+
+
+def test_the_installed_aiters_module_is_the_one_in_sys_modules_at_the_call(
+    monkeypatch, installed
+):
+    """As for the function-level import this replaces: a test's stand-in is found."""
     assert ext_kernels.aiter(MODULE) is installed
-    monkeypatch.setitem(sys.modules, f"aiter.{MODULE}", None)  # a second import fails
-    assert ext_kernels.aiter(MODULE) is installed
+    stand_in = _module(monkeypatch, f"aiter.{MODULE}", gemm=lambda: "a stand-in")
+    assert ext_kernels.aiter(MODULE) is stand_in
+    assert ext_kernels.aiter(MODULE) is stand_in
+    monkeypatch.setitem(sys.modules, f"aiter.{MODULE}", None)  # gone: no import
+    with pytest.raises(ImportError):
+        ext_kernels.aiter(MODULE)
+    assert ext_kernels.aiter_sources() == {MODULE: "missing"}
 
 
 def test_bind_finds_again_a_module_asked_for_before_the_extension_registered_it(
@@ -136,12 +153,15 @@ def test_bind_finds_again_a_module_asked_for_before_the_extension_registered_it(
 
 
 def test_an_extension_module_that_does_not_import_leaves_the_installed_aiters(
-    installed, log
+    monkeypatch, installed, log
 ):
     ext_kernels.register(f"aiter.{MODULE}", NOT_IMPORTABLE)
     assert ext_kernels.aiter(MODULE) is installed
     assert ext_kernels.aiter_sources() == {MODULE: "aiter"}
     assert len(log.warnings) == 1 and "does not import" in log.warnings[0]
+    stand_in = _module(monkeypatch, f"aiter.{MODULE}")
+    assert ext_kernels.aiter(MODULE) is stand_in  # the extension's is not tried again
+    assert len(log.warnings) == 1
 
 
 def test_strict_makes_an_extension_module_that_does_not_import_an_error(installed):
@@ -149,6 +169,28 @@ def test_strict_makes_an_extension_module_that_does_not_import_an_error(installe
     ext_kernels.bind_aiter(strict=True)
     with pytest.raises(ImportError, match="does not import"):
         ext_kernels.aiter(MODULE)
+
+
+def test_without_an_extension_nothing_is_logged(installed, log):
+    ext_kernels.aiter(MODULE)
+    ext_kernels.aiter(MODULE)
+    assert log.infos == [] and log.warnings == []
+
+
+def test_under_an_extension_each_module_is_logged_once(
+    monkeypatch, installed, provided, log
+):
+    other = "ops.ext_kernels_test_other_op"  # a module the extension does not carry
+    _module(monkeypatch, f"aiter.{other}")
+    ext_kernels.register(f"aiter.{MODULE}", EXTENSION)
+    ext_kernels.bind_aiter()
+    for _ in range(2):
+        ext_kernels.aiter(MODULE)
+        ext_kernels.aiter(other)
+    assert log.infos == [
+        f"ext_kernels: aiter.{MODULE} <- extension {EXTENSION}",
+        f"ext_kernels: aiter.{other} <- aiter",
+    ]
 
 
 def test_strict_stays_on_for_the_process(installed):

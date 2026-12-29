@@ -39,7 +39,8 @@ own build of a module the installed aiter has in another version, or does not ha
 ATOM's modules take such a module in one of two ways:
 
 * a function that imports it when called asks ``aiter("<module>")``: the extension's
-  module when one is registered, the installed aiter's otherwise, found once;
+  module when one is registered (found once a process), the installed aiter's
+  otherwise (the one ``sys.modules`` has at the call, as for the import it replaces);
 * a module that imports names from it at import time (before any extension is
   loaded) keeps that import and declares the names (``take_aiter``); ``bind_aiter``,
   which an extension calls once it has registered its modules, sets each declared
@@ -66,7 +67,10 @@ _MODULES: dict[str, str] = {}  # the name a hook asks for -> the importable modu
 
 _AITER: dict[str, ModuleType] = (
     {}
-)  # an aiter module name (no "aiter.") -> the module found for it
+)  # an aiter module name (no "aiter.") -> the extension's module found for it
+_INSTALLED: dict[str, tuple[str, ModuleType]] = (
+    {}
+)  # the same name -> ("aiter.<module>", the installed aiter's module last found)
 _AITER_SOURCE: dict[str, str] = (
     {}
 )  # the same name -> "extension <module>" / "aiter" / "missing"
@@ -115,17 +119,27 @@ def resolve(name: str, entry: str, fallback: Callable) -> Callable:
 
 def aiter(module: str) -> ModuleType:
     """``aiter.<module>``: the module an extension registered under that name when
-    there is one, the installed aiter's otherwise. Found once a process; ImportError
-    when neither has it (and, when strict, when the extension's does not import)."""
+    there is one, the installed aiter's otherwise. An extension's module is found
+    once a process and kept. The installed aiter's is the one ``sys.modules`` has at
+    the call, as for the ``from aiter.<module> import ...`` this replaces (a test's
+    stand-in there is the module found); a module found there stays the installed
+    aiter's until ``bind_aiter``, whatever is registered meanwhile. ImportError when
+    neither has it (and, when strict, when the extension's does not import)."""
     found = _AITER.get(module)
     if found is not None:
         return found
+    seen = _INSTALLED.get(module)
+    if seen is not None and sys.modules.get(seen[0]) is seen[1]:
+        return seen[1]
+    return _find(module)
+
+
+def _find(module: str) -> ModuleType:
     name = f"aiter.{module}"
-    target = _MODULES.get(name)
+    target = None if _AITER_SOURCE.get(module) == "aiter" else _MODULES.get(name)
     if target is not None:
         try:
             found = importlib.import_module(target)
-            _AITER_SOURCE[module] = f"extension {target}"
         except ImportError as error:
             if _strict:
                 raise ImportError(
@@ -137,15 +151,22 @@ def aiter(module: str) -> ModuleType:
                 target,
                 error,
             )
-    if found is None:
-        try:
-            found = importlib.import_module(name)
-        except ImportError:
-            _AITER_SOURCE[module] = "missing"
-            raise
+        else:
+            _AITER[module] = found
+            _AITER_SOURCE[module] = f"extension {target}"
+            logger.info("ext_kernels: %s <- extension %s", name, target)
+            return found
+    try:
+        found = importlib.import_module(name)
+    except ImportError:
+        _INSTALLED.pop(module, None)
+        _AITER_SOURCE[module] = "missing"
+        raise
+    _INSTALLED[module] = (name, found)
+    if _AITER_SOURCE.get(module) != "aiter":
         _AITER_SOURCE[module] = "aiter"
-    _AITER[module] = found
-    logger.info("ext_kernels: %s <- %s", name, _AITER_SOURCE[module])
+        if _bound:  # an extension is loaded: this module is not one of its own
+            logger.info("ext_kernels: %s <- aiter", name)
     return found
 
 
@@ -224,7 +245,7 @@ def bind_aiter(strict: bool = False) -> None:
         m for m, source in _AITER_SOURCE.items() if not source.startswith("extension")
     ]:
         if f"aiter.{module}" in _MODULES:
-            _AITER.pop(module, None)
+            _INSTALLED.pop(module, None)
             del _AITER_SOURCE[module]
     for scope, module, names in _TAKEN:
         _bind(scope, module, names)
