@@ -227,42 +227,72 @@ def test_a_report_counts_only_for_the_decode_that_asked(worker, cls, report_by):
     assert done == (set() if report_by == "restarted" else {"d1"})
 
 
-def test_a_push_goes_to_the_decode_that_asked_and_no_other(worker):
-    """A decode restarts while nothing is on its way to it, so no push fails and
-    tells the prefill."""
-    p_rank = worker("kv_producer")
-    decodes = {name: worker("kv_consumer") for name in ("first", "second")}
-    running, handshakes = "first", []
+class Decodes:
+    """Two decodes that run one after the other, and the prefill rank that pushes to
+    them and shakes hands with the one that is ``running``."""
 
-    def handshake(_host, _port, _tp_size, peer, _dp_rank):
-        handshakes.append(running)
-        return shake_hands(p_rank, decodes[running], peer)
+    def __init__(self, worker):
+        self.p_rank = worker("kv_producer")
+        self.ranks = {name: worker("kv_consumer") for name in ("first", "second")}
+        for name, rank in self.ranks.items():
+            rank._server_id = name
+        self.running, self.handshakes = "first", []
+        self.p_rank._execute_handshake = self.handshake
+        self.p_rank._handshake_executor = SimpleNamespace(submit=self.submit)
+        self.p_rank._write_blocks = mock.MagicMock(return_value=[])
 
+    def handshake(self, _host, _port, _tp_size, peer, _dp_rank):
+        self.handshakes.append(self.running)
+        return shake_hands(self.p_rank, self.ranks[self.running], peer)
+
+    @staticmethod
     def submit(fn, *args):
         future = Future()
         future.set_result(fn(*args))
         return future
 
-    p_rank._execute_handshake = handshake
-    p_rank._handshake_executor = SimpleNamespace(submit=submit)
-    p_rank._write_blocks = mock.MagicMock(return_value=[])
+    def pushed_for(self, name, names_itself=True):
+        """Whether what ``name`` asks for is pushed."""
+        rank = self.ranks[name]
+        rank._request_write("d1", receive_of(prefilled(prefill_scheduler())))
+        kind, request = rank.sent.pop()
+        if not names_itself:
+            fields = msgpack.loads(request)
+            del fields["decode_server_id"]
+            request = msgpack.dumps(fields)
+        hear(self.p_rank, [[kind, request]])
+        pushes = self.p_rank._write_blocks.call_count
+        self.p_rank.get_finished()
+        ok = msgpack.loads(self.p_rank.sent.pop()[1])["ok"]
+        assert ok == (self.p_rank._write_blocks.call_count > pushes)
+        return ok
 
-    def push_for(name):
-        decode = decodes[name]
-        decode._server_id, decode.sent[:] = name, []
-        decode._request_write("d1", receive_of(prefilled(prefill_scheduler())))
-        hear(p_rank, decode.sent)
-        p_rank.get_finished()
-        return msgpack.loads(p_rank.sent.pop()[1])["ok"]
 
-    assert push_for("first")
-    running = "second"
-    assert push_for("second")
+def test_a_push_goes_to_the_decode_that_asked_and_no_other(worker):
+    """A decode restarts while nothing is on its way to it, so no push fails and
+    tells the prefill."""
+    pd = Decodes(worker)
+    assert pd.pushed_for("first")
+    pd.running = "second"
+    assert pd.pushed_for("second")
     # What the first one asked for goes to nobody, and the handshake stays.
-    assert not push_for("first")
-    assert push_for("second")
-    assert handshakes == ["first", "second"]
-    assert p_rank._write_blocks.call_count == 3
+    assert not pd.pushed_for("first")
+    assert pd.pushed_for("second")
+    assert pd.handshakes == ["first", "second"]
+
+
+def test_a_first_handshake_that_finds_another_decode_refuses_the_push(worker):
+    pd = Decodes(worker)
+    pd.running = "second"
+    assert not pd.pushed_for("first")
+    assert pd.handshakes == ["second"]
+
+
+def test_a_decode_of_an_older_version_gets_its_pushes(worker):
+    pd = Decodes(worker)
+    for _ in range(2):
+        assert pd.pushed_for("first", names_itself=False)
+    assert pd.handshakes == ["first"]
 
 
 def test_an_id_no_prefill_gave_is_dropped(worker):
