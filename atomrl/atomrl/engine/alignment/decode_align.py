@@ -227,7 +227,10 @@ def _patch_score_rows(module) -> None:
     def _score_rows(logits, rows, ids, k):
         """``log_softmax(logits.float())`` gathers; ATOM's ``token_logit - logsumexp``
         equals it in exact arithmetic but rounds about one ulp away."""
-        selected = logits[rows].float()
+        # An identity plan passes no indices. Normalize over the whole vocabulary,
+        # including every shard of a [tokens, shards, shard_size] LM head.
+        selected = logits if rows is None else logits.index_select(0, rows)
+        selected = selected.flatten(1).float()
         log_probs = torch.log_softmax(selected, dim=-1)
         token_logits = selected.gather(-1, ids[:, None])
         ranks = (selected > token_logits).sum(-1).to(torch.int32) + 1
@@ -238,7 +241,7 @@ def _patch_score_rows(module) -> None:
             candidates = top_ids.to(torch.int32)
         else:
             candidates = torch.empty(
-                (rows.shape[0], 0), device=logits.device, dtype=torch.int32
+                (ids.shape[0], 0), device=logits.device, dtype=torch.int32
             )
         return values, candidates, ranks
 
