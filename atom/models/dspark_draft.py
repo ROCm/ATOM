@@ -680,6 +680,12 @@ class DSparkDraftModel(nn.Module):
     #: flag beside ``supports_lossless_draft``, set where it has been run.
     lossless_block_verify: ClassVar[bool] = False
 
+    #: Set where the API server admits this model's sampled requests only
+    #: because lossless sampling arms (`api_server._serves_greedy_sampling`): a
+    #: draft that cannot arm then refuses to start instead of falling back to
+    #: the greedy pair (`DSparkLossless.arm`).
+    lossless_unpins_greedy_admission: ClassVar[bool] = False
+
     #: The buffers the block sampler samples into, set once lossless speculative
     #: sampling arms (`DSparkLossless.bind_target`), before any warmup or
     #: capture; None keeps the greedy block sampler, as does
@@ -986,6 +992,64 @@ class DSparkDraftModel(nn.Module):
         draft shares its target's head. None here: ``head_and_sample`` scores
         the block with the gathered head."""
         return None
+
+    def lossless_num_q_candidates(self) -> int:
+        """Entries per stored q row this draft's sampled block fills
+        (`SparseQStore`): the vocab's default top-n, or fewer where a
+        flavor samples over its own shorter candidate set (Muse DFlash2 selector
+        keeps 16)."""
+        from atom.model_ops.spec_sampling.sparse_q_store import num_q_candidates_for
+
+        return num_q_candidates_for(int(self.vocab_size))
+
+    def lossless_draft_unsupported(self, device) -> str | None:
+        """Why the loaded draft cannot run the fused sampled op, or None.
+        Default: its Markov head's weights (`sampled_weights_unsupported`).
+        Asked by `DSparkLossless.arm` before any serve."""
+        from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
+            sampled_weights_unsupported,
+        )
+
+        head = self.markov_head
+        weights = [head.markov_w1.weight, head.markov_w2.weight]
+        if weights[0].is_meta:
+            # Built ahead of its weights, which then land on the drafter's
+            # device: ask about weights like them there.
+            weights = [
+                torch.empty(0, *w.shape[1:], dtype=w.dtype, device=device)
+                for w in weights
+            ]
+        return sampled_weights_unsupported(*weights)
+
+    def allocate_lossless_work(
+        self, owner, max_bs, vocab_size, logits_dtype, device, shard
+    ):
+        """The sampled op's work buffers, allocated once by
+        `DSparkLossless.bind_target` for the max batch. Default: the fused
+        Markov op's (`dspark_markov_sample_work`), this rank's own on a whole
+        vocab and the TP group's on a sharded head. ``()`` where the block
+        needs no work buffers (Muse DFlash2's candidate-selector walk)."""
+        from aiter.dist.parallel_state import get_tp_group
+
+        from atom.model_ops.spec_sampling.draft.markov_sample_launch import (
+            dspark_markov_sample_work,
+        )
+
+        head = self.markov_head
+        args = (
+            owner,
+            max_bs,
+            vocab_size,
+            head.markov_w1.weight,
+            head.markov_w2.weight,
+            logits_dtype,
+            device,
+        )
+        if shard is None:
+            return dspark_markov_sample_work(*args)
+        return dspark_markov_sample_work(
+            *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
+        )
 
     def share_with_target(self, target_base: nn.Module, loaded: set) -> None:
         """Bind the embedding and LM head to the target's loaded instances.

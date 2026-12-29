@@ -72,8 +72,13 @@ from atom.models.muse_spark.dflash2_block_meta import (
     next_pow2,
     stage_block_fused_kernel,
 )
-from atom.models.muse_spark.draft_walk import candidate_walk
+from atom.models.muse_spark.draft_walk import (
+    candidate_walk,
+    candidate_walk_sampled,
+    philox_uniform,
+)
 from atom.models.qwen3 import Qwen3MLP
+from atom.sampling_params import SAMPLER_EPS
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.utils.forward_context import get_forward_context
 
@@ -473,17 +478,24 @@ class CandidateSelector(nn.Module):
             path.append(predecessor_ids)
         return torch.stack(path, dim=1)  # [B, T]
 
-    def fused_walk_supported(self, hidden_states) -> bool:
+    def fused_walk_unsupported(self) -> str | None:
+        """Why the fused Triton walk cannot score this selector's codebooks, or
+        None: bf16 and contiguous, with a power-of-two ``top_k`` and rank."""
         pc, sc = self.predecessor_codebook, self.successor_codebook
         r = pc.shape[1]
         k = self.top_k
+        if pc.dtype != torch.bfloat16 or sc.dtype != torch.bfloat16:
+            return f"codebooks are {pc.dtype} / {sc.dtype}, not bfloat16"
+        if not (pc.is_contiguous() and sc.is_contiguous()):
+            return "codebooks are not contiguous"
+        if (k & (k - 1)) != 0 or (r & (r - 1)) != 0:
+            return f"top_k={k} and state_rank={r} must be powers of two"
+        return None
+
+    def fused_walk_supported(self, hidden_states) -> bool:
         return (
-            pc.dtype == sc.dtype == torch.bfloat16
+            self.fused_walk_unsupported() is None
             and hidden_states.dtype == torch.bfloat16
-            and pc.is_contiguous()
-            and sc.is_contiguous()
-            and (k & (k - 1)) == 0
-            and (r & (r - 1)) == 0
             and hidden_states.is_cuda
         )
 
@@ -500,6 +512,119 @@ class CandidateSelector(nn.Module):
             self.predecessor_codebook.data,
             self.successor_codebook.data,
             anchor_token_ids,
+        )
+
+    def sample_path(
+        self,
+        candidate_ids,
+        unary_logits,
+        hidden_states,
+        anchor_token_ids,
+        sampling,
+    ):
+        """The probabilistic block walk, pure torch (`sample_path_fused`'s
+        CPU / eager reference).
+
+        Per request, left to right: a row with ``temperature > SAMPLER_EPS``
+        and a staged q row draws its token from ``softmax(score / T)`` over
+        the k candidates sorted ascending by id (SGLang's DFlash2
+        `sample_path`), and writes the stored q -- ids, probs, ``(K, xslot)``
+        -- into its `SparseQStore` row. A greedy or un-staged row takes the
+        exact argmax (`greedy_path`'s tie rule) and writes no q. Returns the
+        drafted ids [B, T] int64."""
+        bsz, steps, k = candidate_ids.shape
+        r = self.predecessor_codebook.shape[1]
+        store = sampling.q_store
+        store_ids, store_probs, store_meta = store.ids, store.probs, store.meta
+        if store_ids.shape[1] < k:
+            raise ValueError(f"q store width {store_ids.shape[1]} cannot hold {k}")
+        if store_probs.shape != store_ids.shape:
+            raise ValueError("q store probs and ids shapes differ")
+        if store_meta.shape != (store_ids.shape[0], 2):
+            raise ValueError(f"q store meta shape {tuple(store_meta.shape)}")
+        h = hidden_states.reshape(bsz * steps, hidden_states.shape[-1])
+        proj = self.hidden_projection(h).view(bsz, steps, r)
+        anchor = anchor_token_ids.to(torch.int64)
+        seed = int(sampling.seed.reshape(-1)[0].item())
+        slots = torch.arange(k, device=candidate_ids.device)
+        path = []
+        for bi in range(bsz):
+            pred = int(anchor[bi].item())
+            q_base = int(sampling.q_row_base[bi].item())
+            temp = float(sampling.temperatures[bi].item())
+            sampled_row = temp > SAMPLER_EPS and q_base >= 0
+            for t in range(steps):
+                cid = candidate_ids[bi, t].to(torch.int64)
+                unary = unary_logits[bi, t].to(torch.float32)
+                prow = self.predecessor_codebook[pred]
+                succ = self.successor_codebook[cid]
+                ctx = (prow.float() * proj[bi, t].float()).to(torch.bfloat16).float()
+                score = unary + torch.einsum("r,kr->k", ctx, succ.float())
+                if not sampled_row:
+                    best = score.max()
+                    tied = score == best
+                    top_u = unary.masked_fill(~tied, float("-inf")).max()
+                    tied = tied & (unary == top_u)
+                    pred = int(cid.masked_fill(~tied, (1 << 63) - 1).min().item())
+                    path.append(pred)
+                    continue
+                order = torch.argsort(cid, stable=True)
+                s_cid = cid[order]
+                s_score = score[order]
+                scaled = s_score / temp
+                w = torch.exp(scaled - scaled.max())
+                z = w.sum()
+                sound = bool(torch.isfinite(z).item() and float(z.item()) > 0.0)
+                if sound:
+                    q = w / z
+                else:
+                    best_s = s_score.max()
+                    top_slot = int(slots.masked_fill(s_score != best_s, k).min().item())
+                    if top_slot >= k:
+                        top_slot = 0
+                    q = (slots == top_slot).to(torch.float32)
+                cdf = torch.cumsum(q, dim=0)
+                u = philox_uniform(seed, bi * steps + t, device=s_score.device)
+                has_mass = q > 0.0
+                first_pass = int(
+                    slots.masked_fill(~((cdf > u) & has_mass), k).min().item()
+                )
+                last_mass = int(slots.masked_fill(~has_mass, 0).max().item())
+                chosen = first_pass if first_pass < k else last_mass
+                pred = int(s_cid[chosen].item())
+                q_row = q_base + t
+                store_ids[q_row, :k] = s_cid.to(torch.int32)
+                store_probs[q_row, :k] = q
+                store_meta[q_row, 0] = k
+                store_meta[q_row, 1] = chosen
+                path.append(pred)
+        return torch.tensor(path, dtype=torch.int64, device=candidate_ids.device).view(
+            bsz, steps
+        )
+
+    def sample_path_fused(
+        self,
+        candidate_ids,
+        unary_logits,
+        hidden_states,
+        anchor_token_ids,
+        sampling,
+    ):
+        """`sample_path` as one Triton kernel (`candidate_walk_sampled`):
+        the per-position hidden projections are one GEMM first."""
+        b, t, h = hidden_states.shape
+        proj = self.hidden_projection(hidden_states.reshape(b * t, h)).view(b, t, -1)
+        return candidate_walk_sampled(
+            candidate_ids,
+            unary_logits,
+            proj,
+            self.predecessor_codebook.data,
+            self.successor_codebook.data,
+            anchor_token_ids,
+            sampling.q_store,
+            sampling.q_row_base,
+            sampling.temperatures,
+            sampling.seed,
         )
 
 
@@ -855,9 +980,12 @@ class MuseSparkDFlash2(DSparkDraftModel):
     block_attention_is_mla = False
     supports_context_kv_graph = True
     kv_pool_spec = DraftKvPoolSpec()
-    # DFlash2 samples greedily through the candidate-selector walk; it does not
-    # use the Markov lossless path, so the proposer binds no sampling buffers.
-    supports_lossless_draft = False
+    # DFlash2 samples probabilistically through its candidate-selector walk
+    # when `draft_sampling` is bound (`ATOM_SPEC_LOSSLESS_SAMPLING`), verified
+    # token by token (standard ratio verify).
+    supports_lossless_draft = True
+    lossless_block_verify = False
+    lossless_unpins_greedy_admission = True
 
     packed_modules_mapping: ClassVar[dict[str, tuple]] = {
         "q_proj": ("qkv_proj", "q"),
@@ -1129,7 +1257,9 @@ class MuseSparkDFlash2(DSparkDraftModel):
     ):
         """DFlash2 block sampling: transform the unary logits, take the target
         LM head's top-k at each position, then walk the candidate lattice with
-        the low-rank selector. Returns ``(draft_token_ids [B, T], None)``.
+        the low-rank selector. Armed with lossless sampling (`draft_sampling`)
+        and not ``greedy``, the walk samples from the candidates' softmax and
+        publishes its q rows. Returns ``(draft_token_ids [B, T], None)``.
         """
         b = anchor_ids.shape[0]
         # The first hidden state belongs to the supplied anchor. Each remaining
@@ -1139,6 +1269,7 @@ class MuseSparkDFlash2(DSparkDraftModel):
         hidden = out.view(b, num_draft, -1)[:, 1:].contiguous()
         n_pred = num_draft - 1
         top_k = self.candidate_selector.top_k
+        sampling = None if greedy else self.draft_sampling
         if self.candidate_selector.fused_walk_supported(hidden):
             # The transform (float, multiplier, softcap) is strictly monotone on the finite logits, so the top-k
             # of the raw logits are the same candidates; apply it to the k winners only instead of five passes over
@@ -1158,20 +1289,30 @@ class MuseSparkDFlash2(DSparkDraftModel):
                 raw = self.lm_head(flat).view(b, n_pred, -1)
                 raw_vals, cand_ids = raw.topk(top_k, dim=-1)  # [B, T, k]
             unary_vals = self._transform_logits(raw_vals)
-            drafts = self.candidate_selector.greedy_path_fused(
-                cand_ids, unary_vals, hidden, anchor_ids
-            )
+            if sampling is None:
+                drafts = self.candidate_selector.greedy_path_fused(
+                    cand_ids, unary_vals, hidden, anchor_ids
+                )
+            else:
+                drafts = self.candidate_selector.sample_path_fused(
+                    cand_ids, unary_vals, hidden, anchor_ids, sampling
+                )
             return drafts, None
         logits = self._transform_logits(
             self.lm_head(hidden.view(-1, hidden.shape[-1]))
         ).view(b, n_pred, -1)
         unary_vals, cand_ids = logits.topk(top_k, dim=-1)  # [B, T, k]
-        drafts = self.candidate_selector.greedy_path(
-            candidate_ids=cand_ids,
-            unary_logits=unary_vals,
-            hidden_states=hidden,
-            anchor_token_ids=anchor_ids,
-        )
+        if sampling is None:
+            drafts = self.candidate_selector.greedy_path(
+                candidate_ids=cand_ids,
+                unary_logits=unary_vals,
+                hidden_states=hidden,
+                anchor_token_ids=anchor_ids,
+            )
+        else:
+            drafts = self.candidate_selector.sample_path(
+                cand_ids, unary_vals, hidden, anchor_ids, sampling
+            )
         return drafts, None
 
     def share_with_target(self, target_base: nn.Module, loaded: set) -> None:
@@ -1260,3 +1401,59 @@ class MuseSparkDFlash2(DSparkDraftModel):
         # the last T of a max-length context, whose drafts cannot be verified
         # anyway (`_check_rope_covers`).
         return positions.clamp(max=self._rope_max_row)
+
+    # -- lossless sampling contract ---------------------------------------
+
+    def lossless_num_q_candidates(self) -> int:
+        """Each q row stores the selector's top_k candidates (16): the
+        verify's scratch and builds are sized for that width."""
+        return int(self.candidate_selector.top_k)
+
+    def lossless_draft_unsupported(self, device) -> str | None:
+        """The candidate selector needs a positive power-of-two top_k and
+        codebooks shaped [vocab_size, state_rank] with a power-of-two rank: the
+        sampled walk is the fused kernel alone (`allocate_lossless_work` checks
+        its dtype once the weights are loaded)."""
+        sel = self.candidate_selector
+        k = int(sel.top_k)
+        if k < 1:
+            return f"candidate_selector top_k={k} must be positive"
+        pred, succ = sel.predecessor_codebook, sel.successor_codebook
+        if (
+            pred.dim() != 2
+            or succ.dim() != 2
+            or pred.shape[1] != succ.shape[1]
+            or pred.shape[1] < 1
+            or int(pred.shape[0]) != int(self.vocab_size)
+            or int(succ.shape[0]) != int(self.vocab_size)
+        ):
+            return (
+                "candidate_selector codebooks must be [vocab_size, state_rank], "
+                f"got {tuple(pred.shape)} and {tuple(succ.shape)}"
+            )
+        rank = int(pred.shape[1])
+        if (k & (k - 1)) != 0 or (rank & (rank - 1)) != 0:
+            return (
+                f"candidate_selector top_k={k} and state_rank={rank} must be "
+                "powers of two"
+            )
+        return None
+
+    def lossless_sample_shard(self) -> None:
+        """The candidate-selector walk scores the gathered LM head, not a
+        vocab shard: the whole-vocab op (no work buffers, no race)."""
+
+    def allocate_lossless_work(
+        self, owner, max_bs, vocab_size, logits_dtype, device, shard
+    ):
+        """The candidate-selector walk needs no preallocated op work: its q
+        rows are written by `candidate_walk_sampled` on the bound store. The
+        eager `CandidateSelector.sample_path` syncs the host per position and
+        cannot be recorded in the block graph, so the loaded codebooks must
+        take the fused walk."""
+        reason = self.candidate_selector.fused_walk_unsupported()
+        if reason is not None:
+            raise ValueError(
+                f"ATOM_SPEC_LOSSLESS_SAMPLING needs the fused candidate walk: {reason}"
+            )
+        return ()
