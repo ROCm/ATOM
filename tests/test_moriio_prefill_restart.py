@@ -251,21 +251,27 @@ class Decodes:
         future.set_result(fn(*args))
         return future
 
-    def pushed_for(self, name, names_itself=True):
+    def of_older_version(self, name):
+        """``name`` does not say who it is, in its handshake or its requests."""
+        self.ranks[name]._server_id = ""
+
+    def pushed_for(self, name):
         """Whether what ``name`` asks for is pushed."""
         rank = self.ranks[name]
         rank._request_write("d1", receive_of(prefilled(prefill_scheduler())))
         kind, request = rank.sent.pop()
-        if not names_itself:
+        if not rank._server_id:
             fields = msgpack.loads(request)
             del fields["decode_server_id"]
             request = msgpack.dumps(fields)
         hear(self.p_rank, [[kind, request]])
         pushes = self.p_rank._write_blocks.call_count
         self.p_rank.get_finished()
-        ok = msgpack.loads(self.p_rank.sent.pop()[1])["ok"]
-        assert ok == (self.p_rank._write_blocks.call_count > pushes)
-        return ok
+        report = msgpack.loads(self.p_rank.sent.pop()[1])
+        assert report["ok"] == (self.p_rank._write_blocks.call_count > pushes)
+        # So that a decode that runs after this one can tell.
+        assert report["decode_server_id"] == rank._server_id
+        return report["ok"]
 
 
 def test_a_push_goes_to_the_decode_that_asked_and_no_other(worker):
@@ -288,11 +294,14 @@ def test_a_first_handshake_that_finds_another_decode_refuses_the_push(worker):
     assert pd.handshakes == ["second"]
 
 
-def test_a_decode_of_an_older_version_gets_its_pushes(worker):
+@pytest.mark.parametrize("older", ["first", "second"])
+def test_a_decode_that_changes_its_version_gets_its_pushes(worker, older):
     pd = Decodes(worker)
-    for _ in range(2):
-        assert pd.pushed_for("first", names_itself=False)
-    assert pd.handshakes == ["first"]
+    pd.of_older_version(older)
+    assert pd.pushed_for("first") and pd.pushed_for("first")
+    pd.running = "second"
+    assert pd.pushed_for("second") and pd.pushed_for("second")
+    assert pd.handshakes == ["first", "second"]
 
 
 def test_an_id_no_prefill_gave_is_dropped(worker):

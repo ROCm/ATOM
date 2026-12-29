@@ -882,11 +882,10 @@ class MoRIIOConnector(KVConnectorBase):
         _, server_id = read_transfer_id(meta.transfer_id)
         return self._is_server(peer, server_id)
 
-    def _is_server(self, peer: EngineId, server_id: str | None) -> bool:
-        """Whether ``peer`` was ``server_id`` at our last handshake with it. One of a
-        version that does not say who it is (None) is taken for the same."""
+    def _is_server(self, peer: EngineId, server_id: str) -> bool:
+        """Whether ``peer`` was ``server_id`` at our last handshake with it."""
         known = self.remote_moriio_metadata.get(peer)
-        return None in (known, server_id) or known.server_id == server_id
+        return known is None or known.server_id == server_id
 
     def _fail_before_transfer(self, req_id: ReqId, meta: ReqMeta) -> None:
         """Fail a receive that moved nothing, and let the producer release it."""
@@ -1851,7 +1850,9 @@ class MoRIIOConnector(KVConnectorBase):
         is shaken hands with again; one it replaced cannot be written to.
         """
         engine_id = self._write_engine_id(request)
-        asked_by = request.get("decode_server_id")
+        # A consumer of an older version names itself neither here nor in its
+        # handshake.
+        asked_by = request.get("decode_server_id", "")
         with self._handshake_lock:
             if engine_id in self._remote_agents:
                 if self._is_server(engine_id, asked_by):
@@ -1895,10 +1896,9 @@ class MoRIIOConnector(KVConnectorBase):
     ) -> dict[str, Any]:
         report: dict[str, Any] = {
             "decode_req_id": request["decode_req_id"],
+            "decode_server_id": request.get("decode_server_id", ""),
             "ok": ok,
         }
-        if "decode_server_id" in request:  # not in an older consumer's
-            report["decode_server_id"] = request["decode_server_id"]
         if ok and "state_digest" in request:
             report["state_digest"] = request["state_digest"]
         return report
