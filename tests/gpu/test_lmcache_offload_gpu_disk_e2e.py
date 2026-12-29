@@ -35,9 +35,26 @@ assert callable(triton_kv_staging.fused_pack_chunk_major)
 
 _LMCACHE_AVAILABLE = importlib.util.find_spec("lmcache") is not None
 if _LMCACHE_AVAILABLE:
-    from lmcache.v1.cache_engine import LMCacheEngineBuilder
-    from lmcache.v1.config import LMCacheEngineConfig
-    from lmcache.v1.metadata import LMCacheMetadata
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+    try:
+        LMCacheEngineBuilder = import_inprocess(
+            "lmcache.v1.cache_engine",
+            "lmcache.inprocess.v1.cache_engine",
+            "LMCacheEngineBuilder",
+        )
+        LMCacheEngineConfig = import_inprocess(
+            "lmcache.v1.config",
+            "lmcache.inprocess.v1.config",
+            "LMCacheEngineConfig",
+        )
+        LMCacheMetadata = import_inprocess(
+            "lmcache.v1.metadata",
+            "lmcache.inprocess.v1.metadata",
+            "LMCacheMetadata",
+        )
+    except ModuleNotFoundError:
+        _LMCACHE_AVAILABLE = False
 
 pytestmark = pytest.mark.skipif(
     not _LMCACHE_AVAILABLE,

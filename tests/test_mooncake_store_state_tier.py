@@ -35,6 +35,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     aiter_arch,
     cluster,
 )
+from test_offload_load_fence import PendingForward
 from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -46,9 +47,9 @@ from atom.kv_transfer.disaggregation.types import (
     StateTouchId,
 )
 from atom.kv_transfer.offload import config as offcfg
-from atom.kv_transfer.offload._offload_common import StateOffloadFace
+from atom.kv_transfer.offload._offload_common import ProducerFence, StateOffloadFace
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
-from atom.kv_transfer.offload.hybrid.kimi_k3 import connector as k3_connector
+from atom.kv_transfer.offload.hybrid.kimi_k3 import staging as staging_mod
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import STATE_TOUCH_CHANNEL
 from atom.kv_transfer.offload.hybrid.kimi_k3.staging import StagedTransfer
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
@@ -203,6 +204,29 @@ def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(cluster):
             map(str, range(scheduler._max_pending_saves))
         )
         assert not scheduler._may_emit_save()
+    finally:
+        scheduler.close()
+
+
+def test_the_k3_scheduler_lets_a_finished_requests_state_slot_go_early(cluster):
+    """A store's image is read from the coordinator's PAGE units, not from the
+    request's slot, so the slot need not wait out the KV save queue (the Store
+    is slow, the slots few). Only with a checkpoint coordinator behind it, and
+    only for a request that has per-request state."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        stateful = SimpleNamespace(has_per_req_cache=True)
+        stateless = SimpleNamespace(has_per_req_cache=False)
+        assert not scheduler.can_partially_deallocate_state(stateful), "unbound"
+        scheduler._block_manager = SimpleNamespace(paged_state_checkpoints=None)
+        assert not scheduler.can_partially_deallocate_state(stateful), "no PAGE ckpt"
+        scheduler._block_manager = SimpleNamespace(paged_state_checkpoints=object())
+        assert scheduler.can_partially_deallocate_state(stateful)
+        assert not scheduler.can_partially_deallocate_state(stateless)
+        # The KV blocks are still held whole: the Store state tier has not run
+        # early block release, only this.
+        assert not scheduler._early_release
+        assert scheduler.protected_block_ids(stateful) is None
     finally:
         scheduler.close()
 
@@ -651,15 +675,14 @@ def _state_meta(dispatched_at, *, stores=(), loads=()):
     return meta
 
 
-def test_a_store_dispatched_a_window_ago_packs_and_puts_nothing(k3_worker, monkeypatch):
+def test_a_store_dispatched_a_window_ago_packs_and_puts_nothing(
+    k3_worker, monkeypatch, forward_done
+):
     """The read window counts from the scheduler's stamp, where the engine's
     reclaim clock starts: a store a PP stage receives that late reads nothing,
     since the engine may have given its units to another request."""
     worker, _backend, store = k3_worker()
     tier, codec = worker._state_tier, worker._state_tier.codec
-    monkeypatch.setattr(
-        k3_connector, "record_save_fence", lambda: SimpleNamespace(synchronize=int)
-    )
     packed, pack = [], codec._staged.pack_units
     monkeypatch.setattr(
         codec._staged, "pack_units", lambda *a: (packed.append(a[1]), pack(*a))[1]
@@ -736,7 +759,48 @@ def test_a_stalled_save_is_called_stalled_inside_the_stores_window(cluster):
         scheduler.close()
 
 
-def test_a_load_dispatched_a_window_ago_writes_nothing_into_its_slot(k3_worker):
+@pytest.fixture
+def forward_done(monkeypatch):
+    """The state transfers of a test about something else find their fence done."""
+    done = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(ProducerFence, "record", lambda _self: done)
+
+
+@pytest.mark.parametrize("broken", [None, "record", "wait"])
+def test_a_state_load_waits_for_the_forwards_before_it(
+    cluster, k3_worker, monkeypatch, broken
+):
+    """The slot's previous owner may still have a forward running that writes it.
+    The KV leg unpacks on that forward's stream, so it records and waits on
+    nothing and lands meanwhile."""
+    worker, backend, _store = k3_worker()
+    load = _load_req("r1", hbm=0, lmc=2 * CHUNK, block_ids=list(range(4)))
+    _pushing_loader(cluster, worker, load)
+    assert worker._state_tier.codec.put(77, [3, 4])
+    gpu = PendingForward(monkeypatch)
+    gpu.fail_records = broken == "record"
+    gpu.fail_waits = broken == "wait"
+    metadata = _state_meta(time.monotonic(), loads=[("r1", 77, 1)])
+    metadata.add_request(load)
+    try:
+        worker.start_load_kv(metadata)
+        _wait_kv_terminal(worker, worker._load_terminal_pusher, load.load_operation)
+        wait_until(lambda: "wait" in gpu.log or broken == "record", "the fence wait")
+        if broken is None:
+            assert not backend.slots[1].any()
+            gpu.finish()
+        worker._state_tier.drain()
+        done, failed = _poll_until_reported(worker, load.load_operation)
+    finally:
+        gpu.finish()
+    assert load.load_operation in (failed if broken else done)
+    assert torch.equal(backend.slots[1, 0], backend.units[3]) is (broken is None)
+    assert len(gpu.events) == 1 and gpu.misuse == []
+
+
+def test_a_load_dispatched_a_window_ago_writes_nothing_into_its_slot(
+    k3_worker, forward_done
+):
     """The engine hands an aborted request's slot to another request once the
     window passes: a load that late neither gets nor writes, and fails."""
     worker, backend, store = k3_worker()
@@ -794,7 +858,7 @@ def test_the_tier_drives_the_codec_and_reports(k3_worker):
     tier.submit_store(op, [3, 4], SimpleNamespace(synchronize=lambda: None))
     tier.drain()
     assert tier.take_store_reports() == ({op}, set())
-    tier.submit_load("r1", 77, 1)
+    tier.submit_load("r1", 77, 1, SimpleNamespace(synchronize=int))
     tier.drain()
     assert tier.get_finished() == ({"r1"}, set())
     assert torch.equal(backend.slots[1, 0], backend.units[3])
@@ -885,7 +949,7 @@ def test_a_kv_only_load_terminal_is_pushed_to_the_pp_head(cluster, k3_worker):
 
 @pytest.mark.parametrize("state_ok", [True, False])
 def test_a_joint_loads_kv_terminal_waits_on_the_poll_for_its_state_leg(
-    cluster, k3_worker, state_ok
+    cluster, k3_worker, forward_done, state_ok
 ):
     worker, _backend, _store = k3_worker()
     load = _load_req("r1", hbm=0, lmc=2 * CHUNK, block_ids=list(range(4)))
@@ -921,7 +985,7 @@ def test_a_joint_loads_kv_terminal_waits_on_the_poll_for_its_state_leg(
 
 
 def test_a_park_waits_for_a_state_get_that_outlasts_its_window(
-    cluster, k3_worker, monkeypatch
+    cluster, k3_worker, forward_done, monkeypatch
 ):
     """A Store `get` can outlast the park window (a 60 s batch wait, a master
     call with no timeout) without being lost: the park keeps the KV leg until
@@ -1572,3 +1636,126 @@ def test_a_step_whose_only_work_is_a_retired_image_reaches_the_worker(
         assert connector_metadata_has_work(meta)
     finally:
         scheduler.close()
+
+
+@pytest.mark.parametrize(
+    "protocol,pin_failure", [("tcp", False), ("tcp", True), ("rdma", False)]
+)
+def test_state_lanes_match_transport(monkeypatch, protocol, pin_failure):
+    allocations = []
+    calls = []
+    empty = torch.empty
+
+    def allocate(shape, *, dtype, device, pin_memory=False):
+        allocations.append((torch.device(device).type, pin_memory))
+        if pin_memory and pin_failure:
+            raise RuntimeError("no pinned memory")
+        return empty(shape, dtype=dtype, device="cpu")
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    worker = object.__new__(store_k3.MooncakeStoreStateConnector)
+    worker._codec = SimpleNamespace(device=torch.device("cuda:0"))
+    worker._namespace = "test-state"
+    worker._store_cfg = SimpleNamespace(protocol=protocol)
+    worker._client = SimpleNamespace(
+        register=lambda ptr, size: calls.append(("register", ptr, size)),
+        unregister=lambda ptr: calls.append(("unregister", ptr)),
+    )
+    codec = worker._make_state_codec(None, None, 1024, LAYOUT_ID, 0, 1)
+    assert codec._staged.device == torch.device("cuda:0")
+    expected = [("cpu", True)] if protocol == "tcp" else [("cuda", False)]
+    if pin_failure:
+        expected.append(("cpu", False))
+    assert allocations == expected
+    ptr = codec._lanes.data_ptr()
+    codec.close()
+    assert calls == [
+        ("register", ptr, 1024 * store_k3.STATE_LANES),
+        ("unregister", ptr),
+    ]
+
+
+class _FakeTensor:
+    """A fake uint8 memory view for exercising `StagedTransfer` on CPU."""
+
+    def __init__(self, *, is_cuda=False, pinned=False, device="cpu"):
+        self.is_cuda = is_cuda
+        self._pinned = pinned
+        self.device = torch.device(device)
+        self.copy_calls: list[tuple[object, bool]] = []
+
+    def is_pinned(self) -> bool:
+        return self._pinned
+
+    def copy_(self, src, non_blocking=False):
+        self.copy_calls.append((src, non_blocking))
+        return self
+
+
+def _cpu_transfer(monkeypatch) -> StagedTransfer:
+    transfer = StagedTransfer(torch.device("cpu"), staging_buffer_bytes=64)
+    monkeypatch.setattr(staging_mod, "memory_object_as_uint8", lambda obj, nbytes: obj)
+    return transfer
+
+
+@pytest.mark.parametrize("pinned,expected", [(True, True), (False, False)])
+def test_staged_transfer_pack_sets_non_blocking_for_pinned_host(
+    monkeypatch, pinned, expected
+):
+    transfer = _cpu_transfer(monkeypatch)
+    transfer.ensure_buffer = lambda _buf, nbytes: torch.zeros(nbytes, dtype=torch.uint8)
+    dst = _FakeTensor(is_cuda=False, pinned=pinned)
+    transfer._gather(4, dst, lambda _buf: None)
+    assert len(dst.copy_calls) == 1
+    assert dst.copy_calls[0][1] is expected
+
+
+@pytest.mark.parametrize("pinned,expected", [(True, True), (False, False)])
+def test_staged_transfer_unpack_sets_non_blocking_for_pinned_host(
+    monkeypatch, pinned, expected
+):
+    transfer = _cpu_transfer(monkeypatch)
+    src = _FakeTensor(is_cuda=False, pinned=pinned)
+    device_buf = _FakeTensor(is_cuda=False, pinned=False)
+    transfer.ensure_buffer = lambda _buf, _nbytes: device_buf
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.kv_transfer.offload.dense.triton_kv_staging",
+        SimpleNamespace(fused_unpack_chunk_major=lambda *_a, **_k: None),
+    )
+    transfer.unpack(src, [torch.zeros(4, dtype=torch.uint8)])
+    assert device_buf.copy_calls == [(src, expected)]
+
+
+def _raising_launch(*_a, **_k):
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_staged_transfer_pack_drains_on_base_exception(monkeypatch, direct):
+    transfer = _cpu_transfer(monkeypatch)
+    transfer.ensure_buffer = lambda _buf, nbytes: torch.zeros(nbytes, dtype=torch.uint8)
+    drains = []
+    monkeypatch.setattr(transfer, "_drain_device", lambda: drains.append(True))
+    dst = _FakeTensor(is_cuda=direct, pinned=False, device="cpu")
+    with pytest.raises(KeyboardInterrupt):
+        transfer._gather(4, dst, _raising_launch)
+    assert drains == [True]
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_staged_transfer_unpack_drains_on_base_exception(monkeypatch, direct):
+    transfer = _cpu_transfer(monkeypatch)
+    src = _FakeTensor(is_cuda=direct, pinned=False, device="cpu")
+    device_buf = _FakeTensor(is_cuda=False, pinned=False)
+    transfer.ensure_buffer = lambda _buf, _nbytes: device_buf
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.kv_transfer.offload.dense.triton_kv_staging",
+        SimpleNamespace(fused_unpack_chunk_major=_raising_launch),
+    )
+    drains = []
+    monkeypatch.setattr(transfer, "_drain_device", lambda: drains.append(True))
+    with pytest.raises(KeyboardInterrupt):
+        transfer.unpack(src, [torch.zeros(4, dtype=torch.uint8)])
+    assert drains == [True]

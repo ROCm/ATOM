@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import torch
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 
 from atom.models.utils import IntermediateTensors
 from atom.plugin.sglang.runtime.context import bind_current_forward_batch
@@ -413,19 +414,7 @@ def _build_glm52_dsa_metadata(
             atom_config=atom_config,
         )
         if is_draft_decode:
-            try:
-                try:
-                    from sglang.srt.model_executor.runner_utils import (
-                        get_is_capture_mode,
-                    )
-                except ImportError:
-                    from sglang.srt.model_executor.cuda_graph_runner import (
-                        get_is_capture_mode,
-                    )
-
-                in_graph_warmup = get_is_capture_mode()
-            except Exception:  # noqa: BLE001 - SGLang version compatibility
-                in_graph_warmup = False
+            in_graph_warmup = get_is_capture_mode()
             if in_graph_warmup and graph_cache_key is not None:
                 if graph_cache is None:
                     graph_cache = {}
@@ -565,9 +554,7 @@ def _build_minimax_m3_metadata(
         token_to_kv_pool=token_to_kv_pool,
         req_to_token_pool=req_to_token_pool,
         max_model_len=int(atom_config.max_model_len),
-        num_idx_heads=minimax_m3_num_idx_heads(
-            hf_config, atom_config.tensor_parallel_size
-        ),
+        num_idx_heads=minimax_m3_num_idx_heads(hf_config),
     )
 
 

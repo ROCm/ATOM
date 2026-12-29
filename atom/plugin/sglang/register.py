@@ -57,12 +57,9 @@ def _native_arch_in(archs: str) -> str:
 
 
 def _is_atom_external_model_enabled() -> bool:
-    try:
-        from sglang.srt.environ import envs
+    from sglang.srt.environ import envs
 
-        return envs.SGLANG_EXTERNAL_MODEL_PACKAGE.get() == "atom.plugin.sglang.models"
-    except Exception:  # noqa: BLE001 - optional across SGLang versions
-        return False
+    return envs.SGLANG_EXTERNAL_MODEL_PACKAGE.get() == "atom.plugin.sglang.models"
 
 
 def _hf_quant_method(model_config) -> str:
@@ -128,17 +125,14 @@ def _install_loader_quant_patch() -> None:
 
 
 def _install_decode_graph_forward_context_patch() -> None:
-    try:
-        from sglang.srt.model_executor.forward_context import (
-            ForwardContext,
-            forward_context,
-            has_forward_context,
-        )
-        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
-            DecodeCudaGraphRunner,
-        )
-    except Exception:  # noqa: BLE001 - optional across SGLang versions
-        return
+    from sglang.srt.model_executor.forward_context import (
+        ForwardContext,
+        forward_context,
+        has_forward_context,
+    )
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
 
     if getattr(DecodeCudaGraphRunner, "_atom_forward_context_patched", False):
         return
@@ -216,12 +210,10 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
     Native ATOM still owns QSA compute and allocates CUDA-graph buffers in
     ATOMAttnBackendForSgl.out_graph. Skip the upstream swap.
     """
-    try:
-        from sglang.srt.layers.attention.qsa import config as qsa_config
-    except Exception:  # noqa: BLE001 - 0.5.17 has no qsa.config
-        return
-    original = getattr(qsa_config, "is_qwen_qsa", None)
-    if original is None or getattr(qsa_config, "_atom_keep_full_attn", False):
+    from sglang.srt.layers.attention.qsa import config as qsa_config
+
+    original = qsa_config.is_qwen_qsa
+    if getattr(qsa_config, "_atom_keep_full_attn", False):
         return
 
     def is_qwen_qsa_for_atom(hf_config):
@@ -344,9 +336,9 @@ def register_plugin() -> None:
     # 0.5.20 recognizes Flash. This call only installs MTP draft-arch and
     # HC hidden-width adapters that upstream still does not provide.
     apply_qwen4_exp_recognition_patch()
-    # HIP topk=1 Triton tree/verify and the gfx950 BF16 hipBLASLt bypass.
-    # Plugin-only; keeps Ling's Flash MTP adapter off atom/model_ops and
-    # eagle3_llama.
+    # gfx950 BF16 hipBLASLt bypass only (the HIP topk=1 tree/verify divert
+    # is gone on 0.5.23). Plugin-only; keeps Ling's Flash MTP adapter off
+    # atom/model_ops and eagle3_llama.
     apply_qwen4_exp_rocm_patch()
     from atom.plugin.sglang.patches.qwen4_exp_target_argmax_patch import (
         register_qwen4_exp_target_argmax,

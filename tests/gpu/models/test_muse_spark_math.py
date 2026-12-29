@@ -8,8 +8,8 @@ tests/models/test_muse_spark_math.py."""
 
 import torch
 
-from atom.models.muse_spark import MuseResidualGate, MuseRMSNorm
-from atom.models.muse_spark_math import muse_rms, residual_gate_coeffs
+from atom.models.muse_spark.math_ops import muse_rms, residual_gate_coeffs
+from atom.models.muse_spark.model import MuseResidualGate, MuseRMSNorm
 
 
 def test_post_load_coefficients_are_bit_identical_to_the_per_step_ones():

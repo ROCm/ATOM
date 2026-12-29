@@ -29,6 +29,7 @@ from tests.attentions.deepseek_v41.helpers import (
 
 def staged_step(cache, requests, *, buffers, running_bs, running_tokens):
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.model_runner = SimpleNamespace(forward_vars=buffers)
     state_slot_out = builder._populate_state_slot_mappings(
         SimpleNamespace(state_slots_committed=[span.slot for span in requests]),
@@ -131,6 +132,7 @@ def test_engram_rows_are_staged_for_the_width_not_for_the_tokens(engram):
         and cache.pending is None
     )
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry, builder.device = geo, "cpu"
     builder.config = SimpleNamespace(
         engram_layer_ids=(0,),
@@ -370,6 +372,7 @@ def test_idle_dp_rank_refreshes_captured_pool_metadata(device):
     )
     cache = PagedAttentionCache(geo, 4, 4, device, max_tokens=24)
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry = geo
     builder.device = device
     builder.block_size = 32
@@ -436,6 +439,7 @@ def test_idle_dp_rank_refreshes_captured_pool_metadata(device):
 def test_startup_dummy_keeps_private_scratch_before_pool_allocation():
     geo = V41PoolGeometry(1, ((0, 2),), 32, 4, 512, 32)
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry, builder.device, builder.block_size = geo, "cpu", 32
     builder.cache = None
     builder.score_workspace = None
@@ -472,6 +476,7 @@ def test_startup_dummy_verify_stands_on_its_batch_prefix(prefix):
     width, requests = 6, 2
     geo = V41PoolGeometry(1, ((0, 2),), 32, 4, 512, 32, speculative_tokens=width - 1)
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry, builder.device, builder.block_size = geo, "cpu", 32
     builder.cache = None
     builder.score_workspace = None
@@ -538,6 +543,7 @@ def test_parent_preparation_preserves_phase(device, phase, position, length):
         index_block_rows=8,
     )
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry, builder.device, builder.block_size = geo, device, 32
     builder.cache = PagedAttentionCache(geo, 4, 1, device, max_tokens=8)
     builder.model_runner = SimpleNamespace(

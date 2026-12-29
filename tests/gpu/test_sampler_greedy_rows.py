@@ -105,12 +105,9 @@ def test_gpu_sampling_greedy_tokens_and_no_mask_readback(path, greedy):
 
     run()  # Compile before measuring.
     torch.cuda.synchronize()
-    with torch.profiler.profile(
-        activities=[
-            torch.profiler.ProfilerActivity.CPU,
-            torch.profiler.ProfilerActivity.CUDA,
-        ]
-    ) as profile:
+    # Both checks read CPU op names alone.
+    cpu_only = [torch.profiler.ProfilerActivity.CPU]
+    with torch.profiler.profile(activities=cpu_only) as profile:
         result = run()
     assert result.shape == (num_tokens,) and result.dtype == torch.int32
     assert torch.equal(result, expected)
@@ -118,7 +115,7 @@ def test_gpu_sampling_greedy_tokens_and_no_mask_readback(path, greedy):
     assert not names.intersection({"aten::is_nonzero", "aten::nonzero"})
     # RNG/sampling internals can extract their own scalar values. The greedy
     # correction itself must not extract any scalar, even for an empty mask.
-    with torch.profiler.profile() as correction_profile:
+    with torch.profiler.profile(activities=cpu_only) as correction_profile:
         sampler._apply_greedy_tokens(probs, temperatures, result)
     correction_names = {event.key for event in correction_profile.key_averages()}
     assert not correction_names.intersection(

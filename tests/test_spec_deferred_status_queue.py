@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -34,7 +37,7 @@ def test_postprocess_keeps_its_profiler_stage():
         ),
         pytest.raises(RuntimeError, match="stop before sampling"),
     ):
-        ModelRunner.postprocess(runner, None, None, None, None, None, False, None)
+        ModelRunner.postprocess(runner, None, None, None, None)
     span.assert_called_once_with("ATOM::postprocess")
 
 
@@ -464,6 +467,7 @@ def _deferred_processor(cu_seqlens_q: np.ndarray, new_curr: list[int]):
     forward_vars = {"cu_seqlens_q": SimpleNamespace(np=cu_seqlens_q, gpu=cu_seqlens_q)}
     processor.runner = SimpleNamespace(
         enforce_eager=True,
+        graphs_off=True,
         capture_sizes=[],
         forward_vars=forward_vars,
         h2d_groups={"input_ids": input_ids_group},

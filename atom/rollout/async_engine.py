@@ -4,7 +4,11 @@
 import logging
 from contextlib import contextmanager
 
-from atom.model_engine.capabilities import EngineCapabilities, WorkerCapabilities
+from atom.model_engine.capabilities import (
+    WEIGHT_RELEASE_FEATURE,
+    EngineCapabilities,
+    WorkerCapabilities,
+)
 from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.engine_utility import (
     PAUSE_GENERATION_CMD,
@@ -132,18 +136,22 @@ class AsyncLLMEngine(LLMEngine):
         """
         logger.info(f"AsyncLLMEngine sleep: level={level}")
 
-        if level >= 1:
-            self.core_mgr.broadcast_utility_command_sync("clear_kv_cache")
-            logger.info("AsyncLLMEngine sleep: clear_kv_cache done")
-            self.core_mgr.broadcast_utility_command_sync(
-                "release_memory", tags=["kv_cache"]
-            )
-            logger.info("AsyncLLMEngine sleep: release_memory(kv_cache) done")
         if level >= 2:
-            self.core_mgr.broadcast_utility_command_sync(
-                "release_memory", tags=["weights"]
-            )
-            logger.info("AsyncLLMEngine sleep: release_memory(weights) done")
+            # Each engine can refuse the joint release only for itself. Check
+            # every PP stage and DP engine before any of them releases memory.
+            reason = self.core_mgr.runner_refusal(WEIGHT_RELEASE_FEATURE)
+            if reason is not None:
+                raise RuntimeError(
+                    f"sleep(level={level}) refused before releasing anything: "
+                    f"the runners cannot reload discarded weights: {reason}"
+                )
+        if level >= 1:
+            # Let the release reset the pools it owns. A separate clear would
+            # destroy their contents even when a connector prevents release.
+            # Send both resources together so a wake cannot intervene between
+            # the KV and weight releases.
+            tags = ["kv_cache", "weights"] if level >= 2 else ["kv_cache"]
+            self.core_mgr.broadcast_utility_command_sync("release_memory", tags=tags)
 
         logger.info("AsyncLLMEngine sleep: completed")
 
