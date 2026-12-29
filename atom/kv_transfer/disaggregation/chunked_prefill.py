@@ -101,6 +101,23 @@ class ChunkedPrefill:
         """Claimed send tasks still active or queued (read under ``cv``)."""
         return len(self.claims) - self.completed_readers
 
+    def replace_blocks(self, block_ids, *, slot_index=-1, swa_block_ids=()):
+        """Take the blocks the prompt is computed into where they are others than those
+        of its first allocation: a failed tier load gives back the prefix it stood on.
+        That is before a first forward, so before a first reader; a send that did start
+        may have read blocks that are no longer the request's, and is cancelled."""
+        if len(block_ids) != len(self.block_ids):
+            raise ValueError("chunked prefill block table does not cover the prompt")
+        with self.cv:
+            if self.claims:
+                self.cancelled = True
+            else:
+                self.block_ids = tuple(block_ids)
+                self.slot_index = slot_index
+                self.swa_block_ids = list(swa_block_ids)
+                self.num_ready_blocks, self.event = 0, None
+            self.cv.notify_all()
+
     def publish(self, end_tokens, event):
         """Publish a forward boundary and event; only the final block may be partial."""
         with self.cv:
