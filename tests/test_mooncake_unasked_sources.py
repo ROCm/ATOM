@@ -327,6 +327,23 @@ def test_a_release_that_fails_does_not_stop_the_next(clock, prefill, caplog):
     assert p_rank.done_sending == {p_seq.id}
 
 
+def test_only_the_newest_releases_are_remembered(clock, prefill, monkeypatch):
+    monkeypatch.setattr(mc, "KV_CACHE_READY_EXPIRED_MAX", 1)
+    conn = rank(producer=True)
+    seqs = []
+    for _ in range(2):
+        seqs.append(prefilled(prefill))
+        conn._record_release(seqs[-1].id, 1)
+        poll(prefill, conn)
+        assert not seqs[-1].block_table
+    assert list(conn._released_transfers) == [seqs[1].id]
+    held = prefilled(prefill)
+    for seq in seqs:  # a repeat, remembered or not, frees nothing
+        conn._record_release(seq.id, 1)
+    poll(prefill, conn)
+    assert held.block_table and list(prefill.deferred_free_blocks) == [held.id]
+
+
 def test_params_naming_no_producer_do_not_stop_the_decode(caplog):
     decode = engine_scheduler("kv_consumer")
     params = {"do_remote_prefill": True, "remote_dp_rank": "first"}

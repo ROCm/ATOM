@@ -1751,7 +1751,9 @@ class MooncakeConnector(KVConnectorBase):
         # table until every stage has written the KV out.
         self._release_targets: dict[ReqId, tuple[str, int, int]] = {}
         self._release_count: dict[TransferId, int] = {}
-        self._released_transfers: set[TransferId] = set()
+        # The newest ones, oldest first. A repeat of a forgotten one is reported
+        # done again, and the scheduler finds nothing to free.
+        self._released_transfers: OrderedDict[TransferId, None] = OrderedDict()
         # Filled in by the listener thread once it has actually bound. Picking a
         # free port here and binding it later leaves a window in which any of
         # the other ranks starting up on this node can take it, and the loser
@@ -3311,16 +3313,17 @@ class MooncakeConnector(KVConnectorBase):
         """
         with self._completion_lock:
             if transfer_id in self._released_transfers:
-                # Already released once; a duplicate/late release must not
-                # re-add to done_sending (the block was already freed → the
-                # scheduler would assert on a missing deferred block).
+                # Already released once: the source is freed, and a duplicate or
+                # late release has nothing left to report.
                 return
             count = self._release_count.get(transfer_id, 0) + 1
             if count < consumer_tp_size:
                 self._release_count[transfer_id] = count
                 return
             self._release_count.pop(transfer_id, None)
-            self._released_transfers.add(transfer_id)
+            self._released_transfers[transfer_id] = None
+            if len(self._released_transfers) > KV_CACHE_READY_EXPIRED_MAX:
+                self._released_transfers.popitem(last=False)
             self._mark_done_sending(transfer_id)
         self._drop_completed_prefill(transfer_id)
         logger.debug(
