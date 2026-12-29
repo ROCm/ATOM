@@ -258,8 +258,8 @@ class MoRIIOConnector(KVConnectorBase):
             max_workers=1,
             thread_name_prefix="atom-moriio-handshake-initiator",
         )
-        # Sessions of peers `_forget_peer` dropped; kept alive for
-        # transfers still posted on them.
+        # Sessions `_forget_peer_sessions` took off a dropped peer or one we shook
+        # hands with again; kept alive for transfers still posted on them.
         self._retired_sessions: list[Any] = []
 
         # In-flight receive transfers

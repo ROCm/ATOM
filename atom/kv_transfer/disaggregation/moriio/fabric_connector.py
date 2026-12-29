@@ -400,6 +400,9 @@ class MoRIIOFabricConnector(MoRIIOConnector):
                     expected_engine_id, None
                 )
             raise
+        with self._handshake_lock:
+            # Of a consumer that ran there before this one.
+            self._incompatible_peers.pop(expected_engine_id, None)
         return agents
 
     def _write_target_ready(self, request: dict[str, Any]) -> bool | None:

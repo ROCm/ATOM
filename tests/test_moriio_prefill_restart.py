@@ -123,7 +123,7 @@ def shake_hands(conn, other, peer=f"{P_HOST}:{P_PORT}_dp0"):
         other, [[MoRIIOConstants.GET_META_MSG]]
     )
     with mock.patch.object(moriio_connector, "_zmq_ctx", return_value=socket):
-        return MoRIIOConnector._execute_handshake(conn, P_HOST, P_PORT, 1, peer)
+        return type(conn)._execute_handshake(conn, P_HOST, P_PORT, 1, peer)
 
 
 def prefilled(sched, req_id=None):
@@ -233,8 +233,8 @@ class Decodes:
     """Two decodes that run one after the other, and the prefill rank that pushes to
     them and shakes hands with the one that is ``running``."""
 
-    def __init__(self, worker):
-        self.p_rank = worker("kv_producer")
+    def __init__(self, worker, cls=MoRIIOConnector):
+        self.p_rank = worker("kv_producer", cls)
         self.ranks = {name: worker("kv_consumer") for name in ("first", "second")}
         for name, rank in self.ranks.items():
             rank._server_id = name
@@ -301,15 +301,18 @@ def test_a_new_handshake_leaves_no_session_with_the_one_before(worker, cls):
     fabric = cls is MoRIIOFabricConnector
     sessions = p_rank._page_sessions if fabric else p_rank._built_sessions
     sessions[peer] = ("to the first decode", [], [])
+    p_rank._get_or_build_page_session = mock.MagicMock()
     shake_hands(p_rank, worker("kv_consumer"), peer)
     assert peer not in sessions
     assert len(p_rank._retired_sessions) == 1  # a push may still run over it
 
 
-@pytest.mark.parametrize("ended", ["shaken", "failed"])
+@pytest.mark.parametrize("ended", ["shaken", "failed", "incompatible"])
 def test_a_handshake_begun_for_a_decode_that_is_gone_is_made_again(worker, ended):
     """Its pushes expired while the handshake ran, so nothing used the outcome."""
-    pd = Decodes(worker)
+    fabric = ended == "incompatible"
+    pd = Decodes(worker, MoRIIOFabricConnector if fabric else MoRIIOConnector)
+    page_session = pd.p_rank._get_or_build_page_session = mock.MagicMock()
     begun = Future()
     pd.p_rank._handshake_executor = SimpleNamespace(submit=lambda *_: begun)
     pd.ranks["first"]._write_timeout_s = -1.0
@@ -320,11 +323,17 @@ def test_a_handshake_begun_for_a_decode_that_is_gone_is_made_again(worker, ended
     assert not msgpack.loads(pd.p_rank.sent.pop()[1])["ok"]
     if ended == "shaken":
         begun.set_result(pd.handshake(None, None, None, peer, 0))
-    else:
+    elif ended == "failed":
         begun.set_exception(TimeoutError("no reply"))
+    else:
+        page_session.side_effect = ValueError("no PAGE layout")
+        with pytest.raises(ValueError) as failed:
+            pd.handshake(None, None, None, peer, 0)
+        begun.set_exception(failed.value)
+        page_session.side_effect = None
     pd.p_rank._handshake_executor = SimpleNamespace(submit=pd.submit)
     pd.running = "second"
-    assert pd.pushed_for("second")
+    assert pd.pushed_for("second") and pd.pushed_for("second")
 
 
 def test_a_first_handshake_that_finds_another_decode_refuses_the_push(worker):
