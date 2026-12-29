@@ -82,7 +82,6 @@ def _bare_manager(cls, **kwargs):
             asyncio_mode=kwargs.get("asyncio_mode", False),
             kv_events_config=KVEventsConfig(),
             enable_dwdp=kwargs.get("enable_dwdp", False),
-            dp_share_cache_lockstep=False,
         ),
         label=cls.__name__,
         local_engine_count=kwargs.get("local_engine_count", 2),
@@ -351,7 +350,6 @@ def test_launch_starts_the_rank_death_watch_only_under_dwdp(monkeypatch, enable_
         kv_events_config=KVEventsConfig(),
         max_num_seqs=4,
         enable_dwdp=enable_dwdp,
-        dp_share_cache_lockstep=False,
     )
     mgr = CoreManager(config)
     try:

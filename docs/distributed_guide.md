@@ -245,7 +245,8 @@ can place it:
   (`LockstepCostPlacement`, below). Its constants were fitted on
   DeepSeek-V4.1-Flash DEP8 with a shared Mooncake Store (the tier load cost
   is that model's KV bytes per token); other models are unvalidated. On a UMBP
-  server it improved median TTFT, but p90 and p99 TTFT can regress. With the
+  server, one c256 comparison before the queue guard existed had lower median
+  but higher p90 and p99 TTFT, at equal throughput. With the
   flag set, any other tier (`lmcache_mp`, a `umbp_pool` shared pool, a
   Mooncake Store that only saves beside another loading tier, ...) and P/D
   engines still use the backlog rule. `share_cache.LOCKSTEP_TIERS` lists the

@@ -5,10 +5,17 @@
 
 from __future__ import annotations
 
+import logging
 import math
-from typing import ClassVar
+from typing import Any, ClassVar
 
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+from atom.kv_transfer.offload.tier import OffloadTierProfile
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
+from atom.model_engine.dp_routing.topology import routes_between_ranks
+
+logger = logging.getLogger("atom")
 
 # Offload tiers `LockstepCostPlacement` applies to: the shared Mooncake Store its
 # constants were fitted on (DeepSeek-V4.1-Flash DEP8), and a UMBP server, which
@@ -20,6 +27,35 @@ from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 # Store lowers an unaligned HBM hit to a chunk boundary (`lowers_hbm_hit_to_chunk`);
 # `OffloadTierProfile` applies that to the prefill and load tokens the rule scores.
 LOCKSTEP_TIERS = frozenset({"mooncake_store", "umbp_offload"})
+
+
+def lockstep_applies(config: Any, tier: OffloadTierProfile) -> bool:
+    """Whether `share_cache` places by `LockstepCostPlacement` over `tier`.
+
+    Opt-in: the costs were fitted on an aggregated engine (it runs both halves of
+    a request) loading a Mooncake Store; a UMBP server uses them too. An offload
+    tier alone is not P/D."""
+    return (
+        config.dp_share_cache_lockstep
+        and disaggregated_kv_role(config) is None
+        and not tier.loading_tiers.isdisjoint(LOCKSTEP_TIERS)
+    )
+
+
+def warn_unused_lockstep(config: Any) -> None:
+    """Warn when `--dp-share-cache-lockstep` is set and has no effect. Reads the
+    final DP topology, which `Config` validation does not have yet."""
+    if config.dp_share_cache_lockstep and not (
+        config.dp_load_balance == "share_cache"
+        and routes_between_ranks(config)
+        and lockstep_applies(config, KVConnectorFactory.offload_tier(config))
+    ):
+        logger.warning(
+            "--dp-share-cache-lockstep has no effect: it needs "
+            "--dp-load-balance share_cache over several DP ranks of an "
+            "aggregated engine loading a Mooncake Store or a UMBP server "
+            "(umbp_pool with share_ratio 0)"
+        )
 
 
 def _smooth_max_rises(values, adds, temp: float) -> list[float]:

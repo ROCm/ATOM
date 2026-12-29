@@ -59,9 +59,8 @@ from atom.model_engine.dp_routing.route import (
     Route,
 )
 from atom.model_engine.dp_routing.share_cache import (
-    LOCKSTEP_TIERS,
-    LockstepCostPlacement,
     ShareCacheRouter,
+    lockstep_applies,
 )
 from atom.model_engine.dp_routing.topology import (
     prefix_spread_enabled,
@@ -496,7 +495,6 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
-        self._warn_unused_lockstep(config)
         sharing = KVConnectorFactory.pool_sharing(config)
         if (
             sharing is not None
@@ -1338,19 +1336,6 @@ class CoreManager:
         for seq in seqs:
             self._seq_id_to_callback.pop(seq.id, None)
 
-    def _warn_unused_lockstep(self, config) -> None:
-        router = self._prefix_router
-        applies = isinstance(router, ShareCacheRouter) and isinstance(
-            router.placement, LockstepCostPlacement
-        )
-        if config.dp_share_cache_lockstep and not applies:
-            logger.warning(
-                "--dp-share-cache-lockstep has no effect: it needs "
-                "--dp-load-balance share_cache over several DP ranks of an "
-                "aggregated engine loading a Mooncake Store or a UMBP server "
-                "(umbp_pool with share_ratio 0)"
-            )
-
     def _build_prefix_router(self, config) -> PrefixSpreadRouter | None:
         """The `prefix_spread` or `share_cache` router, or None.
 
@@ -1404,14 +1389,7 @@ class CoreManager:
                 f"rank shares and loads from ({', '.join(shared)}, kv_role "
                 f"offload or kv_both); the KV connectors are {names!r}"
             )
-        if (
-            getattr(config, "dp_share_cache_lockstep", False)
-            and disaggregated_kv_role(config) is None
-            and tier.loading_tiers & LOCKSTEP_TIERS
-        ):
-            # Opt-in: the lockstep costs were fitted on an aggregated engine
-            # (it runs both halves of a request) loading a Mooncake Store; a UMBP
-            # server uses them too. An offload tier alone is not P/D.
+        if lockstep_applies(config, tier):
             return ShareCacheRouter(tier)
         return ShareCacheRouter(tier, backlog_req_equiv=self._dp_lb_req_equiv)
 

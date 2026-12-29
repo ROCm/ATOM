@@ -61,7 +61,6 @@ def _config(**overrides):
         "kv_events_config": KVEventsConfig(),
         "enable_prefix_caching": True,
         "enable_dwdp": False,
-        "dp_share_cache_lockstep": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)

@@ -462,6 +462,7 @@ class TestShareCacheRouting:
         mgr._dp_lb_req_equiv = 512
         cfg = config_with(kv_transfer_config)
         cfg.dp_load_balance = "share_cache"
+        cfg.dp_share_cache_lockstep = True
         cfg.enable_prefix_caching = True
         return mgr._build_prefix_router(cfg)
 

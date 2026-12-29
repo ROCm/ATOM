@@ -9,9 +9,11 @@ from collections import deque
 from threading import Lock
 from types import SimpleNamespace
 
+import pytest
+from conftest import atom_config_double
 from test_dp_load_balance import _note_charged
 
-from atom.config import KVEventsConfig
+from atom.config import Config, ParallelConfig
 from atom.kv_transfer.offload.tier import OffloadTierProfile
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.share_cache import (
@@ -929,64 +931,94 @@ def test_share_cache_keeps_the_backlog_rule_on_pd_engines_only():
             assert placement.req_equiv == 384
 
 
-def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(
-    caplog, monkeypatch
-):
-    """A Mooncake Store and a UMBP server take the lockstep rule. Another offload
-    tier keeps the backlog rule. Where the flag has no effect, it says so."""
-    monkeypatch.setenv("ATOM_DP_LB_REQ_EQUIV", "384")
-    store = {
-        "kv_connector": "mooncake_store",
-        "kv_role": "offload",
-        "kv_connector_extra_config": {
-            "mooncake_store.master": "127.0.0.1:1",
-            "mooncake_store.metadata": "http://127.0.0.1:2/metadata",
-        },
-    }
+_STORE = {
+    "kv_connector": "mooncake_store",
+    "kv_role": "offload",
+    "kv_connector_extra_config": {
+        "mooncake_store.master": "127.0.0.1:1",
+        "mooncake_store.metadata": "http://127.0.0.1:2/metadata",
+    },
+}
+_UMBP_SERVER = {
+    "kv_connector": "umbp_pool",
+    "kv_role": "offload",
+    "kv_connector_extra_config": {"share_ratio": 0, "address": "unix:///u.sock"},
+}
 
-    def build(kv_transfer_config, lockstep=True, strategy="share_cache"):
-        caplog.clear()
+
+def _ranks(n):
+    return {"parallel_config": ParallelConfig(data_parallel_size=n)}
+
+
+@pytest.mark.parametrize(
+    "strategy, connector, topology, unused",
+    [
+        ("share_cache", _UMBP_SERVER, _ranks(2), False),
+        # The loose DP size lands after `Config` is built.
+        ("share_cache", _STORE, {"data_parallel_size": 2}, False),
+        ("share_cache", _UMBP_SERVER, _ranks(1), True),
+        ("least_requests", _UMBP_SERVER, _ranks(2), True),
+        ("share_cache", {"kv_connector": "lmcache_mp"}, _ranks(2), True),
+    ],
+)
+def test_startup_reports_an_unused_lockstep_flag(
+    monkeypatch, caplog, strategy, connector, topology, unused
+):
+    from atom.model_engine import llm_engine
+
+    class _Config(Config):
+        def __new__(cls, model, **kwargs):
+            return atom_config_double(
+                **{"parallel_config": ParallelConfig(), "stop_token_ids": [], **kwargs}
+            )
+
+    monkeypatch.setattr(llm_engine, "Config", _Config)
+    llm_engine.prepare_config(
+        "m",
+        SimpleNamespace(bos_token_id=1, eos_token_id=2),
+        dp_load_balance=strategy,
+        dp_share_cache_lockstep=True,
+        kv_transfer_config={"kv_role": "offload", **connector},
+        **topology,
+    )
+    assert ("has no effect" in caplog.text) is unused
+
+
+def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only():
+    """A Mooncake Store and a UMBP server take the lockstep rule; another offload
+    tier keeps the backlog rule."""
+
+    def build(kv_transfer_config, lockstep=True):
+        mgr = _bare_mgr(2)
+        mgr.global_engine_count = 2
+        mgr._dp_session_affinity_enabled = False
+        mgr._dp_lb_strategy = "share_cache"
+        mgr._dp_lb_req_equiv = 384
         config = SimpleNamespace(
-            max_num_seqs=256,
-            keep_finished_outputs=False,
-            asyncio_mode=False,
-            kv_events_config=KVEventsConfig(),
-            enable_dwdp=False,
             offload_min_load_tokens=512,
-            dp_load_balance=strategy,
+            dp_load_balance="share_cache",
             dp_share_cache_lockstep=lockstep,
             enable_prefix_caching=True,
             kv_transfer_config=kv_transfer_config,
             parallel_config=SimpleNamespace(is_multinode_dp=False),
         )
-        # As at startup, so the warning's call is covered as well.
-        mgr = CoreManager.__new__(CoreManager)
-        mgr._init_shared_state(config, label="test", local_engine_count=2)
-        return getattr(mgr._prefix_router, "placement", None)
+        return mgr._build_prefix_router(config).placement
 
-    umbp = {
-        "kv_connector": "umbp_pool",
-        "kv_role": "offload",
-        "kv_connector_extra_config": {"share_ratio": 0, "address": "unix:///u.sock"},
-    }
-    assert isinstance(build(umbp), LockstepCostPlacement)
-    assert "has no effect" not in caplog.text
-    assert build(umbp, strategy="least_requests") is None
-    assert "has no effect" in caplog.text
+    assert isinstance(build(_UMBP_SERVER), LockstepCostPlacement)
     for role in ("offload", "kv_both"):
-        assert isinstance(build(dict(store, kv_role=role)), LockstepCostPlacement)
+        assert isinstance(build(dict(_STORE, kv_role=role)), LockstepCostPlacement)
         # Off by default: the Store keeps the backlog rule.
-        placement = build(dict(store, kv_role=role), lockstep=False)
+        placement = build(dict(_STORE, kv_role=role), lockstep=False)
         assert isinstance(placement, SharedWorkPlacement)
-        assert "has no effect" not in caplog.text
         assert placement.req_equiv == 384
         assert isinstance(
-            build({"kv_connector": "multi", "connectors": [dict(store, kv_role=role)]}),
+            build(
+                {"kv_connector": "multi", "connectors": [dict(_STORE, kv_role=role)]}
+            ),
             LockstepCostPlacement,
         )
         placement = build({"kv_connector": "lmcache_mp", "kv_role": role})
         assert isinstance(placement, SharedWorkPlacement)
-        assert "has no effect" in caplog.text
         assert placement.req_equiv == 384
     # A Store that only saves, beside the tier the ranks load from, is not the
     # tier the constants describe.
@@ -994,7 +1026,7 @@ def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(
         {
             "kv_connector": "multi",
             "connectors": [
-                dict(store, kv_role="kv_producer"),
+                dict(_STORE, kv_role="kv_producer"),
                 {"kv_connector": "lmcache_mp", "kv_role": "offload"},
             ],
         }

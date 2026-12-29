@@ -194,6 +194,7 @@ def test_share_cache_accepts_a_pd_multi_connector_with_a_shared_tier():
     cfg = SimpleNamespace(
         offload_min_load_tokens=512,
         dp_load_balance="share_cache",
+        dp_share_cache_lockstep=False,
         enable_prefix_caching=True,
         kv_transfer_config={"kv_connector": "multi", "connectors": [pd, store]},
     )
