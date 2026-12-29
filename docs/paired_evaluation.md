@@ -40,6 +40,9 @@ settings, concurrency and initial request (excluding the model alias).
 Reported prompt token counts must match. With `--token-ids` both servers must also
 return identical first-turn prompt IDs via `return_token_ids`. After a tool
 call the conversations may diverge. Endpoints must provide token usage.
+If an endpoint returns `reasoning` or `reasoning_content` on a tool call,
+the client keeps those fields in the conversation with that endpoint only.
+It does not write them to the paired evaluation rows.
 
 Use one writer per output directory. Repeating a command skips completed
 scores, including zeroes. An interrupted or failed attempt is recorded and

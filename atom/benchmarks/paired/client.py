@@ -7,6 +7,9 @@ import asyncio
 import hashlib
 import http.client
 import json
+import socket
+import threading
+from contextlib import suppress
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -44,7 +47,19 @@ def _stream(response):
     raise ValueError("incomplete stream")
 
 
-def post(url, body, timeout):
+class _PendingRequest:
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.sock = None
+
+    def cancel(self):
+        self.cancelled.set()
+        if self.sock is not None:
+            with suppress(OSError):
+                self.sock.shutdown(socket.SHUT_RDWR)
+
+
+def post(url, body, timeout, pending):
     endpoint = urlsplit(url)
     if (
         endpoint.scheme not in ("http", "https")
@@ -61,6 +76,13 @@ def post(url, body, timeout):
     )
     connection = cls(endpoint.hostname, endpoint.port, timeout=timeout)
     try:
+        if pending.cancelled.is_set():
+            raise asyncio.CancelledError
+        connection.connect()
+        # Keep the socket even if getresponse() detaches it from the connection.
+        pending.sock = connection.sock
+        if pending.cancelled.is_set():
+            raise asyncio.CancelledError
         connection.request(
             "POST",
             endpoint.path.rstrip("/") + "/chat/completions",
@@ -100,9 +122,21 @@ class Chat:
         }
         if self.first_request is None:
             self.first_request = identity["request"]
-        result = await asyncio.to_thread(
-            post, self.url, dict(body, model=self.model), self.timeout
+        pending = _PendingRequest()
+        worker = asyncio.create_task(
+            asyncio.to_thread(
+                post, self.url, dict(body, model=self.model), self.timeout, pending
+            )
         )
+        try:
+            result = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # Cancelling to_thread alone leaves the HTTP call running beyond
+            # the trial. Interrupt the read and join before freeing its slot.
+            pending.cancel()
+            with suppress(Exception):
+                await worker
+            raise
         (choice,) = result["choices"]
         usage = result["usage"]
         prompt, completion = usage["prompt_tokens"], usage["completion_tokens"]

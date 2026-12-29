@@ -147,6 +147,32 @@ def test_incomplete_stream_and_usage():
             _stream(bad)
 
 
+def test_cancelled_request_releases_connection_before_return():
+    async def cancel(connection):
+        loop = asyncio.get_running_loop()
+        reading = asyncio.Event()
+        interrupted = threading.Event()
+
+        def wait_for_disconnect():
+            loop.call_soon_threadsafe(reading.set)
+            interrupted.wait(timeout=5)
+            raise ConnectionResetError
+
+        connection.getresponse.side_effect = wait_for_disconnect
+        connection.sock.shutdown.side_effect = lambda how: interrupted.set()
+        chat = Chat("http://localhost/v1", "test", {}, 5)
+        request = asyncio.create_task(chat([]))
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert interrupted.is_set()
+        connection.close.assert_called_once_with()
+
+    with patch("atom.benchmarks.paired.client.http.client.HTTPConnection") as cls:
+        asyncio.run(cancel(cls.return_value))
+
+
 def test_token_echo_required(monkeypatch):
     def fake_post(*args):
         return {
@@ -321,7 +347,7 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state():
         ),
     )
     first = action(calls[:1])
-    first.message["content"] = "checking"
+    first.message.update(content="checking", reasoning_content="turn context")
     chat = AsyncMock(
         side_effect=[
             first,
@@ -340,7 +366,12 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state():
         row = asyncio.run(automation.evaluate(chat, (env, {"prompt": prompt}), 3))
     assert chat.await_args.args[0] == [
         *prompt,
-        {"role": "assistant", "content": "checking", "tool_calls": calls[:1]},
+        {
+            "role": "assistant",
+            "content": "checking",
+            "reasoning_content": "turn context",
+            "tool_calls": calls[:1],
+        },
         results[0],
         {"role": "assistant", "content": "", "tool_calls": calls[1:]},
         results[1],
@@ -351,6 +382,7 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state():
     assert all(c.args[1] is state for c in env.env_response.await_args_list)
     assert grade.call_args.args[0] is state
     assert row["scores"] == {"reward": [0.75, 1], "pass": [0, 1]}
+    assert "turn context" not in json.dumps(row)
 
 
 @pytest.mark.parametrize(
@@ -681,7 +713,7 @@ def test_infrastructure_failure_resumes_only_missing_rows(tmp_path, monkeypatch)
     ]
     seen = []
 
-    def post(url, body, timeout):
+    def post(url, body, timeout, pending):
         seen.append(body["messages"][0]["content"][0]["text"])
         if len(seen) == 1:
             raise TimeoutError

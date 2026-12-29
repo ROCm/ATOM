@@ -55,7 +55,13 @@ async def interact(chat, prompt, tools, execute, turns, compact_at=0, *, progres
         if not calls or not valid_calls(calls, tools):
             stop = "malformed"
             break
-        history.append({"role": "assistant", "content": content, "tool_calls": calls})
+        turn = {"role": "assistant", "content": content, "tool_calls": calls}
+        # Some chat templates require the assistant's reasoning on tool turns.
+        # Keep it in this conversation only, never in the saved results.
+        for key in ("reasoning", "reasoning_content"):
+            if reply.message.get(key) is not None:
+                turn[key] = reply.message[key]
+        history.append(turn)
         # Count calls issued by the model even if execution is cancelled mid-batch.
         counts["calls"] += len(calls)
         results = await execute(calls)
