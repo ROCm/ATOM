@@ -790,7 +790,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
                     dp_size,
                 )
             else:
-                # A producer stores without loading: retention needs no probe.
+                # A producer never loads: retention needs no `StoreImageProbe` (below).
                 self._superseded = index.retention = SupersededImages()
                 if dp_size > 1:
                     logger.info(
