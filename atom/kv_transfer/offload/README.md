@@ -258,10 +258,12 @@ arguments without `--host` / `--port` (those come from `lmcache.mp.host` /
 `lmcache.mp.port`, which must be loopback): those of the command above,
 which also size the host tier, e.g.
 `"--chunk-size 256 --null-block-id -1 --separate-object-groups --supported-transfer-mode lmcache_driven --l1-size-gb 64 --eviction-policy LRU"`.
-The server is a child of the
+The engine refuses arguments without `--null-block-id -1` or without the
+host tier's size. The server is a child of the
 engine's front process and dies with it; the MP port and LMCache's HTTP port
 (`--http-port`, default 8080) must both be free, and the engine counts the
-server as up only once both listen on its own sockets. Its host tier starts
+server as up only once both listen on its own sockets and on no other
+process's. Its host tier starts
 empty with each engine. `lmcache.mp.owned_server_bin` replaces the `lmcache`
 on `PATH` (a wrapper script should `exec` the server),
 `lmcache.mp.owned_server_log` takes its output and

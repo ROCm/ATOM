@@ -30,8 +30,9 @@ _FAKE = textwrap.dedent("""
     assert args[0] == "server", args
     if "--ignore-term" in args:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    def opt(name, default=None):
-        return args[args.index(name) + 1] if name in args else default
+    def opt(name, default=None):  # the last occurrence, as argparse reads it
+        vals = [args[i + 1] for i, a in enumerate(args[:-1]) if a == name]
+        return vals[-1] if vals else default
     host, port = opt("--host"), int(opt("--port"))
     http_port = int(opt("--http-port", 8080))
     if "--fail" in args:
@@ -47,6 +48,8 @@ _FAKE = textwrap.dedent("""
         s.bind((host, p)); s.listen(8)
         return s
     socks = [listen(port)]
+    if "--http-later" in args:
+        time.sleep(1.5)
     if "--no-http" in args:
         time.sleep(120)
     if "--http-fail" in args:
@@ -60,7 +63,8 @@ _FAKE = textwrap.dedent("""
         time.sleep(60)
     """)
 
-L1 = ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
+SIZE = ["--l1-size-gb", "1", "--eviction-policy", "LRU"]
+L1 = [*SIZE, "--null-block-id", "-1"]
 
 
 _PICKED: set[int] = set()
@@ -275,6 +279,8 @@ def test_starts_listens_on_both_ports_and_stops(fake_bin, tmp_path, multi):
         (7, {}, "one string or a list"),
         (["--l1-size-gb", "8"], {}, "needs --eviction-policy to size"),
         ("--chunk-size 256", {}, "needs --l1-size-gb and --eviction-policy"),
+        (SIZE, {}, "needs --null-block-id -1"),
+        ([*L1, "--null-block-id", "0"], {}, "needs --null-block-id -1"),
         ([*L1, "--port", "1"], {}, "--host/--port"),
         ([*L1, "--http-port", "5555"], {"lmcache.mp.port": 5555}, "--http-port"),
         (L1, {"lmcache.mp.host": "tcp://10.0.0.1"}, "loopback"),
@@ -601,3 +607,68 @@ def test_a_forked_child_leaves_its_parents_server_alone(fake_bin):
     finally:
         server.stop()
     assert _wait_dead(server.pid)
+
+
+def test_a_forked_child_does_not_keep_the_ports_reserved(fake_bin):
+    """A forked child that outlives its engine's server: the next engine can
+    still own the same ports."""
+    port, http_port = _free_port(), _free_port()
+    server = start_owned_server(_cfg(fake_bin, port, http_port=http_port))
+    child = os.fork()
+    if child == 0:
+        time.sleep(60)
+        os._exit(0)
+    try:
+        server.stop()
+        start_owned_server(_cfg(fake_bin, port, http_port=http_port)).stop()
+    finally:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+
+
+def test_stop_reaches_a_wrapped_server_that_ignores_sigterm(
+    fake_bin, tmp_path, monkeypatch
+):
+    """SIGTERM ends the wrapper, not its server: stop still kills the server
+    before it frees the ports."""
+    monkeypatch.setattr(mod, "_STOP_GRACE_S", 0.5)
+    wrapper = tmp_path / "lmcache-wrapper"
+    wrapper.write_text(f'#!/bin/sh\n{fake_bin} "$@"\n')  # no exec: sh stays
+    wrapper.chmod(0o755)
+    port, http_port = _free_port(), _free_port()
+    cfg = _cfg(str(wrapper), port, ["--ignore-term"], http_port=http_port)
+    server = start_owned_server(cfg)
+    tree = mod._process_tree(server.pid)
+    assert len(tree) > 1
+    server.stop()
+    assert all(_wait_dead(pid, 5) for pid in tree)
+    assert not mod._listener_inodes(port) and not mod._listener_inodes(http_port)
+
+
+def test_the_last_http_port_counts_as_lmcache_reads_it(fake_bin):
+    port, first, last = _free_port(), _free_port(), _free_port()
+    args = ["--http-port", str(first), "--http-port", str(last)]
+    server = start_owned_server(_cfg(fake_bin, port, value=[*L1, *args]))
+    try:
+        assert server.http_port == last
+        assert mod._listener_owner(last, server.pid) is True
+    finally:
+        server.stop()
+
+
+def test_a_foreign_listener_beside_ours_fails_closed(fake_bin):
+    """Our server listens on 127.0.0.1:port, someone else on 127.0.0.2:port
+    before the start is done: the port is not only ours, and the start fails."""
+    port = _free_port()
+    starting, box = _start_in_thread(_cfg(fake_bin, port, ["--http-later"]))
+    end = time.monotonic() + 10
+    while not mod._listener_inodes(port):
+        assert time.monotonic() < end and "error" not in box, box
+        time.sleep(0.02)
+    with socket.socket() as squatter:
+        squatter.bind(("127.0.0.2", port))
+        squatter.listen(1)
+        starting.join(30)
+        assert not starting.is_alive()
+        assert "server" not in box
+        assert "belongs to another process" in str(box.get("error"))

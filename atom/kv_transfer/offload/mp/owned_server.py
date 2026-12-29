@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -29,7 +30,11 @@ from urllib.parse import urlsplit
 logger = logging.getLogger("atom")
 
 OWNED_SERVER_KEY = "lmcache.mp.owned_server"
-EXAMPLE_ARGS = "--l1-size-gb 64 --eviction-policy LRU"
+# The MP server command's arguments in atom/kv_transfer/offload/README.md.
+EXAMPLE_ARGS = (
+    "--chunk-size 256 --null-block-id -1 --separate-object-groups "
+    "--supported-transfer-mode lmcache_driven --l1-size-gb 64 --eviction-policy LRU"
+)
 _LOOPBACK = ("localhost", "127.0.0.1", "::1")
 _DEFAULT_HTTP_PORT = 8080
 _PR_SET_PDEATHSIG = 1
@@ -59,12 +64,14 @@ def _lmcache_mp_extras(kv_transfer_config: Any) -> Mapping[str, Any] | None:
 
 
 def _flag_value(args: list[str], flag: str) -> str | None:
+    """The value argparse gives ``flag``: its last occurrence."""
+    value = None
     for i, arg in enumerate(args):
         if arg == flag and i + 1 < len(args):
-            return args[i + 1]
-        if arg.startswith(flag + "="):
-            return arg.split("=", 1)[1]
-    return None
+            value = args[i + 1]
+        elif arg.startswith(flag + "="):
+            value = arg.split("=", 1)[1]
+    return value
 
 
 def _server_args(value: Any) -> list[str]:
@@ -91,6 +98,12 @@ def _server_args(value: Any) -> list[str]:
         raise ValueError(
             f"{OWNED_SERVER_KEY}: `lmcache server` needs {' and '.join(missing)} "
             f"to size its host tier, e.g. {EXAMPLE_ARGS!r}; got {value!r}"
+        )
+    if _flag_value(args, "--null-block-id") != "-1":
+        # LMCache's default 0 is a real ATOM block: its KV would read as absent.
+        raise ValueError(
+            f"{OWNED_SERVER_KEY}: `lmcache server` needs --null-block-id -1, as "
+            f"ATOM marks absent blocks, e.g. {EXAMPLE_ARGS!r}; got {value!r}"
         )
     return args
 
@@ -212,15 +225,44 @@ def _socket_inodes(pid: int) -> set[int]:
 
 
 def _listener_owner(port: int, pid: int) -> bool | None:
-    """None: nothing listens on ``port``; True: the listener is a socket of
-    ``pid`` or a descendant; False: someone else's."""
+    """None: nothing listens on ``port``; True: every listener on it (any
+    address) is a socket of ``pid`` or a descendant; False: one is not."""
     listeners = _listener_inodes(port)
     if not listeners:
         return None
     ours = set()
     for p in _process_tree(pid):
         ours |= _socket_inodes(p)
-    return bool(listeners & ours)
+    return listeners <= ours
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether a process of group ``pgid`` still runs (zombies aside)."""
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                state, _ppid, pgrp = f.read().rsplit(")", 1)[1].split()[:3]
+        except (OSError, ValueError):
+            continue
+        if state != "Z" and int(pgrp) == pgid:
+            return True
+    return False
+
+
+# Servers this process started: a child of os.fork() drops its copies of
+# their reservations and log (it never stops them), so a forked child that
+# outlives the engine does not keep the ports reserved.
+_SERVERS: weakref.WeakSet[OwnedLMCacheServer] = weakref.WeakSet()
+
+
+def _after_fork_in_child() -> None:
+    for server in list(_SERVERS):
+        server._drop_inherited()
+
+
+os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 # The server's first image: SIGKILL it when the thread that started it dies
@@ -247,6 +289,7 @@ class OwnedLMCacheServer:
         # A child of os.fork() inherits this object (and the atexit hook) but
         # not the server: it must leave the server to its parent.
         self._owner = os.getpid()
+        _SERVERS.add(self)
         # This object owns `log`: a start that fails here closes it, once.
         result = None
         try:
@@ -268,11 +311,11 @@ class OwnedLMCacheServer:
             if result is None:
                 raise RuntimeError(f"{OWNED_SERVER_KEY}: the server failed to start")
         except BaseException:
-            if isinstance(result, subprocess.Popen):
+            if result is None or isinstance(result, BaseException):
+                self._close_log()  # no child
+            else:
                 self.proc = result
                 self.stop()  # the log with it
-            else:
-                self._close_log()
             raise
         self.proc: subprocess.Popen = result
 
@@ -321,18 +364,36 @@ class OwnedLMCacheServer:
             os.close(self._log)
             self._log = None
 
+    def _drop_inherited(self) -> None:
+        """In a child of os.fork(): close this process's copies only."""
+        if os.getpid() == self._owner:
+            return
+        self._close_log()
+        for lock in self._reservations:
+            lock.close()
+        self._reservations = []
+
+    def _running(self) -> bool:
+        # The group, not only the child: a wrapper's server outlives a
+        # wrapper that SIGTERM ends.
+        return self.proc.poll() is None or _group_alive(self.proc.pid)
+
     def stop(self) -> None:
         if os.getpid() != self._owner:
             return
         self._stopping = True
         proc = self.proc
-        if proc.poll() is None:
+        if self._running():
             self._signal_group(signal.SIGTERM)
-            try:
-                proc.wait(_STOP_GRACE_S)
-            except subprocess.TimeoutExpired:
+            deadline = time.monotonic() + _STOP_GRACE_S
+            while self._running() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if self._running():
                 self._signal_group(signal.SIGKILL)
-                proc.wait()
+            proc.wait()
+            deadline = time.monotonic() + _STOP_GRACE_S
+            while _group_alive(proc.pid) and time.monotonic() < deadline:
+                time.sleep(0.05)  # SIGKILLed: only the kernel's teardown left
             logger.info(
                 "owned LMCache MP server pid %d stopped (rc %s)",
                 proc.pid,
