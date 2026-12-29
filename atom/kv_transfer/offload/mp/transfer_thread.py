@@ -121,9 +121,10 @@ class _ProducerFences:
         self._next = 0
         self._retired: list[Any] = []
         self._reuse_emulated = reuse_emulated
+        self._last_slot = 0
 
     def record(self) -> Any:
-        slot = self._next % len(self._events)
+        slot = self._last_slot = self._next % len(self._events)
         self._next += 1
         event = self._events[slot]
         if event is None or self._records[slot] >= _FENCE_MAX_RECORDS:
@@ -146,6 +147,9 @@ class _ProducerFences:
     def emulated(self, event: Any) -> bool:
         """Whether ``event`` is a pooled emulated event: a transfer it fences
         must not be sent before it has completed."""
+        # Every transfer of a step shares the fence recorded last: no scan.
+        if self._events[self._last_slot] is event:
+            return self._emulated[self._last_slot]
         return any(
             pooled is event and emulated
             for pooled, emulated in zip(self._events, self._emulated)

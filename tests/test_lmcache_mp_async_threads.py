@@ -297,6 +297,8 @@ class _FakeEvent:
         self.records += 1
 
     def query(self):
+        if isinstance(self.done, Exception):
+            raise self.done
         return self.done
 
 
@@ -374,6 +376,23 @@ def test_threaded_fences_reuse_an_emulated_hip_event_and_flag_it(monkeypatch):
     fences = transfer_thread._ProducerFences(slots=1, reuse_emulated=True)
     first = fences.record()
     assert fences.record() is first and fences.emulated(first)
+
+
+class _NoScan(list):
+    def __iter__(self):
+        raise AssertionError("scanned the pool")
+
+
+@pytest.mark.parametrize("handle", [_SHARED_SIGNAL, _EMULATED[0]])
+def test_fences_answer_for_the_last_recorded_fence_without_a_scan(monkeypatch, handle):
+    """Every transfer of a step asks about the fence recorded last."""
+    _hip_events(monkeypatch, handle)
+    fences = transfer_thread._ProducerFences(slots=64, reuse_emulated=True)
+    fence = fences.record()
+    fences._events, fences._emulated = _NoScan(fences._events), _NoScan(
+        fences._emulated
+    )
+    assert fences.emulated(fence) is (handle != _SHARED_SIGNAL)
 
 
 @pytest.mark.usefixtures("fake_lmcache_modules")
@@ -463,6 +482,37 @@ def test_worker_marks_an_emulated_fence_strict(monkeypatch):
     finally:
         worker._transfer = None
         thread.close(5.0)
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("query_fails", [False, True])
+def test_polling_worker_waits_for_an_emulated_fence_and_fails_strict(
+    monkeypatch, query_fails
+):
+    """The off-step (and vLLM plugin) path: a polling transfer thread started by
+    the worker sends nothing while its emulated fence is pending, and a failing
+    query sends nothing and raises on the forward thread."""
+    _hip_events(monkeypatch, _EMULATED[0], done=False)
+    adapter = _RecordingAdapter()
+    worker = mp_worker.LMCacheMPConnector(_config(), transfers_off_step=True)
+    worker._adapter, worker.chunk_size, worker.block_size = adapter, 8, 8
+    worker._start_transfer_thread(0)
+    try:
+        assert worker._transfer.polls
+        worker.start_load_kv(_meta(_save(7, after_forward=False)))
+        time.sleep(0.02)
+        assert adapter.saves == []
+        fence = worker._fences._events[0]
+        fence.done = RuntimeError("query failed") if query_fails else True
+        assert worker._transfer.drain(WAIT_S)
+        if query_fails:
+            assert adapter.saves == []
+            with pytest.raises(RuntimeError, match="query failed"):
+                worker.get_finished()
+        else:
+            assert len(adapter.saves) == 1
+    finally:
+        worker.close()
 
 
 def test_transfer_thread_runs_in_order_off_the_caller_and_returns_arguments():
