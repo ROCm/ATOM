@@ -1920,8 +1920,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.
     "ATOM_PP_SEND_ALLGATHER": lambda: os.getenv("ATOM_PP_SEND_ALLGATHER", "1") == "1",
-    # Host waits on GPU work (atom/utils/host_wait.py). 1: GPU workers and P/D send
-    # processes take hipDeviceScheduleBlockingSync before their first queue.
+    # Host waits on GPU work (atom/utils/host_wait.py). 1: model runner workers and
+    # P/D send processes take hipDeviceScheduleBlockingSync before their first queue.
     "ATOM_HIP_BLOCKING_SYNC": lambda: _flag_env("ATOM_HIP_BLOCKING_SYNC", "0"),
     # > 0: background event waits (P/D send relay) poll query() with this many us
     # of sleep in between; 0 = synchronize().

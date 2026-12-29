@@ -2,8 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Host waits on GPU work that do not spin a core: under HIP's defaults a thread in
-``event.synchronize()`` (``Event(blocking=True)`` too) spins for the whole wait on
-gfx942, and for part of it on gfx950 (about 40% of a core in one run)."""
+``event.synchronize()`` on a plain ``Event()`` spins for the whole wait on gfx942,
+and for part of it on gfx950 (about 40% of a core in one run). A wait on
+``Event(blocking=True)`` (the P/D send relay's) has not been measured."""
 
 from __future__ import annotations
 

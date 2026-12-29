@@ -922,11 +922,13 @@ layout selects bytes.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_HIP_BLOCKING_SYNC** | bool | 0 | Model runner workers and P/D send processes ask HIP for `hipDeviceScheduleBlockingSync` on every visible device before their first GPU queue, so that a host wait on GPU work can sleep instead of spinning a core. It covers every wait in those processes: in a runner worker also the per-step device-to-host copy and `torch.cuda.synchronize()`, each of which then wakes by interrupt; in a send process the send threads' waits on their gathers. A request, not a guarantee: a device that refuses it is logged and keeps spinning, and a process that already has a GPU queue keeps spinning although the call succeeds (seen on gfx942; importing AITER creates no queue). On gfx950 a process that set the flag after its first queue printed its result but did not exit within 600 s (one run, cause not determined); these processes set it before their first queue only. Without the flag a wait spins for all of it on gfx942 and for about 40% of it on gfx950 (one run). |
+| **ATOM_HIP_BLOCKING_SYNC** | bool | 0 | Model runner workers and P/D send processes ask HIP for `hipDeviceScheduleBlockingSync` on every visible device before their first GPU queue, so that a host wait on GPU work can sleep instead of spinning a core. It covers every wait in those processes: in a runner worker also the per-step device-to-host copy and `torch.cuda.synchronize()`, which should then wake by interrupt (not measured in a running worker: only a test process that imports the worker module has run with the flag); in a send process the send threads' waits on their gathers. A request, not a guarantee: a device that refuses it is logged and keeps spinning, and a process that already has a GPU queue keeps spinning although the call succeeds (seen on gfx942; importing AITER creates no queue). On gfx950 a process that set the flag after its first queue printed its result but did not exit within 600 s (one run, cause not determined); these processes set it before their first queue only. Without the flag a wait spins for all of it on gfx942 and for about 40% of it on gfx950 (one run). |
 | **ATOM_HOST_WAIT_POLL_US** | int (µs) | 0 | `> 0`: background event waits (`atom/utils/host_wait.py`; today only the P/D send relay) poll `query()` with this many µs of sleep in between instead of calling `synchronize()`; `0`, negative or unset: `synchronize()`. Read when the send process starts: a non-integer fails registration. The other KV send and save threads keep `synchronize()`. |
 
-Which one: to stop the P/D send relay thread from spinning a core, use
-`ATOM_HOST_WAIT_POLL_US` (it affects that thread only). `ATOM_HIP_BLOCKING_SYNC`
+Which one: for the P/D send relay thread, use `ATOM_HOST_WAIT_POLL_US` (it
+affects that thread only). The relay waits on an `Event(blocking=True)`, and
+whether that wait spins has not been measured: if it already sleeps, polling
+only adds up to one poll interval per hand-off. `ATOM_HIP_BLOCKING_SYNC`
 also reaches the runner's own per-step waits and the send process's gather
 waits, at the price of an interrupt wake-up on each; with it on, the poll
 setting adds nothing for the relay.
