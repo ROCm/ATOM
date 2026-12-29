@@ -13,6 +13,15 @@ import torch
 from atom.utils import get_hf_text_config
 
 DRAFT_ARCHITECTURE = "DFlash2DraftModel"
+
+
+def is_native_dflash2_draft(method: str | None, architectures) -> bool:
+    """Whether a speculative config names the native DFlash2 drafter: under
+    ``--method dflash``, a draft whose (root) architectures are exactly
+    `DRAFT_ARCHITECTURE`. The architecture name is shared with Muse-Spark-Open's
+    DSpark draft, which runs under ``--method dspark``. `SpeculativeConfig` and
+    the vLLM plugin's target matcher both decide by this one rule."""
+    return method == "dflash" and tuple(architectures or ()) == (DRAFT_ARCHITECTURE,)
 MLA_GEOMETRY_FIELDS = (
     "q_lora_rank",
     "kv_lora_rank",

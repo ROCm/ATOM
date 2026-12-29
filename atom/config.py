@@ -53,6 +53,7 @@ from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCH
 from atom.spec_decode.dflash2_contract import (
     DFlash2Profile,
     draft_modality_flags,
+    is_native_dflash2_draft,
     validate_dflash2_admission,
 )
 from atom.utils import envs, get_hf_text_config
@@ -1843,6 +1844,9 @@ class SpeculativeConfig:
             self.draft_model_hf_config = get_hf_config(
                 self.model, trust_remote_code=True
             )
+        # The root names the checkpoint's architecture; a multimodal draft's
+        # text config may name none.
+        root_architectures = self.draft_model_hf_config.architectures
         # For multimodal models, extract text_config
         if hasattr(self.draft_model_hf_config, "text_config"):
             root = self.draft_model_hf_config
@@ -1866,9 +1870,7 @@ class SpeculativeConfig:
         # --method dflash the native DFlash2 drafter. Decided here once; the
         # rest of ATOM reads the registered profile (`spec_uses_dflash2`,
         # `is_muse_dflash2_draft`).
-        is_dflash2 = self.method == "dflash" and architectures == (
-            DFLASH2_ARCHITECTURE,
-        )
+        is_dflash2 = is_native_dflash2_draft(self.method, root_architectures)
         self.hf_config_override(
             self.draft_model_hf_config, self.model, is_dflash2=is_dflash2
         )

@@ -176,10 +176,11 @@ def test_pooled_block_tail_stages_each_drafters_width(monkeypatch, flavor, mtp_k
     assert metadata.slot_mapping.tolist() == expected_slots.flatten().tolist()
 
 
-def test_dflash2_proposer_builds_the_profile_admission_resolved(monkeypatch):
-    """`DFlash2Proposer` builds the model class of the profile `Config`
-    admission stored (`SpeculativeConfig.dflash2_profile`) and hands that
-    profile to the model; nothing resolves it again."""
+def test_dflash2_proposer_names_the_profile_admission_resolved(monkeypatch):
+    """`DFlash2Proposer` names the model class of the profile `Config`
+    admission stored (`SpeculativeConfig.dflash2_profile`), not the one the
+    architecture table holds for the shared `DFlash2DraftModel` key, and hands
+    that profile to the model; nothing resolves it again."""
     with atom_under_stubs() as load:
         proposer_module = load("atom.spec_decode.dspark_proposer")
         contract = load("atom.spec_decode.dflash2_contract")
@@ -191,18 +192,76 @@ def test_dflash2_proposer_builds_the_profile_admission_resolved(monkeypatch):
 
     monkeypatch.setattr(contract, "resolve_dflash2_profile", resolve_again)
     monkeypatch.setattr(utils, "resolve_obj_by_qualname", lambda name: name)
-    built = {}
-
-    def build(self, model_class):
-        built["model_class"] = model_class
-        built["kwargs"] = self._draft_model_kwargs()
-        return "model"
-
-    monkeypatch.setattr(proposer_module.DSparkProposer, "_build_draft_model", build)
     proposer_type = proposer_module.DFlash2Proposer
     proposer = proposer_type.__new__(proposer_type)
     proposer.speculative_config = SimpleNamespace(dflash2_profile=profile)
 
-    assert proposer._build_draft_model(None) == "model"
-    assert built["model_class"] == profile.model_class
-    assert built["kwargs"] == {"profile": profile}
+    assert proposer._draft_model_class() == profile.model_class
+    assert proposer._draft_model_kwargs() == {"profile": profile}
+
+
+def test_dflash2_proposer_arms_dflash2_lossless_state(monkeypatch):
+    with atom_under_stubs() as load:
+        proposer_module = load("atom.spec_decode.dspark_proposer")
+        lossless = load("atom.spec_decode.dflash2_lossless")
+    armed = []
+    state = object()
+    monkeypatch.setattr(
+        lossless.DFlash2Lossless,
+        "arm",
+        classmethod(lambda cls, drafter: armed.append(drafter) or state),
+    )
+    proposer_type = proposer_module.DFlash2Proposer
+    proposer = proposer_type.__new__(proposer_type)
+
+    assert proposer._arm_lossless_draft() is state
+    assert armed == [proposer]
+
+
+def test_dflash2_block_head_stages_draw_counters_from_the_anchors(monkeypatch):
+    """Each block's draws are keyed by the positions after its anchor: the
+    head stages them on the draft's sampling binding before it samples."""
+    with atom_under_stubs() as load:
+        proposer_module = load("atom.spec_decode.dspark_proposer")
+        model_module = load("atom.models.dflash2.model")
+    heads = []
+    monkeypatch.setattr(
+        proposer_module.DSparkProposer,
+        "_block_head",
+        lambda self, out, running_bs, *, anchor_ids, **kwargs: heads.append(
+            (running_bs, anchor_ids, kwargs)
+        )
+        or "head",
+    )
+    batch, length = 3, 4
+    binding = SimpleNamespace(
+        draw_position_offsets=torch.arange(1, length + 1, dtype=torch.int64),
+        draw_counter_positions=torch.zeros(batch, length, dtype=torch.int64),
+    )
+    model = SimpleNamespace(block_size=length + 1, dflash2_sampling=binding)
+    model.stage_dflash2_draw_counter_positions = (
+        lambda positions, num_draft: model_module.DFlash2Model.stage_dflash2_draw_counter_positions(
+            model, positions, num_draft
+        )
+    )
+    proposer_type = proposer_module.DFlash2Proposer
+    proposer = proposer_type.__new__(proposer_type)
+    proposer.model = model
+    proposer.draft_tokens_per_seq = length
+    anchor_ids = torch.tensor([7, 8, 9])
+
+    out = proposer._block_head(
+        "out",
+        2,
+        anchor_ids=anchor_ids,
+        anchor_positions=torch.tensor([10, 20, 30]),
+    )
+
+    assert out == "head"
+    # The two running rows are keyed anchor + 1 .. anchor + length.
+    assert binding.draw_counter_positions[:2].tolist() == [
+        [11, 12, 13, 14],
+        [21, 22, 23, 24],
+    ]
+    assert binding.draw_counter_positions[2].tolist() == [0] * length
+    assert heads == [(2, anchor_ids, {})]

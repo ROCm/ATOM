@@ -13,7 +13,7 @@ def test_generic_target_registry_installs_matching_hook_once(monkeypatch):
     monkeypatch.setattr(target_interface, "_TARGET_INTERFACE_HOOKS", hooks)
     calls = []
     provider = ModuleType("tests.fake_target_interface")
-    provider.install = lambda wrapper, config: calls.append((wrapper, config))
+    provider.install = lambda wrapper: calls.append(wrapper)
     provider.matches = lambda spec: (
         tuple(spec.draft_model_config.hf_config.architectures) == ("TestDraft",)
     )
@@ -40,7 +40,7 @@ def test_generic_target_registry_installs_matching_hook_once(monkeypatch):
         selected_model_arch="Target",
         main_model_arch="Target",
     )
-    assert calls == [(wrapper, config)]
+    assert calls == [wrapper]
 
 
 def test_generic_target_registry_does_not_import_unmatched_installer(monkeypatch):

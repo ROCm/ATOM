@@ -58,5 +58,5 @@ def install_target_interface(
     if not matches:
         return False
     installer = _resolve_callable(matches[0].installer)
-    installer(wrapper, vllm_config)
+    installer(wrapper)
     return True

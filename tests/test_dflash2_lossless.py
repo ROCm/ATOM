@@ -228,8 +228,7 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
         ).squeeze(-1)
         out.copy_(chosen.to(torch.int32))
 
-    monkeypatch.setattr(selector, "_dflash2_philox_select", full_stream_boundary)
-    install_cpu_references(monkeypatch, selector)
+    install_cpu_references(monkeypatch, selector, draw=full_stream_boundary)
     proposer = SimpleNamespace(
         config=SimpleNamespace(max_num_seqs=4),
         draft_tokens_per_seq=7,

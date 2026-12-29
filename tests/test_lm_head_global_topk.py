@@ -198,29 +198,3 @@ def test_qwen_topk16_tp1_preserves_low_id_ties(monkeypatch):
     torch.testing.assert_close(ids, torch.arange(16).expand(7, -1))
     assert values.dtype == torch.float32
     assert torch.all(values == 5)
-
-
-def test_cpu_vocab_topk_matches_transport_semantics_for_special_values():
-    shards = [
-        torch.tensor([[0.0, -0.0, -torch.inf, torch.nan, 4.0]]),
-        torch.tensor([[4.0, 4.0, -torch.inf, torch.nan, 99.0]]),
-    ]
-    true_vocab = 9  # rank 1's final 99 is padding
-    pairs = [
-        local_topk(shard, 4, rank * 5, true_vocab, True)
-        for rank, shard in enumerate(shards)
-    ]
-    gathered = torch.cat(pairs, dim=0)
-    ids, values = merge_gathered_topk(gathered, 2, 4)
-
-    assert ids.tolist() == [[4, 5, 6, 0]]
-    assert values.tolist() == [[4.0, 4.0, 4.0, 0.0]]
-
-
-def test_cpu_vocab_topk_canonicalizes_negative_zero_value_and_tie():
-    logits = torch.tensor([[-0.0, 0.0, -1.0]], dtype=torch.float32)
-    ids, values = local_topk(logits, 2, 7, 10, False)
-
-    assert ids.tolist() == [[7, 8]]
-    assert values.tolist() == [[0.0, 0.0]]
-    assert not torch.signbit(values).any()

@@ -10,6 +10,10 @@ import importlib
 
 import pytest
 import torch
+from dflash2_reference import local_topk as reference_local_topk
+from dflash2_reference import (
+    merge_gathered_topk as reference_merge_gathered_topk,
+)
 from torch import nn
 
 
@@ -97,3 +101,46 @@ def test_gpu_vocab_topk_orders_by_logit_then_lowest_global_id(
         assert ids.dtype == torch.long and values.dtype == torch.float32
         assert torch.equal(ids, order)
         assert torch.equal(values, torch.gather(reference, -1, order))
+
+
+@pytest.mark.parametrize("world", [1, 2, 4])
+@pytest.mark.parametrize("top_k", [4, 16])
+def test_gpu_vocab_topk_matches_the_cpu_reference_on_special_values(world, top_k):
+    """The tests' CPU ordering (`dflash2_reference.local_topk` and
+    `merge_gathered_topk`) is the kernels' on the same rows: NaN below -inf,
+    ties by lowest id, -0.0 as 0.0, and padding excluded."""
+    torch.manual_seed(world + top_k)
+    rows, width = 6, 40
+    true_vocab = world * width - 3
+    full = torch.randn(rows, world * width).mul(2).round()  # many ties
+    full[0, ::3] = torch.nan
+    full[1, ::2] = -torch.inf
+    full[1, 1::4] = torch.nan
+    full[2] = -0.0
+    full[2, ::5] = 0.0
+    full[3] = torch.nan
+    full[4, : world * width // 2] = -torch.inf
+    full[:, true_vocab:] = 1e4
+    shards = [full[:, r * width : (r + 1) * width].contiguous() for r in range(world)]
+
+    def merged(local, merge, move):
+        pairs = [
+            local(move(shard), top_k, rank * width, true_vocab, True)
+            for rank, shard in enumerate(shards)
+        ]
+        return merge(torch.cat(pairs, dim=0), world, top_k)
+
+    expected_ids, expected_values = merged(
+        reference_local_topk, reference_merge_gathered_topk, lambda shard: shard
+    )
+    vocab_topk = importlib.import_module("atom.model_ops.vocab_topk")
+    ids, values = merged(
+        vocab_topk.local_topk,
+        vocab_topk.merge_gathered_topk,
+        lambda shard: shard.cuda(),
+    )
+
+    assert torch.equal(ids.cpu(), expected_ids)
+    torch.testing.assert_close(
+        values.cpu(), expected_values, rtol=0, atol=0, equal_nan=True
+    )

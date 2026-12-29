@@ -26,11 +26,9 @@ from atom.model_ops.tile_argmax import argmax_lowest_id
 DFLASH2_DRAW_SEED = 0x5FA5_2002_5EED_0001
 _NOISE_STREAM_COUNTER_STRIDE = 0x100000001B3
 _DRAW_POSITION_COUNTER_STRIDE = 1 << 20
-# Fixed gfx950 defaults for published K=16/32 profiles. Draw-only and fused
-# lattice/publication launches are separate tuning decisions; runtime autotune
-# is inappropriate because both mutate replayed graph state. These values are
-# validated defaults, not an optimality claim.
-_SELECTOR_DRAW_NUM_WARPS = 1
+# Fixed gfx950 default for published K=16/32 profiles. The fused
+# lattice/publication launch mutates replayed graph state, so runtime autotune
+# is inappropriate. This value is a validated default, not an optimality claim.
 _SELECTOR_PATH_NUM_WARPS = 1
 
 
@@ -72,76 +70,6 @@ def selector_edge_scores(
 class CandidatePath(NamedTuple):
     token_ids: torch.Tensor
     candidate_slots: torch.Tensor
-
-
-@triton.jit
-def _dflash2_philox_select_kernel(
-    probabilities,
-    candidate_ids,
-    noise_stream_ids,
-    draw_counter_positions,
-    out,
-    probability_stride,
-    id_stride,
-    out_stride,
-    draw_position_row_stride,
-    top_k: tl.constexpr,
-    block_k: tl.constexpr,
-    draw_seed: tl.constexpr,
-    noise_stream_stride: tl.constexpr,
-    draw_position_stride: tl.constexpr,
-):
-    row = tl.program_id(0)
-    slots = tl.arange(0, block_k)
-    mask = slots < top_k
-    ids = tl.load(candidate_ids + row * id_stride + slots, mask=mask, other=0)
-    mass = tl.load(
-        probabilities + row * probability_stride + slots, mask=mask, other=0.0
-    )
-    noise_stream = tl.load(noise_stream_ids + row).to(tl.int64)
-    draw_position = tl.load(draw_counter_positions + row * draw_position_row_stride).to(
-        tl.int64
-    )
-    noise_base = (
-        noise_stream * noise_stream_stride + draw_position * draw_position_stride
-    )
-    key = _race_key(mass, draw_seed, noise_base, ids, mask)
-    best, winner = argmax_lowest_id(key, ids, mask, 2147483647)
-    winner_slot = tl.min(
-        tl.where(mask & (ids == winner) & (key == best), slots, block_k), axis=0
-    )
-    winner_slot = tl.where(winner_slot == block_k, 0, winner_slot)
-    tl.store(out + row * out_stride, winner_slot.to(tl.int32))
-
-
-def _dflash2_philox_select(
-    probabilities: torch.Tensor,
-    candidate_ids: torch.Tensor,
-    noise_stream_ids: torch.Tensor,
-    draw_counter_positions: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    """Select one candidate per row by ATOM's Philox exponential race."""
-    if not probabilities.is_cuda:
-        raise RuntimeError("DFlash2 Philox selection requires a CUDA/ROCm tensor")
-    rows, top_k = probabilities.shape
-    _dflash2_philox_select_kernel[(rows,)](
-        probabilities,
-        candidate_ids,
-        noise_stream_ids,
-        draw_counter_positions,
-        out,
-        probabilities.stride(0),
-        candidate_ids.stride(0),
-        out.stride(0),
-        draw_counter_positions.stride(0),
-        top_k=top_k,
-        block_k=triton.next_power_of_2(top_k),
-        draw_seed=DFLASH2_DRAW_SEED,
-        noise_stream_stride=_NOISE_STREAM_COUNTER_STRIDE,
-        draw_position_stride=_DRAW_POSITION_COUNTER_STRIDE,
-        num_warps=_SELECTOR_DRAW_NUM_WARPS,
-    )
 
 
 @triton.jit
@@ -190,10 +118,11 @@ def _dflash2_path_kernel(
     draw_position_stride: tl.constexpr,
 ):
     """One request's whole lattice walk: per step, the row of the edge scores
-    the previous slot selects, then the greedy argmax or the sampled draw and,
-    with ``publish``, the step's sorted sparse q. Matches the per-step torch
-    path of `DFlash2SamplingBinding.sample_and_publish` and greedy
-    `select_candidate_path`, with the softmax in-kernel."""
+    the previous slot selects, then the greedy argmax or the Philox race over
+    the row's temperature softmax (computed in-kernel) and, with ``publish``,
+    the step's sorted sparse q. `tests/dflash2_reference.py`
+    (`select_candidate_path`, `sample_and_publish`) is the torch walk it is
+    checked against, step for step (`tests/gpu/test_qwen38_dflash2.py`)."""
     row = tl.program_id(0)
     slots = tl.arange(0, block_k)
     mask = slots < top_k

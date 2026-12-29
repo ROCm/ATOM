@@ -20,7 +20,7 @@ from tests.dflash2_profile_fixtures import (
     checkpoint_weight_names,
     load_draft_checkpoint,
 )
-from tests.dflash2_reference import install_cpu_references
+from tests.dflash2_reference import install_cpu_references, sample_and_publish
 
 _LOAD = None
 
@@ -40,6 +40,7 @@ def _stubbed_atom():
             patch,
             load("atom.models.dflash2.selector"),
             load("atom.models.dflash2.model"),
+            draw=lambda *args: _cpu_philox_boundary(*args),
         )
         yield
     _LOAD = None
@@ -512,100 +513,6 @@ def test_selector_lattice_matches_a_sequential_reference():
     )
     expected = _sequential_edges(predecessor, successor, ids, unary, hidden, anchors)
     torch.testing.assert_close(actual, expected)
-
-
-def _reference_path(ids, edges, *, greedy, uniforms=None):
-    output_ids = torch.empty(ids.shape[:2], dtype=torch.long)
-    output_slots = torch.empty_like(output_ids)
-    for b in range(ids.shape[0]):
-        previous_slot = 0
-        for step in range(ids.shape[1]):
-            logits = edges[b, step, previous_slot].float()
-            if greedy:
-                slot = int(logits.argmax())
-            else:
-                probabilities = logits.softmax(-1)
-                slot = int(
-                    torch.searchsorted(
-                        probabilities.cumsum(-1), uniforms[b, step], right=False
-                    )
-                )
-            output_slots[b, step] = slot
-            output_ids[b, step] = ids[b, step, slot]
-            previous_slot = slot
-    return output_ids, output_slots
-
-
-@pytest.mark.parametrize("greedy", [True, False])
-def test_selector_path_follows_the_selected_predecessor(greedy):
-    mod = _selector()
-    torch.manual_seed(8)
-    ids = torch.randint(0, 101, (3, 7, 5))
-    edges = torch.randn(3, 7, 5, 5)
-    uniforms = torch.rand(3, 7) * 0.999
-    actual = mod.select_candidate_path(
-        ids, edges, greedy=greedy, uniforms=None if greedy else uniforms
-    )
-    expected = _reference_path(
-        ids, edges, greedy=greedy, uniforms=None if greedy else uniforms
-    )
-    torch.testing.assert_close(actual.token_ids, expected[0])
-    torch.testing.assert_close(actual.candidate_slots, expected[1])
-
-
-def test_selector_position_two_distribution_depends_on_position_one():
-    mod = _selector()
-    batch = 20_000
-    ids = torch.tensor([[[10, 11], [20, 21]]]).expand(batch, -1, -1)
-    edges = torch.empty(batch, 2, 2, 2)
-    edges[:, 0] = torch.tensor([0.6, 0.4]).log()
-    edges[:, 1, 0] = torch.tensor([0.9, 0.1]).log()
-    edges[:, 1, 1] = torch.tensor([0.2, 0.8]).log()
-    uniforms = torch.rand(batch, 2, generator=torch.Generator().manual_seed(29))
-
-    slots = mod.select_candidate_path(
-        ids, edges, greedy=False, uniforms=uniforms
-    ).candidate_slots
-
-    for predecessor, expected in ((0, 0.1), (1, 0.8)):
-        conditioned = slots[:, 1][slots[:, 0] == predecessor].float().mean()
-        assert conditioned.item() == pytest.approx(expected, abs=0.02)
-
-
-def test_selector_broadcasts_one_temperature_per_request():
-    mod = _selector()
-    torch.manual_seed(12)
-    ids = torch.randint(0, 101, (2, 7, 5))
-    edges = torch.randn(2, 7, 5, 5)
-    uniforms = torch.rand(2, 7) * 0.999
-    temperatures = torch.tensor([0.5, 2.0])
-
-    actual = mod.select_candidate_path(
-        ids,
-        edges,
-        greedy=False,
-        uniforms=uniforms,
-        temperature=temperatures,
-    )
-
-    expected_ids = torch.empty(2, 7, dtype=torch.long)
-    expected_slots = torch.empty_like(expected_ids)
-    for batch in range(2):
-        predecessor = 0
-        for step in range(7):
-            probabilities = (
-                edges[batch, step, predecessor].float() / temperatures[batch]
-            ).softmax(-1)
-            slot = int(
-                torch.searchsorted(
-                    probabilities.cumsum(-1), uniforms[batch, step], right=False
-                )
-            )
-            expected_slots[batch, step] = slot
-            expected_ids[batch, step] = ids[batch, step, slot]
-            predecessor = slot
-    torch.testing.assert_close(actual.token_ids, expected_ids)
-    torch.testing.assert_close(actual.candidate_slots, expected_slots)
 
 
 def test_checkpoint_weight_names_and_packed_mapping_are_stable():
@@ -1277,12 +1184,6 @@ def _cpu_philox_boundary(
     out.copy_(chosen.to(torch.int32))
 
 
-def _cpu_philox_uniforms(noise_stream_ids, draw_counter_positions):
-    return (
-        ((noise_stream_ids[:, None] ^ draw_counter_positions) & 0xFFFF).float() + 0.5
-    ) / 65536.0
-
-
 def test_draw_counter_positions_stage_anchor_plus_one_through_s():
     mod = _dflash2()
     model = mod.DFlash2Model.__new__(mod.DFlash2Model)
@@ -1318,7 +1219,6 @@ def test_sampled_head_uses_draw_counter_positions_and_publishes_support(
 ):
     mod = _dflash2()
     selector = _selector()
-    monkeypatch.setattr(selector, "_dflash2_philox_select", _cpu_philox_boundary)
     model = mod.DFlash2Model.__new__(mod.DFlash2Model)
     nn.Module.__init__(model)
     model.block_size = 8
@@ -1352,12 +1252,13 @@ def test_sampled_head_uses_draw_counter_positions_and_publishes_support(
     token_ids, confidence = model.head_and_sample(
         (hidden, hidden.view(2, 7, 4)), torch.tensor([5, 9]), 7
     )
-    expected = mod.select_candidate_path(
-        candidate_ids,
-        edges,
-        greedy=False,
-        uniforms=_cpu_philox_uniforms(noise_stream_ids, draw_counter_positions),
-        temperature=temperatures,
+    # The same draws on a second binding, walked by the tests' reference.
+    twin = mod.DFlash2SamplingBinding.allocate(batch=2, length=7, top_k=4, device="cpu")
+    twin.temperatures.copy_(temperatures)
+    twin.noise_stream_ids.copy_(noise_stream_ids)
+    twin.draw_counter_positions.copy_(draw_counter_positions)
+    expected = sample_and_publish(
+        twin, candidate_ids, edges, selector=selector, draw=_cpu_philox_boundary
     )
     torch.testing.assert_close(token_ids, expected.token_ids.to(torch.int32))
     assert confidence is None
@@ -1378,7 +1279,6 @@ def test_sampled_head_uses_draw_counter_positions_and_publishes_support(
 
 def test_mixed_greedy_sampled_batch_publishes_exact_sorted_sparse_q(monkeypatch):
     mod = _dflash2()
-    monkeypatch.setattr(_selector(), "_dflash2_philox_select", _cpu_philox_boundary)
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 
     batch, length, top_k = 2, 7, 16
@@ -1426,7 +1326,6 @@ def test_sparse_q_publication_follows_persistent_bases_across_batch_churn(
     mod = _selector()
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 
-    monkeypatch.setattr(mod, "_dflash2_philox_select", _cpu_philox_boundary)
     batch, length, top_k = 2, 7, 4
     binding = mod.DFlash2SamplingBinding.allocate(
         batch=batch, length=length, top_k=top_k, device="cpu"

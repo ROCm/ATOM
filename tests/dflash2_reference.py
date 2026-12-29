@@ -42,53 +42,22 @@ def dflash2_philox_counters(
 
 
 def select_candidate_path(
-    candidate_ids: torch.Tensor,
-    edge_scores: torch.Tensor,
-    *,
-    selector,
-    greedy: bool = True,
-    uniforms: torch.Tensor | None = None,
-    temperature: float | torch.Tensor = 1.0,
+    candidate_ids: torch.Tensor, edge_scores: torch.Tensor, *, selector
 ):
-    """Trace one coherent path, indexing each row by the prior chosen slot."""
+    """The greedy path, step by step: each row indexed by the prior chosen
+    slot."""
     batch, length, top_k = candidate_ids.shape
     if edge_scores.shape != (batch, length, top_k, top_k):
         raise ValueError(
             "edge_scores must have shape "
             f"{(batch, length, top_k, top_k)}, got {tuple(edge_scores.shape)}"
         )
-    if not greedy and uniforms is None:
-        uniforms = torch.rand(
-            batch, length, device=edge_scores.device, dtype=torch.float32
-        )
     token_ids = candidate_ids.new_empty((batch, length))
     slots = candidate_ids.new_empty((batch, length))
     previous = torch.zeros(batch, dtype=torch.long, device=candidate_ids.device)
     rows = torch.arange(batch, device=candidate_ids.device)
     for step in range(length):
-        logits = edge_scores[rows, step, previous].float()
-        if greedy:
-            chosen = logits.argmax(dim=-1)
-        else:
-            if isinstance(temperature, (float, int)) or temperature.ndim == 0:
-                step_temperature = temperature
-            elif temperature.shape == (batch,):
-                step_temperature = temperature[:, None]
-            elif temperature.shape in ((batch, 1), (batch, length)):
-                step_temperature = temperature[:, min(step, temperature.shape[1] - 1)]
-                step_temperature = step_temperature[:, None]
-            else:
-                raise ValueError(
-                    "temperature must be scalar, [B], [B, 1], or [B, L], got "
-                    f"{tuple(temperature.shape)} for B={batch}, L={length}"
-                )
-            probabilities = torch.softmax(logits / step_temperature, dim=-1)
-            chosen = torch.searchsorted(
-                probabilities.cumsum(dim=-1),
-                uniforms[:, step, None].contiguous(),
-                right=False,
-            ).squeeze(-1)
-            chosen.clamp_max_(top_k - 1)
+        chosen = edge_scores[rows, step, previous].float().argmax(dim=-1)
         slots[:, step] = chosen
         token_ids[:, step] = candidate_ids[rows, step, chosen]
         previous = chosen
@@ -96,11 +65,17 @@ def select_candidate_path(
 
 
 def sample_and_publish(
-    binding, candidate_ids: torch.Tensor, edge_scores: torch.Tensor, *, selector
+    binding,
+    candidate_ids: torch.Tensor,
+    edge_scores: torch.Tensor,
+    *,
+    selector,
+    draw,
 ):
     """`DFlash2SamplingBinding.sample_and_publish` step by step in torch: each
-    draw through the module's `_dflash2_philox_select` (a test patches it with
-    a CPU stand-in), the sparse q published where the row is sampled."""
+    draw through ``draw(probabilities, candidate_ids, noise_stream_ids,
+    draw_counter_positions, out)`` (the GPU tests pass the Philox race, a CPU
+    test its stand-in), the sparse q published where the row is sampled."""
     batch, length, top_k = candidate_ids.shape
     rows = torch.arange(batch, dtype=torch.long, device=candidate_ids.device)
     previous_slots = torch.zeros(batch, dtype=torch.long, device=candidate_ids.device)
@@ -121,7 +96,7 @@ def sample_and_publish(
             dim=-1,
             out=binding.probabilities[:batch, step],
         )
-        selector._dflash2_philox_select(
+        draw(
             binding.probabilities[:batch, step],
             candidate_ids[:, step],
             binding.noise_stream_ids[:batch],
@@ -216,19 +191,20 @@ def merge_gathered_topk(gathered: torch.Tensor, world: int, top_k: int):
     return cpu_topk(values, ids, top_k)
 
 
-def install_cpu_references(monkeypatch, selector, model=None) -> None:
-    """Stand the CPU selector in for the product's CUDA-only one, on the
+def install_cpu_references(monkeypatch, selector, model=None, *, draw=None) -> None:
+    """Stand the CPU walk in for the product's CUDA-only selector, on the
     `selector` module a test loaded (and its `model`, which imports the path
-    selector by name)."""
+    selector by name). `draw` is the sampled walk's draw, for a test that
+    samples."""
 
-    def path(candidate_ids, edge_scores, **kwargs):
-        return select_candidate_path(
-            candidate_ids, edge_scores, selector=selector, **kwargs
-        )
+    def path(candidate_ids, edge_scores):
+        return select_candidate_path(candidate_ids, edge_scores, selector=selector)
 
     def publish(binding, candidate_ids, edge_scores):
+        if draw is None:
+            raise AssertionError("this test installed no draw for the sampled walk")
         return sample_and_publish(
-            binding, candidate_ids, edge_scores, selector=selector
+            binding, candidate_ids, edge_scores, selector=selector, draw=draw
         )
 
     monkeypatch.setattr(selector, "select_candidate_path", path)

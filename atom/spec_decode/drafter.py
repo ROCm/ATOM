@@ -270,7 +270,8 @@ support_draft_model_arch_dict = {
     "DSparkMiniMaxDraftModel": "atom.models.minimax_m3.dspark.MiniMaxM3DSpark",
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
     # --method dspark (Muse-Spark-Open). The native DFlash2 drafter (--method
-    # dflash) builds its profile's model instead (`DFlash2Proposer`).
+    # dflash) names its profile's model class instead
+    # (`DFlash2Proposer._draft_model_class`).
     DFLASH2_ARCHITECTURE: "atom.models.muse_spark.dflash2.MuseSparkDFlash2",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
 }
@@ -372,13 +373,9 @@ class Drafter(abc.ABC):
         self.query_rows_per_seq = 1
 
         # Flavor-specific draft-model construction (plain MTP / eagle3 / DSpark).
-        draft_hf = self.speculative_config.draft_model_hf_config
-        model_class = resolve_obj_by_qualname(
-            support_draft_model_arch_dict[draft_hf.architectures[0]]
-        )
         # Its MoE layers are draft layers (`FusedMoEConfig.is_draft`).
         with draft_model_build():
-            self.model = self._build_draft_model(model_class)
+            self.model = self._build_draft_model(self._draft_model_class())
 
         # Drafter-owned aux capture state (armed by arm_aux_capture).
         self._captures_aux = False
@@ -538,6 +535,14 @@ class Drafter(abc.ABC):
         stash flavor-specific config (e.g. DSpark's block size) as a side
         effect here so the value is available when buffers are sized.
         """
+
+    def _draft_model_class(self) -> type[nn.Module]:
+        """The draft model's class: the draft's architecture, looked up in
+        `support_draft_model_arch_dict`."""
+        draft_hf = self.speculative_config.draft_model_hf_config
+        return resolve_obj_by_qualname(
+            support_draft_model_arch_dict[draft_hf.architectures[0]]
+        )
 
     def _build_draft_model(self, model_class) -> nn.Module:
         """Construct the draft ``nn.Module``. Default builds a plain draft from

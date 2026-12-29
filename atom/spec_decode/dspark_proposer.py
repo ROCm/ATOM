@@ -1809,13 +1809,12 @@ class DFlash2Proposer(DSparkProposer):
     def _draft_model_kwargs(self) -> dict:
         return {"profile": self.speculative_config.dflash2_profile}
 
-    def _build_draft_model(self, model_class) -> nn.Module:
+    def _draft_model_class(self) -> type[nn.Module]:
         """The model class of the profile `Config` admission resolved
         (`SpeculativeConfig.dflash2_profile`)."""
         from atom.utils import resolve_obj_by_qualname
 
-        profile = self.speculative_config.dflash2_profile
-        return super()._build_draft_model(resolve_obj_by_qualname(profile.model_class))
+        return resolve_obj_by_qualname(self.speculative_config.dflash2_profile.model_class)
 
     def load_weights(self) -> set[str]:
         """Load the draft checkpoint; refuse one that loaded no tensor into a

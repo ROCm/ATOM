@@ -14,8 +14,10 @@ import types
 
 import pytest
 import torch
-from dflash2_reference import dflash2_philox_counters
+from dflash2_reference import dflash2_philox_counters, sample_and_publish
 from torch import nn
+
+from gpu.dflash2_draw import dflash2_philox_select
 
 
 def _dflash2():
@@ -95,7 +97,7 @@ def test_gpu_selector_duplicate_ids_keep_the_slot_with_the_winning_race_key():
     candidate_ids = torch.tensor([[7, 42, 42, 9]], dtype=torch.int64, device="cuda")
     out = torch.empty(1, dtype=torch.int32, device="cuda")
 
-    mod._dflash2_philox_select(
+    dflash2_philox_select(
         probabilities,
         candidate_ids,
         torch.tensor([17], dtype=torch.int64, device="cuda"),
@@ -400,77 +402,46 @@ def test_gpu_rejected_position_redrafts_with_the_same_noise():
         assert conditioned.item() == pytest.approx(expected, abs=0.025)
 
 
-def _per_step_sample_and_publish(mod, binding, candidate_ids, edge_scores):
-    """The per-step torch walk the fused GPU kernel replaces, on the GPU."""
-    batch, length, top_k = candidate_ids.shape
-    rows = torch.arange(batch, device=candidate_ids.device)
-    previous = torch.zeros(batch, dtype=torch.long, device=candidate_ids.device)
-    token_ids = torch.empty(batch, length, dtype=torch.int32, device="cuda")
-    slots = torch.empty(batch, length, dtype=torch.int32, device="cuda")
-    edge_logits = torch.empty(batch, length, top_k, device="cuda")
-    probabilities = torch.empty(batch, length, top_k, device="cuda")
-    ids, probs, meta = (t.clone() for t in binding.q_store)
-    sampled = binding.q_row_base[:batch] >= 0
-    for step in range(length):
-        logits = edge_scores[rows, step, previous].float()
-        edge_logits[:, step] = logits
-        probabilities[:, step] = torch.softmax(
-            logits / binding.temperatures[:batch, None], dim=-1
-        )
-        chosen = torch.empty(batch, dtype=torch.int32, device="cuda")
-        mod._dflash2_philox_select(
-            probabilities[:, step],
-            candidate_ids[:, step],
-            binding.noise_stream_ids[:batch],
-            binding.draw_counter_positions[:batch, step],
-            chosen,
-        )
-        chosen = torch.where(sampled, chosen.long(), logits.argmax(dim=-1))
-        slots[:, step] = chosen.to(torch.int32)
-        token_ids[:, step] = candidate_ids[rows, step, chosen].to(torch.int32)
-        previous = chosen
-        sorted_ids, order = torch.sort(candidate_ids[:, step], dim=-1)
-        sorted_probs = torch.gather(probabilities[:, step], -1, order)
-        emitted = token_ids[:, step, None].to(sorted_ids.dtype)
-        sorted_slot = (sorted_ids == emitted).to(torch.int32).argmax(dim=-1)
-        sink = binding.q_sink_base + rows * length + step
-        q_rows = torch.where(sampled, binding.q_row_base[:batch] + step, sink).long()
-        ids[q_rows] = sorted_ids.to(torch.int32)
-        probs[q_rows] = sorted_probs
-        meta[q_rows, 0] = torch.where(sampled, top_k, 0).to(torch.int32)
-        meta[q_rows, 1] = sorted_slot.to(torch.int32)
-    return token_ids, slots, edge_logits, probabilities, (ids, probs, meta)
-
-
 @pytest.mark.parametrize("batch,top_k", [(1, 32), (5, 16), (64, 32)])
 def test_gpu_fused_path_matches_per_step_walk(batch, top_k):
+    """The fused kernel against the tests' torch walk
+    (`dflash2_reference.sample_and_publish`) on a second binding and store, the
+    draws the Philox race's."""
     mod = _selector()
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 
     length = 7
-    binding = mod.DFlash2SamplingBinding.allocate(
-        batch=batch + 3, length=length, top_k=top_k, device="cuda"
-    )
-    store = SparseQStore.allocate((2 * (batch + 3) + batch + 3) * length, top_k, "cuda")
-    store.ids.fill_(-7)
-    store.probs.fill_(-7.0)
-    store.meta.fill_(-7)
-    q_row_base = torch.full((batch + 3,), -1, dtype=torch.int32, device="cuda")
     generator = torch.Generator(device="cuda").manual_seed(batch * 131 + top_k)
     live = torch.randperm(2 * batch, generator=generator, device="cuda")[:batch]
+    q_row_base = torch.full((batch + 3,), -1, dtype=torch.int32, device="cuda")
     q_row_base[:batch] = (live * length).to(torch.int32)
     q_row_base[1:batch:3] = -1
-    binding.bind_sparse_q(store, q_row_base)
-    binding.temperatures.copy_(
-        torch.rand(batch + 3, generator=generator, device="cuda") * 1.5 + 0.2
+    temperatures = torch.rand(batch + 3, generator=generator, device="cuda") * 1.5 + 0.2
+    noise_stream_ids = torch.randint(
+        0, 1 << 40, (batch + 3,), generator=generator, device="cuda"
     )
-    binding.noise_stream_ids.copy_(
-        torch.randint(0, 1 << 40, (batch + 3,), generator=generator, device="cuda")
-    )
-    binding.draw_counter_positions.copy_(
-        torch.arange(length, device="cuda").expand(batch + 3, -1)
-        + torch.randint(0, 9000, (batch + 3, 1), generator=generator, device="cuda")
-    )
+    draw_counter_positions = torch.arange(length, device="cuda").expand(
+        batch + 3, -1
+    ) + torch.randint(0, 9000, (batch + 3, 1), generator=generator, device="cuda")
+
+    def bound():
+        binding = mod.DFlash2SamplingBinding.allocate(
+            batch=batch + 3, length=length, top_k=top_k, device="cuda"
+        )
+        store = SparseQStore.allocate(
+            (2 * (batch + 3) + batch + 3) * length, top_k, "cuda"
+        )
+        store.ids.fill_(-7)
+        store.probs.fill_(-7.0)
+        store.meta.fill_(-7)
+        binding.bind_sparse_q(store, q_row_base.clone())
+        binding.temperatures.copy_(temperatures)
+        binding.noise_stream_ids.copy_(noise_stream_ids)
+        binding.draw_counter_positions.copy_(draw_counter_positions)
+        return binding, store
+
+    binding, store = bound()
+    twin, twin_store = bound()
     vocab = 200_000
     candidate_ids = torch.stack(
         [
@@ -482,21 +453,25 @@ def test_gpu_fused_path_matches_per_step_walk(batch, top_k):
         torch.randn(batch, length, top_k, top_k, generator=generator, device="cuda")
         * 3.0
     )
-    expected = _per_step_sample_and_publish(mod, binding, candidate_ids, edges)
+    expected = sample_and_publish(
+        twin, candidate_ids, edges, selector=mod, draw=dflash2_philox_select
+    )
 
     path = binding.sample_and_publish(candidate_ids, edges)
     torch.cuda.synchronize()
-    token_ids, slots, edge_logits, probabilities, (ids, probs, meta) = expected
-    assert torch.equal(path.candidate_slots, slots)
-    assert torch.equal(path.token_ids, token_ids)
+    assert torch.equal(path.candidate_slots, expected.candidate_slots)
+    assert torch.equal(path.token_ids, expected.token_ids)
     assert torch.equal(binding.candidate_ids[:batch], candidate_ids)
-    assert torch.equal(binding.edge_logits[:batch], edge_logits)
+    assert torch.equal(binding.edge_logits[:batch], twin.edge_logits[:batch])
     torch.testing.assert_close(
-        binding.probabilities[:batch], probabilities, rtol=2e-6, atol=1e-7
+        binding.probabilities[:batch],
+        twin.probabilities[:batch],
+        rtol=2e-6,
+        atol=1e-7,
     )
-    assert torch.equal(store.ids, ids)
-    assert torch.equal(store.meta, meta)
-    torch.testing.assert_close(store.probs, probs, rtol=2e-6, atol=1e-7)
+    assert torch.equal(store.ids, twin_store.ids)
+    assert torch.equal(store.meta, twin_store.meta)
+    torch.testing.assert_close(store.probs, twin_store.probs, rtol=2e-6, atol=1e-7)
 
     greedy = mod.select_candidate_path(candidate_ids, edges)
     previous = torch.zeros(batch, dtype=torch.long, device="cuda")

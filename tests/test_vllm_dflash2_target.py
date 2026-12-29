@@ -94,7 +94,7 @@ def test_target_interface_reuses_eagle3_setup_and_installs_lm_head_adapter():
         _expose_spec_decode_attrs=lambda: None,
     )
 
-    target.install_dflash2_target_interface(wrapper, SimpleNamespace())
+    target.install_dflash2_target_interface(wrapper)
 
     # The shared EAGLE3 interface reads the profile's taps from the wrapper's
     # own `Config`, so the installer passes it none.
@@ -137,3 +137,21 @@ def test_the_matcher_claims_only_a_dflash2_draft_under_dflash(
     )
 
     assert is_dflash2_speculative_config(speculative_config) is is_dflash2
+
+
+@pytest.mark.parametrize(
+    "method,architectures,expected",
+    [
+        ("dflash", ["DFlash2DraftModel"], True),
+        ("dflash", ("DFlash2DraftModel",), True),
+        ("dspark", ["DFlash2DraftModel"], False),
+        ("dflash", ["DFlashDraftModel"], False),
+        ("dflash", ["DFlash2DraftModel", "Other"], False),
+        ("dflash", None, False),
+    ],
+)
+def test_one_rule_names_the_native_dflash2_draft(method, architectures, expected):
+    """`SpeculativeConfig` and the vLLM target matcher decide by this rule."""
+    from atom.spec_decode.dflash2_contract import is_native_dflash2_draft
+
+    assert is_native_dflash2_draft(method, architectures) is expected

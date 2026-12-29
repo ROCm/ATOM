@@ -22,13 +22,14 @@ DFLASH2_TARGET_INSTALLER = (
 
 def is_dflash2_speculative_config(speculative_config) -> bool:
     """Match the DFlash2 draft from vLLM's canonical HF model config."""
-    if speculative_config is None or speculative_config.method != "dflash":
+    if speculative_config is None:
         return False
-    from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE
+    from atom.spec_decode.dflash2_contract import is_native_dflash2_draft
 
-    draft = speculative_config.draft_model_config
-    architectures = tuple(draft.hf_config.architectures or ())
-    return architectures == (DRAFT_ARCHITECTURE,)
+    return is_native_dflash2_draft(
+        speculative_config.method,
+        speculative_config.draft_model_config.hf_config.architectures,
+    )
 
 
 def register_dflash2_target_interface() -> None:
@@ -109,13 +110,12 @@ def install_dflash2_lm_head_adapter(wrapper) -> None:
         lm_head.shard_indices = DFlash2LMHeadShardIndices(lm_head)
 
 
-def install_dflash2_target_interface(wrapper, vllm_config) -> None:
+def install_dflash2_target_interface(wrapper) -> None:
     """Install DFlash2's target surface without changing generic model state.
 
     The shared EAGLE3 interface reads the profile's taps from the wrapper's own
     `Config` (`speculative_config.dflash2_profile`), so every enable, an
     extension's re-enable included, takes them from the same place."""
-    del vllm_config
     wrapper._enable_eagle3_target_interface()
     wrapper._expose_spec_decode_attrs()
     install_dflash2_lm_head_adapter(wrapper)
