@@ -279,11 +279,6 @@ class KVConnectorSchedulerBase(ABC):
         """
         ...
 
-    def holds_for_send(self, seq: Any) -> bool:
-        """Whether a P/D send is among what still defers `seq`'s free; asked at
-        each metrics push for every deferred request."""
-        return self.is_producer and self.should_defer_free(seq)
-
     @abstractmethod
     def send_finished(self, req_id: Any) -> None:
         """Retire a P/D send claim; explicit no-op for backends without sends."""

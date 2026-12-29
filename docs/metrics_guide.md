@@ -102,8 +102,6 @@ Observed in each scheduler; exported per DP rank. All carry
 | `atom:pd_admission_pending_requests` | Gauge, requests | Decode-side PD requests holding admission credits, by `state` (`receiving`, `ready`, `cancel_draining`). |
 | `atom:pd_admission_pending_kv_bytes` | Gauge, bytes | Physical receive-target bytes those requests hold, per D rank. |
 | `atom:pd_admission_deferred` | Counter, requests | Requests deferred by an admission limit, once per admission wait and `reason` (`bytes`, `free_kv`). |
-| `atom:prefill_admission_stops` | Counter, passes | Scheduling passes that left a request waiting for admission, one per pass, by the `reason` admission stopped (see below). `pp_inflight` counts each PP head pass skipped at its in-flight cap. |
-| `atom:prefill_admission_gate_seconds` | Counter, s | Wall seconds each admission `gate` (the same names as `reason`) was closed while a request waited, charged from one scheduling pass to the next. Gates closed together each count the whole interval. |
 | `atom:decode_batch_size` | Histogram, requests | Real decode request rows per forward (`ScheduledBatch.total_seqs_num_decode`). Excludes dummy work and graph padding. |
 | `atom:prefill_request_tokens` | Histogram, tokens | `num_prompt_tokens - batch.num_cached_tokens` at first local prefill dispatch, floored at 0. Once per request. |
 | `atom:prefill_batch_tokens` | Histogram, tokens | `total_tokens_num_prefill` per real forward. One sample per chunk; excludes cached prefix, decode tokens and padding. |
@@ -113,7 +111,6 @@ Observed in each scheduler; exported per DP rank. All carry
 | `atom:decode_request_context_tokens` | Gauge, tokens | Exact logical context length at the first real decode dispatch. One sample per request sequence, preserved across preemption. Additional labels: `request_id`, `sequence_id`, `started_at` (Unix seconds). |
 | `atom:scheduler_requests` | Gauge, requests | Requests by scheduler state. Label `state`: `running`, `waiting` (excludes KV waits), `waiting_kv` (external KV load or shared-cache prefill wait). |
 | `atom:scheduler_kv_cache_blocks` | Gauge, blocks | KV block pool by state. Label `state`: `used`, `evictable`, `vacant`, `total`, where `used + evictable + vacant = total`. |
-| `atom:requests_deferred_free_seconds` | Counter, request-seconds | Time finished or aborted requests sit in deferred free (`atom:requests_deferred_free`), by the `leg` holding each: `send` (a P/D send, whatever else holds it too), `save` (an offload save alone), `load` (an aborted load still writing into its blocks). Sampled at each metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`): the time since the last push is charged to the requests held then. Its `rate()` is the mean number held. |
 
 Batch context histograms use fixed buckets through 8,589,934,592 tokens
 (1024 rows of 8,388,608 tokens). Uncached prompt token buckets end at 8,388,608.
@@ -151,52 +148,6 @@ for sustained serving and throughput benchmarks. Disabling it does not remove
 old samples from an existing metrics directory: restart the service with a fresh
 metrics directory, without deleting storage used by live workers.
 
-#### Prefill admission stops and gates
-
-Phase 2 of `Scheduler._schedule` admits waiting requests until something
-stops it. A pass that leaves a request still waiting counts one stop: where the
-loop stopped if a request waits behind it, else why the first waiter was set
-aside. A parked KV load (`WAITING_FOR_REMOTE_KVS`) was admitted already and
-does not count as waiting, nor does a request a drain holds back
-(`pause_generation(mode="drain")`). A P/D prefill server can walk past a head
-that does not fit yet; that head was set aside for `state_slots`, `kv_blocks`,
-`token_budget` or `cost_limit`.
-
-| Reason | Admission stopped because |
-| --- | --- |
-| `state_slots` | The request needs per-request state slots and the pool has none free (`can_allocate` refuses them first). |
-| `kv_blocks` | The KV pages do not fit, including the pages held for the decode reserve (`reserved_decode_blocks`) and the private pages a receive into a cached prefix needs; or `allocate` refused. |
-| `max_num_seqs` | Running requests, or the prefill rows of this pass, reached `max_num_seqs`. |
-| `load_parked_cap` | A request needing an external KV load would take a seat: running plus parked loads reached `max_num_seqs`. |
-| `token_budget` | The pass's prefill token budget is spent, or the next chunk does not fit it (an atomic prefill, a replay below its resume point, or the dynamic chunk limit). |
-| `cost_limit` | The DP prefill cost balance binds below the token budget. |
-| `decode_reserve` | The decode reserve left no prefill budget, or P/D admission (`pd_admission`) deferred a receive for its `bytes` or `free_kv` limit (also counted in `atom:pd_admission_deferred`). |
-| `tier_lookup` | Set aside: its offload tier lookup is unanswered, or the state offload holds it for a verdict. |
-| `inflight_prefix_wait` | Set aside: its prefix is still being computed or copied in elsewhere. |
-| `decode_not_ready` | Set aside: the P/D connector's `admission_ready` said no. |
-| `prefill_delay` | The prefill delayer, `scheduler_delay_factor` or the shortest-first admission interval held prefill this pass. |
-| `pp_inflight` | A PP head pass skipped: the pipeline held `pp_max_inflight` batches. One stop per skipped head iteration, so the count scales with the head's poll rate. |
-| `other` | Any other take-back (a declined lookup detach, a failed disown or state-leg drop), or a request the short-first order (`ATOM_PREFILL_SHORT_FIRST_ROWS`) keeps behind the long prompts in progress. |
-
-Gate seconds are reported once per pass: with a waiting request, `state_slots`
-and `max_num_seqs` are each judged on their own condition, plus the counted
-stop and every set-aside reason. The time to the next report goes to every gate
-closed now, so shares can sum past 1 and are pass-granular (an interval
-includes the work between two passes, such as a forward). No gate is charged
-while the engine is held or once no request waits, which an engine that runs no
-pass notices at its next metrics push; an idle DP rank whose blocked request
-still waits keeps its gates. Stops and seconds are summed in the scheduler and
-written at most once a second, and at once when no gate is charged. A scrape can miss up to the last second of them, and an idle DP rank's
-blocked request adds nothing until that rank's next pass.
-
-Every scheduler exports every reason from zero, and only the base `Scheduler`
-counts them: a RapidServe server (`--enable-rapidserve`), whose prefill and
-decode schedulers run their own loops, and a PP stage past the head, which
-admits nothing, stay at zero. A pass that leaves a request waiting costs one
-scan of `waiting` to its first waiting request (longer on a decode with parked
-loads ahead of it) and the list of closed gates; with none waiting, one
-condition.
-
 ### GPU forward timing
 
 Device-event histograms, one entry per worker. Labels: `dp_rank`,
@@ -218,64 +169,6 @@ previously filtered GPU steps by `phase` must use the service role instead.
 In a standalone service, all forward modes share the same step distribution.
 These histograms aggregate observations; the report does not retain or display
 individual step timestamps or request records.
-
-### PP stage time by part
-
-Counters on every stage of a pipeline-parallel engine, with
-`ATOM_ENABLE_METRICS_DEVICE_TIMER=1`. Labels: `dp_rank`, `pp_rank`, plus `part`
-on the seconds.
-
-| Metric | Type / unit | Definition |
-| --- | --- | --- |
-| `atom:pp_stage_seconds` | Counter, s | Seconds a PP stage spent, by `part` (below). Runner parts come from the stage's TP rank 0 runner process, loop parts from a downstream stage's engine core process; multiprocess storage keeps both under one family as distinct `part` values. |
-| `atom:pp_stage_steps` | Counter, steps | Real forwards the stage's TP rank 0 runner completed through the model forward. Dummy and empty steps are excluded, as for `atom:gpu_forward_seconds`. |
-
-| Part | Recorded by | What it covers |
-| --- | --- | --- |
-| `prepare` | runner, host | From the start of `forward` to the upstream receive (stage 0: to the model call): staging, `prepare_model` and `run_model` up to the receive. |
-| `recv_wait` | runner, host | Receiving the upstream hidden states (IPC ring or NCCL), up to the model call. 0 on stage 0. |
-| `launch` | runner, host | Issuing the model forward. |
-| `send` | runner, host | Handing the outputs to the next stage. Over the IPC boundary: the aux pack and the ring copy, including a wait for a free slot. Over NCCL: the previous step's `commit_pp_send_work` and the async send. 0 on the last stage. |
-| `post` | runner, host | The rest of the forward: KV hooks and, on the last stage, LM head, sampling and postprocess. On a last stage without the IPC boundary it includes the host wait for the sampled ids (`.tolist()`), so there it follows device time. |
-| `connector` | runner, host | `process_kvconnector_output`, the KV connector metadata dispatch outside any forward. |
-| `out_wait` | runner, host | Last stage over the IPC boundary (`ATOM_PP_IPC`) only: the wait in `pp_collect_output` for a step's sampled ids to reach the host. 0 everywhere else. |
-| `gpu_recv_wait` | runner, device | Device time from the receive to the model forward's start, the wait for the upstream hidden states plus their copy-out. 0 on stage 0. |
-| `gpu_forward` | runner, device | Device time of the model forward alone. |
-| `loop_util` | engine loop | Utility queue, metrics push, input queue and hold check. |
-| `loop_held` | engine loop | Iterations while the engine is held, including a held last stage's pending reports. |
-| `loop_meta` | engine loop | A batch-metadata receive that returned a batch, with its wait. |
-| `loop_idle` | engine loop | Metadata receives that timed out, with their idle KV status poll and send flush. |
-| `loop_connector` | engine loop | Dispatching a batch's KV connector metadata to the runner. |
-| `loop_rpc` | engine loop | The forward RPC: the runner's whole `forward` plus the round trip. |
-| `loop_kv` | engine loop | The KV status poll after a batch (KV transfer only). |
-| `loop_report` | engine loop | The last stage's completions to the head; over the IPC boundary this includes `pp_collect_output`. |
-
-Reading them:
-
-- Runner host parts sum to the wall time of the stage's counted forwards; loop
-  parts sum to a downstream engine loop's wall time. Never add the two: the
-  forward runs inside `loop_rpc`, and `out_wait` inside `loop_report` or
-  `loop_held`.
-- `atom:gpu_forward_seconds` times all of `run_model` from before the receive,
-  so on a downstream stage its sum covers `gpu_recv_wait` + `gpu_forward` (and
-  the send's enqueue). `gpu_forward` alone is the stage's compute.
-- Every series exists at zero from startup, and none without the timer. Stage 0
-  has runner parts only: its engine loop is the scheduler's.
-- Only TP rank 0 of each stage records runner parts. When the stage's engine
-  loop starts, after the warmup, `PPStageMetrics.attach` wraps that runner's own
-  methods and hooks its model: `ModelRunner` holds no mark, and none runs inside
-  compiled code. PP requires `--enforce-eager`, so no step replays a graph.
-
-**Cost.** Without the timer nothing is attached, and a loop lap is an empty
-method call. With it, per real forward on TP rank 0: up to six `perf_counter()`
-reads, one more while sums wait to be written, and two per runner part outside
-it. Per downstream loop iteration: one read per lap. The seconds and steps
-are summed in process and written at most once a second, since each write is a
-locked mmap store with multiprocess storage; an idle runner's last ones go out
-with the engine's metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`). The device
-timer adds three event records per forward (two on stage 0) and non-blocking
-`query()` polls; nothing synchronizes. At most 256 forwards wait for their
-events; a forward past that gets no device sample.
 
 ### P/D send phases
 
@@ -491,11 +384,9 @@ it on the event loop before rendering in a worker thread.
 | `metrics/request.py` | TTFT and token-weighted ITL instrument definitions and recording interfaces. |
 | `entrypoints/openai/request_timing.py` | Request lifecycle timing and generated-output detection. |
 | `entrypoints/openai/streaming_dispatch.py` | Streaming delivery, observation timing and live stream silence. |
-| `metrics/scheduler.py` | Scheduler observations using standard Histograms, plus the deferred-free and admission Counters. |
+| `metrics/scheduler.py` | Scheduler observations using standard Histograms. |
 | `metrics/gpu.py` | Bounded device-event lifecycle and standard Histograms. |
-| `metrics/pp_stage.py` | PP stage step and downstream engine-loop time by part. |
 | `metrics/pd_transfer.py` | P/D producer send phase timing and its Histogram. |
 | `metrics/gc_pause.py` | Engine core and worker GC pause timing: the `gc.callbacks` entry and its flush thread. |
-| `metrics/summed_counters.py` | Counter increments summed in process and written at most once a second. |
 | `metrics/histogram.py` | Shared latency bounds and the weighted ITL extension. |
 | `.github/scripts/atomesh/observability/` | Prometheus collection and HTML reporting. |

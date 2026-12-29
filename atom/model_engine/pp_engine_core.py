@@ -21,7 +21,6 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     connector_metadata_has_work,
 )
-from atom.metrics.pp_stage import PPLoopMetrics, UntimedLoop
 from atom.model_engine.engine_core import (
     HELD_POLL_S,
     EngineCore,
@@ -54,7 +53,6 @@ class PPEngineCoreProc(EngineCore):
         pc = config.parallel_config
         self.pp_rank = pc.pipeline_parallel_rank
         self.pp_size = config.pipeline_parallel_size
-        self.dp_rank = pc.data_parallel_rank
         self.is_head = self.pp_rank == 0
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
@@ -95,9 +93,6 @@ class PPEngineCoreProc(EngineCore):
 
     def busy_loop(self):
         try:
-            if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER:
-                # From here on the runners' forwards are traffic.
-                self.runner_mgr.call_func("time_pp_stage")
             if self.is_head:
                 self._head_busy_loop()
             else:
@@ -224,9 +219,6 @@ class PPEngineCoreProc(EngineCore):
 
     def _pp_head_step(self):
         launched = 0
-        if len(self._in_flight) >= self.pp_max_inflight:
-            # The admission pass a full pipeline skips; a pass that runs counts its own.
-            self.scheduler.count_skipped_pass("pp_inflight")
         while len(self._in_flight) < self.pp_max_inflight:
             result = self.scheduler.schedule()
 
@@ -543,11 +535,6 @@ class PPEngineCoreProc(EngineCore):
         if async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
         unreported: deque = deque()
-        laps = (
-            PPLoopMetrics(self.pp_rank, dp_rank=self.dp_rank)
-            if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER
-            else UntimedLoop()
-        )
         try:
             while True:
                 self.utility_handler.process_queue(self.utility_queue, self)
@@ -558,9 +545,7 @@ class PPEngineCoreProc(EngineCore):
                 shutdown = shutdown or self.pull_and_process_input_queue()
                 if shutdown:
                     break
-                held = self._is_engine_held()
-                laps.lap("loop_util")
-                if held:
+                if self._is_engine_held():
                     if unreported:
                         self._report_last_stage(unreported)
                     # The head waits for every stage's report before a KV
@@ -569,22 +554,18 @@ class PPEngineCoreProc(EngineCore):
                     if self.kv_transfer_enabled and not self._is_rl_weights_offloaded:
                         self._poll_and_send_kv_status()
                     time.sleep(HELD_POLL_S)
-                    laps.lap("loop_held")
                     continue
                 batch = self.pp_transport.recv_metadata(
                     timeout_ms=0 if unreported else metadata_poll_ms
                 )
                 if batch is None and unreported:
                     self._report_last_stage(unreported)
-                    laps.lap("loop_report")
                     continue
                 if batch is None:
                     if self.kv_transfer_enabled:
                         self._poll_and_send_kv_status()
                     self.runner_mgr.call_func("flush_pp_send", wait_out=True)
-                    laps.lap("loop_idle")
                     continue
-                laps.lap("loop_meta")
 
                 if (
                     self.kv_transfer_enabled
@@ -594,20 +575,16 @@ class PPEngineCoreProc(EngineCore):
                         "process_kvconnector_output",
                         batch.connector_meta_output,
                     )
-                laps.lap("loop_connector")
 
                 if len(batch.req_ids) == 0:
                     if self.kv_transfer_enabled:
                         self._poll_and_send_kv_status()
-                        laps.lap("loop_kv")
                     continue
 
                 fwd_out = self.runner_mgr.call_func("forward", batch, wait_out=True)
-                laps.lap("loop_rpc")
 
                 if self.kv_transfer_enabled:
                     self._poll_and_send_kv_status()
-                    laps.lap("loop_kv")
 
                 if async_last:
                     # Older batches first (FIFO), now that this one is launched.
@@ -615,13 +592,11 @@ class PPEngineCoreProc(EngineCore):
                     unreported.append((batch, fwd_out))
                     if not isinstance(fwd_out, str):
                         self._report_last_stage(unreported)
-                    laps.lap("loop_report")
                 elif self.is_last:
                     if batch.produces_output():
                         self.pp_transport.send_completion(batch.req_ids, fwd_out)
                     elif batch.pp_completion_ack:
                         self.pp_transport.send_completion(batch.req_ids)
-                    laps.lap("loop_report")
         finally:
             try:
                 if unreported:

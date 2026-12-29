@@ -26,8 +26,6 @@ def _observe(rank):
     scheduler = SchedulerMetrics(rank, "prefill", request_context_enabled=True)
     for _ in range(5):
         scheduler.queue_time.observe(0.05 * (rank + 1))
-    scheduler.record_admission_stop("kv_blocks")
-    scheduler.report_gates(())
     with patch("atom.metrics.scheduler.time.perf_counter", return_value=0.0):
         for phase in ("prefill", "decode"):
             context_metrics = (
@@ -118,9 +116,6 @@ def _run_node():
             first[("atom:request_queue_time_seconds_bucket", labels + (("le", "0.1"),))]
             == 6
         )
-        stops = "atom:prefill_admission_stops_total"
-        assert first[(stops, labels + (("reason", "kv_blocks"),))] == 1
-        assert first[(stops, labels + (("reason", "state_slots"),))] == 0
         for pp_rank in (0, 1):
             gpu_labels = (*labels, ("pp_rank", str(pp_rank)), ("tp_rank", str(rank)))
             for name in (

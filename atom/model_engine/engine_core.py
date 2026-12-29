@@ -594,9 +594,7 @@ class EngineCore:
         Starts no new transfer, except that with ``ATOM_STORE_ASYNC_RENEW`` the
         metadata build may dispatch the GET of a load parked on its lease
         renewal. Runs nothing while weights or the KV pool may be released.
-        A held engine admits nothing: no admission gate is charged for the hold.
         """
-        self.scheduler.metrics.report_gates(())
         if self._is_rl_weights_offloaded or self._is_rl_kv_offloaded:
             return
         if self.has_pending_kv_work():
