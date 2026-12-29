@@ -388,7 +388,8 @@ def test_sparse_attention_passes_caller_slice_to_kernel(
         model,
         "get_forward_context",
         lambda: SimpleNamespace(
-            context=SimpleNamespace(is_dummy_run=False), attn_metadata=metadata
+            context=SimpleNamespace(is_dummy_run=False, scheduled_bs=3),
+            attn_metadata=metadata,
         ),
     )
     monkeypatch.delenv("ATOM_V4_BYPASS_ATTN", raising=False)

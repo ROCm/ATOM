@@ -2787,6 +2787,11 @@ class DeepseekV4Attention(nn.Module):
                 k_rope=k_rope_full,
                 prefix=f"{self.layer_name}.sparse_attn_prefill",
             )  # [S, H, head_dim] bf16
+            # An idle DP rank's step has no request: its padding is laid out as one
+            # (`PrefillBatch.padding`) on state slot 0, and physical slot 0 is not
+            # spare, its rows are the pool's first KV blocks. It writes no window.
+            if not fc.context.scheduled_bs:
+                return o.reshape(num_tokens, -1)
             # swa_write AFTER attn so chunked-prefill prefix SWA reads see the
             # prior chunk's contents (not this chunk's just-computed tail).
             # OPT (window-only prefill write): only write each seq's trailing

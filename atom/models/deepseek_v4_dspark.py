@@ -650,6 +650,10 @@ class DSparkLayer(Block):  # type: ignore[misc]
         from atom.utils.forward_context import get_forward_context
 
         fc = get_forward_context()
+        # An idle DP rank's prefill is padding on physical slot 0, which overlaps
+        # the pool's first KV blocks (see `DeepseekV4Attention._sparse_attention`).
+        if not fc.context.scheduled_bs:
+            return
         attn_md = fc.attn_metadata
         B = fc.context.running_bs
         cu_seqlens_q = attn_md.cu_seqlens_q[: B + 1]

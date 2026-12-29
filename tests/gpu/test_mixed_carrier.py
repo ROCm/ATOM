@@ -66,7 +66,11 @@ def test_dspark_context_writer_consumes_padded_mixed_carrier(
         forward_context,
         "get_forward_context",
         lambda: SimpleNamespace(
-            context=SimpleNamespace(running_bs=running_bs), attn_metadata=carrier
+            context=SimpleNamespace(
+                scheduled_bs=len(prefill_lengths) + len(decode_lengths),
+                running_bs=running_bs,
+            ),
+            attn_metadata=carrier,
         ),
     )
     geometry = UnifiedPoolGeometry(
