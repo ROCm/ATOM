@@ -560,13 +560,15 @@ class _StoreLookup(StoreLookupBase):
         with self._found_lock:
             return self._found_windows.pop(lookup_id, [])
 
-    def renew(self, seq: Any, start: int, end: int) -> int:
-        """Renew the read leases of every rank's chunks in tokens ``[start, end)``.
+    def renew(self, seq: Any, start: int, end: int, *images: str) -> int:
+        """Renew the read leases of every rank's chunks in tokens ``[start, end)``,
+        and of ``images``, the keys of a joint load's state image, in the same call.
 
         Right before a load reads them: the leases of the lookup behind it may
         have run out while the request waited for KV blocks. Returns how many
-        of those objects some pool holds; the load goes ahead whatever the
-        answer, and its all-or-nothing get fails on a chunk the Store lost.
+        of the chunk objects some pool holds; the load goes ahead whatever the
+        answer, and its all-or-nothing gets fail on a chunk or an image the
+        Store lost.
         A pool that fails is paused as after a lookup.
         """
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
@@ -576,8 +578,9 @@ class _StoreLookup(StoreLookupBase):
         if not pools:
             return 0
         keys = self._rank_keys(hashes, first, last)
-        answers = [a for a in self._exists_on(pools, keys) if a is not None]
-        return sum(1 for codes in zip(*answers) if 1 in codes)
+        answers = [a for a in self._exists_on(pools, [*keys, *images]) if a is not None]
+        held = [1 in codes for codes in zip(*answers)]
+        return sum(held[: len(keys)])
 
     # The two below serve only the asynchronous renewal (ATOM_STORE_ASYNC_RENEW).
     def renew_key_snapshot(self, seq: Any, start: int, end: int) -> tuple[str, ...]:
@@ -872,13 +875,18 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         )
         return self._renew_before_load(seq, sid, start, end)
 
+    def _state_image_keys(self, seq: Any) -> list[str]:
+        """The keys of the state image ``seq``'s load reads beside its chunks."""
+        return []
+
     def _renew_before_load(self, seq: Any, sid: str, start: int, end: int) -> bool:
         """Renew the leases of tokens ``[start, end)`` now, on this thread.
 
         With ``ATOM_STORE_ASYNC_RENEW`` ``__init__`` binds
         ``_renew_before_load_async`` instead.
         """
-        held = self._lookup_client.renew(seq, start, end)
+        images = self._state_image_keys(seq)
+        held = self._lookup_client.renew(seq, start, end, *images)
         logger.debug(
             "[OFFLOAD-LOOKUP] seq=%s renewed the leases of tokens [%d, %d): the "
             "Store holds %d of their objects; dispatched whatever it holds",

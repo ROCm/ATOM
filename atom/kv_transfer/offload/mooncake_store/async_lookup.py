@@ -353,9 +353,9 @@ class AsyncStoreLookup(LookupClient):
             hits, self.discarded_hits = self.discarded_hits, {}
             return hits
 
-    def _renew(self, seq, start, end):
+    def _renew(self, seq, start, end, *images):
         with self.backend_slot.take(renewal=True):
-            return self.backend.renew(seq, start, end)
+            return self.backend.renew(seq, start, end, *images)
 
     def _renew_keys(self, keys):
         with self.backend_slot.take(renewal=True):
@@ -364,8 +364,9 @@ class AsyncStoreLookup(LookupClient):
     def _renewal_done(self, _future) -> None:
         self._renewing = False
 
-    def renew(self, seq, start, end):
-        """Renew the read leases of tokens ``[start, end)``; 0 if it is not done in time.
+    def renew(self, seq, start, end, *images):
+        """Renew the read leases of tokens ``[start, end)``, and of the state image
+        keys ``images`` in the same call; 0 if it is not done in time.
 
         Runs on the renewal executor, ahead of any queued lookup. The scheduler
         thread waits at most `RENEW_TIMEOUT_S` for it, and skips renewal while
@@ -377,7 +378,7 @@ class AsyncStoreLookup(LookupClient):
         if self._renewing:
             return 0
         self._renewing = True
-        future = self.renew_executor.submit(self._renew, seq, start, end)
+        future = self.renew_executor.submit(self._renew, seq, start, end, *images)
         future.add_done_callback(self._renewal_done)
         try:
             return future.result(timeout=RENEW_TIMEOUT_S)

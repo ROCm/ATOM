@@ -588,7 +588,8 @@ reverse).
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
-  their leases right before the get. The load goes ahead whatever that
+  their leases right before the get. With the state tier the same call asks for
+  the joint load's state image, every holder's key. The load goes ahead whatever that
   answers -- the engine parked the request when it admitted it, and only the
   load's report wakes it -- so a prefix evicted meanwhile fails the get like
   any other miss. With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the

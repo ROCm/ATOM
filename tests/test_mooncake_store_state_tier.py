@@ -347,6 +347,37 @@ def test_an_image_is_found_in_the_kv_lookups_rpc(cluster, k3_worker):
         scheduler.close()
 
 
+def _exists_calls(cluster) -> list[list[str]]:
+    return [c[1] for st in cluster.stores for c in st.calls if c[0] == "exists"]
+
+
+@pytest.mark.parametrize("load_hash", [123, -1])
+def test_a_loads_renewal_asks_for_its_state_image_too(cluster, load_hash):
+    """In the RPC that renews its KV chunks. A KV-only load (-1) has no image."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        _bind_state(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=load_hash)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        prefix, _group = store_k3.state_key_prefixes(
+            scheduler._namespace, 0, 1, LAYOUT_ID
+        )
+        image = [f"{prefix}/{123:016x}"] if load_hash == 123 else []
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(kv, b"x"))
+        # An image the Store lost does not stop the load, and does not count.
+        assert scheduler._renew_before_load(seq, "1", 0, 40)
+        assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *kv, *image]]
+        backend = scheduler._lookup_client.backend
+        assert backend.renew(seq, 0, 40, *image) == len(kv)
+    finally:
+        scheduler.close()
+
+
 def test_an_engine_that_cannot_load_asks_for_no_image(cluster):
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:

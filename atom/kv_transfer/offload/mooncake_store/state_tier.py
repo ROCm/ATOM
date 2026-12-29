@@ -272,7 +272,11 @@ class StoreImageProbe:
         # runs on the lookup thread.
         chain = chained_block_hashes(seq.token_ids, hbs, 0, last, seq.cache_seed)
         hashes = [h for h in chain[step - 1 :: step] if h not in self.skip]
-        return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
+        return hashes, [key for h in hashes for key in self.image_keys(h)]
+
+    def image_keys(self, h: int) -> list[str]:
+        """Every holder's key of the image at prefix hash ``h``."""
+        return [_image_key(p, h) for p in self._prefixes]
 
     def present(self, hashes: list[int], codes: list) -> list[int]:
         """The hashes every holder's key is present for."""
@@ -900,6 +904,13 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         self._lookup_client.backend.image_probe = probe
         if self._superseded is not None:
             probe.skip = self._superseded.retired
+
+    def _state_image_keys(self, seq) -> list[str]:
+        """Only its lookup's or last touch's lease kept the image from eviction
+        while the request waited for blocks, as with the chunks."""
+        probe = self._lookup_client.backend.image_probe
+        h = seq.offload_joint.load_hash
+        return [] if probe is None or h == -1 else probe.image_keys(h)
 
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)
