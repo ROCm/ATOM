@@ -1941,6 +1941,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overriding the detected node, e.g. ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A
     # single value applies to every GPU; an index past the list takes its last.
     "ATOM_NUMA_NODE": lambda: os.getenv("ATOM_NUMA_NODE", ""),
+    # Host waits on GPU work (`atom/utils/host_wait.py`): > 0 polls the event every
+    # that many us, sleeping in between, instead of `synchronize()`; negative is an
+    # error. The KV transfer threads' waits and the deferred last PP stage's ids:
+    "ATOM_HOST_WAIT_POLL_US": lambda: (
+        _optional_int_env("ATOM_HOST_WAIT_POLL_US", min_value=0) or 0
+    ),
+    # A PP stage's wait for the forward that last used its staging buffers.
+    "ATOM_GATE_WAIT_POLL_US": lambda: (
+        _optional_int_env("ATOM_GATE_WAIT_POLL_US", min_value=0) or 0
+    ),
     # PP-boundary hidden_states/residual are TP-replicated; when on, each rank
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.

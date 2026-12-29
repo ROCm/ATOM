@@ -41,6 +41,7 @@ from atom.kv_transfer.offload.load_math import (
     tier_load_tokens,
 )
 from atom.utils import envs
+from atom.utils.host_wait import wait_transfer_event
 from atom.utils.omp_threads import one_omp_thread
 
 logger = logging.getLogger("atom")
@@ -211,7 +212,7 @@ def wait_producer_fence(producer_event, transfer: str) -> None:
     """
     if producer_event is None:
         raise ValueError(f"a {transfer} was handed no producer fence")
-    producer_event.synchronize()
+    wait_transfer_event(producer_event)
 
 
 class SaveLifecycle:

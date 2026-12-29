@@ -11,6 +11,8 @@ from typing import Any
 
 import torch
 
+from atom.utils.host_wait import wait_transfer_event
+
 
 def memory_object_as_uint8(memory_obj: Any, nbytes: int) -> torch.Tensor:
     """The leading `nbytes` of a LMCache MemoryObj as a flat uint8 view.
@@ -145,7 +147,7 @@ def fence_submitted_work(stream) -> None:
     """
     completion = torch.cuda.Event(blocking=False)
     completion.record(stream)
-    completion.synchronize()
+    wait_transfer_event(completion)
 
 
 def run_staged_pipeline(
@@ -191,7 +193,7 @@ def run_staged_pipeline(
                     # The save thread waits for the previous group's copy; a
                     # device wait would hold stage A's stream (the forward's)
                     # for the copy's duration.
-                    staging_buffer.free_event.synchronize()
+                    wait_transfer_event(staging_buffer.free_event)
                 else:
                     stage_a.stream.wait_event(staging_buffer.free_event)
             with state.stream_ctx(stage_a.stream):

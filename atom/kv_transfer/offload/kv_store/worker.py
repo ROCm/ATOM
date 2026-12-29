@@ -103,6 +103,7 @@ from atom.kv_transfer.offload.kv_store.scheduler import (
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
 from atom.utils import envs
+from atom.utils.host_wait import wait_transfer_event
 
 logger = logging.getLogger("atom")
 
@@ -235,7 +236,7 @@ class _LoadSlotReaper:
             event, pool, slots = item
             if pool is None:  # `submit_after`: `slots` is the callback
                 try:
-                    event.synchronize()
+                    wait_transfer_event(event)
                     ok = True
                 except Exception:  # the GPU write is unconfirmed
                     logger.exception(
@@ -250,7 +251,7 @@ class _LoadSlotReaper:
                     )
                 continue
             try:
-                event.synchronize()
+                wait_transfer_event(event)
             except Exception:  # the GPU read is unconfirmed
                 logger.exception(
                     "%s: a load's unpack did not complete; its slots stay out of use",
@@ -1375,7 +1376,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         put_chunks, put_bytes)``; the failure kinds are the serial path's."""
         segment, keys, slots, event = entry
         try:
-            event.synchronize()
+            wait_transfer_event(event)
         except BaseException:
             pool.quarantine(slots, reason="a pack-ahead save did not fence")
             raise
@@ -1404,7 +1405,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         safe and free its slots without a put."""
         segment, _keys, slots, event = entry
         try:
-            event.synchronize()
+            wait_transfer_event(event)
         except Exception:  # noqa: BLE001  # the GPU read is unconfirmed
             pool.quarantine(slots, reason="a pack-ahead save did not fence")
             return

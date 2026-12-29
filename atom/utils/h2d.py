@@ -16,6 +16,8 @@ from typing import Any
 
 import torch
 
+from atom.utils.host_wait import wait_event
+
 
 class PublicationError(RuntimeError):
     """A publication violates ownership or asynchronous source lifetime."""
@@ -127,16 +129,18 @@ class PublicationOwner:
     finish() seals host preparation, retaining the ledger until the next begin.
     A later host phase must resume the SAME epoch, preserving duplicate checks.
     begin() starts a forward, initialization or capture-preparation epoch;
-    an auxiliary group in the same forward must not reset it.
+    an auxiliary group in the same forward must not reset it. begin() waits for
+    ``completion``, polling it every ``poll_us`` if set.
     """
 
-    def __init__(self, device, completion=None, *, registry=None):
+    def __init__(self, device, completion=None, *, registry=None, poll_us=0):
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
         if self.device.type == "cuda" and completion is None:
             raise ValueError("GPU publication requires the owner's reuse event")
         self.completion = completion
+        self._poll_us = poll_us
         self.registry = registry if registry is not None else PublicationRegistry()
         self.epoch = 0
         self._state = "idle"
@@ -249,7 +253,7 @@ class PublicationOwner:
         if self.completion is not None:
             # The caller records constructor uploads/slot clones before first use.
             try:
-                self.completion.synchronize()
+                wait_event(self.completion, self._poll_us)
             except BaseException:
                 self._state = "failed"
                 raise

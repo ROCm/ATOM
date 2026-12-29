@@ -57,6 +57,15 @@ limitations](observability/README.md).
 | **ROCPROFILER_REGISTER_ENABLED** | int | 0 in the ROCm 10 image (and the vLLM / SGLang plugin images built on it) | rocprofiler-register's switch, read as a process imports torch. An attached profiler tool turns off HIP's device-memory queue signals, so the ROCm 10 image sets `0` (8-12% of MI355X decode otherwise). At `0` a torch profiler trace (`--torch-profiler-dir`) carries no GPU kernels: set `1` to profile (ATOM warns when it profiles at `0`, except in plugin mode). Never set it empty (`hipErrorInvalidDevice`). |
 | **HSA_ENABLE_SDMA_RECOMMENDED_ENG** | int | 0 in model runners under `--enable-dwdp`; unset otherwise | Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU copy. Under `--enable-dwdp`, `process_env.gpu_worker_env` starts each model runner with it at `0` unless the launcher set it: with the per-pair recommended engine, a GPU pulling experts from several peers can put two of the pulls on one SDMA engine, while ROCr's round-robin spreads them. A launcher value other than `0` is kept, with a startup warning. Only GPU-to-GPU copies are affected; read once, when the process opens the GPU. |
 
+## Host waits on GPU work
+
+A host thread that waits for GPU work with `synchronize()` may spin a core for the whole wait. These make such waits poll the event and sleep in between (`atom/utils/host_wait.py`), which leaves the core free and ends the wait up to one interval, plus the timer's slack, later. Both default to `0`, a plain `synchronize()`; a negative value or a non-integer is an error, raised when a worker starts.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_HOST_WAIT_POLL_US** | int (µs) | 0 | Poll interval of the waits off a forward's launch path. KV offload save and load threads: the producer fence, each fence behind a copy, pack or unpack, and the wait for a queued pack or unpack (failure paths keep `synchronize()`). Mooncake P/D sends: the wait for the forward that wrote the blocks (`enable_chunked_transfer`, and the send process's relay) and for each gather into a staging buffer. The last PP stage, where it reports a batch after launching the next one (as over `ATOM_PP_IPC`): the wait for the sampled ids. |
+| **ATOM_GATE_WAIT_POLL_US** | int (µs) | 0 | Poll interval of a PP stage's wait, before it prepares a forward, for the earlier forward that used the same staging buffers. The stage then prepares its next forward up to one interval late, while the GPU runs the forwards queued since. Read only with `--pipeline-parallel-size` above 1: a single stage waits there for uploads alone and keeps `synchronize()`. |
+
 ## Tensor parallelism across nodes
 
 One TP group over several nodes (`--tensor-parallel-size-local`, `--tensor-parallel-rank`): the node that runs TP rank 0 runs the engine and the API server, the others only their workers.

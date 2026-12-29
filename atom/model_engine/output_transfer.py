@@ -7,6 +7,8 @@ from typing import Protocol
 
 import torch
 
+from atom.utils.host_wait import wait_event
+
 
 class HostReady(Protocol):
     """Synchronization handle after which a host-mirrored view is readable."""
@@ -148,15 +150,16 @@ class D2HQueue:
         self._pending.append(slot)
         return slot.copy_done
 
-    def receive(self):
-        """Wait for the oldest transfer and return an independently owned output."""
+    def receive(self, poll_us: int = 0):
+        """Wait for the oldest transfer (its copy polled every ``poll_us``, if
+        set) and return an independently owned output."""
         if not self._pending:
             return None
         slot = self._pending[0]
         if slot is None:
             self._pending.popleft()
             return None
-        output = self._read(slot)
+        output = self._read(slot, poll_us)
         # The copy has completed; only now may the allocator reuse the source.
         slot.source = None
         self._pending.popleft()
@@ -171,13 +174,13 @@ class D2HQueue:
             return None
         return self._read(self._pending[0])
 
-    def _read(self, slot):
+    def _read(self, slot, poll_us: int = 0):
         """``slot``'s output once it is readable: after the mirror's ready handle for a
         mirrored slot, after the copy event otherwise."""
         if slot.host is not None:
             slot.host[1].synchronize()
             return self._copy_output(slot.host[0].numpy())
-        slot.copy_done.synchronize()
+        wait_event(slot.copy_done, poll_us)
         return self._copy_output(slot.array_view)
 
     def drain(self) -> None:

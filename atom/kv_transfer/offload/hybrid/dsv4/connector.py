@@ -97,6 +97,7 @@ from atom.kv_transfer.offload.metadata import (
     SlotSaveSpec,
 )
 from atom.utils import envs
+from atom.utils.host_wait import wait_transfer_event, wait_transfer_stream
 
 logger = logging.getLogger("atom")
 
@@ -1278,7 +1279,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         finally:
             if stream is not None:
                 try:
-                    stream.synchronize()
+                    wait_transfer_stream(stream)
                 except Exception as exc:
                     raise _SlotStagingSyncError(
                         "SLOT D2H completion was not confirmed"
@@ -1313,7 +1314,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         finally:
             if stream is not None:
                 try:
-                    stream.synchronize()
+                    wait_transfer_stream(stream)
                 except Exception as exc:
                     raise _SlotStagingSyncError(
                         "SLOT restore completion was not confirmed"
@@ -1501,7 +1502,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             # stream's SLOT snapshot; waiting it also covers PAGE producers.
             if producer_event is not None:
                 try:
-                    producer_event.synchronize()
+                    wait_transfer_event(producer_event)
                 except Exception as exc:
                     if (
                         slot_snapshot is not None
@@ -1536,7 +1537,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                         and slot_snapshot.ready_event is not None
                     ):
                         try:
-                            slot_snapshot.ready_event.synchronize()
+                            wait_transfer_event(slot_snapshot.ready_event)
                         except Exception as exc:
                             staging_reusable = False
                             raise _SlotStagingSyncError(

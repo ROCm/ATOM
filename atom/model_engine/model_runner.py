@@ -2103,13 +2103,16 @@ class ModelRunner:
         self.publication_registry = PublicationRegistry()
         self._h2d_owners = []
         self._h2d_groups = []
+        # A PP stage's slot frees only when its last forward ends, so its wait may
+        # poll. A lone slot's waits for that forward's uploads alone.
+        poll_us = 0 if self._fv_slot_events is None else envs.ATOM_GATE_WAIT_POLL_US
         for index, variables in enumerate(self._fv_ring):
             event = (
                 self._stage_h2d_done
                 if self._fv_slot_events is None
                 else self._fv_slot_events[index]
             )
-            owner, groups = self.build_h2d_slot(variables, event)
+            owner, groups = self.build_h2d_slot(variables, event, poll_us=poll_us)
             self._h2d_owners.append(owner)
             self._h2d_groups.append(groups)
         self.h2d_owner = self._h2d_owners[self._fv_idx]
@@ -2149,8 +2152,10 @@ class ModelRunner:
                     type(drafter).__name__,
                 )
 
-    def build_h2d_slot(self, variables, event, *, partial=False):
-        owner = PublicationOwner(self.device, event, registry=self.publication_registry)
+    def build_h2d_slot(self, variables, event, *, partial=False, poll_us=0):
+        owner = PublicationOwner(
+            self.device, event, registry=self.publication_registry, poll_us=poll_us
+        )
         members = {}
         for name, buffer in variables.items():
             if isinstance(buffer, CpuGpuBuffer) and buffer.publication_group:
@@ -4707,8 +4712,8 @@ class ModelRunner:
     def pp_collect_output(self) -> ScheduledBatchOutput:
         """The oldest deferred last-stage output, once its copy has landed."""
         req_ids, errors = self._pp_pending_out.pop(0)
-        ids = self.tokenID_processor.recv_async_output(
-            self.tokenID_processor.token_ids_cpu
+        ids = self.tokenID_processor.token_ids_cpu.receive(
+            poll_us=envs.ATOM_HOST_WAIT_POLL_US
         )
         bs = len(req_ids)
         return ScheduledBatchOutput(

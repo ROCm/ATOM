@@ -22,6 +22,7 @@ from atom.kv_transfer.offload.atom_lmcache_staging import (
     _ThreadTransferState,
     memory_object_as_uint8,
 )
+from atom.utils.host_wait import wait_transfer_stream
 
 # ---------------------------------------------------------------------------
 # StagedTransfer
@@ -224,7 +225,7 @@ class StagedTransfer:
                     with state.stream_ctx(state.pack_stream):
                         launch(dst_tensor)
                     if state.pack_stream is not None:
-                        state.pack_stream.synchronize()
+                        wait_transfer_stream(state.pack_stream)
                 except BaseException:
                     self._drain_device()
                     raise
@@ -297,7 +298,7 @@ class StagedTransfer:
                             src_tensor, segments, seg_bytes, [1], [0]
                         )
                     if state.pack_stream is not None:
-                        state.pack_stream.synchronize()
+                        wait_transfer_stream(state.pack_stream)
                 except BaseException:
                     self._drain_device()
                     raise
@@ -350,7 +351,7 @@ class StagedTransfer:
         the buffer is free and the caller may observe the bytes on return.
 
         Unlike `run_staged_pipeline`, this path does not hand a `free_event`
-        to a later consumer -- `producer.synchronize()` is the whole fence -- so
+        to a later consumer -- the host wait on `producer` is the whole fence -- so
         it deliberately leaves the shared buffer's `free_event`/
         `free_event_valid` untouched.
 
@@ -359,4 +360,4 @@ class StagedTransfer:
         synchronously, so there is nothing to drain."""
         if producer is None:
             return
-        producer.synchronize()
+        wait_transfer_stream(producer)

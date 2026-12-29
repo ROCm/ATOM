@@ -116,6 +116,7 @@ from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
+from atom.utils.host_wait import wait_transfer_event, wait_transfer_stream
 from atom.utils.network import get_ip
 from atom.utils.omp_threads import one_omp_thread
 from atom.utils.pci_topology import gpu_pci_bdf
@@ -3548,7 +3549,7 @@ class MooncakeConnector(KVConnectorBase):
                 )
                 # Synchronize in this send thread, never the scheduling thread.
                 # This also protects plain RDMA reads, not only index staging.
-                event.synchronize()
+                wait_transfer_event(event)
                 num_chunk_dst_blocks = (
                     src_block_end - src_block_offset + src_blocks_per_dst_block - 1
                 ) // src_blocks_per_dst_block
@@ -4293,7 +4294,7 @@ class MooncakeConnector(KVConnectorBase):
                     )
                     return False
         finally:
-            stream.synchronize()
+            wait_transfer_stream(stream)
         return True
 
     def _write_staging_slot(
@@ -4341,7 +4342,7 @@ class MooncakeConnector(KVConnectorBase):
                         )
                         used = max(used, end)
             finally:
-                stream.synchronize()
+                wait_transfer_stream(stream)
             if destination is None:
                 srcs, dsts, sizes = plan.direct_descriptors(
                     items, staging.data_ptr(), self._rdma_chunk_units
@@ -4402,7 +4403,7 @@ class MooncakeConnector(KVConnectorBase):
             finally:
                 # As in _write_staging_slot: the slot goes back to the pool below,
                 # so even a gather that raised must have finished writing it.
-                stream.synchronize()
+                wait_transfer_stream(stream)
             if staged_pages != len(dst_block_ids):
                 raise RuntimeError(
                     f"Index staging produced {staged_pages} pages for "
@@ -4834,7 +4835,7 @@ class MooncakeConnector(KVConnectorBase):
             # Synchronize on the gather kernel before NIC starts reading the
             # staging buffer. Without this, the RDMA can race the still-in-flight
             # gather kernel on TBO prefill (page fault under high concurrency).
-            torch.cuda.current_stream().synchronize()
+            wait_transfer_stream(torch.cuda.current_stream())
             slot_src.append(
                 self._staging_base_addr + producer_pool_idx * self._staging_slot_bytes
             )
