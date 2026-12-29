@@ -29,14 +29,19 @@ def _sender(version):
 
 def test_control_message_carries_the_version():
     message = _sender(7)._control({"w": {}}, is_last=True)
-    assert message == {"bucket_meta": {"w": {}}, "is_last": True, "version": 7}
+    assert message == {
+        "bucket_meta": {"w": {}},
+        "is_last": True,
+        "scope": "policy",
+        "version": 7,
+    }
 
 
 def test_control_message_omits_version_when_unset():
     # ATOM's hand-rolled receiver reads only bucket_meta/is_last; senders that
     # were given no version must keep producing exactly the old message.
     message = _sender(None)._control({}, is_last=False)
-    assert message == {"bucket_meta": {}, "is_last": False}
+    assert message == {"bucket_meta": {}, "is_last": False, "scope": "policy"}
 
 
 def test_matching_version_is_accepted():
