@@ -579,6 +579,52 @@ def test_a_later_stage_records_on_the_bank_it_will_receive():
     assert told == [(4, True), (4, False)]
 
 
+@pytest.mark.parametrize("first, blocks", [(True, 3), (False, 0)])
+def test_a_capture_pass_without_a_bank_or_a_relay(first, blocks):
+    """The first stage records on nothing received; a later one with a
+    token-major bank (no `pp_ipc_bank_blocks`) on the tensors as made; and a
+    server without an aux relay tells none."""
+    import torch
+
+    from atom.models.utils import IntermediateTensors
+
+    got = {}
+    made = IntermediateTensors(
+        {"hidden_states": torch.zeros(4, 8), "residual": torch.zeros(4, 8)}
+    )
+
+    class Model:
+        def __call__(self, ids, positions, **kw):
+            got.update(kw)
+
+        @staticmethod
+        def make_empty_intermediate_tensors(rows, dtype, device):
+            return made
+
+    if blocks:
+        Model.pp_ipc_bank_blocks = staticmethod(lambda: blocks)
+    runner = SimpleNamespace(
+        running_tokens_per_dp_rank=None,
+        config=SimpleNamespace(torch_dtype=torch.float32),
+        device="cpu",
+        h2d_owner=SimpleNamespace(check_sealed=lambda: None),
+        forward_vars={
+            "input_ids": SimpleNamespace(gpu=torch.zeros(16, dtype=torch.long))
+        },
+        model=Model(),
+        pp_aux_relay=None,
+    )
+    fn = _function(
+        "_run_capture_prefill",
+        set_forward_context=lambda **kw: None,
+        get_forward_context=lambda: SimpleNamespace(tr_graph=None),
+        get_pp_group=lambda: SimpleNamespace(is_first_rank=first),
+    )
+    fn(runner, None, SimpleNamespace(scheduled_tokens=4, positions=None), "record")
+    assert got == ({} if first else {"intermediate_tensors": made})
+    assert list(made.tensors) == ["hidden_states", "residual"]
+
+
 def test_the_prefill_graphs_switch_refuses_a_server_without_pipeline_stages():
     """Its K3.1 break and its reserve were measured on pipeline stages."""
     runner = SimpleNamespace(
