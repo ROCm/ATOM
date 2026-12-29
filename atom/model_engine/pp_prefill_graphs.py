@@ -3,8 +3,9 @@
 """ATOM_PP_PREFILL_GRAPHS: a pipeline stage under --enforce-eager records the
 prefill token graphs on the ``forward_vars`` slot the ring keeps for them
 (``ModelRunner._pp_graph_slot``) and replays them for a prefill-only pass that
-fits a bucket. ``ModelRunner`` asks ``replays`` when it picks a forward's slot
-and calls ``record`` once its KV cache is primed."""
+fits a bucket. ``ModelRunner`` asks ``replays_pp_prefill_graph`` when it picks a
+forward's slot and calls ``record_pp_prefill_graphs`` once its KV cache is
+primed."""
 
 import gc
 
@@ -14,7 +15,7 @@ from aiter.dist.parallel_state import get_pp_group, graph_capture
 from atom.utils.region_graph import TokenGraph, retain_eager_cache
 
 
-def replays(runner, batch) -> bool:
+def replays_pp_prefill_graph(runner, batch) -> bool:
     """Whether ``batch`` replays the prefill token graphs a pipeline stage
     recorded: a prefill-only pass a bucket holds, the same answer on every
     stage, as each records the same buckets."""
@@ -28,7 +29,7 @@ def replays(runner, batch) -> bool:
 
 
 @torch.inference_mode()
-def record(runner, cache_primed: bool) -> None:
+def record_pp_prefill_graphs(runner, cache_primed: bool) -> None:
     """Record the prefill token graphs (``runner._record_prefill_graphs``) on
     their forward_vars slot, as ``capture_cudagraph`` does with no decode
     buckets, the same buckets on every stage."""

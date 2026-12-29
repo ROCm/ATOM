@@ -68,7 +68,6 @@ from atom.kv_transfer.disaggregation import (
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
-from atom.model_engine import pp_prefill_graphs
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -93,6 +92,10 @@ from atom.model_engine.output_transfer import D2HQueue
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
+)
+from atom.model_engine.pp_prefill_graphs import (
+    record_pp_prefill_graphs,
+    replays_pp_prefill_graph,
 )
 from atom.model_engine.recapture import RunnerRecapture
 from atom.model_engine.run_labels import build_run_label
@@ -2234,12 +2237,12 @@ class ModelRunner:
         Dummy forwards use the same staging buffers as real forwards, so they
         participate in the ring too. No-op when the ring has a single slot.
         A ``batch`` that replays the prefill token graphs
-        (`pp_prefill_graphs.replays`) takes their slot instead; returns whether
+        (`replays_pp_prefill_graph`) takes their slot instead; returns whether
         it does.
         """
         if len(self._fv_ring) == 1:
             return False
-        replays = batch is not None and pp_prefill_graphs.replays(self, batch)
+        replays = batch is not None and replays_pp_prefill_graph(self, batch)
         if replays:
             self._fv_idx = self._pp_graph_slot
         else:
@@ -5884,11 +5887,11 @@ class ModelRunner:
         Rollout recapture repeats this pass: sleep may release both serving KV
         and its free allocator cache, so the earlier priming cannot be reused.
         A pipeline stage, eager, then records its prefill graphs
-        (ATOM_PP_PREFILL_GRAPHS, `pp_prefill_graphs.record`).
+        (ATOM_PP_PREFILL_GRAPHS, `record_pp_prefill_graphs`).
         """
         primed = warmup_mixed_cache(self)
         if self._pp_graph_slot is not None:
-            pp_prefill_graphs.record(self, primed)
+            record_pp_prefill_graphs(self, primed)
         return primed
 
     def _records_prefill_graphs(self) -> bool:

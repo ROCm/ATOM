@@ -315,7 +315,7 @@ def test_a_replaying_pass_stages_into_the_graph_slot_the_rest_in_turn():
     advance = _function(
         "_advance_forward_vars",
         ScheduledBatch=object,
-        pp_prefill_graphs=SimpleNamespace(replays=lambda runner, replays: replays),
+        replays_pp_prefill_graph=lambda runner, replays: replays,
     )
     assert [advance(runner, replays) for replays in steps] == list(steps)
     assert picked == [1, 3, 3, 2, 0, 3, 1, 2]
@@ -349,7 +349,7 @@ def test_forward_runs_a_step_as_the_slot_it_staged_in():
     ],
 )
 def test_a_stage_picks_the_graph_slot_on_the_steps_that_replay(tokens, mixed, dummy):
-    """`pp_prefill_graphs.replays` stages a forward in the graphs' slot exactly
+    """`replays_pp_prefill_graph` stages a forward in the graphs' slot exactly
     where `ForwardMode.decide`, given the graphs (`prepare_model` passes
     enforce_eager off then), replays a prefill bucket: a prefill-only pass that
     fits one. A mixed step or a dummy one stays in the eager slots."""
@@ -378,9 +378,9 @@ def test_a_stage_picks_the_graph_slot_on_the_steps_that_replay(tokens, mixed, du
         "captured_sizes",
         staticmethod(lambda phase=None: buckets if phase == "prefill" else ()),
     ):
-        replays = _function("replays", path=PP_GRAPHS, TokenGraph=TokenGraph)(
-            SimpleNamespace(_pp_graph_slot=7), batch
-        )
+        replays = _function(
+            "replays_pp_prefill_graph", path=PP_GRAPHS, TokenGraph=TokenGraph
+        )(SimpleNamespace(_pp_graph_slot=7), batch)
         mode = ForwardMode.decide(
             batch=batch,
             dp_size=1,
@@ -417,7 +417,7 @@ def test_the_graph_slot_is_gated_on_its_uploads_alone():
 def _recording_stage(
     sizes_here, sizes_everywhere, *, ipc=True, declared=(256,), weight_sync=False
 ):
-    """`pp_prefill_graphs.record` on a stage whose recording records nothing,
+    """`record_pp_prefill_graphs` on a stage whose recording records nothing,
     the buckets ``sizes_here`` here and ``sizes_everywhere`` on the stages."""
     import contextlib
 
@@ -442,7 +442,7 @@ def _recording_stage(
         out[:] = [sizes, *sizes_everywhere]
 
     fn = _function(
-        "record",
+        "record_pp_prefill_graphs",
         path=PP_GRAPHS,
         gc=SimpleNamespace(
             collect=lambda: None, disable=lambda: None, enable=lambda: None
