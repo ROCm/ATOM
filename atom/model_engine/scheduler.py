@@ -1112,6 +1112,24 @@ class Scheduler:
         self.short_lane_reserved_tokens = 0
         self.short_lane_unused_tokens = 0
         self._short_lane_reported = (0, 0)
+        # ATOM_PREFILL_TAIL_FIRST: Phase 1 serves the running prefills with at
+        # most this many prompt tokens left first (`_continue_partial_prefills`).
+        self._tail_first = max(envs.ATOM_PREFILL_TAIL_FIRST, 0)
+        if self._tail_first:
+            logger.info(
+                "Prefill tail first: running prefills with <= %d tokens left "
+                "take their chunk first",
+                self._tail_first,
+            )
+        # ATOM_PREFILL_FOLLOW: see `_follows_running_prefill`.
+        self._follow_tokens = max(envs.ATOM_PREFILL_FOLLOW, 0)
+        self._follow_held: set[int] = set()
+        if self._follow_tokens:
+            logger.info(
+                "Prefill follow: a request waits for a running prefill of a "
+                "prompt its own starts with (>= %d tokens to gain)",
+                self._follow_tokens,
+            )
 
         # Speculative decoding. A P/D producer is excluded for the same reason
         # `PrefillScheduler` is: it prefills, samples T0 and hands the request
@@ -1944,8 +1962,30 @@ class Scheduler:
         """Phase 1: give each running prefill that has no chunk in this pass
         its next one, in `running` order, while `budget` (what prefill may
         batch this pass) has room. Stops at the first that gets none. Returns
-        the pass's `(num_seqs_prefill, num_batched_tokens)` with them added."""
-        for seq in self.running:
+        the pass's `(num_seqs_prefill, num_batched_tokens)` with them added.
+
+        ATOM_PREFILL_TAIL_FIRST: those with at most that many prompt tokens
+        left go first, fewest left first, and one of them that gets no chunk
+        is passed over instead of ending the walk. Otherwise the last few
+        dozen tokens of a short prompt wait for every pass that a long prefill
+        ahead of it in `running` fills by itself."""
+        order: Iterable[Sequence] = self.running
+        tails = 0
+        if self._tail_first > 0:
+            short = sorted(
+                (
+                    seq
+                    for seq in self.running
+                    if seq.is_partial_prefill
+                    and seq.num_tokens - seq.num_cached_tokens <= self._tail_first
+                ),
+                key=lambda seq: seq.num_tokens - seq.num_cached_tokens,
+            )
+            if short:
+                ahead = {seq.id for seq in short}
+                order = short + [seq for seq in self.running if seq.id not in ahead]
+                tails = len(short)
+        for pos, seq in enumerate(order):
             if num_seqs_prefill >= self.max_num_seqs:
                 break
             if not seq.is_partial_prefill:
@@ -1968,6 +2008,8 @@ class Scheduler:
                 self._resume_prefill(seq, start, hit=False)
                 chunk = self._finalize_prefill_chunk(seq, start, chunk)
             if chunk <= 0:
+                if pos < tails:
+                    continue
                 break
             self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
             num_batched_tokens += chunk
@@ -1976,6 +2018,60 @@ class Scheduler:
             scheduled_seqs[seq.id] = seq
             num_scheduled_tokens.append(chunk)
         return num_seqs_prefill, num_batched_tokens
+
+    def _follows_running_prefill(
+        self, seq: Sequence, scheduled_seqs: dict[int, Sequence]
+    ) -> bool:
+        """ATOM_PREFILL_FOLLOW: whether a request now prefilling (a partial
+        prefill, or one admitted earlier in this pass) has a prompt that
+        `seq`'s prompt starts with, reaching at least that many tokens past
+        `seq`'s own hit.
+
+        Such a request leaves a checkpoint at its prompt end, which `seq` can
+        resume from; no other position of its forward is sure to carry one, so
+        a prompt that only shares a shorter prefix with it is not held. The
+        hold ends with that prefill: finished, preempted or aborted, the
+        request is no longer found here. Read from the prompt hash chains, so
+        a request whose chain is not whole (hashed lazily here) holds nothing
+        and is held by nothing."""
+        bm = self.block_manager
+        if seq.block_table or not bm.enable_prefix_caching:
+            return False
+        hbs = bm.hash_block_size
+        hit = bm.can_allocate_memoized(seq)
+        if hit < 0 or (seq.num_prompt_tokens // hbs - hit) * hbs < self._follow_tokens:
+            return False
+        mine = bm._prompt_hashes(seq)
+        for other in self.running:
+            if other is seq or not (
+                other.is_partial_prefill or other.id in scheduled_seqs
+            ):
+                continue
+            if other.num_cached_tokens >= other.num_prompt_tokens:
+                continue
+            theirs = bm._prompt_hashes(other)
+            last = len(theirs) - 1
+            if (
+                last < hit
+                or last >= len(mine)
+                or len(theirs) != other.num_prompt_tokens // hbs
+                or (last + 1 - hit) * hbs < self._follow_tokens
+                or mine[last] != theirs[last]
+            ):
+                continue
+            if seq.id not in self._follow_held:
+                self._follow_held.add(seq.id)
+                logger.info(
+                    "Request %s (%d prompt tokens, %d cached) waits for request "
+                    "%s to finish prefilling the %d-token prompt it starts with",
+                    seq.id,
+                    seq.num_prompt_tokens,
+                    hit * hbs,
+                    other.id,
+                    other.num_prompt_tokens,
+                )
+            return True
+        return False
 
     def _short_lane_reserve(self, prefill_budget: int) -> int:
         """ATOM_PREFILL_SHORT_LANE: how many tokens of this pass's
@@ -3513,6 +3609,18 @@ class Scheduler:
                 seq
             ) and not self._land_copy_in_pass(seq):
                 prefix_waiters.append(seq)
+                _note_if_waiting(set_aside_reasons, seq, "inflight_prefix_wait")
+                continue
+
+            # ATOM_PREFILL_FOLLOW: a running prefill is computing the prompt
+            # this one starts with. Admitted now it would compute those tokens
+            # beside it; held (keeping its place, bounding nothing), it
+            # resumes at that prompt's end.
+            if self._follow_tokens > 0 and self._follows_running_prefill(
+                seq, scheduled_seqs
+            ):
+                prefix_waiters.append(seq)
+                early_waiting += 1
                 _note_if_waiting(set_aside_reasons, seq, "inflight_prefix_wait")
                 continue
 

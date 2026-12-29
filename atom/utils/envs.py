@@ -2470,6 +2470,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_SHORT_LANE": lambda: _finite_float_env(
         "ATOM_PREFILL_SHORT_LANE", 0.0, allow_zero=True
     ),
+    # Running prefills with at most this many prompt tokens left take their next
+    # chunk before the others, fewest left first. 0: `running` order. The last
+    # chunk of a prompt is a few dozen tokens; in `running` order it waits behind
+    # every pass a prefill of several hundred thousand tokens fills, and the
+    # request keeps its running slot meanwhile.
+    "ATOM_PREFILL_TAIL_FIRST": lambda: int(os.getenv("ATOM_PREFILL_TAIL_FIRST", "0")),
+    # A waiting request whose prompt starts with the whole prompt of a request
+    # now prefilling is held until that prefill ends, when it would otherwise
+    # compute at least this many tokens of that prompt itself. 0: off. Admitted
+    # beside it, it computes the same tokens a second time; held, it resumes at
+    # the checkpoint the other leaves at its prompt end.
+    "ATOM_PREFILL_FOLLOW": lambda: int(os.getenv("ATOM_PREFILL_FOLLOW", "0")),
     # Opt-in. Bound on the requests an engine admits with an offload tier load
     # not yet terminal (`Scheduler._parked_load_limit`): "auto" derives it on a
     # P/D producer from the tier's load lanes (2 x load threads x PP stages);
