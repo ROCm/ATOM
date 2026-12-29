@@ -10,7 +10,6 @@ request ids start over with the restart, so theirs belong to other requests now.
 The real schedulers and connectors, on the AITER stand-ins.
 """
 
-import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
@@ -31,20 +30,13 @@ with stubbed_aiter():
 P_HOST, P_PORT = "10.0.0.1", 6301
 
 
-@pytest.fixture
-def clock(monkeypatch):
-    """The connector's wall clock, moved by hand (`clock.now`)."""
-    now = SimpleNamespace(now=1000)
-    module = SimpleNamespace(monotonic=time.monotonic, time=lambda: now.now)
-    monkeypatch.setattr(mc, "time", module)
-    return now
-
-
-def engine_scheduler(role, pp=1):
+def engine_scheduler(role, pp=1, server_id=""):
     config = MockConfig(
         tensor_parallel_size=1,
         pipeline_parallel_size=pp,
-        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, data_parallel_rank=0, server_instance_id=server_id
+        ),
         num_kvcache_blocks=100,
     )
     # Built by hand below: the factory would import the connector anew.
@@ -55,13 +47,14 @@ def engine_scheduler(role, pp=1):
     return sched
 
 
-def worker(*, producer, pp=(0, 1)):
+def worker(*, producer, pp=(0, 1), server_id=""):
     """A rank as `__init__` leaves it, less its engine, GPU and threads. What it
     sends is on ``sent``, the source blocks of each transfer on ``written``."""
     conn = object.__new__(mc.MooncakeConnector)
     conn.is_producer = producer
     conn._init_transfer_state()
     conn.pp_rank, conn.pp_size = pp
+    conn._server_id = server_id
     conn.tp_rank = conn.dp_rank = conn.dcp_rank = 0
     conn.tp_size = conn.dcp_size = conn.dcp_interleave_size = 1
     conn.local_ip, conn.rpc_port, conn.ib_device = "10.0.0.2", 42000, None
@@ -79,10 +72,13 @@ def worker(*, producer, pp=(0, 1)):
     return conn
 
 
-def started(pp):
-    """A prefill that starts now: its workers, then its scheduler."""
-    ranks = [worker(producer=True, pp=(stage, pp)) for stage in range(pp)]
-    return engine_scheduler("kv_producer", pp), ranks
+def started(server_id, pp=1):
+    """A prefill server: its scheduler and its workers."""
+    ranks = [
+        worker(producer=True, pp=(stage, pp), server_id=server_id)
+        for stage in range(pp)
+    ]
+    return engine_scheduler("kv_producer", pp, server_id), ranks
 
 
 def prefilled(sched, ranks, prompt, req_id=None):
@@ -167,10 +163,9 @@ def poll(sched, ranks):
 
 
 @pytest.mark.parametrize("pp", [1, 2])
-def test_an_old_request_gets_nobodys_kv_after_a_restart(clock, pp):
-    old = prefilled(*started(pp), [1, 2, 3, 4])
-    clock.now += 1
-    prefill, ranks = started(pp)
+def test_an_old_request_gets_nobodys_kv_after_a_restart(pp):
+    old = prefilled(*started("5f0c", pp), [1, 2, 3, 4])
+    prefill, ranks = started("a91e", pp)
     prefilled(prefill, ranks, [5, 6, 7, 8], req_id=old.id + 1)
     new = prefilled(prefill, ranks, [9, 10, 11, 12], req_id=old.id)
 
@@ -189,8 +184,8 @@ def test_an_old_request_gets_nobodys_kv_after_a_restart(clock, pp):
     assert new.id not in prefill.deferred_free_blocks
 
 
-def test_a_clock_set_back_does_not_refuse_the_prefills_own_requests(clock):
-    prefill, ranks = started(1)
-    clock.now -= 500
+def test_a_prefill_without_a_server_id_serves_its_own_requests():
+    """`server_instance_id` is empty where no `CoreManager` started the engine."""
+    prefill, ranks = started("")
     seq = prefilled(prefill, ranks, [1, 2, 3, 4])
     assert receive(seq, ranks).done_recving and ranks[0].written

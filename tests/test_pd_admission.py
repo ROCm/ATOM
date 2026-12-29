@@ -53,6 +53,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
             parallel_config=SimpleNamespace(
                 data_parallel_size=1,
                 data_parallel_rank=0,
+                server_instance_id="",
             ),
             enable_prefix_caching=prefix,
             kv_transfer_config={

@@ -325,7 +325,9 @@ def test_a_pd_producer_schedule_carries_the_anchor_copy_in_its_own_batch(
         ),
         kv_transfer_config=PRODUCER,
         tensor_parallel_size=1,
-        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
+        ),
     )
     connector = mooncake_connector.MooncakeConnectorScheduler(config)
     with mock.patch("atom.utils.forward_context.get_kvconnector", lambda *a: connector):

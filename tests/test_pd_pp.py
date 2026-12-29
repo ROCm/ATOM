@@ -179,7 +179,7 @@ def test_producer_advertises_remote_pp_size():
     sched.host_ip = "10.0.0.1"
     sched.handshake_port = 40000
     sched.base_handshake_port = 6301
-    sched._started_at = 0
+    sched._server_id = "abc123"
     sched.is_producer = True
 
     seq = SimpleNamespace(
@@ -228,7 +228,7 @@ def test_producer_publishes_only_the_prompt_blocks(
     sched.host_ip = "10.0.0.1"
     sched.handshake_port = 40000
     sched.base_handshake_port = 6301
-    sched._started_at = 0
+    sched._server_id = "abc123"
     sched.is_producer = True
     sched._awaiting_send = set()
     sched._reqs_need_save = {}
@@ -270,7 +270,7 @@ def test_finished_block_ids_are_lists_of_their_own(is_producer):
     sched.host_ip = "10.0.0.1"
     sched.handshake_port = 40000
     sched.base_handshake_port = 6301
-    sched._started_at = 0
+    sched._server_id = "abc123"
     sched.is_producer = is_producer
     sched._awaiting_send = set()
     sched._reqs_need_save = {}
@@ -537,7 +537,9 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
     monkeypatch.setattr(mc.zmq, "Context", MagicMock())
     monkeypatch.setattr(mc, "ThreadPoolExecutor", MagicMock())
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(pipeline_parallel_rank=0),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_rank=0, server_instance_id=""
+        ),
         pipeline_parallel_size=1,
         hf_config=SimpleNamespace(num_hidden_layers=2),
         kv_cache_block_size=16,
@@ -645,7 +647,9 @@ def _one_row_staging_consumer(monkeypatch, send):
     monkeypatch.setattr(mc.zmq, "Context", MagicMock())
     conn = mc.MooncakeConnector(
         SimpleNamespace(
-            parallel_config=SimpleNamespace(pipeline_parallel_rank=0),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_rank=0, server_instance_id=""
+            ),
             pipeline_parallel_size=1,
             hf_config=SimpleNamespace(num_hidden_layers=2),
             kv_cache_block_size=16,

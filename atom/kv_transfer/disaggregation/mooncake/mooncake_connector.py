@@ -527,8 +527,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._chunked_ready: set[ReqId] = set()
         self._pending_chunked_admissions: dict[ReqId, TransferId] = {}
         self.host_ip = get_ip()
-        # After our workers' (`MooncakeConnector._started_at`).
-        self._started_at = int(time.time())
+        self._server_id = config.parallel_config.server_instance_id
 
         # Pending requests: req_id -> (Sequence, block ids, state slot).
         # Recv and chunked save entries hold the full block table; build_connector_meta
@@ -956,12 +955,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
     def _answered_transfer_id(self, transfer_id: TransferId) -> str:
         """The id a non-chunked answer names its source by: ``transfer_id`` and
-        when it was answered (seconds, `time.time()`), which tells it from the
-        same id of the prefill that runs here after a restart
-        (`MooncakeConnector._own_transfer_id`). Decode sends it back unchanged.
-        Never before our start, or our workers would refuse it, should the clock
-        be set back."""
-        return f"{transfer_id}@{max(self._started_at, int(time.time()))}"
+        this server's random id, which tells it from the same id of the prefill
+        that runs here after a restart (`MooncakeConnector._own_transfer_id`).
+        Decode sends it back unchanged."""
+        return f"{transfer_id}@{self._server_id}"
 
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
@@ -1403,6 +1400,7 @@ class MooncakeConnector(KVConnectorBase):
         self.dp_size = get_dp_group().world_size
         self.pp_rank = config.parallel_config.pipeline_parallel_rank
         self.pp_size = config.pipeline_parallel_size
+        self._server_id = config.parallel_config.server_instance_id
         self.num_hidden_layers = config.hf_config.num_hidden_layers
         self.block_size = config.kv_cache_block_size
         # The consumer ships its DCP topology in the write_request; the
@@ -1634,8 +1632,6 @@ class MooncakeConnector(KVConnectorBase):
         self._admission_results: set[ConnectorCompletion] = set()
         self._transfer_refcount: dict[ReqId, int] = {}
         self._transfer_refcount_lock = threading.Lock()
-        # Producer: a source answered before this was the prefill's before us.
-        self._started_at = int(time.time())
 
         # --- Consumer: pending receive tracking ---
         self._pending_recv: set[ReqId] = set()
@@ -3170,13 +3166,14 @@ class MooncakeConnector(KVConnectorBase):
         (`MooncakeConnectorScheduler._answered_transfer_id`); None if this prefill
         did not give it. Request ids start over with the prefill, and a decode can
         outlive it: the id alone would name another request's KV."""
-        transfer_id, _, answered_at = str(answered_id).rpartition("@")
-        if transfer_id and int(answered_at) >= self._started_at:
+        transfer_id, _, server_id = str(answered_id).rpartition("@")
+        if server_id == self._server_id:
             return int(transfer_id) if transfer_id.isdecimal() else transfer_id
         logger.error(
-            "[PRODUCER] transfer_id=%s was answered before this prefill started; "
-            "its KV is gone",
+            "[PRODUCER] transfer_id=%s was not answered by this prefill (%s) but "
+            "by one before it; its KV is gone",
             answered_id,
+            self._server_id,
         )
         return None
 

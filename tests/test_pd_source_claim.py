@@ -61,7 +61,7 @@ def _mooncake(is_producer=True):
     return _build(
         MooncakeConnectorScheduler,
         is_producer,
-        _started_at=0,
+        _server_id="abc123",
         block_size=16,
         dcp_size=1,
         hash_block_size=16,

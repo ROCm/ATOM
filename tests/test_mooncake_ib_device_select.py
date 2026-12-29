@@ -104,7 +104,9 @@ def connector(monkeypatch, role):
     monkeypatch.setattr(mc, "ThreadPoolExecutor", MagicMock())
     conn = mc.MooncakeConnector(
         SimpleNamespace(
-            parallel_config=SimpleNamespace(pipeline_parallel_rank=0),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_rank=0, server_instance_id=""
+            ),
             pipeline_parallel_size=1,
             hf_config=SimpleNamespace(num_hidden_layers=2),
             kv_cache_block_size=16,
