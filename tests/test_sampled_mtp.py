@@ -52,8 +52,7 @@ def filtered(logits, temps, top_k, top_p):
 
 
 def sample_position(logits, prev_ids, w1, w2, out, sampling, position, noise_offset):
-    """`dspark_markov_sample.sample_position` in torch, by its contract, on a
-    dense [rows, V] q store."""
+    """`dspark_markov_sample.sample_position` in torch, on a dense [rows, V] q."""
     n = len(out)
     assert logits.shape == (n, V) and w1.shape == w2.shape and w1.shape[0] == V
     assert prev_ids.dtype == torch.int32 and prev_ids.shape == out.shape
