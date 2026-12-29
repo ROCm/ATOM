@@ -15,6 +15,7 @@ import torch
 import triton
 import triton.language as tl
 from aiter.dist.parallel_state import get_tp_group
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.prefix_hash import hash_block_size_for
@@ -233,6 +234,7 @@ def _gdn_spec_decode_tail_kernel(
     masks,
     query_start_loc,
     cu_seqlens_q,
+    accepted,
     num_accepted,
     write_pos,
     slot_idx,
@@ -245,9 +247,9 @@ def _gdn_spec_decode_tail_kernel(
 ):
     """A spec decode's GDN tail over ``N_ROWS`` request rows, ``n`` of them
     live: ``masks`` True / False, ``query_start_loc`` the live prefix of
-    ``cu_seqlens_q`` and then its last entry, ``num_accepted`` 1 past the live
-    rows, and under ``REPLAY`` the record cursor advance of
-    `_replayssm_commit_kernel`."""
+    ``cu_seqlens_q`` and then its last entry, ``num_accepted`` the live rows'
+    ``accepted`` (which may be its own) and then 1, and under ``REPLAY`` the
+    record cursor advance of `_replayssm_commit_kernel`."""
     i = tl.arange(0, BLOCK)
     rows = i < N_ROWS
     live = i < n
@@ -258,14 +260,68 @@ def _gdn_spec_decode_tail_kernel(
         loc.to(query_start_loc.dtype.element_ty),
         mask=i <= N_ROWS,
     )
-    tl.store(num_accepted + i, tl.full([BLOCK], 1, tl.int32), mask=rows & ~live)
+    counts = tl.load(accepted + i, mask=live, other=1)
+    tl.store(num_accepted + i, counts, mask=rows)
     if REPLAY:
         slot = tl.load(slot_idx + i, mask=live, other=-1).to(tl.int64)
         ok = live & (slot >= 0)
         h = tl.load(write_pos + slot, mask=ok, other=0)
         base = tl.where(h + 2 * T_MAX > CAP, 0, h)
-        advanced = base + tl.load(num_accepted + i, mask=ok, other=0)
+        advanced = base + counts
         tl.store(write_pos + slot, tl.where(h < 0, 0, advanced), mask=ok)
+
+
+@triton.jit(do_not_specialize=["n", "T_MAX", "CAP"])
+def _decode_tail_kernel(
+    masks,
+    query_start_loc,
+    cu_seqlens_q,
+    accepted,
+    num_accepted,
+    write_pos,
+    slot_idx,
+    n,
+    T_MAX,
+    CAP,
+    block_tables,
+    batch_ids,
+    token_tables,
+    COLS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+    N_ROWS: tl.constexpr,
+    REPLAY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Program 0: `_gdn_spec_decode_tail_kernel`. Program ``1 + t``: query token
+    ``t``'s row of ``token_tables``, its request's of ``block_tables`` (a
+    padding token's, ``-1``, the first request's), as
+    `_build_token_block_tables` gathers it."""
+    t = tl.program_id(0) - 1
+    if t < 0:
+        _gdn_spec_decode_tail_kernel(
+            masks,
+            query_start_loc,
+            cu_seqlens_q,
+            accepted,
+            num_accepted,
+            write_pos,
+            slot_idx,
+            n,
+            T_MAX,
+            CAP,
+            N_ROWS=N_ROWS,
+            REPLAY=REPLAY,
+            BLOCK=BLOCK,
+        )
+    else:
+        request = tl.maximum(tl.load(batch_ids + t), 0)
+        c = tl.arange(0, BLOCK_COLS)
+        row = tl.load(block_tables + request * COLS + c, mask=c < COLS, other=0)
+        tl.store(token_tables + t * COLS + c, row, mask=c < COLS)
+
+
+# A launch whose key Triton compiled before skips its per-call dispatch.
+_decode_tail_launch = fast_launch(_decode_tail_kernel, by_specialization=True)
 
 
 class GDNStateMixin(PoolRowsMixin):
@@ -274,6 +330,7 @@ class GDNStateMixin(PoolRowsMixin):
     # (``ATOM_K31_TAIL``, `prepare_gdn_metadata`).
     _spec_layout = None
     _spec_layout_kept = False
+    _tail_one = False  # ``ATOM_DECODE_TAIL_ONE_LAUNCH``, `_takes_tail_one`
 
     def __init__(self, model_runner, **kwargs):
         super().__init__(model_runner=model_runner, **kwargs)
@@ -343,7 +400,10 @@ class GDNStateMixin(PoolRowsMixin):
         self.replayssm_max_query_len = self.num_spec + 1
         self.replayssm_route = envs.ATOM_REPLAYSSM_ROUTE
         self.replayssm_cache_len = 0
-        self._fused_spec_tail = self.use_spec_decode and envs.ATOM_GDN_FUSED_SPEC_TAIL
+        self._fused_spec_tail = self.use_spec_decode and (
+            envs.ATOM_GDN_FUSED_SPEC_TAIL or envs.ATOM_DECODE_TAIL_ONE_LAUNCH
+        )
+        self._tail_one = self.use_spec_decode and envs.ATOM_DECODE_TAIL_ONE_LAUNCH
         if self.replayssm:
             requested_cache_len = envs.ATOM_REPLAYSSM_CACHE_LEN
             min_cache_len = 2 * self.replayssm_max_query_len
@@ -442,6 +502,11 @@ class GDNStateMixin(PoolRowsMixin):
             "spec_state_indices": CpuGpuBuffer(max_bs, num_spec + 1, **kwargs),
             "non_spec_state_indices": CpuGpuBuffer(max_bs, **kwargs),
             "non_spec_state_indices_in": CpuGpuBuffer(max_bs, **kwargs),
+            **(
+                {"staged_accepted_tokens": CpuGpuBuffer(max_bs, **kwargs)}
+                if envs.ATOM_DECODE_TAIL_ONE_LAUNCH
+                else {}
+            ),
         }
 
     def h2d_group_members(self) -> dict[str, tuple[str, ...]]:
@@ -457,6 +522,8 @@ class GDNStateMixin(PoolRowsMixin):
             "non_spec_state_indices",
             "non_spec_state_indices_in",
         )
+        if "staged_accepted_tokens" in self.model_runner.forward_vars:
+            members["decode_metadata"] += ("staged_accepted_tokens",)
         return members
 
     @property
@@ -573,6 +640,15 @@ class GDNStateMixin(PoolRowsMixin):
             self.non_spec_state_indices_in_tensor,
             running_bs if not spec or self._has_state_fork else None,
         )
+        if self._tail_one:
+            # Goes up with the rest, not in a copy of its own
+            # (`prepare_num_accepted_tokens`): the tail's launch puts it where the
+            # graphs read it.
+            staged = self.model_runner.forward_vars["staged_accepted_tokens"]
+            taken = self._takes_tail_one(batch)
+            if taken:
+                staged.np[:running_bs] = self._accepted_tokens(running_bs)
+            group.set_count(staged, running_bs if taken else None)
 
     def _check_state_indices_writable(self):
         groups = getattr(self.model_runner, "h2d_groups", None)
@@ -1640,6 +1716,28 @@ class GDNStateMixin(PoolRowsMixin):
         so a state fork may land on a verify step (pp>1). Opt in per backend."""
         return False
 
+    def _takes_tail_one(self, batch: ScheduledBatch) -> bool:
+        """Whether the step's tail runs in one launch with its token tables
+        (``ATOM_DECODE_TAIL_ONE_LAUNCH``): a decode alone, without a state fork,
+        whose indexer reads such tables."""
+        return (
+            self._tail_one
+            and not batch.is_dummy_run
+            and batch.total_seqs_num == batch.total_seqs_num_decode
+            and not self._has_state_fork
+            and batch.num_spec_step > 0
+            and getattr(self, "indexes_by_token_table", False)
+        )
+
+    def _accepted_tokens(self, rows: int) -> np.ndarray:
+        """``rows`` requests' `num_bonus + 1`, 1 past the ones that have it."""
+        num_bonus = self.model_runner.tokenID_processor.num_bonus
+        host = np.ones(rows, dtype=np.int32)
+        if num_bonus is not None:
+            counts = np.asarray(num_bonus, dtype=np.int32)[:rows]
+            host[: len(counts)] = counts + 1
+        return host
+
     def prepare_num_accepted_tokens(self, batch: ScheduledBatch):
         """Publish `num_bonus + 1` per request, 1 everywhere else, in one copy.
 
@@ -1724,7 +1822,8 @@ class GDNStateMixin(PoolRowsMixin):
             num_spec_decodes = 0
             num_spec_decode_tokens = 0
         else:
-            self.prepare_num_accepted_tokens(batch)
+            if not (fused_spec_tail and self._takes_tail_one(batch)):
+                self.prepare_num_accepted_tokens(batch)
             # The published query prefix (including graph padding) ends at
             # the scheduled token count. Use its CPU value so ragged decode
             # does not synchronize the device just to size an index view.
@@ -1933,7 +2032,9 @@ class GDNStateMixin(PoolRowsMixin):
 
         # The state slots past `num_decodes` are PAD already: published from
         # the host with the attention metadata (`stage_decode`).
-        if fused_spec_tail:
+        if fused_spec_tail and self._takes_tail_one(batch):
+            self._spec_decode_tail(gdn_metadata, num_decodes, attn_metadata)
+        elif fused_spec_tail:
             self._spec_decode_tail(gdn_metadata, num_decodes)
         elif self.use_spec_decode:
             if not self._spec_layout_kept:
@@ -1970,27 +2071,50 @@ class GDNStateMixin(PoolRowsMixin):
 
         attn_metadata.gdn_metadata = gdn_metadata
 
-    def _spec_decode_tail(self, gdn_metadata, num_decodes: int) -> None:
+    def _spec_decode_tail(
+        self, gdn_metadata, num_decodes: int, attn_metadata=None
+    ) -> None:
         """The spec branch above and the masks and cursor advance
         `prepare_gdn_metadata` left to it, in one launch
-        (ATOM_GDN_FUSED_SPEC_TAIL)."""
+        (ATOM_GDN_FUSED_SPEC_TAIL). With ``attn_metadata``
+        (ATOM_DECODE_TAIL_ONE_LAUNCH) its token block tables too, and the
+        accepted counts from where the step's upload left them."""
         replay = self.replayssm
         slot_idx = self.non_spec_state_indices_tensor.gpu
-        _gdn_spec_decode_tail_kernel[(1,)](
+        accepted = self.num_accepted_tokens
+        if attn_metadata is not None:
+            accepted = self.model_runner.forward_vars["staged_accepted_tokens"].gpu
+        args = (
             self.spec_sequence_masks,
             self.spec_query_start_loc,
             gdn_metadata.spec_query_start_loc,
+            accepted,
             self.num_accepted_tokens,
             self.model_runner.replayssm_write_pos if replay else slot_idx,
             slot_idx,
             num_decodes,
             self.replayssm_max_query_len,
             self.replayssm_cache_len,
-            N_ROWS=self.max_bs,
-            REPLAY=replay,
-            BLOCK=triton.next_power_of_2(self.max_bs + 1),
-            num_warps=1,
         )
+        shape = {
+            "N_ROWS": self.max_bs,
+            "REPLAY": replay,
+            "BLOCK": triton.next_power_of_2(self.max_bs + 1),
+        }
+        if attn_metadata is None:
+            _gdn_spec_decode_tail_kernel[(1,)](*args, **shape, num_warps=1)
+        else:
+            rows = attn_metadata.token_block_tables
+            _decode_tail_launch[(1 + rows.shape[0],)](
+                *args,
+                attn_metadata.block_tables,
+                self.model_runner.forward_vars["batch_id_per_q_token"].gpu,
+                rows,
+                COLS=rows.shape[1],
+                BLOCK_COLS=triton.next_power_of_2(rows.shape[1]),
+                **shape,
+                num_warps=1,
+            )
         gdn_metadata.spec_query_start_loc = self.spec_query_start_loc[: num_decodes + 1]
         gdn_metadata.num_accepted_tokens = self.num_accepted_tokens[:num_decodes]
 

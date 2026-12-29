@@ -29,8 +29,9 @@ MEASURED_MAX_ROWS = {(4, 50016, 6144, 8): 32}
 def measured_max_rows(tp: int, vocab: int, hidden: int, rq: int) -> int | None:
     """The widest verify step the launch takes on a TP-``tp`` shard of
     [``vocab``, ``hidden``] with ``rq`` rows a request, None (no cap) where
-    no crossover was measured."""
-    return MEASURED_MAX_ROWS.get((tp, vocab, hidden, rq))
+    no crossover was measured; ``ATOM_MONO_LM_HEAD_MAX_ROWS`` in its place."""
+    asked = envs.ATOM_MONO_LM_HEAD_MAX_ROWS
+    return MEASURED_MAX_ROWS.get((tp, vocab, hidden, rq)) if asked is None else asked
 
 
 def deployment_refusal(tp: int) -> str | None:

@@ -4590,6 +4590,8 @@ class ModelRunner:
                 and get_tp_group().world_size == get_pcp_world_size() == 1
             ):
                 next_token_ids = self.rejection_sampler.next_ids_of(sampled_tokens)
+            if verified is not None and verified.next_ids is not None:
+                next_token_ids = verified.next_ids[:bs]
             if next_token_ids is None:
                 next_token_ids = torch.gather(
                     sampled_tokens.view(bs, batch.num_spec_step + 1),

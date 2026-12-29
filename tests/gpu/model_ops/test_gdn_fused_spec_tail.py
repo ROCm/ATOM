@@ -9,6 +9,9 @@ ReplaySSM record cursors -- must match bit for bit. Here on the GPU (the
 compiled kernel); tests/compile_only/model_ops/test_gdn_fused_spec_tail.py
 loads this file in a child process and runs `check_fused_tail` under Triton's
 interpreter. Which steps take the tail: tests/test_gdn_fused_spec_tail_gate.py.
+
+ATOM_DECODE_TAIL_ONE_LAUNCH (`check_tail_one`): the same buffers and the token
+block tables from one launch, the accepted counts from the step's upload.
 """
 
 from types import SimpleNamespace
@@ -86,7 +89,22 @@ def _steps():
         yield n, slots, num_bonus if n else None, cursors, cu
 
 
-def _run(builder, n, slots, num_bonus, cursors, cu):
+COLS = 40
+
+
+def _tail_one(builder):
+    """``builder`` with ``ATOM_DECODE_TAIL_ONE_LAUNCH``."""
+    builder._tail_one = builder.indexes_by_token_table = True
+    builder.model_runner.forward_vars.update(
+        staged_accepted_tokens=SimpleNamespace(
+            gpu=torch.full((MAX_BS,), -9, dtype=torch.int32, device=builder.device)
+        ),
+        batch_id_per_q_token=SimpleNamespace(gpu=None),
+    )
+    return builder
+
+
+def _run(builder, n, slots, num_bonus, cursors, cu, tables=None):
     runner = builder.model_runner
     runner.tokenID_processor.num_bonus = num_bonus
     runner.replayssm_write_pos.copy_(torch.from_numpy(cursors))
@@ -100,10 +118,20 @@ def _run(builder, n, slots, num_bonus, cursors, cu):
         total_tokens_num=n * width,
         total_tokens_num_decode=n * width,
         total_tokens_num_prefill=0,
+        is_dummy_run=False,
+        num_spec_step=NUM_SPEC,
     )
     attn_metadata = SimpleNamespace(
         cu_seqlens_q=torch.from_numpy(cu).to(builder.device), num_cached_tokens=None
     )
+    if tables is not None:
+        attn_metadata.block_tables, batch_ids, rows = tables
+        attn_metadata.token_block_tables = rows
+        runner.forward_vars["batch_id_per_q_token"].gpu = batch_ids
+        # what `_stage_decode_state_indices` stages and the step's upload brings
+        runner.forward_vars["staged_accepted_tokens"].gpu.copy_(
+            torch.from_numpy(builder._accepted_tokens(MAX_BS))
+        )
     builder._attach_gdn_decode_metadata(
         batch, attn_metadata, prepare_block_tables=False
     )
@@ -136,6 +164,32 @@ def check_fused_tail(replay, device):
     assert addresses == [t.data_ptr() for t in buffers]
 
 
+def check_tail_one(replay, device):
+    one = _tail_one(_builder(True, replay, device))
+    separate = _builder(False, replay, device)
+    rng = np.random.default_rng(1)
+    for n, *step in _steps():
+        width = NUM_SPEC + 1
+        ids = np.full(MAX_BS * width, -1, dtype=np.int32)
+        ids[: n * width] = np.repeat(np.arange(n), width)
+        batch_ids = torch.from_numpy(ids).to(device)
+        blocks = rng.integers(0, 1 << 20, size=(MAX_BS, COLS)).astype(np.int32)
+        block_tables = torch.from_numpy(blocks).to(device)
+        rows = torch.full((MAX_BS * width + 1, COLS), -7, device=device).int()
+        got = _run(one, n, *step, tables=(block_tables, batch_ids, rows[:-1]))
+        want = _run(separate, n, *step)
+        for name in want:
+            assert torch.equal(got[name], want[name]), (name, n)
+        gathered = torch.index_select(block_tables, 0, batch_ids.clamp(min=0))
+        assert torch.equal(rows[:-1], gathered), n
+        assert bool((rows[-1] == -7).all())
+
+
 @pytest.mark.parametrize("replay", [True, False])
 def test_fused_tail_matches_the_separate_launches(replay):
     check_fused_tail(replay, "cuda")
+
+
+@pytest.mark.parametrize("replay", [True, False])
+def test_the_tail_with_the_token_tables_matches_the_separate_launches(replay):
+    check_tail_one(replay, "cuda")

@@ -1157,6 +1157,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GLM52_FUSED_INDEXER": lambda: (
         os.getenv("ATOM_GLM52_FUSED_INDEXER", "0") == "1"
     ),
+    # The widest verify step (rows) the shared mono LM head takes, in place of the measured
+    # crossovers of atom/mono/lm_head/serves.py; 0: none, ATOM's picks take every step.
+    # Unset: those crossovers, no cap where none was measured.
+    "ATOM_MONO_LM_HEAD_MAX_ROWS": lambda: _optional_nonnegative_int_env(
+        "ATOM_MONO_LM_HEAD_MAX_ROWS"
+    ),
     # GLM-5.2 mono: shard index scoring and selection across the TP ranks
     # inside the fused indexer (FlyDSL PR #1256's indexer_cp, vendored at
     # 42670fb5). Each rank scores a contiguous 64-token-aligned shard of the
@@ -1413,6 +1419,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # accepted-count padding, and advance the ReplaySSM record cursor, in one
     # launch instead of six. Same values. Read at builder construction.
     "ATOM_GDN_FUSED_SPEC_TAIL": lambda: _flag_env("ATOM_GDN_FUSED_SPEC_TAIL"),
+    # A verify step of a linear-attention + sparse MLA model (Kimi-K3.1): that launch,
+    # taken with this alone too, also fills the token block tables; the accepted counts
+    # go up with the step's metadata, and KV indices that no layer reads are not
+    # generated. One launch for ten. Same values. Read at builder construction.
+    "ATOM_DECODE_TAIL_ONE_LAUNCH": lambda: _flag_env("ATOM_DECODE_TAIL_ONE_LAUNCH"),
+    # A verify on a head's ids also writes each request's last emitted token, which the
+    # runner otherwise gathers from the emitted ids in a launch of its own.
+    "ATOM_VERIFY_NEXT_IDS": lambda: _flag_env("ATOM_VERIFY_NEXT_IDS"),
     # A linear-attention prefill's metadata is prepared without reading anything
     # back from the device: replay cursors are parked by a scatter minimum
     # instead of a masked index, checkpoint targets go up from pinned memory,

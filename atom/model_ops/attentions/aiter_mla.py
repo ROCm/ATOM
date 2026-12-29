@@ -1431,6 +1431,23 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         return self._dense_plan_unread
 
+    def _takes_tail_one(self, batch) -> bool:
+        """Whether a launch behind this decode's builds fills its token block tables
+        (`GDNStateMixin`, ``ATOM_DECODE_TAIL_ONE_LAUNCH``)."""
+        return False
+
+    @functools.cached_property
+    def _kv_indices_unread(self) -> bool:
+        """Whether no layer of a decode reads `kv_indices`: every MLA layer has an
+        indexer of unpooled keys, whose DCP exchange looks its KV slots up in the
+        block tables. A drafter's MLA block builds its own."""
+        return (
+            self.is_sparse
+            and self.dcp_world_size > 1
+            and self.index_kpool == 1
+            and not self._has_dense_mla_layer
+        )
+
     def _unplanned_dense_buffers(self) -> dict:
         """What `set_mla_persistent_worker_buffers` returns, its launch left out."""
         var = self.model_runner.forward_vars
@@ -4622,13 +4639,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         self._attach_selection(attn_metadata)
         scheduled_bs = batch.total_seqs_num_decode
         scheduled_tokens = batch.total_tokens_num_decode
-        kv_indices_generate_triton(
-            attn_metadata.block_tables,
-            attn_metadata.kv_indices,
-            attn_metadata.kv_indptr,
-            self.block_ratio,
-            attn_metadata.max_seqlen_k,
-        )
+        tail_one = self._takes_tail_one(batch)
+        if not (tail_one and self._kv_indices_unread):
+            kv_indices_generate_triton(
+                attn_metadata.block_tables,
+                attn_metadata.kv_indices,
+                attn_metadata.kv_indptr,
+                self.block_ratio,
+                attn_metadata.max_seqlen_k,
+            )
         if self.kv_format is not None and attn_metadata.kv_format_step is not None:
             self.kv_format.finish_decode(attn_metadata, running_bs)
 
@@ -4699,7 +4718,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             ctx_mla_ps_sparse = {}
         for name, value in (*ctx_mla_ps.items(), *ctx_mla_ps_sparse.items()):
             setattr(attn_metadata, name, value)
-        self._build_token_block_tables(attn_metadata, running_tokens, max_seqlen_q)
+        if tail_one:  # filled by the tail's launch (`_spec_decode_tail`)
+            attn_metadata.token_block_tables = self._token_block_tables_gpu[
+                :running_tokens
+            ]
+        else:
+            self._build_token_block_tables(attn_metadata, running_tokens, max_seqlen_q)
         attn_metadata.index_rows = self._decode_index_rows(
             attn_metadata, scheduled_bs, max_seqlen_q, batch.total_tokens_num
         )
