@@ -104,6 +104,7 @@ def test_atom_replica_all_gather_env(
         kwargs["disable_custom_all_reduce"] = disable_ar
     mgr = ATOMReplicaManager(group, "test", kwargs)
     monkeypatch.setattr(mgr, "_get_true_vocab_size", lambda: None)
+    monkeypatch.setattr(mgr, "_gdn_state_overrides", dict)
     mgr.create()
 
     assert remote.options.call_count == 2
@@ -114,3 +115,42 @@ def test_atom_replica_all_gather_env(
     env = remote.options.call_args.kwargs["runtime_env"]["env_vars"]
     assert env.get(name) == expected
     assert os.environ.get(name) == env_ag
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError, KeyError])
+def test_unreadable_model_config_keeps_the_engines_own_gdn_dtype(monkeypatch, error):
+    import transformers
+
+    def broken(*args, **kwargs):
+        raise error("no such config")
+
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", broken)
+    mgr = object.__new__(ATOMReplicaManager)
+    mgr.model_name = "some/model"
+    assert mgr._gdn_state_overrides() == {}
+
+
+@pytest.mark.parametrize(
+    ("model_type", "declared", "expected"),
+    [
+        ("qwen3_5_text", "float32", {"mamba_ssm_dtype": "float32"}),
+        ("qwen3_5_moe_text", "torch.float32", {"mamba_ssm_dtype": "float32"}),
+        ("qwen3_5_text", "bfloat16", {}),
+        ("qwen3_5_text", None, {}),
+        ("llama", "float32", {}),
+    ],
+)
+def test_rollout_opts_into_the_trainers_gdn_state_dtype(
+    monkeypatch, model_type, declared, expected
+):
+    import transformers
+
+    text = SimpleNamespace(model_type=model_type, mamba_ssm_dtype=declared)
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        lambda *a, **k: SimpleNamespace(text_config=text),
+    )
+    mgr = object.__new__(ATOMReplicaManager)
+    mgr.model_name = "some/model"
+    assert mgr._gdn_state_overrides() == expected

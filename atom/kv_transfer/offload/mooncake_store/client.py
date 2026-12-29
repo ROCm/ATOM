@@ -70,6 +70,8 @@ CHECKSUM_MISMATCH = -801
 RPC_FAIL = -900
 RPC_TIMEOUT = -901
 UNAVAILABLE_IN_CURRENT_STATUS = -1010
+FILE_OPEN_FAIL = -1101
+FILE_READ_FAIL = -1102
 BUCKET_NOT_FOUND = -1200
 TASK_PENDING_LIMIT_EXCEEDED = -1401
 TENANT_QUOTA_EXCEEDED = -1700
@@ -94,6 +96,8 @@ _ERROR_NAMES = {
     RPC_FAIL: "RPC_FAIL",
     RPC_TIMEOUT: "RPC_TIMEOUT",
     UNAVAILABLE_IN_CURRENT_STATUS: "UNAVAILABLE_IN_CURRENT_STATUS",
+    FILE_OPEN_FAIL: "FILE_OPEN_FAIL",
+    FILE_READ_FAIL: "FILE_READ_FAIL",
     BUCKET_NOT_FOUND: "BUCKET_NOT_FOUND",
     TASK_PENDING_LIMIT_EXCEEDED: "TASK_PENDING_LIMIT_EXCEEDED",
     TENANT_QUOTA_EXCEEDED: "TENANT_QUOTA_EXCEEDED",
@@ -117,6 +121,11 @@ _SPARE_SLICES = 16
 # acknowledged once all of it is sent (MC_TCP_STATUS_TIMEOUT_SEC).
 _TCP_STALL_S = 30
 
+# Seconds the read lease lasts that a get, or an `exists` that found the key,
+# grants on the master: `--default_kv_lease_ttl=10000`, as the offload README and
+# the ATOMesh launcher start it. The client has no call that reads it.
+READ_LEASE_S = 10.0
+
 # Most keys one `batch_is_exist` call carries.
 _LOOKUP_BATCH_KEYS = 8192
 # Why a batch must not name a key twice.
@@ -128,7 +137,7 @@ _DUPLICATE_KEYS = "a duplicate collapses onto one buffer while both report succe
 # submitted or after it completed. A put answers its BatchPutEnd's error only
 # when the transfer succeeded: a failed one keeps its own code. Left out:
 # TRANSFER_FAIL; INTERNAL_ERROR, the catch-all; and the file and DFS errors,
-# which a direct DFS read returns too.
+# which a direct DFS read returns too (`_FAILED_BEFORE_POSTING`).
 _SETTLED_FAILURES = frozenset(
     {
         # The master refused the put's start or the get's query.
@@ -160,6 +169,11 @@ _SETTLED_FAILURES = frozenset(
         RPC_TIMEOUT,
     }
 )
+
+
+# The owner could not read the objects from its disk, so nothing was posted. A call
+# that also ran out the batch wait may have posted something else.
+_FAILED_BEFORE_POSTING = frozenset({FILE_OPEN_FAIL, FILE_READ_FAIL})
 
 
 def describe(rc: int) -> str:
@@ -274,6 +288,7 @@ class MooncakeStoreClient:
         self.rdma_devices = rdma_devices
         self.one_round_bytes = _one_round_bytes(protocol)
         self.slice_bytes = _slice_bytes()
+        self._owners_use_disk = False  # until a replica says so
         self.put_wait_s = _put_wait_s(protocol)
         self._calls = CallStats()
         store = _new_distributed_store()
@@ -436,7 +451,8 @@ class MooncakeStoreClient:
         failure, as one to a dead owner, returns the same.
         """
         return _ended(rc) or (
-            call_seconds < BATCH_WAIT_S and nbytes <= self.one_round_bytes
+            call_seconds < BATCH_WAIT_S
+            and (nbytes <= self.one_round_bytes or int(rc) in _FAILED_BEFORE_POSTING)
         )
 
     def put_settled(self, rc: int, call_seconds: float, nbytes: int) -> bool:
@@ -458,15 +474,20 @@ class MooncakeStoreClient:
         An object in an owner's memory is a submission of its own, of
         ``nbytes``. All the keys an owner holds only on its disk are one, which
         fails as a whole: then it is the bytes of every key that failed, in the
-        whole slices each key is posted in. Which it was makes a difference only
-        when those pass ``one_round_bytes`` and one key does not. The master is asked then, and only an answer that has
-        every replica of every such key in memory counts as the first.
+        whole slices each key is posted in. Which it was makes a difference
+        only when those pass ``one_round_bytes`` and one key does not, and only
+        then is the master asked. One disk replica among them says "disk", and
+        that this Store's owners have one. From then on a key the master does
+        not list counts as on disk too; before, it is one whose owner died.
 
-        The answer is later than the get. A key read from disk and promoted to
-        memory since still shows its disk replica. One that lost that replica
-        too in between, and is in memory again, is taken for a memory one.
+        The answer is later than the get: a key promoted to memory since still
+        shows its disk replica, and one that lost it in between does not.
         """
-        failed = [key for key, rc in zip(keys, codes) if not _ended(rc)]
+        failed = [
+            key
+            for key, rc in zip(keys, codes)
+            if not _ended(rc) and int(rc) not in _FAILED_BEFORE_POSTING
+        ]
         together = -(-nbytes // self.slice_bytes) * self.slice_bytes * len(failed)
         if not nbytes <= self.one_round_bytes < together:
             return nbytes
@@ -474,17 +495,20 @@ class MooncakeStoreClient:
             replicas = self._store.batch_get_replica_desc(failed)
         except Exception:
             logger.warning(
-                "Mooncake Store: the master did not say where %d chunks of a failed "
-                "get are; they are taken for chunks on an owner's disk",
+                "Mooncake Store: the master did not say where %d chunks of a "
+                "failed get are",
                 len(failed),
                 exc_info=True,
             )
             replicas = {}
-        in_memory = all(
-            replicas.get(key) and all(r.is_memory_replica() for r in replicas[key])
+        on_disk = any(
+            not replica.is_memory_replica()
             for key in failed
+            for replica in replicas.get(key) or ()
         )
-        return nbytes if in_memory else together
+        self._owners_use_disk = self._owners_use_disk or on_disk
+        unlisted = any(not replicas.get(key) for key in failed)
+        return together if on_disk or (unlisted and self._owners_use_disk) else nbytes
 
     def put_marker(self, key: str, nbytes: int, *, replicas: int) -> int:
         """Create ``key`` as a hard-pinned object nothing writes; 0 or a negative code.

@@ -143,6 +143,19 @@ class FakeCluster:
         self.raise_on: str | None = None
         # Lookup results every store answers, as `FakeStore.exist_codes`.
         self.exist_codes: dict[str, int] = {}
+        # The masters' clock, advanced by hand, and per master when each key's
+        # read lease ends: a put grants none, a get or an `exists` that finds the
+        # key 10 s, a probe nothing.
+        self.now = 0.0
+        self.leases: dict[str, dict[str, float]] = {}
+
+    def evict(self, master: str, num_keys: int) -> set[str]:
+        """The master's eviction: the keys with the oldest lease end go."""
+        objects, leases = self.objects[master], self.leases[master]
+        victims = sorted(objects, key=lambda key: leases.get(key, 0.0))[:num_keys]
+        for key in victims:
+            del objects[key]
+        return set(victims)
 
     def new_store(self) -> FakeStore:
         store = FakeStore(self)
@@ -161,6 +174,7 @@ class FakeStore:
     def __init__(self, cluster: FakeCluster) -> None:
         self.cluster = cluster
         self.objects: dict[str, bytes] = {}
+        self.leases: dict[str, float] = {}
         self.groups: dict[str, str] = {}
         # Each put's group ids; None for a put without a ReplicateConfig.
         self.put_group_ids: list[list[str] | None] = []
@@ -186,6 +200,7 @@ class FakeStore:
         if rc:
             return rc
         self.objects = self.cluster.objects.setdefault(args[6], {})
+        self.leases = self.cluster.leases.setdefault(args[6], {})
         self.groups = self.cluster.groups.setdefault(args[6], {})
         self.markers = self.cluster.markers.setdefault(args[6], {})
         return 0
@@ -211,15 +226,31 @@ class FakeStore:
         if call in (self.raise_on, self.cluster.raise_on):
             raise RuntimeError(f"{call} blew up")
 
-    def batch_is_exist(self, keys):
-        self.calls.append(("exists", list(keys)))
-        self._maybe_raise("exists")
+    def _present(self, keys):
         return [
             self.exist_codes.get(
                 k, self.cluster.exist_codes.get(k, int(k in self.objects))
             )
             for k in keys
         ]
+
+    def _lease(self, key):
+        self.leases[key] = self.cluster.now + store_client.READ_LEASE_S
+
+    def batch_is_exist(self, keys):
+        self.calls.append(("exists", list(keys)))
+        self._maybe_raise("exists")
+        codes = self._present(keys)
+        for key, code in zip(keys, codes):
+            if code == 1:
+                self._lease(key)
+        return codes
+
+    def batch_probe_key(self, keys, policy="none", candidate_size=1):
+        assert policy == "none"  # any other grants a lease
+        self.calls.append(("probe", list(keys)))
+        self._maybe_raise("probe")
+        return self._present(keys)
 
     def batch_put_from(self, keys, ptrs, sizes, config=None):
         self.calls.append(("put", list(keys)))
@@ -238,6 +269,7 @@ class FakeStore:
                     # An existing key is a success and keeps its bytes and group.
                     if key not in self.objects:
                         self.objects[key] = ctypes.string_at(ptr, size)
+                        self.leases[key] = self.cluster.now
                         if group_ids and group_ids[index]:
                             self.groups[key] = group_ids[index]
                     code = 0
@@ -261,6 +293,7 @@ class FakeStore:
                 else:
                     if not self.cluster.silent_gets:
                         ctypes.memmove(ptr, data, len(data))
+                    self._lease(key)
                     code = len(data)
             codes.append(code)
         return codes
@@ -1221,9 +1254,12 @@ def test_result_codes(cluster):
         for seconds in (0.001, wait - 0.01, wait, 3 * wait):
             assert settled(code, seconds, one_round), code
             assert settled(code, seconds, one_round + 1), code
-    # TRANSFER_FAIL and INTERNAL_ERROR; FILE_READ_FAIL, which a direct DFS read
-    # returns too; and a code Mooncake does not define.
-    for code in (store_client.TRANSFER_FAIL, -1, -1102, -12345):
+    # An owner that cannot read its disk posts nothing, whatever the size.
+    for code in (store_client.FILE_OPEN_FAIL, store_client.FILE_READ_FAIL):
+        assert settled(code, wait - 0.01, one_round + 1)
+        assert not settled(code, wait, one_round)
+    # TRANSFER_FAIL and INTERNAL_ERROR, and a code Mooncake does not define.
+    for code in (store_client.TRANSFER_FAIL, -1, -12345):
         # Before the batch wait runs out a failed key has no transfer left:
         # every piece of it completed or failed, or none was posted (a dead
         # owner fails a get in 0.2-1.2 s) ...
@@ -4103,8 +4139,14 @@ def test_a_tcp_get_that_stalled_frees_its_slot(cluster, make_worker, monkeypatch
         (("local_disk",), 2),
         # Read from disk, and promoted to memory before the question.
         (("memory", "local_disk"), 2),
-        (None, 2),
-        ("raises", 2),
+        # The master no longer lists it, as an object of an owner that died.
+        (None, 0),
+        ("raises", 0),
+        # It does the same for one an owner has dropped from its disk.
+        ("disk seen, not listed", 2),
+        ("disk seen, raises", 2),
+        # The owner failed to read its disk: nothing was posted.
+        ("file error", 0),
     ],
 )
 def test_chunks_read_from_an_owners_disk_are_one_submission(
@@ -4124,16 +4166,23 @@ def test_chunks_read_from_an_owners_disk_are_one_submission(
     assert worker.get_finished().finished_loading == {request.load_operation}
     assert not [call for call in store.calls if call[0] == "replicas"]
     failed = [_key(request.chunk_hashes, i) for i in (0, 1)]
+    file_error = where == "file error"
+    code = store_client.FILE_READ_FAIL if file_error else store_client.TRANSFER_FAIL
     for name in failed:
-        store.get_codes[name] = store_client.TRANSFER_FAIL
-    if where == "raises":
+        store.get_codes[name] = code
+    if isinstance(where, str) and where.startswith("disk seen"):
+        store.replicas["earlier"] = ("local_disk",)
+        worker._client.submission_bytes(["earlier"] * 2, [code] * 2, CHUNK_BYTES)
+        store.calls.clear()
+    if where in ("raises", "disk seen, raises"):
         store.raise_on = "replicas"
     else:
-        store.replicas[failed[1]] = where
+        store.replicas[failed[1]] = where if isinstance(where, tuple) else None
     again = _load_req(36, hbm=0, lmc=16, block_ids=list(range(4)), generation=1)
     worker._do_load_req(again)
     assert worker.get_finished().failed_loading == {again.load_operation}
-    assert [call[1] for call in store.calls if call[0] == "replicas"] == [failed]
+    asked = [call[1] for call in store.calls if call[0] == "replicas"]
+    assert asked == ([] if file_error else [failed])
     assert worker._pool.quarantined("load") == quarantined
 
 

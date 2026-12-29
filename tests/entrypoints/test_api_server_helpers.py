@@ -704,6 +704,44 @@ class TestGreedyAdmission:
         for route in ("completions", "chat", "messages", "responses"):
             assert route in backend[0]
 
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_the_lossless_flag_lets_a_muse_model_admit_its_own_sampling(
+        self, monkeypatch, route
+    ):
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+        self._serve(monkeypatch, "muse_spark")
+        sampling = self._admit(monkeypatch, route, temperature=0.7)
+        assert sampling.temperature == 0.7
+
+    @pytest.mark.parametrize("route", ["completions", "chat"])
+    def test_the_lossless_flag_keeps_n_for_a_muse_model(self, monkeypatch, route):
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+        self._serve(monkeypatch, "muse_spark")
+        assert self._admit(monkeypatch, route, temperature=0.7, n=4).n == 4
+
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_a_muse_model_stays_greedy_without_the_lossless_flag(
+        self, monkeypatch, route
+    ):
+        monkeypatch.delenv("ATOM_SPEC_LOSSLESS_SAMPLING", raising=False)
+        self._serve(monkeypatch, "muse_spark")
+        assert self._admit(monkeypatch, route, temperature=0.7).temperature == 0.0
+
+    def test_the_greedy_backend_is_not_logged_under_the_lossless_flag(
+        self, monkeypatch
+    ):
+        logged = []
+        monkeypatch.setattr(
+            api_server.logger,
+            "info",
+            lambda message, *args: logged.append(message % args),
+        )
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+        self._serve(monkeypatch, "muse_spark")
+        for route in self.ROUTES:
+            self._admit(monkeypatch, route, temperature=0.7)
+        assert not [line for line in logged if "greedy sampling backend" in line]
+
     @pytest.mark.parametrize("model_type", [None, "llama", "deepseek_v4", "kimi_k3"])
     @pytest.mark.parametrize("route", ["messages", "responses"])
     def test_another_model_admits_messages_and_responses_as_before(
