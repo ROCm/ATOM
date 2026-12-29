@@ -92,7 +92,7 @@ from atom.structured_output.validation import (
     validate_responses_output,
     validate_tool_calls,
 )
-from atom.utils import envs
+from atom.utils import envs, raise_process_limits
 from atom.utils.arg_parser import FlexibleArgumentParser
 from atom.utils.gc_utils import (
     arm_reclaim_watch,
@@ -5544,4 +5544,5 @@ def _serve(args) -> None:
 
 
 if __name__ == "__main__":
+    raise_process_limits()
     main()

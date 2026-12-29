@@ -115,6 +115,13 @@ def raise_memlock_limit() -> None:
         )
 
 
+def raise_process_limits() -> None:
+    """Raise the soft limits a server needs, before it spawns the engine processes,
+    which inherit them."""
+    set_ulimit()  # many concurrent connections
+    raise_memlock_limit()  # RDMA registration of the KV pool
+
+
 @contextlib.contextmanager
 def set_device_control_env_var(config: "Config", local_dp_rank: int):
     """Publish this engine's GPU slice under the RLHF device-map variable.

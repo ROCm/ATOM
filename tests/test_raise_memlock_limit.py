@@ -4,6 +4,7 @@
 
 import resource
 import runpy
+import subprocess
 import sys
 from types import ModuleType
 
@@ -70,11 +71,45 @@ def test_the_entry_point_raises_the_limit_before_the_server(
     monkeypatch.setitem(sys.modules, server, stub)
     monkeypatch.setenv("USE_ATOMESH_ENTRYPOINTS", atomesh)
     monkeypatch.setattr(atom.process_env, "setup_api_server_metrics", lambda: None)
-    monkeypatch.setattr(atom.utils, "set_ulimit", lambda: None)
     monkeypatch.setattr(
-        atom.utils, "raise_memlock_limit", lambda: calls.append("raise")
+        atom.utils, "raise_process_limits", lambda: calls.append("raise")
     )
 
     runpy.run_module("atom.entrypoints.openai_server", run_name="__main__")
 
     assert calls == ["raise", "main"]
+
+
+@pytest.mark.parametrize(
+    "server, option",
+    [
+        ("atom.entrypoints.openai.api_server", "--help"),
+        ("atom.entrypoints.atomesh.server", "--version"),
+    ],
+)
+def test_a_server_started_as_its_own_module_raises_the_limits(server, option):
+    """In a process of its own: a server module sets its metrics up as it loads."""
+    code = f"""
+import resource, runpy, sys
+_, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+resource.setrlimit(resource.RLIMIT_MEMLOCK, (4096, hard))
+sys.argv = ["server", {option!r}]
+try:
+    runpy.run_module({server!r}, run_name="__main__")
+except SystemExit:
+    pass
+assert resource.getrlimit(resource.RLIMIT_MEMLOCK) == (hard, hard)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
+
+
+def test_the_process_limits_are_open_files_and_locked_memory(monkeypatch):
+    calls = []
+    monkeypatch.setattr(atom.utils, "set_ulimit", lambda: calls.append("nofile"))
+    monkeypatch.setattr(
+        atom.utils, "raise_memlock_limit", lambda: calls.append("memlock")
+    )
+
+    atom.utils.raise_process_limits()
+
+    assert calls == ["nofile", "memlock"]

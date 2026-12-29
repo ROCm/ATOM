@@ -501,7 +501,7 @@ anything else (including unset) as `False`, unless noted otherwise.
 
 ## Process limits the server raises
 
-`atom.entrypoints.openai_server` raises two soft limits before it spawns the engine processes, which inherit them:
+A server raises two soft limits before it spawns the engine processes, which inherit them:
 
 - `RLIMIT_NOFILE`, to 65535 or the hard limit, whichever is lower, for many concurrent connections (`set_ulimit`).
 - `RLIMIT_MEMLOCK`, to the hard limit, for RDMA registration of the KV pool (`raise_memlock_limit`). It holds for the whole process, not for RDMA alone. DeepSeek-V4.1's Engram tables, which are `mlock`ed while they are registered, are then locked too where the soft limit had refused it (a warning and possible queue stalls under host memory pressure). To cap locked memory, set the hard limit (`--ulimit memlock=<soft>:<hard>`) in a container without `CAP_IPC_LOCK`: a process that has it is not held to the limit.

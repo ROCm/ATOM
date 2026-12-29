@@ -23,6 +23,7 @@ from atom.entrypoints.openai.tool_parser.registry import (
     TOOL_CALL_PARSER_HELP,
     validate_tool_call_parser,
 )
+from atom.utils import raise_process_limits
 from atom.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
@@ -428,4 +429,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    raise_process_limits()
     main()
