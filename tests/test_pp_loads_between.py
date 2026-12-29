@@ -1165,8 +1165,12 @@ class StagesBetween(stage_tests.Pipeline):
 
 
 @pytest.mark.parametrize("seed", range(2))
+# `least` is a floor, not a typical count: the play is chaotic, and any change in
+# when a save leaves sends it elsewhere. Over seeds 0-29 the counts were 23-35,
+# 8-28 and 1-17 (means 29, 19, 7), the same with and without the rule that holds
+# a save while a load of its request is out.
 @pytest.mark.parametrize(
-    "blocks, stall, least", [(160, 0.0, 12), (160, 0.001, 12), (400, 0.001, 3)]
+    "blocks, stall, least", [(160, 0.0, 12), (160, 0.001, 6), (400, 0.001, 1)]
 )
 def test_loads_of_kv_and_state_start_between_the_passes(
     monkeypatch, cluster, seed, blocks, stall, least
