@@ -11,6 +11,18 @@ from .agent import interact
 from .client import digest
 
 
+def simulator_fingerprint(root):
+    # The API simulator reads JSONC schemas at runtime, including in editable
+    # installs where package versions do not track changes to those files.
+    return digest(
+        {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*")
+            if p.suffix in {".py", ".jsonc"} and p.is_file()
+        }
+    )
+
+
 def cases(turns):
     import automationbench
     from automationbench.domains import PUBLIC_DOMAINS, get_combined_dataset
@@ -22,14 +34,7 @@ def cases(turns):
         dataset=dataset, rubric=create_rubric(), toolset="api", max_turns=turns
     )
 
-    # Include the simulator and rubric in the resume key, even for a source checkout.
-    root = Path(automationbench.__file__).parent
-    simulator = digest(
-        {
-            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob("*.py")
-        }
-    )
+    simulator = simulator_fingerprint(Path(automationbench.__file__).parent)
     for row in dataset:
         info = row["info"]
         if isinstance(info, str):

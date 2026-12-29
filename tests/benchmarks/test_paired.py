@@ -287,6 +287,19 @@ def action(calls, finish="tool_calls"):
     )
 
 
+def test_automation_tracks_runtime_schemas(tmp_path):
+    (tmp_path / "simulator.py").write_text("value = 1")
+    schemas = tmp_path / "schemas"
+    schemas.mkdir()
+    schema = schemas / "example.jsonc"
+    schema.write_text('{"fields": ["id"]}')
+    original = automation.simulator_fingerprint(tmp_path)
+    (tmp_path / "cache.pyc").write_bytes(b"cache")
+    assert automation.simulator_fingerprint(tmp_path) == original
+    schema.write_text('{"fields": ["id", "name"]}')
+    assert automation.simulator_fingerprint(tmp_path) != original
+
+
 def test_automation_keeps_tool_turns_and_grades_the_same_state():
     prompt = [{"role": "user", "content": "look up two items"}]
     state = {
