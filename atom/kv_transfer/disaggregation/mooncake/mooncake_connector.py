@@ -354,8 +354,9 @@ MSG_WRITE_ACK = b"write_ack"
 MSG_GET_META = b"get_meta"
 # How long a consumer waits for a producer's metadata on first contact.
 PD_META_TIMEOUT_MS = 10_000
-# PP-prefill only: consumer tells stage-0 a request's KV is fully received from
-# every stage, so stage-0 may reuse the shared page table (see _record_release).
+# Consumer tells stage-0 a request's KV is fully received from every stage, so
+# stage-0 may reuse the shared page table (see _record_release). Without PP only a
+# rank that no consumer rank asks for KV gets one (see _release_unserved).
 MSG_RELEASE = b"release"
 
 
@@ -1663,9 +1664,9 @@ class MooncakeConnector(KVConnectorBase):
         # (time.monotonic()): a write Mooncake gave up on may still land in
         # their pages until then (see _complete_recv).
         self._held_failures: dict[ReqId, float] = {}
-        # PP-prefill: consumer stashes its releases to stage-0 per request, and
-        # the producer (stage-0) counts releases to defer freeing the shared page
-        # table until every stage has written the KV out.
+        # The releases a consumer owes per request (`_releases`). A PP-prefill's
+        # producer (stage-0) counts them to defer freeing the shared page table
+        # until every stage has written the KV out.
         self._release_targets: dict[ReqId, list[tuple[str, bytes]]] = {}
         self._release_count: dict[TransferId, int] = {}
         self._released_transfers: set[TransferId] = set()
@@ -5482,7 +5483,8 @@ class MooncakeConnector(KVConnectorBase):
             req_id,
             self.done_recving,
         )
-        # PP-prefill: signal stage-0 it may now reuse the shared page table.
+        # Signal the prefill ranks that wait for it: stage-0 may now reuse the
+        # shared page table.
         self._send_release(req_id)
 
     def _report_held_failures(self) -> None:

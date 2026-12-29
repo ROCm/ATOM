@@ -14,6 +14,7 @@ release it gets instead.
 The real schedulers and connectors, on the AITER stand-ins.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
@@ -176,3 +177,18 @@ def test_a_prefill_without_pp_frees_a_source_with_its_last_write(p_tp, d_tp):
         done = aggregator.aggregate([conn.get_finished() for conn in ranks])
         prefill._update_from_kv_xfer_finished(done)
     assert not p_seq.block_table and not prefill.deferred_free_blocks
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_release_waits_for_its_save_off_the_listener(monkeypatch, saved):
+    """The decode can be done with the other ranks before this one has its save. A
+    source that is gone for good is not reported."""
+    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 30 if saved else 0.05)
+    conn = worker(producer=True, tp=(1, 2))
+    with ThreadPoolExecutor(1) as conn._send_executor:
+        conn._on_release(7, 1)  # returns at once, on the listener's thread
+        assert not conn.done_sending
+        if saved:
+            conn.cache_saved_prefills({7: {"block_ids": [0], "slot_index": -1}})
+    assert conn.done_sending == ({7} if saved else set())
+    assert not conn._completed_prefills
