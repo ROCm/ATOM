@@ -41,13 +41,16 @@ def coherent_words(count: int, dtype=np.int64) -> torch.Tensor:
     return torch.from_numpy(np.frombuffer(memory, dtype=dtype))
 
 
-def _spin(there) -> None:
-    """Until ``there()``: the other threads get the interpreter in between."""
+def _spin(there, stream) -> None:
+    """Until ``there()``: the other threads get the interpreter in between. Raises where
+    ``stream`` (None: the current one) has failed, or has ended without the words."""
     look = time.monotonic() + 1
     while not there():
         time.sleep(0)
         if time.monotonic() > look:
-            torch.cuda.current_stream().query()  # raises where the stream has failed
+            ended = (torch.cuda.current_stream() if stream is None else stream).query()
+            if ended and not there():
+                raise RuntimeError("a launch the host waits for has not stored words")
             look += 1
 
 
@@ -62,6 +65,7 @@ class StoredWord:
         self._count = 0
         self._promised = False
         self._awaits: int | None = None  # the number `synchronize` waits for
+        self._stream = None
 
     def promise(self) -> tuple[torch.Tensor, int]:
         """Where, and which number, a launch issued now on the stream stores."""
@@ -77,6 +81,7 @@ class StoredWord:
         self._awaits, self._promised = (
             self._count if self._promised else None
         ), False
+        self._stream = stream
         if self._awaits is None:
             self.event.record(stream)
 
@@ -89,12 +94,14 @@ class StoredWord:
         if self._awaits is None:
             self.event.synchronize()
             return
-        _spin(self.query)
+        _spin(self.query, self._stream)
 
 
 class Told:
     """One launch's values: an event's `query` and `synchronize`, after which
     ``values`` (a CPU tensor a source, of its shape) are there."""
+
+    stream = None  # the launch's
 
     def __init__(self, teller, room, tag, shapes):
         self._teller, self._room, self._tag = teller, room, tag
@@ -109,7 +116,7 @@ class Told:
     def synchronize(self) -> None:
         if self._room is None:
             return
-        _spin(self.query)
+        _spin(self.query, self.stream)
         at = 0
         for value in self.values:
             n = value.numel()
@@ -148,5 +155,6 @@ class Teller:
         self._tag = self._tag % (_TAGS - 1) + 1
         told = Told(self, room, self._tag, [x.shape for x in sources])
         if n:
+            told.stream = torch.cuda.current_stream()
             tell_words(first, sources[-1], room, n0, n, self._tag)
         return told

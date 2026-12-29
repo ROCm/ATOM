@@ -8,6 +8,7 @@ number, and stay when the words are another launch's."""
 import threading
 
 import numpy as np
+import pytest
 import torch
 
 from atom.utils import host_words
@@ -71,6 +72,21 @@ def test_a_numbers_launch_covers_the_ones_before_it():
     assert not done.query()
     word.fill_(number)
     assert done.query()
+
+
+def test_a_launch_that_never_stored_its_number_is_an_error():
+    done, waits = _word(), []
+
+    class Stream:
+        def query(self):
+            waits.append(True)
+            return len(waits) > 1  # at work for a while, then done
+
+    done.promise()
+    done.record(Stream())
+    with pytest.raises(RuntimeError, match="has not stored"):
+        done.synchronize()
+    assert len(waits) == 2
 
 
 def _words(tag, values):

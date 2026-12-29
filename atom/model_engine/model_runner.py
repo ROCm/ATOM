@@ -4552,9 +4552,11 @@ class ModelRunner:
 
         # The ids feed the next forward: PCP near-tie argmaxes differ (~1 bf16
         # ULP), and each SP rank samples with its own RNG.
+        own_ids = True  # not another rank's
         if (pcp_is_enabled() or sp_is_enabled()) and _needs_id_sync(
             self.tokenID_processor.is_deferred_out, hasattr(self, "drafter")
         ):
+            own_ids = False
             sampled_tokens = get_pcp_group().broadcast(
                 sampled_tokens.contiguous(), src=0
             )
@@ -4571,6 +4573,7 @@ class ModelRunner:
             spec_decode_metadata=spec_decode_metadata,
             sampler_ids_agree=sampler_ids_agree,
         ):
+            own_ids = False
             sampled_tokens = get_tp_group().broadcast(sampled_tokens, src=0)
 
         # From the ids every rank now agrees on. Only a deferred step needs
@@ -4661,7 +4664,8 @@ class ModelRunner:
                 and get_tp_group().world_size == get_pcp_world_size() == 1
             ):
                 next_token_ids = self.rejection_sampler.next_ids_of(sampled_tokens)
-            if verified is not None and verified.next_ids is not None:
+            # This rank's verify wrote them: not where rank 0's ids replaced its own.
+            if own_ids and verified is not None and verified.next_ids is not None:
                 next_token_ids = verified.next_ids[:bs]
             if next_token_ids is None:
                 next_token_ids = torch.gather(
