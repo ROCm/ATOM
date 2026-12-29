@@ -158,10 +158,11 @@ class StateStoreOperationId:
 
 @dataclass(frozen=True)
 class StateTouchId:
-    """One LRU refresh of a voted state image. Every TP worker reports on its
-    own shard under this id, so the failure-dominant quorum says gone when any
-    shard is. `generation` keeps repeated touches of one hash distinct
-    identities.
+    """One answer of every TP worker about a stored state image: an LRU refresh of
+    a voted one, or whether a DSV4 SLOT load left its sidecar in the tier. Every
+    TP worker reports on its own shard under this id, so the failure-dominant
+    quorum says gone when any shard is. `generation` keeps repeated answers about
+    one hash distinct identities.
     """
 
     prefix_hash: int

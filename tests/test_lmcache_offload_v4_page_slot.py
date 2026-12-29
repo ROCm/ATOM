@@ -1876,6 +1876,51 @@ def test_a_save_that_had_started_when_its_submit_raised_reports_for_itself(
     assert connector._save_admission.acquire(blocking=False)
 
 
+@pytest.mark.parametrize("leg", ["load", "save"])
+def test_a_job_still_running_when_its_submit_raised_keeps_its_row(monkeypatch, leg):
+    """A thread took the job before `submit` raised and is still at it: nobody
+    reports it failed, and no later save gets its row before it is done."""
+    order: list[str] = []
+    connector, _ = _deferred_loads(monkeypatch, order)
+    running, go_on = threading.Event(), threading.Event()
+    threads = []
+    job = "_do_load_req" if leg == "load" else "_run_save_req"
+    real = getattr(connector, job)
+
+    def held(*args):
+        running.set()
+        assert go_on.wait(timeout=30)
+        real(*args)
+
+    class _RaisesOnceTheJobRuns:
+        def submit(self, fn, *args):
+            threads.append(threading.Thread(target=fn, args=args))
+            threads[0].start()
+            assert running.wait(timeout=30)
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(connector, job, held)
+    setattr(connector, f"_{leg}_executor", _RaisesOnceTheJobRuns())
+    connector.start_load_kv(
+        _step(_load_request(req_id=23) if leg == "load" else _save_request())
+    )
+    assert connector._failed_load == connector._failed_sidecar_save == set()
+    assert connector._slot_admission.released == []
+
+    monkeypatch.setattr(connector, job, real)
+    connector._save_executor = _InlineExecutor(order)
+    later = _save_request()
+    later.req_id = 18
+    connector.start_load_kv(_step(later))
+    assert connector._failed_sidecar_save == {18}
+
+    go_on.set()
+    threads[0].join(timeout=30)
+    assert connector._slot_admission.released == [0]
+    assert connector._done_load == ({23} if leg == "load" else set())
+    assert connector._done_sidecar_save == (set() if leg == "load" else {17})
+
+
 def test_a_save_is_refused_while_loads_hold_the_only_row_and_served_after(
     monkeypatch, caplog
 ):
