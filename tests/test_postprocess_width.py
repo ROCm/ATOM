@@ -758,3 +758,65 @@ def test_a_ratio_verified_tp_step_hands_out_its_ids_without_a_broadcast(
     # the ids handed on are the verify's own unless rank 0's were broadcast
     assert (handed["ids"] is verified) is (not broadcasts)
     assert torch.equal(handed["ids"], verified)
+
+
+@pytest.mark.parametrize("told", [False, True])
+@pytest.mark.parametrize("ids_agree", [True, False])
+def test_the_verifys_next_ids_go_on_unless_rank_0s_ids_replace_them(
+    monkeypatch, ids_agree, told
+):
+    """A verify head's step at TP 2 with a drafter. ATOM_VERIFY_NEXT_IDS: the ids this
+    rank's verify wrote seed the draft, but the ones gathered from rank 0's where those
+    replaced this rank's. ATOM_OUTPUTS_BY_WORDS: the ids that count and the counts go to
+    the host by the launch, and no event is recorded; else by the event and a copy."""
+    i32 = {"dtype": torch.int32}
+    mine = torch.tensor([[1, 2, -1, -1], [3, -1, -1, -1]], **i32)
+    rank_0s = torch.tensor([[1, 7, -1, -1], [8, -1, -1, -1]], **i32)
+    status = torch.tensor([[1, 0], [2, 3], [1, 4]], **i32)
+    next_ids = torch.tensor([20, 30, 99], **i32)  # a pad row's behind them
+    step = types.SimpleNamespace(forward_mode=types.SimpleNamespace(running_tokens=8))
+    context = types.SimpleNamespace(
+        spec_decode_metadata=types.SimpleNamespace(), attn_metadata="step", context=step
+    )
+    monkeypatch.setattr(mod, "get_forward_context", lambda: context)
+    group = types.SimpleNamespace(world_size=2, broadcast=lambda ids, src: rank_0s)
+    monkeypatch.setattr(mod, "get_tp_group", lambda: group)
+    runner, log, proposed = _runner({}), [], []
+    runner.verify_head = types.SimpleNamespace(ids_agree=ids_agree)
+    runner.drafter = types.SimpleNamespace(context_kv_only=False)
+    runner.forward_done_event.record = lambda stream=None: log.append("event")
+    runner.propose_draft_token_ids = lambda *a: proposed.append(a)
+    tell = lambda counts, ids: log.append(("told", counts, ids)) or "told"
+    runner.tokenID_processor.__dict__.update(
+        is_deferred_out=True,
+        is_pd_producer=False,
+        teller=object() if told else None,
+        tell_verdict=tell,
+        prev_rejected_num=None,
+        prev_bonus_num=None,
+        prepare_sampled_ids=lambda *a, **k: log.append(k.get("told")) or ({}, {}),
+        spec_status_queue=types.SimpleNamespace(
+            send=lambda counts, ready: log.append("copy"),
+            expect=lambda x: log.append(("expects", x)),
+        ),
+        input_ids=types.SimpleNamespace(gpu=torch.zeros(8, **i32)),
+    )
+    batch = _batch(2)
+    batch.num_spec_step = 3
+    verified = types.SimpleNamespace(
+        token_ids=mine, spec_status=status, next_ids=next_ids
+    )
+    runner.postprocess(
+        batch, None, None, None, True, mod.LmHeadOutput(verified, None), None
+    )
+
+    seeds = runner.tokenID_processor.prev_token_ids
+    assert seeds.tolist() == ([20, 30] if ids_agree else [7, 8])
+    assert any(x is seeds for x in proposed[0])
+    if told:
+        (_, counts, ids), *rest = log
+        assert counts.tolist() == status[:2].tolist()
+        assert ids.tolist() == (mine if ids_agree else rank_0s).tolist()
+        assert rest == [("expects", "told"), "told"]
+    else:
+        assert log == ["event", None, "copy"]
