@@ -1267,6 +1267,97 @@ def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
     torch.testing.assert_close(writes[1], writes[0])
 
 
+def _on_k31_kernel(layer, model, monkeypatch, calls):
+    """``layer`` on the K3.1 P kernel (`_k31_prefill`), a stand-in that norms
+    the step's rows (``qsl_cpu``) and leaves NaN past them, as `kda_prefill`'s
+    empty output; it bumps each request's state slot."""
+    width = KDA_HEADS * KDA_DIM
+
+    def kda(
+        mixed_qkv,
+        gate,
+        beta,
+        out_gate,
+        conv_weight,
+        conv_rows,
+        ssm,
+        qsl,
+        qsl_cpu,
+        state_idx,
+        state_idx_in,
+        has_init,
+        *rest,
+    ):
+        n = int(qsl_cpu[-1])
+        calls.append(
+            (
+                "k31",
+                _logged(
+                    x=mixed_qkv[:n],
+                    g=gate[:, :n],
+                    b=beta[:, :n],
+                    og=out_gate[:n],
+                    qsl=qsl,
+                    slots=state_idx,
+                ),
+            )
+        )
+        o = torch.full((mixed_qkv.shape[0], KDA_HEADS, KDA_DIM), float("nan"))
+        mixed = (
+            mixed_qkv[:n, :width]
+            * gate[0, :n].flatten(-2)
+            * beta[0, :n].repeat_interleave(KDA_DIM, -1)
+        )
+        o[:n] = (mixed * out_gate[:n].sigmoid()).unflatten(-1, (KDA_HEADS, KDA_DIM))
+        ssm[state_idx] += 1
+        return o
+
+    monkeypatch.setattr(model._k31_kern, "kda", kda)
+    layer.o_norm.quant_type = None
+    layer.o_norm.weight, layer.o_norm.variance_epsilon = None, 1e-6
+    layer.__dict__.update(
+        conv_weight=torch.randn(3 * width, 4),
+        _kda_gate_lower_bound=-5.0,
+        A_log=None,
+        dt_bias=None,
+    )
+    return layer
+
+
+def test_a_padded_kda_split_on_the_k31_kernel_gives_forward_impls_rows(monkeypatch):
+    """A layer on the K3.1 P kernel, which norms in its call, breaks at the
+    kernel (`_kda_k31_recurrence`): it gets the step's rows as the eager
+    forward hands them, the state it writes is the eager one, o_proj gets zeros
+    on the pad rows, and the step's rows come out as the eager forward's."""
+    model = _kimi_model()
+    rows, bucket = 5, 8
+    torch.manual_seed(4)
+    hidden = torch.randn(bucket, HIDDEN)
+    metadata = _kda_metadata()
+    eager_calls, split_calls = [], []
+
+    layer = _on_k31_kernel(
+        _kda_layer(model, eager_calls), model, monkeypatch, eager_calls
+    )
+    eager_cache = _kda_step(monkeypatch, model, layer, metadata, eager_calls)
+    eager = layer._forward_impl(hidden[:rows].clone(), None)
+
+    layer = _on_k31_kernel(
+        _kda_layer(model, split_calls), model, monkeypatch, split_calls
+    )
+    split_cache = _kda_step(monkeypatch, model, layer, _kda_metadata(), split_calls)
+    o_proj, seen = layer.o_proj, []
+    layer.o_proj = lambda x: seen.append(x) or o_proj(x)
+    hidden[rows:] = float("nan")
+    split = layer._forward_prefill_split(hidden, None)
+
+    assert [n for n, _ in split_calls] == [n for n, _ in eager_calls] == ["k31"]
+    _assert_same_call(split_calls[0][1], eager_calls[0][1], rows, bucket)
+    assert seen[0].shape[0] == bucket and not seen[0][rows:].any()
+    torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(split_cache.v_cache, eager_cache.v_cache)
+
+
 def test_the_kda_recordings_dummy_step_touches_no_state(monkeypatch):
     model = _kimi_model()
     calls = []

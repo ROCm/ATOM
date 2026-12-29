@@ -1752,6 +1752,22 @@ def _kda_recurrence(
     return self._live_prefill_recurrence(mixed_qkv, gate, beta)
 
 
+@eager_region()
+def _kda_k31_recurrence(
+    mixed_qkv: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    out_gate: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    """`_kda_recurrence` of a layer on the K3.1 P kernel: the recurrence and
+    o_norm, ``[T, heads, head_dim]``, zeros past the step's rows."""
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    return self._live_k31_recurrence(mixed_qkv, gate, beta, out_gate)
+
+
 def _k31_conv_rows(
     k_cache: torch.Tensor, conv_weights: torch.Tensor
 ) -> torch.Tensor | None:
@@ -2559,67 +2575,12 @@ class KimiKDAAttention(nn.Module):
             state_indices_in = state_indices
         query_start_loc = kda_metadata.non_spec_query_start_loc
 
-        k31_ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
-        k31_conv = (
-            _k31_conv_rows(cache.k_cache, conv_weights)
-            if kda_metadata.num_prefills > 0 and _k31_kern.kda is not None
+        o = (
+            self._k31_prefill(mixed_qkv, gate, beta, out_gate, kda_metadata, cache)
+            if kda_metadata.num_prefills > 0
             else None
         )
-        if (
-            k31_conv is not None
-            and self.o_norm.quant_type is None
-            and self._kda_gate_lower_bound is not None
-            # A checkpoint inside the prompt needs the head re-run or the cut
-            # recurrence below (`_kda_route`).
-            and (
-                k31_ckpt is None
-                or k31_ckpt.keys().isdisjoint(("kda_tokens", "kda_split"))
-            )
-        ):
-            # K3.1 P kernels (atom/model_ops/k31_kern.py): conv, K1, K2 and o_norm in one call, states in place.
-            qsl_cpu = getattr(kda_metadata, "non_spec_query_start_loc_cpu", None)
-            if qsl_cpu is None:
-                # Without ATOM_GDN_PREFILL_NO_WAIT: one readback a forward, shared by
-                # its KDA layers.
-                qsl_cpu = query_start_loc.cpu()
-                kda_metadata.non_spec_query_start_loc_cpu = qsl_cpu
-            o = _k31_kern.kda(
-                mixed_qkv,
-                gate,
-                beta,
-                out_gate,
-                conv_weights,
-                k31_conv,
-                ssm_state,
-                query_start_loc,
-                qsl_cpu,
-                state_indices,
-                state_indices_in,
-                kda_metadata.has_initial_state,
-                self.A_log,
-                self.dt_bias,
-                self.o_norm.weight,
-                self.o_norm.variance_epsilon,
-                self._kda_gate_lower_bound,
-            )
-            if k31_ckpt is not None:
-                # No checkpoint inside a prompt: the states are the final ones, now in ssm_state.
-                write_state_checkpoints(
-                    ssm_state[state_indices],
-                    ssm_state,
-                    mixed_qkv,
-                    conv_state,
-                    k31_ckpt["rows"],
-                    k31_ckpt["slots"],
-                    k31_ckpt["offs"],
-                    k31_ckpt["is_end"],
-                    k31_ckpt["runtime"],
-                    query_start_loc,
-                    query_start_loc,
-                    chunk_size=1,
-                    conv_state_len=kda_metadata.ssm_conv_state_len,
-                    h_rows=k31_ckpt["h_rows"],
-                )
+        if o is not None:
             return self.o_proj(rearrange(o, "t h d -> t (h d)"))
 
         if kda_metadata.num_prefills > 0:
@@ -3070,18 +3031,130 @@ class KimiKDAAttention(nn.Module):
             return self.o_proj(o_fp8, x_scale=o_scale)
         return self.o_proj(rearrange(normed, "t h d -> t (h d)"))
 
+    def _k31_serves_prefill(self, cache) -> bool:
+        """Whether a prefill takes the K3.1 P kernel (`_k31_prefill`), but for
+        a checkpoint inside its prompt: the same on every step."""
+        return (
+            _k31_kern.kda is not None
+            and self.o_norm.quant_type is None
+            and self._kda_gate_lower_bound is not None
+            and _k31_conv_rows(cache.k_cache, self.conv_weight) is not None
+        )
+
+    def _k31_prefill(self, mixed_qkv, gate, beta, out_gate, kda_metadata, cache):
+        """A prefill on the K3.1 P kernels (atom/model_ops/k31_kern.py): conv,
+        K1, K2 and o_norm in one call, states in place, the step's checkpoints
+        written. o_proj's input ``[T, heads, head_dim]``, or None where they do
+        not serve the step. ``gate`` [1, T, heads, head_dim], ``beta`` [1, T,
+        heads]."""
+        k31_ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
+        if not self._k31_serves_prefill(cache) or not (
+            # A checkpoint inside the prompt needs the head re-run or the cut
+            # recurrence (`_kda_route`).
+            k31_ckpt is None
+            or k31_ckpt.keys().isdisjoint(("kda_tokens", "kda_split"))
+        ):
+            return None
+        conv_state, ssm_state = self._state(get_forward_context())
+        state_indices = kda_metadata.non_spec_state_indices_tensor
+        state_indices_in = kda_metadata.non_spec_state_indices_in_tensor
+        if state_indices_in is None:
+            state_indices_in = state_indices
+        query_start_loc = kda_metadata.non_spec_query_start_loc
+        qsl_cpu = getattr(kda_metadata, "non_spec_query_start_loc_cpu", None)
+        if qsl_cpu is None:
+            # Without ATOM_GDN_PREFILL_NO_WAIT: one readback a forward, shared by
+            # its KDA layers.
+            qsl_cpu = query_start_loc.cpu()
+            kda_metadata.non_spec_query_start_loc_cpu = qsl_cpu
+        o = _k31_kern.kda(
+            mixed_qkv,
+            gate,
+            beta,
+            out_gate,
+            self.conv_weight,
+            _k31_conv_rows(cache.k_cache, self.conv_weight),
+            ssm_state,
+            query_start_loc,
+            qsl_cpu,
+            state_indices,
+            state_indices_in,
+            kda_metadata.has_initial_state,
+            self.A_log,
+            self.dt_bias,
+            self.o_norm.weight,
+            self.o_norm.variance_epsilon,
+            self._kda_gate_lower_bound,
+        )
+        if k31_ckpt is not None:
+            # No checkpoint inside a prompt: the states are the final ones, now in ssm_state.
+            write_state_checkpoints(
+                ssm_state[state_indices],
+                ssm_state,
+                mixed_qkv,
+                conv_state,
+                k31_ckpt["rows"],
+                k31_ckpt["slots"],
+                k31_ckpt["offs"],
+                k31_ckpt["is_end"],
+                k31_ckpt["runtime"],
+                query_start_loc,
+                query_start_loc,
+                chunk_size=1,
+                conv_state_len=kda_metadata.ssm_conv_state_len,
+                h_rows=k31_ckpt["h_rows"],
+            )
+        return o
+
     def _forward_prefill_split(
         self,
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor | None,
     ) -> torch.Tensor:
         """A prefill token-graph recording of the mixer: everything but the
-        recurrence (`_kda_recurrence`) is recorded at the bucket's rows."""
+        recurrence (`_kda_recurrence`) is recorded at the bucket's rows. On the
+        K3.1 P kernel, which norms in its call, the break is the kernel and
+        o_norm (`_kda_k31_recurrence`), as the eager forward runs them."""
         mixed_qkv, out_gate, beta, gate = self._project_in(
             hidden_states, hidden_states_scale
         )
+        cache = get_forward_context().kv_cache_data[f"layer_{self.layer_num}"]
+        if self._k31_serves_prefill(cache):
+            o = _kda_k31_recurrence(mixed_qkv, gate, beta, out_gate, self.layer_name)
+            return self.o_proj(rearrange(o, "t h d -> t (h d)"))
         out = _kda_recurrence(mixed_qkv, gate, beta, self.layer_name)
         return self._project_out(out, out_gate)
+
+    def _live_k31_recurrence(self, mixed_qkv, gate, beta, out_gate) -> torch.Tensor:
+        """`_k31_prefill` for `_kda_k31_recurrence`, on the live step, and
+        where it does not serve the step the recurrence and o_norm
+        `_forward_impl` runs instead: o_proj's input, ``[T, heads, head_dim]``,
+        zeros past the step's rows."""
+        fwd_ctx = get_forward_context()
+        if fwd_ctx.context.is_dummy_run:
+            return mixed_qkv.new_zeros(
+                (mixed_qkv.shape[0], self.num_local_heads, self.head_dim)
+            )
+        kda_metadata = step_kda_metadata(fwd_ctx)
+        assert (
+            kda_metadata is not None
+        ), f"{self.layer_name}: a live KDA prefill replay has no KDA metadata"
+        cache = fwd_ctx.kv_cache_data[f"layer_{self.layer_num}"]
+        gate, beta = self._recurrence_gate_beta(gate, beta)
+        o = self._k31_prefill(mixed_qkv, gate, beta, out_gate, kda_metadata, cache)
+        if o is None:
+            conv_state, ssm_state = self._state(fwd_ctx)
+            out = self._prefill_recurrence(
+                mixed_qkv, gate, beta, kda_metadata, conv_state, ssm_state
+            )
+            o = self.o_norm(
+                out,
+                rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
+                is_prefill=True,
+            )
+        # Pad rows reach o_proj and the MoE router: zeros, not what was left.
+        o[kda_metadata.num_actual_tokens :].zero_()
+        return o
 
     def _live_prefill_recurrence(
         self,

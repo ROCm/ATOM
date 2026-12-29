@@ -227,7 +227,7 @@ def _stage(events: _Events, lead: int, pp_size: int = 8) -> SimpleNamespace:
         "_init_forward_vars_ring",
         CpuGpuBuffer=object,
         deque=deque,
-        envs=SimpleNamespace(ATOM_PP_LAUNCH_LEAD=lead),
+        envs=SimpleNamespace(ATOM_PP_LAUNCH_LEAD=lead, ATOM_PP_PREFILL_GRAPHS=False),
         logger=SimpleNamespace(info=lambda *_: None),
         torch=SimpleNamespace(cuda=SimpleNamespace(Event=events)),
     )(runner)
@@ -276,3 +276,32 @@ def test_no_launch_lead_without_the_switch_or_the_pipeline(lead, pp_size):
     events = _Events()
     _launch(_stage(events, lead, pp_size), events, 3)
     assert {entry[1] for entry in events.log} == {"begin", "finish"}
+
+
+def test_a_replaying_pass_stages_into_the_graph_slot_the_rest_in_turn():
+    """ATOM_PP_PREFILL_GRAPHS: a stage's prefill graphs read the forward_vars
+    slot they were recorded on, one past the stage count's, so a pass that
+    replays them stages there; every other pass keeps its turn."""
+    runner = SimpleNamespace(
+        config=SimpleNamespace(pipeline_parallel_size=4),
+        enforce_eager=True,
+        forward_vars={},
+        _fv_begun=(),
+        _fv_turn=0,
+    )
+    _function(
+        "_init_forward_vars_ring",
+        CpuGpuBuffer=object,
+        deque=deque,
+        envs=SimpleNamespace(ATOM_PP_LAUNCH_LEAD=0, ATOM_PP_PREFILL_GRAPHS=True),
+        logger=SimpleNamespace(info=lambda *_: None),
+        torch=SimpleNamespace(cuda=SimpleNamespace(Event=object)),
+    )(runner)
+    assert (len(runner._fv_ring), runner._pp_graph_slot) == (5, 4)
+    picked = []
+    runner._select_forward_vars = lambda: picked.append(runner._fv_idx)
+    runner._replays_pp_prefill_graph = lambda replays: replays
+    advance = _function("_advance_forward_vars", ScheduledBatch=object)
+    for replays in (False, True, True, False, False, True, False, False):
+        advance(runner, replays)
+    assert picked == [1, 4, 4, 2, 3, 4, 0, 1]

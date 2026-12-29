@@ -555,6 +555,7 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
         assert_shape_contract=lambda *args: None,
         sync=SimpleNamespace(prefill_across_dp=[True]),
         use_cudagraph=False,
+        token_graph=False,
         running_tokens=4,
         scheduled_tokens=4,
         pcp_groups=None,
@@ -586,7 +587,8 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     )
     if relay:
         runner.pp_aux_relay = SimpleNamespace(
-            pack=lambda aux, rows: seen.append(("pack", aux, rows)) or "aux out"
+            pack=lambda aux, rows, replayed: seen.append(("pack", aux, rows))
+            or "aux out"
         )
     runner._finish_pp_aux = lambda: runner_module.ModelRunner._finish_pp_aux(runner)
     assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None

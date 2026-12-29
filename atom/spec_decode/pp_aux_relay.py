@@ -27,6 +27,7 @@ from atom.spec_decode.drafter import (
     tap_is_resident,
 )
 from atom.spec_decode.factory import drafter_class
+from atom.utils import weak_ref_tensor
 
 logger = logging.getLogger("atom")
 
@@ -66,10 +67,11 @@ class PPAuxRelay:
         # pack() copies the received taps into the leading ones. The last
         # stage's hooks write into the drafter's own buffers instead.
         # The write reads no bookkeeping: inside the compiled forward Dynamo
-        # freezes it to the warmup trace.
-        # shortcut: a recorded graph would bake the capture-time buffer, so
-        # this holds only while PP stages run their target eagerly.
+        # freezes it to the warmup trace. A prefill token-graph replay runs no
+        # hook: its captures land where its bucket's recording put them
+        # (`recorded_forward`), by the bucket's rows.
         self._send: torch.Tensor | None = None
+        self._recorded: dict[int, torch.Tensor] = {}
         self._col = {lid: col for col, lid in enumerate(self.outgoing_ids)}
 
     @classmethod
@@ -123,8 +125,18 @@ class PPAuxRelay:
 
         return write
 
-    def pack(self, received: torch.Tensor | None, num_tokens: int):
-        """Payload to send on (received block, then own captures), or None."""
+    def recorded_forward(self, rows: int, recorded: bool) -> None:
+        """After a token-graph recording's forward (``recorded``) or the warmup
+        forward before it: a replay of ``rows`` rows captures where it did."""
+        if recorded and self._send is not None:
+            self._recorded[rows] = weak_ref_tensor(self._send)
+        self._send = None
+
+    def pack(
+        self, received: torch.Tensor | None, num_tokens: int, replayed: bool = False
+    ):
+        """Payload to send on (received block, then own captures), or None.
+        ``replayed``: the forward replayed a token graph (`recorded_forward`)."""
         if not self.outgoing_ids:
             return None
         if self.incoming_ids:
@@ -133,6 +145,9 @@ class PPAuxRelay:
                 return received[:num_tokens]
         # Hand the step's buffer over: the send path owns it from here.
         send, self._send = self._send, None
+        if replayed:
+            # Out of the recording's buffer, which the next replay rewrites.
+            send = self._recorded[num_tokens].clone()
         assert (
             send is not None and send.shape[0] == num_tokens
         ), f"PPAuxRelay: no capture of {num_tokens} rows to send"

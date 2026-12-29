@@ -43,6 +43,7 @@ from typing import Any, ClassVar
 import torch
 
 from atom.distributed.nccl_watchdog import drain_nccl_works
+from atom.models.utils import IntermediateTensors
 from atom.utils import forward_context, weak_ref_tensor, weak_ref_tensors
 from atom.utils.graph_holders import register_graph_holder
 
@@ -97,7 +98,27 @@ def _storage(t: torch.Tensor) -> int:
 
 
 def _tensors(args, kwargs):
-    return [a for a in (*args, *kwargs.values()) if isinstance(a, torch.Tensor)]
+    """The tensor arguments, a pipeline stage's received `IntermediateTensors`
+    in the order of their keys."""
+    out = []
+    for a in (*args, *kwargs.values()):
+        if isinstance(a, IntermediateTensors):
+            out.extend(a.tensors[k] for k in sorted(a.tensors))
+        elif isinstance(a, torch.Tensor):
+            out.append(a)
+    return out
+
+
+def _weak_output(output):
+    """A recorded forward's output as its replay hands it back: without its
+    storage, a non-last pipeline stage's `IntermediateTensors` included."""
+    if output is None:
+        return None
+    if isinstance(output, IntermediateTensors):
+        return IntermediateTensors(
+            {k: weak_ref_tensor(t) for k, t in output.tensors.items()}
+        )
+    return weak_ref_tensors(output)
 
 
 def _weak(value):
@@ -268,8 +289,7 @@ class _Recorder:
                 "a recorded forward left side-stream regions unjoined; "
                 "call join_stream before the forward returns"
             )
-        weak = output if output is None else weak_ref_tensors(output)
-        return _Segments(self._steps, weak)
+        return _Segments(self._steps, _weak_output(output))
 
 
 def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:
@@ -496,8 +516,7 @@ def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, 
     # polls `hipEventQuery` every ~100 ms.
     with _capture_whole(graph, pool):
         output = fn(*args, **kwargs)
-    weak = output if output is None else weak_ref_tensors(output)
-    return _Segments([_SegmentReplay(graph)], weak), output
+    return _Segments([_SegmentReplay(graph)], _weak_output(output)), output
 
 
 def allocated_by(value: Any, pool) -> Any:
@@ -695,9 +714,25 @@ class TokenGraph:
         return output
 
     def _input(self, slot, value):
-        """``value`` copied into a leading slice of ``slot``'s buffer."""
+        """``value`` copied into a leading slice of ``slot``'s buffer, each
+        tensor of an `IntermediateTensors` into one of its own."""
+        if isinstance(value, IntermediateTensors):
+            return IntermediateTensors(
+                {k: self._input((slot, k), t) for k, t in value.tensors.items()}
+            )
         if not isinstance(value, torch.Tensor):
             return value
+        if not value.is_contiguous():
+            # A permuted dense tensor (a received block-major residual bank):
+            # its own strides, over the front of one storage every bucket shares,
+            # as a compiled forward checks the strides it was traced with.
+            span = 1 + sum((n - 1) * st for n, st in zip(value.shape, value.stride()))
+            flat = self._buffers.get(slot)
+            if flat is None or flat.dtype != value.dtype or flat.numel() < span:
+                flat = self._buffers[slot] = value.new_empty(span)
+            view = flat.as_strided(value.size(), value.stride())
+            view.copy_(value)
+            return view
         buffer = self._buffers.get(slot)
         if (
             buffer is None
@@ -717,10 +752,9 @@ class TokenGraph:
         segments, inputs, kw = self._buckets[
             (phase, self.key(args, kwargs) if key is None else key)
         ]
-        for src, dst in zip(
-            (*args, *kwargs.values()), (*inputs, *(kw[k] for k in kwargs))
-        ):
-            if isinstance(src, torch.Tensor) and src.data_ptr() != dst.data_ptr():
+        recorded = (*inputs, *(kw[k] for k in kwargs))
+        for src, dst in zip(_tensors(args, kwargs), _tensors(recorded, {})):
+            if src.data_ptr() != dst.data_ptr():
                 dst.copy_(src)
         return segments.replay()
 

@@ -2254,6 +2254,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_HEAD_STEP_LAUNCH": lambda: (
         os.getenv("ATOM_PP_HEAD_STEP_LAUNCH", "0") == "1"
     ),
+    # Pipeline parallelism under --enforce-eager: each stage records the prefill
+    # token graphs (`ATOM_TOKEN_GRAPH_SIZES`, else the backend's buckets) and a
+    # prefill-only pass that fits one replays them; decode and larger passes stay
+    # eager (opt-in).
+    "ATOM_PP_PREFILL_GRAPHS": lambda: os.getenv("ATOM_PP_PREFILL_GRAPHS", "0") == "1",
     # "lo,div", pipeline parallelism only: a pass takes about 1/div of the new tokens
     # that running and waiting requests are expected to need, a power of two from lo
     # up to --max-num-batched-tokens (`Scheduler._pp_adaptive_tokens`), so that a

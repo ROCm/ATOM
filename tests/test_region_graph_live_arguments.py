@@ -122,3 +122,65 @@ def test_a_side_stream_region_off_a_recording_forks_as_side_stream_does(forks):
     owner = Owner()
     on_side_stream(owner)
     assert owner.calls == ["forked"] and forks == [side]
+
+
+def test_a_later_pp_stages_received_tensors_are_token_graph_inputs(monkeypatch):
+    """A pipeline stage after the first takes `IntermediateTensors`: its
+    recording is keyed by their shapes and reads each from an input buffer of
+    its own, which a replay fills from what the stage received."""
+    from atom.models.utils import IntermediateTensors
+
+    monkeypatch.setattr(region_graph, "graph_pool", lambda: "pool")
+    monkeypatch.setattr(region_graph, "drain_nccl_works", lambda: None)
+
+    def record(forward, *args, pool=None, **kwargs):
+        output = forward(*args, **kwargs)
+        return region_graph._Segments([], output), output
+
+    monkeypatch.setattr(region_graph.TokenGraph, "_record", staticmethod(record))
+
+    def received(value):
+        return IntermediateTensors(
+            {
+                "hidden_states": torch.full((4, 2), value),
+                "block_residual": torch.full((4, 1, 2), -value),
+            }
+        )
+
+    ids = torch.zeros(4, dtype=torch.long)
+    graph = region_graph.TokenGraph()
+    graph.record(lambda ids, it: it["hidden_states"], (ids, received(1.0)))
+    key = region_graph.TokenGraph.key((ids, received(2.0)), {})
+    assert key == ((4,), (4, 1, 2), (4, 2))
+    assert graph.has(key)
+
+    graph.replay((ids, received(2.0)))
+    held = graph.inputs(key)[1]
+    assert torch.equal(held["hidden_states"], torch.full((4, 2), 2.0))
+    assert torch.equal(held["block_residual"], torch.full((4, 1, 2), -2.0))
+
+
+def test_a_permuted_input_keeps_its_strides_in_every_bucket(monkeypatch):
+    """A block-major residual bank (`PPIpcReceiver._bank`) is a transposed dense
+    tensor; a compiled forward checks the strides it was traced with, so each
+    bucket's input keeps the strides of the tensor it records, over one storage."""
+    monkeypatch.setattr(region_graph, "graph_pool", lambda: "pool")
+    monkeypatch.setattr(region_graph, "drain_nccl_works", lambda: None)
+    monkeypatch.setattr(
+        region_graph.TokenGraph,
+        "_record",
+        staticmethod(
+            lambda f, *a, pool=None, **k: (region_graph._Segments([], None), None)
+        ),
+    )
+
+    def bank(rows, value):
+        return torch.full((3, rows, 2), value).transpose(0, 1)
+
+    graph = region_graph.TokenGraph()
+    for rows in (6, 4):
+        graph.record(lambda x: None, (bank(rows, 1.0),))
+    graph.replay((bank(4, 2.0),))
+    held = graph.inputs(((4, 3, 2),))[0]
+    assert held.stride() == bank(4, 0.0).stride()
+    assert torch.equal(held, bank(4, 2.0))
