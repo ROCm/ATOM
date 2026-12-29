@@ -15,6 +15,7 @@ The real schedulers and connectors, on the AITER stand-ins.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -179,6 +180,26 @@ def test_a_prefill_without_pp_frees_a_source_with_its_last_write(p_tp, d_tp):
     assert not p_seq.block_table and not prefill.deferred_free_blocks
 
 
+class ListenerStopped(Exception):
+    """The socket of `listen` has no more messages."""
+
+
+def listen(monkeypatch, conn, *messages):
+    """Run the prefill rank's write listener over these messages."""
+    inbox = [[b"decode", kind, mc.msgpack.dumps(body)] for kind, body in messages]
+
+    def poll(timeout):
+        if not inbox:
+            raise ListenerStopped
+        return True
+
+    sock = SimpleNamespace(poll=poll, recv_multipart=lambda: inbox.pop(0))
+    monkeypatch.setattr(mc, "zmq_socket_ctx", lambda *a, **k: nullcontext(sock))
+    conn._publish_listener_state = lambda exc=None: None
+    with pytest.raises(ListenerStopped):
+        conn._write_listener()
+
+
 @pytest.mark.parametrize("saved", [True, False])
 def test_a_release_waits_for_its_save_off_the_listener(monkeypatch, saved):
     """The decode can be done with the other ranks before this one has its save. A
@@ -186,8 +207,8 @@ def test_a_release_waits_for_its_save_off_the_listener(monkeypatch, saved):
     monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 30 if saved else 0.05)
     conn = worker(producer=True, tp=(1, 2))
     with ThreadPoolExecutor(1) as conn._send_executor:
-        conn._on_release(7, 1)  # returns at once, on the listener's thread
-        assert not conn.done_sending
+        listen(monkeypatch, conn, (mc.MSG_RELEASE, {"transfer_id": 7}))
+        assert not conn.done_sending  # and the listener is free again
         if saved:
             conn.cache_saved_prefills({7: {"block_ids": [0], "slot_index": -1}})
     assert conn.done_sending == ({7} if saved else set())
