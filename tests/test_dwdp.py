@@ -45,10 +45,11 @@ def modules():
 
 @pytest.fixture(autouse=True)
 def _gfx950(monkeypatch):
-    """The only arch DWDP is validated on; CPU CI has no GPU to ask."""
+    """The only arch DWDP is validated on, and a ROCm torch: CPU CI has neither."""
     import atom.config as cfg
 
     monkeypatch.setattr(cfg, "_dwdp_gfx", lambda: "gfx950")
+    monkeypatch.setattr("torch.version.hip", "7.18.26481")
 
 
 def _pc(dp=4, local=None):
@@ -439,14 +440,14 @@ def test_a_dp_sharded_argmax_head_is_refused(monkeypatch):
 
 @pytest.mark.parametrize(
     "hip,default",
-    [("7.18.26481", "1"), ("7.14.60850", "1"), ("7.2.53211", "0"), (None, "1")],
+    [("7.18.26481", "1"), ("7.14.60850", "1"), ("7.2.53211", "0")],
 )
 @pytest.mark.parametrize("preset", [None, "0", "1"])
 def test_peer_pulls_keep_off_one_sdma_engine(monkeypatch, caplog, hip, default, preset):
     """The workers' default goes by the HIP version; an explicit setting wins, with
     a warning if it is not that default. Neither validation nor the worker env
     writes this process's environment."""
-    from atom.process_env import gpu_worker_env
+    from atom.model_ops.fused_moe.dwdp import dwdp_worker_env
 
     var = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
     monkeypatch.setattr("torch.version.hip", hip)
@@ -457,16 +458,16 @@ def test_peer_pulls_keep_off_one_sdma_engine(monkeypatch, caplog, hip, default, 
     with caplog.at_level("WARNING", logger="atom"):
         Config._init_dwdp(_dwdp())
     assert (var in caplog.text) is (preset not in (None, default))
-    assert gpu_worker_env(dwdp_engines=4)[var] == (preset or default)
-    assert var not in gpu_worker_env()
+    assert dwdp_worker_env(4)[var] == (preset or default)
     assert os.environ.get(var) == preset
 
 
 @pytest.mark.parametrize(
-    "engines,queues,warns",
+    "dp,queues,warns",
     [
         (4, None, False),
         (4, "4", True),
+        (4, " 4 ", True),
         (4, "5", False),
         (8, "5", True),
         (8, "9", False),
@@ -476,21 +477,30 @@ def test_peer_pulls_keep_off_one_sdma_engine(monkeypatch, caplog, hip, default, 
     ],
 )
 def test_too_few_hardware_queues_for_the_pulls_are_reported(
-    monkeypatch, caplog, engines, queues, warns
+    monkeypatch, caplog, dp, queues, warns
 ):
-    """The launcher's value is kept (`gpu_worker_env`), so say what it costs. One
-    that is no number is HIP's to read and must not stop the start."""
-    from atom.process_env import gpu_worker_env
+    """The launcher's value reaches the workers unchanged, so say what it costs.
+    One that is no number is HIP's to read and must not stop the start."""
+    from atom.model_ops.fused_moe.dwdp import dwdp_worker_env
 
     var = "GPU_MAX_HW_QUEUES"
     monkeypatch.setenv(var, queues or "")
     if queues is None:
         monkeypatch.delenv(var)
     with caplog.at_level("WARNING", logger="atom"):
-        Config._init_dwdp(_dwdp(parallel_config=_pc(engines)))
+        Config._init_dwdp(_dwdp(parallel_config=_pc(dp)))
     assert (var in caplog.text) is warns
     if queues is not None:
-        assert gpu_worker_env(dwdp_engines=engines)[var] == queues
+        assert dwdp_worker_env(dp)[var] == queues
+
+
+@pytest.mark.parametrize("dp,queues", [(2, "4"), (4, "5"), (8, "9")])
+def test_a_model_runner_has_a_hardware_queue_per_stream(monkeypatch, dp, queues):
+    """The forward's, one per peer and one more; HIP's own four at least."""
+    from atom.model_ops.fused_moe.dwdp import dwdp_worker_env
+
+    monkeypatch.delenv("GPU_MAX_HW_QUEUES", raising=False)
+    assert dwdp_worker_env(dp)["GPU_MAX_HW_QUEUES"] == queues
 
 
 @pytest.mark.parametrize("dwdp,deferred", [(False, True), (True, False)])

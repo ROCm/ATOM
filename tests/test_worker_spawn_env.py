@@ -144,19 +144,6 @@ def test_gpu_worker_env_resolves_host_backing_as_a_pair(
     assert os.environ.get(SVM_VAR) == svm
 
 
-@pytest.mark.parametrize(
-    "engines,launcher,worker",
-    [(2, None, "4"), (4, None, "5"), (8, None, "9"), (8, "5", "5")],
-)
-def test_dwdp_has_a_hardware_queue_per_stream(monkeypatch, engines, launcher, worker):
-    """The forward's, one per peer and one more; HIP's own four at least."""
-    monkeypatch.setenv(QUEUES_VAR, launcher or "")
-    if launcher is None:
-        monkeypatch.delenv(QUEUES_VAR)
-    assert gpu_worker_env(dwdp_engines=engines)[QUEUES_VAR] == worker
-    assert QUEUES_VAR not in gpu_worker_env()
-
-
 def test_pageable_copy_env_stages_every_pageable_copy():
     # HIP reads the threshold in MiB: 4 TiB, past any single copy.
     assert pageable_copy_env() == {XFER: XFER_NEVER}
@@ -206,13 +193,23 @@ def test_gpu_worker_spawns_without_the_rocprofiler_registration():
 # -- AsyncIOProcManager --------------------------------------------------
 
 
-@pytest.mark.parametrize("dwdp,sdma,queues", [(False, None, None), (True, "1", "9")])
+@pytest.mark.parametrize(
+    "dwdp,launcher,sdma,queues",
+    [
+        (False, {}, None, None),
+        (True, {}, "1", "9"),
+        (True, {SDMA_VAR: "0", QUEUES_VAR: "many"}, "0", "many"),
+    ],
+)
 def test_model_runner_workers_start_with_the_gpu_worker_env(
-    monkeypatch, dwdp, sdma, queues
+    monkeypatch, dwdp, launcher, sdma, queues
 ):
-    """And, under DWDP, with the SDMA engine and hardware queues of its pulls."""
-    monkeypatch.delenv(SDMA_VAR, raising=False)
-    monkeypatch.delenv(QUEUES_VAR, raising=False)
+    """And, under DWDP, with the SDMA engine and hardware queues of its pulls,
+    or the launcher's own values as they are."""
+    for name in (SDMA_VAR, QUEUES_VAR):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in launcher.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr("torch.version.hip", "7.18.26481")
     recorder = _Recorder()
     manager_cls = async_proc_module.AsyncIOProcManager
@@ -240,10 +237,9 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(
     try:
         assert recorder.sdma_at_start == [sdma, sdma]
         assert recorder.queues_at_start == [queues, queues]
-        assert QUEUES_VAR not in os.environ
         assert recorder.xfer_at_start == [XFER_NEVER] * 2
-        assert SDMA_VAR not in os.environ
-        assert XFER not in os.environ
+        for name in (SDMA_VAR, QUEUES_VAR, XFER):
+            assert os.environ.get(name) == launcher.get(name)
     finally:
         for sock in manager.side_kv_sockets:
             sock.close(linger=0)

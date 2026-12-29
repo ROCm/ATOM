@@ -3036,13 +3036,13 @@ class Config:
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
         )
-        from atom.process_env import (
+        from atom.model_ops.fused_moe.dwdp import (
             HW_QUEUES_ENV,
             SDMA_ENGINE_ENV,
             dwdp_hw_queues,
-            expandable_segments,
             sdma_engine_default,
         )
+        from atom.process_env import expandable_segments
 
         pc = self.parallel_config
         dp = pc.data_parallel_size
@@ -3165,7 +3165,7 @@ class Config:
             )
         elif not envs.is_set("ATOM_MONO_ENABLE"):
             logger.info("--enable-dwdp: mono stays off; it needs DP = 1.")
-        # The workers start with the default (`process_env.gpu_worker_env`).
+        # The workers start with both defaults (`dwdp_worker_env`).
         engine, default = os.environ.get(SDMA_ENGINE_ENV), sdma_engine_default()
         if engine not in (None, default):
             logger.warning(
@@ -3175,14 +3175,10 @@ class Config:
                 engine,
                 default,
             )
-        queues = os.environ.get(HW_QUEUES_ENV)
-        try:
-            too_few = int(queues) < dwdp_hw_queues(dp)
-        except (TypeError, ValueError):  # unset, or no number: HIP's to read
-            too_few = False
-        if too_few:
+        queues = envs.gpu_max_hw_queues()
+        if queues is not None and queues < dwdp_hw_queues(dp):
             logger.warning(
-                "--enable-dwdp: %s=%s with %d engines; some streams then share a "
+                "--enable-dwdp: %s=%d with -dp %d; some streams then share a "
                 "hardware queue and wait for each other (%d queues avoid it).",
                 HW_QUEUES_ENV,
                 queues,
