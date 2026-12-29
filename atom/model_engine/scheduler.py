@@ -888,6 +888,18 @@ class ScheduledBatch:
             return True
         return any(self.is_final_chunk)
 
+    def used_kv_blocks(self) -> np.ndarray:
+        """The KV blocks (PAGE units included) this batch reads or writes on the
+        device: its requests' whole block tables and those of the state copies it
+        runs first."""
+        ops = self.state_maintenance_ops
+        blocks = [np.array(table, dtype=np.int32) for table in self.block_tables]
+        blocks += [np.array(ids, dtype=np.int32) for ids in ops.block_copies]
+        blocks.append(np.array(self.remote_kv_block_ids, dtype=np.int32))
+        for op in (*ops.checkpoint_stores, *ops.checkpoint_restores):
+            blocks.append(np.array(op.unit_ids, dtype=np.int32))
+        return np.concatenate(blocks)
+
     def used_state_slots(self) -> frozenset[int]:
         """The state slots this batch reads or writes on the device: its requests'
         and those of the state copies it runs first."""

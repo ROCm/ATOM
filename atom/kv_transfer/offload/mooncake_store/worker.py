@@ -69,6 +69,7 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
     require_monotonic_clock_id,
 )
 from atom.kv_transfer.offload.mooncake_store.taint import TaintMarker
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -113,6 +114,24 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         # Places the taint marker in this worker's Store; and when a load
         # next looks for one there (`_load_refusal`).
         self._taint_marker: TaintMarker | None = None
+
+    def register_kv_caches(
+        self, kv_caches: dict, transfer_tensors=None, num_blocks: int | None = None
+    ) -> None:
+        beside = envs.ATOM_STORE_LOAD_SIDE_STREAM
+        if beside and transfer_tensors is None:
+            raise ValueError(
+                "ATOM_STORE_LOAD_SIDE_STREAM: this server's attention backend publishes "
+                "no transfer tensors, so a load cannot ask its runner which passes "
+                "still use a KV block"
+            )
+        super().register_kv_caches(kv_caches, transfer_tensors, num_blocks)
+        if beside:
+            self._unpack_beside_forward(transfer_tensors.state_backend.model_runner)
+            logger.info(
+                "Mooncake Store offload: loads are unpacked beside the forward, each "
+                "behind the passes that use its blocks (ATOM_STORE_LOAD_SIDE_STREAM)"
+            )
 
     # -- the backend ------------------------------------------------------
     @classmethod

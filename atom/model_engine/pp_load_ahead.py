@@ -22,8 +22,9 @@ load fills. A load therefore goes ahead only if no batch in front of it on this
 stage touches its targets (`_touched_by`); otherwise it stays where it was. A
 batch counts as in front until its forward RPC has returned, which is when an
 in-order load would have started. From there on nothing changes: a KV unpack
-runs on the forward's stream, behind every pass launched before it, and a state
-load waits for the last of them that uses its slot.
+runs on the forward's stream, behind every pass launched before it, or waits for
+the last of them that uses its blocks (``ATOM_STORE_LOAD_SIDE_STREAM``), and a
+state load for the last that uses its slot.
 """
 
 from __future__ import annotations
@@ -59,15 +60,8 @@ class _Touched(NamedTuple):
 
 
 def _touched_by(batch) -> _Touched:
-    """Everything `batch` may read or write on this stage: its requests' whole
-    block tables and state slots, and the state copies it runs first."""
-    ops = batch.state_maintenance_ops
-    blocks = [np.array(table, dtype=np.int32) for table in batch.block_tables]
-    blocks += [np.array(ids, dtype=np.int32) for ids in ops.block_copies]
-    blocks.append(np.array(batch.remote_kv_block_ids, dtype=np.int32))
-    for op in (*ops.checkpoint_stores, *ops.checkpoint_restores):
-        blocks.append(np.array(op.unit_ids, dtype=np.int32))
-    return _Touched(np.concatenate(blocks), batch.used_state_slots())
+    """Everything `batch` may read or write on this stage."""
+    return _Touched(batch.used_kv_blocks(), batch.used_state_slots())
 
 
 class _InUse:

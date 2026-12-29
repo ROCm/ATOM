@@ -1031,6 +1031,9 @@ class ModelRunner:
     # By state slot, the end of the last forward launched that uses it, once a
     # connector loads states into slots (`track_state_slots`).
     _state_slot_ends: "dict[int, torch.cuda.Event] | None" = None
+    # The forwards that may still run and the KV blocks each uses, once a
+    # connector loads KV beside them (`track_kv_blocks`).
+    _kv_block_uses: "deque[tuple[torch.cuda.Event, np.ndarray]] | None" = None
     # Pipeline stages with ATOM_PP_LAUNCH_LEAD: when the GPU began each of the
     # last forwards, the oldest first.
     _fv_begun: "deque[torch.cuda.Event] | tuple[()]" = ()
@@ -4717,12 +4720,34 @@ class ModelRunner:
             end.record()
             self._state_slot_ends.update(dict.fromkeys(slots, end))
 
+    def track_kv_blocks(self) -> "deque[tuple[torch.cuda.Event, np.ndarray]]":
+        """From now on keep, for each forward launched that may still run, its end
+        and the KV blocks it uses, the oldest first; returns that queue. A KV load
+        on a stream of its own waits for those that use a block it writes: the
+        engine hands blocks on while such a forward runs, as it does state slots
+        (`track_state_slots`)."""
+        self._kv_block_uses = deque()
+        return self._kv_block_uses
+
+    def _note_kv_blocks(self, batch: ScheduledBatch) -> None:
+        """`track_kv_blocks`' queue, behind everything this forward enqueued."""
+        uses = self._kv_block_uses
+        while uses and uses[0][0].query():
+            uses.popleft()
+        blocks = batch.used_kv_blocks()
+        if blocks.size:
+            end = torch.cuda.Event()
+            end.record()
+            uses.append((end, blocks))
+
     def _record_kv_cache_ready(self, batch: ScheduledBatch) -> None:
         """Publish completed chunk snapshots and the legacy final-ready event."""
         # Before the early return: decodes write the pool too.
         self._kv_pool_memory().writes_issued()
         if self._state_slot_ends is not None:
             self._note_state_slots(batch)
+        if self._kv_block_uses is not None:
+            self._note_kv_blocks(batch)
         if self._final_chunk_released and batch.total_seqs_num > 0:
             # Released before this forward, so any copy they staged was
             # relocated ahead of it (`process_kvconnector_output`). Not on a

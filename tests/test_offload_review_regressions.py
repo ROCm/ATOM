@@ -110,6 +110,7 @@ def test_in_place_copy_waits_for_its_event_before_later_forward(monkeypatch):
         _codec=codec,
         chunk_size=256,
         virtual_block_size=256,
+        _load_stream=None,
         _in_place_stream=lambda: stream,
         _gpu_connector=SimpleNamespace(_ranges_to_block_ids=lambda *_, **__: [[1]]),
     )

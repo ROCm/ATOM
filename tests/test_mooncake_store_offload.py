@@ -4978,13 +4978,14 @@ def test_in_place_save_packs_each_window_once(cluster, make_in_place_worker):
 
 
 @pytest.mark.parametrize("beside", ["1", "0"])
-def test_a_save_may_run_beside_the_forward_a_load_never(
+def test_a_save_may_run_beside_the_forward_and_leaves_the_loads_behind_it(
     cluster, monkeypatch, make_in_place_worker, beside
 ):
     """`ATOM_STORE_SAVE_SIDE_STREAM`: a save's packs run on the save thread's own
     stream once their pass is done, which the thread waits for itself. A load
-    writes blocks that a pass launched before it may still read: its unpacks stay
-    behind the forward's launches, on its stream."""
+    writes blocks that a pass launched before it may still read: without a switch
+    of its own (`ATOM_STORE_LOAD_SIDE_STREAM`) its unpacks stay behind the
+    forward's launches, on its stream."""
     monkeypatch.setenv("ATOM_STORE_SAVE_SIDE_STREAM", beside)
     worker, _gpu, codec, forward = make_in_place_worker(save_slots=8, load_slots=8)
     monkeypatch.delattr(worker, "_in_place_stream")  # the class's own

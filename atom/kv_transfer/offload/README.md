@@ -840,9 +840,10 @@ this worker config.
   sums the native time of the save's puts, and `exists_ms` is the wait for
   each lookup, which includes the time it queues behind this save's earlier
   puts on the sender thread and building the next window's keys)
-  and `[OFFLOAD-LOAD-PROF]` (`get_ms`, `unpack_ms`, `retrieve_ms`,
-  `effective_gbps`) per operation, with `status=ok` or the failure that ended
-  it, whose rate-limited warning names the first Mooncake result code.
+  and `[OFFLOAD-LOAD-PROF]` (`get_ms`, `unpack_ms` with the wait for passes
+  launched before it, `retrieve_ms`, `effective_gbps`) per operation, with
+  `status=ok` or the failure that ended it, whose rate-limited warning names
+  the first Mooncake result code.
   Every worker logs `[OFFLOAD-STORE-STATS]` (calls, keys, bytes, the saves'
   lookups and the chunks they put or found held (`save_exists`,
   `save_put_chunks`, `save_held_chunks`, `save_held_bytes`), failures by
@@ -1819,6 +1820,7 @@ Connector-specific tuning (env):
 | `ATOM_STATE_TIER_DROP_SUPERSEDED_S` | -1 (off) | Mooncake Store state tier only: another rule for the same images. A prompt-end image is removed (non-force) this many seconds after a turn resumed from its successor, not once the successor is stored; an image resumed from more than once, or placed by a ladder or demand rung, stays. It counts only this engine's resumes too: for a namespace one engine uses. The engine refuses to start with both rules. |
 | `ATOM_STATE_TIER_DROP_RETRY_S` | -1 (off) | With `ATOM_STATE_TIER_DROP_SUPERSEDED_S` only: no lookup asks for (and so leases) a superseded image, and a part the Store refuses to remove is asked for again after this many seconds, four times in all, never forced. A little above the Store's read lease: `11`. Off, a refused image stays until eviction. |
 | `ATOM_STORE_SAVE_SIDE_STREAM` | 0 | KV stores only: a save's in-place packs run on a stream of the save thread's own once their pass is done, instead of behind every pass launched since on the forward's stream; a finished request gives its blocks and its state slot back that much sooner. The staging tables of saves and loads (8 bytes for each KiB moved) are then also uploaded on a stream of their own, so a long load does not hold the launch of the next pass. The loads' unpacks stay on the forward's stream, whose order protects what they write over. Not for a server whose forward runs persistent kernels (MiniMax-M3's and DeepSeek-V4.1's mono decode). |
+| `ATOM_STORE_LOAD_SIDE_STREAM` | 0 | Mooncake Store only: the loads' in-place unpacks run on a stream of their own, one for all load threads. What they write over is then protected by blocks: the runner keeps, for each pass that may still run, the KV blocks it uses (`ModelRunner.track_kv_blocks`), and an unpack waits on the host for those that use a block it writes, not for every pass launched. Staged windows (scattered slots) keep the forward's stream. Refused at start where a load would not see every pass (`--enable-rapidserve`) or could hang one: persistent kernels, so the server needs `ATOM_MONO_ENABLE=0`, on MiniMax-M3 also `ATOM_DSPARK_MARKOV_PERSISTENT=0`; a P/D prefill server too, which decodes each request that names no consumer. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per

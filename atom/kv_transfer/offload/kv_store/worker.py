@@ -56,11 +56,12 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections import Counter, deque
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import partial
 from typing import Any
 
+import numpy as np
 import torch
 
 from atom.distributed.pp_transport import (
@@ -229,6 +230,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # blocks and its state slot meanwhile. Not for a server whose forward has
         # persistent kernels (`STAGES_ON_FORWARD_STREAM`).
         self._saves_beside_forward = envs.ATOM_STORE_SAVE_SIDE_STREAM
+        # Where a load's in-place unpacks run beside the forward too, once a backend
+        # asks for it (`_unpack_beside_forward`), and which passes that may still
+        # run use which KV blocks (`ModelRunner.track_kv_blocks`): an unpack then
+        # waits for those that use a block it writes, not for all of them.
+        self._load_stream: Any = None
+        self._kv_block_uses: deque[tuple[Any, np.ndarray]] = deque()
         self._next_stats_log_at = 0.0
         self._next_warning_at: dict[str, float] = {}
         self._suppressed_warnings: Counter = Counter()
@@ -1113,11 +1120,41 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     def _pin_in_place_stream(self, *, save: bool = False) -> None:
         """Pin the stream this thread's coming load or save stages on: the
         forward's, as it is now (None on a side-stream backend, and for a save
-        beside the forward). A runner that picks a stream per forward may move on
-        during the transfer; the switch happens between transfers."""
-        self._in_place_tls.pinned = (
-            None if save and self._saves_beside_forward else self._forward_stream
-        )
+        beside the forward), or the loads' own. A runner that picks a stream per
+        forward may move on during the transfer; the switch happens between
+        transfers."""
+        if save:
+            pinned = None if self._saves_beside_forward else self._forward_stream
+        else:
+            pinned = self._load_stream or self._forward_stream
+        self._in_place_tls.pinned = pinned
+
+    def _unpack_beside_forward(self, model_runner: Any) -> None:
+        """Move the loads' in-place unpacks off the forward's stream, for good.
+
+        One stream for all load threads: an unpack runs for half a millisecond, and
+        a process has few hardware queues (`GPU_MAX_HW_QUEUES`). A stream that has
+        to share the forward's would wait behind it.
+        """
+        self._kv_block_uses = model_runner.track_kv_blocks()
+        self._load_stream = torch.cuda.Stream(device=self._codec.device)
+
+    def _wait_for_block_users(self, block_ids: Sequence[int]) -> None:
+        """Wait until no pass launched before still uses one of `block_ids`, which a
+        load beside the forward is about to write.
+
+        The engine hands a block on while a pass still uses it: an aborted
+        request's next chunk, a state copy from or into units evicted since. No
+        later pass uses one before the load has reported, nor does the one the
+        runner may be launching meanwhile: the engine gave the load none of its
+        blocks, or the stage's reader compared the two before it sent the load
+        ahead (`pp_load_ahead`). On the host, as `_copy_in_place` waits for a
+        producer.
+        """
+        ids = np.asarray(block_ids, dtype=np.int32)  # an empty list is one of floats
+        for end, used in self._kv_block_uses.copy():  # the runner adds to it
+            if not end.query() and np.isin(ids, used, kind="table").any():
+                end.synchronize()
 
     def _slot_run(
         self, pool: TransferSlotPool, slots: list[Slot], *, save: bool
@@ -1155,7 +1192,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
         Returns once the copy is done. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
-        the KV finish first.
+        the KV finish first; an unpack beside the forward after the passes that
+        use its blocks.
         """
         codec = self._codec
         chunk = self.chunk_size
@@ -1173,11 +1211,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # its first chunk: converting the whole table would cost every window
         # time in proportion to the prompt's length.
         per_chunk = chunk // self.virtual_block_size
+        block_ids = block_ids[window.start * per_chunk : window.stop * per_chunk]
+        if not pack and self._load_stream is not None:
+            self._wait_for_block_users(block_ids)
         offsets = range(len(window))
         groups = self._gpu_connector._ranges_to_block_ids(
             [offset * chunk for offset in offsets],
             [(offset + 1) * chunk for offset in offsets],
-            block_ids=block_ids[window.start * per_chunk : window.stop * per_chunk],
+            block_ids=block_ids,
         )
         owner = codec.prepare_block_id_groups(
             [groups], device=codec.device, stream=stream

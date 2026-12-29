@@ -19,6 +19,7 @@ from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
+from atom.utils import envs
 
 KEY_PREFIX = "mooncake_store."
 _MIB = 1 << 20
@@ -253,6 +254,44 @@ def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> 
         offload="the Mooncake Store offload",
         chunk_setting="mooncake_store.chunk_tokens",
     )
+
+
+def check_load_side_stream(config: Any) -> None:
+    """Refuse ``ATOM_STORE_LOAD_SIDE_STREAM`` on a server whose loads cannot run
+    beside its forward, before any weight is read.
+
+    Raises:
+        ValueError: The server has no Mooncake Store, passes on its KV blocks
+            that the loading worker does not see, or kernels a copy can hang.
+    """
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    leaves = KVConnectorFactory.leaf_connectors(config) or ()
+    reason = None
+    if not any(name == "mooncake_store" for name, _ in leaves):
+        reason = (
+            "only a Mooncake Store's loads can leave the forward's stream, and this "
+            "server has no Mooncake Store"
+        )
+    elif config.enable_rapidserve:
+        reason = (
+            "--enable-rapidserve decodes in a second process on the same KV "
+            "blocks, whose passes a load would not wait for"
+        )
+    elif envs.ATOM_MONO_ENABLE or (
+        # MiniMax-M3's drafter has one too (`dspark_markov_persistent`).
+        envs.ATOM_DSPARK_MARKOV_PERSISTENT
+        and offcfg._is_minimax_m3(config.hf_config)
+    ):
+        reason = (
+            "a decode step may run persistent kernels, which a copy on another "
+            "stream can hang (tools/mono_mailbox_copy_repro.md), and a P/D prefill "
+            "server decodes too, each request that names no consumer; "
+            "ATOM_MONO_ENABLE=0, on MiniMax-M3 with ATOM_DSPARK_MARKOV_PERSISTENT=0, "
+            "serves without them"
+        )
+    if reason is not None:
+        raise ValueError(f"ATOM_STORE_LOAD_SIDE_STREAM: {reason}")
 
 
 # Every bad setting is a ValueError, whatever is wrong with it, as

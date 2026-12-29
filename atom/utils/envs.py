@@ -465,6 +465,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # that need every CU at once (persistent ones: MiniMax-M3's and DeepSeek-V4.1's
     # mono decode).
     "ATOM_STORE_SAVE_SIDE_STREAM": lambda: _flag_env("ATOM_STORE_SAVE_SIDE_STREAM"),
+    # Opt-in, Mooncake Store only: the in-place unpacks of KV loads run on a stream
+    # of their own instead of the forward's, and wait for the passes launched before
+    # that use a block they write, not for all of them
+    # (`ModelRunner.track_kv_blocks`). Refused at start where that cannot be told or
+    # where the server may decode with persistent kernels
+    # (`mooncake_store.config.check_load_side_stream`).
+    "ATOM_STORE_LOAD_SIDE_STREAM": lambda: _flag_env("ATOM_STORE_LOAD_SIDE_STREAM"),
     # --- Data Parallelism ---
     "ATOM_DP_RANK": lambda: int(os.getenv("ATOM_DP_RANK", "0")),
     "ATOM_DP_RANK_LOCAL": lambda: int(os.getenv("ATOM_DP_RANK_LOCAL", "0")),

@@ -3618,6 +3618,7 @@ class Config:
         self._resolve_tbo()
         self._check_pp_support()
         self._check_pp_mlp_shift()
+        self._check_load_side_stream()
         self._check_tbo_support()
         # After TBO is final: "auto" never picks the mailbox next to decode TBO.
         self._resolve_dcp_comm_backend()
@@ -4228,6 +4229,15 @@ class Config:
             from atom.models.pp_mlp_shift import check_pp_mlp_shift
 
             check_pp_mlp_shift(self)
+
+    def _check_load_side_stream(self) -> None:
+        """Refuse ``ATOM_STORE_LOAD_SIDE_STREAM`` where it is not for the server."""
+        if envs.ATOM_STORE_LOAD_SIDE_STREAM:
+            from atom.kv_transfer.offload.mooncake_store.config import (
+                check_load_side_stream,
+            )
+
+            check_load_side_stream(self)
 
     def _resolve_offload_min_load_tokens(self) -> None:
         # Resolve once before spawning workers, identically for CLI and API.
