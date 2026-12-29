@@ -23,6 +23,8 @@ class IodExpertSlots(ExpertSlots):
         self.pairs = pairs
         self.placed = {i for wi, si, _, _ in pairs for i in (wi, si)}
         self.ids = torch.arange(tensors[0].shape[0], device=tensors[0].device)
+        for wi, si, weight, scale in pairs:
+            read_experts(weight, scale, self.ids[:0], tensors[wi][:0], tensors[si][:0])
 
     def copy(self, slot: int, out: list[torch.Tensor]) -> None:
         for i, (w, o) in enumerate(zip(self, out, strict=True)):

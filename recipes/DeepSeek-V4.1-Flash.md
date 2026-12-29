@@ -227,18 +227,19 @@ python3 -m atom.entrypoints.openai_server \
 `libamd_smi.so.<N>`, point `MORI_AMD_SMI_PATH` at it.
 
 For EP4 with DP attention and MXFP4 experts, AITER enables IOD placement
-by default on gfx1250. Leave `AITER_IOD_PLACE`
-unset, including with DSpark. Look for `MXFP4 MoE: IOD placement W13=True W2=True`
-at load time (logged once per observed layout per worker). AITER can decline
-placement for an unsupported shape or page mapping. Set `AITER_IOD_PLACE=0`
-before starting the server to keep the ordinary shuffled layout.
-With `--eplb-enable`, EPLB moves placed experts in the shuffled layout through
+by default on gfx1250 (leave `AITER_IOD_PLACE` unset, including with DSpark;
+set `AITER_IOD_PLACE=0` to keep the ordinary shuffled layout). Look for
+`MXFP4 MoE: IOD placement W13=True W2=True` at load time (logged once per
+observed layout per worker). AITER places W13 for even per-rank expert counts
+and W2 when divisible by 4, so keep `--eplb-num-redundant-experts` a multiple
+of `4 * ep_size` (e.g. 128 on EP4 or 64 on EP16) to place both stages.
+With `--eplb-enable`, both sync and async EPLB move placed experts through
 AITER `read_experts` / `write_experts`
-([#10389](https://github.com/ROCm/aiter/pull/10389)), so ranks whose
-placements differ exchange the same bytes. With at least one IOD-placed layer,
-EPLB also allocates one layer of send buffers (one layer's routed experts on
-the rank, about 2.2 GiB for DeepSeek-V4.1-Flash with 128 experts per rank)
-next to its temp buffers, before the KV cache is sized.
+([#10389](https://github.com/ROCm/aiter/pull/10389)), so ranks with different
+placements exchange the same bytes. Before KV cache sizing, each placed scale
+uses at least a 128 MiB contiguous allocation (about 4.7 GiB/rank over 40 MoE
+layers at 128 experts/rank), and EPLB allocates one layer of send buffers
+(about 2.2 GiB/rank) next to its temp buffers.
 
 DP attention shares Engram tables through memfd by default. These tables
 remain userptr-backed and page migration can still evict GPU queues, even

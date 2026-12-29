@@ -110,7 +110,7 @@ def export_model_weight_handles(model: nn.Module) -> dict:
     # under EVERY name — otherwise the consumer only materializes one of the
     # aliased registrations and the other stays on meta.
     for name, param in model.named_parameters(remove_duplicate=False):
-        handles[f"__param__{name}"] = export(param)
+        handles[f"__param__{name}"] = export(param.data)
     # Registered buffers (non-persistent included).
     for name, buf in model.named_buffers():
         if isinstance(buf, torch.Tensor) and buf.is_cuda and buf.numel() > 0:

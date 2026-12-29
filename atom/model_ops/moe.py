@@ -1997,7 +1997,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def get_eplb_weight_views(self, layer: torch.nn.Module):
         """Slots that move IOD-placed pairs in the shuffled layout, or None
         for EPLB's own collector."""
-        return iod_expert_slots(layer, layer.local_num_experts)
+        return iod_expert_slots(layer, layer.expert_layout.routed_physical_per_rank)
 
     def _process_weight_layout_after_loading(self, layer) -> None:
         is_silu = (
