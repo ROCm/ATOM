@@ -581,6 +581,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
                 "transfer_id": 0,
                 "local_slot_index": -1,
                 "remote_slot_index": -1,
+                "source_deadline": None,
                 **extra,
             }
         )

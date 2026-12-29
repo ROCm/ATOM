@@ -643,6 +643,9 @@ class ReqMeta:
     prefill_handoff: dict | None = None
     prefill_aborted: bool = False
     prompt_digest: str | None = None
+    # Past this (`time.time()`) a receive must not start: the producer releases
+    # the source some time later. None when it waits until told.
+    source_deadline: float | None = None
 
 
 @dataclass
@@ -741,6 +744,7 @@ class ConnectorMetadata:
             prefill_handoff=kv_transfer_params.get("prefill_handoff"),
             prefill_aborted=kv_transfer_params.get("prefill_aborted", False),
             prompt_digest=kv_transfer_params.get("prompt_digest"),
+            source_deadline=kv_transfer_params.get("source_deadline"),
         )
 
     def add_new_req_to_save(

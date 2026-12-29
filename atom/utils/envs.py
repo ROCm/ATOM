@@ -340,6 +340,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
+    # MoRIIO P/D, prefill side: how long after its answer a finished prefill's
+    # KV waits for a decode to start taking it; the prefill releases it
+    # ATOM_MORIIO_WRITE_TIMEOUT_S + ATOM_PD_FAILED_WRITE_HOLD_S later. 0 = until
+    # a decode releases it, however long.
+    "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S": lambda: _finite_float_env(
+        "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", 3600.0, allow_zero=True
+    ),
     # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
     # moriio_backend fabric (set on both prefill and decode): compare a digest
     # of every PAGE region's blocks and every SLOT region's slot between the

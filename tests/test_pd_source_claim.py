@@ -71,7 +71,12 @@ def _mooncake(is_producer=True):
 
 
 def _moriio(is_producer=True):
-    return _build(MoRIIOConnectorScheduler, is_producer)
+    return _build(
+        MoRIIOConnectorScheduler,
+        is_producer,
+        _source_expiry={},
+        _receives_to_release={},
+    )
 
 
 def _seq(seq_id=7, **params):

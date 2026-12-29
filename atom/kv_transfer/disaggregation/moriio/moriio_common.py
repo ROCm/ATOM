@@ -177,7 +177,6 @@ class MoRIIOConstants:
     DEFAULT_NOTIFY_PORT = "61005"
 
     # Timeouts
-    ABORT_REQUEST_TIMEOUT = 3600
     HANDSHAKE_RECV_TIMEOUT_S = 30.0
 
 

@@ -170,6 +170,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
             remote_dp_rank=0,
             tp_size=8,
             transfer_id=5,
+            source_deadline=None,
         )
         # No exception: the rank survives and the scheduler hears about it.
         conn._issue_read_for_req("req", meta)
@@ -398,6 +399,7 @@ class WritePathTest(unittest.TestCase):
             remote_dp_size=1,
             tp_size=8,
             transfer_id=0,
+            source_deadline=None,
             **extra,
         )
 
@@ -1229,6 +1231,8 @@ class SchedulerSlotTest(unittest.TestCase):
         sched.dp_rank = 0
         sched._reqs_need_recv = {}
         sched._awaiting_send = set()
+        sched._source_expiry = {}
+        sched._receives_to_release = {}
         sched.request_id_to_transfer_id = {}
         sched.transfer_id_to_request_id = {}
         return sched
