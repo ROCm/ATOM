@@ -59,7 +59,7 @@ from atom.utils import CpuGpuBuffer, envs
 logger = logging.getLogger("atom")
 
 #: Persistent q slots, as a multiple of `max_num_seqs`; one slot holds one
-#: request's block of `mtp_k` q rows (`draft_tokens_per_seq` less the anchor row). Slots are reclaimed by expiry (`DraftQSlots`), and
+#: request's block of `mtp_k` q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
 #: the headroom above the live set is what makes the expired entry usually a
 #: finished request rather than a running one.
 _Q_SLOT_OVERSUBSCRIBE = 2
