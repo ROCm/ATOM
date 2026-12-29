@@ -178,18 +178,27 @@ request, after its write-done went out. Labels: `dp_rank`, `pp_rank`,
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
-| `atom:pd_send_phase_seconds` | Histogram, s | One non-chunked write request (one request to one decode rank), by `phase`: `queue` (listener receipt, through the write ack and landing-partition sync, until a send worker takes it), `lookup` (until the first RDMA write), `write` (every RDMA write), `notify` (the success write-done) and `total` (receipt to the last phase that ended, or to the failure). `outcome` is `ok` once the success write-done went out, else `failed`; a failed send observes only the phases it ended, plus `total`. |
+| `atom:pd_send_phase_seconds` | Histogram, s | One non-chunked write request (one request to one decode rank), by `phase`: `queue` (listener receipt, through the write ack and landing-partition sync, until a send worker takes it), `lookup` (until the worker starts the transfer), `write` (the whole transfer, until its last RDMA write returned), `notify` (the success write-done) and `total` (receipt to the last phase that ended, or to the failure). `outcome` is `ok` once the success write-done went out, else `failed`; a failed send observes only the phases it ended, plus `total`. |
 
 The phases run back to back, so an `ok` send's four phases sum to its `total`.
-What `lookup` and `write` hold depends on where the send runs:
+`write` is more than RDMA time: the worker also plans the request's descriptors
+in it. What else `lookup` and `write` hold depends on the send:
 
-- **In process** (the default), `write` includes the send stream's wait on the
-  stage's KV-ready CUDA event, i.e. the forward that produced the KV.
+- **At TP-TP** (producer PP=1), `lookup` includes the wait for the scheduler's
+  saved prefill of the request (at most `PREFILL_LOOKUP_TIMEOUT`, 60 s).
 - **In a send process** (`ATOM_PD_SEND_PROCESS=1`), `lookup` includes the wait
-  for the stage to report that forward complete (at most
-  `PREFILL_LOOKUP_TIMEOUT`, 60 s), so `write` holds no forward time.
-- **At TP-TP** (producer PP=1), `lookup` also includes the wait for the
-  scheduler's saved prefill of the request (also at most 60 s).
+  for the stage to report the request's forward complete (also at most 60 s).
+- **A staged send** gathers KV into a staging slot and writes from there, so
+  `write` includes the gathers and the waits for a free staging slot and for a
+  landing credit. In process, the gathers first wait for the stage's KV-ready
+  CUDA event, i.e. for the forward that produced the KV; in a send process
+  `lookup` has waited for it already. Staged are MiniMax-M3's head cuts with
+  `ATOM_PD_MINIMAX_LANDING=1`, which is all a send process sends of the paged
+  KV, and, from a producer without DCP to a DCP decode, the MLA rows
+  (`ATOM_PD_MLA_STAGING`) and the DSA index pages.
+- **Any other send** writes straight from the KV pages and does not wait for
+  that event. A request's compressor states (DeepSeek-V4) are gathered into a
+  staging buffer first, and `write` includes the wait for that gather.
 
 Compare `lookup` and `write` only between runs that send the same way; their
 sum is comparable across modes. `notify` is synchronous: the write-done goes
@@ -311,10 +320,10 @@ engine side instead: the pauses of the engine cores and ModelRunner workers.
 > for rather than scraped.
 
 `atom:gc_pause_seconds` is on by default wherever a metrics directory exists
-(`PROMETHEUS_MULTIPROC_DIR`, set by the API server); without one, as in offline
-inference, nothing is installed. Each engine core and worker then exports
-three more histogram series, one per generation; a worker writes a histogram
-file even with the device timer off.
+(`PROMETHEUS_MULTIPROC_DIR`, set by `python -m atom.entrypoints.openai_server`);
+without one, as in offline inference, nothing is installed. Each engine core and
+worker then records three more histogram series, one per generation; a worker
+writes a histogram file even with the device timer off.
 
 - **Recording.** A `gc.callbacks` entry reads `time.perf_counter` at the start
   and stop of each collection and queues the pause. A collection can run while
@@ -329,10 +338,12 @@ file even with the device timer off.
   `EngineCore/TP<r>`. With DP and PP together, stage `k`'s engine core of every
   DP replica is `EngineCore_PP<k>` (its workers stay apart:
   `EngineCore_PP<k>/DP<d>TP<r>`).
-- **Not covered.** The API server (its `gc_*` above), the P/D send process,
-  ATOMesh's server, which sets no metrics directory, and the workers of a
-  multi-node TP deployment on its other nodes: they write a directory that no
-  endpoint exports.
+- **Recorded, not exported.** The engine cores and workers of an ATOMesh
+  standalone server (`USE_ATOMESH_ENTRYPOINTS=1`), and the workers of a
+  multi-node TP deployment on its other nodes: they write into a metrics
+  directory that no endpoint reads.
+- **Not timed.** The API server (its `gc_*` above), ATOMesh's own server process
+  and the P/D send process.
 
 ---
 

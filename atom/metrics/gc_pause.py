@@ -20,7 +20,7 @@ from prometheus_client import Histogram
 
 logger = logging.getLogger("atom")
 
-# Starts below 1 ms: young-generation pauses take tens of microseconds.
+# From 100 us, for the young generations.
 GC_PAUSE_BUCKETS = (0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0)
 FLUSH_INTERVAL_S = 1.0
 
@@ -73,8 +73,8 @@ def _flush_every(metrics: GCPauseMetrics, interval_s: float) -> None:
 def install_gc_pause_metrics(process: str) -> GCPauseMetrics | None:
     """Time this process's collections under the label ``process``.
 
-    Once per process, and only where a multiprocess metrics directory exports
-    the series (a server); without one nothing would read it. Never raises.
+    Once per process, and only with a multiprocess metrics directory, as under
+    the server entrypoints; without one nothing could read it. Never raises.
     """
     global _installed
     if _installed is not None:

@@ -15,8 +15,8 @@ from prometheus_client import CollectorRegistry, Histogram
 
 logger = logging.getLogger("atom")
 
-# Finer than LATENCY_BUCKETS from 15 to 75 ms, where sends sit; the top bound
-# is the producer's transfer deadline (PD_TRANSFER_DEADLINE_S).
+# Finer than LATENCY_BUCKETS from 15 to 75 ms; the top bound is the producer's
+# transfer deadline (PD_TRANSFER_DEADLINE_S).
 SEND_PHASE_BUCKETS = (
     0.0005,
     0.001,
@@ -47,10 +47,12 @@ SEND_PHASES = ("queue", "lookup", "write", "notify")
 
 _SEND_PHASE_HELP = (
     "One P/D producer write request by phase. queue: listener receipt to a send "
-    "worker taking it. lookup: to the first RDMA write, including the KV-ready "
-    "wait in a send process and the saved-prefill wait at TP-TP. write: every "
-    "RDMA write, including the in-process KV-ready wait. notify: the synchronous "
-    "write-done. total: receipt to the last phase that ended, or to the failure. "
+    "worker taking it. lookup: until the worker starts the transfer, including the "
+    "saved-prefill wait at TP-TP and the KV-ready wait in a send process. write: "
+    "the whole transfer: planning, every RDMA write and, for a staged send, the "
+    "gathers, the slot and credit waits and, in process, the KV-ready wait. "
+    "notify: the synchronous write-done. total: receipt to the last phase that "
+    "ended, or to the failure. "
     "Chunked transfers, early handoff included, are not measured."
 )
 

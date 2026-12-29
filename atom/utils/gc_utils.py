@@ -192,12 +192,12 @@ def maybe_attach_gc_debug_callback(context: str) -> None:
     """Under ``ATOM_GC_DEBUG``, log every collection.
 
     Deliberately expensive: it counts the tracked set on each pass, which cost
-    ~90s of extra startup on a V4-Flash tp1. A server's ``/metrics`` has the
-    pause times of its engine cores and their workers without it
-    (``atom:gc_pause_seconds``); for every other process -- the API server, the
-    ATOMesh server, TP workers on other nodes, offline inference -- this log is
-    the only way to see them. A torch trace is none: a stall in the EngineCore
-    idles the workers, and an idle worker emits no trace event at all.
+    ~90s of extra startup on a V4-Flash tp1. The API server's ``/metrics`` has
+    the pause times of its engine cores and their workers without it
+    (``atom:gc_pause_seconds``). For the API server itself, every process of an
+    ATOMesh standalone server, TP workers on other nodes and offline inference,
+    this log is the only way to see them. A torch trace is none: a stall in the
+    EngineCore idles the workers, and an idle worker emits no trace event at all.
     """
     from atom.utils import envs
 

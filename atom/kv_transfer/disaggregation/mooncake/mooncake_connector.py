@@ -3307,7 +3307,7 @@ class MooncakeConnector(KVConnectorBase):
                         target,
                     )
 
-            timer.mark()  # lookup ends at the first write
+            timer.mark()  # write is the whole transfer, its planning included
             if has_slot_data:
                 transfer_ok = self._execute_block_slot_transfer(
                     request_data,
