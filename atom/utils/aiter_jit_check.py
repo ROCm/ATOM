@@ -83,14 +83,16 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
             return [], 0, len(sos)
         log = None
         top = os.path.realpath(top.strip())
-        # a path outside the checkout would fail the one `git log` for all of them
-        every = sorted(
-            p
-            for p in set().union(*(p for _, p in modules.values()))
-            if p.startswith(top + os.sep)
-        )
-        if not every:
+        # a path outside the checkout would fail the one `git log` for all of them,
+        # and has no commit to date it: a module with no other source is not checked
+        modules = {
+            n: (so, {p for p in ps if p.startswith(top + os.sep)})
+            for n, (so, ps) in modules.items()
+        }
+        modules = {n: m for n, m in modules.items() if m[1]}
+        if not modules:
             return [], 0, len(sos)
+        every = sorted(set().union(*(p for _, p in modules.values())))
         # newest commit time of each path (a file, or a directory: any file under it)
         log = _git(
             root, ["log", "--format=%x00%ct", "--name-only", "--", *every], deadline

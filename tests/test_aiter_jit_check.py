@@ -89,6 +89,11 @@ def test_stale_modules(tmp_path):
     assert stale_modules(str(jit), str(root), srcs.get) == []
     # how many were compared: the two with known sources, of three
     assert _stale(str(jit), str(root), srcs.get)[1:] == (2, 3)
+    # a module whose only source is outside the checkout is not checked
+    srcs["module_unknown"] = [str(outside)]
+    assert _stale(str(jit), str(root), srcs.get)[1:] == (2, 3)
+    away = {"module_old": [str(outside)]}
+    assert _stale(str(jit), str(root), away.get) == ([], 0, 3)
     # no budget: nothing compared, nothing reported
     assert _stale(str(jit), str(root), srcs.get, budget=0) == ([], 0, 3)
     # no git checkout: nothing reported

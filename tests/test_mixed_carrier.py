@@ -333,7 +333,7 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
     monkeypatch.setattr(
         aiter_jit_check,
         "check_aiter_jit",
-        lambda c, r: jit_checked.append(check(c, r)),
+        lambda c, r: jit_checked.append((c is cfg, r, check(c, r))),
     )
 
     class Runner(mr.ModelRunner):
@@ -385,7 +385,7 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
 
     with pytest.raises(WarmupReached):
         Runner(0, cfg)
-    assert jit_checked == [[]]
+    assert jit_checked == [(True, 0, [])]
 
 
 @pytest.mark.parametrize("slots", [1, 2])
