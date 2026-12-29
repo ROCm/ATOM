@@ -434,12 +434,12 @@ def test_a_later_lookup_replaces_what_an_earlier_one_leased(
 
 @pytest.mark.parametrize("async_renew", [False, True])
 @pytest.mark.parametrize("resumes_at_the_last", [True, False])
-def test_a_fresh_hit_renews_only_the_tail_its_lookup_did_not_lease(
+def test_a_fresh_hit_is_renewed_when_its_lookup_did_not_lease_its_tail(
     cluster, monkeypatch, scheduler_clock, resumes_at_the_last, async_renew
 ):
     """The lookup asks for the last of the tails the engine knows. A hit that ends
-    before it resumes at an older one, which the load then renews itself, off the
-    scheduler thread with ``ATOM_STORE_ASYNC_RENEW``."""
+    before it resumes at an older one, so the load renews what it reads as an older
+    hit does: once, also when the hit gets old while an asynchronous renewal runs."""
     monkeypatch.setenv("ATOM_STORE_ASYNC_RENEW", str(int(async_renew)))
     monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
     monkeypatch.delenv("ATOM_STORE_COEVICT_ORPHANS", raising=False)
@@ -473,13 +473,21 @@ def test_a_fresh_hit_renews_only_the_tail_its_lookup_did_not_lease(
         load = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=boundary)
         if async_renew:  # never waits on this thread
             monkeypatch.setattr(scheduler._lookup_client, "_renew_now", None)
+            with scheduler._lookup_client.backend_slot.take():
+                goes_out = scheduler._ensure_lookup_pin(seq, "1", load) is True
+                assert goes_out == resumes_at_the_last
+            if not goes_out:
+                scheduler_clock.now += 2.0
         wait_until(
             lambda: scheduler._ensure_lookup_pin(seq, "1", load) is True, "the renewal"
         )
 
         asked = [c[1] for c in store.calls[before:] if c[0] == "exists"]
-        want = [] if resumes_at_the_last else backend.window_probe.tail(tails[2])
-        assert [k for rpc in asked for k in rpc if k != keys.STORE_TAINT_KEY] == want
+        want = [keys.STORE_TAINT_KEY]
+        for rank in range(2):
+            want += keys.chunk_keys(scheduler._namespace, rank, 2, hashes, 0, 2)
+        want += backend.window_probe.tail(tails[2])
+        assert asked == ([] if resumes_at_the_last else [want])
         # What the lookup leased is remembered for its request only.
         assert backend.leased_beside("1") == {tails[4]}
         scheduler._clear_pending_load("1")

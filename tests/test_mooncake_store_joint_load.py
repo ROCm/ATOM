@@ -117,18 +117,19 @@ def test_a_build_without_a_publish_ships_both_legs(
     assert tier.build_connector_meta().state_loads == []
 
 
-def test_a_fresh_hit_asks_for_an_image_its_lookup_did_not_find(
+def test_a_fresh_hit_is_renewed_when_its_lookup_did_not_find_its_image(
     cluster, state_engine, monkeypatch, scheduler_clock
 ):
     tier = state_engine.tier
-    _seq, h = _park_joint_load(cluster, state_engine, monkeypatch, image_in_store=False)
+    seq, h = _park_joint_load(cluster, state_engine, monkeypatch, image_in_store=False)
     asked = state_tier._exists_calls(cluster)
 
     tier.build_connector_meta()
 
     [renewal] = state_tier._exists_calls(cluster)[len(asked) :]
-    image = tier._lookup_client.backend.image_probe.image_keys(h)
-    assert [key for key in renewal if key != keys.STORE_TAINT_KEY] == image
+    want = keys.chunk_keys(tier._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5)
+    want += tier._lookup_client.backend.image_probe.image_keys(h)
+    assert [key for key in renewal if key != keys.STORE_TAINT_KEY] == want
 
 
 def test_a_build_leaves_other_state_loads_for_the_publish(

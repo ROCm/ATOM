@@ -894,8 +894,8 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             # Its lookup leased the chunks just now, but of what else the load
             # reads only what it asked for.
             leased = self._lookup_client.backend.leased_beside(sid)
-            missed = self._keys_beside_chunks(seq, spec, leased)
-            return not missed or self._renew_before_load(seq, sid, 0, 0, *missed)
+            if not self._keys_beside_chunks(seq, spec, leased):
+                return True
         start = int(spec.hbm_cached_tokens)
         end = int(
             spec.lmcache_cached_tokens
