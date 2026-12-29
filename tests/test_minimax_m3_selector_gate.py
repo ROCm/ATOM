@@ -321,6 +321,7 @@ class TestOneWaveSelector:
         queries=QUERIES,
         decode=0,
         pages=1,
+        bounds=HEADS * QUERIES,
     ):
         """One `_launch_select`: how often aiter's per-row selector and the table's own
         launch ran."""
@@ -355,7 +356,8 @@ class TestOneWaveSelector:
             num_warps=1,
             emit=True,
             block_page_stride=1,
-            n_valid_column_per_row=torch.zeros(self.HEADS * queries, dtype=torch.int32),
+            n_valid_column_per_row=bounds
+            and torch.zeros(min(bounds, self.HEADS * queries), dtype=torch.int32),
             pages_per_block=pages,
         )
         return ran
@@ -379,12 +381,32 @@ class TestOneWaveSelector:
         assert scores.shape == (24, 40) and ids.shape == (24, 16) and len(lens) == 24
         assert (init, local, table) == (0, 1, "table")
 
-    def test_a_table_of_several_pages_a_block_is_a_launch_behind_it(
-        self, m, monkeypatch, fly
+    @pytest.mark.parametrize("pages, writes", [(8, True), (1, False)])
+    def test_a_table_it_cannot_write_is_a_launch_behind_it(
+        self, m, monkeypatch, fly, pages, writes
     ):
-        assert self._launch(m, monkeypatch, pages=8) == {"aiter": 0, "table": 1}
+        """Several pages a block, or a table `writes_table` declines."""
+        fly.writes_table = lambda table, rows, width: writes
+        assert self._launch(m, monkeypatch, pages=pages) == {"aiter": 0, "table": 1}
         ((args, _),) = fly.calls
         assert args[-1] is None
+
+    def test_a_call_it_declines_goes_on_to_aiters(self, m, monkeypatch, fly):
+        fly.block_topk = lambda *args, **kw: False
+        assert self._launch(m, monkeypatch)["aiter"] == 1
+
+    def test_rows_without_a_bound_each_keep_the_other_selectors(
+        self, m, monkeypatch, fly
+    ):
+        ran = []
+        monkeypatch.setattr(m, "_parallel_prefill_selector_wins", lambda **kw: True)
+        monkeypatch.setattr(
+            m, "_launch_parallel_prefill_selector", lambda *args: ran.append(1)
+        )
+        self._launch(m, monkeypatch, bounds=None)
+        assert ran == [1]
+        assert self._launch(m, monkeypatch, bounds=self.QUERIES)["aiter"] == 1
+        assert not fly.calls
 
     def test_a_short_prefill_and_a_decode_keep_aiters(self, m, monkeypatch, fly):
         assert self._launch(m, monkeypatch, queries=self.QUERIES - 1)["aiter"] == 1
