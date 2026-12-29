@@ -11,7 +11,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
-from atomrl.engine.training import megatron_native_engine as eng
+from atomrl.engine.training import megatron_te_rmsnorm as rn
 
 _BACKWARD_ONLY = "ATOMRL_TE_TRITON_RMSNORM_BACKWARD_ONLY"
 _TUNERS = ("_rmsnorm_bwd_triton", "_rmsnorm_bwd_dg_reduce_triton")
@@ -50,8 +50,8 @@ def _untouched(te, choose):
 def test_triton_rmsnorm_runs_backward_only_and_is_tuned_per_width(te, monkeypatch):
     monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
     monkeypatch.setenv(_BACKWARD_ONLY, "1")
-    assert eng._triton_rmsnorm_backward_only() is True
-    assert eng._triton_rmsnorm_backward_only() is True  # one wrapper, not two
+    assert rn.install() is True
+    assert rn.install() is True  # one wrapper, not two
 
     # Keyed on n_rows, every new micro-batch token count re-ran the config sweep.
     assert [getattr(te.kernels, n).keys for n in _TUNERS] == [["n_cols"]] * 2
@@ -65,24 +65,55 @@ class _TeRMSNorm(torch.nn.Module):
     """Stands for TE's class, whose instances choose Triton when they are built."""
 
 
-@pytest.mark.parametrize("known", [True, False])
-def test_standalone_rmsnorm_modules_stay_on_te(monkeypatch, caplog, known):
+def _switch_on(monkeypatch):
+    monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
+    monkeypatch.setenv(_BACKWARD_ONLY, "1")
+
+
+@pytest.fixture
+def te_ops(te, monkeypatch):
     ops = ModuleType("transformer_engine.pytorch.ops")
     ops.RMSNorm = _TeRMSNorm
     monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.ops", ops)
     for parent in ("transformer_engine", "transformer_engine.pytorch"):
         monkeypatch.setitem(sys.modules, parent, ModuleType(parent))
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_standalone_rmsnorm_modules_stay_on_te(te_ops, monkeypatch, caplog, known):
+    _switch_on(monkeypatch)
+    assert rn.install() is True
     q_norm, other = _TeRMSNorm(), torch.nn.Linear(2, 2)
     if known:
         q_norm.use_rmsnorm_triton = True
 
-    eng._keep_te_rmsnorm_modules(torch.nn.Sequential(other, q_norm))
+    rn.keep_te_modules(torch.nn.Sequential(other, q_norm))
 
     assert getattr(q_norm, "use_rmsnorm_triton", None) is (False if known else None)
     # a TE that keeps the choice elsewhere is reported, not passed over
     assert ["use_rmsnorm_triton" in r.getMessage() for r in caplog.records] == (
         [] if known else [True]
     )
+
+
+@pytest.mark.parametrize("why", ["not asked for", "TE's switch alone", "TE left alone"])
+def test_standalone_rmsnorm_modules_are_te_s_own_where_the_patch_is_not_in(
+    te, te_ops, monkeypatch, why
+):
+    for name in ("NVTE_USE_RMSNORM_TRITON", _BACKWARD_ONLY):
+        monkeypatch.delenv(name, raising=False)
+    if why == "TE's switch alone":
+        monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
+    elif why == "TE left alone":
+        _switch_on(monkeypatch)
+        te.kernels._rmsnorm_bwd_triton.keys = ["rows", "width"]
+    assert rn.install() is False
+    norm = _TeRMSNorm()
+    norm.use_rmsnorm_triton = True
+
+    rn.keep_te_modules(torch.nn.Sequential(norm))
+
+    assert norm.use_rmsnorm_triton is True
 
 
 @pytest.mark.gpu
@@ -106,7 +137,8 @@ def test_a_real_te_rmsnorm_runs_tes_kernels_after_the_reset(monkeypatch):
     own, ours = build("0"), build("1")
     assert own.use_rmsnorm_triton is False and ours.use_rmsnorm_triton is True
 
-    eng._keep_te_rmsnorm_modules(torch.nn.Sequential(ours))
+    monkeypatch.setattr(rn, "_installed", lambda: True)
+    rn.keep_te_modules(torch.nn.Sequential(ours))
 
     assert ours.use_rmsnorm_triton is False
     for a, b in zip(run(own), run(ours)):
@@ -126,7 +158,7 @@ def test_te_keeps_its_own_meaning_unless_both_variables_are_set(
             monkeypatch.setenv(name, value)
     choose = te.common._get_normalization_func
 
-    assert eng._triton_rmsnorm_backward_only() is False
+    assert rn.install() is False
 
     _untouched(te, choose)
     # asking for the backward alone does nothing without TE's switch, and says so
@@ -166,7 +198,7 @@ def test_a_te_the_patch_does_not_fit_is_left_untouched_with_a_warning(
     choose = getattr(te.common, "_get_normalization_func", None)
 
     # False: the engine then leaves the standalone norms as TE built them, too
-    assert eng._triton_rmsnorm_backward_only() is False
+    assert rn.install() is False
 
     assert getattr(te.common, "_get_normalization_func", None) is choose
     assert te.kernels._rmsnorm_bwd_triton.keys == ["n_rows", "n_cols"]

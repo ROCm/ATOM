@@ -31,6 +31,12 @@ image already holds, built at the commit in ``release/versions.env``. After a
 change of that commit, run the byte comparison above on a GPU: the scale
 formula and the byte layout are copies of TE's.
 
+New kernels go to ROCm/aiter as a rule (``atomrl/lumen/CLAUDE.md``). These three
+stay here because they are the inside of a TE function and no op of their own: they
+take TE's quantizers, write the storage of TE's quantized tensors and repeat the
+scale rule of one TE commit, so they have to change with the TE that AtomRL pins,
+and nothing but TE's grouped layers calls them.
+
 Opt-in with ``ATOMRL_TE_GROUPED_FP8_QUANT=1``.
 """
 

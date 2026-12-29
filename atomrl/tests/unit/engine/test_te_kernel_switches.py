@@ -14,7 +14,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
-from atomrl.engine.training import megatron_native_engine as native
+from atomrl.engine.training import megatron_te_rmsnorm as rn
 from atomrl.lumen.kernels import te_grouped_fp8_quant as gq
 from tests.unit.engine.test_megatron_overlap_grad_reduce import native_engine
 
@@ -139,10 +139,10 @@ def test_a_te_without_triton_rmsnorm_is_reported(monkeypatch, caplog):
     monkeypatch.setitem(sys.modules, "transformer_engine_torch", None)
     monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
     monkeypatch.delenv(switch, raising=False)
-    native._triton_rmsnorm_backward_only()
+    rn.install()
     assert not caplog.records
     monkeypatch.setenv(switch, "1")
-    native._triton_rmsnorm_backward_only()
+    rn.install()
     (record,) = caplog.records
     assert record.levelname == "WARNING"
     assert f"{switch}=1" in record.getMessage()
@@ -253,13 +253,12 @@ def test_a_malformed_split_reaches_te_and_never_a_kernel(
     assert given == [((x, splits, ours), {"an_option": 3}), ((x, splits, ours), {})]
 
 
-@pytest.mark.parametrize("backward_only", [True, False])
 @pytest.mark.parametrize("build_optimizer", [True, False])
 def test_initialize_applies_both_switches_around_the_model_build(
-    monkeypatch, tmp_path, build_optimizer, backward_only
+    monkeypatch, tmp_path, build_optimizer
 ):
     """Also in an engine that only runs forwards, which has neither DDP nor an optimizer. The
-    standalone norms change only where TE took the backward-only RMSNorm."""
+    standalone norms exist once the model is built."""
     steps = []
 
     def ddp(**kwargs):
@@ -272,20 +271,17 @@ def test_initialize_applies_both_switches_around_the_model_build(
 
     build = gpt_model.GPTModel
 
-    def step(name, result=None):
-        return lambda *a, **kw: (steps.append(name), result)[1]
+    def step(name):
+        return lambda *a, **kw: steps.append(name)
 
     monkeypatch.setattr(
         gpt_model, "GPTModel", lambda **kw: steps.append("model") or build(**kw)
     )
     monkeypatch.setattr(gq, "install", step("grouped FP8"))
-    monkeypatch.setattr(
-        native, "_triton_rmsnorm_backward_only", step("rmsnorm", backward_only)
-    )
-    monkeypatch.setattr(native, "_keep_te_rmsnorm_modules", step("q / k norms"))
+    monkeypatch.setattr(rn, "install", step("rmsnorm"))
+    monkeypatch.setattr(rn, "keep_te_modules", step("q / k norms"))
 
     eng.initialize()
 
-    built = ["grouped FP8", "rmsnorm", "model"]
-    built += ["q / k norms"] if backward_only else []
+    built = ["grouped FP8", "rmsnorm", "model", "q / k norms"]
     assert steps == built + (["ddp"] if build_optimizer else [])

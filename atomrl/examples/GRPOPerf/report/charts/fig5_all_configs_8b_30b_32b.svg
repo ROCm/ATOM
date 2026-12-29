@@ -93,6 +93,6 @@
 <text x="1435.4" y="740.0" font-size="15" fill="#1a1a1a" text-anchor="middle">1-step off</text>
 <text x="1435.4" y="762.0" font-size="14" fill="#6e6e6e" text-anchor="middle">32 GPUs</text>
 <text x="60.0" y="836.0" font-size="15" fill="#6e6e6e" text-anchor="start">† = no run passed the correctness gate (FP8 training; Qwen3-8B on-policy with MXFP8 generation): mean of all runs, performance reference only.</text>
-<text x="60.0" y="859.0" font-size="15" fill="#6e6e6e" text-anchor="start">Level B: tuned FP8 GEMM tables (8B / 32B FP8 generation) and the Triton RMSNorm backward (all 32B rows). 235B is not shown (different scale).</text>
-<text x="60.0" y="882.0" font-size="15" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement on MI355X.</text>
+<text x="60.0" y="859.0" font-size="15" fill="#6e6e6e" text-anchor="start">Level B: tuned GEMM tables for FP8 (8B / 32B) and MXFP8 (32B) generation, Triton RMSNorm backward (all 32B rows), fp32 expert routing probabilities (30B FP8 training).</text>
+<text x="60.0" y="882.0" font-size="15" fill="#6e6e6e" text-anchor="start">235B is not shown (different scale). Source: AtomRL final measurement on MI355X.</text>
 </svg>
