@@ -339,6 +339,22 @@ class ModelsFileTest(unittest.TestCase):
                     self.assertIsNone(accuracy["model_args"])
                     self.assertIsNone(accuracy["gen_kwargs"])
 
+    def test_a_dcp_prefill_leaves_its_kimi_decode_without_landing(self):
+        # Only a non-DCP prefill lands, so a DCP-to-DCP decode turns the pool off.
+        cells = [
+            cell
+            for suite in file_suites()
+            for cell in expand_file(suite)
+            if cell["model"].startswith("Kimi-K3")
+            and cell["disaggregated"]
+            and cell["service"]["prefill"].get("dcp", 1) > 1
+            and cell["service"]["decode"].get("dcp", 1) > 1
+        ]
+        self.assertTrue(cells)
+        for cell in cells:
+            with self.subTest(cell=cell["name"]):
+                self.assertEqual(cell["env"]["decode"].get("ATOM_PD_MLA_LANDING"), "0")
+
 
 class EvalOnlyTaskTest(unittest.TestCase):
     def eval_only(self, task):
