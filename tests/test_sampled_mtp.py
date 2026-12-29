@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Sampled MTP drafts (`atom/models/sampled_mtp.py`, `EagleProposer` under
-ATOM_SPEC_LOSSLESS_SAMPLING), without a GPU: the real arming, propose loop,
-draft passes and q staging, around a torch stand-in of the sampled op.
-`tests/gpu/test_sampled_mtp.py` runs the op and the verify kernels."""
+"""Sampled MTP drafts (`atom/models/sampled_mtp.py`, `EagleProposer`) without a
+GPU: the real arming, propose loop, draft passes and q staging, around a torch
+stand-in of the sampled op. `tests/gpu/test_sampled_mtp.py` runs the kernels."""
 
 import logging
 import sys
@@ -62,7 +61,6 @@ def sample_position(logits, prev_ids, w1, w2, out, sampling, position, noise_off
     q = filtered(
         logits, sampling.temperatures[:n], sampling.top_k[:n], sampling.top_p[:n]
     )
-    # a uniform for each (step, position, row), as the op's counters give
     gen = torch.Generator().manual_seed(int(sampling.seed[0]) * 1009 + noise_offset)
     u = torch.rand(len(sampling.q_row_base), dtype=torch.float64, generator=gen)[:n]
     ids = (u[:, None] >= q.cumsum(-1)).sum(-1).clamp(max=V - 1)

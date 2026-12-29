@@ -147,7 +147,6 @@ def test_two_chained_drafts_emit_the_targets_law(top_k, top_p):
     out, (accepted, _, _) = verify(**args, **kwargs)
     share = torch.bincount(accepted, minlength=3).float() / n
     assert bool((share > 0.05).all()), share  # rejected at 1, at 2, and a bonus
-    # past a rejection at 1 the request's next step samples the target
     fresh = torch.multinomial(law[out[:, 0].long()], 1)[:, 0]
     pair = torch.stack((out[:, 0], torch.where(accepted > 0, out[:, 1], fresh)), 1)
     assert _follows(pair, joint)
@@ -183,7 +182,6 @@ def test_a_recorded_step_replays_the_bits():
     torch.cuda.synchronize()
     for t, want in zip(tensors, eager, strict=True):
         assert torch.equal(t, want)
-    # the step's seed is read on replay, not baked
     draft.draft_sampling.seed.add_(1)
     graph.replay()
     assert not torch.equal(out, eager[0])
