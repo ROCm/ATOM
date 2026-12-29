@@ -4,22 +4,25 @@
 
 """Native CSA2 mixed extends, including publication of two independent query layouts."""
 
+import sys
 from contextlib import nullcontext
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
-from aiter_stub import atom_without_aiter
+from aiter_stub import atom_under_stubs, atom_without_aiter
 
 from atom.model_engine.scheduler import ScheduledBatch
-from atom.model_engine.sequence import BlockTable
+from atom.model_engine.sequence import BlockTable, SequenceType
 from atom.model_engine.state_runtime import StateMaintenanceOps
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.utils.h2d import PublicationOwner
 from tests.attentions.deepseek_v41.helpers import (
     PagedRequest,
+    cpu_metadata_builder,
     metadata_buffers,
     prepare_step,
     stage_query_layout,
@@ -44,7 +47,7 @@ def builder():
         )
         b.model_runner = SimpleNamespace(
             forward_vars=metadata_buffers(4, 16, 4, "cpu", b.geometry),
-            config=SimpleNamespace(enable_tbo=False),
+            config=SimpleNamespace(enable_tbo=False, enable_mixed_prefill_decode=True),
             pool_plan=SimpleNamespace(entries={backend.STATE_SLOT_CLASS: 4}),
         )
         var = b.model_runner.forward_vars
@@ -55,12 +58,22 @@ def builder():
         yield b
 
 
-def test_sglang_pure_prefill_and_capture_publish_decoder(builder):
-    pytest.importorskip("sglang")
+def test_sglang_pure_prefill_and_capture_publish_decoder(builder, monkeypatch):
     from atom.model_ops.attentions.deepseek_v41.backend import DECODER_ROWS
-    from atom.plugin.sglang.deepseek_v41_bridge import _make_builder_cls
 
-    cls = _make_builder_cls()
+    # The real adapter only needs SGLang's pools for live scheduling.
+    pools = ModuleType("sglang.srt.model_executor.forward_context")
+    info = ModuleType("sglang.srt.model_executor.forward_batch_info")
+    info.ForwardMode = type("ForwardMode", (), {})
+
+    def unused_pool():
+        raise AssertionError("staging a supplied batch should not query SGLang pools")
+
+    pools.get_req_to_token_pool = pools.get_token_to_kv_pool = unused_pool
+    with atom_under_stubs() as load, monkeypatch.context() as patch:
+        patch.setitem(sys.modules, pools.__name__, pools)
+        patch.setitem(sys.modules, info.__name__, info)
+        cls = load("atom.plugin.sglang.deepseek_v41_bridge")._make_builder_cls()
     plugin = cls.__new__(cls)
     plugin.__dict__.update(vars(builder))
     plugin._decoder_replays, plugin.max_bs = True, 4
@@ -177,7 +190,7 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
         plan = metadata.step.decoder
         tail = plan.tail
         real_rows = [5, 6, 7, 8, 9] if finishing else [9]
-        assert ScheduledBatch.mixed_decoder_tail_rows(batch, 4) == len(real_rows)
+        assert builder.dp_step_rows(batch) == len(real_rows)
         assert tail.running_tokens == len(real_rows)
         assert plan.last.numel() == (2 if finishing else 1)
         assert plan.filled == plan.filled_gpu.item() == len(real_rows)
@@ -293,6 +306,42 @@ def test_profile_releases_arena_held_by_engram_overlap(builder, monkeypatch, fai
     assert overlap.step is None
 
 
+@pytest.fixture
+def fp8_backend(monkeypatch):
+    with atom_without_aiter() as load:
+        backend = load("atom.model_ops.attentions.deepseek_v41.backend")
+        query = Mock(return_value=True)
+        monkeypatch.setattr(backend, "native_fp8_attention_on", query)
+        yield query
+
+
+@pytest.mark.parametrize("dpa", [False, True])
+def test_only_native_mixed_fp8_requires_mxfp8_queries(monkeypatch, fp8_backend, dpa):
+    fp8_backend.return_value = False
+    cpu_metadata_builder(monkeypatch, "gfx942", "fp8", dpa, True)
+    cpu_metadata_builder(monkeypatch, "gfx942", "bf16", dpa, True, mixed=True)
+    fp8_backend.assert_not_called()
+    with pytest.raises(ValueError, match="requires native MXFP8"):
+        cpu_metadata_builder(monkeypatch, "gfx942", "fp8", dpa, True, mixed=True)
+    fp8_backend.return_value = True
+    builder = cpu_metadata_builder(monkeypatch, "gfx950", "fp8", dpa, True, mixed=True)
+    model = builder.config
+    heads = model.num_attention_heads if dpa else model.num_attention_heads // 4
+    assert fp8_backend.call_count == 2
+    for call in fp8_backend.call_args_list:
+        assert call.args == (torch.device("cpu"), heads, model.head_dim)
+
+
+def test_decoder_row_exchange_has_the_same_width_on_every_peer(builder):
+    pure = SimpleNamespace(is_mixed=False, is_dummy_run=False)
+    idle = SimpleNamespace(is_dummy_run=True)
+    assert builder.dp_step_rows(pure) is None
+    builder._decoder_replays = True
+    assert builder.dp_step_rows(pure) == builder.dp_step_rows(idle) == 0
+    builder.model_runner.config.enable_mixed_prefill_decode = False
+    assert builder.dp_step_rows(pure) is None
+
+
 @pytest.mark.parametrize("local", ["mixed", "decode", "idle"])
 def test_dp_mixed_vote_keeps_all_ranks_eager(builder, monkeypatch, local):
     from test_forward_mode import _batch, _decide, _fake_sync
@@ -322,3 +371,92 @@ def test_dp_mixed_vote_keeps_all_ranks_eager(builder, monkeypatch, local):
     assert mode.sync.any_rank_needs_eager
     assert not mode.use_cudagraph and not mode.token_graph and not mode.req_graphs
     assert mode.is_prefill == (local != "decode")
+
+
+@pytest.mark.parametrize(
+    "replay,finishing,tail,queries",
+    [
+        (True, False, 1, 1),
+        (True, True, 7, 2),
+        (False, False, None, None),
+    ],
+)
+def test_bounded_mixed_exchange_with_unfinished_prefill_peer(
+    seq_factory, monkeypatch, fp8_backend, replay, finishing, tail, queries
+):
+    """The decode anchor alone must keep the whole group in the decoder."""
+    from atom.utils.forward_context import DPMetadata
+
+    with atom_without_aiter() as load:
+        mr = load("atom.model_engine.model_runner")
+        bounded = load("atom.models.deepseek_v41.bounded_replay")
+        builder = cpu_metadata_builder(
+            monkeypatch, "gfx950", "fp8", True, replay, mixed=True, tokens=256
+        )
+
+    prompt = seq_factory(list(range(6 if finishing else 8)))
+    decode = seq_factory([5, 6])
+    decode.append_token(7)
+    decode.type = SequenceType.DECODE
+    batch = ScheduledBatch(
+        seqs={prompt.id: prompt, decode.id: decode},
+        num_scheduled_tokens=[6, 1],
+        total_tokens_num=7,
+        total_tokens_num_prefill=6,
+        total_tokens_num_decode=1,
+        total_seqs_num=2,
+        total_seqs_num_prefill=1,
+        total_seqs_num_decode=1,
+        is_final_chunk=[finishing, False],
+    )
+    parallel = SimpleNamespace(data_parallel_rank=0, data_parallel_size=2)
+    runner = mr.ModelRunner.__new__(mr.ModelRunner)
+    runner.config = builder.model_runner.config
+    runner.config.parallel_config = parallel
+    runner.config.enable_dwdp = runner.config.enable_tbo_decode = False
+    runner.attn_metadata_builder = builder
+    runner.capture_sizes_np = np.array([1, 2], dtype=np.int32)
+    runner.tbo_decode_graphs = False
+    runner.tokenID_processor = SimpleNamespace(is_pd_producer=False)
+    running = runner.running_tokens_per_dp_rank = np.zeros(2, dtype=np.int32)
+    monkeypatch.setattr(mr, "get_dp_group", lambda: SimpleNamespace(cpu_group=object()))
+
+    def gather(out, local_row, group):
+        out[0].copy_(local_row)
+        # A pure prefill peer with no final rows joins the same exchange.
+        peer = [8, 1, 1, 0, 0] + ([0] if replay else [])
+        out[1].copy_(torch.tensor(peer, dtype=local_row.dtype))
+
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+
+    class Decided(Exception):
+        pass
+
+    def after_decision(mode, batch):
+        raise Decided(mode)
+
+    runner._cut_ubatches = after_decision
+    with pytest.raises(Decided) as stop:
+        runner.prepare_model(batch)
+    mode = stop.value.args[0]
+    assert mode.sync.any_rank_needs_eager
+    if not replay:
+        assert mode.sync.backend_rows_per_dp_rank is None
+        return
+    forward = SimpleNamespace(
+        context=SimpleNamespace(
+            forward_mode=mode,
+            is_prefill=mode.is_prefill,
+            running_tokens_across_dp=running,
+        ),
+        dp_metadata=DPMetadata(running),
+    )
+    assert bounded.decoder_runs(forward)
+    width = bounded.tail_width(
+        mode.running_bs, builder.geometry.window_size, builder.max_num_batched_tokens
+    )
+    stages = bounded.decoder_stages(
+        forward, parallel, width, mode.running_bs, replaying=True
+    )
+    assert stages[0].tokens_across_dp == (tail, 256)
+    assert stages[1].tokens_across_dp == (queries, 2)

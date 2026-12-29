@@ -606,7 +606,8 @@ def test_a_dwdp_step_decides_its_shape_without_the_dp_group(
     runner.running_tokens_per_dp_rank = np.zeros(size, dtype=np.int32)
     runner.tbo_decode_graphs = False
     runner.attn_metadata_builder = types.SimpleNamespace(
-        step_needs_eager=lambda batch: False
+        step_needs_eager=lambda batch: False,
+        dp_step_rows=lambda batch: None,
     )
     runner._dspark_apply_q_bucket = lambda batch: None
     runner._local_tbo_eligibility = lambda batch: None

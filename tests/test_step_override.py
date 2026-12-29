@@ -113,6 +113,7 @@ def _prepare_runner(mod, *, prepare_step):
     )
     runner.attn_metadata_builder = SimpleNamespace(
         step_needs_eager=lambda b: False,
+        dp_step_rows=lambda batch: None,
         query_lengths=lambda *a: None,
         prepare_query_metadata=mock.Mock(return_value={}),
         consumes_device_verdict=mock.Mock(return_value=False),

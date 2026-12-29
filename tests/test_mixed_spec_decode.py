@@ -182,6 +182,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
     metadata = _mixed_metadata()
     runner.attn_metadata_builder = SimpleNamespace(
         step_needs_eager=lambda b: True,
+        dp_step_rows=lambda batch: None,
         prepare_query_metadata=lambda *a: {},
         consumes_device_verdict=lambda *a: False,
         settles_spec_status=lambda *a: False,

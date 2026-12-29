@@ -545,6 +545,7 @@ def test_a_backend_that_publishes_none_is_not_invented_a_width_for():
 def _graph_sync(across, prefill, tbo=False, eager=False):
     return DPSyncResult(
         scheduled_tokens_per_dp_rank=np.array(across, dtype=np.int32),
+        final_requests_per_dp_rank=np.zeros(len(across), dtype=np.int32),
         max_bs_across_dp=1,
         any_rank_needs_eager=eager,
         tbo_collective_active=tbo,

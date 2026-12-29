@@ -979,6 +979,7 @@ class InputOutputProcessor:
                 multimodal_data=multimodal_data,
                 media_on_prefill_instance=media_on_prefill,
                 enable_dp_attention=self.config.enable_dp_attention,
+                enable_mixed_prefill_decode=self.config.enable_mixed_prefill_decode,
             )
         n = max(1, int(getattr(sampling_params, "n", 1)))
         token_prompt = multimodal_data is None and not isinstance(

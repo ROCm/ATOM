@@ -66,7 +66,7 @@ def _with(idx, value):
     return make
 
 
-def test_mixed_tail_rows_and_queries_share_the_step_exchange(monkeypatch):
+def test_backend_rows_and_output_counts_share_the_step_exchange(monkeypatch):
     def pure_decode(local):
         peer = local.clone()
         peer[2], peer[4], peer[-1] = 0, 7, 0
@@ -75,9 +75,10 @@ def test_mixed_tail_rows_and_queries_share_the_step_exchange(monkeypatch):
     sync = _sync(
         monkeypatch,
         peers=[pure_decode],
-        **_base(is_prefill=True, final_requests=2, mixed_tail_rows=129),
+        **_base(is_prefill=True, final_requests=2, backend_rows=129),
     )
-    assert sync.mixed_decoder_rows == ((129, 2), (0, 7))
+    assert sync.backend_rows_per_dp_rank.tolist() == [129, 0]
+    assert sync.final_requests_per_dp_rank.tolist() == [2, 7]
 
 
 def test_the_batch_is_reduced_by_max_and_not_by_something_that_looks_like_it(

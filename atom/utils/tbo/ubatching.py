@@ -100,16 +100,19 @@ class DPSyncResult:
     # Each consumer reduces the row it needs: a gather's sizes are the row, an
     # all2all's receive width its SUM.
     ub_tokens_across_dp: tuple[tuple[int, ...], ...] | None
+    # Output requests in rank order, from the same gather as scheduled tokens.
+    final_requests_per_dp_rank: np.ndarray
+    # Optional row counts supplied and interpreted by the attention backend.
+    backend_rows_per_dp_rank: np.ndarray | None = None
     # DP-MAX of the per-seq decode length — only set when ``max_seqlen_q`` was
     # passed in (a block drafter under DP). Folded into this packed all_gather so
     # the graph-shape sync no longer needs its own separate all_reduce (halves
     # the per-step DP round-trips).
     max_seqlen_q_across_dp: int | None = None
-    # DP-MAX of the finishing prompts and decode requests on a rank.
-    max_final_requests_across_dp: int = 0
-    # Per-rank (tail rows, final queries) when any rank runs a compact tail.
-    # A zero tail count leaves that peer on its usual prefill/decode shape.
-    mixed_decoder_rows: tuple[tuple[int, int], ...] | None = None
+
+    @property
+    def max_final_requests_across_dp(self) -> int:
+        return int(self.final_requests_per_dp_rank.max())
 
     @property
     def any_rank_has_prefill(self) -> bool:
@@ -127,7 +130,7 @@ def sync_dp_metadata(
     running_tokens_per_dp_rank: np.ndarray,
     needs_eager: bool = False,
     final_requests: int = 0,
-    mixed_tail_rows: int | None = None,
+    backend_rows: int | None = None,
     local_meets_min_tokens: bool = False,
     local_can_split: bool = False,
     local_ub_tokens: tuple[int, int] = (0, 0),
@@ -150,17 +153,17 @@ def sync_dp_metadata(
       row 1 : scheduled_bs             -> max_bs_across_dp (MAX)
       row 2 : is_prefill (0/1)         -> prefill_across_dp, any_rank_has_prefill (OR)
       row 3 : needs_eager (0/1)        -> any_rank_needs_eager (OR)
-      row 4 : final_requests           -> max_final_requests_across_dp (MAX)
+      row 4 : final_requests           -> final_requests_per_dp_rank
       row 5 : meets_min_tokens (0/1)   -> OR  -> any rank reached the min-token bar [TBO only]
       row 6 : can_split (0/1)          -> AND -> every rank can split              [TBO only]
       row 7 : ub0_tokens               -> ub_tokens_across_dp[0]  [TBO prefill only]
       row 8 : ub1_tokens               -> ub_tokens_across_dp[1]  [TBO prefill only]
       row k+0 : max_seqlen_q           -> max_seqlen_q_across_dp (MAX)  [DSpark only]
-      last row: live mixed decoder tail rows, paired with row 4 [V4.1 bounded mixed only]
+      last row: backend_rows -> backend_rows_per_dp_rank [if enabled on all peers]
 
-    ``final_requests``: the finishing prompts and decode requests on this
-    rank. A mixed step must run the bounded decoder for its decode rows
-    even when no prompt finishes anywhere in the group.
+    ``final_requests`` counts the finishing prompts and decode requests on this
+    rank. The attention backend can contribute one additional integer per
+    rank. Its presence must depend on shared configuration, not local work.
 
     Rows 0 and 1 are the same batch in ATOM's two units; both ride this one
     collective because agreeing on only one of them still leaves two shapes.
@@ -187,7 +190,7 @@ def sync_dp_metadata(
     """
     tbo_fields = 9 if tbo_on else 5
     dspark_on = max_seqlen_q is not None
-    n_fields = tbo_fields + int(dspark_on) + int(mixed_tail_rows is not None)
+    n_fields = tbo_fields + int(dspark_on) + int(backend_rows is not None)
     local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
     local[0] = scheduled_tokens
     local[1] = scheduled_bs
@@ -201,8 +204,8 @@ def sync_dp_metadata(
         local[8] = local_ub_tokens[1]
     if dspark_on:
         local[tbo_fields + 0] = max_seqlen_q
-    if mixed_tail_rows is not None:
-        local[-1] = mixed_tail_rows
+    if backend_rows is not None:
+        local[-1] = backend_rows
 
     # A group of one is its own row, with nothing to exchange.
     gathered = [local]
@@ -261,12 +264,8 @@ def sync_dp_metadata(
         tbo_collective_active=tbo_collective_active,
         ub_tokens_across_dp=ub_tokens_across_dp,
         max_seqlen_q_across_dp=max_seqlen_q_across_dp,
-        max_final_requests_across_dp=int(sync[4].max()),
-        mixed_decoder_rows=(
-            tuple(zip(sync[-1].tolist(), sync[4].tolist()))
-            if mixed_tail_rows is not None and sync[-1].any()
-            else None
-        ),
+        final_requests_per_dp_rank=sync[4],
+        backend_rows_per_dp_rank=sync[-1] if backend_rows is not None else None,
     )
 
 

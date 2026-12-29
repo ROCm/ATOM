@@ -50,53 +50,11 @@ def backend_imports():
 def test_prefill_window_fusion_policy(
     monkeypatch, arch, dtype, dpa, decoder_replay, exclusion, fusion
 ):
-    import json
-    from pathlib import Path
+    from tests.attentions.deepseek_v41.helpers import cpu_metadata_builder
 
-    from atom.model_ops.attentions.backends import CommonAttentionBuilder
-    from atom.model_ops.attentions.deepseek_v41 import backend
-    from atom.model_ops.attentions.deepseek_v41.backend import (
-        DeepseekV41MetadataBuilder,
+    builder = cpu_metadata_builder(
+        monkeypatch, arch, dtype, dpa, decoder_replay, exclusion
     )
-    from atom.models.deepseek_v41.config import normalize_hf_config
-    from tests.attentions.deepseek_v41.helpers import metadata_buffers
-
-    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
-    runner = SimpleNamespace(
-        block_size=256,
-        forward_vars=metadata_buffers(2, 16, 8, "cpu"),
-        config=SimpleNamespace(
-            hf_config=normalize_hf_config(json.loads(fixture.read_text())),
-            speculative_config=None,
-            plugin_config=None,
-            disagg_is_decode=False,
-            enable_dp_attention=dpa,
-            enable_decoder_swa_bounded_replay=decoder_replay,
-            kv_cache_dtype=dtype,
-            index_cache_dtype="fp8",
-            index_cache_layout="fp8",
-            enable_tbo=False,
-            load_dummy=True,
-            gpu_memory_utilization=0.75,
-        ),
-    )
-    if exclusion not in (None, "a8w4_off", "other_arch"):
-        setattr(runner.config, exclusion, True)
-
-    def initialize_base(self, model_runner):
-        self.model_runner, self.device = model_runner, "cpu"
-        self.max_bs, self.max_num_batched_tokens, self.block_table_cols = 2, 16, 8
-
-    monkeypatch.setattr(CommonAttentionBuilder, "__init__", initialize_base)
-    monkeypatch.setattr(DeepseekV41MetadataBuilder, "_page_bound", lambda *_: 4)
-    gfx = "gfx942" if exclusion == "other_arch" else arch
-    monkeypatch.setattr(backend, "_gfx_runtime", lambda: gfx)
-    monkeypatch.setattr(
-        backend,
-        "configured_a8w4_attention",
-        lambda cfg, _: cfg.kv_cache_dtype == "fp4" and exclusion != "a8w4_off",
-    )
-    builder = DeepseekV41MetadataBuilder(runner)
     assert builder._decoder_replays is decoder_replay
     assert builder._prefill_window_fusion is fusion
 

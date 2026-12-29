@@ -198,6 +198,14 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     def prepare_model_inputs(self, input_ids, metadata):
         """Prepare model inputs after state maintenance and final token staging."""
 
+    def dp_step_rows(self, batch: ScheduledBatch) -> int | None:
+        """Optional row count to exchange alongside the step's output counts.
+
+        All DP peers must agree on whether this field exists, including idle
+        ranks. Only the backend interprets the gathered values.
+        """
+        return None
+
     def step_needs_eager(self, batch: ScheduledBatch) -> bool:
         """True when this backend cannot run `batch`'s decode from a captured
         graph, whatever its width. Read before the step's metadata is built,

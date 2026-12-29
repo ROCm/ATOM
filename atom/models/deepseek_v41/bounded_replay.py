@@ -310,8 +310,9 @@ def decoder_stages(forward, parallel_config, width: int, requests: int, replayin
     if not any(prefill):
         return None, None
 
-    compact = mode.sync.mixed_decoder_rows if mode is not None else None
-    if compact is not None:
+    rows = mode.sync.backend_rows_per_dp_rank if mode is not None else None
+    if rows is not None and rows.any():
+        compact = zip(rows.tolist(), mode.sync.final_requests_per_dp_rank.tolist())
         # Mixed ranks run their live widths. Pure prefill and idle peers
         # retain the request bucket, and a pure decode peer its ordinary rows.
         shapes = []

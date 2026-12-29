@@ -370,8 +370,14 @@ comm-fused integration tests verify that its factory rejects TBO and DP > 1.
 
 ## Native mixed prefill and decode
 
-Launch with `--enable-mixed-prefill-decode`
-and leave speculative decoding disabled. The chunked scheduler can then append
+Use `--enable-mixed-prefill-decode` for text requests with speculative decoding
+and TBO disabled. The server rejects image input in this mode, including
+when DP attention is off. With FP8 KV, native mixed scheduling requires
+AITER's native MXFP8 sparse attention for the local query shape. If the
+device uses the BF16-query fallback over MXFP8 planes, use BF16 KV or leave
+mixed scheduling off.
+
+The chunked scheduler can append
 ordinary one-token decode requests after the prefill requests in a step. CSA2
 runs one ragged eager extend across these requests. Each request keeps its own
 positions, PAGE table, STATE slot, compression boundaries and Engram history.
@@ -443,8 +449,8 @@ compile-cache key) and layers 20 and 39 run between and after them, where a
 replay cuts their rows. Decode, warmup, draft and TBO-split steps run every
 layer on every row.
 
-The tail is a request bucket. The backend lays it out for the step's
-`running_bs` requests, `W` rows each (`bounded_replay.tail_width`, within the
+For pure prefill, the tail uses a request bucket. The backend lays it out
+for `running_bs` requests, `W` rows each (`bounded_replay.tail_width`, within the
 token buffer): the finishing requests' rows first, then zero-length padding
 requests and rows no request owns, which repeat a real row
 (`lay_out_tail`, `DeepseekV41MetadataBuilder._publish_decoder`). Every step of
@@ -456,18 +462,27 @@ plane, or a decoder reading a selection carried off the encoder runs the same
 layout eagerly. The runner records the buckets after the token graphs
 (`ModelRunner._record_prefill_req_graphs`).
 
-Under DP attention a prefill replays too. The decoder's MoE collectives are
-sized by every rank's rows, which a tail changes. `running_bs` is the group's,
-so every prefilling rank runs the same tail width and request count, and a rank
-still decoding runs its own rows: each derives that table from the step's one
-packed DP sync, which carries every rank's prefill flag and the requests whose
-prompt it finishes (`sync_dp_metadata`), and runs each stage under it
+Under DP attention, every rank derives the decoder's MoE collective sizes
+from the same packed step exchange (`sync_dp_metadata`). A pure prefill rank
+uses the group's request bucket and its padded tail width. An idle rank
+joining that prefill uses the same sizes. A pure decode rank keeps its own
+running rows for both stages.
+
+A rank with a native mixed batch runs eagerly. Its first decoder stage uses
+the last `min(chunk length, W)` rows of each finishing prompt plus one row
+per decode request. The final stage uses one query per finishing prompt or
+decode request. An unfinished prompt contributes zero rows to both stages.
+For example, with `W=128`, a two-request bucket and room for 256 rows, a
+rank with one unfinished prompt and one decode runs one row in both stages.
+A pure prefill peer runs 256 tail rows and two query rows. Every rank uses
+these per-rank counts for the two collectives
 (`bounded_replay.decoder_stages`, `run_decoder_stages`,
-`ForwardContext.use_dp_stage`). While any rank runs the decoder -- one finishing
-a prompt, or one still decoding -- a rank finishing none runs it on its tail of
-padding in the same recording as its peers; when none does, every rank skips
-it. After a replay only each finishing request's last row of the model output
-is defined; the LM head reads only those.
+`ForwardContext.use_dp_stage`).
+
+When any rank finishes a prompt or decodes, pure prefill peers with no
+finishing requests still participate with padding. When no rank has output
+requests, the whole group skips the decoder. The LM head reads only the
+final output row of each finishing prompt and each decode request.
 
 Accuracy: this is not a full prefill. In every decoder layer the tail's rows
 see a window truncated at the tail start, so from layer 21 on even the last

@@ -1222,6 +1222,7 @@ def _intake(hf_config=None, *, num_draft_tokens=0, rapidserve=False):
         config=SimpleNamespace(
             hf_config=hf_config or SimpleNamespace(),
             enable_dp_attention=False,
+            enable_mixed_prefill_decode=False,
             enable_rapidserve=rapidserve,
         ),
         num_speculative_tokens=num_draft_tokens,

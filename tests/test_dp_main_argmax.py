@@ -942,6 +942,7 @@ def _probe_runner(mr, *, pp_size, spec_k, head, drafter):
     runner.h2d_groups = {"token_inputs": Mock()}
     runner.attn_metadata_builder = Mock(
         step_needs_eager=Mock(return_value=False),
+        dp_step_rows=lambda batch: None,
         consumes_device_verdict=Mock(return_value=False),
         settles_spec_status=Mock(return_value=False),
         query_lengths=lambda batch, is_prefill, running_tokens: np.asarray(

@@ -1197,6 +1197,7 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
     cu = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
     runner.attn_metadata_builder = Mock(
         step_needs_eager=Mock(return_value=False),
+        dp_step_rows=lambda batch: None,
         consumes_device_verdict=Mock(return_value=False),
         settles_spec_status=Mock(return_value=False),
         query_lengths=Mock(return_value=batch.num_scheduled_tokens),

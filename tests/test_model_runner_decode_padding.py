@@ -240,7 +240,7 @@ def test_an_off_ladder_decode_the_round_gave_the_single_launch_is_offered_to_it(
             has_prefill=False,
             total_tokens_num=rows,
             total_seqs_num=requests,
-            final_prefill_requests=lambda: 0,
+            decoder_output_requests=lambda: requests,
         ),
         dp_size=1,
         dp_group=None,

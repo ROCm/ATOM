@@ -60,6 +60,7 @@ from atom.utils.tbo import NUM_TBO_UBATCHES
 from .a8w4_attention import configured_a8w4_attention
 from .cache import PagedAttentionCache
 from .checkpoints import StateCopies
+from .fp8_attention import native_fp8_attention_on
 from .metadata import (
     RequestSpan,
     prepare_batch_step,
@@ -133,6 +134,23 @@ def _gfx_runtime():
     return get_gfx_runtime()
 
 
+def _validate_mixed_fp8(config, device):
+    """The BF16-query fallback over MXFP8 planes serves separate steps only."""
+    if config.plugin_config is not None or config.kv_cache_dtype != "fp8":
+        return
+    if not config.enable_mixed_prefill_decode:
+        return
+    tp = 1 if config.enable_dp_attention else config.tensor_parallel_size
+    model = config.hf_config
+    if not native_fp8_attention_on(
+        torch.device(device), model.num_attention_heads // tp, model.head_dim
+    ):
+        raise ValueError(
+            "DeepSeek-V4.1 mixed scheduling with FP8 KV requires native MXFP8 "
+            "sparse attention. Disable mixed scheduling or use BF16 KV."
+        )
+
+
 class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     tbo_comm_stream_priority = -1
     # the step staged before the previous verify's status, until it is taken
@@ -178,6 +196,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     def __init__(self, model_runner):
         self.block_size = model_runner.block_size
         super().__init__(model_runner)
+        _validate_mixed_fp8(model_runner.config, self.device)
         model_runner.forward_vars.update(
             DeepseekV4AttentionMetadataBuilder._state_slot_buffers(
                 self.max_bs, self.device, read_side=False
@@ -210,12 +229,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             speculative_tokens=num_drafts,
             index_fp4=model_runner.config.index_cache_dtype == "fp4",
             index_layout=model_runner.config.index_cache_layout,
-        )
-        self.mixed_decoder_window = (
-            self.geometry.window_size
-            if self._decoder_replays
-            and getattr(model_runner.config, "enable_mixed_prefill_decode", False)
-            else 0
         )
         model_runner.forward_vars.update(
             self._compress_plan_buffers(
@@ -521,6 +534,23 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         total = torch.cuda.mem_get_info(self.device)[1]
         left = int(total * utilization) - torch.cuda.memory_allocated(self.device)
         return max(1, left // self.geometry.paged_bytes)
+
+    def dp_step_rows(self, batch):
+        """Only a native mixed rank runs a compact bounded decoder tail."""
+        if not (
+            self._decoder_replays
+            and self.model_runner.config.enable_mixed_prefill_decode
+        ):
+            return None
+        if batch.is_dummy_run or not batch.is_mixed:
+            return 0
+        lengths = batch.num_scheduled_tokens[: batch.total_seqs_num_prefill]
+        finals = batch.is_final_chunk
+        return batch.total_seqs_num_decode + sum(
+            min(int(n), self.geometry.window_size)
+            for i, n in enumerate(lengths)
+            if finals is None or finals[i]
+        )
 
     def step_needs_eager(self, batch):
         """True when the step's rows cannot all be packed at once: a captured

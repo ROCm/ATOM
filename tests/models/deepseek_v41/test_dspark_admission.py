@@ -139,10 +139,29 @@ def test_request_admission_checks_dpa_independently_of_dspark(dpa, draft_tokens,
         cfg.validate_request(**kwargs)
 
 
-@pytest.mark.parametrize("draft_tokens", [0, 5])
+def test_mixed_accepts_text_on_a_vision_capable_checkpoint():
+    cfg = DeepseekV41TextConfig()
+    cfg.validate_request(
+        num_draft_tokens=0, multimodal_data=None, enable_mixed_prefill_decode=True
+    )
+    cfg.validate_request(
+        num_draft_tokens=0,
+        multimodal_data={"image": 1},
+        enable_mixed_prefill_decode=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "dpa,draft_tokens,mixed,reason",
+    [
+        (True, 0, False, "DP attention"),
+        (True, 5, False, "DP attention"),
+        (False, 0, True, "mixed scheduling"),
+    ],
+)
 @pytest.mark.parametrize("entry", ["preprocess", "preprocess_fanout", "add_request"])
-def test_dpa_media_rejected_before_tokenization_and_sequence_creation(
-    draft_tokens, entry
+def test_media_rejected_before_tokenization_and_sequence_creation(
+    dpa, draft_tokens, mixed, reason, entry
 ):
     from atom.model_engine.llm_engine import InputOutputProcessor
     from atom.sampling_params import SamplingParams
@@ -153,12 +172,14 @@ def test_dpa_media_rejected_before_tokenization_and_sequence_creation(
     processor = InputOutputProcessor.__new__(InputOutputProcessor)
     processor.__dict__.update(
         config=SimpleNamespace(
-            hf_config=DeepseekV41TextConfig(), enable_dp_attention=True
+            hf_config=DeepseekV41TextConfig(),
+            enable_dp_attention=dpa,
+            enable_mixed_prefill_decode=mixed,
         ),
         num_speculative_tokens=draft_tokens,
         tokenizer=SimpleNamespace(encode=unexpected_encode),
     )
-    with pytest.raises(ValueError, match="DP attention supports text requests only"):
+    with pytest.raises(ValueError, match=f"{reason} supports text requests only"):
         if entry == "add_request":
             from atom.model_engine.llm_engine import LLMEngine
 

@@ -233,7 +233,12 @@ class DeepseekV41TextConfig(PretrainedConfig):
         multimodal_data,
         media_on_prefill_instance=False,
         enable_dp_attention=False,
+        enable_mixed_prefill_decode=False,
     ):
+        if enable_mixed_prefill_decode and multimodal_data:
+            raise ValueError(
+                "DeepSeek-V4.1 mixed scheduling supports text requests only"
+            )
         if enable_dp_attention and multimodal_data:
             raise ValueError("DeepSeek-V4.1 DP attention supports text requests only")
         # A decode leg whose prefill kept the image drafts over image KV too.

@@ -34,6 +34,69 @@ def geometry(config, block=32):
     )
 
 
+def cpu_metadata_builder(
+    monkeypatch,
+    arch,
+    dtype,
+    dpa,
+    decoder_replay,
+    exclusion=None,
+    *,
+    mixed=False,
+    tokens=16,
+):
+    """Construct the native builder from the Flash fixture with CPU buffers."""
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from atom.model_ops.attentions.backends import CommonAttentionBuilder
+    from atom.model_ops.attentions.deepseek_v41 import backend
+    from atom.model_ops.attentions.deepseek_v41.backend import (
+        DeepseekV41MetadataBuilder,
+    )
+    from atom.models.deepseek_v41.config import normalize_hf_config
+
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
+    runner = SimpleNamespace(
+        block_size=256,
+        forward_vars=metadata_buffers(2, tokens, 8, "cpu"),
+        config=SimpleNamespace(
+            hf_config=normalize_hf_config(json.loads(fixture.read_text())),
+            speculative_config=None,
+            plugin_config=None,
+            disagg_is_decode=False,
+            enable_dp_attention=dpa,
+            tensor_parallel_size=4,
+            enable_mixed_prefill_decode=mixed,
+            enable_decoder_swa_bounded_replay=decoder_replay,
+            kv_cache_dtype=dtype,
+            index_cache_dtype="fp8",
+            index_cache_layout="fp8",
+            enable_tbo=False,
+            load_dummy=True,
+            gpu_memory_utilization=0.75,
+        ),
+    )
+    if exclusion not in (None, "a8w4_off", "other_arch"):
+        setattr(runner.config, exclusion, True)
+
+    def initialize_base(self, model_runner):
+        self.model_runner, self.device = model_runner, "cpu"
+        self.max_bs, self.max_num_batched_tokens, self.block_table_cols = 2, tokens, 8
+
+    monkeypatch.setattr(CommonAttentionBuilder, "__init__", initialize_base)
+    monkeypatch.setattr(DeepseekV41MetadataBuilder, "_page_bound", lambda *_: 4)
+    gfx = "gfx942" if exclusion == "other_arch" else arch
+    monkeypatch.setattr(backend, "_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(
+        backend,
+        "configured_a8w4_attention",
+        lambda cfg, _: cfg.kv_cache_dtype == "fp4" and exclusion != "a8w4_off",
+    )
+    return DeepseekV41MetadataBuilder(runner)
+
+
 def stage_query_layout(builder, lengths, running_bs, running_tokens):
     """What the runner publishes before a builder entry
     (`prepare_query_metadata`): `cu_seqlens_q` and the token map."""
