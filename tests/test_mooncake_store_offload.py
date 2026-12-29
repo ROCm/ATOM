@@ -4206,8 +4206,9 @@ def test_the_replicas_are_asked_for_only_where_the_answer_matters(cluster, monke
     # One chunk alone takes more than a round.
     big = client.one_round_bytes + 1
     assert client.submission_bytes(names, [fail] * 3, big) == big
-    # TCP has no rounds.
-    assert _client().submission_bytes(names, [fail] * 3, big) == big
+    # TCP has no rounds, so three chunks that pass one together ask nothing.
+    tcp = _client(protocol="tcp", rdma_devices="")
+    assert tcp.submission_bytes(names, [fail] * 3, size) == size
     assert not [call for s in cluster.stores for call in s.calls]
     # No answer to either question: any of them may be on disk.
     store.raise_on, cluster.raise_on = "replicas", "exists"

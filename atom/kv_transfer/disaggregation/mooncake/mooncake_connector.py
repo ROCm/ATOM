@@ -5034,8 +5034,8 @@ class MooncakeConnector(KVConnectorBase):
         producer rank and validates the nonce, so duplicates are harmless
         (see _record_write_done). ``success=False`` unblocks the consumer
         without treating the KV as ready; ``started_writes=False`` says this stage
-        never started writing it. Only a failure carries ``started_writes``: a
-        success's writes have all completed, so none can land later.
+        never started writing it. Only a failure carries ``started_writes``: the
+        writes of a success count as completed (but see ``_rdma_write``).
         """
         path = make_zmq_path("tcp", host, port)
         message = {
