@@ -293,6 +293,19 @@ def test_a_push_goes_to_the_decode_that_asked_and_no_other(worker):
     assert pd.handshakes == ["first", "second"]
 
 
+@pytest.mark.parametrize("cls", [MoRIIOConnector, MoRIIOFabricConnector])
+def test_a_new_handshake_leaves_no_session_with_the_one_before(worker, cls):
+    """Also when nothing used the last one, so that nothing dropped it: the fabric
+    connector builds its session as part of the handshake."""
+    p_rank, peer = worker("kv_producer", cls), f"{P_HOST}:{P_PORT}_dp0"
+    fabric = cls is MoRIIOFabricConnector
+    sessions = p_rank._page_sessions if fabric else p_rank._built_sessions
+    sessions[peer] = ("to the first decode", [], [])
+    shake_hands(p_rank, worker("kv_consumer"), peer)
+    assert peer not in sessions
+    assert len(p_rank._retired_sessions) == 1  # a push may still run over it
+
+
 @pytest.mark.parametrize("ended", ["shaken", "failed"])
 def test_a_handshake_begun_for_a_decode_that_is_gone_is_made_again(worker, ended):
     """Its pushes expired while the handshake ran, so nothing used the outcome."""

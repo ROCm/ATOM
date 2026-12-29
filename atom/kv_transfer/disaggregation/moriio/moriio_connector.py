@@ -2195,6 +2195,8 @@ class MoRIIOConnector(KVConnectorBase):
                 raise ValueError(f"unexpected frame! {received_frame = }")
             buf = received_frame[1]
             with self._handshake_lock:
+                # Built on what the peer had registered before.
+                self._forget_peer_sessions(expected_engine_id)
                 self.layer_name_to_remote_kv_cache_metadata[expected_engine_id] = (
                     msgpack.loads(buf)
                 )
