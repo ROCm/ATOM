@@ -219,6 +219,9 @@ class PPEngineCoreProc(EngineCore):
 
     def _pp_head_step(self):
         launched = 0
+        if len(self._in_flight) >= self.pp_max_inflight:
+            # The admission pass a full pipeline skips; a pass that runs counts its own.
+            self.scheduler.count_skipped_pass("pp_inflight")
         while len(self._in_flight) < self.pp_max_inflight:
             result = self.scheduler.schedule()
 

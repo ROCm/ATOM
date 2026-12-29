@@ -8,12 +8,32 @@ needed, and scrapes never consume observations.
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
-from prometheus_client import Gauge, Histogram
+from prometheus_client import Counter, Gauge, Histogram
 
 from atom.metrics.histogram import LATENCY_BUCKETS
+from atom.metrics.summed_counters import SummedCounters
+
+# Why a prefill admission pass left a request waiting (`Scheduler._schedule`);
+# each reason is also the gate `atom:prefill_admission_gate_seconds` times.
+ADMISSION_STOP_REASONS = (
+    "state_slots",
+    "kv_blocks",
+    "max_num_seqs",
+    "load_parked_cap",
+    "token_budget",
+    "cost_limit",
+    "decode_reserve",
+    "tier_lookup",
+    "inflight_prefix_wait",
+    "decode_not_ready",
+    "prefill_delay",
+    "pp_inflight",
+    "other",
+)
 
 BATCH_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024)
 TOKEN_BUCKETS = (
@@ -39,6 +59,8 @@ TOKEN_BUCKETS = (
 # A batch sums many contexts. Keep fixed bounds across schedulers so their
 # histograms can be pooled, covering up to 1024 rows of 8M tokens each.
 BATCH_CONTEXT_BUCKETS = (*TOKEN_BUCKETS, *(2**power for power in range(24, 34)))
+# What holds a request in deferred free (`Scheduler.deferred_free_by_leg`).
+DEFERRED_FREE_LEGS = ("send", "save", "load")
 
 
 @dataclass
@@ -124,6 +146,42 @@ class SchedulerMetrics:
             enabled=request_context_enabled,
             registry=registry,
         )
+        # Every child from zero, as a rate() baseline.
+        deferred_free_seconds = Counter(
+            "atom:requests_deferred_free_seconds",
+            "Request-seconds finished or aborted requests sat in deferred free, by what holds them, sampled at each metrics push; the rate is the mean number held.",
+            [*labels, "leg"],
+            registry=registry,
+        )
+        self._deferred_free_seconds = {
+            leg: deferred_free_seconds.labels(**labels, leg=leg)
+            for leg in DEFERRED_FREE_LEGS
+        }
+        self._deferred_free_charged_at = time.perf_counter()
+        stops = Counter(
+            "atom:prefill_admission_stops",
+            "Prefill admission passes that left a request waiting, one per pass, by the reason admission stopped; pp_inflight counts each PP head pass skipped at its in-flight cap.",
+            [*labels, "reason"],
+            registry=registry,
+        )
+        self._admission_stops = {
+            reason: stops.labels(**labels, reason=reason)
+            for reason in ADMISSION_STOP_REASONS
+        }
+        gate_seconds = Counter(
+            "atom:prefill_admission_gate_seconds",
+            "Seconds each prefill admission gate was closed while a request waited, charged from one scheduling pass to the next; gates closed together each count.",
+            [*labels, "gate"],
+            registry=registry,
+        )
+        self._gate_seconds = {
+            gate: gate_seconds.labels(**labels, gate=gate)
+            for gate in ADMISSION_STOP_REASONS
+        }
+        self._admission_sums = SummedCounters()
+        # The gates the last report named, charged from then to the next one.
+        self._closed_gates: tuple[str, ...] = ()
+        self._gates_since = 0.0
         # Only in-flight external loads are retained; removed on every terminal
         # path, including abort and fallback. Sequence timing dies with the seq.
         self._loads: dict[str, tuple[object, float]] = {}
@@ -157,6 +215,32 @@ class SchedulerMetrics:
             ),
         )
 
+    def record_admission_stop(self, reason: str) -> None:
+        """Written by the pass's `report_gates`."""
+        self._admission_sums.add(self._admission_stops[reason])
+
+    @property
+    def charging_gates(self) -> bool:
+        """Whether the last report named a gate, still charged until the next."""
+        return bool(self._closed_gates)
+
+    def report_gates(self, closed: Iterable[str]) -> None:
+        """The admission gates closed now, none when no request waits; the time
+        since the last report goes to each gate closed then. The same gates
+        again are settled only when a write is due."""
+        closed = tuple(closed)
+        sums = self._admission_sums
+        unchanged = closed == self._closed_gates
+        if unchanged and not closed and not sums.unwritten:
+            return
+        now = time.perf_counter()
+        if closed and unchanged and not sums.due(now):
+            return
+        for gate in self._closed_gates:
+            sums.add(self._gate_seconds[gate], now - self._gates_since)
+        self._closed_gates, self._gates_since = closed, now
+        sums.write_due(now, force=not closed)
+
     def start_kv_wait(self, seq) -> None:
         key = str(seq.id)
         if key in self._loads:
@@ -172,6 +256,15 @@ class SchedulerMetrics:
         timing = getattr(seq, "queue_timing", None)
         if timing is not None and succeeded and timing.is_pd:
             self.pd_transfer.observe(now - started)
+
+    def charge_deferred_free(self, held: dict[str, int]) -> None:
+        """Charge the time since the last call to the requests `held` now, by leg."""
+        now = time.perf_counter()
+        elapsed = now - self._deferred_free_charged_at
+        self._deferred_free_charged_at = now
+        for leg, count in held.items():
+            if count:
+                self._deferred_free_seconds[leg].inc(count * elapsed)
 
     def _record_request_context(self, metric, req_id, seq, tokens):
         if metric is None:
