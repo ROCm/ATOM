@@ -1422,7 +1422,10 @@ PAGE and SLOT have intentionally different cadences:
   `slot_interval = lcm(snapped_state_interval, resume_alignment)`. SLOT saves
   occur only at that interval. A terminal boundary is eligible only when it
   lands exactly on an interval rung; an off-interval terminal creates no extra
-  SLOT object, and a zero interval disables SLOT saves.
+  SLOT object, and a zero interval disables SLOT saves. A terminal SLOT is
+  copied before the request's first forward past the prompt, or not at all until
+  a preemption makes it prefill again: from then on the live row holds tokens
+  past the prompt.
 
 `DSV4PageSlotCodec` unifies geometry, typed copy plans, and gather/scatter; it
 does **not** unify persistence cadence or object identity. A normal 256-token
@@ -1431,12 +1434,14 @@ chunks, while a complete SLOT is stored only at its checkpoint interval as a
 separate AOS1 object. Together they form one logical reusable boundary after
 PAGE coverage and SLOT publication both succeed.
 
-The scheduler caps a prefill step at a pending SLOT boundary so the snapshot is
-of exactly that completion frontier. Boundaries at zero, beyond fully computed
-tokens, or without a valid request group are not emitted. If boundary B is
-still publishing when the forward reaches B+1, that partial prefill pauses; an
-empty metadata step keeps polling B, then snapshots B+1 before any later
-forward can mutate the request SLOT.
+A SLOT is saved only when a prefill chunk ends exactly on its boundary, so the
+snapshot is of that completion frontier. The scheduler ends a chunk there when
+it cuts one for an HBM state checkpoint at that position, which needs HBM prefix
+caching; otherwise a SLOT is saved only where a chunk happens to end there.
+Boundaries at zero, beyond fully computed tokens, or without a valid request
+group are not emitted. The prefill does not wait. A boundary reached while an
+earlier SLOT of the request is still being saved is stored only if that save is
+reported done before the request's next forward is scheduled.
 
 ## Correctness, fp8 & Failure Handling
 
@@ -2116,6 +2121,11 @@ Common diagnostics:
 - **`reason=stateful_nonzero_hbm_floor` in debug load-skip logs:** version 1
   intentionally skips a stateful LMCache load when allocation found a partial
   HBM prefix. This is a correctness guard, not a storage miss.
+- **`SLOT sidecar save skipped ... reason=earlier_save_in_flight`:** the prompt
+  ends on a SLOT boundary, but an earlier SLOT of the request was still being
+  saved when the request's first forward past the prompt was scheduled, so this
+  one is not stored. A later request over that prompt restores an earlier
+  boundary.
 - **PAGE saved but no logical sidecar commit at TP>1:** inspect every rank's
   sidecar terminal log for the same boundary. One failed rank makes the global
   exact-generation result a failure.
