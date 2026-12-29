@@ -20,8 +20,7 @@ from atom.kv_transfer.offload.mp.owned_server import (
     start_owned_server,
 )
 
-_FAKE = textwrap.dedent(
-    """
+_FAKE = textwrap.dedent("""
     import socket, sys, time
     args = sys.argv[1:]
     assert args[0] == "server", args
@@ -38,8 +37,7 @@ _FAKE = textwrap.dedent(
     s.bind((host, port)); s.listen(8)
     while True:
         c, _ = s.accept(); c.close()
-    """
-)
+    """)
 
 
 def _free_port():
@@ -95,16 +93,26 @@ def _wait_dead(pid, timeout=10.0):
 def test_unset_or_false_starts_nothing(fake_bin):
     assert start_owned_server(None) is None
     assert start_owned_server("") is None
-    assert start_owned_server({"kv_connector": "lmcache_mp", "kv_role": "offload"}) is None
+    assert (
+        start_owned_server({"kv_connector": "lmcache_mp", "kv_role": "offload"}) is None
+    )
     assert start_owned_server(_cfg(fake_bin, _free_port(), False)) is None
-    assert start_owned_server({"kv_connector": "moriio", "kv_role": "kv_producer"}) is None
+    assert (
+        start_owned_server({"kv_connector": "moriio", "kv_role": "kv_producer"}) is None
+    )
 
 
 def test_single_quoted_configs_parse_like_config(fake_bin):
     # Config falls back to ast.literal_eval; offload-off configs written as a
     # Python dict must not break engine start.
-    assert start_owned_server("{'kv_connector': 'moriio', 'kv_role': 'kv_producer'}") is None
-    assert start_owned_server("{'kv_connector': 'lmcache_mp', 'kv_role': 'offload'}") is None
+    assert (
+        start_owned_server("{'kv_connector': 'moriio', 'kv_role': 'kv_producer'}")
+        is None
+    )
+    assert (
+        start_owned_server("{'kv_connector': 'lmcache_mp', 'kv_role': 'offload'}")
+        is None
+    )
     assert start_owned_server("not a dict at all") is None
     port = _free_port()
     server = start_owned_server(repr(_cfg(fake_bin, port, True)))
@@ -131,8 +139,14 @@ def test_popen_failure_closes_the_log(fake_bin, tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "open", spy_open, raising=False)
     monkeypatch.setattr(mod.subprocess, "Popen", boom)
     with pytest.raises(OSError, match="no exec"):
-        start_owned_server(_cfg(fake_bin, _free_port(), True,
-                                **{"lmcache.mp.owned_server_log": str(tmp_path / "l.log")}))
+        start_owned_server(
+            _cfg(
+                fake_bin,
+                _free_port(),
+                True,
+                **{"lmcache.mp.owned_server_log": str(tmp_path / "l.log")},
+            )
+        )
     assert opened and all(f.closed for f in opened)
 
 
@@ -141,11 +155,17 @@ def test_popen_failure_closes_the_log(fake_bin, tmp_path, monkeypatch):
 def test_starts_listens_and_stops(fake_bin, tmp_path, as_json, multi):
     port = _free_port()
     log = tmp_path / "srv.log"
-    cfg = _cfg(fake_bin, port, ["--chunk-size", "256", "--slow"],
-               **{"lmcache.mp.owned_server_log": str(log)})
+    cfg = _cfg(
+        fake_bin,
+        port,
+        ["--chunk-size", "256", "--slow"],
+        **{"lmcache.mp.owned_server_log": str(log)},
+    )
     if multi:
-        cfg = {"kv_connector": "multi",
-               "connectors": [{"kv_connector": "moriio", "kv_role": "kv_producer"}, cfg]}
+        cfg = {
+            "kv_connector": "multi",
+            "connectors": [{"kv_connector": "moriio", "kv_role": "kv_producer"}, cfg],
+        }
     server = start_owned_server(json.dumps(cfg) if as_json else cfg)
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=2):
@@ -161,8 +181,14 @@ def test_starts_listens_and_stops(fake_bin, tmp_path, as_json, multi):
 def test_string_args_are_shell_split(fake_bin, tmp_path):
     port = _free_port()
     log = tmp_path / "srv.log"
-    server = start_owned_server(_cfg(fake_bin, port, "--l1-size-gb 64 --eviction-policy LRU",
-                                     **{"lmcache.mp.owned_server_log": str(log)}))
+    server = start_owned_server(
+        _cfg(
+            fake_bin,
+            port,
+            "--l1-size-gb 64 --eviction-policy LRU",
+            **{"lmcache.mp.owned_server_log": str(log)},
+        )
+    )
     server.stop()
     assert "--l1-size-gb 64 --eviction-policy LRU" in log.read_text()
 
@@ -200,15 +226,13 @@ def test_the_server_dies_with_a_killed_engine(fake_bin, tmp_path):
     the server with it: nothing is left holding the dead engine's pool."""
     port = _free_port()
     pidfile = tmp_path / "pid"
-    child = textwrap.dedent(
-        f"""
+    child = textwrap.dedent(f"""
         import json, sys, time
         from atom.kv_transfer.offload.mp.owned_server import start_owned_server
         s = start_owned_server(json.loads(sys.argv[1]))
         open({str(pidfile)!r}, "w").write(str(s.pid))
         time.sleep(600)
-        """
-    )
+        """)
     engine = subprocess.Popen(
         [sys.executable, "-c", child, json.dumps(_cfg(fake_bin, port, True))],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
@@ -265,7 +289,11 @@ def _wait_starting(port, box, timeout=10.0):
                     argv = f.read().split(b"\0")
             except OSError:
                 continue
-            if (b"--slow" in argv or b"--hold" in argv) and str(port).encode() in argv and b"server" in argv:
+            if (
+                (b"--slow" in argv or b"--hold" in argv)
+                and str(port).encode() in argv
+                and b"server" in argv
+            ):
                 return
         time.sleep(0.02)
     pytest.fail(f"no server child started on port {port}: {box}")

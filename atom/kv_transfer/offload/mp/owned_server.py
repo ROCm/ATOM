@@ -153,7 +153,11 @@ def _listener_inodes(port: int) -> set[int]:
             continue
         for row in rows:
             cols = row.split()
-            if len(cols) > 9 and cols[3] == "0A" and int(cols[1].rsplit(":", 1)[1], 16) == port:
+            if (
+                len(cols) > 9
+                and cols[3] == "0A"
+                and int(cols[1].rsplit(":", 1)[1], 16) == port
+            ):
                 inodes.add(int(cols[9]))
     return inodes
 
@@ -258,7 +262,9 @@ class OwnedLMCacheServer:
                 proc.kill()
                 proc.wait()
             logger.info(
-                "owned LMCache MP server pid %d stopped (rc %s)", proc.pid, proc.returncode
+                "owned LMCache MP server pid %d stopped (rc %s)",
+                proc.pid,
+                proc.returncode,
             )
         if self._log is not None:
             self._log.close()
@@ -280,7 +286,9 @@ def start_owned_server(kv_transfer_config: Any) -> OwnedLMCacheServer | None:
     if value is None or value is False:
         return None
     args = _server_args(value)
-    if any(a in ("--host", "--port") or a.startswith(("--host=", "--port=")) for a in args):
+    if any(
+        a in ("--host", "--port") or a.startswith(("--host=", "--port=")) for a in args
+    ):
         raise ValueError(
             f"{OWNED_SERVER_KEY}: --host/--port come from lmcache.mp.host/port"
         )
@@ -317,7 +325,8 @@ def _start(extra, args, host, port, reservation) -> OwnedLMCacheServer:
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT if log is not None else None,
-            preexec_fn=_die_with(os.getpid()),
+            # The child only calls prctl and getppid, both resolved before fork.
+            preexec_fn=_die_with(os.getpid()),  # noqa: PLW1509
         )
     except BaseException:
         if log is not None:
@@ -352,5 +361,7 @@ def _start(extra, args, host, port, reservation) -> OwnedLMCacheServer:
                 f"within {timeout:.0f}s"
             )
         time.sleep(0.5)
-    logger.info("owned LMCache MP server pid %d listening on %s:%d", proc.pid, host, port)
+    logger.info(
+        "owned LMCache MP server pid %d listening on %s:%d", proc.pid, host, port
+    )
     return server
