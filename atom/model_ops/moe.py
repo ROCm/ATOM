@@ -4015,6 +4015,7 @@ class FusedMoE(torch.nn.Module):
         enable_comm_fused: bool = False,
         mxfp4_fp8_activations: bool = False,
         enable_eplb: bool = True,
+        swiglu_limit: float | None = None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -4240,6 +4241,9 @@ class FusedMoE(torch.nn.Module):
             del self.e_score_correction_bias
             self.e_score_correction_bias = torch.zeros_like(e_score_correction_bias)
         self.activation = activation
+        # The SwiGLU clamp. Left unset without one: each reader has its own default.
+        if swiglu_limit is not None:
+            self.swiglu_limit = swiglu_limit
         if config is not None:
             self.activation_situ_beta = getattr(config, "activation_situ_beta", None)
             self.activation_situ_linear_beta = getattr(

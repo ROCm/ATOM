@@ -1357,6 +1357,7 @@ def _v4_moe_built(
         experts.num_fused_shared_experts = 0
         experts._comm_fused_moe = None
         experts.moe_parallel_config = parallel
+        experts.swiglu_limit = kwargs["swiglu_limit"]
         return experts
 
     monkeypatch.setattr(v4, "FusedMoE", fused_moe)
@@ -1445,7 +1446,7 @@ def test_dsv4_moe_keeps_shared_experts_single_stream_when_its_experts_refuse(
 ):
     """Experts whose method refuses a concurrent shared-expert stream (a fused
     MegaMoEV2 route: its persistent kernels deadlock next to one) turn the V4
-    dual stream off. V4 asks once it set the experts' swiglu_limit."""
+    dual stream off. V4 asks experts that hold its swiglu_limit."""
     monkeypatch.delenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", raising=False)
     parallel = _moe_parallel(monkeypatch, atom_modules, **_DEP4)
     asked = []
@@ -1666,11 +1667,13 @@ def _expert_parallel_deployment(
 @pytest.fixture
 def fused_limit(monkeypatch):
     """AITER's `fused_limit_violation`, recording what it is asked and
-    answering `violation`."""
+    answering `violation`; as AITER's, it refuses SwiGLU-OAI without a clamp."""
     state = SimpleNamespace(asked=[], violation=None)
 
     def fused_limit_violation(**layout):
         state.asked.append(layout)
+        if layout["act"] == "swigluoai" and layout["swiglu_limit"] <= 0:
+            return f"swiglu_limit={layout['swiglu_limit']}"
         return state.violation
 
     name = "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config"
@@ -1752,6 +1755,7 @@ def _build_kimi_k3_experts(
     hidden_size=3584,
     intermediate_size=3072,
     online_quant=False,
+    swiglu_limit=None,
 ):
     """Kimi-K3's experts at EP8 under DP attention, through `FusedMoE.__init__`
     on meta; ``online_quant``: a BF16 checkpoint quantized to MXFP4 at load."""
@@ -1779,6 +1783,7 @@ def _build_kimi_k3_experts(
             prefix="model.layers.1.block_sparse_moe.experts",
             activation=activation,
             pad_align=128,
+            swiglu_limit=swiglu_limit,
             config=SimpleNamespace(
                 activation_situ_beta=betas[0], activation_situ_linear_beta=betas[1]
             ),
@@ -1870,15 +1875,24 @@ def test_situv2_experts_without_a_usable_beta_fail_construction(
 
 
 @pytest.mark.parametrize(
-    ("activation", "act"),
-    [(ActivationType.Silu, "silu"), (ActivationType.Swiglu, "swigluoai")],
+    ("activation", "act", "swiglu_limit"),
+    [
+        (ActivationType.Silu, "silu", None),
+        (ActivationType.Silu, "silu", 10.0),
+        (ActivationType.Swiglu, "swigluoai", 7.0),
+    ],
 )
 def test_other_mega_experts_ask_aiters_limits_too(
-    monkeypatch, atom_modules, fused_limit, activation, act
+    monkeypatch, atom_modules, fused_limit, activation, act, swiglu_limit
 ):
-    build = {"activation": activation, "betas": (None, None)}
+    build = {
+        "activation": activation,
+        "betas": (None, None),
+        "swiglu_limit": swiglu_limit,
+    }
     _build_kimi_k3_experts(monkeypatch, atom_modules, **build)
-    assert [layout["act"] for layout in fused_limit.asked] == [act]
+    (asked,) = fused_limit.asked
+    assert (asked["act"], asked["swiglu_limit"]) == (act, swiglu_limit or 0.0)
     fused_limit.violation = "refused"
     with pytest.raises(ValueError, match="experts: refused"):
         _build_kimi_k3_experts(monkeypatch, atom_modules, **build)

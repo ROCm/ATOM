@@ -318,6 +318,7 @@ def _m31_block(monkeypatch, num_fused_shared_experts=0, routed_scaling_factor=1.
         def __init__(self, **kwargs):
             super().__init__()
             self.activation = kwargs["activation"]
+            self.swiglu_limit = kwargs["swiglu_limit"]
             self.quant_method = None
             self.num_fused_shared_experts = num_fused_shared_experts
             # As FusedMoE.__init__ decides it.
