@@ -3305,7 +3305,12 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
         enable_mixed_prefill_decode=False,
         torch_dtype=torch.bfloat16,
     )
-    p.speculative_config = types.SimpleNamespace(synthetic_acceptance_rates=None)
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
+    p.speculative_config = types.SimpleNamespace(
+        synthetic_acceptance_rates=None,
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+    )
     p.device = torch.device("cuda")
     p.runner = types.SimpleNamespace(rank=0)
     p.metadata_buffers = {}
