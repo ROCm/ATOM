@@ -54,12 +54,13 @@ TOKEN_BYTES = DIM // 2             # 64 B: a key's FP4 row
 CHUNK, TOPK = IP.CHUNK, IP.TOPK
 SEG, KSEL, KBLK, NCAND = IP.SEG, IP.KSEL, IP.KBLK, IP.NCAND
 import os as _os
-SEGB = IP.SEG                    # the producer's block tree's segment
+SEGB = 10240                    # the producer's block tree's segment
 SEGMIN = IP.SEG                  # the row tree's least segment (the build's levels)
 SEGS = int(_os.environ.get("ATOM_GFX1250_IX_SEGS", "17408"))   # the row tree's (lds_topk: SEGS / THREADS keys a thread)
 MODE_SEL, MODE_RX, MODE_BLK = TK.MODE_SEL, TK.MODE_RX, TK.MODE_BLK
 FLT_MAX = 3.4028234663852886e38
 QNAN = 0x7FC00000
+assert SEGS >= SEGB and SEGS % 1024 == 0
 MAX_TR = 64                        # the lane-scan task maps (rows lane and lane + 32)
 KINDS = ("full", "prod", "rx")
 
@@ -535,9 +536,21 @@ def stage_score3(c, isrx, iprod):
     kshare = c.get("kshare", True) and not isrx
     ocnt = sm + O_SCNT
     og = sm + O_GRP
-    ngr = score_groups(c, isrx, kshare, I32(CHUNK))
+    # With IOD enabled a task is a pair of logical chunks. The two CTAs
+    # sharing a ticket make the same deterministic swap decision below.
+    paired = c["score"] == 6 and not isrx
+    teams = CTAS // 2 if paired else CTAS
+    if fx.const_expr(paired):
+        ticket = hx.lload(sm, I32)
+        n0 = hx.gload(c["cnt"] + i64(64), I32, scope="agent")
+        # Unbalanced dispatch still covers every pair exactly once.
+        tag = (n0 == CTAS // 2).select(ticket, b)
+        c["side"] = tag & 1
+        b = tag // 2
+        gpu.barrier()
+    ngr = score_groups(c, isrx, kshare, I32(CHUNK * (2 if paired else 1)))
     inc0, inc1, ntot = _lane_scan2(c, ocnt, TR, ngr)
-    per = (ntot + (CTAS - 1)) // CTAS
+    per = (ntot + (teams - 1)) // teams
     fs = fx.min(b * per, ntot)
     fe = fx.min(fs + per, ntot)
 
@@ -570,7 +583,7 @@ def score_group_range(c, g, c_lo, c_hi, isrx, iprod, U):
     gbd = hx.lload(og + (256 + g) * 4, I32)
     q = fx.max(hx.lload(osr + (128 + r0) * 4, I32), I32(0))
     tb = c["btab"] + i64(q) * i64(c["bstride"]) * 4
-    sc4 = c.get("score") == 4
+    sc4 = c.get("score") >= 4
     for rb in range((r1 - r0 + (QST_MAX - 1)) // QST_MAX):   # the group's rows QST_MAX at a time (staged in LDS)
         rs = r0 + rb * QST_MAX
         stage_group_rows(c, rs, fx.min(r1 - rs, I32(QST_MAX)))
@@ -618,15 +631,54 @@ def score_rows_chunks4(c, r0, r1, rk, gbd, tb, c_lo, c_hi, isrx, iprod):
         ch = c_lo + gi * WAVES_ + w
         ok = ch < c_hi
         chc = fx.min(ch, c_hi - 1)
-        cols = [chc * CHUNK + u * 16 + n_ for u in range(8)]
-        krows = cols
-        if fx.const_expr(isrx):
-            blks = [hx.gload(c["icand"] + i64(rk * NCAND + fx.min(cols[u] // 8, I32(NCAND - 1))) * 4, I32)
-                    for u in range(8)]
-            krows = [fx.max(blks[u], I32(0)) * 8 + cols[u] % 8 for u in range(8)]
-        kr = [IP.key_row(krows[u], gbd) for u in range(8)]
-        pages = [hx.gload(tb + i64(kr[u] // c["irpp"]) * 4, I32) for u in range(8)]
-        flats = [i64(pages[u]) * i64(c["irpp"]) + i64(kr[u] % c["irpp"]) for u in range(8)]
+        if fx.const_expr(c["score"] >= 5 and isrx):
+            # A wave covers sixteen candidate blocks. Resolve those once,
+            # then broadcast the 8-row bases to both halves of each WMMA.
+            block = hx.gload(c["icand"] + i64(rk * NCAND + chc * 16 + (l % 16)) * 4, I32)
+            kr0 = IP.key_row(fx.max(block, I32(0)) * 8, gbd)
+            page = hx.gload(tb + i64(kr0 // c["irpp"]) * 4, I32)
+            flat = page * c["irpp"] + (kr0 % c["irpp"])
+            flats = [i64(hx.lane_gather(flat, I32(2 * u) + n_ // 8) + n_ % 8) for u in range(8)]
+        elif fx.const_expr(c["score"] == 6):
+            # 128-token KV pages. Resolve both partners before swapping.
+            # The odd tail's missing partner is never scored or stored.
+            rpp = 128 if iprod else 64
+            np = CHUNK // rpp
+            first = chc * (2 * np)
+            pp = [hx.gload(tb + i64(fx.min(first + u, (gbd - 1) // rpp)) * 4, I32)
+                  for u in range(2 * np)]
+            pref = [hx.gload(c["homes"] + i64(p) * 4, I32) for p in pp]
+            a, z = pref[0], pref[np]
+            if fx.const_expr(not iprod):
+                a, z = a + pref[1], z + pref[3]
+            other = c["side"] ^ (a > z).select(I32(1), I32(0))
+            chc = chc * 2 + other
+            ok = ok & (chc * CHUNK < gbd)
+            pages = [(other != 0).select(pp[u + np], pp[u]) for u in range(np)]
+            flats = [i64(pages[(u * 16) // rpp]) * rpp + i64((u * 16) % rpp + n_) for u in range(8)]
+        elif fx.const_expr(c["score"] >= 5):
+            # Resolve a chunk's one or two pages once for all eight WMMA
+            # tiles. On a partial tail the second lookup stays in bounds.
+            if fx.const_expr(iprod):
+                page = hx.gload(tb + i64(chc) * 4, I32)
+                flats = [i64(page) * 128 + i64(u * 16 + n_) for u in range(8)]
+            else:
+                two = c["irpp"] == 64
+                first = two.select(chc * 2, chc)
+                p0 = hx.gload(tb + i64(first) * 4, I32)
+                p1 = hx.gload(tb + i64(first + (two & (chc * CHUNK + 64 < gbd)).select(I32(1), I32(0))) * 4, I32)
+                bases = [i64(p0) * i64(c["irpp"]), i64(p1) * i64(c["irpp"]) + i64(c["irpp"] - 64)]
+                flats = [bases[u // 4] + i64((u % 4) * 16 + n_) for u in range(8)]
+        else:
+            cols = [chc * CHUNK + u * 16 + n_ for u in range(8)]
+            krows = cols
+            if fx.const_expr(isrx):
+                blks = [hx.gload(c["icand"] + i64(rk * NCAND + fx.min(cols[u] // 8, I32(NCAND - 1))) * 4, I32)
+                        for u in range(8)]
+                krows = [fx.max(blks[u], I32(0)) * 8 + cols[u] % 8 for u in range(8)]
+            kr = [IP.key_row(krows[u], gbd) for u in range(8)]
+            pages = [hx.gload(tb + i64(kr[u] // c["irpp"]) * 4, I32) for u in range(8)]
+            flats = [i64(pages[u]) * i64(c["irpp"]) + i64(kr[u] % c["irpp"]) for u in range(8)]
         kps = [[hx.gload(c["iplane"] + flats[u] * TOKEN_BYTES + i64((g_ + 2 * v) * 16), I32, 4) for v in range(2)]
                for u in range(8)]
         kss = [hx.gload(c["iscale"] + flats[u] * 4, I32) for u in range(8)]
@@ -660,19 +712,20 @@ def score_row_keys4(c, r, chc, ok, kbs, kss, iprod, rq):
         score_chunk_out(c, r, chc, cx, bd, qa, qsc, qnan, wr, kbs, kss, iprod)
 
 
+@ASTRewriter.transform
 def score_chunk_out(c, r, chc, cx, bd, qa, qsc, qnan, wr, kbs, kss, iprod):
     """A wave's chunk of row r: 8 WMMA tiles, their h32 epilogues, through the wave's LDS slot to 4 columns a lane
     (two 8 B device stores) and, for the producer, 16 block maxima (a lane's 8 columns)."""
     l, w = c["l"], c["w"]
     sst = c["sm"] + O_SST + w * (CHUNK * 4)
     accs = [wmma_f4(qa, qsc, kbs[u], kss[u], fx.Vector.filled(16, 0.0, F32)) for u in range(8)]
-    for u in range(8):
+    for u in range_constexpr(8):
         acc = accs[u]
         s0e, s0o, s1e, s1o = F32(0.0), F32(0.0), F32(0.0), F32(0.0)
-        for p in range(8):
+        for p in range_constexpr(8):
             re_ = max_num(acc[2 * p], F32(0.0))
             ro_ = max_num(acc[2 * p + 1], F32(0.0))
-            if p % 2 == 0:
+            if fx.const_expr(p % 2 == 0):
                 s0e = fma(re_, wr[2 * p], s0e)
                 s0o = fma(ro_, wr[2 * p + 1], s0o)
             else:
@@ -684,7 +737,7 @@ def score_chunk_out(c, r, chc, cx, bd, qa, qsc, qnan, wr, kbs, kss, iprod):
         sc = nan.select(I32(QNAN).bitcast(F32), sc)
         hx.lstore(sst + (u * 16 + l % 16) * 4, sc)        # lanes l and l + 16: the same column, the same value
     v4 = hx.lload(sst + l * 16, I32, 4)                  # columns 4 l .. 4 l + 3 (columns past cx: never read)
-    if PLAIN_SCORES:   # a plain 16 B store: the score handoff's release fence publishes it
+    if fx.const_expr(PLAIN_SCORES):   # a plain 16 B store: the score handoff's release fence publishes it
         hx.gstore(c["ilog"] + i64(r * c["ilw"] + chc * CHUNK + 4 * l) * 4, v4)
     else:
         c["stx"](c["ilog"] + i64(r * c["ilw"] + chc * CHUNK + 4 * l) * 4, v4)
@@ -693,9 +746,9 @@ def score_chunk_out(c, r, chc, cx, bd, qa, qsc, qnan, wr, kbs, kss, iprod):
     vb = hx.lload(sst + b8 * 32 + 16, I32, 4)
     if fx.const_expr(c["floor"]):
         floor_groups(c, r, chc, cx, [va[0], va[1], va[2], va[3], vb[0], vb[1], vb[2], vb[3]], v4)
-    if iprod:   # the 8-row block maxima (NaN ignored, capped finite, the newest block +inf): block 16 chc + l % 16
+    if fx.const_expr(iprod):   # the 8-row block maxima (NaN ignored, capped finite, the newest block +inf): block 16 chc + l % 16
         m = F32(float("-inf"))
-        for e in range(8):
+        for e in range_constexpr(8):
             x = (va[e] if e < 4 else vb[e - 4]).bitcast(F32)
             col = chc * CHUNK + b8 * 8 + e
             m = fx.max(m, ((x != x) | (col >= cx)).select(F32(float("-inf")), x))
@@ -703,8 +756,14 @@ def score_chunk_out(c, r, chc, cx, bd, qa, qsc, qnan, wr, kbs, kss, iprod):
         bk = chc * 16 + b8
         nblk = (bd + 7) // 8
         m = (bk == nblk - 1).select(F32(float("inf")), m)
-        rb = ((l < 16) & (bk < nblk)).select(r, I32(c["T"]))
-        c["stx"](c["ibmax"] + (i64(rb) * i64(2 * (c["ilw"] // 8)) + i64(bk)) * 4, m)
+        # Only the low half-wave owns a real block. Discard the other stores,
+        # which otherwise all contend for the same dummy cache lines.
+        if (l < 16) & (bk < nblk):
+            dst = c["ibmax"] + (i64(r) * i64(2 * (c["ilw"] // 8)) + i64(bk)) * 4
+            if fx.const_expr(PLAIN_SCORES):
+                hx.gstore(dst, m)
+            else:
+                c["stx"](dst, m)
 
 def gmax_addr(c, r, g):
     """Row r's floor group g maximum (order key): the second half of its ibmax row ([T + 1][2 ilw / 8])."""
@@ -963,6 +1022,8 @@ def stage_score_row(c, r, live, kbs, kss, cols, iprod, SUB_):
 _ult, _order_key, _wave_max, _bscan = TK.ult, TK.order_key, TK.wave_max, TK.block_excl_scan
 PER_THREAD, THREADS_ = TK.PER_THREAD, TK.THREADS
 HIST_WORDS = TK.HIST_WORDS
+HIST_COPIES = 16
+assert TK.THREADS == 256 and (HIST_COPIES + 1) * 256 <= 3 * TK.WAVES * HIST_WORDS
 INT_MIN, WAVES_ = TK.INT_MIN, TK.WAVES
 
 
@@ -1022,13 +1083,11 @@ def _pick(v, hit):
 
 
 @ASTRewriter.transform
-def _radix(src, base, nq, n, k, kx, kn, fl, tid, hist, go, pm, npass, perw):
+def _radix(src, base, nq, n, k, kx, kn, fl, tid, hist, go, pm, npass):
     """lds_topk's radix passes over the thread-contiguous order keys at src (n, nq quads a thread from base; kx / kn:
     their largest / smallest as signed) -> (prefix, mask, need): the k-th largest key's bits (prefix under mask) and the
     keys of its bin that win. Starts at the highest bit the keys differ in, stops once the threshold's bin is taken
-    whole. Histograms: sets 0 / 1 zero on entry (pass 0: per-wave copies)."""
-    lane, wave = tid % 32, tid // 32
-    HSET = WAVES_ * HIST_WORDS
+    whole. The lane-striped histogram is zero on entry and after every merge."""
     diff = kx ^ kn
     hb = I32(31) - I32(hx.intrin(hx.i32(), "llvm.ctlz.i32", [diff, fx.Boolean(False)]))   # -1: all keys equal
     low = (hb >= 31).select(I32(-1), (I32(1) << (hb + 1)) - 1)        # the bits below the shared prefix
@@ -1037,45 +1096,35 @@ def _radix(src, base, nq, n, k, kx, kn, fl, tid, hist, go, pm, npass, perw):
     need = I32(k)
     done = (hb < 0).select(I32(1), I32(0))
     if go:
-        for p in range_constexpr(npass):   # unrolled: pass 0 alone on per-wave histograms
+        for p in range_constexpr(npass):
             top = hb - 8 * p
             if (done == I32(0)) & (top >= 0):
                 lp = hx.fresh(tid) % 32
                 shift = fx.max(top - 7, I32(0))
                 dmask = (I32(1) << (top - shift + 1)) - 1
-                h = hist + (p % 3) * (HSET * 4)
-                hw = h + (wave * (HIST_WORDS * 4) if p == 0 else 0)   # later passes: few keys, one copy
-                if fx.const_expr(p == 0):
-                    hw = h + perw.select(wave * (HIST_WORDS * 4), I32(0))
-                dummy = 256 + lp
-                run_bin = I32(256) + lp
-                run = I32(0)
+                # gfx1250 lane-striped bins. Each thread owns one bin for
+                # merge and clear. Keep arbitrary prefix, floor and tail masks.
+                merged = hist + HIST_COPIES * 256 * 4
+                stripe = hist + (lp % HIST_COPIES) * (256 * 4)
                 for dq in range(nq):
                     kp4 = hx.lload(src + (base + 4 * dq) * 4, I32, 4)
                     for e in range_constexpr(4):
                         keyp = kp4[e]
-                        cntd = (base + 4 * dq + e < n) & ((keyp & mask) == prefix) & ((keyp != I32(0)) | (fl == I32(0)))
-                        binp = cntd.select((keyp >> shift) & dmask, dummy)
-                        samep = binp == run_bin
-                        hx.latomic_add_i32(hw + samep.select(dummy, run_bin) * 4, samep.select(I32(0), run))
-                        run = samep.select(run + 1, I32(1))
-                        run_bin = binp
-                hx.latomic_add_i32(hw + run_bin * 4, run)
+                        valid = (base + 4 * dq + e < n) & ((keyp & mask) == prefix)
+                        if valid & ((keyp != I32(0)) | (fl == I32(0))):
+                            hx.latomic_add_i32(stripe + ((keyp >> shift) & dmask) * 4, I32(1))
                 gpu.barrier()
-                if fx.const_expr(p < 2):
-                    for r in range_constexpr((HIST_WORDS + THREADS_ - 1) // THREADS_):
-                        cz = hx.fresh(tid) + r * THREADS_
-                        if cz < HIST_WORDS:
-                            hx.lstore(hist + (((p + 2) % 3) * HSET + cz) * 4, I32(0))
-                cs = [hx.lload(h + (255 - 8 * lp - q) * 4, I32) for q in range(8)]
-                if fx.const_expr(p == 0):
-                    for wq in range(I32(1), perw.select(I32(WAVES_), I32(1))):
-                        for q in range_constexpr(8):
-                            cs[q] = cs[q] + hx.lload(h + (wq * HIST_WORDS + 255 - 8 * lp - q) * 4, I32)
-                else:
-                    for wq in range_constexpr(1, WAVES_ if p == 0 else 1):
-                        for q in range_constexpr(8):
-                            cs[q] = cs[q] + hx.lload(h + (wq * HIST_WORDS + 255 - 8 * lp - q) * 4, I32)
+                bin_id = hx.fresh(tid)
+                total = I32(0)
+                for cp in range_constexpr(HIST_COPIES):
+                    addr = hist + (cp * 256 + bin_id) * 4
+                    total = total + hx.lload(addr, I32)
+                    hx.lstore(addr, I32(0))
+                hx.lstore(merged + bin_id * 4, total)
+                gpu.barrier()
+                lo4 = hx.lload(merged + (248 - 8 * lp) * 4, I32, 4)
+                hi4 = hx.lload(merged + (252 - 8 * lp) * 4, I32, 4)
+                cs = [hi4[3], hi4[2], hi4[1], hi4[0], lo4[3], lo4[2], lo4[1], lo4[0]]
                 s4 = cs[0]
                 for q in range_constexpr(1, 8):
                     s4 = s4 + cs[q]
@@ -1108,8 +1157,7 @@ def lds_topk(n, k, load, emit, sm, tid, pm=None, floor=None, bounded=False, pt=P
     tid = hx.fresh(tid)
     lane, wave = tid % 32, tid // 32
     keys, buf, outs = sm + (O_KEYS2 if pt > PER_THREAD else TK.O_KEYS), sm + TK.O_BUF, sm + TK.O_OUT
-    hist = sm + O_WHIST            # a histogram set: WAVES_ copies (a wave's own: no atomics across waves collide)
-    HSET = WAVES_ * HIST_WORDS
+    hist = sm + O_WHIST
     nq = fx.min((fx.max(n, I32(1)) + (4 * THREADS_ - 1)) // (4 * THREADS_), I32(pt // 4))
     base = tid * nq * 4
     last = fx.max(n - 1, I32(0)) & I32(~3)
@@ -1135,10 +1183,8 @@ def lds_topk(n, k, load, emit, sm, tid, pm=None, floor=None, bounded=False, pt=P
                 sk = ok[e] ^ I32(INT_MIN)
                 kx = live.select(fx.max(kx, sk), kx)
                 kn = live.select(fx.min(kn, sk), kn)
-    for r in range_constexpr((2 * HSET + THREADS_ - 1) // THREADS_):
-        cz0 = hx.fresh(tid) + THREADS_ * r
-        if cz0 < 2 * HSET:
-            hx.lstore(hist + cz0 * 4, I32(0))
+    for r in range_constexpr(HIST_COPIES):
+        hx.lstore(hist + (hx.fresh(tid) + 256 * r) * 4, I32(0))
     kx = _wred(kx, fx.max)
     kn = _wred(kn, fx.min)
     ns = _wred(ns, lambda a, b_: a + b_)
@@ -1182,7 +1228,7 @@ def lds_topk(n, k, load, emit, sm, tid, pm=None, floor=None, bounded=False, pt=P
             if fx.const_expr(pm is not None):
                 pm(27)
             gpre, _gmk, _gnd = _radix(gm, tid * (pt // 8), I32(pt // 32), I32(THREADS_ * (pt // 8)), k, kx,
-                          kn, I32(0), tid, hist, fx.Boolean(True), None, BPASS, fx.Boolean(False))
+                          kn, I32(0), tid, hist, fx.Boolean(True), None, BPASS)
             if fx.const_expr(pm is not None):
                 pm(28)
             cnt = I32(0)
@@ -1196,10 +1242,6 @@ def lds_topk(n, k, load, emit, sm, tid, pm=None, floor=None, bounded=False, pt=P
                 tot = tot + hx.lload(buf + w_ * 4, I32)
             if fx.const_expr(pm is not None):
                 pm(29)
-            for r in range_constexpr((2 * HSET + THREADS_ - 1) // THREADS_):   # the radix below: fresh histograms
-                cz1 = hx.fresh(tid) + THREADS_ * r
-                if cz1 < 2 * HSET:
-                    hx.lstore(hist + cz1 * 4, I32(0))
             if tot <= I32(BCAP):
                 ck = sm + O_BCK
                 ci = sm + O_BCI
@@ -1221,8 +1263,7 @@ def lds_topk(n, k, load, emit, sm, tid, pm=None, floor=None, bounded=False, pt=P
             gpu.barrier()
             if fx.const_expr(pm is not None):
                 pm(30)
-    prefix, mask, need = _radix(src, bs, nqq, nx, k, kx, knx, fl, tid, hist, (nx > k) & (surv == fx.Boolean(False)), pm, 4,
-                                (cmp == fx.Boolean(False)) if bounded else fx.Boolean(True))
+    prefix, mask, need = _radix(src, bs, nqq, nx, k, kx, knx, fl, tid, hist, (nx > k) & (surv == fx.Boolean(False)), pm, 4)
     take_all = (nx <= k) & (surv == fx.Boolean(False))
     above = I32(0)
     ties = I32(0)
@@ -1282,16 +1323,17 @@ def _emit(c, mode, lev, final, tok, j, k, lstride, cur, pbase, pos, bits, ii, se
     col = (lev == 0).select(j * seg + ii, cl)
     col = (ii >= 0).select(col, I32(-1))
     cc = fx.max(col, I32(0))
-    fslot = i64(final.select(tok, I32(TT)) * k + pos) * 4
-    if fx.const_expr(mode == MODE_BLK):
-        c["stx"](c["icand"] + fslot, col)
+    if final:
+        fslot = i64(tok * k + pos) * 4
+        if fx.const_expr(mode == MODE_BLK):
+            c["stx"](c["icand"] + fslot, col)
+        else:
+            real = col
+            if fx.const_expr(mode == MODE_RX):
+                blk = hx.gload(c["icand"] + i64(tok * NCAND + fx.min(cc // 8, I32(NCAND - 1))) * 4, I32)
+                real = (col >= 0).select(fx.max(blk, I32(0)) * 8 + cc % 8, I32(-1))
+            c["stx"](c["isel"] + fslot, real)
     else:
-        real = col
-        if fx.const_expr(mode == MODE_RX):
-            blk = hx.gload(c["icand"] + i64(tok * NCAND + fx.min(cc // 8, I32(NCAND - 1))) * 4, I32)
-            real = (col >= 0).select(fx.max(blk, I32(0)) * 8 + cc % 8, I32(-1))
-        c["stx"](c["isel"] + fslot, real)
-    if final.select(I32(0), I32(1)) != I32(0):
         lslot = (i64(tok) * i64(lstride) + i64(j * k + pos)) * 8
         c["stx"](cur + lslot, fx.Vector.from_elements([(ii >= 0).select(bits, I32(0)), col], I32))
 
@@ -1352,7 +1394,7 @@ def stage_select(c, lev, nlev, mode, plan=None):
     vstride = (c["ilw"] // 8) if isblk else c["ilw"]
     TR = c["TR"]
     orb = c["sm"] + TK.O_RBD
-    lstride = IP.cdiv(vstride, SEGMIN) * k   # a row's lists (static: the least segment's)
+    lstride = IP.cdiv(vstride, SEGB if isblk else SEGMIN) * k   # a row's lists (static: the least segment's)
     stage_select_tasks(c, lev, nlev, mode, inc0, inc1, nt, prof_here, k, fan, vals, vstride, TT, orb, lstride, seg)
 
 
@@ -1389,11 +1431,20 @@ def stage_select_tasks(c, lev, nlev, mode, inc0, inc1, nt, prof_here, k, fan, va
         def emit(pos, bits, ii):
             _emit(c, mode, I32(lev), final, tok, j, I32(k), lstride, cur, pbase, pos, bits, ii, seg)
 
-        fl = I32(0)
-        if fx.const_expr(c["floor"] and mode != MODE_BLK):
-            fl = row_floor(c, tok, nn)
-        lds_topk(n, I32(k), load, emit, c["sm"], t, c["pm"] if prof_here else None, fl, BOUND and mode != MODE_BLK,
-                 _seg_of(mode) // THREADS_)
+        if (nn <= I32(k)) & (I32(lev) == 0):
+            # All valid positions win in input order, including a short
+            # producer's candidate blocks. Test the entire row, not its tail.
+            for slot in range_constexpr(k // THREADS_):
+                ix = t + slot * THREADS_
+                emit(ix, I32(0), (ix < nn).select(ix, I32(-1)))
+            gpu.barrier()
+        else:
+            fl = I32(0)
+            if fx.const_expr(c["floor"] and mode != MODE_BLK):
+                if (nn >= FLOOR_MIN) & (c["ilw"] // 8 >= KSEL):
+                    fl = row_floor(c, tok, nn)
+            lds_topk(n, I32(k), load, emit, c["sm"], t, c["pm"] if prof_here else None, fl, BOUND and mode != MODE_BLK,
+                     _seg_of(mode) // THREADS_)
 
 
 def lvl_bytes(T, ilw, levels):
@@ -1422,7 +1473,7 @@ assert SMEM_USED <= 200 * 1024, SMEM_USED   # measured: past ~208 KB a launch co
 # CTA on its own CU.
 SMEM = max(SMEM_USED, 164 * 1024)
 ARGS = ("qr8 qrs hid iqw iqws iww rpos rcos rsin iq iwp q4 qs4 iwo iplane iscale btab ibat ibound ilog isel icand ibmax "
-        "lvl cnt").split()
+        "lvl cnt homes").split()
 IARGS = ("bstride", "irpp", "ilw", "irows")
 HANDOFFS = 3 + 2 * IP.NLMAX   # counters a launch (4 B each)
 
@@ -1446,7 +1497,7 @@ def handoff_fenced(cnt, t):
         hx.fence_acquire("agent")
     gpu.barrier()
 
-def build(TR, kind, levels, wscale=1.0 / 64.0, sources="", stop=0, prof=False, kshare=True, sub=0, score=4):
+def build(TR, kind, levels, wscale=1.0 / 64.0, sources="", stop=0, prof=False, kshare=True, sub=0, score=5):
     """The indexer launch for a TR-row width (TR <= MAX_TR, a multiple of 16), a layer kind (KINDS) and an
     ``levels``-level selection tree. ``sources``: the kernel sources' digest (part of the JIT key)."""
     assert kind in KINDS and 0 < TR <= MAX_TR and TR % 16 == 0 and 1 <= levels <= IP.NLMAX
@@ -1454,20 +1505,20 @@ def build(TR, kind, levels, wscale=1.0 / 64.0, sources="", stop=0, prof=False, k
     keyed = (("TR", TR), ("kind", kind), ("levels", levels), ("wscale", wscale), ("sources", sources), ("stop", stop),
              ("prof", prof), ("kshare", kshare), ("sub", sub), ("score", score))
     isrx, iprod = kind == "rx", kind == "prod"
-    passes = ([(lv, MODE_RX) for lv in range(levels)] if isrx else [(lv, MODE_SEL) for lv in range(levels)]) + (
+    passes = ([(lv, MODE_RX) for lv in range(1 if SEGS >= NCAND * 8 else levels)] if isrx else [(lv, MODE_SEL) for lv in range(levels)]) + (
         [(lv, MODE_BLK) for lv in range(levels)] if iprod else [])
 
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def body(qr8: Int64, qrs: Int64, hid: Int64, iqw: Int64, iqws: Int64, iww: Int64, rpos: Int64, rcos: Int64,
              rsin: Int64, iq: Int64, iwp: Int64, q4: Int64, qs4: Int64, iwo: Int64, iplane: Int64, iscale: Int64,
              btab: Int64, ibat: Int64, ibound: Int64, ilog: Int64, isel: Int64, icand: Int64, ibmax: Int64, lvl: Int64,
-             cnt: Int64, bstride: Int32, irpp: Int32, ilw: Int32, irows: Int32):
+             cnt: Int64, homes: Int64, bstride: Int32, irpp: Int32, ilw: Int32, irows: Int32):
         t = hx.opaque_v(fx.thread_idx.x)
         b = hx.opaque_s(fx.block_idx.x)
         c = dict(t=t, b=b, w=t // 32, l=t % 32, sm=hx.lds_base(), TR=TR, T=TR, MT=TR // 16, stx=hx.stx_dev,
                  wscale=wscale, qr8=qr8, qrs=qrs, hid=hid, iqw=iqw, iqws=iqws, iww=iww, rpos=rpos, rcos=rcos,
                  rsin=rsin, iq=iq, iwp=iwp, q4=q4, qs4=qs4, iwo=iwo, iplane=iplane, iscale=iscale, btab=btab,
-                 ibat=ibat, ibound=ibound, ilog=ilog, isel=isel, icand=icand, ibmax=ibmax, lvl=lvl,
+                 ibat=ibat, ibound=ibound, ilog=ilog, isel=isel, icand=icand, ibmax=ibmax, lvl=lvl, homes=homes, cnt=cnt,
                  bstride=bstride, irpp=irpp, ilw=ilw, irows=irows, kshare=kshare, sub=sub, score=score, floor=FLOOR and kind != "rx")
         def mark(i):   # profiling: CTA b's clock at stamp i -> cnt + PROF_OFF + (b * 32 + i) * 8
             if fx.const_expr(prof):
@@ -1488,12 +1539,20 @@ def build(TR, kind, levels, wscale=1.0 / 64.0, sources="", stop=0, prof=False, k
             gi = b * THREADS + t
             if (gi < TR * KSEL) & (ilw // 8 >= KSEL):
                 hx.stx_dev(gmax_addr(c, gi // KSEL, gi % KSEL), I32(0))
+        if fx.const_expr(score == 6 and not isrx):
+            if (b == 0) & (t < 2):
+                hx.stx_dev(cnt + i64(64) + i64(t) * 4, I32(0))
         stage_iq(c)
         stage_iw(c)
         mark(1)
         if fx.const_expr(stop != 1):
             hx.handoff(cnt, t, True)
             mark(2)
+            if fx.const_expr(score == 6 and not isrx):
+                if t == 0:
+                    side = (hx.xcc_id() >> 2) & 1
+                    rank = hx.atomic_add(cnt + i64(64) + i64(side) * 4, 1)
+                    hx.lstore(c["sm"], rank * 2 + side)
             stage_iq4(c)
             mark(3)
             if fx.const_expr(stop != 2):
@@ -1528,11 +1587,11 @@ def build(TR, kind, levels, wscale=1.0 / 64.0, sources="", stop=0, prof=False, k
     def launch(qr8: Int64, qrs: Int64, hid: Int64, iqw: Int64, iqws: Int64, iww: Int64, rpos: Int64, rcos: Int64,
                rsin: Int64, iq: Int64, iwp: Int64, q4: Int64, qs4: Int64, iwo: Int64, iplane: Int64, iscale: Int64,
                btab: Int64, ibat: Int64, ibound: Int64, ilog: Int64, isel: Int64, icand: Int64, ibmax: Int64,
-               lvl: Int64, cnt: Int64, bstride: Int32, irpp: Int32, ilw: Int32, irows: Int32,
+               lvl: Int64, cnt: Int64, homes: Int64, bstride: Int32, irpp: Int32, ilw: Int32, irows: Int32,
                stream: fx.Stream = fx.Stream(None)):
         _ = keyed
         body(qr8, qrs, hid, iqw, iqws, iww, rpos, rcos, rsin, iq, iwp, q4, qs4, iwo, iplane, iscale, btab, ibat,
-             ibound, ilog, isel, icand, ibmax, lvl, cnt, bstride, irpp, ilw, irows).launch(
+             ibound, ilog, isel, icand, ibmax, lvl, cnt, homes, bstride, irpp, ilw, irows).launch(
             grid=(CTAS,), block=(THREADS,), smem=SMEM, stream=stream)
 
     return launch

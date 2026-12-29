@@ -14,6 +14,7 @@ native ``Indexer.project`` / ``score``.
 
 import hashlib
 import logging
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,6 +59,11 @@ class Gfx1250MonoIndexer:
         # a row's widest bound in index rows (a ratio's rows never outnumber the tokens)
         self.ilw = triton.cdiv(int(max_model_len), 128) * 128
         self.levels = K.levels_for(self.ilw)
+        self.score = int(os.environ.get("ATOM_GFX1250_IX_SCORE", "5"))
+        if self.score not in (1, 2, 3, 4, 5):
+            raise MonoUnsupported("unsupported gfx1250 score implementation")
+        self.iod = os.environ.get("ATOM_GFX1250_IX_IOD") == "1" and self.score == 5
+        self._homes = {}
         self._bind()
         self._sources = _sources_digest()
         self._builds = {}  # (TR, kind) -> flyc.jit launcher
@@ -190,8 +196,6 @@ class Gfx1250MonoIndexer:
         key = (TR, kind)
         b = self._builds.get(key)
         if b is None:
-            import os
-
             stop = int(
                 os.environ.get("ATOM_GFX1250_IX_STOP", "0")
             )  # profiling: a truncated launch
@@ -207,7 +211,7 @@ class Gfx1250MonoIndexer:
                 prof=prof,
                 kshare=kshare,
                 sub=sub,
-                score=int(os.environ.get("ATOM_GFX1250_IX_SCORE", "4")),
+                score=6 if self.iod and kind != "rx" else self.score,
             )
         return b
 
@@ -274,10 +278,19 @@ class Gfx1250MonoIndexer:
 
         live, spec, geometry = self.rows, indexer.spec, cache.geometry
         lid = spec.layer_id
-        if lid not in self.weights or not geometry.index_fp4 or cache.packed:
+        if lid not in self.weights or not geometry.index_fp4:
             return False
         units = cache.index_units[spec.kv_owner]
-        if units.layout != NATURAL:
+        # The main CSA cache can be packed FP4. Index keys and E8M0
+        # scales are independent dense planes even for packed CSA values.
+        if (
+            units.layout != NATURAL
+            or units.scales is None
+            or units.values.ndim != 3
+            or units.values.dtype != torch.uint8
+            or units.scales.dtype != torch.uint8
+            or units.scales.shape != (*units.values.shape[:-1], 4)
+        ):
             return False
         if not (
             hidden.shape == (1, live, 5120)
@@ -301,6 +314,12 @@ class Gfx1250MonoIndexer:
         else:
             batch_ids, visible = step.batch_ids, step.visible[spec.ratio]
         kind = self.kinds[lid]
+        if self.score >= 5 and (
+            (kind == "full" and irpp not in (64, 128))
+            or (kind == "prod" and irpp != 128)
+            or units.values.shape[0] * 8 >= 2**31
+        ):
+            return False
         if kind == "rx":
             cands = (
                 step.candidates.get(spec.candidate_source)
@@ -309,6 +328,8 @@ class Gfx1250MonoIndexer:
             )
             if (
                 cands is None
+                or cands.ndim != 2
+                or cands.shape[0] < live
                 or cands.shape[-1] != NCAND
                 or cands.dtype != torch.int32
                 or not cands.is_contiguous()
@@ -347,13 +368,40 @@ class Gfx1250MonoIndexer:
         wq, wqs, ww = self.weights[lid]
         selected = self.selected[lid]
         cnt = self.cnt[self.layer_order[lid]]
+        homes = 0
+        if self.iod and kind != "rx":
+            if irpp != (128 if kind == "prod" else 64):
+                return False
+            owner = spec.kv_owner
+            entry = self._homes.get(owner)
+            if entry is None or entry[0] is not units:
+                # A first encounter in capture cannot issue the read-only
+                # calibration or synchronize. Leave this layer to native.
+                if torch.cuda.is_current_stream_capturing():
+                    return False
+                from atom.models.deepseek_v41.mono.gfx1250.iod_probe import page_homes
+
+                start = time.monotonic()
+                prefs = page_homes(units, irpp)
+                count = int(prefs.count_nonzero().item())
+                logger.info(
+                    "gfx1250 indexer IOD owner %d: %d/%d pages, %.1f ms",
+                    owner,
+                    count,
+                    prefs.numel(),
+                    (time.monotonic() - start) * 1000,
+                )
+                entry = self._homes[owner] = (units, prefs if count else None)
+            if entry[1] is None:
+                return False
+            homes = p(entry[1])
         args = (
             p(qr), p(qr_scale), p(hidden), p(wq), p(wqs), p(ww),
             p(positions), p(rope.cos_cache), p(rope.sin_cache),
             p(self.iq), p(self.iwp), p(self.q4), p(self.qs4), p(self.iwo),
             p(units.values), p(units.scales),
             p(table), p(batch_ids), p(visible),
-            p(self.ilog), p(selected), p(cands), p(self.ibmax), p(self.lvl), p(cnt),
+            p(self.ilog), p(selected), p(cands), p(self.ibmax), p(self.lvl), p(cnt), homes,
             table.stride(0), irpp, self.ilw, live,
         )  # fmt: skip
         self._join_staging()

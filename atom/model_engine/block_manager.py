@@ -4,6 +4,7 @@
 import array
 import functools
 import logging
+import os
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -260,6 +261,31 @@ class _CachedWalk:
     boundary_id: int
 
 
+def _index_page_order(fresh: list[int]) -> list[int]:
+    """Pair adjacent 128-token score chunks for both V4.1 compression ratios.
+
+    In each complete aligned octet, adjacent IDs in 0,2,4,6,1,3,5,7
+    cross a 16 KiB boundary for ratio 1. At ratio 2 the two pages in a
+    chunk stay together and consecutive chunks cross that boundary.
+    The rank-local scorer measures which side is closer for each plane.
+    This ordering alone never assumes physical contiguity or a base phase.
+    """
+    groups: dict[int, int] = {}
+    for page in fresh:
+        base = page & ~7
+        groups[base] = groups.get(base, 0) | (1 << (page & 7))
+    ordered = [
+        base + offset
+        for base, mask in groups.items()
+        if mask == 255
+        for offset in (0, 2, 4, 6, 1, 3, 5, 7)
+    ]
+    if not ordered:
+        return fresh
+    ordered.extend(page for page in fresh if groups[page & ~7] != 255)
+    return ordered
+
+
 class BlockManager:
     def __init__(
         self,
@@ -277,6 +303,15 @@ class BlockManager:
         assert num_blocks > 0
         self.block_size = block_size
         self.dcp_world_size = config.decode_context_parallel_size
+        self._index_iod = (
+            os.environ.get("ATOM_GFX1250_IX_IOD") == "1"
+            and block_size == 128
+            and self.dcp_world_size == 1
+            and getattr(config, "index_cache_dtype", None) == "fp4"
+            and getattr(config, "index_cache_layout", None) == "natural"
+            and getattr(getattr(config, "hf_config", None), "model_type", None)
+            in ("deepseek_v41_text", "deepseek_v41")
+        )
         # DCP KV-cache interleave granularity S (1 = token-level round-robin).
         self.cp_kv_cache_interleave_size = getattr(
             config, "dcp_config", DCPConfig()
@@ -2583,9 +2618,19 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
-        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
-        for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
-            seq.block_table.append(self._fresh_block())
+        target = self.num_pool_blocks(len(seq))
+        self.kv.prepare(target - len(seq.block_table))
+        if self._index_iod and target - len(seq.block_table) >= 8:
+            # Preserve every claimed ID and the ordinary eviction order.
+            # Only reorder newly reserved IDs before publishing the suffix.
+            align = (-len(seq.block_table)) % 4
+            for _ in range(align):
+                seq.block_table.append(self._fresh_block())
+            fresh = [self._fresh_block() for _ in range(target - len(seq.block_table))]
+            seq.block_table.extend(_index_page_order(fresh))
+        else:
+            for _ in range(len(seq.block_table), target):
+                seq.block_table.append(self._fresh_block())
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the

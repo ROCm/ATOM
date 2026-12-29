@@ -3,7 +3,7 @@
 """The gfx1250 standalone indexer's routing (``indexer.Gfx1250MonoIndexer``); importable without aiter or FlyDSL.
 
 Installed by ``mono.dispatch.install_mono_decode`` on a gfx1250 device whose deployment keeps the FP4 index plane in
-the OPUS natural layout and that the single-launch step does not serve (DEP4, the FP4 index TP4 recipes, or
+the OPUS natural layout and that the single-launch step does not serve (DEP4/8/16, the FP4 index TP4 recipes, or
 ``ATOM_MONO_ENABLE=0`` with ``ATOM_DSV41_GFX1250_INDEXER=1``). Each rank's indexer is its own (world 1): under TP the
 ranks run the same rows, under DP attention their own, so no step needs another rank."""
 
@@ -35,6 +35,11 @@ def enabled() -> bool:
 def refusal(atom_config) -> str | None:
     """Why this deployment's native layers cannot use the gfx1250 indexer, or None."""
     from atom.model_ops.indexer.layout import NATURAL
+    from atom.mono.runtime.deployment import (
+        _takes_weight_updates,
+        first_refusal,
+        resident_grid_refusals,
+    )
 
     if getattr(atom_config, "index_cache_dtype", None) != "fp4":
         return (
@@ -44,7 +49,13 @@ def refusal(atom_config) -> str | None:
         return f"index layout {getattr(atom_config, 'index_cache_layout', None)} (OPUS natural only)"
     if getattr(atom_config, "pipeline_parallel_size", 1) > 1:
         return "pipeline parallel"
-    return None
+    if getattr(atom_config, "decode_context_parallel_size", 1) != 1:
+        return "sharded decode context"
+    if int(getattr(atom_config, "max_model_len", 0) or 0) > 1048576:
+        return "index selection tree exceeds 1M keys"
+    if _takes_weight_updates(atom_config):
+        return "live weight updates"
+    return first_refusal(resident_grid_refusals(atom_config))
 
 
 class Gfx1250IndexerModel(nn.Module):

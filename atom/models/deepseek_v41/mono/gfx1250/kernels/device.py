@@ -357,3 +357,11 @@ def handoff(cnt, t, hdev, n=256, site=None):
             wait_count(cnt, n, 5 if site is None else site)
             fence_acquire("agent")
         gpu.barrier()
+
+
+def xcc_id():
+    raw = llvm.inline_asm(
+        i32(), [], "s_sendmsg_rtn_b32 $0, 0x87\n\ts_wait_kmcnt 0",
+        "=s", has_side_effects=True,
+    )
+    return (fx.Int32(raw) >> 16) & 15

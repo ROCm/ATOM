@@ -98,6 +98,7 @@ def make_case(
     geo = V41PoolGeometry(
         40, ((2, 2), (8, 2), (14, 2), (20, 1)), 128, 128, 512, 128,
         index_topk=512, index_block_rows=8, index_fp4=True, index_layout=NATURAL,
+        kv_dtype="fp4" if qlen == 6 else "bf16",
     )  # fmt: skip
     width = ((context + 128 + 127) // 128) * 128 // ratio
     pages = width // geo.rows_per_page(ratio)
@@ -127,7 +128,7 @@ def make_case(
     )
     units = IndexUnits(values.view(-1, 8, 64), scales.view(-1, 8, 4), NATURAL)
     cache = SimpleNamespace(
-        geometry=geo, num_pages=pages, kv_fp8=False, packed=False, index_units={spec.kv_owner: units},
+        geometry=geo, num_pages=pages, kv_fp8=False, packed=geo.packed, index_units={spec.kv_owner: units},
         rope_positions=lambda step: step.positions,
     )  # fmt: skip
 
@@ -320,3 +321,91 @@ def test_gfx1250_indexer_short_contexts(rows, context, ratio):
 def test_gfx1250_indexer_declines_wide_steps():
     case = make_case(8, 8192, 1)
     assert not case.runner.prepare(65)
+
+
+@pytest.mark.parametrize("world", [4, 8, 16])
+def test_dep_rank_local_decode(monkeypatch, world):
+    from atom.models.deepseek_v41.mono import decode_step
+    from atom.models.deepseek_v41.mono.gfx1250 import index_dispatch as dispatch
+
+    config = SimpleNamespace(
+        tensor_parallel_size=world,
+        enable_dp_attention=True,
+        enable_expert_parallel=True,
+        index_cache_dtype="fp4",
+        index_cache_layout=NATURAL,
+        max_model_len=1048576,
+        speculative_config=SimpleNamespace(num_speculative_tokens=5),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1]),
+    )
+    for name in ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK"):
+        monkeypatch.delenv(name, raising=False)
+    assert dispatch.refusal(config) is None
+    config.decode_context_parallel_size = 2
+    assert dispatch.refusal(config) == "sharded decode context"
+    config.decode_context_parallel_size = 1
+    config.index_cache_layout = "mfma"
+    assert dispatch.refusal(config) is not None
+    config.index_cache_layout = NATURAL
+    monkeypatch.setenv("HSA_CU_MASK", "0:0-127")
+    assert "masked device" in dispatch.refusal(config)
+    monkeypatch.delenv("HSA_CU_MASK")
+    monkeypatch.delenv("ATOM_GFX1250_IX_IOD", raising=False)
+    c = make_case(6, 8192, 2, qlen=6, pad=False)
+    ctx = SimpleNamespace(
+        context=SimpleNamespace(is_prefill=False, running_tokens_are_unified=False),
+        ubatch_slices=None,
+        attn_metadata=SimpleNamespace(step=c.step, cache=c.cache),
+    )
+    for mod in (dispatch, decode_step):
+        monkeypatch.setattr(mod, "get_forward_context", lambda: ctx)
+
+    class Local(torch.nn.Module):
+        def forward(self, ids, positions):
+            runner = getattr(c.step, "indexer", None)
+            if runner is None:
+                return False
+            assert runner.rows == ids.numel() == 6
+            return runner.run(c.indexer, c.hidden, c.qr, c.qrs, c.cache, c.step, c.rope)
+
+    model = Local()
+    model.layers = c.runner.model.layers
+    model.global_rope = model.window_rope = c.rope
+    wrapped = dispatch.install_indexer(model, config)
+    assert wrapped(c.batch, c.positions)
+    assert c.step.indexer is None
+    assert wrapped._ix.runner.timeouts() == 0
+    assert not wrapped(torch.zeros(65, device="cuda"), c.positions)
+    ctx.context.is_prefill = True
+    assert not wrapped(c.batch, c.positions)
+
+
+@pytest.mark.parametrize("ratio,producer", [(2, False), (1, True)])
+def test_iod_mixed_lengths_and_graph(monkeypatch, ratio, producer):
+    from atom.models.deepseek_v41.mono.gfx1250 import iod_probe
+
+    # A deterministic adversarial map: ties, unclassified pages, and both
+    # orientations. The real probe depends on the state of L2.
+    def preferences(units, rpp):
+        n = units.values.numel() // (64 * rpp)
+        return (torch.arange(n, dtype=torch.int32, device="cuda") % 3 - 1) * 16
+
+    monkeypatch.setenv("ATOM_GFX1250_IX_IOD", "1")
+    monkeypatch.setattr(iod_probe, "page_homes", preferences)
+    test_gfx1250_indexer_matches_native_and_graph(
+        17, 163840, ratio, producer, False, 1, mixed=True
+    )
+
+
+def test_iod_unknown_pages_fall_back(monkeypatch):
+    from atom.models.deepseek_v41.mono.gfx1250 import iod_probe
+
+    monkeypatch.setenv("ATOM_GFX1250_IX_IOD", "1")
+    monkeypatch.setattr(
+        iod_probe, "page_homes", lambda units, rpp: units.values.new_zeros(1)
+    )
+    c = make_case(6, 8192, 2, qlen=6, pad=False)
+    r = c.runner
+    r.begin_step(6, c.cache, c.step)
+    assert not r.run(c.indexer, c.hidden, c.qr, c.qrs, c.cache, c.step, c.rope)
+    assert not r._fast
