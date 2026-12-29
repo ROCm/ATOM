@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
+from atom.model_ops.minimax_m3 import indexer_cp_deal
 from atom.model_ops.minimax_m3.index_topk import (
     DECODE_TOPK_BLOCK_SIZE_K,
     DECODE_TOPK_NUM_WARPS,
@@ -17,6 +18,7 @@ from atom.model_ops.minimax_m3.index_topk import (
     _require_packable,
     flydsl_ops,
 )
+from atom.utils import envs
 
 # A decode graph is captured for max_model_len, so a grid sized by the launch
 # width is mostly programs past every request. The grid is sized by the batch
@@ -186,6 +188,8 @@ def indexer_context_scores(
         (heads, tokens, local), dtype=torch.float32, device=idx_q.device
     )
     if tokens:
+        if envs.ATOM_M3_CP_DEAL:
+            indexer_cp_deal.log_deal("the Triton scorer takes this call")
         programs = _context_score_programs(seq_lens.numel(), local)
         _context_score[(seq_lens.numel(), programs)](
             idx_q,

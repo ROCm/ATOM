@@ -901,6 +901,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # occupancy in the block scorer, winning above ~1M batch*context tokens and
     # losing below. Unset leaves the config field alone.
     "ATOM_M3_INDEXER_CP": lambda: os.getenv("ATOM_M3_INDEXER_CP"),
+    # With ATOM_M3_CP_SCORE_FLYDSL=1: the launch deals its workgroups over the
+    # requests by context length (minimax_m3/indexer_cp_deal.py) instead of the
+    # same number to each. Bit-identical scores.
+    "ATOM_M3_CP_DEAL": lambda: os.getenv("ATOM_M3_CP_DEAL", "0") == "1",
+    # MiniMax-M3 gfx1250 decode graphs under indexer CP, NVFP4 K/V and
+    # ATOM_M3_PA_FUSED_REDUCE: one launch of an extension runs the candidate
+    # exchange and the sparse attention behind it (minimax_m3/indexer_cp_attention.py;
+    # `minimax_m3.gfx1250.pa_exchange`). Same bytes. Default off.
+    "ATOM_M3_CP_PA_EXCHANGE": lambda: _flag_env("ATOM_M3_CP_PA_EXCHANGE"),
     # MiniMax-M3 sequence-parallel prefill (atom/models/minimax_m3/sp_prefill.py),
     # in ATOM's own engine (not the vLLM / SGLang plugins) under pure TP only (no
     # PP / DP / PCP): from ATOM_M3_SP_MIN_TOKENS tokens (each TBO micro-batch from

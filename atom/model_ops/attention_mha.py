@@ -2017,6 +2017,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         max_seq_len,
         max_query_len,
         index_scorer=None,
+        attend=None,
     ):
         """Decode top-k with the context sharded across the indexer-CP group.
 
@@ -2031,6 +2032,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         ``index_scorer`` (an FP4 index cache's, the step's record of this shard)
         scores with aiter's FlyDSL scorer into its workspace; without one the
         Triton scorer reads the BF16/FP8 cache.
+
+        ``attend`` (`ExchangingAttention`): offered the scores before the exchange
+        launch; where it takes them there is no selection to return, only None.
         """
         from atom.distributed.indexer_cp import (
             candidate_mailbox,
@@ -2075,6 +2079,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         if mailbox is not None and mailbox.fits(
             scores.shape[0], scores.shape[1], self.topk
         ):
+            if attend is not None and attend(scores, mailbox):
+                return None
             return select_exchanged_candidates(
                 scores,
                 seq_lens,
@@ -2201,6 +2207,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         cached_topk = self._load_cached_topk(sparse_metadata, topk_key)
         fused_scores = None
         fused_select = False
+        attended = None
         if cached_topk is None:
             if index_q is None:
                 raise RuntimeError("MiniMax-M3 index cache miss on a skip-index layer")
@@ -2239,6 +2246,22 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 fused_select = True
                 sparse_bt = sparse_ctx = None
             elif self.indexer_cp_group is not None:
+                offer = {}
+                if envs.ATOM_M3_CP_PA_EXCHANGE:
+                    from atom.model_ops.minimax_m3.indexer_cp_attention import (
+                        ExchangingAttention,
+                    )
+
+                    offer["attend"] = ExchangingAttention(
+                        self,
+                        q,
+                        (k_cache, k_scale, v_cache, v_scale),
+                        decode_md,
+                        max_query_len,
+                        fwd_ctx.in_hipgraph,
+                        quantized_output,
+                        output_scale,
+                    )
                 selected = self._cp_index_topk_decode(
                     index_q,
                     decode_md.block_table,
@@ -2246,7 +2269,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     sparse_metadata.max_seq_len,
                     max_query_len,
                     index_scorer=self._index_scorer(sparse_metadata),
+                    **offer,
                 )
+                if selected is None:
+                    # exchanged and attended in one launch: nobody reads a selection
+                    attended, fused_select = offer["attend"].output, True
+                    topk_idx = sparse_bt = sparse_ctx = None
             else:
                 nvfp4 = self.kv_cache_dtype == "nvfp4"
                 selected = minimax_m3_index_topk_decode(
@@ -2274,7 +2302,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         else:
             topk_idx, sparse_bt, sparse_ctx = cached_topk
         fp4_kv = self.kv_cache_dtype == "fp4"
-        if quantized_output is not None:
+        if attended is not None:
+            output = attended
+        elif quantized_output is not None:
             # the FP8 output (`supports_output_quant`: an FP8 KV); the BF16
             # tensor only gives it the layout, and aiter writes its pad rows
             from atom.model_ops.minimax_m3.sparse_attn import sparse_pa_fp8_per_row
