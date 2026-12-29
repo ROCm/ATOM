@@ -181,6 +181,27 @@ class FailedTransfers:
                 self.buffer_ptrs.add(buffer_ptrs[0])
         return results
 
+    def put(self, store, keys, buffer_ptrs, sizes, config=None) -> list[int]:
+        """``batch_put_from``. What a failed one left posted is written to the memory
+        of a store owner, which Mooncake gives to the next object at once: nothing
+        here can hold that memory, or tell the reader of that object."""
+        kwargs = {} if config is None else {"config": config}
+        failed = True
+        try:
+            results = self.call(
+                store.batch_put_from, keys, buffer_ptrs, sizes, **kwargs
+            )
+            failed = _MOONCAKE_TRANSFER_FAIL in results
+        finally:
+            if failed:
+                logger.warning(
+                    "The put of %s failed in transfer. Mooncake may still write its "
+                    "bytes, into memory that it has given to another object since: "
+                    "a row that was put after this one may read wrong",
+                    keys[0],
+                )
+        return results
+
 
 class AsyncPutManager:
     def __init__(
@@ -249,18 +270,9 @@ class AsyncPutManager:
             wait_event.synchronize()
         for attempt in range(_max_retries):
             with self._put_lock:
-                if self._replicate_config is not None:
-                    results = self._failed_transfers.call(
-                        self._store.batch_put_from,
-                        keys,
-                        buffer_ptrs,
-                        sizes,
-                        config=self._replicate_config,
-                    )
-                else:
-                    results = self._failed_transfers.call(
-                        self._store.batch_put_from, keys, buffer_ptrs, sizes
-                    )
+                results = self._failed_transfers.put(
+                    self._store, keys, buffer_ptrs, sizes, self._replicate_config
+                )
             failures = [(k, r) for k, r in zip(keys, results) if r != 0]
             if not failures:
                 if attempt > 0:
@@ -687,9 +699,7 @@ class EagleMooncakeStore:
             return
         key = f"_warmup_{uuid.uuid4().hex[:8]}"
         buf = self._host_buffer_pool.get_buffer()
-        self._failed_transfers.call(
-            self._store.batch_put_from, [key], [buf.ptr], [4096]
-        )
+        self._failed_transfers.put(self._store, [key], [buf.ptr], [4096])
         self._store.batch_remove([key], force=True)
         logger.info("RDMA warmup complete")
 
@@ -782,18 +792,9 @@ class EagleMooncakeStore:
         self, keys, buffer_ptrs, sizes, _max_retries=3, _retry_delay=0.5
     ):
         for attempt in range(_max_retries):
-            if self._replicate_config is not None:
-                results = self._failed_transfers.call(
-                    self._store.batch_put_from,
-                    keys,
-                    buffer_ptrs,
-                    sizes,
-                    config=self._replicate_config,
-                )
-            else:
-                results = self._failed_transfers.call(
-                    self._store.batch_put_from, keys, buffer_ptrs, sizes
-                )
+            results = self._failed_transfers.put(
+                self._store, keys, buffer_ptrs, sizes, self._replicate_config
+            )
             failures = [(k, r) for k, r in zip(keys, results) if r != 0]
             if not failures:
                 if attempt > 0:

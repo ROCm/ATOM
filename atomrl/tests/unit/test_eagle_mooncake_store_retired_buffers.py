@@ -237,7 +237,7 @@ def gpu_direct(request):
     ids=["once", "raises", "every_attempt"],
 )
 def test_a_late_read_of_a_failed_put_never_sends_another_row(
-    build, sleeps, gpu_direct, failures, error, delays
+    build, sleeps, caplog, gpu_direct, failures, error, delays
 ):
     store = build(gpu_direct=gpu_direct)
     mooncake = store._store
@@ -249,6 +249,8 @@ def test_a_late_read_of_a_failed_put_never_sends_another_row(
         with pytest.raises(RuntimeError, match=error):
             _put(store, 1)
     assert sleeps == delays
+    # The object that gets its owner memory next has no such protection.
+    assert caplog.text.count("may read wrong") == len(failures)
 
     for seed in range(2, 6):  # every buffer there is, twice
         _put(store, seed)
@@ -258,7 +260,7 @@ def test_a_late_read_of_a_failed_put_never_sends_another_row(
         _assert_is_row(_get(store, seed), seed)
 
 
-def test_a_put_that_left_nothing_keeps_its_buffer(build, gpu_direct):
+def test_a_put_that_left_nothing_keeps_its_buffer(build, caplog, gpu_direct):
     store = build(gpu_direct=gpu_direct)
     buffers = store._store.full_size_buffers
     store._store.failures = [NO_AVAILABLE_HANDLE]
@@ -266,6 +268,7 @@ def test_a_put_that_left_nothing_keeps_its_buffer(build, gpu_direct):
         _put(store, seed)
         _assert_is_row(_get(store, seed), seed)
     assert store._store.full_size_buffers == buffers
+    assert "may read wrong" not in caplog.text
 
 
 def test_puts_go_on_however_many_buffers_are_retired(build, gpu_direct):

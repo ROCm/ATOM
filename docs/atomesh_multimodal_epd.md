@@ -162,8 +162,9 @@ Any of the following ends with P encoding locally, as in PD:
 - an E answer without an `ec_transfer_params` object,
 - on a P rank: a reader that cannot start (unknown transport, Mooncake
   missing), a failed read, a given-up or reused slot, a `cache_seed` or
-  dtype mismatch, a malformed handle, or embeddings larger than its read
-  buffer.
+  dtype mismatch, a malformed handle, embeddings larger than its read
+  buffer, or four read buffers set aside after reads that timed out, which
+  lasts until P restarts.
 
 The first three are ATOMesh's decision for the whole request. For the
 last, P's ranks agree: if any rank's read fails, every rank encodes (D12).
