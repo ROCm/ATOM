@@ -1907,8 +1907,8 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         self._failed_sidecar_saves: dict[str, set[tuple[int, int]]] = {}
         # Prompts that end on a SLOT boundary: the requests whose live row
         # already holds tokens past that end, and those this step takes past it.
-        self._rows_past_prompt: set[str] = set()
-        self._leaving_prompt_end: list = []
+        self._reqs_past_prompt_end: set[str] = set()
+        self._reqs_leaving_prompt_end: list[object] = []
         self._pending_slot_loads: dict[str, tuple[int, int]] = {}
         self._active_slot_loads: dict[str, tuple[int, int]] = {}
         # sid -> (concrete Sequence object, chained hashes, boundary records).
@@ -2106,7 +2106,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         # the lookup hit. Only suffix chunks computed by this request should be
         # stored.
         if self._do_save:
-            self._rows_past_prompt.discard(sid)  # its prefill fills the row anew
+            self._reqs_past_prompt_end.discard(sid)  # its prefill fills the row anew
             entry = self._save_tracker.get(sid)
             if entry is None or entry[0] is not seq:
                 self._save_tracker[sid] = [seq, initial_saved]
@@ -2169,7 +2169,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
             or not isinstance(source_group, int)
             or source_group < 0
             or sid in self._sidecar_save_inflight
-            or sid in self._rows_past_prompt
+            or sid in self._reqs_past_prompt_end
         ):
             return None
         for boundary, boundary_hash in self._sidecar_boundary_records(seq):
@@ -2503,9 +2503,9 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
             sid for sid in self._lookup_in_step if sid not in dispatched
         ]
         self._reqs_need_recv.clear()
-        for seq in self._leaving_prompt_end:
-            self._close_prompt_end(seq)
-        self._leaving_prompt_end = []
+        for seq in self._reqs_leaving_prompt_end:
+            self._stop_sidecar_saves(seq)
+        self._reqs_leaving_prompt_end = []
         return meta
 
     def note_scheduled_tokens(self, scheduled_seqs, num_scheduled_tokens) -> None:
@@ -2513,21 +2513,21 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         that ends on a SLOT boundary. The metadata built next may still copy the
         row, which happens before the forward; later metadata may not."""
         interval = self.sidecar_interval
-        if not interval:
+        if not interval or not self._do_save:
             return
-        self._leaving_prompt_end = [
+        self._reqs_leaving_prompt_end = [
             seq
             for seq, count in zip(scheduled_seqs.values(), num_scheduled_tokens)
             if seq.num_prompt_tokens % interval == 0
             and seq.num_cached_tokens + count > seq.num_prompt_tokens
         ]
 
-    def _close_prompt_end(self, seq) -> None:
+    def _stop_sidecar_saves(self, seq) -> None:
         """Save no SLOT of ``seq`` from here on, and say so if one is lost."""
         sid = str(seq.id)
-        if sid not in self._save_tracker or sid in self._rows_past_prompt:
+        if sid not in self._save_tracker or sid in self._reqs_past_prompt_end:
             return
-        self._rows_past_prompt.add(sid)
+        self._reqs_past_prompt_end.add(sid)
         end = int(seq.num_prompt_tokens)
         inflight = self._sidecar_save_inflight.get(sid)
         if (
@@ -2697,7 +2697,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
             self._cancel_save_statistics(sidecar[0])
         self._save_tracker.pop(sid, None)
         self._finished_save_progress_at.pop(sid, None)
-        self._rows_past_prompt.discard(sid)
+        self._reqs_past_prompt_end.discard(sid)
         # The tracker entry is gone, so there is no longer a watermark to take
         # back; keeping the records would only leak.
         self._save_watermark_rollback.pop(sid, None)
@@ -2825,7 +2825,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         self._save_tracker.pop(sid, None)
         self._finished_save_progress_at.pop(sid, None)
         self._failed_sidecar_saves.pop(sid, None)
-        self._rows_past_prompt.discard(sid)
+        self._reqs_past_prompt_end.discard(sid)
         self._save_watermark_rollback.pop(sid, None)
 
     def request_finished(self, seq) -> None:

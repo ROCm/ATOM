@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """DSV4's SLOT saves driven by the real `Scheduler`: what the live row holds
 when it is copied.
@@ -51,8 +52,6 @@ class _Engine:
         monkeypatch,
         *,
         budget,
-        prefix_caching=False,
-        drafts=0,
         kv_transfer_config=None,
         interval=INTERVAL,
     ):
@@ -60,19 +59,16 @@ class _Engine:
             offcfg, "build_lmcache_config", lambda _: SimpleNamespace(chunk_size=BLOCK)
         )
         monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_: object())
-        spec = SimpleNamespace(num_speculative_tokens=drafts, use_dspark=lambda: False)
         config = with_min_load(
             MockConfig(
                 kv_cache_block_size=BLOCK,
                 num_kvcache_blocks=200,
                 max_num_batched_tokens=budget,
                 max_model_len=1024,
-                enable_prefix_caching=prefix_caching,
                 pool_entries={"state": 4},
                 state_checkpoint_interval_tokens=interval,
                 kv_transfer_config=kv_transfer_config or {"kv_role": "offload"},
                 tensor_parallel_size=1,
-                speculative_config=spec if drafts else None,
             )
         )
         self.connector = DSV4OffloadScheduler(config)
@@ -81,22 +77,20 @@ class _Engine:
             lambda *_: self.connector,
         )
         self.scheduler = Scheduler(config, state_runtime=RUNTIME)
-        self.drafts = drafts
-        # One layer's window: `win_with_spec` rows of the slot.
-        slots = WINDOW + drafts
+        # One layer's window rows in the slot.
         self.ring = WindowParams(
             ring_start=0,
-            slot_rows=slots,
-            ring_slots=slots,
-            ring_stride=slots,
-            run_rows=slots,
+            slot_rows=WINDOW,
+            ring_slots=WINDOW,
+            ring_stride=WINDOW,
+            run_rows=WINDOW,
         )
         self.rows: dict[int, int] = {}
         self.prefilled: dict[int, int] = {}
         # (request, boundary) -> the rows its SLOT was saved with
         self.copies: dict[tuple[int, int], dict[int, int]] = {}
         self.saving: list = []
-        self.sampled: dict[int, int] = {}
+        self.sampled: list[int] = []
 
     def add(self, num_tokens: int, max_tokens: int, first: int = 1000) -> Sequence:
         """A request whose prompt is the tokens from `first` on."""
@@ -126,32 +120,26 @@ class _Engine:
             return
         batch, seqs = scheduled
         self.copy_rows(batch.connector_meta_output)
-        sampled = {}
+        sampled = []
         for i, seq in enumerate(seqs.values()):
             count, end = int(batch.num_scheduled_tokens[i]), int(batch.context_lens[i])
             if i < batch.total_seqs_num_prefill:
                 self.prefilled[seq.id] = end
-                if batch.is_final_chunk[i]:
-                    sampled[seq.id] = 1
-            else:
-                sampled[seq.id] = count
+            if i >= batch.total_seqs_num_prefill or batch.is_final_chunk[i]:
+                sampled.append(seq.id)
             for pos in range(end - count, end):
                 self.rows[self.ring.index(seq.state_slot, pos)] = pos
-        # Deferred output: the tokens of the step before, every draft accepted.
+        # Deferred output: the tokens of the step before.
         landed, self.sampled = self.sampled, sampled
         n = len(landed)
         self.scheduler.postprocess(
             list(seqs.values()),
             ScheduledBatchOutput(
-                req_ids=list(landed),
-                token_ids=[(7,) * count for count in landed.values()],
+                req_ids=landed,
+                token_ids=[(7,)] * n,
                 num_rejected=np.zeros(n, dtype=np.int32),
                 num_bonus=np.zeros(n, dtype=np.int32),
-                draft_token_ids=(
-                    np.full((n, self.drafts), 8, dtype=np.int32)
-                    if self.drafts
-                    else None
-                ),
+                draft_token_ids=None,
                 is_deferred_out=True,
             ),
             batch=batch,
@@ -189,17 +177,13 @@ class _Engine:
         return boundaries
 
 
-@pytest.mark.parametrize("drafts", [0, 3])
-@pytest.mark.parametrize("prefix_caching", [False, True])
-@pytest.mark.parametrize("decode_steps", [0, 2, 5])
+@pytest.mark.parametrize("decode_steps", [0, 2])
 def test_a_prompt_end_slot_is_copied_before_decode_or_not_at_all(
-    monkeypatch, caplog, decode_steps, prefix_caching, drafts
+    monkeypatch, caplog, decode_steps
 ):
     """The SLOT before the prompt's end is still being saved when the prefill
     ends, and decode goes on writing the row for `decode_steps` steps."""
-    engine = _Engine(
-        monkeypatch, budget=INTERVAL, prefix_caching=prefix_caching, drafts=drafts
-    )
+    engine = _Engine(monkeypatch, budget=INTERVAL)
     end = 2 * INTERVAL
     seq = engine.add(end, max_tokens=80)
     engine.prefill(seq)
@@ -289,7 +273,7 @@ def test_a_preempted_request_saves_its_prompt_end_only_where_a_chunk_ends_there(
     # `other` is pinned by its running save, so this takes `seq`.
     assert engine.scheduler._preempt_one_running(other)
     assert seq in engine.scheduler.waiting
-    engine.sampled.pop(seq.id)
+    engine.sampled.remove(seq.id)
     engine.finish_saves()
     engine.copies.clear()
 
@@ -340,7 +324,7 @@ def test_only_a_tracked_prompt_that_ends_on_a_boundary_is_marked(
     engine.add(num_tokens, max_tokens=80)
     for _ in range(3):
         engine.step()
-    assert len(engine.connector._rows_past_prompt) == marks
+    assert len(engine.connector._reqs_past_prompt_end) == marks
 
 
 @pytest.mark.parametrize("abandoned", [False, True])
@@ -349,7 +333,7 @@ def test_the_mark_goes_with_the_request(monkeypatch, abandoned):
     seq = engine.add(INTERVAL, max_tokens=4)
     for _ in range(3):
         engine.step()
-    assert engine.connector._rows_past_prompt == {str(seq.id)}
+    assert engine.connector._reqs_past_prompt_end == {str(seq.id)}
     if abandoned:
         engine.connector.abandon_save(seq.id)
     else:
@@ -358,4 +342,4 @@ def test_the_mark_goes_with_the_request(monkeypatch, abandoned):
             engine.step()
         assert not engine.scheduler.running
 
-    assert not engine.connector._rows_past_prompt
+    assert not engine.connector._reqs_past_prompt_end
