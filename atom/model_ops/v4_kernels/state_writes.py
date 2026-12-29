@@ -36,8 +36,8 @@ Caller contract (`swa_write`):
                         in `kv` / `positions`). Per-seq token count is
                         derived inside the kernel as `cu_seqlens_q[i+1] -
                         cu_seqlens_q[i]`.
-- `batch_id_per_q_token` [T] int — each row's request, -1 for a padding token,
-                        whose row is not written.
+- `batch_id_per_q_token` [T] int — -1 for a padding token, whose row is not
+                        written; only its -1 is read.
 - `state_slot_per_seq`  [bs] int — `state_slot_mapping_gpu_i32`.
 - `pool`                [rows, head_dim] this layer's whole plane view,
                         written in place. A row outside it is dropped, not
@@ -215,9 +215,9 @@ def swa_write(
             (`UnifiedPoolGeometry.window_params`).
         write_per_batch: max tokens written per seq this fwd (grid y dim), at
             most `window.ring_slots`; a seq shorter than it writes all its rows.
-        batch_id_per_q_token: [>=T] int — each `kv` row's request, on the same
-            axis as `positions` (the full sequence under PCP); a row of `-1`,
-            a padding token's, is not written.
+        batch_id_per_q_token: [>=T] int — one per `kv` row, on the same axis as
+            `positions` (the full sequence under PCP). Only its `-1` is read: a
+            padding token's, whose row is not written.
         k_packed: [T, 512] or [T, 1, 512] fp8 NoPE extend K — fp8 2buff path only.
         k_rope: [T, rope_head_dim] or [T, 1, rope_head_dim] bf16 RoPE tail — fp8
             2buff path only.

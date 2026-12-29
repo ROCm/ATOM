@@ -412,8 +412,8 @@ def _qk_norm_rope_maybe_quant_bf16(
             ``swa_kv`` is set. The row is handed in rather than derived because
             the window's layout is not something a kernel in another repo
             should have to restate.
-        batch_id_per_q_token: ``[T]`` int32, ``-1`` on CG-pad tokens — token→seq
-            map; padded tokens are skipped.
+        batch_id_per_q_token: ``[T]`` int32, ``-1`` on tokens whose row is
+            not stored (padding); only its ``-1`` is read.
 
     Returns:
         ``(q_out, kv_out, q_scale_or_None, k_scale_or_None)``:

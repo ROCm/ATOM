@@ -3748,9 +3748,9 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
 
         Sets:
           - `attn_metadata.batch_id_per_q_token`: [padded_T] int32 batch id
-            per token (consumed by the Phase B/C/E
-            paged-decode kernels and the indexer), and `swa_batch_ids`, the
-            same map for `swa_write`, which masks padding rows by it.
+            per token (consumed by the Phase B/C/E paged-decode kernels and
+            the indexer), and `swa_batch_ids`, the same map for the window
+            writes, which mask padding rows by it.
           - `attn_metadata.state_slot_out`: [bs] int32 GPU view of
             per-seq state cache slot (already set by prepare_*; passed
             through unchanged here).
@@ -4850,8 +4850,6 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # Immutable, device-only empty CSR for reusing the H=128 sparse-prefill
         # ASM kernel in decode. Shared read-only across layers and TBO ubatches.
         bufs["v4_empty_kv_indptr"] = torch.zeros(T_dec + 1, **i32)
-        # Per-seq `ctx_len // 4` (raw, no clamp). Consumed by the indexer's
-        # `cu_committed` cumsum — per-SEQUENCE, host-side, prefill only.
 
         # _stage_prefill_index_keys (CSA only — but allocate unconditionally;
         # never accessed when CSA layers are absent).
