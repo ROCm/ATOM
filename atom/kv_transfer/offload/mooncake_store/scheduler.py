@@ -114,8 +114,9 @@ class _PoolLookups:
         self.tainted = False
 
 
-# Found-image lists kept for requests not yet admitted.
-_FOUND_IMAGES_CAP = 4096
+# Requests a lookup's records are kept for at most: the images and tails it found
+# until admission takes them, and what it leased until the request ends.
+_LOOKUP_RECORDS_CAP = 4096
 
 
 class _StoreLookup(StoreLookupBase):
@@ -303,7 +304,7 @@ class _StoreLookup(StoreLookupBase):
                 kept[lookup_id] = found
                 kept.move_to_end(lookup_id)
                 # A lookup whose request never reaches admission leaves one.
-                while len(kept) > _FOUND_IMAGES_CAP:
+                while len(kept) > _LOOKUP_RECORDS_CAP:
                     kept.popitem(last=False)
 
     # -- ATOM_STORE_COEVICT_ORPHANS ----------------------------------------
