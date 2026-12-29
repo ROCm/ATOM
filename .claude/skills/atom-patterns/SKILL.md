@@ -115,7 +115,7 @@ MoE pattern: FusedMoE + shared_experts both use `reduce_results=False`, parent d
 - **NEVER modify `@support_torch_compile` decorated models** (breaks Dynamo)
 - Put debug code in `forward()` (has `@torch.inference_mode()`), NOT in `run_model()`
 - Gate debug prints with env vars (e.g., `ATOM_V4_DIAG=1`)
-- Use `--level 0 --enforce-eager` to disable both torch.compile and CUDAGraph
+- Use `--level 0 --enforce-eager` (with `ATOM_PP_PREFILL_GRAPHS` unset) to disable both torch.compile and CUDAGraph
 
 ## Testing Patterns
 

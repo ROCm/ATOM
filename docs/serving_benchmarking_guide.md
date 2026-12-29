@@ -1173,7 +1173,7 @@ script using `EngineArgs.add_cli_args`):
 | `--trust-remote-code` | `False` | Trust remote code from HuggingFace |
 | `--tensor-parallel-size`, `-tp` | `1` | Tensor parallel size |
 | `--data-parallel-size`, `-dp` | `1` | Data parallel size |
-| `--enforce-eager` | `False` | Disable CUDA graph capture; use eager execution |
+| `--enforce-eager` | `False` | Disable CUDA graph capture; use eager execution (but a pipeline stage's prefill graphs under `ATOM_PP_PREFILL_GRAPHS`) |
 | `--enable_prefix_caching` | `True` | Enable prefix caching; `--no-enable_prefix_caching` disables it |
 | `--enable-log-stats` / `--no-enable-log-stats` | `True` | Emit the periodic engine-status line (throughput, running/waiting reqs, KV usage, prefix-cache hit rate) |
 | `--throughput-log-interval` | `10.0` | Seconds between engine-status lines |

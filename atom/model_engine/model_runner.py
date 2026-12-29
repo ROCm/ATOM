@@ -2067,6 +2067,11 @@ class ModelRunner:
         self._fv_idx = 0
         self._stage_h2d_done = None
         if pp_size <= 1:
+            if envs.ATOM_PP_PREFILL_GRAPHS:
+                # Its K3.1 break and its reserve were measured on pipeline stages.
+                raise RuntimeError(
+                    "ATOM_PP_PREFILL_GRAPHS serves a pipeline-parallel server alone"
+                )
             self._fv_ring = [self.forward_vars]
             self._fv_slot_events = None
             # Nothing to rotate to, so bound the lead in time instead. See

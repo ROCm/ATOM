@@ -497,3 +497,17 @@ def test_a_later_stage_records_on_the_bank_it_will_receive():
     bank = got["intermediate_tensors"]["block_residual"]
     assert bank.shape == (4, 3, 8)
     assert bank.stride() == torch.zeros(3, 4, 8).transpose(0, 1).stride()
+
+
+def test_the_prefill_graphs_switch_refuses_a_server_without_pipeline_stages():
+    """Its K3.1 break and its reserve were measured on pipeline stages."""
+    runner = SimpleNamespace(
+        config=SimpleNamespace(pipeline_parallel_size=1), forward_vars={}
+    )
+    with pytest.raises(RuntimeError, match="pipeline-parallel server alone"):
+        _function(
+            "_init_forward_vars_ring",
+            envs=SimpleNamespace(ATOM_PP_LAUNCH_LEAD=0, ATOM_PP_PREFILL_GRAPHS=True),
+            torch=SimpleNamespace(cuda=SimpleNamespace(Event=object)),
+            logger=SimpleNamespace(info=lambda *_: None),
+        )(runner)

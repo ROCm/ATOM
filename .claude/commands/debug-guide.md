@@ -57,7 +57,7 @@
 
 - **[COMMON] OOM during startup:** Reduce `max_num_seqs` or `max_num_batched_tokens`. Check `rocm-smi` for fragmentation
 - **GPU memory fault (SIGBUS/SIGSEGV):** Trace the bad index backward — check `block_tables`, `kv_indices`, `slot_mapping` shapes and bounds
-- **[COMMON] CUDA graph capture failures:** Use `--enforce-eager` to bypass. Sizes are `[1, 2, 4, 8, ..., max_num_seqs]`
+- **[COMMON] CUDA graph capture failures:** Use `--enforce-eager` (with `ATOM_PP_PREFILL_GRAPHS` unset) to bypass. Sizes are `[1, 2, 4, 8, ..., max_num_seqs]`
 - **CUDA graph replay mismatch:** Input tensor addresses must match between capture and replay. Check `allocate_forward_vars()` and `copy_and_call()` in attention backends
 - **Stale graph pool:** After model changes, always restart the server; don't hot-reload
 
