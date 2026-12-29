@@ -8,6 +8,7 @@ Each bridge hands out the slots and binds the attention modules to its own
 pool; what clearing a slot means is the same for both and is here.
 """
 
+import numpy as np
 import torch
 
 
@@ -20,7 +21,7 @@ def reset_state_slots(attns, slots) -> None:
     """
     if not slots:
         return
-    slots = sorted(int(s) for s in slots)
+    slots = np.array(sorted(slots), dtype=np.int64)
     # Every layer of one compress ratio has the same window, so its rows are
     # listed and uploaded once.
     window_rows = {}
@@ -31,17 +32,10 @@ def reset_state_slots(attns, slots) -> None:
             continue
         plane = attn.swa_plane
         if slot_idx is None:
-            slot_idx = torch.tensor(slots, dtype=torch.long, device=plane.device)
+            slot_idx = torch.from_numpy(slots).to(plane.device)
         if window not in window_rows:
-            window_rows[window] = torch.tensor(
-                [
-                    window.index(s, pos)
-                    for s in slots
-                    for pos in range(window.ring_slots)
-                ],
-                dtype=torch.long,
-                device=plane.device,
-            )
+            index = window.index(slots[:, None], np.arange(window.ring_slots))
+            window_rows[window] = torch.from_numpy(index.ravel()).to(plane.device)
         rows = window_rows[window]
         plane[rows] = 0
         if attn.swa_plane_rope is not None:
