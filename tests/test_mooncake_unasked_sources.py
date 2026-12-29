@@ -415,7 +415,8 @@ def test_a_send_process_withdraws_for_its_stage(monkeypatch):
     child._ready = send_process.ReadyTable(4)
     reports = []
     child._done = reports.append
-    stage = rank(producer=True, cls=send_process.stage_class())
+    # Past its cache, which would keep this file's copy of the connector.
+    stage = rank(producer=True, cls=send_process.stage_class.__wrapped__())
     link = object.__new__(send_process.StageLink)
     link._queue = mock.MagicMock()
     link.poll_done = lambda: {reports.pop() for _ in list(reports)}
