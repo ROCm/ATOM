@@ -23,6 +23,7 @@ from atom.sampling_params import SAMPLER_EPS
 
 V = 8
 OP = "atom.model_ops.spec_sampling.draft.dspark_markov_sample"
+WORK = "atom.model_ops.spec_sampling.draft.markov_sample_launch"
 
 
 @pytest.fixture(scope="module")
@@ -69,13 +70,14 @@ def sample_position(logits, prev_ids, w1, w2, out, sampling, position, noise_off
     sampling.q_store[base[base >= 0] + position] = q[base >= 0]
 
 
-class Draft(SampledMTPDraft):
+class Draft(SampledMTPDraft, nn.Module):
     """A draft whose step reads its input id alone: the law of draft 1 is row
     V of ``table``, that of a later one the row of the draft before it."""
 
     reuse_draft_graph_step_buffers = True
 
     def __init__(self, table):
+        super().__init__()
         self.config = SimpleNamespace(vocab_size=V)
         self.table, self.greedy_heads, self.sampled_heads = table, 0, 0
         self.step = 0
@@ -102,14 +104,15 @@ def make_proposer(m, monkeypatch, draft, max_bs, *, flag=True, dp=1, k=2, pcp=1)
     """An `EagleProposer` around ``draft``, armed and declared as its
     ``__init__`` and the runner do."""
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1" if flag else "0")
-    op = SimpleNamespace(sample_position=sample_position)
-    monkeypatch.setitem(sys.modules, OP, op)
+    monkeypatch.setitem(
+        sys.modules, OP, SimpleNamespace(sample_position=sample_position)
+    )
+    work = SimpleNamespace(dspark_markov_sample_work=lambda *args: ())
+    monkeypatch.setitem(sys.modules, WORK, work)
     for name, value in {
         "get_pcp_world_size": lambda: pcp,
-        "sampled_weights_unsupported": lambda w1, w2: None,
         "AITER_TOPK_TOPP_AVAILABLE": True,
         "get_gfx_runtime": lambda: "gfx950",
-        "dspark_markov_sample_work": lambda *args: (),
     }.items():
         monkeypatch.setattr(m.lossless, name, value)
     p = object.__new__(m.eagle.EagleProposer)
@@ -314,11 +317,11 @@ def test_a_steps_trace_range_names_the_pass_it_runs(m, monkeypatch, temp, varian
 
 def test_the_flag_off_allocates_nothing_and_declares_one_pass(m, monkeypatch):
     draft = Draft(torch.randn(V + 1, V))
-    monkeypatch.setattr(draft, "build_zero_tables", None)
+    monkeypatch.setattr(draft, "build_zero_inputs", None)
     p = make_proposer(m, monkeypatch, draft, 2, flag=False, k=3)
     assert p.lossless is None and not p.metadata_buffers
     assert p.draft_graphs == (p.step,)
-    assert p.step.variant == "" and draft.markov_head is None
+    assert p.step.variant == "" and not list(draft.buffers())
 
 
 def test_arming_sizes_the_store_by_the_drafts_of_a_step(m, monkeypatch):
@@ -335,7 +338,7 @@ def test_a_refused_arming_keeps_greedy_drafts(m, monkeypatch, caplog):
     draft = Draft(torch.randn(V + 1, V))
     with caplog.at_level(logging.WARNING, "atom"):
         p = make_proposer(m, monkeypatch, draft, 2, pcp=2)
-    assert p.lossless is None and draft.markov_head is None
+    assert p.lossless is None and not list(draft.buffers())
     assert "not implemented under PCP" in caplog.text
 
 
@@ -401,7 +404,8 @@ def test_deepseek_mtp_samples_from_its_greedy_head(m, monkeypatch, num_layers):
     }
     mtp.model = predictor
     make_proposer(m, monkeypatch, mtp, 3, k=3)
-    assert not list(mtp.state_dict())  # the zero tables are no parameters
+    assert dict(mtp.named_buffers()).keys() == {"zero_table", "zero_ids"}
+    assert not mtp.state_dict()
     hidden = torch.randn(3, V)
     out = [torch.empty(3, dtype=torch.int32) for _ in range(2)]
     mtp.sample_draft_ids(hidden, 2, out=out[0])  # no request holds a q row

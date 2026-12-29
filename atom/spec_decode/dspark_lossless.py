@@ -24,22 +24,13 @@ from atom.distributed.pcp_utils import get_pcp_world_size
 from atom.kv_transfer.disaggregation import kv_config_has_producer
 from atom.model_ops.rejection_sampler import StepSampling, synthetic_cond_rates
 from atom.model_ops.sampler import AITER_TOPK_TOPP_AVAILABLE
-from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
-    sampled_weights_unsupported,
-)
-from atom.model_ops.spec_sampling.draft.markov_sample_launch import (
-    dspark_markov_sample_work,
-)
 from atom.model_ops.spec_sampling.draft.race_sample import (
     race_custom_gather,
     race_disabled_reason,
     race_max_rows,
     race_work,
 )
-from atom.model_ops.spec_sampling.sparse_q_store import (
-    SparseQStore,
-    num_q_candidates_for,
-)
+from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.model_ops.spec_sampling.targets import (
     IMPLEMENTED_ARCHS,
 )
@@ -68,7 +59,7 @@ from atom.utils import CpuGpuBuffer, envs
 logger = logging.getLogger("atom")
 
 #: Persistent q slots, as a multiple of `max_num_seqs`; one slot holds one
-#: request's block of `mtp_k` q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
+#: request's block of `mtp_k` q rows (`draft_tokens_per_seq` less the anchor row). Slots are reclaimed by expiry (`DraftQSlots`), and
 #: the headroom above the live set is what makes the expired entry usually a
 #: finished request rather than a running one.
 _Q_SLOT_OVERSUBSCRIBE = 2
@@ -78,6 +69,14 @@ _Q_SLOT_OVERSUBSCRIBE = 2
 #: q (`DraftQStaging`). 9.9 MiB a rank on DeepSeek-V4.1 at TP8, the only
 #: shard it arms on (`RACE_REF_SHARD`; TP4 and TP2 use the top-n draft).
 _RACE_SLOT_OVERSUBSCRIBE = 2
+
+
+def _proposed_draft_tokens(drafter) -> int:
+    """Drafts one block proposes: its width less the anchor row when the model
+    carries one (`draft_block_has_anchor`)."""
+    return int(drafter.draft_tokens_per_seq) - (
+        1 if drafter.model.draft_block_has_anchor else 0
+    )
 
 
 def _draft_rows_per_seq(drafter) -> int:
@@ -92,9 +91,10 @@ def lossless_unsupported_reason(drafter) -> str | None:
     with it and keeps the greedy pair.
     """
     config = drafter.config
-    if drafter.draft_tokens_per_seq != drafter.mtp_k and drafter.is_block_drafter:
-        # The block fills `draft_tokens_per_seq` q rows of a slot but the verify
-        # walks `mtp_k`: a narrower draft would leave it rows of no draft.
+    if _proposed_draft_tokens(drafter) != drafter.mtp_k and drafter.is_block_drafter:
+        # The block fills one q row per proposed token but the verify walks
+        # `mtp_k`: a narrower draft would leave it rows of no draft. A serial
+        # drafter runs a pass a draft, so its pass is one token wide.
         return (
             "needs the draft block to be as wide as the verify "
             f"(draft_tokens_per_seq={drafter.draft_tokens_per_seq}, "
@@ -118,16 +118,7 @@ def lossless_unsupported_reason(drafter) -> str | None:
             f"has kernels for {', '.join(IMPLEMENTED_ARCHS)} only; this GPU is "
             f"{arch}."
         )
-    head = drafter.model.markov_head
-    weights = [head.markov_w1.weight, head.markov_w2.weight]
-    if weights[0].is_meta:
-        # Built ahead of its weights, which then land on the drafter's device:
-        # ask about weights like them there.
-        weights = [
-            torch.empty(0, *w.shape[1:], dtype=w.dtype, device=drafter.device)
-            for w in weights
-        ]
-    unsupported = sampled_weights_unsupported(*weights)
+    unsupported = drafter.model.lossless_draft_unsupported(drafter.device)
     if unsupported is not None:
         # Checked once here so the sampled op never has to fail mid-serve.
         return f"cannot run the fused sampled draft ({unsupported})."
@@ -165,22 +156,30 @@ def _verifies_nothing(config) -> bool:
     )
 
 
-def _refuse_greedy_fallback_under_forced_acceptance(drafter, reason: str) -> None:
-    """Under forced acceptance the engine admits requests with their own
-    sampling only because the flag promises the sampled draft
-    (`SpeculativeConfig.synthetic_forces_greedy`); a drafter that falls back
-    to the greedy pair would verify those sampled requests by exact match,
-    a step neither forced run measures. Refuse instead of falling back."""
-    if drafter.speculative_config.synthetic_acceptance_rates is None:
+def _refuse_greedy_fallback(drafter, reason: str) -> None:
+    """Refuse to start where the engine admits requests with their own
+    sampling only because the sampled draft arms: under forced acceptance
+    (`SpeculativeConfig.synthetic_forces_greedy`) or for a model whose API
+    server stops pinning greedy (`lossless_unpins_greedy_admission`). A drafter
+    that fell back to the greedy pair would verify those sampled requests by
+    exact match, a step neither admission measures."""
+    forced = drafter.speculative_config.synthetic_acceptance_rates is not None
+    if not (forced or drafter.model.lossless_unpins_greedy_admission):
         return
     if _verifies_nothing(drafter.config):
         # A P/D producer drafts for handoff only: no verify to misjudge.
         return
+    if forced:
+        raise ValueError(
+            "ATOM_SPEC_LOSSLESS_SAMPLING with --spec-decode-acceptance-length "
+            f"needs the sampled draft, but lossless sampling {reason} Unset "
+            "ATOM_SPEC_LOSSLESS_SAMPLING to force acceptance on the greedy pair "
+            "(requests admitted greedy)."
+        )
     raise ValueError(
-        "ATOM_SPEC_LOSSLESS_SAMPLING with --spec-decode-acceptance-length "
-        f"needs the sampled draft, but lossless sampling {reason} Unset "
-        "ATOM_SPEC_LOSSLESS_SAMPLING to force acceptance on the greedy pair "
-        "(requests admitted greedy)."
+        "ATOM_SPEC_LOSSLESS_SAMPLING admits this model's requests with their "
+        f"own sampling, but lossless sampling {reason} Unset "
+        "ATOM_SPEC_LOSSLESS_SAMPLING to serve it greedy."
     )
 
 
@@ -223,7 +222,7 @@ class DSparkLossless:
             return None
         if not drafter.model.supports_lossless_draft:
             # Not ported to this flavor yet, which is not an operator error.
-            _refuse_greedy_fallback_under_forced_acceptance(
+            _refuse_greedy_fallback(
                 drafter,
                 f"is not available: {type(drafter.model).__name__} has no "
                 "sampled draft.",
@@ -236,7 +235,7 @@ class DSparkLossless:
             return None
         reason = lossless_unsupported_reason(drafter)
         if reason is not None:
-            _refuse_greedy_fallback_under_forced_acceptance(drafter, reason)
+            _refuse_greedy_fallback(drafter, reason)
             logger.warning(
                 "ATOM_SPEC_LOSSLESS_SAMPLING %s Falling back to greedy proposal "
                 "with exact-match acceptance.",
@@ -273,13 +272,14 @@ class DSparkLossless:
         target, bound at load."""
         max_bs = drafter.config.max_num_seqs
         rows_per_slot = _draft_rows_per_seq(drafter)
-        vocab_size = int(drafter.model.vocab_size)
+        model = drafter.model
         device = drafter.device
+        num_q_candidates = int(model.lossless_num_q_candidates())
         q_slots = _Q_SLOT_OVERSUBSCRIBE * max_bs
         # One q row block per live request, not per batch slot: the verify
         # reads it a step later, after the batch may have been reordered.
         self.q_store = SparseQStore.allocate(
-            q_slots * rows_per_slot, num_q_candidates_for(vocab_size), device
+            q_slots * rows_per_slot, num_q_candidates, device
         )
         # Members of the runner's `sampling` publication, uploaded by the H2D
         # `prepare_sample` issues; its `begin()` waits out the previous upload.
@@ -423,25 +423,14 @@ class DSparkLossless:
         )
         # The draft's own work: the verify reads q from the store, not from it.
         # Sized for the tables and the logits' dtype `sample_block` hands the op.
-        head = model.markov_head
-        args = (
+        work = model.allocate_lossless_work(
             self,
             drafter.config.max_num_seqs,
             vocab_size,
-            head.markov_w1.weight,
-            head.markov_w2.weight,
             drafter.config.torch_dtype,
             drafter.device,
+            shard,
         )
-        if shard is None:
-            work = dspark_markov_sample_work(*args)
-        else:
-            # The sample peer buffer is collective over the TP group: every
-            # rank's draft shares the same sharded head, so every rank
-            # allocates here.
-            work = dspark_markov_sample_work(
-                *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
-            )
         # The race draft (architecture default, ``ATOM_SPEC_LOSSLESS_RACE``): q
         # dense, its store this rank's shard of each raced row's logits, by
         # the race's own slot map; the verify reads it (`race_verify`).
@@ -577,19 +566,14 @@ class SerialDraftLossless(DSparkLossless):
         greedy (`SpeculativeConfig.synthetic_forces_greedy`)."""
         if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             return None
-        model = drafter.model
-        if not isinstance(model, SampledMTPDraft):
+        if not isinstance(drafter.model, SampledMTPDraft):
             logger.warning(
                 "ATOM_SPEC_LOSSLESS_SAMPLING is set but %s has no sampled draft. "
                 "Keeping greedy proposal with exact-match acceptance.",
-                type(model).__name__,
+                type(drafter.model).__name__,
             )
             return None
-        model.build_zero_tables(drafter.config.max_num_seqs, drafter.device)
-        lossless = super().arm(drafter)
-        if lossless is None:  # refused, its reason logged
-            model.drop_zero_tables()
-        return lossless
+        return super().arm(drafter)
 
     def __init__(self, drafter):
         super().__init__(drafter)

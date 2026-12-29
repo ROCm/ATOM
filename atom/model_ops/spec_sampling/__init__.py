@@ -24,7 +24,7 @@ Markov tables' checks (`dspark_markov_argmax.check_markov_inputs`,
 `markov_weights_unsupported`), lives outside it; none of its kernels runs the
 greedy draft's or the exact-match verify's Triton code (`dspark_markov_stage1`,
 `tile_argmax`, `verify_kernels`), and no default kernel calls into it.
-`rejection_sampler` and the DSpark proposer import `ratio_verify` /
+`rejection_sampler` and the DSpark and Eagle proposers import `ratio_verify` /
 `dspark_lossless` at module scope only to dispatch to them when the flag arms
 them.
 """

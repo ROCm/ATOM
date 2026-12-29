@@ -889,6 +889,9 @@ class _Qwen3_5MultimodalBase(nn.Module):
 
     language_model_cls = Qwen3_5ForCausalLM
 
+    # Loaded from the checkpoint, but an RL refit sends text weights only.
+    weight_update_static_prefixes: ClassVar[tuple[str, ...]] = ("visual.",)
+
     @staticmethod
     def get_mrope_input_positions(
         atom_config: Config,

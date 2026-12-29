@@ -25,14 +25,15 @@ from atom.sampling_params import SAMPLER_EPS
 VOCAB_SIZE = 154_880  # GLM-5.3's
 
 
-class Draft(SampledMTPDraft):
+class Draft(SampledMTPDraft, torch.nn.Module):
     """A draft whose hidden states are its logits, armed as
     `DSparkLossless.bind_target` arms one."""
 
     def __init__(self, vocab_size, max_bs, k):
+        super().__init__()
         self.config = SimpleNamespace(vocab_size=vocab_size)
-        self.build_zero_tables(max_bs, DEV)
-        table = self.markov_head.markov_w1.weight
+        self.build_zero_inputs(max_bs, DEV)
+        table = self.zero_table
         self.draft_sampling = DraftSampling(
             q_store=empty_store(max_bs * k, min(1024, vocab_size)),
             q_row_base=torch.arange(max_bs, dtype=torch.int32, device=DEV) * k,
@@ -55,7 +56,7 @@ class Draft(SampledMTPDraft):
 @pytest.mark.parametrize("vocab_size", [3000, VOCAB_SIZE])
 @pytest.mark.parametrize("num_rows", [1, 16, 48])
 def test_a_step_stores_its_own_logits_q(vocab_size, num_rows):
-    """The zero tables leave the logits as they are: row ``base + position``
+    """The zero table leaves the logits as they are: row ``base + position``
     holds softmax(logits / T) over the ids it keeps, at each request's own
     temperature, top-k and top-p."""
     torch.manual_seed(11)
@@ -74,7 +75,7 @@ def test_a_step_stores_its_own_logits_q(vocab_size, num_rows):
         torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-8)
         assert n <= 40 or row % 4 != 2
     assert bool((s.q_store.meta[::2] == -7).all())  # position 0's rows
-    assert not draft.markov_head.markov_w1.weight.any()
+    assert not draft.zero_table.any()
 
 
 def test_a_request_without_a_q_row_drafts_the_lowest_argmax():

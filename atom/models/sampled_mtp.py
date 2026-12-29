@@ -7,53 +7,67 @@
 from ``softmax(logits_k / T)`` within the request's top-k / top-p and stores
 that q, by the op the DSpark blocks sample with (`dspark_markov_sample`). The
 previous draft is already an input of an MTP step's forward, so its logits
-need no Markov bias: the op's tables are zeros, and ``logits + 0 @ 0`` is
+need no Markov bias: both of the op's tables are one of zeros, and ``logits + 0 @ 0`` is
 ``logits`` to the bit.
 """
 
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 import torch
 
-if TYPE_CHECKING:
-    from atom.models.dspark_draft import DraftSampling
+from atom.models.dspark_draft import DraftSampling, DSparkDraftModel
 
-#: Columns of the zero tables, the fewest `tests/gpu/test_dspark_markov_sample.py`
+#: Columns of the zero table, the fewest `tests/gpu/test_dspark_markov_sample.py`
 #: runs the op at.
 _ZERO_TABLE_RANK = 64
 
 
 class SampledMTPDraft:
-    """Mixin of a draft model with ``config.vocab_size`` and
+    """Mixin of a draft `nn.Module` with ``config.vocab_size`` and
     ``compute_logits(hidden_states)``, the logits ``compute_draft_ids`` takes
-    the argmax of. It holds no tensor until `build_zero_tables`, which only
-    an arming drafter calls."""
+    the argmax of. It holds no tensor until `allocate_lossless_work`, which
+    only an armed drafter calls."""
 
     supports_lossless_draft: ClassVar[bool] = True
     #: Each draft is accepted on its own ratio (`DSparkDraftModel`).
     lossless_block_verify: ClassVar[bool] = False
+    draft_block_has_anchor: ClassVar[bool] = False
+    lossless_unpins_greedy_admission: ClassVar[bool] = False
+    lossless_num_q_candidates = DSparkDraftModel.lossless_num_q_candidates
     #: Bound by `DSparkLossless.bind_target`.
-    draft_sampling: "DraftSampling | None" = None
-    #: The op's two Markov tables (one zero tensor) and previous ids.
-    markov_head: SimpleNamespace | None = None
-    _previous_ids: torch.Tensor | None = None
+    draft_sampling: DraftSampling | None = None
 
     @property
     def vocab_size(self) -> int:
         return int(self.config.vocab_size)
 
-    def build_zero_tables(self, max_num_seqs: int, device) -> None:
-        # Plain attributes, no parameters: no checkpoint holds them.
+    def build_zero_inputs(self, max_bs: int, device) -> None:
+        """What the op reads as both Markov tables and as the previous ids.
+        Not persistent: no checkpoint holds them."""
         table = torch.zeros(
             self.vocab_size, _ZERO_TABLE_RANK, dtype=torch.bfloat16, device=device
         )
-        weight = SimpleNamespace(weight=table)
-        self.markov_head = SimpleNamespace(markov_w1=weight, markov_w2=weight)
-        self._previous_ids = torch.zeros(max_num_seqs, dtype=torch.int32, device=device)
+        ids = torch.zeros(max_bs, dtype=torch.int32, device=device)
+        self.register_buffer("zero_table", table, persistent=False)
+        self.register_buffer("zero_ids", ids, persistent=False)
 
-    def drop_zero_tables(self) -> None:
-        self.markov_head = self._previous_ids = None
+    def lossless_draft_unsupported(self, device) -> None:
+        """None: the op runs a zero table on any GPU it has kernels for."""
+
+    def allocate_lossless_work(
+        self, owner, max_bs, vocab_size, logits_dtype, device, shard
+    ):
+        """The op's work over the whole vocab (``shard`` is None), and its
+        zero inputs."""
+        from atom.model_ops.spec_sampling.draft.markov_sample_launch import (
+            dspark_markov_sample_work,
+        )
+
+        self.build_zero_inputs(max_bs, device)
+        tables = self.zero_table, self.zero_table
+        return dspark_markov_sample_work(
+            owner, max_bs, vocab_size, *tables, logits_dtype, device
+        )
 
     def lossless_sample_shard(self) -> None:
         """None: every TP rank samples the gathered logits."""
@@ -71,7 +85,7 @@ class SampledMTPDraft:
     def warmup_sampler(self, num_rows: int, dtype: torch.dtype) -> None:
         """Build the op's kernels for a batch of ``num_rows``. The caller has
         cleared the q row bases, so no q is written."""
-        device = self._previous_ids.device
+        device = self.zero_ids.device
         logits = torch.zeros(num_rows, self.vocab_size, dtype=dtype, device=device)
         self._sample(logits, 0, torch.empty(num_rows, dtype=torch.int32, device=device))
 
@@ -81,12 +95,12 @@ class SampledMTPDraft:
             sample_position,
         )
 
-        sampling, head = self.draft_sampling, self.markov_head
+        sampling = self.draft_sampling
         sample_position(
             logits,
-            self._previous_ids[: out.shape[0]],
-            head.markov_w1.weight,
-            head.markov_w2.weight,
+            self.zero_ids[: out.shape[0]],
+            self.zero_table,
+            self.zero_table,
             out,
             sampling,
             position,

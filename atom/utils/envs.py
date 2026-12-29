@@ -1121,7 +1121,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MTP draft (`SampledMTPDraft`) each of its tokens, from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
-    # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
+    # ATOM_ENABLE_RELAXED_MTP is refused. Muse Spark then also admits each
+    # request's own sampling, and its draft refuses to start where it cannot
+    # arm. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,

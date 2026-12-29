@@ -20,8 +20,10 @@ from torch import nn
 
 from atom.model_ops.rejection_sampler import StepSampling
 from atom.model_ops.spec_sampling import sparse_q_store
+from atom.model_ops.spec_sampling.draft import dspark_markov_sample
 from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
 from atom.model_ops.spec_sampling.verify.layout import TILE
+from atom.models.dspark_draft import DSparkDraftModel
 from atom.mono.device import target
 from atom.spec_decode import dspark_lossless, dspark_proposer
 from atom.spec_decode.drafter import Drafter
@@ -43,7 +45,13 @@ LOSSLESS = (
 class FakeDraftModel:
     supports_lossless_draft = True
     lossless_block_verify = False
+    lossless_unpins_greedy_admission = False
+    draft_block_has_anchor = False
     vocab_size = VOCAB_SIZE
+
+    lossless_num_q_candidates = DSparkDraftModel.lossless_num_q_candidates
+    lossless_draft_unsupported = DSparkDraftModel.lossless_draft_unsupported
+    allocate_lossless_work = DSparkDraftModel.allocate_lossless_work
 
     def __init__(self):
         self.markov_head = SimpleNamespace(
@@ -71,7 +79,7 @@ def proposer(
     monkeypatch.setattr(dspark_lossless, "get_pcp_world_size", lambda: pcp)
     # CPU stand-in weights; the GPU arming check has its own test below.
     monkeypatch.setattr(
-        dspark_lossless, "sampled_weights_unsupported", lambda w1, w2: None
+        dspark_markov_sample, "sampled_weights_unsupported", lambda w1, w2: None
     )
     monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: "gfx950")
     prop = DSparkProposer.__new__(DSparkProposer)
@@ -255,7 +263,13 @@ def test_the_q_store_is_k_wide_and_never_wider_than_the_vocab(
         {"lossless": False},
         {"pp": 2},
         {"pcp": 2},
-        {"model": SimpleNamespace(supports_lossless_draft=False)},
+        {
+            "model": SimpleNamespace(
+                supports_lossless_draft=False,
+                lossless_unpins_greedy_admission=False,
+                draft_block_has_anchor=False,
+            )
+        },
         {"kv_transfer_config": {"kv_role": "kv_producer"}},
         {"kv_transfer_config": {"connectors": [{"kv_role": "kv_producer"}]}},
         {"enable_rapidserve": True, "disagg_is_decode": False},
@@ -308,7 +322,7 @@ def test_a_head_the_fused_op_cannot_run_keeps_the_greedy_pair(monkeypatch):
     prop = proposer(monkeypatch, lossless=False)
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(
-        dspark_lossless,
+        dspark_markov_sample,
         "sampled_weights_unsupported",
         lambda w1, w2: "markov weights are torch.float32/torch.float32",
     )
