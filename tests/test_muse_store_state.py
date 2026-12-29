@@ -314,6 +314,46 @@ def test_an_image_another_process_stored_is_found_only_whole():
     assert probe.present(hashes, [0] * 8) == []
 
 
+def _bind(scheduler):
+    spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=())
+    scheduler.bind_block_manager(
+        SimpleNamespace(
+            swa=object(),
+            swa_checkpoints=None,
+            paged_state_checkpoints=SimpleNamespace(store=SimpleNamespace(spec=spec)),
+            state_offload=state_offload.StateOffloadIndex(),
+            hash_block_size=BLOCK,
+        )
+    )
+
+
+def test_the_bound_lookup_asks_for_the_last_known_tail_and_none_being_saved(
+    cluster, monkeypatch
+):
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        tails = [scheduler._digest(hashes, CHUNK * n) for n in range(1, 6)]
+        scheduler._swa_tails.update({tails[0]: 0.0, tails[1]: 0.0})
+        scheduler._swa_inflight.add(tails[3])
+        backend = scheduler._lookup_client.backend
+        asked, _ = backend.window_probe.keys(hashes, 5)
+        assert asked == [tails[1], tails[2], tails[4]]
+        # Only the tails it did not know count as found.
+        monkeypatch.setattr(backend, "take_found_windows", lambda _sid: asked)
+        scheduler._adopt_found_tails(seq)
+        assert scheduler.swa_stats["tail_found"] == 2
+        assert set(scheduler._swa_tails) == {*tails} - {tails[3]}
+    finally:
+        scheduler.close()
+
+
 @pytest.mark.parametrize(
     "scheduler_class, async_renew, hybrid",
     [
@@ -335,18 +375,7 @@ def test_a_loads_renewal_asks_for_its_window_tail_too(
     kvc = _config().kv_transfer_config  # 8-token chunks
     scheduler = scheduler_class(_muse(ring=ring, tp=2, kv_transfer_config=kvc))
     try:
-        spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=())
-        scheduler.bind_block_manager(
-            SimpleNamespace(
-                swa=object(),
-                swa_checkpoints=None,
-                paged_state_checkpoints=SimpleNamespace(
-                    store=SimpleNamespace(spec=spec)
-                ),
-                state_offload=state_offload.StateOffloadIndex(),
-                hash_block_size=BLOCK,
-            )
-        )
+        _bind(scheduler)
         seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
         seq.offload_joint = SimpleNamespace(load_hash=123 if ring else -1)
         hashes = prompt_chunk_hashes(seq, CHUNK)

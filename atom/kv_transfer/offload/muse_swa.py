@@ -167,8 +167,8 @@ class StoreTailProbe:
     one tail share a Mooncake group, evicted whole).
 
     The lookup runs on the scheduler's lookup thread and `known` and `saving` (reads of the scheduler's own index) are only read there. A tail
-    this process is saving is not asked for (its first object is there before its last), and of those it knows only the prompt's last: the one
-    a load resumes at, so its lease is as fresh as the chunks'.
+    this process is saving is not asked for (its first object is there before its last), and of those it knows only the prompt's last, where a
+    load resumes when the hit reaches it: its lease is then as fresh as the chunks'. A load that resumes at an older one gets no new lease here.
     """
 
     def __init__(self, namespace: str, world: int, known, saving) -> None:
@@ -1300,7 +1300,7 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
 
     # -- loads -------------------------------------------------------------------------------------------------------------------------
     def _keys_beside_chunks(self, seq, spec) -> list[str]:
-        """The tail at the load's boundary, whose lease its renewal renews too: the lookup asks for no tail this process already knows."""
+        """The tail at the load's boundary, whose lease its renewal renews too: the lookup's may have run out in the wait."""
         keys = super()._keys_beside_chunks(seq, spec)
         if self._swa_on:
             digest = self._digest(
