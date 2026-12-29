@@ -120,7 +120,7 @@ def worker():
         conn.sent = []
         real = object.__new__(moriio_engine.MoRIIOWrapper)
         socket = SimpleNamespace(send_multipart=conn.sent.append)
-        real._dealer = lambda host, port: (f"{host}:{port}", socket)
+        real._dealer = lambda host, port: ((0, f"{host}:{port}"), socket)
         wrapper.send_notify.side_effect = real.send_notify
         wrapper.send_message.side_effect = real.send_message
         return conn
@@ -419,6 +419,9 @@ def test_the_prefill_starts_no_push_it_could_not_finish(
     assert given_back == (asked >= TIMEOUT_S + DRAIN_S)
     d_rank._request_write("d1", receive)
     hear(p_rank, d_rank.sent)
+    # Refused by the listener: with nothing held, the engine may be idle and
+    # poll its workers no more.
+    assert bool(p_rank.sent) == given_back
     pushed = mock.MagicMock(return_value=[])
     p_rank._handshake_timeout_s = 1e9
     with mock.patch.multiple(
@@ -476,6 +479,7 @@ def test_a_message_counts_only_for_the_prefill_that_answered(
         receive = ConnectorMetadata._build_req_meta("d1", [5], params)
         d_rank._request_write("d1", receive)
     hear(p_rank, d_rank.sent)
+    assert bool(p_rank.sent) == (message == "push" and restarted)
     pushed = mock.MagicMock(return_value=[])
     with mock.patch.multiple(
         p_rank, _write_target_ready=lambda _: True, _write_blocks=pushed
@@ -487,6 +491,26 @@ def test_a_message_counts_only_for_the_prefill_that_answered(
         assert msgpack.loads(report)["ok"] != restarted
     assert bool(seq.block_table) == restarted
     assert admits_another(prefill) != restarted
+
+
+def test_the_listener_and_the_worker_thread_have_a_socket_each():
+    """Both report pushes to a decode, and a ZMQ socket is not thread-safe."""
+    wrapper = moriio_engine.MoRIIOWrapper()
+    with mock.patch.object(
+        moriio_engine, "make_zmq_socket", side_effect=lambda **_: mock.MagicMock()
+    ) as made:
+        listener = threading.Thread(
+            target=wrapper.send_message, args=([b"refused"], P_HOST, P_PORT)
+        )
+        listener.start()
+        for frame in (b"done", b"done too"):
+            wrapper.send_message([frame], P_HOST, P_PORT)
+        listener.join()
+    assert made.call_count == 2
+    sockets = list(wrapper._sockets.values())
+    assert sorted(s.send_multipart.call_count for s in sockets) == [1, 2]
+    wrapper.shutdown()
+    assert all(s.close.called for s in sockets) and not wrapper._sockets
 
 
 def test_a_transfer_id_the_prefill_cannot_read_is_dropped(clock, prefill, worker):

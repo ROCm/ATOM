@@ -1692,15 +1692,15 @@ class MoRIIOConnector(KVConnectorBase):
 
         Runs on the worker thread from ``get_finished``, which the engine keeps
         calling while finished prefills hold deferred blocks, so a request is
-        served even when no batch is running.
+        served even when no batch is running. One whose source is not held any
+        more never gets here (``_queue_write_request``).
         """
         while True:
             try:
                 request = self._write_requests.get_nowait()
             except queue.Empty:
                 break
-            if self._is_valid_write_request(request) and self._push_in_time(request):
-                self._accept_write_request(request)
+            self._accept_write_request(request)
         self._forget_finished_writes()
 
         waiting: list[tuple[dict[str, Any], float]] = []
@@ -1776,6 +1776,13 @@ class MoRIIOConnector(KVConnectorBase):
             else:
                 self._finish_write(request, ok=True)
 
+    def _queue_write_request(self, request: Any) -> None:
+        """Queue a push for the worker thread, which owns the RDMA engine, or
+        refuse it. Runs on the listener thread: a prefill that holds no source
+        and has no request to run does not poll its workers."""
+        if self._is_valid_write_request(request) and self._push_in_time(request):
+            self._write_requests.put(request)
+
     def _push_in_time(self, request: dict[str, Any]) -> bool:
         """Turn the transfer id into the request id, and let the push start no
         later than its source allows. False, and refused, if the blocks it names
@@ -1844,8 +1851,8 @@ class MoRIIOConnector(KVConnectorBase):
     def _is_valid_write_request(request: Any) -> bool:
         """Whether a WRITE_REQ has every field the push and its report need.
 
-        Checked on dequeue because the fields are indexed and cast on the
-        worker thread, where one bad request would take down the rank. A
+        Checked before it is queued because the fields are indexed and cast on
+        the worker thread, where one bad request would take down the rank. A
         malformed one names nothing that could be released or answered, so it
         is dropped.
         """
@@ -2036,7 +2043,8 @@ class MoRIIOConnector(KVConnectorBase):
         Handles four message types:
         - ``GET_META_MSG``: Responds with engine + per-layer KV cache metadata.
         - ``POP_DONE_RECV``: Records that the consumer finished reading the request.
-        - ``WRITE_REQ`` (producer): queues a consumer's request for a push.
+        - ``WRITE_REQ`` (producer): queues a consumer's request for a push, or
+          refuses it.
         - ``WRITE_DONE`` (consumer): records the producer's report on a push.
         """
         encoder = msgspec.msgpack.Encoder()
@@ -2085,9 +2093,8 @@ class MoRIIOConnector(KVConnectorBase):
                 # A bad write frame is logged and dropped rather than raised:
                 # this thread also serves every other peer's handshake.
                 elif msg == MoRIIOConstants.WRITE_REQ:
-                    # Only queued; the worker thread owns the RDMA engine.
                     try:
-                        self._write_requests.put(msgpack.loads(parts[2]))
+                        self._queue_write_request(msgpack.loads(parts[2]))
                     except Exception:
                         logger.exception("Dropping undecodable WRITE_REQ")
 
