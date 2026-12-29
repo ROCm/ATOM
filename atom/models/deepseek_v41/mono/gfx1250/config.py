@@ -39,6 +39,16 @@ MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
 NL, NDR = 40, 3  # target layers, draft stages
 
 
+def cu_mask_refusal() -> str | None:
+    """Why this process's environment masks CUs the step needs, or None. The launch's 16-CTA clusters do not dispatch on a
+    masked device (HSA_CU_MASK = 192 CUs hangs even a kernel with no handoff), and HSA / torch / the occupancy query all
+    still report the unmasked device: a refusal of the environment, not a switch."""
+    for name, value in cu_mask_variables():
+        if value.strip():
+            return f"{name}={value.strip()} (a masked device does not dispatch the step's clusters of {_abi.dims.CL})"
+    return None
+
+
 def device_refusal() -> str | None:
     """Why the process's environment cannot run the single-launch step, from what is known before any object is loaded, or
     None (no GPU: nothing to refuse here). What the prebuilt code objects ask of the device -- their ISA and wave width, and
@@ -48,13 +58,7 @@ def device_refusal() -> str | None:
 
     if not torch.cuda.is_available():
         return None
-    # a CU mask in this process's environment: the launch's 16-CTA clusters do not dispatch on a masked device (HSA_CU_MASK = 192 CUs hangs
-    # even a kernel with no handoff), and HSA / torch / the occupancy query all still
-    # report the unmasked device -- a refusal of the environment, not a switch
-    for name, value in cu_mask_variables():
-        if value.strip():
-            return f"{name}={value.strip()} (a masked device does not dispatch the step's clusters of {_abi.dims.CL})"
-    return None
+    return cu_mask_refusal()
 
 
 def admission_refusal(
@@ -193,11 +197,12 @@ def config_refusal(atom_config, dims) -> str | None:
 
 def keeps_gtt_over_nodes(atom_config) -> bool:
     """Whether a TP group over nodes may run the single-launch step, which a queue eviction can hang: its workers then keep
-    host memory no eviction follows from (``registry.gtt_over_nodes``). Asked before they start, so of the configuration
-    and ATOM's switches only: a group that a host or its device refuses at load keeps GTT too.
+    host memory no eviction follows from (``registry.gtt_over_nodes``). Asked on each host before its workers start, so
+    without the device: a group refused at load for what only the device or another host tells keeps GTT too.
     """
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
+    from atom.models.deepseek_v41.mono.gfx1250 import xnack
     from atom.models.deepseek_v41.mono.kernels.dims import Dims
 
     return (
@@ -209,6 +214,8 @@ def keeps_gtt_over_nodes(atom_config) -> bool:
         # the drafter arms the lossless draft, which the step refuses (``gfx1250.refusal``), when this asks for it
         and not envs.ATOM_SPEC_LOSSLESS_SAMPLING
         and engram_refusal(atom_config) is None
+        and cu_mask_refusal() is None
+        and not xnack.driver_retries_faults()
         and first_refusal(_shared_checks(atom_config, Dims) + _step_checks(atom_config))
         is None
     )

@@ -790,8 +790,9 @@ multi-node EP group automatically. Requirements:
 - **Set `--data-parallel-size-local` correctly.** It reaches MoRI as
   `gpu_per_node` via `FusedMoEParallelConfig.local_ep_size`. A wrong value
   describes the wrong node topology to the all-to-all kernels.
-- **Use the mori all2all backend, or RCCL's** (`--all2all-backend rccl`). The FlyDSL
-  backend raises on internode.
+- **Set `--all2all-backend rccl`**, the backend that has run over nodes. MoRI, the
+  default, has a kernel for them but did not get through warm-up (see the status
+  below). The FlyDSL backend raises on internode.
 - Kernel selection follows aiter's shared-memory topology probe
   (`all2all_manager.internode`): `IntraNode` within a node, `InterNodeV1` with
   RDMA across nodes. Both the synchronous prefill handle and the TBO decode path
@@ -803,8 +804,9 @@ multi-node EP group automatically. Requirements:
 
 > **Multi-node DP has run over two hosts with RCCL over RDMA: a dense model
 > (Qwen3-8B, DP4), and wide EP with `--all2all-backend rccl` (Qwen3-30B-A3B, DP4).
-> The default MoRI path (`InterNodeV1`) has NOT been validated on real multi-node
-> hardware.** Validate in your cluster before production use.
+> The default MoRI path (`InterNodeV1`) did NOT get through warm-up on the same two
+> MI355X hosts: use `--all2all-backend rccl` for EP over nodes.** Validate in your
+> cluster before production use.
 
 What *is* verified: single-node behavior is unchanged (global == local, IPC
 sockets, coordinator path), and the rank arithmetic, port planning, routing, and

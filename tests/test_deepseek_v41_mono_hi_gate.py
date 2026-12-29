@@ -781,10 +781,16 @@ def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypa
         ({"ATOM_ENGRAM_UVA": "0"}, False),
         ({"ATOM_ENGRAM_OVERLAP": "0"}, False),
         ({"ATOM_SPEC_LOSSLESS_SAMPLING": "1"}, False),
+        ({"HSA_CU_MASK": "0:0-191"}, False),
+        ({"ROC_GLOBAL_CU_MASK": "0xffff"}, False),
+        ({"HIP_CU_MASK": "0:0-191"}, False),
+        ({"noretry": "-1"}, True),  # the driver's own default
+        ({"noretry": "0"}, False),
+        ({"noretry": None}, False),  # no such parameter on this host
     ],
 )
 def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
-    monkeypatch, changed, keeps
+    monkeypatch, tmp_path, changed, keeps
 ):
     """The engine asks through the registry, no deployment set in its process, against the shipped manifest."""
     changed = dict(changed)
@@ -796,6 +802,11 @@ def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
         ("ATOM_SPEC_LOSSLESS_SAMPLING", "0"),
     ):
         monkeypatch.setenv(name, changed.pop(name, default))
+    for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK", "HIP_CU_MASK"):
+        monkeypatch.setenv(name, changed.pop(name, ""))
+    noretry = changed.pop("noretry", "1")
+    if noretry is not None:
+        (tmp_path / "noretry").write_text(noretry)
     fields = {
         "tensor_parallel_size": 8,
         "is_multinode_tp": True,
@@ -818,6 +829,8 @@ def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
         monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: False)
         chip_info = load("aiter.jit.utils.chip_info")
         monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: gfx)
+        xnack = load("atom.models.deepseek_v41.mono.gfx1250.xnack")
+        monkeypatch.setattr(xnack, "NORETRY_PARAM", str(tmp_path / "noretry"))
         assert registry.keeps_gtt_over_nodes(_v41_atom_config(**fields)) is keeps
 
 

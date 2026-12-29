@@ -29,6 +29,12 @@ def _amdgpu_noretry() -> int | None:
         return None
 
 
+def driver_retries_faults() -> bool:
+    """Whether the amdgpu driver may retry a faulting access: ``noretry`` is 0 or cannot be read. No shipped object is for
+    such a host."""
+    return _amdgpu_noretry() in (None, 0)
+
+
 def xnack_off_codegen() -> bool:
     """Whether this host runs the step kernels' xnack-off objects (built without s_wait_xcnt after loads that overwrite
     their address registers and without the REPLAY_MODE setreg: the kernel's memory is HBM / pinned host / peer buffers,
@@ -39,14 +45,13 @@ def xnack_off_codegen() -> bool:
     so such a host finds none (``find_object``) and the native path serves.
     """
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
-    noretry = _amdgpu_noretry()
-    off = "xnack+" not in arch and noretry not in (None, 0)
+    off = "xnack+" not in arch and not driver_retries_faults()
     logger.info(
         "V4.1 mono: %s objects (HSA_XNACK=%s, %s, noretry=%s)",
         "xnack-off" if off else "no matching xnack-off",
         os.environ.get("HSA_XNACK"),
         arch,
-        noretry,
+        _amdgpu_noretry(),
     )
     if not off:
         logger.warning("V4.1 mono: %s", REQUIRES)
