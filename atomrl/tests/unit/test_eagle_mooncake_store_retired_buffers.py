@@ -628,6 +628,23 @@ def test_a_receive_buffer_grows_with_the_rows(host_store):
         assert host_store._registered_buffers == mooncake.registered
 
 
+def test_rows_that_get_longer_bit_by_bit_register_few_buffers(host_store, monkeypatch):
+    mooncake = host_store._store
+    lengths = range(8, 65)
+    for length in lengths:
+        _put(host_store, length, length)
+    registrations = []
+    register = mooncake.register_buffer
+    monkeypatch.setattr(
+        mooncake,
+        "register_buffer",
+        lambda *args: registrations.append(args) or register(*args),
+    )
+    for length in lengths:
+        _assert_is_row(_get(host_store, length, length), length, length)
+    assert len(registrations) <= 5  # the first, and one each time the size doubles
+
+
 def test_a_receive_buffer_is_not_pinned_through_the_gpu_runtime(
     host_store, monkeypatch
 ):

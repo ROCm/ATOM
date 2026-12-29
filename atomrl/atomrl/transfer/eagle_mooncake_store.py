@@ -994,6 +994,9 @@ class EagleMooncakeStore:
                 if buf.size >= size:
                     return buf
                 self._unregister_buffer(buf.ptr)  # `free`, which nothing uses
+                # Registering takes tens of ms: rows that get longer bit by bit
+                # should not do it each time.
+                size = max(size, 2 * buf.size)
             return self._new_registered(HostReceiveBuffer, size)
 
     def _copy_out(self, keys, tensor_specs, buffers, device):
