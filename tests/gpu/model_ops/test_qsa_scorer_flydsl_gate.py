@@ -28,6 +28,18 @@ class _LaunchRecorder:
         return run
 
 
+class _CallRecorder:
+    """Observe real Python launch-helper calls without relying on profiler records."""
+
+    def __init__(self, fn):
+        self.fn = fn
+        self.calls = 0
+
+    def __call__(self, *args, **kwargs):
+        self.calls += 1
+        return self.fn(*args, **kwargs)
+
+
 def _unexpected_aiter_path(*args, **kwargs):
     raise AssertionError("ATOM dispatched to AITER's dispatcher/native scorer")
 
@@ -122,33 +134,20 @@ def test_production_scorer_dispatch_matches_native_and_cpu_oracle(
         )
     native_mfma = _LaunchRecorder(atom_qsa._scorer_mfma)
     native_scalar = _LaunchRecorder(atom_qsa._qsa_paged_mqa_logits_kernel)
+    flydsl_bound = _CallRecorder(aiter_qsa._flydsl_launch)
+    flydsl_standalone = _CallRecorder(aiter_qsa.qsa_paged_mqa_logits_flydsl)
     monkeypatch.setattr(atom_qsa, "_scorer_mfma", native_mfma)
     monkeypatch.setattr(atom_qsa, "_qsa_paged_mqa_logits_kernel", native_scalar)
+    monkeypatch.setattr(aiter_qsa, "_flydsl_launch", flydsl_bound)
+    monkeypatch.setattr(aiter_qsa, "qsa_paged_mqa_logits_flydsl", flydsl_standalone)
     starts.fill_(-17)
-    with torch.profiler.profile(
-        activities=[
-            torch.profiler.ProfilerActivity.CPU,
-            torch.profiler.ProfilerActivity.CUDA,
-        ]
-    ) as profile:
-        actual, visible = score(True)
-        torch.cuda.synchronize()
-    kernels = sorted(
-        {
-            event.name
-            for event in profile.events()
-            if event.device_type == torch.autograd.DeviceType.CUDA
-        }
-    )
-    record_property("executed_scorer_kernels", str(kernels))
-    assert (
-        any("qsa_logits_layout_kernel" in name for name in kernels) is expected_flydsl
-    ), kernels
-    if not expected_flydsl:
-        assert any("qsa_paged_mqa_logits" in name for name in kernels), kernels
+    actual, visible = score(True)
+    torch.cuda.synchronize()
+    assert flydsl_bound.calls == int(expected_flydsl and use_binding)
+    assert flydsl_standalone.calls == int(expected_flydsl and not use_binding)
     assert native_mfma.calls + native_scalar.calls == int(not expected_flydsl)
+    record_property("flydsl_launches", flydsl_bound.calls + flydsl_standalone.calls)
     record_property("atom_native_launches", native_mfma.calls + native_scalar.calls)
-
     assert actual.shape == (num_tokens, num_columns)
     assert actual.dtype == torch.float32
     assert visible.shape == (num_tokens,) and visible.dtype == torch.int32

@@ -758,15 +758,11 @@ class Qwen4ExpAttention(nn.Module):
             index_q = index_q[local]
         if (
             allow_flydsl
+            and self._flydsl_scorer is None
             and index_q.shape[0] > 256
             and self.compressed_key_scale is None
             and index_q.dtype == torch.bfloat16
             and self.compressed_key_cache.dtype == torch.bfloat16
-            and index_q.stride(2) == 1
-            and self.compressed_key_cache.stride(3) == 1
-            and qsa.block_tables.stride(1) == 1
-            and index_q.shape[2] >= 16
-            and self._flydsl_scorer is None
         ):
             self._flydsl_scorer = aiter_qsa.bind_qsa_paged_mqa_logits_flydsl(
                 index_q, self.compressed_key_cache, self.indexer.compress_ratio
