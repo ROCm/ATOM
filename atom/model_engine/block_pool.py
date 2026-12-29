@@ -935,7 +935,8 @@ class PinningBlockPool(BlockPool):
     def _put_back(self, half: int, block_ids: list[int], pinned_at: float) -> None:
         """Link absent ids where their times belong. Those released before
         `pinned_at` were near the front, the others are near the back; each part
-        costs one walk, the first from where the last one ended if it can."""
+        costs one walk, the first from where the last one ended if it can. A block
+        of an older prompt that a newer one shares lies further back: a longer walk."""
         order = (self._cached, self._protected)[half]
         prev, nxt, times, end = order.prev, order.next, order.times, order.end
         before, used = self._resume[half], False

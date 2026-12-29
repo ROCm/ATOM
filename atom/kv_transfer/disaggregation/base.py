@@ -215,7 +215,8 @@ class KVConnectorSchedulerBase(ABC):
 
     def build_drain_meta(self) -> ConnectorMetadata:
         """`build_connector_meta` while the engine waits for what is in flight to
-        end: a connector must start no transfer of its own accord here."""
+        end. The default is the ordinary build; a connector whose transfers no
+        request waits for (`mooncake_store.lazy_save`) starts none here."""
         return self.build_connector_meta()
 
     @abstractmethod

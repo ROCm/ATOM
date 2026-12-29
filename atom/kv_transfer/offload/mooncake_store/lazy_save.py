@@ -125,7 +125,9 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         # 3/16: what a burst of admissions evicts while saves wait has to fit. At
         # 1/16, 19% of a measured load's evicted chunks left unsaved, here 3%.
         blocks = block_manager.kv.num_usable_blocks
-        self._horizon = envs.ATOM_STORE_LAZY_SAVE_HORIZON or blocks * 3 // 16
+        self._horizon = min(
+            envs.ATOM_STORE_LAZY_SAVE_HORIZON or blocks * 3 // 16, blocks
+        )
         logger.info("[OFFLOAD-LAZY] horizon %d of %d blocks", self._horizon, blocks)
         block_manager.on_release = self._note_released
 
@@ -344,8 +346,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             or not outdated(sid)
         ):
             return
-        asked = client.query_started(sid)
-        if asked is None or time.monotonic() - asked > envs.OFFLOAD_LOOKUP_DEFER_S:
+        if time.monotonic() - client.query_started(sid) > envs.OFFLOAD_LOOKUP_DEFER_S:
             # The clock of a wait for the old answer is not the new query's. A young
             # answer keeps it: a tiny lease must not hold the request for good.
             self._lookup_defer_since.pop(sid, None)

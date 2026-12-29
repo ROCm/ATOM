@@ -138,6 +138,9 @@ def test_chunks_near_eviction_are_stored_under_their_prompts_keys(
     # The prompt's tail is the coldest: chunks 3, 2, 1, whole.
     order = [b for c in (3, 2, 1) for b in table[c * SIZE : (c + 1) * SIZE]]
     assert request.block_ids == order and not set(order) & pool._free
+    # Without them no worker reads the blocks, or not within the abandon window.
+    assert request.dispatched_at == scheduler._pinned[request.save_operation][1]
+    assert request.dispatch_clock == lazy_save.monotonic_clock_id()
     assert _step(scheduler) == [] and scheduler.has_pending_work()  # once
     setup = {"config": scheduler._config, "namespace": scheduler._namespace}
     _save(scheduler, make_worker(**setup)[0], request)
@@ -528,6 +531,15 @@ def test_what_it_cannot_run_with_is_refused(cluster, monkeypatch, why, build, fi
     config.parallel_config = SimpleNamespace(data_parallel_size=8)
     with pytest.raises(ValueError, match=why):
         _make(monkeypatch, config)
+
+
+def test_the_horizon_is_at_most_the_pool(cluster, monkeypatch):
+    """Beyond it the looks at the cold end, one per sixteenth, would be too rare."""
+    monkeypatch.setenv("ATOM_STORE_LAZY_SAVE_HORIZON", "1000000")
+    scheduler, bm = _bound(monkeypatch)
+    scheduler.bind_block_manager(bm)
+    scheduler.close()
+    assert scheduler._horizon == bm.kv.num_usable_blocks
 
 
 def test_an_engine_without_prefix_caching_is_refused(cluster, monkeypatch):
