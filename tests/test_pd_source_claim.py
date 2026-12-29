@@ -61,13 +61,13 @@ def _mooncake(is_producer=True):
     return _build(
         MooncakeConnectorScheduler,
         is_producer,
+        _started_at=0,
         block_size=16,
         dcp_size=1,
         hash_block_size=16,
         pp_size=1,
         # Early handoff off: no early-handoff state may be touched.
         _speculative=False,
-        _started_at=0,
     )
 
 

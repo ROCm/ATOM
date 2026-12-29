@@ -527,6 +527,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._chunked_ready: set[ReqId] = set()
         self._pending_chunked_admissions: dict[ReqId, TransferId] = {}
         self.host_ip = get_ip()
+        # After our workers' (`MooncakeConnector._started_at`).
+        self._started_at = int(time.time())
 
         # Pending requests: req_id -> (Sequence, block ids, state slot).
         # Recv and chunked save entries hold the full block table; build_connector_meta
@@ -541,8 +543,6 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # for legacy relay. Chunked mode claims at allocation because the peer
         # can read after the first forward; it must not be preempted meanwhile.
         self._awaiting_send: set[str] = set()
-        # Producer: after its workers' (`MooncakeConnector._started_at`).
-        self._started_at = int(time.time())
         # Producer state each undispatched allocation replaced, by request id:
         # what `cancel_preadmission` restores.
         self._producer_admission_undo: dict[ReqId, tuple] = {}
@@ -931,7 +931,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "tp_size": self.tp_size,
             "dp_rank": self.dp_rank,
             "hash_block_size": self.hash_block_size,
-            "transfer_id": self._answered_transfer_id(seq.id),
+            "transfer_id": seq.id,
             "first_token_id": first_token_id,
             "draft_token_ids": draft_token_ids,
             "local_slot_index": final_state_slot,
@@ -940,6 +940,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
+        if self.is_producer:
+            answer = seq.kv_transfer_params_output
+            answer["transfer_id"] = self._answered_transfer_id(answer["transfer_id"])
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
             seq.id,
@@ -951,7 +954,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             if transfer_id is not None:
                 self.transfer_id_to_request_id.pop(transfer_id, None)
 
-    def _answered_transfer_id(self, transfer_id: ReqId) -> str:
+    def _answered_transfer_id(self, transfer_id: TransferId) -> str:
         """The id a non-chunked answer names its source by: ``transfer_id`` and
         when it was answered (seconds, `time.time()`), which tells it from the
         same id of the prefill that runs here after a restart
@@ -3162,14 +3165,14 @@ class MooncakeConnector(KVConnectorBase):
     # Producer: execute RDMA write
     # -----------------------------------------------------------------
 
-    def _own_transfer_id(self, answered_id: Any) -> ReqId | None:
-        """The request behind the id of a non-chunked answer
+    def _own_transfer_id(self, answered_id: Any) -> TransferId | None:
+        """The transfer id in that of a non-chunked answer
         (`MooncakeConnectorScheduler._answered_transfer_id`); None if this prefill
         did not give it. Request ids start over with the prefill, and a decode can
         outlive it: the id alone would name another request's KV."""
         transfer_id, _, answered_at = str(answered_id).rpartition("@")
         if transfer_id and int(answered_at) >= self._started_at:
-            return int(transfer_id)
+            return int(transfer_id) if transfer_id.isdecimal() else transfer_id
         logger.error(
             "[PRODUCER] transfer_id=%s was answered before this prefill started; "
             "its KV is gone",
