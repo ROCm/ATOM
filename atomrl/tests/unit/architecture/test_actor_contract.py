@@ -108,27 +108,31 @@ def test_every_call_on_an_actor_group_is_in_the_contract() -> None:
     assert gaps == []
 
 
-def test_the_contract_lists_the_arguments_the_controller_passes() -> None:
-    """An argument the controller starts to pass breaks an actor class that does
-    not take it. Those it passes as ``**kwargs``, ``free_cached_memory``'s, are
-    not seen here."""
-    listed = dict(ACTOR_CALLS)
+def test_the_contract_lists_each_way_the_controller_calls() -> None:
+    """Each call the controller makes, by the number of positional arguments and
+    the keywords it passes, is one the contract lists, so that an actor class is
+    held to it: one that needs an argument the controller leaves out, or does
+    not take one that it passes, would raise at run time. Those it passes as
+    ``**kwargs``, ``free_cached_memory``'s, are not seen here."""
+    listed: dict[str, list] = {name: list(ways) for name, ways in ACTOR_CALLS.items()}
     for calls in CAPABILITY_CALLS.values():
-        listed.update(calls)
+        for name, ways in calls.items():
+            listed.setdefault(name, []).extend(ways)
     gaps = []
     for where, call, names in _actor_group_calls():
-        if call.func.attr in _OWN_ARGUMENTS:
+        positional = call.args[_DISPATCH[call.func.attr] + 1 :]
+        if (
+            call.func.attr in _OWN_ARGUMENTS
+            or any(keyword.arg is None for keyword in call.keywords)
+            or any(isinstance(arg, ast.Starred) for arg in positional)
+        ):
             continue
-        passed = len(call.args) - _DISPATCH[call.func.attr] - 1
+        way = (len(positional), {keyword.arg for keyword in call.keywords})
         for name in sorted(names & set(listed)):
-            args, kwargs = listed[name]
-            if passed > len(args):
-                gaps.append(f"{where}: {name} is passed {passed} positional arguments")
-            gaps.extend(
-                f"{where}: {name}({keyword.arg}=)"
-                for keyword in call.keywords
-                if keyword.arg and keyword.arg not in kwargs
-            )
+            if way not in [(len(args), set(kwargs)) for args, kwargs in listed[name]]:
+                gaps.append(
+                    f"{where}: {name} with {way[0]} positional and {sorted(way[1])}"
+                )
     assert gaps == []
 
 
@@ -204,7 +208,53 @@ def test_a_call_that_cannot_take_the_controllers_arguments_is_a_gap() -> None:
     assert "global_step" in gaps[1]
 
 
+def test_an_argument_the_controller_leaves_out_needs_a_default() -> None:
+    """The weight sync passes export_state_dict_safetensors sync_dir alone, and
+    prune_checkpoints has no discard_step after a save."""
+    actor = _conforming(
+        capabilities=frozenset({"weight_sync:shared_folder"}),
+        export_state_dict_safetensors=lambda self, sync_dir, publish_http: {},
+        prune_checkpoints=lambda self, root, max_to_keep, discard_step: [],
+    )
+    gaps = actor_contract_gaps(actor)
+    assert [gap.split("(")[0] for gap in gaps] == [
+        "prune_checkpoints",
+        "export_state_dict_safetensors",
+    ]
+    assert "'discard_step'" in gaps[0]
+    assert "'publish_http'" in gaps[1]
+
+
+def test_an_argument_the_controller_passes_has_to_be_taken() -> None:
+    """prune_checkpoints has discard_step before a save, and the final export
+    passes publish_http."""
+    actor = _conforming(
+        capabilities=frozenset({"weight_sync:shared_folder"}),
+        export_state_dict_safetensors=lambda self, sync_dir: {},
+        prune_checkpoints=lambda self, root, max_to_keep: [],
+    )
+    gaps = actor_contract_gaps(actor)
+    assert [gap.split("(")[0] for gap in gaps] == [
+        "prune_checkpoints",
+        "export_state_dict_safetensors",
+    ]
+    assert "discard_step" in gaps[0]
+    assert "publish_http" in gaps[1]
+
+
+def test_free_cached_memory_takes_each_of_its_arguments_alone() -> None:
+    actor = _conforming(
+        capabilities=frozenset(),
+        free_cached_memory=lambda self, need_free_bytes, drain=False: {},
+    )
+    gaps = actor_contract_gaps(actor)
+    assert gaps
+    assert all(gap.startswith("free_cached_memory(") for gap in gaps)
+
+
 def test_the_abc_declares_exactly_the_common_calls() -> None:
     assert ActorWorkerABC.__abstractmethods__ == frozenset(ACTOR_CALLS)
-    for name, (args, kwargs) in ACTOR_CALLS.items():
-        inspect.signature(getattr(ActorWorkerABC, name)).bind(None, *args, **kwargs)
+    for name, ways in ACTOR_CALLS.items():
+        signature = inspect.signature(getattr(ActorWorkerABC, name))
+        for args, kwargs in ways:
+            signature.bind(None, *args, **kwargs)
