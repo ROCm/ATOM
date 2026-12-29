@@ -159,6 +159,7 @@ def gather_token_logprobs(
     selected_ids = ids[rows.requests].clamp(min=0).long()
     if snapshot is not None:
         logits = snapshot
+    # The plan records scheduler intent. The row count guards against padding.
     if (
         rows.identity
         and logits.shape[0] == selected_ids.numel()

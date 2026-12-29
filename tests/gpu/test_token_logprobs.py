@@ -5,6 +5,7 @@
 stages without a pageable H2D copy or readback."""
 
 from types import SimpleNamespace
+from unittest.mock import ANY, patch
 
 import numpy as np
 import pytest
@@ -38,7 +39,10 @@ def test_gpu_ragged_probabilities_match_cpu_reference():
 
 
 @pytest.mark.parametrize("bs", [32, 64])
-def test_decode_all_logprobs_reuses_gpu_logits(bs, monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("k", [0, 5])
+def test_decode_all_logprobs_reuses_gpu_logits(bs, dtype, k):
+    from atom.model_engine import token_logprobs
     from atom.model_engine.model_runner import ModelRunner
     from atom.utils import CpuGpuBuffer
 
@@ -53,14 +57,15 @@ def test_decode_all_logprobs_reuses_gpu_logits(bs, monkeypatch):
         return_logprobs=[True] * bs,
         any_logprobs=True,
         logprob_requested=tuple(range(bs)),
-        top_logprobs=[5] * bs,
+        top_logprobs=[k] * bs,
     )
-    # Distinct logits within each row avoid ambiguity in the order of top-k IDs.
-    logits = torch.arange(bs * 257).view(bs, 1, 257).remainder(263).float() / 32
+    # Center before casting so values in each row stay distinct even in BF16.
+    raw = torch.arange(bs * 257).view(bs, 1, 257).remainder(263) - 131
+    logits = (raw.float() / 32).to(dtype)
     ids = torch.arange(bs, dtype=torch.int32)
     reference = logits.double().log_softmax(-1)
     sampled = reference.gather(-1, ids.long().view(bs, 1, 1))
-    top, top_ids = reference.topk(5)
+    top, top_ids = reference.topk(k)
     ranks = (reference > sampled).sum(-1).int() + 1
 
     runner = object.__new__(ModelRunner)
@@ -78,19 +83,13 @@ def test_decode_all_logprobs_reuses_gpu_logits(bs, monkeypatch):
     assert batch.logprob_rows.identity
 
     gpu_logits, gpu_ids = logits.cuda(), ids.cuda()
-    seen = []
-    normalize = torch.logsumexp
-
-    def observe(selected, *args, **kwargs):
-        # FP32 makes a redundant gather visible as a different storage address.
-        seen.append(selected.data_ptr() == gpu_logits.data_ptr())
-        return normalize(selected, *args, **kwargs)
-
-    monkeypatch.setattr(torch, "logsumexp", observe)
-    values, candidates, actual_ranks = gather_token_logprobs(
-        gpu_logits, gpu_ids, batch, rows=batch.logprob_rows
-    )
-    assert seen == [True]
+    with patch.object(
+        token_logprobs, "_score_rows", wraps=token_logprobs._score_rows
+    ) as score:
+        values, candidates, actual_ranks = gather_token_logprobs(
+            gpu_logits, gpu_ids, batch, rows=batch.logprob_rows
+        )
+    score.assert_called_once_with(gpu_logits, None, ANY, k)
     expected = torch.cat((sampled, top), dim=-1)
     torch.testing.assert_close(values.cpu().double(), expected, atol=2e-5, rtol=1e-5)
     torch.testing.assert_close(candidates.cpu(), top_ids.int())
