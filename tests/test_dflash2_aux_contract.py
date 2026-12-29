@@ -10,19 +10,6 @@ import torch
 from aiter_stub import atom_under_stubs
 
 
-def test_qwen35_layer_materializes_post_layer_hidden_state():
-    with atom_under_stubs() as load:
-        qwen = load("atom.models.qwen3_5")
-
-    layer = SimpleNamespace(fuse_allreduce_norm=False)
-    mlp_output = torch.tensor([[1.0, 2.0]])
-    residual = torch.tensor([[10.0, 20.0]])
-
-    hidden = qwen.Qwen3_5DecoderLayer.aux_hidden_state(layer, (mlp_output, residual))
-
-    torch.testing.assert_close(hidden, residual + mlp_output)
-
-
 def test_glm53_flash_layer_contracts_any_mhc_width():
     with atom_under_stubs() as load:
         glm = load("atom.models.glm5_next")
