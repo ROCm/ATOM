@@ -429,6 +429,32 @@ def test_the_client_closes_before_its_buffers_are_freed(build, monkeypatch):
     assert not store._free_receive_buffers and not store._registered_buffers
 
 
+def test_a_gpu_direct_put_waits_for_the_copies_into_its_buffer(build, monkeypatch):
+    """The copies run when the stream does, and the NIC does not wait for it."""
+    store = build(gpu_direct=True)
+    store._gpu_send_buffer.device = torch.device("cuda")
+    queued = []
+    copy = GPUSendBuffer.copy_from_tensor
+
+    def queue_copy(buffer, tensor, offset=0):
+        queued.append(partial(copy, buffer, tensor, offset))
+        return tensor.numel() * tensor.element_size()
+
+    def run_queued():
+        while queued:
+            queued.pop(0)()
+
+    monkeypatch.setattr(GPUSendBuffer, "copy_from_tensor", queue_copy)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda _device: types.SimpleNamespace(synchronize=run_queued),
+    )
+    for seed in (1, 2):
+        _put(store, seed)
+        _assert_is_row(_get(store, seed), seed)
+
+
 @pytest.fixture
 def host_store(build):
     """A store that reads through host memory, as every trainer's does."""

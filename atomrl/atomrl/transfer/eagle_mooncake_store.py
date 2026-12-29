@@ -374,6 +374,11 @@ def _wait_for_queued_work(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
+def _wait_for_current_stream(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.current_stream(device).synchronize()
+
+
 def _new_like(buf: HostBuffer | GPUReceiveBuffer | GPUSendBuffer, size: int):
     if isinstance(buf, HostBuffer):
         return type(buf)(size)
@@ -716,6 +721,7 @@ class EagleMooncakeStore:
             buffer_ptrs, sizes = self._stage_tensors_into_buffer(
                 self._gpu_send_buffer, tensors
             )
+            _wait_for_current_stream(self._gpu_send_buffer.device)  # for the copies
             self._do_sync_batch_put(keys, buffer_ptrs, sizes)
         elif self._host_buffer_pool is None or self._async_put_manager is None:
             raise RuntimeError("put() requires host buffer pool or GPU Direct")
