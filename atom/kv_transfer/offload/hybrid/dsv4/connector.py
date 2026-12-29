@@ -2525,7 +2525,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     def _stop_sidecar_saves(self, seq) -> None:
         """Save no SLOT of ``seq`` from here on, and say so if one is lost."""
         sid = str(seq.id)
-        if sid not in self._save_tracker or sid in self._reqs_past_prompt_end:
+        if sid in self._reqs_past_prompt_end:
             return
         self._reqs_past_prompt_end.add(sid)
         end = int(seq.num_prompt_tokens)
