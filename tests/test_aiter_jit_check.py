@@ -65,5 +65,16 @@ def test_stale_modules(tmp_path):
         "module_new",
         "module_old",
     ]
+    # an uncommitted change to a source counts by its mtime
+    src.write_text("d")
+    os.utime(src, (1_000_003_000, 1_000_003_000))
+    for so in (old, new):
+        os.utime(so, (1_000_002_500, 1_000_002_500))
+    assert [n for n, _, _ in stale_modules(str(jit), str(root), srcs.get)] == [
+        "module_new",
+        "module_old",
+    ]
+    os.utime(src, (1_000_002_400, 1_000_002_400))
+    assert stale_modules(str(jit), str(root), srcs.get) == []
     # no git checkout: nothing reported
     assert stale_modules(str(jit), str(tmp_path / "nowhere"), srcs.get) == []
