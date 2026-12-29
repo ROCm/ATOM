@@ -41,6 +41,7 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import (
     StateOffloadTier,
     _JointPark,
 )
+from atom.kv_transfer.offload.hybrid.kimi_k3.superseded import DemoteSuperseded
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 from atom.model_engine.state_offload import (
     state_tier_cpu_entries,
@@ -316,12 +317,27 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         # KV submit to run even when arming half-completed -- an arriving KV
         # completion then settles or evicts whatever the arm did file.
         try:
+            self._reorder_states(metadata)
             self._touch_states(metadata)
             self._arm_joint_loads(metadata)
             self._start_state_loads(metadata)
             self._start_state_stores(metadata)
         finally:
             super()._start_legs(metadata)
+
+    def _reorder_states(self, metadata) -> None:
+        """Apply `DemoteSuperseded`'s decisions to the codec's eviction order:
+        queue the images it demoted, then move back the demoted ones it found
+        in use again. Inline and before this step's loads and stores, so a load
+        the engine offered in the same step finds its image warm. The worker
+        decides nothing here: only the engine sees HBM restores and offered
+        loads."""
+        if self._state_tier is None:
+            return
+        for h in metadata.state_demotes:
+            self._state_tier.codec.demote(h)
+        for h in metadata.state_rewarms:
+            self._state_tier.codec.rewarm(h)
 
     def _touch_states(self, metadata) -> None:
         """Refresh the voted state images and record whether each is still
@@ -1078,3 +1094,20 @@ class KimiK3StateScheduling(StateOffloadFace):
 
 class KimiK3OffloadScheduler(KimiK3StateScheduling, DenseOffloadScheduler):
     """The K3 state tier's scheduler half over LMCache's dense transport."""
+
+    # The tier's retention policy (`bind_block_manager`).
+    _superseded: DemoteSuperseded | None = None
+
+    def bind_block_manager(self, block_manager) -> None:
+        super().bind_block_manager(block_manager)
+        if block_manager.state_offload is not None:
+            self._superseded = DemoteSuperseded()
+            block_manager.state_offload.retention = self._superseded
+
+    def build_connector_meta(self) -> LMCacheOffloadMetadata:
+        meta = super().build_connector_meta()
+        # Not in `has_pending_work`: an eviction order is only needed by the
+        # next store or load, and rides the same metadata as that one.
+        if self._superseded is not None:
+            meta.state_demotes, meta.state_rewarms = self._superseded.take_reorders()
+        return meta

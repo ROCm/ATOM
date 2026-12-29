@@ -1586,6 +1586,84 @@ class TestPagedCopyCheckpoint:
         assert bm.retreat_joint_to_hbm(second)
         assert policy._uses == {h1: 2}
 
+    def test_a_disowned_restore_is_not_the_parent_of_what_it_recomputes(self):
+        """A restore whose prefix is disowned (the KV leg refused, the
+        scheduler recomputes from 0) was not resumed from. The images the
+        recompute stores, those below the restored one too, must not name it
+        as their parent, or restoring one of them would demote it."""
+        from atom.kv_transfer.offload.hybrid.kimi_k3.superseded import (
+            DemoteSuperseded,
+        )
+
+        bm = make_block_manager(
+            paged_copy_config(),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        checkpoints = bm.paged_state_checkpoints
+        first = self._admitted(bm, list(range(80)))
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h1 = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        bm.deallocate(first)
+        index = StateOffloadIndex(verified_for_s=5.0)
+        policy = index.retention = DemoteSuperseded()
+        bm.state_offload = index
+
+        second = self._admitted(bm, list(range(88)))
+        assert second.num_cached_tokens == 80  # resumed from h1
+        # `Scheduler`: the joint KV leg was refused and the retreat failed.
+        assert not bm.retreat_joint_to_hbm(second)
+        assert bm.disown_claimed_prefix(second)
+        second.num_cached_tokens = 0
+        while second.num_cached_tokens < second.num_prompt_tokens:
+            start = second.num_cached_tokens
+            end = min(start + BLOCK, second.num_prompt_tokens)
+            bm.hash_blocks(second, end - start, start_tokens=start)
+            second.num_cached_tokens = end
+            bm.take_state_maintenance_ops()
+            bm.complete_previous_state_batch()
+        stored = list(checkpoints._stored_by[id(second)])
+        assert len(stored) > 1  # images below h1 were recomputed and stored
+        bm.deallocate(second)
+
+        assert h1 not in policy._children
+        assert all(
+            checkpoints.store.take_predecessor(h) != h1
+            for h in stored
+            if checkpoints.store.contains(h)
+        )
+
+    def test_a_retreat_whose_hit_comes_from_the_tier_drops_the_restore(
+        self, monkeypatch
+    ):
+        """`retreat_joint_to_hbm` drops the boundary restore
+        (`_drop_boundary_state`). When the lowered hit's state then comes
+        from the tier, the dropped HBM image is not what the request resumed
+        from, and must not be the parent of what it stores."""
+        bm = make_block_manager(
+            paged_copy_config(),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        checkpoints = bm.paged_state_checkpoints
+        first = self._admitted(bm)
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h1 = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        second = stateful_seq(list(range(48)))
+        bm.allocate(second, bm.can_allocate(second))
+        assert checkpoints._resumed_from[id(second)] == h1
+        second.offload_joint.hbm_hit_tokens = second.num_cached_tokens
+        loads = []
+        monkeypatch.setattr(checkpoints, "begin_restore", lambda h, seq: False)
+        monkeypatch.setattr(
+            bm, "_request_state_load", lambda seq, h: loads.append(h) or True
+        )
+        assert bm.retreat_joint_to_hbm(second)
+        assert loads == [h1]
+        assert id(second) not in checkpoints._resumed_from
+
     def test_deallocate_cancels_a_queued_restore_before_reusing_its_slot(self):
         bm = make_block_manager(
             paged_copy_config(),

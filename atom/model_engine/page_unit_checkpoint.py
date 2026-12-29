@@ -1575,6 +1575,12 @@ class PagedStateCheckpointCoordinator:
             self.checkpoints_demoted += 1
         return True
 
+    def forget_restore(self, seq: Sequence) -> None:
+        """`seq` no longer resumes from the image `begin_restore` gave it: its
+        prefix was disowned or its boundary restore dropped. Its checkpoints
+        are then not that image's children."""
+        self._resumed_from.pop(id(seq), None)
+
     def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:
         """Re-rank `seq`'s checkpoints as its blocks are released, and return
         `(resumed, stored)`: the HBM image it resumed from (-1 for none) and
