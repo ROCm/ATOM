@@ -583,7 +583,7 @@ reverse).
   saves (`in_flight`), the `save_inflight` of `[KV-OCC]` does not. An engine that
   stops, sleeps or pauses waits for the saves in flight and starts none: the rest
   of HBM is not stored. A drain that only closes admission (`POST /recapture`)
-  ends once what is left of the horizon is stored. Refused with pipeline
+  may start more, and ends when none is in flight. Refused with pipeline
   parallelism; the other limits and refusals are in
   `docs/environment_variables.md`.
 - `batch_is_exist` gives each present key a 10 s read lease (master default),

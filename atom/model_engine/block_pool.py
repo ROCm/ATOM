@@ -884,8 +884,8 @@ class BlockPool(KVBlockPool):
 
 class PinningBlockPool(BlockPool):
     """`BlockPool` whose blocks a reader can hold while it copies them out, and
-    give back without changing what is evicted when, except for one SLRU demoted
-    (`unpin`). For `ATOM_STORE_LAZY_SAVE`."""
+    give back to where their release times put them (`unpin`). Allocations take the
+    next blocks meanwhile. For `ATOM_STORE_LAZY_SAVE`."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

@@ -12,7 +12,7 @@ Two interfaces, one per process that touches the pool:
                 and when the device has finished writing them.
 
 ATOM's own implementation (`block_pool.BlockPool` over a tensor this process
-allocates) is the default. A KV connector can provide both instead
+allocates) is the default. A KV connector can provide the first or both instead
 (`KVConnectorBase.kv_pool_memory`, `KVConnectorSchedulerBase.make_block_pool`),
 e.g. `umbp_pool`, which hands the pool to MORI-UMBP so engine ranks share it
 (`atom/kv_transfer/pool`). `BlockManager` and `ModelRunner` only ever see the

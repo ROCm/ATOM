@@ -183,6 +183,8 @@ class LMCacheReqMeta:
     token_ids: list[int]
     # The sequence's GPU block table (logical block ids). A chunk spanning token
     # range [start, end) maps to blocks block_ids[start // bs : ceil(end / bs)].
+    # For a lazy save (`mooncake_store.lazy_save`): the blocks of its chunks, which
+    # come from several prompts.
     block_ids: list[int]
     load_spec: LoadSpec | None = None
     save_spec: SaveSpec | None = None
@@ -198,7 +200,7 @@ class LMCacheReqMeta:
     native_state: NativeStateTransfer | None = None
     # 16-byte prefix-chained digests of chunks [0, n), concatenated, for
     # transports that key objects by hash; they ship these instead of
-    # `token_ids`.
+    # `token_ids`. A lazy save's name the chunks of its `block_ids`, in order.
     chunk_hashes: bytes | None = None
     # When the scheduler dispatched this save, on its CLOCK_MONOTONIC
     # (`time.monotonic()`), and which clock that is (its host's boot ID), for

@@ -238,7 +238,8 @@ class KVConnectorSchedulerBase(ABC):
 
         The counterpart of `KVConnectorBase.kv_pool_memory`: a `KVBlockPool`
         deciding which block a request gets and what is evicted, over memory
-        the worker side provided. Asked once, while `BlockManager` is built.
+        the worker side provided, or the runner's own if it provided none. Asked
+        once, while `BlockManager` is built.
         """
         return None
 
