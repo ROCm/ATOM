@@ -82,6 +82,8 @@ def flat_token_positions(positions: torch.Tensor) -> torch.Tensor:
     by plain position, and for text every plane carries it, so the first plane
     is the token position.
     """
+    if positions.dim() == 1:
+        return positions
     if positions.dim() == 2 and positions.shape[0] == 3:
         return positions[0]
     return positions.reshape(-1)
