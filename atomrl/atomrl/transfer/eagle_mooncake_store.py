@@ -569,33 +569,42 @@ class EagleMooncakeStore:
             logger.warning("register_buffer failed: %s", e)
         return False
 
+    def _new_registered_like(self, buf):
+        """A new registered buffer like ``buf``; None if there is no memory for it."""
+        try:
+            new = _new_like(buf)
+        except RuntimeError as e:
+            logger.warning("Cannot allocate a new Mooncake buffer: %s", e)
+            return None
+        return new if self._register_buffer(new.ptr, new.size) else None
+
     def _buffer_to_fill(self, buf):
         """``buf``, or another in its place if a failed transfer may still use it.
 
         The other is a new one, and ``buf`` stays registered and allocated. Once
-        ``MAX_RETIRED_BUFFERS`` of its kind are, it is the one retired first: it had
-        the longest time for its transfer to end.
-
-        Raises:
-            RuntimeError: there is no memory for a new one.
+        ``MAX_RETIRED_BUFFERS`` of its kind are, or without memory for a new one, it
+        is the one retired first: it had the longest time for its transfer to end.
+        None if there is none either.
         """
         if buf.ptr not in self._failed_transfers.buffer_ptrs:
             return buf
         retired = self._retired_buffers[type(buf)]
-        is_new = len(retired) < MAX_RETIRED_BUFFERS
-        if is_new:
-            other = _new_like(buf)
-            if not self._register_buffer(other.ptr, other.size):
-                raise RuntimeError("cannot register a new Mooncake buffer")
-        else:
+        other = None
+        if len(retired) < MAX_RETIRED_BUFFERS:
+            other = self._new_registered_like(buf)
+        what = "a new one takes its place"
+        if other is None and retired:
             other = retired.popleft()
             self._failed_transfers.buffer_ptrs.discard(other.ptr)
-        retired.append(buf)
+            what = "the one set aside first takes its place"
+        if other is None:
+            what = "there is no other"
+        else:
+            retired.append(buf)
         logger.warning(
-            "A failed Mooncake transfer may still use a buffer of %s; %s takes its "
-            "place (%d set aside)",
+            "A failed Mooncake transfer may still use a buffer of %s; %s (%d set aside)",
             _format_bytes(buf.size),
-            "a new one" if is_new else "the one set aside first",
+            what,
             len(retired),
         )
         return other
@@ -657,7 +666,10 @@ class EagleMooncakeStore:
             tensors.append(last_hidden_states)
 
         if self._gpu_direct_available and self._gpu_send_buffer is not None:
-            self._gpu_send_buffer = self._buffer_to_fill(self._gpu_send_buffer)
+            # Without another the same one, rather than no put.
+            self._gpu_send_buffer = (
+                self._buffer_to_fill(self._gpu_send_buffer) or self._gpu_send_buffer
+            )
             buffer_ptrs, sizes = self._stage_tensors_into_buffer(
                 self._gpu_send_buffer, tensors
             )
@@ -668,7 +680,7 @@ class EagleMooncakeStore:
             buf = self._host_buffer_pool.get_buffer()
             self._async_put_manager.check_last_error()
             self._async_put_manager.wait_for_buffer(buf.ptr)
-            old, buf = buf, self._buffer_to_fill(buf)
+            old, buf = buf, self._buffer_to_fill(buf) or buf
             self._host_buffer_pool.replace(old, buf)
 
             compute_event = torch.cuda.Event()
@@ -825,11 +837,10 @@ class EagleMooncakeStore:
         total_size = sum(self._compute_tensor_size(s, d) for _, s, d in tensor_specs)
         if total_size > self._gpu_receive_buffer.size:
             return None
-        try:
-            self._gpu_receive_buffer = self._buffer_to_fill(self._gpu_receive_buffer)
-        except RuntimeError as exc:
-            logger.warning("Hidden states are read through host memory: %s", exc)
+        buffer = self._buffer_to_fill(self._gpu_receive_buffer)
+        if buffer is None:  # read through host memory
             return None
+        self._gpu_receive_buffer = buffer
         buffer_ptrs, sizes, offsets = [], [], []
         offset = 0
         for _, shape, dtype in tensor_specs:

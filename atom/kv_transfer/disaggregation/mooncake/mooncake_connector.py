@@ -4887,8 +4887,9 @@ class MooncakeConnector(KVConnectorBase):
 
         Returns True once every chunk was written. Returns False once a chunk
         failed: its writes may still land, since Mooncake gives up on a sync
-        write at ``MC_TRANSFER_TIMEOUT`` without cancelling the work it
-        posted, and a retry that succeeded would hide them. Returns None if
+        write at ``MC_TRANSFER_TIMEOUT``, or once posting a part of it fails,
+        without cancelling the work it posted, and a retry that succeeded
+        would hide them. Returns None if
         ``deadline`` (``time.monotonic()``, the request's
         ``PD_TRANSFER_DEADLINE_S`` from receipt) passed before a chunk
         started, so no write of this call is still in flight.
@@ -4934,7 +4935,8 @@ class MooncakeConnector(KVConnectorBase):
                 elapsed = time.monotonic() - started
                 logger.error(
                     "[PRODUCER] %s RDMA chunk error %d for req %s → %s "
-                    "(entries %d-%d/%d) after %.1fs%s",
+                    "(entries %d-%d/%d) after %.1fs; the writes it posted may "
+                    "still land",
                     label,
                     ret,
                     req_id,
@@ -4943,12 +4945,6 @@ class MooncakeConnector(KVConnectorBase):
                     chunk_end,
                     total_entries,
                     elapsed,
-                    (
-                        ": Mooncake's sync timeout, so the writes it posted "
-                        "may still land"
-                        if elapsed >= sync_transfer_timeout_s()
-                        else ""
-                    ),
                 )
                 return False
         return True

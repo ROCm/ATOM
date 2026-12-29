@@ -2046,14 +2046,11 @@ def test_no_rdma_attempt_starts_past_the_transfer_deadline():
     assert engine.batch_transfer_sync_write.call_count == 1
 
 
-@pytest.mark.parametrize("timed_out", [True, False])
-def test_a_failed_rdma_write_is_not_retried(monkeypatch, caplog, timed_out):
-    """Mooncake returns from a timed-out sync write without cancelling it."""
+def test_a_failed_rdma_write_is_not_retried(caplog):
+    """Mooncake returns from a failed sync write without cancelling what it posted,
+    at its timeout or before it."""
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
-    monkeypatch.setattr(
-        mc, "sync_transfer_timeout_s", lambda: 0.0 if timed_out else 1e9
     )
     conn = object.__new__(mc.MooncakeConnector)
     engine = MagicMock()
@@ -2065,7 +2062,7 @@ def test_a_failed_rdma_write_is_not_retried(monkeypatch, caplog, timed_out):
         )
     assert engine.batch_transfer_sync_write.call_count == 1
     (failed,) = [r for r in caplog.records if "[PRODUCER]" in r.getMessage()]
-    assert ("may still land" in failed.getMessage()) == timed_out
+    assert "may still land" in failed.getMessage()
 
 
 def test_a_failed_receive_is_reported_only_after_its_hold(monkeypatch):

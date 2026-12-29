@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import sys
 import types
 from functools import partial
 
@@ -16,11 +17,9 @@ import torch
 from atomrl.transfer import eagle_mooncake_store
 from atomrl.transfer.eagle_mooncake_store import (
     MAX_RETIRED_BUFFERS,
-    AsyncPutManager,
     EagleMooncakeStore,
     GPUReceiveBuffer,
     GPUSendBuffer,
-    HostBufferPool,
 )
 from atomrl.transfer.mooncake_config import MooncakeConfig
 
@@ -47,6 +46,9 @@ class _MooncakeStore:
         self.direct_gets = 0
         self.given = []  # the bytes each failed put was given
         self.sent = []  # the bytes its late read found
+
+    def setup(self, **_settings):
+        return 0
 
     def register_buffer(self, ptr, size):
         self.registered[ptr] = size
@@ -154,12 +156,22 @@ def build(monkeypatch, sleeps):
     event = types.SimpleNamespace(record=lambda: None, synchronize=lambda: None)
     monkeypatch.setattr(torch.cuda, "Event", lambda: event)
     monkeypatch.setattr(torch.cuda, "stream", contextlib.nullcontext)
+    binding = types.ModuleType("mooncake.store")
+    binding.MooncakeDistributedStore = _MooncakeStore
+    monkeypatch.setitem(sys.modules, "mooncake", types.ModuleType("mooncake"))
+    monkeypatch.setitem(sys.modules, "mooncake.store", binding)
     stores = []
 
     def make(*, gpu_direct: bool, replicate_config=None):
-        store = EagleMooncakeStore(MooncakeConfig())
-        store._store = _MooncakeStore()
-        store._replicate_config = replicate_config
+        store = EagleMooncakeStore(
+            MooncakeConfig(host_buffer_size=BUFFER_BYTES, async_put_pool_size=2)
+        )
+        monkeypatch.setattr(
+            store,
+            "_build_replicate_config",
+            lambda: setattr(store, "_replicate_config", replicate_config),
+        )
+        store.setup()
         if gpu_direct:
             buffers = [
                 GPUReceiveBuffer(BUFFER_BYTES, device="cpu"),
@@ -168,24 +180,13 @@ def build(monkeypatch, sleeps):
             for buffer in buffers:
                 buffer.initialize()
             store._gpu_receive_buffer, store._gpu_send_buffer = buffers
+            for buffer in buffers:
+                assert store._register_buffer(buffer.ptr, buffer.size)
             store._gpu_direct_available = True
         else:
             store._copy_stream = types.SimpleNamespace(
                 wait_event=lambda _event: None, device=torch.device("cpu")
             )
-            store._host_buffer_pool = HostBufferPool(BUFFER_BYTES, pool_size=2)
-            store._host_buffer_pool.initialize()
-            buffers = store._host_buffer_pool._buffers
-            store._async_put_manager = AsyncPutManager(
-                store=store._store,
-                failed_transfers=store._failed_transfers,
-                replicate_config=replicate_config,
-            )
-        for buffer in buffers:
-            assert store._register_buffer(buffer.ptr, buffer.size)
-        # Mark it set up: there is no Mooncake to connect to here.
-        store._initialized = True
-        store._init_event.set()
         stores.append(store)
         return store
 
@@ -317,6 +318,19 @@ def test_gpu_direct_gets_go_on_however_many_buffers_are_retired(build):
         _assert_is_row(_get(store, 1), 1)
     assert mooncake.direct_gets == num_failures + 1
     assert len(mooncake.registered) == num_buffers + MAX_RETIRED_BUFFERS
+
+
+def test_a_put_without_memory_for_a_new_buffer_goes_on_in_the_same(
+    build, gpu_direct, monkeypatch
+):
+    store = build(gpu_direct=gpu_direct)
+    registered = dict(store._store.registered)
+    monkeypatch.setattr(store._store, "register_buffer", lambda *_: -1)
+    for seed in range(4):
+        store._store.failures = [TRANSFER_FAIL]
+        _put(store, seed)
+        _assert_is_row(_get(store, seed), seed)
+    assert store._store.registered == registered
 
 
 def test_a_get_without_memory_for_a_new_buffer_uses_host_memory(build, monkeypatch):
