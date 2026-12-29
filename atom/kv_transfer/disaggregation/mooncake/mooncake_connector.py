@@ -3143,12 +3143,17 @@ class MooncakeConnector(KVConnectorBase):
             )
 
     def _record_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
-        """Count a consumer-rank release; report the source sent after the last.
+        """Count a consumer-rank release; free the shared page after all ranks.
 
-        PP-prefill only. ``consumer_tp_size`` decode ranks release to this rank
-        (``_releases``), each once it has the KV from every stage. After the
-        last one this rank marks the request in ``done_sending``; the scheduler
-        frees the shared page table once every stage-0 rank has.
+        ``consumer_tp_size`` is how many decode ranks release to this rank
+        (``_releases``). At a prefill TP above 1 what follows holds for this
+        rank's share of them, and the scheduler frees the page once every
+        stage-0 rank has reported.
+
+        PP-prefill only. Each decode rank sends one release once it has received
+        the KV from every stage, so ``consumer_tp_size`` releases mean all
+        stage×rank writes for this request are done and stage-0 may reuse the
+        page table. Marks the request in ``done_sending`` for the scheduler.
         """
         with self._completion_lock:
             if transfer_id in self._released_transfers:
