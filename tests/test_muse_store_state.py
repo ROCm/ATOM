@@ -24,6 +24,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     _seq,
     aiter_arch,
     cluster,
+    scheduler_clock,
 )
 from test_mooncake_store_state_tier import (  # noqa: F401  # fixtures
     LAYOUT_ID,
@@ -434,7 +435,7 @@ def test_a_later_lookup_replaces_what_an_earlier_one_leased(
 @pytest.mark.parametrize("async_renew", [False, True])
 @pytest.mark.parametrize("resumes_at_the_last", [True, False])
 def test_a_fresh_hit_renews_only_the_tail_its_lookup_did_not_lease(
-    cluster, monkeypatch, resumes_at_the_last, async_renew
+    cluster, monkeypatch, scheduler_clock, resumes_at_the_last, async_renew
 ):
     """The lookup asks for the last of the tails the engine knows. A hit that ends
     before it resumes at an older one, which the load then renews itself, off the
