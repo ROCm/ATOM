@@ -215,26 +215,40 @@ def test_replacement_checkpoint_dtype_is_revalidated(routing, plugin):
 
 
 @pytest.mark.parametrize(
-    ("requested", "gfx", "heads", "ckpt_dtype", "cache_len", "expected"),
+    ("requested", "gfx", "mi308x", "heads", "ckpt_dtype", "cache_len", "expected"),
     [
-        # No SGLang serving run on "mm" yet: "auto" does not take it.
-        ("auto", "gfx950", 48, torch.float32, 16, "auto"),
-        ("mm", "gfx950", 48, torch.float32, 16, "mm"),
-        ("mm", "gfx950", 48, torch.bfloat16, 16, "mm"),
-        ("serial", "gfx950", 48, torch.float32, 16, "serial"),
-        ("auto", "gfx942", 8, torch.float32, 32, "factorized"),
-        ("auto", "gfx942", 8, torch.float32, 16, "auto"),
-        ("factorized", "gfx942", 8, torch.float32, 16, "factorized"),
-        ("serial", "gfx942", 8, torch.float32, 32, "serial"),
-        # An explicit "mm" off the measured shape fails at allocation.
-        ("mm", "gfx942", 48, torch.float32, 16, ValueError),
-        ("mm", "gfx950", 24, torch.float32, 16, ValueError),
-        ("mm", "gfx950", 48, torch.float16, 16, ValueError),
-        ("mm", "gfx950", 48, torch.float32, 32, ValueError),
+        # gfx950 SGLang serving is unmeasured on "mm": "auto" does not take it.
+        ("auto", "gfx950", False, 48, torch.float32, 16, "auto"),
+        ("mm", "gfx950", False, 48, torch.float32, 16, "mm"),
+        ("mm", "gfx950", False, 48, torch.bfloat16, 16, "mm"),
+        ("serial", "gfx950", False, 48, torch.float32, 16, "serial"),
+        # MI308X SGLang opts into "mm" on measured cache-32 pools (HV=8/16/32).
+        ("auto", "gfx942", True, 32, torch.float32, 32, "mm"),
+        ("auto", "gfx942", True, 16, torch.bfloat16, 32, "mm"),
+        ("auto", "gfx942", True, 8, torch.float32, 32, "mm"),
+        ("auto", "gfx942", True, 32, torch.float32, 16, "auto"),
+        ("auto", "gfx942", False, 32, torch.float32, 32, "auto"),
+        ("serial", "gfx942", True, 32, torch.float32, 32, "serial"),
+        # An explicit "mm" off the measured shapes fails at allocation.
+        ("mm", "gfx942", True, 48, torch.float32, 16, ValueError),
+        ("mm", "gfx942", True, 32, torch.float32, 16, ValueError),
+        ("mm", "gfx942", False, 32, torch.float32, 32, ValueError),
+        ("mm", "gfx950", False, 24, torch.float32, 16, ValueError),
+        ("mm", "gfx950", False, 48, torch.float16, 16, ValueError),
+        ("mm", "gfx950", False, 48, torch.float32, 32, ValueError),
     ],
 )
 def test_ring_allocation_resolves_the_route(
-    routing, monkeypatch, plugin, requested, gfx, heads, ckpt_dtype, cache_len, expected
+    routing,
+    monkeypatch,
+    plugin,
+    requested,
+    gfx,
+    mi308x,
+    heads,
+    ckpt_dtype,
+    cache_len,
+    expected,
 ):
     # The ring resolves ATOM_REPLAYSSM_ROUTE once, from the real resolver,
     # the ring's head geometry and length and the checkpoint / activation dtypes.
@@ -242,12 +256,7 @@ def test_ring_allocation_resolves_the_route(
     monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", str(cache_len))
     replay = sys.modules[plugin.resolve_replayssm_route.__module__]
     monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device: SimpleNamespace(multi_processor_count=80),
-    )
+    monkeypatch.setattr(replay, "is_mi308x", lambda: mi308x)
     pool = Pool()
     pool.mamba_pool.mamba_cache.temporal = torch.zeros(
         1, 2, heads, 128, 128, dtype=ckpt_dtype
@@ -272,40 +281,6 @@ def test_ring_allocation_resolves_the_route(
     else:
         prepare_ring()
         assert plugin.replay_runtime().route == expected
-
-
-@pytest.mark.parametrize(
-    "physical_cu, override, expected",
-    [(304, "80", "auto"), (80, "304", "factorized")],
-)
-def test_ring_route_uses_physical_cus_not_tuning_override(
-    routing, monkeypatch, plugin, physical_cu, override, expected
-):
-    monkeypatch.setenv("ATOM_REPLAYSSM_ROUTE", "auto")
-    monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", "32")
-    monkeypatch.setenv("CU_NUM", override)
-    replay = sys.modules[plugin.resolve_replayssm_route.__module__]
-    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: "gfx942")
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
-
-    def properties(device):
-        assert device == 3
-        return SimpleNamespace(multi_processor_count=physical_cu)
-
-    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
-    pool = Pool()
-    pool.mamba_pool.mamba_cache.temporal = torch.zeros(1, 2, 8, 128, 128)
-    pool.mamba_map = {17: 0}
-    plugin.prepare_layer(
-        17,
-        pool,
-        num_v_heads=8,
-        head_k_dim=128,
-        head_v_dim=128,
-        max_query_len=4,
-        activation=torch.empty(1, dtype=torch.bfloat16),
-    )
-    assert plugin.replay_runtime().route == expected
 
 
 def test_replacement_device_is_revalidated(routing, plugin):

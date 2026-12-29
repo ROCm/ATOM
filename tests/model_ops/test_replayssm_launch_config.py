@@ -141,8 +141,9 @@ _MM_SHAPE = {
 }
 
 
-def _route(replay, monkeypatch, gfx="gfx950", route="auto", **change):
+def _route(replay, monkeypatch, gfx="gfx950", route="auto", *, mi308x=False, **change):
     monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(replay, "is_mi308x", lambda: mi308x)
     return replay.resolve_replayssm_route(route, **{**_MM_SHAPE, **change})
 
 
@@ -238,6 +239,7 @@ def test_native_record_pool_resolves_the_route(
         else:
             cls = gdn.GDNAttentionMetadataBuilder
         monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
+        monkeypatch.setattr(replay, "is_mi308x", lambda: gfx == "gfx942")
         monkeypatch.setattr(gdn, "get_tp_group", lambda: SimpleNamespace(world_size=tp))
         monkeypatch.setattr(gdn, "replayssm_flush_wait", lambda: "wait")
         zeros = torch.zeros
@@ -329,3 +331,183 @@ def _call(replay, route, n):
 def test_call_launches_mm_only_for_a_resolved_route(replay, launches, route, n, kernel):
     _call(replay, route, n)
     assert launches == [kernel]
+
+
+@pytest.mark.parametrize("hv", [8, 16, 32])
+@pytest.mark.parametrize("ckpt_dtype", [torch.float32, torch.bfloat16])
+def test_mi308x_cache32_resolves_mm_for_sglang_only(
+    replay, monkeypatch, hv, ckpt_dtype
+):
+    shape = {"num_v_heads": hv, "cache_len": 32, "ckpt_dtype": ckpt_dtype}
+    # Native default (auto_mm_mi308x=False) stays auto; SGLang opts in.
+    assert _route(replay, monkeypatch, "gfx942", mi308x=True, **shape) == "auto"
+    assert (
+        _route(
+            replay,
+            monkeypatch,
+            "gfx942",
+            mi308x=True,
+            auto_mm=False,
+            auto_mm_mi308x=True,
+            **shape,
+        )
+        == "mm"
+    )
+    assert (
+        _route(replay, monkeypatch, "gfx942", route="mm", mi308x=True, **shape) == "mm"
+    )
+    assert (
+        _route(replay, monkeypatch, "gfx942", route="serial", mi308x=True, **shape)
+        == "serial"
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"num_v_heads": 48},
+        {"num_v_heads": 64},
+        {"cache_len": 16},
+        {"cache_len": 64},
+        {"max_query_len": 3},
+        {"head_k_dim": 64, "head_v_dim": 64},
+        {"is_kda": True},
+        {"ckpt_dtype": torch.float16},
+        {"record_dtype": torch.float32},
+    ],
+)
+def test_mi308x_off_shape_rejects_mm(replay, monkeypatch, change):
+    base = {"num_v_heads": 32, "cache_len": 32, **change}
+    assert (
+        _route(
+            replay,
+            monkeypatch,
+            "gfx942",
+            mi308x=True,
+            auto_mm=False,
+            auto_mm_mi308x=True,
+            **base,
+        )
+        == "auto"
+    )
+    with pytest.raises(ValueError, match="route='mm' needs"):
+        _route(replay, monkeypatch, "gfx942", route="mm", mi308x=True, **base)
+
+
+@pytest.mark.parametrize(
+    ("hv", "n", "expect_mm"),
+    [
+        (8, 5, False),
+        (8, 6, True),
+        (16, 2, False),
+        (16, 3, True),
+        (32, 2, False),
+        (32, 3, True),
+    ],
+)
+def test_mm_call_time_crossover_and_argument_forwarding(
+    replay, monkeypatch, hv, n, expect_mm
+):
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(replay, "is_mi308x", lambda: True)
+    monkeypatch.setattr(replay.triton, "cdiv", lambda a, b: (a + b - 1) // b)
+    monkeypatch.setattr(
+        replay.triton, "next_power_of_2", lambda x: 1 << max(x - 1, 0).bit_length()
+    )
+    resolved = replay.resolve_replayssm_route(
+        "auto",
+        max_query_len=4,
+        num_v_heads=hv,
+        head_k_dim=128,
+        head_v_dim=128,
+        ckpt_dtype=torch.float32,
+        record_dtype=torch.bfloat16,
+        cache_len=32,
+        auto_mm=False,
+        auto_mm_mi308x=True,
+    )
+    assert resolved == "mm"
+
+    mm_calls, serial_calls = [], []
+
+    def spy(bucket):
+        class _Spy:
+            def __getitem__(self, grid):
+                return lambda *args, **kwargs: bucket.append((grid, args, kwargs))
+
+        return _Spy()
+
+    monkeypatch.setattr(replay, "_replayssm_mm3_fwd_kernel", spy(mm_calls))
+    monkeypatch.setattr(replay, "_replayssm_fwd_kernel", spy(serial_calls))
+
+    h = hv // 2
+    t_tot = 4 * n
+    q = torch.zeros(1, t_tot, h, 128, dtype=torch.bfloat16)
+    k = torch.zeros(1, t_tot, h, 128, dtype=torch.bfloat16)
+    v = torch.zeros(1, t_tot, hv, 128, dtype=torch.bfloat16)
+    g = torch.zeros(1, t_tot, hv, dtype=torch.float32)
+    beta = torch.zeros(1, t_tot, hv, dtype=torch.bfloat16)
+    ckpt = torch.zeros(n, hv, 128, 128, dtype=torch.float32)
+    buf_k = torch.zeros(n, hv, 32, 128, dtype=torch.bfloat16)
+    buf_u = torch.zeros(n, hv, 32, 128, dtype=torch.bfloat16)
+    buf_g = torch.zeros(n, hv, 32, dtype=torch.float32)
+    write_pos = torch.zeros(n, dtype=torch.int32)
+    slot_idx = torch.arange(n, dtype=torch.int32)
+    cu_seqlens = torch.arange(0, t_tot + 1, 4, dtype=torch.int32)
+    out_buf = torch.empty(t_tot, hv, 128, dtype=torch.bfloat16)
+
+    out = replay.replayssm_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        ckpt=ckpt,
+        buf_k=buf_k,
+        buf_u=buf_u,
+        buf_g=buf_g,
+        write_pos=write_pos,
+        slot_idx=slot_idx,
+        cu_seqlens=cu_seqlens,
+        max_query_len=4,
+        scale=0.125,
+        use_qk_l2norm_in_kernel=True,
+        route=resolved,
+        o=out_buf,
+        flush_arrivals=torch.zeros(n, hv, dtype=torch.int32),
+        flush_wait="",
+    )
+
+    if not expect_mm:
+        assert mm_calls == [] and len(serial_calls) == 1
+        return
+    assert serial_calls == [] and len(mm_calls) == 1
+    grid, args, kw = mm_calls[0]
+    assert grid == (n * hv,)
+    expected_tensors = (
+        q,
+        k,
+        v,
+        g,
+        beta,
+        out,
+        ckpt,
+        buf_k,
+        buf_u,
+        buf_g,
+        write_pos,
+        slot_idx,
+        cu_seqlens,
+    )
+    for got, exp in zip(args[:13], expected_tensors, strict=True):
+        assert got is exp
+    assert out.data_ptr() == out_buf.data_ptr()
+    assert args[13] == pytest.approx(0.125)
+    assert args[14:18] == (n, t_tot, 4, 32)
+    assert kw["H"] == h and kw["HV"] == hv and kw["K"] == 128 and kw["V"] == 128
+    assert kw["BH"] == 32 and kw["NT"] == 4
+    assert kw["USE_QK_L2NORM_IN_KERNEL"] is True
+    assert kw["stride_bufk_pos"] == buf_k.stride(2)
+    assert kw["stride_bufk_hv"] == buf_k.stride(1)
+    assert kw["stride_bufu_pos"] == buf_u.stride(2)
+    assert kw["stride_bufg_pos"] == buf_g.stride(2)

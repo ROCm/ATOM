@@ -45,8 +45,9 @@ class ReplaySSMRuntime:
             int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
         self.flush_wait: str | None = None
-        # Fixed with the ring by resolve_replayssm_route. SGLang opts into
-        # measured MI308X factorized verify; mm remains explicit-only here.
+        # `resolve_replayssm_route`, fixed with the ring like the window, for
+        # the checkpoint dtype it was resolved with ("mm" automatically on
+        # measured MI308X cache-32 pools, or explicitly via ATOM_REPLAYSSM_ROUTE).
         self.route: str | None = None
         self.ckpt_dtype: torch.dtype | None = None
         self.cache_len = 0
@@ -181,9 +182,10 @@ def prepare_layer(
                 ckpt_dtype=temporal.dtype,
                 record_dtype=dtype,
                 cache_len=cache_len,
-                # gfx950 mm still needs SGLang serving measurements.
+                # gfx950 SGLang serving is unmeasured on "mm"; MI308X cache-32
+                # SGLang serving opts in via auto_mm_mi308x.
                 auto_mm=False,
-                auto_factorized=True,
+                auto_mm_mi308x=True,
             )
             _RUNTIME.write_pos = torch.zeros(slots, dtype=torch.int32, device=device)
             _RUNTIME.layer_major_bufs = (
