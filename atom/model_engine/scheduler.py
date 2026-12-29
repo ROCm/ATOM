@@ -7766,7 +7766,7 @@ class PrefillScheduler:
     _METRICS_ROLE = "prefill"
     # Its KV blocks are the decode engine's, assigned per request.
     can_recompute_prompts = False
-    # P/D admission is decode-side Mooncake policy; this prefill side has none.
+    # P/D admission is decode-side policy; this prefill side has none.
     pd_admission: PdAdmissionController | None = None
 
     def __init__(self, config: Config, disagg_cu_shm_name: str = ""):
