@@ -712,7 +712,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
                 return
             except (
                 Exception
-            ):  # executor unavailable (shutdown): report the load as failed, the request is prefilled
+            ):  # executor shut down, or no thread for it: report the load as failed, the request is prefilled
                 logger.exception(
                     "[SWA-HYBRID] tail load could not be scheduled req=%s", req.req_id
                 )

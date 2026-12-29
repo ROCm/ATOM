@@ -299,29 +299,32 @@ def build_offload_engine(
     return engine, cfg, meta
 
 
-def submit_job(executor, fn, *args) -> Future | None:
+def submit_job(executor, fn, *args) -> Future:
     """`executor.submit`, but a job it raises for never runs later.
 
     `ThreadPoolExecutor.submit` queues the job before it starts a thread for it,
     which the OS may refuse. The queued job would then still run on a later
-    thread, when it was reported failed and the memory it uses is another
-    request's. Whoever takes `claim` first decides: the job as it starts, or the
-    refusal. A job that had started reports for itself: no raise then, and None
-    for the future `submit` did not return.
+    thread, after it was reported failed and its memory went to another request.
+    So a refusal cancels the job's own future, the one returned here. That fails
+    once a thread has taken the job: no raise then, the job reports for itself.
     """
-    claim = threading.Lock()
+    job: Future = Future()
 
     def run(*args) -> None:
-        if claim.acquire(blocking=False):
-            fn(*args)
+        if not job.set_running_or_notify_cancel():
+            return
+        try:
+            job.set_result(fn(*args))
+        except BaseException as exc:  # noqa: BLE001
+            job.set_exception(exc)
 
     try:
-        return executor.submit(run, *args)
+        executor.submit(run, *args)
     except Exception:
-        if claim.acquire(blocking=False):
+        if job.cancel():
             raise
         logger.warning("KV offload: submit raised for a job that runs", exc_info=True)
-        return None
+    return job
 
 
 class LoadExecutor(ThreadPoolExecutor):

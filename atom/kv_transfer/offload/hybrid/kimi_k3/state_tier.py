@@ -98,10 +98,7 @@ class StateOffloadTier:
         on completion.  The callback fires on the worker thread (or inline on
         the submitting thread if the future is already done), so we must not
         call ``fut.result()`` while holding ``self._lock`` to avoid a deadlock.
-        None: the job runs, but its submit returned no future (`submit_job`).
         """
-        if fut is None:
-            return
         with self._lock:
             self._inflight.add(fut)
 

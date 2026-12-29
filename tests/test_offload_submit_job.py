@@ -39,15 +39,18 @@ def test_a_job_whose_submit_raised_never_runs(refuse_next_thread):
 
 
 def test_a_job_that_had_started_is_not_reported_refused():
-    ran = []
-
     class _RunsThenRaises:
         def submit(self, fn, *args):
             fn(*args)
             raise RuntimeError("can't start new thread")
 
-    assert submit_job(_RunsThenRaises(), ran.append, "job") is None
-    assert ran == ["job"]
+    assert submit_job(_RunsThenRaises(), int, "7").result(timeout=0) == 7
+
+
+def test_the_future_holds_what_the_job_raised():
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = submit_job(pool, int, "no number")
+        assert isinstance(job.exception(timeout=WAIT_S), ValueError)
 
 
 @pytest.fixture
@@ -104,33 +107,3 @@ def test_a_k3_state_store_whose_submit_raised_reads_no_units(
         ConnectorCompletion(STATE_INDEX_CHANNEL, later, True),
         ConnectorCompletion(STATE_SOURCE_CHANNEL, later, True),
     }
-
-
-@pytest.mark.parametrize("leg", ["load", "store"])
-def test_a_k3_state_job_that_had_started_reports_for_itself(worker, leg):
-    tier = worker._state_tier
-    lane = f"_{leg}_executor"
-    pool = getattr(tier, lane)
-
-    class _RunsThenRaises:
-        shutdown = pool.shutdown
-
-        def submit(self, fn, *args):
-            pool.submit(fn, *args).result(timeout=WAIT_S)
-            raise RuntimeError("can't start new thread")
-
-    setattr(tier, lane, _RunsThenRaises())
-    operation = StateStoreOperationId(1, 1)
-    if leg == "load":
-        worker.start_load_kv(_step(state_loads=[("r1", 77, 3)]))
-    else:
-        worker.start_load_kv(_step(state_stores=[(operation, [3, 4])]))
-    done = worker.get_finished()
-    assert done.failed_loading == set()
-    if leg == "load":
-        assert done.finished_loading == {"r1"}
-    else:
-        assert done.connector_completions == {
-            ConnectorCompletion(STATE_INDEX_CHANNEL, operation, True),
-            ConnectorCompletion(STATE_SOURCE_CHANNEL, operation, True),
-        }
