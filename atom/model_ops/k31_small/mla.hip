@@ -8,7 +8,9 @@
 //          K-up GEMM (128 -> 512, FP8 weights), RoPE of the 64 positional values, static FP8 quantization.
 //          Replaces batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant followed by
 //          fused_qk_rope_concat_and_cache_mla: their bf16 K-up result (1.6 GB at 16K rows) never reaches memory.
-// mla_v:   attention output [T, 96, 512] bf16 -> [T, 96, 128] bf16 (V-up GEMM, FP8 weights).
+// mla_v:   attention output [T, 96, 512] bf16 -> [T, 96, 128] bf16 (V-up GEMM, FP8 weights). With PREQ: the output
+//          fp8 + per-128 scales (sparse MLA's FP8 output) in, the DSA output gate in the epilogue: bits of the V-up
+//          from that input followed by sigmoid_mul.
 //
 // One workgroup = one head x U rows; the head's 64 KB of weights sit in LDS and every wave takes tiles of 16 rows.
 // MFMA operands: tokens are src0, weights src1, so lane L of a result holds tokens 4 (L / 16) .. + 3 against weight row
@@ -40,6 +42,9 @@ constexpr int HEADS = 96, WEIGHT_BYTES = 65536;
 constexpr float INV448 = (float)(1.0 / 448.0);
 #ifndef KGROUPS
 #define KGROUPS 1  // 128-wide quantization groups of the K dimension: 1 for mla_q, 4 for mla_v
+#endif
+#ifndef PREQ
+#define PREQ 0  // mla_v only, 1: x fp8 + group scales in, output gate applied (ATOM_K31_SMALL vg)
 #endif
 #ifndef IDENTITY
 #define IDENTITY 0  // 1: no positional encoding (cos 1, sin 0, as K3.1-Pro has it): positions, cos and sin are not read
@@ -229,7 +234,11 @@ mla_q(const char* __restrict__ q, long qs0, long qs1, const char* __restrict__ w
 #else
 extern "C" __global__ void __launch_bounds__(NW * 64) __attribute__((amdgpu_num_vgpr(VGPR)))
 mla_v(const char* __restrict__ x, long xs0, long xs1, const char* __restrict__ wv, char* __restrict__ out, long os0, long os1,
-      const float* __restrict__ w_scale, int T, int U) {
+      const float* __restrict__ w_scale, int T, int U
+#if PREQ
+      , const float* __restrict__ xsc, long ss0, const char* __restrict__ gate, long gs0, long gs1
+#endif
+      ) {
   const int lane = threadIdx.x & 63, wave = rfl(threadIdx.x >> 6), c = lane & 15, g = lane >> 4;
   const uint32_t weights = (uint32_t)(uintptr_t)lds, tile = weights + WEIGHT_BYTES + wave * KGROUPS * 2048;
   int head, block;
@@ -237,14 +246,49 @@ mla_v(const char* __restrict__ x, long xs0, long xs1, const char* __restrict__ w
   const float bs = *w_scale;
   load_weights<8>(wv + (long)head * WEIGHT_BYTES, weights, lane, wave);
   const int end = min(T, (block + 1) * U);
+#if PREQ
+  // x is fp8 already, with its per-128 group scales (sparse MLA's FP8 output): the bytes and scales quantize_group would give.
+  // Two tiles in flight: the next tile's x, scales and gate are read while this one is computed.
+  struct Tile { i32x2 y[4][4]; float s[4][4]; i32x4 gv[4]; } next;
+  auto load_tile = [&](Tile& n, int m) {
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+      const long r = min(m + 4 * g + e, T - 1);
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        n.y[k][e] = *(const i32x2*)(x + head * xs1 + r * xs0 + k * 128 + c * 8);
+        n.s[k][e] = xsc[r * ss0 + head * 4 + k];
+      }
+      n.gv[e] = get(gate + r * gs0 + head * gs1 + c * 16);
+    }
+  };
+  if (block * U + wave * 16 < end) load_tile(next, block * U + wave * 16);
+#endif
   for (int m0 = block * U + wave * 16; m0 < end; m0 += NW * 16) {
     const char* xh = x + head * xs1;
+    float as[4][4];
+#if PREQ
+    const Tile cur = next;
+    if (m0 + NW * 16 < end) load_tile(next, m0 + NW * 16);
+    fence();
+#pragma unroll
+    for (int k = 0; k < 4; k++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) as[k][e] = cur.s[k][e];
+    const auto& y = cur.y;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+#pragma unroll
+      for (int e = 0; e < 4; e++)
+        *(lds_i32x2*)(tile + k * 2048 + (c >> 1 & 1) * 1024 + ((c >> 2) * 16 + 4 * g + e) * 16 + (c & 1) * 8) = y[k][e];
+      fence();
+    }
+#else
     i32x4 y[4][4];
 #pragma unroll
     for (int e = 0; e < 4; e++)
 #pragma unroll
       for (int k = 0; k < 4; k++) y[k][e] = get(xh + (long)min(m0 + 4 * g + e, T - 1) * xs0 + k * 256 + c * 16);
-    float as[4][4];
 #pragma unroll
     for (int k = 0; k < 4; k++) {
 #pragma unroll
@@ -252,6 +296,7 @@ mla_v(const char* __restrict__ x, long xs0, long xs1, const char* __restrict__ w
         *(lds_i32x2*)(tile + k * 2048 + (c >> 1 & 1) * 1024 + ((c >> 2) * 16 + 4 * g + e) * 16 + (c & 1) * 8) = quantize_group(y[k][e], as[k][e]);
       fence();
     }
+#endif
     f32x4 a[8];
 #pragma unroll
     for (int f = 0; f < 8; f++) a[f] = (f32x4){0, 0, 0, 0};
@@ -272,6 +317,20 @@ mla_v(const char* __restrict__ x, long xs0, long xs1, const char* __restrict__ w
     for (int f = 0; f < 8; f += 2)
 #pragma unroll
       for (int e = 0; e < 4; e++) v[e][f >> 1] = pack_bf16((f32x2){a[f][e], a[f + 1][e]} * bs);
+#if PREQ  // the DSA output gate: bf16(bf16 V-up * sigmoid(gate)), the arithmetic of aiter's fused_sigmoid_mul
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+      const i32x4 gv = cur.gv[e];
+#pragma unroll
+      for (int w = 0; w < 4; w++) {
+        const f32x2 yv = unpack(v[e][w]), gf = unpack(gv[w]);
+        f32x2 r;
+        r.x = yv.x * (1.0f / (1.0f + __builtin_exp2f(-(gf.x * 1.44269504089f))));
+        r.y = yv.y * (1.0f / (1.0f + __builtin_exp2f(-(gf.y * 1.44269504089f))));
+        v[e][w] = pack_bf16(r);
+      }
+    }
+#endif
 #pragma unroll
     for (int e = 0; e < 4; e++) *(i32x4*)(out + (long)min(m0 + 4 * g + e, T - 1) * os0 + head * os1 + c * 16) = v[e];
     fence();

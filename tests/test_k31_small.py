@@ -81,6 +81,23 @@ def test_declines_cpu_tensors_other_shapes_and_few_rows(small):
     assert not small.situ_serves(x.float(), 4.0, 25.0)
 
 
+def test_vg_declines_bf16_x_few_rows_and_no_gate(small):
+    small.install(torch.device("cpu"), "vg")
+    w = torch.zeros(96, 128, 512, dtype=torch.float8_e4m3fn)
+    rows = small._VG_MIN_ROWS
+    x = torch.zeros(rows, 96, 512, dtype=torch.float8_e4m3fn).transpose(0, 1)
+    out = torch.zeros(rows, 96, 128, dtype=torch.bfloat16)
+    scales = torch.zeros(rows, 96, 4)
+    assert not small.mla_vg(
+        x[:, :-1], w, torch.ones(1), out[:-1], scales[:-1], out[:-1]
+    )
+    assert not small.mla_vg(x.bfloat16(), w, torch.ones(1), out, scales, out)
+    assert not small.mla_vg(x, w, torch.ones(1), out, scales, None)
+    # cpu tensors / bf16 x / no gate; few rows decline silently
+    assert small._declined == {"vg"}
+    assert not small.mla_v(x.bfloat16(), w, torch.ones(1), out)  # "v" stays off
+
+
 def test_unknown_name_and_other_chip(small):
     with pytest.raises(ValueError, match="gate"):
         small.install(torch.device("cpu"), "q,gate")

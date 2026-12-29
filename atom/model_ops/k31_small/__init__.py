@@ -10,6 +10,8 @@ v     V-up GEMM (``mla.hip`` ``mla_v``); bit-identical
 situ  SiTUv2 gate of the dense MLP and the shared experts (``situ.hip``); bit-identical
 sort  MX scales of the A4W4 MoE GEMMs in sorted order (``scale_sort.hip``, for AITER's ``mxfp4_moe_sort_hip``); identical
 nope  DSA query quantization: ATOM's own Triton kernel with 16 heads a program instead of 4; bit-identical
+vg    V-up of sparse MLA's fp8 output (ATOM_K31_KERN ofp8) with the DSA output gate (vgate) in the epilogue
+      (``mla.hip`` ``mla_v`` built with PREQ), in place of the plain V-up and sigmoid_mul; bit-identical to them
 
 Every entry returns None / False for a call it does not serve; the caller then runs the stock kernels.
 """
@@ -37,8 +39,9 @@ _SITU_CHUNK, _SITU_WAVES = 1024, 4  # columns a step of situ.hip
 _SITU_MIN = 5 << 20  # outputs; fewer do not pay for loading the tables (3 us)
 _SITU_BETAS = (4.0, 25.0)  # K3.1's; the table of another pair is made at its first call
 _SORT_COLS, _SORT_WAVES = 3584, 4  # the routed experts' input width
-_NAMES = frozenset({"q", "v", "situ", "sort", "nope"})
+_NAMES = frozenset({"q", "v", "situ", "sort", "nope", "vg"})
 _FP8 = torch.float8_e4m3fn
+_VG_MIN_ROWS = 4096  # below, the plain V-up + sigmoid_mul is as fast (in-model, 3,072 rows: 91 vs 94 us a layer)
 
 
 ON: frozenset[str] = frozenset()  # what `install` enabled; fixed before warmup
@@ -73,7 +76,9 @@ def _function(name: str, device: int) -> ctypes.c_void_p:
         defines = {"NW": _WAVES, "KGROUPS": 1, "IDENTITY": int(name == "q")}
         return _load(_compile(_MLA, f"k31_mla_{name}", defines), b"mla_q", device)
     defines = {"NW": _WAVES, "KGROUPS": 4, "VGPR": 256}
-    return _load(_compile(_MLA, "k31_mla_v", defines), b"mla_v", device)
+    if name == "vg":
+        defines["PREQ"] = 1
+    return _load(_compile(_MLA, f"k31_mla_{name}", defines), b"mla_v", device)
 
 
 def install(device: torch.device, names: str | None = None) -> None:
@@ -229,6 +234,49 @@ def mla_v(x, weight, scale, out) -> bool:
     groups = HEADS * -(-t // rows_a_group)
     function = _function("v", x.device.index or 0)
     _launch(function, x.device, groups, 64 * _WAVES, values)
+    return True
+
+
+def vg_on() -> bool:
+    return "vg" in ON
+
+
+def mla_vg(x, weight, scale, out, x_scale, gate) -> bool:
+    """``mla_v`` on sparse MLA's fp8 output: ``out[t, h] = bf16(V-up) * sigmoid(gate[t, h])``
+    from x [96, T, 512] fp8 by stride and its group scales x_scale [T, 96, 4] f32; the
+    bits of the plain V-up followed by sigmoid_mul."""
+    t = x.shape[1]
+    if not _serves("vg", t) or t < _VG_MIN_ROWS:
+        return False
+    if (
+        x.shape != (HEADS, t, LORA)
+        or x.dtype != _FP8
+        or not _aligned(x)
+        or not _weight_ok(weight, scale, HEAD, LORA)
+        or out.shape != (t, HEADS, HEAD)
+        or out.dtype != torch.bfloat16
+        or not _aligned(out)
+        or gate is None
+        or gate.shape != out.shape
+        or gate.dtype != torch.bfloat16
+        or not _aligned(gate)
+        or x_scale.shape != (t, HEADS, 4)
+        or x_scale.dtype != torch.float32
+        or x_scale.stride()[1:] != (4, 1)
+    ):
+        _decline("vg", x, weight, out)
+        return False
+    # 8 workgroups a head, 768 in all: three whole rounds of the 256 CUs (one a CU: 128 KB LDS); measured
+    # 384 / 210 / 129 / 106 us at 16K / 8K / 4K / 3K rows against 393-566 / 210-300 / 129-164 / 106-133 for other sizes
+    tiles = _WAVES * 16
+    rows_a_group = -(-t // (8 * tiles)) * tiles
+    values = [_ptr(x), _long(x.stride(1)), _long(x.stride(0)), _ptr(weight)]
+    values += [_ptr(out), _long(out.stride(0) * 2), _long(out.stride(1) * 2)]
+    values += [_ptr(scale), ctypes.c_int(t), ctypes.c_int(rows_a_group)]
+    values += [_ptr(x_scale), _long(x_scale.stride(0)), _ptr(gate)]
+    values += [_long(gate.stride(0) * 2), _long(gate.stride(1) * 2)]
+    groups = HEADS * -(-t // rows_a_group)
+    _launch(_function("vg", x.device.index or 0), x.device, groups, 64 * _WAVES, values)
     return True
 
 

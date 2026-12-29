@@ -2007,12 +2007,20 @@ class MLAAttention(nn.Module):
             # K3.1 hook vgate: the model's DSA output gate, applied in the V-up's
             # epilogue (KimiFullAttention._gated_core sets it for this call).
             kw = {}
-            if _k31_kern.vgate and W_V is self.W_V:  # own heads, not DCP's W_V_dcp
-                gate, self.k31_gate = getattr(self, "k31_gate", None), None
-                if gate is not None:
-                    kw["gate"] = gate.view(output.shape)
             if x.element_size() == 1:  # hook ofp8: smla's fp8 o and its scales
                 kw["x_scale"], self.k31_o_scale = self.k31_o_scale, None
+            gate = getattr(self, "k31_gate", None)
+            # own heads, not DCP's W_V_dcp
+            if _k31_kern.vgate and W_V is self.W_V and gate is not None:
+                gate = gate.view(output.shape)
+                if "x_scale" in kw and k31_small.mla_vg(
+                    x, W_V, W_V_scale, output, kw["x_scale"], gate
+                ):
+                    self.k31_gate = None  # taken: the caller skips sigmoid_mul
+                    return output
+                # vg left it: sigmoid_mul after the plain V-up is faster
+                if not k31_small.vg_on():
+                    self.k31_gate, kw["gate"] = None, gate
             _k31_kern.kvb_bmm(
                 _aiter_triton_fp8_bmm,
                 x,

@@ -1144,6 +1144,26 @@ class KimiSparseMoeBlock(nn.Module):
         return routed_output, None
 
 
+def _gates_in_op(atom_config: Config, has_indexer: bool, tp_size: int) -> bool:
+    """Whether a DSA half runs in one opaque op for ATOM_K31_SMALL vg (its layer has an
+    indexer, TP 1). vg is prefill-only: a decode engine (a P/D consumer) or one that
+    captures CUDA graphs (no --enforce-eager) refuses it at start, since the extra
+    splitting op would change what the graphs capture."""
+    if "vg" not in envs.ATOM_K31_SMALL.replace(" ", "").split(","):
+        return False
+    from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+
+    if (
+        not atom_config.enforce_eager
+        or disaggregated_kv_role(atom_config) == "kv_consumer"
+    ):
+        raise ValueError(
+            "ATOM_K31_SMALL vg is prefill-only: it needs --enforce-eager and no P/D "
+            "decode role (kv_consumer)"
+        )
+    return has_indexer and tp_size == 1
+
+
 class KimiFullAttention(nn.Module):
     def __init__(
         self,
@@ -1350,7 +1370,11 @@ class KimiFullAttention(nn.Module):
             and self.tp_size == 1
         )
         self.half_name = f"{prefix}.dsa_half"
-        if self.folds_launches:
+        # ATOM_K31_SMALL vg takes the output gate into the sparse-prefill V-up; whether it does is known only at
+        # call time (rows, the V-up's input), which a compiled graph cannot see: the half then runs inside one
+        # opaque op (in a traced half the gate never reached the V-up and sigmoid_mul always ran).
+        self.gates_in_op = _gates_in_op(atom_config, has_indexer, self.tp_size)
+        if self.folds_launches or self.gates_in_op:
             cc = atom_config.compilation_config
             cc.static_forward_context[self.half_name] = self
 
@@ -1565,6 +1589,15 @@ class KimiFullAttention(nn.Module):
             return torch.ops.aiter.dsa_half_with_output(
                 hidden_states, positions, self.half_name
             )
+        if self.gates_in_op:
+            x, x_scale = (
+                hidden_states
+                if isinstance(hidden_states, tuple)
+                else (hidden_states, None)
+            )
+            return torch.ops.aiter.dsa_half_scaled_with_output(
+                x, x_scale, positions, self.half_name
+            )
         return self._forward_impl(positions, hidden_states)
 
     def _forward_impl(
@@ -1664,6 +1697,39 @@ def dsa_half_with_output(
         layer_name
     ]
     return self._forward_impl(positions, hidden_states)
+
+
+def _dsa_half_scaled_with_output_fake(
+    hidden_states: torch.Tensor,
+    hidden_states_scale: torch.Tensor | None,
+    positions: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    return torch.empty(
+        hidden_states.shape, dtype=torch.bfloat16, device=hidden_states.device
+    )
+
+
+@mark_spliting_op(
+    is_custom=True, gen_fake=_dsa_half_scaled_with_output_fake, mutates_args=[]
+)
+def dsa_half_scaled_with_output(
+    hidden_states: torch.Tensor,
+    hidden_states_scale: torch.Tensor | None,
+    positions: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    """`dsa_half_with_output` for a quantized input ((fp8, scale) from the fused
+    input norm), for `KimiFullAttention.gates_in_op`."""
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    x = (
+        hidden_states
+        if hidden_states_scale is None
+        else (hidden_states, hidden_states_scale)
+    )
+    return self._forward_impl(positions, x)
 
 
 def _kda_attention_with_output_fake(

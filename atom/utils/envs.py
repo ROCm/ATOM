@@ -2018,7 +2018,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_K31_KERN_DIR": lambda: os.getenv("ATOM_K31_KERN_DIR", ""),
     "ATOM_K31_KERN": lambda: os.getenv("ATOM_K31_KERN", "moe,mla,mqa,kda,kvb"),
     # Kimi-K3.1 prefill: small kernels to run on model_ops/k31_small (gfx950), a comma
-    # list of q, v, situ, sort, nope; empty: none. See that module.
+    # list of q, v, situ, sort, nope, vg; empty: none. See that module. vg is
+    # prefill-only: an engine without --enforce-eager or a P/D decode refuses it at start.
     "ATOM_K31_SMALL": lambda: os.getenv("ATOM_K31_SMALL", ""),
     # Kimi-K3.1 decode rows (<= 128): launches of the DSA / MLA half to fold into their
     # neighbours (model_ops/dsa_fold, gfx950 with 256 CUs), 1 for all or a comma list
