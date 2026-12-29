@@ -19,7 +19,7 @@ from torch import nn
 from atom.config import get_current_atom_config
 from atom.utils import envs, mark_spliting_op
 from atom.utils.forward_context import get_forward_context
-from atom.utils.region_graph import eager_region
+from atom.utils.region_graph import eager_region, region_output
 from atom.utils.selector import Family, get_attn_backend
 
 from .attention_mla import MLAAttention, MLAModules, _mla_output_width
@@ -1264,7 +1264,7 @@ def unified_attention_mxfp8(
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]
-    output = torch.empty(q.shape, device=q.device, dtype=dtypes.fp8)
+    output = region_output(q.shape, device=q.device, dtype=dtypes.fp8)
     self.impl.forward_impl(
         q=q,
         k=k,

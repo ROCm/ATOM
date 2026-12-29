@@ -4629,6 +4629,9 @@ class Config:
             and _m3_attn_qout_kernel()
         )
         factors.append(_m3_pull_mxfp8())
+        # MiniMax-M3's gate/up GEMM with the activation in it is another op in the graph.
+        if envs.ATOM_MINIMAX_M3_FUSED_GATE_UP:
+            factors.append("minimax_m3_fused_gate_up")
         # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
         # it decides the same output contract.
         factors.append(bool(getattr(self, "enable_tbo", False)))
@@ -4638,6 +4641,9 @@ class Config:
         from atom.model_ops.minimax_m3.tp1_prefill import path_enabled
 
         factors.append(path_enabled(self))
+        # MiniMax-M3's TP 1 norms on one FlyDSL kernel are other ops in the graph.
+        if envs.ATOM_MINIMAX_M3_FLY_NORM:
+            factors.append("minimax_m3_fly_norm")
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.

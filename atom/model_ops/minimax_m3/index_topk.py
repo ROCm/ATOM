@@ -1451,6 +1451,26 @@ def _launch_prefill_merge(
 _AITER_SERVES: dict[tuple, bool] = {}
 
 
+def _aiter_serves(score, topk_idx, n_valid_column_per_row, topk) -> bool:
+    """Whether aiter's per-row selector takes this call, by shape, dtype and arch."""
+    heads, total_q, max_block = score.shape
+    rows = heads * total_q
+    # Decode tokens other than `max_query_len` per request give shorter bounds,
+    # which aiter declines; checked here, so the row count stays out of the key.
+    if n_valid_column_per_row.shape[0] != rows:
+        return False
+    key = (max_block, topk, score.device)
+    served = _AITER_SERVES.get(key)
+    if served is None:
+        served = _AITER_SERVES[key] = _small_k_selector()[1](
+            score.view(rows, max_block),
+            n_valid_column_per_row,
+            topk_idx.view(rows, topk),
+            topk,
+        )
+    return served
+
+
 def _select_with_aiter(
     score, topk_idx, n_valid_column_per_row, topk, init_blocks, local_blocks
 ):
@@ -1461,27 +1481,31 @@ def _select_with_aiter(
     and `score` are contiguous (every scorer writes one, the FP4 ones into the
     index workspace), so their flattenings are views.
     """
+    if not _aiter_serves(score, topk_idx, n_valid_column_per_row, topk):
+        return False
     heads, total_q, max_block = score.shape
     rows = heads * total_q
-    # Decode tokens other than `max_query_len` per request give shorter bounds,
-    # which aiter declines; checked here, so the row count stays out of the key.
-    if n_valid_column_per_row.shape[0] != rows:
-        return False
-    flat_score = score.view(rows, max_block)
-    flat_idx = topk_idx.view(rows, topk)
-    topk_per_row_small_k, topk_per_row_small_k_supported = _small_k_selector()
-    key = (max_block, topk, score.device)
-    served = _AITER_SERVES.get(key)
-    if served is None:
-        served = _AITER_SERVES[key] = topk_per_row_small_k_supported(
-            flat_score, n_valid_column_per_row, flat_idx, topk
-        )
-    if not served:
-        return False
-    topk_per_row_small_k(
-        flat_score, n_valid_column_per_row, flat_idx, topk, init_blocks, local_blocks
+    _small_k_selector()[0](
+        score.view(rows, max_block),
+        n_valid_column_per_row,
+        topk_idx.view(rows, topk),
+        topk,
+        init_blocks,
+        local_blocks,
     )
     return True
+
+
+@functools.cache
+def _fly_block_topk(topk):
+    """The one-wave-a-row selector (ATOM_MINIMAX_M3_FLY_BLOCK_TOPK) where it is on and
+    serves ``topk``, else None; asked once, and imported when used, as other models run
+    this module."""
+    if not envs.ATOM_MINIMAX_M3_FLY_BLOCK_TOPK:
+        return None
+    from atom.models.minimax_m3.mono.gfx1250 import block_topk
+
+    return block_topk if block_topk.enabled(topk) else None
 
 
 def _launch_sparse_block_table_emit(
@@ -1546,6 +1570,7 @@ def _launch_select(
     block_page_stride,
     n_valid_column_per_row=None,
     pages_per_block=PAGES_PER_SPARSE_BLOCK,
+    later_ties=False,
 ):
     """The one selection pass, launched the same way by both phases.
 
@@ -1553,12 +1578,10 @@ def _launch_select(
     rows are ragged so it hands (query starts, keys behind each request) and
     picks its tile from the shape, decode's are dense so both index arrays
     collapse to seq_lens and the tile and warp count have to be constants.
+
+    ``later_ties``: the scorer and the one-wave selector stand in for aiter's fused
+    op, which takes the later of two blocks that score the same.
     """
-    # Bounds published and the row wide enough to pay for aiter; the selection
-    # runs inside the check, which returns False on a shape aiter declines.
-    # Without bounds the Triton kernel serves, holding the bound in registers --
-    # deriving a private copy here is the per-layer rebuild that
-    # `MiniMaxM3SparseMetadata.n_valid_column_per_row` exists to avoid.
     device_index = (
         score.device.index
         if score.device.index is not None
@@ -1575,6 +1598,60 @@ def _launch_select(
         num_idx_heads=score.shape[0],
         decode_max_q=decode_max_q,
     )
+    fly = _fly_block_topk(topk) if decode_max_q == 0 else None
+    rows = score.shape[0] * score.shape[1]
+    if (
+        fly is not None
+        and rows >= fly.MIN_ROWS
+        and n_valid_column_per_row is not None
+        and n_valid_column_per_row.shape[0] == rows
+    ):
+        table = None
+        if emit and pages_per_block == 1:
+            table = fly.BlockTable(
+                row_starts,
+                row_prefix[:batch],
+                block_table,
+                *emit_args[:2],
+                heads=num_idx_heads,
+                page_mul=block_page_stride * num_idx_heads,
+            )
+            if not fly.writes_table(table, rows, score.shape[2]):
+                table = None
+        if fly.block_topk(
+            score.view(rows, score.shape[2]),
+            n_valid_column_per_row,
+            topk_idx.view(rows, topk),
+            init_blocks,
+            local_blocks,
+            table,
+            # equal scores at the 16th place go as the selector below breaks them
+            by_chunk=take_aiter
+            and not later_ties
+            and _aiter_serves(score, topk_idx, n_valid_column_per_row, topk),
+        ):
+            if emit and table is None:
+                _launch_sparse_block_table_emit(
+                    topk_idx,
+                    row_starts=row_starts,
+                    row_prefix=row_prefix,
+                    batch=batch,
+                    topk=topk,
+                    block_table=block_table,
+                    emit_args=emit_args,
+                    num_idx_heads=num_idx_heads,
+                    rows_per_req=rows_per_req,
+                    decode_max_q=decode_max_q,
+                    block_page_stride=block_page_stride,
+                    pages_per_block=pages_per_block,
+                )
+            return
+
+    # Bounds published and the row wide enough to pay for aiter; the selection
+    # runs inside the check, which returns False on a shape aiter declines.
+    # Without bounds the Triton kernel serves, holding the bound in registers --
+    # deriving a private copy here is the per-layer rebuild that
+    # `MiniMaxM3SparseMetadata.n_valid_column_per_row` exists to avoid.
     if take_aiter and _select_with_aiter(
         score, topk_idx, n_valid_column_per_row, topk, init_blocks, local_blocks
     ):
@@ -2448,7 +2525,10 @@ def _flydsl_prefill_topk(
     the scorer + selector for this shape, else None. The row
     bound is the FlyDSL scorer's -- the same loop -- and the merge that takes
     its keys always emits. Imported directly: an FP4 index cache needs an
-    aiter that has the op (or the flag at 0)."""
+    aiter that has the op (or the flag at 0).
+
+    ``(None, 0)``: aiter prefers the op, but the scorer and the one-wave selector
+    (ATOM_MINIMAX_M3_FLY_BLOCK_TOPK) run in its place."""
     if (
         index_kv_scale is None
         or not emit
@@ -2478,6 +2558,15 @@ def _flydsl_prefill_topk(
         max_block,
     ) or not index_topk_prefill_nvfp4_preferred(idx_q, max_block):
         return None
+    fly = _fly_block_topk(topk)
+    if (
+        fly is not None
+        and max_block <= fly.MAX_BLOCKS
+        and idx_q.shape[0] * idx_q.shape[1] >= fly.MIN_ROWS
+    ):
+        # The scorer + the one-wave selector: ahead of the fused op up to there, most
+        # where a step holds several requests of different lengths.
+        return None, 0
     opts = dict(_flydsl_prefill_topk_opts(envs.ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS))
     if "chunk_blocks" not in opts:
         # aiter's default for this grid, which the merge needs to know.
@@ -2674,7 +2763,7 @@ def minimax_m3_index_topk(
             emit_sparse_block_table,
         )
     )
-    if fused is not None:
+    if fused is not None and fused[0] is not None:
         # aiter's fused scorer + top-16 (ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL): the
         # FlyDSL scorer's scores never reach memory. Each of its workgroups
         # hands on a row's 16 best blocks of its chunk as `_pack_score_key`
@@ -2764,6 +2853,7 @@ def minimax_m3_index_topk(
         block_page_stride=block_page_stride,
         n_valid_column_per_row=n_valid_column_per_row,
         pages_per_block=pages_per_block,
+        later_ties=fused is not None,
     )
     return (topk_idx, *emit_out) if emit_out else topk_idx
 

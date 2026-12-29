@@ -620,6 +620,8 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
             # MiniMaxM3VLTextConfig, which this config loads as, rewrites the
             # field to its `silu` default.
             hidden_act="swigluoai",
+            # a draft block has a few rows a request: never enough for that GEMM
+            fuse_gate_up=False,
         )
         # Each norm writes the quantized input of the native MXFP8 linear it
         # feeds (qkv_proj, gate_up_proj) instead of bf16 + a quantize pass.

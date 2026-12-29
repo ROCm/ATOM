@@ -472,3 +472,168 @@ def test_costs_ride_the_delayer_reduce_on_a_stateless_gloo_group():
         prefill_budget=64,
     )
     assert plain.rank_prefill_costs == []
+
+
+# ---- ATOM_DP_PREFILL_COST_ORDER: the order waiting requests are taken in ----
+#
+# Four waiting requests of 32 new tokens, a 64-token budget, weight 0:
+#   a, d  no cached prefix   cost 32 * 16        =  512
+#   c     32 cached tokens   cost 32 * (32 + 16) = 1536
+#   b     96 cached tokens   cost 32 * (96 + 16) = 3584
+# In arrival order (a, b, c, d) the chunk is a + b: 4096.
+
+
+def _cost_order_sched(monkeypatch, seq_factory, *, others, on=True, max_wait="5"):
+    import time
+
+    if on:
+        monkeypatch.setenv("ATOM_DP_PREFILL_COST_ORDER", "1")
+    monkeypatch.setenv("ATOM_DP_PREFILL_COST_ORDER_MAX_WAIT_S", max_wait)
+    # Slack 10: the shrinking target stays out of the way of the order.
+    sched = _sched(monkeypatch, slack=10, prefix_caching=True)
+    delayer = _Delayer(others=others)
+    sched.set_prefill_delayer(delayer)
+    long_prefix = list(range(1000, 1096))
+    short_prefix = list(range(2000, 2032))
+    _cached_prefix(sched, seq_factory, long_prefix)
+    _cached_prefix(sched, seq_factory, short_prefix)
+    seqs = {
+        "a": seq_factory(list(range(100, 132))),
+        "b": seq_factory(long_prefix + list(range(500, 532))),
+        "c": seq_factory(short_prefix + list(range(600, 632))),
+        "d": seq_factory(list(range(300, 332))),
+    }
+    now = time.time()
+    for seq in seqs.values():
+        seq.arrive_time = now
+        sched.add(seq)
+    return sched, delayer, seqs
+
+
+def _names(seqs, queue):
+    by_id = {seq.id: name for name, seq in seqs.items()}
+    return [by_id[seq.id] for seq in queue]
+
+
+def test_cost_order_is_off_by_default(monkeypatch, seq_factory):
+    sched, delayer, seqs = _cost_order_sched(
+        monkeypatch, seq_factory, others=[1024.0] * 7, on=False
+    )
+    assert not sched._cost_order
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [32, 32]
+    assert _names(seqs, sched.waiting) == ["c", "d"]
+    assert delayer.reported == [4096.0]
+
+
+def test_cost_order_needs_dp_attention(monkeypatch, seq_factory):
+    monkeypatch.setenv("ATOM_DP_PREFILL_COST_ORDER", "1")
+    assert not _sched(monkeypatch, dp_attention=False)._cost_order
+    assert not _sched(monkeypatch, dp_size=1)._cost_order
+    assert _sched(monkeypatch)._cost_order
+
+
+def test_cost_order_takes_the_requests_that_cost_what_the_group_does(
+    monkeypatch, seq_factory
+):
+    # Mean of the eight ranks: (4096 + 7 * 1024) / 8 = 1408, 22 a token.
+    # a alone is 16 a token (b 112, c 48), then a + d 16 (a + c 32, a + b 64).
+    sched, delayer, seqs = _cost_order_sched(
+        monkeypatch, seq_factory, others=[1024.0] * 7
+    )
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [32, 32]
+    assert _names(seqs, sched.waiting) == ["b", "c"]
+    assert sched._tick_cost == 1024.0
+    # What it reports is the chunk in arrival order, as a whole even number.
+    assert delayer.reported == [4096.0]
+    assert sched._cost_order_stats[:2] == [1, 1]
+
+
+def test_cost_order_aims_at_a_rank_that_resumes_partials_only(monkeypatch, seq_factory):
+    # An odd cost: that rank cannot choose. 6001 is 94 a token: b alone is 112
+    # (c 48; a, d 16), then b + c 80 (b + a 64). The mean would be 22 a token.
+    sched, _, seqs = _cost_order_sched(
+        monkeypatch, seq_factory, others=[6001.0] + [1024.0] * 6
+    )
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [32, 32]
+    assert _names(seqs, sched.waiting) == ["a", "d"]
+    assert sched._tick_cost == 3584.0 + 1536.0
+    assert sched._cost_order_stats[4] == 1
+
+
+def test_cost_order_lets_a_request_that_waited_go_first(monkeypatch, seq_factory):
+    sched, _, seqs = _cost_order_sched(monkeypatch, seq_factory, others=[1024.0] * 7)
+    seqs["b"].arrive_time -= 60.0
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [32, 32]
+    # b, then what brings b's 112 a token closest to 22: a (64; c 80).
+    assert _names(seqs, sched.waiting) == ["c", "d"]
+    assert sched._tick_cost == 3584.0 + 512.0
+
+
+def test_cost_order_keeps_arrival_order_when_all_fits(monkeypatch, seq_factory):
+    import time
+
+    monkeypatch.setenv("ATOM_DP_PREFILL_COST_ORDER", "1")
+    sched = _sched(monkeypatch, slack=10)
+    sched.set_prefill_delayer(_Delayer(others=[1.0e6] * 7))
+    first, second = seq_factory(list(range(100, 116))), seq_factory(
+        list(range(200, 216))
+    )
+    for seq in (first, second):
+        seq.arrive_time = time.time()
+        sched.add(seq)
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [16, 16]
+    assert sched._cost_order_stats[:2] == [1, 0]
+
+
+def test_cost_order_reports_partials_that_fill_the_step_as_odd(
+    monkeypatch, seq_factory
+):
+    import time
+
+    monkeypatch.setenv("ATOM_DP_PREFILL_COST_ORDER", "1")
+    sched = _sched(monkeypatch, slack=10)
+    delayer = _Delayer(others=[1024.0] * 7)
+    sched.set_prefill_delayer(delayer)
+    seq = seq_factory(list(range(100, 300)))
+    seq.arrive_time = time.time()
+    sched.add(seq)
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [64]
+    assert delayer.reported[-1] == 2048.0  # nothing resumes yet: even
+    seq.num_cached_tokens = 64
+    seq.is_partial_prefill = True
+    sched._partial_prefill_count = 1
+    sched.schedule()
+    # 136 tokens are left, the step holds 64: 64 * (64 + 32) = 6144, made odd.
+    assert delayer.reported[-1] == 6145.0
+    seq.num_cached_tokens = 192
+    sched.schedule()
+    # 8 tokens left: the rank can take other requests again.
+    assert delayer.reported[-1] == sched._chunk_cost(192, 8) == 1568.0
+
+
+def test_cost_order_tag_never_reports_an_idle_rank(monkeypatch):
+    monkeypatch.setenv("ATOM_DP_PREFILL_COST_ORDER", "1")
+    sched = _sched(monkeypatch)
+    assert sched._cost_order_tagged(0.5, 64) == 2.0
+    assert sched._cost_order_tagged(7.2, 64) == 8.0
+    assert sched._cost_order_tagged(9.0, 64) == 8.0
+
+
+def test_cost_order_picks_closest_to_the_target():
+    def cost(start, chunk):
+        return chunk * (start + chunk / 2)
+
+    picks = Scheduler._cost_order_picks
+    cands = [(0, 32), (96, 32), (32, 32), (0, 32)]
+    assert picks(cands, 0, 0.0, 64, 22.0, cost) == ([0, 3, 1, 2], 64, 1024.0)
+    assert picks(cands, 0, 0.0, 64, 64.0, cost) == ([2, 1, 0, 3], 64, 5120.0)
+    # What the step holds already counts; the last request is cut to the room.
+    assert picks(cands, 48, 4800.0, 64, 64.0, cost) == ([0, 1, 2, 3], 64, 4928.0)
+    assert picks(cands, 64, 1.0, 64, 22.0, cost) == ([0, 1, 2, 3], 64, 1.0)
+    assert picks([], 0, 0.0, 64, 22.0, cost) == ([], 0, 0.0)

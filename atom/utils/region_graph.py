@@ -43,7 +43,7 @@ import torch
 
 from atom.distributed.nccl_watchdog import drain_nccl_works
 from atom.models.utils import IntermediateTensors
-from atom.utils import forward_context, weak_ref_tensor, weak_ref_tensors
+from atom.utils import envs, forward_context, weak_ref_tensor, weak_ref_tensors
 from atom.utils.graph_holders import register_graph_holder
 
 __all__ = [
@@ -54,6 +54,7 @@ __all__ = [
     "graph_pool",
     "join_stream",
     "prefill_token_graph_capture",
+    "region_output",
     "token_graph",
 ]
 
@@ -68,6 +69,26 @@ def recording_segments() -> bool:
     """Whether a `TokenGraph` recording is in progress: what runs now lands
     in a segment graph, except the eager regions, which a replay calls again."""
     return _recorder() is not None
+
+
+def region_output(shape, *, dtype: torch.dtype, device) -> torch.Tensor:
+    """The tensor an eager region returns its result in.
+
+    In a replay recorded with ATOM_TOKEN_GRAPH_DIRECT_OUTPUT, the buffer the next
+    segment reads that result from, so there is nothing left to copy. The
+    recording allocated it after the region ran and while the region's inputs
+    were alive (`_Recorder._deliver`), so it overlaps none of them. Otherwise,
+    and for a result of another shape or dtype, a new tensor."""
+    target = getattr(_local, "target", None)
+    if (
+        target is not None
+        and tuple(target.shape) == tuple(shape)
+        and target.dtype == dtype
+        and target.device == torch.device(device)
+        and target.is_contiguous()
+    ):
+        return target
+    return torch.empty(shape, dtype=dtype, device=device)
 
 
 def _storage(t: torch.Tensor) -> int:
@@ -115,6 +136,8 @@ class _EagerStep:
     def __init__(self, fn, arguments, live, stream, target):
         self._fn, self._arguments, self._live = fn, arguments, live
         self._stream, self._target = stream, target
+        # what `region_output` hands the region in a replay; the switch is read here, once
+        self._direct = target if envs.ATOM_TOKEN_GRAPH_DIRECT_OUTPUT else None
 
     def __call__(self):
         if self._stream is None:
@@ -127,8 +150,12 @@ class _EagerStep:
         arguments = self._arguments
         if self._live is not None:
             arguments = {**arguments, **self._live()}
-        result = self._fn(**arguments)
         target = self._target
+        _local.target = self._direct
+        try:
+            result = self._fn(**arguments)
+        finally:
+            _local.target = None
         if target is not None and result.data_ptr() != target.data_ptr():
             target.copy_(result)
 

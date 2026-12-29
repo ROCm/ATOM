@@ -599,6 +599,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS": lambda: _flag_env(
         "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS"
     ),
+    # ATOM_DP_PREFILL_COST_ORDER=1 (default off; needs the cost balancing
+    # above): no rank shrinks for it. Each rank takes its waiting requests in
+    # the order that makes its chunk cost what the group's chunks cost on
+    # average -- or, when a rank resumes partial prefills only and so cannot
+    # choose, what the costliest such rank's costs -- instead of in arrival
+    # order. A request that waited ATOM_DP_PREFILL_COST_ORDER_MAX_WAIT_S goes
+    # first, in arrival order.
+    "ATOM_DP_PREFILL_COST_ORDER": lambda: _flag_env("ATOM_DP_PREFILL_COST_ORDER"),
+    "ATOM_DP_PREFILL_COST_ORDER_MAX_WAIT_S": lambda: _finite_float_env(
+        "ATOM_DP_PREFILL_COST_ORDER_MAX_WAIT_S", 5.0, allow_zero=True
+    ),
     # Prefix for process titles set via set_process_title (shown in ps/top/rocm-smi)
     "ATOM_PROCESS_NAME_PREFIX": lambda: os.getenv("ATOM_PROCESS_NAME_PREFIX", "ATOM"),
     # SGLang's GLM-5.2 and DeepSeek V4 prefill CP paths still force
@@ -1303,6 +1314,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # paged attention writes o_proj's MXFP8 input (E4M3 + E8M0 per 32) instead
     # of its BF16 output, which o_proj then quantized itself. Opt-in for A/B.
     "ATOM_MINIMAX_M3_PA_MXFP8_OUT": lambda: _flag_env("ATOM_MINIMAX_M3_PA_MXFP8_OUT"),
+    # Prefill token graphs: an eager region that takes its result tensor from
+    # `region_graph.region_output` (the MXFP8 attention) writes it into the next
+    # segment's buffer, in place of a new tensor and a copy. Same bytes.
+    "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT": lambda: _flag_env(
+        "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT"
+    ),
     # gfx1250 MiniMax-M3 sparse layers: the native-MXFP8 QKV GEMM, the q/k Gemma
     # norm + RoPE and the NVFP4 K/V + index-key inserts in one launch (aiter
     # mxfp8_qkv_norm_rope_nvfp4_insert) for decode-sized token counts. Needs the
@@ -1315,6 +1332,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode-shaped mxfp8_decode_gemm for the token counts it serves; anything else
     # keeps the linear's tuned GEMM. Opt-in for A/B.
     "ATOM_M3_FAST_OPROJ": lambda: _flag_env("ATOM_M3_FAST_OPROJ"),
+    # MiniMax-M3's sparse attention on gfx1250 with NVFP4 K/V and an NVFP4 index: the
+    # q / k / index norm + RoPE + K / V / index-key insert of a reduced qkv runs on a
+    # FlyDSL kernel (mono/gfx1250/qk_norm_insert.py) instead of aiter's
+    # fused_qknorm_idxrqknorm. Same bytes.
+    "ATOM_MINIMAX_M3_FLY_QK_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_FLY_QK_NORM"),
     # MiniMax-M3 gfx1250 decode graphs under indexer CP, NVFP4 K/V and
     # ATOM_M3_PA_FUSED_REDUCE: one launch of an extension runs the candidate
     # exchange and the sparse attention behind it (minimax_m3/indexer_cp_attention.py;
@@ -1393,6 +1415,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_MF_GATE_UP_SPLIT": lambda: int(
         os.getenv("ATOM_M3_MF_GATE_UP_SPLIT", "4").strip() or "4"
     ),
+    # MiniMax-M3's MLPs at TP 1 on gfx1250, on an MXFP8 input of 1024 rows or more:
+    # SwiGLU and its MXFP8 quant run in the gate/up GEMM's epilogue
+    # (model_ops/minimax_m3/gate_up.py) instead of on its stored bf16 output. The
+    # same bytes; the weight is held twice (~38 MB a shared expert).
+    "ATOM_MINIMAX_M3_FUSED_GATE_UP": lambda: _flag_env("ATOM_MINIMAX_M3_FUSED_GATE_UP"),
     # Diagnostic: on eager calls, compare the MoE front launch's routes and shared
     # output with production's kernels on the same rows and log the counts.
     "ATOM_M3_MF_CHECK": lambda: _flag_env("ATOM_M3_MF_CHECK"),
@@ -1478,6 +1505,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS": lambda: os.getenv(
         "ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS", ""
+    ),
+    # MiniMax-M3's prefill block selection on gfx1250, from 4096 queries at 4 index
+    # heads: one wave a row selects its 16 blocks and writes its row of the block
+    # table (mono/gfx1250/block_topk.py), where aiter's topk_per_row_small_k or the
+    # Triton selector and the table's own launch ran; up to 4096 blocks the scorer +
+    # this selector also run instead of aiter's fused scorer + top-16. The same blocks
+    # in the same order, equal scores included.
+    "ATOM_MINIMAX_M3_FLY_BLOCK_TOPK": lambda: _flag_env(
+        "ATOM_MINIMAX_M3_FLY_BLOCK_TOPK"
     ),
     # MiniMax-M3 prefill index top-k: the widest tile (blocks, a power of two)
     # the Triton packed selector sorts at once. Same selection at any value.
@@ -1584,6 +1620,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same aiter fused_qk_rmsnorm_group_quant launch (the routed experts take
     # the bf16 row). Same bytes as the gate_up's own quant. Opt-in for A/B.
     "ATOM_M3_TP1_NORM_MXFP8": lambda: _flag_env("ATOM_M3_TP1_NORM_MXFP8"),
+    # MiniMax-M3 at TP 1 on gfx1250: both norms of a decoder layer (residual add +
+    # Gemma RMSNorm + group-32 MXFP8; with ATOM_M3_TP1_NORM_MXFP8 a MoE layer's
+    # post-attention one, which also writes the bf16 row) run on one FlyDSL kernel
+    # (mono/gfx1250/gemma_norm.py) instead of ATOM's Triton kernel and aiter's
+    # fused_qk_rmsnorm_group_quant, with the bytes a compiled model gets from those.
+    "ATOM_MINIMAX_M3_FLY_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_FLY_NORM"),
     # MiniMax-M3 at TP 1 on gfx1250, with ATOM_M3_TP1_NORM_MXFP8, the fused router
     # (ATOM_MINIMAX_M3_MOE_FRONT_FUSION), ATOM_MINIMAX_M3_MOE_ROUTED_FIRST, the glue
     # epilogue and the dual stream: a MoE layer's post-attention residual add +

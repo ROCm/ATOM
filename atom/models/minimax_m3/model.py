@@ -65,6 +65,7 @@ from atom.model_ops.linear import (
     mxfp4_k_pad_align,
     splitk_consumer_reduce_supported,
 )
+from atom.model_ops.minimax_m3 import gate_up as fused_gate_up_ops
 from atom.model_ops.minimax_m3 import tp1_prefill
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
@@ -107,6 +108,7 @@ from atom.models.minimax_m3.index_schedule import (
 )
 from atom.models.minimax_m3 import dense_mf
 from atom.models.minimax_m3.mono.dispatch import MonoDecode
+from atom.models.minimax_m3.mono.gfx1250 import gemma_norm
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
@@ -611,6 +613,7 @@ class MiniMaxM3MLP(nn.Module):
         reduce_results: bool = True,
         prefix: str = "",
         hidden_act: str | None = None,
+        fuse_gate_up: bool = True,
     ) -> None:
         super().__init__()
         # An MXFP4 down_proj cannot take an unaligned K (its per-rank
@@ -654,11 +657,35 @@ class MiniMaxM3MLP(nn.Module):
         self.swiglu_quant_supported = swiglu_oai_quant_supported(
             intermediate_size // get_tensor_model_parallel_world_size(), dtypes.fp8
         )
+        # ATOM_MINIMAX_M3_FUSED_GATE_UP: set by `post_load`, with the weight it reads,
+        # where the MLP gets steps long enough for it (`fuse_gate_up`).
+        self.fuse_gate_up, self.fused_gate_up = fuse_gate_up, False
+
+    def post_load(self) -> None:
+        """Once the weights are final (`run_post_load_hooks`): the gate/up weight of the
+        GEMM that applies the activation too, where that serves this MLP."""
+        fused = fused_gate_up_ops.fused_weights(self) if self.fuse_gate_up else None
+        self.fused_gate_up = fused is not None
+        if self.fused_gate_up:
+            # Buffers, so `named_buffers()` (weight manifest, IPC transfer) sees them.
+            for name, tensor in zip(("weight", "scale"), fused):
+                self.register_buffer(f"fused_gate_up_{name}", tensor, persistent=False)
 
     # `tp1_prefill.mlp_forward` mirrors this on TP1 layers: change both.
     def forward(
         self, x: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
+        if self.fused_gate_up and x_scale is not None:
+            activated, activated_scale = torch.ops.aiter.minimax_m3_gate_up_swiglu(
+                x,
+                x_scale,
+                self.gate_up_proj.weight,
+                self.gate_up_proj.weight_scale,
+                self.fused_gate_up_weight,
+                self.fused_gate_up_scale,
+                self.swiglu_limit,
+            )
+            return self.down_proj(activated, x_scale=activated_scale)
         gate_up = self.gate_up_proj(x, x_scale=x_scale)
         reduces_partials = self.gate_up_proj.splitk_consumer_max_m > 0 and (
             _linear_consumes_per_token_fp8(self.gate_up_proj)
@@ -846,6 +873,7 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.experts",
             config=config,
             shared_expert_prefix=f"{prefix}.shared_experts",
+            layer_id=layer_id,
         )
         if hasattr(self.experts.quant_method, "intermediate_pad"):
             # MiniMax-M3 pads expert weights at load time; computing the full
@@ -2785,6 +2813,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.prev_tp_small_block: tuple[nn.Module] | None = None
         # Fixed at construction, so the arch probe stays out of the graph.
         self.input_ar_mxfp8, self.post_attention_ar_mxfp8 = self._fused_ar_mxfp8()
+        # ATOM_MINIMAX_M3_FLY_NORM: both TP 1 norms on one kernel (mono/gfx1250/gemma_norm).
+        self.fly_norm = gemma_norm.served(self.input_layernorm.weight)
         # Stage O (C4 decode, gfx1250 TP4): the name of this layer's
         # post-attention op (`launch_a.minimax_m3_attn_tail`), or None. Fixed at
         # construction, so the traced forward keeps one branch; the op picks the
@@ -3016,6 +3046,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
                     self.input_layernorm.variance_epsilon,
                 )
             )
+        elif self.fly_norm and input_ar_quant == _MXFP8_QUANT:
+            hidden_states, hidden_states_scale, residual = (
+                torch.ops.aiter.minimax_m3_norm_mxfp8(
+                    hidden_states,
+                    residual,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                )
+            )
         elif input_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
@@ -3080,7 +3119,17 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states_scale=hidden_states_scale,
         )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
-        if post_attention_ar_quant is not None:
+        if self.fly_norm and post_attention_ar_quant == _MXFP8_QUANT:
+            hidden_states, hidden_states_scale, residual = (
+                torch.ops.aiter.minimax_m3_norm_mxfp8(
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                )
+            )
+            hidden_states = ffn(hidden_states, x_scale=hidden_states_scale)
+        elif post_attention_ar_quant is not None:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
                     hidden_states,
@@ -3100,10 +3149,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 ffn.prefix,
             )
         elif post_attention_norm_shared_mxfp8:
+            norm = self.post_attention_layernorm
             shared_x, shared_x_scale, hidden_states, residual = (
-                gemma_rms_norm_bf16_and_mxfp8(
-                    hidden_states, residual, self.post_attention_layernorm
+                torch.ops.aiter.minimax_m3_norm_bf16_mxfp8(
+                    hidden_states, residual, norm.weight, norm.variance_epsilon
                 )
+                if self.fly_norm
+                else gemma_rms_norm_bf16_and_mxfp8(hidden_states, residual, norm)
             )
             hidden_states = ffn(
                 hidden_states, shared_x=shared_x, shared_x_scale=shared_x_scale
