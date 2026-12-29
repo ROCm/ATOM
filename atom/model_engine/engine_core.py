@@ -629,8 +629,10 @@ class EngineCore:
     def prepare_kv_change(self, *, weights: bool, deadline: float) -> None:
         """Get the KV pool ready to be zeroed, freed or recomputed, or raise.
 
-        Waits until KV transfers in flight, and those already due that the
-        metadata build still sends, have reported back, then preempts
+        Waits until KV sends and saves, those the metadata build still sends
+        included, have reported back. A load it sends is waited for only with
+        ``ATOM_STORE_ASYNC_RENEW``; otherwise the request parked on that load
+        makes `Scheduler.preempt_running` refuse the change. Then preempts
         what is running so it recomputes on what follows; an image decode leg
         whose media its prefill kept cannot recompute, and is finished
         instead (`Scheduler.preempt_running`). When the weights
