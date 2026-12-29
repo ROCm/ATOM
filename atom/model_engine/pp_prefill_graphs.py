@@ -10,7 +10,6 @@ primed."""
 import gc
 
 import torch
-from aiter.dist.parallel_state import get_pp_group, graph_capture
 
 from atom.utils.region_graph import TokenGraph, retain_eager_cache
 
@@ -33,6 +32,9 @@ def record_pp_prefill_graphs(runner, cache_primed: bool) -> None:
     """Record the prefill token graphs (``runner._record_prefill_graphs``) on
     their forward_vars slot, as ``capture_cudagraph`` does with no decode
     buckets, the same buckets on every stage."""
+    # Here, not at the top: the module imports without AITER (the CPU tests).
+    from aiter.dist.parallel_state import get_pp_group, graph_capture
+
     if runner.config.weight_sync_runner:
         # Rollout sleep frees the weights and the KV pool these graphs read, and
         # its release and recapture (atom/rollout) skip an --enforce-eager runner.

@@ -4300,8 +4300,13 @@ class ModelRunner:
             from atom.distributed.pp_ipc import PPIpcSender
 
             # The sender copies the forward's outputs without a clone, safe
-            # only while no graph owns them (the NCCL path clones for that).
-            assert self._enforce_eager, "PP IPC sends uncloned outputs: eager only"
+            # only while no graph owns them (the NCCL path clones for that); a
+            # prefill-graph replay's (ATOM_PP_PREFILL_GRAPHS) are cloned in
+            # `run_model` first.
+            assert self._enforce_eager, (
+                "PP IPC sends uncloned outputs: eager only "
+                "(a prefill-graph replay's are cloned in run_model)"
+            )
             self._pp_ipc_tx = PPIpcSender()
         return self._pp_ipc_tx
 

@@ -20,26 +20,20 @@ MODEL_RUNNER = Path(__file__).resolve().parents[1] / "atom/model_engine/model_ru
 EAGLE_PROPOSER = (
     Path(__file__).resolve().parents[1] / "atom/spec_decode/eagle_proposer.py"
 )
-PP_GRAPHS = (
-    Path(__file__).resolve().parents[1] / "atom/model_engine/pp_prefill_graphs.py"
-)
 
 
 def _method(
     name: str,
     *,
     path: Path = MODEL_RUNNER,
-    class_name: str | None = "ModelRunner",
+    class_name: str = "ModelRunner",
 ) -> ast.FunctionDef:
-    """``class_name``'s method ``name``, or the module's function with None."""
     module = ast.parse(path.read_text())
-    owner = module
-    if class_name is not None:
-        owner = next(
-            node
-            for node in module.body
-            if isinstance(node, ast.ClassDef) and node.name == class_name
-        )
+    owner = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
     return next(
         node
         for node in owner.body
@@ -189,16 +183,11 @@ def test_late_draft_uploads_are_staged_by_prepare_model():
     assert not _attribute_calls(compute_draft_kv, "anchors_to_gpu")
 
 
-def _function(name: str, *, path: Path = MODEL_RUNNER, **names):
-    """The ModelRunner method, or with ``path`` that module's function, as a
-    function, `names` standing for the module's."""
-    method = _method(
-        name, path=path, class_name="ModelRunner" if path == MODEL_RUNNER else None
-    )
+def _function(name: str, **names):
+    """The method as a function, `names` standing for the module's."""
+    method = _method(name)
     method.decorator_list = []
-    exec(  # noqa: S102 - checked-in production bodies
-        compile(ast.Module([method], []), str(path), "exec"), names
-    )
+    exec(compile(ast.Module([method], []), str(MODEL_RUNNER), "exec"), names)
     return names[name]
 
 
@@ -357,6 +346,7 @@ def test_a_stage_picks_the_graph_slot_on_the_steps_that_replay(tokens, mixed, du
 
     import numpy as np
 
+    from atom.model_engine.pp_prefill_graphs import replays_pp_prefill_graph
     from atom.utils.forward_context import ForwardMode
     from atom.utils.region_graph import TokenGraph
 
@@ -378,9 +368,7 @@ def test_a_stage_picks_the_graph_slot_on_the_steps_that_replay(tokens, mixed, du
         "captured_sizes",
         staticmethod(lambda phase=None: buckets if phase == "prefill" else ()),
     ):
-        replays = _function(
-            "replays_pp_prefill_graph", path=PP_GRAPHS, TokenGraph=TokenGraph
-        )(SimpleNamespace(_pp_graph_slot=7), batch)
+        replays = replays_pp_prefill_graph(SimpleNamespace(_pp_graph_slot=7), batch)
         mode = ForwardMode.decide(
             batch=batch,
             dp_size=1,
@@ -415,11 +403,22 @@ def test_the_graph_slot_is_gated_on_its_uploads_alone():
 
 
 def _recording_stage(
-    sizes_here, sizes_everywhere, *, ipc=True, declared=(256,), weight_sync=False
+    monkeypatch,
+    sizes_here,
+    sizes_everywhere,
+    *,
+    ipc=True,
+    declared=(256,),
+    weight_sync=False,
 ):
     """`record_pp_prefill_graphs` on a stage whose recording records nothing,
-    the buckets ``sizes_here`` here and ``sizes_everywhere`` on the stages."""
+    the buckets ``sizes_here`` here and ``sizes_everywhere`` on the stages;
+    AITER's parallel state stubbed (CI has no AITER)."""
     import contextlib
+    import sys
+    import types
+
+    from atom.model_engine import pp_prefill_graphs
 
     log = []
     builder = SimpleNamespace(
@@ -441,54 +440,85 @@ def _recording_stage(
     def gather(out, sizes, group):
         out[:] = [sizes, *sizes_everywhere]
 
-    fn = _function(
-        "record_pp_prefill_graphs",
-        path=PP_GRAPHS,
-        gc=SimpleNamespace(
-            collect=lambda: None, disable=lambda: None, enable=lambda: None
-        ),
-        retain_eager_cache=lambda primed: contextlib.nullcontext(),
-        graph_capture=contextlib.nullcontext,
-        get_pp_group=lambda: SimpleNamespace(
-            world_size=1 + len(sizes_everywhere), cpu_group=None
-        ),
-        TokenGraph=SimpleNamespace(captured_sizes=lambda phase: sizes_here),
-        torch=SimpleNamespace(distributed=SimpleNamespace(all_gather_object=gather)),
+    parallel_state = types.ModuleType("aiter.dist.parallel_state")
+    parallel_state.graph_capture = contextlib.nullcontext
+    parallel_state.get_pp_group = lambda: SimpleNamespace(
+        world_size=1 + len(sizes_everywhere), cpu_group=None
     )
-    return runner, log, lambda: fn(runner, True)
+    for name, module in (
+        ("aiter", types.ModuleType("aiter")),
+        ("aiter.dist", types.ModuleType("aiter.dist")),
+        ("aiter.dist.parallel_state", parallel_state),
+    ):
+        module.__path__ = getattr(module, "__path__", [])
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(
+        pp_prefill_graphs,
+        "retain_eager_cache",
+        lambda primed: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        pp_prefill_graphs,
+        "TokenGraph",
+        SimpleNamespace(captured_sizes=lambda phase: sizes_here),
+    )
+    monkeypatch.setattr(
+        pp_prefill_graphs.torch.distributed, "all_gather_object", gather
+    )
+    return (
+        runner,
+        log,
+        lambda: pp_prefill_graphs.record_pp_prefill_graphs(runner, True),
+    )
 
 
-def test_a_stage_records_on_the_graph_slot_and_returns_to_its_turn():
-    runner, log, record = _recording_stage((256, 512), [(256, 512)])
+def test_a_stage_records_on_the_graph_slot_and_returns_to_its_turn(monkeypatch):
+    runner, log, record = _recording_stage(monkeypatch, (256, 512), [(256, 512)])
     record()
     assert log == [("slot", 3), "blank", ("record", 3), "reset", ("slot", 1)]
     assert runner._fv_idx == 1
 
 
-def test_stages_that_recorded_other_buckets_stop_the_server():
+def test_stages_that_recorded_other_buckets_stop_the_server(monkeypatch):
     """What one stage sends padded to a bucket the next must replay too."""
-    _, _, record = _recording_stage((256, 512), [(256,)])
+    _, _, record = _recording_stage(monkeypatch, (256, 512), [(256,)])
     with pytest.raises(RuntimeError, match="unequal prefill buckets"):
         record()
 
 
 @pytest.mark.parametrize("ipc, declared", [(False, (256,)), (True, None)])
-def test_the_switch_refuses_a_setup_it_was_not_measured_on(ipc, declared):
+def test_the_switch_refuses_a_setup_it_was_not_measured_on(monkeypatch, ipc, declared):
     """Not over the IPC boundary, or a builder that declares no buckets (whose
     graphs the KV budget leaves out): the server does not start."""
-    _, log, record = _recording_stage((256,), [(256,)], ipc=ipc, declared=declared)
+    _, log, record = _recording_stage(
+        monkeypatch, (256,), [(256,)], ipc=ipc, declared=declared
+    )
     with pytest.raises(RuntimeError, match="serves Kimi-K3.1"):
         record()
     assert not log
 
 
-def test_the_switch_refuses_a_weight_sync_runner():
+def test_the_switch_refuses_a_weight_sync_runner(monkeypatch):
     """Rollout sleep frees the weights and the KV pool the graphs read, and its
     release and recapture skip an --enforce-eager runner."""
-    _, log, record = _recording_stage((256,), [(256,)], weight_sync=True)
+    _, log, record = _recording_stage(monkeypatch, (256,), [(256,)], weight_sync=True)
     with pytest.raises(RuntimeError, match="weight-sync"):
         record()
     assert not log
+
+
+@pytest.mark.parametrize("slot", [None, 3])
+def test_warmup_records_the_prefill_graphs_on_a_stage_with_their_slot(slot):
+    """`warmup_kv_cache` hands its priming answer to the recording, on a stage
+    the ring kept a graph slot for (ATOM_PP_PREFILL_GRAPHS) alone."""
+    recorded = []
+    warmup = _function(
+        "warmup_kv_cache",
+        warmup_mixed_cache=lambda runner: "primed",
+        record_pp_prefill_graphs=lambda runner, primed: recorded.append(primed),
+    )
+    assert warmup(SimpleNamespace(_pp_graph_slot=slot)) == "primed"
+    assert recorded == ([] if slot is None else ["primed"])
 
 
 def test_a_later_stage_records_on_the_bank_it_will_receive():
@@ -526,8 +556,11 @@ def test_a_later_stage_records_on_the_bank_it_will_receive():
             "input_ids": SimpleNamespace(gpu=torch.zeros(16, dtype=torch.long))
         },
         model=Model(),
-        pp_aux_relay=None,
+        pp_aux_relay=SimpleNamespace(
+            recorded_forward=lambda rows, recording: told.append((rows, recording))
+        ),
     )
+    told = []
     forward = SimpleNamespace(tr_graph=None)
     fn = _function(
         "_run_capture_prefill",
@@ -540,6 +573,10 @@ def test_a_later_stage_records_on_the_bank_it_will_receive():
     bank = got["intermediate_tensors"]["block_residual"]
     assert bank.shape == (4, 3, 8)
     assert bank.stride() == torch.zeros(3, 4, 8).transpose(0, 1).stride()
+    # The aux relay learns each pass's rows, and which one records
+    # (`PPAuxRelay.recorded_forward`), so a replay can pack its payload.
+    fn(runner, None, context, None)
+    assert told == [(4, True), (4, False)]
 
 
 def test_the_prefill_graphs_switch_refuses_a_server_without_pipeline_stages():
