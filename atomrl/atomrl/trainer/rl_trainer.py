@@ -2598,7 +2598,13 @@ class RLTrainer:
         if sleeping:
             rollout_engine.wake(tags=["weights"])
 
-        version = int(self.global_step) + 1
+        # Numbered by refit, as the CUDA IPC and file syncs are, not by optimizer
+        # step: a fresh start's refit and the first update's sync both run at
+        # step 0, and the receiver refuses a version it has had.
+        version = self._pending_rollout_weight_version
+        if version is None:
+            version = self._rollout_weight_version + 1
+            self._pending_rollout_weight_version = version
         cfg = self.config.weight_sync
         fp8_sync = cfg.resolve_fp8_quantize()
         started = time.perf_counter()
@@ -2666,6 +2672,7 @@ class RLTrainer:
                 self._last_weight_sync_metrics[
                     f"timing/weight_sync_rdma_recv_{key}"
                 ] = max(float(r.get(key, 0.0) or 0.0) for r in recv_rows)
+        self._commit_rollout_weight_version(version)
         logger.info(
             "RDMA weight sync committed: version=%d buckets=%d bytes=%.1fGB "
             "broadcast=%.2fs effective=%.2fGb/s total=%.2fs fp8_location=%s",
