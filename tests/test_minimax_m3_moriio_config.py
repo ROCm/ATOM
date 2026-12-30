@@ -47,6 +47,12 @@ def test_other_layouts_over_moriio_are_refused(kw, match):
         check(**kw)
 
 
+def test_the_fabric_refusal_offers_fp8_alone():
+    fabric = {"kv_connector": "moriio", "moriio_backend": "fabric"}
+    with pytest.raises(ValueError, match="--index-cache-dtype both fp8, got"):
+        check(kv_transfer_config=fabric, kv_cache_dtype="bf16")
+
+
 @pytest.mark.parametrize(
     "kw",
     [

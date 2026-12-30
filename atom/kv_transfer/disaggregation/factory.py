@@ -758,10 +758,8 @@ class KVConnectorFactory:
 
     @classmethod
     def nvfp4_page_connectors(cls) -> tuple[str, ...]:
-        """The backends a configuration can name that declare `moves_nvfp4_pages`,
-        sorted."""
-        declaring = cls._declaring(cls._moves_nvfp4_pages)
-        return tuple(name for name in declaring if name not in cls._internal)
+        """The registered backends that declare `moves_nvfp4_pages`, sorted."""
+        return cls._declaring(cls._moves_nvfp4_pages)
 
     @classmethod
     def topology_moves_own_dtype_draft(cls, config: Any) -> bool:
@@ -959,9 +957,8 @@ KVConnectorFactory.register(
     scheduler_class="MoRIIOConnectorScheduler",
     internal_to="moriio",
     restricts_mha_page_regions=True,
-    # As `moriio`: every PAGE region moves whole, to a peer with the same regions.
-    # MiniMax-M3 admits NVFP4 on gfx950 alone so far (`validate_runtime_config`).
-    moves_nvfp4_pages=True,
+    # No `moves_nvfp4_pages`: its regions move whole as `moriio`'s do, but no GPU has
+    # both the fabric and MiniMax-M3's NVFP4 kernels yet, so it has not been run.
     validate_config=(
         "atom.kv_transfer.disaggregation.moriio.settings:validate_fabric_config"
     ),

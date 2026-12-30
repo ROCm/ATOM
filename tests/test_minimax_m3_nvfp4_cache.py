@@ -270,14 +270,9 @@ def test_lmcache_offload_takes_nvfp4_by_any_name(kvt):
         {"kv_connector": "multi", "connectors": [PD, STORE]},
         # what this rests on: tests/test_moriio_nvfp4_pages.py
         MORIIO,
-        FABRIC,
         {
             "kv_connector": "multi",
             "connectors": [{**MORIIO, "kv_role": "kv_producer"}, OFFLOAD],
-        },
-        {
-            "kv_connector": "multi",
-            "connectors": [{**FABRIC, "kv_role": "kv_producer"}, STORE],
         },
     ],
 )
@@ -292,12 +287,14 @@ def test_nvfp4_pages_run_under_pd_and_the_store(kvt):
         # every leaf, not any: P/D beside an offload tier that moves no NVFP4 page
         {"kv_connector": "multi", "connectors": [PD, LMCACHE_MP]},
         {"kv_connector": "multi", "connectors": [MORIIO, LMCACHE_MP]},
+        FABRIC,
     ],
 )
 def test_one_transport_that_moves_no_nvfp4_pages_refuses_nvfp4(kvt):
     with pytest.raises(
         ValueError,
-        match="only under lmcache_offload, mooncake, mooncake_store, moriio$",
+        match=r"only under lmcache_offload, mooncake, mooncake_store, moriio "
+        r"\(moriio over RDMA, not with moriio_backend fabric\)$",
     ):
         check(kv_transfer_config=kvt, **NV)
 

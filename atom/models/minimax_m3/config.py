@@ -74,6 +74,7 @@ def _fp4_kv_refusal(config) -> str | None:
             return (
                 "it runs with KV offload or --kv-transfer-config only under "
                 + ", ".join(KVConnectorFactory.nvfp4_page_connectors())
+                + " (moriio over RDMA, not with moriio_backend fabric)"
             )
         return "it does not run with KV offload or --kv-transfer-config"
     if config.sequence_parallel_size > 1:
@@ -113,10 +114,11 @@ def _mha_page_region_refusal(config) -> str | None:
         return None
     who = ", ".join(restrictors)
     if config.kv_cache_dtype != "fp8" or config.index_cache_dtype != "fp8":
+        moves_nvfp4 = KVConnectorFactory.topology_moves_nvfp4_pages(config)
+        nvfp4 = ", or both nvfp4 on gfx950" if moves_nvfp4 else ""
         return (
             f"MiniMax-M3 over {who} (--kv-transfer-config): it runs with "
-            "--kv-cache-dtype and --index-cache-dtype both fp8, or both nvfp4 on "
-            "gfx950, got "
+            f"--kv-cache-dtype and --index-cache-dtype both fp8{nvfp4}, got "
             f"--kv-cache-dtype {config.kv_cache_dtype} and "
             f"--index-cache-dtype {config.index_cache_dtype}"
         )
@@ -144,8 +146,8 @@ def validate_runtime_config(config):
       registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only KV and
-    index keys both fp8 or (on gfx950) both nvfp4, and no speculative draft, are admitted; any
-    other layout is refused at startup.
+    index keys both fp8, or over RDMA both nvfp4, and no speculative draft, are
+    admitted; any other layout is refused at startup.
     """
     why = _mha_page_region_refusal(config)
     if why is not None:

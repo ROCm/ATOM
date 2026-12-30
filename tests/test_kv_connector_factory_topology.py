@@ -243,8 +243,8 @@ def test_mha_page_region_restrictors_names_moriio_only():
 
 def test_nvfp4_pages_move_only_where_every_transport_declares_it():
     """`moves_nvfp4_pages` on the registration: LMCache offload, Mooncake P/D, the
-    Store and MoRIIO P/D over either of its backends, alone or in a `multi`; one other
-    transport beside them says no."""
+    Store and MoRIIO P/D over RDMA, alone or in a `multi`; one other transport beside
+    them, or MoRIIO's fabric backend, says no."""
     pd, store = {"kv_connector": "mooncake"}, {"kv_connector": "mooncake_store"}
     lmcache = {"kv_connector": "lmcache_offload"}
 
@@ -256,7 +256,6 @@ def test_nvfp4_pages_move_only_where_every_transport_declares_it():
     def multi(*subs):
         return {"kv_connector": "multi", "connectors": list(subs)}
 
-    # `moriio_fabric` is no name a configuration takes, so none to recommend
     assert KVConnectorFactory.nvfp4_page_connectors() == (
         "lmcache_offload",
         "mooncake",
@@ -264,7 +263,7 @@ def test_nvfp4_pages_move_only_where_every_transport_declares_it():
         "moriio",
     )
     moriio = {"kv_connector": "moriio"}
-    assert moves(moriio) and moves({**moriio, "moriio_backend": "fabric"})
+    assert moves(moriio) and not moves({**moriio, "moriio_backend": "fabric"})
     assert moves(multi(moriio, store))
     assert moves(pd) and moves(store) and moves(lmcache)
     assert moves(multi(pd, store)) and moves(multi(pd, lmcache))
