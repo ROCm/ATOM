@@ -1045,14 +1045,12 @@ def test_the_order_is_bound_once(monkeypatch):
     assert sched.prefill_order is order
 
 
-@pytest.mark.parametrize("floor_across", ["0", "1"])
 def test_admission_up_to_the_balancing_floor_leaves_the_held_tokens(
-    monkeypatch, seq_factory, floor_across
+    monkeypatch, seq_factory
 ):
     """The target is below the cost of the held tokens and the two short requests
     would fill the floor: they are not admitted past the target, the floor is
     the long prompt's."""
-    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS", floor_across)
     _, taken = _under_cost_target(
         monkeypatch, seq_factory, rows=64, others=[1.0] * 7, min_tokens=128
     )

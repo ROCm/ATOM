@@ -17,9 +17,7 @@ from conftest import MockConfig
 
 from atom.model_engine import block_manager as bm_module
 from atom.model_engine.prefill_delayer import PrefillDecision
-from atom.model_engine.scheduler import Scheduler
-from atom.model_engine.sequence import SequenceStatus
-from atom.utils import envs
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 
 
 class _Delayer:
@@ -62,11 +60,7 @@ def _sched(
     dp_size=8,
     prefix_caching=False,
     mixed=False,
-    floor_across=False,
 ):
-    monkeypatch.setenv(
-        "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS", "1" if floor_across else "0"
-    )
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT", str(weight))
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_SLACK", str(slack))
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", str(min_tokens))
@@ -254,56 +248,38 @@ def test_shrinking_never_goes_below_the_floor(monkeypatch, seq_factory):
 def test_floor_remains_available_across_ready_request_boundaries(
     monkeypatch, seq_factory, first_partial
 ):
-    sched = _sched(
-        monkeypatch, weight=360000, min_tokens=32, dp_size=2, floor_across=True
-    )
+    sched = _sched(monkeypatch, weight=360000, min_tokens=32, dp_size=2)
     peer_cost = sched._chunk_cost(0, 8)
-    delayer = _Delayer(others=[peer_cost])
+    delayer = _Delayer(others=[1e18])
     sched.set_prefill_delayer(delayer)
-    first = seq_factory(list(range(100, 124 + 8 * first_partial)))
+    first = seq_factory(list(range(100, 124 + 64 * first_partial)))
     second = seq_factory(list(range(500, 508)))
+    sched.add(first)
     if first_partial:
-        assert sched.block_manager.allocate(first, 0)
-        first.num_cached_tokens = 8
-        first.is_partial_prefill = True
-        first.status = SequenceStatus.RUNNING
-        sched._partial_prefill_count = 1
-        sched.running.append(first)
-    else:
-        sched.add(first)
+        before, seqs = sched.schedule()  # a whole step of it
+        assert list(before.num_scheduled_tokens) == [64]
+        output = ScheduledBatchOutput(
+            list(seqs), [(999,)] * len(seqs), None, None, None
+        )
+        sched.postprocess(list(sched.running), output, batch=before)
+        assert first.is_partial_prefill and first.num_cached_tokens == 64
     sched.add(second)
+    delayer.others, delayer.reported = [peer_cost], []
 
     batch, selected = sched.schedule()
 
-    first_cost = sched._chunk_cost(8 if first_partial else 0, 24)
+    first_cost = sched._chunk_cost(64 if first_partial else 0, 24)
     assert delayer.reported == [first_cost + peer_cost]
     assert first_cost > sched._tick_cost_limit
     assert int(batch.total_tokens_num) == 32
     assert list(batch.num_scheduled_tokens) == [24, 8]
     assert set(selected) == {first.id, second.id}
     assert not sched.waiting
-
-
-def test_without_the_switch_admission_ends_at_the_target(monkeypatch, seq_factory):
-    monkeypatch.delenv("ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS", raising=False)
-    assert envs.ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS is False
-    sched = _sched(monkeypatch, weight=360000, min_tokens=32, dp_size=2)
-    sched.set_prefill_delayer(_Delayer(others=[sched._chunk_cost(0, 8)]))
-    first = seq_factory(list(range(100, 124)))
-    second = seq_factory(list(range(500, 508)))
-    sched.add(first)
-    sched.add(second)
-
-    batch, selected = sched.schedule()
-
-    # The first request is past the target cost, 8 tokens short of the floor.
-    assert list(batch.num_scheduled_tokens) == [24]
-    assert set(selected) == {first.id}
-    assert list(sched.waiting) == [second]
+    # The step holds the floor now: past the target it takes no more.
+    assert sched._cost_admits(31) and not sched._cost_admits(32)
 
 
 def test_default_floor_spans_two_cached_requests(monkeypatch, seq_factory):
-    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS", "1")
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT", "360000")
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_SLACK", "0.1")
     monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", "4096")
@@ -360,19 +336,11 @@ def test_cross_request_floor_respects_other_token_bounds(
         min_tokens=min_tokens,
         max_tokens=max_tokens,
         dp_size=2,
-        floor_across=True,
     )
     sched.set_prefill_delayer(_Delayer(others=[sched._chunk_cost(0, 4)]))
     for i, length in enumerate(lengths):
         sched.add(seq_factory(list(range(100 * i, 100 * i + length))))
     assert _prefill_tokens(sched) == expected
-
-
-def test_admission_past_the_target_ends_at_a_full_floor(monkeypatch):
-    sched = _sched(monkeypatch, min_tokens=32, dp_size=2, floor_across=True)
-    sched._tick_cost_limit = sched._tick_cost = 10.0
-    assert sched._cost_admits(31)
-    assert not sched._cost_admits(32)
 
 
 def test_cheaper_rank_keeps_its_chunk_without_room_to_grow(monkeypatch, seq_factory):

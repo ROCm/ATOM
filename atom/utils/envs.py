@@ -513,13 +513,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS": lambda: _int_env(
         "ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", 4096
     ),
-    # 1: a rank keeps admitting waiting requests until its step holds MIN_TOKENS,
-    # also when it is past the target cost already. 0: the floor sizes the
-    # prefills in progress and an admitted request's chunk, and admission ends
-    # at the target.
-    "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS": lambda: _flag_env(
-        "ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS"
-    ),
     # Prefix for process titles set via set_process_title (shown in ps/top/rocm-smi)
     "ATOM_PROCESS_NAME_PREFIX": lambda: os.getenv("ATOM_PROCESS_NAME_PREFIX", "ATOM"),
     # SGLang's GLM-5.2 and DeepSeek V4 prefill CP paths still force

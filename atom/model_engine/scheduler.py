@@ -1197,7 +1197,6 @@ class Scheduler:
         self._balance_token_weight = envs.ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT
         self._balance_slack = envs.ATOM_DP_PREFILL_BALANCE_SLACK
         self._balance_min_tokens = envs.ATOM_DP_PREFILL_BALANCE_MIN_TOKENS
-        self._balance_floor_across = envs.ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS
         # This tick's prefill cost limit and what admission has spent of it;
         # see `_prefill_room`.
         self._tick_cost_limit = math.inf
@@ -2330,12 +2329,10 @@ class Scheduler:
 
     def _cost_admits(self, batched_tokens: int) -> bool:
         """Whether the step's target cost lets another waiting request in. Past
-        it, ATOM_DP_PREFILL_BALANCE_FLOOR_ACROSS fills the step to the balancing
-        floor, unless the prefill order holds tokens for prompts in progress."""
+        it, the step still fills to the balancing floor, unless the prefill order
+        holds tokens for prompts in progress."""
         return self._tick_cost < self._tick_cost_limit or (
-            self._balance_floor_across
-            and batched_tokens < self._balance_min_tokens
-            and not self.prefill_order.held
+            batched_tokens < self._balance_min_tokens and not self.prefill_order.held
         )
 
     def _decode_candidates(self):
