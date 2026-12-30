@@ -922,7 +922,7 @@ layout selects bytes.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_HIP_BLOCKING_SYNC** | bool | 0 | Model runner workers and P/D send processes ask HIP for `hipDeviceScheduleBlockingSync` on every visible device before their first GPU queue, so that a host wait on GPU work can sleep instead of spinning a core. It covers every wait in those processes: in a runner worker also the per-step device-to-host copy and `torch.cuda.synchronize()`; in a send process the send threads' waits on their gathers. Measured in a TP1 server on MI355X (gfx950, 2 runs an arm): the worker logs the flag request, the runner main thread drops from 100% to ~72% of a core at concurrency 32 and from 100% to ~95% at concurrency 1 (the rest is the runner's own loop, not GPU waits), time to first token and inter-token latency stay within run-to-run spread, and the server exits cleanly on SIGINT. A request, not a guarantee: a device that refuses it is logged and keeps spinning, and a process that already has a GPU queue keeps spinning although the call succeeds (seen on gfx942 and gfx950; importing AITER creates no queue). Such a process also hangs at exit on gfx950, 5 of 5 runs, inside HIP's runtime teardown (`__hipUnregisterFatBinary` from libtorch_hip's module destructor), not in ATOM code; these processes set the flag before their first queue only. Without the flag a wait spins for all of it on gfx942 and on an MI355X (gfx950); one gfx950 CI host measured about 40% instead. |
+| **ATOM_HIP_BLOCKING_SYNC** | bool | 0 | Model runner workers and P/D send processes ask HIP for `hipDeviceScheduleBlockingSync` on every visible device before their first GPU queue, so that a host wait on GPU work can sleep instead of spinning a core. It is meant to cover every wait in those processes: in a runner worker also the per-step device-to-host copy and `torch.cuda.synchronize()`; in a send process the send threads' waits on their gathers (expected, not shown: no P/D run with it yet). Measured in a TP1 server on MI355X (gfx950, 2 runs an arm): the worker logs the flag request, the runner main thread drops from 100% to ~72% of a core at concurrency 32 and from 100% to ~95% at concurrency 1 (the rest is the runner's own loop, not GPU waits), time to first token and inter-token latency stay within run-to-run spread, and the server exits cleanly on SIGINT. A request, not a guarantee: a device that refuses it is logged and keeps spinning, and a process that already has a GPU queue keeps spinning although the call succeeds (seen on gfx942 and gfx950; importing AITER creates no queue). Such a process also hangs at exit on gfx950, 5 of 5 runs, inside HIP's runtime teardown (`__hipUnregisterFatBinary` from libtorch_hip's module destructor), not in ATOM code; these processes set the flag before their first queue only. Without the flag a wait spins for all of it on gfx942 and on an MI355X (gfx950); one gfx950 CI host measured about 40% instead. |
 | **ATOM_HOST_WAIT_POLL_US** | int (µs) | 0 | `> 0`: background event waits (`atom/utils/host_wait.py`; today only the P/D send relay) poll `query()` with this many µs of sleep in between instead of calling `synchronize()`; `0`, negative or unset: `synchronize()`. Read when the send process starts: a non-integer fails registration. The other KV send and save threads keep `synchronize()`. |
 
 Which one: for the P/D send relay thread, use `ATOM_HOST_WAIT_POLL_US` (it
@@ -931,15 +931,19 @@ on MI355X (gfx950) that wait spins for all of it with both switches off;
 with a 500 µs poll it takes under 1% of a core (a wait with the flag set
 before the first queue: about 4%). Polling adds up to one poll interval per
 hand-off.
-`ATOM_HIP_BLOCKING_SYNC` also reaches the runner's own per-step waits and the
-send process's gather waits, at the price of an interrupt wake-up on each;
+`ATOM_HIP_BLOCKING_SYNC` also reaches the runner's own per-step waits and is
+expected to reach the send process's gather waits (not measured), at the
+price of an interrupt wake-up on each;
 with it on, the poll setting adds nothing for the relay.
 
 Both are off by default. Measured so far: wait CPU in a test process and a
 TP1 server on gfx950 (above). Not measured: a P/D run (the send process and
 the relay under real traffic), TP > 1, and gfx942 servers. Two runs an arm
 cannot rule out a cost of about 2% in time per output token at concurrency 32
-for `ATOM_HIP_BLOCKING_SYNC`.
+for `ATOM_HIP_BLOCKING_SYNC`. Either switch becomes a default only after a P/D
+run with it on (send process and relay under real traffic) shows the waiting
+threads' CPU drop with no loss in time to first token or per output token; for
+`ATOM_HIP_BLOCKING_SYNC` also a TP > 1 server run that rules out that 2%.
 
 ## P/D concurrent dispatch (late KV)
 
