@@ -28,7 +28,7 @@ ATOM's native scorers.
 Operator validation on gfx942 or gfx950 uses:
 
 ```bash
-ROCPROFILER_REGISTER_ENABLED=1 python -m pytest -q tests/gpu/model_ops/test_qsa_scorer_flydsl_gate.py
+python -m pytest -q tests/gpu/model_ops/test_qsa_scorer_flydsl_gate.py
 ```
 
 The 12 cases check six geometries through both standalone and bound public

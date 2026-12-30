@@ -134,9 +134,11 @@ The Mono split below follows the November 20, 2026 full-curve preparation
 recipe. Only c8 and c64 were measured with this setup on ATOM
 `40a4d6d57bb16600c84ac758fff00e3379f133fa` (a pre-merge #2636 branch commit,
 not on main); the other six points are prepared configurations. The commands
-below instead require a checkout containing
-[#2636](https://github.com/ROCm/ATOM/pull/2636); no point has been performance
-tested on current main here.
+below check out commit `811b02bb41774591b24d44c0bdff2f0147fc602f`
+([#2636](https://github.com/ROCm/ATOM/pull/2636)) to match the pinned
+`d17ee8dfe` AITER wheel and `flydsl==0.5.0` below; newer ATOM `main` requires
+an AITER wheel carrying [ROCm/aiter#9730](https://github.com/ROCm/aiter/pull/9730).
+No point has been performance tested on current main here.
 `--spec-decode-acceptance-length 2.32` forces synthetic acceptance for
 performance testing. Remove it for real generation or accuracy evaluation.
 
@@ -153,9 +155,10 @@ Transformers 5.16.1 for the server, and LMCache
 `0.5.6.dev139+gf22dec28.rocm7.2.4.torch2.10.git3d3aa833.cxx11abi1`.
 Use `rocm-smi --showbus --showuniqueid` to select the GPU. Set `GPU_UUID` to
 `GPU-` followed by its Unique ID without `0x`; select the render node whose
-`/sys/class/drm/renderD*/device` resolves to the same PCI bus address. Reuse an existing checkout by skipping `git clone` and
-checking the same ancestor. Record the actual checkout SHA with the results;
-use an unused output directory for each replay.
+`/sys/class/drm/renderD*/device` resolves to the same PCI bus address. Reuse an
+existing checkout by skipping `git clone` and checking out the same commit.
+Record the actual checkout SHA with the results; use an unused output directory
+for each replay.
 
 ```bash
 set -euo pipefail
@@ -167,8 +170,7 @@ export RENDER_DEVICE=/dev/dri/renderD128  # Match GPU_UUID on this host.
 export IMAGE=rocm/atom-dev@sha256:32c81e56e4680065b6ea3e0ca8363a00cd3ccb932d8990e83d799b8bbb58a4b3
 
 git clone https://github.com/ROCm/ATOM.git "$ATOM_DIR"
-git -C "$ATOM_DIR" merge-base --is-ancestor \
-  811b02bb41774591b24d44c0bdff2f0147fc602f HEAD
+git -C "$ATOM_DIR" checkout 811b02bb41774591b24d44c0bdff2f0147fc602f
 mkdir -p "$ASSET_DIR" "$RESULT_DIR"
 git -C "$ATOM_DIR" rev-parse HEAD | tee "$RESULT_DIR/atom-commit.txt"
 docker pull "$IMAGE"
