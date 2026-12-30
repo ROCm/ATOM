@@ -1102,6 +1102,7 @@ class KimiK3OffloadScheduler(KimiK3StateScheduling, DenseOffloadScheduler):
         super().bind_block_manager(block_manager)
         if block_manager.state_offload is not None:
             self._superseded = DemoteSuperseded()
+            self._state_index = block_manager.state_offload
             block_manager.state_offload.retention = self._superseded
 
     def build_connector_meta(self) -> LMCacheOffloadMetadata:
@@ -1109,5 +1110,7 @@ class KimiK3OffloadScheduler(KimiK3StateScheduling, DenseOffloadScheduler):
         # Not in `has_pending_work`: an eviction order is only needed by the
         # next store or load, and rides the same metadata as that one.
         if self._superseded is not None:
-            meta.state_demotes, meta.state_rewarms = self._superseded.take_reorders()
+            meta.state_demotes, meta.state_rewarms = self._superseded.take_reorders(
+                self._state_index
+            )
         return meta

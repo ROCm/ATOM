@@ -98,7 +98,7 @@ class TestWhatIsDemoted:
         assert _order(ix) == [11, 22, 33]  # not before the request ends
         _release(ix, "r", 22, 33)
         assert _order(ix) == [11, 22, 33] and ix.retention.superseded_demoted == 1
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
         assert ix.could_serve(11)  # demoted, not removed
 
     def test_demoted_images_go_oldest_demote_first_then_lru(self):
@@ -117,7 +117,7 @@ class TestWhatIsDemoted:
         ix.on_restore(6)
         ix.note_stored(7)
         _release(ix, "r7", 6, 7)
-        assert ix.retention.take_reorders() == ([1, 2, 5], [])
+        assert ix.retention.take_reorders(ix) == ([1, 2, 5], [])
         assert _order(ix) == [1, 2, 5, 9, 3, 6, 4, 7]
         trimmed = []
         for h in (101, 102, 103, 104):
@@ -163,7 +163,7 @@ class TestWhatIsDemoted:
         assert _order(ix)[:2] == [1, 2]
         ix.on_restore(1)
         assert _order(ix) == [2, 3, 4, 1]
-        reorders = ix.retention.take_reorders()
+        reorders = ix.retention.take_reorders(ix)
         assert reorders == ([2], [1])
         # The codec saw the four stores; it ends in the index's order.
         codec = _Codec([1, 2, 3, 4])
@@ -184,7 +184,7 @@ class TestWhatIsDemoted:
         _load(ix, "r", 22)
         ix.note_stored(33)
         _release(ix, "r", -1, 33)
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
 
     def test_the_hbm_image_wins_over_an_earlier_load(self):
         ix = _index()
@@ -199,9 +199,9 @@ class TestWhatIsDemoted:
         ix = _index()
         _turns(ix, 11, 22)
         _release(ix, "r", 22, 33)
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         ix.note_stored(33)
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
 
     def test_the_next_turn_is_released_first(self):
         # 22's request is still running when the next turn resumes from 22,
@@ -213,9 +213,9 @@ class TestWhatIsDemoted:
         ix.on_restore(22)
         ix.note_stored(33)
         _release(ix, "r33", 22, 33)
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         _release(ix, "r22", 11, 22)
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
 
     def test_two_turns_whose_stores_land_newest_first(self):
         # One step's reports are a set: 33 may be noted before 22.
@@ -226,9 +226,9 @@ class TestWhatIsDemoted:
         ix.on_restore(22)
         _release(ix, "r33", 22, 33)
         ix.note_stored(33)
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         ix.note_stored(22)
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
 
     def test_three_turns_whose_stores_land_newest_first(self):
         # 44, 33, then 22: 22 is two turns behind 44 as well, as when they
@@ -240,9 +240,9 @@ class TestWhatIsDemoted:
             _release(ix, f"r{h}", parent, h)
         ix.note_stored(44)
         ix.note_stored(33)
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         ix.note_stored(22)
-        assert ix.retention.take_reorders() == ([11, 22], [])
+        assert ix.retention.take_reorders(ix) == ([11, 22], [])
         assert _order(ix) == [11, 22, 44, 33]
 
     @pytest.mark.parametrize("landing", list(itertools.permutations((11, 22, 33, 44))))
@@ -257,7 +257,7 @@ class TestWhatIsDemoted:
             parent = h
         for h in landing:
             ix.note_stored(h)
-        demotes, rewarms = ix.retention.take_reorders()
+        demotes, rewarms = ix.retention.take_reorders(ix)
         assert sorted(demotes) == [11, 22] and rewarms == []
         assert ix.retention.superseded_demoted == 2
 
@@ -268,7 +268,7 @@ class TestWhatIsDemoted:
         ix.on_restore(22)
         ix.note_stored(33)
         _release(ix, "r", 22, 33)
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         assert ix.retention.superseded_demoted == 0
 
     def test_an_interval_checkpoint_is_left_to_the_lru(self):
@@ -283,7 +283,7 @@ class TestWhatIsDemoted:
         ix.on_restore(22)
         ix.note_stored(33)
         _release(ix, "r33", 22, 33)
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
         assert _order(ix) == [11, 5, 22, 33]
 
     def test_the_store_that_replaces_it_trims_it_at_once(self):
@@ -295,7 +295,7 @@ class TestWhatIsDemoted:
         ix.note_stored(33)
         assert ix.hashes == {9, 22, 33}
         # The codec has not been told yet: it still needs the demote.
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
 
     def test_a_purge_keeps_the_links_of_indexed_images(self):
         ix = _index(cap=20)
@@ -308,7 +308,7 @@ class TestWhatIsDemoted:
         ix.on_restore(22)
         ix.note_stored(33)
         _release(ix, "r", 22, 33)
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
 
     def test_an_index_without_the_policy_keeps_its_order(self):
         ix = StateOffloadIndex()  # the Mooncake Store's: no cap
@@ -415,7 +415,7 @@ class TestFanOut:
     def test_a_shared_or_demoted_image_is_not_scanned(self, monkeypatch):
         ix = self.shared(64)
         _turns(ix, 7, 8, 9)  # 7 demoted
-        assert ix.retention.take_reorders() == ([7], [])
+        assert ix.retention.take_reorders(ix) == ([7], [])
         scanned = []
         real = DemoteSuperseded._superseded
         monkeypatch.setattr(
@@ -438,7 +438,7 @@ class TestFanOut:
         ix.note_stored(10)
         _release(ix, "r10", 9, 10)
         assert not {1, 7, 50} & set(scanned)
-        assert ix.retention.take_reorders() == ([8], [])
+        assert ix.retention.take_reorders(ix) == ([8], [])
 
     @pytest.mark.parametrize("seed", range(20))
     def test_the_refusals_first_decide_the_same(self, seed):
@@ -485,7 +485,7 @@ class TestFanOut:
             if op < 0.6:
                 images.append(h)
                 nxt += 1
-            a, b = (ix.retention.take_reorders() for ix in ixs)
+            a, b = (ix.retention.take_reorders(ix) for ix in ixs)
             assert a == b and _order(ixs[0]) == _order(ixs[1])
         assert ixs[0].retention.superseded_demoted > 0
 
@@ -502,7 +502,7 @@ class TestUsedAgain:
     def test_before_the_demote_goes_out_a_rewarm_replaces_it(self):
         ix = self.demoted()
         ix.on_restore(11)
-        reorders = ix.retention.take_reorders()
+        reorders = ix.retention.take_reorders(ix)
         assert reorders == ([], [11])
         assert _order(ix)[-1] == 11
         # The codec never saw the demote, but must still see the use.
@@ -513,7 +513,7 @@ class TestUsedAgain:
     @pytest.mark.parametrize("use", ["restore", "load"])
     def test_after_it_went_out_sends_one_rewarm(self, use):
         ix = self.demoted()
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
         ix.want_touch(11)
         assert ix.take_touches() == [11]  # just touched: no throttle here
         if use == "restore":
@@ -521,8 +521,8 @@ class TestUsedAgain:
             ix.on_restore(11)
         else:
             assert ix.request_load("r", 11)  # the rewarm rides with the load
-        assert ix.retention.take_reorders() == ([], [11])
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [11])
+        assert ix.retention.take_reorders(ix) == ([], [])
         assert ix.retention.superseded_rewarmed == 1
         assert _order(ix)[-1] == 11
 
@@ -544,21 +544,55 @@ class TestUsedAgain:
         _release(ix, "r33", 22, 33)
         if verdict_first:
             ix.apply_touch_verdict(11, True)
-            codec.apply(ix.retention.take_reorders())
+            codec.apply(ix.retention.take_reorders(ix))
         else:
-            codec.apply(ix.retention.take_reorders())
+            codec.apply(ix.retention.take_reorders(ix))
             ix.apply_touch_verdict(11, True)
-            codec.apply(ix.retention.take_reorders())
+            codec.apply(ix.retention.take_reorders(ix))
         assert _codec_order(codec) == _order(ix) == [9, 22, 33, 11]
         assert not ix.retention._demoted
+
+    def test_a_store_reported_before_the_rewarm_goes_out_sits_before_it(self):
+        # 11 demoted and sent; a failed touch forgets 33, which rewarms 11;
+        # 44's store lands (the codec put it first) before the metadata.
+        ix = self.demoted()
+        codec = _Codec([9, 11, 22, 33])
+        codec.apply(ix.retention.take_reorders(ix))
+        ix.forget(33)
+        codec._eviction.discard(33)
+        codec._eviction.add(44)
+        ix.note_stored(44)
+        codec.apply(ix.retention.take_reorders(ix))
+        assert _codec_order(codec) == _order(ix) == [9, 22, 44, 11]
+
+    def test_mixed_touch_verdicts_keep_the_rewarm_order(self):
+        # 11 and 44 demoted and sent. 11's touch goes out (the codec moves it);
+        # the verdicts: 33 and 46 gone, which rewarms 11 then 44, and 11 found.
+        ix = _index(verified_for_s=1.0)
+        _turns(ix, 11, 22, 33)
+        _turns(ix, 44, 45, 46)
+        codec = _Codec([11, 22, 33, 44, 45, 46])
+        assert ix.retention.take_reorders(ix) == ([11, 44], [])
+        codec.apply(([11, 44], []))
+        ix.want_touch(11)
+        assert ix.take_touches() == [11]
+        codec._eviction.use(11)
+        for gone in (33, 46):
+            ix.forget(gone)
+            codec._eviction.discard(gone)
+        ix.apply_touch_verdict(11, True)
+        reorders = ix.retention.take_reorders(ix)
+        assert reorders == ([], [11, 44])
+        codec.apply(reorders)
+        assert _codec_order(codec) == _order(ix) == [22, 45, 11, 44]
 
     def test_rewarms_go_out_in_the_order_of_the_uses(self):
         ix = _index()
         _turns(ix, 1, 2, 3, 4)
-        ix.retention.take_reorders()
+        ix.retention.take_reorders(ix)
         ix.on_restore(2)
         ix.on_restore(1)
-        reorders = ix.retention.take_reorders()
+        reorders = ix.retention.take_reorders(ix)
         assert reorders == ([], [2, 1])
         codec = _Codec([1, 2, 3, 4])
         codec.apply(([1, 2], []))
@@ -568,48 +602,48 @@ class TestUsedAgain:
     def test_a_second_demote_does_not_hide_the_first(self):
         # A request's several images all demote the same one.
         ix = self.demoted()
-        ix.retention.take_reorders()
+        ix.retention.take_reorders(ix)
         ix.note_stored(34)
         _release(ix, "r34", 22, 34)  # 22 -> 34 supersedes 11 again
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         ix.on_restore(11)
-        assert ix.retention.take_reorders() == ([], [11])
+        assert ix.retention.take_reorders(ix) == ([], [11])
 
     def test_a_re_store_sends_no_rewarm(self):
         # The codec's `put` warmed its copy when the store landed; a rewarm
         # applied next step would move it past 44, stored after it.
         ix = self.demoted()
         codec = _Codec([9, 11, 22, 33])
-        codec.apply(ix.retention.take_reorders())
+        codec.apply(ix.retention.take_reorders(ix))
         codec._eviction.use(11)  # `put` of a held key (`_touch_key`)
         codec._eviction.add(44)  # `put` of a new one
         ix.note_stored(11)
         ix.note_stored(44)
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         codec.apply(([], []))
         assert _codec_order(codec) == _order(ix) == [9, 22, 33, 11, 44]
         assert ix.retention.superseded_rewarmed == 0
 
     def test_a_demote_after_an_unsent_rewarm_replaces_it(self):
         ix = self.demoted()
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
         ix.forget(33)  # a failed load: 11 is the fallback, a rewarm queued
         ix.note_stored(34)
         _release(ix, "r34", 22, 34)  # 22 -> 34 supersedes 11 again
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
 
     def test_a_re_link_re_checks_the_parent_it_leaves(self):
         # 11 -> 22 -> 33 demotes 11. A request resumed from 9 reaches 22
         # already stored: 22 moves to 9, which it supersedes; 11 has no child
         # left. A failed load of 22 then leaves nothing demoted.
         ix = self.demoted()
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
         _release(ix, "r9", 9, 22)
         assert ix.retention._demoted == {9}
-        assert ix.retention.take_reorders() == ([9], [11])
+        assert ix.retention.take_reorders(ix) == ([9], [11])
         ix.forget(22)
         assert not ix.retention._demoted
-        assert ix.retention.take_reorders() == ([], [9])
+        assert ix.retention.take_reorders(ix) == ([], [9])
 
     def test_a_re_demote_goes_behind_the_demotes_sent_since(self):
         # Demotes 11, 40, 44 went out. A failed load forgets 33, which
@@ -620,7 +654,7 @@ class TestUsedAgain:
         _turns(ix, 40, 41, 42)
         _turns(ix, 44, 45, 46)
         codec = _Codec([11, 22, 33, 40, 41, 42, 44, 45, 46])
-        assert ix.retention.take_reorders() == ([11, 40, 44], [])
+        assert ix.retention.take_reorders(ix) == ([11, 40, 44], [])
         codec.apply(([11, 40, 44], []))
         assert _codec_order(codec) == _order(ix)
         ix.forget(33)
@@ -628,7 +662,7 @@ class TestUsedAgain:
         ix.note_stored(35)
         codec._eviction.add(35)
         _release(ix, "r35", 22, 35)
-        reorders = ix.retention.take_reorders()
+        reorders = ix.retention.take_reorders(ix)
         assert reorders == ([11], [])
         codec.apply(reorders)
         assert _order(ix)[:3] == [40, 44, 11]
@@ -636,41 +670,41 @@ class TestUsedAgain:
 
     def test_a_re_stored_image_is_demoted_again_by_a_later_turn(self):
         ix = self.demoted()
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
         ix.note_stored(11)  # warm again
         assert _order(ix)[-1] == 11
         ix.note_stored(34)
         _release(ix, "r34", 22, 34)  # 22 -> 34 moves past 11 again
-        assert ix.retention.take_reorders() == ([11], [])
+        assert ix.retention.take_reorders(ix) == ([11], [])
         assert _order(ix)[0] == 11
 
     def test_a_use_then_a_re_store_before_the_metadata_sends_no_rewarm(self):
         ix = self.demoted()
         codec = _Codec([9, 11, 22, 33])
-        codec.apply(ix.retention.take_reorders())
+        codec.apply(ix.retention.take_reorders(ix))
         ix.on_restore(11)  # a rewarm queued
         codec._eviction.use(11)  # `put` of a held key
         codec._eviction.add(44)
         ix.note_stored(11)  # its re-store lands first: the put warmed it
         ix.note_stored(44)
-        reorders = ix.retention.take_reorders()
+        reorders = ix.retention.take_reorders(ix)
         assert reorders == ([], [])
         codec.apply(reorders)
         assert _codec_order(codec) == _order(ix) == [9, 22, 33, 11, 44]
 
     def test_a_used_image_forgotten_sends_no_rewarm(self):
         ix = self.demoted()
-        ix.retention.take_reorders()
+        ix.retention.take_reorders(ix)
         ix.on_restore(11)  # a rewarm queued
         ix.forget(11)  # then its load failed
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         assert ix.retention.superseded_rewarmed == 0
 
     @pytest.mark.parametrize("rewarm", [False, True])
     def test_a_trimmed_image_starts_afresh(self, rewarm):
         ix = _index(cap=3)
         _turns(ix, 11, 22, 33)
-        ix.retention.take_reorders()
+        ix.retention.take_reorders(ix)
         if rewarm:
             ix.on_restore(11)  # its rewarm is not sent when the cap takes it
         for h in (44, 55, 66):
@@ -678,7 +712,7 @@ class TestUsedAgain:
         assert ix.hashes == {44, 55, 66}
         assert not ix.retention._parent and not ix.retention._children
         ix.note_stored(11)
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
 
     @pytest.mark.parametrize("gone", [44, 33])
     def test_a_re_store_after_a_trim_is_judged_afresh(self, gone):
@@ -691,22 +725,22 @@ class TestUsedAgain:
         assert 11 in ix.hashes
         if gone == 44:
             # Two turns behind 33 still: one demote, sent after the store.
-            assert ix.retention.take_reorders() == ([11], [])
+            assert ix.retention.take_reorders(ix) == ([11], [])
             assert _order(ix)[0] == 11
         else:
             # 33 is gone: 11 is the fallback again, and its old demote is
             # not sent.
-            assert ix.retention.take_reorders() == ([], [])
+            assert ix.retention.take_reorders(ix) == ([], [])
             assert _order(ix)[-1] == 11
 
     def test_a_re_store_is_not_demoted_again_by_its_own_release(self):
         ix = self.demoted()
-        ix.retention.take_reorders()
+        ix.retention.take_reorders(ix)
         ix.on_restore(9)
         ix.note_stored(11)  # a request resumed from 9 stores 11 again
         _release(ix, "again", 9, 11)
         # 9 is now two turns behind 22; 11, just used, stays warm.
-        assert ix.retention.take_reorders() == ([9], [])
+        assert ix.retention.take_reorders(ix) == ([9], [])
         assert _order(ix) == [9, 22, 33, 11]
 
     @pytest.mark.parametrize("gone", [22, 33])
@@ -715,10 +749,10 @@ class TestUsedAgain:
         ix = _index()
         _turns(ix, 11, 22, 33)
         codec = _Codec([11, 22, 33])
-        codec.apply(ix.retention.take_reorders())
+        codec.apply(ix.retention.take_reorders(ix))
         ix.forget(gone)
         codec._eviction.discard(gone)
-        reorders = ix.retention.take_reorders()
+        reorders = ix.retention.take_reorders(ix)
         assert reorders == ([], [11])
         codec.apply(reorders)
         assert _codec_order(codec) == _order(ix) and _order(ix)[-1] == 11
@@ -729,9 +763,9 @@ class TestUsedAgain:
         _turns(ix, 11, 22, 33)
         ix.note_stored(34)
         _release(ix, "r34", 22, 34)
-        ix.retention.take_reorders()
+        ix.retention.take_reorders(ix)
         ix.forget(33)
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         assert _order(ix)[0] == 11
 
     def test_a_demoted_image_forgotten_rewarms_nothing(self):
@@ -739,9 +773,9 @@ class TestUsedAgain:
         # nothing of 11, three turns behind 44.
         ix = _index()
         _turns(ix, 11, 22, 33, 44)
-        assert ix.retention.take_reorders() == ([11, 22], [])
+        assert ix.retention.take_reorders(ix) == ([11, 22], [])
         ix.forget(22)
-        assert ix.retention.take_reorders() == ([], [])
+        assert ix.retention.take_reorders(ix) == ([], [])
         assert _order(ix)[0] == 11
 
     def test_a_re_stored_image_has_one_parent(self):
@@ -850,7 +884,7 @@ def test_the_policys_reorders_reach_the_codec_before_the_steps_loads(monkeypatch
     # 12 was demoted and sent, then restored again; 11 is demoted now.
     ix = _index()
     _turns(ix, 12, 13, 14)
-    assert ix.retention.take_reorders() == ([12], [])
+    assert ix.retention.take_reorders(ix) == ([12], [])
     ix.on_restore(12)
     _turns(ix, 11, 15, 16)
 
@@ -864,6 +898,7 @@ def test_the_policys_reorders_reach_the_codec_before_the_steps_loads(monkeypatch
     k3._pending_state_stores = []
     k3._pending_state_touches = []
     k3._superseded = ix.retention
+    k3._state_index = ix
     k3._refresh_save_stall = lambda: None
     meta = k3.build_connector_meta()
     assert (meta.state_demotes, meta.state_rewarms) == ([11], [12])

@@ -121,13 +121,20 @@ class DemoteSuperseded(StateRetention):
         }
 
     # -- the workers' half -------------------------------------------------
-    def take_reorders(self) -> tuple[list[int], list[int]]:
+    def take_reorders(self, index) -> tuple[list[int], list[int]]:
         """`(demotes, rewarms)` for the next metadata, to apply before that
         step's loads and stores. Never throttled: a dropped rewarm leaves an
-        image in use at the evict end."""
+        image in use at the evict end.
+
+        The codecs apply the rewarms only now, after every store put since
+        they were decided, so `index` moves them to its warm end again here,
+        in the same order: stores reported meanwhile, and touches, then sit
+        before them in both."""
         demotes, rewarms = list(self._demote_wanted), list(self._rewarm_wanted)
         self._demote_wanted.clear()
         self._rewarm_wanted.clear()
+        for h in rewarms:
+            index.move_to_warm_end(h)
         self.superseded_rewarmed += len(rewarms)
         return demotes, rewarms
 
