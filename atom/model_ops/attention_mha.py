@@ -1545,8 +1545,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             kv_size = self.num_kv_heads * self.head_dim
             # The unread index columns trail, except after a Ulysses exchange
             # (`qkv_fields`).
-            q_raw, k_raw, v_raw = qkv[..., : q_size + 2 * kv_size].split(
-                [q_size, kv_size, kv_size], dim=-1
+            q_raw, k_raw, v_raw = torch.split(
+                qkv[..., : q_size + 2 * kv_size], [q_size, kv_size, kv_size], dim=-1
             )
             q_out, k_out = triton_fused_norm_rope_cache(
                 q_raw,

@@ -165,6 +165,56 @@ def test_flydsl_qkvg_gemm_requires_active_strict_scope(stack, monkeypatch):
     assert called == []
 
 
+@pytest.mark.parametrize("projection", ["bf16", "mixed", "fp8_rows"])
+def test_forward_heads_traces_functional_split(stack, monkeypatch, projection):
+    """A method split has the same values but loses the cacheable graph target."""
+    spark = stack["muse_spark"]
+    fixed = stack["muse_fixed_fp8"]
+    projected = torch.arange(36, dtype=torch.bfloat16).view(3, 12)
+
+    def attention(q, k, v, positions, *, qkv, q_scale):
+        return q, k, v, q_scale
+
+    attention.impl = SimpleNamespace(fused_prologue=True)
+    layer = SimpleNamespace(
+        q_size=4,
+        kv_size=2,
+        k1=True,
+        use_fused_rope_cache=False,
+        attn=attention,
+        qkvg_weight=torch.eye(12, dtype=torch.bfloat16),
+        qkvg_fp8=None if projection == "bf16" else projected,
+        qkvg_channels=None,
+        qkvg_fp8_shuffled=None,
+    )
+    monkeypatch.setattr(spark, "tgemm", SimpleNamespace(mm=lambda x, w, otype: x))
+    monkeypatch.setattr(stack["muse_qkvg"], "muse_qkvg_project", lambda x, *args: x)
+    monkeypatch.setattr(fixed, "qkvg_rows_gemm", lambda x, w, scales: w)
+    inputs = projected
+    if projection == "fp8_rows":
+        inputs = fixed.Fp8Rows(torch.zeros(3, 16, dtype=torch.uint8), 3, 12)
+
+    def forward(x):
+        return spark.MuseSparkAttention.forward_heads(layer, None, x)
+
+    splits = []
+
+    def capture(graph, example_inputs):
+        for node in graph.graph.nodes:
+            if node.op == "call_function" and node.target is torch.split:
+                splits.append(
+                    (list(node.args[1]), node.kwargs.get("dim", node.args[-1]))
+                )
+        return graph.forward
+
+    with torch.device("cpu"):
+        actual = torch.compile(forward, backend=capture, fullgraph=True)(inputs)
+    assert splits == [([8, 4], -1), ([4, 2, 2], -1)]
+    for view, start, end in zip(actual, (0, 4, 6, 8), (4, 6, 8, 12)):
+        torch.testing.assert_close(view, projected[:, start:end])
+        assert view.data_ptr() == projected[:, start:end].data_ptr()
+
+
 def _muse_attention_for_load(spark):
     impl = object.__new__(spark.MuseSparkAttention)
     impl.qkv_proj = SimpleNamespace(weight=torch.zeros((8, 8), dtype=torch.bfloat16))
