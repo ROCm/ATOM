@@ -107,6 +107,7 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
 from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
 )
+from atom.model_engine import scheduler as engine_scheduler_mod
 from atom.model_engine.arg_utils import (
     compose_kv_offload_config,
     kv_offload_connector_config,
@@ -361,6 +362,7 @@ class FakeStore:
 SERIAL_SAVE_ONLY = {
     "test_put_failure_is_quiescent_and_reports_every_chunk",
     "test_gpu_copy_failure_claims_nothing",
+    "test_an_abandoned_request_gives_back_a_failed_saves_source",
     "test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread",
     # The sender overlaps puts its own way: no window is packed ahead.
     "test_a_save_that_packs_ahead_waits_for_its_first_slots",
@@ -4692,12 +4694,11 @@ class _CannotNarrow:
         return None
 
 
-def test_a_request_whose_save_keeps_failing_gives_back_its_state_slot(
-    cluster, make_worker, scheduler_clock, monkeypatch
-):
+def _finished_and_deferred_whole(cluster, make_worker):
+    """An engine whose one request ended with its save still to store, behind
+    `_CannotNarrow`: ``(engine, seq, store scheduler, worker, its GPU copies)``."""
     from atom.model_engine.kv_block import STATE_SLOT_CLASS
 
-    monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "3")
     engine = Scheduler(
         MockConfig(
             max_num_seqs=2,
@@ -4724,19 +4725,26 @@ def test_a_request_whose_save_keeps_failing_gives_back_its_state_slot(
 
     config = _config()
     store = MooncakeStoreOffloadScheduler(config)
-    worker, _ = make_worker(
+    worker, gpu = make_worker(
         config=config, namespace=keys.store_namespace(config, CHUNK)
     )
     store.update_state_after_alloc(seq)
     seq.num_cached_tokens = 16
     engine.kv_connector = _CannotNarrow(store)
-    cluster.put_code = store_client.NO_AVAILABLE_HANDLE
 
-    # The request finishes with its save still to store: deferred whole.
     seq.status = SequenceStatus.ABORTED
     assert engine.postprocess([], no_tokens) == [seq]
     assert seq.id in engine.deferred_free_blocks
     assert seq.state_slot >= 0
+    return engine, seq, store, worker, gpu
+
+
+def test_a_request_whose_save_keeps_failing_gives_back_its_state_slot(
+    cluster, make_worker, scheduler_clock, monkeypatch
+):
+    monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "3")
+    engine, seq, store, worker, _ = _finished_and_deferred_whole(cluster, make_worker)
+    cluster.put_code = store_client.NO_AVAILABLE_HANDLE
 
     sent = 0
     for _ in range(8):
@@ -4750,6 +4758,29 @@ def test_a_request_whose_save_keeps_failing_gives_back_its_state_slot(
     assert seq.id not in engine.deferred_free_blocks
     assert seq.state_slot == -1 and not seq.block_table
     assert not store.has_pending_work()
+
+
+def test_an_abandoned_request_gives_back_a_failed_saves_source(
+    cluster, make_worker, scheduler_clock, monkeypatch
+):
+    # A GPU copy that raises fails the save without calling its source idle:
+    # no retry, and no report to come. The abandon timeout is what ends it.
+    for module in (engine_scheduler_mod, offload_common_mod):
+        monkeypatch.setattr(module, "time", _ClockedTime(lambda: scheduler_clock.now))
+    engine, seq, store, worker, gpu = _finished_and_deferred_whole(cluster, make_worker)
+    [request] = store.build_connector_meta().requests
+    gpu.fail_from = True
+    worker._guard("save", worker._do_save_req, request)
+    engine._update_from_kv_xfer_finished(worker.get_finished())
+    assert seq.id in engine.deferred_free_blocks
+    assert store.build_connector_meta().requests == []
+
+    scheduler_clock.now += store.save_abandon_timeout_s()
+    engine._reconcile_stalled_deferred_saves()
+    assert seq.id not in engine.deferred_free_blocks
+    assert seq.state_slot == -1 and not seq.block_table
+    assert not store.has_pending_work()
+    assert not store._save_retry_blocked and not store._save_previous_owner
 
 
 @pytest.mark.parametrize("stored_last", [True, False])

@@ -1866,20 +1866,24 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         )
 
     def abandon_save(self, req_id) -> None:
-        """Drop a save reclaimed after the backend failed to report it: every
-        save of the request in flight, which the engine reclaims together."""
+        """Drop a request's saves reclaimed after the backend failed to report
+        them: every one in flight, and every failed one whose source no report
+        called idle, which still holds its blocks (`should_defer_free`)."""
         sid = str(req_id.req_id if isinstance(req_id, SaveOperationId) else req_id)
         self._save_tracker.pop(sid, None)
         self._ensure_save_retry_state()
         self._failed_save_retries.pop(sid, None)
         self._save_progress.pop(sid, None)
-        lease_key = None
-        for operation in self._saves_in_flight(sid):
+        lease_keys = set()
+        for operation in {
+            *self._saves_in_flight(sid),
+            *(op for op in self._save_operation_owner if str(op.req_id) == sid),
+        }:
             self._retire_save_in_flight(sid, operation)
             self._cancel_save_statistics(operation)
             owner = self._save_operation_owner.pop(operation, None)
             if owner is not None:
-                lease_key = id(owner)
+                lease_keys.add(id(owner))
             if isinstance(operation, SaveOperationId):
                 self._save_operation_blocks.pop(operation, None)
                 self._save_operation_safe.pop(operation, None)
@@ -1889,12 +1893,13 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 self._save_quiescent.discard(operation)
                 if self._save_retry_blocked.get(sid) == operation:
                     self._save_retry_blocked.pop(sid, None)
-        self._save_lease_at.pop(lease_key, None)
-        blocks = self._save_lease_blocks.pop(lease_key, None)
-        self._save_lease_owner.pop(lease_key, None)
-        if blocks:
-            self._pending_source_safe_releases.append(frozenset(blocks))
-            self.total_abnormal_lease_reclaims += len(blocks)
+        for lease_key in lease_keys:
+            self._save_lease_at.pop(lease_key, None)
+            self._save_lease_owner.pop(lease_key, None)
+            blocks = self._save_lease_blocks.pop(lease_key, None)
+            if blocks:
+                self._pending_source_safe_releases.append(frozenset(blocks))
+                self.total_abnormal_lease_reclaims += len(blocks)
 
     def load_failed(self, req_id) -> bool:
         sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
