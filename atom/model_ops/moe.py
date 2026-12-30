@@ -658,6 +658,10 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     # Whether `place_experts` maps routes to EPLB's placement and records
     # their load; EPLB refuses to place the layers of a method that does not.
     places_experts: bool = False
+    # Whether the method's kernel reads the order of a GPU's slots
+    # (`EPLBConfig.slot_order`); EPLB refuses that key on the layers of a
+    # method that does not.
+    reads_slot_order: bool = False
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__()
@@ -2912,6 +2916,10 @@ def _log_draft_keeps_checkpoint_quant(checkpoint: str, override: str) -> None:
 
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
+
+    # MegaMoEV2's large-input kernel sends a destination's rows by their lowest
+    # local expert and claims GEMM1's m-tiles in slot order.
+    reads_slot_order = True
 
     @staticmethod
     def mega_quant(moe: FusedMoEConfig | None = None) -> str:

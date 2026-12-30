@@ -71,6 +71,11 @@ _ERROR_NAMES = {
 # wait_for_completion; timed on the wall clock).
 BATCH_WAIT_S = 60.0
 
+# Seconds the read lease lasts that a get, or an `exists` that found the key,
+# grants on the master: `--default_kv_lease_ttl=10000`, as the offload README and
+# the ATOMesh launcher start it. The client has no call that reads it.
+READ_LEASE_S = 10.0
+
 # Most keys one `batch_is_exist` call carries.
 _LOOKUP_BATCH_KEYS = 8192
 # Why a batch must not name a key twice.
