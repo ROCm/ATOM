@@ -109,11 +109,50 @@ class ForkGPU(unittest.TestCase):
 
 class Workflow(unittest.TestCase):
     def setUp(self):
-        workflow = Path(".github/workflows/fork-gpu-unit.yaml")
-        self.job = yaml.safe_load(workflow.read_text())["jobs"]["test"]
+        workflow = Path(".github/workflows/atom-gpu-unit-test.yaml")
+        self.jobs = yaml.safe_load(workflow.read_text())["jobs"]
+        self.job = self.jobs["gpu-unit-tests"]
+
+    def test_fork_cannot_use_direct_pr_path(self):
+        self.assertIn(
+            "github.event.pull_request.head.repo.id == github.event.repository.id",
+            self.job["if"],
+        )
+        self.assertIn("needs.fork-policy.outputs.merge != ''", self.job["if"])
+        self.assertNotIn("== 'pull_request'", self.jobs["fork-policy"]["if"])
+
+    def test_credentials_and_host_cleanup_excluded(self):
+        steps = {s.get("name"): s for s in self.job["steps"]}
+        for name in (
+            "Docker Login",
+            "Kill all Docker containers and clean up workspace",
+        ):
+            self.assertEqual(steps[name]["if"], "env.FORK_MERGE == ''")
+        self.assertIn("env.FORK_MERGE == ''", steps["Upload JUnit reports"]["if"])
+
+    def test_isolated_launch(self):
+        action = yaml.safe_load(
+            Path(".github/actions/setup-gpu-container/action.yml").read_text()
+        )
+        script = action["runs"]["steps"][0]["run"]
+        isolated = script.split('if [ "$ISOLATED" = "true" ]; then', 1)[1].split(
+            "exit 0", 1
+        )[0]
+        self.assertIn("docker run", isolated)
+        for flag in (
+            "-v ",
+            "--ipc=host",
+            "--env-file",
+            "--cap-add",
+            "--network=host",
+            "HF_TOKEN",
+        ):
+            self.assertNotIn(flag, isolated)
 
     def test_wheel_paths_match(self):
-        script = self.job["steps"][0]["run"]
+        script = next(
+            step["run"] for step in self.job["steps"] if "mktemp" in step.get("run", "")
+        )
         for key in ("AITER_WHEEL_OUTPUT_DIR", "AITER_WHL_DIR"):
             self.assertIn(f'{key}=$scratch" >> "$GITHUB_ENV"', script)
 
@@ -132,4 +171,9 @@ class Workflow(unittest.TestCase):
         self.assertLess(verify, install)
         self.assertNotIn("GH_TOKEN", steps[install].get("env", {}))
         self.assertNotIn("statuses", self.job["permissions"])
-        self.assertIn("/etc/podinfo/gha-render-devices", steps[setup]["run"])
+        action = next(
+            step
+            for step in steps
+            if step.get("uses") == "./.github/actions/setup-gpu-container"
+        )
+        self.assertIn("FORK_MERGE", action["with"]["isolated"])

@@ -8,6 +8,10 @@ description: >-
   The caller handles checkout, GPU preflight, and container teardown.
 
 inputs:
+  isolated:
+    description: "Start without host mounts, host IPC, extra capabilities or injected credentials."
+    required: false
+    default: "false"
   container-name:
     description: Name for the started container.
     required: true
@@ -64,6 +68,7 @@ runs:
     - name: Start CI container
       shell: bash
       env:
+        ISOLATED: ${{ inputs.isolated }}
         GITHUB_WORKSPACE: ${{ github.workspace }}
         MODEL_ENV_VARS: ${{ inputs.env-vars }}
         HF_TOKEN: ${{ inputs.hf-token }}
@@ -163,6 +168,14 @@ runs:
         GROUP_ADD_FLAGS="--group-add video"
         if getent group render >/dev/null 2>&1; then
           GROUP_ADD_FLAGS="${GROUP_ADD_FLAGS} --group-add $(getent group render | cut -d: -f3)"
+        fi
+
+        if [ "$ISOLATED" = "true" ]; then
+          test -n "$DEVICE_FLAG"
+          docker run -d $PULL_FLAG --device=/dev/kfd $DEVICE_FLAG $GROUP_ADD_FLAGS \
+            --security-opt=no-new-privileges --shm-size=64g -w /workspace \
+            --name "$CONTAINER_NAME" "$IMAGE_TAG" sleep infinity
+          exit 0
         fi
 
         docker run -dt $PULL_FLAG $NETWORK_FLAG --device=/dev/kfd $DEVICE_FLAG \

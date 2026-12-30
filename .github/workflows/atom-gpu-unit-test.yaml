@@ -29,19 +29,27 @@ on:
       - .github/scripts/gpu_host_health_check.sh
       - .github/scripts/download_aiter_wheel.sh
       - .github/scripts/install_aiter_wheel.sh
+      - .github/scripts/fork_gpu.py
       - .github/actions/docker-auth/**
       - .github/actions/setup-gpu-container/**
       - .github/workflows/atom-gpu-unit-test.yaml
+  # Only these base-controlled events can authorize a fork merge.
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+  workflow_run:
+    workflows: ["CI Review Relay"]
+    types: [completed]
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'workflow_run' || github.event_name == 'pull_request_target') && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   ATOM_BASE_IMAGE: rocm/atom-dev:latest
   ATOM_PYTHON_TAG: "cp312"
-  CONTAINER_NAME: atom_gpu_unit_test
+  CONTAINER_NAME: atom_gpu_unit_test_${{ github.run_id }}_${{ github.run_attempt }}
   GPU_RUNNER: linux-atom-do-mi350x-8
 
 jobs:
@@ -66,15 +74,61 @@ jobs:
             exit 1
           fi
 
+  fork-policy:
+    if: github.event_name == 'workflow_run' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.fork)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    outputs:
+      merge: ${{ steps.check.outputs.merge }}
+      head: ${{ steps.check.outputs.head }}
+      number: ${{ steps.check.outputs.number }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - run: python3 -m pip install PyYAML==6.0.5
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/fork_gpu.py
+      - if: steps.check.outputs.head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.check.outputs.head }}
+          DECISION: ${{ steps.check.outputs.state }}
+        run: |
+          state=pending
+          case "$DECISION" in
+            wait) message="Waiting for a maintainer to approve this commit" ;;
+            run) message="Approved; GPU tests requested" ;;
+            skip) message="No GPU test paths changed"; state=success ;;
+            *) exit 1 ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context="Fork GPU unit tests" -f state="$state" -f description="$message" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
   gpu-unit-tests:
     name: GPU unit tests
-    needs: [authorize]
-    # A self-hosted GPU runner does not run a fork's code with this
-    # repository's secrets.
-    if: ${{ !github.event.pull_request.head.repo.fork }}
+    needs: [authorize, fork-policy]
+    # Never execute a fork from the pull_request workflow. Only a trusted
+    # policy job can supply an approved merge for the isolated path.
+    if: >-
+      !cancelled() && needs.authorize.result == 'success' &&
+      ((needs.fork-policy.result == 'success' && needs.fork-policy.outputs.merge != '') ||
+       (needs.fork-policy.result == 'skipped' &&
+        (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+         (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id))))
+    env:
+      FORK_MERGE: ${{ needs.fork-policy.outputs.merge }}
     runs-on: linux-atom-do-mi350x-8
     timeout-minutes: 120
     permissions:
+      pull-requests: read
       contents: read
     steps:
       # Fail fast on a host whose GPUs cannot run the job, before any cleanup:
@@ -83,6 +137,8 @@ jobs:
       - name: Checkout the GPU host health check
         uses: actions/checkout@v6
         with:
+          ref: ${{ env.FORK_MERGE && github.workflow_sha || github.sha }}
+          persist-credentials: false
           path: .gpu-host-health
           sparse-checkout: .github/scripts/gpu_host_health_check.sh
           sparse-checkout-cone-mode: false
@@ -92,6 +148,7 @@ jobs:
         run: bash .gpu-host-health/.github/scripts/gpu_host_health_check.sh
 
       - name: Kill all Docker containers and clean up workspace
+        if: env.FORK_MERGE == ''
         run: |
           containers=$(docker ps -q)
           if [ -n "$containers" ]; then
@@ -101,18 +158,27 @@ jobs:
 
       - name: Checkout ATOM repo
         uses: actions/checkout@v6
+        with:
+          ref: ${{ env.FORK_MERGE && github.workflow_sha || github.sha }}
+          persist-credentials: false
 
       - name: Docker Login
+        if: env.FORK_MERGE == ''
         uses: ./.github/actions/docker-auth
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      - name: Allocate a clean job directory
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/atom-gpu.XXXXXXXX")
+          echo "AITER_WHEEL_OUTPUT_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "AITER_WHL_DIR=$scratch" >> "$GITHUB_ENV"
+
       - name: Download aiter wheel
         timeout-minutes: 30
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AITER_WHEEL_OUTPUT_DIR: /tmp/aiter-whl
         run: bash .github/scripts/download_aiter_wheel.sh
 
       - name: Start CI container
@@ -121,9 +187,17 @@ jobs:
           container-name: ${{ env.CONTAINER_NAME }}
           base-image: ${{ env.ATOM_BASE_IMAGE }}
           runner: ${{ env.GPU_RUNNER }}
+          isolated: ${{ env.FORK_MERGE != '' }}
 
       - name: Install aiter from wheel
         run: bash .github/scripts/install_aiter_wheel.sh
+
+      - name: Stage trusted sources without mounting the host
+        if: env.FORK_MERGE != ''
+        run: |
+          set -euo pipefail
+          git archive HEAD | docker cp - "$CONTAINER_NAME:/workspace"
+          docker cp .github/scripts "$CONTAINER_NAME:/trusted-scripts"
 
       - name: Install ATOM and the test dependencies
         run: |
@@ -145,20 +219,63 @@ jobs:
           docker exec "$CONTAINER_NAME" bash -lc \
             "pip list 2>/dev/null | grep -iE '^(torch|triton|pytorch-triton-rocm|amd-aiter|flydsl) '"
 
+      - name: Remove trusted install and disconnect the fork container
+        if: env.FORK_MERGE != ''
+        run: |
+          docker exec "$CONTAINER_NAME" bash -ec '
+            pip install "setuptools>=61" wheel "setuptools_scm[toml]>=6.2"
+            pip uninstall -y atom
+            find /workspace -mindepth 1 -delete
+          '
+          docker network disconnect bridge "$CONTAINER_NAME"
+          test "$(docker inspect -f '{{len .NetworkSettings.Networks}}' "$CONTAINER_NAME")" = 0
+      - uses: actions/checkout@v6
+        if: env.FORK_MERGE != ''
+        with:
+          ref: ${{ needs.fork-policy.outputs.merge }}
+          path: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          persist-credentials: false
+      - name: Recheck approval after queueing and dependency setup
+        if: env.FORK_MERGE != ''
+        env:
+          RECHECK_PR: ${{ needs.fork-policy.outputs.number }}
+          HEAD_SHA: ${{ needs.fork-policy.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/fork_gpu.py
+      - name: Install the approved candidate offline
+        if: env.FORK_MERGE != ''
+        run: |
+          set -euo pipefail
+          git -C "candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" archive HEAD | docker cp - "$CONTAINER_NAME:/workspace"
+          marker=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          docker exec "$CONTAINER_NAME" bash -ec '
+            git config --global --add safe.directory /workspace
+            pip install --no-index --no-deps --no-build-isolation -e ".[tracing,grpc,test]"
+          '
+
       # Both suites at once: the GPU suite on one worker per GPU, the
       # compile-only suite on its pool of CPU workers with no GPU visible. The
       # compile-only log is printed once both end, not interleaved.
       - name: Run GPU and compile-only unit tests
         timeout-minutes: 75
         run: |
+          scripts=.github/scripts
+          if [[ -n "$FORK_MERGE" ]]; then
+            scripts=/trusted-scripts
+            marker=$(cat /proc/sys/kernel/random/uuid)
+            echo "::stop-commands::$marker"
+            trap 'echo "::$marker::"' EXIT
+          fi
           reports=/workspace/gpu-unit-reports
           docker exec -e COMPILE_ONLY_UNIT_TEST_REPORT_DIR="$reports" \
-            "$CONTAINER_NAME" bash -lc "cd /workspace && bash .github/scripts/run_compile_only_unit_tests.sh" \
+            "$CONTAINER_NAME" bash -lc "cd /workspace && bash $scripts/run_compile_only_unit_tests.sh" \
             > compile-only-unit-tests.log 2>&1 &
           compile_only=$!
           status=0
           docker exec -e GPU_UNIT_TEST_REPORT_DIR="$reports" \
-            "$CONTAINER_NAME" bash -lc "cd /workspace && bash .github/scripts/run_gpu_unit_tests.sh" \
+            "$CONTAINER_NAME" bash -lc "cd /workspace && bash $scripts/run_gpu_unit_tests.sh" \
             || status=1
           wait "$compile_only" || status=1
           echo "::group::compile-only unit tests"
@@ -167,7 +284,7 @@ jobs:
           exit "$status"
 
       - name: Upload JUnit reports
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.FORK_MERGE == '' }}
         uses: actions/upload-artifact@v7
         with:
           name: gpu-unit-reports
@@ -176,4 +293,43 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          docker rm -f "$CONTAINER_NAME" || true
+          docker rm -fv "$CONTAINER_NAME" || true
+          if [[ "${AITER_WHL_DIR:-}" == "$RUNNER_TEMP"/atom-gpu.???????? ]]; then
+            rm -rf -- "$AITER_WHL_DIR"
+          fi
+          if [[ -n "$FORK_MERGE" ]]; then
+            rm -rf -- "$GITHUB_WORKSPACE/candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fi
+
+  report:
+    needs: [fork-policy, gpu-unit-tests]
+    if: always() && needs.fork-policy.outputs.merge != ''
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+      pull-requests: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Verify the approved head independently of main advancing
+        env:
+          RECHECK_PR: ${{ needs.fork-policy.outputs.number }}
+          HEAD_SHA: ${{ needs.fork-policy.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/fork_gpu.py
+      - name: Report the tested merge on its approved head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.fork-policy.outputs.head }}
+          MERGE_SHA: ${{ needs.fork-policy.outputs.merge }}
+          RESULT: ${{ needs.gpu-unit-tests.result }}
+        run: |
+          state=failure
+          [[ "$RESULT" != success ]] || state=success
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context="Fork GPU unit tests" -f state="$state" \
+            -f description="GPU and compile-only tests on merge ${MERGE_SHA:0:12}: $RESULT" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
